@@ -20,6 +20,7 @@ import ast
 import datetime as dt
 import importlib.util
 import json
+import logging
 import os
 import pathlib
 
@@ -122,6 +123,273 @@ def test_the_pyth_gap_was_always_n_equals_zero_against_the_real_dashboard(
         "a dashboard body carrying only the real 'realtime_spot' key was "
         "not read at all -- M5's gap to Pyth would be n=0 forever, exactly "
         "the WB-2 round-2 finding this guards against")
+
+
+# ======================================== M5 / gap measured against Pyth
+class _FakeSnapshot:
+    """A minimal stand-in for ``ChainSnapshot`` -- only the attributes
+    ``run()`` actually reads."""
+
+    def __init__(self, *, spot, underlying_last, underlying_last_ts,
+                quotes=None, data_age_s=0.0):
+        self.spot = spot
+        self.underlying_last = underlying_last
+        self.underlying_last_ts = underlying_last_ts
+        self.quotes = quotes or []
+        self.data_age_s = data_age_s
+
+
+def _builder_returning(snap):
+    """A fake ``WebullChainBuilder`` that ships one canned snapshot forever
+    -- never the credentialed reader, never a real listing."""
+
+    class _OneSnapshotBuilder:
+        def __init__(self, reader, data_dir):
+            pass
+
+        def fetch(self, now):
+            return snap
+
+        @property
+        def last_cycle_stats(self):
+            return {"hot_asked": 0, "hot_answered": 0, "warm_asked": 0,
+                    "warm_answered": 0, "listing_size": 1,
+                    "hot_symbols": frozenset()}
+
+    return _OneSnapshotBuilder
+
+
+class _FixedPythClient:
+    """A fake Pyth client returning the same reading every ``fetch()``."""
+
+    def __init__(self, quote):
+        self._quote = quote
+
+    def fetch(self, now):
+        return self._quote
+
+
+class _FixedPythQuote:
+    def __init__(self, price, at):
+        self.price = price
+        self.at = at
+
+
+def test_the_pyth_gap_was_measured_against_a_two_source_median_not_pyth(
+    mwc, monkeypatch, tmp_path,
+):
+    """Survivor 6, VALIDATE-0927-FINDINGS.json: M5's 'gap to Pyth' read
+    ``/api/market``'s ``realtime_spot``, which is ``RotatingSpot.
+    consensus()`` -- the MEDIAN of every fresh source (today Pyth AND
+    stockanalysis), not Pyth by itself, and read off the bot's last cycle
+    rather than fetched at this script's own instant.
+
+    Scenario: a stock print that agrees almost exactly with a REAL Pyth
+    reading, next to a stale two-source dashboard consensus that does not.
+    On the code this guards against, the reported 'Pyth gap' is actually the
+    large consensus distance; fixed, it is the true, tiny Pyth distance."""
+    real_pyth_price = 400.00
+    stock_print = 400.02
+    stale_consensus = 372.00  # what the dashboard's realtime_spot serves
+
+    snap = _FakeSnapshot(spot=stock_print, underlying_last=stock_print,
+                         underlying_last_ts=NOW)
+    pyth_quote = _FixedPythQuote(price=real_pyth_price, at=NOW)
+
+    monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
+    monkeypatch.setattr(mwc, "WebullChainBuilder", _builder_returning(snap))
+    monkeypatch.setattr(
+        mwc, "_build_pyth_client",
+        lambda: (_FixedPythClient(pyth_quote), None))
+    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: stale_consensus)
+
+    report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
+
+    true_gap = abs(stock_print - real_pyth_price)
+    consensus_gap = abs(stock_print - stale_consensus)
+    assert report["m5_pyth_gap_usd_median"] == pytest.approx(true_gap), (
+        f"m5_pyth_gap_usd_median={report['m5_pyth_gap_usd_median']} -- "
+        f"expected the real Pyth gap (${true_gap:.2f}), not the dashboard "
+        f"consensus gap (${consensus_gap:.2f})")
+    assert report["m5_pyth_gap_n"] == 1
+    # the consensus number must still be reported, but under its own name --
+    # never presented as the Pyth comparison (fix_hint: "never the Pyth
+    # name").
+    assert report["m5_consensus_gap_usd_median"] == pytest.approx(
+        consensus_gap)
+
+
+def test_the_pyth_gap_dropped_a_pair_whose_stamps_did_not_agree(
+    mwc, monkeypatch, tmp_path,
+):
+    """A Pyth reading stamped well outside the pairing bound is not paired
+    with the stock print at all -- CLAUDE.md's "missing data must never
+    become invented data" applies to a stale pairing exactly as it does to a
+    missing reading."""
+    snap = _FakeSnapshot(
+        spot=400.0, underlying_last=400.0, underlying_last_ts=NOW)
+    stale_quote = _FixedPythQuote(
+        price=400.05, at=NOW - dt.timedelta(
+            seconds=mwc.PYTH_GAP_MAX_PAIR_SKEW_S + 5))
+
+    monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
+    monkeypatch.setattr(mwc, "WebullChainBuilder", _builder_returning(snap))
+    monkeypatch.setattr(
+        mwc, "_build_pyth_client",
+        lambda: (_FixedPythClient(stale_quote), None))
+    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: None)
+
+    report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
+
+    assert report["m5_pyth_gap_n"] == 0, (
+        "a pair whose stamps disagree by more than the pairing bound was "
+        "counted as a measurement")
+    assert report["m5_pyth_gap_pairs_dropped"] == 1
+    assert "skew" in (report["m5_pyth_gap_reason"] or "")
+
+
+def test_the_pyth_gap_with_no_key_configured_said_so_rather_than_reporting_silence(
+    mwc, monkeypatch, tmp_path,
+):
+    """No Pyth key -> m5_pyth_gap_n is 0 with a stated reason, never a
+    substituted reference (fix_hint, survivor 6)."""
+    snap = _FakeSnapshot(
+        spot=400.0, underlying_last=400.0, underlying_last_ts=NOW)
+
+    monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
+    monkeypatch.setattr(mwc, "WebullChainBuilder", _builder_returning(snap))
+    monkeypatch.setattr(
+        mwc, "_build_pyth_client", lambda: (None, "no Pyth key configured"))
+    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: None)
+
+    report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
+
+    assert report["m5_pyth_gap_n"] == 0
+    assert report["m5_pyth_gap_usd_median"] is None
+    assert report["m5_pyth_gap_reason"] == "no Pyth key configured"
+
+
+# ============================================== refused cycles keep no reason
+def _builder_refusing_with_logged_reason(reason: str):
+    """A fake ``WebullChainBuilder`` shaped exactly like the real
+    ``_fetch_uncached``'s own refusal branches: it logs a WARNING on the
+    builder's own logger and then returns ``None`` -- never raises."""
+
+    class _RefusingBuilder:
+        def __init__(self, reader, data_dir):
+            pass
+
+        def fetch(self, now):
+            logging.getLogger("tbot.data.webull_chain").warning(reason)
+            return None
+
+        @property
+        def last_cycle_stats(self):
+            return None
+
+    return _RefusingBuilder
+
+
+def test_a_refused_cycle_left_no_reason_in_the_report(
+    mwc, monkeypatch, tmp_path,
+):
+    """Survivor 7, VALIDATE-0927-FINDINGS.json: G0's own gate (cycles_
+    refused) carried nothing but a bare count -- whether a refusal happened
+    in warm-up or mid-session, and WHY, existed only as a log line this
+    script never captured. A fake builder that refuses with a logged reason
+    (exactly ``WebullChainBuilder._fetch_uncached``'s own shape) must have
+    that reason reach the JSON report."""
+    the_reason = "webull_chain: no usable listing; refusing the cycle"
+
+    monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
+    monkeypatch.setattr(
+        mwc, "WebullChainBuilder",
+        _builder_refusing_with_logged_reason(the_reason))
+    monkeypatch.setattr(mwc, "_build_pyth_client", lambda: (None, "n/a"))
+
+    report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
+
+    assert report["cycles_refused"] == 1
+    assert report.get("refusals"), (
+        "a refused cycle left no entry in the report's own refusals list")
+    entry = report["refusals"][0]
+    assert entry["reason"] == the_reason, (
+        f"the report's refusal reason was {entry.get('reason')!r}, not the "
+        "builder's own logged WARNING text")
+    assert entry["cycle"] == 0
+    assert "at_et" in entry, "the refusal carries no wall-clock instant"
+
+
+def test_a_refusal_with_no_logged_reason_said_so_rather_than_inventing_one(
+    mwc, monkeypatch, tmp_path,
+):
+    """A refusal the builder logs nothing about (should not happen with the
+    current builder, but a future refusal branch might forget to) must
+    report an honest, stated absence -- never a fabricated reason."""
+
+    class _SilentlyRefusingBuilder:
+        def __init__(self, reader, data_dir):
+            pass
+
+        def fetch(self, now):
+            return None
+
+        @property
+        def last_cycle_stats(self):
+            return None
+
+    monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
+    monkeypatch.setattr(
+        mwc, "WebullChainBuilder", _SilentlyRefusingBuilder)
+    monkeypatch.setattr(mwc, "_build_pyth_client", lambda: (None, "n/a"))
+
+    report = mwc.run(cycles=1, interval_s=0.0, data_dir=tmp_path)
+
+    assert report["refusals"][0]["reason"] == (
+        "refused with no reason logged by the builder")
+
+
+def test_a_mid_session_refusal_was_distinguished_from_a_warm_up_refusal(
+    mwc, monkeypatch, tmp_path,
+):
+    """G0 must be able to tell a warm-up refusal (before the builder ever
+    shipped a snapshot) from a mid-session one -- the same bare count could
+    mean either, and they call for opposite conclusions about whether the
+    source is safe to arm."""
+    calls = {"n": 0}
+    snap = _FakeSnapshot(
+        spot=400.0, underlying_last=400.0, underlying_last_ts=NOW)
+
+    class _FlakyBuilder:
+        def __init__(self, reader, data_dir):
+            pass
+
+        def fetch(self, now):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                logging.getLogger("tbot.data.webull_chain").warning(
+                    "webull_chain: no usable listing; refusing the cycle")
+                return None
+            return snap
+
+        @property
+        def last_cycle_stats(self):
+            return {"hot_asked": 0, "hot_answered": 0, "warm_asked": 0,
+                    "warm_answered": 0, "listing_size": 1,
+                    "hot_symbols": frozenset()}
+
+    monkeypatch.setattr(mwc, "_build_reader", lambda: (object(), None))
+    monkeypatch.setattr(mwc, "WebullChainBuilder", _FlakyBuilder)
+    monkeypatch.setattr(mwc, "_build_pyth_client", lambda: (None, "n/a"))
+    monkeypatch.setattr(mwc, "_pyth_underlying", lambda: None)
+
+    report = mwc.run(cycles=3, interval_s=0.0, data_dir=tmp_path)
+
+    assert report["cycles_refused"] == 1
+    assert report["cycles_refused_after_warmup"] == 1, (
+        "a refusal that happened AFTER a snapshot had already shipped was "
+        "not distinguished from a warm-up refusal")
+    assert report["refusals"][0]["after_warmup"] is True
 
 
 # ==================================================================== M1
