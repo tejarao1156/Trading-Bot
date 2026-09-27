@@ -1097,6 +1097,16 @@ class PostgresMirror:
             self._note_error(f"probe: {type(exc).__name__}: {exc}")
             log.info("could not read the mirror's own schema: %s",
                      type(exc).__name__)
+            # A statement that raised here is a broken link, not a bad row --
+            # this only ever runs a catalog SELECT, never caller data -- and
+            # psycopg does not reliably flip `.closed` for every way the
+            # socket can die (measured live 2026-09-27: a dark-wake network
+            # drop raised OperationalError from here every cycle for 6.5
+            # hours with `.closed` still False, so `connect()`'s cheap check
+            # kept reusing the same dead connection). Close it ourselves so
+            # the next `connect()` dials fresh instead of retrying the same
+            # socket forever.
+            self.close()
             return None
 
     def _columns_in_postgres(self) -> dict[str, set[str]] | None:
