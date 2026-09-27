@@ -242,7 +242,11 @@ class _Bucket:
     cycles: int = 0
     outcomes: Counter = field(default_factory=Counter)
     why: Counter = field(default_factory=Counter)
-    codes: set[str] = field(default_factory=set)
+    codes: Counter = field(default_factory=Counter)
+    """Per cycle, like ``outcomes`` and ``why`` -- not a set. A set collapsed a
+    code that refused on five cycles of the bucket to one membership, so the
+    row's own ``codes`` count silently meant something different from every
+    other count beside it. See ``test_heartbeat_codes_counted_buckets_not_cycles``."""
     candidates: int = 0
     scored: int = 0
     actionable: int = 0
@@ -257,7 +261,8 @@ class _Bucket:
         self.outcomes[beat.outcome] += 1
         if beat.why:
             self.why[beat.why] += 1
-        self.codes.update(beat.codes)
+        for code in beat.codes:
+            self.codes[code] += 1
         # The maximum, not the sum. The same contracts are re-examined every
         # cycle, so summing would report one candidate seen sixty times as sixty
         # candidates -- a number that grows with the clock rather than with the
@@ -297,7 +302,9 @@ class _Bucket:
             # sentence carries its codes and a book can meet several in one
             # window. The counts above are complete either way.
             "why": dict(self.why.most_common(3)),
-            "codes": sorted(self.codes),
+            # A per-code count, like `outcomes` and `why` above it -- not a
+            # deduplicated list. See `codes` on `_Bucket`.
+            "codes": dict(self.codes),
             "candidates": self.candidates,
             "scored": self.scored,
             "actionable": self.actionable,
@@ -410,8 +417,19 @@ def summarise(rows: list[dict], *, book_id: str | None = None) -> dict:
             outcomes[name] += int(n)
         for reason, n in (row.get("why") or {}).items():
             why[reason] += int(n)
-        for code in row.get("codes") or ():
-            codes[code] += 1
+        # `codes` rows written before this fix are a deduplicated list, one
+        # membership per bucket regardless of how many cycles hit the code;
+        # rows written since are a per-cycle count, like `outcomes`. The
+        # journal is append-only and never rewritten, so both shapes are read
+        # back forever -- a legacy row contributes what it actually states (at
+        # most 1 per code), not an invented cycle count.
+        row_codes = row.get("codes")
+        if isinstance(row_codes, dict):
+            for code, n in row_codes.items():
+                codes[code] += int(n)
+        else:
+            for code in row_codes or ():
+                codes[code] += 1
         opened += int(row.get("opened", 0) or 0)
         closed += int(row.get("closed", 0) or 0)
         b = row.get("best_confidence")
