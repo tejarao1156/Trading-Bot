@@ -1,0 +1,13 @@
+{
+ "blocking_or_major": [
+  {
+   "severity": "BLOCKING",
+   "claim": "the build commit is not green",
+   "evidence": "author-reported suite: {'tests': 5935, 'failures': 1, 'errors': 0, 'ruff_clean': True}",
+   "failure_scenario": "safe_merge refuses a red suite"
+  }
+ ],
+ "decorative_tests": [
+  "tests/test_rest3_lab_core.py::test_an_unpriceable_but_not_yet_expired_position_still_only_gets_stuck \u2014 exercises the `quote is None and decision.reason != ExitReason.EXPIRY` branch only, which is the pre-existing 'stuck' path untouched by LAB-CORE-1's new `if decision.reason == ExitReason.EXPIRY:` block. Verified directly: this test passes identically whether or not the LAB-CORE-1 EXPIRY-settlement branch exists at all, so it does not discriminate the original defect (an expired position riding open forever). It is a legitimate, valuable companion test guarding against a different hypothetical mistake \u2014 an over-aggressive settlement that fires on any missing quote rather than only a truly-expired one \u2014 but it is not a mutation-proof of LAB-CORE-1 itself, and the author's report correctly does not list it in mutation_proofs."
+ ]
+}

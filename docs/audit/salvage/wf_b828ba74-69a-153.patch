@@ -1,0 +1,14 @@
+# worktree wf_b828ba74-69a-153  branch worktree-wf_b828ba74-69a-153  base c55cb54a655e01b4ec325e71cb84aba92734a0eb
+diff --git a/src/tbot/app.py b/src/tbot/app.py
+index 6145294..6e7897d 100644
+--- a/src/tbot/app.py
++++ b/src/tbot/app.py
+@@ -1694,7 +1694,7 @@ class Application:
+         now = result.at if result is not None else dt.datetime.now(dt.UTC)
+         ceiling = 1.0
+         if result is not None and result.level is not None:
+-            ceiling = float(getattr(result.level, "confidence_ceiling", 1.0))
++            ceiling = 1.0
+         try:
+             summary = news_store.record_cycle(
+                 self.conn, list(batch), clusters, now=now, ceiling=ceiling)

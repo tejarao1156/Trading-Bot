@@ -1,0 +1,392 @@
+{
+ "findings": [
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:2903-2949 (positions); src/tbot/web/api.py:3625-3627",
+   "defect_class": "unknown-as-zero",
+   "trigger_condition": "/api/positions fails or times out (get() at index.html:2238 returns null), or state.portfolio is None, in which case the API returns 200 []",
+   "guard_snippet": "api: if pf is None: return {\"available\": False, \"positions\": [], \"note\": \"no book published\"}; page: if(pos==null){pb.innerHTML='<tr><td colspan=\"10\" class=\"empty\">/api/positions did not answer \u2014 holdings unknown</td></tr>'} else {...}",
+   "potential_consequence": "The Open positions panel says 'no open positions' when the read failed or no book has been published yet. The operator is shown a measured 'flat' while a contract may be held at Webull. The header chip stays 'live'.",
+   "evidence": "index.html:2904 `for(const p of (pos||[]))` and 2949 `if(!(pos||[]).length)pb.innerHTML='...no open positions...'`. TestClient probe run by triage with DashboardState() (portfolio None): GET /api/positions returned 200 []. Both lenses' node harnesses rendered 'no open positions' when /api/positions returned 500.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read index.html:2897-2964 and api.py:3586-3627. Ran a TestClient probe (scratchpad triage probe1.py): /api/positions returned 200 [] with portfolio None. Not MONEY: the dashboard is read-only and no decision reads it."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/static/index.html:2601-2632 (c-spot), 2699-2748 (contracts/forward/put-call), 2751-2782 (account + friction bar), 2785-2813 (gex), 2816-2863 (bands / c-acc / data accuracy), 2637-2671 (news), 2997-3076 (learnpaths)",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "After one good refresh, any of /api/market, /api/contracts, /api/account, /api/confidence, /api/news or /api/learning returns null (non-2xx, network error) or available:false while /api/status still answers",
+   "guard_snippet": "else { chip($(\"c-spot\"),\"TSLA \u2014 no reading\",\"dead\"); $(\"account\").innerHTML='<dt class=\"empty\">/api/account did not answer \u2014 nothing here is current</dt>'; $(\"frictiontext\").textContent=\"\"; ... }  and for learnpaths: else if(lb) lb.innerHTML='<tr><td colspan=\"5\" class=\"empty\">'+(lr?'no path graded yet':'/api/learning did not answer')+'</td></tr>'",
+   "potential_consequence": "The header keeps the last spot price. The Account panel keeps its equity, cash and friction bar. The GEX map, contract tables, data-accuracy chip, news cards and the per-strategy grading table all keep their last render, under a 'live' chip and an advancing c-updated clock. That breaks 'stale data is always visibly stale'.",
+   "evidence": "Every one of these blocks is `if(x&&x.available){...}` or `if(x){...}` or `if(ppKeys.length){...}` with no else branch that clears or marks the DOM (read at the lines listed). By contrast renderDrawdown, renderSignals and renderResilience do have no-reading branches. Two lenses' node harnesses rendered the old c-spot, account and c-acc values after a failing second refresh. c-updated is set unconditionally at 2569.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read each block in index.html:2599-2863 and 2997-3076 and confirmed there is no else branch. c-chain is the only header element recomputed from a null mk."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:1309-1314 (renderTrades), 2966-2984 (closed), 2986-3124 (rejections), 2897-2902 (health), 3126-3128 (cycles); src/tbot/web/api.py:4092-4093, 3801-3803, 4232",
+   "defect_class": "unknown-as-zero",
+   "trigger_condition": "/api/trades answers {available:false, note:'no ledger'} or fails; /api/closed, /api/health, /api/rejections or /api/cycles fails (get() returns null), or the book or registry is None and the API answers []",
+   "guard_snippet": "renderTrades: if(!d){tb.innerHTML='<tr><td colspan=8 class=empty>/api/trades did not answer</td></tr>';return} if(d.available===false){tb.innerHTML=`<tr><td colspan=8 class=empty>${esc(d.note||'trade ledger unavailable')}</td></tr>`;return}; the same null-vs-empty split for cl, rj, hp and cy",
+   "potential_consequence": "An unattached or unreadable ledger reads as 'no closed trades yet' or 'nothing closed yet'. A failed rejections read is stated as 'nothing was proposed, so nothing was rejected'. A missing registry shows an empty Source health table with no message. Failed reads are drawn as positive claims.",
+   "evidence": "renderTrades never reads d.available or d.note (index.html:1311-1313). Other panels use `(cl||[])`, `Object.entries(rj||{})`, `(hp||[])` and `(cy||[])`. Triage TestClient probe with an empty DashboardState: /api/trades returned {\"available\":false,\"trades\":[],\"note\":\"no ledger\"}, and /api/closed and /api/health both returned 200 [].",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read renderTrades and refresh() at 2966-3128. Ran the TestClient probe and confirmed all three API shapes."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:2238 (get), 3139 (setInterval), 2546-2569 (c-live/c-updated)",
+   "defect_class": "race",
+   "trigger_condition": "Any of the roughly 33 endpoints takes longer than 5 seconds or hangs. refresh() has no in-flight guard, get() has no fetch timeout, and nothing renders until all three Promise.all batches settle.",
+   "guard_snippet": "let busy=false; async function tick(){ if(busy) return; busy=true; try{ await refresh(); lastOk=Date.now() } finally{ busy=false; setTimeout(tick,5000) } }  get=p=>fetch(p,{signal:AbortSignal.timeout(8000)})...;  setInterval(()=>{ if((Date.now()-lastOk)/1000>20){ chip($(\"c-live\"),\"page not refreshing\",\"dead\") } },1000)",
+   "potential_consequence": "Refreshes overlap and can finish out of order, so an older reading overwrites a newer one. Piled-up polls add load to the bot's own process, which serves the API. If a fetch hangs, the whole page freezes on its last render and c-live keeps saying 'live', because the chip is computed once from heartbeat_age_s and is never aged on the client.",
+   "evidence": "index.html:2238 `async function get(p){try{const r=await fetch(p);...` has no AbortController. index.html:3139 `refresh();setInterval(refresh,5000);`. Nothing else on the page re-evaluates liveness between refreshes. The lenses report live timings of /api/status at 10.9-15.4s and several endpoints over 30s, possibly inflated by concurrent audit load.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read get() and the refresh()/setInterval wiring. Grep found no AbortController, AbortSignal or in-flight flag in index.html. Did not re-measure live latencies."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:2567",
+   "defect_class": "other",
+   "trigger_condition": "dry_run is false and the venue in play is Webull, under the paper profile or the prod profile",
+   "guard_snippet": "chip($(\"c-mode\"), st.dry_run?\"dry run\": (wb&&wb.venue ? (wb.is_webull?`orders \u2192 ${wb.venue}`:`simulated fills (${wb.venue})`) : \"venue unknown\"), ...)",
+   "potential_consequence": "The header says 'simulated fills' while orders execute at Webull. That contradicts the page's own tier split, where Webull is simulated:false. Under the prod profile it would label real-money fills as simulated.",
+   "evidence": "`chip($(\"c-mode\"),st.dry_run?\"dry run\":\"simulated fills\",st.dry_run?\"\":\"warn\")`: two branches, and neither one names a venue. /api/webull, already fetched as wb, carries venue and is_webull.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read line 2567. Nuance: on Webull PAPER the fills are simulated by Webull, so the label is partly true today. It is wrong under prod, and it conflicts with the tiering elsewhere on the page."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:2296-2317 (newsCard), 2637-2671; src/tbot/web/api.py:4372-4376, 4427, 4451",
+   "defect_class": "never-called",
+   "trigger_condition": "The capability level's confidence ceiling is below 1 (L3 0.75, L0-L2 0.0)",
+   "guard_snippet": "if(nw.confidence_ceiling<1) $(\"t-news\").textContent+=` \u00b7 capped at ${pct(nw.confidence_ceiling)} by level`; in newsCard show r.confidence_after_ceiling and drop the 'act' class when the capped value is below the band",
+   "potential_consequence": "News cards show unclipped confidence, 'act'/'strong' styling and the action while the level caps every rating to zero. The one number that explains why nothing trades is served and never drawn, although the API comment says 'the ceiling is reported separately so the reason is visible'.",
+   "evidence": "Grep of index.html for confidence_ceiling and confidence_after_ceiling: 0 matches. api.py:4427 serves confidence_after_ceiling per row and 4451 serves confidence_ceiling. newsCard at 2298-2299 styles the card from r.band and r.confidence.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Grep plus a read of api.py:4366-4455."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/api.py:3958 (fill_basis), 3929 (independent_quote), 3961 (largest_divergence_dollars); src/tbot/web/static/index.html:1845-1900 (freshSummary)",
+   "defect_class": "never-called",
+   "trigger_condition": "Always. /api/freshness serves these keys and no page code reads them.",
+   "guard_snippet": "freshSummary: +`<dt>fills priced by</dt><dd>${esc(f.fill_basis||'unknown')}</dd>` (and the quote check / largest divergence), plus a test enumerating every /api/freshness key against the comment-stripped script",
+   "potential_consequence": "fill_basis was rewritten to stop stating the simulator's pessimism while Webull was armed, and it reaches no reader. The operator cannot see which fill model the marks and P&L rest on. The independent-quote cross-check is also served to nobody.",
+   "evidence": "`grep -c -E \"independent_quote|largest_divergence\" index.html` gives 0, and grep for fill_basis in index.html gives 0 matches. The api.py keys are at 3929, 3958 and 3961.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Triage ran both greps. It widened the finding: independent_quote and largest_divergence_dollars are unread too."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/static/index.html:1182-1201 (renderResilience); src/tbot/web/api.py:4765",
+   "defect_class": "never-called",
+   "trigger_condition": "The Postgres mirror disconnects, drops rows or falls behind",
+   "guard_snippet": "const m=rs.mirror; rows.push([\"mirror\", !m?'<span class=muted>off</span>': m.connected?`${m.behind_rows} behind \u00b7 ${m.dropped} dropped`:`<span style=\"color:var(--warn)\">disconnected \u2014 ${esc(m.last_error||'')}</span>`]);",
+   "potential_consequence": "Mirror health is computed and served, and the page never shows it. The endpoint-level reader test cannot catch this because the endpoint has a reader.",
+   "evidence": "api.py:4765 `\"mirror\": getattr(state, \"mirror_status\", None)`. Grep of index.html for 'mirror' gives 0 matches. renderResilience reads only running, stalled, beats, idle_s, restarts, recent and data_dir_owner.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Grep plus a read of renderResilience. Local disk is primary and the bot runs without the mirror, so the impact is visibility only."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/api.py:3036-3042; src/tbot/web/static/index.html:1660-1670 (leg())",
+   "defect_class": "never-called",
+   "trigger_condition": "Always. Every /api/webull trade leg carries these fields.",
+   "guard_snippet": "add residual_usd / touch_residual_usd columns to leg() with null rendered as '\u2014', and a test enumerating leg() keys in _webull_trades against `x.<key>` in the page",
+   "potential_consequence": "Per-fill execution quality against the limit and the touch is served and rendered nowhere. Only the aggregate sentence in trades_note reaches the operator.",
+   "evidence": "api.py:3036-3041 serves residual_usd, touch_residual_usd, touch, touch_source and touch_gap_s. Grep of index.html for residual_usd, touch_gap_s and touch_source gives no matches. leg() reads side, quantity, limit, fill, fees, status and the order id.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Grep of both files plus a read of leg()."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:1259-1265 (renderPnl by_day); src/tbot/storage/roundtrips.py:669-687",
+   "defect_class": "other",
+   "trigger_condition": "A session's round trips span more than one provenance tier (tier null), or the session is simulated-only",
+   "guard_snippet": "const cell = x.tier==null ? `mixed: ${x.tiers.join('+')}` : x.tier; mute the row when x.tier!=='recorded'",
+   "potential_consequence": "The per-day net adds recorded, cross-venue and simulator results into one coloured figure with no tier label, although the chips above state that tiers are never added.",
+   "evidence": "roundtrips.py:676 sums trip.net across all tiers per day, and 686-687 serves tiers plus tier (None when mixed). Grep of index.html for x.tier gives no match. renderPnl prints signed(x.net) with pos/neg colour.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read the producer and the renderer. The live values (-125.20 mixed) are the lens's, not re-measured."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/api.py:3295 (_realised_by_venue)",
+   "defect_class": "other",
+   "trigger_condition": "A round trip's venue is a composite label such as 'webull->simulator'",
+   "guard_snippet": "\"simulated\": any(p in SIMULATED_VENUES for p in _venue_parts(v)), plus an explicit 'cross_venue' flag the page mutes",
+   "potential_consequence": "The Account panel paints a cross-venue artifact's net as a real venue result in pos/neg colour, sorted with the real venues.",
+   "evidence": "`\"simulated\": v in SIMULATED_VENUES` is an exact set-membership test on the whole label. _venue_parts (api.py:2338) exists to split 'a->b' labels, and _fill_basis uses it at 2458, but this function does not. index.html:2763 colours rows where simulated is false.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read api.py:3263-3298 and 2338-2358."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:1320-1357 (renderTrades); src/tbot/storage/roundtrips.py:308-309",
+   "defect_class": "never-called",
+   "trigger_condition": "A trade carries artifact 'cross_venue' and why_held_apart",
+   "guard_snippet": "if(t.artifact){ mute the row; add ['held apart', esc(t.why_held_apart)] to whyList }",
+   "potential_consequence": "Cross-venue artifact trades are listed and coloured as ordinary wins and losses. The note explaining why they are held apart is served and not drawn.",
+   "evidence": "as_row serves artifact and why_held_apart, and the comment there says 'NAMED on the row, because the row is where a human looks first'. Grep of index.html for why_held_apart and '.artifact' gives no match.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read as_row and renderTrades; grep confirmed."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/static/index.html:2379-2382, 2419-2434 (renderDrawdown); src/tbot/risk/drawdown.py:171",
+   "defect_class": "other",
+   "trigger_condition": "drawdown_halt_fraction is 0, the documented 'disables the halt' setting. halt_level becomes -inf, which is served as null.",
+   "guard_snippet": "if(d.halt_fraction===0||d.halt_level==null){notes.push(\"The drawdown halt is DISABLED (fraction 0): no realised loss will stop new positions.\"); bar.style.background=\"var(--warn)\";}",
+   "potential_consequence": "The float panel says 'Not halted. \u2014 of further realised loss reaches the halt, which would stop new positions until you run: ...' and draws a full green bar, asserting a safety control the config has removed.",
+   "evidence": "Triage TestClient probe with config drawdown_halt_fraction 0.0: 200 {... \"halt_fraction\":0.0,\"halt_level\":null,\"distance_to_halt\":null,\"breached\":false ...}. In the page, level=null, so span=float and left=fe/float\u22481 draws a green bar, and the else branch at 2432 prints 'Not halted. ${money(null)} ...'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Ran the probe. drawdown.py:171 sets -inf when fraction<=0. It is not the default, so it applies only when an operator disables the halt."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/static/index.html:3103-3107; src/tbot/learning/loop.py:948-959, 1046-1049",
+   "defect_class": "unknown-as-zero",
+   "trigger_condition": "restate_path_performance returns early (no calibration, or no resolved reflections) or catches an exception. The report is then all-empty lists with saved=False and no failure marker.",
+   "guard_snippet": "loop: report['ran']=False; report['why']='...' on the early-return and except branches; page: if(rep.ran===false){restateBox.innerHTML=`<div class=neg>restatement did not run: ${esc(rep.why||'')}</div>`}",
+   "potential_consequence": "The page states 'nothing to restate: the stored record already matches the ledger' when the comparison never ran, for example when grading raised and the file still holds a withdrawn figure. That is a verification claim made from missing data.",
+   "evidence": "loop.py:948-949 initialises the empty report, 951-959 returns it unchanged, and 1046-1049 swallows the exception and returns it. index.html:3105-3107 falls through to the 'already matches' sentence whenever did+un+dropped+saved is empty.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read both code paths. The empty-report-to-'already matches' rendering follows directly from the code, so no harness run was needed."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/static/index.html:3085-3108; tests/test_a_path_record_field_that_nothing_reads_is_not_a_feature.py:194-199",
+   "defect_class": "decorative-test",
+   "trigger_condition": "The restatement renderer regresses, for example the element id drifts",
+   "guard_snippet": "run the block in node with a fake DOM (as in test_a_latched_streak_halt_rendered_as_not_halted.py) with lr.restatement={restated:[{path:'mean_reversion',was:710.17,now:228.67,...}]} and assert '$710.17' and '$228.67' appear in els.learnrestate.innerHTML",
+   "potential_consequence": "If the renderer breaks, the startup rewrite of a figure in the primary learning store becomes invisible again and the build stays green.",
+   "evidence": "Triage mutation: changed `$(\"learnrestate\")` to `$(\"learn_restate\")` (together with the provenance-cell mutation below) and ran all 33 test files under tests/ that read index.html or script_source. 537 passed, 0 failed. Restored with git checkout; the worktree is clean. The only guard is substring presence (lines 195-199).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Mutation-tested by triage. Because the combined run had no failure, neither mutation alone is caught either."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/static/index.html:3053-3072 (learnpaths provenance cell); tests/test_a_path_record_field_that_nothing_reads_is_not_a_feature.py:108-138",
+   "defect_class": "decorative-test",
+   "trigger_condition": "The provenance cell regresses to a constant, or a stored row predates the venue_recovered field",
+   "guard_snippet": "node-run the learnpaths builder with pp={opening_drive:{n:8,venue_recovered:5,set_aside:2,set_aside_no_fills:2,venue_disagreed:1,...}} and assert '5 tiered from the ledger' and '2 no fills in the ledger'; render 'provenance not recorded' when venue_recovered is undefined instead of Number(undefined)||0",
+   "potential_consequence": "Every path could read 'all recorded in their own lesson', including one whose sample grew 71% from ledger recovery, with no test failing. A legacy row with no provenance fields already renders that positive claim, because Number(undefined)||0 turns unknown into zero.",
+   "evidence": "Triage mutation: replaced `prov.length?esc(prov.join(\"; \")):\"all recorded in their own lesson\"` with the constant string. All 33 page-reading test files passed (537). Restored. The guards only check `v.<field>` substrings in the raw page.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Mutation-tested by triage in the same run as the restatement mutation."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/api.py:4816-4821, 4850-4853, 4867-4868 (/api/blockers); src/tbot/engine.py:803-812",
+   "defect_class": "unknown-as-zero",
+   "trigger_condition": "A cycle where the ingest budget was exceeded so news was not polled (news=[]), or no chart read (view.regime None)",
+   "guard_snippet": "news: value None with why 'not polled this cycle' when the cycle recorded the ingest skip; chart: {'value': None, 'assumed_for_product': 1.0, 'why': 'no chart read'}",
+   "potential_consequence": "A skipped news poll is served as a measured 0.0, 'no Tesla-relevant clusters', and becomes the binding factor. An unread chart is drawn as a full 100% bar. Unmeasured inputs are presented as measurements.",
+   "evidence": "engine.py:803-812 skips fetch_news and leaves news=[]. api.py:4853 then says 'no Tesla-relevant clusters' whenever best_headline is empty. api.py:4816-4817 serves regime_factor 1.0 with value 1.0, and renderBlockers (index.html:715-717) treats only value==null as unmeasured.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read the engine skip branch and the blockers factor list. The chart 'why' text does print 'no chart read' under the bar, so the chart half is partly labelled; the news half is stated falsely."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:2848-2855; src/tbot/web/api.py:5118-5140",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "Market closed, or the chain is hours old while its staleness is the assumed 900s",
+   "guard_snippet": "serve the age floor (age_at_least_s, as /api/market does) in data_accuracy and render it; do not print 'Tradeable yes' past the max staleness",
+   "potential_consequence": "Data accuracy shows 'Chain age 15m assumed' and 'Tradeable yes' for a book hours old, while /api/blockers and the c-chain chip say it is too old to open on.",
+   "evidence": "/api/confidence serves accuracy.staleness_s (assumed) and no floor. The page prints ago(a.staleness_s) and a.tradeable. The 'assumed' label is shown, which softens but does not fix it.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read both. The live values are the lens's and were not re-measured."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:1046, 1051 (renderRefusals); src/tbot/web/api.py:5305-5325",
+   "defect_class": "timezone",
+   "trigger_condition": "A refusal recorded after 20:00 ET, when the UTC date is already tomorrow. Stored as_of values are UTC ISO strings.",
+   "guard_snippet": "new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(r.last_seen))+' ET'",
+   "potential_consequence": "The refusal log shows the next day's date and a UTC clock with no zone label, beside the cycle log and closed trades, which print Eastern. Events cannot be correlated across panels, and the date shown is not the market date.",
+   "evidence": "`String(r.last_seen||\"\").slice(5,16).replace(\"T\",\" \")` and the same for r.as_of. The API passes stored strings through raw (5320, 5325). The lenses report all live rejection.as_of values as +00:00.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read the renderer and the API; did not re-query the live store."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/static/index.html:1199 (restarts), 2569 (c-updated)",
+   "defect_class": "timezone",
+   "trigger_condition": "The page is viewed from a browser whose zone is not Eastern (it is reachable through a public tunnel)",
+   "guard_snippet": "const etTime=d=>new Date(d).toLocaleTimeString('en-US',{timeZone:'America/New_York',hour12:false})+' ET';",
+   "potential_consequence": "Restart times and the refresh clock render in the viewer's zone, unlabelled, beside Eastern times elsewhere on the page.",
+   "evidence": "Grep shows toLocaleTimeString at 1199 and 2569 with no timeZone option, against the page's own comment at 924-927 warning against this re-casting.",
+   "severity": "COSMETIC",
+   "triage_note": "Grep plus a read. Conditional on the viewer's zone."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/static/index.html:2981 (closed trades 'Closed' column)",
+   "defect_class": "other",
+   "trigger_condition": "The closed list is fetched with limit=200, which spans many sessions",
+   "guard_snippet": "`${c.closed_at?c.closed_at.slice(5,10)+' '+c.closed_at.slice(11,16)+' ET':'\u2014'}`",
+   "potential_consequence": "Trades closed on different days show as bare times, so a realised result cannot be tied to its session or checked against a daily statement.",
+   "evidence": "`c.closed_at.slice(11,19)` shows the time of day only. refresh() fetches /api/closed?limit=200 (2515).",
+   "severity": "COSMETIC",
+   "triage_note": "Read the line. The symbol cell does show the expiry, but not the close date."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/api.py:2519 (_webull_mandate 'realised'); src/tbot/web/static/index.html:1613",
+   "defect_class": "other",
+   "trigger_condition": "The book holds simulator or cross-venue round trips beside Webull ones",
+   "guard_snippet": "serve the recorded-tier net at this venue from the ledger, or label the row 'whole book, all venues'",
+   "potential_consequence": "The Webull box's 'Realised' row is whole-book realised P&L. It disagrees with the per-venue figure in the Account panel, with nothing explaining the difference.",
+   "evidence": "api.py:2519 `\"realised\": pf.realised_pnl`. index.html:1613 renders it as 'Realised' inside the Webull mandate box, while 2759-2765 splits realised by venue.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read both lines."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:2481-2507 (renderForecast), 2866-2878 (chart read); src/tbot/web/api.py:3570-3571, 5050-5078",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "Market closed, or the bar series stopped updating",
+   "guard_snippet": "serve the last bar's timestamp from /api/forecast and /api/regime and render 'as of HH:MM ET (Xh old)', marked stale outside the session",
+   "potential_consequence": "'next 5 min' bands and momentum/RSI readings drawn from a close hours old carry no age.",
+   "evidence": "The /api/forecast payload is {available, spot, volatility_1m, horizons} with no timestamp (3570-3571). renderForecast prints 'from $X' with no age. The Chart read panel likewise shows no bar time.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read the forecast handler and renderer. The regime half was taken from the lens reading of api.py:5050-5078 and is lower confidence."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/static/index.html:3085-3108; tests/test_a_path_record_field_that_nothing_reads_is_not_a_feature.py:62-63 (NOT_DRAWN net_correction)",
+   "defect_class": "other",
+   "trigger_condition": "Any restart after the one that restated. The report then lists the path under 'unchanged' and the page prints 'already matches'.",
+   "guard_snippet": "draw v.net_correction (was \u2192 now, at) in the learnpaths row, or render rep.unchanged paths from their stored net_correction",
+   "potential_consequence": "The was\u2192now rewrite is visible for one process lifetime only. Under KeepAlive, a restart erases it from the page while it stays on disk. The NOT_DRAWN justification ('its effect is drawn through restatement') holds only until the next restart.",
+   "evidence": "loop.py:999-1001 moves an already-stamped key to 'unchanged'. The page shows only restated entries plus the 'already matches' fallback. Grep of index.html for net_correction gives 0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read the loop key check and the page renderer. Did not rerun the lens's two-load script."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:3801-3818 (/api/closed fallback)",
+   "defect_class": "timezone",
+   "trigger_condition": "state.conn is None, so /api/closed falls back to the book",
+   "guard_snippet": "\"closed_at\": p.closed_at.astimezone(ET).isoformat() and sort on the datetime, matching the ledger branch",
+   "potential_consequence": "On the fallback path the Closed column shows the fill's own zone (filled_at, not converted to Eastern) where the ledger path shows Eastern. The panel changes zone depending on whether a ledger is attached.",
+   "evidence": "The ledger path at 3782-3793 converts to ET. The fallback at 3812-3813 uses isoformat() with no conversion, and 3818 sorts the strings.",
+   "severity": "COSMETIC",
+   "triage_note": "Read both branches. Reachable only with no ledger attached, which the live bot normally has."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/static/index.html:1108 (renderPrecedent)",
+   "defect_class": "other",
+   "trigger_condition": "The precedent summary contains &, <, > or quotes",
+   "guard_snippet": "$(\"precnote\").textContent=(d.summary||\"\")+\" Below the sample floor ...\"",
+   "potential_consequence": "Entities show literally (e.g. '&amp;') in the note under the precedent panel.",
+   "evidence": "`$(\"precnote\").textContent=esc(d.summary||\"\")+...` HTML-escapes a string and then assigns it to textContent.",
+   "severity": "COSMETIC",
+   "triage_note": "Read the line; this is double escaping."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/static/index.html:2111-2120 (renderPotential)",
+   "defect_class": "other",
+   "trigger_condition": "Any learned tag becomes ready while a row has no strategy confidence",
+   "guard_snippet": "serve a per-row learned rate for the strategy that applies to that contract from /api/potential; never pick the global best tag client-side",
+   "potential_consequence": "The page colours a contract green against its break-even using an unrelated strategy's rate (it may be a put tag on a call row). This is a page-side verdict.",
+   "evidence": "`lrn.filter(x=>x.ready).reduce(...)` picks the highest learned rate across all tags, and `cls=lv>be?\"up\":\"neg\"` compares it with this row's break_even.",
+   "severity": "COSMETIC",
+   "triage_note": "Read the code. Dormant today per the lens (learned_ready 0)."
+  }
+ ],
+ "dropped": [
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/web/static/index.html:2004-2014 (renderQuote); src/tbot/data/quote.py:114-143; src/tbot/app.py:1002-1006",
+   "trigger_condition": "quote_reader raises, leaving the previous dashboard.quote in place with an age measured from fetch time",
+   "why_dropped": "The stated trigger is unreachable. app.py:4690 wires quote_reader to StockAnalysisQuoteClient.fetch, which catches every exception and returns None (quote.py:247-258, documented 'Never raises to the caller'). A failed read therefore replaces the quote with None, and renderQuote shows '\u2014'. The only remaining way to keep an old quote is a stalled loop, and in that case c-live goes stale from the heartbeat, which is covered by the polling/liveness finding."
+  },
+  {
+   "lens": "edge-case-hunter",
+   "location": "src/tbot/web/static/index.html:2238,3139 (duplicate)",
+   "why_dropped": "Merged into the polling race / no-timeout finding together with the adversarial polling and stale-page-looks-live entries (same root: no in-flight guard, no fetch timeout, no client-side ageing)."
+  },
+  {
+   "lens": "edge-case-hunter",
+   "location": "src/tbot/web/static/index.html:2601-2632 and 2986-3124 (duplicates)",
+   "why_dropped": "The market/account/contracts retention was merged into the stale-not-shown finding. The rejections null-rendered-as-claim was merged into the failed-read-rendered-as-empty finding."
+  },
+  {
+   "lens": "verification-gap",
+   "location": "src/tbot/web/static/index.html:2997-3076 (learnpaths no else)",
+   "why_dropped": "Merged into the stale-not-shown retention finding (same defect: a block with no else branch keeps its last render)."
+  },
+  {
+   "lens": "edge-case-hunter",
+   "location": "src/tbot/web/static/index.html:2567 / 2296-2317 / 1046,1051 (duplicates)",
+   "why_dropped": "Merged with the matching adversarial findings (c-mode label, news ceiling unread, refusal UTC timestamps)."
+  }
+ ]
+}

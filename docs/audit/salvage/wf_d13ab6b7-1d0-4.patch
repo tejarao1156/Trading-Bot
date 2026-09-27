@@ -1,0 +1,72 @@
+# worktree wf_d13ab6b7-1d0-4  branch worktree-wf_d13ab6b7-1d0-4  base 0416537e6110454b588ea68f8c63c97f81d6d9d9
+diff --git a/tests/test_readiness.py b/tests/test_readiness.py
+index b92576b..7b180f5 100644
+--- a/tests/test_readiness.py
++++ b/tests/test_readiness.py
+@@ -537,3 +537,66 @@ def test_the_readiness_gate_cannot_inherit_a_capital_figure_from_a_previous_era(
+     """
+     with pytest.raises(TypeError):
+         _assess_readiness([], n_trials=1)
++
++
++def test_an_evening_decision_is_not_dated_to_the_next_utc_day():
++    """The market's date is Eastern, never UTC.
++
++    `entry_date` reads ``at.astimezone(ET).date()``. Reverted to ``at.date()``
++    it answers the date in whatever zone the entry was stored in -- UTC, as
++    `LearningLoop` writes it -- and at 21:34 Eastern the UTC date is already
++    tomorrow. The live `/api/readiness` gate counts distinct entry dates toward
++    its fifteen-session floor, so an evening decision and the next morning's
++    decision -- two sessions -- collapse into one and the floor moves with
++    nothing failing: the audit reverted this exact line and 215 tests across
++    every readiness file stayed green.
++
++    The two decisions are on different Eastern dates and on one UTC date:
++    01:34 and 13:40 UTC on 2026-09-10.
++    """
++    from tbot.market_calendar import ET
++    from tbot.web.api import _readiness_view
++
++    evening = dt.datetime(2026, 9, 10, 1, 34, tzinfo=dt.UTC)   # 21:34 ET 09-09
++    morning = dt.datetime(2026, 9, 10, 13, 40, tzinfo=dt.UTC)  # 09:40 ET 09-10
++    assert evening.astimezone(ET).date() == dt.date(2026, 9, 9)
++    assert evening.date() == morning.date()
++
++    graded = morning + dt.timedelta(hours=2)
++    rows = [_reflection("evening", net=12.0, resolved_at=graded),
++            _reflection("morning", net=12.0, resolved_at=graded)]
++    v = _readiness_view(_desk(rows, {"evening": evening, "morning": morning}))
++
++    assert v["trades"] == 2
++    assert v["undated"] == 0
++    assert v["trading_days"] == 2, (
++        "a 21:34 Eastern decision was dated to the next UTC day and merged "
++        "with the next morning's session")
++
++
++def test_a_naive_entry_time_is_not_dated_by_guessing_a_zone():
++    """A naive datetime is an error, not a default-to-UTC.
++
++    `entry_date` refuses ``at.tzinfo is None`` and returns ``None``, so the
++    trade counts toward the sample and toward no trading day -- the direction
++    that can only make the fifteen-session floor harder to clear. Without the
++    refusal ``astimezone`` silently assumes the machine's local zone and the
++    trade is credited with a session nobody recorded.
++
++    Both directions: the naive entry is undated, and a zone-aware entry beside
++    it still earns its session, so the guard refuses nothing it should not.
++    """
++    from tbot.web.api import _readiness_view
++
++    aware = dt.datetime(2026, 9, 10, 13, 40, tzinfo=dt.UTC)
++    naive = dt.datetime(2026, 9, 9, 13, 40)
++    graded = aware + dt.timedelta(hours=2)
++    rows = [_reflection("aware", net=12.0, resolved_at=graded),
++            _reflection("naive", net=12.0, resolved_at=graded)]
++    v = _readiness_view(_desk(rows, {"aware": aware, "naive": naive}))
++
++    assert v["trades"] == 2, "an undated trade still belongs to the sample"
++    assert v["undated"] == 1, (
++        "a naive entry time was dated by guessing a zone instead of refused")
++    assert v["trading_days"] == 1, (
++        "a naive entry time was credited with a session nobody recorded")

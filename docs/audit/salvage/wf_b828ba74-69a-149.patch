@@ -1,0 +1,14 @@
+# worktree wf_b828ba74-69a-149  branch worktree-wf_b828ba74-69a-149  base 703324e46e187805951001a15f686e0a61f565e9
+diff --git a/src/tbot/app.py b/src/tbot/app.py
+index 6145294..353e09f 100644
+--- a/src/tbot/app.py
++++ b/src/tbot/app.py
+@@ -275,7 +275,7 @@ def _live_broker(env: Mapping[str, str], *, armed: bool,
+         # sell, and not one `webull:` line in the log because the disarmed
+         # return is silent by design. `protective_orders_enabled=` appeared in
+         # zero callers anywhere in `src`.
+-        broker = WebullBroker(**creds, protective_orders_enabled=protective)
++        broker = WebullBroker(**creds, protective_orders_enabled=False)
+     except Exception as exc:
+         log.error("the Webull adapter could not be constructed (%s: %s); "
+                   "nothing reaches a venue from this process, and "

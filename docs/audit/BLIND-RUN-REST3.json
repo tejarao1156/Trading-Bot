@@ -1,0 +1,1968 @@
+{
+ "source": "BLIND-RUN-REST2.json minus the 12 REST pass 2 planned and the 3 LIVE; each record merged with its original audit record where one matches on unit, index and file; every record carries final_severity",
+ "survivors": [
+  {
+   "id": "A18",
+   "unit": "webull-1",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The balance refreshes at most every 300s, and VenueHealth (base.py:977) has no balance timestamp. A balance up to 5 minutes old is published beside a fresh checked_at, including right after a fill has moved it. float(raw) also accepts 'nan' and 'inf'.",
+   "loc": "src/tbot/broker/webull.py:1128-1157 (_refresh_balance) and the health/reconcile publication of balance",
+   "fixkey": [
+    "A",
+    18
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "A18",
+   "final_severity": "COSMETIC",
+   "claim": "The balance refreshes at most every 300s, and VenueHealth (base.py:977) has no balance timestamp. A balance up to 5 minutes old is published beside a fresh checked_at, including right after a fill has moved it. float(raw) also accepts 'nan' and 'inf'.",
+   "evidence": "location: src/tbot/broker/webull.py:1128-1157 (_refresh_balance) and the health/reconcile publication of balance",
+   "rest2_index": 0
+  },
+  {
+   "id": "A33",
+   "unit": "risk-exits",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "app.build overlays the settings table onto config (app.py:3692, apply_overlay logs 'the table wins'), but constructs Engine with no exit_rules (app.py:4603-4629). Engine's default_factory=ExitRules then re-reads load_config(), which is defaults plus os.environ and never the table. There is a second skew: config is built by load_config(env) at app.py:3658 BEFORE load_dotenv() at 3666, while ExitRules() is built after it, so a .env-only TBOT_EXPIRY_CLOSE_BEFORE_END_MIN reaches the exit rules but not config.",
+   "loc": "src/tbot/risk/exits.py:324-350 (ExitRules.expiry_close_before_end_min and cycle_seconds default_factory=load_config()); src/tbot/engine.py:547; src/tbot/app.py:3692 and 4603",
+   "fixkey": [
+    "A",
+    33
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "A33",
+   "final_severity": "OPERATIONAL",
+   "claim": "app.build overlays the settings table onto config (app.py:3692, apply_overlay logs 'the table wins'), but constructs Engine with no exit_rules (app.py:4603-4629). Engine's default_factory=ExitRules then re-reads load_config(), which is defaults plus os.environ and never the table. There is a second skew: config is built by load_config(env) at app.py:3658 BEFORE load_dotenv() at 3666, while ExitRules() is built after it, so a .env-only TBOT_EXPIRY_CLOSE_BEFORE_END_MIN reaches the exit rules but not config.",
+   "evidence": "location: src/tbot/risk/exits.py:324-350 (ExitRules.expiry_close_before_end_min and cycle_seconds default_factory=load_config()); src/tbot/engine.py:547; src/tbot/app.py:3692 and 4603",
+   "rest2_index": 1
+  },
+  {
+   "id": "engine-3#3",
+   "unit": "engine-3",
+   "sev": "MONEY",
+   "final": "OPERATIONAL",
+   "title": "A restart during a session in which one contract was entered more than once, which the trades_today docstring calls ordinary. app._seed_todays_spend (app.py:2843-2886, called once at startup, 4634) seeds only _spend_by_day, and _entries_by_day starts empty. trades_today falls back to len(_opened_on(day)), which counts contracts, not entries.",
+   "loc": "src/tbot/engine.py:3936-3937 (seed_spend) with trades_today 4040-4069",
+   "fixkey": [
+    "engine-3",
+    3
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "engine-3#3",
+   "final_severity": "OPERATIONAL",
+   "claim": "A restart during a session in which one contract was entered more than once, which the trades_today docstring calls ordinary. app._seed_todays_spend (app.py:2843-2886, called once at startup, 4634) seeds only _spend_by_day, and _entries_by_day starts empty. trades_today falls back to len(_opened_on(day)), which counts contracts, not entries.",
+   "evidence": "location: src/tbot/engine.py:3936-3937 (seed_spend) with trades_today 4040-4069",
+   "rest2_index": 2
+  },
+  {
+   "id": "engine-3#5",
+   "unit": "engine-3",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "A held contract is not in this cycle's snapshot, either because snapshot is None after a chain fetch failure or because the winning narrow source does not carry it. app.get_held_quotes (app.py:4110-4133) walks latest['recent'] with no age check, so the same bid-less print is re-read every cycle.",
+   "loc": "src/tbot/engine.py:3550-3553 (_mark_the_unsellable -> _held_quote_map(allow_remembered=False)) and 3409-3413 (history layer always consulted)",
+   "fixkey": [
+    "engine-3",
+    5
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "engine-3#5",
+   "final_severity": "OPERATIONAL",
+   "claim": "A held contract is not in this cycle's snapshot, either because snapshot is None after a chain fetch failure or because the winning narrow source does not carry it. app.get_held_quotes (app.py:4110-4133) walks latest['recent'] with no age check, so the same bid-less print is re-read every cycle.",
+   "evidence": "location: src/tbot/engine.py:3550-3553 (_mark_the_unsellable -> _held_quote_map(allow_remembered=False)) and 3409-3413 (history layer always consulted)",
+   "rest2_index": 3
+  },
+  {
+   "id": "engine-3#6",
+   "unit": "engine-3",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "In-session chain fetches keep failing, so snapshot is None and latest['recent'] is never republished (app.get_chain publishes only a non-None snapshot). Every held contract is then priced for exits from that frozen history, however old it is.",
+   "loc": "src/tbot/engine.py:3409-3413 (_held_quote_map history layer has no age bound; only the memory layer 3457-3482 checks REMEMBERED_QUOTE_MAX_AGE_S)",
+   "fixkey": [
+    "engine-3",
+    6
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "engine-3#6",
+   "final_severity": "COSMETIC",
+   "claim": "In-session chain fetches keep failing, so snapshot is None and latest['recent'] is never republished (app.get_chain publishes only a non-None snapshot). Every held contract is then priced for exits from that frozen history, however old it is.",
+   "evidence": "location: src/tbot/engine.py:3409-3413 (_held_quote_map history layer has no age bound; only the memory layer 3457-3482 checks REMEMBERED_QUOTE_MAX_AGE_S)",
+   "rest2_index": 4
+  },
+  {
+   "id": "engine-3#9",
+   "unit": "engine-3",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "(a) The resting sell covers more than is held, e.g. after a partial manual close found by venue discovery: the oversize sell has its stop raised. (b) A second lot of a held contract is bought (additions are allowed, R2 measures held_cost_by_occ at 4005), so opened_at is unchanged and the sell stays undersized. Only an error line repeats every cycle; no resize path exists.",
+   "loc": "src/tbot/engine.py:3000-3027 (_maintain_one: standing.quantity != held logs 'left alone', then falls through to the ratchet)",
+   "fixkey": [
+    "engine-3",
+    9
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "engine-3#9",
+   "final_severity": "COSMETIC",
+   "claim": "(a) The resting sell covers more than is held, e.g. after a partial manual close found by venue discovery: the oversize sell has its stop raised. (b) A second lot of a held contract is bought (additions are allowed, R2 measures held_cost_by_occ at 4005), so opened_at is unchanged and the sell stays undersized. Only an error line repeats every cycle; no resize path exists.",
+   "evidence": "location: src/tbot/engine.py:3000-3027 (_maintain_one: standing.quantity != held logs 'left alone', then falls through to the ratchet)",
+   "rest2_index": 5
+  },
+  {
+   "id": "webull-2#8",
+   "unit": "webull-2",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "The protective coid is a pure digest of (venue, occ, opened_at). The order is DAY, so it expires at the close. The next session (or a re-protect after a release) places again under the identical client_order_id.",
+   "loc": "src/tbot/broker/webull.py:1834 and 1902-1904 (protect reuses protective_client_order_id across sessions)",
+   "fixkey": [
+    "webull-2",
+    8
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "webull-2#8",
+   "final_severity": "OPERATIONAL",
+   "claim": "The protective coid is a pure digest of (venue, occ, opened_at). The order is DAY, so it expires at the close. The next session (or a re-protect after a release) places again under the identical client_order_id.",
+   "evidence": "location: src/tbot/broker/webull.py:1834 and 1902-1904 (protect reuses protective_client_order_id across sessions)",
+   "rest2_index": 6
+  },
+  {
+   "id": "risk-rules#0",
+   "unit": "risk-rules",
+   "sev": "MONEY",
+   "final": "OPERATIONAL",
+   "title": "The front expiry with an ATM reading is 2 or more calendar days after asof, and its IV is at least 15 points above the median of the next three. _term_structure takes usable[0], the nearest listed expiry with dte>=0, so the kink describes that expiry. R10 blocks only legs expiring on or before asof+1.",
+   "loc": "src/tbot/risk/rules.py:491-493 (r10_event_guard); front_iv producer src/tbot/engine.py:3844-3849 (_term_structure)",
+   "fixkey": [
+    "risk-rules",
+    0
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "risk-rules#0",
+   "final_severity": "OPERATIONAL",
+   "claim": "The front expiry with an ATM reading is 2 or more calendar days after asof, and its IV is at least 15 points above the median of the next three. _term_structure takes usable[0], the nearest listed expiry with dte>=0, so the kink describes that expiry. R10 blocks only legs expiring on or before asof+1.",
+   "evidence": "location: src/tbot/risk/rules.py:491-493 (r10_event_guard); front_iv producer src/tbot/engine.py:3844-3849 (_term_structure)",
+   "rest2_index": 7
+  },
+  {
+   "id": "app-1#3",
+   "unit": "app-1",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "The chain router switches provider between recording and resolving, e.g. a reading recorded on cboe_delayed (underlying as delayed as its ~900s book) and resolved on nasdaq_chain.",
+   "loc": "src/tbot/app.py:1584, 1619, 1643-1644 (spot_source recorded but resolve uses this cycle's source) + storage/signal_reading.py:53-63 (ReadingRow has no spot_source)",
+   "fixkey": [
+    "app-1",
+    3
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "app-1#3",
+   "final_severity": "OPERATIONAL",
+   "claim": "The chain router switches provider between recording and resolving, e.g. a reading recorded on cboe_delayed (underlying as delayed as its ~900s book) and resolved on nasdaq_chain.",
+   "evidence": "location: src/tbot/app.py:1584, 1619, 1643-1644 (spot_source recorded but resolve uses this cycle's source) + storage/signal_reading.py:53-63 (ReadingRow has no spot_source)",
+   "rest2_index": 8
+  },
+  {
+   "id": "app-1#4",
+   "unit": "app-1",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "A held contract is expired or bidless for STRANDED_AFTER_CYCLES. Engine.tick writes it down to 0.0 in a local `marks` via _mark_the_unsellable/_mark_the_expired and discards it; the app re-calls the raw get_marks.",
+   "loc": "src/tbot/app.py:1529-1537 (_record_account calls self.engine.marks()) and 1118-1122 (publish_cycle marks=self.engine.marks()); engine.py:835-850 (adjusted marks local to tick)",
+   "fixkey": [
+    "app-1",
+    4
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "app-1#4",
+   "final_severity": "OPERATIONAL",
+   "claim": "A held contract is expired or bidless for STRANDED_AFTER_CYCLES. Engine.tick writes it down to 0.0 in a local `marks` via _mark_the_unsellable/_mark_the_expired and discards it; the app re-calls the raw get_marks.",
+   "evidence": "location: src/tbot/app.py:1529-1537 (_record_account calls self.engine.marks()) and 1118-1122 (publish_cycle marks=self.engine.marks()); engine.py:835-850 (adjusted marks local to tick)",
+   "rest2_index": 9
+  },
+  {
+   "id": "app-1#12",
+   "unit": "app-1",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "No test observes what _live_broker forwards. Tests check the AST of the call in build and a hand-built WebullBroker.",
+   "loc": "src/tbot/app.py:278 (_live_broker -> WebullBroker(**creds, protective_orders_enabled=protective))",
+   "fixkey": [
+    "app-1",
+    12
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "app-1#12",
+   "final_severity": "COSMETIC",
+   "claim": "No test observes what _live_broker forwards. Tests check the AST of the call in build and a hand-built WebullBroker.",
+   "evidence": "location: src/tbot/app.py:278 (_live_broker -> WebullBroker(**creds, protective_orders_enabled=protective))",
+   "rest2_index": 10
+  },
+  {
+   "id": "app-1#14",
+   "unit": "app-1",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "No test drives _record_news at a low-ceiling level and checks the stored cluster confidence.",
+   "loc": "src/tbot/app.py:1694-1697 (_record_news passes result.at and result.level.confidence_ceiling)",
+   "fixkey": [
+    "app-1",
+    14
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "app-1#14",
+   "final_severity": "COSMETIC",
+   "claim": "No test drives _record_news at a low-ceiling level and checks the stored cluster confidence.",
+   "evidence": "location: src/tbot/app.py:1694-1697 (_record_news passes result.at and result.level.confidence_ceiling)",
+   "rest2_index": 11
+  },
+  {
+   "id": "app-1#15",
+   "unit": "app-1",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The wiring is guarded only by source-substring tests; nothing executes it and observes a shock row or dashboard.shock.",
+   "loc": "src/tbot/app.py:1596-1608 (shock reading in _record_signal_readings)",
+   "fixkey": [
+    "app-1",
+    15
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "app-1#15",
+   "final_severity": "COSMETIC",
+   "claim": "The wiring is guarded only by source-substring tests; nothing executes it and observes a shock row or dashboard.shock.",
+   "evidence": "location: src/tbot/app.py:1596-1608 (shock reading in _record_signal_readings)",
+   "rest2_index": 12
+  },
+  {
+   "id": "app-1#16",
+   "unit": "app-1",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The guard is disarmed (TBOT_ALLOW_SIMULATOR_ON_VENUE_BOOK=1) and the book changes after boot.",
+   "loc": "src/tbot/app.py:797 (broker.disarmed_over set once at boot) and 1221-1233 (_venue_status renders disarmed.describe() every cycle)",
+   "fixkey": [
+    "app-1",
+    16
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "app-1#16",
+   "final_severity": "COSMETIC",
+   "claim": "The guard is disarmed (TBOT_ALLOW_SIMULATOR_ON_VENUE_BOOK=1) and the book changes after boot.",
+   "evidence": "location: src/tbot/app.py:797 (broker.disarmed_over set once at boot) and 1221-1233 (_venue_status renders disarmed.describe() every cycle)",
+   "rest2_index": 13
+  },
+  {
+   "unit": "app-3",
+   "index": 14,
+   "final_severity": "OPERATIONAL",
+   "id": "app-3#14",
+   "title": "Daily closes have no staleness bound and are published with no age",
+   "location": "src/tbot/app.py:3810-3822 (get_regime daily closes)",
+   "lenses": [
+    "adversarial"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "asymmetric staleness policy (missing age bound)",
+   "summary": "bar_cache['daily'] is replaced only when a fetch succeeds and is never cleared. It is published to dashboard.daily_closes as a bare list with no timestamp, while the intraday series has an explicit bound.",
+   "trigger": "daily_client.closes() keeps returning empty for days.",
+   "consequence": "The realised-volatility baseline in MarketView (app.py:2171) runs on an old series and nothing says so. A few missing days out of ten years moves the baseline little, so the impact is small.",
+   "evidence": "Read app.py:3812-3822: the only writes are on a truthy fetch, and daily_at is never read for an age limit.",
+   "confidence": "medium",
+   "guard": "Publish daily_at alongside the closes, or publish [] past a stated age such as two sessions.",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/app.py:3810-3822 (get_regime daily closes)",
+   "fixkey": [
+    "app-3",
+    14
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "app-3#14",
+   "claim": "Daily closes have no staleness bound and are published with no age",
+   "rest2_index": 14
+  },
+  {
+   "id": "storage-config-mirror#11",
+   "unit": "storage-config-mirror",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "A TBOT_* key that is present only in .env, not in the launchd or host environment, also has a settings row.",
+   "loc": "src/tbot/app.py:3657 load_config(env) before :3666 load_dotenv(); src/tbot/storage/config_sync.py:146 env_set_keys(env) reads os.environ after the merge when env is None (app.py:4846 build())",
+   "fixkey": [
+    "storage-config-mirror",
+    11
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "storage-config-mirror#11",
+   "final_severity": "OPERATIONAL",
+   "claim": "A TBOT_* key that is present only in .env, not in the launchd or host environment, also has a settings row.",
+   "evidence": "location: src/tbot/app.py:3657 load_config(env) before :3666 load_dotenv(); src/tbot/storage/config_sync.py:146 env_set_keys(env) reads os.environ after the merge when env is None (app.py:4846 build())",
+   "rest2_index": 15
+  },
+  {
+   "unit": "data-sources",
+   "index": 16,
+   "final_severity": "COSMETIC",
+   "id": "data-sources#16",
+   "title": "No test replays a held chain body that fails to parse, so the except that turns it into SourceNotDue is unguarded",
+   "location": "src/tbot/data/sources.py:2423-2431",
+   "lenses": [
+    "verification-gap#2"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "test-coverage (regression guard missing)",
+   "summary": "Fetcher caches every 200 body before it is parsed, so an unparseable Cboe 200 would be re-parsed on every not-due cycle. If the handler regressed, each replay would record a health failure for a request nobody made, and three failures make the critical source DEAD (L2, may_open False).",
+   "evidence": "Triager grep over tests for 'could not be replayed', 'held body' and 'not json' in any chain test: no test gives fetch_chain an unparseable held body on the not-due path. The lens's source mutation (except Exception -> except ZeroDivisionError) passed the full suite on rerun.",
+   "consumer": "ChainRouter.fetch exception branch (chain_router.py:569-571) -> Application.get_chain health.record_failure",
+   "why_not_money": "The current code is correct; this is a missing guard.",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "loc": "src/tbot/data/sources.py:2423-2431",
+   "fixkey": [
+    "data-sources",
+    16
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "data-sources#16",
+   "claim": "No test replays a held chain body that fails to parse, so the except that turns it into SourceNotDue is unguarded",
+   "rest2_index": 16
+  },
+  {
+   "id": "compute-price#7",
+   "unit": "compute-price",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "On a Nasdaq book, publisher_stamped=False, so data_age_s = measured (about 0) + ASSUMED_DELAY_S = 900.0 every time. The chain.py priced_age_s docstring records exactly 900.0 on all 1,542,182 nasdaq_chain rows. MAX_BOOK_AGE_S (3600) and the non-finite book_clock guard therefore never fire on the only source that allows a correction.",
+   "loc": "src/tbot/compute/freshmark.py:757-769 (book_clock / MAX_BOOK_AGE_S guards) and 655-666 (_window_reason pre-open check), fed book_age_s=snapshot.data_age_s (chain.py:670-672)",
+   "fixkey": [
+    "compute-price",
+    7
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "compute-price#7",
+   "final_severity": "COSMETIC",
+   "claim": "On a Nasdaq book, publisher_stamped=False, so data_age_s = measured (about 0) + ASSUMED_DELAY_S = 900.0 every time. The chain.py priced_age_s docstring records exactly 900.0 on all 1,542,182 nasdaq_chain rows. MAX_BOOK_AGE_S (3600) and the non-finite book_clock guard therefore never fire on the only source that allows a correction.",
+   "evidence": "location: src/tbot/compute/freshmark.py:757-769 (book_clock / MAX_BOOK_AGE_S guards) and 655-666 (_window_reason pre-open check), fed book_age_s=snapshot.data_age_s (chain.py:670-672)",
+   "rest2_index": 17
+  },
+  {
+   "id": "compute-price#9",
+   "unit": "compute-price",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "Always. No reprice caller (app.py:2652, 3493; signal_desk.py:264; research/lab.py:2641) passes model_error_abs. calibration.py:738-745 computes cal.model_error_abs only from fill_errors, and the only calibrate call (loop.py:684) never passes fill_errors.",
+   "loc": "src/tbot/compute/repricer.py:365-384 (model_error_abs/relative defaults; the docstring says 'the live calibration loop updates' them) and learning/loop.py:684 (calibrate called without fill_errors)",
+   "fixkey": [
+    "compute-price",
+    9
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "compute-price#9",
+   "final_severity": "OPERATIONAL",
+   "claim": "Always. No reprice caller (app.py:2652, 3493; signal_desk.py:264; research/lab.py:2641) passes model_error_abs. calibration.py:738-745 computes cal.model_error_abs only from fill_errors, and the only calibrate call (loop.py:684) never passes fill_errors.",
+   "evidence": "location: src/tbot/compute/repricer.py:365-384 (model_error_abs/relative defaults; the docstring says 'the live calibration loop updates' them) and learning/loop.py:684 (calibrate called without fill_errors)",
+   "rest2_index": 18
+  },
+  {
+   "id": "data-chains#11",
+   "unit": "data-chains",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "api.nasdaq.com or Yahoo hangs or fails repeatedly while armed.",
+   "loc": "src/tbot/data/nasdaq_chain.py:948-951 and src/tbot/data/yahoo_chain.py:209-214 (private httpx clients); callers app.py:4188, 4247",
+   "fixkey": [
+    "data-chains",
+    11
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "data-chains#11",
+   "final_severity": "OPERATIONAL",
+   "claim": "api.nasdaq.com or Yahoo hangs or fails repeatedly while armed.",
+   "evidence": "location: src/tbot/data/nasdaq_chain.py:948-951 and src/tbot/data/yahoo_chain.py:209-214 (private httpx clients); callers app.py:4188, 4247",
+   "rest2_index": 19
+  },
+  {
+   "id": "data-chains#17",
+   "unit": "data-chains",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "The cross-check runs whenever agreement is None or older than 600s. Live today, in session, Cboe is below the bar and both partners raise SourceNotDue, so agreement is never set and publish_chosen(raw snapshot) runs every cycle. get_chain then _publish()es the overlaid copy of the same book.",
+   "loc": "src/tbot/data/chain_router.py:734-738 (publish_chosen inside _cross_check) with app.py:4248-4261 (_publish) and :4465 (get_chain _publish)",
+   "fixkey": [
+    "data-chains",
+    17
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "data-chains#17",
+   "final_severity": "OPERATIONAL",
+   "claim": "The cross-check runs whenever agreement is None or older than 600s. Live today, in session, Cboe is below the bar and both partners raise SourceNotDue, so agreement is never set and publish_chosen(raw snapshot) runs every cycle. get_chain then _publish()es the overlaid copy of the same book.",
+   "evidence": "location: src/tbot/data/chain_router.py:734-738 (publish_chosen inside _cross_check) with app.py:4248-4261 (_publish) and :4465 (get_chain _publish)",
+   "rest2_index": 20
+  },
+  {
+   "id": "learning-core#6",
+   "unit": "learning-core",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "Always. Decisions are recorded only from entry fills, and entries are allowed only at L4/L3, so impaired is False for every live-recorded decision. Degradation during the holding window (L2/L1/L0: exits blocked or unpriceable) is never observed.",
+   "loc": "src/tbot/learning/reflection.py:268 (`impaired=decision.capability_level not in ('L4','L3')`) with src/tbot/ops/health.py:73-74 (may_open is L4/L3 only) and loop.py:264-265 (settle takes no level)",
+   "fixkey": [
+    "learning-core",
+    6
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "learning-core#6",
+   "final_severity": "OPERATIONAL",
+   "claim": "Always. Decisions are recorded only from entry fills, and entries are allowed only at L4/L3, so impaired is False for every live-recorded decision. Degradation during the holding window (L2/L1/L0: exits blocked or unpriceable) is never observed.",
+   "evidence": "location: src/tbot/learning/reflection.py:268 (`impaired=decision.capability_level not in ('L4','L3')`) with src/tbot/ops/health.py:73-74 (may_open is L4/L3 only) and loop.py:264-265 (settle takes no level)",
+   "rest2_index": 21
+  },
+  {
+   "id": "learning-core#7",
+   "unit": "learning-core",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "Any calibration exists, including one with zero adjustments. Every band key is seeded from the priors, so `str(s.band) in learned` is always True.",
+   "loc": "src/tbot/learning/calibration.py:616-619 (band_floors=dict(prior_band_floors)) consumed at src/tbot/web/api.py:5106-5111 and index.html:2821-2827",
+   "fixkey": [
+    "learning-core",
+    7
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "learning-core#7",
+   "final_severity": "COSMETIC",
+   "claim": "Any calibration exists, including one with zero adjustments. Every band key is seeded from the priors, so `str(s.band) in learned` is always True.",
+   "evidence": "location: src/tbot/learning/calibration.py:616-619 (band_floors=dict(prior_band_floors)) consumed at src/tbot/web/api.py:5106-5111 and index.html:2821-2827",
+   "rest2_index": 22
+  },
+  {
+   "id": "learning-core#8",
+   "unit": "learning-core",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "30+ usable lessons land in a band and calibrate moves its floor.",
+   "loc": "src/tbot/learning/calibration.py:705-735 (learned band floors) vs src/tbot/compute/confidence.py:89-107 (band_for reads the frozen BANDS); display at src/tbot/web/api.py:5106-5110",
+   "fixkey": [
+    "learning-core",
+    8
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "learning-core#8",
+   "final_severity": "OPERATIONAL",
+   "claim": "30+ usable lessons land in a band and calibrate moves its floor.",
+   "evidence": "location: src/tbot/learning/calibration.py:705-735 (learned band floors) vs src/tbot/compute/confidence.py:89-107 (band_for reads the frozen BANDS); display at src/tbot/web/api.py:5106-5110",
+   "rest2_index": 23
+  },
+  {
+   "id": "learning-core#10",
+   "unit": "learning-core",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "Every live recalibration. The writer passes confidence-factor names (chart, flow, news, opening_drive, signal_desk...), none of which is a SOURCE_RELIABILITY key, so calibrate refuses all of them.",
+   "loc": "src/tbot/learning/calibration.py:637-684 (source reliability arm) fed by src/tbot/app.py:1879 `sources=tuple(sorted(factors))`",
+   "fixkey": [
+    "learning-core",
+    10
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "learning-core#10",
+   "final_severity": "OPERATIONAL",
+   "claim": "Every live recalibration. The writer passes confidence-factor names (chart, flow, news, opening_drive, signal_desk...), none of which is a SOURCE_RELIABILITY key, so calibrate refuses all of them.",
+   "evidence": "location: src/tbot/learning/calibration.py:637-684 (source reliability arm) fed by src/tbot/app.py:1879 `sources=tuple(sorted(factors))`",
+   "rest2_index": 24
+  },
+  {
+   "id": "learning-core#11",
+   "unit": "learning-core",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "Every live recalibration: prior_dir is always None, so the contradiction branch can never fire, and cal.class_direction is read only by /api/learning.",
+   "loc": "src/tbot/learning/calibration.py:686-703 (event-class direction arm); only caller src/tbot/app.py:1945 `class_direction={}`",
+   "fixkey": [
+    "learning-core",
+    11
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "learning-core#11",
+   "final_severity": "OPERATIONAL",
+   "claim": "Every live recalibration: prior_dir is always None, so the contradiction branch can never fire, and cal.class_direction is read only by /api/learning.",
+   "evidence": "location: src/tbot/learning/calibration.py:686-703 (event-class direction arm); only caller src/tbot/app.py:1945 `class_direction={}`",
+   "rest2_index": 25
+  },
+  {
+   "id": "learning-core#12",
+   "unit": "learning-core",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "Every live recalibration. fill_errors is never supplied, model_error_abs stays None, and the repricer always uses its 0.20 default.",
+   "loc": "src/tbot/learning/calibration.py:737-746 (fill_errors arm); src/tbot/learning/loop.py:644-710 (recalibrate has no fill_errors parameter); src/tbot/compute/repricer.py:367-384",
+   "fixkey": [
+    "learning-core",
+    12
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "learning-core#12",
+   "final_severity": "OPERATIONAL",
+   "claim": "Every live recalibration. fill_errors is never supplied, model_error_abs stays None, and the repricer always uses its 0.20 default.",
+   "evidence": "location: src/tbot/learning/calibration.py:737-746 (fill_errors arm); src/tbot/learning/loop.py:644-710 (recalibrate has no fill_errors parameter); src/tbot/compute/repricer.py:367-384",
+   "rest2_index": 26
+  },
+  {
+   "id": "learning-core#13",
+   "unit": "learning-core",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "Every settle: no writer sets greeks['iv_now'], so iv_out is always None and attribute() drops the vega term.",
+   "loc": "src/tbot/learning/loop.py:393 (iv_out=g.get('iv_now'))",
+   "fixkey": [
+    "learning-core",
+    13
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "learning-core#13",
+   "final_severity": "OPERATIONAL",
+   "claim": "Every settle: no writer sets greeks['iv_now'], so iv_out is always None and attribute() drops the vega term.",
+   "evidence": "location: src/tbot/learning/loop.py:393 (iv_out=g.get('iv_now'))",
+   "rest2_index": 27
+  },
+  {
+   "id": "data-feeds#4",
+   "unit": "data-feeds",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The clustering window slides, or an earlier or updated item joins, so the same story is seeded by a different item and gets a new cluster_id each cycle.",
+   "loc": "src/tbot/data/news.py:831-835 (cluster_id seeded from the batch's earliest item)",
+   "fixkey": [
+    "data-feeds",
+    4
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "data-feeds#4",
+   "final_severity": "COSMETIC",
+   "claim": "The clustering window slides, or an earlier or updated item joins, so the same story is seeded by a different item and gets a new cluster_id each cycle.",
+   "evidence": "location: src/tbot/data/news.py:831-835 (cluster_id seeded from the batch's earliest item)",
+   "rest2_index": 28
+  },
+  {
+   "id": "data-feeds#5",
+   "unit": "data-feeds",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "A feed re-stamps or republishes an item, and the stored and parsed published_ts moves forward past the bot's first observation.",
+   "loc": "src/tbot/data/news.py:726-729 (NewsCluster.first_seen = min(published_ts)), used for D at news.py:883-886",
+   "fixkey": [
+    "data-feeds",
+    5
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "data-feeds#5",
+   "final_severity": "OPERATIONAL",
+   "claim": "A feed re-stamps or republishes an item, and the stored and parsed published_ts moves forward past the bot's first observation.",
+   "evidence": "location: src/tbot/data/news.py:726-729 (NewsCluster.first_seen = min(published_ts)), used for D at news.py:883-886",
+   "rest2_index": 29
+  },
+  {
+   "id": "data-feeds#9",
+   "unit": "data-feeds",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "now passes the last 2026 macro entry (FOMC 2026-12-09, CPI/jobs 2026-12-10).",
+   "loc": "src/tbot/data/events.py:354-364 (MACRO_SCHEDULE is 2026 only; no coverage check)",
+   "fixkey": [
+    "data-feeds",
+    9
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "data-feeds#9",
+   "final_severity": "OPERATIONAL",
+   "claim": "now passes the last 2026 macro entry (FOMC 2026-12-09, CPI/jobs 2026-12-10).",
+   "evidence": "location: src/tbot/data/events.py:354-364 (MACRO_SCHEDULE is 2026 only; no coverage check)",
+   "rest2_index": 30
+  },
+  {
+   "id": "data-feeds#10",
+   "unit": "data-feeds",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "The deliveries entries run out (the last is 2027-01-02), or the unconfirmed Q3 deliveries date passes, while the earnings entries are refreshed.",
+   "loc": "src/tbot/data/events.py:366-381 (TSLA_SCHEDULE deliveries) and earnings_coverage events.py:458-486",
+   "fixkey": [
+    "data-feeds",
+    10
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "data-feeds#10",
+   "final_severity": "OPERATIONAL",
+   "claim": "The deliveries entries run out (the last is 2027-01-02), or the unconfirmed Q3 deliveries date passes, while the earnings entries are refreshed.",
+   "evidence": "location: src/tbot/data/events.py:366-381 (TSLA_SCHEDULE deliveries) and earnings_coverage events.py:458-486",
+   "rest2_index": 31
+  },
+  {
+   "id": "data-feeds#14",
+   "unit": "data-feeds",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "Moving _open(config) above the allow_databento check, or any new caller that builds DatabentoClient directly, arms spending from a .env key alone.",
+   "loc": "src/tbot/data/databento_cli.py:111-119 (the only arming check, correct by line order before _open's load_dotenv); DatabentoClient.billable databento.py:359-392 never checks arming",
+   "fixkey": [
+    "data-feeds",
+    14
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "data-feeds#14",
+   "final_severity": "COSMETIC",
+   "claim": "Moving _open(config) above the allow_databento check, or any new caller that builds DatabentoClient directly, arms spending from a .env key alone.",
+   "evidence": "location: src/tbot/data/databento_cli.py:111-119 (the only arming check, correct by line order before _open's load_dotenv); DatabentoClient.billable databento.py:359-392 never checks arming",
+   "rest2_index": 32
+  },
+  {
+   "id": "compute-market#2",
+   "unit": "compute-market",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "This runs on every /api/watchlist call. The panel rebuilds confidence as news*flow*prec*regime*data. score_contract (decision.py:691) uses conviction*flow*prec*reg*gamma*data plus blockers. The panel ignores sig.blockers, and when news_factor is 0 every trigger's releasable confidence is 0. On top of that, _binding_constraint:332 divides the hard-coded ACT_THRESHOLD 0.75, but the live bot acts at learning_act_threshold 0.40.",
+   "loc": "src/tbot/compute/watchlist.py:293-309 (_releasable_confidence) and :313-339 (_binding_constraint)",
+   "fixkey": [
+    "compute-market",
+    2
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "compute-market#2",
+   "final_severity": "OPERATIONAL",
+   "claim": "This runs on every /api/watchlist call. The panel rebuilds confidence as news*flow*prec*regime*data. score_contract (decision.py:691) uses conviction*flow*prec*reg*gamma*data plus blockers. The panel ignores sig.blockers, and when news_factor is 0 every trigger's releasable confidence is 0. On top of that, _binding_constraint:332 divides the hard-coded ACT_THRESHOLD 0.75, but the live bot acts at learning_act_threshold 0.40.",
+   "evidence": "location: src/tbot/compute/watchlist.py:293-309 (_releasable_confidence) and :313-339 (_binding_constraint)",
+   "rest2_index": 33
+  },
+  {
+   "id": "compute-market#6",
+   "unit": "compute-market",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "This happens on every /api/market request and every gex_levels history write. Both call zero_gamma_level(gamma_profile(snap, asof)) with no `now`, so tenor is whole calendar days (and the api uses a 15-point grid). The trading path, read_gamma_regime, uses a continuous clock, four floors and the upper median.",
+   "loc": "src/tbot/web/api.py:4263 and src/tbot/storage/history.py:164 calling src/tbot/compute/gex.py:831-833 (gamma_profile whole-day fallback)",
+   "fixkey": [
+    "compute-market",
+    6
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "compute-market#6",
+   "final_severity": "COSMETIC",
+   "claim": "This happens on every /api/market request and every gex_levels history write. Both call zero_gamma_level(gamma_profile(snap, asof)) with no `now`, so tenor is whole calendar days (and the api uses a 15-point grid). The trading path, read_gamma_regime, uses a continuous clock, four floors and the upper median.",
+   "evidence": "location: src/tbot/web/api.py:4263 and src/tbot/storage/history.py:164 calling src/tbot/compute/gex.py:831-833 (gamma_profile whole-day fallback)",
+   "rest2_index": 34
+  },
+  {
+   "id": "compute-market#10",
+   "unit": "compute-market",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The market is closed (evening or weekend), or the bar vendor stalls while fetches still return 200. The band is built from the last cached bars and served as 'the next 5-60 min', with no timestamp and no age check.",
+   "loc": "src/tbot/compute/forecast.py:238 (`now` accepted and never read), src/tbot/app.py:1149 (no now passed), src/tbot/web/api.py:3554-3582 (no timestamp served)",
+   "fixkey": [
+    "compute-market",
+    10
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "compute-market#10",
+   "final_severity": "COSMETIC",
+   "claim": "The market is closed (evening or weekend), or the bar vendor stalls while fetches still return 200. The band is built from the last cached bars and served as 'the next 5-60 min', with no timestamp and no age check.",
+   "evidence": "location: src/tbot/compute/forecast.py:238 (`now` accepted and never read), src/tbot/app.py:1149 (no now passed), src/tbot/web/api.py:3554-3582 (no timestamp served)",
+   "rest2_index": 35
+  },
+  {
+   "id": "compute-market#15",
+   "unit": "compute-market",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "Always. The only honest interval-premium computation is exercised only by tests. /api/market calls compute_flow, which is cumulative volume times the current mid and is self-described as 'an approximation, not premium actually paid'.",
+   "loc": "src/tbot/compute/flow.py:104 (interval_flow has no caller under src/ or scripts/)",
+   "fixkey": [
+    "compute-market",
+    15
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "compute-market#15",
+   "final_severity": "COSMETIC",
+   "claim": "Always. The only honest interval-premium computation is exercised only by tests. /api/market calls compute_flow, which is cumulative volume times the current mid and is self-described as 'an approximation, not premium actually paid'.",
+   "evidence": "location: src/tbot/compute/flow.py:104 (interval_flow has no caller under src/ or scripts/)",
+   "rest2_index": 36
+  },
+  {
+   "id": "compute-market#18",
+   "unit": "compute-market",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The operator tunes single_leg_delta_min or the related settings. Only build_view passes the configured TradeableBand. The watchlist, the confidence panels and chain_router's source selection score the same snapshot over DEFAULT_BAND.",
+   "loc": "src/tbot/web/api.py:4378, 4642, 4795, 5104 and src/tbot/data/chain_router.py:579 (assess_data with no band) versus src/tbot/compute/marketview.py:812",
+   "fixkey": [
+    "compute-market",
+    18
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "compute-market#18",
+   "final_severity": "COSMETIC",
+   "claim": "The operator tunes single_leg_delta_min or the related settings. Only build_view passes the configured TradeableBand. The watchlist, the confidence panels and chain_router's source selection score the same snapshot over DEFAULT_BAND.",
+   "evidence": "location: src/tbot/web/api.py:4378, 4642, 4795, 5104 and src/tbot/data/chain_router.py:579 (assess_data with no band) versus src/tbot/compute/marketview.py:812",
+   "rest2_index": 37
+  },
+  {
+   "id": "api-1#5",
+   "unit": "api-1",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "A held contract that is expired, has no bid, or has no mark this cycle.",
+   "loc": "src/tbot/web/api.py:2507-2518 (_webull_mandate equity / float_equity with marks = state.view.marks)",
+   "fixkey": [
+    "api-1",
+    5
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "api-1#5",
+   "final_severity": "OPERATIONAL",
+   "claim": "A held contract that is expired, has no bid, or has no mark this cycle.",
+   "evidence": "location: src/tbot/web/api.py:2507-2518 (_webull_mandate equity / float_equity with marks = state.view.marks)",
+   "rest2_index": 39
+  },
+  {
+   "id": "api-1#17",
+   "unit": "api-1",
+   "sev": "COSMETIC",
+   "final": "COSMETIC",
+   "title": "Engine is ever constructed with non-default ExitRules. Nothing writes dashboard.exit_rules, and _break_even_for ignores the field.",
+   "loc": "src/tbot/web/api.py:848-863 (DashboardState.exit_rules) and 1229 (_break_even_for rules = ExitRules())",
+   "fixkey": [
+    "api-1",
+    17
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "api-1#17",
+   "final_severity": "COSMETIC",
+   "claim": "Engine is ever constructed with non-default ExitRules. Nothing writes dashboard.exit_rules, and _break_even_for ignores the field.",
+   "evidence": "location: src/tbot/web/api.py:848-863 (DashboardState.exit_rules) and 1229 (_break_even_for rules = ExitRules())",
+   "rest2_index": 41
+  },
+  {
+   "unit": "lab-core",
+   "index": 0,
+   "final_severity": "OPERATIONAL",
+   "id": "lab-core#0",
+   "title": "A rejected lab exit is dropped with a bare `continue`: no journal row, no heartbeat outcome, and the position is carried through the flatten and overnight at cost",
+   "location": "src/tbot/research/lab.py:2301-2302 (`if not order.fills: continue`), with marks at 2177 omitting a mid of None",
+   "lenses": [
+    "adversarial#0",
+    "edge-case-hunter#0"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "silent-failure-path (a failure swallowed without a record)",
+   "trigger": "A held lab contract's quote goes one-sided (bid 0, so mid is None) while should_exit fires. SimulatedBroker.submit returns REJECTED ('has no two-sided quote', simulator.py:253-260) and _run_exits continues.",
+   "consequence": "The lab never exits, and nothing records the failed exit: the heartbeat shows no_candidate or flatten, and equity stays at cost because Portfolio.equity falls back to avg_cost for an unmarked position. The loss never reaches book.trades, so metrics and readiness grade survivors only. Simulated book only; no venue order is involved.",
+   "evidence": "Triage probe: A_short bought TSLA260911C00360000 @3.05, then the quote was bid 0 / ask 0.05. The 12:30, 13:00 and 15:45 ET cycles all gave closed [] open 1 eq 4999.94, with outcomes no_candidate, no_candidate, flatten. The only non-beat journal row was 'open'.",
+   "confidence": "high",
+   "verdict": "CONFIRMED",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/research/lab.py:2301-2302 (`if not order.fills: continue`), with marks at 2177 omitting a mid of None",
+   "fixkey": [
+    "lab-core",
+    0
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#0",
+   "claim": "A rejected lab exit is dropped with a bare `continue`: no journal row, no heartbeat outcome, and the position is carried through the flatten and overnight at cost",
+   "rest2_index": 42
+  },
+  {
+   "unit": "lab-core",
+   "index": 1,
+   "final_severity": "OPERATIONAL",
+   "id": "lab-core#1",
+   "title": "An expired, unquoted lab position is never settled: it stays open forever at cost and holds an R15 slot",
+   "location": "src/tbot/research/lab.py:2284-2294 (quote is None -> 'stuck' row and continue); lab.py has no expiry-settlement branch",
+   "lenses": [
+    "adversarial#1",
+    "edge-case-hunter#1"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "missing terminal state transition",
+   "trigger": "A lab position reaches its expiry while it is still held (for example after LAB-1), or its contract drops out of the snapshot after expiry.",
+   "consequence": "The loss never enters book.trades, metrics or readiness, so each book's record is flattered by exactly the worst outcomes. The position counts toward open_positions (R15) and equity at avg_cost indefinitely.",
+   "evidence": "Triage probe: cycles on 2026-09-14 (the contract expired 2026-09-11) with the contract absent from the snapshot gave open 1 eq 4999.94 trades 0 and wrote only 'stuck' rows.",
+   "confidence": "high",
+   "verdict": "CONFIRMED",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/research/lab.py:2284-2294 (quote is None -> 'stuck' row and continue); lab.py has no expiry-settlement branch",
+   "fixkey": [
+    "lab-core",
+    1
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#1",
+   "claim": "An expired, unquoted lab position is never settled: it stays open forever at cost and holds an R15 slot",
+   "rest2_index": 43
+  },
+  {
+   "unit": "lab-core",
+   "index": 3,
+   "final_severity": "OPERATIONAL",
+   "id": "lab-core#3",
+   "title": "Replay rebuilds less friction than the live path booked, because the close row omits 'spread'",
+   "location": "src/tbot/research/lab.py:1606-1622 (LabTrade.row has no 'spread' key) and 2104-2108 (replay builds the closing Fill with spread_at_fill=row.get('spread'), which is None)",
+   "lenses": [
+    "edge-case-hunter#2"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "replay divergence (a field missing from the persisted event)",
+   "trigger": "The process restarts on a session day after any lab book closed a position.",
+   "consequence": "friction_spent_today is understated after a restart, which loosens R7's daily friction budget inside the lab. Replayed books then take entries the uninterrupted book would have refused, so the replay is not the book that ran.",
+   "evidence": "Triage probe: open at 10:30 ET, TIME close at 13:00, then StrategyLab.build from the same journal gave friction live 7.5 vs replayed 5.0, with cash identical (4689.82). The open row carries 'spread' (lab.py:2728) and the close row does not.",
+   "confidence": "high",
+   "verdict": "CONFIRMED",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/research/lab.py:1606-1622 (LabTrade.row has no 'spread' key) and 2104-2108 (replay builds the closing Fill with spread_at_fill=row.get('spread'), which is None)",
+   "fixkey": [
+    "lab-core",
+    3
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#3",
+   "claim": "Replay rebuilds less friction than the live path booked, because the close row omits 'spread'",
+   "rest2_index": 44
+  },
+  {
+   "unit": "lab-core",
+   "index": 4,
+   "final_severity": "OPERATIONAL",
+   "id": "lab-core#4",
+   "title": "The lab's AccountState never supplies spent_today, so R16's daily budget falls back to mark-to-market exposure and each exit refunds it",
+   "location": "src/tbot/research/lab.py:2782-2793 (_account_state) against rules.py:593-604 (the spent_today None fallback) and engine.py:4015 (the desk supplies it)",
+   "lenses": [
+    "adversarial#3"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "producer omits a field the risk rule needs (lab/desk rule divergence)",
+   "trigger": "Any lab book that closes and re-enters during a session.",
+   "consequence": "Lab books spend more premium per day than the desk's R16 would allow, so their sample size and P&L path come from a looser gate than the desk they are meant to predict.",
+   "evidence": "Triage probe: _account_state(...).spent_today is None. rules.py:593-604 then measures equity - cash rather than the day's spend. The adversarial lens measured 12 entries and $3,660 spent against a $1,200 budget in one session.",
+   "confidence": "high",
+   "verdict": "CONFIRMED",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/research/lab.py:2782-2793 (_account_state) against rules.py:593-604 (the spent_today None fallback) and engine.py:4015 (the desk supplies it)",
+   "fixkey": [
+    "lab-core",
+    4
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#4",
+   "claim": "The lab's AccountState never supplies spent_today, so R16's daily budget falls back to mark-to-market exposure and each exit refunds it",
+   "rest2_index": 45
+  },
+  {
+   "unit": "lab-core",
+   "index": 5,
+   "final_severity": "COSMETIC",
+   "id": "lab-core#5",
+   "title": "trades_today counts distinct contracts in Portfolio.positions, not entries, so a re-entered contract counts once for R16's max_trades_per_day",
+   "location": "src/tbot/research/lab.py:2789-2792",
+   "lenses": [
+    "adversarial#4"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "per-key state used as a per-event count",
+   "trigger": "A lab book re-buys the same contract within a session.",
+   "consequence": "R16's trade-count limit undercounts, so the lab's trade count is not measured under the desk's rule. The desk takes max(book, process) counts at engine.py:4040.",
+   "evidence": "Triage probe: 2 'open' journal rows today for A_short on one contract, and _account_state reported trades_today 1.",
+   "confidence": "high",
+   "verdict": "CONFIRMED",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "loc": "src/tbot/research/lab.py:2789-2792",
+   "fixkey": [
+    "lab-core",
+    5
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#5",
+   "claim": "trades_today counts distinct contracts in Portfolio.positions, not entries, so a re-entered contract counts once for R16's max_trades_per_day",
+   "rest2_index": 46
+  },
+  {
+   "unit": "lab-core",
+   "index": 6,
+   "final_severity": "OPERATIONAL",
+   "id": "lab-core#6",
+   "title": "Lab exits trigger on the raw stale mid and fill on an uncorrected simulator, which is kinder than the desk's freshness-corrected exit",
+   "location": "src/tbot/research/lab.py:1653 (SimulatedBroker() without corrected_marks), 2177 (marks = raw q.mid), 2297 (exit_limit(quote, urgency) without sellable=)",
+   "lenses": [
+    "adversarial#6"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "lab/desk predicate divergence; the simulator is not pessimistic",
+   "trigger": "The underlying moves after the ~900 s-old book was captured, which is the case a stop exists for.",
+   "consequence": "Lab stops fire later and fill at the stale bid, while the desk fills at the worse corrected price (simulator.py:184-187, app.py:4620). The lab's win rate and P&L, the go-live evidence, are measured under a kinder exit than the desk trades. This contradicts CLAUDE.md 4, 'the simulator is pessimistic by construction'.",
+   "evidence": "Read: lab.py:1653 builds SimulatedBroker() with no argument. app.py:782/791/4620 builds the desk's SimulatedBroker(corrected_marks=...). exit_limit's signature (exits.py:745) takes sellable=, which the lab never passes. Not run live.",
+   "confidence": "medium-high",
+   "verdict": "CONFIRMED",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/research/lab.py:1653 (SimulatedBroker() without corrected_marks), 2177 (marks = raw q.mid), 2297 (exit_limit(quote, urgency) without sellable=)",
+   "fixkey": [
+    "lab-core",
+    6
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#6",
+   "claim": "Lab exits trigger on the raw stale mid and fill on an uncorrected simulator, which is kinder than the desk's freshness-corrected exit",
+   "rest2_index": 47
+  },
+  {
+   "unit": "lab-core",
+   "index": 7,
+   "final_severity": "COSMETIC",
+   "id": "lab-core#7",
+   "title": "Only readiness() excludes degraded-period trades: metrics(), the leaderboard's verdict, score and order, daily_returns and cleared_live_bar all count L1/L2 and unstamped trades",
+   "location": "src/tbot/research/lab.py:1680-1682 (metrics over self.trades), 2881 (leaderboard), 2913-2935 (daily_returns), 1684-1696 (cleared_live_bar)",
+   "lenses": [
+    "adversarial#5",
+    "edge-case-hunter#3"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "filter applied at one reader only (degraded periods not excluded)",
+   "trigger": "A book holds trades opened at L2/L1, or rows stamped capability_level ''.",
+   "consequence": "The leaderboard verdict, score and row order, which /api/lab serves (web/api.py:5475), grade outage trades that readiness excludes. This breaks CLAUDE.md 5, 'periods when the system was degraded are excluded'.",
+   "evidence": "Read: taken_while_healthy (1698-1714) is used only by readiness (1766). metrics() at 1680 and daily_returns at 2926 iterate every trade. The adversarial probe gave 20 L2 + 5 L4 trades, leaderboard n_trades 25, and readiness graded 5.",
+   "confidence": "high",
+   "verdict": "CONFIRMED",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "loc": "src/tbot/research/lab.py:1680-1682 (metrics over self.trades), 2881 (leaderboard), 2913-2935 (daily_returns), 1684-1696 (cleared_live_bar)",
+   "fixkey": [
+    "lab-core",
+    7
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#7",
+   "claim": "Only readiness() excludes degraded-period trades: metrics(), the leaderboard's verdict, score and order, daily_returns and cleared_live_bar all count L1/L2 and unstamped trades",
+   "rest2_index": 48
+  },
+  {
+   "unit": "lab-core",
+   "index": 10,
+   "final_severity": "OPERATIONAL",
+   "id": "lab-core#10",
+   "title": "The 'stuck' row is keyed per minute, not per heartbeat bucket, so an unsettleable position writes a journal row every cycle forever",
+   "location": "src/tbot/research/lab.py:2290 (`{book}|stuck|{occ}|{at:%Y%m%dT%H%M}`), whereas _record_skip/_record_rejection use _example_key",
+   "lenses": [
+    "adversarial#10",
+    "edge-case-hunter#1 (noted)"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "bounding rule applied inconsistently (unbounded journal growth)",
+   "trigger": "Any held position with no quote whose exit fires. Combined with LAB-2, this lasts forever.",
+   "consequence": "The append-only journal, which replay, diagnosis and every summarise scan in full, grows by one row a book a minute, on a disk the operator reports as nearly full.",
+   "evidence": "Triage probe: consecutive cycles wrote 'A_short|stuck|TSLA260911C00360000|20260914T1400' and '...|20260914T1401'.",
+   "confidence": "high",
+   "verdict": "CONFIRMED",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/research/lab.py:2290 (`{book}|stuck|{occ}|{at:%Y%m%dT%H%M}`), whereas _record_skip/_record_rejection use _example_key",
+   "fixkey": [
+    "lab-core",
+    10
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#10",
+   "claim": "The 'stuck' row is keyed per minute, not per heartbeat bucket, so an unsettleable position writes a journal row every cycle forever",
+   "rest2_index": 49
+  },
+  {
+   "unit": "lab-core",
+   "index": 11,
+   "final_severity": "COSMETIC",
+   "id": "lab-core#11",
+   "title": "No behavioural test covers the lab handing the real trend to should_exit; forcing trend=None passes every lab test",
+   "location": "src/tbot/research/lab.py:2279 (`trend=self.spot_trail.trend(at)`); guards are text or AST checks only (tests/test_trend_aware_hold.py:164, tests/test_lab_integrity.py:453-490)",
+   "lenses": [
+    "verification-gap#0"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "test-coverage gap (text-match guard, no behavioural test)",
+   "trigger": "A regression that passes None or a wrong trend while leaving the literal text in place.",
+   "consequence": "The lab silently grades a stopwatch TIME exit while the desk holds trend-extended winners, and no test fails.",
+   "evidence": "Triage mutation: lab.py:2279 changed to `trend=self.spot_trail.trend(at) and None,`. All 326 tests in the 12 test files importing tbot.research.lab passed. Restored with git checkout. The lens reports a full suite of 3890 passed under the same mutation.",
+   "confidence": "high",
+   "verdict": "CONFIRMED",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "loc": "src/tbot/research/lab.py:2279 (`trend=self.spot_trail.trend(at)`); guards are text or AST checks only (tests/test_trend_aware_hold.py:164, tests/test_lab_integrity.py:453-490)",
+   "fixkey": [
+    "lab-core",
+    11
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#11",
+   "claim": "No behavioural test covers the lab handing the real trend to should_exit; forcing trend=None passes every lab test",
+   "rest2_index": 50
+  },
+  {
+   "unit": "lab-core",
+   "index": 12,
+   "final_severity": "COSMETIC",
+   "id": "lab-core#12",
+   "title": "No test covers _budget_for's per-contract-cap floor above the desk budget; removing max(cap, ...) passes every lab test",
+   "location": "src/tbot/research/lab.py:381 (`return max(float(cap), min(derived, float(desk_budget)))`)",
+   "lenses": [
+    "verification-gap#1"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "test-coverage gap (regression guard iterates a roster that never reaches the branch)",
+   "trigger": "A live-profile book whose per-contract cap exceeds the desk's daily_trading_budget. None exists in the current BOOKS roster, so the missing guard does not bite today.",
+   "consequence": "If the floor regresses, such a book gets a daily budget below its own cap, R16 refuses every order, and the book looks disciplined rather than broken.",
+   "evidence": "Triage mutation: lab.py:381 changed to `return min(derived, float(desk_budget))`. All 326 tests in the 12 lab-importing test files passed. Restored.",
+   "confidence": "high (gap); low present-day impact",
+   "verdict": "CONFIRMED",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "loc": "src/tbot/research/lab.py:381 (`return max(float(cap), min(derived, float(desk_budget)))`)",
+   "fixkey": [
+    "lab-core",
+    12
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#12",
+   "claim": "No test covers _budget_for's per-contract-cap floor above the desk budget; removing max(cap, ...) passes every lab test",
+   "rest2_index": 51
+  },
+  {
+   "unit": "lab-core",
+   "index": 13,
+   "final_severity": "COSMETIC",
+   "id": "lab-core#13",
+   "title": "trial_key omits parameters equal to the live dataclass default, so changing a default (for example BOOK_CAPITAL) changes the experiment without changing its registry key",
+   "location": "src/tbot/research/lab.py:694-698 (compares to BookSpec.__dataclass_fields__[name].default), with capital defaulting to BOOK_CAPITAL at 193/401 and 'capital' in _IDENTITY at 670-673",
+   "lenses": [
+    "adversarial#9"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "identity keyed on a moving reference",
+   "trigger": "A code change to any identity field's default. This is latent: nothing is wrong until such an edit.",
+   "consequence": "TrialRegistry does not count the new configuration, so the readiness interval is not widened for the real search. This contradicts the docstring's claim that raising a cap can never ride in under an old name.",
+   "evidence": "Read: lab.py:694-698. BOOK_CAPITAL = 5_000.0 (193) is the default of capital (401), so editing the constant moves the value and the comparison together and the key string is unchanged.",
+   "confidence": "medium (latent)",
+   "verdict": "PLAUSIBLE",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "loc": "src/tbot/research/lab.py:694-698 (compares to BookSpec.__dataclass_fields__[name].default), with capital defaulting to BOOK_CAPITAL at 193/401 and 'capital' in _IDENTITY at 670-673",
+   "fixkey": [
+    "lab-core",
+    13
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-core#13",
+   "claim": "trial_key omits parameters equal to the live dataclass default, so changing a default (for example BOOK_CAPITAL) changes the experiment without changing its registry key",
+   "rest2_index": 52
+  },
+  {
+   "id": "ops-time-config#0",
+   "unit": "ops-time-config",
+   "sev": "MONEY",
+   "final": "OPERATIONAL",
+   "title": "The ladder is at L0_HALTED (every overnight close, and at construction after any restart, health.py:518), and the upgrade target changes on consecutive cycles between two levels above L0: L1/L4 when one held contract's mark comes and goes, or L3/L4 when a non-critical feed flips between DEGRADED and HEALTHY. `_pending` resets whenever the target differs from the previous one (health.py:636-637), so no upgrade is ever confirmed.",
+   "loc": "src/tbot/ops/health.py:634-641 (CapabilityLadder.evaluate upgrade path), consumed at src/tbot/engine.py:934 and :1057",
+   "fixkey": [
+    "ops-time-config",
+    0
+   ],
+   "tracker_status": "planned",
+   "tracker_id": "ops-time-config#0",
+   "final_severity": "OPERATIONAL",
+   "claim": "The ladder is at L0_HALTED (every overnight close, and at construction after any restart, health.py:518), and the upgrade target changes on consecutive cycles between two levels above L0: L1/L4 when one held contract's mark comes and goes, or L3/L4 when a non-critical feed flips between DEGRADED and HEALTHY. `_pending` resets whenever the target differs from the previous one (health.py:636-637), so no upgrade is ever confirmed.",
+   "evidence": "location: src/tbot/ops/health.py:634-641 (CapabilityLadder.evaluate upgrade path), consumed at src/tbot/engine.py:934 and :1057",
+   "rest2_index": 53
+  },
+  {
+   "id": "ops-time-config#2",
+   "unit": "ops-time-config",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "attempts_1h and errors_1h only ever go up (record_success and record_failure; nothing in src resets them, and health_log.py:43 says so). status() still divides them as if they were an hourly rate against the 20% limit.",
+   "loc": "src/tbot/ops/health.py:377-378 (status error-rate test), counters at :197-198 and :213-214",
+   "fixkey": [
+    "ops-time-config",
+    2
+   ],
+   "tracker_status": "planned",
+   "tracker_id": "ops-time-config#2",
+   "final_severity": "OPERATIONAL",
+   "claim": "attempts_1h and errors_1h only ever go up (record_success and record_failure; nothing in src resets them, and health_log.py:43 says so). status() still divides them as if they were an hourly rate against the 20% limit.",
+   "evidence": "location: src/tbot/ops/health.py:377-378 (status error-rate test), counters at :197-198 and :213-214",
+   "rest2_index": 54
+  },
+  {
+   "id": "ops-time-config#3",
+   "unit": "ops-time-config",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "A feed item carries a publish time in the future, for example a publisher that stamps local time as +0000, which `_parse_rfc822` (sources.py:100-113) accepts without clamping. `max(published_ts)` becomes last_content_ts, and staleness goes negative.",
+   "loc": "src/tbot/ops/health.py:218-223 (staleness_s), used at :281 and :333",
+   "fixkey": [
+    "ops-time-config",
+    3
+   ],
+   "tracker_status": "planned",
+   "tracker_id": "ops-time-config#3",
+   "final_severity": "OPERATIONAL",
+   "claim": "A feed item carries a publish time in the future, for example a publisher that stamps local time as +0000, which `_parse_rfc822` (sources.py:100-113) accepts without clamping. `max(published_ts)` becomes last_content_ts, and staleness goes negative.",
+   "evidence": "location: src/tbot/ops/health.py:218-223 (staleness_s), used at :281 and :333",
+   "rest2_index": 55
+  },
+  {
+   "id": "ops-time-config#4",
+   "unit": "ops-time-config",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "The trading loop hangs for real (a read with no timeout, a deadlock) and never checks `_restart_loop`. `_watch` logs, calls beat() and request_stop_loop(), and that is all it can do. There is no step to os._exit or any other preemptive recovery.",
+   "loc": "src/tbot/ops/supervisor.py:55-114 (Watchdog) with src/tbot/app.py:4917-4931 (_watch)",
+   "fixkey": [
+    "ops-time-config",
+    4
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "ops-time-config#4",
+   "final_severity": "OPERATIONAL",
+   "claim": "The trading loop hangs for real (a read with no timeout, a deadlock) and never checks `_restart_loop`. `_watch` logs, calls beat() and request_stop_loop(), and that is all it can do. There is no step to os._exit or any other preemptive recovery.",
+   "evidence": "location: src/tbot/ops/supervisor.py:55-114 (Watchdog) with src/tbot/app.py:4917-4931 (_watch)",
+   "rest2_index": 56
+  },
+  {
+   "id": "ops-time-config#12",
+   "unit": "ops-time-config",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "TBOT_SQLITE_PATH is set explicitly, and it travels into the plist because service.install copies every TBOT_*. A second bot is then started with a different TBOT_DATA_DIR, which is the lock message's own blue-green recipe. The two processes take different locks and open one ledger.",
+   "loc": "src/tbot/ops/instance_lock.py:408 (lock_path_for scopes to data_dir) with src/tbot/config.py:1092-1095",
+   "fixkey": [
+    "ops-time-config",
+    12
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "ops-time-config#12",
+   "final_severity": "OPERATIONAL",
+   "claim": "TBOT_SQLITE_PATH is set explicitly, and it travels into the plist because service.install copies every TBOT_*. A second bot is then started with a different TBOT_DATA_DIR, which is the lock message's own blue-green recipe. The two processes take different locks and open one ledger.",
+   "evidence": "location: src/tbot/ops/instance_lock.py:408 (lock_path_for scopes to data_dir) with src/tbot/config.py:1092-1095",
+   "rest2_index": 57
+  },
+  {
+   "id": "ops-time-config#16",
+   "unit": "ops-time-config",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "A TBOT_* key is in .env and a settings row exists for the same key. load_config ran before load_dotenv, so the .env value was never applied. apply_overlay then calls env_set_keys(None) after load_dotenv, sees the key as pinned, and drops the row.",
+   "loc": "src/tbot/config.py:993-1012 (env_set_keys) with src/tbot/app.py:3657-3692 (build: load_config, then load_dotenv, then apply_overlay(env=None)) and src/tbot/storage/config_sync.py:146-153",
+   "fixkey": [
+    "ops-time-config",
+    16
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "ops-time-config#16",
+   "final_severity": "OPERATIONAL",
+   "claim": "A TBOT_* key is in .env and a settings row exists for the same key. load_config ran before load_dotenv, so the .env value was never applied. apply_overlay then calls env_set_keys(None) after load_dotenv, sees the key as pinned, and drops the row.",
+   "evidence": "location: src/tbot/config.py:993-1012 (env_set_keys) with src/tbot/app.py:3657-3692 (build: load_config, then load_dotenv, then apply_overlay(env=None)) and src/tbot/storage/config_sync.py:146-153",
+   "rest2_index": 58
+  },
+  {
+   "id": "ops-time-config#19",
+   "unit": "ops-time-config",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The real nasdaq_halts spec's sparse flag is the only thing that keeps a market-wide feed with no Tesla halts from degrading (carried > 0, parsed empty, usable=False every poll). No test pins the flag on the real spec; every test builds its own copy.",
+   "loc": "src/tbot/data/sources.py:1443 (nasdaq_halts `sparse=True`), guarding the empty-body branch at src/tbot/ops/health.py:374",
+   "fixkey": [
+    "ops-time-config",
+    19
+   ],
+   "tracker_status": "planned",
+   "tracker_id": "ops-time-config#19",
+   "final_severity": "COSMETIC",
+   "claim": "The real nasdaq_halts spec's sparse flag is the only thing that keeps a market-wide feed with no Tesla halts from degrading (carried > 0, parsed empty, usable=False every poll). No test pins the flag on the real spec; every test builds its own copy.",
+   "evidence": "location: src/tbot/data/sources.py:1443 (nasdaq_halts `sparse=True`), guarding the empty-body branch at src/tbot/ops/health.py:374",
+   "rest2_index": 59
+  },
+  {
+   "id": "storage-books#0",
+   "unit": "storage-books",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "The chain router picks a different winning source between the cycle that records a reading and the cycle that grades it. resolve_reading grades against spot_now/source from the current winner and never compares that source with the row's spot_source; ReadingRow does not even carry spot_source.",
+   "loc": "src/tbot/storage/signal_reading.py:234-257 (resolve_reading); ReadingRow :52-63 has no spot_source; caller src/tbot/app.py:1640-1645",
+   "fixkey": [
+    "storage-books",
+    0
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "storage-books#0",
+   "final_severity": "OPERATIONAL",
+   "claim": "The chain router picks a different winning source between the cycle that records a reading and the cycle that grades it. resolve_reading grades against spot_now/source from the current winner and never compares that source with the row's spot_source; ReadingRow does not even carry spot_source.",
+   "evidence": "location: src/tbot/storage/signal_reading.py:234-257 (resolve_reading); ReadingRow :52-63 has no spot_source; caller src/tbot/app.py:1640-1645",
+   "rest2_index": 60
+  },
+  {
+   "id": "storage-books#1",
+   "unit": "storage-books",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The degraded-window exclusion runs only inside graded_by_signal, and nothing in src/ or scripts/ calls graded_by_signal or degraded_windows. The one shipped reader of shadow_prediction, scripts/shadow_report.py, uses load_shadow_predictions plus learning.shadow.stats_for, and neither excludes anything.",
+   "loc": "src/tbot/storage/shadow.py:725-802 (graded_by_signal), :548 (degraded_windows); reader scripts/shadow_report.py:44,74",
+   "fixkey": [
+    "storage-books",
+    1
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "storage-books#1",
+   "final_severity": "COSMETIC",
+   "claim": "The degraded-window exclusion runs only inside graded_by_signal, and nothing in src/ or scripts/ calls graded_by_signal or degraded_windows. The one shipped reader of shadow_prediction, scripts/shadow_report.py, uses load_shadow_predictions plus learning.shadow.stats_for, and neither excludes anything.",
+   "evidence": "location: src/tbot/storage/shadow.py:725-802 (graded_by_signal), :548 (degraded_windows); reader scripts/shadow_report.py:44,74",
+   "rest2_index": 61
+  },
+  {
+   "id": "storage-books#2",
+   "unit": "storage-books",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "A cluster is first written during a degraded cycle (capability ceiling 0, so stored confidence 0.0) and rescored on a later healthy cycle whose uncapped r*c*d is lower because recency has decayed. The peak rule's WHERE compares the CAPPED confidence (0.30 > 0.0), so the stored r/c/d components are overwritten with the lower values.",
+   "loc": "src/tbot/storage/news_store.py:107-119 (_CLUSTER_SQL peak rule) vs src/tbot/web/api.py:1478-1497 (recorded news ceiling)",
+   "fixkey": [
+    "storage-books",
+    2
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "storage-books#2",
+   "final_severity": "COSMETIC",
+   "claim": "A cluster is first written during a degraded cycle (capability ceiling 0, so stored confidence 0.0) and rescored on a later healthy cycle whose uncapped r*c*d is lower because recency has decayed. The peak rule's WHERE compares the CAPPED confidence (0.30 > 0.0), so the stored r/c/d components are overwritten with the lower values.",
+   "evidence": "location: src/tbot/storage/news_store.py:107-119 (_CLUSTER_SQL peak rule) vs src/tbot/web/api.py:1478-1497 (recorded news ceiling)",
+   "rest2_index": 62
+  },
+  {
+   "id": "storage-books#3",
+   "unit": "storage-books",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The same news_id is seen again with published_ts missing or naive (_utc_iso maps naive to NULL), or with a different published_ts. The upsert unconditionally sets published_ts, ts_kind and ts_precision from the new sighting.",
+   "loc": "src/tbot/storage/news_store.py:94-102 (_ITEM_SQL DO UPDATE)",
+   "fixkey": [
+    "storage-books",
+    3
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "storage-books#3",
+   "final_severity": "COSMETIC",
+   "claim": "The same news_id is seen again with published_ts missing or naive (_utc_iso maps naive to NULL), or with a different published_ts. The upsert unconditionally sets published_ts, ts_kind and ts_precision from the new sighting.",
+   "evidence": "location: src/tbot/storage/news_store.py:94-102 (_ITEM_SQL DO UPDATE)",
+   "rest2_index": 63
+  },
+  {
+   "id": "storage-books#4",
+   "unit": "storage-books",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "bing_news delivers apiclick URLs with a tid token regenerated on every request, so each poll mints new news_ids for stories already stored. news_store upserts on news_id, so every poll inserts fresh rows with a new first-seen recorded_at.",
+   "loc": "src/tbot/storage/news_store.py:171-191 (_item_row trusts news_id) / docstring :48-61; root cause in data.sources.parse_rss for bing_news",
+   "fixkey": [
+    "storage-books",
+    4
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "storage-books#4",
+   "final_severity": "OPERATIONAL",
+   "claim": "bing_news delivers apiclick URLs with a tid token regenerated on every request, so each poll mints new news_ids for stories already stored. news_store upserts on news_id, so every poll inserts fresh rows with a new first-seen recorded_at.",
+   "evidence": "location: src/tbot/storage/news_store.py:171-191 (_item_row trusts news_id) / docstring :48-61; root cause in data.sources.parse_rss for bing_news",
+   "rest2_index": 64
+  },
+  {
+   "id": "storage-books#5",
+   "unit": "storage-books",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The dashboard request (uvicorn on the main thread, app.py:5002-5011) calls learned_rates(state.conn), which runs score_by_tag's conn.execute(...).fetchall() on the loop's shared check_same_thread=False connection (dashboard.conn = conn, app.py:4500) without write_lock(), while the tbot-loop thread writes.",
+   "loc": "src/tbot/storage/signal_reading.py:260-283 (score_by_tag) reached from src/tbot/web/api.py:3192",
+   "fixkey": [
+    "storage-books",
+    5
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "storage-books#5",
+   "final_severity": "COSMETIC",
+   "claim": "The dashboard request (uvicorn on the main thread, app.py:5002-5011) calls learned_rates(state.conn), which runs score_by_tag's conn.execute(...).fetchall() on the loop's shared check_same_thread=False connection (dashboard.conn = conn, app.py:4500) without write_lock(), while the tbot-loop thread writes.",
+   "evidence": "location: src/tbot/storage/signal_reading.py:260-283 (score_by_tag) reached from src/tbot/web/api.py:3192",
+   "rest2_index": 65
+  },
+  {
+   "id": "storage-books#6",
+   "unit": "storage-books",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "Another connection or process holds the SQLite write lock. executemany fails with 'database is locked' after busy_timeout, and _executemany treats that as 'one malformed row' and retries every row individually. Each retry waits on the lock again, and the summary still reports ok=True with every row failed.",
+   "loc": "src/tbot/storage/news_store.py:194-218 (_executemany) with :286-309",
+   "fixkey": [
+    "storage-books",
+    6
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "storage-books#6",
+   "final_severity": "COSMETIC",
+   "claim": "Another connection or process holds the SQLite write lock. executemany fails with 'database is locked' after busy_timeout, and _executemany treats that as 'one malformed row' and retries every row individually. Each retry waits on the lock again, and the summary still reports ok=True with every row failed.",
+   "evidence": "location: src/tbot/storage/news_store.py:194-218 (_executemany) with :286-309",
+   "rest2_index": 66
+  },
+  {
+   "id": "storage-books#14",
+   "unit": "storage-books",
+   "sev": "COSMETIC",
+   "final": "COSMETIC",
+   "title": "record_cycle is documented 'it never raises', but score_cluster runs outside any try, and the transaction handler catches only sqlite3.Error. A naive `now`, or any non-sqlite error in scoring or row building, escapes.",
+   "loc": "src/tbot/storage/news_store.py:245-314 (record_cycle) calling score_cluster at :278",
+   "fixkey": [
+    "storage-books",
+    14
+   ],
+   "tracker_status": "planned",
+   "tracker_id": "storage-books#14",
+   "final_severity": "COSMETIC",
+   "claim": "record_cycle is documented 'it never raises', but score_cluster runs outside any try, and the transaction handler catches only sqlite3.Error. A naive `now`, or any non-sqlite error in scoring or row building, escapes.",
+   "evidence": "location: src/tbot/storage/news_store.py:245-314 (record_cycle) calling score_cluster at :278",
+   "rest2_index": 67
+  },
+  {
+   "unit": "test-integrity",
+   "index": 0,
+   "final_severity": "OPERATIONAL",
+   "id": "test-integrity#0",
+   "severity": "MONEY",
+   "defect_class": "safety-control-loosened-by-unrealised-marks",
+   "title": "The day has realised a loss past kill_switch_daily_loss_fraction while an open position is marked above cost. The switch does not latch; it is recomputed every tick with the live marks.",
+   "location": "src/tbot/engine.py:3300 (Engine._kill_switch: equity = self.portfolio.float_equity(marks)); callers engine.py:892 and :1200",
+   "lenses": [
+    "adversarial"
+   ],
+   "trigger_condition": "The day has realised a loss past kill_switch_daily_loss_fraction while an open position is marked above cost. The switch does not latch; it is recomputed every tick with the live marks.",
+   "evidence": "Probe with the suite's own helpers (tests/test_float_and_reserve._engine), $500 float, one contract B held at $1.00, -$150 realised today, limit 0.30. _kill_switch(day, marks) returned: {} gives (True, 42.9%); B=2.00 gives (True, 33.3%); B=2.49 gives (True, 30.1%); B=2.51 gives (False, ''); B=4.00 gives (False, ''). The realised loss is identical in every row; only the mark moved. The docstring says 'Realised only, and deliberately' because unrealised moves reverse, yet the denominator is marked. drawdown.float_state uses cost for the same reason (realised_float_equity=portfolio.equity() - reserve, drawdown.py:167). The only kill-switch test (test_float_and_reserve.py:289) passes marks={}.",
+   "traced_money_path": "Tick at 11:00: realised loss crosses 30%, killed=True, no entries. Tick at 13:00: the open winner is marked up, float_equity(marks) rises past lost/fraction, _kill_switch returns (False, ''), and step 6 proposes, gates and submits new entries on a day already past the operator's daily loss limit.",
+   "consequence": "Trading resumes past the configured daily loss limit whenever open positions are marked up by more than the gap between the loss and the limit. In the probe that took a 2.5x mark on a $100 position.",
+   "guard_snippet": "equity = min(self.portfolio.float_equity(marks), self.portfolio.float_equity({}))  # an unrealised gain never loosens the brake\n# + test_an_unrealised_gain_does_not_release_the_daily_kill_switch",
+   "confidence": "high (path); medium (it needs a large open gain on a losing day)",
+   "sev": "MONEY",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/engine.py:3300 (Engine._kill_switch: equity = self.portfolio.float_equity(marks)); callers engine.py:892 and :1200",
+   "fixkey": [
+    "test-integrity",
+    0
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "test-integrity#0",
+   "claim": "The day has realised a loss past kill_switch_daily_loss_fraction while an open position is marked above cost. The switch does not latch; it is recomputed every tick with the live marks.",
+   "rest2_index": 68
+  },
+  {
+   "unit": "test-integrity",
+   "index": 3,
+   "final_severity": "OPERATIONAL",
+   "id": "test-integrity#3",
+   "severity": "OPERATIONAL",
+   "defect_class": "call-site-untested",
+   "title": "The engine's flatten-window entry refusal can be deleted with a green suite",
+   "location": "src/tbot/engine.py:1234 (if too_late_to_open(now, self.exit_rules):)",
+   "lenses": [
+    "edge-case-hunter",
+    "adversarial"
+   ],
+   "evidence": "Mutant eng_too_late (if False:) survived the full suite (batched run, 0 failures). too_late_to_open() is unit-tested in test_exits.py. No engine-level test ticks inside the window.",
+   "consequence": "A regression buys in the last 20 minutes and sells for SESSION_END on the next tick, paying a full round trip. Current code is correct.",
+   "guard_snippet": "r = _engine(propose=lambda *a: [single_leg()], dry_run=False).tick(dt.datetime(2026, 9, 8, 15, 45, tzinfo=ET)); assert not r.orders and any('flatten window' in e for e in r.errors)",
+   "confidence": "high",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/engine.py:1234 (if too_late_to_open(now, self.exit_rules):)",
+   "fixkey": [
+    "test-integrity",
+    3
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "test-integrity#3",
+   "claim": "The engine's flatten-window entry refusal can be deleted with a green suite",
+   "rest2_index": 69
+  },
+  {
+   "unit": "test-integrity",
+   "index": 8,
+   "final_severity": "OPERATIONAL",
+   "id": "test-integrity#8",
+   "severity": "OPERATIONAL",
+   "defect_class": "restart-path-untested",
+   "title": "The restart half of trades_today (the book's count of positions opened today) is untested",
+   "location": "src/tbot/engine.py:4131",
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "evidence": "Mutant eng_trades_today (return only the process count) survived the full suite. Existing tests count entries made by the same process.",
+   "consequence": "A regression hands a restarted process the whole max_trades_per_day allowance (R16). Current code is correct.",
+   "guard_snippet": "fresh Engine over a portfolio with 2 positions opened today: assert eng.trades_today(now) >= 2",
+   "confidence": "high",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/engine.py:4131",
+   "fixkey": [
+    "test-integrity",
+    8
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "test-integrity#8",
+   "claim": "The restart half of trades_today (the book's count of positions opened today) is untested",
+   "rest2_index": 70
+  },
+  {
+   "unit": "test-integrity",
+   "index": 9,
+   "final_severity": "COSMETIC",
+   "id": "test-integrity#9",
+   "severity": "OPERATIONAL",
+   "defect_class": "untested-failure-path",
+   "title": "The documented fail-closed branches of the drawdown and losing-streak gates are untested",
+   "location": "src/tbot/engine.py:3352-3356 (_drawdown_gate except) and :3411-3415 (_consecutive_loss_gate except)",
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "evidence": "Mutants eng_dd_fail_open and eng_streak_fail_open (return None in each except) both survived the full suite. test_an_unreadable_halt_file_reads_as_halted_never_as_absent covers DrawdownHalt.record(), not the gate's except. The branch is reachable: arm() writes the halt file and can raise OSError, for example on a full disk.",
+   "consequence": "A regression reopens the desk when a halt read fails. Current code fails closed.",
+   "guard_snippet": "monkeypatch float_state to raise; assert eng.tick(OPEN).drawdown_halt.startswith('DRAWDOWN HALT') and not result.orders (and the same for losing_streak)",
+   "confidence": "high",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "loc": "src/tbot/engine.py:3352-3356 (_drawdown_gate except) and :3411-3415 (_consecutive_loss_gate except)",
+   "fixkey": [
+    "test-integrity",
+    9
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "test-integrity#9",
+   "claim": "The documented fail-closed branches of the drawdown and losing-streak gates are untested",
+   "rest2_index": 71
+  },
+  {
+   "unit": "test-integrity",
+   "index": 12,
+   "final_severity": "COSMETIC",
+   "id": "test-integrity#12",
+   "severity": "OPERATIONAL",
+   "defect_class": "order-shape-validation-gap / untested-last-line-of-defence",
+   "title": "A NaN limit and a quantity of 0 or -1 pass all 18 rules; the adapter checks that stop them are untested",
+   "location": "src/tbot/risk/rules.py:417 (r8_limit_orders_only) with src/tbot/broker/webull.py:1302 (quantity <= 0) and :1331 (isfinite)",
+   "lenses": [
+    "adversarial"
+   ],
+   "evidence": "Probe: evaluate(single_leg(limit_price=nan)), evaluate(quantity=0) and evaluate(quantity=-1) each return allowed=True with no failed rules. Mutants wb_qty_zero (< 0) and wb_nan_limit (isfinite dropped) survived the full suite.",
+   "consequence": "Defence in depth only: every producer rejects qty <= 0 (app._sized_for_level callers) and entry_limit never emits NaN. A negative quantity makes net_debit negative, so R2, R14, R15 and R16 would pass vacuously if a producer regressed.",
+   "guard_snippet": "R8: if not math.isfinite(intent.limit_price) or intent.limit_price <= 0 or intent.quantity <= 0: fail; plus adapter tests for quantity 0 and NaN limit",
+   "confidence": "high",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "loc": "src/tbot/risk/rules.py:417 (r8_limit_orders_only) with src/tbot/broker/webull.py:1302 (quantity <= 0) and :1331 (isfinite)",
+   "fixkey": [
+    "test-integrity",
+    12
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "test-integrity#12",
+   "claim": "A NaN limit and a quantity of 0 or -1 pass all 18 rules; the adapter checks that stop them are untested",
+   "rest2_index": 72
+  },
+  {
+   "unit": "test-integrity",
+   "index": 13,
+   "final_severity": "OPERATIONAL",
+   "id": "test-integrity#13",
+   "severity": "OPERATIONAL",
+   "defect_class": "untested-invariant",
+   "title": "Nothing pins that the drawdown halt trips on equity at cost rather than marked equity",
+   "location": "src/tbot/risk/drawdown.py:167 (realised_float_equity=portfolio.equity() - reserve)",
+   "lenses": [
+    "adversarial"
+   ],
+   "evidence": "Mutant dd_marks (equity(marks)) survived the full suite. Every test calls float_state(..., {}), and the engine passes live marks.",
+   "consequence": "A regression latches the operator-approval halt on an intraday unrealised dip, or hides it behind an unrealised gain. Current code is correct.",
+   "guard_snippet": "assert float_state(pf_with_open_pos, CFG, {OCC: 0.10}).realised_float_equity == float_state(pf_with_open_pos, CFG, {}).realised_float_equity",
+   "confidence": "high",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/risk/drawdown.py:167 (realised_float_equity=portfolio.equity() - reserve)",
+   "fixkey": [
+    "test-integrity",
+    13
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "test-integrity#13",
+   "claim": "Nothing pins that the drawdown halt trips on equity at cost rather than marked equity",
+   "rest2_index": 73
+  },
+  {
+   "unit": "test-integrity",
+   "index": 14,
+   "final_severity": "OPERATIONAL",
+   "id": "test-integrity#14",
+   "severity": "OPERATIONAL",
+   "defect_class": "call-site-untested",
+   "title": "The exit path's cancel of a non-terminal exit order can be deleted with a green suite",
+   "location": "src/tbot/engine.py:2201 (_run_exits: order = self._cancel_remainder(order))",
+   "lenses": [
+    "verification-gap"
+   ],
+   "evidence": "Mutant eng_exit_no_cancel (line deleted) survived the full suite. test_exits_and_marks' _AcceptsButNeverFills never records cancel calls.",
+   "consequence": "Under a broker that returns non-terminal orders, a resting exit stays working with its key unretired, and a re-priced exit could double-sell. Not live today: WebullBroker.submit is terminal-or-raise (webull.py:1365-1448).",
+   "guard_snippet": "record cancel(order_id) in the fake and assert one cancel per placed exit, or assert not [o for o in SimulatedBroker.reconcile() if not o.is_terminal] after _run_exits",
+   "confidence": "high",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "loc": "src/tbot/engine.py:2201 (_run_exits: order = self._cancel_remainder(order))",
+   "fixkey": [
+    "test-integrity",
+    14
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "test-integrity#14",
+   "claim": "The exit path's cancel of a non-terminal exit order can be deleted with a green suite",
+   "rest2_index": 74
+  },
+  {
+   "id": "learning-rest#4",
+   "unit": "learning-rest",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "opening_drive reaches n>=30 graded outcomes with a Wilson lower bound below learning_act_threshold (0.44), for example 18/30 (lower 0.423) or 20/30 (lower 0.488 against a 0.50 base; demoted to min(0.55, lower)). The refused branch sets confidence = min(prior, lower). app.py:2631 then returns [] for every drive proposal, so no new drive trades occur, path_performance (cumulative, calibration.py:529) never changes, and the demotion is permanent.",
+   "loc": "src/tbot/learning/earned.py:120-128 with src/tbot/app.py:2621-2634",
+   "fixkey": [
+    "learning-rest",
+    4
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "learning-rest#4",
+   "final_severity": "OPERATIONAL",
+   "claim": "opening_drive reaches n>=30 graded outcomes with a Wilson lower bound below learning_act_threshold (0.44), for example 18/30 (lower 0.423) or 20/30 (lower 0.488 against a 0.50 base; demoted to min(0.55, lower)). The refused branch sets confidence = min(prior, lower). app.py:2631 then returns [] for every drive proposal, so no new drive trades occur, path_performance (cumulative, calibration.py:529) never changes, and the demotion is permanent.",
+   "evidence": "location: src/tbot/learning/earned.py:120-128 with src/tbot/app.py:2621-2634",
+   "rest2_index": 75
+  },
+  {
+   "id": "learning-rest#8",
+   "unit": "learning-rest",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "The operator reads the dashboard's 'buys when a strategy's LEARNED rate beats that contract's own break-even' as the rule that gates buying.",
+   "loc": "src/tbot/web/api.py:3179-3181 (buy_condition) vs src/tbot/learning/learned_rate.py:139-159 (verdict_for, no production caller)",
+   "fixkey": [
+    "learning-rest",
+    8
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "learning-rest#8",
+   "final_severity": "COSMETIC",
+   "claim": "The operator reads the dashboard's 'buys when a strategy's LEARNED rate beats that contract's own break-even' as the rule that gates buying.",
+   "evidence": "location: src/tbot/web/api.py:3179-3181 (buy_condition) vs src/tbot/learning/learned_rate.py:139-159 (verdict_for, no production caller)",
+   "rest2_index": 76
+  },
+  {
+   "id": "api-2#1",
+   "unit": "api-2",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "An actionable signal under the cap on the ask, for which the proposer then drops on 'unrepriceable' (reprice returns None, app.py:3496-3499), 'asking above fair value' (entry_limit None, app.py:3500-3503) or 'sized to zero' (_sized_for_level <= 0 at a reduced level, app.py:3509-3512).",
+   "loc": "src/tbot/web/buystate.py:190",
+   "fixkey": [
+    "api-2",
+    1
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "api-2#1",
+   "final_severity": "COSMETIC",
+   "claim": "An actionable signal under the cap on the ask, for which the proposer then drops on 'unrepriceable' (reprice returns None, app.py:3496-3499), 'asking above fair value' (entry_limit None, app.py:3500-3503) or 'sized to zero' (_sized_for_level <= 0 at a reduced level, app.py:3509-3512).",
+   "evidence": "location: src/tbot/web/buystate.py:190",
+   "rest2_index": 77
+  },
+  {
+   "id": "api-2#3",
+   "unit": "api-2",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "CycleView (api.py:248, frozen, slots) has no `reading` or `best_confidence` attribute. getattr(state.view, 'reading', None) is therefore always None, and _binding_factor_note (api.py:3152) always returns ''.",
+   "loc": "src/tbot/web/api.py:4570",
+   "fixkey": [
+    "api-2",
+    3
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "api-2#3",
+   "final_severity": "COSMETIC",
+   "claim": "CycleView (api.py:248, frozen, slots) has no `reading` or `best_confidence` attribute. getattr(state.view, 'reading', None) is therefore always None, and _binding_factor_note (api.py:3152) always returns ''.",
+   "evidence": "location: src/tbot/web/api.py:4570",
+   "rest2_index": 78
+  },
+  {
+   "id": "api-2#7",
+   "unit": "api-2",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "load_round_trips catches sqlite3.Error and returns ([], []) (storage/roundtrips.py:500-502). /api/pnl (4075), /api/trades (4094), /api/closed (3765) and /api/webull via _webull_trades (2979) then serve available=True with no trades.",
+   "loc": "src/tbot/web/api.py:4075",
+   "fixkey": [
+    "api-2",
+    7
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "api-2#7",
+   "final_severity": "OPERATIONAL",
+   "claim": "load_round_trips catches sqlite3.Error and returns ([], []) (storage/roundtrips.py:500-502). /api/pnl (4075), /api/trades (4094), /api/closed (3765) and /api/webull via _webull_trades (2979) then serve available=True with no trades.",
+   "evidence": "location: src/tbot/web/api.py:4075",
+   "rest2_index": 79
+  },
+  {
+   "id": "api-2#22",
+   "unit": "api-2",
+   "sev": "COSMETIC",
+   "final": "COSMETIC",
+   "title": "DashboardState.exit_rules has no writer in src. The only occurrence of `dashboard.exit_rules = engine.exit_rules` is inside the docstring at api.py:859-862. /api/watchlist separately hardcodes ExitRules() (4689).",
+   "loc": "src/tbot/web/api.py:3635",
+   "fixkey": [
+    "api-2",
+    22
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "api-2#22",
+   "final_severity": "COSMETIC",
+   "claim": "DashboardState.exit_rules has no writer in src. The only occurrence of `dashboard.exit_rules = engine.exit_rules` is inside the docstring at api.py:859-862. /api/watchlist separately hardcodes ExitRules() (4689).",
+   "evidence": "location: src/tbot/web/api.py:3635",
+   "rest2_index": 81
+  },
+  {
+   "id": "llm-agents#3",
+   "unit": "llm-agents",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "The process runs longer than refresh_interval_s (6h), or the startup catalogue fetch fails. refresh() is called once in _build_agents, and the router receives list(catalog.models), a copy nothing reassigns.",
+   "loc": "src/tbot/llm/catalog.py:170-196 (ModelCatalog.due/refresh), with the only call at src/tbot/app.py:2248 and the copy at src/tbot/app.py:2256",
+   "fixkey": [
+    "llm-agents",
+    3
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "llm-agents#3",
+   "final_severity": "OPERATIONAL",
+   "claim": "The process runs longer than refresh_interval_s (6h), or the startup catalogue fetch fails. refresh() is called once in _build_agents, and the router receives list(catalog.models), a copy nothing reassigns.",
+   "evidence": "location: src/tbot/llm/catalog.py:170-196 (ModelCatalog.due/refresh), with the only call at src/tbot/app.py:2248 and the copy at src/tbot/app.py:2256",
+   "rest2_index": 82
+  },
+  {
+   "id": "llm-agents#7",
+   "unit": "llm-agents",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "Rotations that fail after booking attempts, where a RouterError adds 0 to calls_today, a success counts 1 however many attempts were booked, or a process restart mid-day resets the in-memory counter to 0.",
+   "loc": "src/tbot/agents/panel.py:174-185, 205-210 (calls_today) and 288-306 (status); src/tbot/web/static/index.html:1146-1156",
+   "fixkey": [
+    "llm-agents",
+    7
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "llm-agents#7",
+   "final_severity": "OPERATIONAL",
+   "claim": "Rotations that fail after booking attempts, where a RouterError adds 0 to calls_today, a success counts 1 however many attempts were booked, or a process restart mid-day resets the in-memory counter to 0.",
+   "evidence": "location: src/tbot/agents/panel.py:174-185, 205-210 (calls_today) and 288-306 (status); src/tbot/web/static/index.html:1146-1156",
+   "rest2_index": 83
+  },
+  {
+   "id": "lab-parts#8",
+   "unit": "lab-parts",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "path.read_text() raises OSError (permissions, EIO). The journal is left empty with _loaded=True, one log.error is written, and load returns 0 exactly like a fresh file. No flag is kept.",
+   "loc": "src/tbot/research/lab_journal.py:79-88 (load, OSError branch)",
+   "fixkey": [
+    "lab-parts",
+    8
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-parts#8",
+   "final_severity": "OPERATIONAL",
+   "claim": "path.read_text() raises OSError (permissions, EIO). The journal is left empty with _loaded=True, one log.error is written, and load returns 0 exactly like a fresh file. No flag is kept.",
+   "evidence": "location: src/tbot/research/lab_journal.py:79-88 (load, OSError branch)",
+   "rest2_index": 84
+  },
+  {
+   "id": "lab-parts#9",
+   "unit": "lab-parts",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "Any bucket in which a risk rule refuses on more than one cycle. _Bucket stores codes as a set, and summarise adds 1 per bucket row, while outcomes and why are per-cycle counts reported beside it.",
+   "loc": "src/tbot/research/lab_heartbeat.py:223 (codes: set) and :375-376 (summarise codes += 1 per row)",
+   "fixkey": [
+    "lab-parts",
+    9
+   ],
+   "tracker_status": "deferred by planner (busy file)",
+   "tracker_id": "lab-parts#9",
+   "final_severity": "COSMETIC",
+   "claim": "Any bucket in which a risk rule refuses on more than one cycle. _Bucket stores codes as a set, and summarise adds 1 per bucket row, while outcomes and why are per-cycle counts reported beside it.",
+   "evidence": "location: src/tbot/research/lab_heartbeat.py:223 (codes: set) and :375-376 (summarise codes += 1 per row)",
+   "rest2_index": 85
+  },
+  {
+   "id": "critic#2",
+   "unit": "critic",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "`tbot --serve` (the launchd ProgramArguments at service.py:126-130) starts while another process holds port 8787, for example a blue-green instance started without --port or any stray local server, so the bind fails.",
+   "loc": "src/tbot/app.py:5356-5380 (_serve starts the tbot-loop daemon and then runs uvicorn.run in the foreground) and app.py:5252-5260 (main's finally calls app.close() and lock.release())",
+   "fixkey": [
+    "critic",
+    2
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "critic#2",
+   "final_severity": "OPERATIONAL",
+   "claim": "`tbot --serve` (the launchd ProgramArguments at service.py:126-130) starts while another process holds port 8787, for example a blue-green instance started without --port or any stray local server, so the bind fails.",
+   "evidence": "location: src/tbot/app.py:5356-5380 (_serve starts the tbot-loop daemon and then runs uvicorn.run in the foreground) and app.py:5252-5260 (main's finally calls app.close() and lock.release())",
+   "rest2_index": 86
+  },
+  {
+   "id": "critic#3",
+   "unit": "critic",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "stockanalysis.com hangs, blackholes or drips, and httpx timeouts are per phase.",
+   "loc": "src/tbot/app.py:1019-1052 (run_once reads regime then quote before engine.tick); app.py:4129-4150 (get_regime fetches intraday every cycle and retries daily closes every cycle while they fail, because daily_at is set only on success); src/tbot/data/bars.py:371-376 and 550-555 (25s clients, no breaker); src/tbot/data/quote.py:236-246 (10s client, no breaker)",
+   "fixkey": [
+    "critic",
+    3
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "critic#3",
+   "final_severity": "OPERATIONAL",
+   "claim": "stockanalysis.com hangs, blackholes or drips, and httpx timeouts are per phase.",
+   "evidence": "location: src/tbot/app.py:1019-1052 (run_once reads regime then quote before engine.tick); app.py:4129-4150 (get_regime fetches intraday every cycle and retries daily closes every cycle while they fail, because daily_at is set only on success); src/tbot/data/bars.py:371-376 and 550-555 (25s clients, no breaker); src/tbot/data/quote.py:236-246 (10s client, no breaker)",
+   "rest2_index": 87
+  },
+  {
+   "id": "critic#4",
+   "unit": "critic",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "A chain outage or vendor freeze, such as today's Cboe freeze from 03:42:33Z. Also the normal case: the Cboe underlying is 900s delayed while the tolerance is 300s.",
+   "loc": "src/tbot/app.py:1976-1977 and 1934 (engine.last_snapshot.spot passed to settle and record every cycle); src/tbot/learning/loop.py:278 and 548-558 (_remember_spot(now, spot)) and 632-640 (_spot_at 300s tolerance); engine.py:925-929 (last_snapshot is replaced only on a real fetch)",
+   "fixkey": [
+    "critic",
+    4
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "critic#4",
+   "final_severity": "OPERATIONAL",
+   "claim": "A chain outage or vendor freeze, such as today's Cboe freeze from 03:42:33Z. Also the normal case: the Cboe underlying is 900s delayed while the tolerance is 300s.",
+   "evidence": "location: src/tbot/app.py:1976-1977 and 1934 (engine.last_snapshot.spot passed to settle and record every cycle); src/tbot/learning/loop.py:278 and 548-558 (_remember_spot(now, spot)) and 632-640 (_spot_at 300s tolerance); engine.py:925-929 (last_snapshot is replaced only on a real fetch)",
+   "rest2_index": 88
+  },
+  {
+   "id": "critic#5",
+   "unit": "critic",
+   "sev": "COSMETIC",
+   "final": "COSMETIC",
+   "title": "Any /api/webull request, or the page's five-second poll. The API has no authentication.",
+   "loc": "src/tbot/web/api.py:4189-4190 ('broker_balance_account': status.account); src/tbot/broker/webull.py:2660; src/tbot/web/static/index.html:1633-1634 and 2311 ('this page is served through a public tunnel')",
+   "fixkey": [
+    "critic",
+    5
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "critic#5",
+   "final_severity": "COSMETIC",
+   "claim": "Any /api/webull request, or the page's five-second poll. The API has no authentication.",
+   "evidence": "location: src/tbot/web/api.py:4189-4190 ('broker_balance_account': status.account); src/tbot/broker/webull.py:2660; src/tbot/web/static/index.html:1633-1634 and 2311 ('this page is served through a public tunnel')",
+   "rest2_index": 89
+  },
+  {
+   "id": "critic#6",
+   "unit": "critic",
+   "sev": "COSMETIC",
+   "final": "COSMETIC",
+   "title": "A book-short position, or a standing sell whose lot is held at another venue. Either recurs on every cycle it holds.",
+   "loc": "src/tbot/engine.py:2178-2186 (BOOK SHORT writer) and the _maintain_one 'standing sell ... is not repriced' writer, read by src/tbot/app.py:3065-3126 (_refusal_code) and src/tbot/storage/shadow.py:470 (DESK_BLOCKED_MARKERS)",
+   "fixkey": [
+    "critic",
+    6
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "critic#6",
+   "final_severity": "COSMETIC",
+   "claim": "A book-short position, or a standing sell whose lot is held at another venue. Either recurs on every cycle it holds.",
+   "evidence": "location: src/tbot/engine.py:2178-2186 (BOOK SHORT writer) and the _maintain_one 'standing sell ... is not repriced' writer, read by src/tbot/app.py:3065-3126 (_refusal_code) and src/tbot/storage/shadow.py:470 (DESK_BLOCKED_MARKERS)",
+   "rest2_index": 90
+  },
+  {
+   "id": "prior-only#4",
+   "unit": "prior-only",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "P11: PREMORTEM-2026-09-23.raw.md #11 [OP] Reconcile logs 'resting STOP_LOSS_LIMIT ... standing sell' for history rows because _order_shape never reads status; order count grows monotonically",
+   "loc": "see the cited prior-run document",
+   "fixkey": [
+    "prior-only",
+    4
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "prior-only#4",
+   "final_severity": "COSMETIC",
+   "claim": "P11: PREMORTEM-2026-09-23.raw.md #11 [OP] Reconcile logs 'resting STOP_LOSS_LIMIT ... standing sell' for history rows because _order_shape never reads status; order count grows monotonically",
+   "evidence": "location: see the cited prior-run document",
+   "rest2_index": 91
+  },
+  {
+   "id": "prior-only#5",
+   "unit": "prior-only",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "P12: PREMORTEM-2026-09-23.raw.md #12 [OP] Cycle log line's 'errors N' token is lit on every open-market cycle (summary() ignores NORMAL_CYCLE_NOTES)",
+   "loc": "see the cited prior-run document",
+   "fixkey": [
+    "prior-only",
+    5
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "prior-only#5",
+   "final_severity": "COSMETIC",
+   "claim": "P12: PREMORTEM-2026-09-23.raw.md #12 [OP] Cycle log line's 'errors N' token is lit on every open-market cycle (summary() ignores NORMAL_CYCLE_NOTES)",
+   "evidence": "location: see the cited prior-run document",
+   "rest2_index": 92
+  },
+  {
+   "id": "prior-only#8",
+   "unit": "prior-only",
+   "sev": "OPERATIONAL",
+   "final": "COSMETIC",
+   "title": "P19: PREMORTEM-2026-09-23.raw.md #19 [OP] Restart counter on the dashboard is in-process and resets; process restarts leave no trace on any panel",
+   "loc": "see the cited prior-run document",
+   "fixkey": [
+    "prior-only",
+    8
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "prior-only#8",
+   "final_severity": "COSMETIC",
+   "claim": "P19: PREMORTEM-2026-09-23.raw.md #19 [OP] Restart counter on the dashboard is in-process and resets; process restarts leave no trace on any panel",
+   "evidence": "location: see the cited prior-run document",
+   "rest2_index": 93
+  },
+  {
+   "id": "prior-only#11",
+   "unit": "prior-only",
+   "sev": "COSMETIC",
+   "final": "COSMETIC",
+   "title": "P23: PREMORTEM-2026-09-23.raw.md #23 [COSMETIC] Duplicate of #11: 'resting' standing sells announced every cycle that the venue does not have",
+   "loc": "see the cited prior-run document",
+   "fixkey": [
+    "prior-only",
+    11
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "prior-only#11",
+   "final_severity": "COSMETIC",
+   "claim": "P23: PREMORTEM-2026-09-23.raw.md #23 [COSMETIC] Duplicate of #11: 'resting' standing sells announced every cycle that the venue does not have",
+   "evidence": "location: see the cited prior-run document",
+   "rest2_index": 94
+  },
+  {
+   "id": "prior-only#12",
+   "unit": "prior-only",
+   "sev": "COSMETIC",
+   "final": "COSMETIC",
+   "title": "P26: PREMORTEM-2026-09-23.raw.md #26 [COSMETIC] Duplicate of #11: the open-of-day reassurance line never consults order status",
+   "loc": "see the cited prior-run document",
+   "fixkey": [
+    "prior-only",
+    12
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "prior-only#12",
+   "final_severity": "COSMETIC",
+   "claim": "P26: PREMORTEM-2026-09-23.raw.md #26 [COSMETIC] Duplicate of #11: the open-of-day reassurance line never consults order status",
+   "evidence": "location: see the cited prior-run document",
+   "rest2_index": 95
+  },
+  {
+   "id": "prior-only#16",
+   "unit": "prior-only",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "FM13: spec-supervision/failure-modes.md #13 / CAP-3,4 No notification path anywhere in src/",
+   "loc": "see the cited prior-run document",
+   "fixkey": [
+    "prior-only",
+    16
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "prior-only#16",
+   "final_severity": "OPERATIONAL",
+   "claim": "FM13: spec-supervision/failure-modes.md #13 / CAP-3,4 No notification path anywhere in src/",
+   "evidence": "location: see the cited prior-run document",
+   "rest2_index": 96
+  },
+  {
+   "id": "prior-only#18",
+   "unit": "prior-only",
+   "sev": "OPERATIONAL",
+   "final": "OPERATIONAL",
+   "title": "CAP9: spec-supervision/SPEC.md CAP-9 A guard with no caller does not fail the build (validate_requirements --dead not in CI)",
+   "loc": "see the cited prior-run document",
+   "fixkey": [
+    "prior-only",
+    18
+   ],
+   "tracker_status": "no fix started",
+   "tracker_id": "prior-only#18",
+   "final_severity": "OPERATIONAL",
+   "claim": "CAP9: spec-supervision/SPEC.md CAP-9 A guard with no caller does not fail the build (validate_requirements --dead not in CI)",
+   "evidence": "location: see the cited prior-run document",
+   "rest2_index": 97
+  },
+  {
+   "unit": "side",
+   "index": 130,
+   "final": "OPERATIONAL",
+   "claim": "a venue fill epoch between 1e10 and 1e11 is read as seconds and dates the fill between years 2286 and 5138 instead of falling back; does not raise",
+   "id": "NEW-epoch-1e10",
+   "tracker_status": "side finding: verify first",
+   "final_severity": "OPERATIONAL",
+   "evidence": "location: see claim",
+   "rest2_index": 110
+  },
+  {
+   "unit": "side",
+   "index": 131,
+   "final": "COSMETIC",
+   "claim": "signal_desk.py:225-227 reports reading.confidence (raw) beside '(<act_threshold)', but `cleared` compares _actable() (capped by the ladder ceiling and, for chart-carried reads, the chart cap = 0.8 x bar = 0.32 when orders reach a venue). The live log reads 'momentum: up 0.61 (<0.40)' -- a number above the bar marked as below it. Seen 11x in rejection 2026-09-23 13:35Z+. Display only: the gate itself is correct.",
+   "id": "SIDE-2026-09-23-desk-report",
+   "tracker_status": "side finding: verify first",
+   "final_severity": "COSMETIC",
+   "evidence": "location: see claim",
+   "rest2_index": 111
+  },
+  {
+   "unit": "side",
+   "index": 112,
+   "final": "OPERATIONAL",
+   "claim": "tests/test_venue_identity.py::test_a_concurrent_reader_tore_a_pragma_row_and_returned_500 failed once in a full-suite gate run (WB-2 merge, 18:23 ET 2026-09-24) but passed 11/11 alone and 6/6 as a file on the same merged code: a timing-dependent concurrency test is an unreliable guard (it can pass with its defect present and fail without it). Make it deterministic.",
+   "id": "SIDE-flaky-venue-identity",
+   "tracker_status": "side finding: verify first",
+   "final_severity": "OPERATIONAL",
+   "evidence": "location: see claim",
+   "rest2_index": 112
+  }
+ ]
+}

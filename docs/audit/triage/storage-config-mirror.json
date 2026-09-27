@@ -1,0 +1,249 @@
+{
+ "findings": [
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/postgres.py:460-462 (connect: only connect_timeout), with the call path app.py:1063 _record_history -> app.py:1432 _mirror_ledger -> app.py:1835 mirror_local / :1840 drain, and app.py:4920-4931 watchdog",
+   "trigger_condition": "An established Supabase connection goes silent partway through a statement: laptop sleep, Wi-Fi roam, NAT or pooler drop, or a server-side lock wait. It happens while mirror_local, drain or _query is in cur.execute on the tbot-loop thread.",
+   "guard_snippet": "psycopg.connect(self.dsn, prepare_threshold=None, connect_timeout=self.connect_timeout_s, autocommit=True, options='-c statement_timeout=5000', keepalives=1, keepalives_idle=5, keepalives_interval=2, keepalives_count=2); better still, run mirror_local/drain on a worker thread with a wall-clock join timeout so the trading loop never waits on it",
+   "potential_consequence": "The trading loop thread blocks in recv. libpq's default keepalive uses the OS idle time, about 2 h on macOS, so it can block that long. The watchdog's only action is request_stop_loop(), which sets a flag that a blocked thread never reads. For the length of the stall no cycle runs: exits are not evaluated (engine.py:1059 _run_exits) and nothing is marked. That is a missed-exit path while a position is open.",
+   "evidence": "grep for statement_timeout|keepalive|options= in src/tbot/storage returned no matches. connect() at postgres.py:460 passes only connect_timeout. mirror_local and drain are called inline from _mirror_ledger (app.py:1835/1840), which _record_history calls, which run_once calls on the loop thread after engine.tick (app.py:1054-1063). request_stop_loop (app.py:920-935) only sets self._restart_loop, and the loop checks it between cycles (app.py:1255). CLAUDE.md \u00a76 requires a timeout on every network call. The breaker covers failed dials only.",
+   "severity": "MONEY",
+   "triage_note": "I read connect(), _mirror_ledger, run(), _watch() and request_stop_loop. The path is traced in code, but I did not reproduce a mid-statement stall at runtime because I had no Postgres to stall. The MONEY rating depends on a position being open during the stall. The venue-side protective sell from _arm_protection covers part of the risk but not the managed exits. A harsh skeptic could downgrade this to OPERATIONAL because the trigger is environmental."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/config_table.py:585-594 (string keys get an isinstance check only; expiry_no_open_after and account_type are not in BOUNDS); consumer src/tbot/risk/rules.py:512; raise escapes at src/tbot/engine.py:1262",
+   "trigger_condition": "A settings row sets expiry_no_open_after to '15:00:00', '3pm' or '15', or to '23:59'. Separately, a row sets account_type to 'CASH'.",
+   "guard_snippet": "STRING_RULES = {'expiry_no_open_after': lambda v: re.fullmatch(r'(0?9|1[0-5]):[0-5]\\d', v) and dt.time(9,30) <= dt.time(*map(int, v.split(':'))) <= dt.time(15,45), 'account_type': lambda v: v in {'cash','margin'}}; refuse any str row whose rule fails",
+   "potential_consequence": "Malformed value: R11 parses the cutoff before it checks for 0DTE legs, so evaluate() raises ValueError on every candidate on every trading day. evaluate at engine.py:1262 is outside any try, so tick() raises after exits have run. No entry is ever placed, and run() logs 'cycle raised'. watchdog.beat, save_checkpoint, history, the mirror and dashboard publish are skipped, and the watchdog forces a loop restart every 300 s. Value '23:59': R11 is silently disabled and 0DTE opens are allowed from 15:00 until the flatten window. Value 'CASH': the check at rules.py:89 compares with == 'cash', so R1 treats the account as margin.",
+   "evidence": "Ran validate_overlay on {'expiry_no_open_after': v} for v in 23:59, 3pm, 15:00:00 and 15: all accepted with complaints []. {'account_type':'CASH'} was also accepted with []. Ran R11's own parse `(int(x) for x in v.split(':'))`: '3pm' gives ValueError invalid literal, '15:00:00' gives ValueError too many values to unpack, '15' gives not enough values. Read engine.py:1224-1262: evaluate(intent, ctx) has no try, and the only try in the loop begins at :1320 around submit. Read app.py:1258-1266: an exception skips watchdog.beat() and save_checkpoint().",
+   "severity": "OPERATIONAL",
+   "triage_note": "Rated OPERATIONAL, not MONEY. In the crash case exits still run earlier in the same tick (engine.py:1059), so nothing is mis-sized and no exit is missed. The loss is entries plus visibility. The '23:59' case allows orders R11's policy forbids, but it needs an explicit operator row, and the session-end flatten still closes the position. A reviewer who counts that as a wrong order would rate it MONEY."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "verification-gap"
+   ],
+   "location": "src/tbot/storage/config_table.py:606 (_check_relations inside validate_overlay) vs src/tbot/storage/config_sync.py:146-160 (env-pinned rows dropped, then enforce_profile clamps)",
+   "trigger_condition": "Case 1: a TBOT_OPENING_DRIVE_START_MIN or TBOT_OPENING_DRIVE_END_MIN env var pins one half of the pair, while the rows for both halves pass RELATIONS as a pair. Case 2: TBOT_PROFILE=prod clamps opening_drive_end_min to 28.0 after RELATIONS has already accepted a start row of 28 or more.",
+   "guard_snippet": "At the end of apply_overlay: merged = enforce_profile(merged, env); complaints=[]; probe = {k: merged[k] for k in usable}; _check_relations(probe, merged, complaints); revert any key removed from probe to config[k] and log.warning each complaint",
+   "potential_consequence": "The effective drive window is empty (start >= end), so read_drive's `start <= local < end` never holds. The opening-drive proposer never fires and nothing is logged. That is the exact silent failure RELATIONS exists to refuse.",
+   "evidence": "Ran the same composition build() uses: cfg=load_config(env); acc,comp=validate_overlay(rows,cfg); apply_overlay(cfg,acc,env=env). env START=50 with rows start=20,end=40 gave complaints [] and effective 50.0/40.0. env END=25 with rows start=40,end=360 gave [] and 40.0/25.0. With TBOT_PROFILE=prod, rows start=30,end=40 gave [] and 30.0/28.0 (log: 'opening_drive_end_min=40.0 is looser than the 28.0 ceiling; using 28.0').",
+   "severity": "OPERATIONAL",
+   "triage_note": "All three runs reproduced this. It blocks entries only. There is no wrong order or missed exit, so it is not MONEY. The verification-gap lens also showed that no RELATIONS test goes through apply_overlay with an env or a prod profile."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/storage/postgres.py:132 REFRESH_OVERLAP=2, :821 `since = at - REFRESH_OVERLAP`, :190 fill refresh=False (DO NOTHING at :684-685), :181 option_contract",
+   "trigger_condition": "A local row is updated in place after the tail has copied it, and SQLite keeps its rowid. option_contract.last_seen is upserted on every re-trade (trades.py:128-132), and fill's limit_price/limit_residual and touch_* columns are UPDATEd later (trades.py:733, :966). An option_contract row more than 2 rowids behind the cursor is never re-read, and a fill is never re-sent at all because fill is mirrored with DO NOTHING.",
+   "guard_snippet": "Add `updated_seq INTEGER` bumped by AFTER INSERT/UPDATE triggers on each mirrored table, tail `WHERE updated_seq > ?`, and mark fill refresh=True (DO UPDATE)",
+   "potential_consequence": "The Postgres copy of the trade record permanently disagrees with the ledger. Fills keep NULL touch and limit residuals, and contracts keep a stale last_seen. That contradicts the module's claim that 'the two stores cannot disagree', and a restore from the mirror returns the degraded record.",
+   "evidence": "FakePg probe with 10 contracts, mirrored, then contract 1 re-traded and 3 more mirror_local runs. Local last_seen was ...01:58:38.689864, and the mirror only ever received ...01:58:38.678414. LIVE read-only check: mirror_cursor has fill=49 updated 2026-09-22T18:44:30Z, but fills 45-49 have touch_lookup_at=2026-09-22T18:49:46Z with touch_price 0.79-1.03, written 5 minutes after the tail copied them with DO NOTHING. mirror_cursor option_contract=99 updated 16:43:34Z, while contracts 70/61/59 have last_seen 17:52/17:29/17:28Z and sit below 99-2.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced with a probe and confirmed against the live ledger and cursor, both read-only. I could not read Postgres itself, so the mirror-side values are inferred from the mechanism: a DO NOTHING tail cannot rewrite a row it has already sent. The trading loop never reads Postgres."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/postgres.py:716 (backlog.pop) with :717-726 (continue on waiting-parent / key None without _measure_backlog)",
+   "trigger_condition": "A table is unkeyed in Postgres, the schema probe fails, or the table is waiting on a parent. Its backlog entry is popped and never re-measured, and the table is absent from 'behind'.",
+   "guard_snippet": "Call self._measure_backlog(conn, spec) before each `continue` at :723 and :726, and set self.stalled[spec.table]='schema probe failed' when _key_for returns None because columns/unique is None",
+   "potential_consequence": "status() reports behind_rows 0 for a table that copies nothing, so a dead mirror reads as caught up. That is the 'unknown becomes zero' form of the failure this module was written to end.",
+   "evidence": "LIVE: GET /api/resilience shows mirror.unkeyed={'gex_levels':'no unique index on snapshot_key'}, a 'behind' with no gex_levels key, and behind_rows 0. mirror_cursor has no gex_levels row, and the local gex_levels holds 6,811 rows (max rowid 6811), none of them mirrored. Probe on FakePg with rejection stripped of its unique index gave behind_rows 0 and no 'rejection' in behind, while 5 local rows went uncopied.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed live: 6,811 gex_levels rows are unmirrored while the headline backlog number reads 0. 'unkeyed' does name the table, so the loss is not completely silent, but the number the docstring calls 'the number that matters' is wrong."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/postgres.py:536 (`self._schema_sql = sql`, a single slot) with src/tbot/storage/config_table.py:626-627 (ensure -> apply_schema(DDL)) and src/tbot/app.py:3669-3674 (apply_schema only inside `if mirror.connect()`)",
+   "trigger_condition": "Case 1: at boot, apply_schema(full) runs and then settings.seed -> ensure -> apply_schema(bot_config DDL) overwrites the remembered script. Case 2: Supabase is unreachable at boot, so apply_schema is never called and _schema_sql stays None.",
+   "guard_snippet": "self._schema_sqls: dict[str,str]; apply_schema stores self._schema_sqls[hashlib.sha1(sql.encode()).hexdigest()] = sql and _ensure_schema re-applies all of them; in build() call mirror.apply_schema(full_schema) unconditionally (it remembers before connect)",
+   "potential_consequence": "After a reconnect only the bot_config DDL is re-applied, and after a boot-time outage nothing is. Ledger tables and migrated columns are never created or added for the life of the process. That breaks apply_schema's own docstring promise. The effect is limited to the mirror.",
+   "evidence": "Probe: after apply_schema(full) and then ConfigTable(mirror=m).ensure({}), 'bot_config' in m._schema_sql was True and 'option_contract' in m._schema_sql was False. Then reconnecting to a drifted FakePg and running mirror_local issued 1 CREATE and no ADD COLUMN. I read app.py:3669-3674: the apply_schema call is nested under `if mirror.enabled and mirror.connect()`.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The live Supabase already has its tables (dropped_columns {} live), so the harm is on the next migration or on a fresh Supabase. The mirror only, not trading."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/postgres.py:1013-1020 (drain)",
+   "trigger_condition": "A queued row that Postgres always refuses sits at the head of the pending queue: a row from an older build, or a missing table or column.",
+   "guard_snippet": "except Exception as exc: self._note_error(f'drain {table}: {exc}'); if getattr(self._conn,'closed',False): self.close(); break; else: move the row to a dead_letter table, count it in self.rejected, and continue",
+   "potential_consequence": "Every row behind it is blocked for good. Each cycle close() tears the connection down, so the next cycle re-dials and re-runs the schema script and both probes. failed_connects stays 0, so the breaker never engages, and last_error stays None, so the panel shows no fault.",
+   "evidence": "Probe with a stub psycopg.connect returning FakePg, one refused queued row ahead of a valid bot_config row, and 5 cycles of mirror_local+drain: 5 dials, pending 2, 0 bot_config rows written, failed_connects 0, last_error None.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. Only config_table.seed writes to the queue now (grep for mirror.write), so the trigger needs a bot_config row that Postgres refuses. That is plausible but rare."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/postgres.py:890 (`if refused * 2 >= len(batch)`)",
+   "trigger_condition": "In an append-only table (fill, order_events, decision, rejection), one row that Postgres refuses makes up at least half of a batch of 1 or 2 rows, which is the steady state for fills.",
+   "guard_snippet": "if refused == len(batch) and len(batch) > 1 or (refused > 1 and refused * 2 >= len(batch)): stall; else step over (count in self.rejected)",
+   "potential_consequence": "One refused fill marks the fill table stalled and the cursor does not advance. Later fills are inserted by the per-row pass but re-sent every cycle, and the stall clears only once 2 more fills queue behind the poison row. The poison row is not counted in 'rejected' meanwhile. This is the 'one bad row blocks the table' behaviour the docstring says was fixed.",
+   "evidence": "FakePg probe with the lone fill refused. After 1 fill: stalled True, rejected 0, cursor None. After 2 fills: still stalled, cursor None, 1 PG fill. After 3 fills: stalled False, rejected 1, cursor 3.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced exactly. Refresh tables are not affected because the 2-row overlap pads the batch to 3 or more."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/postgres.py:181, :190-193 (mirror keyed on local AUTOINCREMENT surrogates contract_id/fill_id/decision_id/rejection_id)",
+   "trigger_condition": "~/.trading-bot is lost, which is the disaster the mirror exists for. A fresh ledger restarts the ids at 1, and mirror_queue.db, which holds the cursors, is lost with it.",
+   "guard_snippet": "Key the mirror on natural keys (option_contract.occ_symbol, fill/order_events.idempotency_key or (order_id, fill seq)), and refuse to tail when PG holds a different natural key under the same surrogate id",
+   "potential_consequence": "The new contract_id 1 overwrites PG's old contract 1 through DO UPDATE, so old fills point at the wrong contract. New fills whose fill_id collides are silently dropped by DO NOTHING while 'copied' counts them. The one surviving copy is corrupted.",
+   "evidence": "Probe with two ledgers against one FakePg: option_contract upserts sent were [(1,'TSLA261016C00400000'), (1,'TSLA261120P00300000')] under ON CONFLICT(contract_id) DO UPDATE, fill rows sent were [(1,'ord-0'), (1,'ord-5')] under DO NOTHING, and copied was 3. FakePg does not apply upsert semantics, so the overwrite and the drop follow from standard Postgres ON CONFLICT behaviour.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The mechanism is confirmed. The consequence depends on the operator restarting on a fresh ledger without restoring first, which is plausible after a disk loss."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/storage/history.py:131-132, :145",
+   "trigger_condition": "Chain quotes whose open interest was not published (Nasdaq '--', about 25% of rows) have open_interest=0.0 and open_interest_known=False.",
+   "guard_snippet": "call_oi = sum(q.open_interest for q in snap.quotes if q.right == 'C' and q.open_interest_known); put_oi likewise; ratio = None if not any known on either side else put_oi/call_oi",
+   "potential_consequence": "chain_summary.put_call_oi_ratio, which the mirror also copies, is computed from substituted zeros that look identical to measured ones. A side where all OI is unpublished is stored as 0.0 rather than None.",
+   "evidence": "Read history.py:131-132: neither sum filters on open_interest_known. chain.py:1122 sets open_interest_known=_known(row,'open_interest'), and gex.py and option_book honour the flag. Two lenses independently ran _chain_summary_row with every put's OI unknown and got 0.0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. The ratio's only readers are history and the frozen-book diagnostic (db.py:243). It is not on the decision path."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/config_table.py:62-76 (NOT_YET_READ lacks commission_per_contract, databento_budget_usd) and :585-604 (no BOUNDS entry); reader src/tbot/broker/fees.py:211-212",
+   "trigger_condition": "A settings row sets commission_per_contract or databento_budget_usd.",
+   "guard_snippet": "In build() after apply_overlay: fees.set_commission_per_contract(config['commission_per_contract']); add BOUNDS['commission_per_contract']=(0.0, 5.0); or put both keys in NOT_YET_READ until wired",
+   "potential_consequence": "The row is accepted and logged as 'the table wins', but the fee schedule still charges 0.0, and the databento CLI ignores the budget row. Simulated P&L and the cost gate stay flattering. A negative or NaN row is also accepted.",
+   "evidence": "Ran apply_overlay(cfg, {'commission_per_contract':0.65}): merged 0.65, then fees.commission_per_contract() returned 0.0. fees.py:212 lazily calls load_config() with no overlay, and grep found no set_commission_per_contract caller in app or engine. validate_overlay accepted -1.0 and nan with []. databento_cli.py:52/60 reads load_config().",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The key accepts rows but is inert. It needs an operator row to matter."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:3657 load_config(env) before :3666 load_dotenv(); src/tbot/storage/config_sync.py:146 env_set_keys(env) reads os.environ after the merge when env is None (app.py:4846 build())",
+   "trigger_condition": "A TBOT_* key that is present only in .env, not in the launchd or host environment, also has a settings row.",
+   "guard_snippet": "host_env = dict(os.environ) at the top of build(); config = load_config(host_env if env is None else env); ... apply_overlay(config, overlay, env=host_env if env is None else env)",
+   "potential_consequence": "The key counts as pinned but its .env value was never loaded, so both the row and the .env value are dropped and the built-in default stands. The WARNING prints the default as 'the environment sets it explicitly on this host (1000.0)'.",
+   "evidence": "Probe: TBOT_CAPITAL unset at load_config(None), then set to 2000 in os.environ (the effect load_dotenv has), with a row capital=1500. apply_overlay(env=None) gave effective 1000.0 and logged \"settings row for 'capital' ignored: the environment sets it explicitly on this host (1000.0)\". app.py's own docstrings say the operator's .env contains TBOT_* variables.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. Whether a config key in ENV_OVERRIDES is set only in .env on the live host is unverified: I did not read .env."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/config_table.py:679-699 (seed) called from src/tbot/app.py:3674 with the env-overlaid config",
+   "trigger_condition": "A host has a TBOT_* override set when a key's row is first seeded.",
+   "guard_snippet": "settings.seed({k: DEFAULTS[k] for k in DEFAULTS}, now=...) or skip keys in env_set_keys(env) when seeding",
+   "potential_consequence": "A host-only env value becomes a durable shared row. Once the env var is removed, or on another host sharing the table, that value outranks the default. This is the same shape as the 25-vs-10 llm_timeout drift the module documents.",
+   "evidence": "Probe: ConfigTable(mirror=stub).seed(load_config({'TBOT_MAX_COST_PER_CONTRACT':'500'})) wrote max_cost_per_contract=500.0, and DEFAULTS is 250.0. seed's docstring says 'Write the built-in defaults'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The effect is delayed and needs a later env removal or a second host."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/postgres.py:832-846 (_copy_table drops missing columns, then _set_cursor) with :684-685 (DO NOTHING for append-only)",
+   "trigger_condition": "The Postgres table lacks a column when rows are copied, for example after a boot-time outage that skipped the ALTERs (see the schema-slot finding).",
+   "guard_snippet": "if missing and not spec.refresh: return _SKIP (hold the cursor until the column exists), or send DO UPDATE for append-only tables once columns are added",
+   "potential_consequence": "The rows copied in the meantime keep NULL in that column permanently, even after the column is added, because DO NOTHING never rewrites them.",
+   "evidence": "Read _copy_table: payload is filtered to `allowed`, then _set_cursor(highest) runs regardless of `missing`. _insert_many uses DO NOTHING when spec.refresh is False (fill, order_events, decision, rejection).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading only; I did not probe it. It is reported in dropped_columns while it happens, but the permanence is not reported. Live dropped_columns is {} today."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/postgres.py:821 with :744-750 (copied / last_write_at count overlap re-sends)",
+   "trigger_condition": "The ledger is idle. Every refresh table re-reads its last 2 rows each cycle.",
+   "guard_snippet": "count rows with _rowid > at as new; only bump copied/last_write_at when new > 0",
+   "potential_consequence": "'copied', last_write_at and the 'mirrored N local rows' INFO line keep advancing when nothing new was written, so a mirror whose trade tables have stalled still looks like it is writing.",
+   "evidence": "FakePg probe: 3 idle mirror_local calls returned [2,2,2], copied rose by 6, and last_write_at was set.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. This is a visibility defect only. 'stalled' still names stuck tables."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/postgres.py:374 and :980 (dropped held in memory only)",
+   "trigger_condition": "Rows are dropped at the 50,000-row queue cap and then the process restarts.",
+   "guard_snippet": "persist the running total in mirror_queue.db (mirror_meta.dropped) in the same transaction as the DELETE; status() reads it",
+   "potential_consequence": "status().dropped resets to 0 on restart, so the loss the docstring says is 'never silently absorbed' is absorbed after all.",
+   "evidence": "Read :374 `dropped: int = 0` and :980 `self.dropped += excess`. Nothing persists it.",
+   "severity": "COSMETIC",
+   "triage_note": "Real, but in practice close to unreachable. The only enqueuer is config_table.seed on a failed write, about 50 rows per boot, so the 50,000 cap is unlikely ever to be hit."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "tests/test_the_observability_tables_had_no_writer.py:344-356 (test_the_health_write_is_all_or_nothing) guarding src/tbot/storage/health_log.py:171-187",
+   "trigger_condition": "BEGIN IMMEDIATE/COMMIT is removed from record_source_health. The connection is in autocommit mode.",
+   "guard_snippet": "Make the second insert fail (drop source_health_event, or wrap conn to raise on '_EVENT_SQL'), then assert record_source_health(...) == [] and _rows(db,'source_health') == []",
+   "potential_consequence": "A source_health row can be committed with no matching event. The next cycle then sees the new status and never writes the transition, so the outage becomes unreviewable, and no test would fail.",
+   "evidence": "Mutation, run by me: replaced both conn.execute('BEGIN IMMEDIATE') and conn.execute('COMMIT') with `pass`. tests/test_the_observability_tables_had_no_writer.py still passed, 29/29. It is the only test file that references health_log or record_source_health. Restored with git checkout.",
+   "severity": "COSMETIC",
+   "triage_note": "Decorative test. The production code is correct today, so there is no runtime defect."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/storage/config_table.py:205 (min_open_interest floor 1), :411 (signal_grading_horizon_min floor 1.0), :428 (option_book_min_abs_delta floor 0.01)",
+   "trigger_condition": "Any of the three floors is lowered to 0.",
+   "guard_snippet": "for key, bad in [('min_open_interest',0), ('signal_grading_horizon_min',0.0), ('option_book_min_abs_delta',0.0)]: acc, comp = validate_overlay({key: bad}, DEFAULTS); assert acc == {} and any(key in c for c in comp)",
+   "potential_consequence": "If the floors regress, a row min_open_interest=0 would make R3 pass contracts whose unknown OI was substituted with 0.0, and the full suite would stay green.",
+   "evidence": "Mutation, run by me: changed all three floors to 0/0.0/0.0 and ran the full tests/ suite with -p no:randomly. No progress line contained F or E. Restored with git checkout; the worktree is clean.",
+   "severity": "COSMETIC",
+   "triage_note": "Missing regression test. The bounds are correct today."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/config_table.py:585-590 (int-default keys accept float)",
+   "trigger_condition": "A row sets max_concurrent_positions (or another int-default key) to a non-integer float such as 2.5.",
+   "guard_snippet": "if type(defaults[key]) is int and not (isinstance(value,int) or (isinstance(value,float) and value.is_integer())): refuse; else store int(value)",
+   "potential_consequence": "Live R15 (`open_positions >= 2.5`) allows 3 positions, while intraday_exit_replay truncates to 2, so the replay no longer measures the live rule. It also contradicts the module docstring's promise that 'a value whose type does not match the default is refused'.",
+   "evidence": "Ran validate_overlay({'max_concurrent_positions': 2.5}, cfg), which returned ({'max_concurrent_positions': 2.5}, []). Read rules.py:629-630.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. It needs an operator row, and the value stays inside BOUNDS (1, 20)."
+  }
+ ],
+ "dropped": [
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/storage/config_table.py:732-733 (last-known-good cache rewritten only when accepted is non-empty)",
+   "trigger_condition": "Postgres returns an empty bot_config table, or only refused rows, so the old cache survives.",
+   "why_dropped": "The mechanism is real (my probe: load returned {} and the cache kept {llm_timeout_s:25}), but it cannot happen on the path that feeds the bot. The only trading-path caller of load() is app.py:3692, and settings.seed() runs just before it inside the same `if mirror.connect()` branch (app.py:3674), re-inserting every default key with ON CONFLICT DO NOTHING. Every seeded default passes validate_overlay, so `accepted` is never empty when Postgres is reachable. The other caller, the config_sync CLI, does not feed the running bot. An empty accepted set with a reachable Postgres would need seed to fail while the read that follows succeeds."
+  }
+ ]
+}

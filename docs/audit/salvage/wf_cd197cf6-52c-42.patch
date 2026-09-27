@@ -1,0 +1,316 @@
+# worktree wf_cd197cf6-52c-42  branch worktree-wf_cd197cf6-52c-42  base f3235ba5840156c5789c9ab6c414fbdb4b4e8d7a
+diff --git a/src/tbot/market_calendar.py b/src/tbot/market_calendar.py
+index 4370ee4..fbf5ce9 100644
+--- a/src/tbot/market_calendar.py
++++ b/src/tbot/market_calendar.py
+@@ -242,28 +242,63 @@ def seconds_since_last_close(
+     """
+     if now.tzinfo is None:
+         raise ValueError("timestamp must be timezone-aware")
+-    local = now.astimezone(ET)
+-    today = _session_bounds(local.date())
+-    if today is not None and today[0] <= local <= today[1]:
++    in_session, close = _close_behind(now, lookback_days=lookback_days)
++    if in_session:
+         # A measured zero, not an absence: the market is open, so the calendar
+         # says nothing about this quote being old, and that IS the answer.
+         return 0.0
++    if close is None:
++        # The calendar could not reach a close inside the lookback. Unknown,
++        # and the only value in this function's range that means unknown.
++        return None
++    return _seconds_after(close, now)
++
++
++def _close_behind(
++        at: dt.datetime,
++        *, lookback_days: int = _MAX_CLOSED_LOOKBACK_DAYS,
++) -> tuple[bool, dt.datetime | None]:
++    """``(in_session, close)`` for the aware instant ``at``.
++
++    ``(True, None)`` inside a regular session; ``(False, close)`` when the
++    market is shut, ``close`` being the instant it last closed; ``(False,
++    None)`` when no close lies inside the lookback -- unknown.
++
++    The close itself, not the seconds since it, because
++    :func:`age_at_least_s` needs the *instant*: it asks which close lies behind
++    the moment a book was struck and measures from that close to ``now``. Two
++    instants in one closure get the same close, and one subtraction on the same
++    operands is the same float -- which a sum of two differently rounded floats
++    is not. See
++    ``test_a_floor_equal_only_to_one_ulp_hands_the_tie_to_list_position``.
++    """
++    local = at.astimezone(ET)
++    today = _session_bounds(local.date())
++    if today is not None and today[0] <= local <= today[1]:
++        return True, None
+     probe = local
+     for _ in range(max(1, int(lookback_days))):
+         bounds = _session_bounds(probe.date())
+         if bounds is not None and bounds[1] <= local:
+-            # Instants, not wall clocks. Both operands carry the same ET
+-            # ZoneInfo, and Python subtracts two such values on their naive
+-            # wall clocks: across a DST weekend that was 3,600s wrong -- 158,400
+-            # for a real 162,000 on 2026-11-01. Converting through UTC is the
+-            # only subtraction that counts the hour DST adds or removes. See
+-            # test_wall_clock_subtraction_across_a_dst_weekend_is_an_hour_wrong.
+-            return (local.astimezone(dt.UTC)
+-                    - bounds[1].astimezone(dt.UTC)).total_seconds()
++            return False, bounds[1]
+         probe -= dt.timedelta(days=1)
+-    # The calendar could not reach a close inside the lookback. Unknown, and
+-    # the only value in this function's range that means unknown.
+-    return None
++    return False, None
++
++
++def _seconds_after(close: dt.datetime, now: dt.datetime) -> float:
++    """Real seconds from ``close`` to ``now``. The one subtraction, in one place.
++
++    Instants, not wall clocks. The close carries the ET ZoneInfo, and Python
++    subtracts two values sharing one tzinfo on their naive wall clocks: across
++    a DST weekend that was 3,600s wrong -- 158,400 for a real 162,000 on
++    2026-11-01. Converting both through UTC is the only subtraction that counts
++    the hour DST adds or removes. See
++    ``test_wall_clock_subtraction_across_a_dst_weekend_is_an_hour_wrong``.
++
++    ``timedelta`` arithmetic is integer microseconds, so for a given pair of
++    instants the result does not depend on the zone either one arrived in.
++    """
++    return (now.astimezone(dt.UTC) - close.astimezone(dt.UTC)).total_seconds()
+ 
+ 
+ def market_seconds_between(start: dt.datetime, end: dt.datetime,
+@@ -374,7 +409,12 @@ def age_at_least_s(claimed_age_s: float | None, now: dt.datetime,
+     it was read.** The claim says the book is ``claimed`` seconds old, so it
+     was struck at ``now - claimed``; if the market was shut at that instant,
+     nothing in the book can be younger than the close before it. So the floor
+-    is ``claimed + seconds_since_last_close(now - claimed)``.
++    is the time from *that* close to ``now`` -- ``claimed +
++    seconds_since_last_close(now - claimed)`` in exact arithmetic, and computed
++    as the one subtraction ``now - close`` because the sum is not exact: it
++    differs from ``since(now)`` by an ulp that depends on the claim, which
++    broke the exact age tie the router's fallback resolves by depth. See
++    ``test_a_floor_equal_only_to_one_ulp_hands_the_tie_to_list_position``.
+ 
+     It used to be judged at ``now`` alone, and ``now`` in session is a measured
+     ``0.0``. From 09:30 to 09:45 ET a 900s claim was therefore struck before
+@@ -389,9 +429,10 @@ def age_at_least_s(claimed_age_s: float | None, now: dt.datetime,
+     inside the 1,200s ceiling under the old floor and outside it now.
+ 
+     Where it changes nothing, by construction: a book struck inside a session
+-    reads ``claimed + 0.0`` -- every in-session cycle from 09:45 on, exactly as
+-    before -- and when ``now`` and the stamp sit in the same closure the sum is
+-    the old ``since(now)`` term. It rises above the old answer only when the
++    reads ``claimed`` -- every in-session cycle from 09:45 on, exactly as
++    before -- and when ``now`` and the stamp sit in the same closure the answer
++    is the old ``since(now)`` term, bit for bit, so every source floored there
++    still ties exactly. It rises above the old answer only when the
+     stamp lands in an *earlier* closure than ``now``: the first fifteen
+     minutes, or a claim reaching back past a whole session.
+ 
+@@ -420,20 +461,29 @@ def age_at_least_s(claimed_age_s: float | None, now: dt.datetime,
+         # too and `if not since` would silently merge the two again.
+         return claimed
+     floor = max(claimed, float(since))
+-    if not claimed > 0:
+-        # Zero, negative or NaN: no instant before `now` to judge.
+-        return floor
+     try:
+-        struck = seconds_since_last_close(now - dt.timedelta(seconds=claimed))
++        in_session, close = _close_behind(now - dt.timedelta(seconds=claimed))
+     except Exception:
+-        # `timedelta(seconds=inf)` and a stamp before year 1 both raise here.
+-        # The floor from `now` stands; nothing is invented past it.
++        # `timedelta(seconds=inf)`, `timedelta(seconds=nan)` and a stamp before
++        # year 1 all raise here. The floor from `now` stands; nothing is
++        # invented past it.
+         return floor
+-    if struck is None:
+-        # The calendar could not reach a close behind the stamp. Unknown, so
+-        # no addition -- the floor already earned is kept.
++    if in_session or close is None:
++        # Struck inside a session: the claim is the age, and `floor` already
++        # holds it. Or no close could be reached behind the stamp: unknown, so
++        # nothing is added -- the floor already earned is kept.
+         return floor
+-    return max(floor, claimed + float(struck))
++    # From the close behind the stamp to `now`, in ONE subtraction. Not
++    # `claimed + since(stamp)`: that sum equals `since(now)` only to within an
++    # ulp, the error depends on the claim, and the router's
++    # `(age, -tradeable, -quality)` fallback then chose between a 900.0 claim
++    # and a 1417.3712 claim on noise -- the thin, first-listed book in 384 of
++    # 1,000 instants stepped 1 ms from 22:21:00 ET (the W4-11 review's
++    # measurement; 0 of 1,000 before the sum). When stamp and `now` share
++    # a closure, `close` is the instant `since` measured from, so this is
++    # bit-identical to it and the tie stays exact. The outer `max` holds for a
++    # negative claim, whose stamp lies after `now`.
++    return max(floor, _seconds_after(close, now))
+ 
+ 
+ def regular_session_seconds(
+diff --git a/tests/test_a_book_struck_before_the_bell_is_not_fifteen_minutes_old_at_the_open.py b/tests/test_a_book_struck_before_the_bell_is_not_fifteen_minutes_old_at_the_open.py
+index b18c593..649b943 100644
+--- a/tests/test_a_book_struck_before_the_bell_is_not_fifteen_minutes_old_at_the_open.py
++++ b/tests/test_a_book_struck_before_the_bell_is_not_fifteen_minutes_old_at_the_open.py
+@@ -24,10 +24,12 @@ THE MISTAKE
+     pricing clock about the same book.
+ 
+     The fix judges the floor at the instant the claim itself says the book was
+-    struck: ``claimed + seconds_since_last_close(now - claimed)``. In session
+-    after 09:45 that is ``claimed + 0.0``, exactly as before; out of session it
+-    equals the old ``max`` term. It only moves where the claimed stamp falls
+-    in closed time and "now" does not.
++    struck: the time from the close behind ``now - claimed`` to ``now``. In
++    session after 09:45 that is ``claimed``, exactly as before; out of session
++    it is the old ``max`` term bit for bit (a first draft wrote it as a sum and
++    was an ulp out -- see
++    ``test_a_floor_equal_only_to_one_ulp_hands_the_tie_to_list_position``). It
++    only moves where the claimed stamp falls in closed time and "now" does not.
+ 
+ THE SECOND HALF OF THE FINDING
+     The docstring named three callers "that must read the same number or they
+@@ -145,6 +147,11 @@ def test_a_short_claim_just_after_the_bell_is_judged_the_same_way():
+ 
+ 
+ def test_a_measured_age_is_never_floored_even_before_the_bell_is_behind_it():
++    """A venue stamp is the thing itself. Before the struck-at term existed
++    this held at 09:35 with or without the ``measured`` short-circuit, because
++    ``since(now)`` is 0.0 in session; now it is the short-circuit alone that
++    keeps a measured 900s book from being re-aged to Monday's close. Proven by
++    mutation: deleting ``if measured: return claimed`` fails this test."""
+     assert age_at_least_s(900.0, _et(2026, 9, 22, 9, 35), measured=True) == 900.0
+ 
+ 
+@@ -160,17 +167,30 @@ def test_out_of_session_answers_are_unchanged():
+     assert age_at_least_s(20 * 3600.0, now) >= 20 * 3600.0
+ 
+ 
+-@pytest.mark.parametrize("claim", [math.inf, math.nan, 1e15, -5.0, 0.0])
++@pytest.mark.parametrize("claim", [math.inf, math.nan, 1e15])
+ def test_the_floor_never_raises_on_a_nonsense_claim(claim):
+-    """Never raises: ``now - timedelta(seconds=inf)`` would, and the router
+-    and the page both read this inside a cycle."""
++    """Never raises: ``timedelta(seconds=...)`` raises on each of these, and
++    the router and the page both read this inside a cycle. Each one fails with
++    the ``try`` around the struck-at term removed.
++
++    -5.0 and 0.0 used to be listed here and raised nothing either way, so they
++    proved nothing about the ``try``. What a zero or negative claim can
++    actually get wrong is the value, not an exception -- see
++    ``test_a_future_stamp_never_lowers_the_floor``.
++    """
+     got = age_at_least_s(claim, _et(2026, 9, 22, 9, 35))
+     assert got is not None
+-    if claim == math.inf:
+-        assert got == math.inf
++    if math.isnan(claim):
++        assert math.isnan(got)          # unknown in, unknown out: not a zero
++    else:
++        assert got == claim
+ 
+ 
+ def test_a_naive_now_still_returns_the_claim_rather_than_raising():
++    """A naive ``now`` is an error, never a default-to-UTC. Proven by
++    mutation both ways: letting the ValueError escape fails this test, and so
++    does "helpfully" reading 09:35 naive as 09:35 UTC (05:35 ET, closed), which
++    would floor the book to Monday's close on a guessed zone."""
+     assert age_at_least_s(900.0, dt.datetime(2026, 9, 22, 9, 35)) == 900.0
+ 
+ 
+diff --git a/tests/test_the_ceiling_and_the_gate_read_one_age.py b/tests/test_the_ceiling_and_the_gate_read_one_age.py
+index d2444fb..b3465f8 100644
+--- a/tests/test_the_ceiling_and_the_gate_read_one_age.py
++++ b/tests/test_the_ceiling_and_the_gate_read_one_age.py
+@@ -184,16 +184,31 @@ def test_a_tie_on_the_floored_age_is_broken_by_quality_not_by_list_position():
+     position in a list" -- the rule the whole module exists for, which a bare
+     ``age < best_age`` comparison would have quietly reintroduced the moment the
+     floor made every age equal. The thin source is listed FIRST on purpose.
++
++    The two sources claim DIFFERENT, non-integer ages, as the live ones do
++    (nasdaq_chain stamps 900; Cboe claims ingest-minus-header plus 900, e.g.
++    1417.37). This test used to give both exactly 900.0, and so could not see a
++    floor that tied only to within an ulp: the W4-11 struck-at sum did that,
++    and the thin book won 384 of 1,000 instants stepped 1 ms from 22:21:00 ET
++    while this test stayed green. Swept for the same reason -- noise can land
++    on the lucky side at any one instant. See
++    ``test_a_floor_equal_only_to_one_ulp_hands_the_tie_to_list_position``.
+     """
+     thin = lambda now: _snap("thin", now, age_s=900.0, n=3)        # noqa: E731
+-    deep = lambda now: _snap("deep", now, age_s=900.0, n=60)       # noqa: E731
++    deep = lambda now: _snap("deep", now, age_s=1417.3712, n=60)   # noqa: E731
+     router = ChainRouter(fetchers=[("thin", thin), ("deep", deep)],
+                          max_age_s=1200.0, min_tradeable=1,
+                          count_tradeable=lambda s: len(s.quotes))
+-    sel = router.fetch(AFTER_HOURS)
+-    assert sel.beyond_ceiling
+-    assert sel.chosen == "deep", (
+-        "the first source in the list won a tie the calendar created")
++    lost = []
++    for ms in range(300):
++        now = AFTER_HOURS + dt.timedelta(milliseconds=ms)
++        sel = router.fetch(now)
++        assert sel.beyond_ceiling
++        if sel.chosen != "deep":
++            lost.append(now.isoformat())
++    assert not lost, (
++        f"the first source in the list won a tie the calendar created, at "
++        f"{len(lost)} of 300 instants; first: {lost[:3]}")
+ 
+ 
+ def test_a_genuinely_fresher_source_still_wins_the_fallback_outright():
+diff --git a/tests/test_wall_clock_subtraction_across_a_dst_weekend_is_an_hour_wrong.py b/tests/test_wall_clock_subtraction_across_a_dst_weekend_is_an_hour_wrong.py
+index c2696ee..3cec3e7 100644
+--- a/tests/test_wall_clock_subtraction_across_a_dst_weekend_is_an_hour_wrong.py
++++ b/tests/test_wall_clock_subtraction_across_a_dst_weekend_is_an_hour_wrong.py
+@@ -66,17 +66,29 @@ def test_the_closure_across_spring_forward_is_measured_in_real_seconds():
+         f"{got:,.0f}s -- an hour that never happened, counted")
+ 
+ 
+-def test_the_answer_does_not_depend_on_which_zone_the_caller_passed():
+-    """The same instant, handed over in UTC and in Eastern, is one answer.
++def test_every_zone_the_caller_may_pass_gets_the_real_seconds():
++    """The same instant in any zone is the real closure, not merely one answer.
+ 
+     ``age_at_least_s`` is called with ``datetime.now(UTC)`` by the router and
+-    the page, and a script may pass Eastern. Before the fix both were converted
+-    to Eastern first, so they agreed with each other and were both wrong; this
+-    pins that the fix did not make the result depend on the caller's zone.
++    the page, and a script may pass Eastern. An earlier version of this test
++    only asserted that UTC and Eastern *agreed* -- and under the wall-clock
++    defect they did, because both were converted to Eastern first and were then
++    both an hour wrong. It passed with the defect in. So each zone is now held
++    to the UTC-instant truth, on both DST Sundays, which fails with the
++    wall-clock subtraction reinstated and also fails a fix that answered
++    correctly only for the zone it happened to be tested in.
+     """
+-    for now in (SUNDAY_AFTER_FALL_BACK, SUNDAY_AFTER_SPRING_FORWARD):
+-        assert (seconds_since_last_close(now)
+-                == seconds_since_last_close(now.astimezone(ET)))
++    zones = (UTC, ET, dt.timezone(dt.timedelta(hours=9)),
++             dt.timezone(dt.timedelta(hours=-7)))
++    for now, close in ((SUNDAY_AFTER_FALL_BACK, FRI_CLOSE_BEFORE_FALL_BACK),
++                       (SUNDAY_AFTER_SPRING_FORWARD,
++                        FRI_CLOSE_BEFORE_SPRING_FORWARD)):
++        true = (now - close).total_seconds()
++        for zone in zones:
++            got = seconds_since_last_close(now.astimezone(zone))
++            assert got == true, (
++                f"{now.astimezone(zone).isoformat()}: {got:,.0f}s, the real "
++                f"closure is {true:,.0f}s")
+ 
+ 
+ def test_an_ordinary_weekend_is_unchanged_by_the_fix():
+@@ -86,6 +98,12 @@ def test_an_ordinary_weekend_is_unchanged_by_the_fix():
+     and wall-clock and instant subtraction agree on it. The fix must return
+     exactly what the old code did here, or it has moved something it had no
+     business moving.
++
++    A requirement-zero guard, so it passes with the DST defect in by design.
++    What it catches is an over-broad fix, and that is mutation-proven: reading
++    the calendar's ET close as a UTC wall clock (``close.replace(tzinfo=UTC)``,
++    the commonest way "subtract in UTC" goes wrong) puts this four hours out,
++    and dropping the in-session branch turns the 11:00 zero into a closure.
+     """
+     now = dt.datetime(2026, 9, 20, 13, 0, tzinfo=ET)
+     assert seconds_since_last_close(now) == 45 * 3600.0

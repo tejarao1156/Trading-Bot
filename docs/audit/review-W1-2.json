@@ -1,0 +1,14 @@
+{
+ "blocking_or_major": [
+  {
+   "severity": "MAJOR",
+   "claim": "Findings 26/33: the new watchdog escalation cannot tell a slow cycle that is still making progress from a hung one. Measured against today's live log, it would have killed a process that was about to recover by itself.",
+   "evidence": "src/tbot/app.py _watch: once a restart has been asked, it calls _exit_hung -> os._exit(75) on the first 30s check where `now - turned[1] > wd.timeout_s` (300s at the default), i.e. about 330s after the ask with no beat and no loop iteration. logs/tbot.err.log, 2026-09-23: '02:56:36 ET ERROR loop stalled for 303s; forcing a restart', then '03:02:11 ET WARNING loop restart requested; handing back to the supervisor'. That is 335s after the ask. In between, the cycle logged HTTP progress (globenewswire 02:57:00, bing 02:57:31, stocktwits 02:58:03 ... benzinga 02:59:41, 'mirrored 6 local rows' 03:01:27). I paired every stall with its outcome across the whole log. Of 9 measurable episodes, 1 exceeded 300s after the ask (the others took 15, 55, 84, 89, 111, 131, 141 and 230s). The 6 older episodes were real multi-hour hangs ended only by a process restart (for example 01:22:08 to 13:42:45), which the escalation would correctly shorten. So the mechanism is worth having, but its threshold sits about 5s from a live false positive. The plist runs the service as ProcessType Background, where slow night cycles recur. No test covers a cycle that is slow but still progressing: the two tests in the other direction cover only 'keeps beating' and 'cycles raise'.",
+   "failure_scenario": "A cycle throttled overnight (or a slow chain/news stage) runs about 640s from its last beat. The watchdog asks for a restart at about 303s idle. The cycle is still working through requests, and the watch thread calls os._exit(75) about 330s after the ask, just before the cycle would have returned. launchd relaunches after ThrottleInterval 30, and boot replays the ledger and reconciles. During the session the same exit can land between broker.submit and record_order, which leaves the order to post-restart reconcile. This is not a money finding: no wrong order was traced, and the harm is an unnecessary kill and relaunch of a live process. Suggested fix: escalate only after a longer bound (for example 2-3x the timeout after the ask), or feed _watch a finer-grained progress counter (per stage or per request), and add a test for a slow cycle that is still progressing."
+  }
+ ],
+ "decorative_tests": [
+  "tests/test_blind_w1_app.py::test_an_hour_old_extended_print_voted_as_a_fresh_spot_reading (wiring only: passes with the pre-fix inline note put back at the run_once call site; fails correctly if the helper body is mutated)",
+  "tests/test_blind_w1_app.py::test_a_closing_price_of_unknown_age_was_noted_as_a_fresh_reading (same: passes with the call-site defect put back)"
+ ]
+}

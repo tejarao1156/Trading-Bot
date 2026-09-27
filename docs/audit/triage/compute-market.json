@@ -1,0 +1,337 @@
+{
+ "findings": [
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/polarity.py:106-107 (_negated), :115-125 (_scan), reached via :178-179 direction_for_cluster -> src/tbot/compute/marketview.py:902",
+   "defect_class": "wrong-direction",
+   "trigger_condition": "This happens to a cluster whose event class has no up or down prior. There are two ways in. First, the titles are joined with ' . ' and the 25-character negation window reaches back across that separator into the previous headline. Second, _scan uses re.search, so only the FIRST occurrence of each keyword is scored: when that first occurrence is negated, a later plain occurrence is never read.",
+   "guard_snippet": "Score each title on its own and sum the results, or cut the lookback at the separator: seg = text[max(0, at-_NEG_WINDOW):at].rsplit(' . ', 1)[-1]. In _scan: `for m in re.finditer(pattern, text, re.I): ...` and score every occurrence.",
+   "potential_consequence": "A bullish cluster resolves 'down', or a bearish one resolves 'up'. build_view (marketview.py:898-913) takes that direction as the news reading, and the news reading outranks the structural and chart readings (marketview.py:920-927). It becomes view.reading and then the direction score_contract trades, so the bot buys a put on good news. The live act threshold is 0.40, because learning_mode is absent from config_cache and so defaults to True.",
+   "evidence": "I ran it. read_polarity('Musk says no . Tesla beats delivery estimates') gives down -1.0 ['not beats'], while 'Tesla beats delivery estimates' alone gives up +1.0. direction_for_cluster(items=['Tesla to cut jobs? Musk says no','Tesla beats delivery estimates']) returns 'down' for every event class without an up/down prior (FILING_8K, DELIVERIES, PRODUCTION, ANALYST_RATING, MUSK_POST, HALT, EXEC_CHANGE, PRICE_CHANGE, ...). read_polarity('Tesla did not miss once, then missed badly') gives up +1.0 ['not miss'], so the plain 'missed' was never scored.",
+   "severity": "MONEY",
+   "triage_note": "Traced the path polarity.direction_for_cluster -> marketview.build_view:902 -> best reading -> MarketView.reading -> decision.score_contract direction -> action buy on that direction. Reproduced both mechanisms. Whether it reaches an order depends on the cluster confidence (>=0.40) and on the conviction product clearing 0.40, which is ordinary in learning mode. A chart that disagrees would discount the score but not flip it."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/polarity.py:40-63 (_BULLISH/_BEARISH lexicon) and :175-177 (explicit UNCLEAR prior falls through to keywords)",
+   "defect_class": "wrong-direction",
+   "trigger_condition": "Bare words carry direction whatever surrounds them: 'growth' (+0.5), 'top/tops' (+0.8), 'profit' (+0.6) and 'fine' (bearish, which also matches 'fine-tune'). A class that panel.DIRECTIONAL_PRIOR explicitly marks UNCLEAR (EXEC_CHANGE, HALT, PRICE_CHANGE) is still handed to the keyword reader. deterministic_view (panel.py:114) keeps those classes unclear.",
+   "guard_snippet": "`prior = DIRECTIONAL_PRIOR.get(cluster.event_class); if prior is not None: return str(prior)` (an explicit UNCLEAR is final). Drop the bare 'growth', 'top(s)', 'profit' and 'fine' terms, or require a direction verb with them. Add regression headlines.",
+   "potential_consequence": "'Tesla's top engineer departs' (EXEC_CHANGE) resolves UP. The explicit prior says unclear and the LLM-free panel path agrees, but the trading path takes UP and can buy calls on it. 'Tesla sales growth slows' resolves up. 'Tesla profit falls 40%' is lost as unclear. 'Tesla to fine-tune FSD pricing' resolves down.",
+   "evidence": "Ran: 'Tesla sales growth slows' -> up 1.0 ['growth']; \"Tesla's top engineer departs\" -> up 1.0 ['top']; 'Tesla stock tops list of worst performers' -> up 1.0; 'Tesla profit falls 40%' -> unclear -0.14; 'Tesla to fine-tune FSD pricing' -> down -1.0 ['fine']; direction_for_cluster(EXEC_CHANGE, [\"Tesla's top engineer departs\"]) -> 'up'. panel.py:51-58 maps EXEC_CHANGE, HALT and PRICE_CHANGE to UNCLEAR, and deterministic_view honours that at panel.py:114.",
+   "severity": "MONEY",
+   "triage_note": "Same traced path to trade direction as the negation finding (marketview.py:902). The lexicon weights are a heuristic by design. The reason this is a defect rather than a tuning choice is that the explicit-UNCLEAR override contradicts the repo's own other resolver and the 'deliberately incomplete' comment. Skeptics may argue the lexicon part is only tuning."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/watchlist.py:293-309 (_releasable_confidence) and :313-339 (_binding_constraint)",
+   "defect_class": "formula-drift",
+   "trigger_condition": "This runs on every /api/watchlist call. The panel rebuilds confidence as news*flow*prec*regime*data. score_contract (decision.py:691) uses conviction*flow*prec*reg*gamma*data plus blockers. The panel ignores sig.blockers, and when news_factor is 0 every trigger's releasable confidence is 0. On top of that, _binding_constraint:332 divides the hard-coded ACT_THRESHOLD 0.75, but the live bot acts at learning_act_threshold 0.40.",
+   "guard_snippet": "Derive from the signal's own product: `base = sig.conviction_factor*sig.flow_factor*sig.precedent_factor*sig.regime_factor*sig.gamma_factor*sig.data_factor`, and swap the binding factor out of THAT product. `if sig.blockers: return Trigger.BLOCKED, sig.blockers[0]`. Pass the live act_threshold in rather than importing ACT_THRESHOLD.",
+   "potential_consequence": "The 'potential buys' panel names the wrong binding constraint and prints a confidence-if-triggered the engine would never compute. A hard-blocked contract is shown as one headline away. Against the live 0.40 threshold, the panel's 'news needed' figure comes from 0.75, so it overstates what the bot needs by roughly 1.9x.",
+   "evidence": "Read watchlist.py:301-308 and :329-334 against decision.py:691 and :707-720 (blockers). Checked ~/.trading-bot/config_cache.json read-only: learning_mode is absent, which means True in app.py:3021, and learning_act_threshold is 0.4. watchlist.py:332 uses ACT_THRESHOLD, which is 0.75. The edge-case lens ran the 2026-09-03 fixture with news 0: all 80 watches came back with confidence_if_triggered 0.0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The watchlist feeds only /api/watchlist (api.py:4670). Nothing in the order path reads it, so this is a dashboard defect. The api's rank_contracts call passes no gamma, so gamma_factor is always 1.0 there. The omission matters for the conviction, blockers and threshold terms, not for gamma."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/watchlist.py:403 (wall target) and :421-423 (touch_probability)",
+   "defect_class": "logic-gap",
+   "trigger_condition": "The expiry's call wall is at or below spot, or its put wall is at or above spot. Nothing checks the side.",
+   "guard_snippet": "if wall is not None and ((row.right == 'C' and wall <= spot) or (row.right == 'P' and wall >= spot)): wall = None",
+   "potential_consequence": "A call's 'favourable' target is a price below spot, and it comes with a touch probability for getting there. The operator is shown a decline as the release level for a call.",
+   "evidence": "Live read-only GET /api/watchlist at spot 379.15: 3 of 12 call watches have target < spot, for example CALL 425 target 360 and CALL 400 target 380 (also below spot). The edge-case lens measured the same on the fixture: 16 of 51 call watches had a below-spot target. Code at :403 has no side check, and touch_probability takes abs(log(level/spot)).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed on the live dashboard payload. The consumer is dashboard only."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/gex.py:864-866 (zero_gamma_level `if g0 == 0: return s0`) via :1041-1056 (read_gamma_regime) and :976-979 (agrees)",
+   "defect_class": "invented-data",
+   "trigger_condition": "No row can be priced: every open_interest_known is False, no IV, and so on. Every profile point is then 0.0, and zero_gamma_level returns the first grid point (spot*0.88) for every floor.",
+   "guard_snippet": "zero_gamma_level: `if all(g == 0 for _, g in profile): return None`. read_gamma_regime: `if g.contracts_used == 0: return RegimeRead(GammaRegime.UNKNOWN, s, None, None, None, g.total, g.coverage, ...)`.",
+   "potential_consequence": "An empty book is published as 'positive gamma ... above the flip at $328.07 [$328.07-$328.07, 0.0% of spot]'. That is an invented flip with a zero-width band. history.py:164 stores it, and api.py:4263 serves it as gex.flip. agrees maps net 0 to NEGATIVE, so the reading shows a contradiction that exists only because the input was empty.",
+   "evidence": "Ran on the 2026-09-03 fixture (spot 372.805) with open_interest_known=False on all 4,720 rows: regime=positive, flip=flip_low=flip_high=328.0684, net 0.0, agrees False. describe(): 'positive gamma: spot $372.81 is above the flip at $328.07 [$328.07-$328.07, 0.0% of spot] (12.0% away)... net GEX is $+0M'. zero_gamma_level(gamma_profile(...)), the history/api path, also returned 328.0684.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Money impact checked and ruled out. decision._gamma_factor returns 1.0 because agrees is False (decision.py:415). lab_signals.py:302 and lab.py:3080 refuse unless NEGATIVE, so POSITIVE creates no lab trade. What remains is an invented number stored and published."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/gex.py:612-623 (GexResult.call_wall / put_wall)",
+   "defect_class": "invented-data",
+   "trigger_condition": "No priced calls (or no priced puts), so every call_gex (or put_gex) is 0.0. max() or min() then returns the first strike.",
+   "guard_snippet": "calls = [s for s in self.by_strike if s.call_gex > 0]; return max(calls, key=lambda s: s.call_gex).strike if calls else None  # mirror for puts with put_gex < 0",
+   "potential_consequence": "/api/market (api.py:4312) serves a call wall at a strike with zero call exposure. walls_for_expiry on the same rows correctly returns None, so the two wall computations in one module disagree.",
+   "evidence": "Ran compute_gex on the fixture's puts only: call_wall=5.0 (the minimum strike), max call_gex 0.0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The consumer is the dashboard /api/market. history uses walls_for_expiry, which is correct."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:4263 and src/tbot/storage/history.py:164 calling src/tbot/compute/gex.py:831-833 (gamma_profile whole-day fallback)",
+   "defect_class": "timezone",
+   "trigger_condition": "This happens on every /api/market request and every gex_levels history write. Both call zero_gamma_level(gamma_profile(snap, asof)) with no `now`, so tenor is whole calendar days (and the api uses a 15-point grid). The trading path, read_gamma_regime, uses a continuous clock, four floors and the upper median.",
+   "guard_snippet": "Default `now` to snap.snapshot_ts and delete the `(q.expiry - asof).days` branch. Have api.py and history.py publish read_gamma_regime(...).flip/flip_low/flip_high.",
+   "potential_consequence": "The flip on the dashboard and in the history table is not the flip the engine used. The docstring measures 76 cents of intraday drift from the clock alone. This breaks CLAUDE.md 1 (time to expiry is continuous).",
+   "evidence": "grep shows api.py:4263 `zero_gamma_level(gamma_profile(snap, asof, points=15))` and history.py:164 `zero_gamma_level(gamma_profile(snap, asof))`. The gamma_profile docstring (gex.py:~800-808) itself says the fallback 'is not a supported reading', and the read_gamma_regime docstring admits 'three different flip numbers exist for one book'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading both call sites and the self-admitting docstrings. The decision path is unaffected."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/gex.py:452 (priced_rows `live` filter) and :471-474 (tenor floored, not excluded)",
+   "defect_class": "boundary",
+   "trigger_condition": "A snapshot taken after 16:00 ET on an expiry day still carries that day's series. years_to_expiry floors expired contracts to 1 hour, and priced_rows then floors that to MIN_DTE_DAYS, so each expired contract is priced as if about 1.39 days remain.",
+   "guard_snippet": "live = [q for q in rows if q.open_interest_known and q.open_interest > 0 and expiry_moment(q.expiry) > at]  # count excluded in Coverage",
+   "potential_consequence": "Evening GEX totals, walls and the flip include contracts that no longer exist. That is about half the book's exposure on the fixture, and it goes into gex_levels history and /api/market until the vendor drops the series overnight.",
+   "evidence": "Ran the fixture re-stamped to 2026-09-04 21:00Z: net GEX $741.8M with the 270 rows expiring 09-04, against $377.4M without them. Live gex_levels read-only: 2026-09-21 (an expiry day) prints $613-626M from 19:31Z through 01:42Z the next day. The edge-case lens saw the step to $554.8M at 07:13Z, consistent with the series leaving, but that was not checked quote by quote.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The code path is confirmed and reproduced on the fixture. No trading happens after the close, so this affects reporting and history only."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/gex.py:1041-1047 (read_gamma_regime drops None floors)",
+   "defect_class": "uncertainty-suppressed",
+   "trigger_condition": "flip_sensitivity finds no flip within \u00b112% for some floors but finds one for others. The None values are filtered before min/max, so the band collapses to the floors that crossed.",
+   "guard_snippet": "sens = flip_sensitivity(...); if any(v is None for v in sens.values()): return RegimeRead(GammaRegime.UNKNOWN, ...)",
+   "potential_consequence": "'Three of four conventions find no flip' is reported as a tight, determined regime. A determined POSITIVE that agrees with net GEX then charges GAMMA_DAMPED_FACTOR 0.90 in score_contract.",
+   "evidence": "Read gex.py:1041-1054. Nothing records how many floors were dropped. The all-zero case (above) is the extreme instance.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The code confirms the None drop. I did not construct a live book where the floors partly disagree about whether a flip exists. The effect can only lower confidence by a factor of 0.90 and never creates an order, so it is not MONEY under the harsh rule."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/compute/forecast.py:238-257 (forecast_from_bars) with :131-146 (trailing_volatility), fed raw by src/tbot/app.py:1149-1152",
+   "defect_class": "other",
+   "trigger_condition": "The live 5-day series is 5-minute bars across sessions. trailing_volatility is taken over the raw bars, which are neither regular_session() nor gap_adjusted(), so every overnight gap counts as one 5-minute move. The forming bar is not dropped either.",
+   "guard_snippet": "s = series.regular_session().closed_only(now).gap_adjusted(); vol = trailing_volatility(s.closes()), the same preparation read_regime (regime.py:247-273) already does",
+   "potential_consequence": "/api/forecast bands are about 9% too wide but are still labelled 'held 77.6% out of sample', a coverage measured on a different, gap-free estimator.",
+   "evidence": "Ran on tests/fixtures/tsla_5m_20260904.json.gz (390 bars, interval 300): vol 0.000858 raw against 0.000787 gap-adjusted (ratio 1.090), band \u00b10.96% against \u00b10.88%. The verification-gap lens measured 1.094 on a live fetch. The adversarial lens estimated 15-20%, which is overstated; the measured figure is about 9%.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Measured. Only the dashboard consumes it (app.py:1149 -> DashboardState.forecast -> /api/forecast). It errs wider, which is conservative, but the stated coverage belongs to a different estimator."
+  },
+  {
+   "lenses": [
+    "verification-gap",
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/forecast.py:238 (`now` accepted and never read), src/tbot/app.py:1149 (no now passed), src/tbot/web/api.py:3554-3582 (no timestamp served)",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "The market is closed (evening or weekend), or the bar vendor stalls while fetches still return 200. The band is built from the last cached bars and served as 'the next 5-60 min', with no timestamp and no age check.",
+   "guard_snippet": "if now is not None and (now - bars[-1].ts) > max_age: return None; pass now=result.at at app.py:1149; add 'bars_through': bars[-1].ts.isoformat() to /api/forecast and render its age",
+   "potential_consequence": "'80% chance TSLA stays between $X and $Y over the next 5 min' is shown for a shut market, centred on a close hours or days old. This violates CLAUDE.md 7 (stale data is always visibly stale).",
+   "evidence": "Ran forecast_from_bars on fixture bars ending 2026-09-04 15:55 ET with now=2026-09-07 16:00Z: a band was returned. The only occurrence of `now` inside forecast_from_bars is the signature. api.py:3566-3582 returns spot, volatility and horizons with no timestamp.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The consumer is dashboard only."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/compute/forecast.py:250-251 (one_minute_equivalent rescale) and src/tbot/app.py:1151 (interval_s passed)",
+   "defect_class": "decorative-test",
+   "trigger_condition": "No test runs forecast_from_bars on a real series or with interval_s, so deleting the sqrt(5) rescale, or passing interval_s=None from app.py, leaves the suite green.",
+   "guard_snippet": "test_a_five_minute_series_is_rescaled_before_the_band_is_built: assert forecast_from_bars(bars, interval_s=300).volatility == approx(trailing_volatility(closes)/math.sqrt(5)); plus a cycle test that dashboard.forecast.volatility is the 1-minute equivalent",
+   "potential_consequence": "If either is dropped, every /api/forecast band gets about 2.24x wider while still printing 'held 77.6% out of sample', and no test fails.",
+   "evidence": "grep over tests: only tests/test_forecast.py mentions forecast, and its only forecast_from_bars call is forecast_from_bars([]) at :85. one_minute_equivalent and interval_s never appear in any forecast test. The verification-gap lens ran both mutants through the full suite and got exit 0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I confirmed the test gap by grep. I did not re-run the full-suite mutation myself."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/shock.py:107-116 (read_shock) fed by src/tbot/engine.py:831 (spot_trail.note(snapshot.spot, now))",
+   "defect_class": "source-mixing",
+   "trigger_condition": "The trail records the winning chain source's underlying price, stamped with wall-clock `now`, and the source is chosen by quality each cycle. Cboe's underlying is roughly 900s delayed and others are fresher. read_shock compares window[0] with window[-1] and never checks that both points came from the same source.",
+   "guard_snippet": "note (at, px, source) in the trail, and in read_shock keep only points whose source matches the newest point's; or feed the trail from the independent real-time spot",
+   "potential_consequence": "On a moving day, a switch between a delayed source and a live one reads as a \u22652% 'shock', and a real shock is timed about 15 minutes late. These readings are graded into the signal_reading record, so the shock tag's learning mixes source artefacts with market moves, and the SHOCK banner shows them.",
+   "evidence": "Read engine.py:826-832, where the trail is noted only on a real fetch with snapshot.spot from whichever source won, and shock.py:107-116, which has no source field. api.py:4270-4281 documents the chain spot as ~900s delayed and $2.34 off the real-time spot in one session.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Shocks are never traded ('acted': False at api.py; test_a_shock_never_becomes_an_order), so this affects learning and dashboard only. I did not reproduce a source switch live. The sub-claim that `at <= now` is not enforced is weak, because note() is always called with the cycle's now."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/compute/shock.py:112 (`if len(window) < 3`)",
+   "defect_class": "decorative-test",
+   "trigger_condition": "No test reaches the in-window thinness guard. Every thin-trail test has fewer than 3 total points, so line 108 returns first.",
+   "guard_snippet": "test_a_shock_is_not_declared_from_two_fresh_ticks_after_a_stall: points at 25/22/20 min @100, then 4 min @100 and 0 min @103; assert read_shock(t, NOW) is None",
+   "potential_consequence": "If the guard is loosened, a stalled-then-resumed trail yields 'shock_up +3%' from two ticks, which gets graded into the learning record, and all 13 shock tests stay green.",
+   "evidence": "Read tests/test_shock_detector.py:70-74: the thin cases are an empty trail and a 2-point trail, both caught at line 108. test_the_window_ends_now... has exactly 3 in-window points (9, 6, 0 inside 10 min), so line 112 does not return. No test has \u22653 total points with fewer than 3 in the window.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading every test. The lens's mutation run was not repeated by me."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/flow.py:75-101 (compute_flow / _price_for_premium) and :59-61 (put_call_volume_ratio)",
+   "defect_class": "unknown-as-zero",
+   "trigger_condition": "Rows with volume_known=False are stored as 0.0 and silently dropped by `q.volume <= 0`, with no count kept. If every put's volume is unpublished, put_volume is 0 and the PCR reads 0.0. When mid is None, premium falls back to q.last with no age check.",
+   "guard_snippet": "skip `if not q.volume_known` and count it in FlowTable.volume_unknown; return None for put_call_volume_ratio and call_premium_share when any unknown-volume rows exist on either side; count rows priced from last separately",
+   "potential_consequence": "The dashboard's put/call ratio and premium totals present a floor as if it were a measurement. A book whose put volumes are unpublished reads as extreme call dominance (PCR 0.0). This breaks CLAUDE.md 2 (unknown is not zero).",
+   "evidence": "Read flow.py:85-101: no volume_known check anywhere in the module, and the FlowTable fields have no unknown count. chain.py:151-160 records that 36.8% of Nasdaq rows have unpublished volume. api.py:4340-4344 serves put_call_ratio and call_premium_share.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. The consumer is /api/market 'flow', dashboard only."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/compute/flow.py:104 (interval_flow has no caller under src/ or scripts/)",
+   "defect_class": "never-called",
+   "trigger_condition": "Always. The only honest interval-premium computation is exercised only by tests. /api/market calls compute_flow, which is cumulative volume times the current mid and is self-described as 'an approximation, not premium actually paid'.",
+   "guard_snippet": "Keep the previous same-source snapshot and publish interval_flow(prev, curr) beside compute_flow; add a wiring test that fails when interval_flow has no caller under src/",
+   "potential_consequence": "The EC-30 interval reading promised by the module docstring never reaches anyone, and the page shows the approximation. This is the 'built, tested, never called' pattern from CLAUDE.md.",
+   "evidence": "grep -rn interval_flow src scripts: only its definition in flow.py. The edge-case lens reports the live flow_interval table has 0 rows (read-only count).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by grep."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/compute/flow.py:119-124 (interval_flow restated flag) and tests/test_gex_flow.py:576-587",
+   "defect_class": "decorative-test",
+   "trigger_condition": "The vendor restates cumulative volume downward. `restated = raw < 0` is set, but then dv = 0 and `if dv <= 0: continue`, so no row with restated=True is ever emitted.",
+   "guard_snippet": "if restated: rows.append(FlowRow(quote=q, premium=0.0, delta_volume=0.0, restated=True)); continue  # and fix the test to assert the report",
+   "potential_consequence": "The docstring's promise that a restatement is 'clamped to zero and reported' is false. FlowRow.restated is dead, and the regression test pins the silence (it asserts f.rows == []).",
+   "evidence": "Read flow.py:119-124: restated implies dv == 0, which implies continue. The lenses' probe of 1000 -> 900 produced no row and no flag.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. It is latent because interval_flow has no caller."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/flow.py:119 (`prior = before.get(q.occ_symbol, 0.0)`) and :108-112 (no session or order check)",
+   "defect_class": "unknown-as-zero",
+   "trigger_condition": "A contract is absent from the previous snapshot (for example after a partial fetch), or prev and curr are on different market dates or out of order.",
+   "guard_snippet": "if q.occ_symbol not in before: unknown += 1; continue; and refuse when market_date(prev.snapshot_ts) != market_date(curr.snapshot_ts) or prev.snapshot_ts >= curr.snapshot_ts",
+   "potential_consequence": "A whole day's cumulative volume is reported as one interval's flow. Differencing across two sessions produces a meaningless delta. This is the very cumulative-as-interval error the module exists to prevent.",
+   "evidence": "Read flow.py:112-120: a missing prior defaults to 0.0, and there is no date or order check. The lenses' probes got delta_volume 50000 or 9000 for a contract absent in prev.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. It is latent because there is no caller."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/api.py:4378, 4642, 4795, 5104 and src/tbot/data/chain_router.py:579 (assess_data with no band) versus src/tbot/compute/marketview.py:812",
+   "defect_class": "other",
+   "trigger_condition": "The operator tunes single_leg_delta_min or the related settings. Only build_view passes the configured TradeableBand. The watchlist, the confidence panels and chain_router's source selection score the same snapshot over DEFAULT_BAND.",
+   "guard_snippet": "pass band=TradeableBand.from_config(cfg) at every assess_data call, or read state.view.accuracy; AST test that every assess_data( call passes band=",
+   "potential_consequence": "The data score shown and used for ranking differs from the one the view trades on. Source selection in chain_router scores on a band the engine no longer buys.",
+   "evidence": "grep 'assess_data(' src/tbot: only marketview.py:812 passes band=. The live config_cache holds the defaults, so this is latent today.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by grep. It is latent while the config holds the defaults. chain_router's use is on the trading path (source choice), but it only diverges after tuning, and no wrong order was traced."
+  },
+  {
+   "lenses": [
+    "triage"
+   ],
+   "location": "src/tbot/compute/watchlist.py:324-326 (_binding_constraint VOLATILITY detail)",
+   "defect_class": "other",
+   "trigger_condition": "Richness is judged on VolReading.paid, which is max(ATM implied, buyer-band implied), but the detail string prints vol.implied, the ATM figure. When the buyer band is rich and ATM is below realised, the text says implied must 'fall toward' a realised figure that is above it.",
+   "guard_snippet": "f\"implied {vol.paid:.0%} (the band this account buys) to fall toward realised {vol.realised:.0%}\"",
+   "potential_consequence": "The binding constraint the operator is told to wait for is self-contradictory ('implied 42% to fall toward realised 45%'), so they cannot tell what the watch is actually waiting on.",
+   "evidence": "Live read-only GET /api/watchlist: needs='implied 42% to fall toward realised 45%', while vol_note says 'implied 42.4% at the money, 59.7% over the band this account can buy in vs realised 44.6%, +15.0% \u2014 rich'. volatility.py:183-203: premium = paid - realised, and richness is judged on that premium.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Observed on the live payload and traced to the field mismatch. Dashboard only."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/forecast.py:149-160 (_k) via band_for :163",
+   "defect_class": "boundary",
+   "trigger_condition": "A horizon outside 5-60 min is clamped to the edge multiplier but still returns that edge's measured COVERAGE. Any nominal other than 0.80 or 0.90 uses one of those two multipliers and prints the requested nominal.",
+   "guard_snippet": "if not HORIZONS[0] <= horizon_min <= HORIZONS[-1]: return None; if nominal not in (0.80, 0.90): raise ValueError",
+   "potential_consequence": "The public band function claims a coverage that was never measured for that horizon or level. This is the 'borrowing a measurement' its own comment forbids.",
+   "evidence": "Ran: band_for(horizon_min=240) gives '...over the next 240 min (+/-2.36%, held 77.4% out of sample)'. nominal=0.95 and nominal=0.90 print identical \u00b11.51% bands, both 'held 89.7%'.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced. It is latent: api.py:3572-3575 passes only HORIZONS \u00d7 {0.80, 0.90}."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/regime.py:280",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "Fewer than MIN_BARS (200) regular-session bars.",
+   "guard_snippet": "notes=[f\"only {len(closes)} bars; the chart needs {MIN_BARS}\"]",
+   "potential_consequence": "Regime.describe() tells the operator that 250 bars are needed when the gate is 200.",
+   "evidence": "regime.py:198 MIN_BARS = 200; regime.py:280 note hard-codes 250; indicators.py warmups are 180.",
+   "severity": "COSMETIC",
+   "triage_note": "Confirmed by reading."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/indicators.py:170-177 (shift_for_execution)",
+   "defect_class": "never-called",
+   "trigger_condition": "An empty input returns [False], which is longer than the input. The function has no caller under src/ or scripts/.",
+   "guard_snippet": "return [False, *signals[:-1]] if signals else []",
+   "potential_consequence": "This exported, tested next-bar-fill guard enforces nothing. It is harmless today because read_regime uses closed_only.",
+   "evidence": "Ran shift_for_execution([]) and got [False]. grep over src and scripts found only a comment at regime.py:246.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced. No consumer."
+  }
+ ],
+ "dropped": [
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/compute/indicators.py:97-99 (rsi _value returns 100 when avg loss is 0)",
+   "trigger_condition": "flat window",
+   "why_dropped": "Unreachable in read_regime. Wilder smoothing is recursive, so avg_loss is exactly 0 only when the WHOLE series (at least MIN_BARS=200 gap-adjusted regular-session bars) has no down move at all, and a real TSLA series cannot produce that. A stalled vendor is caught earlier by missed_bars (regime.py:255). rsi([100]*300) does return 100.0, but no production input reaches it. The claim about the TA-Lib convention was not verified by the lens either."
+  },
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/compute/shock.py:107 (never enforces at <= now)",
+   "trigger_condition": "future-stamped trail points",
+   "why_dropped": "Folded out of the source-mixing finding as unsupported. SpotTrail.note is called only with the cycle's own `now` (engine.py:831), so no trail point can postdate the now that read_shock is given in production."
+  },
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/compute/watchlist.py:293-339 (omits gamma_factor)",
+   "trigger_condition": "positive gamma",
+   "why_dropped": "Merged into the formula-drift finding, but this sub-claim has no effect at the only caller. api.py:4667-4668 calls rank_contracts without a gamma read, so sig.gamma_factor is always 1.0 on /api/watchlist. The conviction_factor, blockers and threshold drift remain and are reported."
+  }
+ ]
+}

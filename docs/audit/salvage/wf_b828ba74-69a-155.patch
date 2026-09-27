@@ -1,0 +1,14 @@
+# worktree wf_b828ba74-69a-155  branch worktree-wf_b828ba74-69a-155  base c55cb54a655e01b4ec325e71cb84aba92734a0eb
+diff --git a/src/tbot/app.py b/src/tbot/app.py
+index 6145294..ecba516 100644
+--- a/src/tbot/app.py
++++ b/src/tbot/app.py
+@@ -1595,7 +1595,7 @@ class Application:
+         # buying the direction of a fast move measured 42.5-47.2% against the
+         # ~53% an option needs, and fading it failed out of sample.
+         try:
+-            if result is not None:
++            if result is None:
+                 sk = read_shock(self.engine.spot_trail, result.at)
+                 if sk is not None:
+                     result.signal_readings.append(

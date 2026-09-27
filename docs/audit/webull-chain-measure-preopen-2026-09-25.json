@@ -1,0 +1,50 @@
+{
+  "measured": true,
+  "cycles": 3,
+  "cycles_with_snapshot": 1,
+  "cycles_refused": 2,
+  "quote_count_last": 477,
+  "quote_count_median": 477,
+  "m1_hot_row_age_s": {
+    "p50": 34198.078659,
+    "p90": 34198.078659,
+    "p99": 34198.078659
+  },
+  "m1_hot_row_age_n": 417,
+  "m2_quote_time_equals_last_trade_share_median": 0.08663366336633663,
+  "m2_n": 404,
+  "m3_hot_coverage_median": 0.8856088560885609,
+  "m3_warm_coverage_median": 1.0,
+  "m3_field_presence": {
+    "volume_known": 0.9664268585131894,
+    "open_interest_known": 0.8033573141486811,
+    "iv_known": 1.0,
+    "vega_known": 1.0
+  },
+  "m3_no_bid_rows_not_separable_from_unanswered": "quote_from_snapshot (G1) drops a bid/ask-less row before this script ever sees it; only hot_coverage's shortfall is visible here -- see this script's own docstring",
+  "m4_requests_per_cycle": {
+    "p50": 25.0,
+    "p90": 25.0
+  },
+  "m4_seconds_per_cycle": {
+    "p50": 3.769751332991291,
+    "p90": 5.561305166606326
+  },
+  "m4_breaker_open_cycles": 0,
+  "m5_stock_age_s": {
+    "p50": 19796.856659,
+    "p90": 19796.856659
+  },
+  "m5_pyth_gap_usd_median": 1.5600000000000023,
+  "m5_pyth_gap_n": 1,
+  "m6_listing_size_last": 4668,
+  "m6_near_expiry_present": true,
+  "m7_parity_gap_usd_median": 0.019938665915731235,
+  "m7_n": 1,
+  "snapshot_seconds_total": 8.334830911800964,
+  "list_seconds_total": 4.130483791988809,
+  "stock_seconds_total": 0.34504745999583974,
+  "spot_last": 377.95993866591573,
+  "informational_request_ceiling": 27,
+  "m8_m9_not_measured": "GEX/regime-vs-Cboe and cross-source agreement need a second, independently captured chain and are out of scope for this credentials-only tool; capture one separately per design section 7"
+}

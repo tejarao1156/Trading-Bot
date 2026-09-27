@@ -1,0 +1,14 @@
+# worktree wf_e4f31dfc-f9c-159  branch worktree-wf_e4f31dfc-f9c-159  base c55cb54a655e01b4ec325e71cb84aba92734a0eb
+diff --git a/src/tbot/research/intraday_exit_replay.py b/src/tbot/research/intraday_exit_replay.py
+index eec8679..0d58ae1 100644
+--- a/src/tbot/research/intraday_exit_replay.py
++++ b/src/tbot/research/intraday_exit_replay.py
+@@ -1251,8 +1251,6 @@ def replay_session(
+             quote = by_id.get(iid)
+             if quote is None or quote.ask is None or quote.mid is None:
+                 continue                         # the market moved away; no fill
+-            if quote.ask * 100.0 * cfg.contracts_per_trade > cfg.max_cost_per_contract:
+-                continue                         # no longer affordable at the fill
+             if len(book) >= cfg.max_concurrent_positions or iid in book:
+                 continue
+             buy_fees, _sell = round_trip_fees(

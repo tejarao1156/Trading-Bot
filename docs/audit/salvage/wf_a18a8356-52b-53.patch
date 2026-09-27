@@ -1,0 +1,104 @@
+# worktree wf_a18a8356-52b-53  branch worktree-wf_a18a8356-52b-53  base 9fec7eca753128e01764586b51b7d1cadae4e7e7
+diff --git a/src/tbot/data/rates.py b/src/tbot/data/rates.py
+index 3bf9d4e..6257ba7 100644
+--- a/src/tbot/data/rates.py
++++ b/src/tbot/data/rates.py
+@@ -241,7 +241,8 @@ class TreasuryRates:
+     def loaded(self) -> bool:
+         return bool(self._curve)
+ 
+-    def refresh(self, *, year: int | None = None) -> bool:
++    def refresh(self, *, year: int | None = None,
++                now: dt.datetime | None = None) -> bool:
+         """Fetch the most recent curve. Returns whether it succeeded.
+ 
+         The year is the **market's**, not the host's. ``dt.date.today()`` reads
+@@ -256,8 +257,21 @@ class TreasuryRates:
+         The same empty file is also what the market's *own* year looks like
+         between 1 January and the Treasury's first posting of it, so a file
+         that answers with no usable row is followed by the previous year's.
++
++        That fallback is a **substitute for nothing, never for something**. A
++        200 is not health: the same empty (or maintenance-page) answer can come
++        back mid-year, when last year's file holds a curve eight months old.
++        Installing it replaced a good, measured curve with one ``basis_for``
++        refuses as stale -- every reprice fell to the default -- and, because
++        a curve was then "loaded", the fifteen-minute retry stopped until the
++        next attempt key. So the previous year's curve is installed only when
++        it is newer than what is held and within :data:`MAX_CURVE_AGE_DAYS` of
++        the market's date at ``now`` (the wall clock by default); otherwise
++        the held curve stays and this returns False, exactly as an unusable
++        answer did before the fallback existed.
+         """
+-        y = year or market_date(dt.datetime.now(dt.UTC)).year
++        today = market_date(now or dt.datetime.now(dt.UTC))
++        y = year or today.year
+         rows = self._fetch_rows(y)
+         if rows is None:
+             return False
+@@ -271,6 +285,8 @@ class TreasuryRates:
+             # asking a down host twice buys nothing.
+             rows = self._fetch_rows(y - 1)
+             picked = _pick_curves(rows or [])
++            if picked and not self._fallback_improves(picked[0][0], today):
++                return False
+         if not picked:
+             return False
+         # Taken after the body arrived: the rows were demonstrably published
+@@ -284,6 +300,21 @@ class TreasuryRates:
+             self._fetched_at = fetched_at
+         return True
+ 
++    def _fallback_improves(self, newest: dt.date | None,
++                           today: dt.date) -> bool:
++        """Whether last year's newest curve may replace what is held.
++
++        Only a dated curve that is usable today (not past
++        :data:`MAX_CURVE_AGE_DAYS`) and strictly newer than the held one. A
++        mid-year empty answer otherwise swapped a measured curve for last
++        December's, and a January one moved ``as_of`` backwards.
++        """
++        if newest is None or (today - newest).days > MAX_CURVE_AGE_DAYS:
++            return False
++        with self._lock:
++            held = self._as_of if self._curve else None
++        return held is None
++
+     def _fetch_rows(self, year: int) -> list[dict] | None:
+         """The year file's rows, or ``None`` when the host did not answer."""
+         try:
+@@ -421,7 +452,7 @@ class TreasuryRates:
+ 
+         def run() -> bool:
+             try:
+-                ok = self.refresh(year=market_date(at).year)
++                ok = self.refresh(year=market_date(at).year, now=at)
+             except Exception:                      # a cycle never raises
+                 log.exception("the Treasury refresh raised")
+                 ok = False
+diff --git a/tests/test_an_evening_curve_was_read_by_a_morning_it_was_published_after.py b/tests/test_an_evening_curve_was_read_by_a_morning_it_was_published_after.py
+index a409c45..c70a6cf 100644
+--- a/tests/test_an_evening_curve_was_read_by_a_morning_it_was_published_after.py
++++ b/tests/test_an_evening_curve_was_read_by_a_morning_it_was_published_after.py
+@@ -99,9 +99,15 @@ def test_the_next_morning_reads_yesterday_s_curve_as_before():
+     assert basis.age_days == 1
+ 
+ 
+-def test_a_naive_instant_is_still_refused_as_before():
+-    """No new error path: a naive timestamp was a ValueError from
+-    ``market_date`` before this change and still is."""
+-    evening = _fetched_at("2026-09-23T00:30:00Z")
+-    with pytest.raises(ValueError):
+-        evening.basis_for(1 / 12, now=dt.datetime(2026, 9, 22, 9, 35))
++def test_a_fetch_moment_vouched_for_a_curve_dated_in_the_priced_day_s_future():
++    """``fetched_at`` may make a curve available *earlier* than 16:00 on its
++    own date, never on an earlier date. A host clock running a day behind
++    fetched the 09/22 row at what it believed was 19:00 ET on the 21st; pricing
++    20:00 ET on the 21st then passed the fetched-at gate for the 22nd's curve.
++    The calendar check is what refuses it, and nothing else does."""
++    behind = _fetched_at("2026-09-21T23:00:00Z")            # 19:00 ET, the 21st
++    at = dt.datetime(2026, 9, 21, 20, 0, tzinfo=ET)
++    basis = behind.basis_for(1 / 12, now=at)
++    assert not (basis.measured and basis.as_of == dt.date(2026, 9, 22)), (
++        f"a curve dated after the priced day was called measured: "
++        f"{basis.describe()}")

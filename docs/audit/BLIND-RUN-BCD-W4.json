@@ -1,0 +1,693 @@
+{
+ "survivors": [
+  {
+   "unit": "webull-2",
+   "index": 16,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/broker/webull.py:1714-1734 (cancel)",
+   "trigger_condition": "_cancel_and_confirm returns the last non-terminal order at the deadline and never returns None when given an order, so the 'could not be confirmed' BrokerError is dead. cancel() then _records a non-terminal order and drops it from _unsettled.",
+   "guard_snippet": "`if settled is None or not settled.is_terminal: self._remember_unsettled(order_id, order.intent, order.idempotency_key, order.submitted_at); raise BrokerError(...)`",
+   "potential_consequence": "Latent: _orders holds only terminal orders today (submit, _settle_unknown and _recover all record terminal ones), so the early `if order.is_terminal: return order` always fires. Reachable only if that changes.",
+   "evidence": "I read 1455-1463 and 1714-1734. The only caller is engine.py:2343, which is guarded by is_terminal.",
+   "severity": "COSMETIC",
+   "defect_class": "other",
+   "triage_note": "Confirmed dead guard, currently unreachable."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 1,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/config_table.py:585-594 (string keys get an isinstance check only; expiry_no_open_after and account_type are not in BOUNDS); consumer src/tbot/risk/rules.py:512; raise escapes at src/tbot/engine.py:1262",
+   "trigger_condition": "A settings row sets expiry_no_open_after to '15:00:00', '3pm' or '15', or to '23:59'. Separately, a row sets account_type to 'CASH'.",
+   "guard_snippet": "STRING_RULES = {'expiry_no_open_after': lambda v: re.fullmatch(r'(0?9|1[0-5]):[0-5]\\d', v) and dt.time(9,30) <= dt.time(*map(int, v.split(':'))) <= dt.time(15,45), 'account_type': lambda v: v in {'cash','margin'}}; refuse any str row whose rule fails",
+   "potential_consequence": "Malformed value: R11 parses the cutoff before it checks for 0DTE legs, so evaluate() raises ValueError on every candidate on every trading day. evaluate at engine.py:1262 is outside any try, so tick() raises after exits have run. No entry is ever placed, and run() logs 'cycle raised'. watchdog.beat, save_checkpoint, history, the mirror and dashboard publish are skipped, and the watchdog forces a loop restart every 300 s. Value '23:59': R11 is silently disabled and 0DTE opens are allowed from 15:00 until the flatten window. Value 'CASH': the check at rules.py:89 compares with == 'cash', so R1 treats the account as margin.",
+   "evidence": "Ran validate_overlay on {'expiry_no_open_after': v} for v in 23:59, 3pm, 15:00:00 and 15: all accepted with complaints []. {'account_type':'CASH'} was also accepted with []. Ran R11's own parse `(int(x) for x in v.split(':'))`: '3pm' gives ValueError invalid literal, '15:00:00' gives ValueError too many values to unpack, '15' gives not enough values. Read engine.py:1224-1262: evaluate(intent, ctx) has no try, and the only try in the loop begins at :1320 around submit. Read app.py:1258-1266: an exception skips watchdog.beat() and save_checkpoint().",
+   "severity": "OPERATIONAL",
+   "triage_note": "Rated OPERATIONAL, not MONEY. In the crash case exits still run earlier in the same tick (engine.py:1059), so nothing is mis-sized and no exit is missed. The loss is entries plus visibility. The '23:59' case allows orders R11's policy forbids, but it needs an explicit operator row, and the session-end flatten still closes the position. A reviewer who counts that as a wrong order would rate it MONEY."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 2,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "verification-gap"
+   ],
+   "location": "src/tbot/storage/config_table.py:606 (_check_relations inside validate_overlay) vs src/tbot/storage/config_sync.py:146-160 (env-pinned rows dropped, then enforce_profile clamps)",
+   "trigger_condition": "Case 1: a TBOT_OPENING_DRIVE_START_MIN or TBOT_OPENING_DRIVE_END_MIN env var pins one half of the pair, while the rows for both halves pass RELATIONS as a pair. Case 2: TBOT_PROFILE=prod clamps opening_drive_end_min to 28.0 after RELATIONS has already accepted a start row of 28 or more.",
+   "guard_snippet": "At the end of apply_overlay: merged = enforce_profile(merged, env); complaints=[]; probe = {k: merged[k] for k in usable}; _check_relations(probe, merged, complaints); revert any key removed from probe to config[k] and log.warning each complaint",
+   "potential_consequence": "The effective drive window is empty (start >= end), so read_drive's `start <= local < end` never holds. The opening-drive proposer never fires and nothing is logged. That is the exact silent failure RELATIONS exists to refuse.",
+   "evidence": "Ran the same composition build() uses: cfg=load_config(env); acc,comp=validate_overlay(rows,cfg); apply_overlay(cfg,acc,env=env). env START=50 with rows start=20,end=40 gave complaints [] and effective 50.0/40.0. env END=25 with rows start=40,end=360 gave [] and 40.0/25.0. With TBOT_PROFILE=prod, rows start=30,end=40 gave [] and 30.0/28.0 (log: 'opening_drive_end_min=40.0 is looser than the 28.0 ceiling; using 28.0').",
+   "severity": "OPERATIONAL",
+   "triage_note": "All three runs reproduced this. It blocks entries only. There is no wrong order or missed exit, so it is not MONEY. The verification-gap lens also showed that no RELATIONS test goes through apply_overlay with an env or a prod profile."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 3,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/storage/postgres.py:132 REFRESH_OVERLAP=2, :821 `since = at - REFRESH_OVERLAP`, :190 fill refresh=False (DO NOTHING at :684-685), :181 option_contract",
+   "trigger_condition": "A local row is updated in place after the tail has copied it, and SQLite keeps its rowid. option_contract.last_seen is upserted on every re-trade (trades.py:128-132), and fill's limit_price/limit_residual and touch_* columns are UPDATEd later (trades.py:733, :966). An option_contract row more than 2 rowids behind the cursor is never re-read, and a fill is never re-sent at all because fill is mirrored with DO NOTHING.",
+   "guard_snippet": "Add `updated_seq INTEGER` bumped by AFTER INSERT/UPDATE triggers on each mirrored table, tail `WHERE updated_seq > ?`, and mark fill refresh=True (DO UPDATE)",
+   "potential_consequence": "The Postgres copy of the trade record permanently disagrees with the ledger. Fills keep NULL touch and limit residuals, and contracts keep a stale last_seen. That contradicts the module's claim that 'the two stores cannot disagree', and a restore from the mirror returns the degraded record.",
+   "evidence": "FakePg probe with 10 contracts, mirrored, then contract 1 re-traded and 3 more mirror_local runs. Local last_seen was ...01:58:38.689864, and the mirror only ever received ...01:58:38.678414. LIVE read-only check: mirror_cursor has fill=49 updated 2026-09-22T18:44:30Z, but fills 45-49 have touch_lookup_at=2026-09-22T18:49:46Z with touch_price 0.79-1.03, written 5 minutes after the tail copied them with DO NOTHING. mirror_cursor option_contract=99 updated 16:43:34Z, while contracts 70/61/59 have last_seen 17:52/17:29/17:28Z and sit below 99-2.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced with a probe and confirmed against the live ledger and cursor, both read-only. I could not read Postgres itself, so the mirror-side values are inferred from the mechanism: a DO NOTHING tail cannot rewrite a row it has already sent. The trading loop never reads Postgres."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 4,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/postgres.py:716 (backlog.pop) with :717-726 (continue on waiting-parent / key None without _measure_backlog)",
+   "trigger_condition": "A table is unkeyed in Postgres, the schema probe fails, or the table is waiting on a parent. Its backlog entry is popped and never re-measured, and the table is absent from 'behind'.",
+   "guard_snippet": "Call self._measure_backlog(conn, spec) before each `continue` at :723 and :726, and set self.stalled[spec.table]='schema probe failed' when _key_for returns None because columns/unique is None",
+   "potential_consequence": "status() reports behind_rows 0 for a table that copies nothing, so a dead mirror reads as caught up. That is the 'unknown becomes zero' form of the failure this module was written to end.",
+   "evidence": "LIVE: GET /api/resilience shows mirror.unkeyed={'gex_levels':'no unique index on snapshot_key'}, a 'behind' with no gex_levels key, and behind_rows 0. mirror_cursor has no gex_levels row, and the local gex_levels holds 6,811 rows (max rowid 6811), none of them mirrored. Probe on FakePg with rejection stripped of its unique index gave behind_rows 0 and no 'rejection' in behind, while 5 local rows went uncopied.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed live: 6,811 gex_levels rows are unmirrored while the headline backlog number reads 0. 'unkeyed' does name the table, so the loss is not completely silent, but the number the docstring calls 'the number that matters' is wrong."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 5,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/postgres.py:536 (`self._schema_sql = sql`, a single slot) with src/tbot/storage/config_table.py:626-627 (ensure -> apply_schema(DDL)) and src/tbot/app.py:3669-3674 (apply_schema only inside `if mirror.connect()`)",
+   "trigger_condition": "Case 1: at boot, apply_schema(full) runs and then settings.seed -> ensure -> apply_schema(bot_config DDL) overwrites the remembered script. Case 2: Supabase is unreachable at boot, so apply_schema is never called and _schema_sql stays None.",
+   "guard_snippet": "self._schema_sqls: dict[str,str]; apply_schema stores self._schema_sqls[hashlib.sha1(sql.encode()).hexdigest()] = sql and _ensure_schema re-applies all of them; in build() call mirror.apply_schema(full_schema) unconditionally (it remembers before connect)",
+   "potential_consequence": "After a reconnect only the bot_config DDL is re-applied, and after a boot-time outage nothing is. Ledger tables and migrated columns are never created or added for the life of the process. That breaks apply_schema's own docstring promise. The effect is limited to the mirror.",
+   "evidence": "Probe: after apply_schema(full) and then ConfigTable(mirror=m).ensure({}), 'bot_config' in m._schema_sql was True and 'option_contract' in m._schema_sql was False. Then reconnecting to a drifted FakePg and running mirror_local issued 1 CREATE and no ADD COLUMN. I read app.py:3669-3674: the apply_schema call is nested under `if mirror.enabled and mirror.connect()`.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The live Supabase already has its tables (dropped_columns {} live), so the harm is on the next migration or on a fresh Supabase. The mirror only, not trading."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 6,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/postgres.py:1013-1020 (drain)",
+   "trigger_condition": "A queued row that Postgres always refuses sits at the head of the pending queue: a row from an older build, or a missing table or column.",
+   "guard_snippet": "except Exception as exc: self._note_error(f'drain {table}: {exc}'); if getattr(self._conn,'closed',False): self.close(); break; else: move the row to a dead_letter table, count it in self.rejected, and continue",
+   "potential_consequence": "Every row behind it is blocked for good. Each cycle close() tears the connection down, so the next cycle re-dials and re-runs the schema script and both probes. failed_connects stays 0, so the breaker never engages, and last_error stays None, so the panel shows no fault.",
+   "evidence": "Probe with a stub psycopg.connect returning FakePg, one refused queued row ahead of a valid bot_config row, and 5 cycles of mirror_local+drain: 5 dials, pending 2, 0 bot_config rows written, failed_connects 0, last_error None.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. Only config_table.seed writes to the queue now (grep for mirror.write), so the trigger needs a bot_config row that Postgres refuses. That is plausible but rare."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 7,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/postgres.py:890 (`if refused * 2 >= len(batch)`)",
+   "trigger_condition": "In an append-only table (fill, order_events, decision, rejection), one row that Postgres refuses makes up at least half of a batch of 1 or 2 rows, which is the steady state for fills.",
+   "guard_snippet": "if refused == len(batch) and len(batch) > 1 or (refused > 1 and refused * 2 >= len(batch)): stall; else step over (count in self.rejected)",
+   "potential_consequence": "One refused fill marks the fill table stalled and the cursor does not advance. Later fills are inserted by the per-row pass but re-sent every cycle, and the stall clears only once 2 more fills queue behind the poison row. The poison row is not counted in 'rejected' meanwhile. This is the 'one bad row blocks the table' behaviour the docstring says was fixed.",
+   "evidence": "FakePg probe with the lone fill refused. After 1 fill: stalled True, rejected 0, cursor None. After 2 fills: still stalled, cursor None, 1 PG fill. After 3 fills: stalled False, rejected 1, cursor 3.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced exactly. Refresh tables are not affected because the 2-row overlap pads the batch to 3 or more."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 8,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/postgres.py:181, :190-193 (mirror keyed on local AUTOINCREMENT surrogates contract_id/fill_id/decision_id/rejection_id)",
+   "trigger_condition": "~/.trading-bot is lost, which is the disaster the mirror exists for. A fresh ledger restarts the ids at 1, and mirror_queue.db, which holds the cursors, is lost with it.",
+   "guard_snippet": "Key the mirror on natural keys (option_contract.occ_symbol, fill/order_events.idempotency_key or (order_id, fill seq)), and refuse to tail when PG holds a different natural key under the same surrogate id",
+   "potential_consequence": "The new contract_id 1 overwrites PG's old contract 1 through DO UPDATE, so old fills point at the wrong contract. New fills whose fill_id collides are silently dropped by DO NOTHING while 'copied' counts them. The one surviving copy is corrupted.",
+   "evidence": "Probe with two ledgers against one FakePg: option_contract upserts sent were [(1,'TSLA261016C00400000'), (1,'TSLA261120P00300000')] under ON CONFLICT(contract_id) DO UPDATE, fill rows sent were [(1,'ord-0'), (1,'ord-5')] under DO NOTHING, and copied was 3. FakePg does not apply upsert semantics, so the overwrite and the drop follow from standard Postgres ON CONFLICT behaviour.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The mechanism is confirmed. The consequence depends on the operator restarting on a fresh ledger without restoring first, which is plausible after a disk loss."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 9,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/storage/history.py:131-132, :145",
+   "trigger_condition": "Chain quotes whose open interest was not published (Nasdaq '--', about 25% of rows) have open_interest=0.0 and open_interest_known=False.",
+   "guard_snippet": "call_oi = sum(q.open_interest for q in snap.quotes if q.right == 'C' and q.open_interest_known); put_oi likewise; ratio = None if not any known on either side else put_oi/call_oi",
+   "potential_consequence": "chain_summary.put_call_oi_ratio, which the mirror also copies, is computed from substituted zeros that look identical to measured ones. A side where all OI is unpublished is stored as 0.0 rather than None.",
+   "evidence": "Read history.py:131-132: neither sum filters on open_interest_known. chain.py:1122 sets open_interest_known=_known(row,'open_interest'), and gex.py and option_book honour the flag. Two lenses independently ran _chain_summary_row with every put's OI unknown and got 0.0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. The ratio's only readers are history and the frozen-book diagnostic (db.py:243). It is not on the decision path."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 10,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/config_table.py:62-76 (NOT_YET_READ lacks commission_per_contract, databento_budget_usd) and :585-604 (no BOUNDS entry); reader src/tbot/broker/fees.py:211-212",
+   "trigger_condition": "A settings row sets commission_per_contract or databento_budget_usd.",
+   "guard_snippet": "In build() after apply_overlay: fees.set_commission_per_contract(config['commission_per_contract']); add BOUNDS['commission_per_contract']=(0.0, 5.0); or put both keys in NOT_YET_READ until wired",
+   "potential_consequence": "The row is accepted and logged as 'the table wins', but the fee schedule still charges 0.0, and the databento CLI ignores the budget row. Simulated P&L and the cost gate stay flattering. A negative or NaN row is also accepted.",
+   "evidence": "Ran apply_overlay(cfg, {'commission_per_contract':0.65}): merged 0.65, then fees.commission_per_contract() returned 0.0. fees.py:212 lazily calls load_config() with no overlay, and grep found no set_commission_per_contract caller in app or engine. validate_overlay accepted -1.0 and nan with []. databento_cli.py:52/60 reads load_config().",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The key accepts rows but is inert. It needs an operator row to matter."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 11,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:3657 load_config(env) before :3666 load_dotenv(); src/tbot/storage/config_sync.py:146 env_set_keys(env) reads os.environ after the merge when env is None (app.py:4846 build())",
+   "trigger_condition": "A TBOT_* key that is present only in .env, not in the launchd or host environment, also has a settings row.",
+   "guard_snippet": "host_env = dict(os.environ) at the top of build(); config = load_config(host_env if env is None else env); ... apply_overlay(config, overlay, env=host_env if env is None else env)",
+   "potential_consequence": "The key counts as pinned but its .env value was never loaded, so both the row and the .env value are dropped and the built-in default stands. The WARNING prints the default as 'the environment sets it explicitly on this host (1000.0)'.",
+   "evidence": "Probe: TBOT_CAPITAL unset at load_config(None), then set to 2000 in os.environ (the effect load_dotenv has), with a row capital=1500. apply_overlay(env=None) gave effective 1000.0 and logged \"settings row for 'capital' ignored: the environment sets it explicitly on this host (1000.0)\". app.py's own docstrings say the operator's .env contains TBOT_* variables.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. Whether a config key in ENV_OVERRIDES is set only in .env on the live host is unverified: I did not read .env."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 12,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/config_table.py:679-699 (seed) called from src/tbot/app.py:3674 with the env-overlaid config",
+   "trigger_condition": "A host has a TBOT_* override set when a key's row is first seeded.",
+   "guard_snippet": "settings.seed({k: DEFAULTS[k] for k in DEFAULTS}, now=...) or skip keys in env_set_keys(env) when seeding",
+   "potential_consequence": "A host-only env value becomes a durable shared row. Once the env var is removed, or on another host sharing the table, that value outranks the default. This is the same shape as the 25-vs-10 llm_timeout drift the module documents.",
+   "evidence": "Probe: ConfigTable(mirror=stub).seed(load_config({'TBOT_MAX_COST_PER_CONTRACT':'500'})) wrote max_cost_per_contract=500.0, and DEFAULTS is 250.0. seed's docstring says 'Write the built-in defaults'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The effect is delayed and needs a later env removal or a second host."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 13,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/storage/postgres.py:832-846 (_copy_table drops missing columns, then _set_cursor) with :684-685 (DO NOTHING for append-only)",
+   "trigger_condition": "The Postgres table lacks a column when rows are copied, for example after a boot-time outage that skipped the ALTERs (see the schema-slot finding).",
+   "guard_snippet": "if missing and not spec.refresh: return _SKIP (hold the cursor until the column exists), or send DO UPDATE for append-only tables once columns are added",
+   "potential_consequence": "The rows copied in the meantime keep NULL in that column permanently, even after the column is added, because DO NOTHING never rewrites them.",
+   "evidence": "Read _copy_table: payload is filtered to `allowed`, then _set_cursor(highest) runs regardless of `missing`. _insert_many uses DO NOTHING when spec.refresh is False (fill, order_events, decision, rejection).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading only; I did not probe it. It is reported in dropped_columns while it happens, but the permanence is not reported. Live dropped_columns is {} today."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 15,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/postgres.py:374 and :980 (dropped held in memory only)",
+   "trigger_condition": "Rows are dropped at the 50,000-row queue cap and then the process restarts.",
+   "guard_snippet": "persist the running total in mirror_queue.db (mirror_meta.dropped) in the same transaction as the DELETE; status() reads it",
+   "potential_consequence": "status().dropped resets to 0 on restart, so the loss the docstring says is 'never silently absorbed' is absorbed after all.",
+   "evidence": "Read :374 `dropped: int = 0` and :980 `self.dropped += excess`. Nothing persists it.",
+   "severity": "COSMETIC",
+   "triage_note": "Real, but in practice close to unreachable. The only enqueuer is config_table.seed on a failed write, about 50 rows per boot, so the 50,000 cap is unlikely ever to be hit."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 16,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "tests/test_the_observability_tables_had_no_writer.py:344-356 (test_the_health_write_is_all_or_nothing) guarding src/tbot/storage/health_log.py:171-187",
+   "trigger_condition": "BEGIN IMMEDIATE/COMMIT is removed from record_source_health. The connection is in autocommit mode.",
+   "guard_snippet": "Make the second insert fail (drop source_health_event, or wrap conn to raise on '_EVENT_SQL'), then assert record_source_health(...) == [] and _rows(db,'source_health') == []",
+   "potential_consequence": "A source_health row can be committed with no matching event. The next cycle then sees the new status and never writes the transition, so the outage becomes unreviewable, and no test would fail.",
+   "evidence": "Mutation, run by me: replaced both conn.execute('BEGIN IMMEDIATE') and conn.execute('COMMIT') with `pass`. tests/test_the_observability_tables_had_no_writer.py still passed, 29/29. It is the only test file that references health_log or record_source_health. Restored with git checkout.",
+   "severity": "COSMETIC",
+   "triage_note": "Decorative test. The production code is correct today, so there is no runtime defect."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 17,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/storage/config_table.py:205 (min_open_interest floor 1), :411 (signal_grading_horizon_min floor 1.0), :428 (option_book_min_abs_delta floor 0.01)",
+   "trigger_condition": "Any of the three floors is lowered to 0.",
+   "guard_snippet": "for key, bad in [('min_open_interest',0), ('signal_grading_horizon_min',0.0), ('option_book_min_abs_delta',0.0)]: acc, comp = validate_overlay({key: bad}, DEFAULTS); assert acc == {} and any(key in c for c in comp)",
+   "potential_consequence": "If the floors regress, a row min_open_interest=0 would make R3 pass contracts whose unknown OI was substituted with 0.0, and the full suite would stay green.",
+   "evidence": "Mutation, run by me: changed all three floors to 0/0.0/0.0 and ran the full tests/ suite with -p no:randomly. No progress line contained F or E. Restored with git checkout; the worktree is clean.",
+   "severity": "COSMETIC",
+   "triage_note": "Missing regression test. The bounds are correct today."
+  },
+  {
+   "unit": "storage-config-mirror",
+   "index": 18,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/config_table.py:585-590 (int-default keys accept float)",
+   "trigger_condition": "A row sets max_concurrent_positions (or another int-default key) to a non-integer float such as 2.5.",
+   "guard_snippet": "if type(defaults[key]) is int and not (isinstance(value,int) or (isinstance(value,float) and value.is_integer())): refuse; else store int(value)",
+   "potential_consequence": "Live R15 (`open_positions >= 2.5`) allows 3 positions, while intraday_exit_replay truncates to 2, so the replay no longer measures the live rule. It also contradicts the module docstring's promise that 'a value whose type does not match the default is refused'.",
+   "evidence": "Ran validate_overlay({'max_concurrent_positions': 2.5}, cfg), which returned ({'max_concurrent_positions': 2.5}, []). Read rules.py:629-630.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. It needs an operator row, and the value stays inside BOUNDS (1, 20)."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 0,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/ops/health.py:634-641 (CapabilityLadder.evaluate upgrade path), consumed at src/tbot/engine.py:934 and :1057",
+   "defect_class": "boundary",
+   "trigger_condition": "The ladder is at L0_HALTED (every overnight close, and at construction after any restart, health.py:518), and the upgrade target changes on consecutive cycles between two levels above L0: L1/L4 when one held contract's mark comes and goes, or L3/L4 when a non-critical feed flips between DEGRADED and HEALTHY. `_pending` resets whenever the target differs from the previous one (health.py:636-637), so no upgrade is ever confirmed.",
+   "guard_snippet": "if order.index(target) > order.index(self._level):\n    floor = target if self._pending is None else min(self._pending, target, key=order.index)\n    self._pending_count = (self._pending_count + 1) if self._pending is not None else 1\n    self._pending = floor\n    if self._pending_count >= self.upgrade_confirmations:\n        self._set(now, floor, ...)",
+   "potential_consequence": "The market is open and every candidate target allows closing (L1 through L4 all have may_close True), but the ladder stays at the one level that does not. engine.py:934 `if not market_open or level.is_halted:` returns before `_run_exits` at engine.py:1057, so no exit for a held position is placed while this lasts. protective_orders_enabled defaults to False, so no standing venue order covers the gap.",
+   "evidence": "I ran scratchpad/triage_ops_p4.py against the worktree source. With a fresh ladder, a healthy critical source, and has_unpriceable_position alternating each cycle, it gave {'L0': 30}: 30 of 30 cycles at L0. In scratchpad/p1.py the ladder was at L4, went to L0 on market_open=False, then ran 120 in-session cycles with a non-critical feed alternating fail and success: {'L0': 120}. I also ran random 50% flips over 2,000 trials: the ladder escapes L0 after a median of 2 cycles and a p99 of 7. So indefinite blocking needs strict alternation, while random flapping only delays exits by minutes. I read the Level properties at health.py:72-110: may_close excludes only L0.",
+   "severity": "MONEY",
+   "triage_note": "Confirmed by reading and by running it. I rated it MONEY because the path to a blocked exit is traced end to end: L0, then the early return at engine.py:934, then no `_run_exits`. The reservation: I showed indefinite blocking only under strict alternation, and I did not find a production cause that makes the flip strictly periodic. Under random flapping the measured harm is an exit delayed by about 1-7 cycles at the open or after a restart."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 1,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/config.py:985-989 (_coerce float) and :1130-1137 (enforce_profile clamp)",
+   "defect_class": "boundary",
+   "trigger_condition": "On a prod host, TBOT_DRAWDOWN_HALT_FRACTION, TBOT_KILL_SWITCH_DAILY_LOSS_FRACTION or TBOT_MAX_TOTAL_EXPOSURE_FRACTION is set to `nan` or to any value <= 0, for example the sign typo `-0.3`. `float()` accepts NaN, and the clamp `asked > ceiling` is False for NaN and for every negative number.",
+   "guard_snippet": "value = float(raw)\nif not math.isfinite(value):\n    raise ConfigError(f'{env_name}={raw!r} is not a finite number.')\n# enforce_profile, prod:\nif not math.isfinite(asked) or asked <= 0 or asked > ceiling:\n    cfg[key] = ceiling",
+   "potential_consequence": "In prod, the cumulative drawdown halt and the daily kill switch are switched off without any message, and with NaN the R15 exposure cap is off too. drawdown.float_state sets halt_level=-inf when `fraction > 0` is False (drawdown.py:171). The kill switch `lost >= fraction > 0` (engine.py:3240) is never True. R15 `deployed + debit > equity * nan` (rules.py:635) is never True. Orders keep passing the risk engine after losses those brakes exist to stop, on the one profile documented as 'cannot be widened by a typo'.",
+   "evidence": "I ran scratchpad/p2.py with load_config({'TBOT_PROFILE':'prod', ...}). The three keys came back as nan gives [nan, nan, nan], -0.3 gives [-0.3, -0.3, -0.3], and 0 gives [0.0, 0.0, 0.0]. None of these logged a clamp warning, while inf was clamped to [0.3, 0.3, 0.6]. I read drawdown.py:158-171, engine.py:3230-3241 and rules.py:628-636.",
+   "severity": "MONEY",
+   "triage_note": "Both lenses found this independently. Zero disabling the halt is documented as a deliberate host decision (config.py:98-100), so the unarguable part is NaN and negative values. The prod clamp's own contract ('Prod may only TIGHTEN', config.py:82-84) is what fails. An operator-supplied value is required, but that is exactly the input class the clamp exists to guard. Negative exposure fails safe, because R15 then rejects everything."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 2,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/ops/health.py:377-378 (status error-rate test), counters at :197-198 and :213-214",
+   "defect_class": "other",
+   "trigger_condition": "attempts_1h and errors_1h only ever go up (record_success and record_failure; nothing in src resets them, and health_log.py:43 says so). status() still divides them as if they were an hourly rate against the 20% limit.",
+   "guard_snippet": "self._window: deque[tuple[dt.datetime, bool]]  # append on every record_*\nrecent = [ok for ts, ok in self._window if (now - ts).total_seconds() <= 3600]\nif len(recent) >= 5 and recent.count(False) / len(recent) > error_rate_limit:\n    return Status.DEGRADED",
+   "potential_consequence": "The ratio is judged against the source's whole history. On one side, a feed with a long healthy history that then fails intermittently reads HEALTHY after every success, so the ladder upgrades back to L4 (full size, confidence ceiling 1.0) between failures when the stated rule would hold it at L3. On the other side, a brief outage early in uptime keeps a recovered feed DEGRADED (L3, half size) for over an hour. Either way the '20% per hour' rule is not what is measured.",
+   "evidence": "scratchpad/p1.py: 1000 successes, then 200 polls alternating failure and success, gave errors 100 and attempts 1200, a ratio of 8.3%, well under 20%. Only consecutive_failures>0 degrades the feed, and a success resets that at health.py:198. I read health_log.py:43-45, which records 'reset by nothing'. My grep found no assignment that resets attempts_1h or errors_1h.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed. The adversarial lens's 'reads HEALTHY at L4 on a half-broken source' claim is overstated for strict alternation. On failure cycles, consecutive_failures>0 already gives DEGRADED, and the downgrade applies at once, so the ladder alternates or holds at L3. The harm is a mis-scaled degraded mode, not a breach of a risk cap, so I rated it OPERATIONAL."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 3,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/ops/health.py:218-223 (staleness_s), used at :281 and :333",
+   "defect_class": "timezone",
+   "trigger_condition": "A feed item carries a publish time in the future, for example a publisher that stamps local time as +0000, which `_parse_rfc822` (sources.py:100-113) accepts without clamping. `max(published_ts)` becomes last_content_ts, and staleness goes negative.",
+   "guard_snippet": "if content_ts is not None:\n    self.last_content_ts = min(content_ts, now)   # record_success\n# and staleness_s: return max(0.0, (now - ts).total_seconds())",
+   "potential_consequence": "One item skewed by N hours keeps the feed HEALTHY for N hours after it stops publishing, which is the 'a 200 is not health' failure. The ladder and the dashboard both read a dead feed as fresh.",
+   "evidence": "scratchpad/p1.py: record_success(t0, content_ts=t0+4h), then 3h50m later, gave staleness_s=-600.0 and status healthy. The naive-timestamp half reproduces (TypeError out of status(), because staleness_s at :281 sits outside the try), but no current writer can reach it: sources.py:112 coerces naive to UTC and chain snapshot_ts is aware.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The future-stamp gap is confirmed. I dropped the naive-timestamp raise as a separate item because it has no reachable writer today. It is still a latent breach of the documented 'Never raises' contract."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 4,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/ops/supervisor.py:55-114 (Watchdog) with src/tbot/app.py:4917-4931 (_watch)",
+   "defect_class": "cycle-can-raise",
+   "trigger_condition": "The trading loop hangs for real (a read with no timeout, a deadlock) and never checks `_restart_loop`. `_watch` logs, calls beat() and request_stop_loop(), and that is all it can do. There is no step to os._exit or any other preemptive recovery.",
+   "guard_snippet": "in watch(): if app.watchdog.stalls - stalls_at_last_progress >= 2:\n    log.critical('loop hung through %d stall windows; exiting for launchd', ...)\n    os._exit(70)   # non-zero: launchd KeepAlive restarts the process",
+   "potential_consequence": "For the rest of the session the process stays up with the dashboard served, and nothing trades or exits. Because the observer calls beat() after each detection, expired() and idle_s read healthy for most of the hang. Only the monotonic `stalls` counter records it.",
+   "evidence": "I read supervisor.py:242-286: supervise() only restarts after run() returns. I read app.py:4917-4931: the observer calls beat() then request_stop_loop(), which sets a flag (app.py:920-935). Neither can preempt a blocked thread.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. I did not identify a concrete hang source; per CLAUDE.md every network call is meant to have a timeout. This is a missing backstop, not a traced blocked exit, so I rated it OPERATIONAL."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 5,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/ops/service.py:64-77 (_launchctl) and :163-164 (install), app.py main prints 'installed' unconditionally",
+   "defect_class": "other",
+   "trigger_condition": "`launchctl load` fails, for example on a malformed plist or a bootstrap error. `_launchctl` runs with check=False, discards returncode and stderr, and returns True. install() ignores the return value in any case.",
+   "guard_snippet": "proc = subprocess.run(['launchctl', *args], capture_output=True, text=True, check=False)\nif proc.returncode != 0 or 'failed' in (proc.stderr or '').lower():\n    log.error('launchctl %s failed: %s', ' '.join(args), proc.stderr.strip()); return False\nreturn True\n# install(): if not _launchctl('load', '-w', str(path)): raise ServiceInstallFailed(...)",
+   "potential_consequence": "`tbot --install-service` prints 'installed ... restarts after any crash' while launchd has not loaded the job, so nothing restarts the bot after a crash or a reboot.",
+   "evidence": "I read service.py:71-77: the only failure path is FileNotFoundError. install() at :163-164 does not read the result. The CLI prints 'installed' right after service.install() returns. Note that legacy `launchctl load` often exits 0 even on failure and prints 'Load failed' to stderr, so the guard must check stderr as well as returncode.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. I did not run it against launchd, as the safety rules require."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 6,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/ops/service.py:89-117 (render_plist)",
+   "defect_class": "other",
+   "trigger_condition": "The executable, working_dir, log paths or PATH contain '&' or '<'. Only env values are escaped, in _env_entries at :130.",
+   "guard_snippet": "body = plistlib.dumps({'Label': LABEL, 'ProgramArguments': [executable, '--serve', '--port', str(port)], 'WorkingDirectory': working_dir, ...}).decode()",
+   "potential_consequence": "A malformed plist is written. launchd rejects it, and because of the finding above, install still reports success.",
+   "evidence": "I read service.py:99-112: `{executable}`, `{working_dir}`, `{logs / ...}` and `{os.environ.get('PATH')}` are interpolated raw. Both lenses reproduced an ExpatError 'not well-formed (invalid token)' from plistlib.loads on a path containing '&'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. It only matters on a path containing '&' or '<', and the current repo path has neither."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 7,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/ops/service.py:195 (status row lookup)",
+   "defect_class": "other",
+   "trigger_condition": "Another loaded job whose label contains 'ai.wybe.tbot' exists: ai.wybe.tbot.morning-restart is loaded on this host. `LABEL in ln` matches it, so whichever row launchctl lists first is used.",
+   "guard_snippet": "row = next((ln for ln in out.splitlines() if ln.split('\\t')[-1].strip() == LABEL), None)",
+   "potential_consequence": "--service-status can report the sibling job's pid and exit code as the bot's. A running bot then reads pid None, a crashed bot's non-zero exit is hidden, and if the bot is unloaded while the sibling is loaded, the bot reads as loaded.",
+   "evidence": "I read service.py:195: it is a substring match. The lenses cited live, read-only `launchctl list` output showing both labels loaded.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. It affects reporting only."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 8,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/ops/supervisor.py:136-149 (Checkpoint.save)",
+   "defect_class": "other",
+   "trigger_condition": "json.dump, fsync or os.replace fails after mkstemp, for example on ENOSPC. The except block logs and returns False and never unlinks tmp.",
+   "guard_snippet": "except Exception as exc:\n    try: os.unlink(tmp)\n    except (OSError, NameError): pass\n    log.warning('checkpoint save failed: %s', exc); return False",
+   "potential_consequence": "save_checkpoint runs every cycle, so on a full disk every 60-second cycle leaves another orphan *.tmp in the data directory and makes the disk condition worse.",
+   "evidence": "I read supervisor.py:139-149. Both lenses reproduced it with os.replace or os.fsync patched to raise ENOSPC: 3 saves left 3 orphan .tmp files.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 9,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/ops/supervisor.py:151-158 (Checkpoint.load), consumed at src/tbot/app.py:4973-4976",
+   "defect_class": "unhandled-exception",
+   "trigger_condition": "checkpoint.json holds valid JSON that is not an object ([1], 7, \"x\"). load() returns it as is, and _supervised calls prior.get(...) on it.",
+   "guard_snippet": "data = json.loads(self.path.read_text())\nif not isinstance(data, dict):\n    log.warning('checkpoint is not an object; starting fresh'); return {}\nreturn data",
+   "potential_consequence": "An AttributeError is raised before supervise() starts. Since only the loop rewrites the file, launchd restarts the process into the same crash. That breaks the class's contract that 'A corrupt or unreadable checkpoint is treated as absent'.",
+   "evidence": "I read supervisor.py:151-158 and app.py:4973-4976: `if prior: log.info(..., prior.get('cycles', 0), ...)` sits outside any handler.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. The only writer, save(), always writes a dict, and a truncated dict does not parse, so the trigger needs an external edit. That is why this is not MONEY, even though the consequence is a process that cannot start."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 10,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/ops/instance_lock.py:476-493 (acquire, _write after the flock try block) and :563-568 (_write)",
+   "defect_class": "unhandled-exception",
+   "trigger_condition": "flock succeeds, then ftruncate, write or fsync in _write raises OSError (ENOSPC, EDQUOT, EIO). That happens outside the try/except, and acquire_for_process catches only AlreadyRunning and LockUnavailable (:678-690).",
+   "guard_snippet": "try:\n    self._write(fd, holder)\nexcept OSError as exc:\n    fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd); self._fd = None\n    raise LockUnavailable(self.path, exc) from exc",
+   "potential_consequence": "The process exits with a traceback and exit code 1, not with the designed LockUnavailable message and exit 75 that the module docstring names for 'a full disk'. The lockfile is left truncated, so other inspectors report 'unidentified process'.",
+   "evidence": "I read instance_lock.py:476-495: `_write` at :493 is after the `except BaseException: os.close(fd); raise` block. I read :563-568 and acquire_for_process at :677-690. The lenses reproduced a raw OSError [Errno 28] escaping.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. Exit 1 is still non-zero, so launchd still retries. The harm is the wrong diagnosis, not a stopped bot."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 11,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/ops/instance_lock.py:150-151 (LOSER_EXIT_CODE = 0) with src/tbot/ops/service.py:104-105 (SuccessfulExit false) and app.py main lock acquisition",
+   "defect_class": "other",
+   "trigger_condition": "The lock is held by a transient process, such as a hand-run `tbot --once` (wait_s=0, holds the lock through build and one cycle) or a hand-run `--serve`, when launchd restarts the service after a crash. The service waits LOCK_WAIT_S and then exits 0, and SuccessfulExit=false means launchd never starts it again.",
+   "guard_snippet": "if holder is None or not _is_launchd_service(holder.argv):\n    return LockOutcome(None, LOCK_UNAVAILABLE_EXIT_CODE)  # non-zero: launchd retries after ThrottleInterval\nreturn LockOutcome(None, LOSER_EXIT_CODE)",
+   "potential_consequence": "Once the manual process exits, no bot runs for the rest of the session and nothing alarms, because the job exited 'successfully'. That is the 'a clean exit is a failure' rule.",
+   "evidence": "I read instance_lock.py:60-80: the exit-0 rationale assumes the holder is a running bot. I read service.py:104-105 and the main block: the looping path waits LOCK_WAIT_S and returns outcome.exit_code.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading and not reproduced. The trigger needs a manual trading run to overlap a launchd restart window, so an operator is present. If positions were open and nobody noticed, exits would stop, which is why this sits close to MONEY."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 12,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/ops/instance_lock.py:408 (lock_path_for scopes to data_dir) with src/tbot/config.py:1092-1095",
+   "defect_class": "race",
+   "trigger_condition": "TBOT_SQLITE_PATH is set explicitly, and it travels into the plist because service.install copies every TBOT_*. A second bot is then started with a different TBOT_DATA_DIR, which is the lock message's own blue-green recipe. The two processes take different locks and open one ledger.",
+   "guard_snippet": "if Path(cfg['sqlite_path']).expanduser().resolve().parent != Path(cfg['data_dir']).expanduser().resolve():\n    also lock (or refuse) the sqlite_path's directory",
+   "potential_consequence": "Two bots replay one ledger, and both reconcile and both submit. The duplicate-order maps are per process.",
+   "evidence": "I read config.py:1092-1095: sqlite_path is derived from data_dir only when it is empty. main locks load_config()['data_dir']. The lens reproduced both processes acquiring a lock over one ledger.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. It needs two deliberate operator acts, and I found no evidence that TBOT_SQLITE_PATH is set anywhere. The consequence, if triggered, is duplicate orders."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 13,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/config.py:1081-1097 (load_config coerces without validating)",
+   "defect_class": "boundary",
+   "trigger_condition": "An env override is type-valid but out of range or not a valid enum value. config_table.BOUNDS, which config.py:202, 570 and 591 cite as the cap, is read only by config_table for settings rows.",
+   "guard_snippet": "lo, hi = BOUNDS.get(key, (None, None))\nif lo is not None and not (lo <= value <= hi):\n    raise ConfigError(f'{env_name}={raw!r} is outside [{lo}, {hi}].')\n# plus enums: account_type in {'margin','cash'}, HH:MM for expiry_no_open_after",
+   "potential_consequence": "TBOT_CYCLE_SECONDS=0 gives a spin loop. TBOT_ACCOUNT_TYPE=csh fails `== 'cash'` in rules.py:88, so R1 lets a cash account propose spreads that the venue will reject. A negative capital or position count loads silently. The comments claim env cannot exceed BOUNDS.",
+   "evidence": "scratchpad/p2.py: load_config({... '-3','0','-1000','csh','3pm'}) returned max_concurrent_positions -3, cycle_seconds 0, capital -1000.0, account_type 'csh', expiry_no_open_after '3pm'. My grep found BOUNDS used only in storage/config_table.py.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed. The sub-cases that could matter for money (negative positions or exposure) fail safe, because R15 then rejects everything. The NaN and non-positive brake case is the separate MONEY finding."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 14,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/config.py:109 and :545-572 (drawdown_halt_fraction 0.80 vs kill_switch_daily_loss_fraction 0.50); tests/test_float_and_reserve.py:40-42 and :338-356; tests/test_prod_profile.py:341",
+   "defect_class": "decorative-test",
+   "trigger_condition": "The kill-switch comment says it is 'set equal to drawdown_halt_fraction on purpose'. The shipped paper values are 0.50 daily against 0.80 cumulative. The guard test in test_float_and_reserve overrides both keys to 0.50 before asserting kill >= drawdown.",
+   "guard_snippet": "cfg = load_config(env={})  # shipped values, no override\nassert cfg['kill_switch_daily_loss_fraction'] == cfg['drawdown_halt_fraction'] or <documented exemption for paper>\nprod = load_config({'TBOT_PROFILE': 'prod'}); assert prod['kill_switch_daily_loss_fraction'] == prod['drawdown_halt_fraction']",
+   "potential_consequence": "On paper, two 50% days lose 75% of the float without arming the 80% halt, and only the losing-streak halt stops it. The invariant stated in the code and the test does not hold for the shipped paper configuration. The two tests encode opposite invariants: test_prod_profile.py:341 asserts kill <= drawdown ('the day limit must bite before the cumulative one'), while test_float_and_reserve.py:354 asserts kill >= drawdown. They can both pass only at equality, and neither checks the shipped paper values.",
+   "evidence": "scratchpad/p2.py printed defaults 0.8 and 0.5. Prod clamps both to 0.3 and 0.3, so the invariant holds in prod. The test docstring (test_float_and_reserve.py:45-50) says the 80% paper halt is a deliberate operator split.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed. It is paper only and a deliberate operator choice, and prod holds equality. The real defects are the stale comment and the two contradictory guard tests, which triage added. It affects no real money."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 15,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/config.py:929-936 (PROD_CEILINGS) and :1100-1141 (enforce_profile); src/tbot/app.py:3021-3023",
+   "defect_class": "other",
+   "trigger_condition": "The prod profile only clamps keys where lower is safer. learning_mode stays True, which the comments say is on permanently, so _thresholds picks learning_act_threshold 0.40 in prod.",
+   "guard_snippet": "PROD_FLOORS = {'learning_act_threshold': 0.75}\nfor key, floor in PROD_FLOORS.items():\n    if not (cfg.get(key, floor) >= floor): cfg[key] = floor",
+   "potential_consequence": "Under real-money credentials the news desk acts at 0.40. The comments at config.py:456-466 call 0.40 'a data-collection setting' and 0.75 'the correct bar for real money'. The chart path is still capped by dry_run.",
+   "evidence": "scratchpad/p2.py: load_config({'TBOT_PROFILE':'prod'}) returned learning_mode True, learning_act_threshold 0.4, max_trades_per_day 20, daily_trading_budget 900.0. I read app.py:3021-3023.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed. It is a policy gap, not a rule breach: every order still passes all risk rules. The operator explicitly asked for learning to stay on, so this is not labelled a wrong order."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 16,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/config.py:993-1012 (env_set_keys) with src/tbot/app.py:3657-3692 (build: load_config, then load_dotenv, then apply_overlay(env=None)) and src/tbot/storage/config_sync.py:146-153",
+   "defect_class": "other",
+   "trigger_condition": "A TBOT_* key is in .env and a settings row exists for the same key. load_config ran before load_dotenv, so the .env value was never applied. apply_overlay then calls env_set_keys(None) after load_dotenv, sees the key as pinned, and drops the row.",
+   "guard_snippet": "pinned = {k for k in env_set_keys(env) if config.get(k) == _coerce(env_name_for(k), (env or os.environ)[env_name_for(k)], DEFAULTS[k])}\n# or load .env before load_config so both read one snapshot",
+   "potential_consequence": "Neither the operator's .env value nor the settings row takes effect, and the bot runs the built-in default. The warning then prints the default as though it were the env value.",
+   "evidence": "I read app.py:3657 (load_config(env)), :3666 (load_dotenv()) and :3692 (apply_overlay(..., env=env)). config_sync.py:146 `pinned = env_set_keys(env)` reads os.environ now. instance_lock.py:380-383 already concedes that .env is read too late for data_dir.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. I did not check whether the live .env holds any TBOT_* key (reading .env is off limits)."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 17,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/market_calendar.py:255 (seconds_since_last_close)",
+   "defect_class": "timezone",
+   "trigger_condition": "The subtraction `local - bounds[1]` has both operands on the same ZoneInfo(ET) object, so Python subtracts wall-clock values. Over any weekend that crosses a DST change the result is off by 3,600 seconds.",
+   "guard_snippet": "return (now.astimezone(dt.UTC) - bounds[1].astimezone(dt.UTC)).total_seconds()",
+   "potential_consequence": "Out of session on DST weekends, the calendar floor on quote age is off by one hour: understated by 1h in the fall, overstated by 1h in the spring. This feeds the dashboard header and ChainRouter.max_age_s. In session the function returns 0.0, so no order gate is affected.",
+   "evidence": "scratchpad/triage_ops_p3.py: fall (2026-11-01 17:00Z) gave 158400.0 against a true 162000.0. Spring (2026-03-08 17:00Z) gave 162000.0 against a true 158400.0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by running it. The effect is limited to reported age outside the session."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 18,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/market_calendar.py:243-250 (in-session floor 0.0) and :327-382 (age_at_least_s docstring)",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "From 09:30 to 09:45 ET, a book that claims a 900s delay is dated before the open, which for options means the prior session's quotes. The in-session floor is a flat 0.0, so the age drops from 62,940s at 09:29 to 900s at 09:30. The docstring also names risk.rules.r9_quote_freshness as one of three callers, but r9 does not call it.",
+   "guard_snippet": "stamp = now - timedelta(seconds=claimed)\nif not today_session.contains(stamp):\n    floor = seconds_since_last_close(stamp) + claimed\nreturn max(claimed, floor)",
+   "potential_consequence": "For the first 15 minutes of each session, the dashboard header and the router ceiling present the prior close's book as 15 minutes old. The docstring's 'same gate in three places' claim is false for r9.",
+   "evidence": "scratchpad/triage_ops_p3.py: 09:29 gave 62940.0, and 09:30, 09:31 and 09:44 all gave 900.0. My grep for age_at_least_s and seconds_since_last_close outside market_calendar found only web/api.py and data/chain_router.py. r9 (rules.py ~431-463) reads quote_age_for instead.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The discontinuity and the false caller claim are confirmed. I did not trace whether r9 admits an order on a pre-open book at 09:30-09:45; that is outside this unit."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 19,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/data/sources.py:1443 (nasdaq_halts `sparse=True`), guarding the empty-body branch at src/tbot/ops/health.py:374",
+   "defect_class": "decorative-test",
+   "trigger_condition": "The real nasdaq_halts spec's sparse flag is the only thing that keeps a market-wide feed with no Tesla halts from degrading (carried > 0, parsed empty, usable=False every poll). No test pins the flag on the real spec; every test builds its own copy.",
+   "guard_snippet": "spec = next(s for s in NEWS_SOURCES if s.name == 'nasdaq_halts'); assert spec.sparse",
+   "potential_consequence": "If the flag is dropped by a refactor, the feed goes DEGRADED after 3 polls, the ladder is capped at L3 (half size, 0.75 ceiling) for the whole session, and the suite stays green.",
+   "evidence": "I set sources.py:1443 to sparse=False in the worktree and ran the 9 test files that mention nasdaq_halts or sparse (test_a_shut_market..., test_fetch, test_health, test_a_two_hundred..., test_a_halt_in_another_company..., test_a_tier_one_source..., test_news_concurrency, test_the_observability_tables..., test_web): 195 passed. I restored the file with git checkout, and the worktree is clean. The lens reports the full suite (3890) passed as well.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The mutation run confirms it on the related subset. This is a regression gap, not a live defect."
+  },
+  {
+   "unit": "ops-time-config",
+   "index": 20,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/storage/health_log.py:147 (record_source_health stores staleness_s, not effective_staleness_s or its basis or consecutive_unusable)",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "status() is decided by the session-aware age and the empty-body counter, but the persisted row records only the wall-clock age and detail. record_success clears detail.",
+   "guard_snippet": "persist effective_staleness_s(now), staleness_basis(now) and consecutive_unusable alongside status (new columns, or packed into detail)",
+   "potential_consequence": "The stored rows contradict themselves: a weekend feed is marked 'healthy' at 83x its cadence, and an empty-body degradation has no recorded cause. `tbot --status` and post-incident review cannot explain why the ladder moved.",
+   "evidence": "I read health_log.py:135-160: `stale = health.staleness_s(now)` is the only age written, and there is no field for basis or unusable count.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. It affects reporting only."
+  },
+  {
+   "unit": "storage-books",
+   "index": 13,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/shadow.py:174-177 (record_shadow_candidate), :289 (resolve_prediction), comment :256-263",
+   "defect_class": "timezone",
+   "trigger_condition": "record_shadow_candidate converts cycle_at/resolve_after only when tzinfo is set and stores naive values as-is. resolve_prediction stores a naive exit_at. pending_predictions/degraded_windows then read naive stamps as UTC, while _placeable/graded_by_signal treat the same rows as undated.",
+   "guard_snippet": "`if cycle_at.tzinfo is None or resolve_after.tzinfo is None: log.warning(...); return False`; refuse a naive exit_at in resolve_prediction and store astimezone(dt.UTC).",
+   "potential_consequence": "A naive stamp is accepted instead of refused, and two readers in one module disagree about it. The comment 'Never written by this module' (line 259) is false.",
+   "evidence": "Read lines 174-177: no refusal branch. The lens's probe stored ('2026-09-22T14:00:00','2026-09-22T16:00:00') for a naive cycle_at.",
+   "severity": "COSMETIC",
+   "triage_note": "Confirmed by reading. It cannot be reached from production: the only caller (learning/shadow.py:165) passes result.at, which engine.tick builds with astimezone(ET), and exit_at comes from resolve_after or a UTC parquet timestamp. This is a guard and comment defect, not a live one."
+  },
+  {
+   "unit": "storage-books",
+   "index": 14,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/news_store.py:245-314 (record_cycle) calling score_cluster at :278",
+   "defect_class": "unhandled-exception",
+   "trigger_condition": "record_cycle is documented 'it never raises', but score_cluster runs outside any try, and the transaction handler catches only sqlite3.Error. A naive `now`, or any non-sqlite error in scoring or row building, escapes.",
+   "guard_snippet": "Reject a naive now up front with a warning and ok=False, and wrap the body with `except Exception: log.warning(...); return NewsWriteSummary(ok=False, ...)`.",
+   "potential_consequence": "The documented contract is false. The one caller (app.py:1698) wraps it in except Exception, so no cycle dies, but _last_news_batch is not advanced and the batch is retried.",
+   "evidence": "Temp-DB probe: record_cycle(conn, [item], [NewsCluster('c1',[item])], now=naive 14:00) raised TypeError: can't subtract offset-naive and offset-aware datetimes.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced, but unreachable: _record_news passes result.at, which is always aware, and the caller catches Exception. Kept as a contract/docstring defect."
+  },
+  {
+   "unit": "storage-books",
+   "index": 15,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/shadow.py:749-756 (graded_by_signal exclude_degraded=False)",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "The docstring says 'The windows are returned either way', but line 756 sets windows = () when exclude_degraded is False.",
+   "guard_snippet": "`found = tuple(degraded_windows(conn)); windows = found if exclude_degraded else ()` for filtering only, and return windows=found.",
+   "potential_consequence": "The unfiltered report prints '0 excluded as degraded across 0 window(s)' while windows exist, which reads as 'healthy'.",
+   "evidence": "Read line 756: `windows = tuple(degraded_windows(conn)) if exclude_degraded else ()`, returned as GradedShadowRecord.windows.",
+   "severity": "COSMETIC",
+   "triage_note": "Confirmed by reading. graded_by_signal has no caller at all (see the never-called finding), so no reader sees this today."
+  },
+  {
+   "unit": "storage-books",
+   "index": 16,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/storage/option_book.py:786-824 (load_option_book with columns)",
+   "defect_class": "other",
+   "trigger_condition": "A `columns` entry not in SCHEMA makes every file read fail. Each is logged as 'skipping unreadable <file>', and the empty-result branch then raises KeyError from SCHEMA.field.",
+   "guard_snippet": "`unknown = set(columns) - set(_FIELD_NAMES); if unknown: raise ValueError(f'not option-book columns: {sorted(unknown)}')` before touching files.",
+   "potential_consequence": "A caller's typo reports every file on disk as corrupt, then raises anyway, despite the documented empty-but-typed contract.",
+   "evidence": "Probe: load_option_book(root, columns=['delta_typo']) raised KeyError \"Column delta_typo does not exist in schema\" after the per-file skip path.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced. Both production callers (learning/shadow.py:278, trades.py) pass literal valid column lists, so this is a developer-misuse misreport."
+  }
+ ]
+}

@@ -1,0 +1,276 @@
+{
+ "findings": [
+  {
+   "lenses": [
+    "edge-case-hunter",
+    "triage"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/webull_quotes.py:540-545 (_client builds ApiClient then DataClient without silencing the SDK logger)",
+   "trigger_condition": "The Webull quote source is armed (TBOT_WEBULL_QUOTES) and any SDK request fails. DataClient._init_logger (site-packages/webull/data/data_client.py:46-52) attaches a stdout handler and a ./webull_data_sdk.log file handler whenever _stream_logger_set/_file_logger_set are unset, and webull.core.client logs the whole request dict, headers included, on every HttpError. _api is cached only on success, so each failed attempt builds a new DataClient and adds another stdout handler.",
+   "guard_snippet": "client._stream_logger_set = True; client._file_logger_set = True  # before DataClient(client), as broker/webull.py:1107 _silence_sdk_logging does; also cache a failed init and do not rebuild it every attempt",
+   "potential_consequence": "The data app key and per-request HMAC signatures are written in plaintext to the service's stdout log and to a file in the repo root. Each re-init adds a handler, so the Nth consecutive failure writes N copies of the request dump. That is a credential leak whose volume grows quadratically.",
+   "evidence": "Observed on the live host, not just in a probe. /\u2026/Trading-Bot.git/logs/tbot.out.log has 136 'x-app-key' occurrences and 136 webull.core.client ERROR lines, all from 2026-09-19, which is exactly the window when 'measured quotes armed' was logged (tbot.err.log 16:18:53 to 20:04:38). The ERROR lines per hour are 6, 22, 38, 54, 16, which equals 1+2+3 / 4+..+7 / 8+..+11 / 12+..+15 / 16, one extra handler per 15-minute failure. /\u2026/Trading-Bot.git/webull_data_sdk.log exists (1650 bytes) and holds the 20:04:38 request dump with x-app-key and x-signature. I printed it with both redacted. SDK source read: data_client.py:33-35 and 46-52. broker/webull.py:1107 silences its own client, and webull_quotes.py has no equivalent. The file is gitignored (.gitignore:27 webull_*.log), which caps the damage but does not stop the leak.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I read the SDK's DataClient._init_logger, counted and dated the leaked lines in the live logs read-only, and redacted the secrets before printing. The quadratic growth is my own addition from the per-hour counts. The source is disarmed now: the last 'armed' line is 2026-09-19."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "defect_class": "cycle-can-raise",
+   "location": "src/tbot/data/webull_quotes.py:540-545 (ApiClient built with default token_check_duration_seconds=300)",
+   "trigger_condition": "Armed source, venue /openapi/config returns token_check_enabled=true, and the data app's token is PENDING (2FA not approved). ClientInitializer.initializer then runs TokenManager.check_token, which is a time.sleep loop every 5s for up to 300s, inside DataClient.__init__.",
+   "guard_snippet": "ApiClient(..., token_check_duration_seconds=1, token_check_interval_seconds=1) or build DataClient off the cycle thread; cache a failed init with a cooldown",
+   "potential_consequence": "engine.fetch_chain runs synchronously on the cycle thread (engine.py:789-793), so get_chain -> _measure_quotes -> overlays -> _client blocks the whole cycle, exits included, for 300s. QUOTE_OVERLAY_BUDGET_S only sets a cooldown after the call returns (app.py:4359-4371), and _api stays None, so the block repeats every time the 300s cooldown ends. This is the Crawl-delay-by-sleeping failure coming back through a supplement.",
+   "evidence": "SDK source read: core/client.py:94-95 (defaults 300 and 5), client_initializer.py initializer -> _check_token_enable -> TokenManager.init_token, token_manager.py:147-208 (while loop, time.sleep(sleep_time) until elapsed >= duration_seconds). engine.py:787-793 calls fetch_chain synchronously. The verification-gap lens simulated this offline with a fake clock and got 300s per snapshot() and 600s over two calls. The live failures on 2026-09-19 were fast ClientExceptions (a DNS failure on the malformed endpoint), so this branch was never exercised live.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I confirmed the sleep loop and defaults in the installed SDK and that the chain fetch is synchronous. Whether production reports token_check_enabled for the WEBULL_DATA_* pair is unverified, and asking the venue is forbidden here. It would become MONEY (a blocked exit) once armed if that trigger holds."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "triage"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/webull_quotes.py:567-574 (snapshot catch-and-continue, no failure state) with src/tbot/app.py:4359-4371",
+   "trigger_condition": "The armed venue fails fast on every call (DNS, 401, ClientException). The only backoff is app.py's elapsed-time cooldown, which fires only when a call takes more than 5s.",
+   "guard_snippet": "count consecutive failures in WebullQuotes; after 3, return {} without dialling for a cooldown and log the exception message (not just the class name) once",
+   "potential_consequence": "The production host (which is also the real-money order host) is dialled on every chain fetch indefinitely, each failure logged only as 'ClientException' with no cause. Combined with the finding above, every attempt also rebuilds DataClient and leaks one more copy of the credentials.",
+   "evidence": "tbot.err.log 2026-09-19: 16 consecutive 'webull quotes: snapshot failed for 20 symbol(s) (ClientException)' lines every 15 minutes from 16:19:03 to 20:04:38, with no 'the quote overlay took' warning, so the cooldown never fired. The actual cause, NameResolutionError on 'api.webull.com%20...', appears only in the SDK's leaked stdout dump, never in the bot's own log line.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I confirmed from the live log that the failures were fast and unbreakered and that the cause went unnamed. This violates 'every network call has a timeout and a per-host breaker'."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/quote_overlay.py:316-331 (greek-set fill) vs :347 (same_market computed afterwards)",
+   "trigger_condition": "A book row with iv <= 0 and a vendor quoting a different price level. same_market gates sizes (:362) and the stamp (:395) but not the greek set.",
+   "guard_snippet": "same_market = _same_market(quote, ov)  # move above the greek branch\nif quote.iv <= 0 and same_market: ...",
+   "potential_consequence": "iv/delta/gamma/theta solved by the vendor against a 9.25 mid are written onto a row priced 1.40/1.42, with iv_known=True and field_sources naming webull_quotes. The row then passes usable_for_repricing and usable_for_gex (chain.py:821-836). The module's own comment says evidence from a different market does not transfer, and here it is transferred.",
+   "evidence": "Probe (tests' _quote/_snap/_webull helpers): book 1.40/1.42 iv=0 plus overlay 9.00/9.50 iv 0.95 delta 0.81 gives the report 'filled greeks on 1 ... 1 on a different price level' and the row iv 0.95, delta 0.81, iv_known True.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The module docstring (:35-47) records zero live traffic on this branch, and the source is currently disarmed, so there is no traced order."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "defect_class": "unknown-as-zero",
+   "location": "src/tbot/data/quote_overlay.py:359-376 (size fill accepts 0 / negative / fractional sizes)",
+   "trigger_condition": "A same-market vendor row with bid_size or ask_size of 0, a negative or a fractional value on a positive price. _finite accepts all of them, and the only guards test quote.bid/ask > 0, which is the price, not the size.",
+   "guard_snippet": "bs = bs if bs is not None and bs >= 1 else None; as_ = as_ if as_ is not None and as_ >= 1 else None",
+   "potential_consequence": "A 0 is written as a vendor-published displayed size, and simulator._available_size (simulator.py:198-286) then rejects the order with 'no size available at the quote'. That is the 'unknown is not zero, every order unfillable' defect coming back through the overlay. The same bad sizes flow into the option_book record that research replays read (option_book_replay fill_bid_size).",
+   "evidence": "Probe: same-market Overlay(bid_size=0.0, ask_size=-5.0) on a row with no sizes gives bid_size 0.0, ask_size -5.0, source_of('bid_size')='webull_quotes'. Webull sends sizes as strings, and _f('0') returns 0.0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. It is not MONEY: the live venue is Webull paper, not the simulator, and the overlay source is disarmed."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "verification-gap"
+   ],
+   "defect_class": "decorative-test",
+   "location": "src/tbot/data/webull_quotes.py:366-373 and :423-428 (quote_from_snapshot zero-substitution, overlay_from_snapshot `or None` recovery)",
+   "trigger_condition": "(a) A vendor-published genuine 0 for delta/gamma/theta/iv becomes None through `q.x or None`, so greek_set refuses the whole set. (b) The None-recovery guards for delta/gamma/theta and the open_interest_known guard have no test: overlay_from_snapshot is called by no test or script.",
+   "guard_snippet": "carry the raw Optional _f values on Snapshot and build the Overlay from them; add a test: for g in ('delta','gamma','theta','open_interest'): row=dict(LIVE_ROW); del row[g]; assert getattr(overlay_from_snapshot(quote_from_snapshot(row)), g) is None",
+   "potential_consequence": "Under a plausible refactor (dropping `or None` or the known-flag guard), an omitted gamma or open interest becomes a vendor-attributed 0.0: a partial greek set is filled with an invented zero gamma, or an unknown OI becomes a 'real' zero that the liquidity filter rejects. The suite stays green. Today, genuine vendor zeros are silently turned into unknown.",
+   "evidence": "grep in tests/ and scripts/ for overlay_from_snapshot and '.overlays(' finds nothing. Mutation run: I replaced lines 424-426 and 428 with the unguarded expressions and ran tests/test_iv_known_was_written_by_five_and_read_by_nobody.py, test_measured_staleness_and_the_greek_gap.py, test_the_quote_overlay_is_reached_from_the_cycle.py and test_webull_quotes.py: all passed. Under the mutation, a LIVE_ROW with open_interest and gamma deleted gave overlay oi 0.0, gamma 0.0, and greek_set {'iv':0.2663,'delta':0.2627,'gamma':0.0,...}. The lens reports the full suite also passes. I restored the file with git checkout.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I re-ran the mutation myself on the four related test files (not the full suite). Worktree restored clean."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "defect_class": "stale-not-shown",
+   "location": "src/tbot/data/quote.py:113-145 (age_s / is_stale) with :193-225 (parse_quote ignores `ts`); consumed at src/tbot/app.py:1022-1024",
+   "trigger_condition": "The age is unknown: either no extended print (extended None, and the vendor's regular-price stamp `ts` is never parsed) or an extended print with no numeric `ets`. age_s is then None, and is_stale is False inside 04:00-20:00 (or always, when extended is None).",
+   "guard_snippet": "parse data['ts'] into a price_at; in is_stale: if self.extended is not None and self.extended_at is None: return True; if extended is None and (price_at is None or fetched_at - price_at > STALE_AFTER_S) during session: return True",
+   "potential_consequence": "A price of unknown age is shown without a [stale] mark and noted into RotatingSpot at age 0 (app.py:1023). It then votes in gap_against, which feeds freshmark.refusal_reason and shift_marks for held contracts (app.py:3918). A frozen stockanalysis price would count as independent corroboration.",
+   "evidence": "Probe: regular payload {'p':378.9,'e':False,'ts':<40 min old>} gives is_stale False, age None. Extended with no ets gives is_stale False and 'Pre-market $366.00 vs $368.16 close' with no [stale]. I read quote.py:193-225: `ts` is never read. Live log counter-evidence on the trigger: across the 2026-09-22 session, stockanalysis tracked pyth to within cents (for example 09:50 375.46/375.48, 14:11 378.44/378.45), and the longest identical run was 5 readings, so no freeze has been observed.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The code gap is reproduced. The trigger (vendor freeze or missing ets) was not observed live, so no order has been traced to it."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "defect_class": "stale-not-shown",
+   "location": "src/tbot/data/quote.py:118 (age_s clamps to max(0, ...))",
+   "trigger_condition": "The vendor `ets` is ahead of the host clock (a clock error on either side).",
+   "guard_snippet": "raw = (fetched_at - extended_at).total_seconds(); if raw < -30: treat as stale (mirror PythQuote.stamp_age_s, which is signed)",
+   "potential_consequence": "A broken clock reads as the freshest possible print (age 0, not stale) and is noted into the spot vote. The sibling source in spot.py:504-510 deliberately disqualifies the same condition.",
+   "evidence": "Probe: ets 2.5h after fetched_at gives age_s 0.0, is_stale False.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The trigger needs a clock fault, so the likelihood is low."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "defect_class": "timezone",
+   "location": "src/tbot/data/quote.py:76-77, 121-129 (EXTENDED_OPEN_ET/CLOSE_ET hard-coded)",
+   "trigger_condition": "An early-close day (2026-11-27 and 2026-12-24 close at 13:00 per market_calendar.session_for), read between the post-market's actual end and 20:00 ET.",
+   "guard_snippet": "derive the window from tbot.market_calendar.session_for(market_date(fetched_at)); None -> session closed; early close -> extended close from the calendar",
+   "potential_consequence": "On early-close days a print up to 1h old is shown as live and noted into the spot vote after the extended session has ended. This breaks 'holidays and early closes come from the exchange calendar'.",
+   "evidence": "Probe: print at 2026-11-27 16:59:30 ET, fetched 17:40 ET, gives is_stale False, session_is_open True. session_for(2026-11-27).close = 13:00 ET. On full holidays the replayed print is more than 1h old, so the age bound already marks it stale; that half of the claim has no effect.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The effective window is under 1h on 2 days a year. The early-close post-market end time was not verified against a primary source."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "triage"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/quote.py:228-258 (StockAnalysisQuoteClient: 10s timeout, no breaker); called every cycle from app.py:1002-1006",
+   "trigger_condition": "The stockanalysis host is unreachable or hanging. There is no failure counter or cooldown, so the next cycle dials it again.",
+   "guard_snippet": "add _failures/_open_until as PythSpotClient does: after 3 consecutive failures return None without dialling for 300s",
+   "potential_consequence": "A hanging host costs up to 10s of the 60s cycle, on the serial path before the tick, every cycle. This violates 'every network call has a timeout and a per-host breaker'.",
+   "evidence": "Live tbot.err.log: 104 'no extended quote this cycle' failures (90 ConnectError, 9 ReadTimeout at the 10s timeout, 5 ConnectTimeout), including 28 consecutive per-cycle failures from 23:08 to 23:35 ET with no skip. Code read: no breaker state on the dataclass.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I confirmed the missing breaker in the code and the repeated per-cycle failures in the live log."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "defect_class": "boundary",
+   "location": "src/tbot/data/rates.py:229-240 (refresh asks only market_date(now).year)",
+   "trigger_condition": "The process starts between Jan 1 and the Treasury's first posting of the new year, when that year's file has no rows.",
+   "guard_snippet": "if the current-year file yields no usable row: retry with y - 1 before returning False",
+   "potential_consequence": "Every IV solve and reprice uses the 4.00% default, honestly labelled as default, instead of the prior year's final curve, until the first new-year posting. The refresh retries the empty file every 15 minutes.",
+   "evidence": "Code read: a single year, and `if not rows: return False`. The lens measured that the unpublished 2027 file returns HTTP 200 with 0 bytes. A process already running keeps its previously loaded curve (refresh never clears it), so only a start inside that window is affected.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading the code. The magnitude is roughly 20bp of rate, and the provenance label stays honest."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/rates.py:242-263 (first row with ANY tenor wins; no plausibility bound on float(raw)/100)",
+   "trigger_condition": "The Treasury file changes shape: the newest row carries only long tenors, the rows are ordered oldest-first, or a cell's units change (bp instead of %).",
+   "guard_snippet": "pick the row with max(Date); require a front tenor (<= 0.5y) present; skip any value outside [-0.01, 0.25]",
+   "potential_consequence": "A one-week option is priced at the 30-year rate, or at 380%, and labelled 'treasury' (measured).",
+   "evidence": "Lens probes: a newest row with only '30 Yr'=4.60 gives '4.60% at 0.019y, Treasury curve of ...'; a '1 Mo'='380' gives '380.00%'. Code read confirms `if curve:` accepts any one tenor and there is no range check.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by code read. The trigger is a hypothetical format change. The module already defends the missing-Date variant of the same risk but not these."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/rates.py:307-318 (basis_for point-in-time gate by calendar date only)",
+   "trigger_condition": "The loaded curve is dated D (published after the 16:00 ET _PUBLICATION_HOUR_ET), and an instant earlier on D is priced, for example by a replay or research reprice run that evening (repricer.py:166/419 pass now=snapshot_ts).",
+   "guard_snippet": "treat a curve as available only from datetime.combine(as_of, time(_PUBLICATION_HOUR_ET), ET); an earlier `at` gets the default with the reason",
+   "potential_consequence": "A rate published after the priced instant is labelled measured. That is a small same-day look-ahead against 'lessons are point-in-time gated'. The live path is unaffected, because D's curve is not loaded during D's session.",
+   "evidence": "The lens probed a curve dated 2026-09-22 with basis_for(1/12, now=09:35 ET): it returned measured=True. Code read: age = (market_date(at) - as_of).days, and age<0 is the only future check.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by code read. The magnitude is a few bp. This is a provenance defect."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/quote_overlay.py:208-220 (greek_set) and :334-339 (open-interest fill)",
+   "trigger_condition": "The vendor sends out-of-domain values: iv<=0, gamma<0, |delta|>1, or a negative or fractional open_interest. Only finiteness is checked.",
+   "guard_snippet": "refuse the set unless iv > 0, gamma >= 0, -1 <= delta <= 1; take OI only if oi >= 0 and oi == int(oi)",
+   "potential_consequence": "The row leaves with iv=-0.5 flagged iv_known=True, or with OI -3.5 and open_interest_known=True, all attributed to the vendor as measurements.",
+   "evidence": "Probe: Overlay(iv=-0.5, delta=7.0, gamma=-3.0, theta=5.0, open_interest=-3.5) on an iv=0, OI-unknown row gives iv -0.5, delta 7.0, gamma -3.0, iv_known True, oi -3.5, open_interest_known True.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The trigger needs a garbage vendor row, and the source is disarmed."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/webull_quotes.py:278-291 (_f) and :349-366 (quote_from_snapshot)",
+   "trigger_condition": "The vendor row carries 'nan'/'inf' strings, a crossed bid>ask, or no price/close. _f returns NaN/inf, crossed quotes are accepted, and last falls back to 0.0.",
+   "guard_snippet": "_f: return f if math.isfinite(f) else None; quote_from_snapshot: refuse bid<0, ask<=0 or bid>ask; do not invent last=0.0",
+   "potential_consequence": "The Snapshot carries NaN prices and an invented $0.00 last into scripts/compare_webull_chain.py. In the overlay, same_market fails on NaN, but the greek set and OI from that row are still taken (see the same_market finding).",
+   "evidence": "Probe: {'bid':'5.00','ask':'1.00'} is accepted as 5.0/1.0 with last 0.0, and {'bid':'nan','ask':'inf'} is accepted as nan/inf.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The effect in the cycle is limited because same_market rejects the prices."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/quote_overlay.py:395-399 (stamp replaces any different existing quoted_at)",
+   "trigger_condition": "A book row already carries quoted_at, and the vendor's stamp is younger.",
+   "guard_snippet": "if quote.quoted_at is None or ov.quoted_at < quote.quoted_at: take the stamp",
+   "potential_consequence": "The per-contract age can be lowered from the row's own older stamp to the vendor's younger one, which contradicts the module's 'may raise the age, never lower it' promise. quote_age_for is still floored at data_age_s.",
+   "evidence": "Probe: row quoted_at 14:30:00Z plus same-market overlay 14:59:50Z gives the row quoted_at 14:59:50Z. The module docstring and the webull_quotes docstring both state that no chain source stamps rows today.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. Latent until some chain source starts stamping rows."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "defect_class": "unhandled-exception",
+   "location": "src/tbot/data/spot.py:579-584 (parse_pyth fromtimestamp) called at :723 outside fetch's try",
+   "trigger_condition": "The Pyth publish_time is outside the platform time_t range (for example 1e20).",
+   "guard_snippet": "try: at = dt.datetime.fromtimestamp(float(ts), tz=dt.UTC) except (OverflowError, OSError, ValueError): return None",
+   "potential_consequence": "PythSpotClient.fetch raises despite its 'never raises' contract. RotatingSpot.poll (spot.py:326-330) catches it, and that is the only production caller, so there is no cycle impact.",
+   "evidence": "Probe: parse_pyth with publish_time=1e20 raised OverflowError 'timestamp out of range for platform time_t'.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced. The only caller catches it, so this is a contract violation with no consequence."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/quote.py:211-213 (ec/ecp accepted when isinstance int|float)",
+   "trigger_condition": "The vendor sends NaN (Python json accepts it) or a boolean for ec/ecp.",
+   "guard_snippet": "accept only non-bool finite numbers",
+   "potential_consequence": "The dashboard and describe() show '(nan%)' or '+1.00%' for a boolean. This is display only.",
+   "evidence": "Probe: ec=ecp=NaN gives 'Pre-market $366.00 (nan%) vs $368.16 close'.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced. Display only."
+  }
+ ],
+ "dropped": [
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/data/spot.py:633-638, 711-721 (Pyth breaker counts consecutive failures, resets on any 200)",
+   "trigger_condition": "Timeout, timeout, 200-with-unusable-body, repeating",
+   "why_dropped": "This is a design choice documented at spot.py:692-697: a 200 with an unusable reading means a healthy host whose reading does not vote. The trigger pattern is contrived, and the cost is bounded at 5s per ask with Pyth asked at most every 120s (MIN_POLL_INTERVAL_S), which is not the cycle-consuming hang the breaker rule targets. The live log shows 9 'pyth returned' and 5 'no pyth reading' failures in total, never in that pattern."
+  },
+  {
+   "lens": "edge-case-hunter",
+   "location": "src/tbot/data/spot.py:326-332 (refused fetch does not evict the previous reading)",
+   "trigger_condition": "Pyth refuses a new reading after an earlier good one",
+   "why_dropped": "This is by design. MAX_READING_AGE_S (spot.py:132-160) explicitly keeps each source's last reading voting between its turns and ages it out at 300s. The earlier reading was valid, with a narrow band, when it was taken. Evicting it is an improvement, not a defect, and no wrong decision was traced."
+  },
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/data/webull_quotes.py:340-363 (padded OCC symbol not canonicalised)",
+   "trigger_condition": "Venue answers in padded 'TSLA  260925C...' spelling",
+   "why_dropped": "Speculative. The only row captured live from the venue (tests/test_webull_quotes.py:40 LIVE_ROW) uses the unpadded 'TSLA260921C00370000', and there is no evidence the snapshot endpoint returns the padded form. The padded form handled in broker/webull.py belongs to a different (order) endpoint."
+  },
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/data/webull_quotes.py:394-429 (delay_minutes not carried onto Overlay)",
+   "trigger_condition": "Venue declares a 15-minute delay",
+   "why_dropped": "There is no consumer effect. scripts/compare_webull_chain.py:224 reads delay_minutes, and in the cycle quote_age_for is a worse-of floored at data_age_s=900, which equals the declared 15 minutes. The lens itself rates it low confidence and 'not a money gap'."
+  }
+ ]
+}

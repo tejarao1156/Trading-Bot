@@ -1,0 +1,230 @@
+{
+ "findings": [
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:1247-1252 (run installs signal handlers only on main thread) + 4987-5011 (_serve: loop on daemon 'tbot-loop', uvicorn.run in foreground) + 4886-4889 (main finally: app.close())",
+   "defect_class": "unhandled-shutdown",
+   "trigger_condition": "Production `tbot --serve` receives SIGTERM (every launchd stop/restart). run() is on a worker thread so installs no handler; uvicorn 0.53 Server.capture_signals restores SIG_DFL and re-raises the captured signal after its own shutdown.",
+   "guard_snippet": "In _serve: install `signal.signal(SIGTERM, app.request_stop)` before uvicorn.run (so the restored handler is ours), and after uvicorn returns call `app.request_stop(); worker.join(timeout=cycle_budget)` so main's finally runs close().",
+   "potential_consequence": "Process dies with exit 143 wherever the trading thread is, voiding request_stop's promise 'Finish the current cycle, then exit. Never mid-order.' close() never runs: lab final heartbeat flush, news pool, fetcher/adapter/mirror closers, learning.save (learning also saves on fill/resolve, so that part is mostly redundant). A kill between broker.submit and record_order is left to post-restart reconcile.",
+   "evidence": "Read uvicorn 0.53.0 Server.capture_signals source: restores original handlers then signal.raise_signal(captured). Ran a replica (uvicorn.run in main thread, daemon worker, try/finally print, SIGTERM at 2s): exit=143, neither 'uvicorn returned' nor 'FINALLY RAN' printed. grep: signal.signal appears only at app.py:1251-1252 under main-thread guard.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced the exit behaviour myself. Not MONEY: no traced wrong order; the design must already tolerate SIGKILL via reconcile-before-decide, and whether reconcile adopts an unrecorded order was not traced in this unit."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/app.py:614-619 (ledger_venues) with storage/trades.py:550-552 (load_fills swallows sqlite3.Error -> []) and app.py:774-782 (_desk_broker)",
+   "defect_class": "unknown-as-zero",
+   "trigger_condition": "At boot with Webull unarmed, the fill SELECT raises sqlite3.Error (locked, I/O, malformed). load_fills logs WARNING and returns []; the rebuilt book is flat so stranded_book returns None, and ledger_venues returns () (its own except never fires).",
+   "guard_snippet": "Give ledger_venues a strict read (or have load_fills signal failure) and return a sentinel on sqlite3.Error; _desk_broker treats it as StrandedBook(venue=VENUE_UNKNOWN, unreadable=True) -> StrandedBookBroker. Regression test: make the fill SELECT raise inside build() on a seeded Webull ledger and assert StrandedBookBroker.",
+   "potential_consequence": "An unarmed desk whose store holds real Webull fills gets a plain SimulatedBroker and writes phantom simulator buys/sells into the real desk's ledger, the exact outcome the guard exists to prevent; the venue panel reads as a healthy in-process simulator. Only a WARNING is logged.",
+   "evidence": "Read trades.py:550-552 (`except sqlite3.Error: log.warning(...); return []`) and app.py:614-619/774-782. The existing test tests/test_boot_venue_guard.py:370-375 asserts the fail-open answer `ledger_venues(Broken()) == ()`. Two lenses independently ran probes: 'open positions: []', 'ledger_venues: ()', 'desk broker: SimulatedBroker'; control with the real reader gave StrandedBookBroker.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading both sides and the test that enshrines it. Rated OPERATIONAL, not MONEY: the substituted broker is a simulator, so no order reaches Webull, and an armed desk (the live configuration) never reaches _desk_broker. Ledger corruption with phantom fills is the harm. Trigger requires a sqlite read failure after migrate succeeded; not reproduced against a real locked file."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/app.py:1582-1583, 1614-1620, 1640-1645 (_record_signal_readings uses engine.last_snapshot.spot) with engine.py:787-799, 825-830",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "During the session a chain fetch fails (last_snapshot keeps the previous successful snapshot), or while closed the snapshot is reused. A due reading is then graded with spot_now from a snapshot whose snapshot_ts is before row.resolve_after. Realistic case: reading at T, good fetch at T+2, fetches fail T+3..T+6, graded at T+5 on the T+2 price.",
+   "guard_snippet": "ts = getattr(snap, 'snapshot_ts', None); in the resolve loop `if ts is None or ts < row.resolve_after: continue`; skip recording when result.at - ts exceeds one cadence.",
+   "potential_consequence": "Five-minute directional claims are graded right or wrong against a price observed before the horizon ended. The wrong verdicts go into signal_reading, which score_by_tag and learned_rates read. This breaks 'reflections resolve only after the full outcome window'.",
+   "evidence": "engine.py:825-830 sets last_snapshot only when `snapshot is not None and fetched_chain`; a failed fetch leaves it unchanged. resolve_reading (storage/signal_reading.py:234-257) checks only spot_now>0 and move!=0, and nothing compares snapshot_ts with resolve_after. Both lenses ran probes: resolved=1, correct=1 against a snapshot older than the horizon end.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. learned_rates is consumed only by web/api.py:3177-3192 (grep), not by any gate, so the effect is on reported learning, not orders. The probes' 'snapshot older than the reading' variant cannot occur in the live flow because last_snapshot only advances; the realistic variant (price before horizon end) can."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:1584, 1619, 1643-1644 (spot_source recorded but resolve uses this cycle's source) + storage/signal_reading.py:53-63 (ReadingRow has no spot_source)",
+   "defect_class": "source-mixing",
+   "trigger_condition": "The chain router switches provider between recording and resolving, e.g. a reading recorded on cboe_delayed (underlying as delayed as its ~900s book) and resolved on nasdaq_chain.",
+   "guard_snippet": "Add spot_source to the due_readings SELECT/ReadingRow and in the resolve loop `if row.spot_source != source: continue` (or grade only from a same-source spot series).",
+   "potential_consequence": "A 5-minute move measured Cboe-to-Nasdaq spans ~20 minutes plus a provider basis and is recorded as signal evidence. This breaks the never-mix-sources rule inside one measurement.",
+   "evidence": "ReadingRow fields: id, cycle_at, tag, direction, confidence, spot_at, horizon_min, resolve_after, with no source. resolve_reading writes resolve_source but never compares it. app.py:3891-3910 documents Cboe's underlying as exactly as delayed as its 900s book. Router alternates cboe_delayed/nasdaq_chain by measured quality (research/option_book_replay.py:301).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. Distinct from the stale-snapshot defect (different mechanism and fix). Reporting/learning-only consumer."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/app.py:1529-1537 (_record_account calls self.engine.marks()) and 1118-1122 (publish_cycle marks=self.engine.marks()); engine.py:835-850 (adjusted marks local to tick)",
+   "defect_class": "writer-reader-desync",
+   "trigger_condition": "A held contract is expired or bidless for STRANDED_AFTER_CYCLES. Engine.tick writes it down to 0.0 in a local `marks` via _mark_the_unsellable/_mark_the_expired and discards it; the app re-calls the raw get_marks.",
+   "guard_snippet": "In Engine.tick after _mark_the_expired: `self.last_marks = marks`; have _record_account and publish_cycle read engine.last_marks instead of calling engine.marks() again.",
+   "potential_consequence": "account_snapshot writes no row for the life of the written-off position (a hole in the durable equity curve at the moment of loss), and the dashboard's equity/float_equity price the husk at avg_cost or a stale back-filled mark ($500 shown vs $272 the gates size on). This is the overstatement engine.py's write-down docstrings say they exist to remove.",
+   "evidence": "engine.py:3877-3882 _safe_marks returns self.marks(); engine.py:840-849 reassigns local `marks`; engine.py:3564 sets out[occ]=0.0 on a copy. No stored adjusted-marks attribute on Engine (grep). app.py:1531-1537 returns False when book.unpriceable(marks) is non-empty. Edge-case probe: engine sized on 272.0, raw-mark equity 500.0, account_snapshot 0 rows.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Merged three raw findings (adversarial #5, edge #3, edge #4): one root cause, two readers. The engine's own gates use the adjusted marks, so sizing and exits are unaffected. Reporting and visibility only."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:920-935 (request_stop_loop) with 1256/1270 (only reads of _restart_loop) and _watch at 4919-4932",
+   "defect_class": "ineffective-recovery",
+   "trigger_condition": "A cycle actually hangs inside run_once (deadlock on write_lock, a read with no timeout). The watchdog's only remedy is setting _restart_loop, which is read only between cycles. Supervisor.supervise calls run() inline on the same thread.",
+   "guard_snippet": "On a second consecutive expiry with no real beat, escalate from the watch thread: log and os._exit(75) so launchd relaunches a process that must reconcile first. Do not call watchdog.beat() from the observer, which fakes liveness.",
+   "potential_consequence": "A hung loop stays hung, with no exits and no entries, while the watch thread logs 'forcing a restart' every ~5.5 min. Because _watch calls app.watchdog.beat() itself, the heartbeat the dashboard reads advances and the stall shows as intermittently healthy.",
+   "evidence": "Read run(): the flag is checked at the while-condition and after run_once returns, never inside it. _watch: `app.watchdog.beat(); app.request_stop_loop()`. supervisor.py supervise(): `self.run()` synchronous.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. Missed exits would follow from the hang itself, not from this code; no hang-capable path was traced here, so not MONEY."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:811 (Watchdog(timeout_s=300.0)) vs 1254/1272 (interval=config['cycle_seconds'])",
+   "defect_class": "config-invariant-gap",
+   "trigger_condition": "The settings table sets cycle_seconds at or near 300 or above; config_table.py:363 accepts (5, 3600). The healthy between-beat gap (cycle time plus sleep) then exceeds the fixed 300s timeout.",
+   "guard_snippet": "Application watchdog: `Watchdog(timeout_s=max(300.0, 3*float(config['cycle_seconds'])))` built in build(), or reject cycle_seconds >= watchdog timeout in apply_overlay.",
+   "potential_consequence": "Every healthy cycle is declared stalled: ERROR log, forced loop restart, supervisor backoff, engine.reconciled cleared, and the stall/restart counters fill with false alarms that hide real ones.",
+   "evidence": "grep 'Watchdog(' in src finds only app.py:811. config_table.py:363 `\"cycle_seconds\": (5, 3_600)`. supervisor.py:106-113 expired() is true when idle > timeout_s. run() beats once per cycle, then sleeps for the interval.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed. The default of 60s does not trigger it. max_restarts defaults to None, so the loop keeps running (restarting each cycle) rather than dying."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:1255, 1261 (run appends every CycleResult)",
+   "defect_class": "unbounded-growth",
+   "trigger_condition": "--serve or the plain loop runs app.run(max_cycles=None) indefinitely through _supervised.run, which discards the return value.",
+   "guard_snippet": "`if max_cycles is not None: results.append(r)`, or use collections.deque(maxlen=N).",
+   "potential_consequence": "Linear memory growth for the life of a process meant to run indefinitely: ~1,440 results/day at 60s, each holding decisions, orders and priced_candidates (OrderIntent with quotes and meta). Freed only on a supervisor restart. No reader.",
+   "evidence": "Read run(): `results.append(self.run_once())` unconditional. _supervised.run: `app.run(max_cycles=remaining)` return ignored. CycleResult fields (engine.py:255-344) include priced_candidates: list[tuple[OrderIntent, RiskDecision]].",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. Per-result size was not measured, so the growth rate is unquantified."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:1320-1330 (_record_refusals writes decisions only from result.orders) with engine.py:1269-1273",
+   "defect_class": "missing-record",
+   "trigger_condition": "dry_run is on (config.py:421 default True). The engine `continue`s past every allowed candidate before result.orders.append, so no allowed candidate reaches the decision table. Exits are never recorded as decisions (action hard-coded 'buy').",
+   "guard_snippet": "Iterate result.priced_candidates; for allowed ones call record_decision with a deterministic key from the intent (as _idempotency_key does) and mark dry-run in the rationale, even when no order was placed.",
+   "potential_consequence": "The durable record of what a dry run would have done is empty (only refusals survive), contrary to the method's own docstring, so a dry-run session cannot be compared with its live counterpart.",
+   "evidence": "engine.py:1269 priced_candidates.append, 1270 `if not decision.allowed: continue`, 1272 `if self.dry_run: continue`; orders appended only at 1327. app.py:1322 is the only record_decision caller.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:1301-1311 (record_rejection called without occ_symbol)",
+   "defect_class": "lost-granularity",
+   "trigger_condition": "Any cycle where one portfolio-level rule refuses several contracts. The comment claims the contract 'is not reachable from here', but result.priced_candidates pairs (intent, decision) 1:1.",
+   "guard_snippet": "`for intent, d in result.priced_candidates: for v in d.failures: record_rejection(..., occ_symbol=intent.legs[0].quote.occ_symbol)`; keep the plain loop only for decisions not in priced_candidates (engine.py:1923).",
+   "potential_consequence": "The rejection natural key (as_of, rule_code, detail, contract_id) collapses N contracts refused by the same rule into one row, so the 'why not trading' dataset cannot say which contracts were refused. record_rejection's own docstring says occ_symbol restores that granularity.",
+   "evidence": "engine.py:1263/1269 append decision and (intent, decision) together. trades.py:384-398 accepts occ_symbol and documents the R15 collapse. app.py:1309-1311 omits it.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed. The source comment's justification is factually wrong about reachability."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:1331-1332 (_record_refusals except -> log.debug)",
+   "defect_class": "silent-failure",
+   "trigger_condition": "Any non-sqlite exception inside the loop (record_rejection catches its own sqlite errors), e.g. an order with empty legs or a bad meta value, aborts every remaining rejection and decision write for the cycle.",
+   "guard_snippet": "`except Exception: log.exception('refusals not recorded; cycle unaffected')`, and wrap each record call separately.",
+   "potential_consequence": "At the INFO logging level a persistent defect silently empties the rejection and decision tables. This is the 'history writes failed silently for 44 cycles' shape recorded in CLAUDE.md.",
+   "evidence": "app.py:1331-1332 `log.debug(\"refusals not recorded: %s\", type(exc).__name__)`; sibling writers use log.exception.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. No concrete raising input was found in the live path, so this is a visibility gap."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/app.py:1019-1023 (spot_rotation.note('stockanalysis', q.last, at)) with data/quote.py:114-118, 132-145, spot.py:132",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "The stockanalysis quote is noted into the spot consensus stamped with the cycle time `at`. An extended print up to STALE_AFTER_S=3600s old passes is_stale, and a regular-session 'p' with no timestamp (age_s None) also passes.",
+   "guard_snippet": "ts = q.extended_at if q.extended is not None else None; note only `if ts is not None and (at - ts).total_seconds() <= MAX_READING_AGE_S`, stamped with ts.",
+   "potential_consequence": "A price of unknown age, or up to an hour old, enters the consensus as a zero-age independent reading against MAX_READING_AGE_S=300s. That consensus vetoes or permits the mark correction (gap_against) and is shown on the dashboard.",
+   "evidence": "quote.py parse_quote parses a timestamp only for the extended print (ets). is_stale is False when session_is_open is None and age is None. note() -> _record(now=at).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. Impact is limited: the corroborator is veto-only (app.py:3891-3910), and the hour-old case arises in extended hours when options are shut. Unknown age is still treated as fresh."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/app.py:278 (_live_broker -> WebullBroker(**creds, protective_orders_enabled=protective))",
+   "defect_class": "decorative-test",
+   "trigger_condition": "No test observes what _live_broker forwards. Tests check the AST of the call in build and a hand-built WebullBroker.",
+   "guard_snippet": "With armed env and creds: `b = _live_broker(env, armed=True, protective=True); assert b._protective_enabled is True`, and the same for False.",
+   "potential_consequence": "A regression to a literal False reintroduces the 2026-09-21 incident described in the comment: /api/protection shows armed while protect() returns NONE without asking Webull, and an open position has no standing sell. The suite stays green.",
+   "evidence": "I mutated line 278 to protective_orders_enabled=False and ran 12 protective/broker/app test files (every tests file mentioning 'protective', plus test_webull_broker and test_app): 324 passed, 1 skipped. The lens reported the full suite green too (3890 passed).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Mutation reproduced myself and restored. Test gap only; the current code is correct."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/app.py:1552 (buying_power=book.float_equity(marks)) and 1560 (friction_spent_today=book.friction_spent(market_date(now)))",
+   "defect_class": "decorative-test",
+   "trigger_condition": "No test asserts the buying_power column, and friction_spent_today is only checked as 0.0 on a flat book.",
+   "guard_snippet": "In test_the_observability_tables_had_no_writer.py: after a priced position with a swept reserve and a friction fill, call _record_account at an after-20:00-ET NOW and assert buying_power == float_equity != equity and friction_spent_today == book.friction_spent(market_date(NOW)).",
+   "potential_consequence": "buying_power written as equity, or friction written as 0 or keyed by the UTC date, would corrupt the durable account curve printed by `tbot --status` and mirrored to Postgres, with no test failing.",
+   "evidence": "I mutated both lines (equity(marks), 0.0) and ran test_float_and_reserve, test_the_observability_tables_had_no_writer, test_postgres_mirror_covers_the_trade_record, test_storage, test_integration, test_venue_halt, test_engine, test_app and test_end_to_end: all passed (rc=0, no F/E).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Mutation reproduced and restored. Test gap."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/app.py:1694-1697 (_record_news passes result.at and result.level.confidence_ceiling)",
+   "defect_class": "decorative-test",
+   "trigger_condition": "No test drives _record_news at a low-ceiling level and checks the stored cluster confidence.",
+   "guard_snippet": "app._record_news(CycleResult(at=T0, level=Level.L0_HALTED, ...)) with one scored cluster; assert stored news_cluster.confidence == 0.0.",
+   "potential_consequence": "A hard-coded ceiling of 1.0 would store full un-ceilinged confidence for every cluster recorded below L3. record_cycle keeps the peak, so the inflation would be permanent.",
+   "evidence": "I replaced line 1697 with `ceiling = 1.0` and ran the 11 tests files matching _record_news|news_cluster|record_cycle|confidence_ceiling plus test_app and test_end_to_end: rc=0, all passed.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Mutation reproduced and restored. Test gap."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/app.py:1596-1608 (shock reading in _record_signal_readings)",
+   "defect_class": "decorative-test",
+   "trigger_condition": "The wiring is guarded only by source-substring tests; nothing executes it and observes a shock row or dashboard.shock.",
+   "guard_snippet": "Fill engine.spot_trail with a trail read_shock flags, call app._record_signal_readings(result, snap), and assert a signal_reading row with the shock tag and acted_on=0 plus dashboard.shock is not None; then use a flat trail and assert None.",
+   "potential_consequence": "An inverted guard or a mis-wired trail silently stops shock readings from reaching the grader and the dashboard chip. This is the 'built, tested, never called' shape.",
+   "evidence": "I changed line 1598 to `if result is None:` and ran the 9 tests files matching shock|signal_reading plus test_app and test_end_to_end: rc=0, zero F/E.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Mutation reproduced and restored. Test gap."
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/app.py:797 (broker.disarmed_over set once at boot) and 1221-1233 (_venue_status renders disarmed.describe() every cycle)",
+   "defect_class": "stale-not-shown",
+   "trigger_condition": "The guard is disarmed (TBOT_ALLOW_SIMULATOR_ON_VENUE_BOOK=1) and the book changes after boot.",
+   "guard_snippet": "Recompute per cycle: `now = stranded_book(self.engine.portfolio) or broker.disarmed_over` before describe().",
+   "potential_consequence": "The venue panel keeps listing the boot-time stranded lots as held after the simulator has closed them (or omits new ones). StrandedBookBroker recomputes for exactly this reason; this branch does not.",
+   "evidence": "Read app.py:797 and 1221-1233. VenueStatus.detail (web/api.py:535) is not truncated, so the frozen lot list is shown in full.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading, not run. Only reachable under an explicit operator override."
+  }
+ ],
+ "dropped": []
+}

@@ -1,0 +1,210 @@
+{
+ "findings": [
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/repricer.py:185 (build_surface: math.log(q.strike / snap.spot)) and repricer.py:406 (reprice: math.log(quote.strike / live_spot)); reached from marketview.py:843 -> gex.py:1036 read_gamma_regime",
+   "defect_class": "unhandled-exception",
+   "trigger_condition": "A Cboe payload with neither current_price nor close. chain.py:1090 falls back to _f(data,'close'), which returns 0.0, so the snapshot has spot=0.0. build_surface and reprice then divide by spot without checking it. chain.py:1086-1087 says 'a zero spot is refused downstream by name', but only freshmark._usable refuses it.",
+   "guard_snippet": "# chain.py, the parse or the router: refuse the snapshot instead of carrying spot=0.0\nif not (math.isfinite(spot) and spot > 0): return None\n# repricer.build_surface, first line:\nif not (math.isfinite(snap.spot) and snap.spot > 0): return VolSurface([], asof, solved_rates=solved, solved_rate_source=source)\n# repricer.reprice, first line:\nif not (math.isfinite(live_spot) and live_spot > 0): return None",
+   "potential_consequence": "build_view raises ZeroDivisionError before any view exists. publish_view (app.py:2167-2182) assigns state.market_view only after build_view returns, so the dashboard keeps the previous cycle's view. The engine catches the error as a propose-stage error (engine.py:1205-1209), so that cycle opens no position, and the same happens every cycle while that snapshot wins. Exits run earlier (engine.py:1059) and are not affected. Other code also divides by snap.spot (contracts.py:189, history.py:57), so guarding repricer alone is not enough. The zero spot should be refused where it is created.",
+   "evidence": "Ran it: parse_cboe on tests/fixtures/tsla_chain_20260903.json.gz with 'current_price' and 'close' removed gives spot 0.0 and 4,720 quotes. build_view(snap, [], max_dte=45) then raises ZeroDivisionError at repricer.py:185, via marketview.py:843 -> gex.py:1036 read_gamma_regime -> build_surface. Read engine.py:1205-1209 (the stage catch) and app.py:2167-2182.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced on the real fixture. It is not MONEY: the exception is caught per stage and exits run before propose. The only effects are that no entry is proposed that cycle and the dashboard view is stale. The trigger is rare: chain.py:1092 says a payload with no current_price 'has not been observed'. Cboe is the live source (/api/health: cboe_delayed healthy, critical)."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/greeks.py:321 and 328 (implied_vol refusals written as comparisons), greeks.py:99 (d1_d2 guard); consumer nasdaq_chain.py:604-613",
+   "defect_class": "missing-data-becomes-invented-data",
+   "trigger_condition": "implied_vol receives a NaN price, spot or tenor. `price <= 0`, `price <= floor or price >= ceiling` and the vega gate `bs_vega*res < tol` are all False for NaN. The bisection keeps taking `low = mid` and converges on the bracket end, 5.0. d1_d2's `s <= 0` also lets a NaN spot through. nasdaq_chain._num (line 194-205) does float(str(value)), which accepts the tokens 'NaN' and 'inf', and _build's guard at line 604 is comparison-only.",
+   "guard_snippet": "if not all(math.isfinite(x) for x in (price, s, k, t, r)) or s <= 0 or k <= 0:\n    return None   # top of implied_vol\n# d1_d2:\nif not (s > 0 and k > 0 and sigma > 0) or not all(map(math.isfinite, (s, k, t, sigma, r))): raise ValueError(...)",
+   "potential_consequence": "The function's docstring says it never returns the bracket end as a measurement, yet it returns 500% volatility. On a Nasdaq row with a NaN bid or ask, the row gets iv=5.0, iv_known=True and a finite gamma solved at 500%. usable_for_gex filters only on gamma>0 and OI>0, so this invented gamma feeds the GEX profile and the flip level. The row's mid is None, so the contract itself is not traded.",
+   "evidence": "Ran it: implied_vol(nan,370,375,0.1,'C') -> 5.0; implied_vol(5.0,nan,375,0.1,'C') -> 5.0; implied_vol(5.0,370,375,nan,'C') -> 5.0. bs_gamma(370,375,0.1,5.0) = 0.000501. Read greeks.py:320-349 and nasdaq_chain.py:194-205 and 604-638.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The defect is confirmed by running it. Live reachability is low. The only in-tree producer that passes an unfiltered NaN is nasdaq_chain (Cboe's _f zeroes non-finite values at chain.py:853). nasdaq_chain is switched off unless TBOT_ALLOW_NASDAQ (app.py:4229-4233), and live /api/health shows nasdaq_chain status 'unknown', meaning it is never polled. A NaN token from Nasdaq has not been observed. It only affects GEX, not an order, so it is not MONEY."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/repricer.py:296 (marketable_limit: `if self.theo <= 0 or self.buffer > self.theo`), with the band checks below it; repricer.py:406-408 (reprice checks neither live_spot nor iv for finiteness)",
+   "defect_class": "guard-fails-open-on-NaN",
+   "trigger_condition": "theo or buffer is NaN, which a NaN live_spot or a NaN iv produces. `not nan` is False, so reprice's `if not iv or iv <= 0` passes a NaN iv. In marketable_limit every refusal is a comparison, so it returns round_to_tick(ask, 'up'), the full stale ask, with no fair-value band applied.",
+   "guard_snippet": "# marketable_limit, first line:\nif not all(math.isfinite(x) for x in (self.theo, self.buffer, self.stale_bid, self.stale_ask)): return None\n# reprice, first lines:\nif not (math.isfinite(live_spot) and live_spot > 0 and math.isfinite(staleness_s)): return None\n...\nif iv is None or not math.isfinite(iv) or iv <= 0: return None",
+   "potential_consequence": "The overpriced-refusal gate fails open. A buy limit would be issued at the displayed ask however far it sits above fair value, and entry_limit (marketview.py:686) builds the OrderIntent limit from this base.",
+   "evidence": "Ran it: with bid 25.0 / ask 25.4, RepricedQuote(theo=15.26, buffer=1.0).marketable_limit('buy') -> None (refused). theo=nan -> 25.4. buffer=nan -> 25.4. Read repricer.py:277-313 and 406-494.",
+   "severity": "OPERATIONAL",
+   "triage_note": "This is a latent fail-open on the order path, and no live NaN producer was traced. Every live caller passes live_spot=snapshot.spot (app.py:2652, 3493; signal_desk.py:264). On Cboe that spot is never NaN (_underlying_price returns None for NaN, and _f zeroes it). Yahoo's `regularMarketPrice or 0.0` (yahoo_chain.py:187) could carry NaN, but yahoo_chain is disabled. staleness_s comes from data_age_s = max(0.0, age), and max(0.0, nan) is 0.0, so the adversarial lens's staleness_s trigger is unreachable. It would be MONEY if a NaN spot source were enabled."
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/repricer.py:100-115 (VolSurface.iv_for: nearest-expiry fallback with no distance limit, and flat extension past the fitted wings); repricer.py:415 (the rate lookup is keyed on quote.expiry, not on the expiry borrowed)",
+   "defect_class": "missing-data-becomes-invented-data",
+   "trigger_condition": "The requested (expiry, right) has no row on the surface, for example every row of that expiry has iv==0 or no two-sided mid. iv_for then takes the nearest expiry's curve at any distance, with no flag. A log-moneyness outside the fitted range gets the edge IV extended flat, also with no limit.",
+   "guard_snippet": "nearest = self._nearest_expiry(expiry)\nif nearest is None or abs((nearest - expiry).days) > MAX_EXPIRY_BORROW_DAYS:\n    return None\n# and refuse beyond a stated margin outside [xs[0], xs[-1]] instead of flat extension; price back at solved_rates[borrowed_expiry]",
+   "potential_consequence": "gex.price_rows (gex.py:504-509) fills vendor-missing IVs from this and labels them FITTED, so a same-day volatility can be written onto a contract weeks out and priced into gamma and the flip level. In reprice, the borrowed volatility is then priced at a different rate than the one it was solved at. The build_surface docstring measures that mismatch at a median $1.50 a contract.",
+   "evidence": "Ran it: VolSurface([SurfacePoint(2026-09-22,'C',0.0,0.90)]).iv_for(2026-10-30, 0.0, 'C') -> 0.9. A curve with points at log-m 0 and 0.02 returns 0.44 at log-m 0.5. Read gex.py:487-511.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Behaviour confirmed. Two things lower the impact. (1) Entry candidates carry their own iv>0, because a zero iv gives delta 0, which is outside the band. Their own expiry is then usually on the surface, so the borrow path mainly reaches GEX fill. (2) The GEX fill is labelled IvSource.FITTED and counted in Coverage.fitted_iv, so it is not fully silent. No traced wrong order."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/volatility.py:193 (VolReading.premium = paid - realised) with volatility.py:259 (realised annualised on 252 sessions) and timeto.py:31 (_YEAR_SECONDS = 365 calendar days)",
+   "defect_class": "unit-mismatch",
+   "trigger_condition": "The code subtracts an implied volatility solved on a calendar-year clock from a realised volatility annualised on 252 trading sessions. On sub-week tenors the calendar year fraction to expiry is much smaller than the session fraction, so a contract priced at exactly realised per-session variance reads RICH. Across a weekend it reads CHEAP. At 10:00 Friday on a 0-DTE with 43.1% realised: t_cal = 6h/8760h against t_session = (6/6.5)/252, and sqrt of the ratio is 2.31, so the fair calendar IV is about 0.997. That gives a premium of +0.566, RICH, and buyer_factor 0.70.",
+   "guard_snippet": "# Put both numbers on one clock before comparing:\niv_sessions = iv_cal * math.sqrt(years_to_expiry(now, expiry) / (sessions_to_expiry(now, expiry) / TRADING_DAYS))\npremium = iv_sessions - realised",
+   "potential_consequence": "The verdict depends on tenor. apply_volatility (decision.py:824-832) multiplies confidence by buyer_factor. RICH at up to 0.70x withdraws buy actions on 0-7 DTE contracts, which the $250 cap pushes the account into. CHEAP 1.10x cannot create an action (decision.py:813-816) but does change the confidence sort, so it can pick a weekend-spanning contract first.",
+   "evidence": "Read volatility.py:94, 182-221, 244-259 and timeto.py:31 and 88. I recomputed the 0-DTE arithmetic above myself (ratio 5.35, sqrt 2.31). Read decision.py:785-838 to see how the factor is applied.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Not MONEY. The effect is withdrawn entries and re-ranking, not a mis-sized or wrong order. Not verified: which annualisation Cboe, the live source, uses for its published iv. If Cboe annualises on trading days, the size changes. The module's own 0-DTE observation ('62.5% implied vs 49% realised') is in the direction this bias predicts, which is consistent with it but does not prove it."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/freshmark.py:898 (delta-band test) placed before freshmark.py:902 (`if refuse:` BOUND_PAST_MAX_MOVE branch)",
+   "defect_class": "guard-ordering",
+   "trigger_condition": "A held contract whose |delta| has left 0.08-0.65, for example a loser that bled below 0.08, sees an adverse move past MAX_MOVE ($4). The band check returns the recorded mid first, so the one-sided adverse bound never applies. The bound's argument, that long-option gamma is positive, holds at any delta.",
+   "guard_snippet": "if delta is None or not math.isfinite(delta): ...recorded...\nif refuse:\n    ...bounding branch unchanged...\nif not SHIFT_DELTA_MIN <= abs(delta) <= SHIFT_DELTA_MAX:\n    out[occ] = _recorded(mid, book_age_s, _out_of_band(delta)); continue",
+   "potential_consequence": "After a >$4 adverse gap, a held out-of-band contract keeps its stale recorded mid in Engine.marks (app.py:3938 -> should_exit), so a stop that the bound would have fired does not fire until the delayed book catches up. That is the '-50% reads as +0%' failure BOUND_PAST_MAX_MOVE was added to close. Example: delta 0.07, mid 0.60, move -$6 gives a bound of 0.18, but the mark stays 0.60.",
+   "evidence": "Ran shift_marks (now 2026-09-22 11:00 ET, book 370, disagreement 0.1). delta 0.40, mid 5.0, move -6 -> (2.6, shifted, bound=True). delta 0.07, mid 0.60, move -6 -> (0.6, recorded, bound=False, 'outside the 0.08-0.65 band'). delta 0.80, mid 20.0, move -6 -> (20.0, recorded, bound=False).",
+   "severity": "OPERATIONAL",
+   "triage_note": "The behaviour is confirmed, and the code path leads to a missed stop. In the live configuration it cannot fire: the correction needs snapshot.correction_spot, and Cboe, the live source, never supplies one (correction_unavailable_reason; live /api/freshness says correction_available=false). The only in-tree source that does is nasdaq_chain, which is disabled unless TBOT_ALLOW_NASDAQ, and /api/health shows it 'unknown'. It becomes MONEY the moment Nasdaq is enabled."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/freshmark.py:753-756 (_refusals live_spot_clock guard checks finiteness only)",
+   "defect_class": "guard-checks-presence-not-magnitude",
+   "trigger_condition": "live_spot_age_s is known but large, for example 7,200s or 86,400s, or older than the book it corrects. An unknown age is refused. Any known age is accepted and the mark is shifted.",
+   "guard_snippet": "elif live_spot_age_s > MAX_LIVE_SPOT_AGE_S or (book_age_s is not None and live_spot_age_s >= book_age_s):\n    out.append(('live_spot_stale', f'the live print is {live_spot_age_s:.0f}s old, no fresher than the book it would correct'))",
+   "potential_consequence": "A mark is moved toward a print that can be older than the book and is labelled shifted. Exits and entry_limit read that mark.",
+   "evidence": "Ran shift_marks with delta 0.2, mid 2.5, move +0.7, book_age 900. live_spot_age_s=5 -> (2.6424, shifted, 5). live_spot_age_s=86400 -> (2.6424, shifted, 86400, reason None). The age source is app.py:3924-3925 and marketview.py:821, max(0, now - liveness_ts) with no upper limit.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed, but the impact is bounded. The $0.75 disagreement veto against fresh rotation sources caps the spot error. Mark.effective_age_s carries the true age, so the result is visibly stale. The router uses liveness_ts as the source's health clock. The same Nasdaq-only reachability as above applies: disabled live."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/freshmark.py:757-769 (book_clock / MAX_BOOK_AGE_S guards) and 655-666 (_window_reason pre-open check), fed book_age_s=snapshot.data_age_s (chain.py:670-672)",
+   "defect_class": "guard-reads-assumed-constant",
+   "trigger_condition": "On a Nasdaq book, publisher_stamped=False, so data_age_s = measured (about 0) + ASSUMED_DELAY_S = 900.0 every time. The chain.py priced_age_s docstring records exactly 900.0 on all 1,542,182 nasdaq_chain rows. MAX_BOOK_AGE_S (3600) and the non-finite book_clock guard therefore never fire on the only source that allows a correction.",
+   "guard_snippet": "# pass an age_is_measured flag and refuse (or say so in Mark.reason) when the age is assumed:\nif not age_is_measured: out.append(('book_age_assumed', 'the book carries no clock of its own; its age is the assumed 900s'))",
+   "potential_consequence": "The decay guard is structurally inert on Nasdaq. A book frozen mid-session would be shifted as if it were 900s old.",
+   "evidence": "Read chain.py:659-711 (data_age_s, priced_age_s docstring) and freshmark.py:757-769. marketview.py:885-892 and app.py:3933-3942 both pass snap.data_age_s.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Partly weakened. (1) The fix the lens proposes, priced_age_s, also reads about 900 mid-session, so it does not restore detection of a frozen book in-session. Outside the session, _window_reason already refuses. (2) The claim that the stale age is not shown is refuted: live /api/freshness publishes book_age_is_measured=false and book_age_at_least_s separately. (3) Nasdaq is disabled live. What remains is a real guard that cannot fire, with low impact."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/parity.py:122 (pairs keyed on (expiry, strike), with no is_standard or root filter)",
+   "defect_class": "source-mixing",
+   "trigger_condition": "The book includes adjusted-deliverable series (root not alphabetic, is_standard False) at the same expiry and strike as standard ones. They overwrite or cross-pair the standard mids in `pairs`. repricer.py:172 and volatility.py filter is_standard, and parity does not.",
+   "guard_snippet": "if not getattr(q, 'is_standard', True):\n    continue\npairs.setdefault((q.root, q.expiry, q.strike), {})[q.right] = mid",
+   "potential_consequence": "implied_spot becomes the spot for nasdaq_chain's second pass (nasdaq_chain.py:1027-1050), which re-solves every IV and greek in the book. The only check is a 5% band (line 1032), and the lens measured a 3.9% error.",
+   "evidence": "Read parity.py:111-146 and nasdaq_chain.py:787-800 (root from URL; unnamed rows fall back to the symbol) and 1027-1050. The lens ran a synthetic adjusted series: 370.0 -> 355.53. I did not re-run it.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The code gap is real by reading. The trigger needs adjusted TSLA series in the book, which is not verified to exist today, and it needs nasdaq_chain, which is disabled live. It is the only consumer of implied_spot in src."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/repricer.py:365-384 (model_error_abs/relative defaults; the docstring says 'the live calibration loop updates' them) and learning/loop.py:684 (calibrate called without fill_errors)",
+   "defect_class": "never-called",
+   "trigger_condition": "Always. No reprice caller (app.py:2652, 3493; signal_desk.py:264; research/lab.py:2641) passes model_error_abs. calibration.py:738-745 computes cal.model_error_abs only from fill_errors, and the only calibrate call (loop.py:684) never passes fill_errors.",
+   "guard_snippet": "# loop.recalibrate: calibrate(..., fill_errors=self.fill_errors(ledger))\n# entry callers: reprice(..., model_error_abs=(cal.model_error_abs if cal and cal.model_error_abs is not None else 0.20))\n# plus a test that a learned model_error_abs reaches reprice's call sites",
+   "potential_consequence": "The model-error third of the fair-value band stays at a hard-coded $0.20 for the life of the bot, and the docstring's claim that it is learned is false. There is no writer and no reader.",
+   "evidence": "grep of src and scripts: model_error_abs appears only in repricer.py, calibration.py (119, 176, 209, 741-743), earned.py:5 (a comment noting it is None) and api.py:5191 (display). fill_errors appears only in calibration.py (567, 738). Read loop.py:684-697.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by grep. The dashboard shows None honestly (api.py:5191 getattr(..., None)), so it does not misreport a learned value. The defect is the missing wiring plus a false docstring. $0.20 is a measured prior, so no order is wrong because of it."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "tests/test_freshmark.py:438-446 (test_a_non_positive_book_spot_cannot_manufacture_a_price) guarding src/tbot/compute/freshmark.py:620 (`spot > 0.0` in _usable)",
+   "defect_class": "decorative-test",
+   "trigger_condition": "The regression test uses a call only. With the $4 MAX_MOVE ceiling, a zero book spot on a call gives a favourable move, so the call stays recorded whether or not the guard exists. Removing `spot > 0.0` passes.",
+   "guard_snippet": "for right, delta in ((\"C\", 0.50), (\"P\", -0.50)):\n    for bad in (0.0, -1.0):\n        m = _shift([_q_with_right(right, delta)], book_spot=bad)[occ]\n        assert m.basis == \"recorded\" and not m.bound and m.value == m.recorded",
+   "potential_consequence": "If the guard is lost, a book spot of 0 against a live 371 is a +$371 move. On a held put the adverse bound gives Mark(value=0.0, shifted, bound=True), should_exit treats mark <= 0 as UNPRICEABLE with immediate urgency, and the put is sold because of a parse glitch. No test would catch the regression.",
+   "evidence": "Mutation run in this worktree: `return spot is not None and math.isfinite(spot)`. tests/test_freshmark.py, test_chain.py, test_exits_and_marks.py, test_entry_correction.py, test_exits.py, test_greeks.py and test_can_still_trade.py all passed. Probe with the mutant: put delta -0.5 at book_spot 0.0 or -1.0 -> (0.0, shifted, bound=True); call stays recorded. The original code gives recorded for all four. The lens also reports the full suite passing with the mutant. File restored.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Mutation survival reproduced on 7 related files, and the put consequence reproduced. The guard is correct today. This is a missing regression guard on a money-path guard, not a live defect."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/compute/volatility.py:220 (`return 1.10`, CHEAP) with copies at web/buystate.py:51 (VOLATILITY_CEILING) and compute/marketview.py:330 (`/ 1.10`); tests/test_volatility.py:67-71 asserts only `> 1.0`",
+   "defect_class": "decorative-test",
+   "trigger_condition": "No test pins the CHEAP factor or ties the two hard-coded copies to it. Changing 1.10 to 1.30 passes.",
+   "guard_snippet": "from tbot.web.buystate import VOLATILITY_CEILING\nassert reading(0.344, 0.490, dte=5).buyer_factor == pytest.approx(VOLATILITY_CEILING)\n# better: buystate and marketview import the constant from volatility.py instead of retyping it",
+   "potential_consequence": "If the factor drifts, buystate's CLOSE label (conf >= threshold / 1.10, buystate.py:196) and marketview's structural-reading scaling (0.80 * factor / 1.10) silently stop matching the engine's factor. The page would then tell a different story from the gates.",
+   "evidence": "Mutation run in this worktree: `return 1.10` -> `return 1.30`. test_buystate, test_volatility, test_opening_drive, test_watchlist, test_entry_selection, test_lab_integrity, test_entry_gates, test_conviction, test_app, test_the_page_tells_the_same_story_as_the_gates and test_signal_desk all passed. File restored.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Mutation survival reproduced. One lens claim is refuted: 'more signals cross the act threshold'. apply_volatility (decision.py:813-816, 829-832) keeps sig.action, so a lift cannot create a buy. The effect of drift is re-ranking plus the dashboard CLOSE copy disagreeing. Not verified: whether view.signals shown by buystate are taken after apply_volatility. buystate labels BUYING on `conf >= threshold`, not on the action."
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/repricer.py:247 (RepricedQuote.limit_price: round_to_tick(px) with the default 'nearest')",
+   "defect_class": "other",
+   "trigger_condition": "Any caller of limit_price('buy'). It rounds to the nearest tick, which CLAUDE.md section 4 forbids and round_to_tick's own docstring says makes a buy rest forever.",
+   "guard_snippet": "return round_to_tick(px, 'up' if side == 'buy' else 'down')",
+   "potential_consequence": "No production caller today. The public API offers the forbidden rounding to the next caller, and tests/test_integration.py:221 builds an OrderIntent from it, so the suite exercises the rounding the rules prohibit.",
+   "evidence": "grep '\\.limit_price(' across src, scripts and tests: only tests/test_repricer.py:193 and tests/test_integration.py:221. Read repricer.py:239-247 and 321-346.",
+   "severity": "COSMETIC",
+   "triage_note": "Confirmed latent. No money path today."
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "tests/test_greeks.py:41-45 (test_implied_vol_returns_none_below_intrinsic)",
+   "defect_class": "decorative-test",
+   "trigger_condition": "The first assertion ends in `is None or True`, so it cannot fail. Its input is 0.0 anyway (S < K, so intrinsic is 0), which reaches only the `price <= 0` guard.",
+   "guard_snippet": "assert implied_vol(0.99 * (S - 300.0*math.exp(-R*T)), S, 300.0, T, 'C', R, vol_resolution=0.0) is None",
+   "potential_consequence": "The test named for the below-intrinsic rule proves nothing. The behaviour is still guarded elsewhere.",
+   "evidence": "Read tests/test_greeks.py:41-45. Mutation run in this worktree: removing `price <= floor or` at greeks.py:328 is KILLED by tests/test_the_book_was_priced_at_the_instant_it_arrived.py::test_a_price_below_the_forward_intrinsic_solved_to_one_hundredth_of_a_point, while test_greeks.py passes. File restored.",
+   "severity": "COSMETIC",
+   "triage_note": "Confirmed decorative. The protection exists in another file, so there is no live exposure."
+  }
+ ],
+ "dropped": [
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/compute/repricer.py:406-494 (reprice with staleness_s=NaN as the trigger for the NaN fail-open)",
+   "trigger_condition": "staleness_s NaN makes the buffer NaN",
+   "why_dropped": "Only this sub-trigger is dropped; the finding survives, merged into the marketable_limit NaN finding. Every live caller passes staleness_s=snapshot.data_age_s, which is max(0.0, age) (chain.py:672), and max(0.0, nan) returns 0.0, so NaN cannot arrive this way. The remaining trigger, a NaN live_spot or iv, is kept."
+  },
+  {
+   "lens": "verification-gap",
+   "location": "src/tbot/compute/volatility.py:220 consequence claim 'more signals cross the act threshold'",
+   "trigger_condition": "The CHEAP factor is raised to 1.30",
+   "why_dropped": "Only this consequence is dropped; the regression-gap finding is kept. apply_volatility (decision.py:813-816, 829-832) keeps the pre-weight sig.action when conf >= threshold, so a lift cannot turn a hold into a buy. Drift changes ranking and the dashboard copies, not which signals become orders."
+  },
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/compute/freshmark.py Mark.effective_age_s = 900 'published as a measurement'",
+   "trigger_condition": "A Nasdaq book's assumed 900s age",
+   "why_dropped": "Only this visibility claim is dropped; the inert-guard finding is kept. The live /api/freshness (read-only curl) publishes book_age_is_measured=false and a separate book_age_at_least_s, so the dashboard does disclose that the age is assumed."
+  }
+ ]
+}

@@ -1,0 +1,60 @@
+{
+ "recorded_at_utc": "2026-09-24T23:22:58Z",
+ "source": "read-only probe, production data key, POST /market-data/stocks/bars/list (multi-symbol path), TSLA, 1m; after the close",
+ "body": {
+  "result": [
+   {
+    "symbol": "TSLA",
+    "result": [
+     {
+      "time": "2026-09-24T19:59:00.000+0000",
+      "open": "378.25",
+      "close": "377.94",
+      "high": "378.27",
+      "low": "377.66",
+      "volume": "1883882",
+      "trading_session": "RTH"
+     },
+     {
+      "time": "2026-09-24T19:58:00.000+0000",
+      "open": "378.51",
+      "close": "378.235",
+      "high": "378.61",
+      "low": "378.21",
+      "volume": "159318",
+      "trading_session": "RTH"
+     },
+     {
+      "time": "2026-09-24T19:57:00.000+0000",
+      "open": "378.39",
+      "close": "378.52",
+      "high": "378.62",
+      "low": "378.245",
+      "volume": "87585",
+      "trading_session": "RTH"
+     },
+     {
+      "time": "2026-09-24T19:56:00.000+0000",
+      "open": "378.65",
+      "close": "378.39",
+      "high": "378.6607",
+      "low": "378.2",
+      "volume": "110757",
+      "trading_session": "RTH"
+     },
+     {
+      "time": "2026-09-24T19:55:00.000+0000",
+      "open": "379.68",
+      "close": "378.66",
+      "high": "379.75",
+      "low": "378.38",
+      "volume": "162616",
+      "trading_session": "RTH"
+     }
+    ],
+    "instrument_id": "913255598",
+    "delay_minutes": 0
+   }
+  ]
+ }
+}

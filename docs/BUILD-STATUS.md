@@ -1,6 +1,6 @@
 # 🔨 Build status
 
-**Refreshes every 60s.** 22:53:38 ET, Mon 21 Sep
+**Refreshes every 60s.** 09:08:50 ET, Tue 22 Sep
 
 ---
 
@@ -8,7 +8,7 @@
 
 | | |
 |---|---|
-| service | **LIVE** · 200 cycles · heartbeat 43s |
+| service | **LIVE** · 129 cycles · heartbeat 8s |
 | level | L0 · market_open=False · dry_run=False |
 | equity | **$1,050.61** (float $940.57 · reserve $110.03) |
 | protective orders | **off** ← disarmed tonight so the 09:30 deadlock cannot recur |
@@ -51,13 +51,13 @@ Not refused — not yet specified tightly enough to build without guessing. The 
 ## Repo
 
 ```
+fddf0f6 Backlog item 0: the trigger that fires when real-time keys land
+0796310 The stale stop is the leak, not the fixed target
+05072f9 The adaptive resting exit, in the operator's own words, and a live build status
 613dd7b Merge: every order carried a limit and a fill, and nothing subtracted them
 50c0c56 Merge: an outage is not a market condition, and 136 rows are not 136 facts
-7764fde Merge: the 25% cap capped one order, so six lots of one contract passed it
-9ce42c0 Merge: every reader looked at the top of a row whose order is one level down
-b2e04ab Two tests that passed while the defect they name was reachable
 ```
 
-working tree: 1 changed
+working tree: 2 changed
 
-_written 22:53:38 ET by the status loop; the bot is not touched by it._
+_written 09:08:50 ET by the status loop; the bot is not touched by it._

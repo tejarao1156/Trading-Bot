@@ -1,0 +1,14 @@
+# worktree wf_6929441f-311-18  branch worktree-wf_6929441f-311-18  base 617604ca7b2e3c1569552bc7ba48577fe8270bc8
+diff --git a/src/tbot/risk/rules.py b/src/tbot/risk/rules.py
+index 22171f5..2d44255 100644
+--- a/src/tbot/risk/rules.py
++++ b/src/tbot/risk/rules.py
+@@ -243,7 +243,7 @@ def r3_liquidity_gate(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+         mid = q.mid
+         if mid is None:
+             return Verdict.fail("R3", f"{q.occ_symbol} has no two-sided quote")
+-        if not leg.is_short and mid < min_prem:
++        if mid < min_prem:
+             return Verdict.fail("R3", f"{q.occ_symbol} premium ${mid:.2f} below ${min_prem:.2f}")
+         if q.spread_fraction > max_spread:
+             return Verdict.fail(

@@ -1,0 +1,14 @@
+# worktree wf_6929441f-311-26  branch worktree-wf_6929441f-311-26  base 617604ca7b2e3c1569552bc7ba48577fe8270bc8
+diff --git a/src/tbot/broker/webull.py b/src/tbot/broker/webull.py
+index c9ad541..1b7d2aa 100644
+--- a/src/tbot/broker/webull.py
++++ b/src/tbot/broker/webull.py
+@@ -1339,7 +1339,7 @@ class WebullBroker(Broker):
+         # there and the socket can leave a buy limit a cent short, which is the
+         # mistake that left orders resting for ever while the strategy believed
+         # it was in the market.
+-        limit = round_to_tick(intent.limit_price, "up" if buying else "down")
++        limit = round_to_tick(intent.limit_price)
+         return {
+             "client_order_id": coid,
+             "combo_type": "NORMAL",

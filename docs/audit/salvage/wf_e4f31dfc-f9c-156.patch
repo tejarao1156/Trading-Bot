@@ -1,0 +1,14 @@
+# worktree wf_e4f31dfc-f9c-156  branch worktree-wf_e4f31dfc-f9c-156  base d23c8113c14fb5f9c4189e3c9dbd03fe2ac92f15
+diff --git a/src/tbot/research/intraday_exit_replay.py b/src/tbot/research/intraday_exit_replay.py
+index eec8679..f20a8c5 100644
+--- a/src/tbot/research/intraday_exit_replay.py
++++ b/src/tbot/research/intraday_exit_replay.py
+@@ -908,8 +908,6 @@ def _price_eligible(quote: MinuteQuote, cfg: ReplayConfig) -> bool:
+         return False
+     # The displayed size has to cover the order. Absent size is not zero and is
+     # not permission either: a side with no published size is not sized for.
+-    if quote.ask_size is None or quote.ask_size < cfg.contracts_per_trade:
+-        return False
+     if quote.bid_size is None or quote.bid_size < cfg.contracts_per_trade:
+         return False
+     # The live predicate, on the two terms this recording can supply. The

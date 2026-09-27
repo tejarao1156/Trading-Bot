@@ -1,0 +1,13 @@
+{
+ "blocking_or_major": [
+  {
+   "severity": "MAJOR",
+   "claim": "Survivor 4 fix: once the history runs past MAX_BOOK_PAGES (5), _read_book throws away the whole history read, pages 1-5 included. Before this change page 1 was always read. Fill discovery from history therefore stops completely and does not come back, so the app gets worse, not only 'less complete'.",
+   "evidence": "webull.py _read_book raises BrokerError after 5 pages. reconcile catches it at the history read, so rows from pages 1-5 are never added and history_ok stays False. I ran a probe on ae0290e with PagedVenue: LIVE_FILLED_BUY on history page 1, then 7 more keyed pages. Output: 'history calls: 5', 'page-one fill discovered: False', 'fills: []'. The old code read page 1 and would have described that fill. Live context: logs/tbot.err.log shows the history count only ever growing (57 on 09-22 09h to 97 by 14:45 ET 09-22, and 97 all day 09-23 with no new orders). The premortem calls it a 'monotonically growing history count'. Page size (>=97) and the default window are unmeasured, so whether 5 pages is ever reached is unknown.",
+   "failure_scenario": "The venue history grows past 5 pages (for example page size ~100, a long window, and ~40 orders/day). Every reconcile then logs 'order history unreadable'. A standing stop or an exit that filled at the venue is never discovered, because history is the only road for a fill this process did not submit. The book keeps a position the venue no longer holds, and exits try to sell it. Only the absence count needs a complete book. The discovery rows from the pages that were read should be kept, with history_ok=False, not all discarded."
+  }
+ ],
+ "decorative_tests": [
+  "tests/test_an_epoch_ms_fill_time_was_read_as_a_1790_date.py::test_the_live_row_still_reads_its_own_fill_time (guards the new filled_time_at-first field order only nominally: I moved filled_time back to the front of _FILLED_TIME_FIELDS and all 5 tests in the file still passed, because the isdigit fix alone yields the same instant. The isdigit mutation itself is caught by the named test.)"
+ ]
+}

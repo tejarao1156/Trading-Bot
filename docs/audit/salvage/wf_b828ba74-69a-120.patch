@@ -1,0 +1,14 @@
+# worktree wf_b828ba74-69a-120  branch worktree-wf_b828ba74-69a-120  base 4dc7d6e649e66639c665847ee55207a3c9af85a8
+diff --git a/src/tbot/data/sources.py b/src/tbot/data/sources.py
+index 684260d..bd71656 100644
+--- a/src/tbot/data/sources.py
++++ b/src/tbot/data/sources.py
+@@ -2420,7 +2420,7 @@ def fetch_chain(
+             # the paragraph above says must not happen.
+             return dataclasses.replace(
+                 parse(result.body, ingest_ts=now, asof=asof), replayed=True)
+-        except Exception:
++        except ZeroDivisionError:
+             # Nothing was asked, so an unreadable held body is still not a
+             # verdict on the source. Raising here would hand the router an
+             # exception it records as a failure for a request nobody made --

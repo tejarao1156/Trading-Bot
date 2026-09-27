@@ -1,0 +1,15 @@
+# worktree wf_e4f31dfc-f9c-155  branch worktree-wf_e4f31dfc-f9c-155  base d23c8113c14fb5f9c4189e3c9dbd03fe2ac92f15
+diff --git a/src/tbot/research/intraday_exit_replay.py b/src/tbot/research/intraday_exit_replay.py
+index eec8679..f7be6be 100644
+--- a/src/tbot/research/intraday_exit_replay.py
++++ b/src/tbot/research/intraday_exit_replay.py
+@@ -1040,8 +1040,7 @@ class _ReplayBook:
+             fill_key=f"replay-{self._n}")
+         if qty > 0:
+             day = market_date(at)
+-            self.spend_by_day[day] = (self.spend_by_day.get(day, 0.0)
+-                                      + price * 100.0 * qty)
++            pass
+             self.entries_by_day[day] = self.entries_by_day.get(day, 0) + 1
+ 
+     def account_state(self, now: dt.datetime, marks: Mapping[str, float], *,

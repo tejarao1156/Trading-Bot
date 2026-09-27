@@ -1,0 +1,14 @@
+{
+ "blocking_or_major": [
+  {
+   "severity": "BLOCKING",
+   "claim": "the build commit is not green",
+   "evidence": "author-reported suite: {'tests': 4525, 'failures': 1, 'errors': 0, 'ruff_clean': True}",
+   "failure_scenario": "safe_merge refuses a red suite"
+  }
+ ],
+ "decorative_tests": [
+  "tests/test_news_store.py::test_a_cycle_that_skipped_the_news_poll_does_not_rewrite_the_last_batch (pre-existing, made decorative by this fix: its premise last_clusters=[] on a skip is no longer what Engine.tick produces, so it passes while the guard it protects no longer fires in the real loop)",
+  "tests/test_blind_w1_engine.py::test_a_shut_market_still_returns_before_reconcile. It passes with the over-release mutation (M3: hysteresis_hold drops `market_open`, and the halt return drops `not market_open or`). The engine is fresh, so _venue_answered_last_cycle is False and the release can never apply. The test therefore cannot tell whether a shut market is guarded. It needs one earlier answered tick, or a warm engine."
+ ]
+}

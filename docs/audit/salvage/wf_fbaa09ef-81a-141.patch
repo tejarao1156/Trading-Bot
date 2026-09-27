@@ -1,0 +1,14 @@
+# worktree wf_fbaa09ef-81a-141  branch worktree-wf_fbaa09ef-81a-141  base 617604ca7b2e3c1569552bc7ba48577fe8270bc8
+diff --git a/src/tbot/research/readiness.py b/src/tbot/research/readiness.py
+index d5351f2..1c99901 100644
+--- a/src/tbot/research/readiness.py
++++ b/src/tbot/research/readiness.py
+@@ -392,7 +392,7 @@ def assess_readiness(
+     # there is, so an undated trade is treated as the oldest and can never
+     # occupy the recent third it cannot be shown to belong to.
+     ordered = sorted(trades,
+-                     key=lambda t: getattr(t, "opened", None) or dt.date.min)
++                     key=lambda t: getattr(t, "opened", None) or 0)
+     tail = ordered[-max(1, n // 3):]
+     tail_net = sum(getattr(t, "net", 0.0) for t in tail)
+     if len(tail) >= 10 and tail_net <= 0:

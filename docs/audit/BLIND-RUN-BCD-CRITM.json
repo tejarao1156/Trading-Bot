@@ -1,0 +1,21 @@
+{
+ "survivors": [
+  {
+   "unit": "critic",
+   "index": 0,
+   "final_severity": "MONEY",
+   "lenses": [
+    "cross-unit-seam",
+    "claude-md:\u00a74 account state per candidate",
+    "completeness-critic"
+   ],
+   "location": "src/tbot/engine.py:1373 and 1419-1451 (the entry path has no contract-level gate for an order whose outcome is unknown); src/tbot/broker/webull.py:1432-1461 (the unsettled refusal is per coid, and coid is a digest of a key that includes the limit). Contrast engine.py:2341-2357 and 2432, where the exit path gained _exit_outcome_unknown in the fix wave.",
+   "trigger_condition": "WebullBroker.submit places an entry, then every poll and the cancel fail, so it raises 'was sent and its outcome is unknown'. On the next cycle the same proposer re-proposes that contract at a limit one cent different. The desk re-fire hold and OpeningDriveLog are both written only on a fill, so nothing holds the proposal back. The new key yields a new coid, which is not in _unsettled.",
+   "guard_snippet": "engine entry loop: `if any(l.quote.occ_symbol in self._entry_outcome_unknown for l in intent.legs): refuse until self._resting_on_contract(...) is False or reconcile books it`; add the contract to the set in the `except` at engine.py:1450. Test: test_a_lost_entry_is_not_placed_again_a_cent_higher",
+   "potential_consequence": "Two DAY BUY limits on one contract rest at the venue, and both can fill. R2, R15 and R16 size from the book, which holds neither order, so the lost order's full size bypasses the per-position and portfolio caps. This is the entry twin of the exit bug fixed as BLIND-RUN-A survivor 3.",
+   "evidence": "Probe scratchpad/probe_entry_dup.py ran the real WebullBroker with the FakeVenue and lost_order fixtures from tests/test_unsettled_ghost_clears.py. Cycle 1 at 1.01 ended with 'placed 1 unsettled {a357...}'. Cycle 2 at 1.02 printed 'second submit raised: ... was sent and its outcome is unknown', 'placed 2 limits ['1.01', '1.02']' and 'unsettled now {a357..., 63b8...}'. grep shows that _exit_outcome_unknown and _resting_on_contract have no entry-path caller.",
+   "severity": "MONEY",
+   "triage_note": "Reproduced at the adapter level. The engine entry loop at engine.py:1321-1451 was read: its only guards are cooling_off, evaluate, dry_run, offered_this_tick and _venue_refusal, and none of them sees an unbooked lost order. Not covered by any survivor: A:engine-2#3 is exit-only, and webull-2#0 covers only a re-proposal under the same key."
+  }
+ ]
+}

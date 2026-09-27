@@ -1,0 +1,74 @@
+[
+ {
+  "step": "Machinery built and TESTED before the reset: tracker (plan, log, invariants), safe_merge.py (dry run passed: clean merge, ruff, 3,902 tests 0 failures, ledger replay ok), bluegreen_restart.py (passed: boots, 2 cycles, Webull armed, replay ok, 12/12 endpoints)",
+  "status": "DONE"
+ },
+ {
+  "step": "WAVE 1 @ 01:03 CST: verify x3 (918 skeptics) + test-integrity hunt/triage + A MONEY fixes continue (A-2, A-4 -> verify; A-1, A-3, A-5 -> review, fix, verify). Quota brake armed.",
+  "status": "DONE"
+ },
+ {
+  "step": "MERGE A MONEY: each verifier-safe group through safe_merge.py, one at a time; then bluegreen_restart.py so the MONEY fixes are LIVE early, while the market is shut",
+  "status": "DONE \u2014 A-1..A-5 merged (617604c) and LIVE since 03:14:35 ET"
+ },
+ {
+  "step": "WAVE 2: A OPERATIONAL + COSMETIC fixes (75) on the new base, file-disjoint groups, same build/review/fix/verify path",
+  "status": "RESUMING from fix_plan_A2.json"
+ },
+ {
+  "step": "WAVE 3 (verification done): completeness critic + Opus 5 vs 5.5 diff; then ALL B/C/D fixes, MONEY first, file-disjoint groups; any merge conflict is rebased and re-verified, never forced",
+  "status": "RUNNING \u2014 M1: 3 verified B/C/D MONEY fixes; M2 when the other 9 MONEY verdicts land"
+ },
+ {
+  "step": "VERIFY MONEY FIRST (04:11 ET): relaunch wf_6e48255d-438 puts the 7 unverified MONEY findings at the head of the queue, then 77 OPERATIONAL; test-integrity (17) continues in wf_6929441f-311",
+  "status": "DONE \u2014 all blind verification complete 09:20 ET: 536 verified (MONEY 16 / OP 203 / COS 317), 91 killed, 0 pending"
+ },
+ {
+  "step": "M2 (as soon as the 7 MONEY verdicts land): fix every B/C/D MONEY survivor not in M1 \u2014 target merged by 08:30 ET and live in the final restart",
+  "status": "M2-2 MERGED; M2-1 round 2 (conflict with merged A2-5 in postgres.py) running wf_3de66cf0-53b"
+ },
+ {
+  "step": "RECHECK every \"no longer reproduces\" claim with 2 independent agents before accepting it: M2#0, M2#1 (wf_abd40cb4-5f3), M1#0, A#79; any that still reproduces goes straight into a fix wave",
+  "status": "RUNNING"
+ },
+ {
+  "step": "A4 (after A2/A3 merge): the 4 findings A3 deferred for busy files \u2014 A survivors 18, 25, 33, 67",
+  "status": "planned"
+ },
+ {
+  "step": "WAVES B/C/D OPERATIONAL + COSMETIC after the 06:03 ET quota reset: snapshots per unit family, busy files deferred to the next wave (never dropped)",
+  "status": "RUNNING: W2 13, W4 11, W5 4 (+W5-2 round 2) since 07:05 ET. NEXT WINDOW 12:00 ET: W1 engine/app (unblocked once A3-4 merges) + W3 25. 17:00 ET window: W6 22 + W7 (84 being verified) + every deferred item (47) + W4-6/12/14"
+ },
+ {
+  "step": "PROTECT THE LIVE BOT: test processes at nice 19 + macOS background I/O; bot_guard.py pauses every test process 08:45-16:05 ET whenever the bot takes >5s to answer",
+  "status": "RUNNING \u2014 bot_guard v3 (08:30-16:05 ET): max 4 test processes; all paused whenever the loop heartbeat >90s or the API >5s"
+ },
+ {
+  "step": "MERGE continuously through safe_merge.py as groups turn verifier-safe; tracker shows every item until LIVE",
+  "status": "RUNNING \u2014 auto_merge.py every 2 min: each verifier-safe fix goes through safe_merge.py one at a time; frozen 08:30-16:05 ET (verified fixes wait, then merge after the close)"
+ },
+ {
+  "step": "06:40 ET blue-green --check-only on the merged code; merges held 06:45-07:10 ET; 07:00 ET launchd kickstart (ai.wybe.tbot.morning-restart) boots it; 07:04 ET verify venue=webull, replay, cycles, no Traceback",
+  "status": "PARTLY MISSED \u2014 session locked by the quota limit at 06:40, so no blue-green; the 07:00 kickstart booted 1940b0b cleanly (verified 07:04: Webull armed, 46 fills replayed, cash $957.75, 0 open, 0 Tracebacks)"
+ },
+ {
+  "step": "FINAL: bluegreen_restart.py on the fully merged code, last restart by 09:00 ET, invariants all green (venue=webull, no simulator fills, ledger ok)",
+  "status": "DONE 08:32 ET on 32fa71d (blue-green passed; live boot verified by hand: Webull armed, 46 fills, $957.75, 0 open, 0 Tracebacks). Boot was slow under load -> all tests paused 08:41, loop heartbeat back to ~9s; bot_guard v3 governs tests on the loop heartbeat until 16:05. All 16 verified MONEY findings LIVE; all 8 invariants green at 08:45."
+ },
+ {
+  "step": "LIVE INTEGRATION REVIEW (09:10 ET, wf_16e37765-6d6): the 30 merged fixes reviewed as ONE change (617604c..32fa71d) \u2014 order path, boot/replay, marks/data, wiring, live log vs yesterday \u2014 every finding attacked by skeptics; a MONEY survivor on live code means revert-or-hotfix, not a post-close wave",
+  "status": "DONE 09:40 ET \u2014 20 raised; recomputed with ALL 3 votes (kill if 2 of 3 refute; tie -> lower): 2 KILLED, 9 OPERATIONAL, 9 COSMETIC, 0 MONEY -> no revert. The 18 survivors are fix source INT (docs/audit/INTEGRATION-2026-09-23.json), fixed after the close."
+ },
+ {
+  "step": "Anything not verifier-safe by 09:00 ET is NOT skipped: it stays on the tracker and merges after the 16:00 close through the same scripts",
+  "status": "rule"
+ },
+ {
+  "step": "Commit docs/audit (tracker, results, critic, diff) and report",
+  "status": "planned"
+ },
+ {
+  "step": "12:00 ET WINDOW LAUNCH LIST (do not miss): W2 resume (args-fix-W2-resume.json: 5 verify-only, 6 review->fix->verify incl. W2-5 whose fix never committed); W4-7 round 2 (notes fix-W4-7-verify.round1.md); W1 engine/app fresh plan (A3-4 merged, app.py/engine.py free); W3 from its saved plan (args-fix-W3-cont.json). Size to the window; brake since 16:00Z. ALSO: completeness critic + Opus 5 vs 5.5 diff (verify-from-files.js mode final_only; blind verification finished 09:20 ET, 0 pending). 17:00 ET window: W6 (22 groups) + W7 (72 findings, frozen) + the 47 deferred + W4-6/12/14. 17:00 ET also: INT (18 integration-review survivors). ALSO W5-1 round 2 (d88db16; verifier refused: 1 blocking + boot replay on the ledger copy FAILED; notes fix-W5-1-verify.round1.md; rebase+notes mode). ALSO A2-3 round 2 (a256b06; drawdown.py+config.py; verifier refused 1 blocking; notes fix-A2-3-verify.round1.md) \u2014 shares config.py with W4-7 round 2: the second of the two to merge gets a rebase round.",
+  "status": "scheduled 12:02 ET"
+ }
+]

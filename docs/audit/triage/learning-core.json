@@ -1,0 +1,274 @@
+{
+ "findings": [
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/learning/loop.py:1487-1517 (load: observations/pending/entry restore loops; payload.get at :1437), called unguarded from src/tbot/app.py:4657 inside build(), itself unguarded at app.py:4846",
+   "trigger_condition": "lessons.json parses as JSON but holds one malformed pending, entry or observation row (missing key or bad ISO timestamp), or its top level is not an object. Only 'resolved' rows are parsed inside a per-row try/except.",
+   "guard_snippet": "if not isinstance(payload, dict): payload = None  # before the .bak fallback\nfor row in payload.get('pending', []):\n    try: ...store(PendingDecision(...))\n    except Exception as exc: skipped += 1; self._unparsed_pending.append(row); log.warning(...)\n# same for observations and entry rows; write unparsed rows back verbatim in save()",
+   "potential_consequence": "build() raises before the process is up, and KeepAlive restarts it into the same crash. The service cannot run, so any open position goes unmanaged. The .bak fallback never fires because the file parses.",
+   "evidence": "Ran my own probe against LearningLoop(path=...).load() in the worktree: pending_missing RAISED KeyError 'direction'; entry_missing_at RAISED KeyError 'at'; obs_bad_ts RAISED ValueError Invalid isoformat string: 'nope'; top_list ([]) RAISED AttributeError 'list' object has no attribute 'get'. Read app.py:4657 `restored = learning.load()` and app.py:4846 `app = build()`: neither is inside a try. Read loop.py:1447-1478: the per-row guard, and its comment naming the crash-loop, cover 'resolved' rows only.",
+   "severity": "MONEY",
+   "triage_note": "Confirmed by running and by reading. Graded MONEY under the 'process that cannot run' rule. The trigger needs a damaged, hand-edited or older-schema file: save() writes to a temp file and renames it (loop.py:1301), so a torn write cannot produce one. The repo already guards resolved rows against exactly this trigger and has a test for it (tests/test_learning_loop.py:860), so it treats the trigger as real. The three sibling sections were left out.",
+   "defect_class": "unhandled-exception"
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/learning/loop.py:295-319 and 342 (settle: `closed`, `pos.realised - realised_at_entry`, `ended_at = pos.closed_at`)",
+   "trigger_condition": "Decision A exits, and the same contract is re-bought by decision B before A's 60-minute horizon. Portfolio.apply_fill resets closed_at to None on reopen. Engine._cooling_off only blocks re-entry after a loss, so re-entry after a win is allowed.",
+   "guard_snippet": "At the first cycle a decision's position is seen flat (in _freeze_exit_spots), freeze entry['realised_at_close'], entry['fees_at_close'] and entry['closed_at'], persist them, and use them in settle: `if entry.get('closed_at') is not None: realised = entry['realised_at_close'] - entry['realised_at_entry']; ended_at = entry['closed_at']`.",
+   "potential_consequence": "A is graded provisionally on B's mark. Its final grade then includes B's round trip, which B also books, so the graded P&L exceeds the book. holding_s and the precedent horizon are measured to B's exit. A win can be flipped, and `wins` feeds earned_confidence.",
+   "evidence": "Ran my own probe with a real Portfolio: A buys @2.00 and sells @3.00 at +10m (+100). B buys @3.10 at +20m and sells @3.60 at +90m (+50). Output: `t61 A True 160.0` (A provisional, on B's mark), `t91 A False 150.0 5400.0`, `t91 B False 50.0 4200.0`, `book realised 150.0 graded sum 200.0`.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. This corrupts learning data. No traced path to a wrong order: earned_confidence reads n/wins, and I did not trace that into sizing.",
+   "defect_class": "non-idempotent-write"
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/learning/reflection.py:220-225 (ReflectionLog.store checks only self.pending) with reflection.py:258 (resolve drops prior reflections for the id); fed by src/tbot/app.py:1866-1872 and src/tbot/engine.py:1327",
+   "trigger_condition": "The same decision id is recorded again after its final grade popped it from pending. This happens when the engine re-proposes an identical entry on the same market date (same legs, qty, limit). _idempotency_key (engine.py:4225-4230) is not advanced for a filled order, WebullBroker.submit (webull.py:1359-1362) returns the old filled order for a known key, and engine.py:1327 appends it to result.orders, which _learn records.",
+   "guard_snippet": "def store(self, d):\n    if d.decision_id in self.pending or any(r.decision_id == d.decision_id and not r.provisional for r in self.resolved):\n        return False",
+   "potential_consequence": "The real final lesson is deleted and replaced by a $0 grade with a negative holding time, and a second precedent row is written. The cycle also reports an order every cycle while placing nothing.",
+   "evidence": "Ran my own probe: buy @2.00, sell @3.00 at +10m, record the same id every cycle. Output: `t 61 graded False 100.0 600.0`, `t 62 re-recorded`, `t 125 graded False 0.0 -3120.0`, final `resolved [('K', 0.0, -3120.0)]`. Read webull.py:1359-1362 (known key returns the stored order) and engine.py:4251-4253 (the key advances only for terminal orders with no fills). Portfolio.apply_order dedups by fill_key, so the book is unaffected and only learning is.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced the learning-side overwrite. Whether a real session re-proposes the identical limit and qty depends on the market. The key path is confirmed by reading.",
+   "defect_class": "non-idempotent-write"
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/learning/loop.py:684-711 (recalibrate: `self.calibration = cal`) with calibration.py:616-635 (fresh Calibration, path rows from grade_paths)",
+   "trigger_condition": "Any lesson resolves after load() has restored or restated the path record.",
+   "guard_snippet": "old = self.calibration.path_performance if self.calibration else {}\nfor p, row in cal.path_performance.items():\n    prev = old.get(p) or {}\n    for k in ('net_discredited', 'net_correction'):\n        if k in prev: row.setdefault(k, prev[k])\nfor p, prev in old.items(): cal.path_performance.setdefault(p, prev)",
+   "potential_consequence": "The first withdrawn figure (net_discredited), which restate_path_performance promises to keep 'FOR EVER', is erased from lessons.json on the next save. Stored paths the measurement no longer produces are dropped. net_correction.key is lost as well, so the next boot 'restates' every path to its own value, and /api/learning's restatement panel reports those no-op corrections.",
+   "evidence": "Read loop.py:684-711: calibrate() output is assigned wholesale and app.py:1947 saves it. Read calibration.py:616-635: Calibration is built fresh, and path rows come only from grade_paths, which sets neither key. Read loop.py:999: idempotency depends on stored net_correction.key, so a wiped key forces a re-stamp. The adversarial lens reported live rows with net_correction was==now (-123.12/-123.12), consistent with this. I did not re-open the live file.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading both functions. This is a reporting and provenance defect. The comment at calibration.py:268-269 says nothing reads net_discredited, so no decision is affected.",
+   "defect_class": "non-idempotent-write"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/learning/loop.py:874-894 (round_trip_net) with src/tbot/storage/ledger_join.py:160-177 and storage/roundtrips.py:541-571",
+   "trigger_condition": "One entry order fills for more than one contract, or fills in several partial fills. load_round_trips emits one quantity=1 RoundTrip per contract, all with the same entry_order_id. join_round_trips keeps the first and moves the rest to `unkeyed` as 'duplicates'.",
+   "guard_snippet": "for trip in trips:\n    did = keys.get(trip.entry_order_id or '')\n    ...\n    by_decision.setdefault(did, []).append(trip)\n# round_trip_net: {did: sum(t.net for t in trips)}",
+   "potential_consequence": "A path's ledger net_after_costs understates an N-contract decision by a factor of N, and a false 'duplicate' warning is logged for each extra contract. repair_from_ledger / repair_lessons_from_the_ledger.py --apply would rewrite a correct multi-lot lesson to one lot's figure.",
+   "evidence": "Read roundtrips.py:541-571: `for _ in range(qty)` appends one lot per contract with the same e_order, and each trip has quantity=1. Read ledger_join.py:167-176: the second trip for the same did goes to unkeyed with the warning 'matches more than one round trip'. The adversarial lens ran it: round_trip_net 78.95 for a true 157.9, and repair wrote 79.0. Its live read showed all buys so far are qty 1, so this is latent.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. Latent until a multi-contract entry fills. The net feeds the grade_paths verdict and repair, not earned_confidence (n/wins).",
+   "defect_class": "other"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/learning/loop.py:281-293 (settle iterates every resolvable decision with no per-decision guard) and src/tbot/learning/reflection.py:160-161 (is_resolvable); load() at loop.py:1500-1512 accepts naive timestamps",
+   "trigger_condition": "One pending decision carries a naive made_at/resolve_after (from a hand-edited or older lessons.json), or any per-decision error occurs in the settle body.",
+   "guard_snippet": "in load(): `if ts.tzinfo is None: raise ValueError('naive timestamp')` inside a per-row guard; in settle: `for pending in resolvable: try: ... except Exception: log.exception('could not settle %s', pending.decision_id); continue` (and filter the resolvable() comparison the same way)",
+   "potential_consequence": "settle raises TypeError every cycle. _learn catches it as 'learning failed; trading unaffected', so nothing ever settles again while pending keeps growing. This is the silent-failure shape.",
+   "evidence": "Ran my own probe: loaded a lessons.json whose pending row has made_at '2026-09-18T10:00:00' (naive), recorded a good aware decision, and called settle at +61m. Output: `settle RAISED TypeError can't compare offset-naive and offset-aware datetimes pending ['n', 'G']`. Read app.py:1093-1096: the exception is caught and logged each cycle.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The trigger needs a damaged or hand-edited file, because the bot's own save writes aware isoformat. Trading continues, so this is not MONEY.",
+   "defect_class": "timezone"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/learning/reflection.py:268 (`impaired=decision.capability_level not in ('L4','L3')`) with src/tbot/ops/health.py:73-74 (may_open is L4/L3 only) and loop.py:264-265 (settle takes no level)",
+   "trigger_condition": "Always. Decisions are recorded only from entry fills, and entries are allowed only at L4/L3, so impaired is False for every live-recorded decision. Degradation during the holding window (L2/L1/L0: exits blocked or unpriceable) is never observed.",
+   "guard_snippet": "settle(now, *, marks, spot, portfolio, level): for each pending entry `entry['worst_level'] = min(entry.get('worst_level', level), level, key=LADDER.index)`; persist it; resolve(..., impaired=worst_level not in ('L4','L3'))",
+   "potential_consequence": "CLAUDE.md requires degraded periods to be excluded. A loss caused by an outage that froze the exit is taught to the calibrator and earned_confidence as a market outcome.",
+   "evidence": "Read reflection.py:268, health.py:66-74 (`may_open` returns L4_FULL/L3_REDUCED only), app.py:1880 (level captured once at record from result.level), and the loop.py:264 settle signature (no level). grep of loop.py for impaired/capability_level shows only the pass-through and persistence.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. The exclusion is structurally dead on live data, not merely incomplete. There is no traced wrong order.",
+   "defect_class": "never-called"
+  },
+  {
+   "lenses": [
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/learning/calibration.py:616-619 (band_floors=dict(prior_band_floors)) consumed at src/tbot/web/api.py:5106-5111 and index.html:2821-2827",
+   "trigger_condition": "Any calibration exists, including one with zero adjustments. Every band key is seeded from the priors, so `str(s.band) in learned` is always True.",
+   "guard_snippet": "\"learned\": learned.get(str(s.band), s.floor) != s.floor   # or membership of f'band:{s.band}' in {a.key for a in cal.adjustments}",
+   "potential_consequence": "The dashboard shows the adapted marker on every band and 'adapted from outcomes' while nothing was learned. That presents an invented finding below the 30-observation floor.",
+   "evidence": "Live read-only curl of 127.0.0.1:8787/api/confidence: every band reads floor == prior_floor with learned:true (strong 0.9/0.9/true, act 0.75/0.75/true, lean 0.6/0.6/true). Read api.py:5106-5111 and index.html:2825-2826 (`anyLearned ? 'adapted from outcomes'`).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed live. This is a visibility defect with no decision effect.",
+   "defect_class": "stale-not-shown"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/learning/calibration.py:705-735 (learned band floors) vs src/tbot/compute/confidence.py:89-107 (band_for reads the frozen BANDS); display at src/tbot/web/api.py:5106-5110",
+   "trigger_condition": "30+ usable lessons land in a band and calibrate moves its floor.",
+   "guard_snippet": "Either have band_for(confidence, floors=cal.band_floors) on the engine path (plus a test that a learned floor changes a decision), or serve it as \"learned_not_applied\" in /api/confidence.",
+   "potential_consequence": "The dashboard's 'floor' shows a moved threshold that no decision uses. This is a reader-visible claim with no effect, and a component that is built but never called.",
+   "evidence": "grep over src and scripts: band_floors appears outside calibration.py only at app.py:1943 (priors passed in), loop.py pass-through and web/api.py:5106 (display). compute/confidence.py band_for iterates the module-level BANDS.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by grep and reading. Nothing on the decision path reads cal.band_floors.",
+   "defect_class": "never-called"
+  },
+  {
+   "lenses": [
+    "verification-gap",
+    "adversarial"
+   ],
+   "location": "src/tbot/learning/calibration.py:637-735 (source-weight, class-direction and band-floor arms iterate `usable`, not the tiered set used by grade_paths)",
+   "trigger_condition": "Simulator-venue, untiered (venue None) or cross-venue-withheld lessons reach calibrate. path_performance excludes them, but the band and source arms learn from them.",
+   "guard_snippet": "graded = [r for r in usable if tier_of(r) == GRADED]  # the same tiering grade_paths applies\n# iterate `graded` in the source, class and band sections",
+   "potential_consequence": "'Tiers are never blended' is broken for the band and source adjustments. The simulator can raise a band floor shown on /api/learning, turn is_learning True, and, if source names ever match, move a live source weight via set_learned_reliability (app.py:1963).",
+   "evidence": "Read calibration.py:637-735: only grade_paths receives venue_of/ledger_tier_of, and every other section loops over `usable`. The verification lens ran 30 simulator-only losing lessons: path_performance {} alongside 'band:strong: raised from 0.90 to 0.95 on 30 observations'. I did not re-run it.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. Latent for money because band floors are unread (see the finding above) and source names are refused (see the next finding).",
+   "defect_class": "other"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/learning/calibration.py:637-684 (source reliability arm) fed by src/tbot/app.py:1879 `sources=tuple(sorted(factors))`",
+   "trigger_condition": "Every live recalibration. The writer passes confidence-factor names (chart, flow, news, opening_drive, signal_desk...), none of which is a SOURCE_RELIABILITY key, so calibrate refuses all of them.",
+   "guard_snippet": "record(..., sources=tuple(sorted(meta.get('news_sources', ()))))  # outlet names from the cluster; test through _learn that some reflection's sources intersect SOURCE_RELIABILITY",
+   "potential_consequence": "No source weight can ever be learned. set_learned_reliability receives unchanged priors on each resolution while the loop presents itself as learning source reliability.",
+   "evidence": "Read app.py:1866-1879 (sources = factor names) and calibration.py:648-667, whose own comment says the live writer passes the confidence-factor names and they are refused. The adversarial lens replayed live lessons: 'opening_drive, signal_desk ... are not sources and were refused'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading. The code acknowledges the refusal, but the writer was never fixed, so the feature is dead end to end.",
+   "defect_class": "never-called"
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/learning/calibration.py:686-703 (event-class direction arm); only caller src/tbot/app.py:1945 `class_direction={}`",
+   "trigger_condition": "Every live recalibration: prior_dir is always None, so the contradiction branch can never fire, and cal.class_direction is read only by /api/learning.",
+   "guard_snippet": "loop.recalibrate(..., class_direction=CLASS_DIRECTION_PRIORS)  # the table the proposer actually uses, and read cal.class_direction where that table is consulted",
+   "potential_consequence": "The docstring promise that a class prior yields to TSLA's record never holds, so a wrong directional prior persists indefinitely.",
+   "evidence": "grep class_direction over src and scripts: app.py:1945 (passes {}), loop.py pass-through, web/api.py:5172 (display) and a comment at compute/signal_desk.py:304. earned.py:4 itself notes `class_direction: {}` on live data.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by grep. The arm is unreachable in production.",
+   "defect_class": "never-called"
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/learning/calibration.py:737-746 (fill_errors arm); src/tbot/learning/loop.py:644-710 (recalibrate has no fill_errors parameter); src/tbot/compute/repricer.py:367-384",
+   "trigger_condition": "Every live recalibration. fill_errors is never supplied, model_error_abs stays None, and the repricer always uses its 0.20 default.",
+   "guard_snippet": "recalibrate(..., fill_errors=[f.price - f.repriced_estimate for f in ledger_fills if f.repriced_estimate is not None]) and pass cal.model_error_abs into the repricer call; or delete the arm and correct repricer.py:381-384",
+   "potential_consequence": "The repricer tolerance never adapts to measured fill error, while its docstring says the live calibration loop updates it.",
+   "evidence": "grep fill_errors over src and scripts: only calibration.py. grep model_error_abs: calibration.py, web/api.py:5191 (display) and repricer.py:367/381/489 (its own default). recalibrate's calibrate(...) call at loop.py:689-705 has no fill_errors.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by grep. The repricer docstring is false.",
+   "defect_class": "never-called"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/learning/loop.py:393 (iv_out=g.get('iv_now'))",
+   "trigger_condition": "Every settle: no writer sets greeks['iv_now'], so iv_out is always None and attribute() drops the vega term.",
+   "guard_snippet": "In _freeze_exit_spots or settle, look up the contract's current IV from the snapshot and persist entry['greeks']['iv_now']; test that a vega-bearing trade with an IV change yields a non-None vega leg.",
+   "potential_consequence": "IV crush can never be named as a cause in a lesson. Its effect is reported as unexplained or misattributed to direction or decay.",
+   "evidence": "grep iv_now over src/tbot: a single hit at loop.py:393 (the reader).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by grep. It affects lesson text and attribution only.",
+   "defect_class": "never-called"
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/learning/loop.py:977-980 (restate_path_performance `if r.usable_for_learning` filter)",
+   "trigger_condition": "The filter that keeps impaired and provisional lessons out of the at-rest restatement is pinned by no test.",
+   "guard_snippet": "test_the_restatement_at_boot_never_grades_an_impaired_or_provisional_lesson: 2 ledgered webull lessons + 1 impaired + 1 provisional, all joined; load(); assert path n == 2 and net == sum of the 2 usable trips",
+   "potential_consequence": "If the filter regresses, every boot re-grades paths with provisional marks and writes n, wins and net into lessons.json, which earned_confidence reads. No test would fail.",
+   "evidence": "I mutated line 980 to `if True]` and ran the full suite (`pytest -q -p no:randomly -p no:warnings tests`): 3890 passed, 0 failed/errored. I checked grade_paths/graded_for_path/tier_by_path: none filters usable_for_learning itself, so the mutation is live. Restored with git checkout.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Mutation reproduced by me. There is no current misbehaviour; this is a regression gap on a CLAUDE.md learning-integrity rule.",
+   "defect_class": "decorative-test"
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/learning/loop.py:996-998 (_correction_key fed the cross-venue-withheld `usable`)",
+   "trigger_condition": "The invariant that the key digests the same withheld population as grade_paths is untested. Swapping `usable` for self.reflections.resolved leaves the suite green.",
+   "guard_snippet": "test: one honest ledgered trip + one phantom cross-venue lesson; restate once; change the phantom trip's ledger figure; assert restate(...)['restated'] == [] and net_correction.key unchanged",
+   "potential_consequence": "If this regresses, a phantom trip's appearance or ledger change moves the key, and a boot fires a restatement that rewrites net_correction.was/at for an unchanged measurement.",
+   "evidence": "I mutated line 996 to pass self.reflections.resolved and ran the full suite: 3890 passed, 0 failed/errored. Restored with git checkout.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Mutation reproduced by me. This is a regression gap, not a live defect.",
+   "defect_class": "decorative-test"
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/learning/reflection.py:298-311 (ReflectionLog.lessons_asof)",
+   "trigger_condition": "A backtest asks for lessons as of a date. The gate compares `r.resolved_at.date()` (the UTC calendar date) with <= at day granularity.",
+   "guard_snippet": "def lessons_asof(self, asof: dt.datetime, ...):\n    if asof.tzinfo is None: raise ValueError('naive')\n    ... if r.resolved_at <= asof",
+   "potential_consequence": "A lesson resolved at 15:30 ET is visible to that morning's simulated bar, and after 20:00 ET the UTC date is tomorrow. The point-in-time gate CLAUDE.md requires is also wired to nothing.",
+   "evidence": "Read reflection.py:298-311. grep lessons_asof over src and scripts: only its definition and a docstring mention at web/api.py:1763. No caller exists.",
+   "severity": "COSMETIC",
+   "triage_note": "Confirmed by reading. With no caller there is no leak today. The date and timezone defect is real and latent.",
+   "defect_class": "timezone"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/learning/loop.py:366-367 vs 391 (move guarded on entry['spot'] truthiness, but spot_in=entry['spot'] passed to attribute); writer at src/tbot/app.py:1882 (`... else 0.0`)",
+   "trigger_condition": "A decision is recorded with spot=0.0, the app's fallback when engine.last_snapshot is None.",
+   "guard_snippet": "spot_in = entry['spot'] or None\nspot_out = spot_out if spot_in is not None else None",
+   "potential_consequence": "The lesson states an invented measurement, for example 'the move earned $20,050', about a move nobody observed.",
+   "evidence": "Ran my own probe: record(spot=0.0, delta 0.5), settle at +61m with spot 401. Lesson: 'the view was RIGHT -- the move earned $20,050 -- and the trade still lost $10...'; benchmark_move None.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced. Reachability is low: engine.last_snapshot is set at engine.py:830 before any entry and never reset to None, so a real entry fill with no snapshot is essentially unreachable. It remains an unknown-as-zero writer plus an inconsistent guard.",
+   "defect_class": "unknown-as-zero"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/learning/loop.py:1599-1610 (LearningLoop.summary)",
+   "trigger_condition": "summary() is published as dashboard.learning (app.py:1971, 4675). net_pnl sums gross realised_pnl across untiered and simulator lessons, hit_rate uses realised_pnl > 0 rather than was_right_directionally, and `usable` is tier-blended.",
+   "guard_snippet": "rows = graded-tier lessons only; hit_rate from was_right_directionally; net from round_trip_net(self.conn) or None",
+   "potential_consequence": "_trigger_outcomes (web/api.py:1143-1158) stamps the tier-blended `usable` count on every trigger kind as its sample. net_pnl and hit_rate contradict the ledger, but no reader displays them.",
+   "evidence": "grep over src/tbot/web: the only reader of state.learning is api.py:1143, which reads 'triggers' (never produced) and 'usable'. index.html never references net_pnl or hit_rate from this object.",
+   "severity": "COSMETIC",
+   "triage_note": "Confirmed by grep. The wrong money figures are unread. The only visible effect is a blended sample count with a rate deliberately withheld.",
+   "defect_class": "other"
+  }
+ ],
+ "dropped": [
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/learning/loop.py:684-712 recalibrate / restatement panel reporting no-op restatements",
+   "why_dropped": "Not dropped as false. It was merged into the recalibrate-wipes-net_discredited/net_correction finding (adversarial + edge-case-hunter), because both describe the same wholesale replacement.",
+   "trigger_condition": "merged"
+  },
+  {
+   "lens": "edge-case-hunter",
+   "location": "src/tbot/learning/calibration.py:737-746 and 686-703 (combined fill_errors + class_direction)",
+   "why_dropped": "Not dropped as false. It was split into two findings (class_direction never supplied; fill_errors never supplied), each crediting edge-case-hunter, because they are separate dead arms with separate fixes.",
+   "trigger_condition": "merged/split"
+  }
+ ]
+}

@@ -1,0 +1,143 @@
+{
+ "findings": [
+  {
+   "lenses": [
+    "cross-unit-seam",
+    "claude-md:\u00a74 account state per candidate",
+    "completeness-critic"
+   ],
+   "location": "src/tbot/engine.py:1373 and 1419-1451 (the entry path has no contract-level gate for an order whose outcome is unknown); src/tbot/broker/webull.py:1432-1461 (the unsettled refusal is per coid, and coid is a digest of a key that includes the limit). Contrast engine.py:2341-2357 and 2432, where the exit path gained _exit_outcome_unknown in the fix wave.",
+   "trigger_condition": "WebullBroker.submit places an entry, then every poll and the cancel fail, so it raises 'was sent and its outcome is unknown'. On the next cycle the same proposer re-proposes that contract at a limit one cent different. The desk re-fire hold and OpeningDriveLog are both written only on a fill, so nothing holds the proposal back. The new key yields a new coid, which is not in _unsettled.",
+   "guard_snippet": "engine entry loop: `if any(l.quote.occ_symbol in self._entry_outcome_unknown for l in intent.legs): refuse until self._resting_on_contract(...) is False or reconcile books it`; add the contract to the set in the `except` at engine.py:1450. Test: test_a_lost_entry_is_not_placed_again_a_cent_higher",
+   "potential_consequence": "Two DAY BUY limits on one contract rest at the venue, and both can fill. R2, R15 and R16 size from the book, which holds neither order, so the lost order's full size bypasses the per-position and portfolio caps. This is the entry twin of the exit bug fixed as BLIND-RUN-A survivor 3.",
+   "evidence": "Probe scratchpad/probe_entry_dup.py ran the real WebullBroker with the FakeVenue and lost_order fixtures from tests/test_unsettled_ghost_clears.py. Cycle 1 at 1.01 ended with 'placed 1 unsettled {a357...}'. Cycle 2 at 1.02 printed 'second submit raised: ... was sent and its outcome is unknown', 'placed 2 limits ['1.01', '1.02']' and 'unsettled now {a357..., 63b8...}'. grep shows that _exit_outcome_unknown and _resting_on_contract have no entry-path caller.",
+   "severity": "MONEY",
+   "triage_note": "Reproduced at the adapter level. The engine entry loop at engine.py:1321-1451 was read: its only guards are cooling_off, evaluate, dry_run, offered_this_tick and _venue_refusal, and none of them sees an unbooked lost order. Not covered by any survivor: A:engine-2#3 is exit-only, and webull-2#0 covers only a re-proposal under the same key."
+  },
+  {
+   "lenses": [
+    "cross-unit-seam",
+    "fix-wave-regression",
+    "completeness-critic"
+   ],
+   "location": "src/tbot/engine.py:2167-2197 (the fix wave added BOOK SHORT handling to exits and _maintain_one only) and engine.py:1321-1451 (the entry loop has no short-held check); src/tbot/risk/portfolio.py:664-690 (a BUY against quantity<0 takes the reducing branch and flattens the book)",
+   "trigger_condition": "The book holds a negative quantity from a replayed over-sell, which is the state the fix wave built BOOK SHORT for. A proposer then buys that contract and it fills. Desk, news and drive proposers are all allowed to add to held contracts.",
+   "guard_snippet": "entry loop: `pos = self.portfolio.positions.get(occ); if pos is not None and pos.quantity < 0: result.errors.append(f'BOOK SHORT: ... no entry'); continue`. Test: test_an_entry_cannot_close_a_book_short",
+   "potential_consequence": "The venue, which never held the short, now holds +1 long. The book reads 0, so there is no exit, no standing sell and no R2/R15 exposure, and the contract decays to expiry unmanaged. The 'reconcile by hand' alarm also stops.",
+   "evidence": "Probe scratchpad/probe_book_short.py with the real Portfolio: buy 1, then over-sell 2. It printed 'book qty -1 -> the exit stage reports BOOK SHORT'. The next buy printed 'entry applied: True book qty now 0 | open positions: []'. grep finds 'BOOK SHORT' only on the exit and protection paths.",
+   "severity": "MONEY",
+   "triage_note": "This is conditional on the BOOK SHORT precondition. The engine's own new code treats that state as reachable, citing engine-2 survivor 2. The Portfolio behaviour was reproduced, and reading the entry loop confirms nothing refuses the buy. A skeptic may downgrade this to OPERATIONAL on reachability."
+  },
+  {
+   "lenses": [
+    "claude-md:\u00a77 bot does not depend on dashboard",
+    "cross-unit-seam"
+   ],
+   "location": "src/tbot/app.py:5356-5380 (_serve starts the tbot-loop daemon and then runs uvicorn.run in the foreground) and app.py:5252-5260 (main's finally calls app.close() and lock.release())",
+   "trigger_condition": "`tbot --serve` (the launchd ProgramArguments at service.py:126-130) starts while another process holds port 8787, for example a blue-green instance started without --port or any stray local server, so the bind fails.",
+   "guard_snippet": "Bind or probe the socket before worker.start(); wrap uvicorn.run in try/except (SystemExit, OSError) that logs and then joins the supervised loop instead of returning. Test: test_the_bot_survives_a_dashboard_that_cannot_bind",
+   "potential_consequence": "uvicorn raises SystemExit(3). main's finally closes the SQLite connection and the clients under a cycle that is already running and may be submitting. The process then exits and kills that cycle mid-flight. KeepAlive (SuccessfulExit=false, ThrottleInterval 30) relaunches it into the same failure every 30s, so the bot never trades while the port is taken.",
+   "evidence": "Probe scratchpad/bindfail.py mirrors _serve with uvicorn 0.53.0 from the repo venv. Output: 'ERROR: [Errno 48] error while attempting to bind ... address already in use' and 'uvicorn.run raised SystemExit 3 while loop alive: True cycles so far: 1'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced the uvicorn behaviour and read _serve and main's finally. app-1#0, app-3#2 and app-3#16 cover SIGTERM, SIGINT and finite runs, but none covers the dashboard failure taking down the loop."
+  },
+  {
+   "lenses": [
+    "claude-md:\u00a76 per-host breaker",
+    "cross-unit-seam",
+    "coverage-gap"
+   ],
+   "location": "src/tbot/app.py:1019-1052 (run_once reads regime then quote before engine.tick); app.py:4129-4150 (get_regime fetches intraday every cycle and retries daily closes every cycle while they fail, because daily_at is set only on success); src/tbot/data/bars.py:371-376 and 550-555 (25s clients, no breaker); src/tbot/data/quote.py:236-246 (10s client, no breaker)",
+   "trigger_condition": "stockanalysis.com hangs, blackholes or drips, and httpx timeouts are per phase.",
+   "guard_snippet": "Share one per-host breaker, reusing data/fetch.Fetcher's breaker, across StockAnalysisIntradayClient, StockAnalysisBarClient and StockAnalysisQuoteClient, and cap total pre-tick context time. Test: test_a_hanging_bar_host_does_not_cost_every_cycle_its_timeouts",
+   "potential_consequence": "Every cycle blocks for 25+25+10 = 60s (more if Yahoo is allowed) before the engine's deadline even starts, which matches the 60s cadence, and nothing ever backs off. Every chain read, exit and entry is delayed a full cadence while the host is sick.",
+   "evidence": "Probe scratchpad/probe_sa_breaker.py points the real clients at a local accept-and-never-answer socket, with timeouts scaled to 0.5s. It printed 'defaults: 25.0 25.0 10.0', then 'cycle 0: 1.51s blocked', 'cycle 1: 1.50s blocked', 'cycle 2: 1.51s blocked'. Every cycle paid all three timeouts, with no fast-fail and 3, 6 and 9 connections held.",
+   "severity": "OPERATIONAL",
+   "triage_note": "data-quotes#9 covers only the quote client. The two bar clients on the same host, and the combined pre-tick cost, are uncovered."
+  },
+  {
+   "lenses": [
+    "claude-md:\u00a72 missing data never invented",
+    "claude-md:\u00a75 learning integrity",
+    "cross-unit-seam"
+   ],
+   "location": "src/tbot/app.py:1976-1977 and 1934 (engine.last_snapshot.spot passed to settle and record every cycle); src/tbot/learning/loop.py:278 and 548-558 (_remember_spot(now, spot)) and 632-640 (_spot_at 300s tolerance); engine.py:925-929 (last_snapshot is replaced only on a real fetch)",
+   "trigger_condition": "A chain outage or vendor freeze, such as today's Cboe freeze from 03:42:33Z. Also the normal case: the Cboe underlying is 900s delayed while the tolerance is 300s.",
+   "guard_snippet": "record/settle(spot=..., spot_at=snapshot.snapshot_ts - data_age_s); stamp the trail with spot_at, and note only when engine.tick actually fetched. Test: test_a_frozen_book_is_not_an_exit_spot",
+   "potential_consequence": "spot_out and benchmark_move record a real price from the wrong moment, which the _spot_at docstring says it exists to refuse. The value is frozen into lessons.json and filed as a precedent row and as the attribution delta leg. The engine's own trail refuses to re-note a reused snapshot, so the two trails disagree.",
+   "evidence": "Probe scratchpad/probe_spot_trail.py calls LearningLoop.settle once a minute from 13:30Z to 15:40Z with the frozen spot 379.15, the live Cboe current_price at 03:42:33Z. _spot_at(15:20Z) returned 379.15 ('trail length: 130 distinct prices: 1') for a price 41,847s old against the 300s tolerance.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The frozen Cboe file was verified live: Last-Modified 03:42:36Z. No survivor covers the learning trail. app-1#2 covers signal readings only. Money reach is indirect, through the precedent factor after 30 observations."
+  },
+  {
+   "lenses": [
+    "security-hygiene",
+    "cross-unit-inconsistency"
+   ],
+   "location": "src/tbot/web/api.py:4189-4190 ('broker_balance_account': status.account); src/tbot/broker/webull.py:2660; src/tbot/web/static/index.html:1633-1634 and 2311 ('this page is served through a public tunnel')",
+   "trigger_condition": "Any /api/webull request, or the page's five-second poll. The API has no authentication.",
+   "guard_snippet": "'broker_balance_account': mask(status.account) (last 4 characters only). Test: test_the_page_never_serves_a_value_the_prompt_scrubber_redacts",
+   "potential_consequence": "The Webull account identifier is exposed to anyone holding the tunnel URL. The same value is redacted in WebullBroker.__repr__ and scrubbed from every model prompt (PROMPT_SCRUBBED_ENV).",
+   "evidence": "A read-only curl of 127.0.0.1:8787/api/webull returned \"broker_balance_account\": \"<redacted-webull-paper-account>\". Code: webull.py:1131 prints 'account=<redacted>', and app.py:2275 lists WEBULL_ACCOUNT_ID for scrubbing.",
+   "severity": "COSMETIC",
+   "triage_note": "Measured on the live endpoint. The public tunnel is the page's own comment and was not independently verified."
+  },
+  {
+   "lenses": [
+    "upstream-downstream-sync",
+    "fix-wave-regression"
+   ],
+   "location": "src/tbot/engine.py:2178-2186 (BOOK SHORT writer) and the _maintain_one 'standing sell ... is not repriced' writer, read by src/tbot/app.py:3065-3126 (_refusal_code) and src/tbot/storage/shadow.py:470 (DESK_BLOCKED_MARKERS)",
+   "trigger_condition": "A book-short position, or a standing sell whose lot is held at another venue. Either recurs on every cycle it holds.",
+   "guard_snippet": "_refusal_code: `if err.startswith(('BOOK SHORT', 'the standing sell for')): return 'EXIT_BLOCKED'`, plus a test that every engine error prefix maps off NO_CANDIDATE unless it is allow-listed.",
+   "potential_consequence": "A condition that needs a person is filed under NO_CANDIDATE, among thousands of benign 'nothing worth buying' rows. This is the misfiling app-2#46 fixed for four other strings, reintroduced by the next writer.",
+   "evidence": "Probe scratchpad/probe_codes.py with the real _refusal_code and looks_like_a_raised_stage printed 'NO_CANDIDATE desk_blocked=False | BOOK SHORT: ...' and 'NO_CANDIDATE ... | the standing sell for ... is not repriced', against EXIT_BLOCKED for EXIT NOT SENT and NO STANDING SELL.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced. BOOK SHORT is also shown in last_exit_look on the positions panel, so this is a routing and alarm gap, not total invisibility."
+  }
+ ],
+ "dropped": [
+  {
+   "lens": "cross-unit-seam",
+   "location": "src/tbot/broker/webull.py protective coid reuse \u00d7 engine._unbooked_deltas",
+   "trigger_condition": "A day-2 stop is re-placed under the same coid after a partial fill on day 1.",
+   "why_dropped": "Latent: protection is disarmed live, the trigger needs a partial fill that then expires, and it is the other branch of webull-2#8's unverified premise about venue coid uniqueness."
+  },
+  {
+   "lens": "idempotency",
+   "location": "src/tbot/storage/trades.py:282-288 order_events UNIQUE(order_id, seq) vs ON CONFLICT(idempotency_key)",
+   "trigger_condition": "One order_id recorded under two idempotency keys.",
+   "why_dropped": "No path at bdfe5db records one order_id under two keys: known_order_key resolves to the filed key, and the _settle_unknown fix files each order under one key."
+  },
+  {
+   "lens": "claude-md:\u00a75 bar close",
+   "location": "src/tbot/compute/opening_drive.py latest_print",
+   "trigger_condition": "The drive fires on the forming bar's close.",
+   "why_dropped": "It is a live price threshold, not an indicator, and the bar-close rule targets backtests. A skeptic would call it design."
+  },
+  {
+   "lens": "policy",
+   "location": "engine._book_discovered then _run_exits",
+   "trigger_condition": "A manual trade at the Webull account is discovered and then exit-managed.",
+   "why_dropped": "This is a policy choice stated in the docstring, not a defect."
+  },
+  {
+   "lens": "claude-md:\u00a77",
+   "location": "web/api.py reads under write_lock",
+   "trigger_condition": "Dashboard polls block the loop's writes.",
+   "why_dropped": "Measured on the live store at 0.1-2.9 ms per query, which is not material."
+  },
+  {
+   "lens": "ToS",
+   "location": "stockanalysis.com",
+   "trigger_condition": "The terms of use may prohibit automated access.",
+   "why_dropped": "Could not be verified: the terms page returned a Cloudflare challenge. robots.txt was verified to permit /api/."
+  },
+  {
+   "lens": "resilience",
+   "location": "cboe_delayed dead, L2 all session",
+   "trigger_condition": "The vendor file is frozen.",
+   "why_dropped": "The freeze is genuine: CDN Last-Modified is 03:42:36Z. The ladder behaves as designed, so this is not a code defect."
+  }
+ ]
+}

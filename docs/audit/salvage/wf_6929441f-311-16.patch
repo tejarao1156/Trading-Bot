@@ -1,0 +1,14 @@
+# worktree wf_6929441f-311-16  branch worktree-wf_6929441f-311-16  base 617604ca7b2e3c1569552bc7ba48577fe8270bc8
+diff --git a/src/tbot/risk/rules.py b/src/tbot/risk/rules.py
+index 22171f5..8d60612 100644
+--- a/src/tbot/risk/rules.py
++++ b/src/tbot/risk/rules.py
+@@ -633,7 +633,7 @@ def r15_concurrent_exposure(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+         )
+     max_total = ctx.config.get("max_total_exposure_fraction", 0.60)
+     deployed = ctx.account.equity - ctx.account.cash
+-    if deployed + intent.net_debit > ctx.account.equity * max_total:
++    if deployed > ctx.account.equity * max_total:
+         return Verdict.fail(
+             "R15",
+             f"would deploy ${deployed + intent.net_debit:,.0f}, over "

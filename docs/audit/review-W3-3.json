@@ -1,0 +1,13 @@
+{
+ "blocking_or_major": [
+  {
+   "severity": "BLOCKING",
+   "claim": "the build commit is not green",
+   "evidence": "author-reported suite: {'tests': 4522, 'failures': 1, 'errors': 0, 'ruff_clean': True}",
+   "failure_scenario": "safe_merge refuses a red suite"
+  }
+ ],
+ "decorative_tests": [
+  "tests/test_implied_and_realised_are_compared_on_one_clock.py::test_a_month_out_verdict_barely_moves \u2014 I reinstated the defect in assess_volatility (clock=1.0) and it still passes: abs(1.0-1.0)<0.07, and 0.55 against 0.431 reads RICH on either clock. By arithmetic it would also pass an inverted clock (1/0.946 = 1.057). It guards nothing about the mistake. (test_a_genuinely_rich_zero_dte_still_pays_the_penalty and test_a_genuinely_cheap_contract_on_both_clocks_still_reads_cheap also pass under the clock=1.0 mutant, but they are presented as requirement-zero guards that should pass both ways, not as regression proofs. Under the same mutant the five claimed regression tests failed as stated: zero_dte, weekend, never_manufactures, naive-stamp, clock-ratio. Removing the both-clocks CHEAP guard failed test_the_session_clock_never_manufactures_a_cheap_verdict as claimed.)"
+ ]
+}

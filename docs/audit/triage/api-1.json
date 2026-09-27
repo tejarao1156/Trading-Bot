@@ -1,0 +1,272 @@
+{
+ "findings": [
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/api.py:2610-2643 (_protection_row not-applicable branch, applicable = _is_webull(pos.venue)); consequence also in /api/webull stranded list via _webull_positions 2587",
+   "trigger_condition": "An open position whose venue is None or VENUE_UNKNOWN ('unknown'), e.g. replayed from a pre-venue ledger, or a simulator-only book with the standing sell armed.",
+   "guard_snippet": "if not pos.venue or pos.venue == VENUE_UNKNOWN or VENUE_UNKNOWN in _venue_parts(pos.venue): return row with state='unknown', confirmed=False, alarm=True, alarm_level='bad' (never 'n/a, confirmed True'); and exclude non-applicable rows from the 'confirmed resting at the venue for every open position' headline.",
+   "potential_consequence": "The one panel that answers 'what closes this position if the process stops' shows a position of unrecorded provenance, which may be a Webull holding with no exit, as confirmed and alarm-free, with text asserting it is held by this process. The same position is left out of /api/webull's stranded list during a venue halt. This contradicts app._held_away_venues, which counts an unknown or None venue as held away.",
+   "evidence": "Probe (scratchpad/probe.py, test_protection_panel helpers): _protection_row(_position(venue='unknown'), None, armed=True) gives {'applicable': False, 'state': 'n/a', 'confirmed': True, 'alarm': False}. venue=None gives the same. _is_webull docstring (api.py:2361-2366) says None/unknown are deliberately false, and the protection branch then reads false as 'this process'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read api.py:2604-2643 and 2361-2367 and ran the probe myself. Three lenses found it independently. It is read-only, so no order path, hence OPERATIONAL. It is latent while the book is flat and every current fill carries a venue.",
+   "defect_class": "unknown-as-zero"
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/api.py:2679 (covers_all = ... qty >= held) and the final else at 2725-2729",
+   "trigger_condition": "A WORKING standing sell rests for more contracts than are held, e.g. after a partial exit while the protective sell keeps its original size (the engine deliberately leaves a mismatched size alone).",
+   "guard_snippet": "if qty is not None and qty > held: alarm, level = True, 'bad'; why = f'the resting sell is for {qty} against {held} held: filled in full the excess is a naked short'",
+   "potential_consequence": "The protection panel paints an oversized sell green ('protected'). Filled in full, that sell leaves the account short, and this panel is where the operator would look for it.",
+   "evidence": "Probe: _protection_row(_position(quantity=1), _reading(WORKING, quantity=3), armed=True) gives state 'working', confirmed True, covers_all True, alarm False, alarm_level None.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read 2679 and 2715-2729 and reproduced it with the probe. The dashboard cannot place or cancel, so the naked-short risk comes from the engine and not from this code. The defect here is a hidden alarm, hence OPERATIONAL.",
+   "defect_class": "boundary"
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/api.py:1159-1202 (_blocker_flow)",
+   "trigger_condition": "Every /api/blockers call. Candidates come from week_table(near_spot=0.25), which starts at 0 DTE. There is no tenor floor and no single_leg_delta band. Cost is compared at mid rather than ask. affordable_cap is called without marks. _flow_factor is called without peers.",
+   "guard_snippet": "cap = affordable_cap(cfg, portfolio, view.marks); build rows from the desk's own funnel (app._candidate_universe or view.affordable_funnel with dte_min=tenor floor, delta_min/max=cfg['single_leg_delta_min'/'max']), filter on quote.ask*100 <= cap, and score with _flow_factor(r, 'up', peers=flow_baselines(rows).get(...)).",
+   "potential_consequence": "The panel meant to explain why the bot is not trading takes its flow factor, and possibly the named binding constraint, from a 0DTE or out-of-band contract the desk will never buy. It is biased optimistic because the peer median can only lower the factor, and it feeds /api/news_to_trade.",
+   "evidence": "api.py:1185 calls affordable_cap(cfg, portfolio) with no marks, where app.py:3193 passes marks. api.py:1187-1189 week_table has no dte_min or delta filter (contracts.py:187, 0 <= dte). api.py:1200 _flow_factor(r,'up') has no peers, where decision.py:639 passes peers=flow_peers. The proposer caps on quote.ask*100 (app.py:3490), this code on r.cost. The docstring claims 'The candidate set is the decision path's own'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read _blocker_flow, affordable_cap (portfolio.py:870), decision._flow_factor (the docstring confirms peers can only lower it) and the proposer path at app.py:3185-3200 and 3484-3491. Two lenses merged. Reporting only.",
+   "defect_class": "other"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:4474 (budget = config max_cost_per_contract) feeding _busiest_contract 2252-2256 and _put_call_summary 2284",
+   "trigger_condition": "Any drawn-down or partly committed book where affordable_cap(cfg, pf, marks) is below max_cost_per_contract, and any contract whose ask*100 is above the cap while its mid*100 is below it.",
+   "guard_snippet": "budget = ctx['cap'] (affordable_cap(cfg, pf, view.marks)); filter q.ask*100 <= budget, as the proposer does at app.py:3490.",
+   "potential_consequence": "The forward table offers 'the most-traded contract this account could actually buy' above the cap that R2 and the proposer enforce, and the 'affordable' counts are inflated. This breaks the 'rank only what you can buy' rule on the page.",
+   "evidence": "api.py:4474 reads budget = float(state.config.get('max_cost_per_contract', 400.0)) while ctx = _buy_context(state, view) is computed two lines later. Lens live read: limits.cap 211.93 vs summary.budget 250.0, with top_cost 227.0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read 4466-4480 and 2240-2295. Confirmed the budget is the config constant and the filter uses mid. I did not re-run the live GET. Reporting only.",
+   "defect_class": "other"
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/api.py:2252-2260 (_busiest_contract) and 2278-2294 (_put_call_summary)",
+   "trigger_condition": "The chain source publishes no volume for some or all rows (volume=0.0, volume_known=False; 36.8% of Nasdaq rows per chain.py).",
+   "guard_snippet": "Rank only volume_known rows. When affordable rows exist but none has known volume, return top_note='volume not published by this source'. In _put_call_summary count volume_unknown separately, and set 'lean': None when cv == pv == 0.",
+   "potential_consequence": "Unknown volume is read as zero. The forward table says 'nothing inside the budget' when affordable contracts exist, the put/call box prints lean 'even' over zero measured contracts, and on partially-unknown books the ratio and 'busiest' cover an unstated subset.",
+   "evidence": "Probe: one quote with mid 1.0, volume 0.0, volume_known False, budget 1000. _busiest_contract gives {'top_symbol': None, 'top_note': 'nothing inside the budget'}. _put_call_summary this_week gives put_call_ratio None and lean 'even'. Neither function reads volume_known.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced with my own probe and read both functions. Four raw findings merged into one defect (unknown volume treated as zero).",
+   "defect_class": "unknown-as-zero"
+  },
+  {
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/api.py:2507-2518 (_webull_mandate equity / float_equity with marks = state.view.marks)",
+   "trigger_condition": "A held contract that is expired, has no bid, or has no mark this cycle.",
+   "guard_snippet": "Publish the engine's post-_mark_the_unsellable/_mark_the_expired marks to the dashboard (or apply the same zeroing here), and serve 'unpriced': pf.unpriceable(marks) beside equity/float_equity.",
+   "potential_consequence": "The mandate panel shows equity and float_equity with such positions carried at cost, not the figure the kill switch and drawdown halt use. The page shows a healthier float than the one the risk rules act on, with no unpriced marker.",
+   "evidence": "app.py:1118-1122 publishes marks=self.engine.marks() (raw). engine.py:835-849 applies _mark_the_unsellable and _mark_the_expired only to a local variable. portfolio.py:377-388 Portfolio.equity prices an unmarked position at avg_cost. _webull_mandate serves no unpriceable field.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read engine.py:830-852 and 3877-3882 (_safe_marks returns self.marks() raw), app.py:1118, and portfolio.equity. Two lenses merged.",
+   "defect_class": "stale-not-shown"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:1120-1156 (_trigger_outcomes) and 703 (DashboardState.trigger_outcomes)",
+   "trigger_condition": "Always. learning['triggers'] is never produced by LearningLoop.summary(), and DashboardState.trigger_outcomes has no writer.",
+   "guard_snippet": "Emit a per-trigger {sample, hit_rate} under 'triggers' in LearningLoop.summary() (or delete the dead branch and field), plus a test asserting summary() carries 'triggers' once decisions carry a trigger.",
+   "potential_consequence": "No watch row can ever lose its 'unvalidated' tag. Every trigger kind is stamped with the bot-wide resolved count as its sample, a count no row of that kind produced.",
+   "evidence": "grep -rn trigger_outcomes src scripts finds only api.py:703 (declaration) and 4685 (read). grep for the 'triggers' key in src/tbot finds only api.py:1145.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Ran both greps myself. The per-kind branch is dead code and the field is never written.",
+   "defect_class": "never-called"
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/api.py:1493-1497 and 1520 (_recorded_news_ceiling reads max(r*c*d) as each cluster's peak)",
+   "trigger_condition": "A cluster is first scored on a degraded cycle (stored confidence capped to 0) and re-scored on a healthy cycle with a lower raw product. The upsert's WHERE excluded.confidence > news_cluster.confidence overwrites r,c,d with the later, decayed components.",
+   "guard_snippet": "Store a separate raw_peak column updated with max(raw) regardless of the ceiling, or change the note from 'the peak confidence it ever reached' to the semantics the writer provides. Test through news_store.record_cycle, not direct INSERTs.",
+   "potential_consequence": "news_ceiling_measured.best_confidence, and from it reachable_on_the_record and the 'constraint is the source list' verdict in /api/blockers, depends on whether a story was still in the feed when the ladder recovered. The figure understates the source list's real peak.",
+   "evidence": "storage/news_store.py:107-119 _CLUSTER_SQL: the upsert replaces r/c/d only when capped confidence increases. api.py:1480-1497 reads max(r*c*d) and 1520 describes it as 'the peak confidence it ever reached'. The lens probe: degraded raw 0.2152, then healthy raw 0.1527; the reader returned 0.1527.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read the writer SQL and the reader and confirmed the semantic mismatch. I did not re-run the lens probe.",
+   "defect_class": "other"
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/api.py:1622-1649 (_news_to_trade uses r['confidence'], never r['confidence_after_ceiling'])",
+   "trigger_condition": "A degraded cycle (capability ceiling 0.0 at L2/L1/L0) with a high-confidence story.",
+   "guard_snippet": "conf = r.get('confidence_after_ceiling', r.get('confidence')) for the product, or mark clears=False with verdict naming the capability ceiling when news_payload['confidence_ceiling'] < 1.",
+   "potential_consequence": "During an outage the per-story panel says a story 'clears the bar on this reading' when the engine's own score for it is capped at 0 and cannot clear.",
+   "evidence": "api.py:4376 computes the ceiling, and 4426-4427 publishes both confidence (unclipped) and confidence_after_ceiling. api.py:1622 conf = r.get('confidence') feeds combined and clears (1645-1646). The lens probe: combined 0.7952, clears True, with confidence_after_ceiling 0.0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read both sides of the payload handoff and confirmed the clipped value is never consulted. Reporting only.",
+   "defect_class": "other"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:2042-2046 (_readiness_view unkeyed note), root in storage/ledger_join.py:160-176 and storage/roundtrips.py:539-562",
+   "trigger_condition": "The first entry filled for 2 or more contracts. load_round_trips emits one RoundTrip per contract sharing one entry_order_id, and join_round_trips keeps the first per decision and moves the rest to unkeyed.",
+   "guard_snippet": "by_decision[did].append(trip) and sum the lots per decision, or at minimum tell 'duplicate lot of a keyed decision' apart from 'no idempotency key' in the note.",
+   "potential_consequence": "The go-live readiness verdict judges only one contract of a multi-lot decision, gives a false reason ('carry no idempotency key') for the rest, and silently diverges from /api/pnl.",
+   "evidence": "roundtrips.py:545-548 creates one lot per contract with the same order_id. ledger_join.py:165-176 sends a duplicate did to unkeyed with the comment 'one order fills once'. api.py:2042-2046 states they carry no key. The proposer sizes qty = _sized_for_level(sig.quantity, ...) (app.py:3520), so multi-lot is possible.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read all three files. It is latent (the lens says live unkeyed_trips is 0). It affects the readiness report and not orders.",
+   "defect_class": "other"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:2491-2506 (_webull_mandate remaining = capital - committed)",
+   "trigger_condition": "A mixed-venue book, with open positions whose venue is not Webull (simulator/unknown) drawing on the same float.",
+   "guard_snippet": "remaining = round(capital - committed - elsewhere, 2) if capital is not None else None",
+   "potential_consequence": "The mandate panel overstates the free float by the cost of every non-Webull position. Its own docstring says ignoring them 'would make remaining overstate what is free'.",
+   "evidence": "api.py:2487-2490 docstring vs 2497-2506 code: elsewhere is computed and served but not subtracted from remaining.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read the function and confirmed the code contradicts its own docstring. Latent while the book is flat.",
+   "defect_class": "other"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:90 and 968-977 (_STALE_AFTER_S=180 in is_live), 92 and 2651-2653 (PROTECTION_READING_MAX_AGE_S=300)",
+   "trigger_condition": "config cycle_seconds raised above 60 (protection) or 180 (liveness), or cycles overrunning. Both thresholds are fixed constants refreshed once per cycle.",
+   "guard_snippet": "cadence = float(self.config.get('cycle_seconds', 60)); stale_after = max(_STALE_AFTER_S, 3*cadence); protection max_age = max(PROTECTION_READING_MAX_AGE_S, 5*cadence), served as max_age_s.",
+   "potential_consequence": "With a slower cadence the dashboard reports the bot as not running between cycles and turns every protected row 'bad'. Red that fires on purpose trains the operator to ignore it. The engine's _venue_reading_max_age (engine.py:1854-1866) calls this exact constant pattern 'a trap' and scales it.",
+   "evidence": "api.py:976-977 compares to a bare 180. api.py:2651-2653 compares to a bare 300. config.py:380 cycle_seconds 60 is configurable. engine.py:1854-1870 scales by five cycles.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Merged two raw findings of the same defect (fixed staleness constant not scaled by cycle_seconds). Harmless at the default 60s. I discounted the lens's 309s live observation: a 5-minute gap may be a real overrun, where 'stale' is honest. A live /api/status just now showed live True, age 16.8s.",
+   "defect_class": "stale-not-shown"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:228-230 (FEATURES 'Postgres storage' hard-coded LIVE) and 1017-1033 (strategy lab LIVE whenever attached)",
+   "trigger_condition": "The Postgres mirror disables itself when credentials are absent (app.py:3664), or the lab raises every cycle (app.py:1086-1089 only logs). Both rows still read LIVE.",
+   "guard_snippet": "Derive the Postgres row from state.mirror_status (OFF unless enabled and connected, table count from status['tables']). Mark the lab LIVE only if its last-run timestamp is within a few cycle_seconds.",
+   "potential_consequence": "The features panel asserts LIVE for subsystems that may be off or failing every cycle, and its Postgres evidence text is already wrong.",
+   "evidence": "Live GET /api/features: Postgres 'LIVE', '24 tables mirrored'. Live GET /api/resilience mirror: enabled True, connected True, tables 10. The lab row decides only on 'lab is None' (api.py:1017-1033).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Ran both live read-only GETs myself. The mirror is currently connected, so LIVE is true today and only the count is wrong. The LIVE claim is unconditional. Two raw findings merged as one hard-coded/undated status defect.",
+   "defect_class": "stale-not-shown"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:2491-2519 (_webull_mandate multiple Portfolio property reads) with _webull_positions",
+   "trigger_condition": "A fill lands on the loop thread while /api/webull is being served. pf.cash, pf.equity(), pf.reserve, pf.float_equity(), pf.realised_pnl and pf.fees_paid each re-read pf._book.",
+   "guard_snippet": "book = pf.book once; read book.cash, book.equity(marks), book.reserve, book.float_equity(marks), book.realised_pnl, book.fees_paid and build positions from book.open_positions.",
+   "potential_consequence": "One panel can mix pre-fill and post-fill figures, so equity - reserve != float_equity and cash vs committed disagree, with nothing flagging the tear.",
+   "evidence": "portfolio.py:485-494 Portfolio.book docstring: 'A reader that needs more than one number takes this once ... two of them in a row are two instants.' api.py:2491-2519 takes them separately.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Read both. The race window is microseconds, and I did not reproduce a tear. Kept because the code violates the documented contract.",
+   "defect_class": "race"
+  },
+  {
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/web/api.py:404-407 (_view_disagreement early return when chain_contracts == 0)",
+   "trigger_condition": "A cycle that fetched no chain while the news-cluster count on the page differs from the cycle's.",
+   "guard_snippet": "if want_chain == 0: snapshot_current = False and skip only the chain comparison; still run the want_clusters check.",
+   "potential_consequence": "A torn news-cluster read goes unflagged on every no-chain cycle, and parts_agree stays True.",
+   "evidence": "Probe: _view_disagreement(cycle(chain_contracts=0, clusters=309), None, [..308]) returns (None, False).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced with my own probe. Low impact: with publish_cycle wired, the capture fallback is rare.",
+   "defect_class": "other"
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/api.py:1854-1856 (_readiness_view.entry_date Eastern conversion and naive refusal)",
+   "trigger_condition": "A regression of at.astimezone(ET).date() to at.date(), or dropping 'or at.tzinfo is None'.",
+   "guard_snippet": "tests/test_readiness.py: entries at 2026-09-09 21:34 ET and 2026-09-10 09:40 ET give trading_days == 2; a naive entry gives undated == 1.",
+   "potential_consequence": "The Eastern-date and naive-refusal guards on the readiness trading-day count are unpinned. A regression would date after-20:00-ET decisions to the next UTC day and move the 15-session go-live floor with nothing failing.",
+   "evidence": "I mutated line 1856 to 'return at.date()' and ran tests/test_readiness.py, test_readiness_reads_the_ledger.py, test_readiness_panel_is_drawn.py, test_an_uncomputable_readiness_verdict_is_not_drawn_as_zero.py, test_web.py, test_dashboard_render.py, test_dashboard_truth.py, test_signal_desk*.py and test_protection_panel.py: all passed (215 dots, no failures). Restored with git checkout.",
+   "severity": "COSMETIC",
+   "triage_note": "The code is correct today, and this is a missing regression test. Mutation-confirmed on the related files, not the full suite.",
+   "defect_class": "decorative-test"
+  },
+  {
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/web/api.py:115-119 (NORMAL_CYCLE_NOTES 'signal desk: ' and 'signal desk (paper-only')",
+   "trigger_condition": "Deleting or widening the signal-desk patterns.",
+   "guard_snippet": "tests/test_web.py: record a cycle with errors ['signal desk: ...', 'signal desk (paper-only, ...): ...', 'signal desk crashed: RuntimeError'] and assert /api/cycles notes == the first two and errors == the crash.",
+   "potential_consequence": "The split between routine signal-desk notes and a desk crash on /api/cycles is untested. Wording drift would either paint every healthy cycle red or hide a crash as a grey note.",
+   "evidence": "In the same run as the readiness mutation, I deleted both patterns from NORMAL_CYCLE_NOTES; the ten related test files all passed. Restored.",
+   "severity": "COSMETIC",
+   "triage_note": "Mutation-confirmed on the related files. This is a test gap only; behaviour is correct today.",
+   "defect_class": "decorative-test"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:848-863 (DashboardState.exit_rules) and 1229 (_break_even_for rules = ExitRules())",
+   "trigger_condition": "Engine is ever constructed with non-default ExitRules. Nothing writes dashboard.exit_rules, and _break_even_for ignores the field.",
+   "guard_snippet": "app.build: dashboard.exit_rules = engine.exit_rules after dashboard.portfolio = engine.portfolio; _break_even_for: rules = getattr(state,'exit_rules',None) or ExitRules().",
+   "potential_consequence": "The proposer's decay ceiling (app.py:3200), /api/positions targets and break_even would use different max_hold_hours and assumed_daily_decay from the rules that close positions.",
+   "evidence": "grep '\\.exit_rules = ' in src finds only the docstring example at api.py:862. engine.py:547 defaults to ExitRules(). app.build does not pass exit_rules.",
+   "severity": "COSMETIC",
+   "triage_note": "Confirmed there is no writer. The docstring itself admits the fallback is 'exact today' because the engine holds the defaults, so there is no divergent output now. Latent unwired field.",
+   "defect_class": "never-called"
+  },
+  {
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/web/api.py:452-453, 786-800, 835-842, 867-872, 895-896 (docstrings)",
+   "trigger_condition": "Reading the module to trace the writers.",
+   "guard_snippet": "Rewrite each docstring to name its actual writer (app.py:1053, 1118, 1136) and cycle.",
+   "potential_consequence": "The docstrings say venue_status and protection have no writer, that publish_cycle 'has no caller yet' and that _view stays None for the life of the process. All are false, which misdirects anyone tracing the dashboard wiring.",
+   "evidence": "grep in app.py: 1053 self.dashboard.venue_status = status; 1118 self.dashboard.publish_cycle(...); 1136 self.dashboard.protection = self.engine.protection_readings().",
+   "severity": "COSMETIC",
+   "triage_note": "Read each docstring and grepped the writers.",
+   "defect_class": "other"
+  }
+ ],
+ "dropped": [
+  {
+   "lens": "edge-case-hunter",
+   "location": "src/tbot/web/api.py:2555-2569 (_venue_halt reading branch ignores reading age)",
+   "trigger_condition": "Remote venue reading connected=True but older than 300s or with no timestamp",
+   "why_dropped": "When the loop is running it writes venue_status at app.py:1053 every cycle, and Engine.tick records any stale-reading halt on CycleResult.venue_halt, which the 'recorded' branch already reports. The only divergence is when the loop has stopped. Then /api/status already shows run_state 'stale', and reporting 'halted: venue not checked for Ns' would blame the venue for the bot's own death. This is not a real reporting gap."
+  },
+  {
+   "lens": "adversarial",
+   "location": "src/tbot/web/api.py:4474 fallback 400.0 (noticed in triage)",
+   "trigger_condition": "config lacking max_cost_per_contract",
+   "why_dropped": "The fallback is dead. app.load_config starts from dict(DEFAULTS) (config.py:1082), so the key is always present."
+  }
+ ]
+}

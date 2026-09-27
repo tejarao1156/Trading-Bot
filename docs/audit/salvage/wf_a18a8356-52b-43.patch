@@ -1,0 +1,164 @@
+# worktree wf_a18a8356-52b-43  branch worktree-wf_a18a8356-52b-43  base adee6c2fbe5d9a20458313e4a6ac7ad5771a5af3
+diff --git a/src/tbot/data/chain.py b/src/tbot/data/chain.py
+index 1098770..fd59aa5 100644
+--- a/src/tbot/data/chain.py
++++ b/src/tbot/data/chain.py
+@@ -203,25 +203,19 @@ class OptionQuote:
+     True and a parser that computes none sets it False.
+     """
+ 
+-    greeks_known: bool = True
+-    """Whether ``delta``, ``gamma`` and ``theta`` are all figures the snapshot's
+-    ``greeks_source`` produced, rather than a substituted zero.
+-
+-    The three greeks ``iv_known`` and ``vega_known`` left without a flag. A Cboe
+-    row that omitted any of them stored ``_f``'s conservative 0.0 under a
+-    snapshot declaring ``greeks_source="vendor"`` -- a vendor greek the vendor
+-    never sent. The trading path already reads those zeros safely (a zero delta
+-    falls out of every band, a zero gamma is excluded from GEX), so the zero
+-    stays; this records that it is a substitution.
+-
+-    One flag for the three rather than three flags: they arrive together on
+-    every row of the captured book and nothing downstream can use one of them
+-    without the others. Set by ``parse_cboe`` only. Every other constructor
+-    takes the default, which is the claim those rows were already making; a
+-    parser whose solver can fail (``nasdaq_chain``, ``yahoo_chain``) does not
+-    yet set it False on the rows where it did, and the per-contract recorder
+-    does not yet write it as a column -- both outside the change that
+-    introduced it.
++    greeks_published: bool | None = None
++    """What the producer *stated* about ``delta``, ``gamma`` and ``theta``:
++    True that all three are figures it published or computed, False that it
++    substituted at least one, ``None`` that it said nothing. Read
++    :attr:`greeks_known`, never this: ``None`` is not an answer.
++
++    Stated by ``parse_cboe`` only, because Cboe is the one producer that can
++    publish some greeks and omit others on a row whose ``iv`` and ``vega`` it
++    did publish. One statement for the three rather than three: they arrive
++    together on every row of the captured book and nothing downstream can use
++    one without the others. Every other producer leaves it ``None``, and
++    :attr:`greeks_known` derives the answer from flags those producers already
++    set on exactly the rows where their solve failed.
+     """
+ 
+     last_trade_at: dt.datetime | None = None
+@@ -301,6 +295,60 @@ class OptionQuote:
+                 return src
+         return None
+ 
++    @property
++    def greeks_known(self) -> bool:
++        """Whether ``delta``, ``gamma`` and ``theta`` are all figures somebody
++        produced, rather than a substituted zero or a NaN placeholder.
++
++        **Derived rather than stored, and that is the fix.** It was a stored
++        ``bool = True`` that ``parse_cboe`` alone set, so every producer that
++        never set it claimed greeks it had substituted: ``nasdaq_chain._build``
++        -- 88% of the stored snapshots -- writes ``delta = gamma = theta =
++        0.0`` when its IV solve refuses, ``webull._legs_from_row`` builds a leg
++        whose every greek is NaN, and the default said True beside both. That
++        is the silent optimistic default CLAUDE.md section 2 forbids. Answered
++        in this order:
++
++        1. A greek that is not a finite number is never known. NaN is what the
++           two builders with no market data carry.
++        2. All three named in :attr:`field_sources` means a second source
++           filled them, and ``quote_overlay`` takes greeks only as a complete
++           finite set. A stored flag could not say this: the overlay rebuilds
++           the row with ``dataclasses.replace``, which would have copied a
++           False across onto three numbers a vendor published.
++        3. What the producer stated in :attr:`greeks_published`, if anything.
++        4. Otherwise ``iv_known and vega_known``. Reading one flag off two
++           others is what ``iv_known`` warns against as a *statement*; here it
++           is only the fallback for producers that stated nothing, and it is
++           exact on each of them today -- ``nasdaq_chain`` and ``yahoo_chain``
++           set both True precisely on the rows whose greeks were computed, and
++           the two NaN builders set both False. Against the old default it can
++           only turn a True into a False, never the reverse.
++
++        The one producer this cannot see through is
++        ``webull_quotes.quote_from_snapshot``, which substitutes ``or 0.0`` for
++        an unpublished delta beside a published volatility and vega. Its quotes
++        never reach a snapshot or a record: the only production caller turns
++        them straight into an ``Overlay``, which re-reads each greek as
++        ``or None`` on its own.
++
++        The conservative zeros stay on the fields; the trading path already
++        reads them safely (a zero delta falls out of every band, a zero gamma
++        is excluded from GEX). **No production code reads this yet.** The
++        per-contract recorder (``storage/option_book``) writes ``iv_known`` and
++        ``vega_known`` as columns and not this, so until it does a recorded
++        Cboe row still shows a substituted greek under
++        ``greeks_source="vendor"`` with nothing beside it to say so.
++        """
++        greeks = ("delta", "gamma", "theta")
++        if not all(_is_figure(getattr(self, g)) for g in greeks):
++            return False
++        if all(self.source_of(g) is not None for g in greeks):
++            return True
++        if self.greeks_published is not None:
++            return self.greeks_published
++        return self.iv_known and self.vega_known
++
+     @property
+     def overlaid_fields(self) -> tuple[str, ...]:
+         """The fields on this quote that came from somewhere else."""
+@@ -875,6 +923,14 @@ def _f(d: dict[str, Any], key: str) -> float:
+     return f if math.isfinite(f) else 0.0
+ 
+ 
++def _is_figure(value: Any) -> bool:
++    """Whether ``value`` is a finite number. Never raises, on anything."""
++    try:
++        return math.isfinite(value)
++    except (TypeError, ValueError, OverflowError):
++        return False
++
++
+ def _known(d: dict[str, Any], key: str) -> bool:
+     """Whether the source actually published a usable figure for ``key``.
+ 
+@@ -1175,8 +1231,8 @@ def parse_cboe(
+                 delta=_f(row, "delta"),
+                 gamma=_f(row, "gamma"),
+                 theta=_f(row, "theta"),
+-                greeks_known=(_known(row, "delta") and _known(row, "gamma")
+-                              and _known(row, "theta")),
++                greeks_published=(_known(row, "delta") and _known(row, "gamma")
++                                  and _known(row, "theta")),
+                 vega=_f(row, "vega"),
+                 vega_known=_known(row, "vega"),
+                 # The same parser the underlying's print goes through, so a
+diff --git a/tests/test_parse_cboe_one_row_cannot_speak_for_the_book.py b/tests/test_parse_cboe_one_row_cannot_speak_for_the_book.py
+index 4b7fdcb..e941393 100644
+--- a/tests/test_parse_cboe_one_row_cannot_speak_for_the_book.py
++++ b/tests/test_parse_cboe_one_row_cannot_speak_for_the_book.py
+@@ -108,17 +108,22 @@ def test_every_row_of_the_capture_keeps_its_published_sizes(snapshot, chain_payl
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# 3. An unpublished greek was recorded as a vendor zero.
++# 3. An unpublished greek was carried as a vendor zero.
+ # ---------------------------------------------------------------------------
+ 
+ @pytest.mark.parametrize("missing", [
+     ("delta",), ("gamma",), ("theta",), ("delta", "gamma")])
+-def test_an_unpublished_cboe_greek_is_not_recorded_as_a_vendor_zero(missing):
++def test_an_unpublished_cboe_greek_is_not_carried_as_a_vendor_zero(missing):
+     """``iv`` and ``vega`` each carried a ``_known`` flag; delta, gamma and
+-    theta did not, so a row missing them stored 0.0 under a snapshot that says
+-    ``greeks_source="vendor"`` -- a number the vendor never published, on a
+-    record whose whole point is that a modelled number never reads as a
+-    recorded one. The conservative zero stays; the flag says what it is."""
++    theta did not, so a row missing them carried 0.0 under a snapshot that says
++    ``greeks_source="vendor"`` -- a number the vendor never published. The
++    conservative zero stays; the flag on the quote says what it is.
++
++    On the quote, not yet on disk: ``storage/option_book`` does not write
++    ``greeks_known`` as a column, so a *recorded* row is not corrected by this
++    and survivor 28 stays open until it is. Every other producer's side of the
++    flag is in ``test_greeks_known_defaulted_to_true_on_producers_that_never_
++    set_it``."""
+     q = _parse(_without(*missing)).quotes[0]
+     assert not q.greeks_known
+     for g in missing:

@@ -1,0 +1,14 @@
+# worktree wf_c4ad1819-15a-6  branch worktree-wf_c4ad1819-15a-6  base 4dc7d6e649e66639c665847ee55207a3c9af85a8
+diff --git a/src/tbot/risk/rules.py b/src/tbot/risk/rules.py
+index 22171f5..ee048e9 100644
+--- a/src/tbot/risk/rules.py
++++ b/src/tbot/risk/rules.py
+@@ -798,7 +798,7 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
+     # contract expiring on the announcement day itself through.
+     ev = coverage.event
+     announced_on = ev.when.astimezone(ET).date()
+-    if any(leg.quote.expiry >= announced_on for leg in intent.legs):
++    if any(leg.quote.expiry > announced_on for leg in intent.legs):
+         unconfirmed = "" if ev.confirmed else " (that date is unconfirmed)"
+         return Verdict.fail(
+             "R17", f"this contract lives through {ev.name} on {announced_on}; "

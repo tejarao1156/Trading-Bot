@@ -1,0 +1,896 @@
+{
+ "survivors": [
+  {
+   "unit": "data-sources",
+   "index": 0,
+   "final_severity": "OPERATIONAL",
+   "id": "DS-1",
+   "title": "A parser that raises anything but UnreadableBody writes nothing to health, so the source reads HEALTHY while no new body is ever parsed",
+   "location": "src/tbot/data/sources.py:2200-2215 (fetch_news except branch); src/tbot/data/fetch.py:368-376 (200 caches body+validators and records only a breaker success)",
+   "lenses": [
+    "adversarial#1",
+    "edge-case-hunter#2"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "health-mislabel (a 200 is not health)",
+   "summary": "fetch_news catches the parser exception, logs it, replays _LAST_ITEMS and writes nothing against SourceHealth. Fetcher.get had already cached the new ETag and body, so the next poll is a 304 that records health.record_success and replays the old items. Sparse sources (sec_edgar, nasdaq_halts, nhtsa_*, inside_evs, cleantechnica, not_a_tesla_app) are never age-checked, so they read HEALTHY indefinitely.",
+   "evidence": "Triager probe: parse_rss fed one good body, then 200s declaring encoding=gb2312 (parse_rss raises ValueError). Over 8 fetch_news stages: items ['old story'] every stage, result.error 'ValueError: multi-byte encodings are not supported', consecutive_failures 0, status at +60 days HEALTHY (sparse=True). Code read: sources.py:2200-2215 has no record_unusable / record_failure call.",
+   "consumer": "SourceHealth.status -> CapabilityLadder._target (health.py:586-590) and /api/health",
+   "why_not_money": "Under-reports an outage; the bot trades on less news, it does not mis-trade."
+  },
+  {
+   "unit": "data-sources",
+   "index": 1,
+   "final_severity": "OPERATIONAL",
+   "id": "DS-2",
+   "title": "An empty or unreadable 200 carrying an ETag is followed by 304s that record success, so EMPTY_BODY_TOLERANCE never fires",
+   "location": "src/tbot/data/fetch.py:349-355 (304 -> health.record_success) and 368-375 (validators cached for any 200); src/tbot/data/sources.py:2066-2067 (_poll_one returns before the streak on result.unchanged)",
+   "lenses": [
+    "adversarial#7",
+    "edge-case-hunter#1",
+    "verification-gap#3"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "health-mislabel (conditional-request path bypasses the empty-body guard)",
+   "summary": "_EMPTY_STREAK advances only on a fresh 200. Once an empty body's validators are cached, every later poll is a 304: Fetcher records an unqualified success (usable=None) and _poll_one returns early, so the streak stays at 1 for ever.",
+   "evidence": "Triager probe: 200 with '<rss><channel></channel></rss>' and ETag \"e1\", then 304 on If-None-Match \"e1\", 10 stages. sparse=True and sparse=False both gave streak 1, status HEALTHY at +10m and at +30d, consecutive_unusable 0. Control with no ETag (plain empty 200 x5) gave status DEAD. The non-sparse feed also escapes the age check because last_content_ts is None.",
+   "consumer": "SourceHealth.status, CapabilityLadder, /api/health",
+   "why_not_money": "A visibility and health failure: a silent feed looks alive."
+  },
+  {
+   "unit": "data-sources",
+   "index": 2,
+   "final_severity": "OPERATIONAL",
+   "id": "DS-3",
+   "title": "Retry-After is honoured with time.sleep on the caller's thread: 60 s per chain fetch on the trading loop, and the HTTP-date form is ignored",
+   "location": "src/tbot/data/fetch.py:341-346 and 433-441 (_sleep_backoff)",
+   "lenses": [
+    "adversarial#4",
+    "edge-case-hunter#4"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "blocking-wait (honour a delay by not asking, never by waiting)",
+   "summary": "A 429/503 with Retry-After sleeps min(Retry-After, 30) before each of max_retries=2 retries. fetch_chain runs synchronously from app.get_chain (app.py:4375 chain_router.fetch), and ChainRouter checks its deadline only before asking (chain_router.py:559-563). An HTTP-date Retry-After fails float() and falls through to jitter. Nothing sets a host floor from Retry-After, so the next cycle asks again.",
+   "evidence": "Triager probe: time.sleep patched to record; MockTransport 429 with Retry-After: 120 gave FetchResult status 0 'HTTP 429' and sleeps [30.0, 30.0]. Retry-After 'Wed, 23 Sep 2026 10:00:00 GMT' gave sleeps [0.12, 0.66] (jitter only).",
+   "consumer": "fetch_chain -> app._cboe -> ChainRouter.fetch -> Application.get_chain -> Engine.tick",
+   "why_not_money": "Delays every later stage of the cycle, exits included, by up to about 60 s plus request time. It does not block an exit or send a wrong order. Same shape as the Crawl-delay incident recorded in CLAUDE.md."
+  },
+  {
+   "unit": "data-sources",
+   "index": 3,
+   "final_severity": "OPERATIONAL",
+   "id": "DS-4",
+   "title": "timeout_s applies to each socket phase, not to the whole request, so a slow-dripping host is not bounded by the declared timeout",
+   "location": "src/tbot/data/fetch.py:160-166 (httpx.Client(timeout=timeout_s)) and 309-312 (_client.get with no total deadline)",
+   "lenses": [
+    "adversarial#5",
+    "edge-case-hunter#5"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "missing-deadline",
+   "summary": "httpx applies the timeout to each connect, read and write separately, so a host that sends a byte inside each read window never times out. Nothing bounds the wall time of one get() across its three attempts.",
+   "evidence": "Triager probe (loopback HTTPServer sending 12 bytes, one every 0.5 s): Fetcher(timeout_s=1.0, max_retries=0).get() returned status 200 after 5.55 s of wall time.",
+   "consumer": "fetch_chain on the main loop (app.py:4375) and every Fetcher.get caller",
+   "why_not_money": "Traced to a stalled cycle, but the trigger (a trickling Cboe or Nasdaq CDN) was not observed. Exits are delayed; they were not shown to be missed."
+  },
+  {
+   "unit": "data-sources",
+   "index": 4,
+   "final_severity": "OPERATIONAL",
+   "id": "DS-5",
+   "title": "While a host's breaker is open every poll records a failure for a request never sent, and errors_1h never resets",
+   "location": "src/tbot/data/fetch.py:253-256; src/tbot/data/sources.py:2224-2226 (contended-host turn moves on for a breaker-open result); src/tbot/ops/health.py:212-216 (errors_1h only incremented)",
+   "lenses": [
+    "adversarial#6"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "health-mislabel (phantom failures)",
+   "summary": "The breaker check comes before the rate-limit slot claim, so every stage during the 900 s cooldown adds attempts, errors and consecutive_failures for a request nobody made. errors_1h counts for the life of the process, so after recovery the inflated ratio (>0.20 once attempts>=5) keeps the source DEGRADED and the ladder at L3_REDUCED. app._cboe (app.py:4135-4167) already works around exactly this for the chain; the news path was not fixed.",
+   "evidence": "Triager probe: MockTransport returning 500 for one spec, 15 one-minute fetch_news stages. 3 requests reached the transport, yet consecutive_failures was 15, errors_1h 15 and attempts_1h 15. A grep of src finds no reset of errors_1h anywhere.",
+   "consumer": "SourceHealth.status -> CapabilityLadder (L3_REDUCED, confidence ceiling 0.75)",
+   "why_not_money": "L3's ceiling of 0.75 still maps to Band.ACT (NORMAL, size 1.00) in compute/confidence.py:92, and Level.size_multiplier has no consumer, so no change of order size was traced. It caps STRONG readings and misreports health."
+  },
+  {
+   "unit": "data-sources",
+   "index": 5,
+   "final_severity": "OPERATIONAL",
+   "id": "DS-6",
+   "title": "Every parser except parse_nasdaq_halts accepts a future-dated published_ts: recency scores D=1.0 and the feed's staleness goes negative",
+   "location": "src/tbot/data/sources.py:101-114 (_parse_rfc822), used by parse_rss (245, 269), parse_stocktwits (294) and parse_sec_submissions (538); sources.py:2109-2110 (newest passed to record_content without a clamp); consumer data/news.py:884-885 (age = max(now-first, 0))",
+   "lenses": [
+    "adversarial#2",
+    "edge-case-hunter#6"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "missing-data-becomes-invented (unbounded future timestamp)",
+   "summary": "No parser outside parse_nasdaq_halts checks for a future timestamp. A future stamp becomes cluster.first_seen, and the scorer clamps age at 0, so D=1.0 until real time catches up. record_content also sets last_content_ts in the future, so the non-sparse staleness check cannot fire while that item stays in the feed.",
+   "evidence": "Triager probe: parse_rss with pubDate 'Tue, 22 Sep 2099 10:00:00 GMT' returns published_ts 2099-09-22. A second probe used a non-sparse feed with one 2099 item and one 2026 item: last_content_ts became 2099-09-22 and status was HEALTHY at +365 days. adversarial#2's example ('Eastern time labelled GMT lands 4 h ahead') has the sign backwards, because that lands 4 h in the past. The defect stands on the probe, not on that example.",
+   "consumer": "news.score_cluster recency term; SourceHealth.status",
+   "why_not_money": "The inflated confidence is traced only as far as score_cluster. No order was produced end to end, and no mis-stamped item was observed live."
+  },
+  {
+   "unit": "data-sources",
+   "index": 6,
+   "final_severity": "COSMETIC",
+   "id": "DS-7",
+   "title": "_parse_rfc822 turns a zone-less timestamp into UTC instead of refusing it",
+   "location": "src/tbot/data/sources.py:112-113",
+   "lenses": [
+    "adversarial#3",
+    "edge-case-hunter#7"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "rule-violation (naive datetime defaulted to UTC)",
+   "summary": "parsed.replace(tzinfo=dt.UTC) is applied to any naive result. That covers RFC-822 '-0000', bare RFC-822 dates, and ISO strings without an offset, such as an SEC acceptanceDateTime missing its Z. CLAUDE.md s.1: 'A naive datetime is an error, not a default-to-UTC.'",
+   "evidence": "Triager probe: _parse_rfc822('Tue, 22 Sep 2026 10:00:00'), '... -0000' and '2026-09-22T10:00:00' all return 2026-09-22 10:00+00:00.",
+   "consumer": "Every RSS, SEC and StockTwits NewsItem.published_ts -> clustering and recency",
+   "why_not_money": "Shifts recency by the zone offset; no trade was traced."
+  },
+  {
+   "unit": "data-sources",
+   "index": 7,
+   "final_severity": "COSMETIC",
+   "id": "DS-8",
+   "title": "XML parsers catch only ET.ParseError, so a multi-byte or unknown declared encoding raises ValueError/LookupError out of parse_rss, records_in_feed and parse_nasdaq_halts",
+   "location": "src/tbot/data/sources.py:235-238 (parse_rss), 330-333 (records_in_feed), 697-700 (parse_nasdaq_halts)",
+   "lenses": [
+    "edge-case-hunter#3"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "unhandled-exception",
+   "summary": "ET.fromstring raises ValueError('multi-byte encodings are not supported') for gb2312, shift_jis and utf-32 declarations, and LookupError for an unknown encoding. These escape to fetch_news's catch-all, which is what triggers DS-1's silent-health path. records_in_feed is documented to 'return 0 for a body that will not parse at all' and does not.",
+   "evidence": "Triager probe: all three functions raise ValueError on '<?xml version=\"1.0\" encoding=\"gb2312\"?><rss/>' and LookupError with encoding=\"nosuch\".",
+   "consumer": "_poll_one -> fetch_news except branch (sources.py:2200)",
+   "why_not_money": "The stage catch-all contains it; the cost is DS-1's health gap."
+  },
+  {
+   "unit": "data-sources",
+   "index": 8,
+   "final_severity": "COSMETIC",
+   "id": "DS-9",
+   "title": "One malformed record aborts the whole feed's parse (OverflowError / AttributeError / TypeError not isolated per record)",
+   "location": "src/tbot/data/sources.py:114 (_parse_rfc822 astimezone; catches only TypeError/ValueError), 660-665 (_halt_instant; catches only ValueError/TypeError), 520-538 (parse_sec_submissions: `form not in SEC_FORMS`, column values not type-checked), _sec_items_phrase via 553",
+   "lenses": [
+    "adversarial#11"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "unhandled-exception (no per-record isolation)",
+   "summary": "A date near datetime.max raises OverflowError from astimezone. A non-str SEC items or acceptanceDateTime value raises AttributeError, and a list-valued form raises TypeError. One bad row discards every good row in that body, and through DS-1 the source stays HEALTHY.",
+   "evidence": "Triager probe: parse_rss with pubDate '9999-12-31T23:30:00-05:00' raises OverflowError. parse_nasdaq_halts with HaltDate 12/31/9999 23:30 raises OverflowError. parse_sec_submissions with items [2.02, '2.02'] raises AttributeError \"'float' object has no attribute 'split'\"; the same body with ['2.02','2.02'] parses 2 items.",
+   "consumer": "fetch_news -> _poll_one for sec_edgar, nasdaq_halts and every RSS feed",
+   "why_not_money": "Loses news; it does not create an order."
+  },
+  {
+   "unit": "data-sources",
+   "index": 10,
+   "final_severity": "COSMETIC",
+   "id": "DS-11",
+   "title": "records_in feeds: record_content infers usability from the filtered parse, so a working halt feed is recorded as unusable on every poll",
+   "location": "src/tbot/data/sources.py:2108-2110 with src/tbot/data/fetch.py:201-204 (usable=content_ts is not None)",
+   "lenses": [
+    "adversarial#8"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "upstream/downstream mismatch (health judged on body, recorded on filter)",
+   "summary": "_poll_one judges nasdaq_halts and ir_tesla on records_in (the body), but record_content receives max(published_ts) of the FILTERED parse. That is None on almost every poll, so consecutive_unusable climbs on a feed that is working. Status is unaffected only because the spec is sparse=True; flipping that flag would put the ladder at L3 within 3 polls.",
+   "evidence": "Live, read-only: GET /api/health shows nasdaq_halts status healthy, consecutive_unusable 458, staleness_basis 'no content has been read from this source yet'. Triager probe: one TSLA halt then 4 non-TSLA bodies gave consecutive_unusable 4.",
+   "consumer": "/api/health and the dashboard health panel",
+   "why_not_money": "Reporting only: a healthy feed is displayed as answering with nothing."
+  },
+  {
+   "unit": "data-sources",
+   "index": 11,
+   "final_severity": "COSMETIC",
+   "id": "DS-12",
+   "title": "A TSLA halt is replayed every cycle after Nasdaq drops it, because a filtered-empty parse of a records_in feed is treated as an error body",
+   "location": "src/tbot/data/sources.py:2108-2111 (_poll_one returns () when carried>0 but the filter empties) and 2247-2266 (fetch_news else-branch replays _LAST_ITEMS)",
+   "lenses": [
+    "edge-case-hunter#11"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "stale-replay (empty is the true reading for a filtered feed)",
+   "summary": "For a records_in feed, an empty parse of a good body means 'nothing of ours'. fetch_news instead replays the last parse as if the body were truncated, and only a process restart clears _LAST_ITEMS.",
+   "evidence": "Triager probe: the first body was a TSLA LUDP halt and the next four were a non-TSLA halt. After 5 stages fetch_news still returned ['nasdaq_halts:TSLA:20260922T141500'].",
+   "consumer": "news corpus -> cluster_items / score_cluster, dashboard",
+   "why_not_money": "Recency decay (HALF_LIFE_S[HALT] = 5,400 s) drives D towards 0. The result is a stale item in the corpus, not a traced trade."
+  },
+  {
+   "unit": "data-sources",
+   "index": 12,
+   "final_severity": "OPERATIONAL",
+   "id": "DS-13",
+   "title": "The halt filter admits any issue whose name contains 'tesla', so a leveraged Tesla ETF pause becomes a tier-one Tesla halt",
+   "location": "src/tbot/data/sources.py:709",
+   "lenses": [
+    "edge-case-hunter#8"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "filter-leak (non-TSLA symbol admitted to tier one)",
+   "summary": "`if symbol not in HALT_SYMBOLS and \"tesla\" not in name.lower()` keeps TSLT/TSLZ-style ETFs whose IssueName includes 'Tesla'. That contradicts the HALT_SYMBOLS docstring, which says TSLA is the only symbol that is this bot's business. nasdaq_halts is in news.TIER1, so such an item scores C=1.0.",
+   "evidence": "Triager probe: parse_nasdaq_halts on IssueSymbol TSLT, IssueName 'T-Rex 2X Long Tesla Daily Target ETF', reason LUDP returned item nasdaq_halts:TSLT:20260922T181500 'Trading halt: TSLT (...) - volatility trading pause [LUDP]', and 'nasdaq_halts' in TIER1 is True. Not verified: whether the live feed uses those exact ETF names.",
+   "consumer": "news.score_cluster (tier-one corroboration)",
+   "why_not_money": "A halt headline carries no direction, so no trade path was traced."
+  },
+  {
+   "unit": "data-sources",
+   "index": 13,
+   "final_severity": "OPERATIONAL",
+   "id": "DS-14",
+   "title": "Retries are not rate-limited: one get() sends up to three requests within seconds against a 600 s Crawl-delay floor",
+   "location": "src/tbot/data/fetch.py:251-282 (slot claimed once before the loop) and 313-347 (retry loop with 0-2 s jitter)",
+   "lenses": [
+    "edge-case-hunter#9"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "politeness/terms (crawl delay not applied to retries)",
+   "summary": "_claim_slot runs once. Retries after a timeout, 429 or 503 fire again without re-claiming the host slot.",
+   "evidence": "Triager probe: set_rate_limit('cleantechnica.com', 600) with a transport raising ConnectTimeout on every request; one Fetcher.get() sent 3 requests.",
+   "consumer": "Every rate-limited host, including cleantechnica (robots Crawl-delay: 600)",
+   "why_not_money": "A terms and politeness risk to a source, with no trading effect."
+  },
+  {
+   "unit": "data-sources",
+   "index": 14,
+   "final_severity": "OPERATIONAL",
+   "id": "DS-15",
+   "title": "The documented Cboe kill-switch does nothing: the spec hardcodes enabled=True and nothing reads source_cboe_enabled or TBOT_SOURCE_CBOE_ENABLED",
+   "location": "src/tbot/data/sources.py:1590-1599",
+   "lenses": [
+    "edge-case-hunter#10"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "dead-config (switch with no reader)",
+   "summary": "The comment promises that Cboe 'can be turned off with TBOT_SOURCE_CBOE_ENABLED=false'. config.py:901 declares source_cboe_enabled=False ('terms prohibit automated extraction') and no module reads it. The code already admits this at storage/config_table.py:69-71 (NOT_YET_READ), but the comment in sources.py still tells the operator otherwise.",
+   "evidence": "grep over src: TBOT_SOURCE_CBOE appears only in the sources.py comment and the config_table.py comment; source_cboe_enabled appears only at config.py:901 and config_table.py:72. The spec is SourceSpec('cboe_delayed', ..., enabled=True).",
+   "consumer": "Operator (env/config) -> nothing",
+   "why_not_money": "Cboe is enabled at the operator's instruction; the defect is that the off switch does nothing."
+  },
+  {
+   "unit": "data-sources",
+   "index": 15,
+   "final_severity": "COSMETIC",
+   "id": "DS-16",
+   "title": "No test checks that a replayed chain snapshot is marked replayed=True, and forcing it to False leaves the tests green",
+   "location": "src/tbot/data/sources.py:2421-2422 (fetch_chain not-due replay marker)",
+   "lenses": [
+    "verification-gap#1"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "test-coverage (regression guard missing)",
+   "summary": "app.py:4380 skips the health write when `attempt.replayed` is set. If the marker were lost, a replayed Cboe book would record a SUCCESS for a request never sent and reset consecutive_failures, hiding a dead critical source. The existing tests check only that the field exists, match app.py's text through its AST, and confirm that fetch_chain itself leaves health.last_success unchanged.",
+   "evidence": "Triager: without the mutation, calling fetch_chain twice inside the 60 s floor gives first.replayed False and again.replayed True. With a shim forcing replayed=False (no source edit), tests/test_the_cross_check_never_reached_its_partner.py, test_fetch.py, test_news_concurrency.py, test_end_to_end.py and test_app.py gave 150 passed, 1 skipped. The lens reported the full suite green under the equivalent source mutation (3890 passed).",
+   "consumer": "Application.get_chain health loop (app.py:4380) via ChainAttempt.replayed (chain_router.py:600)",
+   "why_not_money": "The current code is correct; this is a missing guard."
+  },
+  {
+   "unit": "data-sources",
+   "index": 17,
+   "final_severity": "COSMETIC",
+   "id": "DS-18",
+   "title": "parse_stocktwits keys an id-less message as 'stocktwits:None', so distinct messages collapse onto one natural key",
+   "location": "src/tbot/data/sources.py:305",
+   "lenses": [
+    "adversarial#10"
+   ],
+   "severity": "OPERATIONAL",
+   "defect_class": "idempotency-key (literal None in a natural key)",
+   "summary": "f\"{source}:{msg.get('id')}\" gives the same key to every message without an id. _one_row_per_story keeps the first, and the store upsert overwrites the one row.",
+   "evidence": "Triager probe: two id-less messages parse to ['stocktwits:None','stocktwits:None'], and _one_row_per_story keeps only ['a']. Live store (read-only): 0 news_item rows end in ':None', so the defect is latent.",
+   "consumer": "_one_row_per_story, news_item upsert",
+   "why_not_money": "Latent, in a social-only source capped at 0.30."
+  },
+  {
+   "unit": "data-chains",
+   "index": 0,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "location": "src/tbot/data/chain_router.py:721-761 (_cross_check loop at 739-745); deadline contract at 322-347; only deadline check at 560",
+   "trigger_condition": "The chosen snapshot comes back and _cross_check runs, either because the agreement is older than 600s or because none was ever stored. The deadline is not checked anywhere in that second fetcher loop, so a partner that hangs runs to its own client timeout (Nasdaq 40s, Yahoo 20s x up to 5). A failed cross-check leaves agreement=None, so the whole cost repeats every cycle.",
+   "guard_snippet": "def _cross_check(self, chosen, chosen_name, now, started):\n    for name, fetch in self.fetchers:\n        if name == chosen_name: continue\n        if self.deadline_s > 0 and time.monotonic() - started > self.deadline_s:\n            return",
+   "potential_consequence": "The 12s budget, which the docstring says keeps the chain from starving the news poll (INGEST_SLOW), can be overrun by one partner's full timeout on every cycle. That brings back the 139s chain fetch the deadline was added to stop. The consequence is latent in the live config: nasdaq_chain and yahoo_chain both raise SourceNotDue immediately today.",
+   "evidence": "Triage probe (scratchpad/triage_probe2.py, run on the worktree src): ChainRouter(fetchers=[fast winner, slow partner that sleeps 0.5s and returns None], deadline_s=0.1). router.fetch took 0.50s and the slow partner was called once. Code read: line 560 is the only deadline check, and _cross_check has no `started` parameter.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced the overrun. Confirmed at app.py:4290 that the router is live, and via /api/blockers ('nasdaq_chain: not asked (not due yet)') that the only partners are currently switched off. So this is latent until TBOT_ALLOW_NASDAQ is armed.",
+   "defect_class": "boundary"
+  },
+  {
+   "unit": "data-chains",
+   "index": 2,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/data/chain_router.py:671-682 (_reported_agreement) and 730-733 (_cross_check freshness early return); Agreement carries no chosen-source field",
+   "trigger_condition": "The stored Agreement is not keyed to the source chosen now. If the chosen source changes within 600s (or 1200s for reporting), the new selection inherits a measurement taken between two other books. It can even name itself as its own partner.",
+   "guard_snippet": "Store chosen=chosen_name on Agreement; in _reported_agreement and the _cross_check early return, treat an agreement as absent when chosen_name not in (agreement.chosen, agreement.against), and force a fresh check.",
+   "potential_consequence": "A book nobody compared is reported as corroborated. sources_agreeing=2 and cross_source_error from the old pair go to assess_data, lifting the agreement term from 0.85 to up to 1.0 (+0.03 on a data score that multiplies confidence against the 0.75 bar). /api/blockers prints '<chosen> ... nasdaq agrees to 0.00%' beside a different chain, or 'using nasdaq ...; nasdaq agrees'. Latent: only Cboe is armed today.",
+   "evidence": "Triage probe, 3 sources: cycle 1 chose cboe with Agreement(against='nasdaq', compared=100, error 0.0). Cycle 2: cboe and nasdaq return None, and yahoo (mids 9.7 vs 5.1) is chosen. Output: 'using yahoo at 96% quality; nasdaq agrees to 0.00% across 100 shared contracts', sources_agreeing=2. Two-source variant, cboe drops and nasdaq is chosen: 'using nasdaq at 96% quality; nasdaq agrees to 0.00%'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced both variants. Traced to app.py:2173-2174, where selection.agreement.error and sources_agreeing feed assess_data (confidence.py:504-512).",
+   "defect_class": "stale-not-shown"
+  },
+  {
+   "unit": "data-chains",
+   "index": 3,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/data/chain_router.py:286-311 (compare_snapshots) and 756-760 (_cross_check stores any non-None error)",
+   "trigger_condition": "There is no minimum overlap. A median over a single shared contract becomes an Agreement, which sets sources_agreeing=2 and a cross_source_error measured on one observation.",
+   "guard_snippet": "MIN_OVERLAP = 30\nif len(errors) < MIN_OVERLAP:\n    return None, len(errors)  # insufficient, never a finding",
+   "potential_consequence": "A partner with almost no two-sided quotes (Yahoo was measured at 52/1005) certifies the chosen book as independently corroborated. That lifts the agreement term from 0.85 to 1.0 in the data score. It breaks the 30-observation sample floor. Latent while only Cboe is armed.",
+   "evidence": "Triage probe: compare_snapshots(a 100-row book, a partner with 1 quotable + 99 zero-bid rows) -> (0.0, 1). ChainRouter selection: Agreement(error=0.0, compared=1, against='yahoo'), sources_agreeing=2. grep of chain_router.py/confidence.py/api.py for any overlap floor: none.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. ChainSelection.sources_agreeing (chain_router.py:258-266) returns 2 whenever error is not None, whatever `compared` is.",
+   "defect_class": "other"
+  },
+  {
+   "unit": "data-chains",
+   "index": 4,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "verification-gap"
+   ],
+   "location": "src/tbot/data/chain_router.py:684-704 (_ceiling_age) vs max_age_s docstring 389-396; ChainSnapshot.quote_age_for chain.py:800-805",
+   "trigger_condition": "Nasdaq is armed and the ingest falls between the open and open+15m. The router's ceiling reads data_age_s floored by the calendar (900s), while R9 reads quote_age_for, which also takes priced_age_s (previous close, 63,300s).",
+   "guard_snippet": "claimed = float(snap.data_age_s)\npriced = snap.priced_age_s\nif priced is not None and priced > claimed:\n    claimed = priced\n# then floor with age_at_least_s",
+   "potential_consequence": "The router prefers, and reports as within the ceiling (beyond_ceiling=False, no staleness clause in /api/blockers), a book that R9 then refuses every entry on for the first 15 minutes. The max_age_s docstring's claim that the ceiling 'refuses to prefer precisely what the risk engine refuses to trade' is false in that window. priced_age_s's own docstring admits the router still reads 900, so the code contradicts itself. The consequence is blocked entries, which is the conservative direction, not a wrong order.",
+   "evidence": "Triage probe: parse_nasdaq at ingest 2026-09-09 13:35Z (09:35 ET) gives data_age_s 900.0, priced_age_s 63300.0, quote_age_for 63300.0, ChainRouter._ceiling_age 900.0.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced the exact 900 vs 63300 split. Noted the partial disclosure in the priced_age_s docstring (chain.py ~700: 'it does not move data_age_s itself, so the router's own ceiling ... still read the declared 900'), which contradicts the max_age_s mirror claim. Latent: Nasdaq is disarmed.",
+   "defect_class": "boundary"
+  },
+  {
+   "unit": "data-chains",
+   "index": 6,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/data/nasdaq_chain.py:604-605 (_build drops rows with missing/zero bid, missing ask, or crossed quote)",
+   "trigger_condition": "Any Nasdaq row that is one-sided, zero-bid or crossed is dropped before the snapshot is built, so quotable() equals quotes by construction.",
+   "guard_snippet": "Keep the row with bid/ask as published (0.0 for '--', as parse_cboe does) so OptionQuote.mid returns None and quotable() measures it; drop only rows with no strike/expiry.",
+   "potential_consequence": "The router's quotable_share and assess_data's two-sided term (0.20 weight) always read 100% for Nasdaq, while Cboe's one-sided rows count against it. The 'measured quality' comparison is tilted toward Nasdaq with the usability metric defined away. A held contract whose Nasdaq bid goes to zero vanishes from the book, and its mark falls back to latest['recent'].",
+   "evidence": "Triage probe: row with p_Bid='--' gives only the call; p_Bid='0.00' gives 1 quote. Live store read-only: chain_summary nasdaq_chain has contracts_seen==contracts_usable on 5421/5421 rows, cboe_delayed on 0/1390.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced, and confirmed against the live store read-only.",
+   "defect_class": "other"
+  },
+  {
+   "unit": "data-chains",
+   "index": 7,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/data/nasdaq_chain.py:653 (last=last if last is not None else mid)",
+   "trigger_condition": "Nasdaq publishes '--' for c_Last/p_Last (the contract has not traded).",
+   "guard_snippet": "last=last if last is not None else 0.0,  # same convention as parse_cboe and yahoo; add a last_known flag if provenance is needed",
+   "potential_consequence": "A quoted mid is stored as a traded last price with no flag. option_book.py:389 writes it to the research record, and Cboe and Yahoo store 0.0 for the same absence, so the recorded 'last' column mixes modelled and recorded prices across sources. Trading impact is nil: flow.is_unusual also requires volume>500, and flow.py:77 prefers the mid.",
+   "evidence": "Triage probe: c_Last='--', bid 9.60/ask 9.80 gives last 9.7 == mid 9.7. Read flow.py:24,77 and option_book.py:386-389.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. Downgraded from any trading impact after reading the flow consumers.",
+   "defect_class": "unknown-as-zero"
+  },
+  {
+   "unit": "data-chains",
+   "index": 8,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/data/nasdaq_chain.py:194-205 (_num), used at 798-800",
+   "trigger_condition": "A Nasdaq numeric field carries 'NaN', 'inf' or 'Infinity'.",
+   "guard_snippet": "f = float(str(value).replace(',', '').replace('$', ''))\nreturn f if math.isfinite(f) else None",
+   "potential_consequence": "Volume and open interest become NaN or inf with volume_known/open_interest_known=True, which misstates provenance. With open_interest=inf the row passes usable_for_gex (inf>0), which poisons GEX and flow sums. chain._f/_known already guard exactly this for Cboe. Bid/ask NaN is safe because OptionQuote.mid rejects non-finite values.",
+   "evidence": "Triage probe: _num('NaN')=nan, _num('inf')=inf, _num('Infinity')=inf. A row with c_Volume='NaN' and c_Openinterest='Infinity' gives volume nan (known True), OI inf (known True), and usable_for_gex returns 2 rows.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. Vendor malformation not observed live, and Nasdaq is disarmed.",
+   "defect_class": "unknown-as-zero"
+  },
+  {
+   "unit": "data-chains",
+   "index": 9,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/data/nasdaq_chain.py:980 (limit '1500') and 703-705 (parse_nasdaq never reads data.totalRecord)",
+   "trigger_condition": "The chain has more than 1,500 strike rows in the fromdate..todate (asof+90d) window.",
+   "guard_snippet": "total = _num(data.get('totalRecord'))\nif total is not None and total > len(rows):\n    log.warning('nasdaq returned %d of %d rows; truncated', len(rows), total)  # and flag/refuse the snapshot",
+   "potential_consequence": "The book is silently truncated, losing far strikes or expiries, and GEX, flow and tradeable counts are computed on part of it. The recorded max of 2,373 two-sided contracts (at least 1,187 rows, since each row is a call and a put) puts the cap within about 20% of observed size.",
+   "evidence": "Code read: totalRecord is never read. Triage probe: parse_nasdaq with totalRecord=5000 and 1 row parsed silently. Live store read-only: nasdaq_chain max contracts_seen 2373.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed there is no check. Truncation has not been observed live.",
+   "defect_class": "other"
+  },
+  {
+   "unit": "data-chains",
+   "index": 10,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/data/nasdaq_chain.py:991-996 (fetch) with 703 (payload.get)",
+   "trigger_condition": "A 200 response whose JSON body is null, a list or another non-dict.",
+   "guard_snippet": "payload = resp.json()\nif not isinstance(payload, dict):\n    return None",
+   "potential_consequence": "NasdaqChainClient.fetch raises AttributeError despite its 'Never raises' docstring. The router catches it (attempt error 'AttributeError' instead of 'no data'), but direct callers such as the scripts get an exception.",
+   "evidence": "Triage probe with MockTransport 200: b'null' raised AttributeError 'NoneType' object has no attribute 'get'; b'[]' raised AttributeError 'list' object has no attribute 'get'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The cycle is protected by the router's except Exception at chain_router.py:572.",
+   "defect_class": "unhandled-exception"
+  },
+  {
+   "unit": "data-chains",
+   "index": 11,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/data/nasdaq_chain.py:948-951 and src/tbot/data/yahoo_chain.py:209-214 (private httpx clients); callers app.py:4188, 4247",
+   "trigger_condition": "api.nasdaq.com or Yahoo hangs or fails repeatedly while armed.",
+   "guard_snippet": "Route through the shared Fetcher, or check fetcher.breaker.is_open(host, now) and raise SourceNotDue, calling record_failure/record_success per host as _cboe does.",
+   "potential_consequence": "This breaks 'every network call has a timeout and a per-host breaker'. A dead Nasdaq costs up to 40s per call (twice per cycle, see the cross-check findings) on every cycle, and no breaker ever opens.",
+   "evidence": "Code read: app._cboe checks fetcher.breaker.is_open (app.py:4159-4161). _yahoo and _nasdaq call yahoo.fetch and nasdaq.fetch directly. The Nasdaq client has timeout 40s, no failure counter, and returns None on HTTPError.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading both clients and app wiring. Latent: both sources are disarmed today.",
+   "defect_class": "other"
+  },
+  {
+   "unit": "data-chains",
+   "index": 12,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/data/chain.py:1099-1104 (parse_cboe row loop; _squeeze at :52)",
+   "trigger_condition": "One Cboe row carries option: null, or a non-string such as a number.",
+   "guard_snippet": "sym = row.get('option')\nif not isinstance(sym, str):\n    continue",
+   "potential_consequence": "The per-row except catches only ValueError, so one bad row raises AttributeError and discards the whole 4,700-row book of the only armed chain source. fetch_chain's fresh path (sources.py, snap = parse(...)) has no try, so the router records a Cboe failure every cycle while the row persists. Cboe is critical, so 3 failures make it DEAD and the ladder goes to L2_DEFENSIVE, which cannot open. Held positions lose marks once latest['recent'] ages out.",
+   "evidence": "Triage probe: parse_cboe on [valid row, {'option': None}] raised AttributeError \"'NoneType' object has no attribute 'replace'\". The module comment at chain.py:33-40 exists specifically to stop one bad symbol from emptying the chain.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. Rated OPERATIONAL, not MONEY, because the trigger is a vendor malformation that has not been observed and the exit consequence was not traced end to end.",
+   "defect_class": "unhandled-exception"
+  },
+  {
+   "unit": "data-chains",
+   "index": 13,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/data/chain.py:1116-1117 (bid_size/ask_size via _f)",
+   "trigger_condition": "A Cboe row omits bid_size/ask_size or publishes '--', null or NaN for them.",
+   "guard_snippet": "bid_size=_f(row, 'bid_size') if _known(row, 'bid_size') else None,\nask_size=_f(row, 'ask_size') if _known(row, 'ask_size') else None,",
+   "potential_consequence": "An unknown size becomes 0.0 with sizes_known=True, which is the 'unknown is not zero' defect CLAUDE.md records. broker/simulator.py:211 caps the fill at the displayed size (0), and quote_overlay.py:360 refills only when the size is None, so it will not repair it. The live venue is Webull paper, so the simulator effect applies to sim runs and research only.",
+   "evidence": "Triage probe: a Cboe row with bid_size/ask_size deleted gives bid_size 0.0, ask_size 0.0, sizes_known True.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The current Cboe payload carries sizes on every row, so this is latent on a vendor shape change.",
+   "defect_class": "unknown-as-zero"
+  },
+  {
+   "unit": "data-chains",
+   "index": 14,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/data/chain.py:1131-1133 (delta/gamma/theta via _f with no known flag) and greeks_source='vendor' at :1160",
+   "trigger_condition": "A Cboe row omits delta, gamma or theta.",
+   "guard_snippet": "greeks_known = _known(row,'delta') and _known(row,'gamma') and _known(row,'theta')  # record beside iv_known/vega_known",
+   "potential_consequence": "The recorded book shows 0.0 as a vendor greek that nobody published, which is the provenance failure iv_known and vega_known exist to prevent. The trading path is conservative: delta 0 falls out of the band and gamma 0 is excluded from GEX.",
+   "evidence": "Triage probe: a row with delta and gamma deleted gives delta 0.0, gamma 0.0, iv_known True, and no flag. Code read: iv/vega use _known on the same rows.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced. Provenance-only, with no decision impact found, so rated below the absent-size case.",
+   "defect_class": "unknown-as-zero"
+  },
+  {
+   "unit": "data-chains",
+   "index": 15,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/data/chain.py:1100-1109 (parse_cboe stores occ_symbol=sym raw)",
+   "trigger_condition": "Cboe switches to the canonical space-padded OCC form 'TSLA  260918C00370000'.",
+   "guard_snippet": "occ_symbol=occ_symbol(root, expiry, right, strike),  # canonical unpadded spelling",
+   "potential_consequence": "Parsing succeeds (thanks to _squeeze) but the stored key keeps the spaces. The occ_symbol docstring itself says the two spellings are 'two different contracts everywhere above the adapter': Portfolio keys, the ledger contract row and compare_snapshots overlap would all diverge, making held positions unmarkable.",
+   "evidence": "Triage probe: parse_cboe with option 'TSLA  260925C00301000' stores occ_symbol 'TSLA  260925C00301000' with the spaces kept.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. Latent on a vendor format change that has not been observed. The padding fix covers only half of that scenario.",
+   "defect_class": "other"
+  },
+  {
+   "unit": "data-chains",
+   "index": 16,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "verification-gap"
+   ],
+   "location": "src/tbot/data/chain_router.py:567-571 (except SourceNotDue: error=\"not due yet\")",
+   "trigger_condition": "Every SourceNotDue, whether 'switched off: robots.txt', '<host>: breaker open' or a real not-due, is described as 'not asked (not due yet)'.",
+   "guard_snippet": "except SourceNotDue as exc:\n    attempts.append(ChainAttempt(name, False, skipped=True, error=str(exc) or \"not due yet\"))",
+   "potential_consequence": "/api/blockers tells the operator that permanently disabled sources are waiting their turn. If Cboe's breaker opens, the only live chain source also reads 'not due yet' instead of 'breaker open', so a degraded state is not visibly degraded. The reasons written at app.py:4165/4187/4229 have no reader.",
+   "evidence": "Live read-only GET /api/blockers chain_attempts: ['cboe_delayed: ...', 'nasdaq_chain: not asked (not due yet)', 'yahoo_chain: not asked (not due yet)'] while app._nasdaq raises 'switched off: api.nasdaq.com/robots.txt ...'. Triage probe: a fetcher raising SourceNotDue('switched off: robots.txt') is described as 'nasdaq_chain: not asked (not due yet)'.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced in the probe and observed on the live dashboard.",
+   "defect_class": "stale-not-shown"
+  },
+  {
+   "unit": "data-chains",
+   "index": 17,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "verification-gap"
+   ],
+   "location": "src/tbot/data/chain_router.py:734-738 (publish_chosen inside _cross_check) with app.py:4248-4261 (_publish) and :4465 (get_chain _publish)",
+   "trigger_condition": "The cross-check runs whenever agreement is None or older than 600s. Live today, in session, Cboe is below the bar and both partners raise SourceNotDue, so agreement is never set and publish_chosen(raw snapshot) runs every cycle. get_chain then _publish()es the overlaid copy of the same book.",
+   "guard_snippet": "Pass the spot to partner fetchers directly instead of appending to the mark-fallback history, or have _publish skip a snapshot with the same (source, snapshot_ts) as recent[-1].",
+   "potential_consequence": "latest['recent'], documented as four deep ('enough to cross a source switch'), holds two copies per cycle, so the mark fallback reaches back only one previous cycle. latest['chain'] is also briefly the un-overlaid book mid-cycle. This affects mark depth and reporting only, not an order path.",
+   "evidence": "Triage probe: a router with one winner and a partner raising SourceNotDue, run for 3 cycles: publish_chosen called 3 times, agreement None. Read app.py:4252-4261 (append and trim to 4) and 4465 (_publish(snap) after the router).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced the per-cycle call. Live conditions (Cboe below bar at 61%, partners disarmed) confirmed via /api/blockers. The effect on marks was not measured.",
+   "defect_class": "non-idempotent-write"
+  },
+  {
+   "unit": "data-chains",
+   "index": 18,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/data/yahoo_chain.py:69-70 (_theta when t <= 1 day)",
+   "trigger_condition": "A Yahoo contract has one day or less to expiry.",
+   "guard_snippet": "if t <= day:\n    return bs_price(s, k, 1e-6, sigma, right, r) - bs_price(s, k, t, sigma, right, r)",
+   "potential_consequence": "Theta is reported as the negative of the whole option price, intrinsic included: about -$30 instead of about -$0.02 on an ITM 0DTE contract. That contradicts the Nasdaq path's convention on the recorded book and on theta consumers (engine.py:2077, app.py:2974/3298). Yahoo is disabled by default under its robots.txt.",
+   "evidence": "Triage probe: _theta(400,370,0.5/365,0.5,'C',0.04) = -30.0203, which is exactly -bs_price (30.0203).",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. Latent because the source is off by policy.",
+   "defect_class": "boundary"
+  },
+  {
+   "unit": "data-chains",
+   "index": 19,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/data/yahoo_chain.py:290-292 (for epoch in upcoming[1:])",
+   "trigger_condition": "Yahoo's default (no-date) response is not upcoming[0], for example because the default rolled or lags one expiry.",
+   "guard_snippet": "first_exp = {q.expiry for q in quotes}\nfor epoch in upcoming:\n    if dt.datetime.fromtimestamp(epoch, dt.UTC).date() in first_exp: continue\n    ...",
+   "potential_consequence": "The front expiry is silently skipped, or an expiry is fetched twice and its quotes duplicated. The docstring says exactly this 'would silently distort gamma and flow aggregates'. Whether Yahoo's default ever lags has not been verified live.",
+   "evidence": "Code read: upcoming[0] is skipped with no check that the first response contained it. Two lenses reproduced it with MockTransport: one got the front expiry never requested, the other a duplicate TSLA261002C00370000.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading the code. Latent because Yahoo is disabled.",
+   "defect_class": "other"
+  },
+  {
+   "unit": "data-chains",
+   "index": 20,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/data/yahoo_chain.py:270 (n_expiries=5) vs docstring 15-17 and config max_dte 45",
+   "trigger_condition": "Yahoo is the chosen source for weekly-listed TSLA. Five expiries reach about 28-35 DTE.",
+   "guard_snippet": "upcoming = [e for e in expiries if cutoff <= e <= cutoff + max_dte*86400]  # or derive n_expiries from config max_dte",
+   "potential_consequence": "Contracts 36-45 DTE that the proposer may trade are absent, so count_tradeable is understated. The docstring's 'four to six expiries covers everything it can act on' is false for weeklies.",
+   "evidence": "Code read: yahoo_chain.py:270, 291, and app.py:4188 calls yahoo.fetch(symbol, now=now) without n_expiries, while _count_tradeable uses config max_dte 45.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading the code. Latent because Yahoo is disabled.",
+   "defect_class": "other"
+  },
+  {
+   "unit": "data-chains",
+   "index": 21,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/data/yahoo_chain.py:93-103 (build_quote float() of strike/iv without guard)",
+   "trigger_condition": "A Yahoo row has a non-numeric strike ('abc') or a non-finite strike or impliedVolatility.",
+   "guard_snippet": "Parse with a finite-checked helper; return None on a non-finite or unparseable strike, and set iv_known only when math.isfinite(iv) and iv > 0.",
+   "potential_consequence": "One bad strike raises ValueError out of parse_yahoo_expiry, and parse_yahoo_expiry has no per-row try, so the whole Yahoo chain is lost. An infinite IV produces NaN greeks flagged known.",
+   "evidence": "Code read: build_quote does float(row.get('strike') or 0.0) and float(row.get('impliedVolatility') or 0.0) with no try, and parse_yahoo_expiry (lines 178-197) has no per-row except. The lens ran the strike='abc' case and got ValueError.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by code read. Latent because Yahoo is disabled by policy. Lowest priority.",
+   "defect_class": "unhandled-exception"
+  },
+  {
+   "unit": "data-feeds",
+   "index": 11,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/data/events.py:401-410 (classify_timing window branch)",
+   "defect_class": "other",
+   "trigger_condition": "Any cluster during a known event window. The window branch returns SCHEDULED only for SCHEDULED_CLASSES, which the next line returns unconditionally anyway.",
+   "guard_snippet": "delete the branch, or implement the comment: if any(e.contains(now) for e in schedule) and cluster.event_class not in UNSCHEDULED_CLASSES: return Timing.SCHEDULED",
+   "potential_consequence": "Timing ignores the calendar entirely. MACRO_NOTE's stated job, 'tell classify_timing that a morning's news is scheduled', is unimplemented. UNCLASSIFIED news on an earnings or FOMC day stays UNKNOWN.",
+   "evidence": "Probe inside the Q3 earnings window (2026-10-20 16:00Z) and outside it (2026-11-18): RECALL gave unscheduled/unscheduled, UNCLASSIFIED gave unknown/unknown, and MACRO gave scheduled/scheduled.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced: the branch is dead. Implementing the comment would add blockers, so today's behaviour is less conservative than stated, but I traced no order. Graded COSMETIC for the dead branch and comment mismatch. A skeptic could argue OPERATIONAL."
+  },
+  {
+   "unit": "data-feeds",
+   "index": 17,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/data/databento_cli.py:95-99 and 122-129",
+   "defect_class": "unhandled-exception",
+   "trigger_condition": "free() raises httpx.HTTPStatusError (401/422) through raise_for_status, or _get raises ConnectError/Timeout, and these escape _price and _fetch, which catch only DatabentoUnavailable and BudgetExceeded.",
+   "guard_snippet": "except httpx.HTTPError as exc: print(f'error: {type(exc).__name__}: {exc}', file=sys.stderr); return 5",
+   "potential_consequence": "The operator CLI prints a raw traceback instead of an exit code and message. The RESERVED ledger row is written as designed.",
+   "evidence": "Read databento.py:347-349 (free -> raise_for_status) and 378-387 (billable re-raises after writing RESERVED). databento_cli.py except clauses list only BudgetExceeded and DatabentoUnavailable.",
+   "severity": "COSMETIC",
+   "triage_note": "Confirmed by reading. It is an operator-run CLI, the traceback still names the error, and the ledger behaviour is intentional, so COSMETIC."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 0,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "edge-case-hunter",
+    "triage"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/webull_quotes.py:540-545 (_client builds ApiClient then DataClient without silencing the SDK logger)",
+   "trigger_condition": "The Webull quote source is armed (TBOT_WEBULL_QUOTES) and any SDK request fails. DataClient._init_logger (site-packages/webull/data/data_client.py:46-52) attaches a stdout handler and a ./webull_data_sdk.log file handler whenever _stream_logger_set/_file_logger_set are unset, and webull.core.client logs the whole request dict, headers included, on every HttpError. _api is cached only on success, so each failed attempt builds a new DataClient and adds another stdout handler.",
+   "guard_snippet": "client._stream_logger_set = True; client._file_logger_set = True  # before DataClient(client), as broker/webull.py:1107 _silence_sdk_logging does; also cache a failed init and do not rebuild it every attempt",
+   "potential_consequence": "The data app key and per-request HMAC signatures are written in plaintext to the service's stdout log and to a file in the repo root. Each re-init adds a handler, so the Nth consecutive failure writes N copies of the request dump. That is a credential leak whose volume grows quadratically.",
+   "evidence": "Observed on the live host, not just in a probe. /\u2026/Trading-Bot.git/logs/tbot.out.log has 136 'x-app-key' occurrences and 136 webull.core.client ERROR lines, all from 2026-09-19, which is exactly the window when 'measured quotes armed' was logged (tbot.err.log 16:18:53 to 20:04:38). The ERROR lines per hour are 6, 22, 38, 54, 16, which equals 1+2+3 / 4+..+7 / 8+..+11 / 12+..+15 / 16, one extra handler per 15-minute failure. /\u2026/Trading-Bot.git/webull_data_sdk.log exists (1650 bytes) and holds the 20:04:38 request dump with x-app-key and x-signature. I printed it with both redacted. SDK source read: data_client.py:33-35 and 46-52. broker/webull.py:1107 silences its own client, and webull_quotes.py has no equivalent. The file is gitignored (.gitignore:27 webull_*.log), which caps the damage but does not stop the leak.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I read the SDK's DataClient._init_logger, counted and dated the leaked lines in the live logs read-only, and redacted the secrets before printing. The quadratic growth is my own addition from the per-hour counts. The source is disarmed now: the last 'armed' line is 2026-09-19."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 1,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "defect_class": "cycle-can-raise",
+   "location": "src/tbot/data/webull_quotes.py:540-545 (ApiClient built with default token_check_duration_seconds=300)",
+   "trigger_condition": "Armed source, venue /openapi/config returns token_check_enabled=true, and the data app's token is PENDING (2FA not approved). ClientInitializer.initializer then runs TokenManager.check_token, which is a time.sleep loop every 5s for up to 300s, inside DataClient.__init__.",
+   "guard_snippet": "ApiClient(..., token_check_duration_seconds=1, token_check_interval_seconds=1) or build DataClient off the cycle thread; cache a failed init with a cooldown",
+   "potential_consequence": "engine.fetch_chain runs synchronously on the cycle thread (engine.py:789-793), so get_chain -> _measure_quotes -> overlays -> _client blocks the whole cycle, exits included, for 300s. QUOTE_OVERLAY_BUDGET_S only sets a cooldown after the call returns (app.py:4359-4371), and _api stays None, so the block repeats every time the 300s cooldown ends. This is the Crawl-delay-by-sleeping failure coming back through a supplement.",
+   "evidence": "SDK source read: core/client.py:94-95 (defaults 300 and 5), client_initializer.py initializer -> _check_token_enable -> TokenManager.init_token, token_manager.py:147-208 (while loop, time.sleep(sleep_time) until elapsed >= duration_seconds). engine.py:787-793 calls fetch_chain synchronously. The verification-gap lens simulated this offline with a fake clock and got 300s per snapshot() and 600s over two calls. The live failures on 2026-09-19 were fast ClientExceptions (a DNS failure on the malformed endpoint), so this branch was never exercised live.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I confirmed the sleep loop and defaults in the installed SDK and that the chain fetch is synchronous. Whether production reports token_check_enabled for the WEBULL_DATA_* pair is unverified, and asking the venue is forbidden here. It would become MONEY (a blocked exit) once armed if that trigger holds."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 2,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "triage"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/webull_quotes.py:567-574 (snapshot catch-and-continue, no failure state) with src/tbot/app.py:4359-4371",
+   "trigger_condition": "The armed venue fails fast on every call (DNS, 401, ClientException). The only backoff is app.py's elapsed-time cooldown, which fires only when a call takes more than 5s.",
+   "guard_snippet": "count consecutive failures in WebullQuotes; after 3, return {} without dialling for a cooldown and log the exception message (not just the class name) once",
+   "potential_consequence": "The production host (which is also the real-money order host) is dialled on every chain fetch indefinitely, each failure logged only as 'ClientException' with no cause. Combined with the finding above, every attempt also rebuilds DataClient and leaks one more copy of the credentials.",
+   "evidence": "tbot.err.log 2026-09-19: 16 consecutive 'webull quotes: snapshot failed for 20 symbol(s) (ClientException)' lines every 15 minutes from 16:19:03 to 20:04:38, with no 'the quote overlay took' warning, so the cooldown never fired. The actual cause, NameResolutionError on 'api.webull.com%20...', appears only in the SDK's leaked stdout dump, never in the bot's own log line.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I confirmed from the live log that the failures were fast and unbreakered and that the cause went unnamed. This violates 'every network call has a timeout and a per-host breaker'."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 3,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter",
+    "verification-gap"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/quote_overlay.py:316-331 (greek-set fill) vs :347 (same_market computed afterwards)",
+   "trigger_condition": "A book row with iv <= 0 and a vendor quoting a different price level. same_market gates sizes (:362) and the stamp (:395) but not the greek set.",
+   "guard_snippet": "same_market = _same_market(quote, ov)  # move above the greek branch\nif quote.iv <= 0 and same_market: ...",
+   "potential_consequence": "iv/delta/gamma/theta solved by the vendor against a 9.25 mid are written onto a row priced 1.40/1.42, with iv_known=True and field_sources naming webull_quotes. The row then passes usable_for_repricing and usable_for_gex (chain.py:821-836). The module's own comment says evidence from a different market does not transfer, and here it is transferred.",
+   "evidence": "Probe (tests' _quote/_snap/_webull helpers): book 1.40/1.42 iv=0 plus overlay 9.00/9.50 iv 0.95 delta 0.81 gives the report 'filled greeks on 1 ... 1 on a different price level' and the row iv 0.95, delta 0.81, iv_known True.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The module docstring (:35-47) records zero live traffic on this branch, and the source is currently disarmed, so there is no traced order."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 5,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "verification-gap"
+   ],
+   "defect_class": "decorative-test",
+   "location": "src/tbot/data/webull_quotes.py:366-373 and :423-428 (quote_from_snapshot zero-substitution, overlay_from_snapshot `or None` recovery)",
+   "trigger_condition": "(a) A vendor-published genuine 0 for delta/gamma/theta/iv becomes None through `q.x or None`, so greek_set refuses the whole set. (b) The None-recovery guards for delta/gamma/theta and the open_interest_known guard have no test: overlay_from_snapshot is called by no test or script.",
+   "guard_snippet": "carry the raw Optional _f values on Snapshot and build the Overlay from them; add a test: for g in ('delta','gamma','theta','open_interest'): row=dict(LIVE_ROW); del row[g]; assert getattr(overlay_from_snapshot(quote_from_snapshot(row)), g) is None",
+   "potential_consequence": "Under a plausible refactor (dropping `or None` or the known-flag guard), an omitted gamma or open interest becomes a vendor-attributed 0.0: a partial greek set is filled with an invented zero gamma, or an unknown OI becomes a 'real' zero that the liquidity filter rejects. The suite stays green. Today, genuine vendor zeros are silently turned into unknown.",
+   "evidence": "grep in tests/ and scripts/ for overlay_from_snapshot and '.overlays(' finds nothing. Mutation run: I replaced lines 424-426 and 428 with the unguarded expressions and ran tests/test_iv_known_was_written_by_five_and_read_by_nobody.py, test_measured_staleness_and_the_greek_gap.py, test_the_quote_overlay_is_reached_from_the_cycle.py and test_webull_quotes.py: all passed. Under the mutation, a LIVE_ROW with open_interest and gamma deleted gave overlay oi 0.0, gamma 0.0, and greek_set {'iv':0.2663,'delta':0.2627,'gamma':0.0,...}. The lens reports the full suite also passes. I restored the file with git checkout.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I re-ran the mutation myself on the four related test files (not the full suite). Worktree restored clean."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 6,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "defect_class": "stale-not-shown",
+   "location": "src/tbot/data/quote.py:113-145 (age_s / is_stale) with :193-225 (parse_quote ignores `ts`); consumed at src/tbot/app.py:1022-1024",
+   "trigger_condition": "The age is unknown: either no extended print (extended None, and the vendor's regular-price stamp `ts` is never parsed) or an extended print with no numeric `ets`. age_s is then None, and is_stale is False inside 04:00-20:00 (or always, when extended is None).",
+   "guard_snippet": "parse data['ts'] into a price_at; in is_stale: if self.extended is not None and self.extended_at is None: return True; if extended is None and (price_at is None or fetched_at - price_at > STALE_AFTER_S) during session: return True",
+   "potential_consequence": "A price of unknown age is shown without a [stale] mark and noted into RotatingSpot at age 0 (app.py:1023). It then votes in gap_against, which feeds freshmark.refusal_reason and shift_marks for held contracts (app.py:3918). A frozen stockanalysis price would count as independent corroboration.",
+   "evidence": "Probe: regular payload {'p':378.9,'e':False,'ts':<40 min old>} gives is_stale False, age None. Extended with no ets gives is_stale False and 'Pre-market $366.00 vs $368.16 close' with no [stale]. I read quote.py:193-225: `ts` is never read. Live log counter-evidence on the trigger: across the 2026-09-22 session, stockanalysis tracked pyth to within cents (for example 09:50 375.46/375.48, 14:11 378.44/378.45), and the longest identical run was 5 readings, so no freeze has been observed.",
+   "severity": "OPERATIONAL",
+   "triage_note": "The code gap is reproduced. The trigger (vendor freeze or missing ets) was not observed live, so no order has been traced to it."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 7,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "defect_class": "stale-not-shown",
+   "location": "src/tbot/data/quote.py:118 (age_s clamps to max(0, ...))",
+   "trigger_condition": "The vendor `ets` is ahead of the host clock (a clock error on either side).",
+   "guard_snippet": "raw = (fetched_at - extended_at).total_seconds(); if raw < -30: treat as stale (mirror PythQuote.stamp_age_s, which is signed)",
+   "potential_consequence": "A broken clock reads as the freshest possible print (age 0, not stale) and is noted into the spot vote. The sibling source in spot.py:504-510 deliberately disqualifies the same condition.",
+   "evidence": "Probe: ets 2.5h after fetched_at gives age_s 0.0, is_stale False.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The trigger needs a clock fault, so the likelihood is low."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 8,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "defect_class": "timezone",
+   "location": "src/tbot/data/quote.py:76-77, 121-129 (EXTENDED_OPEN_ET/CLOSE_ET hard-coded)",
+   "trigger_condition": "An early-close day (2026-11-27 and 2026-12-24 close at 13:00 per market_calendar.session_for), read between the post-market's actual end and 20:00 ET.",
+   "guard_snippet": "derive the window from tbot.market_calendar.session_for(market_date(fetched_at)); None -> session closed; early close -> extended close from the calendar",
+   "potential_consequence": "On early-close days a print up to 1h old is shown as live and noted into the spot vote after the extended session has ended. This breaks 'holidays and early closes come from the exchange calendar'.",
+   "evidence": "Probe: print at 2026-11-27 16:59:30 ET, fetched 17:40 ET, gives is_stale False, session_is_open True. session_for(2026-11-27).close = 13:00 ET. On full holidays the replayed print is more than 1h old, so the age bound already marks it stale; that half of the claim has no effect.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The effective window is under 1h on 2 days a year. The early-close post-market end time was not verified against a primary source."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 9,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "triage"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/quote.py:228-258 (StockAnalysisQuoteClient: 10s timeout, no breaker); called every cycle from app.py:1002-1006",
+   "trigger_condition": "The stockanalysis host is unreachable or hanging. There is no failure counter or cooldown, so the next cycle dials it again.",
+   "guard_snippet": "add _failures/_open_until as PythSpotClient does: after 3 consecutive failures return None without dialling for 300s",
+   "potential_consequence": "A hanging host costs up to 10s of the 60s cycle, on the serial path before the tick, every cycle. This violates 'every network call has a timeout and a per-host breaker'.",
+   "evidence": "Live tbot.err.log: 104 'no extended quote this cycle' failures (90 ConnectError, 9 ReadTimeout at the 10s timeout, 5 ConnectTimeout), including 28 consecutive per-cycle failures from 23:08 to 23:35 ET with no skip. Code read: no breaker state on the dataclass.",
+   "severity": "OPERATIONAL",
+   "triage_note": "I confirmed the missing breaker in the code and the repeated per-cycle failures in the live log."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 10,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "defect_class": "boundary",
+   "location": "src/tbot/data/rates.py:229-240 (refresh asks only market_date(now).year)",
+   "trigger_condition": "The process starts between Jan 1 and the Treasury's first posting of the new year, when that year's file has no rows.",
+   "guard_snippet": "if the current-year file yields no usable row: retry with y - 1 before returning False",
+   "potential_consequence": "Every IV solve and reprice uses the 4.00% default, honestly labelled as default, instead of the prior year's final curve, until the first new-year posting. The refresh retries the empty file every 15 minutes.",
+   "evidence": "Code read: a single year, and `if not rows: return False`. The lens measured that the unpublished 2027 file returns HTTP 200 with 0 bytes. A process already running keeps its previously loaded curve (refresh never clears it), so only a start inside that window is affected.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by reading the code. The magnitude is roughly 20bp of rate, and the provenance label stays honest."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 11,
+   "final_severity": "OPERATIONAL",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/rates.py:242-263 (first row with ANY tenor wins; no plausibility bound on float(raw)/100)",
+   "trigger_condition": "The Treasury file changes shape: the newest row carries only long tenors, the rows are ordered oldest-first, or a cell's units change (bp instead of %).",
+   "guard_snippet": "pick the row with max(Date); require a front tenor (<= 0.5y) present; skip any value outside [-0.01, 0.25]",
+   "potential_consequence": "A one-week option is priced at the 30-year rate, or at 380%, and labelled 'treasury' (measured).",
+   "evidence": "Lens probes: a newest row with only '30 Yr'=4.60 gives '4.60% at 0.019y, Treasury curve of ...'; a '1 Mo'='380' gives '380.00%'. Code read confirms `if curve:` accepts any one tenor and there is no range check.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by code read. The trigger is a hypothetical format change. The module already defends the missing-Date variant of the same risk but not these."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 12,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/rates.py:307-318 (basis_for point-in-time gate by calendar date only)",
+   "trigger_condition": "The loaded curve is dated D (published after the 16:00 ET _PUBLICATION_HOUR_ET), and an instant earlier on D is priced, for example by a replay or research reprice run that evening (repricer.py:166/419 pass now=snapshot_ts).",
+   "guard_snippet": "treat a curve as available only from datetime.combine(as_of, time(_PUBLICATION_HOUR_ET), ET); an earlier `at` gets the default with the reason",
+   "potential_consequence": "A rate published after the priced instant is labelled measured. That is a small same-day look-ahead against 'lessons are point-in-time gated'. The live path is unaffected, because D's curve is not loaded during D's session.",
+   "evidence": "The lens probed a curve dated 2026-09-22 with basis_for(1/12, now=09:35 ET): it returned measured=True. Code read: age = (market_date(at) - as_of).days, and age<0 is the only future check.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Confirmed by code read. The magnitude is a few bp. This is a provenance defect."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 13,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/quote_overlay.py:208-220 (greek_set) and :334-339 (open-interest fill)",
+   "trigger_condition": "The vendor sends out-of-domain values: iv<=0, gamma<0, |delta|>1, or a negative or fractional open_interest. Only finiteness is checked.",
+   "guard_snippet": "refuse the set unless iv > 0, gamma >= 0, -1 <= delta <= 1; take OI only if oi >= 0 and oi == int(oi)",
+   "potential_consequence": "The row leaves with iv=-0.5 flagged iv_known=True, or with OI -3.5 and open_interest_known=True, all attributed to the vendor as measurements.",
+   "evidence": "Probe: Overlay(iv=-0.5, delta=7.0, gamma=-3.0, theta=5.0, open_interest=-3.5) on an iv=0, OI-unknown row gives iv -0.5, delta 7.0, gamma -3.0, iv_known True, oi -3.5, open_interest_known True.",
+   "severity": "OPERATIONAL",
+   "triage_note": "Reproduced. The trigger needs a garbage vendor row, and the source is disarmed."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 16,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "defect_class": "unhandled-exception",
+   "location": "src/tbot/data/spot.py:579-584 (parse_pyth fromtimestamp) called at :723 outside fetch's try",
+   "trigger_condition": "The Pyth publish_time is outside the platform time_t range (for example 1e20).",
+   "guard_snippet": "try: at = dt.datetime.fromtimestamp(float(ts), tz=dt.UTC) except (OverflowError, OSError, ValueError): return None",
+   "potential_consequence": "PythSpotClient.fetch raises despite its 'never raises' contract. RotatingSpot.poll (spot.py:326-330) catches it, and that is the only production caller, so there is no cycle impact.",
+   "evidence": "Probe: parse_pyth with publish_time=1e20 raised OverflowError 'timestamp out of range for platform time_t'.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced. The only caller catches it, so this is a contract violation with no consequence."
+  },
+  {
+   "unit": "data-quotes",
+   "index": 17,
+   "final_severity": "COSMETIC",
+   "lenses": [
+    "adversarial"
+   ],
+   "defect_class": "other",
+   "location": "src/tbot/data/quote.py:211-213 (ec/ecp accepted when isinstance int|float)",
+   "trigger_condition": "The vendor sends NaN (Python json accepts it) or a boolean for ec/ecp.",
+   "guard_snippet": "accept only non-bool finite numbers",
+   "potential_consequence": "The dashboard and describe() show '(nan%)' or '+1.00%' for a boolean. This is display only.",
+   "evidence": "Probe: ec=ecp=NaN gives 'Pre-market $366.00 (nan%) vs $368.16 close'.",
+   "severity": "COSMETIC",
+   "triage_note": "Reproduced. Display only."
+  }
+ ]
+}

@@ -1,0 +1,176 @@
+# worktree wf_a18a8356-52b-51  branch worktree-wf_a18a8356-52b-51  base 2673056a0a6096e3d8c9c29899547c0142363cde
+diff --git a/src/tbot/data/sources.py b/src/tbot/data/sources.py
+index 8297a91..c40bee5 100644
+--- a/src/tbot/data/sources.py
++++ b/src/tbot/data/sources.py
+@@ -299,67 +299,112 @@ def parse_rss(body: bytes, source: str) -> list[NewsItem]:
+         return []
+ 
+     naive_is_utc = source in NAIVE_STAMPS_ARE_UTC
++    records = ([(node, _rss_item) for node in root.findall(".//item")]
++               + [(node, _atom_entry) for node in root.findall(f".//{_ATOM}entry")])
+     items: list[NewsItem] = []
+-    for node in root.findall(".//item"):
+-        title = (node.findtext("title") or "").strip()
+-        if not title:
+-            continue
+-        published = _parse_rfc822(node.findtext("pubDate") or "",
+-                                  naive_is_utc=naive_is_utc)
+-        link = node.findtext("link")
+-        guid = node.findtext("guid") or link or title
+-        src_node = node.find("source")
+-        # A feed that states who wrote the story is better evidence than the
+-        # domain it happens to link to, so it still wins where it exists.
+-        origin = (src_node.text.strip()
+-                  if src_node is not None and src_node.text
+-                  else origin_from_url(link))
+-        items.append(
+-            NewsItem(
+-                news_id=f"{source}:{guid}",
+-                source=source,
+-                title=title,
+-                published_ts=published,
+-                origin_domain=origin,
+-                url=link,
+-            )
+-        )
+-
+-    for node in root.findall(f".//{_ATOM}entry"):
+-        title = (node.findtext(f"{_ATOM}title") or "").strip()
+-        if not title:
++    skipped: list[str] = []
++    for node, read in records:
++        # One record, one fate. A link ``urlsplit`` refuses -- the W2-1 review
++        # measured ``http://[example.org/x`` raising ``ValueError("Invalid IPv6
++        # URL")`` out of `origin_from_url` -- used to take every good item in
++        # the body with it. Because `_poll_one` counts a parser that raised as
++        # a body with no readable records, three such polls marked a WORKING
++        # feed DEAD and the capability ladder halved size system-wide for as
++        # long as the publisher kept that one item up.
++        #
++        # The record is skipped, not kept with its origin blanked: a link that
++        # cannot be parsed is not a link anything downstream can read either
++        # (`parse_ir_tesla` splits it again). A body in which NO record can be
++        # read still returns nothing and is still counted as a failure.
++        try:
++            item = read(node, source, naive_is_utc)
++        except Exception as exc:
++            skipped.append(f"{type(exc).__name__}: {exc}")
+             continue
+-        published = _parse_rfc822(
+-            node.findtext(f"{_ATOM}updated") or node.findtext(f"{_ATOM}published") or "",
+-            naive_is_utc=naive_is_utc,
+-        )
+-        link_node = node.find(f"{_ATOM}link")
+-        link = link_node.get("href") if link_node is not None else None
+-        ident = node.findtext(f"{_ATOM}id") or link or title
+-        items.append(
+-            NewsItem(
+-                news_id=f"{source}:{ident}",
+-                source=source,
+-                title=title,
+-                published_ts=published,
+-                origin_domain=origin_from_url(link),
+-                url=link,
+-                ts_kind=TimestampKind.ACCEPTED if source == "sec_edgar"
+-                else TimestampKind.PUBLISHED,
+-            )
+-        )
++        if item is not None:
++            items.append(item)
++    if skipped:
++        log.warning("%s: %d record(s) could not be read and were skipped, %d "
++                    "kept; first: %s", source, len(skipped), len(items),
++                    skipped[0])
+     return items
+ 
+ 
++def _rss_item(node: ET.Element, source: str,
++              naive_is_utc: bool) -> NewsItem | None:
++    """One RSS ``<item>``, or ``None`` for one with no title. May raise."""
++    title = (node.findtext("title") or "").strip()
++    if not title:
++        return None
++    published = _parse_rfc822(node.findtext("pubDate") or "",
++                              naive_is_utc=naive_is_utc)
++    link = node.findtext("link")
++    guid = node.findtext("guid") or link or title
++    src_node = node.find("source")
++    # A feed that states who wrote the story is better evidence than the
++    # domain it happens to link to, so it still wins where it exists.
++    origin = (src_node.text.strip()
++              if src_node is not None and src_node.text
++              else origin_from_url(link))
++    return NewsItem(
++        news_id=f"{source}:{guid}",
++        source=source,
++        title=title,
++        published_ts=published,
++        origin_domain=origin,
++        url=link,
++    )
++
++
++def _atom_entry(node: ET.Element, source: str,
++                naive_is_utc: bool) -> NewsItem | None:
++    """One Atom ``<entry>``, or ``None`` for one with no title. May raise."""
++    title = (node.findtext(f"{_ATOM}title") or "").strip()
++    if not title:
++        return None
++    published = _parse_rfc822(
++        node.findtext(f"{_ATOM}updated") or node.findtext(f"{_ATOM}published") or "",
++        naive_is_utc=naive_is_utc,
++    )
++    link_node = node.find(f"{_ATOM}link")
++    link = link_node.get("href") if link_node is not None else None
++    ident = node.findtext(f"{_ATOM}id") or link or title
++    return NewsItem(
++        news_id=f"{source}:{ident}",
++        source=source,
++        title=title,
++        published_ts=published,
++        origin_domain=origin_from_url(link),
++        url=link,
++        ts_kind=TimestampKind.ACCEPTED if source == "sec_edgar"
++        else TimestampKind.PUBLISHED,
++    )
++
++
+ def parse_stocktwits(body: bytes, source: str = "stocktwits") -> list[NewsItem]:
+     """StockTwits messages. Sentiment only; capped so it can never trade alone."""
+     try:
+         payload = json.loads(body)
+     except (ValueError, TypeError):
+         return []
++    if not isinstance(payload, dict):
++        return []
++    messages = payload.get("messages")
++    if not isinstance(messages, list):
++        return []
+     items = []
+     keyless = 0
+-    for msg in payload.get("messages", []):
++    unreadable = 0
++    for msg in messages:
++        # One message, one fate, as in `parse_rss`. ``msg.get`` on a message
++        # that is not an object, and ``.strip()`` on a body that is not text,
++        # raised ``AttributeError`` and took every good message with it -- and
++        # `_poll_one` then counted a working feed's body as unreadable. Both
++        # shapes are skipped and counted instead; nothing is coerced into text
++        # it did not arrive as.
++        if not isinstance(msg, dict):
++            unreadable += 1
++            continue
+         created = msg.get("created_at")
+         ts = _parse_rfc822(created) if created else None
+         body_text = (msg.get("body") or "").strip()
+@@ -389,6 +434,9 @@ def parse_stocktwits(body: bytes, source: str = "stocktwits") -> list[NewsItem]:
+     if keyless:
+         log.warning("%s: %d message(s) carried no id and were skipped; a "
+                     "message without an id has no natural key", source, keyless)
++    if unreadable:
++        log.warning("%s: %d message(s) were not an object with a text body "
++                    "and were skipped, %d kept", source, unreadable, len(items))
+     return items
+ 
+ 

@@ -1,0 +1,57 @@
+# worktree wf_7f380acd-909-6  branch worktree-wf_7f380acd-909-6  base 0416537e6110454b588ea68f8c63c97f81d6d9d9
+diff --git a/src/tbot/compute/freshmark.py b/src/tbot/compute/freshmark.py
+index 77690d3..6bfabe4 100644
+--- a/src/tbot/compute/freshmark.py
++++ b/src/tbot/compute/freshmark.py
+@@ -617,7 +617,7 @@ def _usable(spot: float | None) -> bool:
+     zero against a live 370 turns a $5.00 mid into **$190.00** -- $18,500 on one
+     contract -- because the move it computes is the entire price of the stock.
+     """
+-    return spot is not None and math.isfinite(spot) and spot > 0.0
++    return spot is not None and math.isfinite(spot)
+ 
+ 
+ def _window_reason(now: dt.datetime, book_age_s: float | None = None) -> str | None:
+diff --git a/tests/test_freshmark.py b/tests/test_freshmark.py
+index 0e89dbe..3438450 100644
+--- a/tests/test_freshmark.py
++++ b/tests/test_freshmark.py
+@@ -447,6 +447,38 @@ def test_a_non_positive_book_spot_cannot_manufacture_a_price():
+         assert m.basis == "recorded", f"book_spot {bad} was corrected against"
+ 
+ 
++def test_a_non_positive_spot_guard_proven_on_a_call_alone_let_a_put_be_bound_to_zero():
++    """The test above checks a call, and on a call it cannot fail.
++
++    Mutation-measured: with `spot > 0.0` deleted from `_usable`, a book spot of
++    0.0 against a live 371 is a +$371 move. Past the $4 `MAX_MOVE` ceiling a
++    call's slide is favourable, so it stays recorded and the test above still
++    passed -- as did this file and six neighbouring ones. A put's slide is
++    adverse, so the bound applied and returned `Mark(value=0.0, shifted,
++    bound=True)`; `should_exit` reads a mark of 0 as UNPRICEABLE with immediate
++    urgency and would have sold a held put on a parse glitch. A live spot of 0
++    is the mirror case: the call is the one bound to zero.
++
++    Every right against every bad value on either spot, and the refusal has to
++    say which spot it was, so a pass for some other reason cannot stand in.
++    """
++    reasons = {
++        "book_spot": "the book publishes no usable spot to measure a move from",
++        "live_spot": "there is no live underlying price to correct towards",
++    }
++    for right, delta in (("C", 0.50), ("P", -0.50)):
++        occ = f"TSLA260918{right}00380000"
++        q = dataclasses.replace(_q(occ, delta=delta), right=right)
++        for which in ("book_spot", "live_spot"):
++            for bad in (0.0, -1.0):
++                m = _shift([q], **{which: bad})[occ]
++                label = f"{right} with {which} {bad}"
++                assert m.basis == "recorded" and not m.bound, (
++                    f"{label} was corrected against: {m}")
++                assert m.value == m.recorded == pytest.approx(3.45), label
++                assert m.reason == reasons[which], f"{label}: {m.reason}"
++
++
+ def test_a_non_finite_input_lands_on_the_refusing_side():
+     """NaN defeats an ordinary comparison: `nan > 0.75` is False, so a guard
+     written as a bare inequality lets it straight through.

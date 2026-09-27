@@ -1,0 +1,54 @@
+{
+ "survivors": [
+  {
+   "unit": "engine-1",
+   "index": 4,
+   "final_severity": "MONEY",
+   "id": "E1-5",
+   "title": "A growing cumulative on a discovered order is booked under '{base}:{i}:{cum}' but written to the ledger under '{base}:{i}', so the delta is lost on restart",
+   "severity": "MONEY",
+   "defect_class": "ledger/book key divergence (replay not pure)",
+   "lenses": [
+    "adversarial",
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/engine.py:1443 (booked = replace(order, idempotency_key=base, ...)) and 1463 (self._record(booked)); the book key is built at 1455; storage/trades.record_order writes '{idempotency_key}:{i}' with ON CONFLICT DO NOTHING",
+   "trigger": "A discovered order is reported at cumulative 1 on one cycle and at 2 on a later one, and the process then restarts.",
+   "consequence": "The live book holds 2, but the ledger kept only the first row. rebuild_portfolio replays 1. Rediscovery then finds the unqualified '{base}:0' key, reads it as the full cumulative and books a delta of 0. After a restart the book holds 1 while the venue holds 2, and one contract is never exited.",
+   "evidence": "Triage probe P2, with a real sqlite ledger (connect, migrate, record_order, order_key_for), printed 'live book qty: 2.0', 'rebuilt qty: 1' and 'after restart+reconcile qty: 1'. The adversarial lens got the same result independently.",
+   "confidence": "high"
+  },
+  {
+   "unit": "compute-market",
+   "index": 0,
+   "final_severity": "MONEY",
+   "lenses": [
+    "edge-case-hunter"
+   ],
+   "location": "src/tbot/compute/polarity.py:106-107 (_negated), :115-125 (_scan), reached via :178-179 direction_for_cluster -> src/tbot/compute/marketview.py:902",
+   "defect_class": "wrong-direction",
+   "trigger_condition": "This happens to a cluster whose event class has no up or down prior. There are two ways in. First, the titles are joined with ' . ' and the 25-character negation window reaches back across that separator into the previous headline. Second, _scan uses re.search, so only the FIRST occurrence of each keyword is scored: when that first occurrence is negated, a later plain occurrence is never read.",
+   "guard_snippet": "Score each title on its own and sum the results, or cut the lookback at the separator: seg = text[max(0, at-_NEG_WINDOW):at].rsplit(' . ', 1)[-1]. In _scan: `for m in re.finditer(pattern, text, re.I): ...` and score every occurrence.",
+   "potential_consequence": "A bullish cluster resolves 'down', or a bearish one resolves 'up'. build_view (marketview.py:898-913) takes that direction as the news reading, and the news reading outranks the structural and chart readings (marketview.py:920-927). It becomes view.reading and then the direction score_contract trades, so the bot buys a put on good news. The live act threshold is 0.40, because learning_mode is absent from config_cache and so defaults to True.",
+   "evidence": "I ran it. read_polarity('Musk says no . Tesla beats delivery estimates') gives down -1.0 ['not beats'], while 'Tesla beats delivery estimates' alone gives up +1.0. direction_for_cluster(items=['Tesla to cut jobs? Musk says no','Tesla beats delivery estimates']) returns 'down' for every event class without an up/down prior (FILING_8K, DELIVERIES, PRODUCTION, ANALYST_RATING, MUSK_POST, HALT, EXEC_CHANGE, PRICE_CHANGE, ...). read_polarity('Tesla did not miss once, then missed badly') gives up +1.0 ['not miss'], so the plain 'missed' was never scored.",
+   "severity": "MONEY",
+   "triage_note": "Traced the path polarity.direction_for_cluster -> marketview.build_view:902 -> best reading -> MarketView.reading -> decision.score_contract direction -> action buy on that direction. Reproduced both mechanisms. Whether it reaches an order depends on the cluster confidence (>=0.40) and on the conviction product clearing 0.40, which is ordinary in learning mode. A chart that disagrees would discount the score but not flip it."
+  },
+  {
+   "unit": "compute-market",
+   "index": 1,
+   "final_severity": "MONEY",
+   "lenses": [
+    "adversarial"
+   ],
+   "location": "src/tbot/compute/polarity.py:40-63 (_BULLISH/_BEARISH lexicon) and :175-177 (explicit UNCLEAR prior falls through to keywords)",
+   "defect_class": "wrong-direction",
+   "trigger_condition": "Bare words carry direction whatever surrounds them: 'growth' (+0.5), 'top/tops' (+0.8), 'profit' (+0.6) and 'fine' (bearish, which also matches 'fine-tune'). A class that panel.DIRECTIONAL_PRIOR explicitly marks UNCLEAR (EXEC_CHANGE, HALT, PRICE_CHANGE) is still handed to the keyword reader. deterministic_view (panel.py:114) keeps those classes unclear.",
+   "guard_snippet": "`prior = DIRECTIONAL_PRIOR.get(cluster.event_class); if prior is not None: return str(prior)` (an explicit UNCLEAR is final). Drop the bare 'growth', 'top(s)', 'profit' and 'fine' terms, or require a direction verb with them. Add regression headlines.",
+   "potential_consequence": "'Tesla's top engineer departs' (EXEC_CHANGE) resolves UP. The explicit prior says unclear and the LLM-free panel path agrees, but the trading path takes UP and can buy calls on it. 'Tesla sales growth slows' resolves up. 'Tesla profit falls 40%' is lost as unclear. 'Tesla to fine-tune FSD pricing' resolves down.",
+   "evidence": "Ran: 'Tesla sales growth slows' -> up 1.0 ['growth']; \"Tesla's top engineer departs\" -> up 1.0 ['top']; 'Tesla stock tops list of worst performers' -> up 1.0; 'Tesla profit falls 40%' -> unclear -0.14; 'Tesla to fine-tune FSD pricing' -> down -1.0 ['fine']; direction_for_cluster(EXEC_CHANGE, [\"Tesla's top engineer departs\"]) -> 'up'. panel.py:51-58 maps EXEC_CHANGE, HALT and PRICE_CHANGE to UNCLEAR, and deterministic_view honours that at panel.py:114.",
+   "severity": "MONEY",
+   "triage_note": "Same traced path to trade direction as the negation finding (marketview.py:902). The lexicon weights are a heuristic by design. The reason this is a defect rather than a tuning choice is that the explicit-UNCLEAR override contradicts the repo's own other resolver and the 'deliberately incomplete' comment. Skeptics may argue the lexicon part is only tuning."
+  }
+ ]
+}
