@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -1578,3 +1578,207 @@ def _imports(path: Path) -> set[str]:
             names.add(node.module)
             names.update(f"{node.module}.{a.name}" for a in node.names)
     return names
+
+
+# ----------------------------------------------------------- G-R: the trail
+# ExitLadder driven directly, one observation at a time, with a bare quote
+# double rather than the CBBO fixture format the rest of this file uses --
+# the trail's inputs (delta, spot, sigma, spread, quote age) have no CBBO
+# column to come from, so a caller supplies them the way the recorded-book
+# replay (`option_book_replay.BookQuote`) and, once built, a live desk would.
+@dataclass(frozen=True, slots=True)
+class _Q:
+    bid: float | None
+    mid: float | None
+
+
+_T0 = dt.datetime(2026, 9, 22, 14, 30, tzinfo=dt.UTC)
+_OCC = "TSLA260925C00380000"
+_EXPIRY = dt.date(2026, 9, 25)
+
+
+def _trailing_ladder(**rule_overrides) -> replay_mod.ExitLadder:
+    rules = replace(live_exits.ExitRules(), trailing_enabled=True, **rule_overrides)
+    return replay_mod.ExitLadder(entry_price=2.00, opened_at=_T0,
+                                 expiry=_EXPIRY, occ_symbol=_OCC, rules=rules)
+
+
+def test_the_replay_filled_a_trail_exit_on_the_bar_that_triggered_it():
+    """A TRAIL exit is DECIDED on the observation whose price crossed the
+    trailing stop and FILLED only on the next one -- never both on the same
+    bar, which CLAUDE.md section 5 names as the most common way a backtest
+    invents an edge, and which is especially dangerous here because the
+    trigger and the fill price would otherwise be the very same number.
+    """
+    ladder = _trailing_ladder()
+    ladder.observe(_T0, _Q(bid=2.00, mid=2.02))                    # entry bar
+    # Two fresh, 60s-apart readings so the high-water mark can move at all
+    # (design section 2.3: never on one reading alone).
+    ladder.observe(_T0 + dt.timedelta(minutes=1), _Q(bid=2.55, mid=2.58),
+                   abs_delta=0.3, spot=380.0, sigma_1m=0.0,
+                   sigma_1m_sample_count=30, spread=0.03, one_sided=False,
+                   quote_age_s=5.0)
+    step2 = ladder.observe(_T0 + dt.timedelta(minutes=2),
+                           _Q(bid=2.60, mid=2.63), abs_delta=0.3, spot=381.0,
+                           sigma_1m=0.0, sigma_1m_sample_count=30,
+                           spread=0.03, one_sided=False, quote_age_s=5.0)
+    assert not step2.decided, "trail armed before it had two fresh readings"
+    # The bid falls back through the confirmed trail level.
+    step3 = ladder.observe(_T0 + dt.timedelta(minutes=3),
+                           _Q(bid=2.28, mid=2.30), abs_delta=0.3, spot=379.0,
+                           sigma_1m=0.0, sigma_1m_sample_count=30,
+                           spread=0.03, one_sided=False, quote_age_s=5.0)
+    assert step3.decided and step3.reason == "trail" and not step3.filled, (
+        f"expected TRAIL to be DECIDED, not filled, on the triggering bar: "
+        f"{step3}")
+    step4 = ladder.observe(_T0 + dt.timedelta(minutes=4),
+                           _Q(bid=2.25, mid=2.27))
+    assert step4.filled and not step4.decided, (
+        f"the decided TRAIL exit was not filled on the very next observation: "
+        f"{step4}")
+    assert step4.reason == "trail"
+
+
+def test_the_replay_ratcheted_on_a_quote_the_live_bot_would_have_called_stale(
+        monkeypatch):
+    """A reading old enough that the live bot would call it stale must not
+    raise the resting stop -- the freeze design section 2.5 requires, wired
+    through :meth:`ExitLadder.observe` rather than assumed. Unknown is not
+    zero (CLAUDE.md section 2): the wiring bug this guards is a caller (or a
+    slipped default) that reads a stale or absent age as fresh and ratchets
+    the stop on a phantom high, exactly the delayed-book risk F1/F10 in
+    DESIGN-exits-v2.md measured.
+
+    **Two independent freshness gates guard the trail** (design section
+    2.5): :func:`tbot.risk.exits.update_high_water_mark`'s own age check on
+    the *mark* the high-water mark could ratchet to
+    (intraday_exit_replay.py:647's ``current_quote_age_s``), and
+    :func:`tbot.risk.exits.trail_distance`'s separate age check on the
+    *distance* the stop is sized from (line 659's ``quote_age_s``). A defect
+    confined to only ONE of the two call sites can be invisible if this test
+    only reads the resting ``trail_stop`` at the end: in this fixture
+    (``sigma_1m=0.0``) a correctly-frozen ``trail_distance`` masks a broken
+    HWM freeze (the HWM silently rises but ``desired_stop`` still floors at
+    the last confirmed stop), and a correctly-frozen HWM masks a broken
+    ``trail_distance`` freeze the same way. So each wiring point is *also*
+    checked directly here, by spying on the exact keyword argument
+    ``ExitLadder.observe`` passes into each of the two risk functions on the
+    stale observation -- this fails immediately if either call site is
+    mutated, independent of what ``trail_stop`` ends up being.
+    """
+    real_hwm = replay_mod.update_high_water_mark
+    real_trail_distance = replay_mod.trail_distance
+    hwm_ages: list[float | None] = []
+    distance_ages: list[float | None] = []
+
+    def _spy_hwm(**kw):
+        hwm_ages.append(kw["current_quote_age_s"])
+        return real_hwm(**kw)
+
+    def _spy_trail_distance(**kw):
+        distance_ages.append(kw["quote_age_s"])
+        return real_trail_distance(**kw)
+
+    monkeypatch.setattr(replay_mod, "update_high_water_mark", _spy_hwm)
+    monkeypatch.setattr(replay_mod, "trail_distance", _spy_trail_distance)
+
+    ladder = _trailing_ladder()
+    ladder.observe(_T0, _Q(bid=2.00, mid=2.02))
+    ladder.observe(_T0 + dt.timedelta(minutes=1), _Q(bid=2.55, mid=2.58),
+                   abs_delta=0.3, spot=380.0, sigma_1m=0.0,
+                   sigma_1m_sample_count=30, spread=0.03, one_sided=False,
+                   quote_age_s=5.0)
+    confirmed = ladder.observe(_T0 + dt.timedelta(minutes=2),
+                               _Q(bid=2.60, mid=2.63), abs_delta=0.3,
+                               spot=381.0, sigma_1m=0.0,
+                               sigma_1m_sample_count=30, spread=0.03,
+                               one_sided=False, quote_age_s=5.0)
+    assert confirmed.trail_stop is not None, "no trail was confirmed to test"
+    # A much higher bid, but stamped 900s old -- exactly the Cboe delay F1
+    # measures. Both the mark this move would set AND the distance it would
+    # be sized from must freeze. (Kept below the +50% target so TARGET does
+    # not decide first and mask what this test is actually checking.)
+    stale = ladder.observe(_T0 + dt.timedelta(minutes=3),
+                           _Q(bid=2.85, mid=2.90), abs_delta=0.3, spot=395.0,
+                           sigma_1m=0.0, sigma_1m_sample_count=30,
+                           spread=0.03, one_sided=False, quote_age_s=900.0)
+
+    # Each freshness gate independently received the TRUE, stale age --
+    # caught here even when the other gate's separate, correct freeze would
+    # otherwise mask a broken one from `trail_stop` alone.
+    assert hwm_ages[-1] == 900.0, (
+        "ExitLadder.observe did not pass the observation's true quote_age_s "
+        "into update_high_water_mark's own freshness gate (line 647) -- a "
+        "stale reading could silently raise the high-water mark even though "
+        "trail_distance's separate freeze happens to hold trail_stop still")
+    assert distance_ages[-1] == 900.0, (
+        "ExitLadder.observe did not pass the observation's true quote_age_s "
+        "into trail_distance's own freshness gate (line 659) -- a stale "
+        "reading could silently unfreeze the trail's sizing even though "
+        "update_high_water_mark's separate freeze happens to hold trail_stop "
+        "still")
+
+    assert stale.trail_stop == confirmed.trail_stop, (
+        f"a stale quote ratcheted the trail from {confirmed.trail_stop} to "
+        f"{stale.trail_stop}")
+    # And a following FRESH reading still ratchets normally -- this is a
+    # freeze, not a permanent jam.
+    fresh_again = ladder.observe(
+        _T0 + dt.timedelta(minutes=4), _Q(bid=2.62, mid=2.65), abs_delta=0.3,
+        spot=382.0, sigma_1m=0.0, sigma_1m_sample_count=30, spread=0.03,
+        one_sided=False, quote_age_s=5.0)
+    assert fresh_again.trail_stop is not None
+    assert hwm_ages[-1] == 5.0
+    assert distance_ages[-1] == 5.0
+
+
+def test_the_lab_and_the_desk_trail_on_different_predicates(monkeypatch):
+    """``ExitLadder`` must size its trail by calling
+    :func:`tbot.risk.exits.trail_distance` and
+    :func:`tbot.risk.exits.desired_stop` directly -- never a second,
+    ladder-local reimplementation a future live desk (G-C) could silently
+    drift away from. A reimplementation would pass every other assertion in
+    this file and still be the two-copies defect CLAUDE.md's working
+    practice names by name (the reflection log with no writer, the
+    calibrator with no caller): this test catches it the only reliable way,
+    by proving the shared functions were actually called.
+    """
+    calls = {"trail_distance": 0, "desired_stop": 0}
+    real_trail_distance = replay_mod.trail_distance
+    real_desired_stop = replay_mod.desired_stop
+
+    def _spy_trail_distance(**kw):
+        calls["trail_distance"] += 1
+        return real_trail_distance(**kw)
+
+    def _spy_desired_stop(**kw):
+        calls["desired_stop"] += 1
+        return real_desired_stop(**kw)
+
+    monkeypatch.setattr(replay_mod, "trail_distance", _spy_trail_distance)
+    monkeypatch.setattr(replay_mod, "desired_stop", _spy_desired_stop)
+
+    ladder = _trailing_ladder()
+    ladder.observe(_T0, _Q(bid=2.00, mid=2.02))
+    ladder.observe(_T0 + dt.timedelta(minutes=1), _Q(bid=2.55, mid=2.58),
+                   abs_delta=0.3, spot=380.0, sigma_1m=0.0,
+                   sigma_1m_sample_count=30, spread=0.03, one_sided=False,
+                   quote_age_s=5.0)
+    assert calls["trail_distance"] == 1, (
+        "ExitLadder priced its trail without calling "
+        "tbot.risk.exits.trail_distance -- a second copy of the predicate")
+    assert calls["desired_stop"] == 1, (
+        "ExitLadder priced its trail without calling "
+        "tbot.risk.exits.desired_stop -- a second copy of the predicate")
+
+    # Off by default: with the switch off, observe() must not even try to
+    # price a trail, so neither predicate is called at all (Requirement
+    # Zero -- nothing degrades, and nothing new runs, while the switch is
+    # off).
+    calls["trail_distance"] = calls["desired_stop"] = 0
+    off = replay_mod.ExitLadder(entry_price=2.00, opened_at=_T0,
+                                expiry=_EXPIRY, occ_symbol=_OCC,
+                                rules=live_exits.ExitRules())
+    off.observe(_T0, _Q(bid=2.00, mid=2.02))
+    off.observe(_T0 + dt.timedelta(minutes=1), _Q(bid=2.55, mid=2.58))
+    assert calls == {"trail_distance": 0, "desired_stop": 0}

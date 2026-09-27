@@ -139,6 +139,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -164,9 +165,13 @@ from tbot.risk.exits import (
     SESSION_HOURS,
     ExitRules,
     SpotTrail,
+    TrendVerdict,
+    desired_stop,
     sellable_mark,
     should_exit,
     too_late_to_open,
+    trail_distance,
+    update_high_water_mark,
 )
 from tbot.risk.order import AccountState, Leg, OrderIntent, OrderType, Side
 from tbot.risk.portfolio import Portfolio
@@ -488,6 +493,15 @@ class LadderStep:
     had already withdrawn. The decision is re-taken on this same observation.
     """
 
+    trail_stop: float | None = None
+    """The absolute stop level ``should_exit`` was actually called with on this
+    observation, or ``None`` while ``rules.trailing_enabled`` is ``False`` or
+    the trail is frozen (:func:`tbot.risk.exits.trail_distance` had nothing
+    safe to size it from). Published so a caller -- and a test -- can see
+    exactly what the ladder fed the live predicate, rather than re-deriving it
+    from the position's private state.
+    """
+
 
 @dataclass(slots=True)
 class ExitLadder:
@@ -531,9 +545,27 @@ class ExitLadder:
     pending: tuple[str, str] | None = None
     closed: bool = False
 
+    # ---- trail state (DESIGN-exits-v2.md section 2), live only while
+    # ``rules.trailing_enabled`` -- see the note in ``observe`` below.
+    _hwm: float | None = field(default=None, repr=False, compare=False)
+    _last_stop: float | None = field(default=None, repr=False, compare=False)
+    _prev_reading: tuple[dt.datetime, float, float | None] | None = field(
+        default=None, repr=False, compare=False)
+    """``(ts, sellable, quote_age_s)`` of the last reading fed to
+    :func:`tbot.risk.exits.update_high_water_mark`, so a one-cycle bid flash
+    cannot raise the mark on its own (design section 2.3)."""
+
     def observe(self, now: dt.datetime, quote: object, *,
                 trend: float | None = None,
-                theta: float | None = None) -> LadderStep:
+                theta: float | None = None,
+                abs_delta: float | None = None,
+                spot: float | None = None,
+                sigma_1m: float | None = None,
+                sigma_1m_sample_count: int = 0,
+                spread: float | None = None,
+                one_sided: bool | None = None,
+                quote_age_s: float | None = None,
+                trend_verdict: TrendVerdict | None = None) -> LadderStep:
         """Advance the ladder by one recorded observation.
 
         ``theta`` is whatever the observation itself publishes, or ``None``
@@ -541,6 +573,34 @@ class ExitLadder:
         measured worst case through ``ExitRules.assumed_daily_decay``. It is
         never defaulted to zero: a zero theta is a position that decays for
         free, which is the optimistic direction.
+
+        The remaining keyword-only arguments feed the trail (design section 2)
+        and are read only while ``rules.trailing_enabled`` is ``True`` --
+        Requirement Zero: with the switch off this method computes and does
+        exactly what it did before this parameter existed (proven by the
+        "off by default" half of
+        ``test_the_lab_and_the_desk_trail_on_different_predicates``, which
+        checks that neither predicate is even called).
+
+        **This is the one copy.** The high-water mark, the trail distance and
+        the desired stop are computed by calling
+        :func:`tbot.risk.exits.update_high_water_mark`,
+        :func:`tbot.risk.exits.trail_distance` and
+        :func:`tbot.risk.exits.desired_stop` directly -- never
+        re-implemented here -- so a caller comparing "what the lab did" against
+        "what the desk (once G-C exists) would have done" is comparing the same
+        function calls rather than two copies that can drift apart. See
+        ``test_the_lab_and_the_desk_trail_on_different_predicates``.
+
+        Every trail input above follows CLAUDE.md's "unknown is not zero":
+        ``abs_delta`` is taken as given (never coerced from ``None`` to 0),
+        ``one_sided`` of ``None`` freezes the trail exactly as ``True`` does
+        (:func:`tbot.risk.exits.trail_distance`'s own contract), and
+        ``quote_age_s`` of ``None`` is read as unmeasurably old, never as
+        fresh. A caller that does not know one of these must pass ``None``
+        (or leave the default) rather than guess -- guessing fresh is exactly
+        how a stale quote ratchets the stop. See
+        ``test_the_replay_ratcheted_on_a_quote_the_live_bot_would_have_called_stale``.
         """
         if self.closed:
             raise RuntimeError(
@@ -568,26 +628,77 @@ class ExitLadder:
             # off the bar it filled on.
             return LadderStep(filled=False, reason=None, detail=None,
                               managed=False, decided=False, unfilled=unfilled)
+        sellable = sellable_mark(mark, quote)
+        trail_stop: float | None = None
+        if self.rules.trailing_enabled and sellable is not None \
+                and math.isfinite(sellable) and sellable > 0:
+            # The mark can move the high-water mark; a stale or one-sided
+            # reading can still freeze the *sizing* below without losing the
+            # mark update, matching design section 2.5 ("freeze, never
+            # loosen" governs the distance, not the fact of a new high).
+            prior_hwm = self._hwm if self._hwm is not None else self.entry_price
+            prev = self._prev_reading
+            self._hwm = update_high_water_mark(
+                prior_hwm=prior_hwm,
+                entry_price=self.entry_price,
+                previous=None if prev is None else (prev[0], prev[1]),
+                current=(now, sellable),
+                previous_quote_age_s=None if prev is None else prev[2],
+                current_quote_age_s=quote_age_s,
+                rules=self.rules,
+            )
+            self._prev_reading = (now, sellable, quote_age_s)
+            distance = trail_distance(
+                abs_delta=None if abs_delta is None else abs(abs_delta),
+                spot=spot,
+                sigma_1m=sigma_1m,
+                sigma_1m_sample_count=sigma_1m_sample_count,
+                spread=spread,
+                mid=mark,
+                hwm=self._hwm,
+                quote_age_s=quote_age_s,
+                one_sided=one_sided,
+                rules=self.rules,
+            )
+            base_stop = self.entry_price * (1.0 - self.rules.stop_fraction)
+            desired = desired_stop(
+                hwm=self._hwm,
+                entry_price=self.entry_price,
+                base_stop=base_stop,
+                last_confirmed_stop=self._last_stop,
+                distance=distance,
+            )
+            if desired is not None:
+                # `desired_stop` already floors at `last_confirmed_stop`, so
+                # this can only ever hold or raise `_last_stop` -- ratchet
+                # only up (design section 2.3), enforced by the function this
+                # calls rather than re-checked here.
+                self._last_stop = desired
+            trail_stop = self._last_stop
         decision = should_exit(
             now=now,
             entry_price=self.entry_price,
             mark=mark,
-            sellable=sellable_mark(mark, quote),
+            sellable=sellable,
             opened_at=self.opened_at,
             expiry=self.expiry,
             theta=theta,
             occ_symbol=self.occ_symbol,
             trend=trend,
+            trail_stop=trail_stop,
+            trend_verdict=trend_verdict,
             rules=self.rules,
         )
         if decision.should_close:
             self.pending = (str(decision.reason), decision.detail)
             return LadderStep(filled=False, reason=str(decision.reason),
                               detail=decision.detail, managed=True,
-                              decided=True, unfilled=unfilled)
+                              decided=True, unfilled=unfilled,
+                              trail_stop=trail_stop)
         return LadderStep(filled=False, reason=str(decision.reason),
                           detail=decision.detail, managed=True,
-                          decided=False, unfilled=unfilled)
+                          decided=False, unfilled=unfilled,
+                          trail_stop=trail_stop)
 
 
 # ------------------------------------------- what a recorded minute can supply

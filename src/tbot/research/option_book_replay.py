@@ -226,6 +226,7 @@ import bisect
 import dataclasses
 import datetime as dt
 import logging
+import math
 import sqlite3
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -248,7 +249,7 @@ from tbot.research.intraday_exit_replay import (
     summarise,
 )
 from tbot.research.metrics import MIN_SAMPLE
-from tbot.risk.exits import ExitRules, SpotTrail
+from tbot.risk.exits import ExitRules, SpotTrail, donchian_trend_verdict
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tbot.storage.roundtrips import (
     RECORDED,
@@ -281,14 +282,39 @@ __all__ = [
     "alignment_check",
     "book_dates_on_disk",
     "build_study",
+    "dominant_session_source",
     "iter_book_snapshots",
     "load_ledger_round_trips",
+    "minute_closes_from_spot",
     "observations_for",
     "paired_difference",
     "replay_recorded_exits",
     "replay_round_trip",
+    "single_source_snapshots",
     "store_census",
 ]
+
+PIPELINE_CHECK_NOTICE = (
+    "PIPELINE CHECK, NOT A FINDING: this run's fill model is the OPTIMISTIC "
+    "one (the whole lot fills at the printed bid, uncapped by displayed "
+    "size -- see fill_assumption()) and every decision is priced with "
+    "roughly a 900s information advantage over what the live bot actually "
+    "saw (see freshness_handicap()). Reaching the sample floor of 30 "
+    "removes neither bias. This output proves the pipeline runs correctly "
+    "end to end -- the live exit function, the live fee schedule, driven "
+    "over the account's own recorded fills -- and it is never a measurement "
+    "of the ladder's edge. docs/audit/BEFORE-AFTER-REPLAY.md independent "
+    "review #2 is the review that found this label missing; see "
+    "test_the_optimistic_replay_was_read_as_a_finding."
+)
+"""Printed first, every run, by :meth:`RecordedExitStudy.header` -- both the
+``--brief`` and the full ``describe()`` paths call ``header()`` before
+anything else, so this notice reaches a reader whether or not the run
+happens to clear the sample floor. It does not live only on the INSUFFICIENT
+branch: a run that clears n=30 is exactly as biased by an uncapped bid fill
+and a 900s lookahead as one that does not, and CLAUDE.md section 8 requires
+saying so plainly rather than letting a large-enough n read as a finding.
+"""
 
 IDENTITY = "bot_ledger"
 """The identity tier every row here carries.
@@ -774,6 +800,124 @@ def observations_for(snapshots: Iterable[BookSnapshot], occ_symbol: str,
                    out_of_order=out_of_order)
 
 
+def dominant_session_source(snapshots: Iterable[BookSnapshot]) -> str | None:
+    """Which source won most of these snapshots' cycles, or ``None`` if empty.
+
+    DESIGN-exits-v2.md section 5: "Use whichever source won most of the
+    session's cycles in chain_summary; the rows of the other source are
+    dropped, never merged (CLAUDE.md section 2)." :func:`iter_book_snapshots`
+    already refuses to mix sources *inside* one snapshot; this is that rule's
+    session-level twin. A session's own *cycles* still alternate providers
+    (the router picks a winner each cycle, see :data:`MIXED_SOURCES`), so an
+    arms replay that reads every snapshot in a session regardless of source is
+    blending two feeds across one session -- the mistake
+    ``test_the_replay_blended_two_chain_sources_in_one_session`` pins.
+
+    Ties are broken by source name, so the choice is a deterministic function
+    of the day's rows rather than of the order this generator happened to
+    yield them in.
+    """
+    counts: dict[str, int] = {}
+    for snap in snapshots:
+        counts[snap.source] = counts.get(snap.source, 0) + 1
+    if not counts:
+        return None
+    top = max(counts.values())
+    return min(s for s, c in counts.items() if c == top)
+
+
+def single_source_snapshots(
+        snapshots: Iterable[BookSnapshot],
+        ) -> tuple[str | None, list[BookSnapshot]]:
+    """One session's snapshots, filtered to the single source that won it.
+
+    Returns ``(None, [])`` when ``snapshots`` is empty -- a session with no
+    recording is a gap, not a source to pick (design section 5: "09-23 has no
+    partition; record it as a gap"). Never drops silently: the caller reports
+    the winning source and the count of rows the other source(s) contributed
+    (``len(all) - len(kept)``), because a session where the loser was 40% of
+    the cycles is a different kind of evidence than one where it was 1%.
+    """
+    all_snaps = list(snapshots)
+    source = dominant_session_source(all_snaps)
+    if source is None:
+        return None, []
+    return source, [s for s in all_snaps if s.source == source]
+
+
+def minute_closes_from_spot(
+        readings: Sequence[tuple[dt.datetime, float | None]], *,
+        max_gap_s: float = 90.0,
+        ) -> list[tuple[dt.datetime, float]]:
+    """1-minute closes built from a recorded underlying spot tape.
+
+    DESIGN-exits-v2.md section 5: "A minute with no reading within 90s is a
+    missing bar, never filled forward." ``readings`` is any timestamped spot
+    series -- this replay's own recorded book carries ``BookQuote.spot`` on
+    every row -- in whatever order it arrived; entries with a ``None`` price
+    are dropped (unknown is not zero, CLAUDE.md section 2: a missing spot is
+    not a spot of zero).
+
+    Returns one ``(minute_start, close)`` pair for each minute that has a
+    reading within ``max_gap_s`` seconds of that minute's own close
+    (``minute_start + 60s``), taking the reading nearest the close. A minute
+    with nothing that close is **absent from the result** -- there is no
+    entry for it at all, carried-forward or otherwise. A caller feeding this
+    into :func:`tbot.risk.exits.donchian_trend_verdict` therefore sees a
+    shorter bar series across a gap, never a flat run of repeated closes,
+    which is what "filled forward" would look like and exactly what a flat
+    trend reading as "no signal" instead of "no data" would hide. See
+    ``test_the_replay_filled_a_missing_minute_forward``.
+    """
+    by_minute: dict[dt.datetime, list[tuple[dt.datetime, float]]] = {}
+    for ts, price in readings:
+        if price is None or not math.isfinite(price):
+            continue
+        minute = ts.replace(second=0, microsecond=0)
+        by_minute.setdefault(minute, []).append((ts, price))
+    out: list[tuple[dt.datetime, float]] = []
+    for minute in sorted(by_minute):
+        boundary = minute + dt.timedelta(seconds=60)
+        nearest_ts, nearest_px = min(
+            by_minute[minute], key=lambda r: abs((r[0] - boundary)
+                                                  .total_seconds()))
+        if abs((nearest_ts - boundary).total_seconds()) > max_gap_s:
+            continue
+        out.append((minute, nearest_px))
+    return out
+
+
+def _rolling_sigma_1m(closes: Sequence[tuple[dt.datetime, float]],
+                      at: dt.datetime, *, window: int = 30,
+                      ) -> tuple[float | None, int]:
+    """The sample stdev of 1-minute log returns, using only bars at or before
+    ``at`` -- point-in-time, never the whole session (CLAUDE.md section 5: "a
+    backtest may only read what had already resolved").
+
+    Mirrors :func:`tbot.risk.exits.realised_vol`'s de-annualised, per-minute
+    convention (design section 2.2: ``sigma_1m``), computed here rather than
+    called there because that function reads a live ``BarSeries``, not a
+    replay's own precomputed close list -- the caller passes ``window`` as
+    :attr:`ExitRules.trail_min_sample` so a run under the sample floor
+    reports the same floor :func:`tbot.risk.exits.trail_distance` itself
+    enforces, on the same clock.
+
+    Returns ``(None, n)`` when fewer than two returns are available to take a
+    stdev of at all -- unknown is not zero, and a single return has no spread
+    to measure.
+    """
+    usable = [px for ts, px in closes if ts <= at]
+    tail = usable[-(window + 1):] if window > 0 else usable
+    returns = [math.log(tail[i] / tail[i - 1]) for i in range(1, len(tail))
+              if tail[i - 1] > 0 and tail[i] > 0]
+    n = len(returns)
+    if n < 2:
+        return None, n
+    mean = sum(returns) / n
+    variance = sum((x - mean) ** 2 for x in returns) / (n - 1)
+    return math.sqrt(variance), n
+
+
 # --------------------------------------------------------------- the ledger
 def load_ledger_round_trips(sqlite_path: str | Path | None = None,
                             ) -> tuple[list[RoundTrip], list[dict]]:
@@ -1077,6 +1221,8 @@ def replay_round_trip(trip: RoundTrip,
                       *,
                       rules: ExitRules | None = None,
                       degraded_gap_s: float = 180.0,
+                      underlying_closes: Sequence[tuple[dt.datetime, float]]
+                      | None = None,
                       ) -> TripReplay:
     """Walk the live exit ladder forward from one real entry, over real quotes.
 
@@ -1089,6 +1235,17 @@ def replay_round_trip(trip: RoundTrip,
 
     **What the ladder is never handed:** the trip's exit. The two diagnostics
     about it are accumulated here, in this same pass, and passed to nothing.
+
+    ``underlying_closes`` -- G-R's arms replay (``scripts/replay_exits_v2.py``)
+    -- is the session's own 1-minute underlying closes, from
+    :func:`minute_closes_from_spot` (never filled forward). When given, it
+    feeds both the trail's volatility term (a rolling stdev of the last
+    :attr:`ExitRules.trail_min_sample` log returns, recomputed as of each
+    observation's own clock -- never the whole session's, which would leak
+    the future into an early decision) and, while ``rules.trend_mode`` is not
+    ``"off"``, :func:`tbot.risk.exits.donchian_trend_verdict`. ``None`` (the
+    default) leaves both unset, exactly reproducing this function's
+    pre-existing behaviour -- Requirement Zero.
     """
     r = rules or ExitRules()
     placed = observations_for(snapshots, trip.occ_symbol)
@@ -1190,8 +1347,23 @@ def replay_round_trip(trip: RoundTrip,
             if i >= 0 and live_view[i][1] is not None:
                 staleness.append(abs(quote.bid - live_view[i][1]))
 
-        step = ladder.observe(at, quote, trend=trail.trend(at),
-                              theta=quote.theta)
+        trend_verdict = None
+        if underlying_closes is not None and r.trend_mode != "off":
+            trend_verdict = donchian_trend_verdict(
+                occ_symbol=trip.occ_symbol,
+                closes=[(ts, px) for ts, px in underlying_closes if ts <= at],
+                opened_at=trip.opened_at, n=r.trend_donchian_n, rules=r)
+        sigma_1m = sigma_n = None
+        if underlying_closes is not None and r.trailing_enabled:
+            sigma_1m, sigma_n = _rolling_sigma_1m(
+                underlying_closes, at, window=r.trail_min_sample)
+        step = ladder.observe(
+            at, quote, trend=trail.trend(at), theta=quote.theta,
+            abs_delta=None if quote.delta is None else abs(quote.delta),
+            spot=quote.spot, sigma_1m=sigma_1m,
+            sigma_1m_sample_count=sigma_n or 0, spread=quote.spread,
+            one_sided=not quote.two_sided,
+            quote_age_s=quote.quote_age_s, trend_verdict=trend_verdict)
         if step.filled:
             exit_at, exit_bid, exit_mid = at, quote.bid, quote.mid
             fill_bid_size = quote.bid_size
@@ -2061,6 +2233,8 @@ class RecordedExitStudy:
                    (t.observations_undateable, t.observations_out_of_order)
                    for t in self.trips}
         lines = [
+            PIPELINE_CHECK_NOTICE,
+            "",
             f"{len(self.trips)} ledger round trips; the recorded book covers "
             f"{len(cov)} of them and {len(unc)} are UNCOVERED and kept in the "
             f"denominator, never dropped",
