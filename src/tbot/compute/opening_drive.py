@@ -157,6 +157,26 @@ def _recorded_move(value: object) -> float | None:
         return None
     return parsed if math.isfinite(parsed) else None
 
+
+def _recorded_at(value: object) -> dt.datetime | None:
+    """A fire's timestamp as the log holds it, or ``None`` when it will not
+    read as a comparable instant.
+
+    Mirrors ``_recorded_move``. ``None`` for anything that is not a string, does
+    not parse, or parses naive: a stamp that cannot be shown to be aware cannot
+    be shown to be *later* than one that is, and ``record`` below treats "cannot
+    be shown to be later" as "does not win" -- the conservative reading in the
+    direction that matters here, which is never letting an unreadable row
+    silently move the clock forward on the strength of nothing.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
 __all__ = [
     "MIN_DTE",
     "OPENING_DRIVE_CONFIDENCE",
@@ -416,17 +436,41 @@ class OpeningDriveLog:
         process would be free to fire again. Closing it would require the write
         to precede the order, which trades a rare duplicate for a common
         silent no-trade.
+
+        **Never moves ``at``/``move`` backward.** ``app._note_opening_drive``
+        calls this from the identical hook for a submitted fill AND a
+        reconcile-discovered one, and a discovered fill's ``at`` is the order's
+        own decision time -- which can be well before a LATER, real entry that
+        already wrote today's row, when the discovered order is one this
+        process lost track of and only just found filled. Overwriting
+        unconditionally used to rewind the row to that earlier instant, and
+        ``blocked``'s TIME gate measures ``now - row["at"]``: a candidate 25
+        minutes after the real entry then read as 32 minutes after the
+        backdated one and cleared a 30-minute gate it should have failed
+        (live 2026-09-25, order ``44e02fd4...``). So: keep whichever fire is
+        chronologically latest by comparing the incoming ``at`` against the row
+        already on file, and count the call as a fire either way -- a fill
+        discovered late still happened, it just does not get to say it happened
+        more recently than it did.
         """
         key = self._key(day)
+        row = self.days.get(key)
+        prior = row if isinstance(row, dict) else None
+        prior_at = _recorded_at(prior.get("at")) if prior is not None else None
+        supersedes = (prior is None or prior_at is None
+                     or at.tzinfo is None or prior_at < at)
+        fields = ({
+            "occ_symbol": occ_symbol,
+            "direction": direction,
+            "move": move,
+            "at": at.astimezone(ET).isoformat(),
+        } if supersedes else prior)
         # Not idempotent on the date any more -- the date is no longer the
         # whole key, the count is. `record` is called once per *submission*
         # that filled, and on paper a session may hold several; the caller's
         # `blocked(day, limit=...)` is what stops the count running away.
         self.days[key] = {
-            "occ_symbol": occ_symbol,
-            "direction": direction,
-            "move": move,
-            "at": at.astimezone(ET).isoformat(),
+            **fields,
             # Membership, not truthiness: a hand-edited null row is a row, and
             # reading it as absent would reset a spent count to one.
             "fires": (self.fires_on(day) + 1) if key in self.days else 1,

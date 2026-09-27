@@ -3386,6 +3386,68 @@ def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
     )
 
 
+def _note_discovered_decision(conn, order, *, ladder, underlying: str) -> None:
+    """Give a reconcile-discovered ENTRY the ``decision`` row a live one gets.
+
+    ``_record_refusals`` writes one ``decision`` row per entry in
+    ``result.orders``, keyed on ``order.idempotency_key``. Venue discovery
+    books an entry's fill through the same two paths a submitted fill takes --
+    ``Portfolio.apply_fill`` and ``storage.trades.record_order`` -- but a
+    ``DiscoveredBooking`` never reaches ``result.orders`` (see
+    ``Application.discovered_entries``), so its decision row was simply never
+    written: fill_id 58 (order ``44e02fd4...``, a $0.87 BUY) carried a full
+    decision-shaped meta payload on its ``order_events`` row and zero rows in
+    ``decision``. This is the other half of that write, from the identical
+    ``_on_order`` hook ``record_order`` already uses.
+
+    **Idempotent on ``order.idempotency_key``.** ``Engine._fill_key_base``
+    resolves it either to this process's own earlier attempt at the same
+    decision -- the natural key a live entry would have used, had it reached
+    ``result.orders`` -- or, for a fill nobody here has any record of, to a
+    stable ``venue-fill|{venue}|{order_id}`` key. Either way the same booking
+    reported again by a later reconcile writes the identical row twice, which
+    ``record_decision``'s ``ON CONFLICT(decision_id) DO NOTHING`` collapses to
+    one, and a genuinely live entry that later happens to share the key
+    collides with it too rather than doubling the row.
+
+    **Only a newly booked BUY leg counts as an entry**, mirroring
+    ``_discovered_lessons``'s own filter: a discovered SELL is an exit, and an
+    exit never gets a ``decision`` row today either (``_record_refusals``
+    writes one only for ``result.orders``, which holds entries alone), so this
+    does not start giving exits a row nothing else has. ``fill_keys`` marks
+    which legs THIS booking actually applied -- a leg already booked by an
+    earlier reconcile of the same order is not booked again here and must not
+    be recorded again either.
+
+    Never raises: called from the identical ledger-write path ``record_order``
+    is, which must not cost the cycle over a bookkeeping row.
+    """
+    if conn is None:
+        return
+    try:
+        keys = tuple(getattr(order, "fill_keys", ()) or ())
+        new_buys = [f for i, f in enumerate(order.fills or ())
+                   if i < len(keys) and keys[i] and f.quantity > 0]
+        if not new_buys:
+            return
+        meta = getattr(order.intent, "meta", None) or {}
+        record_decision(
+            conn, decision_id=order.idempotency_key,
+            as_of=max(f.filled_at for f in new_buys),
+            action="buy", capability_level=str(ladder.level).split("_")[0],
+            occ_symbol=new_buys[0].occ_symbol,
+            qty=sum(int(abs(f.quantity)) for f in new_buys),
+            limit_price=order.intent.limit_price,
+            confidence=float(meta.get("confidence", 0.0)),
+            rationale=(str(meta.get("headline", ""))[:400]
+                      or "reconcile-discovered fill; no local decision "
+                         "record at submission time"),
+            underlying=underlying)
+    except Exception:
+        log.exception("discovered fill's decision row not recorded; "
+                      "the fill is still booked and the ledger unaffected")
+
+
 def _refusal_code(err: str) -> str:
     """Which kind of refusal this is, so the panel can tell them apart.
 
@@ -5503,6 +5565,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         _note_desk_fire(desk_fires, order)
         if isinstance(order, DiscoveredBooking):
             discovered_entries.append(order)
+            # `engine` is assigned below, after this closure is defined --
+            # safe because `_on_order` only runs from a tick, long after
+            # `Engine(...)` has returned and this name is bound. See
+            # `_record_refusals`, whose own `decision` write for a submitted
+            # entry reads the identical `result.level`.
+            _note_discovered_decision(conn, order, ladder=engine.ladder,
+                                      underlying=config["symbol"])
         if not record_order(conn, order, underlying=config["symbol"]):
             # The book has applied this order's fills and the ledger has not,
             # so a restart replays a book without them. `record_order` only
