@@ -234,6 +234,34 @@ class SourceHealth:
     RATE_WINDOW_S = 3600.0
     """The hour the error-rate window covers."""
 
+    RECENT_INDEPENDENT_FLOOR = 20
+    """Samples the window needs to DEGRADE a source on its own, in the last hour.
+
+    Far above the 5-sample floor :meth:`status` uses to CLEAR a bad lifetime
+    ratio. Five clean polls are enough to trust when there is nothing left to
+    explain away (``test_five_clean_recent_attempts_do_clear_the_lifetime_rate``),
+    but five samples saying a source with a long clean history has just gone
+    bad could just as easily be noise, and
+    ``test_the_window_never_degrades_what_the_lifetime_rate_passes`` pins that
+    a handful of recent samples must never make a clean lifetime verdict
+    worse. Twenty is small enough that any source polled faster than about
+    once every three minutes still reaches it inside the hour, and large
+    enough that a sustained failure, not a blip, is the only plausible reason
+    to reach it.
+    """
+
+    FUTURE_CONTENT_GRACE_S = 1_800.0
+    """How far a content timestamp may lead ``now`` before it is not clock skew.
+
+    Comfortably above the news layer's own grace before it will let a
+    timestamp through at all (``sources._NEWS_FUTURE_GRACE_S`` /
+    ``_HALT_FUTURE_GRACE_S``, both 120s) and above the few minutes a fixed
+    test clock can legitimately trail a fixture's own "freshest" item by, and
+    just as comfortably below the hours- to years-scale a genuinely wrong
+    stamp reaches (a mislabelled time zone, a four-digit year typo). See
+    :meth:`record_success`.
+    """
+
     def _note_attempt(self, now: dt.datetime, *, error: bool) -> None:
         self._recent.append((now, error))
         if error:
@@ -274,7 +302,29 @@ class SourceHealth:
         elif usable is False:
             self.consecutive_unusable += 1
         if content_ts is not None:
-            self.last_content_ts = content_ts
+            try:
+                # A source's own clock can run a little ahead of ours -- the
+                # news layer already grants that much before it will even let
+                # a timestamp through (`FUTURE_CONTENT_GRACE_S`). Anything
+                # further ahead is not clock skew, it is a wrong stamp
+                # (ops-time-config#3, measured: a publisher stamping local
+                # time as +0000 arrived four hours ahead of `now`), and
+                # letting it stand would freeze this source's measured age
+                # near zero for however long real time takes to catch up to
+                # it -- a dead feed reading fresh for the whole gap. Clamped
+                # to the grace boundary, not to `now` itself, so the small,
+                # legitimate skew callers already accept is not re-refused
+                # here a second time.
+                horizon = now + dt.timedelta(seconds=self.FUTURE_CONTENT_GRACE_S)
+                self.last_content_ts = min(content_ts, horizon)
+            except TypeError:
+                # A naive stamp against an aware clock -- the same comparison
+                # `staleness_s` would raise on later. No writer reaches this
+                # today (`sources.py` coerces every parsed timestamp to UTC
+                # before it gets here), so it stays a separate, tracked gap
+                # rather than being folded into this fix: store what was
+                # given, exactly as before this change.
+                self.last_content_ts = content_ts
 
     def record_failure(self, now: dt.datetime, detail: str = "") -> None:
         self.last_failure = now
@@ -288,7 +338,13 @@ class SourceHealth:
         """Wall-clock seconds since the newest content this source published."""
         if self.last_content_ts is None:
             return None
-        return (now - self.last_content_ts).total_seconds()
+        # Never negative. `record_success` already clamps a wrongly future
+        # stamp to its grace boundary, but this is the read side's own
+        # backstop for anything that reaches `last_content_ts` some other way
+        # -- direct construction, a future value the record-time clamp does
+        # not see -- so a bad stamp reads as "just published", not as a
+        # negative age nothing downstream is built to expect.
+        return max(0.0, (now - self.last_content_ts).total_seconds())
 
     # ------------------------------------------------------- session-aware age
     def cadence_is_intrasession(self, now: dt.datetime) -> bool:
@@ -442,6 +498,7 @@ class SourceHealth:
             if self.consecutive_unusable >= self.unusable_limit:
                 return Status.DEGRADED
 
+        recent = len(self._recent)
         if self.attempts_1h >= 5 and (self.errors_1h / self.attempts_1h) > error_rate_limit:
             # The last hour may CLEAR this verdict and can never add one, so no
             # source reads worse than it did on the lifetime rate alone. That
@@ -451,11 +508,33 @@ class SourceHealth:
             # ladder at L3_REDUCED. With fewer than five attempts in the hour
             # -- a 900-second feed makes four -- the hour is not evidence and
             # the lifetime verdict stands.
-            recent = len(self._recent)
             recent_clean = (recent >= 5
                             and self._recent_errors / recent <= error_rate_limit)
             if not recent_clean:
                 return Status.DEGRADED
+        elif (recent >= self.RECENT_INDEPENDENT_FLOOR
+              and self._recent_errors / recent > error_rate_limit):
+            # `attempts_1h`/`errors_1h` are LIFETIME totals (`storage/health_log.py`
+            # states it, and a test pins it), so the branch above never even
+            # looks at the window once a long clean history has diluted the
+            # lifetime ratio under the limit for good: 1,000 clean polls
+            # followed by 40 failing every other cycle is a lifetime rate under
+            # 2% forever, although roughly half of the last hour just failed
+            # (ops-time-config#2). "The '20% per hour' rule is not what is
+            # measured" is the finding's own words for exactly this gap.
+            #
+            # This is a SEPARATE path, not a loosening of the branch above --
+            # that one keeps meaning exactly what
+            # `test_the_window_never_degrades_what_the_lifetime_rate_passes`
+            # pins: a clean lifetime history is never worsened by a handful of
+            # recent samples. `RECENT_INDEPENDENT_FLOOR` is deliberately far
+            # above the 5-sample floor used to CLEAR a verdict above -- five
+            # clean samples are enough to trust because there is nothing left
+            # to explain away, but five samples saying a source with hundreds
+            # of good polls has gone bad could just as easily be noise, so
+            # this path only fires once the window itself holds enough
+            # observations that noise stops being a plausible explanation.
+            return Status.DEGRADED
         if self.consecutive_failures > 0:
             return Status.DEGRADED
         return Status.HEALTHY
