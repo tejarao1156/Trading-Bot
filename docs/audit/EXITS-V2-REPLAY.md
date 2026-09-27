@@ -4,11 +4,11 @@ Pre-registered plan: `docs/audit/EXITS-V2-REPLAY-PLAN.json` (written before this
 
 ## Sessions
 
-* 2026-09-16 (also): source `nasdaq_chain` won this session, 31 snapshot(s) from the other source dropped, never merged; 497 usable 1-minute underlying close(s); 0 ledger trip(s)
-* 2026-09-17 (also): source `nasdaq_chain` won this session, 150 snapshot(s) from the other source dropped, never merged; 991 usable 1-minute underlying close(s); 3 ledger trip(s)
-* 2026-09-18 (also): source `nasdaq_chain` won this session, 150 snapshot(s) from the other source dropped, never merged; 1083 usable 1-minute underlying close(s); 8 ledger trip(s)
-* 2026-09-21 (main): source `cboe_delayed` won this session, 0 snapshot(s) from the other source dropped, never merged; 327 usable 1-minute underlying close(s); 6 ledger trip(s)
-* 2026-09-22 (main): source `cboe_delayed` won this session, 0 snapshot(s) from the other source dropped, never merged; 326 usable 1-minute underlying close(s); 4 ledger trip(s)
+* 2026-09-16 (also): source `nasdaq_chain` won this session, 31 snapshot(s) from the other source dropped, never merged; 497 usable 1-minute underlying close(s), placed on each quote's own effective_at (ingest_ts - data_age_s), 0 spot reading(s) undateable and dropped rather than placed on the capture clock; 0 ledger trip(s)
+* 2026-09-17 (also): source `nasdaq_chain` won this session, 150 snapshot(s) from the other source dropped, never merged; 991 usable 1-minute underlying close(s), placed on each quote's own effective_at (ingest_ts - data_age_s), 0 spot reading(s) undateable and dropped rather than placed on the capture clock; 3 ledger trip(s)
+* 2026-09-18 (also): source `nasdaq_chain` won this session, 150 snapshot(s) from the other source dropped, never merged; 1083 usable 1-minute underlying close(s), placed on each quote's own effective_at (ingest_ts - data_age_s), 0 spot reading(s) undateable and dropped rather than placed on the capture clock; 8 ledger trip(s)
+* 2026-09-21 (main): source `cboe_delayed` won this session, 0 snapshot(s) from the other source dropped, never merged; 327 usable 1-minute underlying close(s), placed on each quote's own effective_at (ingest_ts - data_age_s), 0 spot reading(s) undateable and dropped rather than placed on the capture clock; 6 ledger trip(s)
+* 2026-09-22 (main): source `cboe_delayed` won this session, 0 snapshot(s) from the other source dropped, never merged; 326 usable 1-minute underlying close(s), placed on each quote's own effective_at (ingest_ts - data_age_s), 0 spot reading(s) undateable and dropped rather than placed on the capture clock; 4 ledger trip(s)
 * 2026-09-23 (EXCLUDED): no recorded book partition exists for this date (a gap, not a zero)
 * 2026-09-24 (EXCLUDED): cboe_delayed frozen since about 03:40 UTC -- a degraded feed, excluded per CLAUDE.md section 5 ('periods when the system was degraded are excluded')
 
@@ -25,15 +25,15 @@ Pre-registered plan: `docs/audit/EXITS-V2-REPLAY-PLAN.json` (written before this
 Every number below is a *pipeline check against the sample floor*, never a finding while n is below it -- CLAUDE.md section 5. This build may only REJECT a default; it never tunes one.
 
 * B0 (today's live ladder): n=21, mean $+5.78, median $-8.12, session-clustered SE $15.62, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30)
-* B0r (pre-v2 0.5*max(entry,mark) ratchet): n=7, mean $-21.55, median $-30.12, session-clustered SE $8.63, p05 $-53.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=7 against a floor of 30)
+* B0r (pre-v2 0.5*max(entry,mark) ratchet): n=21, mean $+6.07, median $-8.12, session-clustered SE $15.73, p05 $-38.12, p01 $-49.12, worst $-49.12 -- INSUFFICIENT (n=21 against a floor of 30)
 * V1(k=1.5): n=21, mean $+5.78, median $-8.12, session-clustered SE $15.62, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30) [trail FROZEN for every observation this run -- quote_age_s is null on this disk, design section 2.5; not a bug]
 * V1(k=2.0, default): n=21, mean $+5.78, median $-8.12, session-clustered SE $15.62, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30) [trail FROZEN for every observation this run -- quote_age_s is null on this disk, design section 2.5; not a bug]
 * V1(k=2.5): n=21, mean $+5.78, median $-8.12, session-clustered SE $15.62, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30) [trail FROZEN for every observation this run -- quote_age_s is null on this disk, design section 2.5; not a bug]
 * V1(k=3.0): n=21, mean $+5.78, median $-8.12, session-clustered SE $15.62, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30) [trail FROZEN for every observation this run -- quote_age_s is null on this disk, design section 2.5; not a bug]
 * V1(k=2.0) without TARGET: n=21, mean $-10.22, median $-18.12, session-clustered SE $5.75, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30) [trail FROZEN for every observation this run -- quote_age_s is null on this disk, design section 2.5; not a bug]
-* TR-DON(5) profit-only: n=21, mean $-5.83, median $-0.12, session-clustered SE $7.81, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30)
-* TR-DON(10) profit-only, default: n=21, mean $-2.50, median $-8.12, session-clustered SE $10.96, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30)
-* TR-DON(15) profit-only: n=21, mean $+6.55, median $-8.12, session-clustered SE $15.53, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30)
+* TR-DON(5) profit-only: n=21, mean $+5.78, median $-8.12, session-clustered SE $15.62, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30)
+* TR-DON(10) profit-only, default: n=21, mean $+5.78, median $-8.12, session-clustered SE $15.62, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30)
+* TR-DON(15) profit-only: n=21, mean $+5.78, median $-8.12, session-clustered SE $15.62, p05 $-38.12, p01 $-53.12, worst $-53.12 -- INSUFFICIENT (n=21 against a floor of 30)
 
 ## Verdict
 
