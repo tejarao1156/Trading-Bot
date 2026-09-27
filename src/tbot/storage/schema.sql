@@ -182,10 +182,14 @@ CREATE INDEX IF NOT EXISTS ix_news_hash ON news_item(title_hash);
 -- only when the new confidence is higher, so the row keeps the value a trigger
 -- would have fired on, with the R/C/D that produced it.
 --
--- `first_seen` is not in that update because it cannot change: `cluster_id` is
--- `{title_hash}-{epoch}` of the earliest item, and `cluster_items` seeds a
--- cluster from the earliest item it has, so a given cluster_id's first_seen is
--- invariant by construction.
+-- `first_seen` moves only EARLIER on a re-write, never later: `cluster_id` is
+-- stable across cycles once any member has been seen before (`news.py`'s
+-- `_resolve_cluster_id`), and a window sliding an old member out while a
+-- genuinely earlier item joins late is a real scenario that fix exists to
+-- keep the id stable FOR -- so first_seen for a given cluster_id CAN move
+-- earlier. It must never move later: a member merely ageing out of a batch
+-- is not evidence the story broke later than already recorded. See
+-- `news_store.py`'s `_CLUSTER_SQL` for the one-directional update.
 CREATE TABLE IF NOT EXISTS news_cluster (
     cluster_id   TEXT PRIMARY KEY,
     first_seen   TEXT NOT NULL,               -- UTC ISO; a cluster with none is not recorded

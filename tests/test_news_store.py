@@ -200,6 +200,113 @@ def test_a_clusters_recorded_confidence_is_its_peak_not_its_decayed_tail(conn):
     assert _rows(conn, "news_cluster") == 1
 
 
+def test_a_stable_cluster_id_does_not_freeze_first_seen_at_a_too_late_value(conn):
+    """REST3-7 review finding: once `cluster_id` is stable across cycles
+    (data-feeds#4), `news_cluster.first_seen` must be able to move earlier
+    too when a genuinely earlier item joins late -- gating the update on the
+    same "R/C/D peak rose" condition as the score columns froze it at
+    whatever the first-recorded cycle happened to see, forever, because ageing
+    an early member out and adding a later-discovered earlier one typically
+    LOWERS the raw product (D falls as age grows) even though the in-memory
+    `first_seen` is now more correct.
+
+    Reproduces the reviewer's own scenario through the real
+    `cluster_items` + `record_cycle` round trip, using the same three-headline
+    family `test_the_same_story_keeps_its_cluster_id_when_a_different_item_
+    seeds_it` (`tests/test_a_story_reseeded_or_restamped_each_cycle.py`) uses
+    to prove the id itself stays stable.
+    """
+    x = _item("cnbc:x", source="cnbc",
+              title="Tesla recalls 12,000 Model Y vehicles over suspension",
+              published_ts=T0)
+    y = _item("marketwatch:y", source="marketwatch",
+              title="Tesla is recalling 12,000 Model Y cars for suspension "
+                    "issue",
+              published_ts=T0 + dt.timedelta(minutes=25))
+    cycle_1 = cluster_items([x, y])
+    assert len(cycle_1) == 1, "the two headlines did not cluster"
+    news_store.record_cycle(conn, [x, y], cycle_1,
+                            now=T0 + dt.timedelta(minutes=25))
+    recorded_1 = conn.execute(
+        "SELECT first_seen FROM news_cluster").fetchone()["first_seen"]
+    assert recorded_1 == T0.isoformat(), (
+        "premise: the first cycle must actually record T0")
+
+    # Cycle 2: x ages out of the batch; y reappears unchanged; z is a
+    # genuinely earlier item joining for the first time. y is a member
+    # already known from cycle 1, so `cluster_id` stays the same (the fix
+    # this file's sibling test guards) -- and the in-memory first_seen
+    # correctly moves to z's earlier instant.
+    z = _item("electrek:z", source="electrek",
+              title="Tesla issues Model Y suspension recall covering 12,000 "
+                    "vehicles",
+              published_ts=T0 - dt.timedelta(minutes=10))
+    y_again = _item("marketwatch:y", source="marketwatch",
+                    title="Tesla is recalling 12,000 Model Y cars for "
+                          "suspension issue",
+                    published_ts=T0 + dt.timedelta(minutes=25))
+    cycle_2 = cluster_items([z, y_again])
+    assert len(cycle_2) == 1, "the two headlines did not cluster"
+    assert cycle_2[0].cluster_id == cycle_1[0].cluster_id, (
+        "premise: cycle 2 must resolve to the SAME cluster_id as cycle 1, or "
+        "this is not the scenario the fix keeps an id stable for")
+    assert cycle_2[0].first_seen == T0 - dt.timedelta(minutes=10), (
+        "premise: the in-memory cluster must already read the earlier "
+        "instant, or this test proves nothing about the DB write")
+
+    news_store.record_cycle(conn, [z, y_again], cycle_2,
+                            now=T0 + dt.timedelta(minutes=25))
+    recorded_2 = conn.execute(
+        "SELECT first_seen FROM news_cluster").fetchone()["first_seen"]
+    assert recorded_2 == (T0 - dt.timedelta(minutes=10)).isoformat(), (
+        f"news_cluster.first_seen stayed frozen at {recorded_2}, the first "
+        f"cycle's too-late value, instead of moving to the genuinely earlier "
+        f"instant a later-arriving member revealed")
+    assert _rows(conn, "news_cluster") == 1, "one stable cluster_id, one row"
+
+
+def test_first_seen_never_moves_later_when_an_early_member_ages_out(conn):
+    """The other direction of the same rule: an early member ageing out of a
+    later batch must never push the recorded first_seen forward, since that
+    is not evidence the story broke later than already known -- it is only
+    evidence that a slow-moving window stopped carrying the old item.
+    """
+    x = _item("cnbc:x", source="cnbc",
+              title="Tesla recalls 12,000 Model Y vehicles over suspension",
+              published_ts=T0)
+    y = _item("marketwatch:y", source="marketwatch",
+              title="Tesla is recalling 12,000 Model Y cars for suspension "
+                    "issue",
+              published_ts=T0 + dt.timedelta(minutes=25))
+    cycle_1 = cluster_items([x, y])
+    news_store.record_cycle(conn, [x, y], cycle_1,
+                            now=T0 + dt.timedelta(minutes=25))
+    recorded_1 = conn.execute(
+        "SELECT first_seen FROM news_cluster").fetchone()["first_seen"]
+    assert recorded_1 == T0.isoformat()
+
+    # Cycle 2: x has aged out; only y (a known member) is present, so the
+    # in-memory cluster's own first_seen -- computed from THIS batch alone --
+    # reads y's later instant. The DB must still keep the true, earlier T0.
+    y_again = _item("marketwatch:y", source="marketwatch",
+                    title="Tesla is recalling 12,000 Model Y cars for "
+                          "suspension issue",
+                    published_ts=T0 + dt.timedelta(minutes=25))
+    cycle_2 = cluster_items([y_again])
+    assert cycle_2[0].cluster_id == cycle_1[0].cluster_id
+    assert cycle_2[0].first_seen == T0 + dt.timedelta(minutes=25), (
+        "premise: this batch alone has no member older than y")
+
+    news_store.record_cycle(conn, [y_again], cycle_2,
+                            now=T0 + dt.timedelta(minutes=25))
+    recorded_2 = conn.execute(
+        "SELECT first_seen FROM news_cluster").fetchone()["first_seen"]
+    assert recorded_2 == T0.isoformat(), (
+        f"first_seen moved forward to {recorded_2} when x merely aged out of "
+        f"the batch, though the true earliest instant {T0.isoformat()} was "
+        f"already recorded")
+
+
 def test_a_stronger_later_score_does_replace_the_first_one(conn):
     """The peak rule is a maximum, not a freeze. A second outlet picking the
     story up raises corroboration, and that is exactly the moment worth

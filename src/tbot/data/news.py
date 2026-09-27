@@ -28,7 +28,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
@@ -914,6 +914,94 @@ class NewsCluster:
         return bool(self.sources) and self.sources <= SOCIAL_SOURCES
 
 
+# --------------------------------------------------- cross-cycle memory
+#
+# `tick` calls `cluster_items` fresh every cycle (`engine.py`), and every
+# cluster is rebuilt from nothing: nothing in this module remembered, across
+# that call, when a story was first seen. Two defects followed from that,
+# both found the same way -- reading the batch actually delivered, not an
+# idealised one -- and both fixed with the same process-lifetime memory,
+# reset on restart exactly like `_LEARNED_RELIABILITY` above.
+
+_FIRST_SEEN_BY_NEWS_ID: dict[str, dt.datetime] = {}
+"""The instant each news_id was first observed, protected against a re-stamp.
+
+A feed that bumps an article's own published_ts on a later crawl -- a CMS
+"last updated" stamp, a republish to the top of the feed -- used to reset
+that story's decay clock: `NewsCluster.first_seen` read straight off
+`published_ts`, so `D = 2 ** (-age / half_life)` scored the re-stamped
+version as however old the NEW stamp said, not how long the story had
+actually been public. See
+`test_a_restamped_item_does_not_reset_its_own_decay_clock`.
+
+Bounded by the same window `cluster_items` already uses to decide whether two
+items are the same story (`window_s`): a forward move inside it reads as that
+story's own clock being bumped, and is corrected back to the first instant
+this process saw it. A forward move past it is too large to be a same-story
+re-stamp -- treating it as one would be inventing data, which this system
+does not do -- so it is accepted as a new observation and becomes the new
+floor instead.
+"""
+
+_FIRST_SEEN_CAP = 20_000
+# A soft cap so a process that runs for weeks does not grow this without
+# bound. news_store.py's own measurement is ~12.6 genuinely new news_id
+# values a cycle at the live 60s cadence, so this comfortably covers several
+# days before the memory resets -- a degraded window, never a wrong answer.
+
+
+def _protected_first_seen(news_id: str, published_ts: dt.datetime, window_s: float) -> dt.datetime:
+    """This news_id's published_ts, clamped against a same-story re-stamp.
+
+    See `_FIRST_SEEN_BY_NEWS_ID`.
+    """
+    if len(_FIRST_SEEN_BY_NEWS_ID) > _FIRST_SEEN_CAP:
+        _FIRST_SEEN_BY_NEWS_ID.clear()
+    cached = _FIRST_SEEN_BY_NEWS_ID.get(news_id)
+    if cached is not None:
+        forward = (published_ts - cached).total_seconds()
+        if 0.0 < forward <= window_s:
+            return cached
+    _FIRST_SEEN_BY_NEWS_ID[news_id] = published_ts
+    return published_ts
+
+
+_CLUSTER_ID_BY_NEWS_ID: dict[str, str] = {}
+"""The cluster_id a news_id has already been placed under, across cycles.
+
+`cluster_items` used to mint `cluster_id` from whichever item happened to
+start a cluster in THAT batch alone (`f"{item.title_hash}-{int(...)}"`). A
+window sliding an old member out, or a genuinely earlier item arriving late,
+changed which item that was -- so the same real story got a fresh id every
+cycle it reseeded. `news_store.py` keys `news_cluster` on `cluster_id` with
+`ON CONFLICT`, so a fresh id is not a merge, it is a new row: the
+corroboration and score history the old one held is orphaned. See
+`test_the_same_story_keeps_its_cluster_id_when_a_different_item_seeds_it`.
+
+Once any member of a story carries a cluster_id, every future cluster
+containing that member reuses it, however the batch reseeded around it --
+protection that lasts exactly as long as at least one previously-seen member
+keeps reappearing, which `news_store.py` measures as the common case (12.6
+new news_id values a cycle against ~486 items polled).
+"""
+
+_CLUSTER_ID_CAP = 20_000
+
+
+def _resolve_cluster_id(cluster: NewsCluster) -> str:
+    """The stable id for this cluster: a previously-known member's, if any."""
+    if len(_CLUSTER_ID_BY_NEWS_ID) > _CLUSTER_ID_CAP:
+        _CLUSTER_ID_BY_NEWS_ID.clear()
+    known = sorted(
+        _CLUSTER_ID_BY_NEWS_ID[i.news_id]
+        for i in cluster.items if i.news_id in _CLUSTER_ID_BY_NEWS_ID
+    )
+    resolved = known[0] if known else cluster.cluster_id
+    for i in cluster.items:
+        _CLUSTER_ID_BY_NEWS_ID[i.news_id] = resolved
+    return resolved
+
+
 def cluster_items(
     items: list[NewsItem],
     *,
@@ -956,6 +1044,12 @@ def cluster_items(
     idf = build_idf(i.title for i in ordered)
     clusters: list[NewsCluster] = []
     for item in ordered:
+        # Clamp before anything else touches this item, so the window-gap
+        # check below, the cluster it joins or seeds, and the score this
+        # cluster is later given all see the same protected instant. See
+        # `_protected_first_seen`.
+        item = replace(item, published_ts=_protected_first_seen(
+            item.news_id, item.published_ts, window_s))
         best: NewsCluster | None = None
         best_score = similarity
         for c in clusters:
@@ -999,6 +1093,8 @@ def cluster_items(
                 cluster_id=f"{item.title_hash}-{int(item.published_ts.timestamp())}",
                 items=[item], event_class=_class_for(item),
             ))
+    for c in clusters:
+        c.cluster_id = _resolve_cluster_id(c)
     return clusters
 
 
