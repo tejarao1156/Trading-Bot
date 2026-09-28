@@ -1564,6 +1564,13 @@ class WebullBroker(Broker):
         self._account_api: Any = None
         self._balance: float | None = None
         self._balance_at: float | None = None
+        self._balance_checked_at: dt.datetime | None = None
+        """Wall clock, not :meth:`_monotonic`: when :attr:`_balance` was itself
+        last fetched, for :attr:`tbot.broker.base.VenueHealth.balance_at`.
+        ``_balance_at`` above is the refresh-gate clock and moves every
+        :data:`_BALANCE_REFRESH_S`; this one moves only on an actual fetch, so a
+        reading can say how old the figure is rather than how old the check was.
+        """
 
         self._orders: dict[str, PlacedOrder] = {}
         self._by_key: dict[str, str] = {}
@@ -1731,6 +1738,13 @@ class WebullBroker(Broker):
         venue answering ``list_order_open`` and not answering this is still a
         venue that is answering. The balance simply goes back to ``None``, which
         the panel renders as "not reported" rather than as $0.
+
+        ``float(raw)`` alone would accept the strings ``"nan"`` and ``"inf"``
+        without raising -- unlike :func:`_number`, this module's other numeric
+        reader, which requires ``math.isfinite``. A venue that ever sent one of
+        those words would have had it published as a dollar balance. The same
+        finiteness check applies here, so an unreadable venue number reads as
+        ``None``, never as an invented NaN or infinity.
         """
         now = self._monotonic()
         if (self._balance_at is not None
@@ -1741,10 +1755,18 @@ class WebullBroker(Broker):
             body = self._body(
                 self._accounts().get_account_balance(self._account_id))
             raw = (body or {}).get("total_cash_balance")
-            self._balance = None if raw is None else float(raw)
+            if raw is None:
+                value = None
+            else:
+                value = float(raw)
+                if not math.isfinite(value):
+                    raise ValueError(f"non-finite total_cash_balance {raw!r}")
+            self._balance = value
+            self._balance_checked_at = self.now() if value is not None else None
         except Exception as exc:
             # Unknown is not zero, and it is emphatically not the mandate.
             self._balance = None
+            self._balance_checked_at = None
             log.info("webull balance unavailable (%s); the panel will say so",
                      type(exc).__name__)
 
@@ -4090,6 +4112,12 @@ class WebullBroker(Broker):
         which the panel renders as "not reported" rather than as $0 -- the
         absent-bid-size mistake, against the one number that must never be
         confused with the mandate.
+
+        ``balance_at`` carries when that figure was itself last fetched, which
+        can lag ``checked_at`` (stamped fresh on every call) by up to
+        :data:`_BALANCE_REFRESH_S`. Without it a five-minute-old balance -- one
+        a fill since moved -- sat beside a timestamp that said "now", with no
+        way for a reader to tell the two apart.
         """
         started = self._monotonic()
         try:
@@ -4150,6 +4178,7 @@ class WebullBroker(Broker):
         reading = VenueHealth(connected=connected, detail=detail,
                               checked_at=self.now(),
                               balance=self._balance,
+                              balance_at=self._balance_checked_at,
                               account=self._account_id)
         self._last_health = reading
         if not connected:
