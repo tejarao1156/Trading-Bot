@@ -506,6 +506,37 @@ date a year away, and this keeps that case a few dozen calendar lookups
 instead of an unbounded one.
 """
 
+_LEAD_TIME_WARNING_SAID: set[tuple[str, str, str, str]] = set()
+"""Calendar days the CAL-1 lead-time warning has already been logged for.
+
+Process-global by design -- one bot, one log -- exactly like
+`tbot.data.news._FIRST_SEEN_BY_NEWS_ID` (see its docstring for the same
+pattern). Without this, `_schedule_coverage` re-logged the identical sentence
+on every call, and it is not called once per cycle: `earnings_coverage` is
+read from `r17_no_premium_across_earnings`, and `evaluate()` runs every rule
+for every candidate intent the engine proposes, every ~60-second cycle. That
+re-triggered the warning once per candidate per cycle for the length of the
+lead-time window -- this repository's own documented 'repeating wall of
+warnings' (`tbot/storage/trades.py`, on 56,669 warnings that went unread here
+for exactly this reason), just with a slower fuse.
+
+The key includes the ET calendar date of `now`, not just the event, so the
+warning still repeats once a day for as long as the window is open, rather
+than firing exactly once and going silent for the remaining lead time -- an
+operator checking the log on any given day of the window still finds today's
+line.
+
+`EarningsCoverage.lead_time_warning` is unaffected by this cache: it is
+computed and returned on every call regardless of whether the line is logged,
+so a caller that reads the field (there is none today; the log is the only
+reader) never sees a stale or suppressed value. Only the log line is deduped.
+
+Cleared between tests by `tests/conftest.py`'s
+`_reset_lead_time_warning_dedup`, for the same reason `_reset_learned_state`
+clears `_LEARNED_RELIABILITY`: a process-global that outlives a test makes
+the next test's assertion depend on test order.
+"""
+
 
 def _trading_days_until(now: dt.datetime, when: dt.datetime) -> int | None:
     """Trading days from ``now`` up to and including ``when``'s date.
@@ -569,7 +600,16 @@ def _schedule_coverage(now: dt.datetime, kind: str,
                         f"before the calendar goes blind if it is not "
                         f"confirmed or refreshed by then. Where that date "
                         f"came from: {event.source}. {refresh_hint}")
-                    log.warning("%s", warning)
+                    # Said once per ET calendar day, not once per candidate:
+                    # `evaluate()` runs this rule for every candidate the
+                    # engine proposes, every cycle, and without this key the
+                    # identical sentence went to the log that many times over.
+                    # See `_LEAD_TIME_WARNING_SAID`'s docstring.
+                    dedup_key = (kind, event.name, event.when.isoformat(),
+                                 now.astimezone(ET).date().isoformat())
+                    if dedup_key not in _LEAD_TIME_WARNING_SAID:
+                        _LEAD_TIME_WARNING_SAID.add(dedup_key)
+                        log.warning("%s", warning)
             return EarningsCoverage(event, lead_time_warning=warning)
         if not event.confirmed:
             # The provenance goes in the sentence rather than staying on the

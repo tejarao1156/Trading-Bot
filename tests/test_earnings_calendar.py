@@ -479,3 +479,56 @@ def test_the_lead_time_warning_never_fires_past_the_halt_itself():
     assert not coverage.covered
     assert coverage.lead_time_warning == ""
     assert coverage.gap
+
+
+def test_the_lead_time_warning_repeated_once_per_candidate_every_cycle(caplog):
+    """CAL-1's own warning must not become the wall of warnings this repo
+    already paid for once: 56,669 unread lines, ``tbot/storage/trades.py``.
+
+    ``earnings_coverage`` is read from ``r17_no_premium_across_earnings``, and
+    ``evaluate()`` runs every rule for every candidate intent the engine
+    proposes, every ~60-second cycle -- unlike the other ``log.warning`` sites
+    in ``engine.py``, which run once per cycle rather than once per candidate.
+    Before this test, calling it N times with one cycle's shared ``now`` (one
+    call per candidate that reaches R17) logged the identical sentence N
+    times; a session with even a modest number of candidates per cycle would
+    have produced dozens of duplicate lines per cycle for the length of the
+    lead-time window.
+    """
+    when_event = dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET)
+    schedule = [ScheduledEvent(
+        "Q3 2026 earnings", when_event, "earnings",
+        source="extrapolated from the quarterly cadence", confirmed=False)]
+    soon = dt.datetime(2026, 10, 14, 11, 0, tzinfo=ET)
+
+    # Twelve candidates sharing one cycle's `now`, exactly as `evaluate()`
+    # calls R17 -- and therefore `earnings_coverage` -- once per candidate
+    # with the engine's one `now` for that whole tick.
+    with caplog.at_level(logging.WARNING, logger="tbot.data.events"):
+        coverages = [earnings_coverage(soon, schedule=schedule) for _ in range(12)]
+
+    warnings = [r for r in caplog.records if "2026-10-21" in r.message]
+    assert len(warnings) == 1, (
+        f"expected exactly one log line for 12 candidates sharing one "
+        f"cycle's `now`, got {len(warnings)} -- this is the "
+        f"56,669-unread-warnings failure mode with a slower fuse")
+
+    # The log dedup must never reach the returned value: a caller reading
+    # `lead_time_warning` off the coverage -- there is none today besides the
+    # log, but nothing guarantees that stays true -- must see it on every
+    # call, never a stale or suppressed empty string.
+    assert all(c.lead_time_warning for c in coverages), (
+        "the log line may be deduped, but `lead_time_warning` itself must be "
+        "recomputed and returned on every call, never suppressed to match "
+        "the log")
+
+    # A new calendar day, still inside the window: the warning must fire
+    # again. This is a daily reminder for the length of the lead time, not a
+    # single line that fires once and goes dark for the rest of the window.
+    caplog.clear()
+    next_day = dt.datetime(2026, 10, 15, 11, 0, tzinfo=ET)
+    with caplog.at_level(logging.WARNING, logger="tbot.data.events"):
+        earnings_coverage(next_day, schedule=schedule)
+    assert any("2026-10-21" in r.message for r in caplog.records), (
+        "the dedup is per calendar day, not forever -- a new day inside the "
+        "lead-time window must still log")
