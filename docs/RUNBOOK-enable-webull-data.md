@@ -119,8 +119,9 @@ whether a REAL reader gets built:
   `webull_chain_builder` stays `None`. Every cycle, `_webull_chain` returns
   `None` (never `SourceNotDue`), so `get_chain` records a real FAILURE with
   the detail `"not armed: TBOT_WEBULL_CHAIN unset or the data reader could
-  not be built"`. Three such cycles make the source DEAD and pin the ladder
-  at **L2_DEFENSIVE** -- not "all observed sources healthy". This is
+  not be built"`. With no prior success, the FIRST such cycle makes the
+  source DEAD (`health.py:448`) and pins the ladder at **L2_DEFENSIVE** --
+  not "all observed sources healthy". This is
   deliberate (design §3.1): before this design an unbuilt-but-unregistered
   source stayed at health UNKNOWN forever, which read as no impairment at
   all. With no other chain source left, "chose not to call it" and "have no

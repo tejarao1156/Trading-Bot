@@ -21,6 +21,7 @@ import logging
 import pytest
 
 from tbot.app import (
+    CHAIN_GROUP,
     WEBULL_CHAIN_EXPECTED_GAP_S,
     WEBULL_ENTRY_MAX_AGE_S,
     build,
@@ -343,15 +344,19 @@ def test_the_bar_fallback_lost_its_yahoo_permission_with_the_chain_spec(
 # --------------------------------------------------------------------- C9
 def test_the_only_option_source_was_judged_on_a_fifteen_minute_cadence(tmp_path):
     """C9: `webull_chain` must be registered critical, with
-    `expected_gap_s == WEBULL_CHAIN_EXPECTED_GAP_S`, alone in its group.
+    `expected_gap_s == WEBULL_CHAIN_EXPECTED_GAP_S`, alone in `CHAIN_GROUP`.
 
-    Mutation: the old hardcoded `900.0` makes this fail."""
+    Mutation: the old hardcoded `900.0` makes this fail. A `group=None`
+    registration also leaves `group_members(...) == []` (the check that was
+    here before), so that assertion alone cannot tell "alone in CHAIN_GROUP"
+    from "not grouped at all" -- `health.group` must be pinned too."""
     app = build(_env(tmp_path, TBOT_WEBULL_CHAIN="1"), quotes_source=_FakeReader())
     try:
         health = app.registry.sources[WEBULL_CHAIN_SOURCE_NAME]
         assert health.critical is True
         assert health.expected_gap_s == WEBULL_CHAIN_EXPECTED_GAP_S, (
             health.expected_gap_s)
+        assert health.group == CHAIN_GROUP, health.group
         assert app.registry.group_members(WEBULL_CHAIN_SOURCE_NAME) == []
     finally:
         app.close()
@@ -411,22 +416,35 @@ def test_a_recovered_book_reopened_the_desk_in_one_cycle(tmp_path):
 # -------------------------------------------------------------------- C11
 def test_the_only_real_time_source_was_gated_on_a_delayed_feeds_twenty_minutes(
         tmp_path):
-    """C11: the D3 clamp. A settings/env overlay of 1200s must yield an
-    effective `max_chain_staleness_s` of 300, with EXACTLY one boot WARNING
-    naming the lowered value; an overlay of 120 must stay at 120 (the clamp
-    only ever lowers); `WEBULL_ENTRY_MAX_AGE_S` must be at most
-    `5 * WEBULL_CHAIN_EXPECTED_GAP_S` (the ladder's own DEAD horizon); and an
-    order intent quoted 301s old must fail R9 in the built app.
+    """C11: the D3 clamp. A settings ROW (not merely the shipped default) of
+    1200s must yield an effective `max_chain_staleness_s` of 300, with
+    EXACTLY one boot WARNING naming the lowered value; an overlay of 120 must
+    stay at 120 (the clamp only ever lowers); `WEBULL_ENTRY_MAX_AGE_S` must be
+    at most `5 * WEBULL_CHAIN_EXPECTED_GAP_S` (the ladder's own DEAD
+    horizon); and an order intent quoted 301s old must fail R9 in the built
+    app.
 
-    Mutation: removing the clamp, or applying it before `apply_overlay`
-    (so a settings row overrides it again), makes the first two assertions
-    fail."""
+    Mutation: removing the clamp fails the first two assertions. Applying the
+    clamp BEFORE `apply_overlay` (so a settings row overrides it again) also
+    fails them -- but only when a real settings row is present. The shipped
+    default of 1200 (`config.DEFAULTS`) is not enough to catch that mutant:
+    with no row, `apply_overlay` has nothing to restore, so "clamped before
+    the overlay" and "clamped after" produce the same number and this test
+    could not tell them apart. Design F21: this host's 1200 comes from a
+    seeded row in `config_cache.json`, and a row beats a default -- that is
+    exactly the case the clamp's placement exists to protect, so the test
+    must build one."""
     assert WEBULL_ENTRY_MAX_AGE_S <= 5 * WEBULL_CHAIN_EXPECTED_GAP_S
 
-    # The shipped default is already 1200 (config.DEFAULTS), so a plain
-    # build exercises the "overlay of 1200" case with no explicit override.
+    # A real settings row (design F21), not the shipped default: `_from_cache`
+    # reads this before `apply_overlay` runs, so only a clamp placed AFTER the
+    # overlay can still lower it.
+    (tmp_path / "config_cache.json").write_text(
+        '{"max_chain_staleness_s": 1200}')
+
     app, said = _logged_during(lambda: build(_env(tmp_path)))
     try:
+        assert any("settings loaded from local cache" in m for m in said), said
         assert app.config["max_chain_staleness_s"] == pytest.approx(
             WEBULL_ENTRY_MAX_AGE_S)
         clamp_lines = [m for m in said if "max_chain_staleness_s clamped" in m]

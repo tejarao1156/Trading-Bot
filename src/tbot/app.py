@@ -985,6 +985,16 @@ class Application:
     service owns: ``lessons.json`` and its one ``.bak`` generation, the lab's
     heartbeat and the option book. See ``close``.
     """
+    webull_chain_armed: bool = False
+    """Whether this host's environment armed the `webull_chain` switch --
+    ``"chain" in webull_armed_for(env)`` at `build` time (N8, design §2.1).
+
+    `webull_chain` is now registered unconditionally either way (WO-C), so
+    `--status` cannot tell an armed host from an unarmed one by asking whether
+    the source is *registered* any more -- it always is. This is that
+    decision, carried onto the instance so `_print_status` can report armed
+    or unarmed rather than a source presence that no longer varies.
+    """
     _closers: list = field(default_factory=list)
     discovered_entries: list = field(default_factory=list)
     """Entry fills venue discovery booked since ``_learn`` last ran.
@@ -5987,6 +5997,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         read_only=read_only,
         discovered_entries=discovered_entries,
         notifier=notifier,
+        webull_chain_armed=webull_chain_armed,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         option_book=option_book,
         quote_reader=lambda: quote_client.fetch(config["symbol"]),
@@ -6726,15 +6737,28 @@ def _print_status(app: Application) -> None:
     # REAL reader was built, not whether the source exists. One line either
     # way, so `--status` never goes silent about the only option-chain source.
     #
-    # `getattr` rather than `app.registry`: a report that fails is worse than
-    # one that is silent about a field this Application does not carry, and
-    # test_the_status_line_is_actually_printed builds a minimal stub
-    # `Application` with no `registry` at all to prove `inventory` is reached
-    # without needing the whole app running.
+    # N8: registration can no longer say whether this host is armed -- it is
+    # unconditional either way (WO-C) -- so printing "enabled" off that check
+    # reported "enabled" even on an unarmed host with no reader and no book.
+    # `webull_chain_armed` is the host's actual arming decision, carried on
+    # the instance from `build`; report armed/unarmed off THAT, and keep
+    # "MISSING" only for the case registration itself failed, which would be
+    # a different and worse fact than being unarmed.
+    #
+    # `getattr` rather than `app.registry`/`app.webull_chain_armed` directly:
+    # a report that fails is worse than one that is silent about a field this
+    # Application does not carry, and test_the_status_line_is_actually_printed
+    # builds a minimal stub `Application` with neither attribute set, to prove
+    # `inventory` is reached without needing the whole app running.
     registry = getattr(app, "registry", None)
     webull_registered = (registry is not None
                          and WEBULL_CHAIN_SOURCE_NAME in registry.sources)
-    state = "enabled " if webull_registered else "MISSING "
+    if not webull_registered:
+        state = "MISSING "
+    elif getattr(app, "webull_chain_armed", False):
+        state = "armed   "
+    else:
+        state = "unarmed "
     note = ("  the only option-chain source; Cboe/Nasdaq/Yahoo removed "
             "(design 2026-09-27)")
     print(f"  {state} {WEBULL_CHAIN_SOURCE_NAME:<16}{note}")

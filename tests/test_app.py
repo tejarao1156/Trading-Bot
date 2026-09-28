@@ -898,6 +898,35 @@ def test_status_prints_the_operating_configuration(app, capsys):
     assert "disabled google_news" in out
 
 
+def test_status_reports_the_hosts_arming_decision_not_mere_registration(
+        tmp_path, capsys):
+    """N8 (named regression): with `webull_chain` registered unconditionally
+    (WO-C), `--status` used to print "enabled" purely from registration, so an
+    unarmed host with no reader and no book read exactly like an armed one.
+
+    Mutation: printing off registration (`WEBULL_CHAIN_SOURCE_NAME in
+    registry.sources`) instead of `app.webull_chain_armed` makes the unarmed
+    case say "armed" too, and this test fails."""
+    env = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"}
+    unarmed = build(env)
+    try:
+        _print_status(unarmed)
+        out = capsys.readouterr().out
+        assert "unarmed  webull_chain" in out, out
+        assert "armed    webull_chain" not in out, out
+    finally:
+        unarmed.close()
+
+    armed_env = {**env, "TBOT_WEBULL_CHAIN": "1"}
+    armed = build(armed_env)
+    try:
+        _print_status(armed)
+        out = capsys.readouterr().out
+        assert "armed    webull_chain" in out, out
+    finally:
+        armed.close()
+
+
 def test_the_cli_status_command_exits_zero(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("TBOT_DATA_DIR", str(tmp_path))
     assert main(["--status"]) == 0
