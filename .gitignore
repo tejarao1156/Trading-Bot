@@ -64,3 +64,7 @@ webull_*.log.*
 
 # Rewritten every 60s by the status loop; a churning file is not history.
 docs/LIVE-STATUS.md
+
+# Audit notes, tracker state and verifier reports: untracked by the operator on 2026-09-27 (aa4a5a8) and
+# ignored so they stop filling the Changes list. The tracker, the release gate and the build scripts still read them.
+docs/audit/
