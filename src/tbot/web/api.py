@@ -2821,6 +2821,57 @@ def _fill_basis(venue: str | None) -> str:
             f"fills do not share one basis")
 
 
+def _unpriced_symbols(book, marks: Mapping[str, float] | None) -> list[str]:
+    """Open positions the marks dict has nothing for, named rather than counted.
+
+    OPEN-2026-09-27 api-1#5. ``_webull_mandate`` feeds ``state.view.marks`` --
+    the raw, per-cycle ``get_marks`` reading -- into ``Book.equity`` /
+    ``float_equity``. Those methods carry any position with no entry in
+    ``marks`` at its ``avg_cost``, which is the correct fallback for *this*
+    endpoint's own contract (never invent a mark) but leaves the mandate panel
+    silent about it: the engine's own risk math runs a cycle later, after
+    ``Engine._mark_the_unsellable`` / ``_mark_the_expired`` have written a
+    confirmed no-bid or past-expiry position down to $0.00 in a *local*
+    variable that is never published back to the dashboard (``app.py``
+    republishes ``self.engine.marks()`` -- the same raw reading -- rather than
+    that cycle's post-write-off marks). So the panel can show a healthier
+    equity than the figure the kill switch and the drawdown halt actually act
+    on, with nothing saying a position drove that gap.
+
+    This does not attempt to reproduce that write-off here: doing so exactly
+    needs the engine's own cross-cycle no-bid counter
+    (``Engine._no_bid_cycles``), which is process state this module has no
+    handle on. What it can do without guessing is name the symbols standing
+    behind the gap -- exactly the positions ``equity()`` is pricing at cost
+    rather than at a market reading -- so "carried at cost, not shown" becomes
+    "carried at cost, and named". See ``docs/audit/OPEN-2026-09-27.json``
+    survivor api-1#5 for the fuller fix (publishing the engine's post-write-off
+    marks), which needs a change to ``app.py`` and is out of this module's
+    scope.
+
+    UI-6 review finding (2026-09-27): this used to recompute "open positions
+    with no mark this cycle" from scratch (``open_positions`` /
+    ``marks.get(...) is None``), duplicating ``Book.unpriceable`` /
+    ``Portfolio.unpriceable`` (portfolio.py) -- the SAME predicate that already
+    drives the Account panel's ``unpriceable`` field and the capability
+    ladder's L1_FROZEN freeze. A later change to that canonical definition
+    (a grace period, different handling of an intraday close, a new
+    instrument type) would then update the Account panel and the freeze but
+    silently miss this one, so the two panels could disagree about the same
+    fact on the same cycle -- CLAUDE.md's "never mix sources inside one
+    snapshot", self-inflicted between two panels of one page. This now calls
+    ``book.unpriceable(marks)`` directly, on the ``book`` the caller already
+    captured (never a fresh ``pf.unpriceable`` read -- that would reintroduce
+    the cross-property tearing ``_webull_mandate`` was written to avoid,
+    BLIND-RUN-BCD-W5 survivor 11), so there is one implementation of the
+    predicate, not two. ``sorted(set(...))`` here is display ordering only,
+    layered on top of the canonical result, not a second definition of it.
+    """
+    if book is None:
+        return []
+    return sorted(set(book.unpriceable(marks)))
+
+
 def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, Any]:
     """The operator's $1,000, and what is left of it.
 
@@ -2858,6 +2909,9 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
         elsewhere = sum(p.cost_basis() for p in book.open_positions
                         if not _is_webull(p.venue))
     marks = state.view.marks
+    # api-1#5: named, not hidden inside `equity`'s at-cost fallback. See
+    # `_unpriced_symbols`.
+    unpriced = _unpriced_symbols(book, marks)
     return {
         "capital": capital,
         "committed": round(committed, 2),
@@ -2887,6 +2941,12 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
         # read as the same figure (survivor 37).
         "realised": book.realised_pnl if book is not None else None,
         "fees_paid": book.fees_paid if book is not None else None,
+        # api-1#5: which open positions (any venue) `equity`/`float_equity`
+        # above are pricing at cost rather than at a mark, because
+        # `state.view.marks` -- this cycle's raw reading -- has nothing for
+        # them. Empty, not absent, when everything is priced: an empty list
+        # is a measured "nothing unpriced", not "nobody checked".
+        "unpriced": unpriced,
         "basis": (
             "capital is the operator's FLOAT from configuration -- the only "
             "money that ever trades. committed is the cost basis of the open "
@@ -2898,7 +2958,10 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
             "be traded, and float_equity is equity less that reserve, which is "
             "what every risk rule sizes off. realised and fees are the whole "
             "book across every venue, not this venue's alone. None of these is "
-            "the venue's own balance."),
+            "the venue's own balance. unpriced names any open position with no "
+            "mark this cycle -- equity and float_equity carry it at what it "
+            "cost, never invented, which is not the same as what the engine's "
+            "own no-bid or expiry write-off would show once one is confirmed."),
     }
 
 

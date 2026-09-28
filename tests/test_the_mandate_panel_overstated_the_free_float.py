@@ -62,11 +62,21 @@ class _TornPortfolio:
     def __init__(self):
         # The book's instant holds a simulator position the loop has since
         # closed; the live property no longer shows it.
+        book_positions = [_pos("TSLA260918C00355000", "simulator", 1.50)]
         self.book = SimpleNamespace(
             cash=900.0, reserve=10.0, realised_pnl=5.0, fees_paid=1.0,
-            open_positions=[_pos("TSLA260918C00355000", "simulator", 1.50)],
+            open_positions=book_positions,
             equity=lambda marks=None: 1000.0,
-            float_equity=lambda marks=None: 990.0)
+            float_equity=lambda marks=None: 990.0,
+            # UI-6 review: a real `Book` always has `.unpriceable` (the
+            # canonical "open positions with no mark this cycle" predicate
+            # that also drives the Account panel and the L1_FROZEN freeze).
+            # This double must carry it too, so the mandate panel's `unpriced`
+            # field can call it directly rather than a caller needing a
+            # second, freestanding reimplementation for doubles that lack it.
+            unpriceable=lambda marks=None: [
+                p.occ_symbol for p in book_positions
+                if (marks or {}).get(p.occ_symbol) is None])
         self.open_positions = []
         self.cash = 700.0
         self.reserve = 0.0
