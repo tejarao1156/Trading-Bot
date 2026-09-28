@@ -14,13 +14,33 @@ and it can be checked.
 **Why it reads the reading record rather than the fill record.** Two graded
 records exist and only one of them can move fast enough to be useful:
 
-    signal_reading    ~78 INDEPENDENT observations per tag per day
+    signal_reading    a handful of INDEPENDENT observations per tag per day
     path_performance  ~3 observations per day, from round trips only
 
-`earned_confidence` reads `path_performance`, so its 30-observation floor takes
-ten trading days per strategy. The reading record crosses the same floor inside
-one session, and until this module existed it graded itself every minute and
-gated nothing.
+**The count this docstring used to give here was wrong by a factor of 20 to
+45.** It said the busiest tag produces roughly eighty independent readings a
+day -- a theoretical ceiling, 390 cycles divided by a 5-minute horizon,
+never a measurement. Measured live (`docs/audit/DESIGN-learning-speedup-
+2026-09-27.md` F4-F5): the busiest tag produced 21 independent 5-minute
+readings across 5 graded sessions, about 4-5 a day. `earned_confidence`
+reads `path_performance`, so its 30-observation floor takes ten trading days
+per strategy; this record still crosses the same floor faster, just nowhere
+near as fast as the old figure claimed.
+
+**This module is display only, and always has been -- it gates nothing.**
+:func:`tag_eligibility` below has no caller (`learning_tag_eligibility_
+enabled` is not in :data:`tbot.config.DEFAULTS`, so there is no path by
+which it can even be armed), and that was true before this correction and
+remains true after it. A five-minute direction call cannot honestly gate a
+trade either way: even a PERFECT 5-minute call is only about 56.5% right two
+hours later, against a 65.6-71.3% break-even on the contracts this bot
+actually buys -- the arithmetic is in the design doc above, section 3. The
+per-tag decision that MAY actually hold a signal-desk proposal, graded at the
+hold horizon instead of five minutes, lives in
+:mod:`tbot.learning.reading_prior` -- a bounded, refute-only study over a
+separate table, never this one. Nothing here reads that module, and nothing
+there reads this one; they are kept apart on purpose, the same way
+`path_performance` and this record already are, two paragraphs down.
 
 **What this number is NOT.** It is P(direction correct) over the grading
 horizon. It is **not** P(the trade makes money): a direction that was right
