@@ -268,6 +268,7 @@ __all__ = [
     "DIVERGENCES",
     "IDENTITY",
     "MIXED_SOURCES",
+    "REALTIME_RECORDED",
     "RECORDED_DELAYED",
     "AlignmentReport",
     "BookQuote",
@@ -325,10 +326,45 @@ see :data:`tbot.research.intraday_exit_replay.IDENTITY_TIERS`.
 """
 
 RECORDED_DELAYED = "recorded_delayed"
-"""Price tier: a real printed quote, recorded off a feed ~900 s behind the tape.
+"""Price tier: a real printed quote whose age was assumed, not measured.
 
-Weaker than ``recorded`` (a real-time consolidated BBO) and stronger than
-``modelled`` (a price nobody quoted). Never blended with either.
+Assigned to a single-source window in which at least one observation's age was
+a source's own **declared** delay (``BookQuote.age_is_measured`` false or
+unknown) rather than a vendor's own stamp -- historically ~900 s behind the
+tape on ``cboe_delayed`` and ``nasdaq_chain``. This is the conservative default
+for a single-source window: a window is promoted to :data:`REALTIME_RECORDED`
+only when *every* observation the ladder read carried a measured age, and
+unknown is not zero.
+
+Weaker than ``recorded`` (:data:`REALTIME_RECORDED`, a real-time consolidated
+BBO) and stronger than ``modelled`` (a price nobody quoted). Never blended with
+either.
+"""
+
+REALTIME_RECORDED = "recorded"
+"""Price tier: a real-time consolidated BBO, never blended with a delayed one.
+
+Assigned to a single-source window in which every observation the ladder read
+carried a vendor-measured age (``BookQuote.age_is_measured`` true) rather than
+a source's own declared delay -- for example ``webull_chain``, which stamps
+``quoted_at`` on every row it answers.
+
+**The mistake this replaces (F13,**
+``docs/audit/DESIGN-webull-only-2026-09-27.md``\\ **).** The first draft
+labelled every single-source window ``recorded_delayed``, "~900 s behind the
+tape", whatever the source. A genuinely real-time recorded book was therefore
+reported under the same label as a feed running on an assumed fifteen-minute
+lag -- understating how fresh it actually was, and making a
+``recorded_delayed`` tier mean two different things depending on which source
+happened to be the only one in the window.
+:func:`test_a_realtime_recorded_book_was_labelled_fifteen_minutes_late` guards
+the fix: it reinstates the unconditional label and watches the test fail.
+
+The string value ``"recorded"`` matches
+:data:`tbot.research.intraday_exit_replay._PRICE_TIERS`, which already ranks
+it above ``recorded_delayed`` and admits it to
+:data:`tbot.research.intraday_exit_replay.PUBLISHABLE_PRICE` -- both were
+written in anticipation of this tier and need no change here.
 """
 
 MIXED_SOURCES = "mixed_sources"
@@ -1409,6 +1445,23 @@ def replay_round_trip(trip: RoundTrip,
         market_date(trip.closed_at), trip.quantity, trip.exit_price)
     unique_sources = tuple(sorted(set(sources)))
     max_gap = gaps[-1] if gaps else None
+    if len(unique_sources) > 1:
+        # Each *snapshot* is one source (checked in iter_book_snapshots), but a
+        # window spanning two providers is reported at the weaker tier rather
+        # than averaged -- see MIXED_SOURCES.
+        price_provenance = MIXED_SOURCES
+    elif read > 0 and aged == read:
+        # Every observation the ladder actually read carried a vendor-measured
+        # age, not a source's declared delay: a real-time consolidated BBO.
+        # F13: this used to be RECORDED_DELAYED unconditionally, whatever the
+        # source, mislabelling a real-time recorded book (e.g. webull_chain)
+        # as fifteen minutes late.
+        price_provenance = REALTIME_RECORDED
+    else:
+        # The conservative default. Unknown is not zero: at least one
+        # observation's age was assumed rather than measured, so the window is
+        # not claimed to be real-time.
+        price_provenance = RECORDED_DELAYED
     return TripReplay(
         occ_symbol=trip.occ_symbol, quantity=trip.quantity,
         opened_at=trip.opened_at, session_date=market_date(trip.opened_at),
@@ -1431,8 +1484,7 @@ def replay_round_trip(trip: RoundTrip,
         observations_out_of_order=placed.out_of_order,
         sources=unique_sources,
         greeks_sources=tuple(sorted(set(greeks))),
-        price_provenance=(RECORDED_DELAYED if len(unique_sources) <= 1
-                          else MIXED_SOURCES),
+        price_provenance=price_provenance,
         sizes_known_observations=sized, age_measured_observations=aged,
         assumed_delay_s=tuple(sorted(set(delays))),
         overlaid_observations=overlaid,
