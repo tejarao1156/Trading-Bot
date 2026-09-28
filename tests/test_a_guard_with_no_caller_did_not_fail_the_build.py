@@ -144,23 +144,48 @@ def test_a_guard_with_no_caller_did_not_fail_the_build(tmp_path, monkeypatch, ca
     assert "demo.supervision:venue_halt_guard" in out_unwired
 
 
-def test_a_guard_that_is_still_called_never_fails_the_build(tmp_path, monkeypatch):
-    """Requirement zero, the other direction.
+def test_a_guard_that_is_still_called_never_fails_the_build(tmp_path, monkeypatch, capsys):
+    """Requirement zero, the other direction -- exercised through the same
+    ``op_entries`` composition ``--dead`` actually uses, not a bypass of it.
 
-    A guard check that can go red must be proven not to fire on a legitimate,
-    still-wired guard. This is the mutation partner of the test above: run
-    the same wired package through the library call the CLI uses and confirm
-    the guard is neither dead nor newly dead.
+    A first version of this test called ``graph.reachable(entries)`` directly
+    on a package with no ``scripts/`` at all, so it never touched
+    ``script_called_symbols`` or ``main()``'s widened ``--dead`` branch --
+    it would have passed identically on the pre-round-3 tree, proving nothing
+    about this diff's own code (flagged as decorative by the merge-gate
+    verifier, ``docs/audit/fix-REST3-25-verify.md`` section 2, item 1). This
+    version runs the real CLI path, with a ``scripts/`` directory present (one
+    script that does not call the guard at all), so the guard's only path to
+    ``reached`` is the plain ``tbot.app`` one -- proving the round-3 widening
+    adds to that path rather than replacing it.
+
+    Mutation: in ``main()``'s ``--dead`` branch, narrow
+    ``op_entries = tuple(ENTRY_POINTS) + script_called_symbols(...)`` to
+    ``op_entries = script_called_symbols(...)`` alone -- a plausible slip
+    when adding script entries, and the mirror image of the false positive
+    round 3 actually fixed. ``venue_halt_guard``'s only caller is inside
+    ``src/tbot``, not any script, so it would drop out of ``reached``
+    entirely and get reported dead despite never losing its real caller.
     """
     baseline = tmp_path / "baseline.txt"
     wired_src = _write_guard_package(tmp_path / "wired-only", wired=True)
-    graph = validator.CallGraph.build(wired_src, "demo")
-    reach = graph.reachable(("demo.app:main", "demo.app:build"))
-    dead = {s.node_id for s in reach.dead_symbols()}
-    assert "demo.supervision:venue_halt_guard" not in dead
-    new_dead = validator.newly_dead_symbols(
-        reach, validator.load_dead_baseline(baseline))
-    assert new_dead == []
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "unrelated_tool.py").write_text(textwrap.dedent("""
+        def run():
+            return "does not call venue_halt_guard"
+        """))
+    _point_validator_at(monkeypatch, wired_src, baseline)
+    monkeypatch.setattr(validator, "SCRIPTS", scripts_dir)
+
+    code = validator.main(["--dead"])
+    out = capsys.readouterr().out
+    assert code == 0, (
+        "a guard reachable from tbot.app must not fail the build just "
+        "because scripts/ entries are folded into the same reachability "
+        "pass alongside it"
+    )
+    assert "venue_halt_guard" not in out
 
 
 # --------------------------------------------------------------------------
@@ -398,16 +423,33 @@ def test_pending_baseline_entry_names_its_owner_group(tmp_path):
 def test_pending_baseline_is_empty_when_nothing_is_marked_pending(tmp_path):
     """A baseline with only permanent entries must not be treated as pending.
 
-    Guards against a regex too eager to match -- every existing entry in
-    this repository's shipped baseline predates round 2 and has no comment
-    at all; none of them should ever show up as "pending" anything.
+    Guards against a regex too eager to match. A first version of this test
+    used only this repository's own two-entry shipped baseline as its
+    fixture, and neither of its comments happens to contain a ``G-\\w+``
+    substring even once the "pending" keyword is dropped from the pattern --
+    so it passed by coincidence of that sample's text, not by exercising the
+    keyword requirement at all (flagged as decorative by the merge-gate
+    verifier, ``docs/audit/fix-REST3-25-verify.md`` section 2, item 2). This
+    fixture instead names a real group id in a comment that is *not* a
+    pending marker -- exactly the shape a future edit to this file could
+    plausibly write -- so the "pending" keyword is the only thing standing
+    between a correct empty result and a false positive.
+
+    Mutation: widen ``_PENDING_RE`` from ``r"pending\\s+(G-\\w+)"`` to
+    ``r"(G-\\w+)"``, dropping the "pending" keyword requirement -- and the
+    assertion below fails, because ``AlsoDead``'s comment mentions ``G-C``
+    without ever marking it pending.
     """
     baseline = tmp_path / "baseline.txt"
     baseline.write_text(
         "demo.extras:never_called_helper\n"
-        "demo.other:AlsoDead  # superseded by REST2-1, not deleted here\n"
+        "demo.other:AlsoDead  # superseded by G-C's replacement, not the "
+        "'pending' keyword\n"
     )
-    assert validator.parse_pending_baseline(baseline) == {}
+    assert validator.parse_pending_baseline(baseline) == {}, (
+        "a comment that merely mentions a group id (G-C) without the "
+        "literal 'pending' keyword must not be picked up as a pending entry"
+    )
 
 
 def test_pending_baseline_missing_file_is_empty_not_an_error(tmp_path):
@@ -629,14 +671,39 @@ def test_script_only_reachability_does_not_leak_into_is_wired(tmp_path):
     those use would make "called from a script" indistinguishable from
     "wired into the trading loop" -- a materially stronger claim than
     ``--dead``'s "an operator can run a path to this".
+
+    A first version of this test built ``reach`` from the plain
+    ``ENTRY_POINTS`` tuple, without ever calling ``script_called_symbols`` --
+    so ``replay_helper`` was never in ``reached`` in the first place, and
+    ``is_wired`` returning False proved nothing about a leak, because there
+    was nothing this diff's own code did to leak (flagged as decorative by
+    the merge-gate verifier, ``docs/audit/fix-REST3-25-verify.md`` section 2,
+    item 3). This version builds ``reach`` the same way ``--dead`` does --
+    ``entries + script_called_symbols(...)`` -- so ``replay_helper`` genuinely
+    is one of the reachability pass's own roots, and confirms ``is_wired``
+    still refuses it for lack of a resolvable call site inside ``src/tbot``.
+
+    Mutation: in ``Reachability.is_wired``, drop the
+    ``if proven and not self.incoming.get(target)`` guard (treat "present in
+    ``self.reached``" alone as proof of wiring) -- and the assertion below
+    fails, because ``replay_helper`` is in ``reached`` as one of
+    ``op_entries``'s own roots and would then read WIRED with no real call
+    site behind it at all.
     """
-    src, _scripts_dir = _write_script_called_package(tmp_path, called_from_script=True)
+    entries = ("demo.app:main", "demo.app:build")
+    src, scripts_dir = _write_script_called_package(tmp_path, called_from_script=True)
     graph = validator.CallGraph.build(src, "demo")
-    reach = graph.reachable(("demo.app:main", "demo.app:build"))
+    op_entries = entries + validator.script_called_symbols(graph, scripts_dir, entries)
+    reach = graph.reachable(op_entries)
+    assert "demo.replay:replay_helper" in reach.reached, (
+        "the fixture is broken: replay_helper must actually be reached "
+        "through the script for this test to prove anything"
+    )
     ok, detail = reach.is_wired("demo.replay:replay_helper")
     assert ok is False, (
-        f"a symbol reached only through a script must not show as WIRED from "
-        f"tbot.app: got {detail!r}"
+        f"a symbol reached only as a script-derived entry point, with no "
+        f"resolvable call site inside src/tbot, must not show as WIRED: "
+        f"got {detail!r}"
     )
 
 
