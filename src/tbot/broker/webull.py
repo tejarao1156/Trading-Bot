@@ -248,8 +248,17 @@ from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.risk.order import Leg, OrderIntent, OrderType, Side
 
 __all__ = [
+    "ACCOUNT_FIGURES_MAX_AGE_S",
     "CLEAR_ABSENT_UNSETTLED_ENV",
     "LEGACY_TRADING_ENV_NAMES",
+    "LIVE_ACCOUNT_ID_ENV",
+    "LIVE_APP_KEY_ENV",
+    "LIVE_APP_SECRET_ENV",
+    "LIVE_ENDPOINT",
+    "LIVE_ENDPOINTS",
+    "LIVE_PROTECTIVE_VENUE_BUDGET_LIMIT",
+    "LIVE_PROTECTIVE_VENUE_BUDGET_WINDOW_S",
+    "LIVE_VENUE_LABEL",
     "MAX_BOOK_PAGES",
     "PAPER_ACCOUNT_ID_ENV",
     "PAPER_APP_KEY_ENV",
@@ -267,6 +276,7 @@ __all__ = [
     "VENUE",
     "WEBULL_SESSION_SCOPED_PROTECTIVE_COID_KEY",
     "WEBULL_TRUE_LEG_QUANTITY_KEY",
+    "AccountFigures",
     "WebullBroker",
     "clear_absent_unsettled_armed",
     "client_order_id",
@@ -274,6 +284,7 @@ __all__ = [
     "protective_orders_armed",
     "webull_armed",
     "webull_credentials",
+    "webull_live_credentials",
     "webull_session_scoped_protective_coid_enabled",
     "webull_true_leg_quantity_enabled",
 ]
@@ -295,6 +306,32 @@ merged environment, and passed to ``add_endpoint`` unchecked. One line in
 says ``real_money=False``, so ``TBOT_ALLOW_REAL_MONEY`` was never asked either.
 A real-money host belongs here only by a reviewed change to this line, never by
 a file.
+"""
+
+LIVE_ENDPOINT = "api.webull.com"
+LIVE_ENDPOINTS = frozenset({LIVE_ENDPOINT})
+"""The one host the live row may send an order to. **Reviewed separately from**
+:data:`PAPER_ENDPOINTS` (design RM-E, row I24), and the two sets must stay
+disjoint: a host in both is a paper adapter that can trade real money.
+
+**UNVERIFIED as the production trading host** (design section 8). It is
+documented only in docstrings (the market-data reader, ``registry.py``), and
+the read-only production probe of design section 6.3 is what confirms it. It is
+the same host the market-data reader uses, which is why the data reader holds no
+``TradeClient`` and no account id.
+
+Nothing constructs an adapter on this set except the live registry row (RM-D),
+which is not built yet. The default for ``WebullBroker(allowed_endpoints=...)``
+is :data:`PAPER_ENDPOINTS`, so a host that is only in this set is refused
+unless the caller names this set, and the caller may name only this set or the
+paper one -- never a union, never a third host.
+"""
+
+LIVE_VENUE_LABEL = "webull-live"
+"""The fill-venue label of the live row (design section 2.3). Provenance never
+blends: real-money fills are recorded under this label and the paper adapter
+records ``webull``. Spelled the same as ``tbot.money.DEFAULT_LIVE_VENUE``, which
+cannot import this package; a test pins the two together.
 """
 
 _EARLIEST_FEE_DATE = min(s.effective_from for s in SCHEDULES)
@@ -619,6 +656,64 @@ when we trade, so asking every cycle would put a second network round trip on
 the critical path before every tick to refresh a number no rule reads.
 """
 
+ACCOUNT_FIGURES_MAX_AGE_S = 2 * _BALANCE_REFRESH_S
+"""How old the venue's account figures may be before they count as unknown:
+twice the refresh interval, 600 seconds (design section 4.3). A reading older
+than this was not refreshed when it should have been, so it says nothing about
+the account now."""
+
+_BUYING_POWER_FIELDS: tuple[str, ...] = ("day_buying_power",)
+"""The balance-body fields read as buying power. Only ``day_buying_power`` has
+ever been observed (the sandbox, 2026-09-14). ``total_cash_balance`` is
+deliberately **not** here: it is a display figure (the sandbox holds
+$1,000,000 of it against a $1,000 mandate), not a statement of what may be
+spent. Whether production reports settled or option buying power under another
+name is UNVERIFIED (design section 8) and is what the read-only probe decides.
+"""
+
+_MAINTENANCE_EXCESS_FIELDS: tuple[str, ...] = ()
+_ACCOUNT_TYPE_FIELDS: tuple[str, ...] = ()
+"""Field names for the maintenance-excess figure and the account type. **Empty
+on purpose:** no such field has been seen in any response (design section 8),
+and a guessed name that happened to exist under another meaning would be
+invented data. Empty means these two figures are unknown, always, and on the
+live row an unknown figure is ``0.0``, so a margin account the venue cannot
+describe never enters. The names are filled in by a reviewed change after the
+read-only production probe reports them.
+"""
+
+
+@dataclass(frozen=True)
+class AccountFigures:
+    """What the venue said about the account, and what was not said.
+
+    Every field arrives from the balance body :meth:`WebullBroker._refresh_balance`
+    already fetches -- no request of its own. **These may reach a rule only
+    through ``min()`` against the ledger's own figure, never as a basis for
+    sizing** (design section 4.3): the sandbox reports $4,000,000 of buying
+    power against a $1,000 mandate.
+
+    ``buying_power`` and ``maintenance_excess`` carry the row's
+    ``unknown_figure`` when the venue did not report them, or reported them too
+    long ago: ``None`` on the sandbox row (the ledger figure alone decides,
+    today's behaviour) and ``0.0`` on the live row ("unknown is not room").
+    The ``*_known`` flags say which it was, so a refusal can state that the
+    venue did not report the figure rather than that it reported zero.
+    ``maintenance_excess`` may be negative: that is a real deficit and is
+    carried as one.
+
+    ``read_at`` is the wall-clock time the figures were fetched, or ``None``
+    when no trustworthy reading exists (never read, last read failed, nothing
+    reported, or stale).
+    """
+
+    buying_power: float | None
+    maintenance_excess: float | None
+    account_type: str | None
+    buying_power_known: bool
+    maintenance_excess_known: bool
+    read_at: dt.datetime | None
+
 POLL_INTERVAL_S = 0.35
 """Gap between polls of an accepted order.
 
@@ -718,6 +813,23 @@ must not be able to spend the room an *exit* needs on the same endpoint this
 same minute. Sandbox is the default because sandbox is what this adapter talks
 to; a production deployment passes its own tighter figure through
 ``protective_venue_budget_limit_60s``.
+"""
+
+LIVE_PROTECTIVE_VENUE_BUDGET_LIMIT = 2
+LIVE_PROTECTIVE_VENUE_BUDGET_WINDOW_S = 2.0
+"""The production request budget: **2 calls per 2 seconds** per endpoint, the
+figure the paragraph above quotes for open orders and order detail.
+
+Expressed as a limit and its own short window (``protective_venue_budget_limit_60s``
+and ``protective_venue_budget_window_s``), not re-scaled into a 60-second count.
+Scaled up it would be 60 a minute -- looser than the sandbox's 30 -- and would
+allow exactly the two-second burst production rejects with a 429. **UNVERIFIED**
+(design section 8): documented, not measured; the read-only probe confirms it.
+The adapter applies it itself whenever it is built for the live host
+(``allowed_endpoints=LIVE_ENDPOINTS``): the two budget keywords are ignored
+there, so a live adapter cannot be given the sandbox's looser figure by
+omission. For the paper set the keywords keep their sandbox defaults, so the
+paper adapter is unchanged.
 """
 
 _VENUE_BUDGET_OPTIONAL_THRESHOLD = 0.70
@@ -1029,6 +1141,51 @@ def webull_credentials(env: Mapping[str, str]) -> dict[str, str] | None:
         # the host "".
         "endpoint": (env.get(PAPER_ENDPOINT_ENV) or "").strip() or DEFAULT_ENDPOINT,
         "region": (env.get(PAPER_REGION_ENV) or "").strip() or DEFAULT_REGION,
+    }
+
+
+LIVE_APP_KEY_ENV = "WEBULL_APP_KEY_LIVE"
+LIVE_APP_SECRET_ENV = "WEBULL_APP_SECRET_LIVE"
+LIVE_ACCOUNT_ID_ENV = "WEBULL_ACCOUNT_ID_LIVE"
+"""The only three names the LIVE row reads (design RM-E, row I27). The same
+three ``tbot.money.LIVE_CREDENTIAL_NAMES`` copies out of ``venue-live.env`` into
+the process environment; a test pins the two together. They are textually
+distinct from the ``_PAPER`` names and from ``WEBULL_DATA_*``, so a key meant
+for one venue cannot be pasted into another's slot. There is no endpoint or
+region name: the live row's host is pinned in code (:data:`LIVE_ENDPOINTS`).
+"""
+
+
+def webull_live_credentials(env: Mapping[str, str]) -> dict[str, str] | None:
+    """Every LIVE credential, or ``None`` -- never a partial set.
+
+    The parallel of :func:`webull_credentials` and deliberately not a
+    parameterisation of it: the paper reader reads no ``_LIVE`` name and this
+    one reads no other name, so neither can be made to arm the other's venue by
+    an environment that holds the wrong names. It reads the three
+    ``WEBULL_*_LIVE`` names above and **nothing else** -- not ``_PAPER``, not
+    ``WEBULL_DATA_*``, not the legacy plain names, and **not any endpoint or
+    region variable**: the returned host is always :data:`LIVE_ENDPOINT` and the
+    region is :data:`DEFAULT_REGION`, so a file cannot move the live row to
+    another host (``test_a_file_pointed_the_live_reader_at_another_host``).
+
+    The result builds a broker only when the caller also passes
+    ``allowed_endpoints=LIVE_ENDPOINTS`` and ``venue_label=LIVE_VENUE_LABEL``;
+    with the paper defaults the constructor refuses it. Nothing calls this yet
+    (the live registry row, RM-D, does), and it is pure: it never logs, never
+    mutates ``env`` and never puts a value in an exception message.
+    """
+    key = (env.get(LIVE_APP_KEY_ENV) or "").strip()
+    secret = (env.get(LIVE_APP_SECRET_ENV) or "").strip()
+    account = (env.get(LIVE_ACCOUNT_ID_ENV) or "").strip()
+    if not (key and secret and account):
+        return None
+    return {
+        "app_key": key,
+        "app_secret": secret,
+        "account_id": account,
+        "endpoint": LIVE_ENDPOINT,
+        "region": DEFAULT_REGION,
     }
 
 
@@ -1594,19 +1751,94 @@ class WebullBroker(Broker):
         clock: Callable[[], dt.datetime] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        allowed_endpoints: AbstractSet[str] = PAPER_ENDPOINTS,
+        venue_label: str = VENUE,
+        unknown_figure: float | None = None,
+        protective_venue_budget_window_s: float = 60.0,
     ):
         if not (app_key and app_secret and account_id):
             raise BrokerError("webull: credentials are incomplete")
+        # RM-E: which market this instance may reach is a *value the caller
+        # names*, and the caller may name only one of the two reviewed sets,
+        # exactly -- not a union, not a subset, not a third host. The default is
+        # the paper set, so nothing that predates the keyword changes.
+        try:
+            requested = frozenset(allowed_endpoints)
+        except TypeError:
+            requested = frozenset()
+        if requested == PAPER_ENDPOINTS:
+            allowed = PAPER_ENDPOINTS
+        elif requested == LIVE_ENDPOINTS:
+            allowed = LIVE_ENDPOINTS
+        else:
+            raise BrokerError(
+                "webull: allowed_endpoints must be exactly the reviewed paper "
+                "set or the reviewed live set; no other set of hosts is accepted")
+        is_live = allowed is LIVE_ENDPOINTS
+        label = venue_label.strip() if isinstance(venue_label, str) else ""
+        if not label:
+            raise BrokerError("webull: venue_label must be a non-blank string")
+        if is_live and label != LIVE_VENUE_LABEL:
+            raise BrokerError(
+                f"webull: an adapter for the live host must stamp its fills "
+                f"{LIVE_VENUE_LABEL!r}, not {label!r}; real-money fills recorded "
+                f"under another label blend into the paper evidence")
+        if not is_live and label == LIVE_VENUE_LABEL:
+            raise BrokerError(
+                f"webull: the paper adapter may not stamp its fills "
+                f"{LIVE_VENUE_LABEL!r}; that label means real money")
+        if unknown_figure is None:
+            unknown: float | None = None
+        elif (isinstance(unknown_figure, (int, float))
+                and not isinstance(unknown_figure, bool)
+                and unknown_figure == 0):
+            unknown = 0.0
+        else:
+            raise BrokerError(
+                "webull: unknown_figure must be None (the ledger figure alone "
+                "decides) or 0.0 (an unreported figure is not room); any other "
+                "value would be an optimistic assumption stated nowhere")
+        if (not isinstance(protective_venue_budget_window_s, (int, float))
+                or isinstance(protective_venue_budget_window_s, bool)
+                or not math.isfinite(protective_venue_budget_window_s)
+                or protective_venue_budget_window_s <= 0):
+            raise BrokerError(
+                "webull: protective_venue_budget_window_s must be a positive "
+                "finite number; a zero window never counts a call and so never "
+                "limits one")
+        if is_live:
+            # The live host is coupled to its money-safety values *here*, not
+            # by every caller remembering to pass them (design 2.3 and 4.3):
+            # an unreported figure is "not room" (0.0) and the request budget
+            # is the production one. A caller can neither omit nor loosen
+            # either; the sandbox defaults never reach the real-money host.
+            unknown = 0.0
+            budget_limit = LIVE_PROTECTIVE_VENUE_BUDGET_LIMIT
+            budget_window_s = LIVE_PROTECTIVE_VENUE_BUDGET_WINDOW_S
+        else:
+            budget_limit = protective_venue_budget_limit_60s
+            budget_window_s = float(protective_venue_budget_window_s)
         endpoint = (endpoint or "").strip().lower()
-        if endpoint not in PAPER_ENDPOINTS:
+        if endpoint not in allowed:
             # Both constructors in `src` -- `app._live_broker` and
             # `registry._webull_sandbox` -- catch this, log it and return None,
             # so a refused host is a venue that stays off, not a failed boot.
+            if is_live:
+                raise BrokerError(
+                    f"webull: endpoint {endpoint!r} is not the live host "
+                    f"({', '.join(sorted(LIVE_ENDPOINTS))}); the live adapter "
+                    f"reaches that host and no other")
             raise BrokerError(
                 f"webull: endpoint {endpoint!r} is not a paper host "
                 f"({', '.join(sorted(PAPER_ENDPOINTS))}); this adapter is "
                 f"registered real_money=False and a file may not point it at "
                 f"a real market")
+        self.venue = label
+        """What this adapter stamps on every order and fill: ``webull`` unless
+        the live row names :data:`LIVE_VENUE_LABEL`. The class attribute
+        :attr:`venue` is unchanged."""
+        self._allowed_endpoints = allowed
+        self._unknown_figure = unknown
         self._app_key = app_key
         self._app_secret = app_secret
         self._account_id = account_id
@@ -1640,7 +1872,9 @@ class WebullBroker(Broker):
         """
 
         self._venue_budget = _VenueBudget(
-            limit=protective_venue_budget_limit_60s, monotonic=monotonic)
+            limit=budget_limit,
+            window_s=budget_window_s,
+            monotonic=monotonic)
         """Rolling per-endpoint call counts, shared by every optional and
         risk-reducing protective call this adapter makes. See
         :class:`_VenueBudget`.
@@ -1731,6 +1965,13 @@ class WebullBroker(Broker):
         self._account_api: Any = None
         self._balance: float | None = None
         self._balance_at: float | None = None
+        self._figure_buying_power: float | None = None
+        self._figure_maintenance_excess: float | None = None
+        self._figure_account_type: str | None = None
+        self._figures_read_at: dt.datetime | None = None
+        """The account figures from the last balance body, and when they were
+        fetched (wall clock). Written only by :meth:`_refresh_balance`, read
+        only by :meth:`account_figures`; see :class:`AccountFigures`."""
         self._balance_checked_at: dt.datetime | None = None
         """Wall clock, not :meth:`_monotonic`: when :attr:`_balance` was itself
         last fetched, for :attr:`tbot.broker.base.VenueHealth.balance_at`.
@@ -1896,6 +2137,15 @@ class WebullBroker(Broker):
         crossing into ``AccountState`` turns a $233 cap into $250,000. It is
         kept here, served under its own key, and rendered in its own box.
 
+        The same body also yields the **account figures** (:class:`AccountFigures`,
+        design section 4.3, RM-E): buying power, and the maintenance excess and
+        account type once a probe has named their fields. Those may reach a rule
+        **only through ``min()`` against the ledger's own figure, never as a
+        basis for sizing** -- the sandbox's $4,000,000 of buying power ``min()``s
+        to the float's cash, which is why it is harmless there, and an
+        unreported figure is ``None`` on the sandbox row and ``0.0`` on the live
+        row. ``total_cash_balance`` itself is still display-only.
+
         Refreshed at most every :data:`_BALANCE_REFRESH_S`, not every cycle. It
         is display-only and moves only when we trade, so asking each minute
         would put a second network round trip on the critical path before every
@@ -1930,12 +2180,93 @@ class WebullBroker(Broker):
                     raise ValueError(f"non-finite total_cash_balance {raw!r}")
             self._balance = value
             self._balance_checked_at = self.now() if value is not None else None
+            self._store_account_figures(body or {})
         except Exception as exc:
             # Unknown is not zero, and it is emphatically not the mandate.
             self._balance = None
             self._balance_checked_at = None
+            self._clear_account_figures()
             log.info("webull balance unavailable (%s); the panel will say so",
                      type(exc).__name__)
+
+    def _clear_account_figures(self) -> None:
+        self._figure_buying_power = None
+        self._figure_maintenance_excess = None
+        self._figure_account_type = None
+        self._figures_read_at = None
+
+    def _store_account_figures(self, body: Mapping[str, Any]) -> None:
+        """Keep the account figures from the balance body just read (RM-E).
+
+        The same body :meth:`_refresh_balance` was already handed, so there is
+        no request of its own. A field that is absent, blank or not a finite
+        number is unknown, never zero (:func:`_number` refuses NaN and
+        infinity). ``read_at`` is set only when the venue reported at least one
+        figure: a body that names none is not a reading.
+        """
+        try:
+            buying_power = _number(body, _BUYING_POWER_FIELDS)
+            maintenance = _number(body, _MAINTENANCE_EXCESS_FIELDS)
+            account_type = _text(body, _ACCOUNT_TYPE_FIELDS)
+            reported = (buying_power is not None or maintenance is not None
+                        or account_type is not None)
+            read_at = self.now() if reported else None
+        except Exception as exc:
+            # The display balance above must not be disturbed by this reading.
+            self._clear_account_figures()
+            log.info("webull account figures unreadable (%s)", type(exc).__name__)
+            return
+        self._figure_buying_power = buying_power
+        self._figure_maintenance_excess = maintenance
+        self._figure_account_type = (
+            account_type.lower() if account_type is not None else None)
+        self._figures_read_at = read_at
+
+    def account_figures(self) -> AccountFigures:
+        """What the venue last said about the account, with unknown made explicit.
+
+        Reads the cache :meth:`_refresh_balance` fills; it asks nobody, and it
+        never raises. A reading older than :data:`ACCOUNT_FIGURES_MAX_AGE_S`
+        (or dated in the future, which a clock step can cause) is unknown, not
+        stale-but-usable. The two numeric figures then take this adapter's
+        ``unknown_figure``: ``None`` on the sandbox row, ``0.0`` on the live
+        row, with the ``*_known`` flags saying that they were not reported.
+
+        **Nothing calls this yet.** ``Engine._account_state`` is its intended
+        reader (RM-G), which must combine it with the ledger's own figure through
+        ``min()`` and never use it as a sizing basis. ``Broker.account_figures``
+        does not exist in ``broker/base.py`` yet either -- that file is outside
+        this group -- so the engine cannot ask a simulator for one.
+        """
+        unknown = AccountFigures(
+            buying_power=self._unknown_figure,
+            maintenance_excess=self._unknown_figure,
+            account_type=None,
+            buying_power_known=False,
+            maintenance_excess_known=False,
+            read_at=None)
+        try:
+            read_at = self._figures_read_at
+            if read_at is None:
+                return unknown
+            age_s = (self.now() - read_at).total_seconds()
+            if not 0.0 <= age_s <= ACCOUNT_FIGURES_MAX_AGE_S:
+                return unknown
+            buying_power = self._figure_buying_power
+            maintenance = self._figure_maintenance_excess
+            return AccountFigures(
+                buying_power=(buying_power if buying_power is not None
+                              else self._unknown_figure),
+                maintenance_excess=(maintenance if maintenance is not None
+                                    else self._unknown_figure),
+                account_type=self._figure_account_type,
+                buying_power_known=buying_power is not None,
+                maintenance_excess_known=maintenance is not None,
+                read_at=read_at)
+        except Exception as exc:
+            log.info("webull account figures unavailable (%s)",
+                     type(exc).__name__)
+            return unknown
 
     @staticmethod
     def _silence_sdk_logging(client: Any) -> None:
