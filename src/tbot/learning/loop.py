@@ -985,6 +985,46 @@ class LearningLoop:
         if not self.reflections.resolved:
             return None
         ledger = conn if conn is not None else self.conn
+        # The ledger is read ONCE for the tier question and the venue
+        # question, both from the same connection, so the skip below and the
+        # `calibrate` call it guards can never see two different readings of
+        # one ledger.
+        ledger_tier_of = self.ledger_tiers(ledger)
+        venue_of = self.recorded_venues(ledger)
+        # G-L1: a lesson the ledger cannot tier never teaches. `ledger_tiers`
+        # and `recorded_venues` both return `None` for two different reasons
+        # -- no connection was ever handed to this loop (`ledger is None`,
+        # unchanged behaviour, `calibrate` sets every untiered lesson aside
+        # as usual), or a connection WAS handed to this loop and reading it
+        # raised or came back unavailable (`join_round_trips`'s own
+        # `available` flag, MEASURED to be `False` only "when there is no
+        # store to read or the read failed" -- never for a ledger that is
+        # simply empty so far, which reads back `{}`, not `None`).
+        #
+        # The second case is a cycle whose ledger read failed: a degraded
+        # period, and CLAUDE.md Section 5 excludes degraded periods from
+        # learning. Before this, `calibrate` was still called with
+        # `ledger_tier_of=None`, so every lesson with no venue of its own --
+        # exactly the shape a lesson written before `Reflection.venue`
+        # existed takes, and exactly the shape the 2026-09-14 simulated
+        # round trip takes once its own venue field cannot be read -- fell
+        # into `set_aside_unasked`, which `calibrate` counted as evidence
+        # for the source, class and band arms. A trade that never happened
+        # at a real venue taught the calibrator on the one cycle nobody
+        # could prove it hadn't.
+        #
+        # The skip sits here, at the caller, rather than in `calibrate`
+        # itself: `calibrate` is also called directly, by its own tests and
+        # by callers with no ledger at all, and for those `ledger_tier_of`
+        # being `None` is not a read failure, it is "nobody asked" -- a
+        # different claim, handled as it always was. Only THIS caller knows
+        # whether a connection existed to fail.
+        if ledger is not None and ledger_tier_of is None:
+            log.warning(
+                "recalibrate: the trade ledger could not be read this "
+                "cycle; calibration is left exactly as the last good cycle "
+                "left it, and no lesson is graded or set aside on it")
+            return self.calibration
         cal = calibrate(
             # The ENTRY venue is withheld from a round trip the ledger says
             # exited somewhere else, so the calibrator files it under
@@ -1004,12 +1044,12 @@ class LearningLoop:
             fill_errors=self._fill_errors(),
             confidence_of={d: e["confidence"] for d, e in self._entry.items()},
             round_trip_net=self.round_trip_net(ledger),
-            venue_of=self.recorded_venues(ledger),
+            venue_of=venue_of,
             # The same ledger, asked a THIRD question: not what a decision
             # made, nor where it executed, but whether the ledger has a round
             # trip for it at all. Without it "correctly excluded" and "nobody
             # supplied these fills" are one number.
-            ledger_tier_of=self.ledger_tiers(ledger),
+            ledger_tier_of=ledger_tier_of,
             # The same ledger, asked a second question: not "what did this
             # decision make" but "where was it executed". Without it every
             # lesson written before `Reflection.venue` existed is untiered
