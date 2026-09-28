@@ -1531,9 +1531,29 @@ def test_a_wing_sweeps_iv_overwrote_this_cycles_at_the_money_iv(tmp_path):
 
     snap = builder.fetch(NOW)
     assert snap is not None
-    warm_asked = {s for batch in reader.snapshot_calls[1:] for s in batch}
-    assert "TSLA261020C00090000" in warm_asked, (
-        "the scenario needs the in-the-money calls in the WARM pass")
+
+    # Scenario precondition, not the regression guard below. The cold-start
+    # probe (WO-A) answers the single nearest-to-spot strike per expiry and
+    # folds its answers into `hot_answers` (webull_chain.py:939), so
+    # `reader.snapshot_calls[1:]` -- everything after that one probe call --
+    # is hot-PLUS-warm, not warm alone: a symbol lands there whether the
+    # delta filter kept it in hot or pushed it to warm. Asserting membership
+    # in that union would still pass even if this scenario stopped producing
+    # a genuine hot/warm split, which would make the assertion below pass
+    # for the wrong reason -- exactly the shape of a decorative test.
+    # `_warm_cache` is what `_learn_atm_iv`'s join actually reads
+    # (webull_chain.py:1055), so it is the one signal that is true only when
+    # the in-the-money call was answered into the WARM pass specifically.
+    assert "TSLA261020C00090000" in builder._warm_cache, (
+        "the scenario needs the in-the-money calls answered into the WARM "
+        "cache, not the hot pass -- if a hot pass had already seen this "
+        "call's IV, the join this test guards would be indistinguishable "
+        "from the overwrite it replaced")
+
+    # The substantive assertion. Mutation-confirmed: reverting the join at
+    # webull_chain.py:1055 from `self._learn_atm_iv({**self._warm_cache,
+    # **hot_answers}, ref_spot)` to `self._learn_atm_iv(self._warm_cache,
+    # ref_spot)` alone makes this fail with ATM IV 0.90, not 0.50.
     assert builder._atm_iv_by_expiry[EXPIRY] == pytest.approx(0.50), (
         f"ATM IV {builder._atm_iv_by_expiry[EXPIRY]:.2f}: the warm pass "
         "replaced this cycle's hot at-the-money IV instead of joining it")
