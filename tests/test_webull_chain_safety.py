@@ -89,15 +89,29 @@ def test_the_chain_builder_reads_no_webull_credential_directly():
 def test_an_unarmed_bot_built_the_chain_builder_or_its_reader(
     tmp_path, monkeypatch,
 ):
-    """Requirement zero: with the switches off -- the shipped default -- the
-    bot must behave exactly as before this builder existed. Assembling the
-    application on an unarmed host constructs no chain builder and no Webull
-    DATA reader, and the chain router asks only the sources it asked before.
+    """Requirement zero, for CONSTRUCTION: with the switches off -- the
+    shipped default -- assembling the application on an unarmed host must
+    still construct no chain builder and no Webull DATA reader. That much is
+    unaffected by which sources back the router.
+
+    What this test does NOT assert any more: that the router's fetcher list
+    is unchanged unarmed. Before design `docs/audit/DESIGN-webull-only-2026-
+    09-27.md` (WO-C, operator-approved 2026-09-27), Cboe/Nasdaq/Yahoo covered
+    for an unarmed Webull, so the router asking only them was "exactly as
+    before". With those removed, `webull_chain` is now registered and asked
+    UNCONDITIONALLY (armed or not) -- its own §3.1 explains why requirement
+    zero does not apply to the unarmed case any more: "no option source at
+    all" must read as a degraded system, not a silently-unimpaired one, and
+    that is the operator's approved decision, not a regression. C1
+    (`tests/test_webull_only_no_book_minute.py::
+    test_a_host_with_no_option_source_read_healthy`) is the test for that new
+    behaviour.
 
     Construction is watched rather than imports, so this stays true when the
     wiring group (G4) imports the builder behind ``TBOT_WEBULL_CHAIN``."""
     from tbot.app import build
     from tbot.data import webull_chain
+    from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
     from tbot.data.webull_quotes import WebullQuotes
 
     built: list[str] = []
@@ -122,5 +136,6 @@ def test_an_unarmed_bot_built_the_chain_builder_or_its_reader(
     finally:
         app.close()
     assert built == [], f"an unarmed host constructed: {built}"
-    assert "webull_chain" not in names, (
-        f"an unarmed host's chain router asks {names}")
+    assert names == [WEBULL_CHAIN_SOURCE_NAME], (
+        f"an unarmed host's chain router asks {names}, not just the one "
+        f"registered-unconditionally chain source design §3.1 requires")

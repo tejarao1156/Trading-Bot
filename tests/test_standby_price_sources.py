@@ -4,6 +4,15 @@ behind its own explicit switch, default ON, read at construction in `build`.
 Requirement zero: with every switch left unset, the bot behaves exactly as it
 did before this build (every standby stays on, exactly today's behaviour).
 Each test is named after the mistake it guards.
+
+`TBOT_STANDBY_CBOE` no longer exists as a live switch: `docs/audit/DESIGN-
+webull-only-2026-09-27.md` §0/§2.3 (operator-approved 2026-09-27) removes the
+Cboe chain entirely, so the two Cboe-standby tests that lived here (`0` stops
+the ask; unset keeps it) were deleted by that design's WO-C group rather than
+kept passing against a source that no longer has a fetcher to gate --
+`test_a_leftover_cboe_standby_switch_still_built_a_chain_source` (C7, in
+`tests/test_webull_only_no_book_minute.py`) is their successor: a leftover
+`TBOT_STANDBY_CBOE=1` must now log one ignore WARNING and change nothing.
 """
 from __future__ import annotations
 
@@ -37,43 +46,6 @@ def test_absent_or_unrecognised_kept_a_standby_on(env):
     typo was never meant to remove, or (the arming direction) arm a venue by
     accident -- and this one is the standby direction."""
     assert _standby_on(env, "K") is True
-
-
-# --------------------------------------------------------------- Cboe (chain)
-def test_cboe_standby_off_removed_the_chain_source_entirely(tmp_path):
-    """`0` must mean Cboe is never ASKED -- the same `SourceNotDue` distinction
-    `_yahoo`/`_nasdaq` already use when switched off (a bare `None` would
-    record a health FAILURE for a source nobody asked, and a critical source
-    with a failure history pins the ladder). The fetcher entry can stay in
-    the router's list -- the router already knows "not asked" from "failed" --
-    the requirement is that no request is ever made."""
-    from tbot.data.chain_router import SourceNotDue
-
-    app = build(_env(tmp_path, TBOT_STANDBY_CBOE="0"))
-    try:
-        fetchers = dict(app.dashboard.chain_router.fetchers)
-        with pytest.raises(SourceNotDue):
-            fetchers["cboe_delayed"](dt.datetime(2026, 9, 24, 15, 0, tzinfo=dt.UTC))
-    finally:
-        app.close()
-
-
-def test_cboe_standby_default_kept_todays_behaviour(tmp_path, monkeypatch):
-    """Requirement zero: unset, Cboe is asked exactly as it always was.
-    `fetch_chain` (never the network) is replaced by a spy so this proves the
-    standby gate let the call through without touching a real host."""
-    import tbot.app as app_module
-
-    calls = []
-    monkeypatch.setattr(app_module, "fetch_chain",
-                        lambda *a, **k: calls.append(1) or None)
-    app = build(_env(tmp_path))
-    try:
-        fetchers = dict(app.dashboard.chain_router.fetchers)
-        fetchers["cboe_delayed"](dt.datetime(2026, 9, 24, 15, 0, tzinfo=dt.UTC))
-        assert calls == [1], "the standby gate blocked Cboe with nothing switched off"
-    finally:
-        app.close()
 
 
 # --------------------------------------------------------------- Pyth (spot)

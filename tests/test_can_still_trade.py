@@ -13,8 +13,8 @@ from tbot.data.chain import ChainSnapshot
 from tbot.ops.health import CapabilityLadder, Level, SourceRegistry
 
 
-def test_a_disabled_source_never_counts_as_a_dead_critical_one():
-    """The one that cost the most. `yahoo_chain` is marked critical and is
+def test_a_disabled_source_never_counts_as_a_dead_critical_one(monkeypatch):
+    """The one that cost the most. `yahoo_chain` was marked critical and
     deliberately switched off, because Yahoo publishes a blanket
     `User-agent: * / Disallow: /`. The registry reported a dead critical source
     on every cycle, the ladder read that as degradation and held at
@@ -23,13 +23,34 @@ def test_a_disabled_source_never_counts_as_a_dead_critical_one():
     So a compliance decision silently disabled trading, through a health check,
     for the life of the project. A source we chose not to use is not evidence
     that the system is degraded: its absence is a decision, not a failure.
-    """
+
+    Design `docs/audit/DESIGN-webull-only-2026-09-27.md` §0/§2.1 (WO-C,
+    operator-approved 2026-09-27) removes the chain specs (`CHAIN_SOURCES`,
+    including the `yahoo_chain` example above) entirely, and the only chain
+    source left, `webull_chain`, is critical unconditionally by design
+    (§3.1) -- "no option source at all" is meant to read as degraded now, so
+    it is deliberately exempt from this test's principle, which is checked
+    over `NEWS_SOURCES` only.
+
+    None of today's disabled `NEWS_SOURCES` rows happen to be `critical=True`
+    (a mutation of `_register_sources`'s `critical=spec.critical and
+    spec.enabled` back to plain `spec.critical` passes against them, which a
+    principle-guarding test must never do), so a synthetic disabled-and-
+    critical spec is injected to keep the check meaningful regardless of
+    which rows are disabled today."""
+    import tbot.app as app_module
     from tbot.app import _register_sources
-    from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES
+    from tbot.data.sources import NEWS_SOURCES, SourceSpec
+
+    synthetic = SourceSpec(
+        name="_test_disabled_critical_source", url="https://example.invalid/",
+        parser=lambda body, src: [], expected_gap_s=60.0,
+        enabled=False, critical=True)
+    monkeypatch.setattr(app_module, "NEWS_SOURCES", [*NEWS_SOURCES, synthetic])
 
     registry = SourceRegistry()
     _register_sources(registry)
-    for spec in NEWS_SOURCES + CHAIN_SOURCES:
+    for spec in [*NEWS_SOURCES, synthetic]:
         if not spec.enabled:
             health = registry.sources.get(spec.name)
             assert health is not None
@@ -277,47 +298,18 @@ def test_the_no_candidates_message_names_the_filter_that_actually_bit():
     )
 
 
-def test_the_realtime_chain_is_available_on_the_first_cycle_after_a_restart():
-    """It was not, and the cost was 42% of the data factor.
-
-    Nasdaq publishes no underlying price with its chain, so one must be
-    supplied. It used to come only from the *previous* cycle's snapshot, which
-    made the source unavailable on the first cycle after every start -- and this
-    bot restarts often. Measured on 2026-09-08: Nasdaq reported "failed (no
-    data)" after each restart while the router fell back to Cboe at 0.605
-    quality against Nasdaq's 0.861, on a term that multiplies straight into the
-    action threshold. A circularity, not a market condition.
-
-    The intraday bars break it: already fetched every 180 seconds for MACD and
-    RSI, and their last close is a real traded price at most five minutes old --
-    strictly better than what it replaced, since the prior snapshot's spot came
-    from Cboe, whose own prices are fifteen minutes delayed.
-    """
-    import inspect
-
-    from tbot.app import build
-
-    src = inspect.getsource(build)
-    # The bar close must be consulted before the prior chain, not after it.
-    bars_at = src.find("series.bars[-1].close")
-    prior_at = src.find('prior = latest.get("chain")')
-    assert bars_at != -1, "the intraday close is not used as a spot at all"
-    assert prior_at != -1
-    assert bars_at < prior_at, "the fresher spot must be preferred"
-
-
-def test_no_spot_still_means_no_snapshot_rather_than_a_guess():
-    """Inventing a spot would mis-solve the implied volatility of every contract
-    in the book, so an absent one keeps the source unavailable."""
-    import inspect
-
-    from tbot.app import build
-
-    src = inspect.getsource(build)
-    tail = src[src.find("series.bars[-1].close"):]
-    assert "if not spot:\n            return None" in tail, (
-        "with neither a bar nor a prior chain the source must stay unavailable"
-    )
+# `test_the_realtime_chain_is_available_on_the_first_cycle_after_a_restart`
+# and `test_no_spot_still_means_no_snapshot_rather_than_a_guess` are deleted
+# here: both inspected `_nasdaq`'s bars-then-prior-chain spot-fallback (the
+# workaround for Nasdaq publishing no underlying price with its chain), which
+# design `docs/audit/DESIGN-webull-only-2026-09-27.md` §2.1 (WO-C, operator-
+# approved 2026-09-27) deletes along with `_nasdaq` itself -- `series.
+# bars[-1].close` no longer appears in `build` at all. Their principle does
+# not need a Webull successor: `WebullChainBuilder.fetch` gets its own spot
+# directly from `ChainReader.stock_snapshot` (webull_chain.py:1171), never
+# from `app.py`'s bar/prior-chain history, so the restart circularity and the
+# "no spot, no snapshot" guard this pair tested cannot recur for the one
+# chain source left.
 
 
 def test_the_reasons_for_not_trading_are_written_down():

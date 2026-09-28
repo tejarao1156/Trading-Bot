@@ -220,35 +220,17 @@ def test_reading_the_recorded_book_is_not_gated():
     assert struck.astimezone(ET).hour == 16
 
 
-def test_the_router_is_told_not_asked_rather_than_failed():
-    """A source we chose not to call is not evidence the system is degraded.
-
-    THE BUG THIS AVOIDS, which this repository has already paid for once. When
-    ``_yahoo`` returned ``None`` while switched off, the router recorded "no
-    data", ``get_chain`` turned it into a health failure, and any impaired
-    source caps the capability ladder at L3_REDUCED -- so the bot ran the whole
-    project at half size under a 0.75 confidence ceiling, with 21 consecutive
-    fake failures on 2026-09-09 and every order in the ledger stamped L3.
-
-    Disabling ``nasdaq_chain`` the same way would have reproduced it exactly.
-    ``app._nasdaq`` therefore raises ``SourceNotDue``, which is the "not asked"
-    outcome the fetch layer already distinguishes from "asked and did not
-    answer".
-    """
-    app_src = (pathlib.Path(__file__).resolve().parents[1]
-               / "src" / "tbot" / "app.py").read_text()
-    body = app_src[app_src.index("def _nasdaq("):
-                   app_src.index("    # Ordered by expected quality")]
-    assert "SourceNotDue" in body, (
-        "_nasdaq must raise SourceNotDue when the source is not armed, not "
-        "return None. None is recorded as a failure, an impaired source caps "
-        "the ladder at L3_REDUCED, and the bot halves its size over a source "
-        "nothing asked")
-    assert "nasdaq_enabled" in body, (
-        "_nasdaq must read the SAME frozen spec the health layer reads, the "
-        "way _yahoo does -- not os.environ after load_dotenv has run")
-    at_none = body.index("return None")
-    at_raise = body.index("raise SourceNotDue")
-    assert at_raise < at_none, (
-        "the refusal must come before any other return, or an unarmed source "
-        "can still reach the router as a failure")
+# `test_the_router_is_told_not_asked_rather_than_failed` is deleted here:
+# design `docs/audit/DESIGN-webull-only-2026-09-27.md` §6.1 (WO-C, operator-
+# approved 2026-09-27) removes `app._nasdaq` entirely (it sliced app.py's
+# source at `"def _nasdaq("`, which no longer exists). Its "a source we chose
+# not to call is not evidence the system is degraded" principle survives for
+# news in `test_can_still_trade.py::
+# test_a_disabled_source_never_counts_as_a_dead_critical_one`, and design §3.1
+# deliberately INVERTS it for the only chain source left: with Webull the
+# only option source, "not asked" (unarmed, no reader built) and "have no
+# option book at all" are the same fact, so `_webull_chain` must now record a
+# failure rather than raise `SourceNotDue` --
+# `test_the_chain_switch_armed_without_a_reader_recorded_a_failure`
+# (`tests/test_webull_chain_wiring.py`) and C1
+# (`tests/test_webull_only_no_book_minute.py`) are its successors.

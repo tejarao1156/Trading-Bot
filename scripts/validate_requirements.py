@@ -2006,8 +2006,22 @@ def build_checks(reach: Reachability, config: dict[str, Setting]) -> list[Check]
     file_exists("PRD: feature integration", "docs/PRD-feature-integration.md")
 
     # -- free sources added 2026-09-04 -------------------------------------
-    wired("Third chain source (no single point of failure)",
-          f"{PACKAGE}.data.nasdaq_chain:NasdaqChainClient")
+    # This row used to check for a third, independent chain source
+    # (Nasdaq's), which was the "no single point of failure" answer for
+    # option prices. The operator's 2026-09-27 decision (design
+    # docs/audit/DESIGN-webull-only-2026-09-27.md §0) knowingly overrides
+    # that: Cboe's delayed chain, the Nasdaq chain and the Yahoo chain are
+    # removed entirely, and Webull is the only option-chain source. The
+    # check below states what is now true instead of failing on what
+    # deliberately no longer is -- checking for the deleted client here
+    # would print a FAIL the moment app.py stops wiring it (WO-C), even
+    # though every test is green, which is exactly the drift this tool
+    # exists to catch stated backwards.
+    wired("Option chain: Webull only, by recorded override "
+          "(design §0 -- no single point of failure knowingly waived for "
+          "option prices; the degraded mode is the capped entry freshness "
+          "and the bounded ladder escalation the same design specifies)",
+          f"{PACKAGE}.data.webull_chain:WebullChainBuilder")
     wired("Daily bars from a ToS-clean source",
           f"{PACKAGE}.data.bars:StockAnalysisBarClient")
     wired("Risk-free rate from the Treasury, not a constant",
