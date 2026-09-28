@@ -1711,6 +1711,18 @@ class WebullBroker(Broker):
         self._venue_fee_said: set[str] = set()
         """Orders whose venue-reported fee has already been logged, so the
         history read that returns the same filled row every cycle says it once."""
+        self._fill_fee_said: set[tuple[str, int]] = set()
+        """``(order id, contracts filled)`` pairs whose per-fill fee line has
+        been logged at INFO.
+
+        Written by :meth:`_fills_from_row`, read by the same method, and only
+        for a call that names its order. ``list_order_history`` returns every
+        past fill again on every reconcile; this is what keeps that re-read at
+        DEBUG (measured: ~215 INFO lines a minute on 79 old orders). The
+        contract count is in the key so a partial fill that grows is a new
+        fill and is said again. Memory only: after a restart each past fill is
+        said once more, then goes quiet.
+        """
         self._orders_api = orders
         self._clock = clock
         self._monotonic = monotonic
@@ -2454,7 +2466,7 @@ class WebullBroker(Broker):
                 log.warning("webull order %s reports an unrecognised status %r; "
                             "treating it as still working", coid, word)
             status = OrderStatus.SUBMISSION_UNKNOWN
-        fills = self._fills_from_row(row, intent, status, ts)
+        fills = self._fills_from_row(row, intent, status, ts, coid)
         if status is OrderStatus.FILLED and not fills:
             # FILLED with nothing readable to fill is not a fill. Downgraded so
             # the order stays non-terminal and gets cancelled, rather than
@@ -2516,7 +2528,8 @@ class WebullBroker(Broker):
         )
 
     def _fills_from_row(self, row: Mapping[str, Any], intent: OrderIntent,
-                        status: OrderStatus, ts: dt.datetime) -> list[Fill]:
+                        status: OrderStatus, ts: dt.datetime,
+                        coid: str | None = None) -> list[Fill]:
         """The fills this order has, priced and costed the way the book needs.
 
         Three things are attached here that the venue does not supply, and each
@@ -2579,6 +2592,13 @@ class WebullBroker(Broker):
         ``repriced_estimate`` is carried through so simulator-versus-venue
         divergence is measured from the first live fill rather than discovered
         at graduation.
+
+        ``coid``, when given, is the order the row belongs to. The per-fill fee
+        line is INFO the first time an ``(order, contracts filled)`` pair is
+        read and DEBUG on every later read of it: the history endpoint returns
+        every past fill each cycle, and an INFO line per re-read looked like a
+        new trade each minute. A call without ``coid`` (a direct read) keeps
+        INFO, having nothing to key on.
         """
         quantity = _deep_number(row, _FILLED_QTY_FIELDS)
         price = _deep_number(row, _FILLED_PRICE_FIELDS)
@@ -2614,6 +2634,13 @@ class WebullBroker(Broker):
         # pessimistic direction, and the one that never silently discards a
         # fee the venue actually charged.
         venue_fee = _venue_itemised_fee(row)
+        say = log.info
+        if coid is not None:
+            seen = (coid, contracts)
+            if seen in self._fill_fee_said:
+                say = log.debug
+            else:
+                self._fill_fee_said.add(seen)
         fills: list[Fill] = []
         for leg in intent.legs:
             n = contracts * leg.ratio
@@ -2621,7 +2648,7 @@ class WebullBroker(Broker):
             if venue_fee is not None:
                 fees = venue_fee
                 fee_basis = "venue_recorded"
-                log.info(
+                say(
                     "webull: fill for %s booked at $%.4f in fees, summed "
                     "from the venue's own itemised 'fees' rows "
                     "(venue-recorded, not modelled)", leg.quote.occ_symbol,
@@ -2630,7 +2657,7 @@ class WebullBroker(Broker):
                 fees = (sched.buy_fees(n) if leg.side is Side.BUY
                         else sched.sell_fees(n, notional))
                 fee_basis = "modelled"
-                log.info(
+                say(
                     "webull: fill for %s booked at $%.4f in fees, modelled "
                     "from broker.fees -- the venue's own row itemised none",
                     leg.quote.occ_symbol, fees)
