@@ -581,8 +581,18 @@ def official_open_price(series: BarSeries | None,
     return None
 
 
+def _bar_noun(series: BarSeries, source: str | None) -> str:
+    """``"bar"``, or ``"webull 1m bar"`` when the feed is named."""
+    if not source:
+        return "bar"
+    label = (series.interval or "").strip()
+    return f"{source} {label} bar" if label else f"{source} bar"
+
+
 def latest_print(series: BarSeries | None, session: Session, now: dt.datetime, *,
-                 max_age_s: float) -> tuple[float | None, float | None, str]:
+                 max_age_s: float, final_only: bool = False,
+                 source: str | None = None
+                 ) -> tuple[float | None, float | None, str]:
     """The newest close from **this** session as ``(price, age_s, why)``.
 
     Three ways this goes wrong and all three are guarded. A cached series left
@@ -604,6 +614,26 @@ def latest_print(series: BarSeries | None, session: Session, now: dt.datetime, *
     still forming and rolls to the next stamp about 2.9 minutes after it -- and
     the loop's reader caches for a further 180 seconds, so a cycle can see
     10.61 minutes. See ``opening_drive_max_bar_age_s`` in config.
+
+    **The bound is in bars as well as seconds (WB-C).** That measurement is of a
+    five-minute series, and 780 s is about two and a half of its bars. Applied
+    unchanged to a one-minute series it would accept a print thirteen bars old,
+    so the bound actually used is ``min(max_age_s, 3 x the series' bar width)``:
+    180 s on one-minute bars, and on five-minute bars 900 s, which is above
+    every value the setting is allowed to take (60-900), so that path is
+    unchanged to the byte. A series whose width cannot be established is not
+    clamped: guessing a width would be inventing a bound.
+
+    ``final_only`` drops a bar that has not finished forming (``ts + width >
+    now``). The stockanalysis feed publishes its five-minute bar while it is
+    still forming, so today's drive prices its move off a close that bar has
+    not finished making -- a same-bar fill in another costume. The default
+    (``False``) leaves that path exactly as it was; the Webull book already
+    serves only final bars and passes ``True`` as a third guard. When the width
+    is unknown the answer is "no print", never the newest close: which bar has
+    closed cannot be told without it.
+
+    ``source`` only names the feed in the wording, so a reading can be traced.
     """
     if series is None or not series.bars:
         return None, None, "no intraday bars"
@@ -612,6 +642,16 @@ def latest_print(series: BarSeries | None, session: Session, now: dt.datetime, *
             if b.is_regular_session and b.ts.astimezone(ET).date() == today]
     if not bars:
         return None, None, "no bars from this session"
+    width = series.interval_s()
+    if width is not None and width > 0:
+        max_age_s = min(max_age_s, 3.0 * width)
+    if final_only:
+        if width is None or width <= 0:
+            return None, None, ("the bar interval is unknown, so it cannot be "
+                                "told which bar has closed")
+        bars = [b for b in bars if b.ts + dt.timedelta(seconds=width) <= now]
+        if not bars:
+            return None, None, "no closed bar from this session yet"
     # A bar's timestamp is its open, so in ordinary operation every published
     # bar has already begun and this filter removes nothing. It matters when the
     # series and the clock disagree -- a replay, or a vendor stamp ahead of this
@@ -627,14 +667,17 @@ def latest_print(series: BarSeries | None, session: Session, now: dt.datetime, *
     newest = max(visible, key=lambda b: b.ts)
     age = (now - newest.ts).total_seconds()
     if age > max_age_s:
-        return None, age, (f"the newest bar is {age / 60:.1f} minutes old, past "
+        return None, age, (f"the newest {_bar_noun(series, source)} is "
+                           f"{age / 60:.1f} minutes old, past "
                            f"the {max_age_s / 60:.0f}-minute limit")
     return newest.close, age, ""
 
 
 def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
                drive_log: OpeningDriveLog | None = None,
-               venue_is_remote: bool | None = None) -> DriveReading:
+               venue_is_remote: bool | None = None,
+               final_only: bool = False,
+               source: str | None = None) -> DriveReading:
     """Whether the opening drive fires this cycle, and why not when it does not.
 
     A ladder of gates rather than a blended score, checked cheapest and most
@@ -666,6 +709,12 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     would ever write the file that exists to stop a restart re-firing the day.
     The pair -- orders are being submitted **and** they leave this process --
     is the condition that actually means money, and it is the one asked here.
+
+    ``final_only`` and ``source`` are the Webull bar book's (WB-C). Off and
+    unnamed they change nothing: the drive reads the series it is given, forming
+    bar included, exactly as before. See :func:`latest_print`. ``source`` is
+    carried into ``why`` -- "on a webull 1m bar 1.5 minutes old" -- so a reading
+    says which feed it was priced from.
     """
     if now.tzinfo is None:
         raise ValueError("timestamp must be timezone-aware")
@@ -750,7 +799,8 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
 
     last, bar_age, why = latest_print(
         series, session, now,
-        max_age_s=float(config.get("opening_drive_max_bar_age_s", 780.0)))
+        max_age_s=float(config.get("opening_drive_max_bar_age_s", 780.0)),
+        final_only=final_only, source=source)
     if last is None:
         return no(why, in_window=True, session_open=open_px, bar_age_s=bar_age)
 
@@ -785,7 +835,8 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
         at=local, fires=True, in_window=True, direction=direction, move=move,
         session_open=open_px, last=last, bar_age_s=bar_age,
         why=(f"{move:+.2%} from the {open_px:.2f} open clears "
-             f"+/-{threshold:.2%} on a bar {(bar_age or 0.0) / 60:.1f} minutes old"),
+             f"+/-{threshold:.2%} on a {_bar_noun(series, source)} "
+             f"{(bar_age or 0.0) / 60:.1f} minutes old"),
     )
 
 
