@@ -207,11 +207,9 @@ class ModelCatalog:
         # A pending failure backs a stale/never-fetched roster off too --
         # otherwise "never fetched" and "just failed" are indistinguishable
         # to `due()`, and the latter retries every cycle forever.
-        if (self.last_failure_at is not None
-                and (now - self.last_failure_at).total_seconds()
-                < self.retry_backoff_s):
-            return False
-        return True
+        return not (self.last_failure_at is not None
+                    and (now - self.last_failure_at).total_seconds()
+                    < self.retry_backoff_s)
 
     def refresh(self, now: dt.datetime, *, force: bool = False) -> bool:
         """Fetch the roster if it is due. Returns whether it changed.

@@ -758,7 +758,7 @@ def test_a_failed_catalog_refresh_retried_every_cycle_at_the_proposer_call_site(
     from tbot.llm.catalog import ModelCatalog
     from tbot.ops.health import Level
     from tbot.web.api import DashboardState
-    from tests.test_entry_selection import DAY, SPOT, _book, _cluster, _quote
+    from tests.test_entry_selection import DAY, SPOT, _book, _cluster
 
     calls = 0
 
