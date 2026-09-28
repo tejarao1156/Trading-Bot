@@ -207,10 +207,7 @@ tbot.research.option_book_replay:replay_round_trip
 tbot.research.option_book_replay:store_census
 tbot.research.strategy:StrategySpec.is_testable
 tbot.research.strategy:StrategySpec.params_hash
-tbot.risk.exits:desired_stop  # pending G-C: exits v2 G-A rules (EX-A); the engine wires this in G-C -- see docs/audit/fix-REST3-25-round2-required.md
 tbot.risk.exits:donchian_trend_verdict  # pending G-C: exits v2 G-A rules (EX-A); the engine wires this in G-C -- see docs/audit/fix-REST3-25-round2-required.md
-tbot.risk.exits:trail_distance  # pending G-C: exits v2 G-A rules (EX-A); the engine wires this in G-C -- see docs/audit/fix-REST3-25-round2-required.md
-tbot.risk.exits:update_high_water_mark  # pending G-C: exits v2 G-A rules (EX-A); the engine wires this in G-C -- see docs/audit/fix-REST3-25-round2-required.md
 tbot.risk.portfolio:Book.friction_committed
 tbot.risk.portfolio:Book.friction_reserved
 tbot.risk.portfolio:Portfolio.fees_on

@@ -2411,7 +2411,18 @@ class StrategyLab:
                 occ_symbol=pos.occ_symbol,
                 trend=self.spot_trail.trend(at),
                 opened_at=pos.opened_at or at, expiry=expiry,
-                theta=quote.theta if quote else None, rules=rules)
+                theta=quote.theta if quote else None, rules=rules,
+                # DESIGN-live-trail-2026-09-28.md is the live engine's own
+                # feature (section: out of scope names the research replay,
+                # never the lab), so these are the literal values
+                # `should_exit` already assumed at every call site before
+                # this parameter pair existed -- no trail, never sized.
+                # Passed explicitly, rather than left to their defaults,
+                # only so `test_the_lab_and_the_desk_close_on_the_same_
+                # predicate` keeps reading this site as declining the same
+                # keyword the desk was handed, rather than as a site that
+                # fell behind it.
+                trail_stop=None, trail_sized_this_cycle=False)
             if not decision.should_close:
                 continue
             if quote is None:

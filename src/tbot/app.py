@@ -5895,7 +5895,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # `/api/positions` computes and never what the engine actually exits on.
     exit_rules = ExitRules(
         expiry_close_before_end_min=float(config["expiry_close_before_end_min"]),
-        cycle_seconds=float(config["cycle_seconds"]))
+        cycle_seconds=float(config["cycle_seconds"]),
+        # DESIGN-live-trail-2026-09-28.md section S1: the one place this
+        # reaches the engine, off the same post-`apply_overlay` `config`
+        # every other field here reads. `ExitRules.trailing_enabled`'s own
+        # dataclass default stays `False`, so every other construction --
+        # every existing test, the research replay, the Strategy Lab -- is
+        # unaffected by this key existing at all.
+        trailing_enabled=bool(config["exit_trailing_enabled"]))
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,

@@ -1376,6 +1376,7 @@ def should_exit(
     occ_symbol: str = "",
     trend: float | None = None,
     trail_stop: float | None = None,
+    trail_sized_this_cycle: bool = False,
     trend_verdict: TrendVerdict | None = None,
     qty: int = 1,
     exit_fees: float | None = None,
@@ -1416,6 +1417,31 @@ def should_exit(
       anyway, so it is never worth resting -- this function exits on it
       directly instead. See
       ``test_a_desired_stop_above_the_bid_was_sent_instead_of_exiting``.
+    * ``trail_sized_this_cycle`` (DESIGN-live-trail-2026-09-28.md section
+      S4) says whether *this* call's own ``trail_distance`` accepted every
+      one of its inputs, as opposed to freezing -- the caller knows this
+      because it is the one that called ``trail_distance``; ``trail_stop``
+      alone cannot say it, because a frozen trail still carries forward
+      whatever stop was last confirmed. ``False`` by default, so an old
+      caller (the research replay, or any caller written before this
+      parameter existed) gets exactly today's TARGET behaviour. While it is
+      ``True``, and ``rules.trailing_enabled`` is ``True``, and
+      ``trail_stop`` is a real level at or above ``entry_price`` (the one
+      ``desired_stop`` itself ever constructs -- refused here the same way
+      an impossible one would be, as a second, independent check of what
+      the caller should already have ensured), ``ExitReason.TARGET`` is
+      suppressed for this cycle: the position keeps running under the
+      trail rather than being sold at the fixed +50%, and it exits instead
+      when the sellable price falls back to the trailing stop (``TRAIL``,
+      below) or to whatever other rule fires first. Every other
+      combination -- the switch off, no trail yet active, or an active
+      trail that could not be sized this cycle (a feed gap, a stale quote,
+      a spread gone wide) -- fires TARGET exactly as it always has: design
+      section S4's own invariant is "there must never be a state in which
+      a position above +target has neither a firing target nor an active
+      trail." See ``test_a_winner_with_no_sizable_trail_lost_its_target``,
+      ``test_the_fixed_target_sold_a_winner_the_trail_was_holding`` and
+      ``test_a_frozen_trail_suppressed_the_target``.
     * ``trend_verdict`` is a :class:`TrendVerdict` from
       :func:`donchian_trend_verdict` (or an equivalent rule). While
       ``rules.trend_mode == "act"``, ``ExitReason.TREND`` fires only when the
@@ -1548,7 +1574,39 @@ def should_exit(
     #    on a decaying asset. So the stop moves and the target does not, and the
     #    reason is in the numbers rather than in the symmetry.
     change = (mark - entry_price) / entry_price
-    if change >= r.target_fraction:
+    # TARGET is suppressed only while a live trailing stop is holding this
+    # position open in its place -- DESIGN-live-trail-2026-09-28.md section
+    # S4 -- and only under every one of these, independently re-checked here
+    # rather than trusted from the caller (the same defence in depth this
+    # module already applies to TREND's own bar-closed check below):
+    #   * `r.trailing_enabled` -- the switch itself;
+    #   * `trail_stop` is a real, positive, at-or-above-entry level -- the
+    #     trail has actually activated for this position. `desired_stop`
+    #     only ever returns a value at or above `entry_price` (design
+    #     section 2.2: it activates only once it can lock in breakeven or
+    #     better), so a `trail_stop` below it is not one `desired_stop`
+    #     itself would ever construct, and it is refused here exactly as an
+    #     unknown one would be;
+    #   * `trail_sized_this_cycle` -- this cycle's own `trail_distance` call
+    #     accepted every one of its inputs, rather than freezing. An active
+    #     trail that is *frozen this cycle* (a feed gap, a stale quote, a
+    #     spread gone wide) must give TARGET back: an un-raisable trail must
+    #     not be what keeps a spiking winner open with no exit able to act
+    #     on new information. See `test_a_frozen_trail_suppressed_the_target`.
+    # Every other state -- the switch off, no trail yet active, or an active
+    # trail that cannot be sized this cycle -- fires TARGET exactly as it
+    # always has: section S4's own invariant is that a position above
+    # +target must never be left with neither a firing target nor an active
+    # trail. See `test_a_winner_with_no_sizable_trail_lost_its_target` and
+    # `test_the_fixed_target_sold_a_winner_the_trail_was_holding`.
+    trail_is_holding_this_position_open = (
+        r.trailing_enabled
+        and trail_stop is not None
+        and math.isfinite(trail_stop)
+        and trail_stop >= entry_price
+        and trail_sized_this_cycle
+    )
+    if change >= r.target_fraction and not trail_is_holding_this_position_open:
         return ExitDecision(ExitReason.TARGET, f"{change:+.0%} against a "
                                                f"{r.target_fraction:+.0%} target")
     # Unknown is not zero: with no readable spread the stop falls back to the
