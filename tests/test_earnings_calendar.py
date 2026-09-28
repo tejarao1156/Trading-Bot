@@ -12,6 +12,7 @@ Every test below fails when the list rots, which is the only thing that can
 stand in for the exchange calendar this event has never had.
 """
 import datetime as dt
+import logging
 import re
 
 import pytest
@@ -405,3 +406,76 @@ def test_r17_hands_the_operator_the_whole_reason_it_has_stopped():
     assert earnings_coverage(after).gap in v.detail
     assert "extrapolated" in v.detail, (
         "the refusal must say the date it ran out on was a guess, not a reading")
+
+
+# --------------------------------------------- CAL-1: the cliff had no slope
+# `earnings_coverage` (and `deliveries_coverage`, `macro_schedule_coverage`
+# beside it, sharing `_schedule_coverage`) returned a clean, warning-free
+# ``EarningsCoverage`` for every moment up to the instant an unconfirmed
+# entry's date passed, then went blind one second later with R17 refusing
+# every intent from that moment on. An operator watching the log saw nothing
+# wrong until the halt itself: a cliff with zero lead time to confirm the
+# date or replace the entry before it started costing trades. This is the
+# real defect TSLA_SCHEDULE's own Q3 2026 earnings and deliveries entries sit
+# in right now -- both unconfirmed, both still ahead as of this commit.
+def test_the_calendar_ran_out_with_no_warning_before_every_entry_was_refused(caplog):
+    when_event = dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET)
+    schedule = [ScheduledEvent(
+        "Q3 2026 earnings", when_event, "earnings",
+        source="extrapolated from the quarterly cadence", confirmed=False)]
+
+    # A trading week out: still answering (no refusal), and the operator must
+    # already have something in the log naming the date and the deadline.
+    soon = dt.datetime(2026, 10, 14, 11, 0, tzinfo=ET)
+    with caplog.at_level(logging.WARNING, logger="tbot.data.events"):
+        coverage = earnings_coverage(soon, schedule=schedule)
+    assert coverage.covered, (
+        "a lead-time warning must never refuse a candidate that the calendar "
+        "still covers -- it is a warning, not a second halt")
+    assert coverage.lead_time_warning, (
+        "an unconfirmed date inside the lead-time window must warn before it "
+        "becomes the halt, not only report the halt after it happens")
+    assert "2026-10-21" in coverage.lead_time_warning
+    assert "extrapolated from the quarterly cadence" in coverage.lead_time_warning, (
+        "the warning must carry the same provenance the eventual halt message "
+        "does, or the operator has a deadline with nothing to act on")
+    assert any("2026-10-21" in r.message for r in caplog.records), (
+        "the warning must reach the log -- the only place an operator sees it "
+        "before the halt, since the dashboard only ever renders `gap` after "
+        "`covered` has already gone false")
+
+    # Comfortably outside the window: still no warning, so this never turns
+    # into background noise for a whole quarter.
+    early = dt.datetime(2026, 9, 1, 11, 0, tzinfo=ET)
+    assert earnings_coverage(early, schedule=schedule).lead_time_warning == "", (
+        "a date months out is not yet a lead-time warning; firing this early "
+        "would make every log line during a normal quarter look the same as "
+        "one that actually needs attention")
+
+    # A confirmed date inside the same window: no warning, because a reading
+    # off the company's own announcement is not a guess that can go stale.
+    confirmed = [ScheduledEvent(
+        "Q3 2026 earnings", when_event, "earnings",
+        source="Tesla IR press release", confirmed=True)]
+    assert earnings_coverage(soon, schedule=confirmed).lead_time_warning == "", (
+        "a confirmed date must never warn -- only an unconfirmed guess can go "
+        "stale before it happens")
+
+
+def test_the_lead_time_warning_never_fires_past_the_halt_itself():
+    """Once the entry has actually gone blind, the field is `gap`'s job.
+
+    A caller reading `lead_time_warning` on a coverage that has already gone
+    uncovered would see an empty string and could wrongly conclude nothing was
+    ever wrong -- `covered` must be checked first, and this pins that the two
+    fields never both carry the story at once.
+    """
+    when_event = dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET)
+    schedule = [ScheduledEvent(
+        "Q3 2026 earnings", when_event, "earnings",
+        source="extrapolated from the quarterly cadence", confirmed=False)]
+    after = dt.datetime(2026, 10, 26, 11, 0, tzinfo=ET)
+    coverage = earnings_coverage(after, schedule=schedule)
+    assert not coverage.covered
+    assert coverage.lead_time_warning == ""
+    assert coverage.gap
