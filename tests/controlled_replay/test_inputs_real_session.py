@@ -214,6 +214,8 @@ def test_the_real_session_is_a_single_source_recorded_delayed_book(friday):
     assert book["ingest_clock"]["cboe_delayed"]["is_cycle_clock"] is True  # F1 holds for Cboe
     assert friday.provenance["bars"]["tier"] == "reconstructed_from_log"
     assert friday.provenance["ledger"]["fill_venues"] == {"webull": 12}
+    cycles = friday.provenance["cycles"]  # the 60 s cadence the gap tolerance is built on
+    assert cycles["n"] == 388 and 55 <= cycles["median_spacing_s"] <= 65
     assert friday.solved_rate is None  # `solved_rate` is null on every recorded row: unknown, not zero
     assert friday.provenance["log"]["unattached_in_window"] >= 0
 

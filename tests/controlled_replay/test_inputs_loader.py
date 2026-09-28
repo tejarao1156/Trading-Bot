@@ -913,6 +913,15 @@ def test_the_loader_cli_refused_nothing_and_printed_nothing(baseline, capsys, tm
     assert code == 2 and "REFUSED" in capsys.readouterr().out
 
 
+def test_the_cli_could_not_be_told_how_to_serve_a_webull_book(tmp_path, capsys):
+    s = fx.build_session(tmp_path, book_lag_s=6.0)
+    args = [DAY.isoformat(), "--book-root", str(s.book_root), "--ledger-copy", str(s.ledger),
+            "--log", str(s.log)]
+    assert m.main(args) == 2 and "ingesting_cycle" in capsys.readouterr().out
+    assert m.main([*args, "--book-visibility", "ingesting_cycle"]) == 0
+    assert '"visibility": "ingesting_cycle"' in capsys.readouterr().out
+
+
 def test_the_cli_opened_the_live_ledger(baseline, monkeypatch, capsys):
     s, _ = baseline
     monkeypatch.setattr(m, "live_ledger_paths", lambda: (s.ledger,))

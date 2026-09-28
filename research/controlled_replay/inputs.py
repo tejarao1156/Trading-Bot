@@ -1042,6 +1042,18 @@ def _jsonable(value: Any) -> Any:
 #
 # Nothing here reaches the network, loads `.env`, imports `tbot`, or opens the
 # live ledger for anything but the one sanctioned `mode=ro` copy.
+#
+# Wiring (CLAUDE.md "upstream and downstream in sync"):
+#   writers   the bot's own recorders, each on the bot's cycle: the option-book
+#             parquet (`storage/option_book.py`), the log, and the ledger tables.
+#   reader    `load_session`, called from `main()` (`python -m
+#             research.controlled_replay.inputs`) and from the tests. The
+#             orchestrator (`scripts/controlled_replay.py`) does not call it yet.
+#   restart   nothing is held: every call re-reads the stores, so a restart of
+#             the bot or of this tool changes nothing.
+#   venue     the source of every book read (`BookRow.source`) and every fill's
+#             venue (`provenance["ledger"]["fill_venues"]`) travel with the
+#             session, so a consumer knows which venue and which vendor it got.
 # ---------------------------------------------------------------------------
 
 ET = zoneinfo.ZoneInfo("America/New_York")
@@ -2197,7 +2209,14 @@ def _session_provenance(
         if row.table == "fill":
             venue = str(row.fields.get("venue"))
             venues[venue] = venues.get(venue, 0) + 1
+    rth_cycles = [c for c in clock if open_ <= c <= close]
+    spacing = [(b - a).total_seconds() for a, b in itertools.pairwise(rth_cycles)]
     return {
+        "cycles": {
+            "n": len(rth_cycles),
+            "median_spacing_s": statistics.median(spacing) if spacing else None,
+            "max_spacing_s": max(spacing) if spacing else None,
+        },
         "book": {
             "tier_by_snapshot": tiers,
             "sources": sources,
@@ -2243,6 +2262,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--book-root", required=True)
     parser.add_argument("--ledger-copy", required=True)
     parser.add_argument("--log", required=True)
+    parser.add_argument(
+        "--book-visibility",
+        choices=(BOOK_VISIBILITY_STRICT, BOOK_VISIBILITY_CYCLE),
+        default=BOOK_VISIBILITY_STRICT,
+        help="how a book read becomes visible to a cycle (see load_session)",
+    )
     args = parser.parse_args(argv)
     try:
         session = load_session(
@@ -2250,6 +2275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             book_root=args.book_root,
             ledger_copy=args.ledger_copy,
             log_path=args.log,
+            book_visibility=args.book_visibility,
         )
     except (SessionRecordingGap, LiveLedgerRefused) as exc:
         print(f"REFUSED: {exc}")
