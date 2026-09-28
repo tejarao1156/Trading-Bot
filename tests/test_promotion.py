@@ -217,6 +217,60 @@ def test_from_verdicts_refuses_a_fingerprint_mismatch():
     assert "fingerprint mismatch" in book.reason(p.OPENING_DRIVE)
 
 
+# -------------------------------------------------------------- PathReadiness
+
+def test_evaluate_returns_the_independent_window_count_whether_or_not_ready():
+    """Round-2 review (N1): the count used to live only inside a failure
+    string, absent once the floor cleared. `record_promotion_verdict
+    (independent_windows=...)` and sec 3.8's panel both need it every time,
+    ready or not.
+    """
+    refs, rtn, opened = _book(p.OPENING_DRIVE, 35)
+    verdict = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+                         opened_of=opened,
+                         paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
+    assert verdict.ready, verdict.summary()
+    assert verdict.independent_windows == 35
+
+
+def test_path_readiness_delegates_unknown_attributes_to_the_wrapped_readiness():
+    verdicts = p.evaluate([], starting_capital=1000.0,
+                          paths=frozenset({p.OPENING_DRIVE}))
+    verdict = verdicts[p.OPENING_DRIVE]
+    assert verdict.independent_windows == 0
+    assert verdict.ready is False
+    assert verdict.trades == 0
+    assert isinstance(verdict.summary(), str)
+
+
+# ------------------------------------------------------- disallowed_venues
+
+def test_a_real_venue_is_excluded_by_default_without_being_named():
+    """Round-2 review (N2): a bare `frozenset()` default meant blending was
+    allowed unless every caller remembered to name the live venue. The
+    default now excludes it without being asked.
+    """
+    at = dt.datetime(2026, 1, 5, 10, 0, tzinfo=ET)
+    refs = [_reflection("live-1", at=at, net=500.0, venue="webull-live")]
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          round_trip_net={"live-1": 500.0},
+                          paths=frozenset({p.OPENING_DRIVE}))
+    assert verdicts[p.OPENING_DRIVE].trades == 0
+
+
+def test_disallowed_venues_entries_are_normalised_on_both_sides():
+    """A caller that names the live venue in a different case or with
+    surrounding whitespace must exclude the same evidence as the canonical
+    spelling -- not fail to match and silently admit it."""
+    at = dt.datetime(2026, 1, 5, 10, 0, tzinfo=ET)
+    refs = [_reflection("live-1", at=at, net=500.0, venue="webull-live")]
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          round_trip_net={"live-1": 500.0},
+                          disallowed_venues=frozenset({"  WEBULL-LIVE  "}),
+                          paths=frozenset({p.OPENING_DRIVE}))
+    assert verdicts[p.OPENING_DRIVE].trades == 0
+
+
 def test_from_verdicts_demotes_regardless_of_readiness():
     refs, rtn, opened = _book(p.OPENING_DRIVE, 35)
     verdicts = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,

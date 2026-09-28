@@ -111,7 +111,22 @@ def test_a_chart_cap_change_did_not_change_the_news_fingerprint():
 def test_the_ast_scanner_ignores_an_fstring_built_key():
     """A key assembled at runtime is invisible to the parser on purpose --
     the same reasoning `signal_desk.SIGNAL_CONFIG_KEYS` states for why each
-    signal's switch is spelled out literally rather than templated."""
+    signal's switch is spelled out literally rather than templated.
+
+    Round-2 review (decorative, N5): this test used to re-implement the AST
+    scan inline instead of calling the real scanner, so it kept passing even
+    when `promotion._keys_from_nodes` itself had a defect that made it
+    ACCEPT an f-string key -- the inline copy and the module under test could
+    drift apart with nobody noticing. It now calls
+    `promotion._keys_from_nodes` directly, the exact function `PATH_KEYS` is
+    built from.
+
+    Mutation: in `_keys_from_nodes`, drop the
+    `isinstance(arg0, ast.Constant)` guard on the `.get(...)` branch (accept
+    any first argument, including an `ast.JoinedStr` f-string) -- this test
+    then fails, because `keys` gains the f-string node instead of staying
+    empty.
+    """
     import ast
     import textwrap
 
@@ -120,11 +135,5 @@ def test_the_ast_scanner_ignores_an_fstring_built_key():
             return config.get(f"signal_desk_{name}_enabled")
     ''')
     tree = ast.parse(src)
-    keys = set()
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "get"
-                and p._config_var_names(node.func.value) == "config"
-                and node.args and isinstance(node.args[0], ast.Constant)):
-            keys.add(node.args[0].value)
+    keys = p._keys_from_nodes(ast.walk(tree), ("config",))
     assert keys == set()

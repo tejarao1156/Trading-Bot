@@ -53,6 +53,7 @@ this module that marks a path promoted directly. The only hand lever is
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import hashlib
 import importlib.util
 import inspect
@@ -77,10 +78,12 @@ from tbot.research.readiness import Readiness, assess_readiness
 
 __all__ = [
     "ALL_PATHS",
+    "DEFAULT_DISALLOWED_VENUES",
     "DESK_TAGS",
     "MIN_INDEPENDENT_WINDOWS",
     "OPENING_DRIVE",
     "PATH_KEYS",
+    "PathReadiness",
     "PromotionBook",
     "evaluate",
     "fingerprint_of",
@@ -469,6 +472,30 @@ def _effective_venue(r: Reflection, venue_of: Mapping[str, str] | None) -> str |
     return ledger or None
 
 
+DEFAULT_DISALLOWED_VENUES: frozenset[str] = frozenset({"webull-live"})
+"""What ``evaluate`` excludes when a caller passes nothing at all.
+
+Round-2 review (N2): a bare ``frozenset()`` default meant blending was
+allowed unless every single caller remembered to name the real venue --
+exactly the silent, forgettable failure mode sec 3.2 exists to close ("Real-
+money outcomes are recorded in the real store under `webull-live`... and
+never blended"). The real venue label is a fixed, reviewed constant
+(DESIGN-real-money-switch.md sec 2.3: "Fill venue label: `webull-live`"), so
+defaulting to it is not a guess -- a caller wiring the REAL desk's own
+evaluation must pass something else, and would only ever do so to
+deliberately widen the exclusion, never to narrow it below this.
+"""
+
+
+def _normalised(venues: frozenset[str]) -> frozenset[str]:
+    """Case- and whitespace-insensitive, matching how :func:`_effective_venue`
+    already reads a lesson's own venue -- so ``{"WEBULL-LIVE"}`` and
+    ``{"webull-live"}`` refuse the same evidence rather than one of them
+    silently admitting it.
+    """
+    return frozenset(v.strip().lower() for v in venues if v and v.strip())
+
+
 def _without_disallowed_venues(usable: list[Reflection], *,
                                venue_of: Mapping[str, str] | None,
                                disallowed_venues: frozenset[str],
@@ -484,6 +511,7 @@ def _without_disallowed_venues(usable: list[Reflection], *,
     sec 3.2: "Real-money outcomes are recorded in the real store under
     `webull-live`, shown, and never blended."
     """
+    disallowed_venues = _normalised(disallowed_venues)
     if not disallowed_venues:
         return usable
     return [r for r in usable
@@ -495,24 +523,45 @@ def _trades_for_path(usable: list[Reflection], path: str, *,
                      venue_of: Mapping[str, str] | None,
                      ledger_tier_of: Mapping[str, str] | None,
                      opened_of: Mapping[str, Any] | None,
+                     evidence_since: dt.date | None,
                      ) -> tuple[list[_PathTrade], int, int]:
     """``(trades, independent_windows, lots)`` for one path's own evidence.
 
-    ``trades`` is every graded, priced, ledgered round trip this path can show
-    -- what `assess_readiness`'s own 30-trade floor and net-after-costs read.
-    ``independent_windows`` is the SEPARATE, stricter count sec 3.2 adds
-    beside it. Both come from the ONE tiering `graded_for_path` already does
-    (never reimplemented): a venue that was its own counterparty, a
-    split-venue trip, or a trip the ledger was never asked about are excluded
-    from ``lots`` the same way `calibration.grade_paths` excludes them from a
+    ``trades`` is every graded, priced, ledgered, POINT-IN-TIME round trip
+    this path can show -- what `assess_readiness`'s own 30-trade floor and
+    net-after-costs read. ``independent_windows`` is the SEPARATE, stricter
+    count sec 3.2 adds beside it, and -- since the round-2 fix -- it is
+    counted over the exact SAME population as ``trades``, never over every
+    graded lesson: a lesson with unknown friction or with no ledger round trip
+    is not a trade this verdict may use, so it must not narrow the
+    independent-window bound either (round-2 finding B2; see
+    :func:`tbot.learning.promotion.evaluate`'s docstring).
+
+    ``evidence_since``, when given, is the earliest Eastern market date this
+    path's CURRENT fingerprint is in force (sec 3.4: "a promotion applies
+    only to what earned it... changing a path's parameters restarts its
+    evidence"). A trade opened before it was earned under an abandoned
+    configuration and must not count; a trade whose opening date is unknown
+    is EXCLUDED rather than admitted -- unknown is not the favourable value
+    (round-2 finding B1). A trade opened ON ``evidence_since`` itself already
+    ran under the current fingerprint (evidence is recorded at Eastern
+    market-date granularity, sec 3.5, never finer), so the boundary is
+    inclusive: ``opened >= evidence_since`` counts.
+
+    Both come from the ONE tiering `graded_for_path` already does (never
+    reimplemented): a venue that was its own counterparty, a split-venue
+    trip, or a trip the ledger was never asked about are excluded from
+    ``graded`` the same way `calibration.grade_paths` excludes them from a
     path's calibration record, so the two consumers of one lesson log can
     never silently disagree about what counts as this path's evidence.
     """
     graded = graded_for_path(usable, path, venue_of=venue_of,
                              ledger_tier_of=ledger_tier_of)
-    priced = [r for r in graded if r.outcome.costs_known]
     trades: list[_PathTrade] = []
-    for r in priced:
+    windowed: list[Reflection] = []
+    for r in graded:
+        if not r.outcome.costs_known:
+            continue
         net = (round_trip_net or {}).get(r.decision_id)
         if net is None:
             # Unknown is not zero: a lesson with no round trip in the fill
@@ -520,9 +569,42 @@ def _trades_for_path(usable: list[Reflection], path: str, *,
             # its own `outcome.realised_pnl` claims -- that field is the
             # CONTRACT'S cumulative pool, not this round trip's own money.
             continue
-        trades.append(_PathTrade(net, (opened_of or {}).get(r.decision_id)))
-    independent = len(_independent_windows(graded))
-    return trades, independent, len(graded)
+        opened = (opened_of or {}).get(r.decision_id)
+        if evidence_since is not None and (opened is None or opened < evidence_since):
+            # Excluded, never admitted: an undated trade cannot prove it was
+            # taken under the current fingerprint, and a dated one that
+            # predates it was taken under an abandoned one.
+            continue
+        windowed.append(r)
+        trades.append(_PathTrade(net, opened))
+    independent = len(_independent_windows(windowed))
+    return trades, independent, len(windowed)
+
+
+@dataclass(frozen=True, slots=True)
+class PathReadiness:
+    """A path's :class:`Readiness` verdict, together with the independent-
+    window count that fed into it.
+
+    Round-2 review (N1): the count used to exist only inside a failure
+    STRING, present when the floor was NOT cleared and absent otherwise --
+    so a writer like `record_promotion_verdict(independent_windows=...)`
+    (sec 3.9's own writer contract) had no number to write once a path
+    actually cleared the floor, and `/api/promotion`'s "independent windows
+    out of 30" (sec 3.8) had nothing to read without recomputing what
+    `evaluate` had already measured. This carries it alongside the verdict
+    unconditionally.
+
+    Attribute access falls through to the wrapped :class:`Readiness`, so a
+    caller that only wants ``.ready``/``.trades``/``.summary()`` -- every
+    caller before this round -- reads it exactly as before.
+    """
+
+    readiness: Readiness
+    independent_windows: int
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.readiness, name)
 
 
 def evaluate(reflections: list[Reflection], *,
@@ -531,11 +613,12 @@ def evaluate(reflections: list[Reflection], *,
             venue_of: Mapping[str, str] | None = None,
             ledger_tier_of: Mapping[str, str] | None = None,
             opened_of: Mapping[str, Any] | None = None,
-            disallowed_venues: frozenset[str] = frozenset(),
+            disallowed_venues: frozenset[str] = DEFAULT_DISALLOWED_VENUES,
+            evidence_since: Mapping[str, dt.date] | None = None,
             n_trials: int | None = None,
             paths: frozenset[str] | None = None,
-            ) -> dict[str, Readiness]:
-    """One :class:`Readiness` verdict per path, in :data:`ALL_PATHS`.
+            ) -> dict[str, PathReadiness]:
+    """One :class:`PathReadiness` verdict per path, in :data:`ALL_PATHS`.
 
     ``reflections`` are resolved lessons from ONE store, meant to be the paper
     desk's own (sec 3.2, "Source"). ``round_trip_net``, ``venue_of`` and
@@ -547,7 +630,21 @@ def evaluate(reflections: list[Reflection], *,
     `entry_date` for why this must be the entry date and never the resolve
     date. ``disallowed_venues`` excludes tiers this call must never see (a
     real desk's own venue label, so its outcomes cannot blend into the paper
-    evidence that promotes it -- see :func:`_without_disallowed_venues`).
+    evidence that promotes it -- see :func:`_without_disallowed_venues`),
+    and defaults to :data:`DEFAULT_DISALLOWED_VENUES` rather than an empty
+    set, so a caller that forgets to name it still gets the one exclusion
+    sec 3.2 states as a standing rule, not an opt-in.
+
+    ``evidence_since`` is ``{path: date}``, the earliest Eastern market date
+    each path's CURRENT fingerprint has been in force -- sec 3.2's "point in
+    time": "opened after the path's fingerprint froze... changing a path's
+    parameters restarts its evidence." A path absent from the mapping (or the
+    mapping being ``None``, the default) is judged on all its evidence,
+    unrestricted -- the caller that has not wired a fingerprint history yet
+    (today, nobody has) gets today's behaviour rather than a crash. See
+    :func:`tbot.storage.promotion.fingerprint_first_seen` for where that date
+    is read back from, so it survives a restart rather than being re-derived
+    from "today".
 
     ``n_trials`` defaults to ``len(ALL_PATHS)`` (16 at the time this was
     written): sec 3.3, "the size of the search that is running, not the
@@ -562,7 +659,7 @@ def evaluate(reflections: list[Reflection], *,
 
     Every path in :data:`ALL_PATHS` not named in ``paths`` is simply absent
     from the result rather than given a default -- there is no "not
-    evaluated" `Readiness`, and a caller that wants B9's "a verdict exists for
+    evaluated" verdict, and a caller that wants B9's "a verdict exists for
     today" has to check the dict's own keys.
     """
     n_trials = len(ALL_PATHS) if n_trials is None else n_trials
@@ -570,11 +667,13 @@ def evaluate(reflections: list[Reflection], *,
     usable = [r for r in reflections if r.usable_for_learning]
     usable = _without_disallowed_venues(
         usable, venue_of=venue_of, disallowed_venues=disallowed_venues)
-    verdicts: dict[str, Readiness] = {}
+    verdicts: dict[str, PathReadiness] = {}
     for path in sorted(judged):
+        since = (evidence_since or {}).get(path)
         trades, independent, lots = _trades_for_path(
             usable, path, round_trip_net=round_trip_net, venue_of=venue_of,
-            ledger_tier_of=ledger_tier_of, opened_of=opened_of)
+            ledger_tier_of=ledger_tier_of, opened_of=opened_of,
+            evidence_since=since)
         extra_failures: list[str] = []
         if independent < MIN_INDEPENDENT_WINDOWS:
             extra_failures.append(
@@ -582,9 +681,11 @@ def evaluate(reflections: list[Reflection], *,
                 f"floor of {MIN_INDEPENDENT_WINDOWS} ({lots} lot(s) total); "
                 f"concurrent lots held over one window are one trial, not "
                 f"many")
-        verdicts[path] = assess_readiness(
+        readiness = assess_readiness(
             trades, n_trials=n_trials, starting_capital=starting_capital,
             extra_failures=extra_failures)
+        verdicts[path] = PathReadiness(readiness=readiness,
+                                       independent_windows=independent)
     return verdicts
 
 
@@ -621,7 +722,7 @@ class PromotionBook:
         return cls(_promoted=None)
 
     @classmethod
-    def from_verdicts(cls, verdicts: Mapping[str, Readiness], *,
+    def from_verdicts(cls, verdicts: Mapping[str, Readiness | PathReadiness], *,
                       running_fingerprint_of: Mapping[str, str],
                       frozen_fingerprint_of: Mapping[str, str] | None = None,
                       demoted: frozenset[str] = frozenset(),

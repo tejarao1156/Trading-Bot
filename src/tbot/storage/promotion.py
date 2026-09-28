@@ -53,6 +53,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "PromotionRecord",
     "ensure_schema",
+    "fingerprint_first_seen",
     "load_promotion_verdict",
     "record_promotion_verdict",
 ]
@@ -143,6 +144,17 @@ def record_promotion_verdict(conn: sqlite3.Connection, *,
     failed must never look indistinguishable from "no verdict for today",
     which B9 in DESIGN-real-money-switch.md treats as an entries-halted
     condition -- exactly the safe direction for this to fail in.
+
+    **Commits explicitly** (round-2 review, N4). `storage.db.connect` opens
+    with ``isolation_level=None`` (autocommit), so this used to be a no-op on
+    every connection this module was ever tested against -- but nothing
+    stated that as a REQUIREMENT of the connection rather than an accident of
+    which one every test happened to use. A caller that instead hands in a
+    plain ``sqlite3.connect(path)`` file connection (the default
+    ``isolation_level=""``, an implicit transaction) would have the row
+    silently discarded the moment the connection closed, indistinguishable
+    from "recorded" until the next boot found no verdict at all. Committing
+    here costs nothing on an autocommit connection and fixes the other one.
     """
     at = (evaluated_at or dt.datetime.now(dt.UTC))
     if at.tzinfo is None:
@@ -165,11 +177,49 @@ def record_promotion_verdict(conn: sqlite3.Connection, *,
                  json.dumps(list(verdict.failures)),
                  json.dumps(list(verdict.notes)), at.isoformat()),
             )
+            conn.commit()
         return True
     except sqlite3.Error as exc:
         log.warning("promotion verdict for %s/%s not recorded: %s",
                     path, market_date, exc)
         return False
+
+
+def fingerprint_first_seen(conn: sqlite3.Connection, *, path: str,
+                           fingerprint: str) -> dt.date | None:
+    """The earliest Eastern market date ``(path, fingerprint)`` was ever
+    recorded under, or ``None`` if it never was.
+
+    This is what lets a per-path point-in-time evidence cutoff (sec 3.2,
+    "opened after the path's fingerprint froze") survive a restart: it is
+    read back from rows this table already holds, never re-derived from
+    "today" -- a restart on an unchanged fingerprint must not silently move
+    the cutoff forward and start excluding evidence that already qualified,
+    which re-deriving "first seen" as "now" would do every time the process
+    restarted.
+
+    ``MIN(market_date)`` over every row recorded for this exact fingerprint
+    is well-defined regardless of how many times the SAME evidence was
+    re-evaluated and re-written (idempotent on the full triple, see the
+    module docstring) -- every one of those rows carries the identical
+    ``fingerprint`` value, so the earliest ``market_date`` among them is,
+    exactly, the day this fingerprint first came into force.
+    """
+    try:
+        with write_lock():
+            ensure_schema(conn)
+            row = conn.execute(
+                """SELECT MIN(market_date) FROM promotion_verdict
+                    WHERE path = ? AND fingerprint = ?""",
+                (path, fingerprint),
+            ).fetchone()
+    except sqlite3.Error as exc:
+        log.warning("fingerprint first-seen date for %s/%s not readable: %s",
+                    path, fingerprint, exc)
+        return None
+    if row is None or row[0] is None:
+        return None
+    return dt.date.fromisoformat(row[0])
 
 
 def load_promotion_verdict(conn: sqlite3.Connection, *, market_date: dt.date,
