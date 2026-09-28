@@ -19,6 +19,7 @@ at the ``should_exit`` level in ``tests/test_live_trail_target_suppression.py``.
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Callable
 
 from tbot.broker.base import Fill
 from tbot.broker.simulator import SimulatedBroker
@@ -337,32 +338,26 @@ def test_the_trail_state_is_visible_in_the_exit_look():
     assert "trail:" in detail
 
 
-def test_a_trail_exits_detail_records_the_high_water_mark_and_target_reached():
-    """Every TRAIL exit's detail records the high-water mark, the stop, the
-    sellable it fired on (the last two already come from ``should_exit``
-    itself) and whether the old +target level was ever reached during the
-    hold.
+def _run_scripted_trail_to_exit(mid_at: Callable[[int], float],
+                                 *, steps: int) -> tuple[Engine, list[str]]:
+    """Drive ``eng._run_exits`` minute by minute on the entry from ``_book``
+    (avg_cost 1.00) with ``mid_at(i)`` as the option's mid at minute ``i``,
+    until a TRAIL exit fires or ``steps`` is exhausted.
+
+    Shared by both directions of
+    ``test_a_trail_exits_detail_records_whether_the_target_was_reached``, so
+    the only thing that differs between the "reached" and "never reached"
+    cases is the price path itself.
     """
     opened = NOW - dt.timedelta(hours=1)
     pf = _book(price=1.00, at=opened)
     eng = _engine(pf, exit_rules=ExitRules(trailing_enabled=True),
                  process_started_at=opened - dt.timedelta(seconds=1))
-
-    # A slow, steady rise -- so TARGET fires (unsuppressed) for a few cycles
-    # before the 30-return sample floor clears, exactly as
-    # ``test_a_winner_with_no_sizable_trail_lost_its_target`` predicts, and
-    # only *then* does the trail take over. `dry_run=True` never actually
-    # closes the position on any of those fires -- it logs and holds -- so
-    # the position is still open once the trail is active to be pushed
-    # through it. Prices per DESIGN-live-trail-2026-09-28.md's own worked
-    # arithmetic: a near-constant per-minute drift so `sigma_1m` is
-    # negligible and the trail's own floors (spread, high-water-mark
-    # fraction) size the distance instead.
     price = 380.0
-    trail_lines: list[str] | None = None
-    for i in range(75):
+    trail_lines: list[str] = []
+    for i in range(steps):
         t = opened + dt.timedelta(minutes=i)
-        mid = 1.00 + i * 0.02 if i <= 59 else max(1.0, 2.16 - (i - 59) * 0.06)
+        mid = mid_at(i)
         q = make_quote(occ_symbol=HELD, expiry=EXPIRY, strike=370.0,
                        bid=round(mid - 0.02, 2), ask=round(mid + 0.02, 2),
                        delta=0.30)
@@ -373,10 +368,63 @@ def test_a_trail_exits_detail_records_the_high_water_mark_and_target_reached():
         if lines and eng.last_exit_look[HELD][0] == "trail":
             trail_lines = lines
             break
+    return eng, trail_lines
 
-    assert trail_lines, "the trail never fired inside the scripted window"
-    detail = trail_lines[0]
-    assert "trail" in detail
-    assert "high-water mark" in detail
-    assert "target" in detail
-    assert "reached during the hold" in detail
+
+def test_a_trail_exits_detail_records_whether_the_target_was_reached():
+    """Every TRAIL exit's detail records the high-water mark, the stop, the
+    sellable it fired on (the last two already come from ``should_exit``
+    itself) and whether the old +50% target was ever reached during the
+    hold -- and the two directions must actually be distinguishable.
+
+    The mistake this guards: an earlier version of this test only checked
+    for the substring ``"reached during the hold"``, which is present in
+    *both* ``"...was reached during the hold"`` and ``"...was never reached
+    during the hold"``. A build that always reported "never reached" --
+    even for a position whose high-water mark plainly cleared the target --
+    passed that assertion. Mutation showed it: flipping the implementation's
+    reached/never-reached branch left the old assertion green. Each case
+    below pins its own exact phrase, and each rules out the other's.
+    """
+    # Case 1: a slow, steady rise well past +50% -- so TARGET fires
+    # (unsuppressed) for a few cycles before the 30-return sample floor
+    # clears, exactly as ``test_a_winner_with_no_sizable_trail_lost_its_target``
+    # predicts, and only *then* does the trail take over. `dry_run=True`
+    # never actually closes the position on any of those fires -- it logs
+    # and holds -- so the position is still open once the trail is active to
+    # be pushed through it. Prices per DESIGN-live-trail-2026-09-28.md's own
+    # worked arithmetic: a near-constant per-minute drift so `sigma_1m` is
+    # negligible and the trail's own floors (spread, high-water-mark
+    # fraction) size the distance instead.
+    def reached_path(i: int) -> float:
+        return 1.00 + i * 0.02 if i <= 59 else max(1.0, 2.16 - (i - 59) * 0.06)
+
+    _eng, reached_lines = _run_scripted_trail_to_exit(reached_path, steps=75)
+    assert reached_lines, "the trail never fired inside the scripted window"
+    reached_detail = reached_lines[0]
+    assert "trail" in reached_detail
+    assert "high-water mark" in reached_detail
+    assert "target" in reached_detail
+    assert "was reached during the hold" in reached_detail
+    assert "never reached" not in reached_detail
+
+    # Case 2: a modest rise that arms the trail (clears entry plus its own
+    # sizing distance well below +50%) and then reverses hard enough to fire
+    # it -- the high-water mark never gets near the +50% target ($1.50) at
+    # any point in the hold. Verified empirically against this engine: the
+    # trail activates once the high-water mark clears roughly 1.11 (entry
+    # over 1 minus the 10% high-water-mark distance floor) and this path
+    # peaks at 1.392 and fires the trail exit at i=52, mid 1.242 -- both
+    # comfortably short of 1.50.
+    def never_reached_path(i: int) -> float:
+        if i <= 49:
+            return 1.00 + i * 0.008
+        return max(1.00, 1.392 - (i - 49) * 0.05)
+
+    _eng2, never_lines = _run_scripted_trail_to_exit(never_reached_path, steps=80)
+    assert never_lines, "the trail never fired inside the scripted window"
+    never_detail = never_lines[0]
+    assert "trail" in never_detail
+    assert "high-water mark" in never_detail
+    assert "target" in never_detail
+    assert "was never reached during the hold" in never_detail
