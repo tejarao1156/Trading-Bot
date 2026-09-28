@@ -904,6 +904,15 @@ def minute_closes_from_spot(
     which is what "filled forward" would look like and exactly what a flat
     trend reading as "no signal" instead of "no data" would hide. See
     ``test_the_replay_filled_a_missing_minute_forward``.
+
+    The returned stamp is ``minute_start`` -- the bar's **open**, the same
+    convention :class:`tbot.data.bars.BarSeries` uses everywhere else in this
+    codebase -- even though the price itself is drawn from a reading near the
+    minute's *close* (``minute_start + 60s``). A caller must therefore treat
+    a pair as unusable until its own close has actually happened, i.e. gate
+    on ``ts + 60s <= at``, never ``ts <= at`` -- see :func:`_closed_before`,
+    which both of this module's consumers use, and
+    ``test_a_forming_minute_bar_was_visible_before_its_own_close``.
     """
     by_minute: dict[dt.datetime, list[tuple[dt.datetime, float]]] = {}
     for ts, price in readings:
@@ -923,12 +932,35 @@ def minute_closes_from_spot(
     return out
 
 
+def _closed_before(pairs: Sequence[tuple[dt.datetime, float]],
+                    at: dt.datetime, *, interval_s: float = 60.0,
+                    ) -> list[tuple[dt.datetime, float]]:
+    """The ``(bar_ts, value)`` pairs whose bar has actually closed by ``at``.
+
+    ``bar_ts`` is the bar's **open**, the same convention
+    :class:`tbot.data.bars.BarSeries` uses throughout this codebase
+    (``BarSeries.closed_only``, ``bars.py:225-248``): a bar stamped ``T``
+    covers ``[T, T + interval_s)`` and its close is knowable only once ``at``
+    has reached ``T + interval_s`` -- never at ``T`` itself.
+    :func:`minute_closes_from_spot` stamps each pair with the minute it
+    covers (its open), so gating on ``ts <= at`` -- what both of this
+    module's consumers did -- treats a bar as closed for the entire
+    ``[T, T + interval_s)`` window it is still forming in, up to
+    ``interval_s`` seconds of look-ahead. See
+    ``test_a_forming_minute_bar_was_visible_before_its_own_close`` (and, for
+    the sigma consumer, ``test_a_forming_minute_bar_inflated_the_sigma_sample_count``).
+    """
+    boundary = dt.timedelta(seconds=interval_s)
+    return [(ts, px) for ts, px in pairs if ts + boundary <= at]
+
+
 def _rolling_sigma_1m(closes: Sequence[tuple[dt.datetime, float]],
                       at: dt.datetime, *, window: int = 30,
                       ) -> tuple[float | None, int]:
-    """The sample stdev of 1-minute log returns, using only bars at or before
-    ``at`` -- point-in-time, never the whole session (CLAUDE.md section 5: "a
-    backtest may only read what had already resolved").
+    """The sample stdev of 1-minute log returns, using only bars **closed**
+    at or before ``at`` -- point-in-time, never the whole session, and never
+    a bar still forming (CLAUDE.md section 5: "a backtest may only read what
+    had already resolved" and "signals fire on a bar's close").
 
     Mirrors :func:`tbot.risk.exits.realised_vol`'s de-annualised, per-minute
     convention (design section 2.2: ``sigma_1m``), computed here rather than
@@ -942,7 +974,7 @@ def _rolling_sigma_1m(closes: Sequence[tuple[dt.datetime, float]],
     stdev of at all -- unknown is not zero, and a single return has no spread
     to measure.
     """
-    usable = [px for ts, px in closes if ts <= at]
+    usable = [px for ts, px in _closed_before(closes, at)]
     tail = usable[-(window + 1):] if window > 0 else usable
     returns = [math.log(tail[i] / tail[i - 1]) for i in range(1, len(tail))
               if tail[i - 1] > 0 and tail[i] > 0]
@@ -1385,9 +1417,15 @@ def replay_round_trip(trip: RoundTrip,
 
         trend_verdict = None
         if underlying_closes is not None and r.trend_mode != "off":
+            # _closed_before, not `ts <= at`: a bar stamped `ts` covers
+            # [ts, ts+60s) and donchian_trend_verdict's own contract requires
+            # "closed bars only" (exits.py:1259) -- `ts <= at` fed it the
+            # newest bar for the full 60s it was still forming, up to a
+            # minute of look-ahead. See
+            # test_a_forming_minute_bar_was_visible_before_its_own_close.
             trend_verdict = donchian_trend_verdict(
                 occ_symbol=trip.occ_symbol,
-                closes=[(ts, px) for ts, px in underlying_closes if ts <= at],
+                closes=_closed_before(underlying_closes, at),
                 opened_at=trip.opened_at, n=r.trend_donchian_n, rules=r)
         sigma_1m = sigma_n = None
         if underlying_closes is not None and r.trailing_enabled:
