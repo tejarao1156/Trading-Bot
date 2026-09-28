@@ -21,6 +21,7 @@ from tbot.app import (
     _daily_closes_due,
     _desk_broker,
     _lock_dir_for,
+    _make_proposer,
     _port_free,
     _refresh_agent_catalog,
     _serve,
@@ -643,3 +644,350 @@ def test_desk_broker_never_raises_when_no_notifier_is_given():
     pf = Portfolio(starting_cash=5000.0)
     broker = _desk_broker(pf, allowed=False, corrected_marks=lambda: {})
     assert type(broker) is SimulatedBroker
+
+
+# =====================================================================
+# fix-REST3-1-verify-r2 (round 1, against 61c107a): two blocking items.
+#
+# B1: `_refresh_agent_catalog` (llm-agents#3) added a network call inside the
+# trading loop that repeats every cycle while it fails -- the same shape this
+# fix group closed for stockanalysis.com under critic#3, just left open for
+# OpenRouter's own catalogue. Closed below in `ModelCatalog.due`/`refresh`
+# (`CATALOG_RETRY_BACKOFF_S`, mirroring `DAILY_CLOSES_RETRY_BACKOFF_S`).
+#
+# B2: five of the eleven survivors' regression tests only exercised a pure
+# helper and kept passing when the REAL call site was put back to the
+# original defect (app-3#14, critic#3's app.py leg, critic#4, llm-agents#3,
+# prior-only#16). Each has a real-call-site test added below, alongside the
+# pre-existing helper-level test named in its comment.
+# =====================================================================
+
+
+# ------------------------------------------------------------- llm-agents#3, B1
+# Writer: `ModelCatalog.refresh`, called from `_refresh_agent_catalog` inside
+#         the proposer, on every `Engine.tick` (every ~60s cycle). Reader:
+#         `ModelCatalog.due` on the very next call, which now also consults
+#         `last_failure_at`. Across a restart: in-memory only, resets to
+#         "never attempted" -- one dial is the right first move, matching
+#         every other breaker in this file. Venue: none, OpenRouter only.
+def test_a_failed_catalog_refresh_retried_every_cycle():
+    """`fetched_at` is set only on a SUCCESSFUL refresh, so a failure fell
+    through `due()`'s "not fetched recently" check every single cycle --
+    `_refresh_agent_catalog` runs inside the proposer, on every `Engine.tick`
+    -- paying `fetch_free_models`'s full `timeout_s` (10s httpx) inside the
+    60s cycle budget for as long as OpenRouter stayed unreachable. Measured
+    in review-REST3-1 round 2: 10 network attempts in 10 cycles 60s apart."""
+    from tbot.llm import catalog as catalog_mod
+    from tbot.llm.catalog import ModelCatalog
+
+    now = dt.datetime(2026, 9, 27, 15, 0, tzinfo=UTC)
+    calls = 0
+
+    def failing_fetch(*, api_key, timeout_s):
+        nonlocal calls
+        calls += 1
+        return None
+
+    cat = ModelCatalog(api_key="k")
+    _orig = catalog_mod.fetch_free_models
+    catalog_mod.fetch_free_models = failing_fetch
+    try:
+        cat.refresh(now)
+        assert calls == 1
+        # One minute later -- the next cycle. Must back off, not retry.
+        cat.refresh(now + dt.timedelta(seconds=60))
+        assert calls == 1, (
+            "a failed catalogue refresh was retried on the very next cycle, "
+            "with no backoff")
+        # The backoff window has elapsed: due again.
+        cat.refresh(now + dt.timedelta(seconds=catalog_mod.CATALOG_RETRY_BACKOFF_S
+                                       + 1))
+        assert calls == 2
+    finally:
+        catalog_mod.fetch_free_models = _orig
+
+
+def test_catalog_refresh_still_retries_promptly_after_a_real_recovery():
+    """Requirement zero, the other direction: a guard that can refuse a
+    legitimate refresh must be proven not to. A failure followed by the
+    backoff window elapsing must fetch again -- the backoff is a delay, not
+    a permanent latch."""
+    from tbot.llm import catalog as catalog_mod
+    from tbot.llm.catalog import ModelCatalog
+    from tbot.llm.router import DEFAULT_MODELS as _DM
+
+    now = dt.datetime(2026, 9, 27, 15, 0, tzinfo=UTC)
+    results = [None, list(_DM[:1])]
+
+    def flaky_fetch(*, api_key, timeout_s):
+        return results.pop(0)
+
+    cat = ModelCatalog(api_key="k", seed=list(_DM[:1]))
+    _orig = catalog_mod.fetch_free_models
+    catalog_mod.fetch_free_models = flaky_fetch
+    try:
+        assert cat.refresh(now) is False        # fails
+        assert cat.fetched_at is None
+        later = now + dt.timedelta(seconds=catalog_mod.CATALOG_RETRY_BACKOFF_S
+                                   + 1)
+        cat.refresh(later)                       # backoff elapsed: retried
+        assert cat.fetched_at == later, (
+            "the backoff blocked a refresh attempt made well after its own "
+            "window had elapsed")
+    finally:
+        catalog_mod.fetch_free_models = _orig
+
+
+def test_a_failed_catalog_refresh_retried_every_cycle_at_the_proposer_call_site():
+    """B2: the pre-existing
+    `test_the_router_kept_a_boot_time_copy_of_the_model_catalogue` calls
+    `_refresh_agent_catalog` directly with a hand-rolled `FakeCatalog`, so it
+    proves nothing about the REAL `ModelCatalog`'s backoff, and nothing about
+    whether the proposer's real call site (`_make_proposer`'s `propose`,
+    `app.py` ~4034) is what invokes it every tick. This drives both for
+    real: a real `ModelCatalog` behind a real `AgentPanel`, refreshed only by
+    calling the actual `propose()` closure returned by `_make_proposer`, the
+    same object `Engine.tick` calls every cycle. Reverting either
+    `ModelCatalog`'s backoff (B1) or the proposer's unconditional call to
+    `_refresh_agent_catalog` (this survivor's original wiring gap) fails
+    this test; the pure-helper test above only catches the first."""
+    from tbot.agents.panel import AgentPanel
+    from tbot.config import load_config
+    from tbot.engine import CycleResult
+    from tbot.llm import catalog as catalog_mod
+    from tbot.llm.catalog import ModelCatalog
+    from tbot.ops.health import Level
+    from tbot.web.api import DashboardState
+    from tests.test_entry_selection import DAY, SPOT, _book, _cluster, _quote
+
+    calls = 0
+
+    def failing_fetch(*, api_key, timeout_s):
+        nonlocal calls
+        calls += 1
+        return None
+
+    _orig = catalog_mod.fetch_free_models
+    catalog_mod.fetch_free_models = failing_fetch
+    try:
+        catalog = ModelCatalog(api_key="k", models=list(DEFAULT_MODELS[:1]))
+        router = FreeFirstRouter(ledger=object(), models=list(catalog.models))
+        panel = AgentPanel(router=router,
+                           call=lambda *a, **k: (None, "", True),
+                           catalog=catalog)
+
+        cfg = load_config(env={}) | {"signal_desk_enabled": False}
+        state = DashboardState(config=cfg)
+        state.agents = panel
+        proposer = _make_proposer(cfg, state)
+
+        front = DAY + dt.timedelta(days=8)
+        back = DAY + dt.timedelta(days=15)
+        book = _book((front, 0.45), (back, 0.45), buy=[])   # empty funnel is fine
+        ts = dt.datetime(2026, 9, 27, 15, 50, tzinfo=ET)
+
+        def tick(at):
+            snap = ChainSnapshot(source="cboe_delayed", snapshot_ts=at,
+                                 ingest_ts=at, spot=SPOT, quotes=book,
+                                 publisher_stamped=True)
+            result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
+            proposer(snap, [_cluster()], result)
+
+        tick(ts)
+        assert calls == 1, (
+            "the proposer's call site never reached ModelCatalog.refresh")
+        tick(ts + dt.timedelta(seconds=60))     # the very next cycle
+        assert calls == 1, (
+            "a failed catalogue refresh was retried on the next cycle through "
+            "the real proposer call site, not just in the isolated helper")
+    finally:
+        catalog_mod.fetch_free_models = _orig
+
+
+# --------------------------------------------------------------- app-3#14, B2
+def test_daily_closes_call_site_actually_applies_the_staleness_bound(
+        tmp_path, monkeypatch):
+    """B2: `test_daily_closes_served_with_no_staleness_bound` only exercises
+    the pure `_stale_daily_closes` helper. Putting the ORIGINAL call site
+    back -- `dashboard.daily_closes = bar_cache["daily"]`, unbounded -- left
+    that test passing, because nothing there calls the helper through
+    `get_regime`. This drives the real wiring: `build()`'s `get_regime`,
+    exposed as `dashboard.regime_reader`, publishing through the real
+    dashboard field."""
+    from freezegun import freeze_time
+
+    class NoIntraday:
+        def fetch(self, *a, **k):
+            return None
+
+        def close(self):
+            pass
+
+    closes = [1.0, 2.0, 3.0]
+
+    class DailyOnceThenFails:
+        def __init__(self):
+            self.calls = 0
+
+        def closes(self, *a, **k):
+            self.calls += 1
+            return closes if self.calls == 1 else []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(app_mod, "StockAnalysisIntradayClient", NoIntraday)
+    monkeypatch.setattr(app_mod, "StockAnalysisBarClient", DailyOnceThenFails)
+    t0 = dt.datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
+    with freeze_time(t0):
+        a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        with freeze_time(t0):
+            a.dashboard.regime_reader()
+        assert a.dashboard.daily_closes == closes, (
+            "a fresh daily-close fetch was not published through the real "
+            "call site")
+
+        from tbot.app import DAILY_CLOSES_MAX_AGE_S
+        stale_at = t0 + dt.timedelta(seconds=DAILY_CLOSES_MAX_AGE_S + 3600)
+        with freeze_time(stale_at):
+            a.dashboard.regime_reader()
+        assert a.dashboard.daily_closes == [], (
+            "a daily-close cache older than DAILY_CLOSES_MAX_AGE_S was still "
+            "served as current through the real get_regime call site")
+    finally:
+        a.close()
+
+
+# --------------------------------------------------------------- critic#3, B2
+def test_a_failing_daily_close_fetch_was_retried_every_cycle_at_the_real_call_site(
+        tmp_path, monkeypatch):
+    """B2: the pre-existing `test_a_failing_daily_close_fetch_was_retried_
+    every_cycle` only exercises the pure `_daily_closes_due` helper.
+    Reverting `get_regime`'s real call site to the original check (`daily_at
+    is None or age > 3600`, ignoring `daily_failed_at`) left that test
+    passing, because it never calls `get_regime`. Two calls close enough in
+    real wall-clock time that no real backoff window could plausibly have
+    elapsed must not dial the vendor twice."""
+    class NoIntraday:
+        def fetch(self, *a, **k):
+            return None
+
+        def close(self):
+            pass
+
+    class AlwaysFailingDaily:
+        def __init__(self):
+            self.calls = 0
+
+        def closes(self, *a, **k):
+            self.calls += 1
+            return []
+
+        def close(self):
+            pass
+
+    daily = AlwaysFailingDaily()
+    monkeypatch.setattr(app_mod, "StockAnalysisIntradayClient", NoIntraday)
+    monkeypatch.setattr(app_mod, "StockAnalysisBarClient", lambda: daily)
+    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        a.dashboard.regime_reader()
+        assert daily.calls == 1
+        a.dashboard.regime_reader()      # immediately again: real elapsed
+        assert daily.calls == 1, (        # time is a tiny fraction of the
+            "the real call site retried a failing daily-close fetch on the "  # 300s backoff
+            "very next cycle instead of backing off")
+    finally:
+        a.close()
+
+
+# --------------------------------------------------------------- critic#4, B2
+def test_a_frozen_chain_snapshot_stamped_its_spot_at_the_real_learn_call_site():
+    """B2: `test_a_frozen_chain_snapshot_stamped_its_spot_against_the_current_
+    clock` only exercises the pure `_spot_for_settle` helper. Reverting
+    `Application._learn`'s real call site to `spot = snap.spot if snap else
+    None` left that test passing, because it never calls `_learn`. Built the
+    same way `test_learn_records_the_quantity_and_friction_it_was_handed.py`
+    drives `_learn`: a minimal `Application.__new__` with only the attributes
+    `_learn` reads."""
+    class _SpyLoop:
+        def __init__(self):
+            self.settle_calls: list = []
+
+        def record(self, **kwargs):
+            pass
+
+        def settle(self, now, *, marks, spot, portfolio=None, level=None,
+                  iv_marks=None):
+            self.settle_calls.append(spot)
+            return []
+
+    class _Engine:
+        def __init__(self, portfolio, last_snapshot):
+            self.portfolio = portfolio
+            self.last_snapshot = last_snapshot
+
+        def marks(self) -> dict:
+            return {}
+
+    from tbot.engine import CycleResult
+    from tbot.ops.health import Level
+
+    now = dt.datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
+    frozen = ChainSnapshot(source="cboe_delayed",
+                           snapshot_ts=now - dt.timedelta(hours=2),
+                           ingest_ts=now - dt.timedelta(hours=2), spot=350.0,
+                           quotes=[], publisher_stamped=True)
+
+    app = app_mod.Application.__new__(app_mod.Application)
+    loop = _SpyLoop()
+    app.learning = loop
+    app.engine = _Engine(Portfolio(starting_cash=5000.0), frozen)
+    app.dashboard = None
+    app.conn = None
+    app.discovered_entries = []
+
+    result = CycleResult(at=now, level=Level.L4_FULL, market_open=True)
+    app._learn(now, result)
+    assert loop.settle_calls == [None], (
+        "a chain snapshot frozen for two hours reached the learning trail's "
+        f"real settle() call site as a live spot: {loop.settle_calls}")
+
+
+# ------------------------------------------------------------- prior-only#16, B2
+def test_the_boot_halt_was_never_reported_to_a_human_through_build(
+        tmp_path, monkeypatch):
+    """B2: `test_the_boot_halt_was_never_reported_to_a_human` calls
+    `_desk_broker` directly with a hand-built `Notifier`, so it proves
+    nothing about whether `build()` actually constructs ONE notifier and
+    wires it into both `_desk_broker` (this test) and `Application.notifier`
+    (below) -- the whole point of prior-only#16. Reverting `build()`'s
+    `notifier=notifier` argument to `_desk_broker` leaves this test's own
+    boot-halt scenario silent while the direct-call test above keeps
+    passing, because it builds its own `Notifier` and never goes through
+    `build()` at all."""
+    import tbot.ops.notify as notify_mod
+    from tests.test_boot_venue_guard import seeded_ledger
+
+    sent: list[str] = []
+
+    def fake_post(url, *, json, timeout):
+        sent.append(json["text"])
+
+    monkeypatch.setattr(notify_mod, "_default_post", fake_post)
+    seeded_ledger(tmp_path)      # six open Webull lots, no venue armed
+    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+              "TBOT_SQLITE_PATH": str(tmp_path / "tbot.sqlite3"),
+              "TBOT_NOTIFY_WEBHOOK_URL": "https://example.invalid/hook"})
+    try:
+        assert isinstance(a.engine.broker, StrandedBookBroker), (
+            "test setup: expected the boot-halt broker, got "
+            f"{type(a.engine.broker)}")
+        assert a.notifier is not None and a.notifier.enabled, (
+            "build() did not wire a live notifier onto Application at all")
+        assert len(sent) == 1 and "DESK HALTED AT BOOT" in sent[0], (
+            "build()'s own boot-halt path never reached the notifier it "
+            f"built: sent={sent}")
+    finally:
+        a.close()
