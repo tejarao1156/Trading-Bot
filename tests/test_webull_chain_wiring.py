@@ -1,11 +1,18 @@
 """G4 (design §6/§9/§11.3): wiring the primary chain builder into `app.build`.
 
-Requirement zero: nothing may degrade the app. Off by default behind
-`TBOT_WEBULL_CHAIN`; with the switch off the bot must behave exactly as
-before this build. Every test below is named after the mistake it guards
-against, and each was written before the wiring it tests (`app.py`'s
-`webull_chain_armed` block, `_register_sources`'s `CHAIN_GROUP` branch, and
-`get_chain`'s `attempt.age_measured` branch).
+Requirement zero (G4's own, when Webull was one candidate among several) was:
+nothing may degrade the app; off by default behind `TBOT_WEBULL_CHAIN`, and
+with the switch off the bot behaves exactly as before. That no longer covers
+the unarmed case once Cboe/Nasdaq/Yahoo are gone: `docs/audit/DESIGN-webull-
+only-2026-09-27.md` §0/§3.1 (operator-approved 2026-09-27) is explicit that
+"no option source at all" must now read as a degraded system, not as a
+disabled-but-harmless one, so several of G4's original tests asserting the
+old unarmed shape were deleted or inverted by that design's WO-C group (see
+its §6.1 table) rather than kept passing on a premise the operator overrode.
+Every test still below is named after the mistake it guards against, and
+each was written before the wiring it tests (`app.py`'s `webull_chain_armed`
+block, `_register_sources`'s `CHAIN_GROUP` branch, and `get_chain`'s
+`attempt.age_measured` branch).
 
 Every ``build()`` call here passes ``quotes_source=`` explicitly, a fake
 reader, so the shared Webull DATA reader
@@ -43,20 +50,6 @@ class _FakeReader:
 
 def _env(data_dir, **extra) -> dict[str, str]:
     return {"TBOT_DATA_DIR": str(data_dir), "TBOT_DRY_RUN": "true", **extra}
-
-
-def test_an_unarmed_host_built_a_router_that_differs_from_today(tmp_path):
-    """Unarmed: fetchers are exactly `[cboe, nasdaq, yahoo]`, no `webull_chain`
-    in the source registry, and zero `WebullChainBuilder` construction --
-    proven by never even handing `build` a fake reader that could be used to
-    build one."""
-    app = build(_env(tmp_path))
-    try:
-        names = [name for name, _ in app.dashboard.chain_router.fetchers]
-        assert names == ["cboe_delayed", "nasdaq_chain", "yahoo_chain"], names
-        assert WEBULL_CHAIN_SOURCE_NAME not in app.registry.sources
-    finally:
-        app.close()
 
 
 def test_an_unarmed_host_constructed_a_chain_builder_it_never_used(
@@ -127,104 +120,25 @@ def test_the_chain_switch_reached_nothing(tmp_path):
         app.close()
 
 
-def test_the_chain_switch_armed_without_a_reader_raised_source_not_due(tmp_path):
-    """Armed but no reader could be built (no data credentials, and no
-    ``quotes_source`` fake supplied): the fetcher must raise `SourceNotDue`,
-    never fabricate a `None` book that reads as a failure and pins the
-    ladder."""
-    from tbot.data.chain_router import SourceNotDue
-
+def test_the_chain_switch_armed_without_a_reader_recorded_a_failure(tmp_path):
+    """**Inverted by design §3.1 (WO-C, C1).** Armed but no reader could be
+    built (no data credentials, and no ``quotes_source`` fake supplied): the
+    fetcher must return `None` -- a recorded FAILURE through `get_chain` --
+    never raise `SourceNotDue`. Before this design `SourceNotDue` was correct
+    here, because Cboe covered for a source we chose not to call
+    (`_register_sources`'s "a source we chose not to use is not evidence the
+    system is degraded"). With Webull the only chain source left, "no reader
+    was ever built" and "no option book at all" are the same fact, and design
+    §3.1 requires that fact to pin the ladder at L2 rather than leave
+    `webull_chain` at health UNKNOWN forever (neither dead nor impaired)."""
     app = build(_env(tmp_path, TBOT_WEBULL_CHAIN="1"))
     try:
         fetchers = dict(app.dashboard.chain_router.fetchers)
         assert WEBULL_CHAIN_SOURCE_NAME in fetchers
-        with pytest.raises(SourceNotDue):
-            fetchers[WEBULL_CHAIN_SOURCE_NAME](dt.datetime.now(dt.UTC))
-    finally:
-        app.close()
-
-
-def test_the_armed_router_chose_webull_by_list_position_not_measured_quality(
-        tmp_path):
-    """Design §9-D2 (operator's binding decision over §2's first-past-the-bar
-    reading): "rank BOTH every cycle by measured quality ... No 'ask Webull
-    first, fall back to Cboe' ordering." Left unset, `ChainRouter.fetch`
-    (chain_router.py) returns on the FIRST fetcher that clears the bar --
-    `webull_chain`, inserted at index 0 -- so `cboe_delayed` is never even
-    asked as a full candidate on a cycle where Webull merely clears it,
-    exactly the "choose by position in a list" defect CLAUDE.md §2 forbids
-    and this design exists to remove from the primary/standby chain choice.
-
-    Mutation: dropping the `rank_every_cycle=webull_chain_armed` argument
-    from the `ChainRouter(...)` construction in `app.py` (reverting to the
-    field's own default, `False`) makes this fail."""
-    app = build(_env(tmp_path, TBOT_WEBULL_CHAIN="1"),
-               quotes_source=_FakeReader())
-    try:
-        assert app.dashboard.chain_router.rank_every_cycle is True, (
-            "the armed router still runs first-past-the-bar list-order "
-            "selection: webull_chain wins whenever it merely clears the "
-            "measured bar, and cboe_delayed is never compared that cycle")
-    finally:
-        app.close()
-
-
-def test_an_unarmed_router_kept_first_past_the_bar(tmp_path):
-    """Requirement zero: unarmed, the router must behave exactly as it did
-    before this design. `rank_every_cycle` must stay at its default `False`
-    so `nasdaq_chain`/`yahoo_chain` -- fallback sources meant to be asked
-    rarely (chain_router.py's own `rank_every_cycle` docstring) -- are not
-    turned into full candidates asked every cycle by a flag this design never
-    intended for them."""
-    app = build(_env(tmp_path))
-    try:
-        assert app.dashboard.chain_router.rank_every_cycle is False
-    finally:
-        app.close()
-
-
-def test_an_unarmed_host_registered_no_webull_chain_health_group(tmp_path):
-    """`_register_sources` must not put `cboe_delayed` in a group with a peer
-    that was never registered -- `group_members` already reads "no other
-    member registered" as ungrouped, but this pins the CALLER side: nothing
-    here must register `webull_chain` unarmed."""
-    app = build(_env(tmp_path))
-    try:
-        cboe = app.registry.sources["cboe_delayed"]
-        assert cboe.group == "option_chain"
-        assert app.registry.group_members("cboe_delayed") == []
-    finally:
-        app.close()
-
-
-def test_an_armed_host_grouped_cboe_and_webull_for_the_ladder(tmp_path):
-    """Design §2/§9-D1: with the switch on, `cboe_delayed` and `webull_chain`
-    share one group, critical, so a dead one is excused by a live peer."""
-    app = build(_env(tmp_path, TBOT_WEBULL_CHAIN="1"),
-               quotes_source=_FakeReader())
-    try:
-        cboe = app.registry.sources["cboe_delayed"]
-        webull = app.registry.sources[WEBULL_CHAIN_SOURCE_NAME]
-        assert cboe.group == webull.group == "option_chain"
-        assert webull.critical is True
-        assert app.registry.group_members("cboe_delayed") == \
-            [WEBULL_CHAIN_SOURCE_NAME]
-    finally:
-        app.close()
-
-
-def test_an_ungrouped_source_was_pulled_into_the_chain_group_by_mistake(tmp_path):
-    """Regression: `_register_sources` must group ONLY `cboe_delayed` (and,
-    armed, `webull_chain`) -- not every member of `CHAIN_SOURCES`. Grouping
-    Nasdaq or Yahoo's cross-check clients in with the primary pair would let
-    an unrelated source's health excuse a dead primary, which is not what
-    "no single point of failure" means here."""
-    app = build(_env(tmp_path, TBOT_WEBULL_CHAIN="1"),
-               quotes_source=_FakeReader())
-    try:
-        for name in ("nasdaq_chain", "yahoo_chain"):
-            if name in app.registry.sources:
-                assert app.registry.sources[name].group is None, name
+        result = fetchers[WEBULL_CHAIN_SOURCE_NAME](dt.datetime.now(dt.UTC))
+        assert result is None, (
+            f"an armed-but-unbuilt webull_chain must be a recorded failure "
+            f"(None), not {result!r}")
     finally:
         app.close()
 

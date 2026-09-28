@@ -96,8 +96,16 @@ def test_the_database_is_created_and_migrated(app, tmp_path):
 
 
 def test_every_source_is_registered_for_health(app):
-    for spec in NEWS_SOURCES + CHAIN_SOURCES:
+    """Design `docs/audit/DESIGN-webull-only-2026-09-27.md` §2.1/§7.1 (WO-C,
+    operator-approved 2026-09-27): Cboe, Nasdaq and Yahoo's chain specs are
+    gone from what `_register_sources` walks -- `webull_chain` is the only
+    chain source now, registered unconditionally whether or not it is armed
+    (§3.1)."""
+    from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
+
+    for spec in NEWS_SOURCES:
         assert spec.name in app.registry.sources
+    assert WEBULL_CHAIN_SOURCE_NAME in app.registry.sources
 
 
 def test_starting_capital_matches_configuration(app):
@@ -1142,84 +1150,21 @@ def test_the_drive_reads_no_series_rather_than_a_stale_one(app):
 
 
 # ------------------------------------------------- a skip is not a failure
-@respx.mock
-def test_a_source_we_chose_not_to_call_is_recorded_as_a_failure(app):
-    """`yahoo_chain` is switched off, and every cycle recorded it as failing.
-
-    Measured on the live bot at 2026-09-09 00:29 ET: `yahoo_chain` showed
-    `status: dead, consecutive_failures: 21, detail: "no data"` for a source
-    that had never been asked anything -- `_yahoo` returns `None` without a
-    request whenever the operator has not accepted Yahoo's terms. The router
-    recorded that as "no data" and `get_chain` turned it into a failure.
-
-    Three failures make a source DEAD, a dead source is impaired, and the
-    ladder's own rule is that any impaired source caps the system at
-    L3_REDUCED -- half size, and a 0.75 confidence ceiling that is exactly the
-    live act threshold. Every one of the three orders in the ledger is stamped
-    `capability_level: L3`.
-
-    `_register_sources` already fixed the *critical* half of this ("a source we
-    chose not to use is not evidence that the system is degraded"); this is the
-    same sentence applied to the health record itself. Nothing was asked, so
-    there is nothing to report.
-    """
-    from tbot.ops.health import Status
-
-    cboe = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
-    # 404 rather than 503: a 4xx breaks out of the retry loop at once, so the
-    # test does not pay for two jittered backoffs to prove a point about health.
-    respx.get(cboe.url).mock(return_value=httpx.Response(404))
-
-    now = dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC)
-    assert not next(s for s in CHAIN_SOURCES if s.name == "yahoo_chain").enabled
-    for _ in range(3):
-        app.engine.fetch_chain(now)
-
-    yahoo = app.registry.sources["yahoo_chain"]
-    assert yahoo.consecutive_failures == 0, \
-        "a source that was never asked cannot have failed"
-    assert yahoo.status(now) is not Status.DEAD
-    attempt = next(a for a in app.dashboard.chain_router.last.attempts
-                   if a.name == "yahoo_chain")
-    assert attempt.skipped, "not asked, and the record has to say which"
-
-
-@respx.mock
-def test_an_open_breaker_is_recorded_as_a_source_failure(app):
-    """The breaker exists to stop calling a host; the skip then counted against it.
-
-    `Fetcher.get` records a failure when the breaker is open, and `get_chain`
-    records a second one for the same non-call, so a host in cooldown collects
-    two failures a cycle for requests nobody made. That is the mechanism that
-    already cost this bot its trading: a dead source pins the ladder at
-    L2_DEFENSIVE for the critical Cboe chain, and `L2.may_open` is False -- so
-    a breaker that opened for one bad minute would keep the bot out of the
-    market for the fifteen-minute cooldown and beyond, because the failure
-    count it accrues while skipped is what keeps it dead.
-
-    Asking the breaker before the fetcher does keeps the skip out of the health
-    record entirely: no request, no verdict.
-    """
-    from urllib.parse import urlsplit
-
-    cboe = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
-    host = urlsplit(cboe.url).netloc
-    now = dt.datetime(2026, 9, 3, 14, 0, tzinfo=dt.UTC)
-    for _ in range(app.fetcher.breaker.threshold):
-        app.fetcher.breaker.record_failure(host, now)
-    assert app.fetcher.breaker.is_open(host, now)
-
-    health = app.registry.sources["cboe_delayed"]
-    health.consecutive_failures = 0
-    app.engine.fetch_chain(now)
-
-    assert not respx.calls, "the breaker is open; nothing may be asked"
-    assert health.consecutive_failures == 0, (
-        "a host in cooldown was never called, so it neither answered nor "
-        "failed; counting the skip is what keeps it dead")
-    attempt = next(a for a in app.dashboard.chain_router.last.attempts
-                   if a.name == "cboe_delayed")
-    assert attempt.skipped
+# `test_a_source_we_chose_not_to_call_is_recorded_as_a_failure` and
+# `test_an_open_breaker_is_recorded_as_a_source_failure` (the Cboe chain's
+# two "a skip is not a failure" tests) are deleted here: design
+# `docs/audit/DESIGN-webull-only-2026-09-27.md` §6.1 (WO-C, operator-approved
+# 2026-09-27) removes `cboe_delayed` and its live fetcher entirely, and their
+# principle -- a source we chose not to call must record a skip, never a
+# failure -- has a Webull-chain equivalent already in the tree:
+# `test_webull_chain_builder.py::test_an_open_breaker_was_recorded_as_a_
+# failure` for the breaker case, and C3
+# (`test_a_no_book_minute_took_away_an_exit`,
+# `tests/test_webull_only_no_book_minute.py`) for the "not asked" case, which
+# is inverted for the only remaining chain source: §3.1's "why an unarmed
+# chain now records a failure" means "not asked" and "failed" are the same
+# fact once Webull is the only source, so there is no longer a Cboe-shaped
+# "skip is not a failure" case for the chain to test here.
 
 
 # ------------------------------------------------------------- the chart read
@@ -1283,6 +1228,7 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
 
     from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
     from tbot.data.bars import Bar, BarSeries
+    from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
     from tbot.market_calendar import session_for
     from tbot.risk.rules import RuleContext, evaluate
 
@@ -1301,17 +1247,28 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
     app.dashboard.intraday = BarSeries("TSLA", "5m", bars)
     app.dashboard.regime = None
 
-    # The book this cycle could actually be holding. The shared fixture is
-    # ingested at 09:50 -- three minutes *after* this decision -- and at that
-    # ingest the assumed fifteen-minute delay puts `data_age_s` at 1,009
-    # seconds, which `assess_data` scores 0.591: under the 0.60 the whole system
-    # treats as priceable. On that book `structural_reading`,
-    # `chart_only_reading` and `score_contract` all refuse, and the drive now
-    # refuses with them rather than being the one candidate alive on a cycle
-    # where every other one is blocked. Ingested at the decision time the same
-    # captured chain is 829 seconds old and scores 0.643, which is what an
-    # ordinary live cycle against this feed looks like.
-    book = dataclasses.replace(snapshot, ingest_ts=at.astimezone(dt.UTC))
+    # The book this cycle could actually be holding. The shared fixture is a
+    # captured Cboe file, parsed with `publisher_stamped=False` and the
+    # 900-second `assumed_delay_s` Cboe's own docstring says stacks on top of
+    # `snapshot_ts` no matter how fresh that header stamp is re-dated to --
+    # exactly the 15-minute-delayed world design `docs/audit/DESIGN-webull-
+    # only-2026-09-27.md` §0/§9-D3 (operator-approved 2026-09-27) retires:
+    # with Webull the only chain source, R9 now refuses ANY chain older than
+    # `WEBULL_ENTRY_MAX_AGE_S` (300s), so this fixture's real ~829s-old stamp
+    # -- once "what an ordinary live cycle against this feed looks like" --
+    # would now be refused by design, not by a defect. This walk of the
+    # opening drive's call path stands in for a real-time Webull book
+    # instead: re-stamped a few seconds old (design F4: a real Webull book's
+    # content age at success measured 6-13s), `publisher_stamped=True` and
+    # `assumed_delay_s=0.0` (Webull's own reader stamps every row it answers
+    # about, chain.py:778-779), and relabelled `source` so the book's
+    # provenance is not quoted as a feed it no longer models (CLAUDE.md §5).
+    fresh_quote = at - dt.timedelta(seconds=6)
+    book = dataclasses.replace(
+        snapshot, source=WEBULL_CHAIN_SOURCE_NAME,
+        ingest_ts=at.astimezone(dt.UTC),
+        snapshot_ts=fresh_quote.astimezone(dt.UTC),
+        publisher_stamped=True, assumed_delay_s=0.0)
     propose = _make_proposer(app.config, app.dashboard,
                              app.dashboard.opening_drive_log)
     result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)

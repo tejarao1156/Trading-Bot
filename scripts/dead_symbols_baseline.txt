@@ -76,6 +76,7 @@ tbot.data.events:next_scheduled
 tbot.data.rates:TreasuryRates.rate_for
 tbot.data.rates:describe_rates
 tbot.data.rates:set_rates
+tbot.data.sources:fetch_chain  # WO-C (DESIGN-webull-only-2026-09-27.md sec 2.1, operator-approved 2026-09-27): app.py stops importing fetch_chain/CHAIN_SOURCES now that webull_chain is the only chain fetcher; WO-B deletes the symbol itself from sources.py
 tbot.data.spot:nasdaq_allowed
 tbot.data.webull_chain:ChainReader
 tbot.data.webull_chain:StockPrint
@@ -84,6 +85,9 @@ tbot.data.webull_quotes:WebullQuotes
 tbot.data.webull_quotes:WebullQuotes.stock_bars  # REST3-25 round 3: EX-E's own G-E (DESIGN-exits-v2.md section 3), reads TSLA's closed 1-minute bars for the trend exit; only tests/test_webull_quotes_stock_bars.py calls it today, which is not an operator entry point -- not yet called from tbot.app or a scripts/ tool
 tbot.data.webull_quotes:overlay_from_snapshot
 tbot.data.webull_quotes:quote_from_snapshot
+tbot.data.yahoo_chain:YahooChainClient  # WO-C (DESIGN-webull-only-2026-09-27.md sec 2.1, operator-approved 2026-09-27): app.py stops importing YahooChainClient now that webull_chain is the only chain fetcher; WO-B deletes the whole module
+tbot.data.yahoo_chain:build_quote  # WO-C, same as YahooChainClient above; WO-B deletes the whole module
+tbot.data.yahoo_chain:parse_yahoo_expiry  # WO-C, same as YahooChainClient above; WO-B deletes the whole module
 tbot.learning.backfill:DailyBar
 tbot.learning.backfill:ModeledTrade
 tbot.learning.backfill:RealTrade
