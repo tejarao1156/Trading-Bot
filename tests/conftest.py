@@ -578,10 +578,10 @@ def config_derived_env_override_names() -> frozenset[str]:
       ships ``False`` is, by that rule, a switch an inherited ``.env`` must
       never be able to flip to ``True`` inside a test. It is what catches
       ``protective_orders_enabled``, whatever it or the next switch like it
-      is named. (Two more keys ship ``False`` today, ``source_cboe_enabled``
-      and ``source_google_news_enabled`` -- ordinary feature flags, not money
-      switches, but blanking them costs nothing: both already default to
-      ``False``, so an empty override changes nothing a test would observe.)
+      is named. (One more key ships ``False`` today, ``source_google_news_enabled``
+      -- an ordinary feature flag, not a money switch, but blanking it costs
+      nothing: it already defaults to ``False``, so an empty override changes
+      nothing a test would observe.)
 
     Deliberately **not** every key ``ENV_OVERRIDES`` can generate:
     ``TBOT_COMMISSION_PER_CONTRACT`` (default ``0.0``, no credential shape) is

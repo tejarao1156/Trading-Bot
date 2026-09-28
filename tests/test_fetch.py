@@ -3,9 +3,7 @@
 All offline. Network calls are mocked, so the suite runs anywhere and cannot be
 made flaky by a third party.
 """
-import dataclasses
 import datetime as dt
-import logging
 
 import httpx
 import pytest
@@ -14,9 +12,7 @@ import respx
 from tbot.data.chain import parse_cboe
 from tbot.data.fetch import DEFAULT_USER_AGENT, SEC_USER_AGENT, Fetcher
 from tbot.data.sources import (
-    CHAIN_SOURCES,
     NEWS_SOURCES,
-    fetch_chain,
     fetch_news,
     parse_rss,
     parse_stocktwits,
@@ -59,7 +55,7 @@ NASDAQ_CHAIN = (
 @pytest.fixture()
 def registry():
     r = SourceRegistry()
-    for spec in NEWS_SOURCES + CHAIN_SOURCES:
+    for spec in NEWS_SOURCES:
         r.register(spec.name, critical=spec.critical, expected_gap_s=spec.expected_gap_s)
     return r
 
@@ -258,47 +254,6 @@ def test_google_news_is_disabled_by_default():
     assert not next(s for s in NEWS_SOURCES if s.name == "google_news").enabled
 
 
-def test_cboe_is_polled_at_most_once_a_minute():
-    """Enabled by operator decision, but rate-limited out of courtesy since its
-    page discourages automated extraction."""
-    spec = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
-    assert spec.enabled
-    assert spec.min_interval_s >= 60.0
-
-
-# The fixture is a Cboe capture, so the spec is chosen by name. Indexing into
-# CHAIN_SOURCES picked yahoo_chain and only passed because fetch_chain called
-# parse_cboe on whatever it was given, which is the defect below.
-CBOE = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
-# `nasdaq_chain` is disabled by default under the terms rule
-# (api.nasdaq.com/robots.txt is User-agent: * / Disallow: /), and
-# `fetch_chain` returns None for a disabled spec before it reaches the
-# dispatch this test is about. Armed here deliberately: the subject is
-# parser dispatch, not policy, and the policy has its own test in
-# test_a_source_that_answers_is_not_a_source_we_are_permitted_to_call.py.
-NASDAQ = dataclasses.replace(
-    next(s for s in CHAIN_SOURCES if s.name == "nasdaq_chain"), enabled=True)
-
-
-@respx.mock
-def test_chain_fetch_parses_a_real_payload(registry, chain_bytes):
-    respx.get(CBOE.url).mock(return_value=httpx.Response(200, content=chain_bytes))
-    f = Fetcher(registry=registry, max_retries=0)
-    snap = fetch_chain(f, CBOE, asof=dt.date(2026, 9, 3), now=T0)
-    f.close()
-    assert snap is not None
-    assert len(snap.quotes) == 4720
-    assert snap.source == "cboe_delayed"
-
-
-@respx.mock
-def test_chain_fetch_returns_none_on_failure(registry):
-    respx.get(CBOE.url).mock(return_value=httpx.Response(503))
-    f = Fetcher(registry=registry, max_retries=0)
-    assert fetch_chain(f, CBOE, now=T0) is None
-    f.close()
-
-
 def test_the_cboe_parser_cannot_read_a_nasdaq_body():
     """Why dispatch matters: the two files share no shape at all.
 
@@ -308,61 +263,6 @@ def test_the_cboe_parser_cannot_read_a_nasdaq_body():
     """
     with pytest.raises(KeyError):
         parse_cboe(NASDAQ_CHAIN, ingest_ts=T0, asof=dt.date(2026, 9, 3))
-
-
-@respx.mock
-def test_a_nasdaq_spec_is_never_handed_to_the_cboe_parser(registry, caplog):
-    """The mistake: fetch_chain ignored spec.parser and always called parse_cboe.
-
-    ``nasdaq_chain`` carries ``parser="nasdaq_chain"`` as a string that nothing
-    ever dispatched on, and app.py's fallback walks every enabled chain spec in
-    turn. So the first time Cboe failed, Nasdaq's JSON went to the Cboe parser
-    and the cycle got a KeyError instead of a snapshot — from the source that
-    exists precisely so Cboe is not a single point of failure.
-
-    ``parse_nasdaq`` needs a spot price, which fetch_chain has no way to obtain;
-    Nasdaq publishes none with the chain and a guessed one mis-solves every
-    implied volatility in the book. So the honest answer is None with a reason,
-    and the caller falls through to NasdaqChainClient, which does have the spot.
-    """
-    route = respx.get(NASDAQ.url).mock(
-        return_value=httpx.Response(200, content=NASDAQ_CHAIN))
-    f = Fetcher(registry=registry, max_retries=0)
-    with caplog.at_level(logging.WARNING, logger="tbot.data.sources"):
-        snap = fetch_chain(f, NASDAQ, asof=dt.date(2026, 9, 3), now=T0)
-    f.close()
-
-    assert snap is None
-    assert "nasdaq_chain" in caplog.text, "a source that produces nothing must say why"
-    assert len(route.calls) == 0, (
-        "no point spending a request, and a slot in the host's crawl budget, on a "
-        "body this function cannot parse"
-    )
-
-
-@respx.mock
-def test_a_source_that_never_produced_a_snapshot_is_not_marked_healthy(registry):
-    """Health is a snapshot delivered, not a spec skipped.
-
-    Recording a success for a source this function deliberately does not fetch
-    would put a green light on the health panel next to a chain the bot has
-    never once received.
-    """
-    respx.get(NASDAQ.url).mock(return_value=httpx.Response(200, content=NASDAQ_CHAIN))
-    f = Fetcher(registry=registry, max_retries=0)
-    assert fetch_chain(f, NASDAQ, now=T0) is None
-    f.close()
-    assert registry.get("nasdaq_chain").last_success is None
-
-
-def test_every_chain_source_names_its_parser():
-    """``parser=None`` on a chain spec is how the dispatch bug hid.
-
-    A spec that declares nothing looks identical to one whose parser is the
-    default, so the wrong default was invisible.
-    """
-    for spec in CHAIN_SOURCES:
-        assert isinstance(spec.parser, str) and spec.parser, spec.name
 
 
 def test_every_source_declares_a_measured_cadence():

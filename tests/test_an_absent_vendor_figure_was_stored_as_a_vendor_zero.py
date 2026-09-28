@@ -19,6 +19,9 @@ build rather than asking anyone to remember. Yahoo is switched off today -- its
 robots.txt is a blanket disallow and the store holds zero yahoo rows -- so this
 is not a live corruption; it is the one that was waiting for the source to be
 turned back on.
+
+(The Yahoo parser and its four tests were deleted with the module in the
+Webull-only sweep, WO-B: the guard now runs over the remaining parsers.)
 """
 
 from __future__ import annotations
@@ -30,103 +33,12 @@ import pytest
 from tbot.data.chain import parse_cboe
 from tbot.data.nasdaq_chain import parse_nasdaq
 from tbot.data.webull_quotes import quote_from_snapshot
-from tbot.data.yahoo_chain import build_quote
 
 ASOF = dt.date(2026, 9, 18)
 INGEST = dt.datetime(2026, 9, 18, 15, 0, tzinfo=dt.UTC)
 SPOT = 368.23
 EXPIRY = dt.date(2026, 9, 25)
 EXPIRY_EPOCH = int(dt.datetime(2026, 9, 25, tzinfo=dt.UTC).timestamp())
-
-
-# ------------------------------------------------------------------- yahoo
-def _yahoo_row(**kw) -> dict:
-    base = {
-        "contractSymbol": "TSLA260925C00370000", "strike": 370.0,
-        "expiration": EXPIRY_EPOCH, "bid": 9.6, "ask": 9.8, "lastPrice": 9.7,
-        "volume": 19315, "openInterest": 10604, "impliedVolatility": 0.45,
-    }
-    base.update(kw)
-    return base
-
-
-def test_an_absent_yahoo_volume_was_stored_as_a_volume_yahoo_published():
-    """``row.get("volume") or 0.0`` cannot tell absent from zero.
-
-    Both distinctions matter and they are different: a strike that traded
-    nothing today is a real, published zero and stays ``volume_known``; a
-    strike Yahoo said nothing about is a substitution and must say so.
-    """
-    absent = _yahoo_row()
-    del absent["volume"]
-    q = build_quote(absent, spot=SPOT, asof=ASOF, right="C", now=INGEST)
-    assert q is not None
-    assert q.volume == 0.0, "the conservative substitution stays"
-    assert q.volume_known is False, (
-        "a volume Yahoo never published was stored as one it did")
-
-    # A published zero is a measurement and keeps its flag.
-    traded_nothing = build_quote(_yahoo_row(volume=0), spot=SPOT, asof=ASOF,
-                                 right="C", now=INGEST)
-    assert traded_nothing.volume == 0.0 and traded_nothing.volume_known is True
-
-    # An explicit null is absent, not zero -- Yahoo sends both shapes.
-    nulled = build_quote(_yahoo_row(volume=None), spot=SPOT, asof=ASOF,
-                         right="C", now=INGEST)
-    assert nulled.volume_known is False
-
-
-def test_an_absent_yahoo_open_interest_was_stored_as_a_published_zero():
-    """The same line, the same mistake, the field the liquidity gate reads."""
-    absent = _yahoo_row()
-    del absent["openInterest"]
-    q = build_quote(absent, spot=SPOT, asof=ASOF, right="C", now=INGEST)
-    assert q.open_interest == 0.0 and q.open_interest_known is False
-    kept = build_quote(_yahoo_row(openInterest=0), spot=SPOT, asof=ASOF,
-                       right="C", now=INGEST)
-    assert kept.open_interest_known is True
-
-
-def test_a_yahoo_row_with_no_implied_volatility_is_not_a_priced_zero():
-    """Yahoo's implied volatility is the vendor's; its absence is not a zero.
-
-    Without a flag the 0.0 reads, on disk a year later, as a contract the
-    market priced at no volatility -- and the four greeks derived from it are
-    already flagged by ``vega_known`` on exactly this branch.
-    """
-    absent = _yahoo_row()
-    del absent["impliedVolatility"]
-    q = build_quote(absent, spot=SPOT, asof=ASOF, right="C", now=INGEST)
-    assert q.iv == 0.0
-    assert q.iv_known is False and q.vega_known is False
-    priced = build_quote(_yahoo_row(), spot=SPOT, asof=ASOF, right="C",
-                         now=INGEST)
-    assert priced.iv_known is True and priced.vega_known is True
-
-
-def test_the_instant_yahoos_greeks_were_priced_at_is_recorded_not_assumed():
-    """Four of the five numbers are ours, so the tenor used is provenance.
-
-    Recorded rather than clamped, and the difference is stated where it is
-    made: this source is off by default and the store holds no yahoo rows, so
-    there is nothing to measure a correction against, and a change measured
-    only in tests has not been measured.
-    """
-    from tbot.data.yahoo_chain import YahooChainClient
-
-    payload = {"optionChain": {"result": [{
-        "quote": {"regularMarketPrice": SPOT},
-        "expirationDates": [EXPIRY_EPOCH],
-        "options": [{"calls": [_yahoo_row()], "puts": []}]}]}}
-
-    client = YahooChainClient()
-    client._get = lambda symbol, epoch: payload
-    snap = client.fetch("TSLA", asof=ASOF, now=INGEST)
-    assert snap is not None and snap.quotes
-    assert snap.greeks_source == "vendor_iv_solved_greeks"
-    assert snap.greeks_solved_at == INGEST, (
-        "nothing records which tenor the four derived greeks were priced at")
-    assert snap.greeks_solved_at.tzinfo is not None
 
 
 # ------------------------------------------------------------------ nasdaq
@@ -228,10 +140,6 @@ def _from_cboe(row: dict):
     return snap.quotes[0] if snap.quotes else None
 
 
-def _from_yahoo(row: dict):
-    return build_quote(row, spot=SPOT, asof=ASOF, right="C", now=INGEST)
-
-
 def _from_nasdaq(row: dict):
     snap = _parse_nasdaq([row])
     return next((q for q in snap.quotes if q.right == "C"), None)
@@ -262,12 +170,6 @@ _PARSERS = [
         "open_interest_known": "open_interest",
         "iv_known": "iv",
         "vega_known": "vega",
-    }),
-    ("yahoo", _from_yahoo, _yahoo_row, {
-        "volume_known": "volume",
-        "open_interest_known": "openInterest",
-        "iv_known": "impliedVolatility",
-        "vega_known": "impliedVolatility",
     }),
     # Nasdaq publishes neither an implied volatility nor a vega, so there is no
     # field to remove: on that parser both flags answer whether the local SOLVE

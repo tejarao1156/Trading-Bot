@@ -172,9 +172,9 @@ def test_the_cycle_publishes_the_one_minute_equivalent_to_the_dashboard(
     block of `run_once` writes. A wrong interval there reaches every band.
     """
     from tbot.app import build
-    from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES
+    from tbot.data.sources import NEWS_SOURCES
 
-    for spec in NEWS_SOURCES + CHAIN_SOURCES:
+    for spec in NEWS_SOURCES:
         if spec.enabled:
             respx.get(spec.url).mock(return_value=httpx.Response(404))
     respx.route().mock(return_value=httpx.Response(404))
