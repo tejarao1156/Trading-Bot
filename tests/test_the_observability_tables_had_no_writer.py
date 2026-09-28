@@ -482,6 +482,11 @@ def test_a_real_cycle_fills_both_tables(tmp_path):
     The AST test above proves the call is written down; this proves it runs.
     Both tables had passing schema tests and zero rows in production for the
     life of the project, which is precisely the state a unit test cannot see.
+
+    Uses `webull_chain`, not `cboe_delayed`: design `docs/audit/DESIGN-webull-
+    only-2026-09-27.md` §2.1 (WO-C, operator-approved 2026-09-27) removes
+    `cboe_delayed` from the registry entirely, and `webull_chain` is the one
+    source `_register_sources` always registers now (§3.1).
     """
     app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
     try:
@@ -495,7 +500,7 @@ def test_a_real_cycle_fills_both_tables(tmp_path):
             app.dashboard.regime_reader = None
         # What the fetcher does to the registry when a source answers. Without
         # it every source is `unknown`, which is deliberately never recorded.
-        app.registry.get("cboe_delayed").record_success(NOW, content_ts=NOW)
+        app.registry.get("webull_chain").record_success(NOW, content_ts=NOW)
 
         app.run_once(NOW)
 
@@ -504,14 +509,14 @@ def test_a_real_cycle_fills_both_tables(tmp_path):
         assert [tuple(r) for r in sessions] == [("2026-09-18", 78)]
         health = app.conn.execute(
             "SELECT source, status FROM source_health").fetchall()
-        assert ("cboe_delayed", "healthy") in [tuple(r) for r in health]
+        assert ("webull_chain", "healthy") in [tuple(r) for r in health]
         assert len(app.conn.execute(
             "SELECT 1 FROM source_health_event").fetchall()) == len(health)
 
         # A second cycle with nothing changed writes nothing at all: the
         # session is already on file and no status moved.
         later = NOW + dt.timedelta(minutes=1)
-        app.registry.get("cboe_delayed").record_success(later, content_ts=later)
+        app.registry.get("webull_chain").record_success(later, content_ts=later)
         app.run_once(later)
         assert len(app.conn.execute(
             "SELECT 1 FROM market_session").fetchall()) == 1
