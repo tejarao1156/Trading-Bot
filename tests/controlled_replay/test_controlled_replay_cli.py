@@ -9,6 +9,7 @@ a package.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import importlib.util
 import json
@@ -16,10 +17,12 @@ from pathlib import Path
 
 import pytest
 
+from research.controlled_replay import validate
 from research.controlled_replay.fill_oracle import ReplayFill
 from research.controlled_replay.report import RTHCycleRecord, VerdictExit, write_jsonl
 
 REPO = Path(__file__).resolve().parents[2]
+TOLERANCES_PATH = REPO / "research" / "controlled_replay" / "tolerances.json"
 UTC = dt.UTC
 OCC = "TSLA260925C00400000"
 
@@ -57,7 +60,8 @@ def test_build_report_is_insufficient_below_the_sample_floor():
     new_records = [_record(at, fills=[_fill(1, 1.40, at)])]
 
     result = cli.build_report(
-        old_records, new_records, merge_ledger={}, git_log_search=lambda _s: []
+        old_records, new_records, merge_ledger={}, git_log_search=lambda _s: [],
+        sessions_valid=True,
     )
     assert result["verdict"] == "INSUFFICIENT"
     assert result["verdict_exit_code"] == 4
@@ -70,7 +74,27 @@ def test_build_report_flags_regression_when_new_has_a_traceback():
         news_items=0, clusters=0, chain_contracts=0, candidates=0,
         tracebacks=["Traceback (most recent call last): ..."],
     )
-    result = cli.build_report([], [new], merge_ledger={}, git_log_search=lambda _s: [])
+    result = cli.build_report(
+        [], [new], merge_ledger={}, git_log_search=lambda _s: [], sessions_valid=True,
+    )
+    assert result["verdict"] == "REGRESSION"
+    assert result["verdict_exit_code"] == 3
+
+
+def test_build_report_flags_regression_even_when_sessions_never_validated():
+    """A structural REGRESSION (design §6.5's own precedence, `report
+    .compute_verdict`'s docstring) must be reported regardless of
+    `sessions_valid` -- an unvalidated harness must not swallow a real
+    traceback into a bare INVALID."""
+    at = dt.datetime(2026, 9, 21, 9, 31, tzinfo=UTC)
+    new = RTHCycleRecord(
+        at=at, segment_sha="x", level="L4", acting_level="L4", market_open=True,
+        news_items=0, clusters=0, chain_contracts=0, candidates=0,
+        tracebacks=["Traceback (most recent call last): ..."],
+    )
+    result = cli.build_report(
+        [], [new], merge_ledger={}, git_log_search=lambda _s: [], sessions_valid=False,
+    )
     assert result["verdict"] == "REGRESSION"
     assert result["verdict_exit_code"] == 3
 
@@ -87,10 +111,194 @@ def test_build_report_excludes_mixed_source_trips_from_publishable_findings():
     sell = _fill(-1, 1.60, at2)
     old_records = [_record(at1, fills=[mixed_buy, sell])]
 
-    result = cli.build_report(old_records, [], merge_ledger={}, git_log_search=lambda _s: [])
+    result = cli.build_report(
+        old_records, [], merge_ledger={}, git_log_search=lambda _s: [], sessions_valid=True,
+    )
     assert result["sessions"]["old"]["publishable_round_trips"] == []
     # Still priced and counted, just not published as a finding.
     assert result["sessions"]["old"]["realised_pnl"] != 0.0
+
+
+def test_build_report_requires_sessions_valid_to_be_stated_explicitly():
+    """`sessions_valid` has no default -- mirroring `report.VerdictInputs
+    .sessions_valid`'s own docstring -- so a caller that forgets it gets a
+    loud `TypeError`, never a silent 'assume valid'."""
+    at = dt.datetime(2026, 9, 21, 9, 31, tzinfo=UTC)
+    with pytest.raises(TypeError):
+        cli.build_report(
+            [_record(at)], [_record(at)], merge_ledger={}, git_log_search=lambda _s: [],
+        )
+
+
+# ---------------------------------------------------------------------------
+# BLOCKING regression: the CLI's only real caller of `sessions_valid` used to
+# hardcode `True` unconditionally, so `compute_verdict` could reach VALIDATED
+# with the harness never shown to reproduce reality (design §7). Fixed by
+# wiring `validate.harness_validated` (against a real `--validation-report`)
+# into `_cmd_compare`, failing closed to `False` when none is supplied.
+# ---------------------------------------------------------------------------
+
+
+def _passing_session_validation(tolerances, session="9/21"):
+    checks = {
+        check_id: validate.CheckResult(check_id=check_id, passed=True, measured={}, threshold={})
+        for check_id in tolerances.gating_checks
+    }
+    return validate.SessionValidation(session=session, checks=checks)
+
+
+def _failing_session_validation(tolerances, session="9/21"):
+    checks = {
+        check_id: validate.CheckResult(check_id=check_id, passed=True, measured={}, threshold={})
+        for check_id in tolerances.gating_checks
+    }
+    first = tolerances.gating_checks[0]
+    checks[first] = validate.CheckResult(
+        check_id=first, passed=False, measured={"rate": 0.1}, threshold={},
+    )
+    return validate.SessionValidation(session=session, checks=checks)
+
+
+def test_the_cli_validated_a_comparison_with_no_validation_evidence(tmp_path):
+    """BLOCKING regression: `_cmd_compare` used to hand `build_report` a
+    hardcoded `sessions_valid=True` with nothing behind it. Given a
+    comparison that is otherwise perfect (>=30 round trips, NEW not worse),
+    calling `compare` with no `--validation-report` at all must never reach
+    VALIDATED -- there is no evidence this harness reproduces reality.
+    """
+    old_records = []
+    new_records = []
+    base = dt.datetime(2026, 9, 21, 9, 31, tzinfo=UTC)
+    for i in range(30):
+        at = base + dt.timedelta(minutes=i)
+        exit_at = at + dt.timedelta(minutes=5)
+        occ = f"{OCC}{i}"
+        buy = dataclasses.replace(_fill(1, 1.00, at), occ_symbol=occ)
+        sell = dataclasses.replace(_fill(-1, 2.00, exit_at), occ_symbol=occ)
+        old_records.append(_record(at, fills=[buy, sell]))
+        new_records.append(_record(at, fills=[buy, sell]))
+
+    old_path = tmp_path / "old.jsonl"
+    new_path = tmp_path / "new.jsonl"
+    write_jsonl(old_records, old_path)
+    write_jsonl(new_records, new_path)
+    out_path = tmp_path / "report.json"
+
+    exit_code = cli.main(["compare", "--old", str(old_path), "--new", str(new_path),
+                          "--out", str(out_path)])
+
+    payload = json.loads(out_path.read_text())
+    assert payload["validation"]["sessions_valid"] is False
+    assert exit_code == VerdictExit.INVALID.value
+    assert payload["verdict"] == "INVALID"
+
+
+def test_the_cli_can_validate_once_given_real_v1_v9_evidence(tmp_path):
+    """The mirror image of the previous test: once a genuine
+    `--validation-report` (a `validate.write_validation_report` artifact
+    where every gating check actually passed) is supplied, the same
+    otherwise-favourable comparison can reach VALIDATED."""
+    tolerances = validate.load_tolerances(str(TOLERANCES_PATH))
+    old_records = []
+    new_records = []
+    base = dt.datetime(2026, 9, 21, 9, 31, tzinfo=UTC)
+    for i in range(30):
+        at = base + dt.timedelta(minutes=i)
+        exit_at = at + dt.timedelta(minutes=5)
+        occ = f"{OCC}{i}"
+        buy = dataclasses.replace(_fill(1, 1.00, at), occ_symbol=occ)
+        sell = dataclasses.replace(_fill(-1, 2.00, exit_at), occ_symbol=occ)
+        old_records.append(_record(at, fills=[buy, sell]))
+        new_records.append(_record(at, fills=[buy, sell]))
+
+    old_path = tmp_path / "old.jsonl"
+    new_path = tmp_path / "new.jsonl"
+    write_jsonl(old_records, old_path)
+    write_jsonl(new_records, new_path)
+    out_path = tmp_path / "report.json"
+    validation_path = tmp_path / "validation.json"
+    validate.write_validation_report(
+        [_passing_session_validation(tolerances)], tolerances, validation_path
+    )
+
+    exit_code = cli.main([
+        "compare", "--old", str(old_path), "--new", str(new_path),
+        "--out", str(out_path), "--validation-report", str(validation_path),
+        "--tolerances", str(TOLERANCES_PATH),
+    ])
+
+    payload = json.loads(out_path.read_text())
+    assert payload["validation"]["sessions_valid"] is True
+    assert exit_code == VerdictExit.VALIDATED.value
+    assert payload["verdict"] == "VALIDATED"
+
+
+def test_the_cli_stays_invalid_when_every_validated_session_failed_a_gating_check(tmp_path):
+    """A `--validation-report` that exists but recorded only failing
+    sessions must still fail closed -- supplying *a* report is not the same
+    as the harness having actually validated."""
+    tolerances = validate.load_tolerances(str(TOLERANCES_PATH))
+    old_records = []
+    new_records = []
+    base = dt.datetime(2026, 9, 21, 9, 31, tzinfo=UTC)
+    for i in range(30):
+        at = base + dt.timedelta(minutes=i)
+        exit_at = at + dt.timedelta(minutes=5)
+        occ = f"{OCC}{i}"
+        buy = dataclasses.replace(_fill(1, 1.00, at), occ_symbol=occ)
+        sell = dataclasses.replace(_fill(-1, 2.00, exit_at), occ_symbol=occ)
+        old_records.append(_record(at, fills=[buy, sell]))
+        new_records.append(_record(at, fills=[buy, sell]))
+
+    old_path = tmp_path / "old.jsonl"
+    new_path = tmp_path / "new.jsonl"
+    write_jsonl(old_records, old_path)
+    write_jsonl(new_records, new_path)
+    out_path = tmp_path / "report.json"
+    validation_path = tmp_path / "validation.json"
+    validate.write_validation_report(
+        [_failing_session_validation(tolerances)], tolerances, validation_path
+    )
+
+    exit_code = cli.main([
+        "compare", "--old", str(old_path), "--new", str(new_path),
+        "--out", str(out_path), "--validation-report", str(validation_path),
+        "--tolerances", str(TOLERANCES_PATH),
+    ])
+
+    payload = json.loads(out_path.read_text())
+    assert payload["validation"]["sessions_valid"] is False
+    assert exit_code == VerdictExit.INVALID.value
+
+
+def test_the_cli_refuses_a_validation_report_whose_tolerances_changed(tmp_path):
+    """§7: "A change after a run voids the run." A `--validation-report`
+    hashed against a tolerances file that no longer matches the one loaded
+    now must raise, not silently compute `sessions_valid` against numbers
+    the report was never actually judged by."""
+    tolerances = validate.load_tolerances(str(TOLERANCES_PATH))
+    changed_tolerances_path = tmp_path / "tolerances.json"
+    original = json.loads(TOLERANCES_PATH.read_text())
+    original["V1_level_match"]["min_pass_rate"] = 0.5  # any edit changes the hash
+    changed_tolerances_path.write_text(json.dumps(original))
+
+    validation_path = tmp_path / "validation.json"
+    validate.write_validation_report(
+        [_passing_session_validation(tolerances)], tolerances, validation_path
+    )
+
+    old_path = tmp_path / "old.jsonl"
+    new_path = tmp_path / "new.jsonl"
+    write_jsonl([], old_path)
+    write_jsonl([], new_path)
+
+    with pytest.raises(validate.TolerancesChangedAfterRun):
+        cli.main([
+            "compare", "--old", str(old_path), "--new", str(new_path),
+            "--out", str(tmp_path / "report.json"),
+            "--validation-report", str(validation_path),
+            "--tolerances", str(changed_tolerances_path),
+        ])
 
 
 def test_cmd_compare_writes_a_report_and_exits_with_the_verdict_code(tmp_path):
@@ -100,14 +308,22 @@ def test_cmd_compare_writes_a_report_and_exits_with_the_verdict_code(tmp_path):
     write_jsonl([_record(at, fills=[_fill(1, 1.40, at)])], old_path)
     write_jsonl([_record(at, fills=[_fill(1, 1.40, at)])], new_path)
     out_path = tmp_path / "report.json"
+    tolerances = validate.load_tolerances(str(TOLERANCES_PATH))
+    validation_path = tmp_path / "validation.json"
+    validate.write_validation_report(
+        [_passing_session_validation(tolerances)], tolerances, validation_path
+    )
 
     exit_code = cli.main(["compare", "--old", str(old_path), "--new", str(new_path),
-                          "--out", str(out_path)])
+                          "--out", str(out_path),
+                          "--validation-report", str(validation_path),
+                          "--tolerances", str(TOLERANCES_PATH)])
 
     assert exit_code == VerdictExit.INSUFFICIENT.value
     assert out_path.exists()
     payload = json.loads(out_path.read_text())
     assert payload["verdict"] == "INSUFFICIENT"
+    assert payload["validation"]["sessions_valid"] is True
 
 
 def test_cli_requires_a_subcommand():
@@ -234,7 +450,8 @@ def test_build_report_never_validates_a_multi_tier_comparison():
         new_records.append(_record(at, fills=[buy, sell]))
 
     result = cli.build_report(
-        old_records, new_records, merge_ledger={}, git_log_search=lambda _s: []
+        old_records, new_records, merge_ledger={}, git_log_search=lambda _s: [],
+        sessions_valid=True,  # isolate the tier gate: otherwise validated
     )
 
     assert result["tiers"]["multi_tier"] is True
@@ -269,7 +486,8 @@ def test_build_report_single_tier_comparison_can_still_validate():
         new_records.append(_record(at, fills=[buy, sell]))
 
     result = cli.build_report(
-        old_records, new_records, merge_ledger={}, git_log_search=lambda _s: []
+        old_records, new_records, merge_ledger={}, git_log_search=lambda _s: [],
+        sessions_valid=True,  # a real validation report is the CLI-level test above
     )
 
     assert result["tiers"]["multi_tier"] is False
