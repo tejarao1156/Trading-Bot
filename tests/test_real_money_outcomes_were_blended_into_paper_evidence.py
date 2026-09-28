@@ -23,6 +23,13 @@ from tbot.learning.reflection import Outcome, Reflection
 ET = dt.timezone(dt.timedelta(hours=-4))
 
 
+SINCE_BEFORE_EVERY_TRADE = {path: dt.date(2025, 12, 1) for path in p.ALL_PATHS}
+"""Round-3 (RB2): a path with no evidence cutoff is judged on NO evidence, so
+a test about some other filter names a cutoff that predates every trade it
+builds -- otherwise its "nothing changed" comparison would compare zero with
+zero and could never fail."""
+
+
 def _reflection(decision_id, *, at, net, venue, carried_by="opening_drive"):
     outcome = Outcome(realised_pnl=net, friction=5.0, fees=1.0, holding_s=600.0)
     return Reflection(
@@ -48,7 +55,8 @@ def test_real_money_outcomes_were_blended_into_paper_evidence():
     paper_refs, rtn, opened = _paper_book()
 
     paper_only = p.evaluate(
-        paper_refs, starting_capital=1000.0, round_trip_net=rtn,
+        paper_refs, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
         opened_of=opened, disallowed_venues=frozenset({"webull-live"}),
         paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
 
@@ -67,7 +75,8 @@ def test_real_money_outcomes_were_blended_into_paper_evidence():
         opened[did] = at.date()
 
     mixed = p.evaluate(
-        paper_refs + real_refs, starting_capital=1000.0, round_trip_net=rtn,
+        paper_refs + real_refs, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
         opened_of=opened, disallowed_venues=frozenset({"webull-live"}),
         paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
 
@@ -80,7 +89,9 @@ def test_a_venue_named_in_disallowed_venues_is_matched_case_and_space_insensitiv
     at = dt.datetime(2026, 1, 5, 10, 0, tzinfo=ET)
     refs = [_reflection("d1", at=at, net=500.0, venue="  WEBULL-LIVE  ")]
     verdicts = p.evaluate(
-        refs, starting_capital=1000.0, round_trip_net={"d1": 500.0},
+        refs, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net={"d1": 500.0},
+        opened_of={"d1": at.date()},
         disallowed_venues=frozenset({"webull-live"}),
         paths=frozenset({p.OPENING_DRIVE}))
     assert verdicts[p.OPENING_DRIVE].trades == 0

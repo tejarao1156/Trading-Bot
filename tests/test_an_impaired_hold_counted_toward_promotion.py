@@ -27,6 +27,13 @@ from tbot.learning.reflection import Outcome, Reflection
 ET = dt.timezone(dt.timedelta(hours=-4))
 
 
+SINCE_BEFORE_EVERY_TRADE = {path: dt.date(2025, 12, 1) for path in p.ALL_PATHS}
+"""Round-3 (RB2): a path with no evidence cutoff is judged on NO evidence, so
+a test about some other filter names a cutoff that predates every trade it
+builds -- otherwise its "nothing changed" comparison would compare zero with
+zero and could never fail."""
+
+
 def _reflection(decision_id, *, at, net, impaired=False, provisional=False):
     outcome = Outcome(realised_pnl=net, friction=5.0, fees=1.0, holding_s=600.0)
     return Reflection(
@@ -51,7 +58,8 @@ def _healthy_book(n=32):
 
 def test_an_impaired_hold_counted_toward_promotion():
     refs, rtn, opened = _healthy_book()
-    baseline = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    baseline = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                           opened_of=opened,
                           paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
 
@@ -69,6 +77,7 @@ def test_an_impaired_hold_counted_toward_promotion():
 
     mixed = p.evaluate(
         refs + impaired_refs, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE,
         round_trip_net={**rtn, **extra_rtn}, opened_of={**opened, **extra_opened},
         paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
 
@@ -81,7 +90,8 @@ def test_a_provisional_mark_counted_toward_promotion():
     """The same guarantee for the OTHER half of `usable_for_learning`: a mark
     on a position still open is a price nobody was paid."""
     refs, rtn, opened = _healthy_book()
-    baseline = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    baseline = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                           opened_of=opened,
                           paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
 
@@ -97,6 +107,7 @@ def test_a_provisional_mark_counted_toward_promotion():
 
     mixed = p.evaluate(
         refs + provisional_refs, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE,
         round_trip_net={**rtn, **extra_rtn}, opened_of={**opened, **extra_opened},
         paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
 

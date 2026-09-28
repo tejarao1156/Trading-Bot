@@ -68,6 +68,7 @@ from tbot.compute import opening_drive as _opening_drive_mod
 from tbot.compute import signal_desk as _signal_desk_mod
 from tbot.compute.conviction import INSTRUMENT_READ_BY, EvidencePath, combine_paths
 from tbot.compute.signal_desk import LIVE_SIGNALS, SIGNAL_CONFIG_KEYS
+from tbot.compute.timeto import market_date
 from tbot.learning.calibration import (
     MIN_PATH_SAMPLE,
     _independent,
@@ -518,6 +519,23 @@ def _without_disallowed_venues(usable: list[Reflection], *,
             if _effective_venue(r, venue_of) not in disallowed_venues]
 
 
+def _as_market_date(value: Any) -> dt.date | None:
+    """``value`` as an Eastern market date, or ``None`` when it is not one.
+
+    A plain :class:`datetime.date` is taken as it is. An AWARE ``datetime``
+    is converted with :func:`tbot.compute.timeto.market_date` (Eastern, never
+    UTC). A naive ``datetime`` or anything else is unknown -- never guessed
+    into a zone, and never an exception out of a pass that must not raise.
+    """
+    if isinstance(value, dt.datetime):
+        if value.tzinfo is None:
+            return None
+        return market_date(value)
+    if isinstance(value, dt.date):
+        return value
+    return None
+
+
 def _trades_for_path(usable: list[Reflection], path: str, *,
                      round_trip_net: Mapping[str, float] | None,
                      venue_of: Mapping[str, str] | None,
@@ -537,16 +555,22 @@ def _trades_for_path(usable: list[Reflection], path: str, *,
     independent-window bound either (round-2 finding B2; see
     :func:`tbot.learning.promotion.evaluate`'s docstring).
 
-    ``evidence_since``, when given, is the earliest Eastern market date this
-    path's CURRENT fingerprint is in force (sec 3.4: "a promotion applies
-    only to what earned it... changing a path's parameters restarts its
-    evidence"). A trade opened before it was earned under an abandoned
-    configuration and must not count; a trade whose opening date is unknown
-    is EXCLUDED rather than admitted -- unknown is not the favourable value
-    (round-2 finding B1). A trade opened ON ``evidence_since`` itself already
-    ran under the current fingerprint (evidence is recorded at Eastern
-    market-date granularity, sec 3.5, never finer), so the boundary is
-    inclusive: ``opened >= evidence_since`` counts.
+    ``evidence_since`` is the first Eastern market date of this path's
+    CURRENT fingerprint's run (sec 3.4: "a promotion applies only to what
+    earned it... changing a path's parameters restarts its evidence"), or
+    ``None`` when that date is not known -- and an unknown cutoff is NO
+    evidence, never all of it (round-3, RB2): nothing is counted.
+
+    The boundary is EXCLUSIVE: only ``opened > evidence_since`` counts
+    (round-3, RN1). Evidence is dated to the Eastern market date, and the
+    cutoff date can hold trades from BOTH configurations -- a restart after a
+    change writes the new fingerprint's first row mid-session -- so a trade
+    opened on it, before or after the change, cannot prove which
+    configuration it ran under, and is excluded. A trade opened before the
+    cutoff was earned under an abandoned configuration. A trade whose
+    opening date is unknown (absent, naive, or not a date) is EXCLUDED
+    rather than admitted -- unknown is not the favourable value (round-2
+    finding B1).
 
     Both come from the ONE tiering `graded_for_path` already does (never
     reimplemented): a venue that was its own counterparty, a split-venue
@@ -555,6 +579,8 @@ def _trades_for_path(usable: list[Reflection], path: str, *,
     path's calibration record, so the two consumers of one lesson log can
     never silently disagree about what counts as this path's evidence.
     """
+    if evidence_since is None:
+        return [], 0, 0
     graded = graded_for_path(usable, path, venue_of=venue_of,
                              ledger_tier_of=ledger_tier_of)
     trades: list[_PathTrade] = []
@@ -569,11 +595,12 @@ def _trades_for_path(usable: list[Reflection], path: str, *,
             # its own `outcome.realised_pnl` claims -- that field is the
             # CONTRACT'S cumulative pool, not this round trip's own money.
             continue
-        opened = (opened_of or {}).get(r.decision_id)
-        if evidence_since is not None and (opened is None or opened < evidence_since):
+        opened = _as_market_date((opened_of or {}).get(r.decision_id))
+        if opened is None or opened <= evidence_since:
             # Excluded, never admitted: an undated trade cannot prove it was
-            # taken under the current fingerprint, and a dated one that
-            # predates it was taken under an abandoned one.
+            # taken under the current fingerprint, one that predates the run
+            # was taken under an abandoned one, and one ON the run's first
+            # date may have been (RN1).
             continue
         windowed.append(r)
         trades.append(_PathTrade(net, opened))
@@ -635,16 +662,29 @@ def evaluate(reflections: list[Reflection], *,
     set, so a caller that forgets to name it still gets the one exclusion
     sec 3.2 states as a standing rule, not an opt-in.
 
-    ``evidence_since`` is ``{path: date}``, the earliest Eastern market date
-    each path's CURRENT fingerprint has been in force -- sec 3.2's "point in
-    time": "opened after the path's fingerprint froze... changing a path's
-    parameters restarts its evidence." A path absent from the mapping (or the
-    mapping being ``None``, the default) is judged on all its evidence,
-    unrestricted -- the caller that has not wired a fingerprint history yet
-    (today, nobody has) gets today's behaviour rather than a crash. See
-    :func:`tbot.storage.promotion.fingerprint_first_seen` for where that date
-    is read back from, so it survives a restart rather than being re-derived
-    from "today".
+    ``evidence_since`` is ``{path: date}``, the first Eastern market date of
+    the CURRENT contiguous run of each path's running fingerprint -- sec
+    3.2's "point in time": "opened after the path's fingerprint froze...
+    changing a path's parameters restarts its evidence." Build it with
+    :func:`tbot.storage.promotion.evidence_cutoffs`, which applies every
+    fallback below from the stored history, so it survives a restart and is
+    never re-derived from "today". Only trades opened strictly AFTER a
+    path's date count (see :func:`_trades_for_path` for why the date itself
+    is excluded).
+
+    **Unknown is never unrestricted** (round-3, RB2). A path absent from the
+    mapping, and every path when the mapping is ``None`` (the default, and
+    what `evidence_cutoffs` returns when the history cannot be read), is
+    judged on NO evidence, with that reason named first in its failures. A
+    fingerprint with no recorded history is cut off at the evaluation's own
+    market date by `evidence_cutoffs`, so it too starts from nothing.
+
+    **The caller applies `LearningLoop.withhold_cross_venue`** to
+    ``reflections`` first, with the ledger artifacts, exactly as the loop
+    does before `calibration.grade_paths` (round-3, RN2). This function does
+    not: a lesson whose entry and exit filled at different venues must reach
+    it with its venue withheld, or `graded_for_path` tiers the split trip as
+    a round trip at the entry's venue.
 
     ``n_trials`` defaults to ``len(ALL_PATHS)`` (16 at the time this was
     written): sec 3.3, "the size of the search that is running, not the
@@ -669,12 +709,17 @@ def evaluate(reflections: list[Reflection], *,
         usable, venue_of=venue_of, disallowed_venues=disallowed_venues)
     verdicts: dict[str, PathReadiness] = {}
     for path in sorted(judged):
-        since = (evidence_since or {}).get(path)
+        since = _as_market_date((evidence_since or {}).get(path))
         trades, independent, lots = _trades_for_path(
             usable, path, round_trip_net=round_trip_net, venue_of=venue_of,
             ledger_tier_of=ledger_tier_of, opened_of=opened_of,
             evidence_since=since)
         extra_failures: list[str] = []
+        if since is None:
+            extra_failures.append(
+                "no evidence cutoff known for this path's current "
+                "fingerprint: judged on no evidence (unknown is never "
+                "unrestricted)")
         if independent < MIN_INDEPENDENT_WINDOWS:
             extra_failures.append(
                 f"{independent} independent holding window(s) against a "
@@ -690,6 +735,15 @@ def evaluate(reflections: list[Reflection], *,
 
 
 # ----------------------------------------------------------------- PromotionBook
+
+def _summary_of(verdict: Any) -> str:
+    """A verdict's one-line summary: a method on a live `Readiness`, recorded
+    text on a stored `PromotionRecord`."""
+    summary = getattr(verdict, "summary", None)
+    if callable(summary):
+        return str(summary())
+    return str(summary) if summary else "not ready"
+
 
 @dataclass(frozen=True, slots=True)
 class PromotionBook:
@@ -722,7 +776,7 @@ class PromotionBook:
         return cls(_promoted=None)
 
     @classmethod
-    def from_verdicts(cls, verdicts: Mapping[str, Readiness | PathReadiness], *,
+    def from_verdicts(cls, verdicts: Mapping[str, Any], *,
                       running_fingerprint_of: Mapping[str, str],
                       frozen_fingerprint_of: Mapping[str, str] | None = None,
                       demoted: frozenset[str] = frozenset(),
@@ -743,6 +797,11 @@ class PromotionBook:
           abstract;
         * the path is not in `demoted`.
 
+        ``verdicts`` values may be :func:`evaluate`'s own results or the
+        frozen records `storage.promotion.load_promotion_verdict` reads back
+        -- the round trip sec 3.5 requires on every restart. A record carries
+        its summary as recorded text rather than a method; both are read.
+
         Every refusal reason is recorded, even for a path that was never
         going to be evaluated at all, so `/api/promotion` (RM-I) has
         something to show for every path in `ALL_PATHS`, not only the ones
@@ -758,8 +817,8 @@ class PromotionBook:
             if verdict is None:
                 reasons[path] = "no verdict for today's market date"
                 continue
-            if not verdict.ready:
-                reasons[path] = verdict.summary()
+            if verdict.ready is not True:
+                reasons[path] = _summary_of(verdict)
                 continue
             running = running_fingerprint_of.get(path)
             frozen = (running if frozen_fingerprint_of is None

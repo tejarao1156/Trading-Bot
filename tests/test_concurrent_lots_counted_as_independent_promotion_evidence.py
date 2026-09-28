@@ -24,6 +24,13 @@ from tbot.learning.reflection import Outcome, Reflection
 ET = dt.timezone(dt.timedelta(hours=-4))
 
 
+SINCE_BEFORE_EVERY_TRADE = {path: dt.date(2025, 12, 1) for path in p.ALL_PATHS}
+"""Round-3 (RB2): a path with no evidence cutoff is judged on NO evidence, so
+a test about some other filter names a cutoff that predates every trade it
+builds -- otherwise its "nothing changed" comparison would compare zero with
+zero and could never fail."""
+
+
 def _concurrent_book(path: str, *, groups: int, lots_per_group: int):
     """``groups`` non-overlapping holding windows, each containing
     ``lots_per_group`` lots that all open and close together -- so the number
@@ -54,7 +61,8 @@ def test_concurrent_lots_counted_as_independent_promotion_evidence():
     refs, rtn, opened = _concurrent_book(
         p.OPENING_DRIVE, groups=8, lots_per_group=5)
 
-    verdicts = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                           opened_of=opened,
                           paths=frozenset({p.OPENING_DRIVE}))
     verdict = verdicts[p.OPENING_DRIVE]
@@ -71,7 +79,8 @@ def test_concurrent_lots_counted_as_independent_promotion_evidence():
 def test_thirty_true_independent_windows_are_not_penalised_by_this_floor():
     refs, rtn, opened = _concurrent_book(
         p.OPENING_DRIVE, groups=40, lots_per_group=1)
-    verdicts = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                           opened_of=opened,
                           paths=frozenset({p.OPENING_DRIVE}))
     verdict = verdicts[p.OPENING_DRIVE]

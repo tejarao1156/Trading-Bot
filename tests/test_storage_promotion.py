@@ -147,82 +147,133 @@ def test_record_promotion_verdict_commits_on_a_non_autocommit_connection(tmp_pat
 
 
 # --------------------------------------------------------------------------
-# fingerprint_first_seen (B1: a per-path evidence cutoff must survive a
-# restart, never be re-derived from "today").
+# evidence_cutoffs (B1, RB1, RB2: the per-path evidence cutoff is the start of
+# the CURRENT contiguous run of the running fingerprint, survives a restart,
+# and is never "unrestricted" when unknown).
 # --------------------------------------------------------------------------
 
-def test_fingerprint_first_seen_returns_the_earliest_recorded_date():
+def _at(day: dt.date, hour_utc: int = 13) -> dt.datetime:
+    return dt.datetime(day.year, day.month, day.day, hour_utc, 30, tzinfo=dt.UTC)
+
+
+def _rec(conn, day: dt.date, fingerprint: str, *, path: str = "opening_drive",
+         hour_utc: int = 13) -> None:
+    assert sp.record_promotion_verdict(
+        conn, market_date=day, path=path, fingerprint=fingerprint,
+        verdict=_verdict(), evaluated_at=_at(day, hour_utc))
+
+
+def _cutoff(conn, fingerprint: str, as_of: dt.date,
+            path: str = "opening_drive") -> dt.date | None:
+    cutoffs = sp.evidence_cutoffs(
+        conn, running_fingerprint_of={path: fingerprint}, market_date=as_of)
+    assert cutoffs is not None
+    return cutoffs.get(path)
+
+
+def test_evidence_cutoffs_is_the_first_date_of_an_unbroken_run():
     conn = sqlite3.connect(":memory:")
-    sp.record_promotion_verdict(
-        conn, market_date=dt.date(2026, 3, 1), path="opening_drive",
-        fingerprint="fp-b", verdict=_verdict(),
-        evaluated_at=dt.datetime(2026, 3, 1, 13, 30, tzinfo=dt.UTC))
-    sp.record_promotion_verdict(
-        conn, market_date=dt.date(2026, 3, 2), path="opening_drive",
-        fingerprint="fp-b", verdict=_verdict(),
-        evaluated_at=dt.datetime(2026, 3, 2, 13, 30, tzinfo=dt.UTC))
-
-    assert sp.fingerprint_first_seen(
-        conn, path="opening_drive", fingerprint="fp-b") == dt.date(2026, 3, 1)
+    _rec(conn, dt.date(2026, 3, 1), "fp-b")
+    _rec(conn, dt.date(2026, 3, 2), "fp-b")
+    assert _cutoff(conn, "fp-b", dt.date(2026, 3, 3)) == dt.date(2026, 3, 1)
 
 
-def test_fingerprint_first_seen_does_not_move_forward_on_a_restart():
-    """The property that actually matters: re-recording the SAME fingerprint
-    on a later date (what a restart that changes nothing does) must not move
-    the first-seen date forward -- it is read back from what was already
-    written, never re-derived from "today".
-    """
+def test_evidence_cutoffs_does_not_move_forward_on_a_restart():
+    """Re-recording the SAME fingerprint on a later date (what a restart that
+    changes nothing does) must not move the cutoff forward -- it is read back
+    from what was already written, never re-derived from "today"."""
     conn = sqlite3.connect(":memory:")
-    sp.record_promotion_verdict(
-        conn, market_date=dt.date(2026, 3, 1), path="opening_drive",
-        fingerprint="fp-b", verdict=_verdict(),
-        evaluated_at=dt.datetime(2026, 3, 1, 13, 30, tzinfo=dt.UTC))
-    before_restart = sp.fingerprint_first_seen(
-        conn, path="opening_drive", fingerprint="fp-b")
-
-    # A restart, days later, re-evaluates the SAME evidence to the SAME
-    # fingerprint and records a new day's row for it (idempotent per date).
-    sp.record_promotion_verdict(
-        conn, market_date=dt.date(2026, 3, 10), path="opening_drive",
-        fingerprint="fp-b", verdict=_verdict(),
-        evaluated_at=dt.datetime(2026, 3, 10, 13, 30, tzinfo=dt.UTC))
-    after_restart = sp.fingerprint_first_seen(
-        conn, path="opening_drive", fingerprint="fp-b")
-
+    _rec(conn, dt.date(2026, 3, 1), "fp-b")
+    before_restart = _cutoff(conn, "fp-b", dt.date(2026, 3, 10))
+    _rec(conn, dt.date(2026, 3, 10), "fp-b")
+    after_restart = _cutoff(conn, "fp-b", dt.date(2026, 3, 11))
     assert after_restart == before_restart == dt.date(2026, 3, 1)
 
 
-def test_fingerprint_first_seen_is_per_path_and_per_fingerprint():
+def test_evidence_cutoffs_restarts_on_a_revert_rather_than_reusing_an_old_run():
+    """RB1 at the storage level: A, then B, then A again. A's current run
+    begins on the revert, not on A's first appearance ever."""
     conn = sqlite3.connect(":memory:")
-    sp.record_promotion_verdict(
-        conn, market_date=dt.date(2026, 3, 1), path="opening_drive",
-        fingerprint="fp-a", verdict=_verdict(),
-        evaluated_at=dt.datetime(2026, 3, 1, 13, 30, tzinfo=dt.UTC))
-    sp.record_promotion_verdict(
-        conn, market_date=dt.date(2026, 3, 5), path="opening_drive",
-        fingerprint="fp-b", verdict=_verdict(),
-        evaluated_at=dt.datetime(2026, 3, 5, 13, 30, tzinfo=dt.UTC))
-    sp.record_promotion_verdict(
-        conn, market_date=dt.date(2026, 2, 1), path="momentum",
-        fingerprint="fp-a", verdict=_verdict(),
-        evaluated_at=dt.datetime(2026, 2, 1, 13, 30, tzinfo=dt.UTC))
-
-    assert sp.fingerprint_first_seen(
-        conn, path="opening_drive", fingerprint="fp-a") == dt.date(2026, 3, 1)
-    assert sp.fingerprint_first_seen(
-        conn, path="opening_drive", fingerprint="fp-b") == dt.date(2026, 3, 5)
-    assert sp.fingerprint_first_seen(
-        conn, path="momentum", fingerprint="fp-a") == dt.date(2026, 2, 1)
+    _rec(conn, dt.date(2026, 1, 1), "fp-a")
+    _rec(conn, dt.date(2026, 1, 10), "fp-b")
+    _rec(conn, dt.date(2026, 3, 1), "fp-a")
+    assert _cutoff(conn, "fp-a", dt.date(2026, 3, 2)) == dt.date(2026, 3, 1)
+    # ...and before the revert row exists, A has no current run at all.
+    conn2 = sqlite3.connect(":memory:")
+    _rec(conn2, dt.date(2026, 1, 1), "fp-a")
+    _rec(conn2, dt.date(2026, 1, 10), "fp-b")
+    assert _cutoff(conn2, "fp-a", dt.date(2026, 3, 1)) == dt.date(2026, 3, 1)
 
 
-def test_fingerprint_first_seen_returns_none_for_an_unseen_fingerprint():
+def test_a_run_that_began_mid_session_starts_on_that_date():
+    """A restart after a config change writes the new fingerprint's first row
+    later on a date the old one was already recorded. Recording order breaks
+    the tie inside the date, so the new run starts ON that date, not the next
+    one."""
     conn = sqlite3.connect(":memory:")
-    assert sp.fingerprint_first_seen(
-        conn, path="opening_drive", fingerprint="never-recorded") is None
+    _rec(conn, dt.date(2026, 3, 2), "fp-a", hour_utc=13)
+    _rec(conn, dt.date(2026, 3, 2), "fp-b", hour_utc=16)
+    assert _cutoff(conn, "fp-b", dt.date(2026, 3, 5)) == dt.date(2026, 3, 2)
+    # ...and a switch BACK to A mid-session is a new run of A on that date.
+    _rec(conn, dt.date(2026, 3, 5), "fp-a", hour_utc=13)
+    assert _cutoff(conn, "fp-b", dt.date(2026, 3, 6)) == dt.date(2026, 3, 6)
 
 
-def test_fingerprint_first_seen_against_a_broken_connection_is_none_not_raised():
+def test_evidence_cutoffs_is_per_path():
+    conn = sqlite3.connect(":memory:")
+    _rec(conn, dt.date(2026, 3, 1), "fp-a")
+    _rec(conn, dt.date(2026, 2, 1), "fp-a", path="momentum")
+    _rec(conn, dt.date(2026, 3, 5), "fp-b", path="momentum")
+    cutoffs = sp.evidence_cutoffs(
+        conn, running_fingerprint_of={"opening_drive": "fp-a",
+                                      "momentum": "fp-a"},
+        market_date=dt.date(2026, 3, 10))
+    assert cutoffs == {"opening_drive": dt.date(2026, 3, 1),
+                       "momentum": dt.date(2026, 3, 10)}
+
+
+def test_an_unrecorded_fingerprint_is_cut_off_at_the_evaluation_date():
+    """RB2: no history for the running fingerprint -- always the case on the
+    first evaluation after a change -- is the evaluation's own market date,
+    never "no cutoff"."""
+    conn = sqlite3.connect(":memory:")
+    assert _cutoff(conn, "never-recorded", MARKET_DATE) == MARKET_DATE
+
+
+def test_evidence_cutoffs_reads_only_the_history_up_to_the_evaluation_date():
+    """Point in time: a pass evaluated as of Feb 1 cannot see that the
+    configuration later changed on Mar 1."""
+    conn = sqlite3.connect(":memory:")
+    _rec(conn, dt.date(2026, 1, 1), "fp-a")
+    _rec(conn, dt.date(2026, 3, 1), "fp-b")
+    assert _cutoff(conn, "fp-a", dt.date(2026, 2, 1)) == dt.date(2026, 1, 1)
+
+
+def test_evidence_cutoffs_against_a_broken_connection_is_none_not_raised():
+    """RB2: unreadable history is reported as unreadable (``None``: promote
+    nothing), never as "never seen", which would be a cutoff."""
     conn = sqlite3.connect(":memory:")
     conn.close()
-    assert sp.fingerprint_first_seen(
-        conn, path="opening_drive", fingerprint="fp-1") is None
+    assert sp.evidence_cutoffs(
+        conn, running_fingerprint_of={"opening_drive": "fp-1"},
+        market_date=MARKET_DATE) is None
+
+
+def test_evidence_cutoffs_refuses_a_timestamp_for_a_market_date():
+    """A datetime is not a market date: which Eastern date it names depends
+    on a zone the caller did not state. Refused, never guessed."""
+    conn = sqlite3.connect(":memory:")
+    assert sp.evidence_cutoffs(
+        conn, running_fingerprint_of={"opening_drive": "fp-1"},
+        market_date=dt.datetime(2026, 3, 1, 23, 0, tzinfo=dt.UTC)) is None
+
+
+def test_a_path_with_no_running_fingerprint_gets_no_cutoff():
+    """A path whose running fingerprint is unknown has no run to start, so it
+    is left out -- and `evaluate` judges a path left out on no evidence."""
+    conn = sqlite3.connect(":memory:")
+    _rec(conn, dt.date(2026, 3, 1), "fp-a")
+    cutoffs = sp.evidence_cutoffs(
+        conn, running_fingerprint_of={"opening_drive": ""},
+        market_date=dt.date(2026, 3, 2))
+    assert cutoffs == {}

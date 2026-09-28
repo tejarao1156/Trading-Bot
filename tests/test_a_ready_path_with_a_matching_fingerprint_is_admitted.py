@@ -25,6 +25,13 @@ from tbot.learning.reflection import Outcome, Reflection
 ET = dt.timezone(dt.timedelta(hours=-4))
 
 
+SINCE_BEFORE_EVERY_TRADE = {path: dt.date(2025, 12, 1) for path in p.ALL_PATHS}
+"""Round-3 (RB2): a path with no evidence cutoff is judged on NO evidence, so
+a test about some other filter names a cutoff that predates every trade it
+builds -- otherwise its "nothing changed" comparison would compare zero with
+zero and could never fail."""
+
+
 def _in_sample_book(path: str, n: int = 40):
     """40 independent, priced, ledgered round trips, one a day, 65% winners at
     a payoff that clears breakeven with room."""
@@ -48,7 +55,8 @@ def _in_sample_book(path: str, n: int = 40):
 def test_a_ready_path_with_a_matching_fingerprint_is_admitted():
     refs, rtn, opened = _in_sample_book(p.OPENING_DRIVE)
 
-    verdicts = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                           opened_of=opened,
                           paths=frozenset({p.OPENING_DRIVE}))
     verdict = verdicts[p.OPENING_DRIVE]

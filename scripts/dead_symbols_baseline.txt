@@ -218,7 +218,7 @@ tbot.storage.option_book:book_files
 tbot.storage.option_book:column_coverage
 tbot.storage.promotion:PromotionRecord  # RM-B (DESIGN-real-money-switch.md section 6.2): promotion.py's storage row, built ahead of RM-H, which persists a verdict per (market_date, path, fingerprint) at boot and on the first cycle of each Eastern market date
 tbot.storage.promotion:ensure_schema  # RM-B, as above -- called once by RM-H before the first read/write of promotion_verdict
-tbot.storage.promotion:fingerprint_first_seen  # RM-B round 2 (B1, DESIGN-real-money-switch.md sec 3.2/3.4): the earliest recorded market date for a (path, fingerprint) pair, so a per-path evidence cutoff survives a restart instead of being re-derived from "today"; RM-H reads it to build evaluate's evidence_since mapping
+tbot.storage.promotion:evidence_cutoffs  # RM-B round 3 (RB1/RB2, DESIGN-real-money-switch.md sec 3.2/3.5): per path, the first market date of the running fingerprint's CURRENT contiguous run, the evaluation date for an unrecorded fingerprint, None when the history is unreadable; RM-H passes it straight to evaluate(evidence_since=...)
 tbot.storage.promotion:load_promotion_verdict  # RM-B, as above -- called by RM-H to read the frozen verdict for today's market date (design section 3.5)
 tbot.storage.promotion:record_promotion_verdict  # RM-B, as above -- called by RM-H's idempotent upsert, which freezes the first verdict recorded per (market_date, path) by insertion order
 tbot.storage.roundtrips:load_round_trips  # REST3-3 (e48321a) moved every dashboard caller to the stricter read_round_trips; research/option_book_replay.py:799 still calls this but not from tbot.app's entry point

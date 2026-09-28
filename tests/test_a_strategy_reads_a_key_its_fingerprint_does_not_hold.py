@@ -130,9 +130,13 @@ def test_the_ast_scanner_ignores_an_fstring_built_key():
     import ast
     import textwrap
 
+    # Both read shapes the scanner handles: `.get(...)` and `config[...]`
+    # (round 3: the subscript branch had no f-string case, so a scanner that
+    # accepted `config[f"..."]` survived mutation).
     src = textwrap.dedent('''
         def f(config, name):
-            return config.get(f"signal_desk_{name}_enabled")
+            return (config.get(f"signal_desk_{name}_enabled"),
+                    config[f"signal_desk_{name}_threshold"])
     ''')
     tree = ast.parse(src)
     keys = p._keys_from_nodes(ast.walk(tree), ("config",))

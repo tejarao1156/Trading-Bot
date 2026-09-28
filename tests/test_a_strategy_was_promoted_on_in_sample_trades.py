@@ -90,17 +90,18 @@ def test_a_strategy_was_promoted_on_in_sample_trades():
 def test_a_config_change_did_not_retroactively_admit_old_evidence():
     """The other half of the same guarantee, stated as a before/after so the
     cutoff's own effect (not just the end verdict) is pinned: the SAME book
-    is READY with no cutoff and NOT READY once `evidence_since` names a date
-    after every trade in it.
+    is READY under a cutoff that predates every trade in it, and NOT READY
+    once `evidence_since` names a date after every trade in it.
     """
     refs, rtn, opened = _book_before(
         p.OPENING_DRIVE, 40, before=dt.date(2026, 3, 1))
 
-    unrestricted = p.evaluate(
+    before_every_trade = p.evaluate(
         refs, starting_capital=1000.0, round_trip_net=rtn, opened_of=opened,
+        evidence_since={p.OPENING_DRIVE: dt.date(2025, 12, 1)},
         paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
-    assert unrestricted.trades == 40
-    assert unrestricted.ready, unrestricted.summary()
+    assert before_every_trade.trades == 40
+    assert before_every_trade.ready, before_every_trade.summary()
 
     restricted = p.evaluate(
         refs, starting_capital=1000.0, round_trip_net=rtn, opened_of=opened,
@@ -113,13 +114,20 @@ def test_a_config_change_did_not_retroactively_admit_old_evidence():
 def test_an_undated_trade_is_excluded_from_point_in_time_evidence_not_admitted():
     """"Unknown is not the favourable value" (round-2 note): a trade with no
     recorded opening date cannot prove it was taken under the current
-    fingerprint, so once a cutoff applies it is EXCLUDED, never counted in
-    the favourable direction.
+    fingerprint, so it is EXCLUDED, never counted in the favourable
+    direction -- here under a cutoff that a dated trade on the same day
+    would clear.
     """
-    since = dt.date(2026, 3, 1)
+    since = dt.date(2026, 1, 1)
     at = dt.datetime(2026, 2, 1, 10, 0, tzinfo=ET)
     did = f"{p.OPENING_DRIVE}-undated"
     refs = [_reflection(did, at=at, net=30.0)]
+    dated = p.evaluate(
+        refs, starting_capital=1000.0, round_trip_net={did: 30.0},
+        opened_of={did: at.date()},
+        evidence_since={p.OPENING_DRIVE: since},
+        paths=frozenset({p.OPENING_DRIVE}))
+    assert dated[p.OPENING_DRIVE].trades == 1
     verdicts = p.evaluate(
         refs, starting_capital=1000.0, round_trip_net={did: 30.0},
         opened_of={},  # no entry at all for `did`: the open date is unknown
@@ -128,14 +136,13 @@ def test_an_undated_trade_is_excluded_from_point_in_time_evidence_not_admitted()
     assert verdicts[p.OPENING_DRIVE].trades == 0
 
 
-def test_a_trade_opened_the_same_day_the_fingerprint_changed_counts_as_evidence():
-    """The design's stated boundary, decided here because the design leaves it
-    implicit: evidence is Eastern-market-date granular (`opened_of` is a
-    date, sec 3.2; a verdict freezes per market date, sec 3.5), never finer,
-    so a trade opened ON the date a fingerprint came into force already ran
-    under that fingerprint for every purpose this table can see -- the
-    cutoff is inclusive, not the exclusive "the same minute" a sub-day clock
-    might otherwise suggest.
+def test_a_trade_opened_on_the_date_the_fingerprint_changed_is_excluded():
+    """Round-3 (RN1) reversed round 2's inclusive boundary. Evidence is dated
+    to the Eastern market date, so the change date holds trades from both
+    configurations and nothing recorded can tell them apart; the boundary is
+    therefore exclusive. The storage-driven cases, including the counter-case
+    of a trade opened after the change on that date, are in
+    `test_a_same_day_old_configuration_trade_counted_for_the_new_one.py`.
     """
     since = dt.date(2026, 3, 1)
     at = dt.datetime(since.year, since.month, since.day, 10, 0, tzinfo=ET)
@@ -145,18 +152,53 @@ def test_a_trade_opened_the_same_day_the_fingerprint_changed_counts_as_evidence(
         refs, starting_capital=1000.0, round_trip_net={did: 30.0},
         opened_of={did: since}, evidence_since={p.OPENING_DRIVE: since},
         paths=frozenset({p.OPENING_DRIVE}))
-    assert verdicts[p.OPENING_DRIVE].trades == 1
+    assert verdicts[p.OPENING_DRIVE].trades == 0
 
 
-def test_a_path_with_no_evidence_since_entry_is_judged_unrestricted():
-    """A path `evidence_since` says nothing about is judged on all its
-    evidence -- the caller has not wired a fingerprint history for it yet,
-    which must read as "no cutoff", not as "exclude everything".
+def test_a_path_absent_from_evidence_since_is_judged_on_no_evidence():
+    """Round-3 (RB2) replaces round 2's
+    `test_a_path_with_no_evidence_since_entry_is_judged_unrestricted`, which
+    pinned the fail-open reading. A path the cutoff input says nothing about
+    has no known start for its current configuration, so it is judged on no
+    evidence -- never on all of it -- and says why.
     """
     refs, rtn, opened = _book_before(
         p.OPENING_DRIVE, 40, before=dt.date(2026, 3, 1))
     verdicts = p.evaluate(
         refs, starting_capital=1000.0, round_trip_net=rtn, opened_of=opened,
-        evidence_since={"news": dt.date(2026, 9, 1)},  # a DIFFERENT path
+        evidence_since={"news": dt.date(2025, 12, 1)},  # a DIFFERENT path
         paths=frozenset({p.OPENING_DRIVE}))
-    assert verdicts[p.OPENING_DRIVE].trades == 40
+    verdict = verdicts[p.OPENING_DRIVE]
+    assert verdict.trades == 0
+    assert not verdict.ready
+    assert verdict.failures[0].startswith("no evidence cutoff")
+
+
+def test_an_opened_timestamp_is_read_as_its_eastern_market_date():
+    """An aware timestamp in `opened_of` is dated in Eastern, never UTC:
+    01:30 UTC on Mar 2 is 21:30 ET on Mar 1 -- the cutoff date itself, so it
+    is excluded. Read as a UTC date it would be Mar 2 and counted."""
+    since = dt.date(2026, 3, 1)
+    at = dt.datetime(2026, 3, 2, 1, 30, tzinfo=dt.UTC)
+    did = f"{p.OPENING_DRIVE}-evening"
+    refs = [_reflection(did, at=at, net=30.0)]
+    verdicts = p.evaluate(
+        refs, starting_capital=1000.0, round_trip_net={did: 30.0},
+        opened_of={did: at}, evidence_since={p.OPENING_DRIVE: since},
+        paths=frozenset({p.OPENING_DRIVE}))
+    assert verdicts[p.OPENING_DRIVE].trades == 0
+
+
+def test_a_naive_opened_timestamp_is_excluded_not_guessed():
+    """A naive timestamp names no market date until a zone is guessed, and a
+    guess is how sessions end up a day wrong: excluded, and never raised
+    out of the pass."""
+    since = dt.date(2026, 1, 1)
+    naive = dt.datetime(2026, 2, 1, 10, 0)
+    did = f"{p.OPENING_DRIVE}-naive"
+    refs = [_reflection(did, at=naive.replace(tzinfo=ET), net=30.0)]
+    verdicts = p.evaluate(
+        refs, starting_capital=1000.0, round_trip_net={did: 30.0},
+        opened_of={did: naive}, evidence_since={p.OPENING_DRIVE: since},
+        paths=frozenset({p.OPENING_DRIVE}))
+    assert verdicts[p.OPENING_DRIVE].trades == 0

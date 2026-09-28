@@ -35,6 +35,14 @@ call :func:`record_promotion_verdict` on a boot and on the first cycle of a
 new Eastern market date, and give the real desk's money gate
 :func:`load_promotion_verdict`'s result to compare its own running
 fingerprint against.
+
+The same rows are the fingerprint history :func:`evidence_cutoffs` reads to
+tell :func:`tbot.learning.promotion.evaluate` where each path's evidence
+starts. The pass is: :func:`evidence_cutoffs`, then ``evaluate``, then
+:func:`record_promotion_verdict`, then :func:`load_promotion_verdict`, then
+``PromotionBook.from_verdicts``. The cutoff is read BEFORE today's row is
+written, which is why an unrecorded fingerprint has to mean "cut off today"
+and never "no cutoff" (round-3, RB2).
 """
 
 from __future__ import annotations
@@ -43,6 +51,7 @@ import datetime as dt
 import json
 import logging
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from tbot.research.readiness import Readiness
@@ -53,7 +62,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "PromotionRecord",
     "ensure_schema",
-    "fingerprint_first_seen",
+    "evidence_cutoffs",
     "load_promotion_verdict",
     "record_promotion_verdict",
 ]
@@ -185,41 +194,87 @@ def record_promotion_verdict(conn: sqlite3.Connection, *,
         return False
 
 
-def fingerprint_first_seen(conn: sqlite3.Connection, *, path: str,
-                           fingerprint: str) -> dt.date | None:
-    """The earliest Eastern market date ``(path, fingerprint)`` was ever
-    recorded under, or ``None`` if it never was.
+def evidence_cutoffs(conn: sqlite3.Connection, *,
+                     running_fingerprint_of: Mapping[str, str],
+                     market_date: dt.date) -> dict[str, dt.date] | None:
+    """Per path, the date its evidence is cut off at, for
+    :func:`tbot.learning.promotion.evaluate`'s ``evidence_since``. Never
+    raises. ``None`` when the history cannot be read.
 
-    This is what lets a per-path point-in-time evidence cutoff (sec 3.2,
-    "opened after the path's fingerprint froze") survive a restart: it is
-    read back from rows this table already holds, never re-derived from
-    "today" -- a restart on an unchanged fingerprint must not silently move
-    the cutoff forward and start excluding evidence that already qualified,
-    which re-deriving "first seen" as "now" would do every time the process
-    restarted.
+    Sec 3.2: only round trips "opened after the path's fingerprint froze"
+    count, and "changing a path's parameters restarts its evidence". The
+    cutoff for a path is the first market date of the **current contiguous
+    run** of its running fingerprint in this table: rows for the path, up to
+    and including ``market_date``, in recording order (``market_date``, then
+    ``id``), and the unbroken tail of rows carrying that fingerprint.
 
-    ``MIN(market_date)`` over every row recorded for this exact fingerprint
-    is well-defined regardless of how many times the SAME evidence was
-    re-evaluated and re-written (idempotent on the full triple, see the
-    module docstring) -- every one of those rows carries the identical
-    ``fingerprint`` value, so the earliest ``market_date`` among them is,
-    exactly, the day this fingerprint first came into force.
+    * **Not the first day the fingerprint was ever seen** (round-3, RB1). A
+      configuration changed from A to B and later reverted to A starts a NEW
+      run on the revert: evidence earned under B never counts toward A.
+      `test_a_reverted_configuration_inherited_the_evidence_in_between`.
+    * **An unrecorded fingerprint is cut off at ``market_date`` itself**
+      (RB2). The row is written only after ``evaluate`` runs, so the first
+      evaluation after any change has no history for the new fingerprint;
+      "no history" is never "no cutoff".
+      `test_a_strategy_was_promoted_on_the_first_day_of_a_new_configuration`.
+    * **A running fingerprint whose latest row is some OTHER fingerprint**
+      (a revert, before its first row is written) likewise has no current
+      run, and is cut off at ``market_date``.
+    * **A path absent from ``running_fingerprint_of``, or mapped to an empty
+      value, is left out** of the result, and ``evaluate`` judges a path left
+      out on no evidence.
+    * **An unreadable history returns ``None``**, and ``evaluate`` given
+      ``None`` judges every path on no evidence -- design sec 3.5: "Missing
+      or unreadable evidence promotes nothing that day." It is deliberately
+      NOT the same answer as "never recorded": that would be a cutoff, and
+      would read an unreadable store as a clean one.
+    * **Point in time.** Rows after ``market_date`` are not read, so a pass
+      replayed as of an earlier date cannot see a later change.
+
+    The cutoff survives a restart because it is read back from rows this
+    table already holds; an unchanged fingerprint re-recorded on later dates
+    extends its run, it never moves the run's start forward.
+
+    The comparison ``evaluate`` applies is EXCLUSIVE (a trade opened ON the
+    cutoff date does not count): a run's first date can hold trades from the
+    previous configuration too -- a restart after a change writes the new
+    fingerprint's first row mid-session, which sec 3.5 allows "at boot" --
+    and nothing dated to the day can tell them apart (round-3, RN1).
+
+    ``market_date`` must be a plain :class:`datetime.date` (the Eastern
+    market date, `compute.timeto.market_date`); a ``datetime`` names a
+    different date depending on its zone, so it is refused (``None``) rather
+    than guessed.
     """
+    if isinstance(market_date, dt.datetime) or not isinstance(market_date, dt.date):
+        log.warning("evidence cutoffs not computed: market_date must be a "
+                    "date, got %r", market_date)
+        return None
+    as_of = market_date.isoformat()
+    out: dict[str, dt.date] = {}
     try:
         with write_lock():
             ensure_schema(conn)
-            row = conn.execute(
-                """SELECT MIN(market_date) FROM promotion_verdict
-                    WHERE path = ? AND fingerprint = ?""",
-                (path, fingerprint),
-            ).fetchone()
-    except sqlite3.Error as exc:
-        log.warning("fingerprint first-seen date for %s/%s not readable: %s",
-                    path, fingerprint, exc)
+            for path, fingerprint in running_fingerprint_of.items():
+                if not fingerprint:
+                    continue
+                rows = conn.execute(
+                    """SELECT market_date, fingerprint FROM promotion_verdict
+                        WHERE path = ? AND market_date <= ?
+                        ORDER BY market_date ASC, id ASC""",
+                    (path, as_of),
+                ).fetchall()
+                run_start: str | None = None
+                for row_date, row_fingerprint in reversed(rows):
+                    if row_fingerprint != fingerprint:
+                        break
+                    run_start = row_date
+                out[path] = (market_date if run_start is None
+                             else dt.date.fromisoformat(run_start))
+    except (sqlite3.Error, ValueError) as exc:
+        log.warning("evidence cutoffs not readable, promoting nothing: %s", exc)
         return None
-    if row is None or row[0] is None:
-        return None
-    return dt.date.fromisoformat(row[0])
+    return out
 
 
 def load_promotion_verdict(conn: sqlite3.Connection, *, market_date: dt.date,

@@ -19,6 +19,13 @@ from tbot.learning.reflection import Outcome, Reflection
 ET = dt.timezone(dt.timedelta(hours=-4))
 
 
+SINCE_BEFORE_EVERY_TRADE = {path: dt.date(2025, 12, 1) for path in p.ALL_PATHS}
+"""Round-3 (RB2): a path with no evidence cutoff is judged on NO evidence, so
+a test about some other filter names a cutoff that predates every trade it
+builds -- otherwise its "nothing changed" comparison would compare zero with
+zero and could never fail."""
+
+
 def _reflection(decision_id: str, *, at: dt.datetime, net: float,
                carried_by: str = "opening_drive", venue: str | None = "webull",
                impaired: bool = False, provisional: bool = False,
@@ -150,20 +157,23 @@ def test_evaluate_on_an_empty_book_is_not_ready_for_every_path():
 
 def test_evaluate_scopes_to_the_requested_paths_only():
     verdicts = p.evaluate([], starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE,
                           paths=frozenset({p.OPENING_DRIVE}))
     assert set(verdicts) == {p.OPENING_DRIVE}
 
 
 def test_evaluate_defaults_n_trials_to_the_full_search_width():
     refs, rtn, opened = _book(p.OPENING_DRIVE, 35)
-    verdicts = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                           opened_of=opened, paths=frozenset({p.OPENING_DRIVE}))
     assert verdicts[p.OPENING_DRIVE].n_trials == len(p.ALL_PATHS)
 
 
 def test_evaluate_honours_an_explicit_n_trials():
     refs, rtn, opened = _book(p.OPENING_DRIVE, 35)
-    verdicts = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                           opened_of=opened, paths=frozenset({p.OPENING_DRIVE}),
                           n_trials=1)
     assert verdicts[p.OPENING_DRIVE].n_trials == 1
@@ -173,7 +183,9 @@ def test_evaluate_excludes_an_unledgered_lesson_rather_than_trusting_its_own_pnl
     at = dt.datetime(2026, 1, 5, 10, 0, tzinfo=ET)
     refs = [_reflection("no-ledger-row", at=at, net=9999.0,
                         carried_by=p.OPENING_DRIVE)]
-    verdicts = p.evaluate(refs, starting_capital=1000.0, round_trip_net={},
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net={},
+                          opened_of={"no-ledger-row": at.date()},
                           paths=frozenset({p.OPENING_DRIVE}))
     assert verdicts[p.OPENING_DRIVE].trades == 0
 
@@ -191,7 +203,8 @@ def test_open_book_admits_every_path_and_nothing_else():
 
 def test_from_verdicts_admits_only_a_ready_matching_fingerprint():
     refs, rtn, opened = _book(p.OPENING_DRIVE, 35)
-    verdicts = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                           opened_of=opened,
                           paths=frozenset({p.OPENING_DRIVE}))
     assert verdicts[p.OPENING_DRIVE].ready
@@ -207,7 +220,8 @@ def test_from_verdicts_admits_only_a_ready_matching_fingerprint():
 
 def test_from_verdicts_refuses_a_fingerprint_mismatch():
     refs, rtn, opened = _book(p.OPENING_DRIVE, 35)
-    verdicts = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                           opened_of=opened,
                           paths=frozenset({p.OPENING_DRIVE}))
     book = p.PromotionBook.from_verdicts(
@@ -226,7 +240,8 @@ def test_evaluate_returns_the_independent_window_count_whether_or_not_ready():
     ready or not.
     """
     refs, rtn, opened = _book(p.OPENING_DRIVE, 35)
-    verdict = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    verdict = p.evaluate(refs, starting_capital=1000.0,
+                         evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                          opened_of=opened,
                          paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
     assert verdict.ready, verdict.summary()
@@ -235,6 +250,7 @@ def test_evaluate_returns_the_independent_window_count_whether_or_not_ready():
 
 def test_path_readiness_delegates_unknown_attributes_to_the_wrapped_readiness():
     verdicts = p.evaluate([], starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE,
                           paths=frozenset({p.OPENING_DRIVE}))
     verdict = verdicts[p.OPENING_DRIVE]
     assert verdict.independent_windows == 0
@@ -253,7 +269,9 @@ def test_a_real_venue_is_excluded_by_default_without_being_named():
     at = dt.datetime(2026, 1, 5, 10, 0, tzinfo=ET)
     refs = [_reflection("live-1", at=at, net=500.0, venue="webull-live")]
     verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE,
                           round_trip_net={"live-1": 500.0},
+                          opened_of={"live-1": at.date()},
                           paths=frozenset({p.OPENING_DRIVE}))
     assert verdicts[p.OPENING_DRIVE].trades == 0
 
@@ -265,7 +283,9 @@ def test_disallowed_venues_entries_are_normalised_on_both_sides():
     at = dt.datetime(2026, 1, 5, 10, 0, tzinfo=ET)
     refs = [_reflection("live-1", at=at, net=500.0, venue="webull-live")]
     verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE,
                           round_trip_net={"live-1": 500.0},
+                          opened_of={"live-1": at.date()},
                           disallowed_venues=frozenset({"  WEBULL-LIVE  "}),
                           paths=frozenset({p.OPENING_DRIVE}))
     assert verdicts[p.OPENING_DRIVE].trades == 0
@@ -273,7 +293,8 @@ def test_disallowed_venues_entries_are_normalised_on_both_sides():
 
 def test_from_verdicts_demotes_regardless_of_readiness():
     refs, rtn, opened = _book(p.OPENING_DRIVE, 35)
-    verdicts = p.evaluate(refs, starting_capital=1000.0, round_trip_net=rtn,
+    verdicts = p.evaluate(refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
                           opened_of=opened,
                           paths=frozenset({p.OPENING_DRIVE}))
     fps = {p.OPENING_DRIVE: "fp-1"}
@@ -282,3 +303,11 @@ def test_from_verdicts_demotes_regardless_of_readiness():
         demoted=frozenset({p.OPENING_DRIVE}))
     assert not book.admits(p.OPENING_DRIVE)
     assert "demoted" in book.reason(p.OPENING_DRIVE)
+
+
+def test_evaluate_states_that_the_caller_withholds_cross_venue_lessons():
+    """Round-3 (RN2, the round-2 note's N3): `evaluate` does not itself apply
+    `LearningLoop.withhold_cross_venue`, so its contract must say the caller
+    does -- RM-H wires it from this docstring, and a caller that skipped it
+    would grade a split-venue trip as a real one."""
+    assert "LearningLoop.withhold_cross_venue" in (p.evaluate.__doc__ or "")

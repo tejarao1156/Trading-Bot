@@ -28,6 +28,13 @@ from tbot.learning.reflection import Outcome, Reflection
 ET = dt.timezone(dt.timedelta(hours=-4))
 
 
+SINCE_BEFORE_EVERY_TRADE = {path: dt.date(2025, 12, 1) for path in p.ALL_PATHS}
+"""Round-3 (RB2): a path with no evidence cutoff is judged on NO evidence, so
+a test about some other filter names a cutoff that predates every trade it
+builds -- otherwise its "nothing changed" comparison would compare zero with
+zero and could never fail."""
+
+
 def _concurrent_book(path: str, *, groups: int, lots_per_group: int):
     """``groups`` non-overlapping holding windows, each containing
     ``lots_per_group`` lots that all open and close together -- so the
@@ -76,7 +83,8 @@ def test_unpriced_lessons_counted_as_independent_promotion_evidence():
         p.OPENING_DRIVE, groups=20, lots_per_group=2)
 
     baseline = p.evaluate(
-        refs, starting_capital=1000.0, round_trip_net=rtn, opened_of=opened,
+        refs, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn, opened_of=opened,
         paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
     assert baseline.trades == 40
     assert not baseline.ready
@@ -92,7 +100,8 @@ def test_unpriced_lessons_counted_as_independent_promotion_evidence():
     ]
 
     mixed = p.evaluate(
-        refs + unpriced, starting_capital=1000.0, round_trip_net=rtn,
+        refs + unpriced, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
         opened_of=opened, paths=frozenset({p.OPENING_DRIVE}),
     )[p.OPENING_DRIVE]
 
@@ -117,7 +126,8 @@ def test_an_unledgered_lesson_with_a_known_price_still_adds_no_window():
     refs, rtn, opened = _concurrent_book(
         p.OPENING_DRIVE, groups=20, lots_per_group=2)
     baseline = p.evaluate(
-        refs, starting_capital=1000.0, round_trip_net=rtn, opened_of=opened,
+        refs, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn, opened_of=opened,
         paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
 
     priced_unledgered = []
@@ -136,9 +146,53 @@ def test_an_unledgered_lesson_with_a_known_price_still_adds_no_window():
 
     mixed = p.evaluate(
         refs + priced_unledgered, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE,
         round_trip_net=rtn, opened_of=opened,
         paths=frozenset({p.OPENING_DRIVE}),
     )[p.OPENING_DRIVE]
 
     assert mixed.trades == baseline.trades
     assert "20 independent holding window(s)" in mixed.failures[0]
+
+
+def test_a_lesson_with_unknown_friction_counted_as_promotion_evidence():
+    """Round-3 (RN3): the unknown-friction half of B2, on its own. Every
+    lesson here HAS a ledger round trip, a dated entry and a winning net, so
+    only `costs_known` stands between it and the verdict. The probe-C
+    fixture above has no ledger row either, so it is caught by the ledger
+    half alone and could not see this filter removed.
+    """
+    refs, rtn, opened = _concurrent_book(
+        p.OPENING_DRIVE, groups=20, lots_per_group=2)
+    baseline = p.evaluate(
+        refs, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE, round_trip_net=rtn,
+        opened_of=opened, paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
+
+    unknown_friction, extra_rtn, extra_opened = [], {}, {}
+    for i in range(12):
+        day = dt.date(2026, 6, 1) + dt.timedelta(days=i)
+        at = dt.datetime(day.year, day.month, day.day, 10, 0, tzinfo=ET)
+        did = f"unknown-friction-{i}"
+        outcome = Outcome(realised_pnl=30.0, friction=None, fees=1.0,
+                          holding_s=600.0)
+        assert not outcome.costs_known
+        unknown_friction.append(Reflection(
+            decision_id=did, resolved_at=at + dt.timedelta(seconds=600),
+            direction="up", event_class="x", sources=(p.OPENING_DRIVE,),
+            outcome=outcome, lesson="", venue="webull",
+            carried_by=p.OPENING_DRIVE))
+        extra_rtn[did] = 30.0        # the ledger DOES have the round trip
+        extra_opened[did] = day
+
+    mixed = p.evaluate(
+        refs + unknown_friction, starting_capital=1000.0,
+        evidence_since=SINCE_BEFORE_EVERY_TRADE,
+        round_trip_net={**rtn, **extra_rtn},
+        opened_of={**opened, **extra_opened},
+        paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
+
+    assert mixed.trades == baseline.trades, (
+        "a lesson whose friction was never measured counted as a trade")
+    assert mixed.independent_windows == baseline.independent_windows == 20
+    assert not mixed.ready

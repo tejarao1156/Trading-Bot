@@ -24,6 +24,13 @@ from tbot.learning.reflection import Outcome, Reflection
 ET = dt.timezone(dt.timedelta(hours=-4))
 
 
+SINCE_BEFORE_EVERY_TRADE = {path: dt.date(2025, 12, 1) for path in p.ALL_PATHS}
+"""Round-3 (RB2): a path with no evidence cutoff is judged on NO evidence, so
+a test about some other filter names a cutoff that predates every trade it
+builds -- otherwise its "nothing changed" comparison would compare zero with
+zero and could never fail."""
+
+
 def _reflection(decision_id, *, at, net, venue, carried_by="opening_drive"):
     outcome = Outcome(realised_pnl=net, friction=5.0, fees=1.0, holding_s=600.0)
     return Reflection(
@@ -49,6 +56,7 @@ def test_a_simulated_round_trip_counted_toward_promotion():
     real_refs, rtn, opened = _real_book()
 
     baseline = p.evaluate(real_refs, starting_capital=1000.0,
+                          evidence_since=SINCE_BEFORE_EVERY_TRADE,
                           round_trip_net=rtn, opened_of=opened,
                           paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
 
@@ -64,6 +72,7 @@ def test_a_simulated_round_trip_counted_toward_promotion():
         opened[did] = at.date()
 
     mixed = p.evaluate(real_refs + sim_refs, starting_capital=1000.0,
+                       evidence_since=SINCE_BEFORE_EVERY_TRADE,
                        round_trip_net=rtn, opened_of=opened,
                        paths=frozenset({p.OPENING_DRIVE}))[p.OPENING_DRIVE]
 
