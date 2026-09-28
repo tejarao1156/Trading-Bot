@@ -436,44 +436,78 @@ def test_a_concurrent_reader_tore_a_pragma_row_and_returned_500(tmp_path):
     cursor open across the reader's own work. A statement arriving from the
     other thread mid-iteration yielded a short row.
 
-    WAL lets the readers overlap. One cursor may not straddle them.
+    WAL lets the readers overlap. One cursor may not straddle them, and the
+    fix is `write_lock()` held across the whole `execute(...).fetchall()`.
+
+    The first version of this test proved that by hammering a real
+    connection with 4 threads for 400 iterations and hoping the race landed
+    inside the window. It didn't reliably: it failed once in a full-suite
+    gate run (WB-2 merge, 18:23 ET 2026-09-24) but passed 11/11 alone and
+    6/6 as a file on the identical code (BLIND-RUN-REST3, SIDE-flaky-venue-
+    identity). Confirmed again here: with the lock removed from `has_column`
+    -- the exact defect this test exists to catch -- the old version passed
+    8/8 local runs in a row. A test that mostly passes with its own defect
+    reinstated is a coin flip, not a guard.
+
+    This version does not wait for luck. A connection stand-in pauses
+    `has_column` *between* the real `execute()` call and the `fetchall()`
+    that drains it -- exactly the window the 2026-09-14 crash needed another
+    thread's statement to land in -- and while it is paused, a second thread
+    asks `write_lock()` for a non-blocking acquire. Fixed code is holding
+    that lock for the entire pause, so the acquire fails every run, with no
+    race to win. Delete the `with write_lock():` around the PRAGMA and the
+    acquire succeeds every run instead: the mutation is caught deterministically,
+    not occasionally.
     """
     import threading
 
-    from tbot.storage.db import connect, has_column, migrate
+    from tbot.storage.db import connect, has_column, migrate, write_lock
 
     conn = connect(tmp_path / "torn.sqlite3")
     migrate(conn)
 
-    errors: list[BaseException] = []
-    answers: list[bool] = []
-    stop = threading.Event()
+    entered_pragma = threading.Event()
+    release_pragma = threading.Event()
 
-    def hammer():
-        # Stands in for the trading loop: another thread, same connection.
-        while not stop.is_set():
-            try:
-                conn.execute("SELECT COUNT(*) FROM fill").fetchall()
-                conn.execute("PRAGMA table_info(order_events)").fetchall()
-            except BaseException as exc:
-                errors.append(exc)
+    class _PausesMidStatement:
+        """Delegates to the real connection but blocks after `execute()`.
 
-    threads = [threading.Thread(target=hammer, daemon=True) for _ in range(4)]
-    for t in threads:
-        t.start()
-    try:
-        for _ in range(400):
-            try:
-                answers.append(has_column(conn, "fill", "venue"))
-            except BaseException as exc:
-                errors.append(exc)
-    finally:
-        stop.set()
-        for t in threads:
-            t.join(timeout=5)
+        Stands in for the other thread's statement landing while `has_column`'s
+        cursor is still open -- the ordering `test_a_short_pragma_row_is_not_a_
+        crash` shows is survivable once it happens, and this test shows must not
+        happen at all while `write_lock()` is honoured.
+        """
 
-    assert not errors, f"a shared connection must not raise: {errors[:3]}"
-    assert all(answers), "the column is there; every reader must say so"
+        def execute(self, sql):
+            cursor = conn.execute(sql)
+            if "table_info" in sql:
+                entered_pragma.set()
+                release_pragma.wait(timeout=5)
+            return cursor
+
+    result: dict[str, bool] = {}
+
+    def reader():
+        result["answer"] = has_column(_PausesMidStatement(), "fill", "venue")
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert entered_pragma.wait(timeout=5), "has_column never reached the PRAGMA"
+
+    # has_column is paused mid-statement right now. A non-blocking acquire
+    # from this (different) thread answers, with no timing to get lucky on,
+    # whether write_lock() is held for that whole window.
+    lock_was_free = write_lock().acquire(blocking=False)
+    if lock_was_free:
+        write_lock().release()
+    release_pragma.set()
+    thread.join(timeout=5)
+
+    assert not lock_was_free, (
+        "has_column ran its PRAGMA execute()+fetchall() without holding "
+        "write_lock() for the whole window -- a second thread's statement "
+        "can land in the gap and tear the row, the exact 500 from 2026-09-14")
+    assert result.get("answer") is True, "the column is there; the reader must say so"
 
 
 def test_a_short_pragma_row_is_not_a_crash(tmp_path):
