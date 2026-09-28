@@ -1284,6 +1284,20 @@ class VenueHealth:
     warning: the paper account holds about $1,000,000 against a $1,000 mandate.
     """
 
+    balance_at: dt.datetime | None = None
+    """When :attr:`balance` was itself last fetched. Timezone-aware, or ``None``.
+
+    **Not the same instant as** :attr:`checked_at`. ``checked_at`` is stamped
+    fresh on every reading; the balance behind an adapter such as Webull's is
+    display-only and deliberately reused for up to several minutes to avoid a
+    network round trip nothing decides on. Without this field a reading four
+    minutes stale -- including one a fill has since moved -- sat beside a
+    ``checked_at`` that said "now", with no way for a reader to tell the two
+    apart. ``None`` when :attr:`balance` is ``None`` or the checker keeps no
+    clock; a stamp with no corresponding balance would claim a freshness that
+    was never measured.
+    """
+
     account: str | None = None
     """The venue's account identifier, when it names one. Display only."""
 

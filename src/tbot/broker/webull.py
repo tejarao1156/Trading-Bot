@@ -1564,6 +1564,13 @@ class WebullBroker(Broker):
         self._account_api: Any = None
         self._balance: float | None = None
         self._balance_at: float | None = None
+        self._balance_checked_at: dt.datetime | None = None
+        """Wall clock, not :meth:`_monotonic`: when :attr:`_balance` was itself
+        last fetched, for :attr:`tbot.broker.base.VenueHealth.balance_at`.
+        ``_balance_at`` above is the refresh-gate clock and moves every
+        :data:`_BALANCE_REFRESH_S`; this one moves only on an actual fetch, so a
+        reading can say how old the figure is rather than how old the check was.
+        """
 
         self._orders: dict[str, PlacedOrder] = {}
         self._by_key: dict[str, str] = {}
@@ -1731,6 +1738,13 @@ class WebullBroker(Broker):
         venue answering ``list_order_open`` and not answering this is still a
         venue that is answering. The balance simply goes back to ``None``, which
         the panel renders as "not reported" rather than as $0.
+
+        ``float(raw)`` alone would accept the strings ``"nan"`` and ``"inf"``
+        without raising -- unlike :func:`_number`, this module's other numeric
+        reader, which requires ``math.isfinite``. A venue that ever sent one of
+        those words would have had it published as a dollar balance. The same
+        finiteness check applies here, so an unreadable venue number reads as
+        ``None``, never as an invented NaN or infinity.
         """
         now = self._monotonic()
         if (self._balance_at is not None
@@ -1741,10 +1755,18 @@ class WebullBroker(Broker):
             body = self._body(
                 self._accounts().get_account_balance(self._account_id))
             raw = (body or {}).get("total_cash_balance")
-            self._balance = None if raw is None else float(raw)
+            if raw is None:
+                value = None
+            else:
+                value = float(raw)
+                if not math.isfinite(value):
+                    raise ValueError(f"non-finite total_cash_balance {raw!r}")
+            self._balance = value
+            self._balance_checked_at = self.now() if value is not None else None
         except Exception as exc:
             # Unknown is not zero, and it is emphatically not the mandate.
             self._balance = None
+            self._balance_checked_at = None
             log.info("webull balance unavailable (%s); the panel will say so",
                      type(exc).__name__)
 
@@ -4090,6 +4112,12 @@ class WebullBroker(Broker):
         which the panel renders as "not reported" rather than as $0 -- the
         absent-bid-size mistake, against the one number that must never be
         confused with the mandate.
+
+        ``balance_at`` carries when that figure was itself last fetched, which
+        can lag ``checked_at`` (stamped fresh on every call) by up to
+        :data:`_BALANCE_REFRESH_S`. Without it a five-minute-old balance -- one
+        a fill since moved -- sat beside a timestamp that said "now", with no
+        way for a reader to tell the two apart.
         """
         started = self._monotonic()
         try:
@@ -4128,7 +4156,30 @@ class WebullBroker(Broker):
         arrives where the question is asked. It is appended *after* the clip and
         the clip makes room for it, so a long SDK failure string can never push
         the register off the end of the line.
+
+        **The balance's own age rides along too, for the same reason (A18,
+        OPENW-1 recheck).** ``VenueHealth.balance_at`` records when
+        :attr:`_balance` was actually fetched, but an independent review of
+        that fix traced that the field reaches no reader: neither
+        ``tbot.app.Application._venue_status`` nor ``tbot.web.api.VenueStatus``
+        carries it, and wiring that in touches ``src/tbot/app.py`` and
+        ``src/tbot/web/api.py``, both outside this file's file-disjoint build
+        group. ``detail`` needs no such wire -- it already reaches
+        ``/api/webull`` verbatim -- so the age (never the dollar figure: see
+        :meth:`_refresh_balance` and
+        ``test_the_venues_million_dollar_balance_never_reaches_a_risk_rule``)
+        is folded in here instead. This closes the operational half of A18
+        ("stale data is always visibly stale") through a surface this group
+        can reach; the dedicated ``balance_at``-named field crossing into
+        ``VenueStatus`` is a separate, still-open board item (A18-UI, after
+        WO-D) that lives in ``src/tbot/app.py``/``src/tbot/web/api.py``,
+        outside this file group, not claimed as fixed by this. (Round 3 of
+        the OPENW-1 review removed the two strict-xfail placeholder tests
+        that had tracked it in this test tree: a test that cannot fail with
+        the defect reinstated is not a guard, and the unbuilt half is now
+        tracked on the board instead.)
         """
+        checked_at = self.now()
         register = ""
         if self._unsettled:
             # The switch rides with the count, because the count alone cannot
@@ -4143,13 +4194,23 @@ class WebullBroker(Broker):
             register = (f"; {len(self._unsettled)} order(s) unsettled"
                         f" (clearing "
                         f"{'armed' if clear_absent_unsettled_armed(os.environ) else 'off'})")
-        room = _HEALTH_DETAIL_CHARS - len(register)
+        balance_note = ""
+        if self._balance is not None and self._balance_checked_at is not None:
+            # Never the figure itself -- only how old it is. `checked_at` is
+            # fresh on every call; the balance behind it can lag by up to
+            # `_BALANCE_REFRESH_S`, and before this a reader of `detail` alone
+            # (which is what `/api/webull` actually serves) had no way to tell.
+            age_s = max(0.0,
+                       (checked_at - self._balance_checked_at).total_seconds())
+            balance_note = f"; balance checked {age_s:.0f}s ago"
+        room = _HEALTH_DETAIL_CHARS - len(register) - len(balance_note)
         if len(detail) > room:
             detail = detail[:room - 1].rstrip() + "\u2026"
-        detail += register
+        detail += register + balance_note
         reading = VenueHealth(connected=connected, detail=detail,
-                              checked_at=self.now(),
+                              checked_at=checked_at,
                               balance=self._balance,
+                              balance_at=self._balance_checked_at,
                               account=self._account_id)
         self._last_health = reading
         if not connected:
