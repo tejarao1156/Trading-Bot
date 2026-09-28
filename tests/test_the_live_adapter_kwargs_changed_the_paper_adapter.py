@@ -108,17 +108,14 @@ def _live(**kw):
 
 
 def test_the_sandbox_budget_governed_the_production_endpoint():
-    """With the sandbox figure a burst of 20 reads (30 per 60 s) still lets an
-    optional call through; the production figure refuses it after two calls in
-    two seconds -- the burst production would reject with a 429."""
-    sandbox, _ = _live()
-    for _ in range(20):
-        sandbox._venue_budget.record("detail")
-    assert sandbox._venue_budget.allow("detail", risk_reducing=False) is True
-
-    prod, ticks = _live(
-        protective_venue_budget_limit_60s=LIVE_PROTECTIVE_VENUE_BUDGET_LIMIT,
-        protective_venue_budget_window_s=LIVE_PROTECTIVE_VENUE_BUDGET_WINDOW_S)
+    """A live adapter built with no budget keyword at all (the way the
+    ``webull_live_credentials`` docstring says to build one) must carry the
+    production figure -- 2 calls per 2 s -- not the sandbox's 30 per 60 s. With
+    the sandbox figure a burst of 20 reads still lets an optional call through,
+    exactly the burst production rejects with a 429."""
+    prod, ticks = _live()
+    assert prod._venue_budget._limit == LIVE_PROTECTIVE_VENUE_BUDGET_LIMIT
+    assert prod._venue_budget._window_s == LIVE_PROTECTIVE_VENUE_BUDGET_WINDOW_S
     prod._venue_budget.record("detail")
     assert prod._venue_budget.allow("detail", risk_reducing=False) is True
     prod._venue_budget.record("detail")
@@ -127,6 +124,27 @@ def test_the_sandbox_budget_governed_the_production_endpoint():
         "an exit is never held back by the budget")
     ticks["t"] = 2.5                      # the window has rolled
     assert prod._venue_budget.allow("detail", risk_reducing=False) is True
+
+
+def test_a_caller_loosened_the_live_budget():
+    """The live host is coupled to the production budget inside the
+    constructor: a caller that names the sandbox's looser figures (or any
+    other) gets the production ones, because the budget is not the caller's to
+    choose on the real-money host."""
+    loose, _ = _live(protective_venue_budget_limit_60s=1000,
+                     protective_venue_budget_window_s=60.0)
+    assert loose._venue_budget._limit == LIVE_PROTECTIVE_VENUE_BUDGET_LIMIT
+    assert loose._venue_budget._window_s == LIVE_PROTECTIVE_VENUE_BUDGET_WINDOW_S
+
+
+def test_the_paper_adapter_budget_is_still_the_callers():
+    """Requirement zero: the paper adapter honours the budget keywords it
+    always did (the production figure is applied to the live host only)."""
+    custom = WebullBroker(app_key="k", app_secret="s", account_id="a",
+                          protective_venue_budget_limit_60s=7,
+                          protective_venue_budget_window_s=5.0)
+    assert custom._venue_budget._limit == 7
+    assert custom._venue_budget._window_s == 5.0
 
 
 @pytest.mark.parametrize("bad", [0.0, -1.0, math.nan, math.inf, "2", None, True])
@@ -139,16 +157,75 @@ def test_a_budget_window_that_never_limits_was_accepted(bad):
 
 
 # --------------------------------------------- what the module must not do
+def _module_level_imports(tree):
+    """Every import that runs when the module is imported: anywhere outside a
+    function or lambda body, so ``try:``/``if:``/``with:``/class blocks at module
+    level count. Returns (top_level_package, full_name) pairs."""
+    import ast
+    found = []
+
+    def visit(node):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef
+                          | ast.Lambda):
+                continue
+            if isinstance(child, ast.Import):
+                found.extend((a.name.split(".")[0], a.name) for a in child.names)
+            elif isinstance(child, ast.ImportFrom) and child.level == 0:
+                mod = child.module or ""
+                found.append((mod.split(".")[0], mod))
+            visit(child)
+    visit(tree)
+    return found
+
+
+def _function_level_imports(tree):
+    import ast
+    found = []
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+            for node in ast.walk(fn):
+                if isinstance(node, ast.ImportFrom) and node.level == 0:
+                    found.append((node.module or "").split(".")[0])
+                elif isinstance(node, ast.Import):
+                    found.extend(a.name.split(".")[0] for a in node.names)
+    return found
+
+
 def test_the_live_adapter_imported_the_sdk_trade_client_at_import():
-    """The SDK's TradeClient is built lazily in ``_api``; a module-level import
-    would make merely importing the adapter reach the trading SDK."""
+    """The SDK's TradeClient is built lazily in ``_api``; any module-level
+    import of the ``webull`` package -- ``import webull``, ``from webull import
+    X``, ``from webull.trade... import``, at the top or inside a module-level
+    ``try`` -- would make merely importing the adapter reach the trading SDK."""
     import ast
     import pathlib
 
     import tbot.broker.webull as mod
     tree = ast.parse(pathlib.Path(mod.__file__).read_text())
-    for node in tree.body:                        # module level only
-        if isinstance(node, ast.ImportFrom | ast.Import):
-            names = ([node.module or ""] if isinstance(node, ast.ImportFrom)
-                     else [a.name for a in node.names])
-            assert not any(n.startswith("webull.") for n in names), names
+    eager = [full for top, full in _module_level_imports(tree) if top == "webull"]
+    assert eager == [], eager
+    # Not vacuous: the SDK really is imported, lazily, inside functions.
+    assert "webull" in _function_level_imports(tree)
+
+
+@pytest.mark.parametrize("source", [
+    "import webull\n",
+    "import webull.trade.trade_client\n",
+    "from webull import TradeClient\n",
+    "from webull.trade.trade_client import TradeClient\n",
+    "try:\n    from webull import TradeClient\nexcept ImportError:\n    pass\n",
+    "if True:\n    import webull as w\n",
+])
+def test_the_eager_import_check_sees_every_spelling(source):
+    """The check itself must catch each spelling, or the test above proves
+    nothing about a module-level ``from webull import X``."""
+    import ast
+    eager = [f for top, f in _module_level_imports(ast.parse(source))
+             if top == "webull"]
+    assert eager, source
+
+
+def test_the_eager_import_check_ignores_lazy_imports():
+    import ast
+    lazy = "def f():\n    from webull.trade.trade_client import TradeClient\n"
+    assert _module_level_imports(ast.parse(lazy)) == []

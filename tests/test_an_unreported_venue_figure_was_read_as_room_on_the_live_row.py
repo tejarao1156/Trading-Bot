@@ -64,7 +64,7 @@ def _adapter(body, *, live=False, clock=None, **kw):
                   monotonic=lambda: clock.mono, sleep=lambda _s: None)
     if live:
         common.update(endpoint=LIVE_ENDPOINT, allowed_endpoints=LIVE_ENDPOINTS,
-                      venue_label=LIVE_VENUE_LABEL, unknown_figure=0.0)
+                      venue_label=LIVE_VENUE_LABEL)
     else:
         common.update(endpoint=DEFAULT_ENDPOINT)
     common.update(kw)
@@ -236,3 +236,67 @@ def test_a_bad_unknown_figure_was_accepted(bad):
 def test_the_two_unknown_figures_a_row_may_choose(ok):
     assert WebullBroker(app_key="k", app_secret="s", account_id="a",
                         unknown_figure=ok)._unknown_figure in (None, 0.0)
+
+
+def test_a_live_adapter_built_as_the_docstring_says_reported_room():
+    """The ``webull_live_credentials`` docstring says the live keywords are
+    ``allowed_endpoints`` and ``venue_label`` -- nothing about the unknown
+    figure. Built exactly that way, an unreported figure must still be 0.0:
+    the coupling is the constructor's, not each caller's to remember."""
+    from tbot.broker.webull import webull_live_credentials
+    creds = webull_live_credentials({
+        wb_mod.LIVE_APP_KEY_ENV: "k", wb_mod.LIVE_APP_SECRET_ENV: "s",
+        wb_mod.LIVE_ACCOUNT_ID_ENV: "a"})
+    adapter = WebullBroker(**creds, allowed_endpoints=LIVE_ENDPOINTS,
+                           venue_label=LIVE_VENUE_LABEL)
+    figures = adapter.account_figures()
+    assert figures.buying_power == 0.0 and not figures.buying_power_known
+    assert figures.maintenance_excess == 0.0
+    assert not figures.maintenance_excess_known
+
+
+def test_a_caller_chose_none_as_the_live_unknown_figure():
+    """Even a caller that explicitly names the sandbox's ``None`` gets 0.0 on
+    the live host."""
+    adapter, _ = _adapter({}, live=True, unknown_figure=None)
+    adapter.health()
+    figures = adapter.account_figures()
+    assert figures.buying_power == 0.0 and figures.maintenance_excess == 0.0
+
+
+def test_a_reading_dated_in_the_future_was_trusted():
+    """A wall clock stepped backwards after the read makes the reading's age
+    negative. That is not 'fresh', it is unknowable: unknown, on both rows."""
+    for live in (False, True):
+        adapter, clock = _adapter(BODY, live=live)
+        adapter.health()
+        assert adapter.account_figures().buying_power == 4_000_000.0
+        clock.wall -= dt.timedelta(seconds=5)          # the clock stepped back
+        figures = adapter.account_figures()
+        assert figures.buying_power_known is False, live
+        assert figures.read_at is None, live
+        assert figures.buying_power == (0.0 if live else None), live
+
+
+def test_a_partial_reading_marked_the_unreported_figure_as_known(monkeypatch):
+    """The ``*_known`` flags are per figure: a body that reports only buying
+    power must say the maintenance excess was NOT reported (and vice versa),
+    on both rows, so a refusal names the figure that was actually missing."""
+    for live, unknown in ((False, None), (True, 0.0)):
+        # buying power reported, maintenance excess not
+        adapter, _ = _adapter(BODY, live=live)
+        adapter.health()
+        f = adapter.account_figures()
+        assert f.buying_power == 4_000_000.0 and f.buying_power_known is True
+        assert f.maintenance_excess == unknown
+        assert f.maintenance_excess_known is False
+
+        # maintenance excess reported, buying power not
+        monkeypatch.setattr(wb_mod, "_MAINTENANCE_EXCESS_FIELDS", ("probe_maint",))
+        adapter, _ = _adapter({"probe_maint": "-7.25"}, live=live)
+        adapter.health()
+        f = adapter.account_figures()
+        assert f.maintenance_excess == -7.25 and f.maintenance_excess_known is True
+        assert f.buying_power == unknown
+        assert f.buying_power_known is False
+        monkeypatch.undo()

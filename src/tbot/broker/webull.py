@@ -825,9 +825,11 @@ and ``protective_venue_budget_window_s``), not re-scaled into a 60-second count.
 Scaled up it would be 60 a minute -- looser than the sandbox's 30 -- and would
 allow exactly the two-second burst production rejects with a 429. **UNVERIFIED**
 (design section 8): documented, not measured; the read-only probe confirms it.
-This adapter never sets it on its own: the live registry row passes both values
-(RM-D), and the default stays the sandbox figure so the paper adapter is
-unchanged.
+The adapter applies it itself whenever it is built for the live host
+(``allowed_endpoints=LIVE_ENDPOINTS``): the two budget keywords are ignored
+there, so a live adapter cannot be given the sandbox's looser figure by
+omission. For the paper set the keywords keep their sandbox defaults, so the
+paper adapter is unchanged.
 """
 
 _VENUE_BUDGET_OPTIONAL_THRESHOLD = 0.70
@@ -1804,6 +1806,18 @@ class WebullBroker(Broker):
                 "webull: protective_venue_budget_window_s must be a positive "
                 "finite number; a zero window never counts a call and so never "
                 "limits one")
+        if is_live:
+            # The live host is coupled to its money-safety values *here*, not
+            # by every caller remembering to pass them (design 2.3 and 4.3):
+            # an unreported figure is "not room" (0.0) and the request budget
+            # is the production one. A caller can neither omit nor loosen
+            # either; the sandbox defaults never reach the real-money host.
+            unknown = 0.0
+            budget_limit = LIVE_PROTECTIVE_VENUE_BUDGET_LIMIT
+            budget_window_s = LIVE_PROTECTIVE_VENUE_BUDGET_WINDOW_S
+        else:
+            budget_limit = protective_venue_budget_limit_60s
+            budget_window_s = float(protective_venue_budget_window_s)
         endpoint = (endpoint or "").strip().lower()
         if endpoint not in allowed:
             # Both constructors in `src` -- `app._live_broker` and
@@ -1858,8 +1872,8 @@ class WebullBroker(Broker):
         """
 
         self._venue_budget = _VenueBudget(
-            limit=protective_venue_budget_limit_60s,
-            window_s=float(protective_venue_budget_window_s),
+            limit=budget_limit,
+            window_s=budget_window_s,
             monotonic=monotonic)
         """Rolling per-endpoint call counts, shared by every optional and
         risk-reducing protective call this adapter makes. See
