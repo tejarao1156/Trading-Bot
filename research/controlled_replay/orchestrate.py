@@ -22,9 +22,11 @@ Like every other module in this package, this file never imports `tbot`
 
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import json
 import subprocess
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -463,6 +465,20 @@ def drive_segment(
     a parent that forwarded such an item across the pipe would have
     handed exactly that byte to the arm, whatever the arm-side guard then
     does with it.
+
+    **Closes the transport after `STOP`, if it has a `close`.** A real
+    `SubprocessArmTransport` wraps a live OS process holding three open
+    pipe file descriptors; leaving `.close()` uncalled after every segment
+    never waits on or reaps that process, so a multi-segment session (the
+    design's own §4.1 boot schedule runs up to 13 segments per session
+    across 5 sessions x 2 arms -- 100+ subprocesses in one harness run)
+    leaks a process-table entry and three file descriptors per segment,
+    eventually exhausting the orchestrator's descriptor limit or the OS
+    process table partway through an unrelated later segment
+    (`test_drive_segment_closes_the_transport_after_stop` is the guard).
+    `close` is looked up with `getattr`, not required by the `ArmTransport`
+    `Protocol`, because the in-memory fakes this module's own tests use
+    have nothing to close.
     """
     transport.send({"type": "BOOT", "at": segment.boot_at.isoformat(), "env": dict(env)})
     ready = transport.recv()
@@ -493,6 +509,9 @@ def drive_segment(
             )
 
     transport.send({"type": "STOP"})
+    close = getattr(transport, "close", None)
+    if close is not None:
+        close()
     return results
 
 
@@ -699,10 +718,54 @@ class SubprocessArmTransport:
     docstring). Every isolation guard (H1-H9) belongs to how the caller
     builds `popen_args` and `env` -- this class only speaks the wire
     protocol over whatever process it is given.
+
+    **stderr is drained continuously by a background thread, from the
+    moment the process is spawned, never read only inside `recv`'s failure
+    branch.** An arm process's stderr is a separate OS pipe with a finite
+    kernel buffer (commonly ~64KB on macOS/Linux). The arm's own boot path
+    configures Python's default `logging.StreamHandler`, which targets
+    `sys.stderr` (`tbot.app.configure_logging` -> `logging.basicConfig()`
+    with no `stream=`), and design fact F7 records a real RTH session
+    logging a summary/spot/health line on nearly every one of ~385-389
+    cycles. Reading stderr only after `stdout.readline()` returns empty
+    (the previous behaviour here) means nothing ever drains that pipe
+    while the BOOT/CYCLE/FILL?/STOP exchange is in progress: once the
+    arm's cumulative unread stderr output crosses the OS pipe buffer size
+    -- which an ordinary multi-hundred-cycle session crosses well before
+    it ends -- the arm blocks on its next stderr write, and `recv()` blocks
+    forever waiting for a `RESULT` that will never arrive, with no
+    exception, no traceback, and no way to tell it apart from a slow
+    cycle. `test_recv_does_not_deadlock_when_the_arm_writes_a_lot_of_
+    stderr` reproduces this directly against a real subprocess that writes
+    a stderr volume larger than a typical pipe buffer between two stdout
+    lines.
+
+    The drained lines are kept, bounded, so a `recv()` failure can still
+    report the arm's last diagnostic output -- draining stderr must never
+    mean discarding it.
     """
+
+    _STDERR_TAIL_LINES = 200
 
     def __init__(self, proc: subprocess.Popen[str]):
         self._proc = proc
+        self._stderr_tail: collections.deque[str] = collections.deque(
+            maxlen=self._STDERR_TAIL_LINES
+        )
+        self._stderr_thread: threading.Thread | None = None
+        if proc.stderr is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr, name="arm-stderr-drain", daemon=True
+            )
+            self._stderr_thread.start()
+
+    def _drain_stderr(self) -> None:
+        assert self._proc.stderr is not None
+        try:
+            for line in self._proc.stderr:
+                self._stderr_tail.append(line)
+        except ValueError:
+            pass  # the pipe was closed under us (process exited); nothing left to drain
 
     @classmethod
     def spawn(
@@ -733,10 +796,10 @@ class SubprocessArmTransport:
         assert self._proc.stdout is not None
         line = self._proc.stdout.readline()
         if not line:
-            stderr = self._proc.stderr.read() if self._proc.stderr is not None else ""
+            stderr = "".join(self._stderr_tail)
             raise RuntimeError(
                 f"SubprocessArmTransport: arm process closed its pipe unexpectedly; "
-                f"stderr: {stderr}"
+                f"stderr (last {self._STDERR_TAIL_LINES} lines): {stderr}"
             )
         return decode_message(line)
 
@@ -744,6 +807,8 @@ class SubprocessArmTransport:
         if self._proc.stdin is not None:
             self._proc.stdin.close()
         self._proc.wait(timeout=30)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=5)
 
 
 def iter_paired_cycles(

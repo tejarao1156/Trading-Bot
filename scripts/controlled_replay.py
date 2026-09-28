@@ -34,8 +34,10 @@ to rule out.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +63,62 @@ def _git_log_search(args: argparse.Namespace) -> compare.GitLogSearch:
     return lambda _stem: []  # nothing to search against: every divergence is unattributed
 
 
+def _rule_codes_in_candidates(candidates: Any) -> set[str]:
+    """Every distinct rule code named in a `priced_candidates` list's
+    `failures` (design §6.1: "the failure list as `(rule, detail)`").
+    R-codes are the one part of a candidate dict that is genuinely literal
+    source text (§6.2: "R1-R18, identical in every SHA"), unlike `occ`,
+    `qty` or `limit`, which are runtime values that never appear verbatim
+    in a diff.
+    """
+    codes: set[str] = set()
+    if not isinstance(candidates, (list, tuple)):
+        return codes
+    for item in candidates:
+        if not isinstance(item, Mapping):
+            continue
+        for failure in item.get("failures", ()) or ():
+            if isinstance(failure, (list, tuple)) and failure:
+                codes.add(str(failure[0]))
+    return codes
+
+
+def _stem_for_divergence(d: compare.Divergence) -> str | None:
+    """A literal, source-searchable stem for `d.kind` (design §6.4: "the
+    rule code, message stem or config key that differs"), or `None` when
+    this divergence carries no such literal.
+
+    `git log -S'<stem>'` is a pickaxe search: it matches text that was
+    literally added or removed in a diff. A level code ("L0".."L4") is
+    such a literal -- it is compared against and assigned as a short
+    string constant in source. A `priced_candidates` or `orders` list is
+    not: it is runtime data (occ symbols, quantities, limit prices), and a
+    Python `repr()` of it (e.g. `"orders:[{'occ': 'TSLA...', 'qty': 1,
+    ...}]"`, the previous behaviour here) can never appear verbatim in any
+    commit's diff, so every such search silently returned zero hits and
+    every divergence of that kind was reported "unattributed" regardless
+    of whether a real merged fix caused it
+    (`test_attribution_never_searches_a_runtime_value_repr`).
+
+    For `candidates`/`allowed_flags`/`orders`, the one literal a candidate
+    carries is its R-code failure list (§6.2). When exactly one distinct
+    rule code appears across every candidate in `old_value`, that code is
+    the stem. When none appear, or more than one distinct code appears
+    (ambiguous -- attributing to any single one of them would be a guess),
+    this returns `None` and the divergence is reported unattributed with a
+    note that says why, rather than attempted with a stem that cannot
+    match.
+    """
+    if d.kind == "level":
+        return d.old_value if isinstance(d.old_value, str) else None
+    if d.kind in ("candidates", "allowed_flags", "orders"):
+        codes = _rule_codes_in_candidates(d.old_value)
+        if len(codes) == 1:
+            return next(iter(codes))
+        return None
+    return None
+
+
 def _attribute(
     divergences: list[compare.Divergence],
     *,
@@ -69,7 +127,33 @@ def _attribute(
 ) -> list[compare.Divergence]:
     attributed = []
     for d in divergences:
-        stem = f"{d.kind}:{d.old_value!r}"
+        if d.path_dependent:
+            # attribute_divergence short-circuits on path_dependent before
+            # ever touching `stem`, so any placeholder is safe here.
+            attributed.append(
+                compare.attribute_divergence(
+                    d, stem="", merge_ledger=merge_ledger, git_log_search=git_log_search
+                )
+            )
+            continue
+        stem = _stem_for_divergence(d)
+        if stem is None:
+            attributed.append(
+                dataclasses.replace(
+                    d,
+                    attribution=compare.Attribution(
+                        label=None,
+                        commit_sha=None,
+                        source="unattributed",
+                        note=(
+                            f"no literal, source-searchable stem for a {d.kind!r} "
+                            "divergence (§6.4 needs a rule code, message stem or "
+                            "config key, not a repr of runtime data)"
+                        ),
+                    ),
+                )
+            )
+            continue
         attributed.append(
             compare.attribute_divergence(
                 d, stem=stem, merge_ledger=merge_ledger, git_log_search=git_log_search
@@ -143,9 +227,21 @@ def build_report(
     deltas = [new.realised_pnl - old.realised_pnl for old, new in pairs]
     paired = report.paired_difference(deltas)
 
+    # §6.5's exit-0 row requires "single-tier": every fill's own recorded
+    # `tier` (§5 rule 7) across BOTH arms must agree, or the comparison can
+    # never be VALIDATED regardless of n or sign (CLAUDE.md §2 "never mix
+    # sources inside one snapshot" / §5 "tiers are never blended" are hard
+    # rules, not preferences). Computed here, at the one call site that
+    # actually reaches `compute_verdict`, because `report.py` itself has no
+    # opinion on what a caller must check (see `VerdictInputs.any_multi_
+    # tier`'s docstring: a required field, not a default-False one).
+    all_tiers = report.distinct_fill_tiers(old_records) | report.distinct_fill_tiers(new_records)
+    any_multi_tier = len(all_tiers) > 1
+
     verdict_inputs = report.VerdictInputs(
         sessions_valid=True,  # group G5's validate.py is this run's real gate; see docstring
         any_missing_seam=False,
+        any_multi_tier=any_multi_tier,
         new_raised=False,
         new_traceback=any(r.tracebacks for r in new_records),
         new_opened_on_frozen_book=False,
@@ -158,6 +254,14 @@ def build_report(
     return {
         "verdict": verdict.name,
         "verdict_exit_code": int(verdict),
+        "tiers": {
+            # CLAUDE.md §5: "Data provenance travels with every result and
+            # tiers are never blended" -- named here, not just checked, so
+            # a reader of the JSON report can see *why* a run was INVALID
+            # rather than only that it was.
+            "distinct": sorted(all_tiers),
+            "multi_tier": any_multi_tier,
+        },
         "n": {
             "old_round_trips": len(old_summary.round_trips),
             "new_round_trips": len(new_summary.round_trips),

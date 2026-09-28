@@ -48,6 +48,7 @@ __all__ = [
     "VerdictExit",
     "VerdictInputs",
     "compute_verdict",
+    "distinct_fill_tiers",
     "pair_round_trips_fifo",
     "paired_difference",
     "read_jsonl",
@@ -546,6 +547,17 @@ def paired_difference(deltas: Sequence[float]) -> PairedDifference | None:
     )
 
 
+def distinct_fill_tiers(records: Sequence[RTHCycleRecord]) -> set[str]:
+    """Every distinct `ReplayFill.tier` across `records` (design §5 rule 7 /
+    §6.1: "Every fill carries `tier`..."). Used to decide `VerdictInputs
+    .any_multi_tier`: design §6.5's exit-0 row requires "single-tier", and
+    this is the one piece of provenance every fill already carries, so it
+    is what that check is built from -- see `compute_verdict`'s own
+    docstring for why the field exists at all.
+    """
+    return {f.tier for r in records for f in r.fills}
+
+
 class VerdictExit(IntEnum):
     """Design §6.5's exit-code table."""
 
@@ -572,6 +584,7 @@ class VerdictInputs:
 
     sessions_valid: bool
     any_missing_seam: bool
+    any_multi_tier: bool
     new_raised: bool
     new_traceback: bool
     new_opened_on_frozen_book: bool
@@ -584,8 +597,20 @@ def compute_verdict(v: VerdictInputs, *, min_sample: int = MIN_SAMPLE) -> Verdic
     """Design §6.5's exit-code decision, in the precedence the design's own
     prose implies: a structural REGRESSION is a fact regardless of sample
     size or validation status, so it is checked first; next, a run that
-    never validated or is missing a seam cannot be scored at all (INVALID);
-    only once both of those are clear does the sample floor apply.
+    never validated, is missing a seam, or blends provenance tiers cannot
+    be scored at all (INVALID -- CLAUDE.md §2 "never mix sources inside
+    one snapshot" / §5 "tiers are never blended" are hard rules, and §6.5's
+    own exit-0 row lists "single-tier" as a precondition alongside n>=30);
+    only once all of those are clear does the sample floor apply.
+
+    **`any_multi_tier` is a required field, not a default-False one.** A
+    caller that forgets to check tier homogeneity gets a `TypeError`
+    building `VerdictInputs`, never a silent "assume single-tier" --
+    exactly the shape `test_a_multi_tier_comparison_validated` guards
+    against: before this field existed, a comparison that blended, say,
+    `recorded_delayed` and `backfilled_same_vendor` fills had no way to
+    stop `compute_verdict` from reaching VALIDATED once n>=30 and the mean
+    was not worse.
 
     **The sample floor is checked before anything about the sign of the
     difference.** "n is always printed against the floor... Below it the
@@ -593,17 +618,26 @@ def compute_verdict(v: VerdictInputs, *, min_sample: int = MIN_SAMPLE) -> Verdic
     below 30 round trips per arm must never reach VALIDATED (exit 0) just
     because the numbers happened to look good; that is
     `test_a_below_floor_comparison_exited_zero`'s whole subject.
+
+    **"Not worse beyond one SE" compares like units.** `PairedDifference
+    .mean` is the per-trip statistic and `.standard_error` is that same
+    per-trip statistic's uncertainty (`sd / sqrt(n)`); `.total` is `mean *
+    n` and scales with sample size, so comparing it against a per-trip SE
+    is a unit mismatch that gets *harder* to pass as more sessions are
+    recorded, the opposite of what more evidence should do.
+    `test_the_verdict_compares_the_mean_to_its_own_standard_error` is the
+    regression guard.
     """
     if v.new_raised or v.new_traceback or v.new_opened_on_frozen_book:
         return VerdictExit.REGRESSION
-    if not v.sessions_valid or v.any_missing_seam:
+    if not v.sessions_valid or v.any_missing_seam or v.any_multi_tier:
         return VerdictExit.INVALID
 
     n = min(v.old_round_trip_count, v.new_round_trip_count)
     if n < min_sample or v.paired is None:
         return VerdictExit.INSUFFICIENT
 
-    not_worse = v.paired.total >= -v.paired.standard_error
+    not_worse = v.paired.mean >= -v.paired.standard_error
     if not_worse:
         return VerdictExit.VALIDATED
     return VerdictExit.INSUFFICIENT

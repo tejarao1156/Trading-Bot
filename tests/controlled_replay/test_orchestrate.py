@@ -15,6 +15,7 @@ import dataclasses as dc
 import datetime as dt
 import subprocess
 import sys
+import threading
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -246,6 +247,63 @@ class _FakeTransport:
 
     def recv(self):
         return self._replies.pop(0)
+
+
+class _FakeTransportWithClose(_FakeTransport):
+    """Same fake, plus a `close()` a test can observe -- most of this
+    module's fakes have no `close` at all (matching the real `ArmTransport`
+    `Protocol`, which does not require one), so this one exists
+    specifically to prove `drive_segment` calls it when it is there.
+    """
+
+    def __init__(self, scripted_replies: list[dict]):
+        super().__init__(scripted_replies)
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def test_drive_segment_closes_the_transport_after_stop():
+    """MAJOR regression: `drive_segment` sent `STOP` but never called
+    `transport.close()`, so a real `SubprocessArmTransport` was never
+    waited on or reaped -- leaking a process-table entry and three pipe
+    file descriptors per segment. Design §4.1's own boot schedule runs up
+    to 13 segments per session across 5 sessions x 2 arms: 100+ leaked
+    subprocesses in one harness run.
+    """
+    segment = m.Segment(sha="x", boot_at=_at(9, 30), cycles=(_at(9, 31),))
+    transport = _FakeTransportWithClose(
+        [
+            {"type": "READY", "probe": {}},
+            {"type": "RESULT", "at": _at(9, 31).isoformat()},
+        ]
+    )
+    m.drive_segment(
+        transport, segment, env={}, inputs_by_cycle={_at(9, 31): []},
+        fill_router=lambda _o: {"order_id": "x", "status": "filled", "fills": []},
+    )
+    assert transport.sent[-1]["type"] == "STOP"
+    assert transport.closed is True
+
+
+def test_drive_segment_tolerates_a_transport_with_no_close():
+    """The `ArmTransport` `Protocol` does not require `close` (most fakes
+    in this module have none), so `drive_segment` must not raise just
+    because a transport it was handed happens not to have one.
+    """
+    segment = m.Segment(sha="x", boot_at=_at(9, 30), cycles=(_at(9, 31),))
+    transport = _FakeTransport(
+        [
+            {"type": "READY", "probe": {}},
+            {"type": "RESULT", "at": _at(9, 31).isoformat()},
+        ]
+    )
+    results = m.drive_segment(
+        transport, segment, env={}, inputs_by_cycle={_at(9, 31): []},
+        fill_router=lambda _o: {"order_id": "x", "status": "filled", "fills": []},
+    )
+    assert len(results) == 1
 
 
 def test_drive_segment_runs_boot_cycle_fill_result_stop_in_order():
@@ -553,3 +611,58 @@ def test_subprocess_arm_transport_round_trips_over_a_real_process():
         assert transport.recv() == {"type": "PING"}
     finally:
         transport.close()
+
+
+def test_recv_does_not_deadlock_when_the_arm_writes_a_lot_of_stderr():
+    """BLOCKING regression, reproduced against a real subprocess exactly as
+    the review found it: an arm's boot path logs to `sys.stderr` on nearly
+    every cycle (F7). stderr is a separate OS pipe with a finite kernel
+    buffer (commonly ~64KB on macOS/Linux). The old `recv()` only ever read
+    stderr *after* `stdout.readline()` returned empty -- i.e. after the
+    child had already exited -- so nothing drained that pipe while the
+    BOOT/CYCLE/FILL?/STOP exchange was in progress. Once a child's
+    cumulative unread stderr output crosses the pipe buffer, its next
+    stderr write blocks *before* it ever reaches the code that would echo
+    back on stdout, and `recv()` then blocks forever waiting for a line
+    that will never arrive -- no exception, no traceback, indistinguishable
+    from a merely slow cycle.
+
+    This script writes 200KB to stderr, unread, before touching stdin at
+    all -- comfortably larger than any real pipe buffer -- then behaves as
+    an ordinary echo transport. If stderr is drained concurrently (this
+    module's fix: a background thread started at `spawn()` time), the
+    child's stderr write never blocks, it reaches the stdin loop, and
+    `recv()` returns promptly. If stderr is drained only in `recv`'s
+    failure branch (the reinstated defect), the child never gets past its
+    stderr write, `send()`'s line is never echoed, and the `recv()` call
+    below hangs until the thread-join timeout expires -- which this test
+    reports as a failure rather than hanging the whole suite.
+    """
+    script = (
+        "import sys\n"
+        "sys.stderr.write('x' * 200_000)\n"
+        "sys.stderr.flush()\n"
+        "for line in sys.stdin:\n"
+        "    sys.stdout.write(line)\n"
+        "    sys.stdout.flush()\n"
+    )
+    transport = m.SubprocessArmTransport.spawn([sys.executable, "-c", script], env={}, cwd=".")
+    outcome: dict[str, object] = {}
+    try:
+        transport.send({"type": "PING"})
+
+        def _recv() -> None:
+            outcome["msg"] = transport.recv()
+
+        recv_thread = threading.Thread(target=_recv, daemon=True)
+        recv_thread.start()
+        recv_thread.join(timeout=15)
+
+        assert not recv_thread.is_alive(), (
+            "recv() deadlocked: the arm's stderr write was never drained "
+            "while stdin/stdout was in use"
+        )
+        assert outcome["msg"] == {"type": "PING"}
+    finally:
+        transport._proc.kill()
+        transport._proc.wait(timeout=5)

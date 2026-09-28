@@ -113,3 +113,165 @@ def test_cmd_compare_writes_a_report_and_exits_with_the_verdict_code(tmp_path):
 def test_cli_requires_a_subcommand():
     with pytest.raises(SystemExit):
         cli.main([])
+
+
+# ---------------------------------------------------------------------------
+# §6.4 attribution: the search stem must be a literal, not a runtime repr
+# ---------------------------------------------------------------------------
+
+
+def _divergence(*, kind, old_value, new_value=None, path_dependent=False):
+    at = dt.datetime(2026, 9, 21, 9, 31, tzinfo=UTC)
+    return cli.compare.Divergence(
+        at=at, kind=kind, old_value=old_value, new_value=new_value,
+        old_inputs_digest="d1", new_inputs_digest="d2", path_dependent=path_dependent,
+    )
+
+
+def test_attribute_never_searches_a_runtime_value_repr():
+    """BLOCKING regression: `stem = f"{d.kind}:{d.old_value!r}"` produced
+    strings like `"orders:[{'occ': 'TSLA...', 'qty': 1, ...}]"` that can
+    never appear verbatim in a commit's diff, so `git log -S` was searched
+    with text guaranteed to return zero hits -- every such divergence was
+    silently reported 'unattributed' whether or not a real merged fix
+    caused it. A candidate/order dict with no rule-code failures carries no
+    literal at all, so it must never reach `git_log_search`.
+    """
+    d = _divergence(
+        kind="orders",
+        old_value=[{"occ": OCC, "side": "buy", "qty": 1, "limit": 1.40}],
+    )
+    calls: list[str] = []
+    result = cli._attribute([d], merge_ledger={}, git_log_search=lambda s: calls.append(s) or [])
+
+    assert calls == []  # never searched with nothing literal to find
+    assert result[0].attribution.source == "unattributed"
+    assert "runtime data" in result[0].attribution.note
+
+
+def test_attribute_searches_the_literal_rule_code_when_unambiguous():
+    """A candidate's own R-code failure (§6.2: "R1-R18, identical in every
+    SHA") *is* literal source text, unlike its occ/qty/limit -- when
+    exactly one appears, it is the stem searched.
+    """
+    d = _divergence(
+        kind="candidates",
+        old_value=[{"occ": OCC, "qty": 1, "limit": 1.40, "failures": [["R9", "quote too old"]]}],
+    )
+    calls: list[str] = []
+    cli._attribute([d], merge_ledger={}, git_log_search=lambda s: calls.append(s) or [])
+    assert calls == ["R9"]
+
+
+def test_attribute_level_divergence_searches_the_level_literal():
+    d = _divergence(kind="level", old_value="L4", new_value="L3")
+    calls: list[str] = []
+    cli._attribute([d], merge_ledger={}, git_log_search=lambda s: calls.append(s) or [])
+    assert calls == ["L4"]
+
+
+def test_attribute_ambiguous_rule_codes_are_unattributed_not_guessed():
+    """Two candidates failing on two different rules give no single literal
+    to search -- attributing to either one would be a guess, not a search
+    result, so this must stay unattributed rather than pick arbitrarily.
+    """
+    d = _divergence(
+        kind="candidates",
+        old_value=[
+            {"occ": OCC, "failures": [["R9", "quote too old"]]},
+            {"occ": OCC + "B", "failures": [["R2", "cost gate"]]},
+        ],
+    )
+    calls: list[str] = []
+    result = cli._attribute([d], merge_ledger={}, git_log_search=lambda s: calls.append(s) or [])
+    assert calls == []
+    assert result[0].attribution.source == "unattributed"
+
+
+def test_attribute_path_dependent_divergence_is_never_searched_with_no_stem():
+    """`path_dependent` divergences already refuse attribution inside
+    `compare.attribute_divergence` (§6.3) -- confirm the CLI's own
+    stem-selection wrapper does not break that by requiring a stem first.
+    """
+    d = _divergence(kind="orders", old_value=[{"occ": OCC}], path_dependent=True)
+    result = cli._attribute([d], merge_ledger={}, git_log_search=lambda _s: [])
+    assert result[0].attribution.source == "path_dependent"
+
+
+# ---------------------------------------------------------------------------
+# §6.5 exit-0 "single-tier": build_report must never validate a comparison
+# that blends provenance tiers
+# ---------------------------------------------------------------------------
+
+
+def test_build_report_never_validates_a_multi_tier_comparison():
+    """MAJOR regression: design §6.5's exit-0 row requires 'single-tier'
+    alongside n>=30 and 'not worse', but `VerdictInputs` had no field for
+    it and `build_report` hardcoded nothing that checked it -- a comparison
+    whose fills blend, say, `recorded_delayed` and `backfilled_same_vendor`
+    provenance could reach VALIDATED. CLAUDE.md is explicit that this is a
+    hard rule, not a preference: "never mix sources inside one snapshot"
+    (§2) / "tiers are never blended" (§5).
+    """
+    old_records = []
+    new_records = []
+    base = dt.datetime(2026, 9, 21, 9, 31, tzinfo=UTC)
+    for i in range(30):
+        at = base + dt.timedelta(minutes=i)
+        exit_at = at + dt.timedelta(minutes=5)
+        occ = f"{OCC}{i}"
+        buy = ReplayFill(
+            occ_symbol=occ, quantity=1, price=1.00, fees=0.0, filled_at=at,
+            spread_at_fill=0.04, tier="recorded_delayed", fill_source="cboe_delayed",
+            decision_source="cboe_delayed", delay_assumption_s=900.0, oracle_hash="h",
+        )
+        sell = ReplayFill(
+            occ_symbol=occ, quantity=-1, price=2.00, fees=0.0, filled_at=exit_at,
+            spread_at_fill=0.04, tier="backfilled_same_vendor", fill_source="cboe_delayed",
+            decision_source="cboe_delayed", delay_assumption_s=900.0, oracle_hash="h",
+        )
+        old_records.append(_record(at, fills=[buy, sell]))
+        new_records.append(_record(at, fills=[buy, sell]))
+
+    result = cli.build_report(
+        old_records, new_records, merge_ledger={}, git_log_search=lambda _s: []
+    )
+
+    assert result["tiers"]["multi_tier"] is True
+    assert sorted(result["tiers"]["distinct"]) == ["backfilled_same_vendor", "recorded_delayed"]
+    assert result["verdict"] == "INVALID"
+    assert result["verdict_exit_code"] == 2
+
+
+def test_build_report_single_tier_comparison_can_still_validate():
+    """The multi-tier guard must not become "always INVALID": an otherwise
+    identical comparison whose fills all carry the same tier must still be
+    able to reach VALIDATED.
+    """
+    old_records = []
+    new_records = []
+    base = dt.datetime(2026, 9, 21, 9, 31, tzinfo=UTC)
+    for i in range(30):
+        at = base + dt.timedelta(minutes=i)
+        exit_at = at + dt.timedelta(minutes=5)
+        occ = f"{OCC}{i}"
+        buy = ReplayFill(
+            occ_symbol=occ, quantity=1, price=1.00, fees=0.0, filled_at=at,
+            spread_at_fill=0.04, tier="recorded_delayed", fill_source="cboe_delayed",
+            decision_source="cboe_delayed", delay_assumption_s=900.0, oracle_hash="h",
+        )
+        sell = ReplayFill(
+            occ_symbol=occ, quantity=-1, price=2.00, fees=0.0, filled_at=exit_at,
+            spread_at_fill=0.04, tier="recorded_delayed", fill_source="cboe_delayed",
+            decision_source="cboe_delayed", delay_assumption_s=900.0, oracle_hash="h",
+        )
+        old_records.append(_record(at, fills=[buy, sell]))
+        new_records.append(_record(at, fills=[buy, sell]))
+
+    result = cli.build_report(
+        old_records, new_records, merge_ledger={}, git_log_search=lambda _s: []
+    )
+
+    assert result["tiers"]["multi_tier"] is False
+    assert result["verdict"] == "VALIDATED"
+    assert result["verdict_exit_code"] == 0

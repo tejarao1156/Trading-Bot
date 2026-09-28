@@ -18,6 +18,7 @@ import pytest
 from research.controlled_replay.fill_oracle import ReplayFill
 from research.controlled_replay.report import (
     OpenPosition,
+    PairedDifference,
     RoundTrip,
     RTHCycleRecord,
     VerdictExit,
@@ -198,7 +199,7 @@ def test_compute_verdict_regression_takes_priority_over_everything_else():
     validation having run.
     """
     inputs = VerdictInputs(
-        sessions_valid=False, any_missing_seam=True, new_raised=True,
+        sessions_valid=False, any_missing_seam=True, any_multi_tier=False, new_raised=True,
         new_traceback=False, new_opened_on_frozen_book=False,
         old_round_trip_count=0, new_round_trip_count=0, paired=None,
     )
@@ -207,7 +208,7 @@ def test_compute_verdict_regression_takes_priority_over_everything_else():
 
 def test_compute_verdict_invalid_when_sessions_never_validated():
     inputs = VerdictInputs(
-        sessions_valid=False, any_missing_seam=False, new_raised=False,
+        sessions_valid=False, any_missing_seam=False, any_multi_tier=False, new_raised=False,
         new_traceback=False, new_opened_on_frozen_book=False,
         old_round_trip_count=40, new_round_trip_count=40,
         paired=paired_difference([1.0] * 40),
@@ -215,15 +216,85 @@ def test_compute_verdict_invalid_when_sessions_never_validated():
     assert compute_verdict(inputs) == VerdictExit.INVALID
 
 
-def test_compute_verdict_insufficient_when_new_is_worse_beyond_one_se():
-    deltas = [-100.0] * 30
-    paired = paired_difference(deltas)
+def test_compute_verdict_invalid_when_tiers_are_blended():
+    """§6.5's exit-0 row requires "single-tier"; a comparison that blends
+    provenance tiers must never reach VALIDATED, whatever n or the sign of
+    the difference say -- CLAUDE.md §2/§5: sources and tiers are never
+    mixed or blended.
+    """
     inputs = VerdictInputs(
-        sessions_valid=True, any_missing_seam=False, new_raised=False,
+        sessions_valid=True, any_missing_seam=False, any_multi_tier=True, new_raised=False,
+        new_traceback=False, new_opened_on_frozen_book=False,
+        old_round_trip_count=40, new_round_trip_count=40,
+        paired=paired_difference([10.0] * 40),
+    )
+    assert compute_verdict(inputs) == VerdictExit.INVALID
+
+
+def test_compute_verdict_insufficient_when_new_is_worse_beyond_one_se():
+    """Non-degenerate variance on purpose: 15 trips at -150.0 and 15 at
+    -50.0 give `mean=-100.0`, `sd~=50.85`, `standard_error~=9.28` -- unlike
+    the previous `deltas=[-100.0] * 30` version of this test, `sd` and
+    `standard_error` here are not `0.0`.
+
+    This test cannot, on its own, distinguish `compute_verdict`'s correct
+    per-trip comparison (`mean >= -standard_error`) from the scale-mismatched
+    aggregate one that shipped (`total >= -standard_error`): whenever `mean`
+    is worse than `-standard_error`, `total` (`= mean * n`, n>=1, same sign)
+    is *at least as far* below `-standard_error`, so both formulas agree
+    that a genuinely-worse result is INSUFFICIENT -- the mean-vs-total
+    defect can only ever make a comparison *harder* to VALIDATE, never
+    easier, so it is invisible from this side of the boundary by
+    construction. `test_the_verdict_compares_the_mean_to_its_own_standard_
+    error` below, and `test_at_or_above_the_floor_with_a_favourable_
+    difference_validates` in `tests/test_a_below_floor_comparison_exited_
+    zero.py`, are the tests that actually catch it, from the
+    should-VALIDATE side. This test is kept, with real variance, to guard
+    the ordinary "worse stays INSUFFICIENT" behaviour against unrelated
+    regressions (e.g. a flipped comparison operator).
+    """
+    deltas = [-150.0] * 15 + [-50.0] * 15
+    paired = paired_difference(deltas)
+    assert paired is not None
+    assert paired.sd > 0.0
+    assert paired.standard_error > 0.0
+    inputs = VerdictInputs(
+        sessions_valid=True, any_missing_seam=False, any_multi_tier=False, new_raised=False,
         new_traceback=False, new_opened_on_frozen_book=False,
         old_round_trip_count=30, new_round_trip_count=30, paired=paired,
     )
     assert compute_verdict(inputs) == VerdictExit.INSUFFICIENT
+
+
+def test_the_verdict_compares_the_mean_to_its_own_standard_error():
+    """Direct, mutation-proof algebraic evidence for §6.5's "not worse
+    beyond one SE": `compute_verdict` must compare `PairedDifference.mean`
+    (a per-trip statistic) against `standard_error` (that same per-trip
+    statistic's own uncertainty), never `.total` (`mean * n`, an aggregate
+    that scales with sample size) against it.
+
+    n=100, mean=-3.03, sd=47.20 -> standard_error=4.72, total=-303.0
+    (the review's own reproduction figures): the mean difference is well
+    inside one SE of zero -- statistically indistinguishable from "no
+    difference", and design §6.5's own criterion for VALIDATED once n>=30
+    with no structural regression. The aggregate total is not: `-303.0` is
+    nowhere near `-4.72`. Reinstating `total >= -standard_error` in
+    `compute_verdict` makes this VerdictExit.INSUFFICIENT instead of
+    VALIDATED, which is this test's whole point.
+    """
+    paired = PairedDifference(
+        n=100, mean=-3.03, sd=47.20, standard_error=4.72, total=-303.0, t=-3.03 / 4.72,
+        leave_one_out_low=-303.0 - 100.0, leave_one_out_high=-303.0 + 100.0,
+    )
+    assert paired.mean >= -paired.standard_error  # correct: not worse
+    assert paired.total < -paired.standard_error  # the reinstated defect's answer: worse
+
+    inputs = VerdictInputs(
+        sessions_valid=True, any_missing_seam=False, any_multi_tier=False, new_raised=False,
+        new_traceback=False, new_opened_on_frozen_book=False,
+        old_round_trip_count=100, new_round_trip_count=100, paired=paired,
+    )
+    assert compute_verdict(inputs) == VerdictExit.VALIDATED
 
 
 # ---------------------------------------------------------------------------
