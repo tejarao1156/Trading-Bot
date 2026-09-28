@@ -665,11 +665,17 @@ class Engine:
     """Entries this process filled, per market date. See :meth:`trades_today`."""
     _unmeasured_days: set[dt.date] = field(default_factory=set)
     """Days whose spend belongs to a process that is gone. See :meth:`_observe_day`."""
-    _last_held_quote: dict[str, tuple[dt.datetime, object]] = field(default_factory=dict)
+    _last_held_quote: dict[str, tuple[dt.datetime, object, object]] = field(
+        default_factory=dict)
     """The last quote the chosen source printed for each contract the book holds.
 
-    Keyed by OCC, valued by the snapshot's own timestamp and the quote. Bounded
-    by the open book rather than by the chain -- it holds at most
+    Keyed by OCC, valued by the snapshot's own timestamp, the quote, and the
+    snapshot's own ``source`` (VAL-3 review round 2: the source travels with
+    the memory now, so a position later priced off this entry can be reported
+    against the book that actually printed it rather than whatever book the
+    cycle that *reads* the memory happens to have fetched -- see
+    ``_remembered_quote`` and ``Engine._held_quote_map``'s ``book_by_symbol``).
+    Bounded by the open book rather than by the chain -- it holds at most
     ``max_concurrent_positions`` entries -- and by
     :data:`REMEMBERED_QUOTE_MAX_AGE_S`. Empty after a restart, which is exactly
     the behaviour that stood before it existed.
@@ -2260,16 +2266,36 @@ class Engine:
         # This is not a blend. The chosen source wins wherever it has a quote;
         # the fallback only fills a gap, and only for contracts the book holds.
         from_memory: set[str] = set()
-        by_symbol = self._held_quote_map(snapshot, now, remembered=from_memory)
+        book_by_symbol: dict[str, str | None] = {}
+        by_symbol = self._held_quote_map(snapshot, now, remembered=from_memory,
+                                         book_by_symbol=book_by_symbol)
         # VAL-3 survivor 2: an exit line said what fired and what it fired on,
         # never how old the book behind it was. After Webull is armed,
         # `snapshot.source` flips between `webull_chain` (seconds old,
         # measured) and `cboe_delayed` (900s, assumed) cycle to cycle, and
         # neither `_log_exit`'s line nor the order this stage submits said
         # which -- an operator reading a stop fire could not tell a real-time
-        # book from a 15-minute-old fallback. Computed once per cycle, not per
-        # position: the chosen source does not change within one `_run_exits`
-        # call. Reporting only -- nothing below reads `book`.
+        # book from a 15-minute-old fallback.
+        #
+        # `book` (below) is the *cycle's* book, used only where a line has no
+        # specific position's quote to point to (BOOK SHORT, before any quote
+        # lookup; "no quote to sell against", where by definition no book --
+        # fresh, history or remembered -- had anything for this contract).
+        # Every line that prices an exit off an actual quote uses
+        # `book_by_symbol[pos.occ_symbol]` instead (VAL-3 review round 2):
+        # `_held_quote_map` fills it per position from whichever layer
+        # actually answered that position, so a contract priced off this
+        # engine's own remembered print of an *older, differently-sourced*
+        # book is reported against that memory's own source and age, never
+        # against this cycle's fresh, unrelated snapshot. Before this, `book`
+        # was computed once here from the chain-level snapshot and handed to
+        # every position regardless of which layer priced it -- so a position
+        # answered from a 900-second-old memory of `cboe_delayed` was logged
+        # and recorded as fired on this cycle's fresh `webull_chain` book,
+        # defeating the exact operator-visibility guarantee survivor 2 exists
+        # to provide. Reporting only in both cases -- nothing below reads
+        # either `book` or `book_by_symbol` to decide whether or at what price
+        # an exit fires.
         book = self._exit_book_provenance(snapshot)
         # A position that has left the book stops being counted for non-fills,
         # and for exits the protective interlock held back.
@@ -2404,6 +2430,14 @@ class Engine:
                     self._log_exit(closed, pos, decision,
                                    "no quote to sell against", book=book)
                     continue
+                # This position's own book, from whichever layer actually
+                # answered it -- never the cycle's, which is only correct for
+                # a contract the cycle's own chosen snapshot quoted directly.
+                # See `_held_quote_map`'s `book_by_symbol` and the comment
+                # above `book`'s own assignment. Every line and the order
+                # itself, from here to the end of this position's handling,
+                # uses this rather than `book`.
+                exit_book = book_by_symbol.get(pos.occ_symbol)
                 intent = OrderIntent(
                     legs=[Leg(quote=quote, side=Side.SELL)],
                     quantity=abs(pos.quantity),
@@ -2419,16 +2453,17 @@ class Engine:
                         unfilled=self._unfilled_exit_cycles.get(
                             pos.occ_symbol, 0)),
                     submitted_at=now,
-                    # `book` rides on the recorded order (`record_order` writes
-                    # `intent.meta` whole into `order_events.payload_json`) so
-                    # the same provenance the log line carries survives a
-                    # restart and a ledger replay, not only this cycle's
-                    # stdout.
+                    # `exit_book` rides on the recorded order (`record_order`
+                    # writes `intent.meta` whole into
+                    # `order_events.payload_json`) so the same provenance the
+                    # log line carries survives a restart and a ledger replay,
+                    # not only this cycle's stdout.
                     meta={"exit": True, "reason": str(decision.reason),
-                          "detail": decision.detail, "book": book},
+                          "detail": decision.detail, "book": exit_book},
                 )
                 if self.dry_run:
-                    self._log_exit(closed, pos, decision, "dry run", book=book)
+                    self._log_exit(closed, pos, decision, "dry run",
+                                   book=exit_book)
                     continue
                 # **This process may not sell what its broker is not holding.**
                 #
@@ -2455,7 +2490,7 @@ class Engine:
                         f"REFUSED: held at {pos.venue or VENUE_UNKNOWN}, this "
                         f"process is wired to "
                         f"{getattr(self.broker, 'venue', None) or VENUE_UNKNOWN}",
-                        venue=pos.venue, book=book)
+                        venue=pos.venue, book=exit_book)
                     continue
                 # **The standing sell comes off before ours goes on.**
                 #
@@ -2477,7 +2512,7 @@ class Engine:
                     # no order for `_count_the_non_fill` to see. See
                     # `_deferred_exit_cycles`.
                     self._deferred_exit_cycles[pos.occ_symbol] = held_back + 1
-                    self._log_exit(closed, pos, decision, blocked, book=book)
+                    self._log_exit(closed, pos, decision, blocked, book=exit_book)
                     continue
                 # **Not beside an exit whose fate is unknown.** See
                 # `_exit_outcome_unknown`.
@@ -2532,7 +2567,7 @@ class Engine:
                         self._unsent_exit_cycles[pos.occ_symbol] = (
                             unsent + 1, waiting)
                         self._log_exit(closed, pos, decision,
-                                       f"NOT SENT: {waiting}", book=book)
+                                       f"NOT SENT: {waiting}", book=exit_book)
                         continue
                 key = self._idempotency_key(intent, now, kind="exit",
                                             round_trip=pos.opened_at)
@@ -2609,12 +2644,12 @@ class Engine:
                             "NOT SENT: the venue returned an order this book "
                             f"already holds ({order.order_id}); the position "
                             "is still open and the exit is re-proposed next "
-                            "cycle", venue=order.venue, book=book)
+                            "cycle", venue=order.venue, book=exit_book)
                         continue
                     self._count_the_non_fill(pos.occ_symbol, order)
                     self._log_exit(closed, pos, decision,
                                    self._exit_outcome(order),
-                                   venue=order.venue, book=book)
+                                   venue=order.venue, book=exit_book)
                 except VenueMismatch as exc:
                     # The third gate, and the only one that can fire after an
                     # order has actually been placed. `broker.venue` passed the
@@ -2633,7 +2668,7 @@ class Engine:
                                    f"{exc.fill_venue} and the position is held "
                                    f"at {exc.held_at}",
                                    venue=getattr(self.broker, "venue", None),
-                                   book=book)
+                                   book=exit_book)
                 except Exception as exc:
                     # The venue the submission was *attempted* at, which is the
                     # one that refused it. The position's own venue answers a
@@ -2652,13 +2687,18 @@ class Engine:
                                                                 failed)
                     self._log_exit(closed, pos, decision, failed,
                                    venue=getattr(self.broker, "venue", None),
-                                   book=book)
+                                   book=exit_book)
             except Exception as exc:
                 log.exception("exit check failed for %s; other positions "
                               "continue", pos.occ_symbol)
+                # `exit_book` may not have been assigned yet -- the exit check
+                # itself, before any quote was even looked at, can be what
+                # raised. `book_by_symbol` still answers correctly for this
+                # position if a quote *was* found before the raise; the
+                # cycle's own `book` is the only fact left otherwise.
                 self._log_exit(closed, pos, None,
                                f"exit check raised: {type(exc).__name__}: {exc}",
-                               book=book)
+                               book=book_by_symbol.get(pos.occ_symbol, book))
         return closed
 
     def _unpriceable_notice(self, unpriceable: list[str]) -> str:
@@ -4155,7 +4195,9 @@ class Engine:
     def _held_quote_map(self, snapshot: ChainSnapshot | None,
                         now: dt.datetime | None = None, *,
                         allow_remembered: bool = True,
-                        remembered: set[str] | None = None) -> dict:
+                        remembered: set[str] | None = None,
+                        book_by_symbol: dict[str, str | None] | None = None
+                        ) -> dict:
         """This cycle's quote for every contract the book holds, if there is one.
 
         One implementation, two call sites: the classification at step 2 and
@@ -4196,35 +4238,71 @@ class Engine:
         a caller has to be able to charge them differently. See ``_run_exits``:
         a remembered quote supplies a *spread* and a bid, and deliberately not
         a theta.
+
+        ``book_by_symbol``, when given, is filled with **this specific
+        position's** book provenance -- never the cycle's, which is only true
+        for a contract this cycle's own chosen snapshot actually quoted (VAL-3
+        review round 2, survivor 2 recheck). Before this, the exit stage
+        computed provenance once per cycle from the chain-level snapshot and
+        stamped every exit with it regardless of which layer actually
+        answered a given contract, so a position priced off this engine's own
+        900-second-old memory of a *different* source's book was logged and
+        recorded as though the current cycle's fresh, different-source book
+        had fired it. Three distinct answers, one per layer:
+        - the fresh snapshot: the cycle's own ``"{source} {age}s
+          measured|assumed"`` -- the only case that answer was ever right for;
+        - the app's bounded snapshot history (``_safe_held_quotes``): ``None``
+          -- that layer hands back a bare quote with no source or age of its
+          own, and inventing "this cycle's book" for it would repeat exactly
+          the mistake being fixed. Unknown is not zero, and it is not this
+          cycle's book either;
+        - this engine's own remembered quote: the *remembered* source and age
+          (``"{source} {age}s remembered"``), computed by
+          :meth:`_remembered_quote` from what was actually stored, not from
+          whatever snapshot this cycle happened to fetch.
         """
         by_symbol = ({q.occ_symbol: q for q in snapshot.quotes}
                      if snapshot is not None else {})
         held = [p.occ_symbol for p in self.portfolio.open_positions]
         missing = [occ for occ in held if occ not in by_symbol]
         out = {occ: by_symbol[occ] for occ in held if occ in by_symbol}
+        if book_by_symbol is not None:
+            fresh_book = (self._exit_book_provenance(snapshot)
+                         if snapshot is not None else None)
+            for occ in out:
+                book_by_symbol[occ] = fresh_book
         if missing and allow_remembered:
             for occ, quote in self._safe_held_quotes(missing).items():
                 out.setdefault(occ, quote)
+                if book_by_symbol is not None:
+                    # The history layer states neither a source nor an age
+                    # for what it hands back -- see the docstring above.
+                    book_by_symbol.setdefault(occ, None)
         # Two different instants, and conflating them is how a memory stops
         # expiring. `stamp` is how old the *quote* is -- the snapshot's own
         # timestamp, never "now" -- and `clock` is the moment the age is
         # measured from.
         stamp = getattr(snapshot, "snapshot_ts", None)
+        source = getattr(snapshot, "source", None)
         clock = now or stamp
-        self._remember_held_quotes(by_symbol, held, stamp)
+        self._remember_held_quotes(by_symbol, held, stamp, source)
         if allow_remembered:
             for occ in held:
                 if occ in out:
                     continue
-                quote = self._remembered_quote(occ, clock)
-                if quote is not None:
+                remembered_entry = self._remembered_quote(occ, clock)
+                if remembered_entry is not None:
+                    quote, remembered_book = remembered_entry
                     out[occ] = quote
                     if remembered is not None:
                         remembered.add(occ)
+                    if book_by_symbol is not None:
+                        book_by_symbol[occ] = remembered_book
         return out
 
     def _remember_held_quotes(self, by_symbol: dict, held: list[str],
-                              stamp: dt.datetime | None) -> None:
+                              stamp: dt.datetime | None,
+                              source: str | None = None) -> None:
         """Keep the chosen source's last print for each held contract.
 
         Only the winning snapshot is remembered, and stamped with that
@@ -4234,6 +4312,14 @@ class Engine:
         reading of an unknown age that "unknown is not zero" forbids -- the
         memory would then be a quarter of an hour younger than the paper it is
         printed on, and on a stalled feed it would never expire at all.
+
+        ``source`` is the snapshot's own ``source`` (``snapshot.source``),
+        remembered alongside the quote (VAL-3 review round 2) so a later
+        cycle that prices an exit off this memory can say which book actually
+        printed it, rather than which book *that* cycle happened to fetch.
+        ``by_symbol`` only ever holds quotes from one snapshot per call --
+        this cycle's chosen source -- so one ``source`` for the whole call is
+        correct, never a blend.
         """
         # Bounded by the open book: a contract that is no longer held is
         # forgotten, so this can never grow past the position cap. Done first
@@ -4246,10 +4332,18 @@ class Engine:
         for occ in held:
             quote = by_symbol.get(occ)
             if quote is not None:
-                self._last_held_quote[occ] = (stamp, quote)
+                self._last_held_quote[occ] = (stamp, quote, source)
 
     def _remembered_quote(self, occ: str, clock: dt.datetime | None):
-        """The last print for ``occ``, or ``None`` once it is too old.
+        """The last print for ``occ`` and its book, or ``None`` once too old.
+
+        Returns ``(quote, book)`` where ``book`` is
+        ``"{source} {age:.0f}s remembered"`` -- the source this print
+        actually came from and how old it is *now*, never the current
+        cycle's own book (VAL-3 review round 2) -- or ``None`` for ``book``
+        when no source was recorded for this entry (a memory written before
+        this field existed cannot state one, and inventing one would be the
+        exact mistake this fix closes).
 
         Never raises. A timestamp that cannot be subtracted is an unknown age,
         and an unknown age is too old -- this sits inside the exit stage, and
@@ -4258,7 +4352,7 @@ class Engine:
         entry = self._last_held_quote.get(occ)
         if entry is None or clock is None:
             return None
-        seen, quote = entry
+        seen, quote, source = entry
         try:
             age = (clock - seen).total_seconds()
         except TypeError:
@@ -4273,7 +4367,8 @@ class Engine:
         log.warning("%s is quoted by no book this cycle; the exit is priced "
                     "off this engine's own last print for it, %.0fs old",
                     occ, age)
-        return quote
+        book = f"{source} {age:.0f}s remembered" if source else None
+        return quote, book
 
     def _mark_the_unsellable(self, marks: dict[str, float],
                              snapshot: ChainSnapshot | None, *,

@@ -109,17 +109,23 @@ def test_an_exit_line_did_not_say_how_old_its_book_was(ladder):
     assert "cboe_delayed 900s assumed" in stale_line, stale_line
 
 
-def test_an_exit_line_with_no_book_at_all_does_not_invent_one(ladder):
-    """No chain reached this cycle; the line must not name a source anyway.
+def test_a_remembered_quote_names_its_own_book_not_the_cycle_that_has_none(
+        ladder):
+    """No chain reached THIS cycle, but the memory that priced the exit did
+    come from one, and the line says so (VAL-3 review round 2).
 
     ``_run_exits`` still runs off marks and this engine's own remembered
-    quotes with ``snapshot=None`` -- that is the point of the
-    remembered-quote layer (``REMEMBERED_QUOTE_MAX_AGE_S``). Naming a book
-    here would be worse than naming none: it would attribute a decision to a
-    book that was never read this cycle. The memory has to be warmed by a
-    prior cycle that DID see a book, on the same engine instance, or the
-    position is simply unpriceable and nothing about book provenance is
-    exercised at all.
+    quotes with ``snapshot=None`` this cycle -- that is the point of the
+    remembered-quote layer (``REMEMBERED_QUOTE_MAX_AGE_S``). Before this
+    round, the line named no book at all here, on the reasoning that "no
+    chain reached this cycle" -- which conflated two different facts: this
+    *cycle* fetched nothing, but the *quote* the exit was actually priced
+    against is a real, identifiable print from two cycles ago. Naming
+    nothing understated what an operator could actually be told. The memory
+    has to be warmed by a prior cycle that DID see a book, on the same
+    engine instance, or the position is simply unpriceable and no quote
+    reaches the exit at all -- see
+    ``test_a_position_with_no_quote_anywhere_names_no_book``.
     """
     q = quote(bid=0.59, ask=0.63, last=0.61)
     pf = _stopped_out_portfolio(q.occ_symbol)
@@ -139,7 +145,95 @@ def test_an_exit_line_with_no_book_at_all_does_not_invent_one(ladder):
     assert result.exits, "the stop never fired off the remembered quote"
     line = result.exits[0]
     assert "stop" in line, line
+    # Named, and named distinctly from a book this cycle actually read: never
+    # "measured" or "assumed" (the two bases a fresh `ChainSnapshot` can
+    # carry), always "remembered" -- so a reader can tell a live read from a
+    # memory of one at a glance, never confusing the two formats.
+    assert "webull_chain 60s remembered" in line, line
+    assert "measured" not in line and "assumed" not in line, line
+
+
+def test_a_position_with_no_quote_anywhere_names_no_book(ladder):
+    """Never warmed, never quoted: nothing to attribute a book to at all.
+
+    Distinct from the remembered-quote case above -- there the memory holds a
+    real, identifiable print; here there has never been one, this engine's
+    memory is empty for this contract, and the position simply has no quote
+    to sell against. The line must not invent a book for either failure to
+    be told apart from a genuine one.
+    """
+    q = quote(bid=0.59, ask=0.63, last=0.61)
+    pf = _stopped_out_portfolio(q.occ_symbol)
+    eng = make_engine(ladder, None, dry_run=True, portfolio=pf,
+                      exit_rules=ExitRules(), propose=lambda *_: [],
+                      # With no quote at all, the stop trigger falls all the
+                      # way back to the bare mark rather than a sellable price
+                      # half a spread lower -- see `sellable_mark` -- so the
+                      # mark needs enough room to clear -50% on its own.
+                      marks=lambda: {q.occ_symbol: 0.40})
+    eng.fetch_chain = lambda now: None
+    result = eng.tick(NOW)
+
+    assert result.exits, "the position was never even considered"
+    line = result.exits[0]
+    assert "no quote to sell against" in line, line
     assert "book" not in line, line
+
+
+def test_a_position_missing_from_a_fresh_book_is_not_credited_to_it(ladder):
+    """VAL-3 review round 2 (BLOCKING): the exact gap the finding named.
+
+    A fresh chain DOES reach this cycle -- real-time, measured, seconds old
+    -- but it does not carry this specific held contract, so the exit is
+    still priced off this engine's own remembered quote from an older,
+    differently-sourced cycle. Before this fix, ``book`` was computed once
+    per ``_run_exits`` call from the cycle-level chain snapshot and handed to
+    *every* position regardless of which layer actually priced it -- so this
+    exit's line and its recorded order both claimed the fresh, current-cycle
+    ``webull_chain`` book fired it, when what actually priced the stop was a
+    300-second-old ``cboe_delayed`` print, defeating the exact
+    operator-visibility guarantee survivor 2 was filed to provide.
+    """
+    q = quote(bid=0.59, ask=0.63, last=0.61)
+    pf = _stopped_out_portfolio(q.occ_symbol)
+    # Cycle 1: a stale, assumed cboe_delayed book quotes and warms the memory.
+    warm_at = NOW - dt.timedelta(seconds=300)
+    warm = ChainSnapshot(
+        source="cboe_delayed", snapshot_ts=warm_at, ingest_ts=warm_at,
+        spot=353.0, quotes=[q], publisher_stamped=False,
+        assumed_delay_s=900.0)
+    recorded = []
+    eng = make_engine(ladder, warm, dry_run=False, portfolio=pf,
+                      exit_rules=ExitRules(), propose=lambda *_: [],
+                      marks=lambda: {q.occ_symbol: 1.20},
+                      on_order=recorded.append)
+    warmup = eng.tick(warm_at)
+    assert warmup.exits == [], "the warm-up cycle must not itself stop"
+
+    # Cycle 2: a fresh, real-time webull_chain book -- but it does not carry
+    # this contract at all, only some other one.
+    other = quote(occ_symbol="TSLA260918C00999000", strike=999.0,
+                 bid=0.01, ask=0.02)
+    fresh = ChainSnapshot(
+        source="webull_chain", snapshot_ts=NOW - dt.timedelta(seconds=2),
+        ingest_ts=NOW, spot=353.0, quotes=[other])
+    eng.fetch_chain = lambda now: fresh
+    eng.marks = lambda: {q.occ_symbol: 0.61}
+    result = eng.tick(NOW)
+
+    assert result.exits, "the stop never fired off the remembered quote"
+    line = result.exits[0]
+    assert "stop" in line, line
+    assert "cboe_delayed 300s remembered" in line, line
+    assert "webull_chain" not in line, (
+        "the line must not credit this cycle's fresh, unrelated book with "
+        f"pricing an exit it never quoted: {line}")
+
+    exits = [o for o in recorded if (o.intent.meta or {}).get("exit")]
+    assert exits, "the stop never reached `_record`"
+    assert exits[0].intent.meta["book"] == "cboe_delayed 300s remembered", (
+        exits[0].intent.meta)
+    assert exits[0].intent.meta["book"] in result.exits[0]
 
 
 def test_the_recorded_exit_order_carries_the_same_book_the_line_named(ladder):

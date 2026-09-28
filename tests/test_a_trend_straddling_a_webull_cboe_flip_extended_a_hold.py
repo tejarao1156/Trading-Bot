@@ -129,3 +129,69 @@ def test_tag_last_on_an_empty_trail_is_a_no_op():
     trail.note(100.0, NOW)
     trail.tag_last("webull_chain")
     assert trail._sources == ["webull_chain"]
+
+
+def test_tag_last_after_a_rejected_reading_did_not_relabel_the_prior_point():
+    """VAL-3 review round 2: a rejected `note` must not hand its tag to the
+    reading before it.
+
+    Direction (a) of the finding: three genuine ``webull_chain`` readings,
+    with one rejected (glitch) reading in between them, tagged with a
+    *different* source. Before this fix, ``tag_last`` checked only
+    ``if self._sources:`` and unconditionally overwrote index -1 -- which,
+    after the rejected ``note`` (which appends nothing), was still the
+    *first* reading, not the rejected one. That mislabeled a perfectly good
+    single-source window as mixed and spuriously refused a legitimate trend
+    -- Requirement Zero: a guard that could refuse a legitimate reading, now
+    refusing one it must not.
+    """
+    trail = SpotTrail()
+    trail.note(100.0, NOW - dt.timedelta(minutes=14))
+    trail.tag_last("webull_chain")
+    # A glitched reading this cycle -- `note` rejects it and appends nothing.
+    trail.note(0.0, NOW - dt.timedelta(minutes=10))
+    trail.tag_last("cboe_delayed")          # must be a no-op: nothing to tag
+    trail.note(115.0, NOW - dt.timedelta(minutes=8))
+    trail.tag_last("webull_chain")
+    trail.note(130.0, NOW)
+    trail.tag_last("webull_chain")
+
+    assert trail._sources == ["webull_chain", "webull_chain", "webull_chain"], (
+        "the rejected reading's tag must not have reached the first, "
+        f"unrelated point: {trail._sources}")
+    got = trail.trend(NOW)
+    assert got is not None, (
+        "a single-source window must not be spuriously refused because a "
+        "glitched reading in between was mistagged onto an earlier point")
+    assert got == pytest.approx((130.0 - 100.0) / 100.0)
+
+
+def test_tag_last_after_a_rejected_reading_did_not_launder_a_real_flip():
+    """VAL-3 review round 2, direction (b): the same bug, the other way.
+
+    A genuinely mixed sequence -- a real ``cboe_delayed`` point, then a
+    rejected reading tagged ``webull_chain``, then two real ``webull_chain``
+    points. Before this fix, the rejected reading's tag mislabeled the real
+    ``cboe_delayed`` point as ``webull_chain``, laundering a genuine
+    cross-clock flip into looking like one continuous book -- exactly the
+    money-relevant consequence VAL-3 survivor 4 was filed to eliminate:
+    ``trend`` would difference a real-time print against a stale one as if
+    they were the same clock and could extend a decaying hold on the
+    artifact.
+    """
+    trail = SpotTrail()
+    trail.note(100.0, NOW - dt.timedelta(minutes=14))
+    trail.tag_last("cboe_delayed")          # real, stale
+    trail.note(0.0, NOW - dt.timedelta(minutes=10))
+    trail.tag_last("webull_chain")          # must be a no-op: nothing to tag
+    trail.note(115.0, NOW - dt.timedelta(minutes=8))
+    trail.tag_last("webull_chain")
+    trail.note(130.0, NOW)
+    trail.tag_last("webull_chain")
+
+    assert trail._sources == ["cboe_delayed", "webull_chain", "webull_chain"], (
+        "the rejected reading's tag must not have relabeled the real "
+        f"cboe_delayed point: {trail._sources}")
+    assert trail.trend(NOW) is None, (
+        "a window that genuinely visited two books must still refuse, not "
+        "report a fabricated move computed by differencing across the flip")

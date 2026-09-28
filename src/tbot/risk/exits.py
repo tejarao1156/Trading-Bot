@@ -777,7 +777,7 @@ class SpotTrail:
     configured cadence makes this bind sooner, which is the same direction.
     """
 
-    __slots__ = ("_points", "_sources")
+    __slots__ = ("_pending_tag", "_points", "_sources")
 
     def __init__(self) -> None:
         self._points: list[tuple[dt.datetime, float]] = []
@@ -791,6 +791,24 @@ class SpotTrail:
         tuple would raise ``ValueError: too many values to unpack`` there on
         the very next cycle, in a caller this fix does not own and must not
         change the shape of. See VAL-3 survivor 4.
+        """
+        self._pending_tag: bool = False
+        """Whether the most recent :meth:`note` call actually appended.
+
+        VAL-3 review round 2 (survivor 4 recheck): ``tag_last`` used to decide
+        whether it had anything to tag by asking ``if self._sources:`` alone,
+        which is true the moment *any* reading has ever been kept -- not only
+        when the ``note`` call immediately before it was the one that kept
+        one. ``note`` rejects a NaN, zero, negative or unparseable spot by
+        returning before it appends, so a caller that always pairs ``note()``
+        with ``tag_last(source)`` (the live engine does, at
+        ``Engine.tick``) retagged whatever the *previous* successful reading
+        was with the new cycle's source on the very cycle its own reading was
+        rejected -- silently laundering an older, unrelated point's
+        provenance. This flag is the pairing: set the moment ``note`` keeps a
+        reading, cleared the moment ``tag_last`` consumes it (or ``note``
+        rejects the next one before it is consumed), so ``tag_last`` can
+        never reach past the reading its own paired ``note`` call just kept.
         """
 
     def note(self, spot: object, now: dt.datetime, *,
@@ -808,6 +826,10 @@ class SpotTrail:
         it calls :meth:`tag_last` immediately afterwards instead. See VAL-3
         survivor 4.
         """
+        # Cleared unconditionally, before the validity check: whatever the
+        # previous `note` left pending is no longer this call's to answer
+        # for, whether this reading is kept or rejected. See `_pending_tag`.
+        self._pending_tag = False
         try:
             price = float(spot)                     # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -816,6 +838,12 @@ class SpotTrail:
             return
         self._points.append((now, price))
         self._sources.append(source)
+        # The reading just appended is always the newest, so it is always
+        # kept by the cutoff below (`now >= cutoff` is immediate from
+        # `cutoff = now - ...`) -- pruning only ever removes from the front.
+        # `tag_last` is therefore safe to retag index -1 for exactly this
+        # reading until the next `note` call clears the flag again.
+        self._pending_tag = True
         cutoff = now - dt.timedelta(minutes=self.WINDOW_MIN * 2)
         if self._points[0][0] < cutoff:
             keep = [i for i, (at, _) in enumerate(self._points)
@@ -826,15 +854,26 @@ class SpotTrail:
     def tag_last(self, source: str | None) -> None:
         """Attach a source to the reading the most recent :meth:`note` kept.
 
-        A no-op when ``note`` rejected that reading (a NaN, zero, negative or
-        unparseable spot) -- ``_sources`` is always exactly as long as
-        ``_points``, so an empty trail has nothing to tag, and there is no
-        way to tag the wrong entry. Calling this before the first ``note``,
-        or twice in a row with no ``note`` between, only ever touches the
-        newest recorded point, never an older one.
+        A no-op unless the *immediately preceding* call to :meth:`note` is
+        the one that appended the trail's newest entry -- tracked by
+        :attr:`_pending_tag`, which ``note`` sets the instant it keeps a
+        reading and clears the instant it rejects one, and which this method
+        consumes (clears) the moment it acts. Calling this before the first
+        ``note``, after a ``note`` that rejected its reading, or twice in a
+        row with no ``note`` in between, is a true no-op every time -- there
+        is no way to tag the wrong entry, including the one this class used
+        to get wrong: a rejected reading (NaN, zero, negative or unparseable
+        spot) leaves ``_sources`` exactly as long as ``_points`` -- ``note``
+        never appends to either on rejection -- so checking only
+        ``if self._sources:`` could not tell "the last reading was just kept"
+        apart from "some earlier, unrelated reading is the last one on file",
+        and silently mislabeled that earlier point's provenance instead. See
+        VAL-3 survivor 4 and
+        ``tests/test_a_trend_straddling_a_webull_cboe_flip_extended_a_hold.py``.
         """
-        if self._sources:
+        if self._pending_tag and self._sources:
             self._sources[-1] = source
+        self._pending_tag = False
 
     def trend(self, now: dt.datetime) -> float | None:
         """The signed move across the window, or ``None`` rather than a guess.
