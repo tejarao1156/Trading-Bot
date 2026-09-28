@@ -249,6 +249,7 @@ from tbot.risk.order import Leg, OrderIntent, OrderType, Side
 __all__ = [
     "CLEAR_ABSENT_UNSETTLED_ENV",
     "LEGACY_TRADING_ENV_NAMES",
+    "MAX_BOOK_PAGES",
     "PAPER_ACCOUNT_ID_ENV",
     "PAPER_APP_KEY_ENV",
     "PAPER_APP_SECRET_ENV",
@@ -257,6 +258,7 @@ __all__ = [
     "PAPER_REGION_ENV",
     "PROTECTIVE_ORDERS_KEY",
     "PROTECTIVE_ORDER_TYPE",
+    "PROTECTIVE_REFUSAL_COOLDOWN_S",
     "PROTECTIVE_TIME_IN_FORCE",
     "PROTECTIVE_VENUE_BUDGET_LIMIT_60S",
     "UNSETTLED_ABSENT_CONFIRMATIONS",
@@ -381,6 +383,65 @@ when there is not enough of the cycle left to pay for it. A cycle that skips it
 sees less and says so; a cycle that spends its whole budget here sees nothing at
 all, because the exits never run.
 """
+
+MAX_BOOK_PAGES = 5
+"""How many pages of one book read are followed before the read is refused.
+
+``list_order_open`` and ``list_order_history`` are paginated: the SDK says the
+``pagination_key`` is "not returned on the last page"
+(``trade/v3/order_operation_v3.py``). One call each read page one and called it
+the whole book, so a resting sell on page two read as absent -- the answer that
+licenses a second sell -- and a fill there was never discovered.
+
+**The spelling of the key in the body is the SDK's parameter name, not a
+measured byte.** No live answer has yet had a second page; one page has held 71
+rows. A body without the key is read exactly as before, in one call, so a wrong
+guess costs nothing the old reader did not already lose.
+
+Five, and past it the read is **unreadable**, not short: a book whose sixth page
+was never seen is not a book with nothing on its sixth page. Each page is a
+round trip against a cycle whose budget this module already rations, and an
+account of this size has never had more than a handful of open orders.
+
+**Unreadable does not mean the pages already read are thrown away.**
+:meth:`WebullBroker._read_book` raises :class:`_BookOverrun`, carrying the rows
+of every page it did follow, and the two callers use that on purpose
+differently. The open-book read (``reconcile``, ``_read_open_rows``) still
+answers as fully unreadable -- ``resting_sell_on_contract`` needs a *complete*
+book to say a contract has no standing sell, and a partial one that happens to
+be missing the one page with the order on it is exactly the gap that licenses a
+second sell. The history read is discovery, not a gate: a fill on page one is a
+fill whether or not page six was ever reached, so ``reconcile`` keeps the rows
+`_BookOverrun` carries and only sets ``history_ok`` to ``False`` -- which is
+already the code for "do not treat silence as absence" that a skipped or failed
+history read produces. Found by review of REST-1 (BLIND-RUN-REST survivor 4,
+recheck): the first cut of this fix raised past the cap on both reads and threw
+every row away, including page one, which regressed a live account whose
+history was proven still growing on 2026-09-22/23 -- strictly worse than the
+one-page read it replaced.
+
+``start_time`` is **not** passed to ``list_order_history``, although an
+unsettled order older than the venue's default window would be missed without
+it. Its format (``yyyy-MM-dd'T'HH:mm:ss.SSSZ`` per the SDK) has never been sent
+to this venue, and a wrong one is an HTTP 417 on every cycle -- a history read
+that never succeeds, which is strictly worse than the gap it would close.
+"""
+
+
+class _BookOverrun(BrokerError):
+    """A book read stopped at :data:`MAX_BOOK_PAGES`, carrying what it read.
+
+    Not a plain :class:`BrokerError`: a caller for whom the pages already
+    followed are still worth something (history, which is discovery, not a
+    gate) needs them back. A caller for whom nothing short of the whole book
+    will do (the open book, which proves absence) can still treat this like
+    any other unreadable result -- it *is* one, via inheritance.
+    """
+
+    def __init__(self, message: str, rows: list[Mapping[str, Any]]) -> None:
+        super().__init__(message)
+        self.rows = rows
+
 
 UNSETTLED_ABSENT_CONFIRMATIONS = 3
 """How many conclusive reads in a row before an unsettled id is declared gone.
@@ -741,6 +802,20 @@ class _VenueBudget:
         return self.used_fraction(endpoint) < _VENUE_BUDGET_OPTIONAL_THRESHOLD
 
 
+PROTECTIVE_REFUSAL_COOLDOWN_S = 600.0
+"""How long a standing sell the venue explicitly refused is not sent again.
+
+A place answered 200 with a rejection body -- ``{"error_code": ...}`` -- read as
+UNKNOWN with its reason unrecorded; the next cycle's open book showed nothing
+under the id, and ``protect`` sent again, once a minute, all session. Ten
+minutes rather than the session, because a refusal can be transient -- a
+session boundary, a throttle -- and a position must not lose its standing sell
+for the day on one of those; the in-process exits cover it meanwhile. Keyed by
+the protective client order id, so it is per position. Memory only: a restart
+forgets it and the first attempt after it is sent, which is the direction that
+keeps a position protected.
+"""
+
 PROTECTIVE_ORDERS_KEY = "protective_orders_enabled"
 """The one config key that arms any of this. Off in ``DEFAULTS``.
 
@@ -789,8 +864,18 @@ _FILLED_QTY_FIELDS = ("filled_quantity", "filledQuantity", "filled_qty",
                       "total_filled_quantity", "cumulative_quantity")
 _FILLED_PRICE_FIELDS = ("avg_filled_price", "avgFilledPrice", "average_price",
                         "avg_price", "filled_price", "avgPrice")
-_FILLED_TIME_FIELDS = ("filled_time", "filledTime", "updated_time",
-                       "update_time", "last_filled_time")
+_FILLED_TIME_FIELDS = ("filled_time_at", "filled_time", "filledTime",
+                       "updated_time", "update_time", "last_filled_time")
+"""``filled_time_at`` first: the live row carries it as a zoned ISO stamp
+(``"2026-09-21T18:21:47.276Z"``) beside ``filled_time`` in epoch milliseconds,
+and a stamp that names its own zone is the one that cannot be misread."""
+
+_BOOK_CONTAINERS = ("orders", "data", "items", "order_list")
+"""The wrappers a v3 answer carries its rows in, as ``_order_rows`` reads them."""
+
+_ERROR_FIELDS = ("error_code", "code", "msg", "message")
+"""Where a 200 that is really a refusal says so. ``_read_response`` reads the
+same four on the submit path."""
 
 def _venue_itemised_fee(row: Mapping[str, Any]) -> float | None:
     """The venue's own per-order fee, summed from the shape it actually sends.
@@ -1126,6 +1211,35 @@ def _mentions(rows: Iterable[Any], coid: str) -> bool:
     return False
 
 
+def _venue_reported_fees(row: Mapping[str, Any]) -> float | None:
+    """The fee the venue itself reports on this order, or ``None``.
+
+    The live ``list_order_history`` row carries it one level down, as
+    ``orders[0].fees = [{"type": "REGULATORY_FEE", "actual_value": "0.02"},
+    {"type": "CLEARING_FEE", "actual_value": "0.03"}]``
+    (``tests/test_the_venue_nests_the_order_one_level_below_the_row.py``,
+    ``LIVE_FILLED_BUY``). Two docstrings said no row ever carried one.
+
+    ``None`` -- never ``0.0`` -- when no record has a non-empty ``fees`` list,
+    which is what every resting order carries (``"fees": []``), or when any
+    entry in it cannot be read as a non-negative number. Unknown is not zero,
+    and a sum that silently skipped an unreadable entry would report a smaller
+    fee than the venue did.
+    """
+    total: float | None = None
+    for rec in order_records(row):
+        entries = rec.get("fees")
+        if not isinstance(entries, list) or not entries:
+            continue
+        for entry in entries:
+            value = (_number(entry, ("actual_value",))
+                     if isinstance(entry, Mapping) else None)
+            if value is None or value < 0:
+                return None
+            total = (total or 0.0) + value
+    return total
+
+
 def _status_of_row(row: Mapping[str, Any]) -> tuple[OrderStatus | None, str]:
     """This row's order status, and the venue word it was read from.
 
@@ -1423,6 +1537,25 @@ class WebullBroker(Broker):
         design has, between the stop filling and the book learning of it, is
         closed for every position this process protected itself.
         """
+        self._protective_refused: dict[str, tuple[dt.datetime, str]] = {}
+        """Protective ids the venue explicitly refused, with when and why.
+
+        Written by :meth:`_protection_from_answer` on a 200 that carries an
+        error code and no row; read by :meth:`protect`, which does not send the
+        same id again inside :data:`PROTECTIVE_REFUSAL_COOLDOWN_S`. Memory only.
+        """
+        self._executed_unpriced: set[str] = set()
+        """Ids the venue reported finished with contracts executed and no price.
+
+        Written by :meth:`_placed_from_row` -- on a poll inside ``submit`` or a
+        reconcile -- when a finished word is held open because the fill cannot
+        be priced. Read by ``submit``, which refuses a buy of any contract such
+        an id names while it is still in ``_unsettled``: those contracts are at
+        the venue and in no book. Dropped by :meth:`_forget_unsettled`.
+        """
+        self._venue_fee_said: set[str] = set()
+        """Orders whose venue-reported fee has already been logged, so the
+        history read that returns the same filled row every cycle says it once."""
         self._orders_api = orders
         self._clock = clock
         self._monotonic = monotonic
@@ -1872,6 +2005,30 @@ class WebullBroker(Broker):
 
         payload = self._order_payload(intent, coid)   # raises before placing
 
+        if intent.legs and intent.legs[0].side is Side.BUY:
+            # A contract-level refusal, because the one above is per key and
+            # the entry key embeds the limit. An order this process lost may
+            # have executed at the venue -- the held-open case is CANCELLED
+            # with a contract filled and no price -- and those contracts are in
+            # no book. The next cycle's proposal of the same contract one cent
+            # higher is a new key and a new id, and it went out as a second
+            # BUY_TO_OPEN beside them. Buys only: a sell of the contract is an
+            # exit, and an exit reduces what is at risk. Lifts the moment the
+            # register lets the id go, which reconcile does on the venue's own
+            # terminal record. Raised before anything is sent, into the
+            # engine's entry `except`, which records it and moves on. Only on
+            # the venue's word that contracts executed (`_unsettled_on`): an
+            # order lost to a timeout carries no such evidence.
+            blocking = self._unsettled_on(
+                {leg.quote.occ_symbol for leg in intent.legs})
+            if blocking:
+                raise BrokerError(
+                    f"webull: {', '.join(sorted(blocking.values()))} is named "
+                    f"by order {', '.join(sorted(blocking))}, which this "
+                    f"process sent and whose outcome is still unsettled; it "
+                    f"may already hold that contract at the venue, so no "
+                    f"second buy of it is placed until the venue settles it")
+
         budget = self._cycle_budget_s
         if budget < MIN_SUBMIT_BUDGET_S:
             raise BrokerError(
@@ -1988,7 +2145,8 @@ class WebullBroker(Broker):
 
         **It has not.** No fill from this order is in the book under any key,
         and nothing guarantees a later reconcile will ever list it: the history
-        read is the first page only, it is skipped when the cycle budget is
+        read covers only the venue's default window and at most
+        :data:`MAX_BOOK_PAGES` pages, it is skipped when the cycle budget is
         short, and it can fail. So it is filed with :meth:`_record` and handed
         back under the engine's key, and ``apply_order`` books it now, once.
         Every later reconcile emits it through :meth:`_emit_known` under that
@@ -2077,7 +2235,7 @@ class WebullBroker(Broker):
         if not rows:
             code = None
             if isinstance(body, Mapping):
-                code = _text(body, ("error_code", "code", "msg", "message"))
+                code = _text(body, _ERROR_FIELDS)
             if code:
                 raise BrokerError(f"webull: {code} for order {coid}")
             return None
@@ -2142,6 +2300,9 @@ class WebullBroker(Broker):
             # nothing_executed.py.
             reported = _deep_number(row, _FILLED_QTY_FIELDS)
             if reported is not None and reported > 0:
+                # Remembered by id: `submit` refuses a second buy of any
+                # contract this order names while it stays unsettled.
+                self._executed_unpriced.add(coid)
                 log.warning("webull order %s reports %s with %g filled but "
                             "publishes no readable price; nothing is booked "
                             "and it is not treated as finished", coid,
@@ -2161,6 +2322,8 @@ class WebullBroker(Broker):
         # reader take them for something a rule had approved.
         if intent.meta.get("reconciled"):
             intent = replace(intent, meta={**intent.meta, **_order_shape(row)})
+        if fills and (status is OrderStatus.FILLED or status in _FINISHED):
+            self._say_venue_fee(row, coid, fills)
         return PlacedOrder(
             order_id=coid,
             idempotency_key=key,
@@ -2220,6 +2383,22 @@ class WebullBroker(Broker):
         figure are not rewritten: this only changes what a *new* fill is
         priced from.
 
+        **A multi-leg row gets no fills.** The venue reports one average price
+        per order, which on a spread is the net; applying it to every leg
+        invented a cost basis and a realised P&L for each. ``_order_payload``
+        refuses to *place* one for exactly that reason, so only a spread placed
+        by something else can reach this, through :meth:`_describe_foreign`: it
+        is described, because it exists, and it books nothing.
+
+        A second, independent reader, :func:`_venue_reported_fees`, sets the
+        venue's own figure beside whichever one was actually booked -- once per
+        order (:meth:`_say_venue_fee`) -- so the two paths' agreement is a
+        checked fact rather than an assumption. It differs from
+        :func:`_venue_itemised_fee` only in how a partially-unreadable
+        ``fees`` list is treated (it refuses the whole row rather than
+        counting what it can), which is the conservative direction for a
+        figure that is logged, not booked.
+
         ``repriced_estimate`` is carried through so simulator-versus-venue
         divergence is measured from the first live fill rather than discovered
         at graduation.
@@ -2233,6 +2412,13 @@ class WebullBroker(Broker):
             return []
         contracts = int(quantity)
         if contracts <= 0:
+            return []
+        if len(intent.legs) > 1:
+            log.warning("webull: a multi-leg order reports %g filled at %s, "
+                        "which is its net; the net cannot be split across %d "
+                        "legs without inventing each leg's price, so it is "
+                        "described and nothing is booked from it",
+                        quantity, price, len(intent.legs))
             return []
         filled_at = self._filled_at(row, ts)
         sched = schedule_for(market_date(filled_at),
@@ -2284,6 +2470,47 @@ class WebullBroker(Broker):
             ))
         return fills
 
+    def _say_venue_fee(self, row: Mapping[str, Any], coid: str,
+                       fills: list[Fill]) -> None:
+        """Set the venue's own fee beside the booked one, once per order.
+
+        The reader is the log, at INFO, which is the level the bot runs at.
+        Once, because ``list_order_history`` returns the same filled row on
+        every cycle and a line repeated each minute is a line nobody reads.
+
+        The wording depends on what was actually booked (``fills[0].fee_basis``,
+        the same for every leg of one row -- see :meth:`_fills_from_row`).
+        In practice it is always ``"venue_recorded"`` here: both readers walk
+        the same ``fees`` nesting with the same per-entry parser, so whenever
+        :func:`_venue_reported_fees` returns a figure (the guard just above),
+        :func:`_venue_itemised_fee` -- the more tolerant of the two -- found
+        the same one and it is what :meth:`_fills_from_row` booked. The
+        ``"modelled"`` branch is kept as a defensive check on that
+        equivalence rather than a case this row can reach: were the two
+        readers ever to diverge, this method would be quietly wrong instead
+        of loudly so.
+        """
+        if coid in self._venue_fee_said:
+            return
+        reported = _venue_reported_fees(row)
+        if reported is None:
+            return
+        self._venue_fee_said.add(coid)
+        booked = sum(f.fees for f in fills)
+        contracts = sum(abs(f.quantity) for f in fills)
+        if fills and fills[0].fee_basis == "venue_recorded":
+            log.info("webull order %s: the venue reports fees of $%.4f on %d "
+                     "contract(s); the book charges the same figure, read "
+                     "from this same row (venue-recorded, not modelled).",
+                     coid, reported, contracts)
+            return
+        log.info("webull order %s: the venue reports fees of $%.4f on %d "
+                 "contract(s); the book charges $%.4f from the fee schedule, "
+                 "whose venue charge is inferred. The booked figure stands "
+                 "and the difference of $%+.4f is recorded here, not "
+                 "reconciled.", coid, reported, contracts, booked,
+                 booked - reported)
+
     @staticmethod
     def _filled_at(row: Mapping[str, Any], fallback: dt.datetime) -> dt.datetime:
         """The venue's fill time, always timezone-aware.
@@ -2299,6 +2526,15 @@ class WebullBroker(Broker):
             return fallback
         text = raw.replace("Z", "+00:00")
         try:
+            # **An all-digit stamp is an epoch, and it is read as one first.**
+            # Python 3.12's `fromisoformat` accepts some 13-digit strings as a
+            # basic-format date: "1789011261924" is 1789-01-12 19:24, naive, so
+            # a live epoch-millisecond fill time fell to the "no zone" branch
+            # and was replaced by the caller's clock -- about 1% of instants
+            # through 2026, measured by the audit. A discovered fill was then
+            # filed under the day it was found rather than the day it filled.
+            if raw.strip().isdigit():
+                raise ValueError("an epoch, not a calendar date")
             parsed = dt.datetime.fromisoformat(text)
         except ValueError:
             try:
@@ -2559,6 +2795,17 @@ class WebullBroker(Broker):
                       "longer owns",
                 state=ProtectionState.FILLED)
 
+        refused = self._protective_refused.get(coid)
+        if refused is not None:
+            refused_at, reason = refused
+            waited = (self.now() - refused_at).total_seconds()
+            if waited < PROTECTIVE_REFUSAL_COOLDOWN_S:
+                return self._protective_refusal(
+                    coid, f"the venue refused this standing sell {waited:.0f}s "
+                          f"ago ({reason}); it is not sent again until "
+                          f"{PROTECTIVE_REFUSAL_COOLDOWN_S:.0f}s have passed")
+            self._protective_refused.pop(coid, None)
+
         # ONE read of the open book serves both questions below. This used to
         # be two separate `list_order_open` round trips inside one `protect()`
         # call -- `protection_state` made its own, unsupplied, and then this
@@ -2718,10 +2965,26 @@ class WebullBroker(Broker):
         except BrokerError as exc:
             return self._protective_refusal(coid, str(exc))
 
-        standing = self.protection_state(occ_symbol, opened_at, gen=gen)
+        rows, read_ok = self._read_open_rows()
+        standing = self.protection_state(occ_symbol, opened_at, gen=gen,
+                                         open_rows=rows if read_ok else None)
         if not standing.is_protected:
             log.info("webull: nothing to reprice under %s; the venue says %s",
                      coid, standing.state)
+            return standing
+        partial = self._partly_filled(rows or [], coid)
+        if partial is not None:
+            # The docstring above promised this refusal and nothing enforced
+            # it: `standing.quantity` is the order's size, not what rests, so a
+            # stop of 2 with 1 filled was replaced carrying "2" -- a sell of 2
+            # against 1 held if the venue takes a replace's quantity as the new
+            # open size. Refused on positive evidence of a fill only: every live
+            # resting stop carried `filled_quantity "0"` and must keep
+            # ratcheting.
+            log.warning(
+                "webull: the standing sell %s has partly filled (%s); a "
+                "replace carries the whole order's size, so it is not repriced "
+                "and the stop stays where it is", coid, partial)
             return standing
         if standing.quantity is None:
             log.warning(
@@ -2843,6 +3106,14 @@ class WebullBroker(Broker):
             log.warning("webull: the standing sell %s was asked to cancel and "
                         "the venue still reports it %s; the position is not "
                         "free to sell yet", coid, confirmed.state)
+            return confirmed
+        if confirmed.may_place:
+            # Gone from the open book is what a CANCELLED order looks like --
+            # and what a FILLED one looks like too. A stop that executed between
+            # the read above and the cancel read NONE here, `may_place`, and the
+            # exit went out for contracts the stop had already sold. So the
+            # venue is asked about this id, and its answer decides.
+            return self._release_outcome(coid, confirmed)
         return confirmed
 
     def cancel_protective(self, occ_symbol: str, opened_at: dt.datetime, *,
@@ -2905,6 +3176,55 @@ class WebullBroker(Broker):
         rows, ok = self._read_open_rows()
         return self._latch(protection_from_rows(
             coid, rows, read_at, ok, venue=self.venue))
+
+    def _release_outcome(self, coid: str, gone: Protection) -> Protection:
+        """What became of a standing sell that has left the open book.
+
+        FILLED -- or any contract executed, which a CANCELLED row with a fill
+        also says -- is FILLED, and latched. A finished order with nothing
+        executed is gone. A detail that still reports it working is UNKNOWN:
+        two reads disagree, and the exit waits a cycle.
+
+        A detail that cannot be read keeps the open book's answer, and that is
+        a stated choice. UNKNOWN would hold the exit for one cycle and buy
+        nothing: on the next cycle the order is absent from the open book, so
+        :meth:`release_protection` returns before it cancels and the answer is
+        ``NONE`` either way.
+        """
+        try:
+            rows = self._order_rows(self._body(
+                self._api().get_order_detail(self._account_id, coid)))
+        except Exception as exc:
+            log.warning("webull: the standing sell %s left the open book after "
+                        "its cancel and could not be read by id (%s: %s); "
+                        "taken as released on the open book's word",
+                        coid, type(exc).__name__, exc)
+            return gone
+        want = coid.lower()
+        mine = [r for r in rows
+                if (_deep_text(r, _CLIENT_ID_FIELDS) or want).strip().lower()
+                == want]
+        if len(mine) != 1:
+            log.warning("webull: the standing sell %s left the open book and "
+                        "its detail answered %d matching row(s); taken as "
+                        "released on the open book's word", coid, len(mine))
+            return gone
+        row = mine[0]
+        status, word = _status_of_row(row)
+        filled = _deep_number(row, _FILLED_QTY_FIELDS)
+        if status is OrderStatus.FILLED or (filled is not None and filled > 0):
+            log.warning("webull: the standing sell %s was asked to cancel and "
+                        "the venue reports it %s with %s filled; the position "
+                        "is closing at the venue and must not be sold again",
+                        coid, word or status, "unreadable" if filled is None
+                        else f"{filled:g}")
+            return self._latch(self._reading(coid, ProtectionState.FILLED))
+        if status in _FINISHED:
+            return gone
+        log.warning("webull: the standing sell %s is absent from the open book "
+                    "but its detail reports %r; the position is not free to "
+                    "sell yet", coid, word or "no status")
+        return self._reading(coid, ProtectionState.UNKNOWN)
 
     def resting_sell_on_contract(self, occ_symbol: str) -> bool | None:
         """Is the venue holding **any** sell against this contract, by any id?
@@ -3163,6 +3483,28 @@ class WebullBroker(Broker):
         return readings[-1]
 
     # --------------------------------------------------- the protective plumbing
+    @staticmethod
+    def _partly_filled(rows: Iterable[Mapping[str, Any]],
+                       coid: str) -> str | None:
+        """Why this protective order is known to have partly filled, or ``None``.
+
+        Positive evidence only -- a filled quantity above zero, or a partial
+        status word -- because ``None`` here lets the ratchet go out, and the
+        live resting row publishes ``filled_quantity "0"``.
+        """
+        want = coid.strip().lower()
+        for row in rows:
+            named = _deep_text(row, _CLIENT_ID_FIELDS)
+            if named is None or named.strip().lower() != want:
+                continue
+            filled = _deep_number(row, _FILLED_QTY_FIELDS)
+            if filled is not None and filled > 0:
+                return f"{filled:g} filled"
+            status, word = _status_of_row(row)
+            if status is OrderStatus.PARTIALLY_FILLED:
+                return f"the venue reports {word}"
+        return None
+
     def _protective_payload(self, contract: Mapping[str, str], coid: str,
                             quantity: int, stop: float,
                             limit: float) -> dict[str, Any]:
@@ -3357,8 +3699,7 @@ class WebullBroker(Broker):
         """
         self._venue_budget.record("open_list")
         try:
-            rows = self._order_rows(self._body(
-                self._api().list_order_open(self._account_id)))
+            rows = self._read_book(self._open_page)
         except Exception as exc:
             log.error("webull: the venue's open orders could not be read while "
                       "checking a standing sell (%s: %s); the answer is UNKNOWN, "
@@ -3368,6 +3709,86 @@ class WebullBroker(Broker):
             return None, False
         self._last_open_rows, self._last_open_rows_ok = rows, True
         return rows, True
+
+    def _open_page(self, key: str | None) -> Any:
+        """One page of ``list_order_open``; the first is asked exactly as before."""
+        api = self._api()
+        if key is None:
+            return api.list_order_open(self._account_id)
+        return api.list_order_open(self._account_id, pagination_key=key)
+
+    def _history_page(self, key: str | None) -> Any:
+        """One page of ``list_order_history``; no window is passed (see
+        :data:`MAX_BOOK_PAGES` for why ``start_time`` is not)."""
+        api = self._api()
+        if key is None:
+            return api.list_order_history(self._account_id)
+        return api.list_order_history(self._account_id, pagination_key=key)
+
+    def _read_book(self, fetch: Callable[[str | None], Any]
+                   ) -> list[Mapping[str, Any]]:
+        """Every row of one paginated book read, or :class:`BrokerError`.
+
+        Raises when a page itself is unreadable -- a network failure or a body
+        :meth:`_book_rows` does not recognise -- because a page that failed to
+        parse cannot be trusted to say whether it, or anything after it, was
+        empty. Stops (returns normally) on a page with no key, a page with no
+        rows (an empty page cannot be hiding a later one worth a round trip),
+        or a key it has already followed, which would otherwise loop.
+
+        Past :data:`MAX_BOOK_PAGES` it raises :class:`_BookOverrun` instead of
+        a plain :class:`BrokerError`, carrying every row the pages it *did*
+        follow returned. Those pages answered; only the ones past the cap did
+        not, and a caller for whom that partial answer is still useful
+        (history) can read `.rows` off the exception instead of losing them.
+        """
+        rows: list[Mapping[str, Any]] = []
+        key: str | None = None
+        followed: set[str] = set()
+        for _ in range(MAX_BOOK_PAGES):
+            body = self._body(fetch(key))
+            page = self._book_rows(body)
+            rows.extend(page)
+            nxt = (_text(body, ("pagination_key",))
+                   if isinstance(body, Mapping) else None)
+            if not nxt or not page or nxt in followed:
+                return rows
+            followed.add(nxt)
+            key = nxt
+        raise _BookOverrun(
+            f"webull: the book runs past {MAX_BOOK_PAGES} pages; an unread "
+            f"page is not an empty one, so the page cap is not treated as "
+            f"the end of the book", rows)
+
+    @classmethod
+    def _book_rows(cls, body: Any) -> list[Mapping[str, Any]]:
+        """The rows of a book read, or :class:`BrokerError` for a body that is
+        not a book.
+
+        ``_order_rows`` answers ``[]`` for any mapping it does not recognise,
+        which is right for a response about one order and wrong for a book:
+        a 200 carrying ``{"error_code": "SERVICE_UNAVAILABLE", ...}`` came back
+        as a successful empty book, so the open book read ``([], True)``,
+        ``reconcile`` published a healthy venue and counted a conclusive
+        absence, and ``resting_sell_on_contract`` said no sell was resting.
+        ``_read_response`` already refused this on the submit path.
+
+        Empty is still empty when the venue says so in a shape it has used: a
+        bare list, or a recognised wrapper -- ``{"data": []}`` is the live flat
+        book, measured on 2026-09-14.
+        """
+        rows = cls._order_rows(body)
+        if rows or isinstance(body, list):
+            return rows
+        if isinstance(body, Mapping) and any(
+                isinstance(body.get(f), (list, Mapping))
+                for f in _BOOK_CONTAINERS):
+            return rows
+        code = _text(body, _ERROR_FIELDS) if isinstance(body, Mapping) else None
+        raise BrokerError(
+            f"webull: the venue answered 200 with no book in it"
+            f"{f' ({code})' if code else ''}; an unreadable book is not an "
+            f"empty one")
 
     def _protection_from_answer(self, resp: Any, coid: str,
                                 what: str) -> Protection:
@@ -3394,6 +3815,30 @@ class WebullBroker(Broker):
                       what, coid, type(exc).__name__, exc)
             return unknown
         rows = self._order_rows(body)
+        code = (_text(body, _ERROR_FIELDS)
+                if not rows and isinstance(body, Mapping) else None)
+        if code:
+            # A 200 that is a refusal. Its reason was dropped here, the state
+            # read UNKNOWN, the next open book showed nothing under the id, and
+            # `protect` sent the same refused order again every cycle.
+            if what != "place":
+                # A refused *replace* says nothing about whether the order it
+                # would have amended is still resting, so the state stays
+                # UNKNOWN and the next open book settles it. Only the reason
+                # is new.
+                log.error("webull: the %s of the standing sell %s was refused "
+                          "by the venue: %s. The order it would have amended "
+                          "may still be resting.", what, coid, code)
+                return unknown
+            # A refused *place*: the venue has finished with this order, so
+            # TERMINAL, and `protect` waits out the cooldown before sending
+            # the same id again.
+            log.error("webull: the place of the standing sell %s was refused "
+                      "by the venue: %s. Not sent again for %.0fs; the "
+                      "in-process exits are this position's protection "
+                      "meanwhile.", coid, code, PROTECTIVE_REFUSAL_COOLDOWN_S)
+            self._protective_refused[coid] = (self.now(), code)
+            return self._reading(coid, ProtectionState.TERMINAL)
         if len(rows) != 1:
             log.warning("webull: the %s of %s answered with %d order rows; the "
                         "state of the standing sell is unknown until the open "
@@ -3652,7 +4097,9 @@ class WebullBroker(Broker):
             # endpoint reconcile's Path 1 does, and must be metered exactly
             # like that read is (round 2 B2).
             self._venue_budget.record("open_list")
-            self._body(self._api().list_order_open(self._account_id))
+            # One page, read as a book: a 200 with an error in it is not health.
+            self._book_rows(self._body(
+                self._api().list_order_open(self._account_id)))
         except Exception as exc:
             return self._note_health(False, f"{type(exc).__name__}: {exc}")
         # After the verdict is decided, never before it: a balance that will
@@ -3736,7 +4183,7 @@ class WebullBroker(Broker):
         shows up, and mixing it into what ``protection_state`` reads would
         read a filled order as still resting.
         """
-        api = self._api()
+        self._api()
         rows: list[Mapping[str, Any]] = []
         history_ok = False
         # Metered against the same ``open_list`` budget `_read_open_rows`
@@ -3748,8 +4195,9 @@ class WebullBroker(Broker):
         # never refused for budget, only counted.
         self._venue_budget.record("open_list")
         try:
-            open_rows = self._order_rows(
-                self._body(api.list_order_open(self._account_id)))
+            # Read as a book, every page: an error body on a 200 raises here
+            # like a 502 does, rather than opening the desk on an empty list.
+            open_rows = self._read_book(self._open_page)
         except Exception as exc:
             # Evidence, taken on the way past. A reconcile that cannot read the
             # venue's open orders is the same round trip `health` makes, and
@@ -3765,9 +4213,23 @@ class WebullBroker(Broker):
         self._note_health(True, "reconcile read the venue's open orders")
         if self._cycle_budget_s >= RECONCILE_HISTORY_BUDGET_S:
             try:
-                rows.extend(self._order_rows(
-                    self._body(api.list_order_history(self._account_id))))
+                rows.extend(self._read_book(self._history_page))
                 history_ok = True
+            except _BookOverrun as exc:
+                # Past the cap, not unread: the pages `_read_book` did follow
+                # answered, and a fill on one of them is a fill regardless of
+                # what is past page five. Discarding rows 1-5 because page 6
+                # was never reached would make history discovery strictly
+                # worse than the single-page read it replaced -- survivor 4,
+                # recheck. `history_ok` stays False, which is already the
+                # signal `_settle_unsettled_inner` reads as "silence here does
+                # not mean absence": the incompleteness is recorded, not the
+                # rows.
+                rows.extend(exc.rows)
+                log.warning("webull order history read stopped past %d pages "
+                            "during reconcile; keeping the %d row(s) already "
+                            "read, history_ok stays False: %s",
+                            MAX_BOOK_PAGES, len(exc.rows), exc)
             except Exception as exc:
                 # History is context, not the gate. Open orders are what decide
                 # whether something is working right now, and those were read.
@@ -3889,7 +4351,10 @@ class WebullBroker(Broker):
         **The venue reports it, still working.** This is what the register is
         actually for -- a live order at the venue with nothing in this process
         watching it -- and it keeps its ERROR, every cycle, because it is the
-        one case that deserves to shout.
+        one case that deserves to shout. It is also **cancelled**, every cycle
+        until the venue reports it finished: it used to be left working until
+        the close with a log line asking for a person, although the cancel was
+        the one thing ``submit`` had failed to do.
 
         **The venue does not mention it at all.** An inference, not a reading.
         It is counted rather than acted on: see
@@ -4033,12 +4498,25 @@ class WebullBroker(Broker):
                     "further order will be placed for that decision. This one "
                     "needs a person.", coid, word)
                 return
+            # Cancelled, which is the one thing `submit` failed to do for it.
+            # Left alone, a DAY limit from a lost decision works until the
+            # close and can fill after the kill switch or the budget has moved
+            # -- the second path around the risk engine `_cancel_remainder`
+            # exists to close. The id stays in the register: a later read that
+            # shows it terminal settles it through `_recover`, with whatever
+            # filled before the cancel landed. A cancel that fails is said and
+            # changes nothing; the next reconcile asks again.
+            try:
+                self._api().cancel_order(self._account_id, coid)
+                sent = "a cancel has been sent"
+            except Exception as exc:
+                sent = (f"the cancel failed ({type(exc).__name__}: {exc}) and "
+                        f"is sent again on the next reconcile")
             log.error(
                 "webull: order %s is STILL WORKING at the venue -- it reports "
-                "%s -- and this process lost track of it. Nothing here is "
-                "watching it and no further order will be placed for that "
-                "decision. This one needs a person.",
-                coid, word or order.status)
+                "%s -- and this process lost track of it; %s. No further order "
+                "will be placed for that decision until the venue reports it "
+                "finished.", coid, word or order.status, sent)
             return
         self._recover(coid, context.idempotency_key, order)
         log.warning(
@@ -4215,7 +4693,14 @@ class WebullBroker(Broker):
             strike = _number(item, ("strike_price", "strikePrice"))
             expiry_raw = _text(item, ("option_expire_date", "optionExpireDate"))
             option_type = (_text(item, ("option_type", "optionType")) or "").upper()
-            side = (_text(item, ("side",)) or "").upper()
+            # The leg's own side, else the order's that encloses it -- never a
+            # default. `else Side.BUY` read a leg that did not say as a buy, so
+            # a discovered filled sell grew the book instead of closing it.
+            # Nothing saying either way is a row this code cannot read.
+            side = (_text(item, ("side",)) or _deep_text(row, ("side",))
+                    or "").upper()
+            if side not in ("BUY", "SELL"):
+                return []
             if not (symbol and strike and expiry_raw and option_type in ("CALL", "PUT")):
                 return []
             try:
@@ -4249,7 +4734,7 @@ class WebullBroker(Broker):
                     volume_known=False, open_interest_known=False,
                     iv_known=False, vega_known=False,
                 ),
-                side=Side.SELL if side == "SELL" else Side.BUY,
+                side=Side.SELL if side == "SELL" else Side.BUY,  # checked above
                 ratio=max(1, int(_number(item, ("quantity", "qty")) or 1)),
             ))
         return legs
@@ -4399,6 +4884,31 @@ class WebullBroker(Broker):
         """
         return client_order_id(idempotency_key) in self._unsettled
 
+    def _unsettled_on(self, occs: set[str]) -> dict[str, str]:
+        """Unsettled ids, reported executed, whose decision names a contract here.
+
+        ``{client order id: contract}``. Only ids in ``_executed_unpriced`` --
+        the venue said contracts executed -- and deliberately not every lost
+        order. An order lost to a timeout has no evidence of execution, and
+        ``tests/test_a_retried_lost_order_was_dated_by_the_retry.py`` and
+        ``tests/test_unsettled_ghost_clears.py`` place a new decision on the
+        same contract beside one; refusing those on no evidence would refuse a
+        legitimate trade. The still-working ones are now cancelled by
+        :meth:`_settle_one` instead. An id kept with no decision beside it names
+        no contract and blocks nothing here.
+        """
+        wanted = {o.replace(" ", "").upper() for o in occs}
+        out: dict[str, str] = {}
+        for coid in self._unsettled & self._executed_unpriced:
+            context = self._unsettled_context.get(coid)
+            if context is None or context.intent is None:
+                continue
+            for leg in context.intent.legs:
+                occ = leg.quote.occ_symbol.replace(" ", "").upper()
+                if occ in wanted:
+                    out[coid] = occ
+        return out
+
     def _forget_unsettled(self, coid: str) -> None:
         """Drop an id from the register and from everything that tracks it.
 
@@ -4408,3 +4918,4 @@ class WebullBroker(Broker):
         self._unsettled.discard(coid)
         self._unsettled_context.pop(coid, None)
         self._discovered_with_fills.discard(coid)
+        self._executed_unpriced.discard(coid)
