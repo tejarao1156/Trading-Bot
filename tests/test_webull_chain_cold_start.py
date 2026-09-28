@@ -186,9 +186,14 @@ def test_a_cold_start_refused_its_first_cycle(chain_bytes, tmp_path: Path):
 
     reader, _listing = _vending_reader(base_quotes, now_box, underlying_last,
                                        on_snapshot=_advance)
+    # Pinned to the 24-per-60s cap this test was measured under. At the
+    # production 48 (WO-E) the un-probed cold band's 30-34 requests fit inside
+    # the cap, so this cycle ships WITHOUT the probe and the test would stop
+    # discriminating: it passed with the probe removed. The probe is still
+    # what narrows the band; this pins the condition that proves it.
     builder = WebullChainBuilder(
         reader, tmp_path, wall_clock=lambda: now_box["t"],
-        clock=lambda: clock_box["t"])
+        clock=lambda: clock_box["t"], snapshot_requests_per_60s=24)
 
     snap = builder.fetch(now_box["t"])
     assert snap is not None, (
@@ -225,7 +230,12 @@ def test_the_cold_probe_left_tradeable_contracts_out_of_the_band(
         monkeypatch.setattr("tbot.data.webull_chain.COLD_SKEW_MARGIN_IV", margin)
         now_box = {"t": ingest_ts}
         reader, _listing = _vending_reader(base_quotes, now_box, underlying_last)
+        # No warm sweep: this measures what the HOT selection covers. With the
+        # production request cap (48) the first cycle has room for warm
+        # batches, and a warm row that happens to be tradeable would mask a
+        # contract the hot band left out -- the band is what is under test.
         builder = WebullChainBuilder(reader, tmp_path / label,
+                                     warm_requests_per_cycle=0,
                                      wall_clock=lambda: now_box["t"])
         snap = builder.fetch(now_box["t"])
         assert snap is not None, f"the {label} cold-start cycle refused entirely"
