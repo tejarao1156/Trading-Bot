@@ -113,13 +113,29 @@ def test_an_ungraded_tag_says_so_rather_than_defaulting(conn):
 
 
 # ------------------------------------------------------------- the wiring
-def test_the_fast_record_is_what_gates_not_the_slow_one():
-    """~78 observations a day, not ~3.
+def test_the_fast_record_was_said_to_gate_while_it_gated_nothing():
+    """Renamed from `test_the_fast_record_is_what_gates_not_the_slow_one`.
 
-    `earned_confidence` reads `path_performance`, which takes ten trading days
-    per strategy to reach the floor. This module reads `signal_reading`, which
-    reaches it inside one session -- and before this existed the fast record
-    graded itself every minute and gated nothing.
+    That name, and this module's own docstring, claimed "~78 INDEPENDENT
+    observations per tag per day" and read as though `tag_eligibility`
+    below were an active gate racing `earned_confidence` to the floor.
+    Neither was true: the 78 figure was a theoretical ceiling never
+    measured (measured live it is 4-5 a day for the busiest tag, a factor
+    of 20-45 off -- `docs/audit/DESIGN-learning-speedup-2026-09-27.md` F4-F5),
+    and `tag_eligibility` has never had a caller, before this correction or
+    after it (`test_the_eligibility_gate_had_no_caller` in
+    `tests/test_a_five_minute_direction_rate_is_not_an_option_outcome.py`
+    holds that half to account). A false number sitting beside a true
+    "gates nothing" is still a false claim in this file, and CLAUDE.md
+    names it directly: "report what was measured, and say when something
+    was not verified."
+
+    This module reads `signal_reading` and remains a fast, useful record --
+    just a DISPLAY one, per `verdict_for` and the dashboard panel below.
+    The record that MAY actually hold a signal-desk proposal is graded at
+    the hold horizon, in a separate module and a separate table, and this
+    test also holds that separation to account: reading_prior.py must never
+    be the thing that reads or writes THIS module's own record.
     """
     import tbot.learning.learned_rate as lr
 
@@ -128,6 +144,19 @@ def test_the_fast_record_is_what_gates_not_the_slow_one():
     assert "path_performance" not in src.split('"""', 2)[-1], (
         "it must not blend the two records: one measures P(direction), the "
         "other P(profitable round trip)")
+    assert "~78" not in src, (
+        "the false, unmeasured '~78 a day' figure is back in this module")
+    assert "display only" in src.lower(), (
+        "this module no longer states plainly that it gates nothing")
+
+    import tbot.learning.reading_prior as rp
+
+    rp_src = pathlib.Path(rp.__file__).read_text()
+    # reading_prior legitimately imports ONE name from here -- the reserved
+    # arming key, so the system has only one spelling of it (design section
+    # 5). It must never call the display functions this module exists for.
+    assert "learned_rates(" not in rp_src
+    assert "tag_eligibility(" not in rp_src
 
 
 def test_the_panel_serves_it_and_the_page_reads_it():

@@ -98,6 +98,15 @@ tbot.learning.evidence:independent_windows
 tbot.learning.learned_rate:tag_eligibility
 tbot.learning.learned_rate:verdict_for
 tbot.learning.loop:LearningLoop.repair_from_ledger
+tbot.learning.reading_prior:PriorVerdict  # pending L4: wired into compute/signal_desk.py's `prior=` kwarg and app.py's look-date evaluation -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6/section 7 (build group L4)
+tbot.learning.reading_prior:evaluate  # pending L4: called once per LIVE_SIGNALS tag per cycle from app.py's per-cycle stage -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6 (build group L4)
+tbot.learning.reading_prior:is_armed  # pending L4: reads the config switch L4 declares in config.DEFAULTS -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 5 (build group L4)
+tbot.learning.reading_prior:k_claims  # pending L4: read by the /api/learning reading_prior block (L5) once L4 wires the study in -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 7
+tbot.learning.reading_prior:latest_verdict  # pending L4: signal_desk.py's refute-only hold reads this per proposal -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.3 (build group L4)
+tbot.learning.reading_prior:look_number_for  # pending L4: app.py's per-cycle stage checks this before calling evaluate() -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6 (build group L4)
+tbot.learning.reading_prior:sessions_completed  # pending L4: used by look_number_for's caller and the L5 "next look" display -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 7
+tbot.learning.reading_prior:study_start  # pending L4: app.py reads this once per tag to know whether a study exists yet -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6 (build group L4)
+tbot.learning.reading_prior:tradeable_field_names  # exercised only by this module's own structural test, by design (test_a_reading_prior_carried_a_number_a_caller_could_trade_on) -- never meant to gain an operator caller
 tbot.learning.reflection:ReflectionLog.lessons_asof
 tbot.learning.reflection:ReflectionLog.resolvable
 tbot.learning.shadow:independent_n
