@@ -20,6 +20,7 @@ from tbot.data.chain import OptionQuote, parse_cboe, parse_occ_symbol
 from tbot.data.chain_router import SourceNotDue
 from tbot.data.webull_chain import (
     COLD_IV,
+    LISTING_REQUESTS_PER_60S,
     SNAPSHOT_REQUESTS_PER_60S,
     SYMBOLS_PER_REQUEST,
     WARM_REQUESTS_PER_CYCLE,
@@ -932,7 +933,7 @@ def test_a_cold_cycle_ignored_the_published_rate_limit(tmp_path):
     fails for the RATE reason and not because BUDGET_S also happened to cut
     it off."""
     rows, answers = [], {}
-    for days in (10, 20, 30, 40):  # four expiries: needs many more than one
+    for days in range(5, 45, 4):  # ten expiries: needs more hot batches than the cap
         expiry = NOW.date() + dt.timedelta(days=days)  # batch's worth of hot
         for strike in range(50, 651):
             sym = f"TSLA{expiry:%y%m%d}C00{strike * 1000:06d}"
@@ -1742,15 +1743,16 @@ def test_a_request_was_issued_after_the_budget_was_already_spent(tmp_path):
 
 
 def test_a_listing_page_through_ignored_the_published_rate_limit(tmp_path):
-    """The option-contract LIST endpoint has its own 24-per-60s cap
+    """The option-contract LIST endpoint has its own per-60s cap
     (design section 10). A cold page-through longer than that stops and
-    resumes next window, recorded as not asked -- it never sends the 25th."""
-    pages = [[_raw(f"TSLA261020C00{100 + i:03d}000")] for i in range(30)]
+    resumes next window, recorded as not asked -- it never sends one more."""
+    pages = [[_raw(f"TSLA261020C00{100 + i:03d}000")]
+             for i in range(LISTING_REQUESTS_PER_60S + 6)]
     reader = FakeReader(listing_pages=pages)
     builder = _builder(reader, tmp_path, budget_s=600.0)
     with pytest.raises(SourceNotDue):
         builder._ensure_listing(NOW, lambda: 600.0)
-    assert len(reader.list_calls) == 24, (
+    assert len(reader.list_calls) == LISTING_REQUESTS_PER_60S, (
         f"{len(reader.list_calls)} listing requests in one 60s window")
 
 

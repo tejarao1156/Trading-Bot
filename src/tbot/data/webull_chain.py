@@ -32,10 +32,11 @@ leaves of the endpoint's rate limit -- so a full pass takes several cycles
 rather than one that blows the budget (see :data:`WARM_REQUESTS_PER_CYCLE`).
 
 **Every field in the assembled book comes from Webull alone.** "Never mix
-sources inside one snapshot" -- a Cboe standby cycle is a *different* snapshot,
-never a value borrowed into this one. A failed batch leaves its contracts
-missing, not filled from anywhere else, and a hot coverage below 90% throws
-the whole cycle away rather than shipping a half book.
+sources inside one snapshot" -- no other provider's value is ever borrowed
+into this book, and Webull is the only option source there is. A failed batch
+leaves its contracts missing, not filled from anywhere else, and a hot
+coverage below 90% throws the whole cycle away rather than shipping a half
+book.
 
 **Two facts this module treats as settled, and why.**
 
@@ -94,6 +95,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import fcntl
 import json
 import logging
 import os
@@ -150,17 +152,27 @@ module (HTTP 417 past 20). Requests are built to this size here, in the
 builder, rather than trusted to the reader's own chunking -- see
 :data:`BUDGET_S` for why."""
 
-BUDGET_S = 6.0
+BUDGET_S = 9.0
 """Wall-clock seconds this builder may spend fetching in one cycle.
 
 Checked *before* each request, never after -- the same rule
 ``chain_router.ChainRouter.fetch`` already applies to the router's own
 deadline. A source that is asked and does not answer within its slice cannot
 be made to stop mid-request, so the guard is on the *next* request, not the
-one in flight. At the venue's worst measured per-request latency (231ms,
-recorded next to the credentialed reader's own request cap) this fits roughly
-26 requests, comfortably inside the ~28-request cycle the design measures
-(F4), and leaves the router's 12-second deadline room for the Cboe standby.
+one in flight.
+
+Nine seconds is what the ingest arithmetic can afford, not what the request
+cap could use. At the venue's worst measured per-request latency (231ms,
+recorded next to the credentialed reader's own request cap) 9 s fits about 39
+requests, so the 48-per-60-s cap (:data:`SNAPSHOT_REQUESTS_PER_60S`) is the
+binding limit on a fast cycle and this budget the binding one on a slow cycle.
+The engine's ingest stage is 15 s (``Engine.ingest_deadline_s``) and the news
+stage inside it may take 5 (``news_stage_deadline_s``): 9 + 5 = 14 leaves the
+news poll its turn, and 9 stays under the router's own 12-second
+``deadline_s``, which is the only fetcher's deadline now that this is the sole
+option source. ``test_the_chain_budget_left_no_time_for_news`` fails the build
+if either sum is broken, which is how 11 seconds would have gone unnoticed
+until the news poll started being dropped.
 """
 
 HOT_MIN_COVERAGE = 0.90
@@ -174,9 +186,9 @@ WARM_REQUESTS_PER_CYCLE = 6
 stalest first. A ceiling, not a rate: warm gets only what the hot band leaves
 of :data:`SNAPSHOT_REQUESTS_PER_60S`. At 582 measured warm contracts (F4) that
 is 30 batches -- about five cycles at the full six. Under the sandbox figure
-of 24 a 60 s window, a 21-batch hot band leaves 3, so the same sweep takes
+of 24 a 60 s window, a 21-batch hot band left 3, so the same sweep took
 about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady
-state on the fixture)."""
+state on the fixture); at 48 it leaves 27 and the six-batch ceiling binds."""
 
 WARM_MAX_AGE_S = 900.0
 """A warm row is dropped from the cache once we have held it this long,
@@ -189,21 +201,27 @@ A dropped row is never shown younger than it is either way: the row a
 caller reads still carries its true vendor stamp via :func:`_stamped`,
 which this constant's retention decision never touches."""
 
-SNAPSHOT_REQUESTS_PER_60S = 24
+SNAPSHOT_REQUESTS_PER_60S = 48
 """Requests to the option-SNAPSHOT endpoint permitted in any rolling
-60-second window, hot and warm combined -- Webull publishes a per-``app_key``
-per-endpoint cap of 30 in sandbox, 60 in production (design section 10,
-"binding on G1/G2"). 24 leaves margin under the sandbox figure rather than
-budgeting to the documented ceiling with zero slack, and a 429 still opens the
-reader's own breaker as a second line of defence -- this cap is meant to stay
-under the limit, not merely to survive tripping it.
+60-second window, hot and warm combined. Webull's confirmed production limit
+is 60 per 60 s per ``app_key`` per endpoint
+(``docs/audit/webull-rate-limits-2026-09-27.md``, quoting the vendor's rate
+limit page; 30 in sandbox), and 48 is 80% of it -- the same margin the
+sandbox-sized 24-of-30 kept. The margin is not a budget for other callers
+(nothing else uses the data key in session); it is what covers the vendor
+not saying whether its window is rolling or fixed, and any request that lands
+later than the instant it was counted at. A 429 costs a 120 s cooldown
+(design D4), so this cap is meant to stay under the limit, not merely to
+survive tripping it; a 429 still opens the reader's own breaker as a second
+line of defence.
+
+Measured on 2026-09-28 at the previous figure of 24: every in-session cycle
+logged "rolling 60s rate limit spent; 2-3 of 6 batches left unasked".
 
 Overridable per :class:`WebullChainBuilder`'s constructor, exactly like
-:data:`BUDGET_S` and :data:`HOT_MIN_COVERAGE`, so a caller wired to
-``config.py`` (G4) can pass the production figure once the entitlement is
-confirmed -- this module reads no config file itself, staying usable against
-a fixture with no application wired up at all, the same reason
-:data:`COLD_IV`'s docstring gives.
+:data:`BUDGET_S` and :data:`HOT_MIN_COVERAGE`; this module reads no config
+file itself, staying usable against a fixture with no application wired up
+at all, the same reason :data:`COLD_IV`'s docstring gives.
 
 Checked hot batch by hot batch, then warm batch by warm batch, in the same
 call order :meth:`WebullChainBuilder._fetch_uncached` already asks them in --
@@ -211,14 +229,15 @@ so the hot band, asked first every cycle, always gets first claim on
 whatever this window allows, and warm gets only what is left, never the
 other way around."""
 
-LISTING_REQUESTS_PER_60S = 24
+LISTING_REQUESTS_PER_60S = 48
 """The same cap, tracked independently, for the option-contract-LIST
-endpoint. Webull limits each endpoint separately (design section 10), so a
-busy cold listing page-through must never spend the snapshot endpoint's
-budget, and a snapshot-heavy cycle must never starve a listing refresh of
-its own allowance -- and a listing that pages hundreds of times (a runaway
-cursor, a corrupt response) is capped exactly like every other endpoint
-rather than trusted to the 6-second wall-clock budget alone."""
+endpoint (confirmed 60 per 60 s in production as well). Webull limits each
+endpoint separately (design section 10), so a busy cold listing page-through
+must never spend the snapshot endpoint's budget, and a snapshot-heavy cycle
+must never starve a listing refresh of its own allowance -- and a listing
+that pages hundreds of times (a runaway cursor, a corrupt response) is capped
+exactly like every other endpoint rather than trusted to the wall-clock
+budget alone."""
 
 LISTING_MAX_AGE_S = 4 * 3600.0
 """A persisted listing this old, even on today's market date, is not reused
@@ -312,6 +331,33 @@ This is a single day's book (n=1) and is stated as such, the same caution
 """
 
 
+_LEDGER_MAX_FUTURE_S = 120.0
+"""How far ahead of the asking instant a ledger entry may be stamped and still
+count. A request dispatched late in a cycle is stamped up to :data:`BUDGET_S`
+after the cycle's ``now``; anything past this is a clock that stepped, not a
+request, and is ignored rather than held against the window."""
+
+RATE_LEDGER_ENV = "TBOT_CHAIN_RATE_DIR"
+"""Names the directory holding the shared request ledger. Read at builder
+construction; the default is ``~/.trading-bot/webull-rate``."""
+
+
+def _default_rate_ledger_dir() -> Path | None:
+    """Where the per-key request ledger lives when the caller names no place.
+
+    Deliberately not under the bot's data directory: a blue-green candidate
+    boots with its own, and the window it must respect is the live bot's.
+    Returns ``None`` (in-memory counting only) when no home can be found --
+    construction is on the boot path and must not raise."""
+    env = os.environ.get(RATE_LEDGER_ENV)
+    if env:
+        return Path(env)
+    try:
+        return Path.home() / ".trading-bot" / "webull-rate"
+    except (RuntimeError, KeyError):
+        return None
+
+
 class _RollingRequestLimiter:
     """Caps requests to ONE Webull endpoint at N per rolling 60-second window.
 
@@ -327,26 +373,124 @@ class _RollingRequestLimiter:
 
     Keyed off each call's own ``now`` -- the cycle's wall-clock instant, the
     same one :meth:`WebullChainBuilder.fetch` is handed -- rather than the
-    :data:`BUDGET_S` monotonic clock. Requests dispatched within one 6-second
-    cycle are, for this endpoint-wide 60-second window, effectively
-    simultaneous; what this limiter exists to catch is many CYCLES stacking
-    up within one minute, which ``now`` (advancing one cycle's cadence at a
-    time, in production and in every test here) tracks directly.
+    :data:`BUDGET_S` monotonic clock -- but callers pass the instant a request
+    is actually dispatched (:meth:`WebullChainBuilder._dispatch_instant`: the
+    cycle's ``now`` plus the seconds this cycle has spent), not the cycle's
+    ``now`` itself. With a 9-second budget a request can leave 9 seconds after
+    the ``now`` it was counted at, and 48 late requests counted at the cycle
+    start would be forgotten 9 seconds early: the next cycle would see an empty
+    window while the vendor's still held them.
+
+    **The window is the vendor's, so it is shared by every process on the
+    key.** Webull counts per ``app_key``, not per process. A restart (launchd
+    brings a crashed bot back within seconds) or a blue-green candidate booted
+    beside the running bot each start with an empty in-memory list, and at a
+    cap of 48 two such lists sum past 60: the second process's cold first
+    cycle (about 28 requests) lands on top of the first one's steady 27-48. A
+    429 then opens the reader's breaker for 900 s, which is a quarter hour with
+    no option book. So every send is also written to a small ledger file, in a
+    directory that does NOT depend on the bot's data directory (a candidate
+    boots with its own), and every ``remaining`` re-reads it: a second process
+    sees what the first one spent.
+
+    Degraded mode, stated: a ledger that cannot be read, parsed or written
+    leaves this limiter counting its own sends in memory exactly as it did
+    before the ledger existed -- one process stays under its cap, and only the
+    cross-process guarantee is lost, with one warning logged. It never raises
+    (a cycle never raises, and construction is on the boot path). An entry
+    stamped later than the largest skew one wall clock can produce is ignored
+    rather than counted, so a clock stepped backwards cannot hold the window
+    shut. What this does NOT cover: a process running code from before the
+    ledger existed writes nothing to it, so the one restart that deploys this
+    change cannot see the outgoing process's sends. And the check-then-record
+    pair is not one atomic step across processes, so two processes deciding in
+    the same few milliseconds can each pass by one request; the 12 requests of
+    margin under the vendor's 60 are what cover that.
     """
 
-    __slots__ = ("_limit", "_sent")
+    __slots__ = ("_limit", "_path", "_sent", "_warned")
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, ledger_path: Path | None = None) -> None:
         self._limit = int(limit)
+        self._path = ledger_path
         self._sent: list[dt.datetime] = []
+        self._warned = False
 
     def remaining(self, now: dt.datetime) -> int:
-        window_start = now - dt.timedelta(seconds=60.0)
-        self._sent = [t for t in self._sent if t > window_start]
-        return max(0, self._limit - len(self._sent))
+        self._absorb_ledger()
+        return max(0, self._limit - len(self._live(now)))
 
     def record(self, now: dt.datetime) -> None:
-        self._sent.append(now)
+        if self._path is None:
+            self._sent.append(now)
+            self._sent = self._live(now)
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self._path.with_suffix(".lock")
+            with open(lock_path, "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    self._absorb_ledger()
+                    self._sent.append(now)
+                    self._sent = self._live(now)
+                    self._write_ledger()
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+        except Exception as exc:  # a cycle never raises
+            self._warn(f"could not write {self._path} ({type(exc).__name__})")
+            if now not in self._sent:
+                self._sent.append(now)
+            self._sent = self._live(now)
+
+    def _live(self, now: dt.datetime) -> list[dt.datetime]:
+        window_start = now - dt.timedelta(seconds=60.0)
+        latest = now + dt.timedelta(seconds=_LEDGER_MAX_FUTURE_S)
+        return [t for t in self._sent if window_start < t <= latest]
+
+    def _absorb_ledger(self) -> None:
+        """Adopt the ledger as the record of what was sent, if it can be read.
+
+        The file holds every process's sends (each rewrites the whole list
+        under the lock), so it REPLACES the in-memory list rather than being
+        merged into it -- merging would count this process's own sends twice.
+        A missing file is a process nobody has sent from yet, not an error."""
+        if self._path is None:
+            return
+        try:
+            raw = self._path.read_text()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            self._warn(f"could not read {self._path} ({type(exc).__name__})")
+            return
+        try:
+            stamps = json.loads(raw)
+            self._sent = [dt.datetime.fromtimestamp(float(t), dt.UTC)
+                          for t in stamps]
+        except (ValueError, TypeError, OverflowError, OSError):
+            self._warn(f"{self._path} is not a list of timestamps")
+
+    def _write_ledger(self) -> None:
+        assert self._path is not None
+        payload = json.dumps([t.timestamp() for t in self._sent])
+        fd, tmp = tempfile.mkstemp(dir=str(self._path.parent),
+                                   prefix=".webull_rate_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(payload)
+            os.replace(tmp, self._path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
+
+    def _warn(self, what: str) -> None:
+        if not self._warned:
+            self._warned = True
+            log.warning(
+                "webull_chain: shared rate ledger unavailable: %s; counting "
+                "this process's own requests only", what)
 
 
 # --------------------------------------------------------------- the reader
@@ -758,6 +902,7 @@ class WebullChainBuilder:
         listing_max_age_s: float = LISTING_MAX_AGE_S,
         snapshot_requests_per_60s: int = SNAPSHOT_REQUESTS_PER_60S,
         listing_requests_per_60s: int = LISTING_REQUESTS_PER_60S,
+        rate_ledger_dir: str | Path | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     ) -> None:
@@ -775,8 +920,17 @@ class WebullChainBuilder:
         self._wall_clock = wall_clock
 
         # -- per-endpoint rolling 60s rate limits (design section 10) --
-        self._snapshot_limiter = _RollingRequestLimiter(snapshot_requests_per_60s)
-        self._listing_limiter = _RollingRequestLimiter(listing_requests_per_60s)
+        # The window is per app_key, so it is shared through a ledger that
+        # any other process on this machine (a restart, a blue-green
+        # candidate) reads too. See `_RollingRequestLimiter`.
+        ledger_dir = (Path(rate_ledger_dir) if rate_ledger_dir is not None
+                      else _default_rate_ledger_dir())
+        self._snapshot_limiter = _RollingRequestLimiter(
+            snapshot_requests_per_60s,
+            None if ledger_dir is None else ledger_dir / "option_snapshot.json")
+        self._listing_limiter = _RollingRequestLimiter(
+            listing_requests_per_60s,
+            None if ledger_dir is None else ledger_dir / "option_list.json")
 
         # -- listing state, in memory; the file on disk is the restart path --
         self._listing_rows: list[ListingRow] | None = None
@@ -802,6 +956,10 @@ class WebullChainBuilder:
         self._last_book_spot: tuple[float, dt.datetime] | None = None
         # Requests sent this cycle, every endpoint: the per-cycle log line.
         self._cycle_requests = 0
+        # `self._clock()` at the start of the cycle now running, or `None`
+        # outside one: what turns a cycle's `now` into the instant a request
+        # actually leaves (`_dispatch_instant`) for the rate limiters.
+        self._cycle_started: float | None = None
 
         # -- introspection only, for scripts/measure_webull_chain.py (design
         # section 7's arming gate). Never read by `fetch` itself, and never
@@ -882,9 +1040,15 @@ class WebullChainBuilder:
             self._memo_result = None
             self._memo_exc = exc
             raise
-        except Exception:
+        except Exception as exc:
             log.exception("webull_chain: fetch failed unexpectedly; the "
                           "cycle continues without this source")
+            # A refusal from an EARLIER cycle must not be read as the reason
+            # this one returned `None` (WO-C verify N7). The type only: the
+            # message may carry anything, and the traceback is in the log.
+            self.last_refusal = (
+                f"fetch failed unexpectedly ({type(exc).__name__}); "
+                "see the log")
             result = None
         self._memo_now = now
         self._memo_result = result
@@ -897,6 +1061,7 @@ class WebullChainBuilder:
             raise SourceNotDue(reason)
 
         started = self._clock()
+        self._cycle_started = started
         budget_s = self._budget_s
 
         def budget_left() -> float:
@@ -1228,6 +1393,18 @@ class WebullChainBuilder:
         )
 
     # ------------------------------------------------------------- asking
+    def _dispatch_instant(self, now: dt.datetime) -> dt.datetime:
+        """The instant a request made right now leaves, for the rate limiters.
+
+        ``now`` is the cycle's start; a request made late in a slow cycle goes
+        out after it, and the vendor counts it when it arrives. Counting it at
+        ``now`` would let the window forget it up to :data:`BUDGET_S` seconds
+        early. Outside a cycle (a direct call in a test) it is ``now``."""
+        if self._cycle_started is None:
+            return now
+        elapsed = max(0.0, self._clock() - self._cycle_started)
+        return now + dt.timedelta(seconds=elapsed)
+
     def _ask(
         self, symbols: list[str], budget_left: Callable[[], float],
         now: dt.datetime, *, request_cap: int | None,
@@ -1258,7 +1435,8 @@ class WebullChainBuilder:
                 break
             if request_cap is not None and requests >= request_cap:
                 break
-            if self._snapshot_limiter.remaining(now) <= 0:
+            at = self._dispatch_instant(now)
+            if self._snapshot_limiter.remaining(at) <= 0:
                 # Honoured by not asking, never by sleeping: the unreached
                 # batches simply wait for a later cycle, once this rolling
                 # window has room again.
@@ -1268,7 +1446,7 @@ class WebullChainBuilder:
                     "this cycle", len(batches) - requests, len(batches))
                 break
             asked.extend(batch)
-            self._snapshot_limiter.record(now)
+            self._snapshot_limiter.record(at)
             self._cycle_requests += 1
             answered = self._reader.snapshot(batch)
             for sym, ans in answered.items():
@@ -1729,7 +1907,8 @@ class WebullChainBuilder:
                 self._cold_partial_raw = pages_raw
                 self._cold_page_n = page_n
                 raise SourceNotDue(f"webull listing loading: page {page_n}")
-            if self._listing_limiter.remaining(now) <= 0:
+            at = self._dispatch_instant(now)
+            if self._listing_limiter.remaining(at) <= 0:
                 # The option-contract-LIST endpoint has its own rolling
                 # 60s cap, tracked independently of the option-SNAPSHOT
                 # endpoint's (design section 10, "per endpoint"). Nothing is
@@ -1742,7 +1921,7 @@ class WebullChainBuilder:
                 raise SourceNotDue(
                     f"webull listing loading: page {page_n} rate-limited")
             result = self._reader.list_contracts(self._underlying, cursor)
-            self._listing_limiter.record(now)
+            self._listing_limiter.record(at)
             self._cycle_requests += 1
             if result is None:
                 self._cold_cursor = cursor
@@ -1815,14 +1994,15 @@ class WebullChainBuilder:
                 break
             if self._warm_refresh_started and cursor is None:
                 break
-            if self._listing_limiter.remaining(now) <= 0:
+            at = self._dispatch_instant(now)
+            if self._listing_limiter.remaining(at) <= 0:
                 # Same per-endpoint rolling window as the cold path; a warm
                 # refresh simply waits for a later cycle rather than
                 # competing with a cold load (or another restart) for the
                 # same 60-second budget.
                 break
             result = self._reader.list_contracts(self._underlying, cursor)
-            self._listing_limiter.record(now)
+            self._listing_limiter.record(at)
             self._cycle_requests += 1
             if result is None:
                 # An unreadable page must never latch this refresh shut for
