@@ -445,6 +445,32 @@ def lock_path_for(data_dir: str | os.PathLike[str]) -> Path:
     return Path(data_dir).resolve() / LOCK_FILENAME
 
 
+def lock_dir_for(cfg: dict) -> str:
+    """The directory whose lock actually guards ``cfg``'s ledger.
+
+    NOT ``cfg["data_dir"]`` alone. ``sqlite_path`` can be set independently
+    (``TBOT_SQLITE_PATH``), and ``service.install`` copies every ``TBOT_*``
+    into the launchd job it writes -- so a deliberate blue-green deploy that
+    gives each instance its own ``TBOT_DATA_DIR`` but has inherited one
+    explicit ``TBOT_SQLITE_PATH`` from the environment it was installed from
+    ends up with two data directories, two UNCONTESTED locks, and one ledger
+    both write fills into. The default case is unaffected: ``sqlite_path``
+    defaults to exactly ``data_dir/tbot.sqlite3`` (``config.py``), so this
+    returns the same directory ``data_dir`` already named unless an operator
+    overrode ``sqlite_path`` on its own.
+
+    **Every caller that answers "who holds this data directory" must use
+    this, not ``cfg["data_dir"]`` directly** -- the writer
+    (``main()``'s ``acquire_for_process``) and every reader (the
+    ``/api/resilience`` panel's ``data_dir_owner``) have to name the same
+    directory, or the one the writer actually locks and the one a reader
+    reports on can silently diverge, exactly in the blue-green scenario this
+    function exists for. See
+    ``test_data_dir_owner_reads_the_same_directory_the_lock_writer_locks``.
+    """
+    return str(Path(cfg["sqlite_path"]).resolve().parent)
+
+
 class InstanceLock:
     """An advisory ``flock`` on ``<data_dir>/tbot.lock``.
 
