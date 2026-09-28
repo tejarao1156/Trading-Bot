@@ -61,7 +61,6 @@ from tbot.data.spot import (
     PythQuote,
     PythSpotClient,
     RotatingSpot,
-    nasdaq_allowed,
     parse_pyth,
     pyth_key,
     pyth_source,
@@ -508,23 +507,6 @@ def test_pyth_alone_is_uncorroborated_rather_than_agreeing_with_itself():
     assert "uncorroborated" in r.describe(now)
     # Against an independently obtained price there *is* a measurement.
     assert r.gap_against(360.70, now) == pytest.approx(0.205, abs=1e-6)
-
-
-def test_pyths_arrival_does_not_silently_enable_the_disallowed_host():
-    """The whole point of adding Pyth is to stop needing `api.nasdaq.com`.
-
-    A permitted source arriving must not quietly flip the gate on the
-    prohibited one, and no Nasdaq URL may appear in this module.
-    """
-    assert nasdaq_allowed({}) is False
-    assert nasdaq_allowed({"PYTH": KEY}) is False
-    import tbot.data.spot as spot_module
-    with open(spot_module.__file__) as fh:
-        source = fh.read()
-    # The host is named in prose, where the reason it is refused is recorded.
-    # What must not exist is a URL: a reader that could actually call it.
-    assert "https://api.nasdaq.com" not in source
-    assert "http://api.nasdaq.com" not in source
 
 
 def test_the_pinned_feed_is_the_us_equity_one_verified_against_the_endpoint():

@@ -14,11 +14,9 @@ invocation. A live fetch may now only be replayed onto the session it belongs
 to: the most recent one at or before today, Eastern. A past session needs the
 payload saved that day, passed with ``--chain``.
 
-Requirement zero, in the other direction: the default run (no ``--day``), a
-``--day`` naming today, a weekend ``--day`` that resolves to Friday on a
-weekend, and any ``--day`` with a saved ``--chain`` must all still reach the
-fetch. Each is asserted to get there, with ``_fetch`` replaced so nothing
-touches the network and no lab session is run.
+Since the Webull-only sweep (WO-B) there is no live fetch at all: ``--chain`` is
+required, and every argument set with one must still reach the read. Each is
+asserted to get there, with ``_fetch`` replaced so no lab session is run.
 """
 
 from __future__ import annotations
@@ -113,12 +111,39 @@ def test_the_docstring_example_no_longer_replays_a_live_chain_onto_a_past_day():
     (SAT, ["--day", "2026-09-19"]),          # a Saturday that resolves to Friday
     (SAT, ["--day", "2026-09-18"]),          # Friday named on the weekend
 ])
-def test_a_live_chain_still_replays_onto_the_session_it_belongs_to(
-        monkeypatch, today, argv):
+def test_the_lab_session_script_fetched_live_cboe_when_given_no_chain(
+        monkeypatch, capsys, today, argv):
+    """The script used to fetch ``cdn.cboe.com`` live when ``--chain`` was
+    omitted. Cboe is no longer a source this project calls (Webull-only sweep,
+    WO-B), so no argument set without ``--chain`` may reach a fetch at all.
+
+    Mutation: reinstate the URL and make ``--chain`` optional again -- the
+    default run reaches ``_fetch(None)`` instead of exiting 2."""
     mod, seen = _load(monkeypatch, today)
-    with pytest.raises(_ReachedFetch):
+    with pytest.raises(SystemExit) as exc:
         mod.main(argv)
-    assert seen == [None], "the live path must still be the one that runs"
+    assert exc.value.code == 2
+    assert seen == [], "a live fetch must not be reachable"
+    assert "--chain" in capsys.readouterr().err
+    assert "cdn.cboe.com" not in SCRIPT.read_text(), (
+        "the script still names the live Cboe endpoint")
+
+
+@pytest.mark.parametrize("today, argv", [
+    (WED, []),
+    (WED, ["--day", "2026-09-23"]),
+    (SAT, []),
+    (SAT, ["--day", "2026-09-19"]),
+    (SAT, ["--day", "2026-09-18"]),
+])
+def test_a_saved_chain_still_replays_on_every_session_the_live_path_did(
+        monkeypatch, tmp_path, today, argv):
+    mod, seen = _load(monkeypatch, today)
+    saved = tmp_path / "chain.json"
+    saved.write_bytes(b"{}")
+    with pytest.raises(_ReachedFetch):
+        mod.main([*argv, "--chain", str(saved)])
+    assert seen == [saved]
 
 
 def test_a_saved_chain_may_still_be_replayed_onto_any_past_session(

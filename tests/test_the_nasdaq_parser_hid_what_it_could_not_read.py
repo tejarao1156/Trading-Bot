@@ -35,11 +35,10 @@ import datetime as dt
 import logging
 import math
 
-import httpx
 import pytest
 
 from tbot.data import nasdaq_chain
-from tbot.data.nasdaq_chain import NasdaqChainClient, parse_nasdaq
+from tbot.data.nasdaq_chain import parse_nasdaq
 
 ASOF = dt.date(2026, 9, 9)
 INGEST = dt.datetime(2026, 9, 9, 15, 0, tzinfo=dt.UTC)     # 11:00 ET, in session
@@ -77,26 +76,6 @@ def _parse(rows, **kw):
 
 def _by_right(snap):
     return {q.right: q for q in snap.quotes}
-
-
-@pytest.fixture
-def armed(monkeypatch):
-    monkeypatch.setattr(nasdaq_chain, "_ARMED_AT_IMPORT", True)
-
-
-def _fetch(body, *, json_body: bool = True):
-    def handler(request: httpx.Request) -> httpx.Response:
-        if json_body:
-            return httpx.Response(200, json=body)
-        return httpx.Response(200, content=body,
-                              headers={"content-type": "application/json"})
-
-    client = NasdaqChainClient(
-        client=httpx.Client(transport=httpx.MockTransport(handler)))
-    try:
-        return client.fetch("TSLA", spot=SPOT, asof=ASOF, ingest_ts=INGEST)
-    finally:
-        client.close()
 
 
 # ------------------------------------------------------------ finding 20
@@ -206,26 +185,6 @@ def test_an_unpublished_nasdaq_side_is_still_not_read_as_a_zero_bid():
     assert snap.quotes == []
 
 
-def test_a_nasdaq_book_with_nothing_two_sided_is_still_refused_as_no_data(armed):
-    """``fetch`` used ``not snap.quotes`` as its "no data" test.
-
-    With zero-bid rows now kept, that test would pass a book in which nothing
-    can be priced. It is judged on ``quotable()`` so the router sees the same
-    "no data" it always did, and a mixed book still comes through whole.
-    """
-    dead = [_row(c_Bid="0.00", c_Ask="0.05", p_Bid="0.00", p_Ask="0.05")]
-    assert _fetch(_payload(dead)) is None
-
-    live = [_row(strike=f"{k:.2f}",
-                 drillDownURL=f"/x/call-put-options/tsla--260918c{int(k * 1000):08d}")
-            for k in (365.0, 370.0)]
-    live.append(_row(strike="500.00", c_Bid="0.00", c_Ask="0.02",
-                     drillDownURL="/x/call-put-options/tsla--260918c00500000"))
-    snap = _fetch(_payload(live))
-    assert snap is not None
-    assert len(snap.quotes) == 6 and len(snap.quotable()) == 5
-
-
 # ------------------------------------------------------------ finding 21
 def test_an_untraded_nasdaq_contract_recorded_its_quoted_mid_as_a_traded_last():
     """``--`` for last means no trade. The mid is a quote, not a print.
@@ -298,23 +257,3 @@ def test_a_whole_nasdaq_book_raises_no_truncation_warning(caplog, total):
 
 
 # ------------------------------------------------------------ finding 24
-@pytest.mark.parametrize("body", [b"null", b"[]", b'"x"', b"1", b"true"])
-def test_a_nasdaq_200_whose_body_is_not_an_object_raised_from_a_fetch_that_never_raises(
-        armed, body):
-    assert _fetch(body, json_body=False) is None
-
-
-@pytest.mark.parametrize("payload", [
-    {"data": []},
-    {"data": "x"},
-    {"data": {"table": []}},
-    {"data": {"table": {"rows": {}}}},
-    {"data": {"table": {"rows": "x"}}},
-    {"data": {"table": {"rows": [None, 3, "row"]}}},
-])
-def test_a_nasdaq_payload_of_the_wrong_shape_is_no_data_rather_than_a_traceback(
-        armed, payload):
-    assert _fetch(payload) is None
-    snap = parse_nasdaq(payload, symbol="TSLA", ingest_ts=INGEST, spot=SPOT,
-                        asof=ASOF, r=0.04)
-    assert snap.quotes == []

@@ -12,9 +12,9 @@ be measured on real data before it is merged, exactly as the news fix was, and
 them is the failure this whole change exists to prevent.
 
 REAL
-    The books. Either a live fetch of the bot's own Nasdaq chain -- the same
-    client, the same parameters, the same source the loop polls every cycle --
-    or the repository's captured Cboe response of 2026-09-03, 4,720 contracts.
+    The book: the repository's captured Cboe response of 2026-09-03, 4,720
+    contracts. (There was a ``--live`` path that fetched the Nasdaq chain; the
+    Nasdaq client is gone -- Webull-only sweep, WO-B -- and so is the path.)
     The candidate selection, which is ``app.measured_quote_candidates`` itself
     rather than a copy. The scoring, which is ``compute.confidence.assess_data``
     itself. The config, loaded the way the bot loads it.
@@ -36,8 +36,7 @@ MODELLED, and unavoidably so
 
 Run::
 
-    ./.venv/bin/python scripts/measure_quote_overlay_effect.py --live
-    ./.venv/bin/python scripts/measure_quote_overlay_effect.py        # fixture only
+    ./.venv/bin/python scripts/measure_quote_overlay_effect.py
 """
 from __future__ import annotations
 
@@ -74,51 +73,6 @@ def _fixture_book() -> ChainSnapshot:
     payload = json.loads(gzip.decompress(FIXTURE.read_bytes()))
     return parse_cboe(payload, asof=dt.date(2026, 9, 3),
                       ingest_ts=dt.datetime(2026, 9, 3, 13, 50, tzinfo=dt.UTC))
-
-
-def _live_book(spot: float | None) -> ChainSnapshot | None:
-    """One real Nasdaq chain, fetched the way the loop fetches it.
-
-    One request to a source this bot already polls every sixty seconds. The
-    spot comes from the live store's most recent recorded snapshot rather than
-    being invented: inventing one mis-solves the implied volatility of every
-    contract in the book, which is precisely the number being measured.
-    """
-    from tbot.data.nasdaq_chain import NasdaqChainClient
-
-    if spot is None:
-        spot = _recorded_spot()
-    if not spot:
-        print("no recorded spot to solve against; skipping the live book")
-        return None
-    now = dt.datetime.now(dt.UTC)
-    client = NasdaqChainClient()
-    try:
-        return client.fetch("TSLA", spot=spot, asof=market_date(now),
-                            ingest_ts=now)
-    finally:
-        client.close()
-
-
-def _recorded_spot() -> float | None:
-    """The newest spot the running bot has written down. Read-only."""
-    import sqlite3
-    path = Path.home() / ".trading-bot" / "tbot.sqlite3"
-    if not path.exists():
-        return None
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        # Ordered in SQL on a column that is a number, never on an ISO string:
-        # comparing timestamps as TEXT has bitten this repository three times.
-        row = conn.execute(
-            "SELECT spot, snapshot_ts FROM chain_summary "
-            "ORDER BY rowid DESC LIMIT 1").fetchone()
-    finally:
-        conn.close()
-    if row:
-        print(f"  spot {row[0]:.2f} as recorded at {row[1]}")
-        return float(row[0])
-    return None
 
 
 def _best_case_overlay(snap: ChainSnapshot, symbols: list[str],
@@ -418,10 +372,7 @@ def _observed_confidences() -> list[float]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--live", action="store_true",
-                    help="also fetch one real Nasdaq chain (one request)")
-    ap.add_argument("--spot", type=float, default=None)
-    args = ap.parse_args(argv)
+    ap.parse_args(argv)
 
     config = load_config({"TBOT_DATA_DIR": tempfile.mkdtemp()})
     print("config: max_dte", config.get("max_dte"),
@@ -431,10 +382,6 @@ def main(argv: list[str] | None = None) -> int:
           "cap", f"{affordable_cap(config):.0f}")
 
     report("captured Cboe book 2026-09-03", _fixture_book(), config)
-    if args.live:
-        book = _live_book(args.spot)
-        if book is not None:
-            report("live Nasdaq chain", book, config)
     return 0
 
 

@@ -7,7 +7,9 @@ review and obvious on the first live run. A fixture chain is built to give every
 book something to buy; a live chain is not, and the difference is exactly where
 a band with no candidate, a repricer veto or a risk refusal shows up.
 
-**What it measures, and what it does not.** It fetches one live chain, then
+**What it measures, and what it does not.** It reads one recorded chain
+(``--chain``, required: there is no live fetch, because Cboe is no longer a
+source this project calls), then
 ticks the lab once a minute across a full session with that chain **restamped**
 at each minute. So the *entry and exit counts are a measurement* -- every gate,
 every risk rule, every fill and every fee is the live path -- and the **profit
@@ -20,14 +22,13 @@ times a session, which is a real and useful figure on its own.
 Nothing here writes to the live journal, places an order or touches the desk.
 Run it with a data directory of its own::
 
-    python scripts/measure_lab_session.py
+    python scripts/measure_lab_session.py --chain tsla-2026-09-14.json
     python scripts/measure_lab_session.py --day 2026-09-14 --chain tsla-2026-09-14.json
 
-A live fetch is the market *now*, so it is replayed only onto the session it
-belongs to -- the most recent one at or before today, Eastern. A past session
-needs the payload saved that day, passed with ``--chain``; restamping today's
-spot and expiries onto another date would be a measurement of a market that did
-not happen.
+The payload is a saved Cboe response (the recorded history is Cboe's, and the
+parser is ``chain.parse_cboe``). Replaying it onto a session other than the one
+it was saved on restamps a market that did not happen, so read the entry and
+exit counts as a measurement of the roster, not of that day.
 """
 
 from __future__ import annotations
@@ -37,7 +38,6 @@ import datetime as dt
 import json
 import sys
 import tempfile
-import urllib.request
 from collections import Counter
 from pathlib import Path
 
@@ -49,16 +49,10 @@ from tbot.data.chain import parse_cboe
 from tbot.market_calendar import ET, session_for
 from tbot.research.lab import BOOKS, StrategyLab
 
-CBOE = "https://cdn.cboe.com/api/global/delayed_quotes/options/TSLA.json"
-"""The desk's own tier-one source, asked once. See `data/sources.py` for the
-terms-of-service position on it; this script makes exactly one request."""
 
-
-def _fetch(path: Path | None) -> bytes:
-    if path is not None:
-        return path.read_bytes()
-    with urllib.request.urlopen(CBOE, timeout=30) as response:
-        return response.read()
+def _fetch(path: Path) -> bytes:
+    """Read the recorded payload. There is no live fetch: see the module docstring."""
+    return path.read_bytes()
 
 
 def _today_eastern() -> dt.date:
@@ -103,8 +97,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--day", default=None,
                     help="session to replay, YYYY-MM-DD; default is the most "
                          "recent trading day at or before today (Eastern)")
-    ap.add_argument("--chain", type=Path, default=None,
-                    help="a saved Cboe payload instead of a live fetch")
+    ap.add_argument("--chain", type=Path, required=True,
+                    help="a saved Cboe payload (required; there is no live fetch)")
     ap.add_argument("--step", type=_positive_int, default=1,
                     help="minutes between cycles; the live loop ticks at 1")
     args = ap.parse_args(argv)
@@ -119,17 +113,6 @@ def main(argv: list[str] | None = None) -> int:
         print("no trading session found in the last ten days", file=sys.stderr)
         return 2
     day = session.date
-    if args.chain is None:
-        # A live fetch carries today's spot and today's expiries, and
-        # `_restamp` moves only the two stamps. Onto any other session that is
-        # a market that did not happen, reported as a measurement.
-        live = _session_at_or_before(today)
-        if live is None or live.date != day:
-            ap.error(f"a live chain belongs to "
-                     f"{live.date if live else 'no recent session'}, not {day}; "
-                     f"to replay {day}, pass --chain with the payload saved "
-                     f"that day")
-
     raw = _fetch(args.chain)
     snapshot = parse_cboe(raw, ingest_ts=dt.datetime.now(dt.UTC))
     print(f"chain: {snapshot.source}  spot ${snapshot.spot:,.2f}  "

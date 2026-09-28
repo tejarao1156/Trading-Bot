@@ -290,7 +290,6 @@ _PENDING_KEYS = frozenset({
     "chain_poll_seconds",
     "news_poll_seconds",
     "supabase_url",
-    "source_cboe_enabled",
     "source_alpaca_enabled",
     "source_x_syndication_enabled",
     "source_google_news_enabled",

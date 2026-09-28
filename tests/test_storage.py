@@ -578,7 +578,8 @@ def test_the_parsers_agree_on_which_clock_dated_the_book():
     ``snapshot_ts == ingest_ts`` is not a heuristic: it is the definition of a
     source that gave us no time of its own, and each of the three chain parsers
     is built that way on purpose. Asserted here because the key would silently
-    change branch if one of them ever stopped being.
+    change branch if one of them ever stopped being. (Yahoo's leg went with its
+    module in the Webull-only sweep, WO-B.)
     """
     import gzip
     import json
@@ -599,19 +600,6 @@ def test_the_parsers_agree_on_which_clock_dated_the_book():
                        asof=dt.date(2026, 9, 3))
     assert nas.snapshot_ts == nas.ingest_ts, (
         "the underlying's clock must never date the option book again")
-
-    # Yahoo was named in this docstring and asserted nowhere -- the review
-    # caught it. It is the source the discriminator most depends on, because it
-    # publishes no timestamp at all, and if it ever stopped passing one object
-    # to both fields the key would silently revert to microsecond precision.
-    from tbot.data.yahoo_chain import YahooChainClient
-    client = YahooChainClient()
-    client._get = lambda symbol, epoch: {          # type: ignore[method-assign]
-        "optionChain": {"result": [{"quote": {"regularMarketPrice": 353.0},
-                                    "expirationDates": [], "options": []}]}}
-    yah = client.fetch("TSLA", asof=dt.date(2026, 9, 3), now=ingest)
-    assert yah is not None
-    assert yah.snapshot_ts == yah.ingest_ts, "Yahoo publishes no stamp of its own"
 
 
 # ----------------------------------------------------- the v2 -> v3 rebuild

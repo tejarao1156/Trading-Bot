@@ -128,7 +128,6 @@ SOURCE_RELIABILITY: dict[str, float] = {
     "reuters_business": 0.80,
     "investing_com": 0.60,
     "benzinga": 0.70,
-    "nasdaq_tsla": 0.65,
     "yahoo_topstories": 0.65,
     "sec_edgar": 1.00,
     "nasdaq_halts": 1.00,
@@ -188,8 +187,9 @@ items, and **zero rows from any of the seven**:
     business_wire  0.85   no spec, though pr_newswire and globe_newswire have
                           one. Adding the feed is the fix if it is wanted;
                           carrying the weight without it is not.
-    nasdaq_rss     0.65   no spec. `nasdaq_tsla` is the Nasdaq feed that has
-                          one, and it is disabled for read timeouts.
+    nasdaq_rss     0.65   no spec. (`nasdaq_tsla`, the one Nasdaq feed that had
+                          one, was disabled for read timeouts and then removed
+                          with the rest of the Nasdaq sources.)
     polymarket     0.50   no spec.
     reddit         0.20   no spec; also removed from `SOCIAL_SOURCES`. The
                           module docstring used to claim Reddit was "declared
@@ -474,7 +474,7 @@ _RELEVANCE = re.compile(r"\b(tesla|tsla|musk|cybercab|robotaxi|optimus|"
 # only ``ir.tesla.com/press-release/`` links.
 SYMBOL_SPECIFIC_SOURCES = frozenset({
     "yahoo_finance", "yahoo_topstories", "seeking_alpha", "electrek",
-    "teslarati", "stocktwits", "sec_edgar", "nasdaq_tsla", "ir_tesla",
+    "teslarati", "stocktwits", "sec_edgar", "ir_tesla",
 }) | NHTSA_SOURCES
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
