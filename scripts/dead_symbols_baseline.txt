@@ -107,6 +107,11 @@ tbot.llm.quota:QuotaExceeded
 tbot.llm.quota:QuotaLedger.reset_at
 tbot.llm.quota:QuotaLedger.usage
 tbot.market_calendar:regular_bars_between
+tbot.money:MoneyMode  # RM-A (DESIGN-real-money-switch.md section 6.2): the switch's own value type, built ahead of RM-H, which wires money_mode/load_live_credentials/first_sessions_clamp into app.py's composition root and the registry
+tbot.money:first_sessions_clamp  # RM-A, as above -- called once from app.py by RM-H, directly after apply_overlay (design section 4.4)
+tbot.money:load_live_credentials  # RM-A, as above -- called from app.py by RM-H before load_dotenv (design section 2.2)
+tbot.money:money_mode  # RM-A, as above -- read once at app.py import by RM-H (design section 2.2); T3 in RM-J then guards that it stays the only call site
+tbot.money:sessions_seen  # RM-A, as above -- called from app.py by RM-H to feed first_sessions_clamp (design section 4.4)
 tbot.ops.health:SourceRegistry.dead
 tbot.research.backtest:BacktestResult
 tbot.research.backtest:Backtester
