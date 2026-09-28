@@ -23,12 +23,15 @@ it gates a trading decision and must be reproducible.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import re
 from dataclasses import dataclass
 from enum import StrEnum
 
 from tbot.data.news import EventClass, NewsCluster
-from tbot.market_calendar import ET
+from tbot.market_calendar import ET, is_trading_day
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "MACRO_NOTE",
@@ -149,10 +152,21 @@ class EarningsCoverage:
     what the old code effectively did, and a rule that cannot tell "no
     announcement is near" from "I have no idea" will always choose the answer
     that lets the trade through.
+
+    ``lead_time_warning`` is the other half, added for CAL-1: ``gap`` only ever
+    fires the instant the calendar has *already* gone blind, and until then
+    ``covered`` is a clean ``True`` right up to that second -- an unconfirmed
+    date passing is a cliff, not a slope, and an operator staring at a green
+    field one cycle before the halt has no more warning than one staring at it
+    a month before. This field is non-empty while the calendar is still
+    ``covered`` but the event answering for it is an unconfirmed guess inside
+    the lead-time window, so a trading day is not spent silent between "fine"
+    and "every entry refused."
     """
 
     event: ScheduledEvent | None
     gap: str = ""                  # why there is no event, when ``event`` is None
+    lead_time_warning: str = ""    # non-blocking: still covered, but about to not be
 
     @property
     def covered(self) -> bool:
@@ -264,6 +278,18 @@ _FORWARD_LOOKING = re.compile(
 #     operator fixes it against Tesla's announcement: as it stands this entry
 #     blacks out no session at all near the release it names, because
 #     2027-01-01 is a holiday and 2027-01-02 and -03 are the weekend.
+#
+# Re-checked 2026-09-27 (CAL-1): still no primary confirmation. A web search
+# turned up the same aggregator figure as before, 2026-10-28, from TipRanks,
+# Plus500 and WallStreetHorizon -- no new source, the same one restated three
+# ways. `ir.tesla.com/press` was fetched directly to look for the announcement
+# itself and returned HTTP 403 to the fetch, which is a block, not a "nothing
+# there": it says nothing about whether Tesla has posted the date, only that
+# this check could not read the page. `robots.txt` was read first and does not
+# disallow `/press`, so the 403 is the server's, not a policy this project
+# declines to cross. Absent a page that actually loads, the aggregator's word
+# is exactly as good as it was on 2026-09-15 -- which is to say, not good
+# enough to flip `confirmed`. The entry stays as it was.
 #
 # Times are Eastern wall time, which is the clock the market keeps. They were
 # `dt.UTC` until 2026-09-15 and that was wrong twice a year by construction:
@@ -458,6 +484,83 @@ def next_scheduled(now: dt.datetime,
 _CALENDAR_STALE_PREFIX = "CALENDAR_STALE: "
 
 
+_LEAD_TIME_TRADING_DAYS = 10
+"""How far ahead the CAL-1 lead-time warning fires.
+
+Ten trading days is two calendar weeks on a normal run of sessions -- enough
+that an operator who checks the log on any weekday sees the warning at least
+once before the entry it names can pass unconfirmed, without making the
+warning fire so early that it is background noise for a whole quarter. It has
+no measurement behind it the way R17's blackout window does; there has never
+been a live near-miss to calibrate it against, because until this fix nothing
+fired early enough to produce one.
+"""
+
+_LEAD_TIME_SCAN_CAP_DAYS = 60
+"""Bounds the trading-day walk below, the same way `market_calendar`'s own
+closed-time walks are bounded (see its `_MAX_SPAN_DAYS`): a health check must
+not grow into the cycle budget. No entry in `TSLA_SCHEDULE` or
+`MACRO_SCHEDULE` is meant to sit exactly `_LEAD_TIME_TRADING_DAYS` trading
+days out very often, but nothing stops a future entry from being edited to a
+date a year away, and this keeps that case a few dozen calendar lookups
+instead of an unbounded one.
+"""
+
+_LEAD_TIME_WARNING_SAID: set[tuple[str, str, str, str]] = set()
+"""Calendar days the CAL-1 lead-time warning has already been logged for.
+
+Process-global by design -- one bot, one log -- exactly like
+`tbot.data.news._FIRST_SEEN_BY_NEWS_ID` (see its docstring for the same
+pattern). Without this, `_schedule_coverage` re-logged the identical sentence
+on every call, and it is not called once per cycle: `earnings_coverage` is
+read from `r17_no_premium_across_earnings`, and `evaluate()` runs every rule
+for every candidate intent the engine proposes, every ~60-second cycle. That
+re-triggered the warning once per candidate per cycle for the length of the
+lead-time window -- this repository's own documented 'repeating wall of
+warnings' (`tbot/storage/trades.py`, on 56,669 warnings that went unread here
+for exactly this reason), just with a slower fuse.
+
+The key includes the ET calendar date of `now`, not just the event, so the
+warning still repeats once a day for as long as the window is open, rather
+than firing exactly once and going silent for the remaining lead time -- an
+operator checking the log on any given day of the window still finds today's
+line.
+
+`EarningsCoverage.lead_time_warning` is unaffected by this cache: it is
+computed and returned on every call regardless of whether the line is logged,
+so a caller that reads the field (there is none today; the log is the only
+reader) never sees a stale or suppressed value. Only the log line is deduped.
+
+Cleared between tests by `tests/conftest.py`'s
+`_reset_lead_time_warning_dedup`, for the same reason `_reset_learned_state`
+clears `_LEARNED_RELIABILITY`: a process-global that outlives a test makes
+the next test's assertion depend on test order.
+"""
+
+
+def _trading_days_until(now: dt.datetime, when: dt.datetime) -> int | None:
+    """Trading days from ``now`` up to and including ``when``'s date.
+
+    ``None`` when the gap is wider than `_LEAD_TIME_SCAN_CAP_DAYS` calendar
+    days -- comfortably past any distance the lead-time warning cares about,
+    so the caller can treat it as "not within the window" without walking the
+    whole range.
+    """
+    start = now.astimezone(ET).date()
+    end = when.astimezone(ET).date()
+    if end <= start:
+        return 0
+    if (end - start).days > _LEAD_TIME_SCAN_CAP_DAYS:
+        return None
+    count = 0
+    day = start
+    while day <= end:
+        if is_trading_day(day):
+            count += 1
+        day += dt.timedelta(days=1)
+    return count
+
+
 def _schedule_coverage(now: dt.datetime, kind: str,
                        schedule: list[ScheduledEvent],
                        refresh_hint: str) -> EarningsCoverage:
@@ -483,7 +586,31 @@ def _schedule_coverage(now: dt.datetime, kind: str,
 
     for event in events:
         if event.when > now:
-            return EarningsCoverage(event)
+            warning = ""
+            if not event.confirmed:
+                days_left = _trading_days_until(now, event.when)
+                if days_left is not None and days_left <= _LEAD_TIME_TRADING_DAYS:
+                    # This is the same event that will produce the `gap`
+                    # sentence below the moment `now` passes it -- the warning
+                    # is that cliff, read in advance rather than at the edge.
+                    warning = (
+                        f"{kind} calendar: {event.name} is pencilled in for "
+                        f"{event.when.astimezone(ET):%Y-%m-%d} and still "
+                        f"unconfirmed, with {days_left} trading day(s) left "
+                        f"before the calendar goes blind if it is not "
+                        f"confirmed or refreshed by then. Where that date "
+                        f"came from: {event.source}. {refresh_hint}")
+                    # Said once per ET calendar day, not once per candidate:
+                    # `evaluate()` runs this rule for every candidate the
+                    # engine proposes, every cycle, and without this key the
+                    # identical sentence went to the log that many times over.
+                    # See `_LEAD_TIME_WARNING_SAID`'s docstring.
+                    dedup_key = (kind, event.name, event.when.isoformat(),
+                                 now.astimezone(ET).date().isoformat())
+                    if dedup_key not in _LEAD_TIME_WARNING_SAID:
+                        _LEAD_TIME_WARNING_SAID.add(dedup_key)
+                        log.warning("%s", warning)
+            return EarningsCoverage(event, lead_time_warning=warning)
         if not event.confirmed:
             # The provenance goes in the sentence rather than staying on the
             # event. This sentence is the only place `source` is ever read at

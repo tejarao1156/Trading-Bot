@@ -305,6 +305,26 @@ def _reset_news_cluster_memory():
 
 
 @pytest.fixture(autouse=True)
+def _reset_lead_time_warning_dedup():
+    """Clear the CAL-1 lead-time warning's once-per-day log dedup between tests.
+
+    `tbot.data.events._LEAD_TIME_WARNING_SAID` is process-global by design --
+    one bot, one log, one memory of which (kind, event, day) it has already
+    warned about -- modelled directly on `_FIRST_SEEN_BY_NEWS_ID` above. Left
+    unreset, one test's call to `earnings_coverage`/`deliveries_coverage` for a
+    given event and day would silence the identical warning for every later
+    test in the same process that calls it for that same event and day,
+    making a `caplog` assertion pass or fail depending on test order rather
+    than on what that test itself does.
+    """
+    from tbot.data.events import _LEAD_TIME_WARNING_SAID
+
+    _LEAD_TIME_WARNING_SAID.clear()
+    yield
+    _LEAD_TIME_WARNING_SAID.clear()
+
+
+@pytest.fixture(autouse=True)
 def _empty_news_replay_cache():
     """Start every test with no feed's news cached for replay.
 
