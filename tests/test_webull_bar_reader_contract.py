@@ -190,15 +190,29 @@ def test_a_weekend_shifted_the_ten_session_floor():
 
 
 def test_a_bar_stamped_in_the_future_was_served():
-    """A stamp later than ``now`` plus one minute is not served (EXV-3 V1)."""
+    """A bar stamped after ``now`` is not served (EXV-3 V1), and neither is the
+    minute still forming.
+
+    The reader has no ceiling check of its own, deliberately: its guarantee is
+    that it hands the rows to ``BarSeries.closed_only(now)`` with the SAME
+    ``now`` the caller gave. This test guards that wiring, so it fails when
+    the call is dropped or fed a later clock, and it pins the boundary so a
+    clock shifted by even a minute changes the answer. Stamps are bar OPENs:
+    a bar has closed only once ``now`` reaches ``stamp + 60s``.
+    """
+    closed = _row(_CLOSE - dt.timedelta(minutes=2), 331.0)
+    just_closed = _row(_CLOSE - dt.timedelta(minutes=1), 332.0)  # closes AT now
+    forming = _row(_CLOSE - dt.timedelta(seconds=59), 333.0)
+    at_now = _row(_CLOSE, 334.0)
     ahead = _row(_CLOSE + dt.timedelta(minutes=5), 330.0)
-    good = _row(_CLOSE - dt.timedelta(minutes=2), 331.0)
-    q, _ = _reader([ahead, good])
+    far_ahead = _row(_CLOSE + dt.timedelta(days=1), 329.0)
+    q, _ = _reader([ahead, far_ahead, at_now, forming, just_closed, closed])
 
     fetch = q.stock_bars_fetch("TSLA", now=_CLOSE)
 
     assert fetch is not None and fetch.series is not None
-    assert [b.close for b in fetch.series.bars] == [331.0]
+    assert [b.close for b in fetch.series.bars] == [331.0, 332.0], (
+        "a forming or future-stamped bar was served, or a closed one lost")
 
 
 def test_an_unexpected_row_error_escaped_the_bar_reader(monkeypatch, caplog):
@@ -375,6 +389,43 @@ def test_the_bar_request_was_stamped_after_the_response_arrived():
     assert fetch.requested_at.utcoffset() == dt.timedelta(0)
 
 
+def test_the_request_time_kept_the_clocks_own_zone():
+    """``requested_at`` is aware UTC whatever zone the wall clock speaks. A
+    clock reading 15:59:58 Eastern is the instant 19:59:58Z; leaving it in
+    Eastern would still compare equal, so the zone itself is asserted: the
+    bar book stores and orders these as UTC and must never see an offset.
+    """
+    et_clock = dt.datetime(2026, 9, 24, 15, 59, 58, tzinfo=ET)
+    q, _ = _reader(_RECORDED)
+    q._wall_clock = lambda: et_clock
+
+    fetch = q.stock_bars_fetch("TSLA", now=_CLOSE)
+
+    assert fetch is not None
+    assert fetch.requested_at == dt.datetime(2026, 9, 24, 19, 59, 58,
+                                             tzinfo=dt.UTC)
+    assert fetch.requested_at.tzinfo is dt.UTC, (
+        f"requested_at kept the clock's zone {fetch.requested_at.tzinfo!r}")
+
+
+def test_the_fetch_reported_a_host_that_was_not_the_one_asked():
+    """``BarFetch.endpoint`` is the host THIS reader dialled, not a constant:
+    the bar book records provenance from it, and a reader on a different
+    endpoint would otherwise be logged as the default host.
+    """
+    for host in ("data.example.test", "other-data.example.test"):
+        q = WebullQuotes(app_key="k", app_secret="s", endpoint=host)
+        q._market_api = _Market(_RECORDED)
+
+        fetch = q.stock_bars_fetch("TSLA", now=_CLOSE)
+
+        assert fetch is not None and fetch.endpoint == host
+    default, _ = _reader(_RECORDED)
+    d = default.stock_bars_fetch("TSLA", now=_CLOSE)
+    assert d is not None and d.endpoint == default._endpoint
+    assert d.endpoint != "data.example.test"
+
+
 # ------------------------------------------------------ what "empty" means
 def test_an_empty_bar_answer_was_reported_as_an_unreachable_venue():
     """"Asked and got nothing" is not "could not ask". A readable body with no
@@ -548,6 +599,31 @@ def test_the_stock_bars_wrapper_changed_the_answer():
     # Oldest first, and the still-forming minute is not there.
     forming = q.stock_bars("TSLA", now=_CLOSE - dt.timedelta(seconds=1))
     assert forming is not None and len(forming.bars) == 4
+
+
+def test_the_stock_bars_default_clock_was_naive_or_not_the_wall_clock():
+    """With no ``now`` the wrapper reads the reader's wall clock, and that
+    clock is aware UTC by default. Every other wrapper test passes ``now``
+    explicitly, so a naive default would have gone unseen until the first
+    production caller left it out (``ValueError`` from ``closed_only``).
+    """
+    q, _ = _reader(_RECORDED)
+    reading = q._wall_clock()
+    assert reading.tzinfo is not None and reading.utcoffset() == dt.timedelta(0)
+
+    # No now: it must not raise, whatever the real date has done to the bars.
+    q.stock_bars("TSLA")
+
+    # And the clock it reads is the wall clock, not some other instant.
+    q._wall_clock = lambda: _CLOSE
+    full = q.stock_bars("TSLA")
+    assert full is not None and len(full.bars) == 5
+    q._wall_clock = lambda: _CLOSE - dt.timedelta(seconds=1)
+    forming = q.stock_bars("TSLA")
+    assert forming is not None and len(forming.bars) == 4
+    q._wall_clock = lambda: dt.datetime(2026, 9, 24, 20, 0, 0)     # naive
+    with pytest.raises(ValueError):
+        q.stock_bars("TSLA")
 
 
 def test_the_count_sent_was_not_the_count_clamped():

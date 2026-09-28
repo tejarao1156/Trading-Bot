@@ -1021,8 +1021,10 @@ def _series_from_rows(symbol: str, rows: list[dict],
     not closed), so the ceiling is not coded a second time: a separate check
     could never change an answer, and a test of it would pass with the check
     deleted. `test_a_bar_stamped_in_the_future_was_served` guards the
-    behaviour through ``closed_only``. `BarSeries.closed_only` is itself guarded against an overflowing
-    stamp (EXV-3, 820b8a9) and is called here without re-implementing that.
+    behaviour through ``closed_only``, including that the caller's own
+    ``now`` is the clock it is given. `BarSeries.closed_only` is itself
+    guarded against an overflowing stamp (EXV-3, 820b8a9) and is called here
+    without re-implementing that.
     """
     floor = _earliest_plausible_stamp(now)
     bars = []
