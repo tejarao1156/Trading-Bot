@@ -469,6 +469,40 @@ def test_the_lead_time_warning_never_fires_past_the_halt_itself():
     uncovered would see an empty string and could wrongly conclude nothing was
     ever wrong -- `covered` must be checked first, and this pins that the two
     fields never both carry the story at once.
+
+    A verifier flagged this test as decorative (docs/audit/fix-CAL-1-verify.md,
+    finding N1): with the code as it stands in `_schedule_coverage`
+    (src/tbot/data/events.py), `warning` is a local assigned only inside the
+    ``if event.when > now:`` branch, which always returns immediately, so the
+    sibling ``if not event.confirmed:`` branch that produces `gap` can never
+    read a stale `warning` value -- no *single-token* mutation inside that
+    function can make this assertion fail. That is a real, checked property of
+    this test, not a reason to delete or weaken it, and it was re-verified
+    against two mutations rather than taken on the verifier's word:
+
+    1. Hoisting the `warning` computation above ``if event.when > now:`` and
+       threading it into both `return EarningsCoverage(...)` calls (the exact
+       "compute it unconditionally and return it on both branches" mutation
+       the verifier's note describes) -- this test FAILS on the assertion
+       below with the leaked sentence, confirmed by an actual run.
+    2. Appending only ``, lead_time_warning=warning)`` to the existing `gap`
+       return statement, a genuine single *line* edit -- this does not
+       silently pass either: `warning` is unbound in that branch's scope, so
+       the mutation raises `UnboundLocalError` and the test still fails, just
+       via an error rather than an assertion.
+
+    Deliberately not fixed by adding a raising invariant to `EarningsCoverage`
+    (e.g. in `__post_init__`): `Engine.tick`'s per-candidate loop calls
+    `evaluate(intent, ctx)` (src/tbot/engine.py, the `for n, intent in
+    enumerate(intents):` loop) with no surrounding `try/except`, unlike the
+    calls before and after it in `Application.run_once`. `earnings_coverage`
+    is reachable from there through R17, so a raise on this invariant would
+    escape uncaught into the live 30-second cycle -- exactly the shape of
+    tonight's near-miss, just moved from boot to the trading loop, and a
+    strictly worse failure mode than the display-only leak it would be
+    guarding against. `events.py` is otherwise untouched by that finding;
+    fixing the unguarded `evaluate()` call belongs to whichever group owns
+    `engine.py`, not to this file-disjoint CAL-1 fix.
     """
     when_event = dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET)
     schedule = [ScheduledEvent(
