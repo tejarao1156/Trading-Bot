@@ -3959,22 +3959,44 @@ def _age_at_least_s(snap, now: dt.datetime) -> float | None:
     honest number one function away. This is the adapter that reads the two
     fields off a snapshot; the calendar reasoning is shared.
 
+    **A book kept through an outage ages with the wall clock, not just at
+    ingest.** `age_at_least_s(claimed, now, measured=True)` returns `claimed`
+    untouched -- correct for a book fetched THIS cycle, where `claimed` and
+    "how old is it right now" are the same question. It is wrong for one
+    `latest["chain"]` is still holding from a prior cycle while nothing has
+    refreshed it since: Webull is now the only option-price source
+    (DESIGN-webull-only-2026-09-27.md), and during an outage the book's
+    `data_age_s` is frozen at whatever it claimed the instant it arrived while
+    real time keeps moving. A book struck at 09:30 with a 3s claim, still the
+    one on the page at 09:45 with no fetch in between, is fifteen minutes old,
+    not three seconds -- so what is floored here is not the bare claim but the
+    claim plus however long this process has been holding it:
+    `claimed + max(0, now - ingest_ts)`. On a book fetched this cycle
+    `ingest_ts` is `now`, so this adds nothing and every ordinary trading cycle
+    is unchanged. Display only, same as the rest of this function: the gates
+    do not read this adapter.
+
     Never raises: a header that cannot render is worse than one reading an
     assumed age.
     """
     if snap is None:
         return None
-    claimed = getattr(snap, "data_age_s", None)
-    if claimed is None:
+    raw_claimed = getattr(snap, "data_age_s", None)
+    if raw_claimed is None:
         return None
     try:
+        claimed = float(raw_claimed)
+        ingest_ts = getattr(snap, "ingest_ts", None)
+        if ingest_ts is not None:
+            claimed += max(0.0, (now - ingest_ts).total_seconds())
         return age_at_least_s(
-            float(claimed), now,
-            # A measured age is the real thing and needs no floor.
+            claimed, now,
+            # A measured age is the real thing and needs no floor -- but it is
+            # still not immune to time passing while it sits unrefreshed.
             measured=bool(getattr(snap, "age_is_measured", False)))
     except Exception:
         log.exception("could not floor the book age; reporting the claim")
-        return float(claimed)
+        return float(raw_claimed)
 
 
 LAST_BAR_STALE_S = 900.0
