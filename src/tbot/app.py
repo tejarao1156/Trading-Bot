@@ -3351,6 +3351,45 @@ def _desk_fires_from_ledger(conn) -> dict:
     return fires
 
 
+def _drive_fire_at(order) -> dt.datetime | None:
+    """When this order actually opened the position, for the drive's clock.
+
+    For an ordinary submitted order, the decision time IS when the position
+    opened: it either filled this cycle or (a resting limit) did not fill at
+    all, and ``_note_opening_drive`` below already refuses before this on
+    ``not order.fills``. So the submitted path is untouched -- dated exactly
+    as round 1 left it, from ``order.intent.submitted_at``.
+
+    A ``DiscoveredBooking``'s decision time is NOT when the position opened.
+    It is when this process (or an earlier one) decided to submit the order,
+    and reconcile can report the fill anywhere from seconds to hours later --
+    2026-09-25: order ``44e02fd4...`` submitted 11:26:09, filled at the venue
+    11:56:07, 30 minutes apart. Dating the row from the decision instead of
+    the fill was the surviving half of survivor 0: with nothing else on file
+    that morning, the row landed at 11:26:09 and a candidate at 11:58:16 read
+    as 32 minutes later instead of the 2 minutes 9 seconds it actually was,
+    clearing the 30-minute gate the rule would have refused.
+
+    So a discovered booking is dated from the venue fill time of the leg it
+    NEWLY booked -- ``fill_keys``-filtered exactly as
+    ``_note_discovered_decision`` filters its own ``new_buys``, so a reconcile
+    that only re-reports an already-booked leg cannot supply a stale
+    ``filled_at`` for a leg that opened nothing new this call. ``None`` when
+    there is no such leg (a discovered SELL, or every leg already booked):
+    the caller then has nothing to date the row from and must not fall back
+    to the (still wrong) submission time.
+    """
+    if isinstance(order, DiscoveredBooking):
+        keys = tuple(getattr(order, "fill_keys", ()) or ())
+        new_buys = [f for i, f in enumerate(order.fills or ())
+                   if i < len(keys) and keys[i] and f.quantity > 0
+                   and f.filled_at is not None and f.filled_at.tzinfo is not None]
+        if not new_buys:
+            return None
+        return max(f.filled_at for f in new_buys)
+    return order.intent.submitted_at or order.submitted_at
+
+
 def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
     """Write the day to disk once the order has actually become a position.
 
@@ -3369,13 +3408,24 @@ def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
     on each cycle inside the window. That is the same behaviour every other path
     has in dry run, and it is the correct one: the "once daily" rule is about
     positions, and in dry run there are none.
+
+    ``at`` -- when the row says the position opened -- comes from
+    :func:`_drive_fire_at`, not from ``order.intent.submitted_at`` directly:
+    see that function for why a discovered booking must be dated from its
+    venue fill rather than its decision time (VALIDATE-0927 survivor 0, round
+    2). ``None`` from it means this order has no newly-booked leg to date the
+    row from (a discovered SELL, or a reconcile of an already-booked leg), and
+    nothing is recorded -- the same "no position, no row" rule the ``not
+    order.fills`` guard above already applies.
     """
     meta = order.intent.meta or {}
     if meta.get("strategy") != OPENING_DRIVE or meta.get("exit"):
         return
     if not order.fills:
         return
-    at = order.intent.submitted_at or order.submitted_at
+    at = _drive_fire_at(order)
+    if at is None:
+        return
     drive = meta.get("drive", {})
     drive_log.record(
         market_date(at),
