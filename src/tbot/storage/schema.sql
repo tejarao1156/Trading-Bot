@@ -787,3 +787,105 @@ CREATE TABLE IF NOT EXISTS reading_prior_verdict (
 );
 CREATE INDEX IF NOT EXISTS ix_reading_prior_verdict_tag
     ON reading_prior_verdict(tag, horizon_min, look_date);
+
+-- The watch-only pre-market call (docs/audit/DESIGN-premarket-predictor-
+-- 2026-09-28.md section 6). One row per Eastern market date per symbol: what the
+-- rule called before the open, every input it used, and -- once graded -- what
+-- TSLA actually did from the official open to open + 15 minutes.
+--
+-- **Never read by the trading path.** Nothing here places, sizes or blocks an
+-- order; the table exists so a report can say, after 30 graded calls, whether
+-- the rule beat chance after costs.
+--
+-- **No migration and no SCHEMA_VERSION bump.** A new table is not a change to an
+-- existing one, and migrate() runs this whole file on every start, the same as
+-- exit_shadow and signal_reading_hold (test_a_new_table_bumped_the_schema_
+-- version).
+--
+-- Every timestamp is UTC ISO-8601 with microseconds and an explicit offset, so a
+-- SQL string comparison IS a time comparison -- the write guards below rely on
+-- it. The guards live in the SQL (storage/premarket_call.py), not only in the
+-- caller: call fields change only while `final = 0` and before session_open,
+-- outcome fields only while `graded = 0`. A graded row is never rewritten.
+--
+-- Unknown is NULL, never 0: an absent gap, an unknown news health and a GEX row
+-- that could not be used are all recorded as absent, with the reason beside
+-- them (gap_why, news_why, gex_why).
+CREATE TABLE IF NOT EXISTS premarket_call (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- identity
+    market_date         TEXT NOT NULL,           -- Eastern session date
+    symbol              TEXT NOT NULL,
+    rule_version        TEXT NOT NULL,           -- rows of two versions are never pooled
+    params_json         TEXT NOT NULL,           -- every pre-registered constant, as stored
+    session_open        TEXT NOT NULL,
+    session_close       TEXT NOT NULL,
+    recorded_at         TEXT NOT NULL,           -- first write; never moved
+    -- the call
+    call                TEXT NOT NULL,           -- up | down | no_call | missed
+    reason              TEXT NOT NULL,
+    reason_detail       TEXT,
+    final               INTEGER NOT NULL DEFAULT 0,
+    called_at           TEXT,                    -- NULL on a missed morning
+    first_attempt_at    TEXT,
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    lead_s              REAL,                    -- session_open - called_at
+    last_error          TEXT,
+    -- gap
+    gap                 REAL,
+    gap_price           REAL,
+    gap_price_at        TEXT,
+    gap_age_s           REAL,
+    prior_close         REAL,
+    gap_source          TEXT,
+    gap_usable          INTEGER,
+    gap_why             TEXT,
+    -- news (pre-ceiling confidence; social never votes)
+    news_ok             INTEGER,
+    news_net            REAL,
+    news_up             INTEGER,
+    news_down           INTEGER,
+    news_unclear        INTEGER,
+    news_why            TEXT,
+    news_clusters_json  TEXT,
+    -- social (recorded, not voting)
+    social_up           INTEGER,
+    social_down         INTEGER,
+    social_unclear      INTEGER,
+    social_up_conf      REAL,
+    social_down_conf    REAL,
+    social_unclear_conf REAL,
+    -- gex (recorded, not voting; values copied because the source row can be
+    -- overwritten in place after called_at)
+    gex_snapshot_ts     TEXT,
+    gex_source          TEXT,
+    gex_oi_asof         TEXT,
+    gex_age_s           REAL,
+    gex_usable          INTEGER,
+    gex_why             TEXT,
+    zero_gamma_level    REAL,
+    call_wall           REAL,
+    put_wall            REAL,
+    total_gex           REAL,
+    -- calendar
+    events_json         TEXT,
+    -- outcome (a market fact for every row, called or not)
+    outcome_source      TEXT,
+    open_price          REAL,
+    first_close         REAL,
+    end_price           REAL,
+    move                REAL,
+    move_tradeable      REAL,                    -- descriptive only; never the verdict
+    cost_frac           REAL,
+    outcome             TEXT,                    -- up | down | flat
+    result              TEXT,                    -- right | wrong | flat | not_scored
+    graded              INTEGER NOT NULL DEFAULT 0,  -- 1 = closed for good, excluded or not
+    graded_at           TEXT,
+    grade_attempts      INTEGER NOT NULL DEFAULT 0,
+    next_grade_after    TEXT,
+    grade_why           TEXT,
+    excluded_reason     TEXT,
+    UNIQUE (market_date, symbol)
+);
+CREATE INDEX IF NOT EXISTS ix_premarket_call_pending
+    ON premarket_call(graded, final);

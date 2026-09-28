@@ -280,6 +280,10 @@ _IDENTITY: dict[str, tuple[str, ...]] = {
     # exactly the kind of immutable column `_same_ledger` needs to tell "this
     # id 1 is still our row 1" from "a fresh ledger reused an old mirror's id".
     "exit_shadow": ("venue", "occ_symbol", "opened_at", "rule", "bar_ts"),
+    # The watch-only pre-market call's natural key (schema.sql's UNIQUE on
+    # premarket_call). `graded`, the outcome columns and `final` change in place
+    # after the row is first written; the market date and symbol never do.
+    "premarket_call": ("market_date", "symbol"),
 }
 """What a surrogate-keyed row *is*, for tables the mirror keys on a local
 AUTOINCREMENT id.
@@ -399,6 +403,12 @@ LEDGER_TABLES: tuple[_Mirrored, ...] = (
     # the real lot closes -- the same "written now, updated later" shape as
     # `fill`'s touch backfill, and mirrored the same way for it.
     _Mirrored("exit_shadow", "id", refresh=True, rewritten=True),
+    # `storage/premarket_call.py` (PM-A): one row per Eastern market date, written
+    # in the five minutes before the open, finalised at the open and graded in
+    # place at about 09:46 -- the same "written now, resolved later" shape as
+    # `exit_shadow`. Six to nine weeks of mornings cannot be replayed from
+    # anywhere else, and the 30-call floor is counted over them.
+    _Mirrored("premarket_call", "id", refresh=True, rewritten=True),
     _Mirrored("account_snapshot", "as_of", refresh=True),
     _Mirrored("chain_summary", "snapshot_key", fallback_key="snapshot_ts",
               refresh=True),
