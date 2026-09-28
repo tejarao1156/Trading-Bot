@@ -550,8 +550,11 @@ def test_the_queue_drop_count_reset_to_zero_on_restart(tmp_path, monkeypatch):
 def test_a_slow_postgres_held_the_mirror_stage_for_minutes_per_statement_bound(
         ledger, tmp_path, monkeypatch):
     """Live 08:12-08:17: 332 s in the post-tick mirror stage with every
-    statement inside its own 10 s bound. Forty-two schema statements at 3 s
-    each is 126 s, none of them cut."""
+    statement inside its own 10 s bound. The schema statement count moves as
+    tables are added (50 today, up from 42 when this test was written -- see
+    `signal_reading_hold`/`reading_prior_verdict`,
+    DESIGN-learning-speedup-2026-09-27.md); at 3 s each that is 150 s, none of
+    them cut, and it takes more 12 s-budgeted stages to drain."""
     clock = {"t": 0.0}
     pg = SqlitePg(tmp_path / "pg.sqlite3", clock=clock, per_statement_s=3.0)
     _dial(monkeypatch, pg)
@@ -569,7 +572,10 @@ def test_a_slow_postgres_held_the_mirror_stage_for_minutes_per_statement_bound(
         f"one mirror stage held the loop {spent:.0f}s")
 
     # And it makes progress rather than restarting the same work every cycle.
-    for _ in range(12):
+    # 50 statements at 4 per 12s-budgeted stage need 13 stages to drain the
+    # schema alone before any row can mirror; 30 is a margin over that, not a
+    # tuned exact count, so the next added table does not retune this by hand.
+    for _ in range(30):
         m.mirror_local(ledger)
     assert pg.one("SELECT count(*) FROM fill")[0] == 1, (
         "a bounded stage must still get the trade record across")

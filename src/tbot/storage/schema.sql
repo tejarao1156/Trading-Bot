@@ -701,3 +701,89 @@ CREATE INDEX IF NOT EXISTS ix_signal_reading_pending
     ON signal_reading(resolved, resolve_after);
 CREATE INDEX IF NOT EXISTS ix_signal_reading_tag
     ON signal_reading(tag, market_date);
+
+-- The hold-horizon grade of a signal reading (PRD J5.4). A SEPARATE table from
+-- `signal_reading` above, for exactly the reason that table's own header gives:
+-- CLAUDE.md requires provenance to travel with every result and tiers to never
+-- be blended. A 5-minute direction grade and a hold-horizon (today 120-minute)
+-- direction grade are different claims, graded on different windows and
+-- different entry rules, and joining them in one query would be the same
+-- mistake as storing a reading beside a fill.
+--
+-- See docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.1, which
+-- this DDL is copied from. Not wired to any writer or reader yet (that is
+-- section 7 groups L2/L4/L5): creating this table changes no behaviour.
+--
+-- Every reading the desk emits gets a row here, including one that can never
+-- count toward the prior: `excluded_reason` names why (delayed | stale_spot |
+-- reduced | degraded | crosses_close | no_entry | gap | source_switch), and a
+-- row is never dropped silently and never counted while excluded_reason is set.
+--
+-- Idempotent on (cycle_at, tag, horizon_min), like `signal_reading`.
+CREATE TABLE IF NOT EXISTS signal_reading_hold (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    cycle_at            TEXT NOT NULL,        -- UTC, tz-aware
+    market_date         TEXT NOT NULL,        -- Eastern
+    tag                 TEXT NOT NULL,
+    direction           TEXT NOT NULL,        -- up | down
+    horizon_min         REAL NOT NULL,        -- shadow.hold_hours(config)*60 at record time
+    capability_level    TEXT,                 -- result.level at record time; NULL = unknown = never counted
+    worst_level         TEXT,                 -- lowest level observed on any cycle in [entry_at, resolve_after]
+    level_seen_at       TEXT,                 -- the last cycle that observed the level for this pending row
+    spot_source         TEXT,
+    underlying_realtime INTEGER,              -- 1 | 0 | NULL
+    spot_age_s          REAL,                 -- now - snap.ingest_ts
+    session_close       TEXT,                 -- market_calendar.session_for(market_date).close, never a constant
+    flatten_at          TEXT,                 -- session_close - close_before_end_min (exits.py:398)
+    entry_at            TEXT,                 -- first FRESH same-source real-time spot on a LATER cycle
+    entry_spot          REAL,
+    entry_source        TEXT,
+    resolve_after       TEXT,                 -- entry_at + horizon; set only at entry, and only if it fits before flatten_at
+    resolved            INTEGER NOT NULL DEFAULT 0,
+    resolved_at         TEXT,                 -- the point-in-time stamp (signal_reading lacked this; see the v9 migration)
+    exit_spot           REAL,
+    realised_move       REAL,
+    correct             INTEGER,
+    resolve_source      TEXT,
+    excluded_reason     TEXT,                 -- delayed | stale_spot | reduced | degraded | crosses_close | no_entry | gap | source_switch
+    recorded_at         TEXT NOT NULL,
+    UNIQUE (cycle_at, tag, horizon_min)
+);
+CREATE INDEX IF NOT EXISTS ix_signal_reading_hold_pending
+    ON signal_reading_hold(resolved, resolve_after);
+CREATE INDEX IF NOT EXISTS ix_signal_reading_hold_tag
+    ON signal_reading_hold(tag, market_date, horizon_min);
+
+-- The per-tag, refute-only prior computed over `signal_reading_hold`, one row
+-- per scheduled look (design section 4.2). L1 owns this file and creates the
+-- table; the writer (`learning/reading_prior.py`) belongs to build group L2.
+--
+-- Idempotent on (look_date, tag, horizon_min): a restart or a retried look
+-- replaces that look's row rather than duplicating it.
+CREATE TABLE IF NOT EXISTS reading_prior_verdict (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    look_date      TEXT NOT NULL,        -- Eastern
+    tag            TEXT NOT NULL,        -- parent tag; a mirror is the same claim
+    horizon_min    REAL NOT NULL,
+    study_start    TEXT NOT NULL,
+    look_no        INTEGER NOT NULL,
+    max_looks      INTEGER NOT NULL,
+    k_claims       INTEGER NOT NULL,
+    k_total        INTEGER NOT NULL,
+    z              REAL NOT NULL,
+    n              INTEGER NOT NULL,
+    sessions       INTEGER NOT NULL,
+    wins           INTEGER NOT NULL,
+    lower          REAL,
+    upper          REAL,
+    base           REAL,                 -- NULL below the floor: no rate is quoted
+    verdict        TEXT NOT NULL,        -- insufficient | unsettled | refuted | supported
+    loso_holds     INTEGER NOT NULL,     -- 1 only if every leave-one-session-out verdict equals verdict
+    status         TEXT NOT NULL,        -- the acted-on state after hysteresis
+    armed          INTEGER NOT NULL,
+    as_of          TEXT NOT NULL,
+    recorded_at    TEXT NOT NULL,
+    UNIQUE (look_date, tag, horizon_min)
+);
+CREATE INDEX IF NOT EXISTS ix_reading_prior_verdict_tag
+    ON reading_prior_verdict(tag, horizon_min, look_date);
