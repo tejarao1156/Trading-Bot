@@ -1,39 +1,53 @@
-"""G-VENUE-2 (DESIGN-S5-and-venue-2026-09-24.md, FG-VENUE items 2 and 3).
+"""G-VENUE-2 round 2 (DESIGN-S5-and-venue-2026-09-24.md, FG-VENUE items 2 and
+3; scope this round: `src/tbot/broker/webull.py`, `src/tbot/storage/trades.py`
+and tests only -- see `docs/audit/fix-G-VENUE-2-round2-required.md`).
 
-Two mistakes, named the way the investigation (docs/audit/INVESTIGATIONS-2026-09-24.md)
-found them:
+**V4 -- the ledger modelled Webull's fees instead of reading them -- was
+already fixed in source by `17df14c`, before this branch changed anything.**
+Its tests already live in `tests/test_exv1_fill_epoch_and_fees.py`
+(`test_venue_row_fees_are_booked_not_modelled`,
+`test_a_sell_rows_itemised_fees_sum_to_eight_cents`,
+`test_a_row_with_no_stated_fee_still_falls_back_to_the_model`, and the rest),
+each against a row nested the way the venue actually sends it
+(`orders[i].fees`; see `_venue_itemised_fee`). Round 1 of this file duplicated
+that coverage under a fixture with `fees` at the top level of the row instead
+-- a shape `order_records` also accepts, because it walks the row itself
+first and what is nested under it second, so the duplicate passed a mutant
+that reads only the top level and never walks into `orders[i]` (the
+independent verifier's M1e, `docs/audit/fix-G-VENUE-2-verify.md`). That
+duplicate is removed here rather than patched in place, so V4 keeps exactly
+one copy of each assertion, proven against the shape the venue actually
+sends -- `test_exv1_fill_epoch_and_fees.py`'s own mutation coverage (M1,
+M1b, M1c, M1d, M2 and M1e, none of them new here) is unchanged by that
+removal.
 
-**V4 -- the ledger modelled Webull's fees instead of reading them.** Venue `fees`
-arrays measured on the live account: 24 BUY rows at $0.05, 23 SELL at $0.07 and
-one SELL at $0.08. A reader that charges a flat per-side constant (e.g. every
-sell at $0.07) reproduces the $2.88 the model would have produced and misses the
-one row that is different -- exactly the arithmetic that made the ledger cash
-$0.48 high. So this module's fee test deliberately includes the $0.08 row beside
-an ordinary $0.07 one: a flat constant passes the ordinary row and fails the odd
-one out.
+**V7 -- four venue orders had no `order_events` row.** Three standing sells
+and one lost entry, none of which ever filled. `WebullBroker.reconcile()`
+already returns every row it can read (`_describe_foreign`/`_emit_known`),
+whether or not it carries a fill, and `storage.trades.record_order` already
+writes an `order_events` row for whatever `PlacedOrder` it is handed,
+fill-less or not. Both halves this build group owns
+(`src/tbot/broker/webull.py`, `src/tbot/storage/trades.py`) are covered here
+directly, guarding each against the specific regression that would reopen V7
+at that layer.
 
-**V7 -- four venue orders had no `order_events` row.** Three standing sells and
-one lost entry, none of which ever filled. `WebullBroker.reconcile()` already
-returns every row it can read (`_describe_foreign`/`_emit_known`), whether or not
-it carries a fill, and `storage.trades.record_order` already writes an
-`order_events` row for whatever `PlacedOrder` it is handed, fill-less or not (see
-`tests/test_a_cancelled_standing_sell_was_logged_as_resting`-style coverage in
-`test_exv1_resting_only_when_live.py`, and
-`test_a_cancelled_order_is_recorded_not_only_a_filled_one` in
-`test_the_book_records_what_the_venue_charged.py`). Both halves this build group
-owns (`src/tbot/broker/webull.py`, `src/tbot/storage/trades.py`) are covered here
-directly, guarding each against the specific regression that would reopen V7 at
-that layer.
-
-**What this file does not close.** The four orders V7 found were never
-individually retried through `submit()`, so the only path that could have
-recorded them was `Engine._book_discovered`, which skips every discovered order
-whose `.fills` list is empty (`src/tbot/engine.py`, the `if not order.fills:
-continue` guard in `_book_discovered`) -- before either function this file
-guards is ever called. `engine.py` is not a file this build group owns
+**What this file proves, and what it deliberately does not.** The tests below
+prove the adapter and storage layer only: `reconcile()` hands back every
+fill-less row it can read, and `record_order` writes an event for whatever
+`PlacedOrder` it is given, fill-less or not. The storage-layer test used to be
+named `test_every_venue_order_has_an_order_event`, a name that claims the
+end-to-end guarantee -- that V7 is closed for real traffic -- which this file
+cannot prove and does not own the file to fix: `Engine._book_discovered`
+skips every discovered order whose `.fills` list is empty
+(`src/tbot/engine.py`, the `if not order.fills: continue` guard) *before*
+either function this file guards is ever called, so in production a
+fill-less discovered order still never reaches `record_order`. That test is
+renamed below to what it actually checks
+(`test_every_order_handed_to_the_recorder_gets_an_order_event`), and its
+docstring says so. `engine.py` is not a file this build group owns
 (DESIGN-S5-and-venue-2026-09-24.md's G-VENUE-2 lists only `webull.py` and
-`trades.py`), so that gate is not changed here; it is reported in this build's
-`unresolved` list instead of touched.
+`trades.py`); the engine-level fix and its own end-to-end test are
+G-VENUE-2b's, queued behind the TRAIL-1 build.
 """
 import datetime as dt
 import sqlite3
@@ -79,76 +93,15 @@ def intent(*, side: Side = Side.BUY, **kw) -> OrderIntent:
     return OrderIntent(**base)
 
 
-# ------------------------------------------------------------------- V4: fees
-def test_venue_row_fees_are_booked_not_modelled():
-    """A flat per-side constant reproduces the ordinary sell and misses the
-    odd one out -- so this asserts on both a $0.07 sell and the $0.08 one
-    (the investigation's own refuter-found row) in the same test, and on a
-    $0.05 buy for good measure. Any of the three failing means the reader
-    fell back to (or silently reproduced the shape of) a per-side model
-    rather than summing what the venue actually itemised on that row.
-    """
-    b = broker()
-    buy_row = {
-        "filled_quantity": "1", "avg_filled_price": "1.22",
-        "filled_time": str(int(TRADING_TS.timestamp() * 1000)),
-        "fees": [{"type": "REGULATORY_FEE", "actual_value": "0.02"},
-                 {"type": "CLEARING_FEE", "actual_value": "0.03"}],
-    }
-    sell_row_seven_cents = {
-        "filled_quantity": "1", "avg_filled_price": "1.41",
-        "filled_time": str(int(TRADING_TS.timestamp() * 1000)),
-        "fees": [{"type": "REGULATORY_FEE", "actual_value": "0.04"},
-                 {"type": "CLEARING_FEE", "actual_value": "0.03"}],
-    }
-    sell_row_eight_cents = {
-        "filled_quantity": "1", "avg_filled_price": "1.41",
-        "filled_time": str(int(TRADING_TS.timestamp() * 1000)),
-        "fees": [{"type": "REGULATORY_FEE", "actual_value": "0.05"},
-                 {"type": "CLEARING_FEE", "actual_value": "0.03"}],
-    }
-
-    buy_fills = b._fills_from_row(buy_row, intent(side=Side.BUY),
-                                  OrderStatus.FILLED, TRADING_TS)
-    sell7_fills = b._fills_from_row(sell_row_seven_cents, intent(side=Side.SELL),
-                                    OrderStatus.FILLED, TRADING_TS)
-    sell8_fills = b._fills_from_row(sell_row_eight_cents, intent(side=Side.SELL),
-                                    OrderStatus.FILLED, TRADING_TS)
-
-    assert buy_fills[0].fees == pytest.approx(0.05)
-    assert sell7_fills[0].fees == pytest.approx(0.07)
-    assert sell8_fills[0].fees == pytest.approx(0.08), (
-        "the $0.08 sell row (the odd one out, refuter-found in V4) was not "
-        "booked at its own itemised figure -- a flat per-side constant would "
-        "pass the $0.07 sell above and fail silently on this one")
-    assert sell7_fills[0].fees != sell8_fills[0].fees, (
-        "two sells with different itemised fees booked identically: this is "
-        "exactly the shape a per-side constant produces and V4 measured as "
-        "$0.48 of ledger cash drift")
-    for fills in (buy_fills, sell7_fills, sell8_fills):
-        assert fills[0].fee_basis == "venue_recorded"
-
-
-def test_a_row_that_states_no_fee_still_falls_back_to_the_model_labelled():
-    """The other half of V4: an empty ``fees`` list is not itemised as zero,
-    it is unstated, and the schedule fallback must say so rather than look
-    like a venue-recorded figure.
-    """
-    from tbot.broker.fees import schedule_for
-
-    b = broker()
-    row = {
-        "filled_quantity": "1", "avg_filled_price": "1.22",
-        "filled_time": str(int(TRADING_TS.timestamp() * 1000)),
-        "fees": [],
-    }
-
-    fills = b._fills_from_row(row, intent(side=Side.BUY), OrderStatus.FILLED,
-                              TRADING_TS)
-
-    expected = schedule_for(TRADING_TS.date()).buy_fees(1)
-    assert fills[0].fees == pytest.approx(expected)
-    assert fills[0].fee_basis == "modelled"
+# V4 (fees) has no tests in this file. Round 1 put two here
+# (`test_venue_row_fees_are_booked_not_modelled` -- a name identical to one
+# already in `tests/test_exv1_fill_epoch_and_fees.py` -- and
+# `test_a_row_that_states_no_fee_still_falls_back_to_the_model_labelled`), on
+# a `fees`-at-top-level fixture that missed the M1e mutant (see the module
+# docstring). Both are removed here as pure duplication (N3 in
+# docs/audit/fix-G-VENUE-2-round2-required.md): every assertion they made is
+# already made in `test_exv1_fill_epoch_and_fees.py` against a correctly
+# nested row, and this build group changed no source those tests cover.
 
 
 # ------------------------------------------- V7: every venue order, recorded
@@ -268,14 +221,26 @@ def _fill_less(order_id: str, key: str, *, side: Side = Side.SELL,
         venue_order_id=order_id, discovered=True)
 
 
-def test_every_venue_order_has_an_order_event(ledger):
-    """The ledger side of V7. Both of the order shapes reconcile can hand
-    back with no fills -- a standing sell and a lost entry -- must each write
-    their own ``order_events`` row, exactly as a filled order does. A writer
-    gated on ``order.fills`` (the mistake that produced V7 in the first
-    place, one layer up in ``Engine._book_discovered``) would silently
-    return here without writing anything, and this asserts the row exists
-    rather than only that the call did not raise.
+def test_every_order_handed_to_the_recorder_gets_an_order_event(ledger):
+    """The storage-layer half of V7 -- and *only* that half.
+
+    Renamed from ``test_every_venue_order_has_an_order_event``, which an
+    independent verifier refused (B1, docs/audit/fix-G-VENUE-2-verify.md):
+    that name claims every venue order gets an event end to end, which is not
+    true in production. `Engine._book_discovered` skips every discovered
+    order whose ``.fills`` list is empty (`src/tbot/engine.py`, the
+    ``if not order.fills: continue`` guard) *before* `record_order` -- the
+    function this test actually calls -- is ever reached. This test proves
+    only that when a fill-less `PlacedOrder` **is** handed to `record_order`
+    (both of the shapes reconcile can hand back -- a standing sell and a lost
+    entry, neither with fills), it writes its own ``order_events`` row,
+    exactly as a filled order does. A writer gated on ``order.fills`` (the
+    recorder-level version of the same mistake) would silently return here
+    without writing anything, and this asserts the row exists rather than
+    only that the call did not raise. The end-to-end guarantee -- that the
+    *engine* hands every discovered order to this recorder in the first
+    place -- is not proven by this test and is G-VENUE-2b's to fix and prove,
+    against `engine.py`, which this build group does not own.
     """
     standing_sell = _fill_less("webull-8eba7630", "reconciled|8eba7630",
                                side=Side.SELL, status=OrderStatus.CANCELLED)
