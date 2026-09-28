@@ -29,10 +29,13 @@ reading it feeds:
    this path for the unsettled-order register). So the balance's own age is
    now folded into ``detail`` too: CLAUDE.md 7's "stale data is always visibly
    stale" is satisfied through a surface this file group can reach, even
-   though the dedicated ``balance_at``-named field the two strict xfails in
-   ``tests/test_a18_balance_age_hid_past_venue_status.py`` check for still
-   does not cross into ``VenueStatus`` -- that specific field-naming polish
-   stays open, tracked by those two tests, and is not claimed as fixed here.
+   though the dedicated ``balance_at``-named field still does not cross into
+   ``VenueStatus`` -- that specific field-naming polish stays open, tracked
+   as board item A18-UI (after WO-D, ``src/tbot/app.py``/
+   ``src/tbot/web/api.py``, outside this file group), and is not claimed as
+   fixed here. (Round 3 of the OPENW-1 review removed the two strict-xfail
+   placeholder tests that used to track that gap in this test tree: a test
+   that cannot fail with the defect reinstated is not a guard.)
 
 All tests below reproduce on the code they test before its fix and stay
 green after it.

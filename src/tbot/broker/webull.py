@@ -4171,9 +4171,13 @@ class WebullBroker(Broker):
         is folded in here instead. This closes the operational half of A18
         ("stale data is always visibly stale") through a surface this group
         can reach; the dedicated ``balance_at``-named field crossing into
-        ``VenueStatus`` is a separate, still-open, tracked polish (see
-        ``tests/test_a18_balance_age_hid_past_venue_status.py``), not claimed
-        as fixed by this.
+        ``VenueStatus`` is a separate, still-open board item (A18-UI, after
+        WO-D) that lives in ``src/tbot/app.py``/``src/tbot/web/api.py``,
+        outside this file group, not claimed as fixed by this. (Round 3 of
+        the OPENW-1 review removed the two strict-xfail placeholder tests
+        that had tracked it in this test tree: a test that cannot fail with
+        the defect reinstated is not a guard, and the unbuilt half is now
+        tracked on the board instead.)
         """
         checked_at = self.now()
         register = ""
