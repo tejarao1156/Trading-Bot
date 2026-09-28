@@ -15,7 +15,9 @@ import pytest
 from _premarket_support import (
     MON,
     SESSION,
+    SOURCE,
     SYMBOL,
+    BarsRead,
     NewsFeedState,
     Providers,
     cluster,
@@ -23,6 +25,7 @@ from _premarket_support import (
     gap_quote,
     healthy_feeds,
     make_db,
+    minute_series,
     put_gex,
     put_row,
     recorder,
@@ -418,13 +421,32 @@ def test_a_retried_call_was_pooled_without_its_own_stratum(tmp_path):
 
 
 # ----------------------------------------------------- replay and the network
+NETWORK_MODULES = ("requests", "httpx", "urllib", "urllib3", "http", "socket", "ssl",
+                   "aiohttp", "websockets", "websocket", "ftplib", "smtplib", "telnetlib",
+                   "xmlrpc", "asyncio", "webull", "tbot.data.http", "tbot.net")
+
+
 def test_the_recorder_with_no_providers_never_touches_the_network(tmp_path, monkeypatch):
     """CC31, recorder side: with no reader built, `no_usable_gap` / `missed` /
-    `expired_unscored`, and not one connection."""
-    def refuse(*_a, **_k):
-        raise AssertionError("the recorder opened a socket")
+    `expired_unscored`, and not one connection attempt of ANY kind.
 
-    monkeypatch.setattr(socket.socket, "connect", refuse)
+    The tripwire records instead of raising: the recorder catches everything a
+    cycle throws, so an attempt that only raised would be swallowed and the test
+    would pass with the defect in. Name resolution, `create_connection` and
+    `connect` are all watched, so an HTTP client that never reaches `connect`
+    directly is still seen. And the modules import no network library at all."""
+    attempts: list[str] = []
+
+    def watch(name):
+        def refuse(*_a, **_k):
+            attempts.append(name)
+            raise OSError(f"the recorder reached the network via {name}")
+        return refuse
+
+    for owner, name in ((socket, "getaddrinfo"), (socket, "create_connection"),
+                         (socket, "gethostbyname"), (socket.socket, "connect"),
+                         (socket.socket, "connect_ex")):
+        monkeypatch.setattr(owner, name, watch(name))
     conn = make_db(tmp_path)
     r = recorder(conn, gap=None, bars=None, clusters=None, news_health=None)
     r.run(et(9, 25))
@@ -435,6 +457,28 @@ def test_the_recorder_with_no_providers_never_touches_the_network(tmp_path, monk
     r.run(et(16, 1))
     row = store.get_row(conn, MON, SYMBOL)
     assert row["excluded_reason"] == "expired_unscored"
+    assert attempts == [], f"the recorder tried to reach the network: {attempts}"
+
+
+def test_a_premarket_module_imported_a_network_library():
+    """The three modules are pure and disk-only: every byte of input arrives through
+    a provider the caller built, so the per-host breaker and the timeout live in
+    the caller (CLAUDE.md section 6), not here."""
+    import ast
+    import pathlib
+
+    root = pathlib.Path(pm.__file__).resolve().parents[1]
+    for path in (root / "compute" / "premarket.py", root / "storage" / "premarket_call.py",
+                 root / "learning" / "premarket.py"):
+        found = set()
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                found.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                found.add(node.module)
+        bad = sorted(n for n in found for m in NETWORK_MODULES
+                     if n == m or n.startswith(m + "."))
+        assert not bad, f"{path.name} imports a network-capable module: {bad}"
 
 
 def test_the_recorder_never_raises_into_the_cycle(tmp_path):
@@ -452,6 +496,58 @@ def test_the_recorder_never_raises_into_the_cycle(tmp_path):
     assert "provider error" in (row["gap_why"] or "")
     assert "RuntimeError" in (row["last_error"] or "")
     assert row["grade_why"] == "bars error: RuntimeError" and row["grade_attempts"] == 1
+
+
+def test_a_stage_failing_outside_the_providers_raised_into_the_cycle(
+        tmp_path, monkeypatch, caplog):
+    """`run()` has three catches of its own, apart from the provider ones: the whole
+    cycle, the call stage and the grade stage. A failing stage is recorded and the
+    loop continues -- and each stage still runs when the other one failed."""
+    from tbot.learning import premarket as lp
+
+    def boom(*_a, **_k):
+        raise RuntimeError("stage exploded")
+
+    # (1) The outermost catch: even the date of the cycle cannot be read.
+    conn = make_db(tmp_path / "a")
+    r = recorder(conn, Providers(quote=gap_quote()))
+    with monkeypatch.context() as m, caplog.at_level("WARNING"):
+        m.setattr(lp, "market_date", boom)
+        assert r.run(et(9, 25)) == ()
+    assert store.get_row(conn, MON, SYMBOL) is None
+    assert "premarket: cycle failed" in caplog.text     # recorded, not swallowed silently
+    caplog.clear()
+
+    # (2) The call stage fails; it is recorded, the grade stage still runs, and the
+    # morning's `missed` row later carries the error.
+    conn = make_db(tmp_path / "b")
+    p = Providers(quote=gap_quote(), bars=BarsRead(minute_series(SESSION), SOURCE))
+    r = recorder(conn, p)
+    r.run(et(9, 25))                         # the call, written normally
+    with monkeypatch.context() as m, caplog.at_level("WARNING"):
+        m.setattr(pm, "call_window", boom)
+        acts = r.run(et(9, 47))              # call stage raises; grade stage must not
+    assert acts == ("graded",), "a failing call stage stopped the grade stage"
+    assert "premarket: call stage failed" in caplog.text
+    caplog.clear()
+    assert store.get_row(conn, MON, SYMBOL)["result"] == "right"
+    r2 = recorder(make_db(tmp_path / "c"), Providers(quote=gap_quote(day=TUE)))
+    with monkeypatch.context() as m:
+        m.setattr(pm, "call_window", boom)
+        r2.run(et(9, 25, day=TUE))
+    r2.run(et(9, 31, day=TUE))
+    assert "RuntimeError: stage exploded" in (
+        store.get_row(r2._conn, TUE, SYMBOL)["last_error"] or "")
+
+    # (3) The grade stage fails; the call stage's work in the same cycle survives.
+    conn = make_db(tmp_path / "d")
+    r = recorder(conn, Providers(quote=gap_quote()))
+    with monkeypatch.context() as m, caplog.at_level("WARNING"):
+        m.setattr(store, "open_rows", boom)
+        acts = r.run(et(9, 25))
+    assert acts == ("called:up:follow_gap",), "a failing grade stage lost the call"
+    assert "premarket: grade stage failed" in caplog.text
+    assert store.get_row(conn, MON, SYMBOL)["call"] == "up"
 
 
 def test_the_recorder_reordered_the_list_it_was_handed(tmp_path):

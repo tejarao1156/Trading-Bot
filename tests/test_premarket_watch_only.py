@@ -111,8 +111,12 @@ def test_the_premarket_view_carried_a_field_a_trading_path_could_act_on():
 
 
 def test_the_premarket_tag_joined_the_signal_desk_family():
-    """Section 8.3: never on the signal desk, so `k_claims()` and every tag's z
-    are unchanged."""
+    """Section 8.3: never on the signal desk, under any name, so `k_claims()` and
+    every tag's z are unchanged. A name check alone is defeated by registering the
+    rule under another name, so the callables and the desk's own imports are read
+    too."""
+    import importlib
+
     from tbot.compute.signal_desk import LIVE_SIGNALS
     from tbot.learning.reading_prior import k_claims
     from tbot.research.lab_signals import SIGNALS
@@ -120,6 +124,26 @@ def test_the_premarket_tag_joined_the_signal_desk_family():
     assert not [n for n in (*SIGNALS, *LIVE_SIGNALS) if "premarket" in n.lower()]
     assert k_claims() == len(LIVE_SIGNALS)
     assert not any("premarket" in str(v).lower() for v in SIGNALS.values())
+
+    # ...by another name: no registered generator IS, or lives in, a predictor module.
+    predictor_objects = [
+        obj for name in MINE
+        for obj in vars(importlib.import_module(name)).values()
+        if callable(obj) and getattr(obj, "__module__", None) == name]
+    assert predictor_objects, "the predictor modules exposed nothing to compare"
+    for name, fn in SIGNALS.items():
+        assert getattr(fn, "__module__", None) not in MINE, (
+            f"signal {name!r} is defined in a pre-market module")
+        assert not any(fn is obj for obj in predictor_objects), (
+            f"signal {name!r} is a pre-market function registered under another name")
+    assert set(LIVE_SIGNALS) <= set(SIGNALS)
+
+    # ...and the modules that build the desk do not import the predictor at all.
+    for rel in ("compute/signal_desk.py", "research/lab_signals.py",
+                "learning/reading_prior.py"):
+        bad = sorted(name for name in _imports(SRC / rel)
+                     for m in MINE if _under(name, m))
+        assert not bad, f"{rel} imports the pre-market predictor: {bad}"
 
 
 class _Witness:
@@ -272,21 +296,80 @@ def test_a_new_table_bumped_the_schema_version(tmp_path):
     assert store.get_row(fresh, MON, SYMBOL)["result"] == "right"
 
 
+_SPY = r"""
+import importlib, json, os, sys, threading
+
+deps = json.loads(sys.argv[1])
+mine = json.loads(sys.argv[2])
+for name in deps:                       # everything the predictor depends on, first
+    try:
+        importlib.import_module(name)
+    except ImportError:
+        pass                            # `from x import name` spellings are not modules
+already = [m for m in mine if m in sys.modules]
+assert not already, "a dependency imports the predictor: %s" % already
+
+from tbot.storage import db
+from tbot.research.lab_signals import SIGNALS
+
+events = []
+CODE = (".py", ".pyc", ".so", ".pyd")
+WATCH = ("socket.", "subprocess.", "os.system", "os.exec", "os.spawn", "os.fork",
+         "os.posix_spawn", "os.putenv", "os.unsetenv", "os.remove", "os.rename",
+         "os.mkdir", "os.rmdir", "os.truncate", "shutil.", "sqlite3.connect",
+         "ctypes.", "urllib.Request", "http.client.", "ftplib.", "smtplib.")
+
+
+def hook(event, args):
+    if event == "open":
+        path = args[0]
+        if not (isinstance(path, str) and path.endswith(CODE)):
+            events.append(("open", str(path)))
+    elif event.startswith(WATCH):
+        events.append((event, ""))
+
+
+class Spy(dict):
+    def __getitem__(self, key):
+        events.append(("environ", str(key)))
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        events.append(("environ", str(key)))
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        events.append(("environ", str(key)))
+        return super().__contains__(key)
+
+
+os.environ = Spy(os.environ)
+sys.addaudithook(hook)
+before = (threading.active_count(), db.SCHEMA_VERSION, tuple(SIGNALS))
+for name in mine:
+    importlib.import_module(name)
+after = (threading.active_count(), db.SCHEMA_VERSION, tuple(SIGNALS))
+print(json.dumps({"same": before == after, "events": events}))
+"""
+
+
 def test_importing_the_premarket_modules_has_no_side_effects():
     """Requirement zero: with nothing calling it the bot behaves exactly as before.
-    Importing the modules starts no thread, changes no schema version, and adds no
-    signal to the desk."""
-    code = (
-        "import threading\n"
-        "from tbot.storage import db\n"
-        "from tbot.research.lab_signals import SIGNALS\n"
-        "before = (threading.active_count(), db.SCHEMA_VERSION, tuple(SIGNALS))\n"
-        "import tbot.compute.premarket, tbot.storage.premarket_call\n"
-        "import tbot.learning.premarket\n"
-        "after = (threading.active_count(), db.SCHEMA_VERSION, tuple(SIGNALS))\n"
-        "raise SystemExit(0 if before == after else 1)\n")
-    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True,
-                          text=True, env={"PYTHONPATH": "src",   # relative: the repo path holds a ':'
-                                          "PATH": "/usr/bin:/bin"}, timeout=120)
+    Importing the modules starts no thread, changes no schema version, adds no
+    signal to the desk -- and opens no file, reads no environment variable, makes
+    no connection, spawns no process and writes nothing. Every dependency is
+    imported first, so what the audit hook sees is the predictor's own import."""
+    import json
+
+    deps = sorted({name for path in MINE.values() for name in _imports(path)
+                   if not any(_under(name, m) for m in MINE)})
+    done = subprocess.run(
+        [sys.executable, "-c", _SPY, json.dumps(deps), json.dumps(sorted(MINE))],
+        cwd=ROOT, capture_output=True, text=True, timeout=300,
+        env={"PYTHONPATH": "src",           # relative: the repo path holds a ':'
+             "PATH": "/usr/bin:/bin"})
     assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout.strip().splitlines()[-1])
+    assert seen["same"], "importing the predictor changed threads, schema or signals"
+    assert seen["events"] == [], f"importing the predictor did I/O: {seen['events']}"
     assert threading.active_count() >= 1
