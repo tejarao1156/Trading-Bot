@@ -2848,12 +2848,28 @@ def _unpriced_symbols(book, marks: Mapping[str, float] | None) -> list[str]:
     survivor api-1#5 for the fuller fix (publishing the engine's post-write-off
     marks), which needs a change to ``app.py`` and is out of this module's
     scope.
+
+    UI-6 review finding (2026-09-27): this used to recompute "open positions
+    with no mark this cycle" from scratch (``open_positions`` /
+    ``marks.get(...) is None``), duplicating ``Book.unpriceable`` /
+    ``Portfolio.unpriceable`` (portfolio.py) -- the SAME predicate that already
+    drives the Account panel's ``unpriceable`` field and the capability
+    ladder's L1_FROZEN freeze. A later change to that canonical definition
+    (a grace period, different handling of an intraday close, a new
+    instrument type) would then update the Account panel and the freeze but
+    silently miss this one, so the two panels could disagree about the same
+    fact on the same cycle -- CLAUDE.md's "never mix sources inside one
+    snapshot", self-inflicted between two panels of one page. This now calls
+    ``book.unpriceable(marks)`` directly, on the ``book`` the caller already
+    captured (never a fresh ``pf.unpriceable`` read -- that would reintroduce
+    the cross-property tearing ``_webull_mandate`` was written to avoid,
+    BLIND-RUN-BCD-W5 survivor 11), so there is one implementation of the
+    predicate, not two. ``sorted(set(...))`` here is display ordering only,
+    layered on top of the canonical result, not a second definition of it.
     """
     if book is None:
         return []
-    marks = marks or {}
-    return sorted({p.occ_symbol for p in getattr(book, "open_positions", ())
-                   if marks.get(p.occ_symbol) is None})
+    return sorted(set(book.unpriceable(marks)))
 
 
 def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, Any]:

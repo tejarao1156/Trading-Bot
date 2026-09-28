@@ -82,16 +82,22 @@ def test_no_portfolio_at_all_reports_unpriced_as_empty_rather_than_raising():
 
 def test_the_torn_read_fixture_still_names_its_own_unmarked_position():
     """The existing torn-portfolio regression fixture
-    (test_the_mandate_panel_overstated_the_free_float.py) uses a `book` double
-    with no `.unpriceable` method; the new field must not assume one exists."""
+    (test_the_mandate_panel_overstated_the_free_float.py) uses a `book`
+    double that -- like any real `Book` -- carries `.unpriceable`. The
+    mandate panel's `unpriced` field must call that canonical method (the
+    same one the Account panel's `unpriceable` field and the L1_FROZEN
+    freeze use) rather than a second, independent computation, even when
+    `book` comes from `pf.book` mid-fill rather than `pf` itself (UI-6
+    review)."""
     from test_the_mandate_panel_overstated_the_free_float import _TornPortfolio
 
     st = DashboardState(config={"capital": 1000.0})
     st.portfolio = _TornPortfolio()
     m = _webull_mandate(st, [])
     assert m["unpriced"] == ["TSLA260918C00355000"], (
-        "the double's book has no .unpriceable(); the reader must compute "
-        "from open_positions directly rather than assuming that method exists")
+        "the mandate panel must name the torn book's own unmarked position, "
+        "read via the canonical Book.unpriceable() on the same `book` "
+        "instant the rest of this reader already captured")
 
 
 @pytest.mark.parametrize("field", ["equity", "float_equity"])
@@ -103,3 +109,39 @@ def test_unpriced_and_the_price_it_explains_are_served_side_by_side(field):
     m = _webull_mandate(st, _webull_positions(st))
     assert m[field] is not None
     assert "TSLA260918C00350000" in m["unpriced"]
+
+
+def test_unpriced_symbols_reused_book_unpriceable_not_a_freestanding_copy(monkeypatch):
+    """UI-6 review finding: `_unpriced_symbols` once recomputed "open
+    positions with no mark this cycle" from `open_positions` /
+    `marks.get(...) is None` from scratch, instead of calling the canonical
+    `Book.unpriceable` -- the SAME predicate that already drives the Account
+    panel's `unpriceable` field (api.py `/api/account`) and the capability
+    ladder's L1_FROZEN freeze (app.py/engine.py). Two independently
+    maintained copies of one risk-critical fact means a later change to the
+    canonical definition (a grace period, different handling of an intraday
+    close, a new instrument type) updates the Account panel and the freeze
+    but silently misses the mandate panel, so the two panels could disagree
+    about the same fact on the same cycle.
+
+    This proves reuse rather than asserting it: patch the canonical method to
+    return a value no correct recomputation from `open_positions` could ever
+    produce (a symbol that is not even held), and require the mandate panel
+    to serve exactly that. A freestanding reimplementation would ignore the
+    patch and keep reporting the real, held, unmarked symbol -- so this test
+    fails with the mistake reinstated and passes only when `_unpriced_symbols`
+    calls `book.unpriceable(marks)` on the book it already has in hand.
+    """
+    from tbot.risk.portfolio import Book
+
+    pf = Portfolio(starting_cash=1000.0)
+    p = _pos("TSLA260918C00350000", "webull", 2.00)
+    pf.positions[p.occ_symbol] = p
+    st = DashboardState(config={"capital": 1000.0}, portfolio=pf)  # marks: {}
+    monkeypatch.setattr(Book, "unpriceable",
+                         lambda self, marks=None: ["NOT-A-HELD-SYMBOL"])
+    m = _webull_mandate(st, _webull_positions(st))
+    assert m["unpriced"] == ["NOT-A-HELD-SYMBOL"], (
+        "_unpriced_symbols recomputed its own copy of Book.unpriceable's "
+        "predicate instead of calling the canonical method, so patching the "
+        "canonical definition had no effect on what the mandate panel served")
