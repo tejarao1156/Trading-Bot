@@ -278,11 +278,15 @@ def test_the_entry_point_instantiates_the_agent_layer(tmp_path, monkeypatch):
     """
     from tbot.agents.panel import AgentPanel
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-test-key-not-used")
     # No refresh: the catalogue is not reachable from a test, and a failed
     # refresh must leave the seed roster standing rather than empty the layer.
     monkeypatch.setattr("tbot.llm.catalog.fetch_free_models", lambda **kw: None)
-    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    # The key travels in the `env` build is given. It used to be planted in
+    # `os.environ` and found there, which is the defect
+    # `test_a_practice_build_reached_openrouter` names: a build handed no key
+    # reached OpenRouter with the process's.
+    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+               "OPENROUTER_API_KEY": "sk-or-v1-test-key-not-used"})
     try:
         assert isinstance(a.dashboard.agents, AgentPanel)
         assert a.dashboard.agents.router is not None

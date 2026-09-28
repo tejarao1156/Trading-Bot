@@ -1893,6 +1893,12 @@ class Engine:
         quotes: dict | None = None
         for order in orders:
             if not order.fills:
+                # Nothing to BOOK -- and that is all this guard is entitled to
+                # decide. It used to `continue` past the ledger as well, so a
+                # cancelled standing sell, a rejected entry and an entry lost
+                # at place never reached `on_order`: four venue orders on the
+                # live ledger had no `order_events` row (AC-1, G-VENUE-2b).
+                self._record_fill_less(order)
                 continue
             base, unresolved = self._fill_key_base(order)
             if base is None:
@@ -1963,6 +1969,49 @@ class Engine:
                 # with the partial's and a replay could not rebuild this book.
                 # See `DiscoveredBooking`.
                 self._record(_as_booked(order, base, fills, fill_keys))
+
+    def _record_fill_less(self, order: PlacedOrder) -> None:
+        """Give a venue order that filled nothing its ``order_events`` row.
+
+        "Every venue order gets an ``order_events`` row" is a promise about the
+        ledger, and booking a fill is a different act: this touches neither the
+        book, the day's spend, the trade count nor the learning list. It hands
+        the order to ``on_order`` -- ``record_order`` in ``app.build`` -- which
+        writes the event and, having no fills, nothing else.
+
+        **Only an order the ledger has never heard of.** ``known_order_key``
+        answers from ``order_events.order_id``. A row already there -- this
+        process wrote it at submission, or it is the lifecycle of a protective
+        stop -- is the record, and a second ``seq``-0 row for the same
+        ``order_id`` would violate ``UNIQUE(order_id, seq)`` and be reported by
+        ``_on_order`` as an unrecorded book on every cycle. That answer also
+        makes the write once per order rather than once per cycle, though the
+        venue re-reports the day's history every cycle.
+
+        **Filed under the key a later fill will resolve to.** A discovered
+        order's row is keyed on the venue-anchored key ``_fill_key_base`` would
+        return for it, and an order this process placed on its own key, so if
+        the same order fills later ``known_order_key`` returns this row's key
+        and the fill books under it, exactly once, across a restart.
+
+        A ledger that cannot be asked records nothing and says so; the order is
+        reported again next cycle. Never raises: called from the discovery
+        stage, which must not cost the cycle.
+        """
+        if self.on_order is None:
+            return
+        try:
+            if (self.known_order_key is not None
+                    and self.known_order_key(order.order_id) is not None):
+                return
+            key = (order.idempotency_key if not order.discovered
+                   else f"{VENUE_FILL_KEY_PREFIX}|"
+                        f"{order.venue or VENUE_UNKNOWN}|{order.order_id}")
+            self._record(_as_booked(order, key, [], []))
+        except Exception as exc:
+            log.warning("venue order %s (%s) filled nothing and could not be "
+                        "recorded this cycle (%s: %s); it is retried next cycle",
+                        order.order_id, order.status, type(exc).__name__, exc)
 
     def _unbooked_deltas(self, base: str,
                          order: PlacedOrder) -> list[tuple[int, Fill]]:
@@ -5406,8 +5455,19 @@ class Engine:
             why = ""
         return f"{level.value} forbids opening{why}"
 
-    def seed_spend(self, day: dt.date, debit: float) -> None:
+    def seed_spend(self, day: dt.date, debit: float,
+                   entries: int | None = None) -> None:
         """Tell the engine what an earlier process already spent on ``day``.
+
+        ``entries`` is the number of entry ORDERS the ledger holds for the day,
+        and it is the same restart problem in the other counter.
+        :meth:`trades_today` is the larger of the book's count and this
+        process's own, and the book's is per contract: re-enter one contract
+        four times and the replayed book holds one position, so after a restart
+        ``max_trades_per_day`` saw one trade where the ledger held four
+        (AC-1, 2026-09-28). ``None`` -- a caller that only knows the spend --
+        leaves the count exactly as it was. A count this process already holds
+        is a lower bound and is never lowered by a seed.
 
         `_observe_day` marks a day unmeasured when the book already holds a
         position opened that day, on the reasoning that a restart should tighten
@@ -5430,6 +5490,9 @@ class Engine:
         """
         self._unmeasured_days.discard(day)
         self._spend_by_day[day] = max(0.0, float(debit))
+        if entries is not None:
+            self._entries_by_day[day] = max(self._entries_by_day.get(day, 0),
+                                            int(entries))
 
     def _account_state(self, now: dt.datetime, marks: dict[str, float]) -> AccountState:
         day = market_date(now)
