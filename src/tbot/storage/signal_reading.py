@@ -109,12 +109,24 @@ def record_reading(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
                    market_date: dt.date, tag: str, direction: str,
                    confidence: float | None, spot_at: float | None,
                    spot_source: str | None, horizon_min: float,
-                   acted_on: bool = False) -> bool:
+                   acted_on: bool = False,
+                   underlying_realtime: bool | None = None,
+                   spot_age_s: float | None = None,
+                   capability_level: str | None = None) -> bool:
     """Write one claim. Returns False when it is not worth recording.
 
     A reading with no direction or no spot is refused rather than stored with a
     null, because an ungradeable row is indistinguishable later from one that
     was graded and found wrong.
+
+    ``underlying_realtime``, ``spot_age_s`` and ``capability_level`` are the
+    three provenance columns ``DESIGN-learning-speedup-2026-09-27.md`` section
+    4.1 adds to this table (migration v9, `db.py`). They default to ``None``
+    here because no caller passes them yet -- wiring the real values through
+    from the cycle is build group L4's job, not this one's -- but the column
+    and the kwarg must exist now so a historical row and an unset row read
+    exactly alike (``None``/``NULL``), rather than the kwarg materialising
+    later and silently changing what an *old* call site's rows mean.
     """
     if direction not in ("up", "down") or spot_at is None or spot_at <= 0:
         return False
@@ -137,14 +149,21 @@ def record_reading(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
         conn.execute(
             "INSERT INTO signal_reading (cycle_at, market_date, tag, direction,"
             " confidence, acted_on, spot_at, spot_source, horizon_min,"
-            " resolve_after, recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+            " resolve_after, recorded_at, underlying_realtime, spot_age_s,"
+            " capability_level) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT (cycle_at, tag, horizon_min) DO UPDATE SET"
             " direction=excluded.direction, confidence=excluded.confidence,"
-            " acted_on=excluded.acted_on, spot_at=excluded.spot_at",
+            " acted_on=excluded.acted_on, spot_at=excluded.spot_at,"
+            " underlying_realtime=excluded.underlying_realtime,"
+            " spot_age_s=excluded.spot_age_s,"
+            " capability_level=excluded.capability_level",
             (cycle_utc.isoformat(), market_date.isoformat(), tag, direction,
              None if confidence is None else float(confidence),
              1 if acted_on else 0, float(spot_at), spot_source,
-             float(horizon_min), resolve_after.isoformat(), utcnow_iso()))
+             float(horizon_min), resolve_after.isoformat(), utcnow_iso(),
+             None if underlying_realtime is None else (1 if underlying_realtime else 0),
+             None if spot_age_s is None else float(spot_age_s),
+             capability_level))
     return True
 
 
@@ -213,8 +232,8 @@ def expire_stale_readings(conn: sqlite3.Connection, now: dt.datetime) -> int:
     with write_lock():
         conn.executemany(
             "UPDATE signal_reading SET resolved = 1, correct = NULL,"
-            " resolve_source = 'stale' WHERE id = ?",
-            [(i,) for i in stale])
+            " resolve_source = 'stale', resolved_at = ? WHERE id = ?",
+            [(utcnow_iso(), i) for i in stale])
     return len(stale)
 
 
@@ -290,8 +309,10 @@ def resolve_reading(conn: sqlite3.Connection, row: ReadingRow, *,
     with write_lock():
         conn.execute(
             "UPDATE signal_reading SET resolved = 1, spot_at_resolve = ?,"
-            " realised_move = ?, correct = ?, resolve_source = ? WHERE id = ?",
-            (float(spot_now), move, 1 if correct else 0, source, row.id))
+            " realised_move = ?, correct = ?, resolve_source = ?,"
+            " resolved_at = ? WHERE id = ?",
+            (float(spot_now), move, 1 if correct else 0, source, utcnow_iso(),
+             row.id))
     return True
 
 

@@ -20,6 +20,7 @@ import pytest
 from tbot.storage.db import connect, migrate
 from tbot.storage.signal_reading import (
     due_readings,
+    expire_stale_readings,
     record_reading,
     resolve_reading,
     score_by_tag,
@@ -356,6 +357,91 @@ def test_an_untiered_lesson_from_an_older_file_is_not_given_a_venue(tmp_path):
     loop = LearningLoop(horizon_min=60, path=path)
     loop.load()
     assert loop.reflections.resolved[0].venue is None
+
+
+# ---------------------------------------------------------------------------
+# Named after the review finding on L1 (6338a1e): the v9 migration
+# (`db.py:_migrate_v9`) added `underlying_realtime`, `spot_age_s`,
+# `capability_level` and `resolved_at` to `signal_reading`, but the commit that
+# shipped it never touched `signal_reading.py`, so nothing could ever write
+# any of the four -- they would read NULL forever, not only on historical rows.
+# DESIGN-learning-speedup-2026-09-27.md section 7's L1 row assigns this file to
+# L1 for exactly this: "writer kwargs defaulting to None; the resolver writes
+# resolved_at".
+# ---------------------------------------------------------------------------
+def test_a_five_minute_reading_could_not_state_its_own_provenance(conn):
+    """`record_reading` had no kwarg for any of v9's three provenance columns.
+
+    Without this, build group L4 would have nowhere to plug the real
+    `underlying_realtime` / `spot_age_s` / `capability_level` values into once
+    it wires the cycle -- the columns would exist and stay permanently NULL
+    however the caller was changed, because the function signature itself had
+    no place for them.
+    """
+    ok = record_reading(
+        conn, cycle_at=T0, market_date=DAY, tag="momentum", direction="up",
+        confidence=0.3, spot_at=100.0, spot_source="webull_chain",
+        horizon_min=5.0, underlying_realtime=True, spot_age_s=2.5,
+        capability_level="L4")
+    assert ok is True
+    row = conn.execute(
+        "SELECT underlying_realtime, spot_age_s, capability_level"
+        " FROM signal_reading").fetchone()
+    assert row["underlying_realtime"] == 1
+    assert row["spot_age_s"] == pytest.approx(2.5)
+    assert row["capability_level"] == "L4"
+
+
+def test_a_five_minute_reading_defaults_its_provenance_to_none_not_zero(conn):
+    """Unknown is not zero: a caller that says nothing must record NULL.
+
+    Every existing call site (`app.py`) does not pass these kwargs yet -- that
+    wiring is L4's -- so they must default to ``None``/NULL, never to a false
+    or falsy value that would misreport an unmeasured reading as delayed,
+    stale or degraded.
+    """
+    assert _rec(conn, at=T0) is True
+    row = conn.execute(
+        "SELECT underlying_realtime, spot_age_s, capability_level"
+        " FROM signal_reading").fetchone()
+    assert row["underlying_realtime"] is None
+    assert row["spot_age_s"] is None
+    assert row["capability_level"] is None
+
+
+def test_a_five_minute_reading_kept_no_resolution_time(conn):
+    """F10 also applies to the OLD table, not only `signal_reading_hold`.
+
+    The controlled-replay harness needs a point-in-time stamp to key
+    resolution on; `signal_reading_hold`'s own version of this mistake
+    (`test_a_hold_reading_kept_no_resolution_time`) is guarded, but the v9
+    migration added the same `resolved_at` column to `signal_reading` itself,
+    and nothing wrote it there -- on either the ordinary grading path or the
+    expiry path.
+    """
+    _rec(conn, at=T0, direction="up", spot=100.0)
+    unresolved = conn.execute(
+        "SELECT resolved_at FROM signal_reading").fetchone()
+    assert unresolved["resolved_at"] is None
+
+    due = due_readings(conn, T0 + dt.timedelta(minutes=5))
+    assert resolve_reading(conn, due[0], spot_now=101.0, source="test") is True
+    resolved = conn.execute(
+        "SELECT resolved_at FROM signal_reading").fetchone()
+    assert resolved["resolved_at"] is not None, (
+        "a reading was graded but recorded no resolution timestamp, exactly "
+        "the gap F10 found in the controlled-replay seed")
+
+    # And on the expiry path, which never gets a real exit print at all.
+    _rec(conn, at=T0, tag="momentum_2", direction="up", spot=100.0, horizon=5.0)
+    far_future = T0 + dt.timedelta(minutes=20)
+    expired = expire_stale_readings(conn, far_future)
+    assert expired == 1
+    expired_row = conn.execute(
+        "SELECT resolved_at FROM signal_reading WHERE tag = 'momentum_2'"
+    ).fetchone()
+    assert expired_row["resolved_at"] is not None, (
+        "an expired-unscored reading recorded no resolution timestamp either")
 
 
 def test_the_saved_payload_names_every_field_calibrate_needs(tmp_path):
