@@ -592,20 +592,39 @@ class MinuteSpotSigma:
     drift as one minute's noise and hand :func:`tbot.risk.exits.
     trail_distance` a number many times too large.
 
+    **A source change breaks the chain too, exactly like a gap.** ``note``
+    takes the book's own ``ChainSnapshot.source`` alongside the reading --
+    the same tag :class:`SpotTrail` carries per point via :meth:`SpotTrail.
+    tag_last`, added there for the identical reason (VAL-3 survivor 4:
+    ``test_a_trend_straddling_a_webull_cboe_flip_extended_a_hold``).
+    Differencing a real-time Webull print against the prior cycle's
+    15-minute-delayed Cboe one (or the reverse) would price a stale book's
+    whole delayed move as one minute's noise, many times the size a genuine
+    one-minute return could be, and hand that manufactured volatility
+    straight to :func:`tbot.risk.exits.trail_distance`. A reading with no
+    source stated (``None`` -- a caller that has not been updated to pass
+    one) is treated as matching whatever the chain's last source was, so a
+    caller that never states a source keeps behaving exactly as it always
+    did; a source change is only ever detected between two readings that
+    both *state* one. See
+    ``test_a_source_flip_counted_as_a_one_minute_return``.
+
     In memory only (sections S3 and S5): a restart starts the sample over at
     zero, and :meth:`sigma_1m` reports ``(None, 0)`` -- unknown, never zero
     -- until thirty consecutive-minute returns have been rebuilt, exactly
     the sample floor :func:`tbot.risk.exits.trail_distance` itself enforces.
     """
 
-    __slots__ = ("_last_minute", "_last_price", "_returns")
+    __slots__ = ("_last_minute", "_last_price", "_last_source", "_returns")
 
     def __init__(self) -> None:
         self._last_minute: dt.datetime | None = None
         self._last_price: float | None = None
+        self._last_source: str | None = None
         self._returns: list[float] = []
 
-    def note(self, spot: object, now: dt.datetime) -> None:
+    def note(self, spot: object, now: dt.datetime, *,
+            source: str | None = None) -> None:
         """Record one *fetched* spot reading -- never a reused one.
 
         The one caller, :meth:`Engine.tick`, notes this only on a cycle that
@@ -619,6 +638,14 @@ class MinuteSpotSigma:
         reading in the same minute (a faster cadence, or a retried cycle)
         updates the price kept for that minute rather than starting a new
         one, so it is never counted as its own return.
+
+        ``source`` is ``ChainSnapshot.source`` (N1, fix-TRAIL-1-round2-
+        required.md). Two *stated* sources that differ between the previous
+        minute and this one break the chain exactly like a calendar gap --
+        see the class docstring. ``None`` (no source stated) never itself
+        counts as a change: it matches whatever the other side of the pair
+        was, so a caller that does not pass one keeps the behaviour this
+        class had before the parameter existed.
         """
         try:
             price = float(spot)                      # type: ignore[arg-type]
@@ -629,18 +656,23 @@ class MinuteSpotSigma:
         minute = now.astimezone(ET).replace(second=0, microsecond=0)
         if self._last_minute is not None and minute == self._last_minute:
             self._last_price = price
+            self._last_source = source
             return
+        same_source = (self._last_source is None or source is None
+                       or self._last_source == source)
         if (self._last_minute is not None and self._last_price is not None
-                and self._last_price > 0
+                and self._last_price > 0 and same_source
                 and minute == self._last_minute + dt.timedelta(minutes=1)):
             self._returns.append(math.log(price / self._last_price))
             if len(self._returns) > TRAIL_SIGMA_MAX_RETURNS:
                 del self._returns[:-TRAIL_SIGMA_MAX_RETURNS]
-        # else: not consecutive (a gap, or this is the very first reading)
+        # else: not consecutive (a gap, a source flip, or this is the very
+        # first reading)
         # -- the chain breaks here and starts fresh from this reading,
         # exactly what section S3 requires.
         self._last_minute = minute
         self._last_price = price
+        self._last_source = source
 
     def sigma_1m(self) -> tuple[float | None, int]:
         """Sample stdev of the recorded 1-minute log returns, and the count.
@@ -1186,7 +1218,7 @@ class Engine:
             # above, for the same reason -- re-noting a reused snapshot on a
             # closed or backed-off cycle would count a flat market as a run
             # of zero-return minutes and manufacture volatility from nothing.
-            self._minute_sigma.note(snapshot.spot, now)
+            self._minute_sigma.note(snapshot.spot, now, source=snapshot.source)
             # VAL-3 survivor 4: tagged with the book's own source, as a
             # second statement rather than a `source=` kwarg on the call
             # above, so `test_both_call_sites_measure_a_trend_and_hand_it_
@@ -2480,13 +2512,23 @@ class Engine:
         ``test_the_live_trail_and_the_replay_trail_agree_on_identical_inputs``.
 
         ``(None, False)`` -- no trail at all this cycle -- while the switch
-        is off, while this position was opened by an earlier process
+        is off, or while this position was opened by an earlier process
         (section S5: a restart loses the high-water mark, and such a
         position keeps the fixed target for the rest of its life rather
-        than a trail rebuilt lower than the one that was lost), or while
-        ``sellable`` cannot be read this cycle (a one-sided or crossed
-        quote, or none at all) -- the same gate
-        ``ExitLadder.observe`` applies before it will touch its own state.
+        than a trail rebuilt lower than the one that was lost).
+
+        While ``sellable`` cannot be read this cycle (a one-sided or crossed
+        quote, or none at all), the high-water mark is left untouched -- the
+        same gate ``ExitLadder.observe`` applies before it will touch its own
+        state -- but N2 (fix-TRAIL-1-round2-required.md, counter-case C):
+        **the last confirmed stop is still returned**, never dropped to
+        ``None``, so ``should_exit`` can fire TRAIL on the same mark fallback
+        STOP already uses (see ``should_exit``'s own ``fire_price``). Design
+        section S2: "firing uses whatever quote exists, stale or not, exactly
+        as STOP does." The second element is always ``False`` in this state
+        -- nothing was freshly sized, so TARGET must come back for as long as
+        the quote stays unreadable (S4 counter-case C). See
+        ``test_a_one_sided_quote_switched_off_the_trailing_stop``.
 
         The second element of the pair is ``True`` only on a cycle whose own
         ``trail_distance`` call accepted every one of its inputs -- never
@@ -2505,7 +2547,12 @@ class Engine:
             return None, False
         if not (sellable is not None and math.isfinite(sellable)
                 and sellable > 0):
-            return None, False
+            # N2: the high-water mark is not touched -- there is no fresh
+            # reading to pair it against -- but whatever stop this process
+            # last confirmed is still returned, never dropped, so a firing
+            # rule can still act on it. Nothing is sized this cycle, so the
+            # second element stays False.
+            return self._trail_last_stop.get(occ), False
         prior_hwm = self._trail_hwm.get(occ, pos.avg_cost)
         prev = self._trail_prev_reading.get(occ)
         hwm = update_high_water_mark(
@@ -2772,11 +2819,36 @@ class Engine:
                 else:
                     quote_age_s = None
                 sigma_1m, sigma_1m_n = self._minute_sigma.sigma_1m()
-                trail_stop, trail_sized = self._trail_step(
-                    pos, now=now, quote=quote, mark=mark, sellable=sellable,
-                    spot=getattr(snapshot, "spot", None),
-                    quote_age_s=quote_age_s, sigma_1m=sigma_1m,
-                    sigma_1m_sample_count=sigma_1m_n)
+                # N4 (fix-TRAIL-1-round2-required.md): the trail's own try
+                # block, separate from the one around the rest of this
+                # position's exit handling below. Before this, an exception
+                # anywhere in sizing the trail (the only reachable one today
+                # is a naive timestamp reaching `update_high_water_mark`; see
+                # `Portfolio.apply_fill`'s own refusal of one) was caught by
+                # the *outer* per-position `try` and logged as "exit check
+                # raised", which skips `should_exit` entirely for that
+                # position that cycle -- STOP included. CLAUDE.md: a failing
+                # stage is recorded and the loop continues; a trail that
+                # cannot be sized this cycle must fall back to "no trail",
+                # never to "no exit management at all". See
+                # ``test_a_trail_error_skipped_the_stop_loss``.
+                try:
+                    trail_stop, trail_sized = self._trail_step(
+                        pos, now=now, quote=quote, mark=mark,
+                        sellable=sellable,
+                        spot=getattr(snapshot, "spot", None),
+                        quote_age_s=quote_age_s, sigma_1m=sigma_1m,
+                        sigma_1m_sample_count=sigma_1m_n)
+                except Exception as exc:
+                    log.exception("trail sizing failed for %s; every other "
+                                  "exit rule still runs this cycle",
+                                  pos.occ_symbol)
+                    self._exit_stage_findings.append(
+                        f"TRAIL SIZING FAILED: {pos.occ_symbol} "
+                        f"({type(exc).__name__}: {exc}); STOP and every "
+                        f"other exit rule still ran this cycle with no "
+                        f"trail.")
+                    trail_stop, trail_sized = None, False
                 decision = should_exit(
                     now=now,
                     entry_price=pos.avg_cost,

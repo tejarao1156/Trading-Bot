@@ -148,6 +148,48 @@ class TestMinuteSpotSigma:
         _, n = s.sigma_1m()
         assert n <= TRAIL_SIGMA_MAX_RETURNS
 
+    def test_a_source_flip_counted_as_a_one_minute_return(self):
+        """N1 (fix-TRAIL-1-round2-required.md): a 1-minute return is never
+        computed across two different ``snapshot.source`` values. Real-time
+        Webull differenced against the prior cycle's 15-minute-delayed Cboe
+        print (or the reverse) would price a stale book's whole delayed move
+        as one minute's noise -- the exact defect
+        ``test_a_trend_straddling_a_webull_cboe_flip_extended_a_hold``
+        already guards for :class:`tbot.risk.exits.SpotTrail`.
+        """
+        s = MinuteSpotSigma()
+        t0 = NOW
+        s.note(100.0, t0, source="webull_chain")
+        # A huge jump, one calendar minute later, but the source flipped --
+        # must not become a return.
+        s.note(150.0, t0 + dt.timedelta(minutes=1), source="cboe_delayed")
+        sigma, n = s.sigma_1m()
+        assert n == 0
+        assert sigma is None
+
+        # The chain resumes on consecutive minutes and a stable source from
+        # here and is counted.
+        base = t0 + dt.timedelta(minutes=1)
+        s.note(150.0, base + dt.timedelta(minutes=1), source="cboe_delayed")
+        sigma, n = s.sigma_1m()
+        assert n == 1
+
+    def test_an_unstated_source_did_not_break_the_chain(self):
+        """A reading with no source stated (the default, for a caller not
+        yet updated to pass one) must never itself read as a change: it
+        matches whatever the other side of the pair was, so behaviour before
+        this parameter existed is unchanged.
+        """
+        s = MinuteSpotSigma()
+        t0 = NOW
+        s.note(100.0, t0)                                    # no source
+        s.note(101.0, t0 + dt.timedelta(minutes=1), source="webull_chain")
+        _, n = s.sigma_1m()
+        assert n == 1
+        s.note(102.0, t0 + dt.timedelta(minutes=2))          # no source again
+        _, n = s.sigma_1m()
+        assert n == 2
+
     def test_a_nan_or_non_positive_reading_was_rejected_not_counted(self):
         s = MinuteSpotSigma()
         s.note(100.0, NOW)
@@ -177,7 +219,7 @@ def test_the_minute_sigma_is_fed_only_on_a_real_fetch():
 
     src = pathlib.Path(eng.__file__).read_text()
     note_line = "self.spot_trail.note(snapshot.spot, now)"
-    sigma_line = "self._minute_sigma.note(snapshot.spot, now)"
+    sigma_line = "self._minute_sigma.note(snapshot.spot, now, source=snapshot.source)"
     assert note_line in src
     assert sigma_line in src
     # Both lines must sit inside the same "only on a real fetch" guard: the
@@ -196,6 +238,17 @@ def test_the_live_trail_and_the_replay_trail_agree_on_identical_inputs():
     functions the research replay uses (one implementation)." Fed the exact
     same sequence of observations, ``Engine._trail_step`` and
     ``ExitLadder.observe`` must compute the same trailing stop at every step.
+
+    B1 (fix-TRAIL-1-round2-required.md): a fixture that never actually arms
+    the trail proves nothing -- both sides would agree on ``None`` even if
+    the live side were completely inert (mutation M29) or diverged in a way
+    that never surfaces while the stop stays unset (M16). The sigma here is
+    the verifier's own suggestion (``sigma≈0.00005``, a mid rising past about
+    1.12, a two-cent spread): small enough that the 10%-of-high-water-mark
+    floor, not the volatility term, sizes the distance, so the trail clears
+    entry well before the fixture runs out of steps. The final assertion --
+    at least one step's stop is not ``None`` -- is what makes this a test of
+    an *active* stop rather than of ``None == None``.
     """
     rules = ExitRules(trailing_enabled=True)
     opened = NOW - dt.timedelta(minutes=10)
@@ -206,8 +259,10 @@ def test_the_live_trail_and_the_replay_trail_agree_on_identical_inputs():
                  process_started_at=opened - dt.timedelta(seconds=1))
     pos = pf.open_positions[0]
 
-    steps = [(1.05, 0.30), (1.10, 0.30), (1.18, 0.29), (1.12, 0.29),
-             (1.22, 0.28)]
+    sigma_1m = 0.00005
+    steps = [(1.02, 0.30), (1.06, 0.30), (1.10, 0.30), (1.14, 0.29),
+             (1.18, 0.28)]
+    active_steps = 0
     for i, (mid, delta) in enumerate(steps):
         now = opened + dt.timedelta(minutes=i + 1)
         q = make_quote(occ_symbol=HELD, expiry=EXPIRY, strike=370.0,
@@ -217,14 +272,16 @@ def test_the_live_trail_and_the_replay_trail_agree_on_identical_inputs():
         sellable = sellable_mark(mark, q)
 
         replay_step = replay_ladder.observe(
-            now, q, abs_delta=delta, spot=380.0, sigma_1m=0.0006,
+            now, q, abs_delta=delta, spot=380.0, sigma_1m=sigma_1m,
             sigma_1m_sample_count=30, spread=q.spread, quote_age_s=5.0,
             one_sided=False)
         assert not replay_step.filled, "test fixture must stay inside HOLD"
+        if replay_step.trail_stop is not None:
+            active_steps += 1
 
         live_stop, live_sized = eng._trail_step(
             pos, now=now, quote=q, mark=mark, sellable=sellable, spot=380.0,
-            quote_age_s=5.0, sigma_1m=0.0006, sigma_1m_sample_count=30)
+            quote_age_s=5.0, sigma_1m=sigma_1m, sigma_1m_sample_count=30)
 
         assert live_stop == replay_step.trail_stop, (
             f"step {i}: live={live_stop} replay={replay_step.trail_stop}")
@@ -236,11 +293,24 @@ def test_the_live_trail_and_the_replay_trail_agree_on_identical_inputs():
         # on is `live_stop`, checked above.
         assert isinstance(live_sized, bool)
 
+    assert active_steps > 0, (
+        "the fixture never armed the trail -- this test must drive an "
+        "active stop, not assert None == None at every step")
+
 
 def test_the_trail_is_computed_for_every_open_position_reaching_should_exit():
     """S2: "for every open position it evaluates." A cycle with two open
     positions must size (or attempt to size) a trail for both, not only the
     first one a dict iteration happens to reach.
+
+    B2 (fix-TRAIL-1-round2-required.md): asserted on per-position trail
+    *state* (``_trail_hwm`` holds an entry for every OCC this cycle
+    evaluated), not merely on the presence of a "trail:" label in the exit
+    look -- ``_trail_look_text`` prints that label for a position whose
+    trail was never sized at all (see its own "not yet active (no sizable
+    reading yet)" branch), so a build that sizes the trail for only the
+    first position and still prints a label for every position passed the
+    old, label-only assertion.
     """
     other = "TSLA260918P00340000"
     pf = _book(price=1.00, at=NOW - dt.timedelta(minutes=1))
@@ -265,6 +335,71 @@ def test_the_trail_is_computed_for_every_open_position_reaching_should_exit():
     assert other in eng.last_exit_look
     assert "trail:" in eng.last_exit_look[HELD][1]
     assert "trail:" in eng.last_exit_look[other][1]
+    # The state assertion B2's mutation (M17: only the first open position is
+    # sized) actually defeats: both sellable quotes are usable this cycle, so
+    # `_trail_step` must have recorded a high-water mark for both OCCs, not
+    # only the one a dict iteration happens to reach first.
+    assert HELD in eng._trail_hwm
+    assert other in eng._trail_hwm
+
+
+def test_a_one_sided_quote_switched_off_the_trailing_stop():
+    """N2 (fix-TRAIL-1-round2-required.md), counter-case C: on a cycle whose
+    quote is one-sided, crossed or absent (``sellable`` is ``None``), the
+    last confirmed stop must still be returned -- never dropped to ``None``
+    -- so ``should_exit`` can fire TRAIL on the same mark fallback STOP
+    already uses. Design section S2: "firing uses whatever quote exists,
+    stale or not, exactly as STOP does."
+
+    The mistake this guards: ``_trail_step`` used to return ``(None,
+    False)`` outright the instant ``sellable`` could not be read, so a
+    firing rule lost the very stop counter-case C says must "stay in force
+    and still fire". The high-water mark must also be left untouched -- no
+    fresh reading arrived to pair it against.
+    """
+    rules = ExitRules(trailing_enabled=True)
+    opened = NOW - dt.timedelta(minutes=10)
+    pf = _book(price=1.00, at=opened)
+    eng = _engine(pf, exit_rules=rules,
+                 process_started_at=opened - dt.timedelta(seconds=1))
+    pos = pf.open_positions[0]
+
+    # Arm the trail exactly as the B1 fixture does.
+    sigma_1m = 0.00005
+    steps = [(1.02, 0.30), (1.06, 0.30), (1.10, 0.30), (1.14, 0.29),
+             (1.18, 0.28)]
+    armed_stop = None
+    for i, (mid, delta) in enumerate(steps):
+        now = opened + dt.timedelta(minutes=i + 1)
+        q = make_quote(occ_symbol=HELD, expiry=EXPIRY, strike=370.0,
+                       bid=round(mid - 0.02, 2), ask=round(mid + 0.02, 2),
+                       delta=delta)
+        armed_stop, _armed_sized = eng._trail_step(
+            pos, now=now, quote=q, mark=q.mid,
+            sellable=sellable_mark(q.mid, q), spot=380.0, quote_age_s=5.0,
+            sigma_1m=sigma_1m, sigma_1m_sample_count=30)
+    assert armed_stop is not None, "fixture must arm the trail first"
+    hwm_before = eng._trail_hwm[pos.occ_symbol]
+
+    # The next cycle's quote cannot be sold into -- ``sellable_mark`` itself
+    # returns ``None`` for a one-sided, crossed or unreadable book (see its
+    # own docstring); the last quote object is reused here only to supply an
+    # otherwise-normal ``delta``, exactly as a real cycle would still have a
+    # quote object without a usable bid.
+    now = opened + dt.timedelta(minutes=len(steps) + 1)
+    q = make_quote(occ_symbol=HELD, expiry=EXPIRY, strike=370.0,
+                   bid=1.16, ask=1.20, delta=0.28)
+    frozen_stop, frozen_sized = eng._trail_step(
+        pos, now=now, quote=q, mark=q.mid, sellable=None, spot=380.0,
+        quote_age_s=5.0, sigma_1m=sigma_1m, sigma_1m_sample_count=30)
+
+    assert frozen_stop == armed_stop, (
+        "the last confirmed stop must still be returned when the quote is "
+        "one-sided, not dropped to None")
+    assert frozen_sized is False
+    assert eng._trail_hwm[pos.occ_symbol] == hwm_before, (
+        "the high-water mark must not move on a reading with no sellable "
+        "price to pair")
 
 
 # ---------------------------------------------------------------------- S5
@@ -428,3 +563,125 @@ def test_a_trail_exits_detail_records_whether_the_target_was_reached():
     assert "high-water mark" in never_detail
     assert "target" in never_detail
     assert "was never reached during the hold" in never_detail
+
+
+# --------------------------------------------------------------------- B3
+def test_the_engine_sold_a_winner_at_the_fixed_target_while_the_trail_held_it():
+    """B3 (fix-TRAIL-1-round2-required.md): the operator's whole request --
+    "while a position's trail is active, the fixed +50% TARGET no longer
+    sells it" -- pinned at the engine level, through ``_run_exits``, rather
+    than only at ``should_exit`` (already covered by
+    ``tests/test_live_trail_target_suppression.py``). A position whose trail
+    this process has actually armed and freshly sized *this cycle*, with the
+    mark at or above the fixed +50% target, must get HOLD.
+
+    The mistake this guards: the live engine could compute a perfectly good
+    ``trail_stop`` and ``trail_sized_this_cycle`` and still never pass them
+    to ``should_exit`` -- every ``should_exit``-level unit test would stay
+    green regardless, because they all construct their own inputs directly.
+    Fails under M27 (the engine hard-codes
+    ``trail_sized_this_cycle=False`` at its own call site) and M28 (the
+    engine hard-codes ``trail_stop=None`` there).
+    """
+    opened = NOW - dt.timedelta(hours=1)
+    pf = _book(price=1.00, at=opened)
+    eng = _engine(pf, exit_rules=ExitRules(trailing_enabled=True),
+                 process_started_at=opened - dt.timedelta(seconds=1))
+    price = 380.0
+    found = False
+    for i in range(45):
+        t = opened + dt.timedelta(minutes=i)
+        mid = 1.00 + i * 0.02
+        q = make_quote(occ_symbol=HELD, expiry=EXPIRY, strike=370.0,
+                       bid=round(mid - 0.02, 2), ask=round(mid + 0.02, 2),
+                       delta=0.30)
+        snap = _snap(q, t, spot=price)
+        eng._minute_sigma.note(price, t)
+        change = (q.mid - 1.00) / 1.00
+        closed = eng._run_exits(t, marks={HELD: q.mid}, snapshot=snap)
+        reason, detail = eng.last_exit_look[HELD]
+        if change >= 0.50 and "trail: active" in detail and reason == "hold":
+            found = True
+            assert closed == [], (
+                f"a HOLD must not appear among this cycle's closed lines: "
+                f"{closed}")
+            break
+        price *= 1.0002
+    assert found, (
+        "the scripted path never reached an armed, freshly-sized trail at "
+        "or above the +50% target -- the fixture, not the engine, would be "
+        "at fault if this assertion is what fails")
+
+
+def test_a_closed_positions_trail_state_was_forgotten():
+    """M30: when a position leaves the book, its trail state -- the
+    high-water mark, the last confirmed stop, the previous reading -- must
+    go with it, never survive to be inherited by a new lot that reuses the
+    same OCC symbol (design section S2's own reasoning for why this state is
+    forgotten on a close, mirroring the exit-cycle counters just above it in
+    ``_run_exits``).
+    """
+    pf = _book(price=1.00, at=NOW - dt.timedelta(minutes=5))
+    eng = _engine(pf, exit_rules=ExitRules(trailing_enabled=True),
+                 process_started_at=NOW - dt.timedelta(minutes=6))
+    q = make_quote(occ_symbol=HELD, expiry=EXPIRY, strike=370.0,
+                   bid=1.08, ask=1.12, delta=0.30)
+    snap = _snap(q, NOW)
+    eng._minute_sigma.note(380.0, NOW)
+    eng._run_exits(NOW, marks={HELD: q.mid}, snapshot=snap)
+    assert HELD in eng._trail_hwm
+
+    # The position leaves the book -- a real close, exactly as a filled exit
+    # (or a reconcile against the venue) would record it.
+    pf.apply_fill(
+        Fill(occ_symbol=HELD, quantity=-1, price=q.mid, fees=0.04,
+             filled_at=NOW, spread_at_fill=0.04),
+        fill_key=f"exit:{HELD}")
+    assert not pf.open_positions, "fixture must actually close the position"
+
+    eng._run_exits(NOW + dt.timedelta(minutes=1), marks={}, snapshot=None)
+
+    assert HELD not in eng._trail_hwm
+    assert HELD not in eng._trail_last_stop
+    assert HELD not in eng._trail_prev_reading
+
+
+# --------------------------------------------------------------------- N4
+def test_a_trail_error_skipped_the_stop_loss(monkeypatch):
+    """N4 (fix-TRAIL-1-round2-required.md): a trail exception must never
+    skip STOP. Before this, the trail's sizing sat inside the same
+    per-position ``try`` as the rest of the exit handling, so an exception
+    raised anywhere while sizing the trail was caught as "exit check
+    raised", skipping ``should_exit`` -- and therefore STOP -- entirely for
+    that position, for that cycle. CLAUDE.md: a failing stage is recorded
+    and the loop continues.
+
+    Forces ``update_high_water_mark`` (called from inside
+    ``Engine._trail_step``) to raise, on a position priced well past the
+    -50% stop, and checks that STOP still fires.
+    """
+    import tbot.engine as eng_module
+
+    def boom(**kw):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(eng_module, "update_high_water_mark", boom)
+
+    pf = _book(price=1.00, at=NOW - dt.timedelta(minutes=1))
+    eng = _engine(pf, exit_rules=ExitRules(trailing_enabled=True),
+                 process_started_at=NOW - dt.timedelta(minutes=2))
+    # bid 0.38 -> -62% on the sellable, past the -50% stop; mid -60% too, so
+    # neither basis is anywhere near the +50% target.
+    q = make_quote(occ_symbol=HELD, expiry=EXPIRY, strike=370.0,
+                   bid=0.38, ask=0.42, delta=0.30)
+    snap = _snap(q, NOW)
+    eng._minute_sigma.note(380.0, NOW)
+    lines = eng._run_exits(NOW, marks={HELD: q.mid}, snapshot=snap)
+
+    reason, detail = eng.last_exit_look[HELD]
+    assert reason == "stop", (
+        f"STOP was skipped by the trail's own exception: {reason} / {detail}")
+    assert lines, "the stop-loss line was never logged"
+    findings = eng.exit_findings()
+    assert any("TRAIL SIZING FAILED" in f for f in findings), (
+        "the trail's own exception must be recorded, not swallowed silently")
