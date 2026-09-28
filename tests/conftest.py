@@ -169,6 +169,67 @@ def _no_ambient_webull_data(monkeypatch):
     blank_webull_data(monkeypatch)
 
 
+# ------------------------------------------------- the real-money switch, blanked
+
+WEBULL_LIVE_SETTINGS = ("WEBULL_APP_KEY_LIVE", "WEBULL_APP_SECRET_LIVE",
+                        "WEBULL_ACCOUNT_ID_LIVE")
+"""The three names ``tbot.money.load_live_credentials`` writes and RM-E's
+live adapter reads (design section 2.3). Blanked by name as well as by
+prefix, the same reasoning as ``WEBULL_DATA_SETTINGS`` above: a key absent now
+cannot be filled in later by ``load_dotenv``, which only fills names that are
+absent -- and this machine's live desk, once provisioned, will define these
+in a file, never in ``.env``, but a test must not depend on that being true."""
+
+MONEY_SWITCH_NAMES = ("TBOT_MONEY", "TBOT_ALLOW_REAL_MONEY", "TBOT_DEMOTE")
+"""``TBOT_MONEY`` (``tbot.money.MONEY_KEY``) selects paper or real money.
+``TBOT_ALLOW_REAL_MONEY`` (``broker.registry.REAL_MONEY_KEY``) is the second,
+separate consent switch a funded venue needs. ``TBOT_DEMOTE`` is the
+operator's demote-only host list (design section 3.5) -- there is deliberately
+no promote-by-hand switch to blank alongside it.
+
+None of the three is credential- or endpoint-shaped by
+``_looks_credential_shaped``'s rules (no ``_KEY``/``_SECRET``/``_TOKEN``/
+``_URL``/``_ENDPOINT``/``_ACCOUNT_ID`` substring, and ``TBOT_ALLOW_REAL_MONEY``
+is the only one of the three that starts with ``TBOT_ALLOW_``), and none is a
+key in ``tbot.config.DEFAULTS`` -- ``TBOT_MONEY`` by design (section 2.2, "not
+a config key"), and the other two because neither is a config value at all.
+So none of them is reached by ``credential_shaped_env_names_read_under`` or by
+``config_derived_env_override_names`` below, and each needs blanking here by
+name, exactly as the design's build-group table for RM-A specifies.
+"""
+
+
+def blank_real_money_switch(monkeypatch) -> None:
+    """The body of ``_no_ambient_real_money_switch`` below, callable on its
+    own, following ``blank_webull_data``'s shape.
+
+    Present-but-empty, not deleted: ``build`` calls ``load_dotenv``, which
+    only fills a name that is *absent*, so deleting one here would let the
+    operator's own ``.env`` or shell put it right back the moment ``build``
+    runs inside a test.
+    """
+    names = set(MONEY_SWITCH_NAMES) | set(WEBULL_LIVE_SETTINGS)
+    names |= {k for k in os.environ if k.startswith("WEBULL_") and k.endswith("_LIVE")}
+    for name in sorted(names):
+        monkeypatch.setenv(name, "")
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_real_money_switch(monkeypatch):
+    """No test builds an app, or calls anything in ``tbot.money``, under this
+    machine's own real-money switch or live credentials, whatever is set in
+    the operator's shell or ``.env``.
+
+    Not yet reachable from ``build()`` -- ``tbot.money`` is unwired until
+    RM-H -- but blanked from the moment the module exists, the same way
+    ``WEBULL_DATA_*`` was blanked before anything read it, so no later test
+    written against a real desk starts from an environment that happens to
+    carry ``TBOT_MONEY=real`` because some other test, or this machine's own
+    shell, set it and nothing here put it back.
+    """
+    blank_real_money_switch(monkeypatch)
+
+
 def watch_webull_readers(monkeypatch) -> list[str]:
     """Record every Webull DATA reader built from what the test inherited.
 
