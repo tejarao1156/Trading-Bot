@@ -761,7 +761,26 @@ function renderBlockers(bl){
   $("t-block").textContent = best==null ? "not measurable"
     : best>=th ? "clear to trade" : `${best}% of ${th}% needed`;
   el.innerHTML = rows + `<div class="muted" style="margin-top:7px;font-size:10.5px">`
-    + reachLine(bl) + `</div>`;
+    + reachLine(bl) + `</div>` + chainCounterLine(bl);
+}
+
+// Cumulative across cycles, unlike the "data" factor row above (this cycle
+// only): which chain source keeps winning and which keeps losing and why.
+// `/api/blockers` has served `chain_source_wins`/`chain_refusals` since
+// ChainRouter started counting them, and until this line nothing on the
+// page read either field -- exactly the defect this counter exists to make
+// visible, one level up: a component served and read by nobody is not a
+// feature.
+function chainCounterLine(bl){
+  const wins=bl.chain_source_wins||{}, refusals=bl.chain_refusals||{};
+  const winParts=Object.entries(wins).map(([n,c])=>`${esc(n)} ${c}`).join(", ");
+  const refParts=Object.entries(refusals).map(([n,r])=>
+    `${esc(n)} (${Object.entries(r).map(([reason,c])=>`${esc(reason)} ${c}`)
+      .join(", ")})`).join("; ");
+  if(!winParts && !refParts) return "";
+  return `<div class="muted" style="margin-top:5px;font-size:10px">`
+    + `chain source wins: ${winParts||"none yet"}`
+    + (refParts?` — refused: ${refParts}`:"") + `</div>`;
 }
 
 // ---- Will this news make it buy?

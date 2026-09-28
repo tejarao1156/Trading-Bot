@@ -5835,6 +5835,27 @@ def create_app(state: DashboardState) -> FastAPI:
                  if state.chain_router is not None
                  and getattr(state.chain_router, "last", None) else [])
             ],
+            # Cumulative across cycles, unlike `chain_attempts` above (one
+            # cycle only): which source keeps winning and which keeps losing
+            # and why, so a run of fallback cycles onto the same source is
+            # visible instead of only the latest one.
+            #
+            # Safe to copy without a lock even though the trading-loop thread
+            # writes these same dict objects every ~60s cycle with no lock
+            # held here: `ChainRouter._record_counts` never mutates
+            # `source_wins` / `refusals` in place, it builds a whole new dict
+            # and reassigns the attribute (see its docstring), so whatever
+            # object this read observes is either the old, complete one or
+            # the new, complete one -- never one caught mid-mutation. A plain
+            # `dict(...)` copy here was previously the wrong pattern for a
+            # dict that DOES get mutated in place; it is the right one for a
+            # dict that is only ever swapped in whole.
+            "chain_source_wins": dict(
+                getattr(state.chain_router, "source_wins", None) or {}),
+            "chain_refusals": {
+                src: dict(reasons) for src, reasons in
+                (getattr(state.chain_router, "refusals", None) or {}).items()
+            },
         }
 
     @app.get("/api/news_to_trade")

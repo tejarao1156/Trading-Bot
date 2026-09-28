@@ -575,6 +575,57 @@ class ChainRouter:
     """
     last: ChainSelection | None = None
 
+    source_wins: dict[str, int] = field(default_factory=dict)
+    """How many cycles each fetcher has been the chosen chain, by name.
+
+    The defect this exists for: the router has three separate return paths
+    in ``fetch`` (a source clearing the bar immediately, the best of a
+    ranked cycle, and the beyond-ceiling fallback -- see ``max_age_s``), and
+    every one of them could pick Cboe with nothing anywhere counting it. An
+    operator watching the dashboard during a run of fallback cycles had no
+    way to see that the SAME source kept winning by default rather than by
+    measured quality, because ``ChainAttempt.describe()`` reports one
+    cycle at a time and nothing accumulated across cycles.
+
+    **Written by** ``_record_counts``, called from every one of those three
+    return paths, once per ``fetch()`` call -- the trading loop's own cycle,
+    typically every 60 seconds. **Read by** ``/api/blockers``'s
+    ``chain_source_wins`` field (``web/api.py``), rendered in the dashboard's
+    blockers panel (``renderBlockers`` in ``web/static/index.html``).
+    **Across a restart** this resets to ``{}``: in-memory only, exactly like
+    ``partner_benched_until`` and ``partner_strikes`` above, so a fresh
+    process reports no history rather than a stale one. **Per-venue**: this
+    router is one instance per process, not per venue, so there is no venue
+    to disambiguate.
+
+    **Never mutated in place.** ``/api/blockers`` reads this dict from the
+    dashboard's own thread while ``_record_counts`` writes it from the
+    trading-loop thread, with no lock between them -- the same shape as
+    every other cross-thread field this class already exposes (``last``,
+    ``agreement``), and they have always been safe because each cycle swaps
+    in a whole, frozen replacement rather than mutating what a reader might
+    be iterating. ``source_wins[name] += 1`` in place would put a
+    long-lived, growing dict under a concurrent reader's iteration for the
+    first time in this class -- see ``_record_counts``.
+    """
+
+    refusals: dict[str, dict[str, int]] = field(default_factory=dict)
+    """Source name -> {reason bucket: count}, for every attempt that was not
+    the winner.
+
+    The other half of the same defect: a source that answered but lost --
+    skipped for the deadline, failed outright, past the freshness ceiling, or
+    simply outranked -- left no record of *why* it kept losing, which is the
+    question an operator watching a Cboe-only run actually has. Buckets are
+    coarse on purpose (``"not_asked"``, ``"failed"``, ``"beyond_ceiling"``,
+    ``"below_bar"`` -- see ``_refusal_bucket``): this is a dashboard counter,
+    not a replacement for ``ChainAttempt.describe()``'s per-cycle detail,
+    which is still served in full as ``chain_attempts``.
+
+    Same writer, same reader, same restart behaviour and the same
+    never-mutated-in-place rule as ``source_wins`` -- see its docstring.
+    """
+
     cross_check_every_s: float = 600.0
     """How often to ask a second source purely to cross-check.
 
@@ -863,6 +914,7 @@ class ChainRouter:
                     snap, name, accuracy.score, attempts,
                     agreement=self._reported_agreement(now, name),
                     age_s=age, ceiling_s=self.max_age_s)
+                self._record_cycle_counts(attempts, name)
                 return self.last
 
         if best is not None:
@@ -887,11 +939,13 @@ class ChainRouter:
                 snap, name, rank[2], attempts, below_bar=not clears_bar,
                 agreement=self._reported_agreement(now, name),
                 age_s=self._ceiling_age(snap, now), ceiling_s=self.max_age_s)
+            self._record_cycle_counts(attempts, name)
             return self.last
 
         if stalest_fallback is None:
             self.last = ChainSelection(None, None, 0.0, attempts,
                                        ceiling_s=self.max_age_s)
+            self._record_cycle_counts(attempts, None)
             return self.last
 
         # Every source is past the ceiling. The freshest of them is handed on
@@ -913,6 +967,7 @@ class ChainRouter:
             # that exists precisely because the feed is dead.
             agreement=None,
             age_s=age, ceiling_s=self.max_age_s)
+        self._record_cycle_counts(attempts, name)
         return self.last
 
     def _reported_agreement(self, now: dt.datetime,
@@ -997,6 +1052,78 @@ class ChainRouter:
             return int(self.count_tradeable(snap))
         except Exception:
             return 0
+
+    # ------------------------------------------------------------ win/refusal counters
+    def _record_cycle_counts(
+        self, attempts: list[ChainAttempt], winner: str | None,
+    ) -> None:
+        """Update ``source_wins`` / ``refusals`` for one completed ``fetch()``.
+
+        Called from every return path in ``fetch`` -- the early clears-bar
+        return, the ranked-best return, the no-source-at-all return, and the
+        beyond-ceiling fallback return -- so none of them can again pick a
+        source with nothing counting it. ``winner`` is ``None`` only when no
+        source answered at all, in which case every attempt is a refusal and
+        nothing wins.
+        """
+        if winner is not None:
+            self._safe_record(winner=winner)
+        for a in attempts:
+            if a.name == winner:
+                continue
+            self._safe_record(refused=a.name, reason=_refusal_bucket(a))
+
+    def _safe_record(self, *, winner: str | None = None,
+                     refused: str | None = None, reason: str | None = None) -> None:
+        """However ``_record_counts`` fails, the cycle keeps its chain.
+
+        These two dicts are dashboard diagnostics, not the trading path, and
+        CLAUDE.md is explicit that a cycle never raises. Whatever goes wrong
+        recording a win or a refusal -- a bad reason string, a future
+        refactor that makes ``_record_counts`` throw -- must never cost
+        ``fetch()`` its return value. The wrapping happens here, at the call
+        site, rather than inside ``_record_counts`` itself, so it holds no
+        matter what ``_record_counts`` does or is replaced with --
+        ``test_a_counter_that_raises_never_costs_the_cycle_its_chain``
+        proves this by replacing ``_record_counts`` outright.
+        """
+        try:
+            self._record_counts(winner=winner, refused=refused, reason=reason)
+        except Exception:
+            log.exception("chain_router: failed to record source counts "
+                          "(winner=%r refused=%r reason=%r)",
+                          winner, refused, reason)
+
+    def _record_counts(self, *, winner: str | None = None,
+                       refused: str | None = None, reason: str | None = None) -> None:
+        """Update ``source_wins`` / ``refusals`` by whole-dict reassignment.
+
+        **Never mutates in place.** ``/api/blockers`` reads these two dicts
+        from the dashboard's own thread while this runs on the trading-loop
+        thread, with no lock between them -- exactly the shape ``.last`` and
+        ``.agreement`` already have, and they have always been safe cross-
+        thread reads because each cycle swaps in a whole, frozen replacement
+        rather than mutating what a reader might be iterating.
+        ``source_wins[name] += 1`` in place would put a long-lived, growing
+        dict under a concurrent reader's ``dict(...)`` copy for the first
+        time in this class: a reader's copy landing mid-mutation raises
+        ``RuntimeError: dictionary changed size during iteration``, and
+        ``test_the_blockers_endpoint_survives_a_concurrent_writer_without_
+        locking`` reproduces exactly that when this method is changed back
+        to mutate in place.
+        """
+        if winner is not None:
+            updated_wins = dict(self.source_wins)
+            updated_wins[winner] = updated_wins.get(winner, 0) + 1
+            self.source_wins = updated_wins
+        if refused is not None:
+            bucket = reason or "unknown"
+            updated_refusals = {src: dict(reasons)
+                                for src, reasons in self.refusals.items()}
+            per_source = dict(updated_refusals.get(refused, {}))
+            per_source[bucket] = per_source.get(bucket, 0) + 1
+            updated_refusals[refused] = per_source
+            self.refusals = updated_refusals
 
     # ----------------------------------------------------------------- cross-check
     def _cross_check(self, chosen: ChainSnapshot, chosen_name: str,
@@ -1172,3 +1299,20 @@ def _not_due_reason(exc: SourceNotDue) -> str:
     if not reason or reason.isidentifier():
         return "not due yet"
     return reason
+
+
+def _refusal_bucket(a: ChainAttempt) -> str:
+    """Coarse reason a losing attempt is filed under in ``ChainRouter.refusals``.
+
+    Deliberately coarse -- four buckets, not the free-text ``describe()`` --
+    because this feeds a per-source, per-reason *count* meant to answer "why
+    does this source keep losing", not to reproduce the one-cycle detail
+    ``chain_attempts`` already serves in full.
+    """
+    if a.skipped:
+        return "not_asked"
+    if not a.ok:
+        return "failed"
+    if a.beyond_ceiling:
+        return "beyond_ceiling"
+    return "below_bar"
