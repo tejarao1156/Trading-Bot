@@ -721,14 +721,25 @@ def calibrate(
     # Every tier the lesson or the ledger ESTABLISHES as not-live is withheld:
     # the simulator, a split-venue round trip, and a decision the ledger was
     # asked about and holds no fills for. `set_aside_unasked` -- no venue on
-    # the lesson and no ledger passed at all -- is still learned from, as it
-    # was, and that is a stated residual rather than a judgement that it is
-    # live: the live caller always passes the ledger (`recalibrate` reads
-    # `ledger_tiers`), so it arises there only on a cycle whose ledger read
-    # failed, and only for lessons written before `Reflection.venue` existed.
-    # Withholding it too is the complete fix; it changes the fixtures of the
-    # calibrator's own unit tests, which predate venues, and is recorded as
-    # open rather than done here.
+    # the lesson and no ledger passed at all -- is still learned from here,
+    # as it was, and that is a stated residual rather than a judgement that
+    # it is live: with NO ledger at all (a direct caller, including this
+    # module's own tests) "nobody looked" is simply unknown, on the same
+    # convention as every other unknown in this system, and unknown is
+    # withheld from nothing further here.
+    #
+    # A cycle whose ledger read FAILED -- a connection existed and reading it
+    # raised or came back unavailable -- is a different claim: a degraded
+    # period (CLAUDE.md Section 5), not an ordinary absence of a ledger, and
+    # withholding this bucket would not be enough to fix it by itself: every
+    # OTHER lesson already resolved this cycle would still be handed to
+    # `calibrate` untiered too, on a ledger question this function cannot
+    # tell apart from "no ledger was ever configured". That distinction can
+    # only be made by whoever held the connection before calling in here.
+    # G-L1: `LearningLoop.recalibrate`, the one production caller, makes it
+    # -- when its own ledger read fails, it skips this call entirely and
+    # returns the prior cycle's `Calibration` unchanged, so no lesson from a
+    # failed-read cycle reaches `learns_from` at all. See its docstring.
     learns_from = (GRADED, SET_ASIDE_UNASKED)
     learnable = {id(r) for r, bucket, _, _ in classified
                  if bucket in learns_from}
