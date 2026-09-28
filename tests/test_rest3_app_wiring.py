@@ -140,10 +140,22 @@ def test_the_disarmed_guard_kept_describing_the_boot_time_book_after_it_changed(
 
 
 # --------------------------------------------------------------------- app-3#14
-def test_daily_closes_served_with_no_staleness_bound():
+def test_daily_closes_served_with_no_staleness_bound(tmp_path, monkeypatch):
     """`bar_cache["daily"]` used to be published unbounded: replaced only on a
     successful fetch and never cleared, next to an intraday series that has
-    always carried `STALE_BAR_LIMIT_S`."""
+    always carried `STALE_BAR_LIMIT_S`.
+
+    fix-REST3-1-verify-r3 section 2: the boundary assertions below, run
+    against the pure `_stale_daily_closes` helper alone, kept passing when the
+    ORIGINAL call site (`dashboard.daily_closes = bar_cache["daily"]`,
+    unbounded) was put back, because nothing here called `get_regime` --
+    decorative for the survivor's own defect even though its logic was
+    correct. The block below drives the real wiring -- `build()`'s
+    `get_regime`, exposed as `dashboard.regime_reader` -- through the real
+    dashboard field, so THIS test, not a separate companion, now fails on
+    either the helper's boundary or the call site's use of it. (Folds in the
+    former `test_daily_closes_call_site_actually_applies_the_staleness_bound`,
+    added in round 1 as B2's companion.)"""
     now = dt.datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
     fresh = _stale_daily_closes([1.0, 2.0], now - dt.timedelta(hours=1), now)
     assert fresh == [1.0, 2.0]
@@ -153,6 +165,51 @@ def test_daily_closes_served_with_no_staleness_bound():
         "a ten-day-dead daily-close cache was still served as current")
 
     assert _stale_daily_closes([1.0, 2.0], None, now) == []
+
+    # Through the real call site, not only the pure helper.
+    from freezegun import freeze_time
+
+    class NoIntraday:
+        def fetch(self, *a, **k):
+            return None
+
+        def close(self):
+            pass
+
+    closes = [1.0, 2.0, 3.0]
+
+    class DailyOnceThenFails:
+        def __init__(self):
+            self.calls = 0
+
+        def closes(self, *a, **k):
+            self.calls += 1
+            return closes if self.calls == 1 else []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(app_mod, "StockAnalysisIntradayClient", NoIntraday)
+    monkeypatch.setattr(app_mod, "StockAnalysisBarClient", DailyOnceThenFails)
+    t0 = now
+    with freeze_time(t0):
+        a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        with freeze_time(t0):
+            a.dashboard.regime_reader()
+        assert a.dashboard.daily_closes == closes, (
+            "a fresh daily-close fetch was not published through the real "
+            "call site")
+
+        from tbot.app import DAILY_CLOSES_MAX_AGE_S
+        stale_call_at = t0 + dt.timedelta(seconds=DAILY_CLOSES_MAX_AGE_S + 3600)
+        with freeze_time(stale_call_at):
+            a.dashboard.regime_reader()
+        assert a.dashboard.daily_closes == [], (
+            "a daily-close cache older than DAILY_CLOSES_MAX_AGE_S was still "
+            "served as current through the real get_regime call site")
+    finally:
+        a.close()
 
 
 # ---------------------------------------------------------- ops-time-config#12
@@ -336,11 +393,20 @@ def test_port_free_does_not_report_a_time_wait_port_as_held():
 
 
 # ------------------------------------------------------------------------ critic#3
-def test_a_failing_daily_close_fetch_was_retried_every_cycle():
+def test_a_failing_daily_close_fetch_was_retried_every_cycle(tmp_path,
+                                                              monkeypatch):
     """`daily_at` is set only on success, so a FAILURE fell through the same
     "not fetched in the last hour" check every single cycle -- a hung host's
     25s client timeout paid inside a 60s cycle budget, every cycle, for as
-    long as it stayed down."""
+    long as it stayed down.
+
+    fix-REST3-1-verify-r3 section 2: the pure `_daily_closes_due` boundary
+    checks below kept passing when `get_regime`'s real call site was reverted
+    to its original check (`daily_at is None or age > 3600`, ignoring
+    `daily_failed_at`), because nothing here calls `get_regime`. The block
+    below drives the real wiring through `build()`. (Folds in the former
+    `test_a_failing_daily_close_fetch_was_retried_every_cycle_at_the_real_call_site`,
+    added in round 1 as B2's companion.)"""
     now = dt.datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
     # Never succeeded, failed a moment ago: must back off.
     assert _daily_closes_due(last_success=None, last_failure=now, now=now) is False
@@ -356,6 +422,39 @@ def test_a_failing_daily_close_fetch_was_retried_every_cycle():
     assert _daily_closes_due(last_success=None, last_failure=None,
                              now=now) is True
 
+    # Through the real call site, not only the pure helper.
+    class NoIntraday:
+        def fetch(self, *a, **k):
+            return None
+
+        def close(self):
+            pass
+
+    class AlwaysFailingDaily:
+        def __init__(self):
+            self.calls = 0
+
+        def closes(self, *a, **k):
+            self.calls += 1
+            return []
+
+        def close(self):
+            pass
+
+    daily = AlwaysFailingDaily()
+    monkeypatch.setattr(app_mod, "StockAnalysisIntradayClient", NoIntraday)
+    monkeypatch.setattr(app_mod, "StockAnalysisBarClient", lambda: daily)
+    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        a.dashboard.regime_reader()
+        assert daily.calls == 1
+        a.dashboard.regime_reader()      # immediately again: real elapsed
+        assert daily.calls == 1, (        # time is a tiny fraction of the
+            "the real call site retried a failing daily-close fetch on the "  # 300s backoff
+            "very next cycle instead of backing off")
+    finally:
+        a.close()
+
 
 # review-REST3-1 MAJOR: critic#3's own location list also named
 # data/bars.py:371-376/550-555 (25s clients, no breaker) and
@@ -363,9 +462,18 @@ def test_a_failing_daily_close_fetch_was_retried_every_cycle():
 # storm at the daily-close call site above is one leg of the finding; these
 # two are the other two. quote.py already carries a breaker as of W2-11
 # (`StockAnalysisQuoteClient`, `QUOTE_BREAKER_FAILURES`/`_COOLDOWN_S`,
-# unmodified by this fix group -- see test_quote_already_had_a_breaker_
-# before_this_fix_group below, which is the refutation, not a fix). bars.py
-# had none in either of its two stockanalysis.com clients; both get one here.
+# unmodified by this fix group -- `git log -1 -- src/tbot/data/quote.py`
+# names 1825f9d, not this commit), and it is already mutation-proven, real
+# network mocking and all, by the pre-existing
+# tests/test_quote_age_calendar_and_breaker.py::
+# test_an_unreachable_quote_host_was_dialled_again_every_cycle. fix-REST3-1-
+# verify-r3 section 2/7 flagged this fix group's own copy of that fact --
+# `test_quote_already_had_a_breaker_before_this_fix_group`, asserting only
+# `hasattr` and positive constants -- as decorative ("adds nothing"), since
+# it duplicated a refutation the pre-existing test already proves and passed
+# even with the quote breaker disabled. Removed rather than kept as
+# decoration; bars.py had none in either of its two stockanalysis.com
+# clients, and both get one here.
 def test_intraday_bar_client_paid_full_timeout_every_cycle_with_no_breaker():
     """`get_regime` calls `StockAnalysisIntradayClient.fetch` every cycle
     unconditionally (unlike the daily client's own backoff). With no
@@ -464,28 +572,6 @@ def test_intraday_breaker_does_not_block_a_recovering_host_below_threshold():
         client.close()
 
 
-def test_quote_already_had_a_breaker_before_this_fix_group():
-    """Refutation, not a fix: review-REST3-1's MAJOR finding names
-    `data/quote.py:236-246 (10s client, no breaker)` among critic#3's
-    unclosed locations. `StockAnalysisQuoteClient` already carries
-    `QUOTE_BREAKER_FAILURES`/`QUOTE_BREAKER_COOLDOWN_S` as of commit
-    1825f9d ("Fix W2-11: the stockanalysis quote read an unknown age as
-    fresh, and had no breaker"), which predates this fix group and is
-    unmodified by it (`git log -1 -- src/tbot/data/quote.py` names 1825f9d,
-    not this commit). The finding's quote.py leg is already closed; only
-    bars.py's two clients, fixed above, were the real gap."""
-    from tbot.data.quote import (
-        QUOTE_BREAKER_COOLDOWN_S,
-        QUOTE_BREAKER_FAILURES,
-        StockAnalysisQuoteClient,
-    )
-
-    assert QUOTE_BREAKER_FAILURES > 0
-    assert QUOTE_BREAKER_COOLDOWN_S > 0
-    client = StockAnalysisQuoteClient()
-    assert hasattr(client, "_failures") and hasattr(client, "_open_until")
-
-
 # ------------------------------------------------------------------------ critic#4
 def _snapshot(*, ingest_ts, spot=350.0) -> ChainSnapshot:
     return ChainSnapshot(source="cboe_delayed", snapshot_ts=ingest_ts,
@@ -498,7 +584,17 @@ def test_a_frozen_chain_snapshot_stamped_its_spot_against_the_current_clock():
     chain outage it is the SAME object, cycle after cycle -- and its `.spot`
     used to be stamped into the learning trail against the CURRENT wall
     clock regardless, a real price answering the wrong instant. Measured:
-    the 2026-09-23 03:42:33Z Cboe freeze."""
+    the 2026-09-23 03:42:33Z Cboe freeze.
+
+    fix-REST3-1-verify-r3 section 2: the pure `_spot_for_settle` checks below
+    kept passing when `Application._learn`'s real call site was reverted to
+    `spot = snap.spot if snap else None`, because nothing here calls
+    `_learn`. The block below drives the real `_learn` call site, built the
+    same way `test_learn_records_the_quantity_and_friction_it_was_handed.py`
+    does: a minimal `Application.__new__` with only the attributes `_learn`
+    reads. (Folds in the former
+    `test_a_frozen_chain_snapshot_stamped_its_spot_at_the_real_learn_call_site`,
+    added in round 1 as B2's companion.)"""
     now = dt.datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
     fresh = _snapshot(ingest_ts=now - dt.timedelta(seconds=30))
     assert _spot_for_settle(fresh, now) == 350.0
@@ -509,6 +605,44 @@ def test_a_frozen_chain_snapshot_stamped_its_spot_against_the_current_clock():
         "trail as this cycle's spot")
 
     assert _spot_for_settle(None, now) is None
+
+    # Through the real _learn call site, not only the pure helper.
+    class _SpyLoop:
+        def __init__(self):
+            self.settle_calls: list = []
+
+        def record(self, **kwargs):
+            pass
+
+        def settle(self, now, *, marks, spot, portfolio=None, level=None,
+                  iv_marks=None):
+            self.settle_calls.append(spot)
+            return []
+
+    class _Engine:
+        def __init__(self, portfolio, last_snapshot):
+            self.portfolio = portfolio
+            self.last_snapshot = last_snapshot
+
+        def marks(self) -> dict:
+            return {}
+
+    from tbot.engine import CycleResult
+    from tbot.ops.health import Level
+
+    app = app_mod.Application.__new__(app_mod.Application)
+    loop = _SpyLoop()
+    app.learning = loop
+    app.engine = _Engine(Portfolio(starting_cash=5000.0), frozen)
+    app.dashboard = None
+    app.conn = None
+    app.discovered_entries = []
+
+    result = CycleResult(at=now, level=Level.L4_FULL, market_open=True)
+    app._learn(now, result)
+    assert loop.settle_calls == [None], (
+        "a chain snapshot frozen for two hours reached the learning trail's "
+        f"real settle() call site as a live spot: {loop.settle_calls}")
 
 
 def test_the_ordinary_cboe_delay_still_reaches_the_learning_trail():
@@ -640,10 +774,31 @@ def test_the_disarmed_guard_was_never_reported_to_a_human():
 
 def test_desk_broker_never_raises_when_no_notifier_is_given():
     """`notifier` is optional: every existing caller and every existing test
-    that builds `_desk_broker` without one must keep working."""
+    that builds `_desk_broker` without one must keep working -- including the
+    two branches that actually touch `notifier` (the boot-halt and disarmed-
+    guard messages), which are exactly the two this fix group added.
+
+    fix-REST3-1-verify-r3 section 2/7: a FLAT portfolio (no stranded book)
+    returns from `_desk_broker` before either `if notifier is not None:`
+    check ever runs, so the original version of this test passed unchanged
+    even with that guard removed -- decorative for the property it named. A
+    stranded book (open lots at a venue with no adapter) is what actually
+    reaches both guards, in both directions of the `allowed` switch."""
     pf = Portfolio(starting_cash=5000.0)
-    broker = _desk_broker(pf, allowed=False, corrected_marks=lambda: {})
-    assert type(broker) is SimulatedBroker
+    pf.apply_fill(
+        Fill(occ_symbol="TSLA260918C00380000", quantity=1, price=1.20,
+             fees=0.04, filled_at=dt.datetime(2026, 9, 3, 11, 0, tzinfo=UTC),
+             spread_at_fill=0.04, venue="webull"),
+        fill_key="opened-at-webull")
+
+    halted = _desk_broker(pf, allowed=False, corrected_marks=lambda: {})
+    assert isinstance(halted, StrandedBookBroker), (
+        "test setup: expected the boot-halt broker over a stranded book")
+
+    disarmed = _desk_broker(pf, allowed=True, corrected_marks=lambda: {})
+    assert type(disarmed) is SimulatedBroker, (
+        "test setup: expected the disarmed-guard simulator over a stranded "
+        "book")
 
 
 # =====================================================================
@@ -658,8 +813,15 @@ def test_desk_broker_never_raises_when_no_notifier_is_given():
 # B2: five of the eleven survivors' regression tests only exercised a pure
 # helper and kept passing when the REAL call site was put back to the
 # original defect (app-3#14, critic#3's app.py leg, critic#4, llm-agents#3,
-# prior-only#16). Each has a real-call-site test added below, alongside the
-# pre-existing helper-level test named in its comment.
+# prior-only#16). llm-agents#3 and prior-only#16 keep a separate real-call-
+# site test below, alongside the pre-existing helper-level test named in its
+# comment. fix-REST3-1-verify-r3 flagged the other three (app-3#14, critic#3's
+# app.py leg, critic#4) as still decorative even with a separate companion in
+# place -- the ORIGINAL, named-after-the-survivor test still passed with the
+# real defect reinstated -- so those three now carry the real-call-site
+# assertions inline, in the original test named in each survivor's own
+# section above, and the once-separate companion was folded in rather than
+# kept as a second, redundant test.
 # =====================================================================
 
 
@@ -802,157 +964,6 @@ def test_a_failed_catalog_refresh_retried_every_cycle_at_the_proposer_call_site(
             "the real proposer call site, not just in the isolated helper")
     finally:
         catalog_mod.fetch_free_models = _orig
-
-
-# --------------------------------------------------------------- app-3#14, B2
-def test_daily_closes_call_site_actually_applies_the_staleness_bound(
-        tmp_path, monkeypatch):
-    """B2: `test_daily_closes_served_with_no_staleness_bound` only exercises
-    the pure `_stale_daily_closes` helper. Putting the ORIGINAL call site
-    back -- `dashboard.daily_closes = bar_cache["daily"]`, unbounded -- left
-    that test passing, because nothing there calls the helper through
-    `get_regime`. This drives the real wiring: `build()`'s `get_regime`,
-    exposed as `dashboard.regime_reader`, publishing through the real
-    dashboard field."""
-    from freezegun import freeze_time
-
-    class NoIntraday:
-        def fetch(self, *a, **k):
-            return None
-
-        def close(self):
-            pass
-
-    closes = [1.0, 2.0, 3.0]
-
-    class DailyOnceThenFails:
-        def __init__(self):
-            self.calls = 0
-
-        def closes(self, *a, **k):
-            self.calls += 1
-            return closes if self.calls == 1 else []
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(app_mod, "StockAnalysisIntradayClient", NoIntraday)
-    monkeypatch.setattr(app_mod, "StockAnalysisBarClient", DailyOnceThenFails)
-    t0 = dt.datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
-    with freeze_time(t0):
-        a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
-    try:
-        with freeze_time(t0):
-            a.dashboard.regime_reader()
-        assert a.dashboard.daily_closes == closes, (
-            "a fresh daily-close fetch was not published through the real "
-            "call site")
-
-        from tbot.app import DAILY_CLOSES_MAX_AGE_S
-        stale_at = t0 + dt.timedelta(seconds=DAILY_CLOSES_MAX_AGE_S + 3600)
-        with freeze_time(stale_at):
-            a.dashboard.regime_reader()
-        assert a.dashboard.daily_closes == [], (
-            "a daily-close cache older than DAILY_CLOSES_MAX_AGE_S was still "
-            "served as current through the real get_regime call site")
-    finally:
-        a.close()
-
-
-# --------------------------------------------------------------- critic#3, B2
-def test_a_failing_daily_close_fetch_was_retried_every_cycle_at_the_real_call_site(
-        tmp_path, monkeypatch):
-    """B2: the pre-existing `test_a_failing_daily_close_fetch_was_retried_
-    every_cycle` only exercises the pure `_daily_closes_due` helper.
-    Reverting `get_regime`'s real call site to the original check (`daily_at
-    is None or age > 3600`, ignoring `daily_failed_at`) left that test
-    passing, because it never calls `get_regime`. Two calls close enough in
-    real wall-clock time that no real backoff window could plausibly have
-    elapsed must not dial the vendor twice."""
-    class NoIntraday:
-        def fetch(self, *a, **k):
-            return None
-
-        def close(self):
-            pass
-
-    class AlwaysFailingDaily:
-        def __init__(self):
-            self.calls = 0
-
-        def closes(self, *a, **k):
-            self.calls += 1
-            return []
-
-        def close(self):
-            pass
-
-    daily = AlwaysFailingDaily()
-    monkeypatch.setattr(app_mod, "StockAnalysisIntradayClient", NoIntraday)
-    monkeypatch.setattr(app_mod, "StockAnalysisBarClient", lambda: daily)
-    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
-    try:
-        a.dashboard.regime_reader()
-        assert daily.calls == 1
-        a.dashboard.regime_reader()      # immediately again: real elapsed
-        assert daily.calls == 1, (        # time is a tiny fraction of the
-            "the real call site retried a failing daily-close fetch on the "  # 300s backoff
-            "very next cycle instead of backing off")
-    finally:
-        a.close()
-
-
-# --------------------------------------------------------------- critic#4, B2
-def test_a_frozen_chain_snapshot_stamped_its_spot_at_the_real_learn_call_site():
-    """B2: `test_a_frozen_chain_snapshot_stamped_its_spot_against_the_current_
-    clock` only exercises the pure `_spot_for_settle` helper. Reverting
-    `Application._learn`'s real call site to `spot = snap.spot if snap else
-    None` left that test passing, because it never calls `_learn`. Built the
-    same way `test_learn_records_the_quantity_and_friction_it_was_handed.py`
-    drives `_learn`: a minimal `Application.__new__` with only the attributes
-    `_learn` reads."""
-    class _SpyLoop:
-        def __init__(self):
-            self.settle_calls: list = []
-
-        def record(self, **kwargs):
-            pass
-
-        def settle(self, now, *, marks, spot, portfolio=None, level=None,
-                  iv_marks=None):
-            self.settle_calls.append(spot)
-            return []
-
-    class _Engine:
-        def __init__(self, portfolio, last_snapshot):
-            self.portfolio = portfolio
-            self.last_snapshot = last_snapshot
-
-        def marks(self) -> dict:
-            return {}
-
-    from tbot.engine import CycleResult
-    from tbot.ops.health import Level
-
-    now = dt.datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
-    frozen = ChainSnapshot(source="cboe_delayed",
-                           snapshot_ts=now - dt.timedelta(hours=2),
-                           ingest_ts=now - dt.timedelta(hours=2), spot=350.0,
-                           quotes=[], publisher_stamped=True)
-
-    app = app_mod.Application.__new__(app_mod.Application)
-    loop = _SpyLoop()
-    app.learning = loop
-    app.engine = _Engine(Portfolio(starting_cash=5000.0), frozen)
-    app.dashboard = None
-    app.conn = None
-    app.discovered_entries = []
-
-    result = CycleResult(at=now, level=Level.L4_FULL, market_open=True)
-    app._learn(now, result)
-    assert loop.settle_calls == [None], (
-        "a chain snapshot frozen for two hours reached the learning trail's "
-        f"real settle() call site as a live spot: {loop.settle_calls}")
 
 
 # ------------------------------------------------------------- prior-only#16, B2
