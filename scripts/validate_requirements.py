@@ -123,7 +123,11 @@ Usage::
     python scripts/validate_requirements.py --json     # machine-readable
     python scripts/validate_requirements.py --why tbot.data.rates:TreasuryRates
 
-Exit status is 0 when every check passes, 1 otherwise.
+Exit status is 0 when every check passes, 1 otherwise. ``--dead`` follows the
+same contract (CAP-9, ``docs/specs/spec-supervision/SPEC.md``): 0 unless a
+symbol is dead and *not* already listed in ``scripts/dead_symbols_baseline.txt``,
+which is how a guard that just lost its only caller reddens the build without
+every one of this tree's pre-existing, unrelated dead symbols doing the same.
 """
 
 from __future__ import annotations
@@ -133,6 +137,7 @@ import ast
 import json
 import os
 import pathlib
+import re
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -185,6 +190,276 @@ def _venue_halt_stops_everything() -> bool:
 # function every deployment and every end-to-end test goes through. A symbol
 # unreachable from both of these is not in the running system.
 ENTRY_POINTS = (f"{PACKAGE}.app:main", f"{PACKAGE}.app:build")
+
+# CAP-9 (docs/specs/spec-supervision/SPEC.md): "a guard that nothing calls
+# fails the build rather than passing quietly". ``--dead`` used to print
+# exactly that finding and then ``return 0`` regardless, so nothing gating on
+# its exit code -- a CI job, a shell ``if``, this repository's own test suite
+# -- ever saw it fail. This tree already carries well over a hundred public
+# symbols that were never reachable from ``tbot.app`` in the first place (CLI
+# tools, research scripts, dataclasses another process reads), so failing on
+# *any* dead symbol would redden every future PR for something it did not
+# cause. The baseline is the line between "already true" and "just happened":
+# a symbol in it is accepted history, one that is not is a regression.
+DEAD_BASELINE_PATH = ROOT / "scripts" / "dead_symbols_baseline.txt"
+
+
+def load_dead_baseline(path: pathlib.Path = DEAD_BASELINE_PATH) -> set[str]:
+    """Node ids already accepted as dead, one per line.
+
+    A whole line starting with ``#`` is a comment. A trailing ``# ...`` after
+    a node id is also stripped -- REST3-25 round 2 needs a reason (and, for a
+    symbol that is dead only until some group's wiring lands, ``pending
+    G-<x>``) attached to the entry it explains, not floating on its own line
+    where nothing ties it to the symbol it is about.
+
+    A missing file is an empty baseline, not an error and not "nothing is
+    dead" -- unknown is not zero. This never raises: it is read on the same
+    path a shell script or a pytest collection would call it from, and a
+    failing stage here should be a reported symbol, not a traceback.
+    """
+    try:
+        text = path.read_text()
+    except OSError:
+        return set()
+    out: set[str] = set()
+    for line in text.splitlines():
+        symbol = line.split("#", 1)[0].strip()
+        if symbol:
+            out.add(symbol)
+    return out
+
+
+_PENDING_RE = re.compile(r"pending\s+(G-\w+)", re.IGNORECASE)
+
+
+def parse_pending_baseline(path: pathlib.Path = DEAD_BASELINE_PATH) -> dict[str, str]:
+    """Baseline entries marked ``# pending G-<x>: ...`` and the group that owns them.
+
+    Most baseline entries are permanent: the symbol is CLI tooling, a
+    cross-process dataclass, or code a prior fix superseded -- it will never
+    be wired from ``tbot.app`` and the entry never goes stale. A "pending"
+    entry is different: it accepts a symbol as dead only until the named
+    group's wiring lands, at which point the symbol gets a real caller and
+    the baseline line has nothing left to suppress. Nothing in
+    ``newly_dead_symbols`` would ever notice that on its own -- an unused
+    baseline entry is silently harmless -- so a pending entry needs its own
+    check (``test_a_pending_wiring_entry_outlived_its_owner``) that reads
+    this map and asks whether the symbol is still actually dead.
+
+    Read separately from ``load_dead_baseline`` so a missing or malformed
+    file behaves the same way here: empty, never raising.
+    """
+    try:
+        text = path.read_text()
+    except OSError:
+        return {}
+    pending: dict[str, str] = {}
+    for line in text.splitlines():
+        if "#" not in line:
+            continue
+        symbol_part, _, comment = line.partition("#")
+        symbol = symbol_part.strip()
+        if not symbol:
+            continue
+        match = _PENDING_RE.search(comment)
+        if match:
+            pending[symbol] = match.group(1).upper()
+    return pending
+
+
+def newly_dead_symbols(reach: Reachability, baseline: set[str]) -> list[Symbol]:
+    """Dead symbols the baseline has not already accepted.
+
+    This is what actually answers CAP-9's success line -- "deleting the
+    single call site of any guard in this spec turns the build red" -- for
+    any guard, not a hard-coded list of today's: a symbol that was reachable
+    yesterday and is not today was not in the baseline yesterday either, so
+    it appears here the moment its caller disappears.
+    """
+    return [s for s in reach.dead_symbols() if s.node_id not in baseline]
+
+
+# REST3-25 round 3: a script under ``scripts/`` is as real an operator entry
+# point as ``tbot.app:main`` -- someone runs ``python scripts/replay_exits_v2.py``
+# on purpose, the same way ``tbot`` (the console script) is run on purpose.
+# ``CallGraph.build`` only ever parses ``src/<package>``, so a symbol whose
+# *only* caller lives in a script had no path into ``reached`` at all, and
+# ``--dead`` reported it dead the moment EX-R's replay tooling started calling
+# ``single_source_snapshots``/``minute_closes_from_spot`` -- a false positive,
+# not a regression (docs/audit/fix-REST3-25-round3-required.md). A symbol with
+# *no* caller anywhere -- not in src/, not in scripts/ -- is still exactly as
+# dead as before this exists; this only widens where a caller may live.
+#
+# A caller inside ``tests/`` deliberately does NOT count. A test imports a
+# function to exercise it, which proves the function still parses and still
+# does what its docstring says -- it does not prove any operator path ever
+# reaches it the way running a script does. Counting a test as a caller would
+# make "add a unit test" the same as "wire this in", which is the exact
+# built-tested-never-called shape CLAUDE.md warns about. Only ``scripts/`` is
+# scanned; ``tests/`` never is.
+SCRIPTS = ROOT / "scripts"
+
+
+def script_called_symbols(graph: CallGraph, scripts_dir: pathlib.Path = SCRIPTS,
+                          base_entries: Iterable[str] = ENTRY_POINTS) -> tuple[str, ...]:
+    """Package symbols any operator script under ``scripts/`` calls, directly
+    or through a receiver the script's own import table cannot name.
+
+    ``base_entries`` is taken as a parameter rather than read from the
+    module-level ``ENTRY_POINTS`` global, for the same reason ``main()``
+    passes ``ENTRY_POINTS`` to ``graph.reachable`` explicitly instead of
+    relying on its default: this function's own internal reachability pass
+    (below, for the receiver-fallback case) must walk from whatever entries
+    the *caller* is actually using -- a caller that repoints
+    ``validator.ENTRY_POINTS`` for a synthetic tree (as this file's own
+    tests do) would otherwise still have this function silently walk from
+    the real ``tbot.app``, which is either a ``KeyError`` against a
+    synthetic graph that has no such symbol, or, worse on a graph that
+    happens to share names, a silently wrong reachable set.
+
+    Fed into ``CallGraph.reachable`` as *extra* entry points alongside
+    ``base_entries``, so the existing reachability walk -- not a second one
+    built here -- carries the transitive callees along for free: a script
+    calling ``single_source_snapshots`` also makes ``dominant_session_source``
+    reachable, because ``single_source_snapshots`` calls it from inside
+    ``src/tbot`` exactly like any other call edge the graph already follows.
+
+    Most calls resolve directly (``from tbot.x import y`` then ``y(...)``).
+    Some do not: ``summary = replay_cached_sessions(...)`` then
+    ``for session in summary.sessions: session.refusals_line()`` calls a real
+    method through a receiver this file's own import-table resolution cannot
+    type, the exact situation ``CallGraph.resolve`` is in for
+    ``book.record(...)`` from inside src/tbot -- and its answer there is the
+    same one used here: once a class is reachable, a method of that class
+    matching the call's bare name is treated as reached too. That can only
+    make a class *already* on the reachable path (from a direct call above)
+    gain a method it plainly has a real call site for; it does not invent
+    reachability for a class nothing calls in the first place. Iterated to a
+    fixpoint because seeding one such method can itself reach a further
+    class this same matching then also applies to -- bounded by the graph's
+    own size, so this always terminates.
+
+    A script is read for its calls only. Nothing here registers it as a
+    module of ``graph`` -- ``graph.modules``/``graph.symbols`` are exactly
+    the same object, with exactly the same keys, before and after this runs
+    -- so ``--why`` and every other check in this file, which want the plain
+    ``tbot.app``-only view, are unaffected.
+    """
+    if not scripts_dir.is_dir():
+        return ()
+    this_file = pathlib.Path(__file__).resolve()
+    found: set[str] = set()
+    fallback_attrs: set[str] = set()
+    for path in sorted(scripts_dir.glob("*.py")):
+        if path.resolve() == this_file:
+            continue          # this file's own callers are not tbot.app's business
+        direct, attrs = _direct_calls_from_script(graph, path)
+        found |= direct
+        fallback_attrs |= attrs
+    if not fallback_attrs:
+        return tuple(sorted(found))
+
+    entries = frozenset(found)
+    base = tuple(base_entries)
+    while True:
+        reach = graph.reachable(base + tuple(sorted(entries)))
+        added: set[str] = set()
+        for node_id in reach.reached:
+            sym = graph.symbols[node_id]
+            if sym.kind != "class":
+                continue
+            for name, method_id in sym.methods.items():
+                if (name in fallback_attrs and method_id not in reach.reached
+                        and method_id not in entries):
+                    added.add(method_id)
+        if not added:
+            return tuple(sorted(entries))
+        entries = entries | added
+
+
+def _direct_calls_from_script(graph: CallGraph, path: pathlib.Path) -> tuple[set[str], set[str]]:
+    """One script's calls: (directly-resolved node ids, bare fallback names).
+
+    Reuses ``CallGraph._scan_imports`` to build the same local-name -> module
+    table a real module in the graph would get -- it only ever writes into
+    the throwaway ``ModuleInfo`` passed in, never into ``graph`` itself, so
+    calling it here is read-only from the graph's point of view. The AST walk
+    below deliberately does *not* use ``CallGraph._walk_body``/``_define``:
+    those register every nested function and class they find as a permanent
+    symbol of the graph, which would pollute ``graph.symbols`` with entries
+    for the script's own local helpers (``_load_session`` and the like) on
+    every call. A script's own defs are never what ``--dead`` is asking
+    about, so this only needs the calls, found with a plain ``ast.walk``.
+    """
+    tree = ast.parse(path.read_text(), filename=str(path))
+    info = ModuleInfo(name=f"<script:{path.name}>", path=path, tree=tree)
+    graph._scan_imports(info)
+    found: set[str] = set()
+    fallback_attrs: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        dotted = _dotted(node.func)
+        if dotted is None:
+            continue
+        node_id, attr = _resolve_script_dotted(graph, info.imports, dotted)
+        if node_id is not None:
+            found.add(node_id)
+        if attr is not None:
+            fallback_attrs.add(attr)
+    return found, fallback_attrs
+
+
+def _resolve_script_dotted(graph: CallGraph, imports: dict[str, str],
+                           dotted: str) -> tuple[str | None, str | None]:
+    """Resolve one dotted call target through a script's own import table.
+
+    Returns ``(node_id, None)`` when the receiver is a plain, resolvable
+    ``tbot`` import (``from tbot.x import y`` then ``y(...)``, or
+    ``import tbot.x as m`` then ``m.y(...)``) -- resolved exactly the way it
+    would be from inside ``src/tbot``, through the same
+    ``CallGraph._from_import``.
+
+    Returns ``(None, name)`` when the call's head is not a known import at
+    all -- a local variable, a constructor's return value, a loop variable --
+    so its type cannot be read from the script's own text, but ``name`` (the
+    call's last dotted component) is still a real method name if the call
+    has one. This is deliberately the same weak, name-only answer
+    ``CallGraph.resolve`` already gives for ``book.record(...)`` from inside
+    src/tbot: not proof of which class, but not silently dropped either.
+
+    Returns ``(None, None)`` for a call proven to have nothing to do with
+    ``tbot`` at all -- ``os.path.join(...)``, any import outside the package
+    -- so a name like ``join`` is never offered as a fallback candidate for
+    an unrelated method that happens to share it.
+    """
+    if dotted.startswith("."):
+        return None, None            # an attribute on an expression -- no receiver to chase
+    head, *rest = dotted.split(".")
+    target = imports.get(head)
+    if target is None:
+        return None, (rest[-1] if rest else None)
+    node = graph._from_import(target)
+    if node is None:
+        return None, None            # a non-tbot import: known irrelevant, not a fallback
+    for part in rest:
+        if node in graph.modules:
+            submodule = f"{node}.{part}"
+            if submodule in graph.modules:
+                node = submodule
+                continue
+            candidate = f"{node}:{part}"
+            if candidate not in graph.symbols:
+                return None, rest[-1]
+            node = candidate
+            continue
+        candidate = f"{node}.{part}"
+        if candidate not in graph.symbols:
+            return None, rest[-1]
+        node = candidate
+    return (node if node in graph.symbols else None), None
+
 
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -1987,7 +2262,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     graph = CallGraph.build(SRC, PACKAGE)
-    reach = graph.reachable()
+    # Passed explicitly rather than relying on ``reachable``'s default: a
+    # default argument is bound once, at class-definition time, so a caller
+    # that repoints the module-level ``ENTRY_POINTS`` (as the CAP-9 tests do,
+    # to run this same ``main()`` against a synthetic tree) would otherwise
+    # silently keep reaching from ``tbot.app`` no matter what it set.
+    reach = graph.reachable(ENTRY_POINTS)
 
     if args.why:
         ok, detail = reach.is_wired(args.why)
@@ -1999,8 +2279,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     if args.dead:
-        dead = reach.dead_symbols()
-        where = " or ".join(ENTRY_POINTS)
+        # REST3-25 round 3: a script under scripts/ is an operator entry point
+        # too, so it is added to the graph's entries here rather than reusing
+        # the plain ``reach`` above -- ``--why`` and every other check in this
+        # file keep the ``tbot.app``-only view, on purpose (see
+        # ``script_called_symbols``'s docstring).
+        op_entries = tuple(ENTRY_POINTS) + script_called_symbols(graph, SCRIPTS, ENTRY_POINTS)
+        dead_reach = graph.reachable(op_entries)
+        dead = dead_reach.dead_symbols()
+        where = " or ".join(ENTRY_POINTS) + ", or a script under scripts/"
         top = [s for s in dead if s.kind != "method"]
         methods = [s for s in dead if s.kind == "method"]
         print(f"{len(top)} public top-level symbols are never reached from {where}:")
@@ -2009,14 +2296,36 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n{len(methods)} public methods of reachable classes are never reached:")
         for sym in methods:
             print(f"  {sym.node_id:<58} src/{sym.module.replace('.', '/')}.py:{sym.lineno}")
-        unproven = reach.name_only_symbols()
+        unproven = dead_reach.name_only_symbols()
         print(f"\n{len(unproven)} symbols are reached only because some reachable code "
               "used a method of that name.\nThey are neither wired nor dead: this tool "
               "cannot tell which.")
         for sym in unproven:
-            site = reach.reached[sym.node_id]
+            site = dead_reach.reached[sym.node_id]
             print(f"  {sym.node_id:<58} {site}")
-        return 0
+
+        # CAP-9: report is not enough, the exit code has to move. A symbol
+        # already in the baseline is accepted history (this tree's own 127+
+        # pre-existing dead symbols); anything else here just lost its only
+        # caller, which is the "guard nothing calls" defect this flag exists
+        # to catch.
+        # Passed explicitly for the same reason ``ENTRY_POINTS`` is above: a
+        # default argument is bound once, at def time, and would otherwise
+        # ignore a repointed ``DEAD_BASELINE_PATH``.
+        baseline = load_dead_baseline(DEAD_BASELINE_PATH)
+        new_dead = newly_dead_symbols(dead_reach, baseline)
+        if new_dead:
+            rel_baseline = (DEAD_BASELINE_PATH.relative_to(ROOT)
+                             if DEAD_BASELINE_PATH.is_relative_to(ROOT)
+                             else DEAD_BASELINE_PATH)
+            print(f"\n{len(new_dead)} symbol(s) are dead and NOT in {rel_baseline}: "
+                  "something reachable lost its only caller.")
+            for sym in new_dead:
+                print(f"  {sym.node_id:<58} src/{sym.module.replace('.', '/')}.py:{sym.lineno}")
+            print("\nIf this was on purpose, add the symbol(s) to the baseline. If it "
+                  "was not, restore the call site -- this is CAP-9: a guard with no "
+                  "caller must fail the build, not pass quietly.")
+        return 1 if new_dead else 0
 
     config = effective_config()
     results = run_checks(checks_or_the_reason_there_are_none(reach, config))

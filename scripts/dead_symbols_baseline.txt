@@ -1,0 +1,210 @@
+# CAP-9 (docs/specs/spec-supervision/SPEC.md) baseline of symbols already
+# dead on the tree this file was generated against, so validate_requirements.py
+# --dead (and tests/test_a_guard_with_no_caller_did_not_fail_the_build.py) only
+# fail the build on a NEW dead symbol -- one caller has since disappeared --
+# not on the pre-existing gap between src/tbot and tbot.app's own entry points.
+#
+# Regenerate after a deliberate deletion with:
+#   .venv/bin/python scripts/validate_requirements.py --dead
+# and move the newly-listed, intentionally-removed symbol(s) here. Do NOT add
+# an entry for a guard that lost its caller by accident -- that is exactly the
+# build failure CAP-9 exists to produce.
+#
+# A trailing "# reason" on a symbol's own line is stripped before matching, so
+# add one to every new entry (round 2 of REST3-25). A symbol that is dead only
+# until some group's wiring lands gets "# pending G-<x>: <why>" -- that group,
+# not "someone", owns removing the line. test_a_pending_wiring_entry_outlived_
+# its_owner fails the build the moment that symbol is reachable again, so a
+# pending entry cannot rot here forever after its owner lands.
+#
+# Round 3: the guard's entries now include every operator script under
+# scripts/, not just tbot.app -- see scripts/validate_requirements.py's
+# script_called_symbols. A symbol only exercised from tests/ still counts as
+# dead (a test proves the code still works, not that any operator path
+# reaches it), so the two entries this round adds below are genuinely
+# unwired, not a false positive of the old, narrower guard.
+
+tbot.app:StrandedBookBroker.get_order
+tbot.app:StrandedBookBroker.health
+tbot.app:StrandedBookBroker.reconcile
+tbot.broker.base:number_of_row
+tbot.broker.fees:round_trip_fees
+tbot.broker.registry:Venue
+tbot.broker.registry:broker_from_env
+tbot.broker.registry:registered
+tbot.broker.simulator:SimulatedBroker.get_order
+tbot.broker.simulator:SimulatedBroker.realised_cost
+tbot.broker.simulator:SimulatedBroker.reconcile
+tbot.broker.webull:WebullBroker.adopt_protection
+tbot.broker.webull:WebullBroker.cancel_protective
+tbot.broker.webull:WebullBroker.get_order
+tbot.broker.webull:WebullBroker.health
+tbot.broker.webull:WebullBroker.last_open_rows
+tbot.broker.webull:WebullBroker.lot_is_clear
+tbot.broker.webull:WebullBroker.protective_order_detail
+tbot.broker.webull:WebullBroker.reconcile
+tbot.broker.webull:WebullBroker.rereads_rather_than_places
+tbot.broker.webull:WebullBroker.resting_sell_on_contract
+tbot.broker.webull:WebullBroker.set_cycle_budget
+tbot.broker.webull:WebullBroker.unsettled_legs
+tbot.broker.webull:clear_absent_unsettled_armed
+tbot.broker.webull:webull_true_leg_quantity_enabled  # pending G-F: exits v2 prerequisite EXV-1, wiring deferred to G-F (EXV-4 N5) -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.compute.conviction:news_path
+tbot.compute.flow:FlowTable.unusual_rows
+tbot.compute.flow:interval_flow
+tbot.compute.forecast:explain_miss
+tbot.compute.gex:flip_sensitivity
+tbot.compute.indicators:shift_for_execution
+tbot.compute.opening_drive:OpeningDriveLog.last_fire
+tbot.data.bars:BarSeries.volumes
+tbot.data.bars:yahoo_allowed
+tbot.data.chain:ChainSnapshot.expiries
+tbot.data.chain:OptionQuote.cost_per_contract
+tbot.data.chain:OptionQuote.source_of
+tbot.data.databento:BudgetExceeded
+tbot.data.databento:DatabentoClient
+tbot.data.databento:DatabentoUnavailable
+tbot.data.databento:Reservation
+tbot.data.databento:SpendSummary
+tbot.data.databento:allow_databento
+tbot.data.databento:api_key
+tbot.data.databento:spent_usd
+tbot.data.databento:summarise_spend
+tbot.data.databento:timeseries_params
+tbot.data.databento_cli:main
+tbot.data.events:next_scheduled
+tbot.data.rates:TreasuryRates.rate_for
+tbot.data.rates:describe_rates
+tbot.data.rates:set_rates
+tbot.data.spot:nasdaq_allowed
+tbot.data.webull_chain:ChainReader
+tbot.data.webull_chain:StockPrint
+tbot.data.webull_chain:VendorQuote
+tbot.data.webull_quotes:WebullQuotes
+tbot.data.webull_quotes:WebullQuotes.stock_bars  # REST3-25 round 3: EX-E's own G-E (DESIGN-exits-v2.md section 3), reads TSLA's closed 1-minute bars for the trend exit; only tests/test_webull_quotes_stock_bars.py calls it today, which is not an operator entry point -- not yet called from tbot.app or a scripts/ tool
+tbot.data.webull_quotes:overlay_from_snapshot
+tbot.data.webull_quotes:quote_from_snapshot
+tbot.learning.backfill:DailyBar
+tbot.learning.backfill:ModeledTrade
+tbot.learning.backfill:RealTrade
+tbot.learning.backfill:claim_from_drive_replay
+tbot.learning.backfill:claim_from_real_ledger
+tbot.learning.backfill:daily_bars_from_rows
+tbot.learning.backfill:read_only_connect
+tbot.learning.backfill:replay_drive_history
+tbot.learning.backfill:replay_real_ledger
+tbot.learning.evidence:independent_windows
+tbot.learning.learned_rate:tag_eligibility
+tbot.learning.learned_rate:verdict_for
+tbot.learning.loop:LearningLoop.repair_from_ledger
+tbot.learning.reflection:ReflectionLog.lessons_asof
+tbot.learning.reflection:ReflectionLog.resolvable
+tbot.learning.shadow:independent_n
+tbot.learning.shadow:independent_rows
+tbot.learning.shadow:stats_for
+tbot.learning.shadow:wilson_interval
+tbot.llm.quota:QuotaExceeded
+tbot.llm.quota:QuotaLedger.reset_at
+tbot.llm.quota:QuotaLedger.usage
+tbot.market_calendar:regular_bars_between
+tbot.ops.health:SourceRegistry.dead
+tbot.research.backtest:BacktestResult
+tbot.research.backtest:Backtester
+tbot.research.backtest:LookAheadError
+tbot.research.backtest:OpenPosition
+tbot.research.backtest:Signal
+tbot.research.intraday_exit_replay:BreakEvenFloor
+tbot.research.intraday_exit_replay:ExitLadder
+tbot.research.intraday_exit_replay:LadderStep
+tbot.research.intraday_exit_replay:MarginArithmetic
+tbot.research.intraday_exit_replay:MarginReport
+tbot.research.intraday_exit_replay:ReplayConfig
+tbot.research.intraday_exit_replay:ReplaySummary
+tbot.research.intraday_exit_replay:ReplayTrade
+tbot.research.intraday_exit_replay:ReplayTrade.to_trade_result  # REST3-25 round 3: converts to the shape tbot.research.metrics.compute_metrics consumes (own docstring); no caller anywhere in src/, scripts/, or tests/
+tbot.research.intraday_exit_replay:SessionCalm
+tbot.research.intraday_exit_replay:SessionReplay
+tbot.research.intraday_exit_replay:load_underlying_closes
+tbot.research.intraday_exit_replay:margin_arithmetic
+tbot.research.intraday_exit_replay:measure_break_even_floor
+tbot.research.intraday_exit_replay:measure_session_calm
+tbot.research.intraday_exit_replay:replay_cached_sessions
+tbot.research.intraday_exit_replay:replay_session
+tbot.research.intraday_exit_replay:round_trip_fees
+tbot.research.intraday_exit_replay:summarise
+tbot.research.lab:StrategyLab.flush_heartbeat
+tbot.research.lab_journal:LabJournal.of_book
+tbot.research.opra_cache:CachedSlice
+tbot.research.opra_cache:MinuteQuote
+tbot.research.opra_cache:UnderlyingBar
+tbot.research.opra_cache:cache_dir
+tbot.research.opra_cache:decode_price
+tbot.research.opra_cache:decode_size
+tbot.research.opra_cache:decode_ts
+tbot.research.opra_cache:discover
+tbot.research.opra_cache:iter_minute_quotes
+tbot.research.opra_cache:iter_minutes
+tbot.research.opra_cache:iter_underlying_bars
+tbot.research.opra_cache:opra_sessions
+tbot.research.opra_cache:underlying_slices
+tbot.research.opra_symbols:ContractIdentity
+tbot.research.opra_symbols:FixtureResolver
+tbot.research.opra_symbols:JsonMapResolver
+tbot.research.opra_symbols:SymbolMapMissing
+tbot.research.opra_symbols:SymbolResolver
+tbot.research.opra_symbols:build_symbol_map
+tbot.research.opra_symbols:load_resolver
+tbot.research.option_backtest:BacktestResult.by_path
+tbot.research.option_backtest:load_history
+tbot.research.option_backtest:modelled_iv
+tbot.research.option_backtest:modelled_spread_fraction
+tbot.research.option_backtest:run_backtest
+tbot.research.option_backtest:sweep
+tbot.research.option_book_replay:AlignmentReport
+tbot.research.option_book_replay:BookQuote
+tbot.research.option_book_replay:BookSnapshot
+tbot.research.option_book_replay:ClockErrors
+tbot.research.option_book_replay:Observation
+tbot.research.option_book_replay:PairedDifference
+tbot.research.option_book_replay:RecordedExitStudy
+tbot.research.option_book_replay:StoreCensus
+tbot.research.option_book_replay:TripReplay
+tbot.research.option_book_replay:VenueArm
+tbot.research.option_book_replay:alignment_check
+tbot.research.option_book_replay:book_dates_on_disk
+tbot.research.option_book_replay:build_study
+tbot.research.option_book_replay:iter_book_snapshots
+tbot.research.option_book_replay:load_ledger_round_trips
+tbot.research.option_book_replay:observations_for
+tbot.research.option_book_replay:paired_difference
+tbot.research.option_book_replay:replay_recorded_exits
+tbot.research.option_book_replay:replay_round_trip
+tbot.research.option_book_replay:store_census
+tbot.research.strategy:StrategySpec.is_testable
+tbot.research.strategy:StrategySpec.params_hash
+tbot.risk.exits:desired_stop  # pending G-C: exits v2 G-A rules (EX-A); the engine wires this in G-C -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.risk.exits:donchian_trend_verdict  # pending G-C: exits v2 G-A rules (EX-A); the engine wires this in G-C -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.risk.exits:trail_distance  # pending G-C: exits v2 G-A rules (EX-A); the engine wires this in G-C -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.risk.exits:update_high_water_mark  # pending G-C: exits v2 G-A rules (EX-A); the engine wires this in G-C -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.risk.portfolio:Book.friction_committed
+tbot.risk.portfolio:Book.friction_reserved
+tbot.risk.portfolio:Portfolio.fees_on
+tbot.risk.portfolio:Portfolio.friction_committed
+tbot.risk.portfolio:Portfolio.friction_reserved
+tbot.risk.portfolio:Portfolio.has_fill  # REST2-1 (e604503) replaced its 3 engine uses with booked_under/booked_delta; not deleted here -- portfolio.py is outside this fix group's file ownership
+tbot.risk.portfolio:Position.unpaid_exit_friction
+tbot.storage.db:journal_mode
+tbot.storage.exit_shadow:ExitShadowRow  # pending G-C: EXV-2 storage owner; G-C calls it -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.storage.exit_shadow:count_resolved_exit_shadows  # pending G-C: EXV-2 storage owner; G-C calls it -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.storage.exit_shadow:load_exit_shadow  # pending G-C: EXV-2 storage owner; G-C calls it -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.storage.exit_shadow:record_exit_shadow_verdict  # pending G-C: EXV-2 storage owner; G-C calls it -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.storage.exit_shadow:resolve_exit_shadow_verdict  # pending G-C: EXV-2 storage owner; G-C calls it -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.storage.option_book:book_files
+tbot.storage.option_book:column_coverage
+tbot.storage.roundtrips:load_round_trips  # REST3-3 (e48321a) moved every dashboard caller to the stricter read_round_trips; research/option_book_replay.py:799 still calls this but not from tbot.app's entry point
+tbot.storage.shadow:DegradedWindow.covers
+tbot.storage.shadow:degraded_windows
+tbot.storage.shadow:graded_by_signal
+tbot.storage.shadow:load_shadow_predictions
+tbot.storage.trades:next_protective_generation
+tbot.storage.trades:record_protective_event
