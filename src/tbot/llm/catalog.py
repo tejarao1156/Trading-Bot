@@ -153,6 +153,22 @@ def fetch_free_models(
     return models
 
 
+CATALOG_RETRY_BACKOFF_S = 300.0
+"""How long to wait before retrying a FAILED catalogue refresh.
+
+Distinct from :data:`ModelCatalog.refresh_interval_s`, which paces a
+SUCCESSFUL refresh. Before this, ``due()`` looked only at ``fetched_at``,
+which a failure never sets -- so an unreachable catalogue at boot, or a
+still-down one on any later refresh, was retried on every single
+60-second cycle (``_refresh_agent_catalog`` runs inside the proposer, on
+every ``Engine.tick``) with no backoff and no per-host breaker, each
+attempt paying ``fetch_free_models``'s own ``timeout_s`` inside the cycle
+budget. Same shape as :data:`tbot.data.bars.SA_BREAKER_COOLDOWN_S` /
+``app.py``'s ``DAILY_CLOSES_RETRY_BACKOFF_S`` -- this project's established
+answer to "a network call that repeats every cycle while it fails"
+(llm-agents#3, review-REST3-1 B1)."""
+
+
 @dataclass
 class ModelCatalog:
     """Holds the roster and refreshes it on its own cadence.
@@ -163,15 +179,19 @@ class ModelCatalog:
     call inside a 60-second loop for information that cannot have changed.
 
     ``fetched_at`` is ``None`` until a refresh has actually succeeded, which is
-    how the dashboard tells a live roster from the seed one.
+    how the dashboard tells a live roster from the seed one. ``last_failure_at``
+    is ``None`` until a refresh has actually failed, and backs off retries
+    the same way (see :data:`CATALOG_RETRY_BACKOFF_S`).
     """
 
     api_key: str = ""
     seed: list[ModelSpec] = field(default_factory=list)
     refresh_interval_s: float = 6 * 3600.0
+    retry_backoff_s: float = CATALOG_RETRY_BACKOFF_S
     timeout_s: float = 10.0
     models: list[ModelSpec] = field(default_factory=list)
     fetched_at: dt.datetime | None = None
+    last_failure_at: dt.datetime | None = None
     last_error: str = ""
 
     def __post_init__(self) -> None:
@@ -179,16 +199,25 @@ class ModelCatalog:
             self.models = list(self.seed)
 
     def due(self, now: dt.datetime) -> bool:
-        if self.fetched_at is None:
-            return True
-        return (now - self.fetched_at).total_seconds() >= self.refresh_interval_s
+        stale = (self.fetched_at is None
+                 or (now - self.fetched_at).total_seconds()
+                 >= self.refresh_interval_s)
+        if not stale:
+            return False
+        # A pending failure backs a stale/never-fetched roster off too --
+        # otherwise "never fetched" and "just failed" are indistinguishable
+        # to `due()`, and the latter retries every cycle forever.
+        return not (self.last_failure_at is not None
+                    and (now - self.last_failure_at).total_seconds()
+                    < self.retry_backoff_s)
 
     def refresh(self, now: dt.datetime, *, force: bool = False) -> bool:
         """Fetch the roster if it is due. Returns whether it changed.
 
         A failure leaves the previous roster in place and is recorded rather
         than raised: the layer degrades to a stale list, which is worse than a
-        fresh one and far better than none.
+        fresh one and far better than none. It also stamps ``last_failure_at``
+        so the NEXT call backs off instead of retrying immediately.
         """
         if not force and not self.due(now):
             return False
@@ -198,7 +227,9 @@ class ModelCatalog:
         fetched = fetch_free_models(api_key=self.api_key, timeout_s=self.timeout_s)
         if fetched is None:
             self.last_error = "catalogue unreachable"
+            self.last_failure_at = now
             return False
+        self.last_failure_at = None
         ordered = self._seed_first(fetched)
         changed = [m.model_id for m in ordered] != [m.model_id for m in self.models]
         self.models = ordered

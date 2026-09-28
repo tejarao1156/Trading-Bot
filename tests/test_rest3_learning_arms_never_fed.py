@@ -489,7 +489,18 @@ def test_learn_wires_a_live_iv_mark_into_settle_so_vega_is_measured():
                          orders=[order])
     app._learn(made_at, result)
 
+    # A real trading loop refetches the chain and replaces `last_snapshot`
+    # every ~60s cycle, so by settle time (61 minutes later) the snapshot the
+    # engine is holding is a FRESH one, not the one from entry. Reusing the
+    # entry `snap` object here would make `_spot_for_settle` (critic#4) treat
+    # it as frozen for 61 minutes -- a real outage -- and correctly withhold
+    # the spot, which is not what this test is exercising. The underlying is
+    # unchanged (still 400.0); only the contract's IV has moved, which is
+    # the whole point of this test.
     settle_at = made_at + dt.timedelta(minutes=61)
+    app.engine.last_snapshot = ChainSnapshot(
+        source="test", snapshot_ts=settle_at, ingest_ts=settle_at,
+        spot=400.0, quotes=[_quote(iv=0.50)])
     result2 = CycleResult(at=settle_at, level=Level.L4_FULL,
                           market_open=True, orders=[])
     app._learn(settle_at, result2)

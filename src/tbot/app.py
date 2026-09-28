@@ -136,6 +136,8 @@ from tbot.llm.router import DEFAULT_MODELS, DEFAULT_QUOTAS, FreeFirstRouter
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
+from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
+from tbot.ops.notify import Notifier, build_notifier
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import StrategyLab
 from tbot.research.trials import TrialRegistry
@@ -149,6 +151,7 @@ from tbot.risk.drawdown import (
 from tbot.risk.drawdown import (
     float_state as drawdown_state,
 )
+from tbot.risk.exits import ExitRules
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
 )
@@ -787,7 +790,8 @@ def _read_ledger_at_boot(conn: object) -> tuple[list, str | None]:
 
 def _desk_broker(portfolio: object, *, allowed: bool, corrected_marks,
                  traded_at: tuple[str, ...] = (),
-                 ledger_unreadable: str | None = None) -> Broker:
+                 ledger_unreadable: str | None = None,
+                 notifier: Notifier | None = None) -> Broker:
     """The simulator, or a halt -- and never a simulator over a venue desk.
 
     Third and last in ``build``'s ``or`` chain, reached only when no broker was
@@ -851,13 +855,20 @@ def _desk_broker(portfolio: object, *, allowed: bool, corrected_marks,
     if stranded is None:
         return SimulatedBroker(corrected_marks=corrected_marks)
     if allowed:
-        log.error(
-            "%s is set, so the simulator trades a desk whose money is at %s. "
-            "Fills it produces will be stamped 'simulator' against lots that "
-            "are not here, and the ledger this system judges itself on will "
-            "carry trades that never happened. %s",
-            ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV, stranded.venue,
-            stranded.describe())
+        message = (
+            f"{ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV} is set, so the simulator "
+            f"trades a desk whose money is at {stranded.venue}. Fills it "
+            f"produces will be stamped 'simulator' against lots that are not "
+            f"here, and the ledger this system judges itself on will carry "
+            f"trades that never happened. {stranded.describe()}")
+        log.error("%s", message)
+        # FM13/CAP-3: a dangerous configuration that is only in a log line
+        # has scrolled away by the third restart. Best-effort and throttled
+        # per message (`Notifier`), so a notifier that cannot be reached
+        # never becomes a second reason the boot log is the only place this
+        # is ever seen.
+        if notifier is not None:
+            notifier.notify(message, level="error")
         broker = SimulatedBroker(corrected_marks=corrected_marks)
         # The read path for the switch, and the reason it is an attribute on
         # the broker rather than a new field anywhere: `_venue_status` already
@@ -866,7 +877,10 @@ def _desk_broker(portfolio: object, *, allowed: bool, corrected_marks,
         # into the venue panel. One writer, one reader, both already running.
         broker.disarmed_over = stranded            # type: ignore[attr-defined]
         return broker
-    log.error("DESK HALTED AT BOOT: %s", stranded.describe())
+    halt_message = f"DESK HALTED AT BOOT: {stranded.describe()}"
+    log.error("%s", halt_message)
+    if notifier is not None:
+        notifier.notify(halt_message, level="error")
     return StrandedBookBroker(portfolio, venue=stranded.venue,
                               traded_at=traded_at,
                               unreadable=bool(ledger_unreadable))
@@ -882,6 +896,15 @@ class Application:
     watchdog: Watchdog = field(default_factory=lambda: Watchdog(timeout_s=300.0))
     checkpoint: Checkpoint | None = None
     restarts: list[Restart] = field(default_factory=list)
+    notifier: Notifier | None = None
+    """Best-effort webhook notification, armed only by ``TBOT_NOTIFY_WEBHOOK_URL``.
+
+    FM13/CAP-3: there used to be no notification path anywhere in ``src/``, so
+    a 61 MB log with 347 unread ``ERROR`` lines was the only record of a
+    failure nobody could act on until they went looking. Disabled by default
+    -- see :mod:`tbot.ops.notify` -- and never on the loop's critical path: a
+    failed send is caught and logged inside ``Notifier`` itself.
+    """
     learning: LearningLoop | None = None
     quote_reader: object | None = None
     spot_rotation: object | None = None
@@ -1340,11 +1363,27 @@ class Application:
         # correction goes where the operator reads prose, and `/api/webull`
         # serves it as `detail`, which `index.html` prints verbatim.
         disarmed = getattr(broker, "disarmed_over", None)
+        # `disarmed_over` is the book `_desk_broker` saw ONCE, at boot, and
+        # `StrandedBook`'s own docstring says the opposite is meant: "a
+        # snapshot of a condition that moves is how this repository got here
+        # in the first place." A lot closed, or a new one opened, since boot
+        # left this panel describing a book that no longer exists -- so the
+        # inventory is re-read from the live portfolio on every request
+        # rather than trusted from the one taken at boot. Only WHETHER the
+        # guard is disarmed is a boot-time fact (`_desk_broker` picks the
+        # broker once); WHAT is currently stranded under it is not.
+        current = stranded_book(self.engine.portfolio) if disarmed is not None else None
         return VenueStatus(
             venue=venue, connected=True, checked_at=at,
             detail=("in-process simulator: this venue is the bot, so it is "
                     "reachable exactly when the loop is running"
                     if disarmed is None else
+                    f"⚠ the boot guard is OFF because "
+                    f"{ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV} is set: no lot is "
+                    f"currently stranded, but a fill written from here for "
+                    f"a venue lot would still not be a real one. Unset it "
+                    f"and restart."
+                    if current is None else
                     # 193 characters before the venue is ever named, measured,
                     # against `VenueStatus.detail`'s 200-character cut -- so the
                     # switch's own name survives on a panel whose every other
@@ -1353,7 +1392,7 @@ class Application:
                     f"⚠ SIMULATOR TRADING A VENUE DESK: the boot guard is OFF "
                     f"because {ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV} is set, so "
                     f"fills that never happened are being written for a real "
-                    f"desk. Unset it and restart. {disarmed.describe()}"),
+                    f"desk. Unset it and restart. {current.describe()}"),
             # Not remote, and therefore not haltable. A venue that is this
             # process cannot become unreachable while the process is asking.
             remote=False,
@@ -2124,7 +2163,10 @@ class Application:
         # 2. Settle everything whose window has fully elapsed.
         marks = self.engine.marks()
         snap = self.engine.last_snapshot
-        spot = snap.spot if snap else None
+        # A frozen/stale snapshot's spot must not be stamped against the
+        # current wall clock in the learning trail (critic#4) -- see
+        # `_spot_for_settle`'s own docstring for the exact failure it guards.
+        spot = _spot_for_settle(snap, now)
         # Current IV for every contract this cycle's snapshot quotes, so a
         # decision resolving now can be judged against a real vega leg rather
         # than a permanent `None` (learning-core#13). `iv_known` guarded, not
@@ -2309,6 +2351,70 @@ computed from old bars is worse than no number at all.
 """
 
 
+DAILY_CLOSES_MAX_AGE_S = 5 * 24 * 3600.0
+"""How old the cached daily-close series may be before it is served as ``[]``.
+
+Five calendar days: generous past the routine once-an-hour refresh and past
+any ordinary weekend or holiday cluster (2026 has clusters up to four days),
+so this only ever fires on a genuinely dead feed -- CLAUDE.md 2's own
+"a few missing days out of ten years moves the baseline little" -- never on a
+normal quiet stretch. Unbounded before this: ``bar_cache["daily"]`` is
+replaced only on a successful fetch and never cleared, so a feed that had
+been down for a week was still served with no age attached, next to an
+intraday series that has always carried :data:`STALE_BAR_LIMIT_S`.
+"""
+
+DAILY_CLOSES_RETRY_BACKOFF_S = 300.0
+"""How long to wait before retrying a FAILED daily-close fetch.
+
+Distinct from the hour a SUCCESSFUL fetch is cached for. Without this a
+failure fell through the same "not fetched in the last hour" check every
+single cycle -- `daily_at` is set only on success -- so a hung host was
+asked again every 60 seconds, each time paying up to its own client
+timeout inside the cycle budget the way a per-host breaker exists to stop.
+"""
+
+
+def _daily_closes_due(*, last_success: dt.datetime | None,
+                       last_failure: dt.datetime | None,
+                       now: dt.datetime,
+                       refresh_s: float = 3600.0,
+                       retry_backoff_s: float = DAILY_CLOSES_RETRY_BACKOFF_S,
+                       ) -> bool:
+    """Whether ``get_regime`` should attempt the daily-closes fetch this cycle.
+
+    A success is retried on ``refresh_s`` (an hour -- daily data does not
+    need more). A FAILURE used to fall through that same "not fetched
+    recently" check and be retried every cycle; ``retry_backoff_s`` throttles
+    it instead, the way a per-host breaker would.
+    """
+    if last_success is not None and (now - last_success).total_seconds() <= refresh_s:
+        return False
+    return not (last_failure is not None
+                and (now - last_failure).total_seconds() < retry_backoff_s)
+
+
+def _stale_daily_closes(closes: list, at: dt.datetime | None, now: dt.datetime,
+                        *, max_age_s: float = DAILY_CLOSES_MAX_AGE_S) -> list:
+    """``closes`` unless the cache is older than ``max_age_s``, then ``[]``.
+
+    ``[]`` rather than ``None`` because every reader already treats the two
+    the same way -- ``daily_closes or []`` in
+    :func:`tbot.compute.volatility.assess_volatility`, and
+    :func:`tbot.compute.volatility.realised_vol` itself refuses to compute
+    anything from fewer than ``window + 1`` points -- so this is the same
+    "insufficient" answer those already give a short series, extended to a
+    long-stale one. Unknown is not zero: an empty series says nothing, rather
+    than a realised-volatility baseline computed off a market that moved on
+    without it.
+    """
+    if at is None:
+        return []
+    if (now - at).total_seconds() > max_age_s:
+        return []
+    return closes
+
+
 def _age_now(snap: ChainSnapshot, now: dt.datetime) -> float:
     """A retained book's age at ``now``: its age at ingest plus time since.
 
@@ -2324,6 +2430,38 @@ def _age_now(snap: ChainSnapshot, now: dt.datetime) -> float:
     except (TypeError, AttributeError):
         return base
     return base + max(0.0, since)
+
+
+SPOT_FREEZE_LIMIT_S = 1800.0
+"""How long a chain snapshot may go un-replaced before its spot is withheld
+from the learning trail (:func:`_spot_for_settle`).
+
+Generous past the ordinary ~900s Cboe delay -- this is not about the routine
+delay, which stays unaddressed here (it would need the learning loop's own
+300s trail tolerance to widen, and that file is outside this change) -- so it
+only catches an actual freeze or outage: measured, the 2026-09-23 03:42:33Z
+Cboe freeze.
+"""
+
+
+def _spot_for_settle(last_snapshot, now: dt.datetime) -> float | None:
+    """The spot to hand the learning loop's trail, or ``None`` when it is frozen.
+
+    ``engine.last_snapshot`` is replaced only on a real fetch (``engine.py``),
+    so during a chain outage or vendor freeze it is the SAME object, cycle
+    after cycle, growing older than its own ``data_age_s`` says. Passing its
+    ``.spot`` unchanged stamps a frozen reading against the CURRENT wall
+    clock in the learning trail (``LearningLoop._remember_spot``) -- a real
+    price answering the wrong instant, which is exactly what
+    ``LearningLoop._spot_at``'s own tolerance exists to catch, except this
+    happened before the trail was even built. ``settle``'s ``spot`` parameter
+    already accepts ``None`` for precisely this "unknown, not zero" case.
+    """
+    if last_snapshot is None:
+        return None
+    if _age_now(last_snapshot, now) > SPOT_FREEZE_LIMIT_S:
+        return None
+    return last_snapshot.spot
 
 
 def _record_quote_spot(rotation, quote, at: dt.datetime) -> None:
@@ -2678,6 +2816,30 @@ def _build_agents(config: dict) -> tuple[AgentPanel | None, list]:
         budget_s=float(config["llm_cycle_budget_s"]),
     )
     return panel, [client.close, ledger.close]
+
+
+def _refresh_agent_catalog(panel, now: dt.datetime) -> None:
+    """Keep ``panel.router``'s roster in step with the catalogue it reads.
+
+    ``catalog.refresh`` used to run exactly once, inside ``_build_agents`` at
+    boot, and ``FreeFirstRouter`` was handed ``list(catalog.models)`` -- a
+    COPY, taken once, that nothing ever reassigned. A model OpenRouter drops
+    after boot, or a process that simply outlives ``refresh_interval_s``
+    (6h), kept routing to the boot-time roster for the rest of the process's
+    life, however long that runs.
+
+    Called every cycle. ``ModelCatalog.refresh`` is itself a no-op, with no
+    network call, unless ``due(now)`` -- so this costs nothing on the 6h
+    cadence's off-cycles and is cheap even when due: one request already
+    budgeted at boot, now repeated on the roster's own schedule instead of
+    never again.
+    """
+    catalog = getattr(panel, "catalog", None)
+    router = getattr(panel, "router", None)
+    if catalog is None or router is None:
+        return
+    catalog.refresh(now)
+    router.models = list(catalog.models)
 
 
 def _agent_read(panel, cluster, direction: str, now: dt.datetime,
@@ -3869,6 +4031,8 @@ def _make_proposer(config: dict, state: DashboardState,
         # Guarded, because a failing stage is recorded and the loop continues.
         # There is no version of "the model errored" that should stop the bot
         # trading on evidence it already has.
+        if state.agents is not None:
+            _refresh_agent_catalog(state.agents, now)
         agent_record: dict | None = None
         # Only when news is what carried the reading. The model is shown a
         # headline; it is not shown the volatility surface or the chart, and it
@@ -4542,6 +4706,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # otherwise.
     _merged_env = env if env is not None else os.environ
 
+    # FM13/CAP-3: disabled unless `TBOT_NOTIFY_WEBHOOK_URL` is in the SAME
+    # merged environment every other `TBOT_*` reader below sees. Built before
+    # `_desk_broker` because a boot halt is exactly the failure this exists
+    # to report, and `_desk_broker` runs inside the `Engine(...)` call below.
+    notifier = build_notifier(_merged_env)
+
     # Design §11.1: the paper venue reads ONLY the `_PAPER` credential names.
     # A `.env` that still carries a legacy plain name (`WEBULL_APP_KEY` etc.)
     # is not wrong to have kept -- it may be there for a script or a prior
@@ -4702,7 +4872,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # health layer reported Yahoo disabled. One decision, one answer.
     bars_allowed = yahoo_enabled
     bar_cache: dict[str, object] = {"series": None, "at": None,
-                                    "daily": [], "daily_at": None}
+                                    "daily": [], "daily_at": None,
+                                    "daily_failed_at": None}
 
     def get_regime():
         """Read the 5-minute chart, refreshed at most every few minutes.
@@ -4735,7 +4906,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # costs one request a minute to a source whose robots.txt permits it.
         last = bar_cache["at"]
         if last is None or (now_ - last).total_seconds() > BAR_REFRESH_S:
-            series = intraday_client.fetch(config["symbol"], interval="5m")
+            series = intraday_client.fetch(config["symbol"], interval="5m",
+                                           now=now_)
             if series is None and bars_allowed:
                 series = bars_client.fetch(config["symbol"], interval="5m")
             if series is not None:
@@ -4747,17 +4919,28 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                             "guess")
         # Daily closes for the realised-volatility baseline. Refreshed far less
         # often than the intraday bars: a daily series changes once a day.
-        last_d = bar_cache["daily_at"]
-        if last_d is None or (now_ - last_d).total_seconds() > 3600:
+        if _daily_closes_due(last_success=bar_cache["daily_at"],
+                             last_failure=bar_cache["daily_failed_at"],
+                             now=now_):
             # Daily closes come from stockanalysis.com rather than Yahoo: its
             # robots.txt permits the /api/ path, whereas Yahoo's host is a
             # blanket disallow. Ten years of daily bars with volume, keyless.
-            closes = daily_client.closes(config["symbol"])
+            closes = daily_client.closes(config["symbol"], now=now_)
             if closes:
                 bar_cache["daily"] = closes
                 bar_cache["daily_at"] = now_
+                bar_cache["daily_failed_at"] = None
+            else:
+                # Retried on `DAILY_CLOSES_RETRY_BACKOFF_S`, not every cycle:
+                # a hung host must not cost this cycle's budget every single
+                # 60s tick for as long as it stays down.
+                bar_cache["daily_failed_at"] = now_
         if dashboard is not None:
-            dashboard.daily_closes = bar_cache["daily"]
+            # Bounded the same way the intraday series is: a cache this old
+            # is served as absent, never as a silently ageing fact. See
+            # `DAILY_CLOSES_MAX_AGE_S`.
+            dashboard.daily_closes = _stale_daily_closes(
+                bar_cache["daily"], bar_cache["daily_at"], now_)
 
         # A cached series is kept when a fetch fails, which is right -- one bad
         # response must not erase the chart. Measured live: this vendor returned
@@ -5713,11 +5896,24 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # every one of them fell through to a simulator that then traded a book held
     # at Webull. None of the three looked at what the book was holding.
     # `_desk_broker` asks, and halts instead of substituting.
+    #
+    # Built from the SAME post-`apply_overlay` `config` every other reader
+    # below sees, and passed explicitly. Left unset, `Engine.exit_rules`
+    # takes its dataclass default -- a fresh `ExitRules()`, whose two
+    # config-sourced fields (`expiry_close_before_end_min`, `cycle_seconds`)
+    # each call `load_config()` again, bypassing both `apply_overlay`'s
+    # settings-table row and, on this path, `config` entirely. A settings
+    # row changing `expiry_close_before_end_min` would have changed what
+    # `/api/positions` computes and never what the engine actually exits on.
+    exit_rules = ExitRules(
+        expiry_close_before_end_min=float(config["expiry_close_before_end_min"]),
+        cycle_seconds=float(config["cycle_seconds"]))
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,
         drawdown_halt=drawdown,
         consecutive_loss_halt=streak_halt,
+        exit_rules=exit_rules,
         broker=broker or _live_broker(
             os.environ, armed=_WEBULL_ARMED_AT_START,
             protective=protective_orders_armed(config)) or _desk_broker(
@@ -5725,6 +5921,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             allowed=_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START,
             traded_at=desk_traded_at,
             ledger_unreadable=ledger_unreadable,
+            notifier=notifier,
             # The decision may act on a corrected mark, so the fill is priced
             # against the same view -- the worse of the two, never the better.
             # Without this the error is one-sided: an exit triggers exactly when
@@ -5750,6 +5947,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     latest["cycle_of"] = lambda: getattr(engine, "cycles", None)
     _seed_todays_spend(engine, conn, now=dt.datetime.now(dt.UTC))
     dashboard.portfolio = engine.portfolio
+    # `DashboardState.exit_rules`'s own docstring has named this exact line,
+    # next to this exact assignment, since the field was added -- and it was
+    # never written: `/api/positions` fell back to a bare `ExitRules()` on
+    # every row and *said* it was exact, which stopped being true the moment
+    # a settings-table row changed what the engine above was built with.
+    dashboard.exit_rules = engine.exit_rules
     # Read-only, like everything else the dashboard holds. The panel needs the
     # record to render the halt and the command that lifts it; there is no route
     # that writes it, and there never will be -- an interface that could clear a
@@ -5805,6 +6008,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),
         read_only=read_only,
         discovered_entries=discovered_entries,
+        notifier=notifier,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         option_book=option_book,
         quote_reader=lambda: quote_client.fetch(config["symbol"]),
@@ -5818,6 +6022,24 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                                  nasdaq.close, mirror.close, option_book.flush,
                                  *agent_closers,
                                  *spot_closers])
+
+
+def _lock_dir_for(cfg: dict) -> str:
+    """The directory whose lock actually guards this process's ledger.
+
+    Thin wrapper around ``instance_lock.lock_dir_for``, kept here as the
+    name the boot path (``main()``) already calls. The logic lives in
+    ``instance_lock`` so that ``web/api.py``'s ``_data_dir_owner`` -- the
+    reader for the exact same question -- can use the identical
+    computation without an ``app.py``<->``web/api.py`` import cycle
+    (``app.py`` already imports ``DashboardState``/``VenueStatus`` from
+    ``web/api.py`` at module load). review-REST3-1 BLOCKING: the reader used
+    to peek at raw ``data_dir`` while this writer locked ``sqlite_path``'s
+    directory, so an explicit ``TBOT_SQLITE_PATH`` made the two disagree and
+    the dashboard reported the one resource this fix protects as free while
+    it was actually held.
+    """
+    return _lock_dir_for_impl(cfg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -5963,7 +6185,7 @@ def main(argv: list[str] | None = None) -> int:
     lock = None
     if trading_path:
         outcome = acquire_for_process(
-            load_config()["data_dir"],
+            _lock_dir_for(load_config()),
             wait_s=LOCK_WAIT_S if (args.serve or not args.once) else 0.0)
         if outcome.lock is None:
             return outcome.exit_code
@@ -6181,6 +6403,22 @@ def _supervised(app: Application, *, max_cycles: int | None) -> Supervisor:
     if prior:
         log.info("resuming after a previous run: %d cycles, %d restarts",
                  prior.get("cycles", 0), prior.get("restarts", 0))
+        # A checkpoint existing at boot means THIS process itself followed
+        # an earlier one -- a process restart, not the loop-level kind
+        # `on_restart` above records. `save_checkpoint`'s own "restarts" was
+        # `len(self.restarts)`, counted fresh in every new process's memory,
+        # so a fresh process always wrote `restarts: 0` again however many
+        # times launchd had already relaunched it, and `/api/resilience`
+        # (`"restarts": len(state.restarts)`) reported a bot that had never
+        # restarted on every single boot after the first. `dashboard.restarts`
+        # already has exactly one reader and one writer (`on_restart` above);
+        # this is the second writer that was missing, not a new surface.
+        app.restarts.append(Restart(
+            at=dt.datetime.now(dt.UTC), attempt=len(app.restarts) + 1,
+            reason="process restart (checkpoint found at boot)",
+            backoff_s=0.0))
+        if app.dashboard is not None:
+            app.dashboard.restarts = app.restarts
     return supervisor
 
 
@@ -6198,6 +6436,36 @@ Inside launchd's default twenty-second ``ExitTimeOut`` (the plist sets none),
 after which SIGTERM becomes SIGKILL. The wait between cycles is interruptible,
 so this is only ever spent on a cycle that is actually running.
 """
+
+
+def _port_free(host: str, port: int) -> bool:
+    """Whether ``(host, port)`` can be bound right now. Never raises.
+
+    A plain bind-and-release, not a connection attempt: a connect probe
+    cannot tell "nothing is listening" from "something is listening but not
+    accepting yet", and the second is exactly the state a predecessor mid-way
+    through startup would be in. Binding is the same check ``uvicorn`` itself
+    is about to make -- including ``SO_REUSEADDR``, which uvicorn's own
+    ``Config.bind_socket`` sets before it binds. Without it, this probe reads
+    the routine post-restart TIME_WAIT state left by a just-closed dashboard
+    connection as "held by another process": nothing is listening, the prior
+    process is fully gone, and uvicorn's own bind (with ``SO_REUSEADDR``)
+    would succeed immediately, but a plain bind fails until TIME_WAIT clears
+    (~2*MSL, tens of seconds). That refused a legitimate restart of the live
+    launchd service on every redeploy that followed recent dashboard traffic
+    -- see test_port_free_does_not_report_a_time_wait_port_as_held.
+    """
+    import socket
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        probe.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
 
 
 def _serve(app: Application, *, port: int, max_cycles: int | None) -> int:
@@ -6231,11 +6499,32 @@ def _serve(app: Application, *, port: int, max_cycles: int | None) -> int:
 
     from tbot.web.api import create_app
 
+    host = str(app.config.get("bind_host", "127.0.0.1"))
+
+    # Checked BEFORE the trading loop's worker thread is ever started. It
+    # used to be the other order: `worker.start()` ran the loop first and
+    # `server.run()` discovered the port was already held second, so a
+    # blue-green instance colliding with a stray local server on the same
+    # port traded, unsupervised by any dashboard, for however long it took
+    # uvicorn to give up and this function's `finally` to stop the worker.
+    # A preflight bind-and-release is a race (the port could still be taken
+    # a moment later, which `if not server.started` below still catches) but
+    # it closes the common, deterministic case: the port is already held
+    # right now, at the moment this process starts.
+    if not _port_free(host, port):
+        message = (f"port {port} is already held by another process; the "
+                  f"dashboard cannot bind, so the trading loop is never "
+                  f"started -- an unsupervised loop is worse than a delayed "
+                  f"restart. Exiting so launchd retries.")
+        log.error("%s", message)
+        if app.notifier is not None:
+            app.notifier.notify(message, level="error")
+        return 3
+
     if app.dashboard is not None:
         app.dashboard.watchdog = app.watchdog
     supervisor = _supervised(app, max_cycles=max_cycles)
 
-    host = str(app.config.get("bind_host", "127.0.0.1"))
     server = uvicorn.Server(uvicorn.Config(
         create_app(app.dashboard), host=host, port=port, log_level="warning"))
     stopped_by: list[int] = []

@@ -2658,12 +2658,25 @@ def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
     An unconfigured dashboard is not asked to guess a directory either. Falling
     back to the default would have a test-constructed app inspecting the real
     `~/.trading-bot`.
+
+    Reads ``instance_lock.lock_dir_for(config)``, the same computation the
+    boot path's writer (``main()``'s ``acquire_for_process`` call, via
+    ``app._lock_dir_for``) uses to decide what it actually locks -- not raw
+    ``config["data_dir"]``. review-REST3-1 BLOCKING: an explicit
+    ``TBOT_SQLITE_PATH`` (inherited into a blue-green deploy's plist,
+    ``service.install`` copies every ``TBOT_*``) moves the lock to
+    ``sqlite_path``'s directory while ``data_dir`` stays each instance's own;
+    reading raw ``data_dir`` here reported the shared, actually-locked
+    directory as free in exactly that scenario -- the one question this
+    panel's own docstring says must never be answered wrong.
     """
-    data_dir = (state.config or {}).get("data_dir")
+    config = state.config or {}
+    data_dir = config.get("data_dir")
     if not data_dir:
         return {"state": instance_lock.UNDETERMINED, "pid": None, "since": None,
                 "detail": "no data directory is configured on this dashboard"}
-    seen = instance_lock.peek(data_dir)
+    lock_dir = instance_lock.lock_dir_for(config) if config.get("sqlite_path") else data_dir
+    seen = instance_lock.peek(lock_dir)
     return {
         "state": seen.state,
         "pid": seen.holder.pid if seen.holder else None,
