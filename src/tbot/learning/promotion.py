@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -203,14 +204,11 @@ def _config_var_names(node: ast.expr) -> str | None:
     return None
 
 
-def _literal_config_keys(module: Any,
-                         var_names: tuple[str, ...] = ("config", "cfg"),
-                         ) -> frozenset[str]:
-    """Every string literal read as a config key inside ``module``'s source.
-
-    Matches ``<var>["key"]`` and ``<var>.get("key", ...)`` where ``<var>``'s
-    own name (or, for ``self.config``, its attribute name) is one of
-    ``var_names``. A key built with an f-string or any other expression is
+def _keys_from_nodes(nodes: Any, var_names: tuple[str, ...]) -> set[str]:
+    """The shared half of the two scanners below: every string literal read
+    as ``<var>["key"]`` or ``<var>.get("key", ...)`` among ``nodes``, where
+    ``<var>``'s own name (or, for ``self.config``, its attribute name) is one
+    of ``var_names``. A key built with an f-string or any other expression is
     invisible to this on purpose, for the reason
     `signal_desk.SIGNAL_CONFIG_KEYS`'s own docstring gives: an f-string builds
     its value at RUN time, not parse time, so a dynamically-built key cannot be
@@ -219,10 +217,8 @@ def _literal_config_keys(module: Any,
     switch out as a literal rather than templating it, and this scanner is
     what makes that spelling load-bearing: see `_desk_path_keys` below.
     """
-    source_path = Path(inspect.getfile(module))
-    tree = ast.parse(source_path.read_text())
     keys: set[str] = set()
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Subscript):
             if _config_var_names(node.value) in var_names:
                 key_node = node.slice
@@ -236,7 +232,65 @@ def _literal_config_keys(module: Any,
                 arg0 = node.args[0]
                 if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
                     keys.add(arg0.value)
-    return frozenset(keys)
+    return keys
+
+
+def _literal_config_keys(module: Any,
+                         var_names: tuple[str, ...] = ("config", "cfg"),
+                         ) -> frozenset[str]:
+    """Every string literal read as a config key inside ``module``'s source.
+
+    See :func:`_keys_from_nodes` for the matching rule.
+    """
+    source_path = Path(inspect.getfile(module))
+    tree = ast.parse(source_path.read_text())
+    return frozenset(_keys_from_nodes(ast.walk(tree), var_names))
+
+
+def _literal_config_keys_in_function(dotted_module: str, func_name: str, *,
+                                     var_names: tuple[str, ...] = ("config", "cfg"),
+                                     ) -> frozenset[str]:
+    """Every string literal config key read inside ONE function of a module
+    this file must never import.
+
+    This exists for exactly one caller, :func:`_instrument_path_keys`:
+    ``chart_cap`` and the acting threshold reach `conviction.py`/`decision.py`
+    as already-resolved call arguments, computed once in
+    `app.py:decision_levels` from four config keys (`learning_mode`,
+    `learning_act_threshold`, `dry_run`, `chart_cap`) that no literal scan of
+    `conviction.py` or `decision.py` themselves can ever see, because those
+    modules never read `config[...]` for them -- their caller already did.
+    Without this, `PATH_KEYS` for `news`, `chart`, `structure` and both
+    composites stays the empty set forever, and `fingerprint_of` for those
+    five of sixteen paths would never change when the config that actually
+    governs their acting threshold changes.
+
+    ``dotted_module`` is resolved with :func:`importlib.util.find_spec`,
+    which locates the file WITHOUT running a single line of it. This module
+    must never ``import tbot.app``: `app.py` is the composition root, its
+    import graph reaches `broker/webull.py` and the whole trading path, and
+    RM-B is read-only learning code that has no business anywhere near it --
+    doubly so once RM-H wires THIS module into `app.py`, which would make a
+    plain import circular. Parsing the source text costs nothing at import
+    time and carries no execution risk.
+
+    Only ``func_name``'s own body is walked, never the rest of the module --
+    `app.py` reads config keys by the hundred for reasons that have nothing
+    to do with any evidence path's behaviour, and folding all of them in
+    would reset a path's fingerprint the day the operator changed a port
+    number. A missing module or function returns the empty set (unknown is
+    not zero, but it is also not a crash on an import path this scanner does
+    not control): `test_a_strategy_reads_a_key_its_fingerprint_does_not_hold`
+    is what proves this actually finds the four keys on the real tree.
+    """
+    spec = importlib.util.find_spec(dotted_module)
+    if spec is None or spec.origin is None:
+        return frozenset()
+    tree = ast.parse(Path(spec.origin).read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == func_name:
+            return frozenset(_keys_from_nodes(ast.walk(node), var_names))
+    return frozenset()
 
 
 def _strategy_modules() -> tuple[Any, ...]:
@@ -266,19 +320,40 @@ def _desk_path_keys() -> dict[str, frozenset[str]]:
     return out
 
 
+_DECISION_LEVELS_MODULE = "tbot.app"
+_DECISION_LEVELS_FUNC = "decision_levels"
+"""Where `chart_cap` and the acting threshold are actually decided.
+
+`conviction.py` and `decision.py` read no config directly by literal key --
+`effective_chart_cap` and `act_threshold` arrive at both as already-resolved
+call arguments. Their one producer is `app.py:decision_levels`
+(`(chart_cap, act_threshold) for one configuration`), which reads exactly
+`learning_mode`, `learning_act_threshold`, `dry_run` and `chart_cap` off
+`config` by literal key. See :func:`_literal_config_keys_in_function` for why
+this is scanned rather than imported.
+"""
+
+
 def _instrument_path_keys() -> frozenset[str]:
     """Keys shared by the three instrument-reading paths.
 
     `conviction.py` and `decision.py` read no config directly by literal key
-    at the time this was written (`chart_cap` and the act threshold arrive as
-    already-resolved call arguments, read from config by their CALLER, which
-    is outside RM-B's read-only scope) -- so this is the empty set today, and
-    `test_a_strategy_reads_a_key_its_fingerprint_does_not_hold` is what would
-    catch the day that stops being true.
+    at the time this was written for their OWN reasons -- their caller,
+    `app.py:decision_levels`, already resolved `chart_cap` and the acting
+    threshold before calling in. Scanning only those two modules would leave
+    `PATH_KEYS['news']`/`['chart']`/`['structure']` (and both composites)
+    empty forever, so `fingerprint_of` would never change for those five of
+    sixteen paths when the config that actually governs their acting
+    threshold changes -- the fingerprint's whole point (sec 3.4: "a
+    promotion applies only to what earned it") silently defeated for exactly
+    the paths most exposed to a chart-cap or threshold change.
+    `test_a_strategy_reads_a_key_its_fingerprint_does_not_hold` is what
+    catches the day either producer's literal keys drift from this set.
     """
-    return (
-        _literal_config_keys(_conviction_mod) | _literal_config_keys(_decision_mod)
-    ) - EXCLUDED_CLAMP_KEYS
+    direct = _literal_config_keys(_conviction_mod) | _literal_config_keys(_decision_mod)
+    resolved = _literal_config_keys_in_function(
+        _DECISION_LEVELS_MODULE, _DECISION_LEVELS_FUNC)
+    return (direct | resolved) - EXCLUDED_CLAMP_KEYS
 
 
 def _composite_path_keys(name: str, keys_by_path: Mapping[str, frozenset[str]],

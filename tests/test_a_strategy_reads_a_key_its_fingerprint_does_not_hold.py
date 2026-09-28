@@ -12,6 +12,15 @@ strategy modules `PATH_KEYS` is built from, not a fixed list: it re-derives
 the same AST scan `promotion.py` uses to build `PATH_KEYS`, so it fails the
 day a new `config.get("...")` is added to one of those modules without a
 matching change to `PATH_KEYS`.
+
+``chart_cap`` and the acting threshold never appear as a literal
+``config[...]``/``config.get(...)`` read inside `conviction.py` or
+`decision.py` themselves -- their one producer is `app.py:decision_levels`,
+which resolves both before either module ever sees them. `every_key_read`
+below therefore also re-derives `promotion._literal_config_keys_in_function`'s
+own scan of that one function, for the same reason it derives the four
+modules': a hand-typed set here would stop tracking `promotion.py`'s actual
+behaviour the day either scan's source changed.
 """
 
 from __future__ import annotations
@@ -19,9 +28,15 @@ from __future__ import annotations
 from tbot.learning import promotion as p
 
 
+def _every_key_read() -> frozenset[str]:
+    return frozenset().union(
+        *(p._literal_config_keys(m) for m in p._strategy_modules()),
+        p._literal_config_keys_in_function(
+            p._DECISION_LEVELS_MODULE, p._DECISION_LEVELS_FUNC))
+
+
 def test_a_strategy_reads_a_key_its_fingerprint_does_not_hold():
-    every_key_read = frozenset().union(
-        *(p._literal_config_keys(m) for m in p._strategy_modules()))
+    every_key_read = _every_key_read()
     covered = frozenset().union(*p.PATH_KEYS.values()) | p.EXCLUDED_CLAMP_KEYS
 
     missing = every_key_read - covered
@@ -44,12 +59,53 @@ def test_path_keys_never_holds_a_key_no_strategy_module_actually_reads():
     """
     from tbot.compute.signal_desk import SIGNAL_CONFIG_KEYS
 
-    every_key_read = frozenset().union(
-        *(p._literal_config_keys(m) for m in p._strategy_modules()),
-        SIGNAL_CONFIG_KEYS.values())
+    every_key_read = _every_key_read() | frozenset(SIGNAL_CONFIG_KEYS.values())
     for path, keys in p.PATH_KEYS.items():
         stray = keys - every_key_read
         assert not stray, f"{path}: {sorted(stray)} not read by any strategy module"
+
+
+# --------------------------------------------------------------------------
+# Review finding (MAJOR, RM-B fix round): PATH_KEYS was the empty frozenset
+# for the three instrument-reading paths and both composites, because
+# chart_cap/the acting threshold reach conviction.py/decision.py as
+# already-resolved call arguments from app.py -- invisible to a literal scan
+# of conviction.py/decision.py alone. fingerprint_of() for five of sixteen
+# paths never changed when the config that actually governs their acting
+# threshold changed.
+# --------------------------------------------------------------------------
+
+def test_a_chart_cap_change_did_not_change_the_news_fingerprint():
+    """`news`, `chart`, `structure` and both composites must have a non-empty
+    `PATH_KEYS`, and `fingerprint_of` for each must change when `chart_cap`
+    or `learning_act_threshold` changes -- the two config keys
+    `app.py:decision_levels` resolves into the already-computed
+    `chart_cap`/`act_threshold` arguments `conviction.py`/`decision.py`
+    actually act on.
+
+    Mutation: revert `_instrument_path_keys` to
+    ``(_literal_config_keys(conviction) | _literal_config_keys(decision)) -
+    EXCLUDED_CLAMP_KEYS`` (this module's pre-fix body, with no
+    `app.py:decision_levels` scan) and this fails on every path checked here,
+    because `PATH_KEYS[path]` goes back to the empty set and
+    `fingerprint_of(path, cfg_a) == fingerprint_of(path, cfg_b)` for two
+    configs that differ only in `chart_cap`.
+    """
+    base = {"chart_cap": 0.30, "learning_act_threshold": 0.44,
+            "learning_mode": True, "dry_run": True}
+    for path in ("news", "chart", "structure", "news+chart", "news+structure"):
+        assert p.PATH_KEYS[path], (
+            f"{path}: PATH_KEYS is empty -- its fingerprint cannot depend on "
+            f"any config value")
+
+        louder_cap = dict(base, chart_cap=0.60)
+        assert p.fingerprint_of(path, base) != p.fingerprint_of(path, louder_cap), (
+            f"{path}: fingerprint did not change when chart_cap changed")
+
+        looser_threshold = dict(base, learning_act_threshold=0.75)
+        assert p.fingerprint_of(path, base) != p.fingerprint_of(path, looser_threshold), (
+            f"{path}: fingerprint did not change when learning_act_threshold "
+            f"changed")
 
 
 def test_the_ast_scanner_ignores_an_fstring_built_key():
