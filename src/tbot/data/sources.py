@@ -83,6 +83,7 @@ __all__ = [
     "NEWS_SOURCES",
     "NHTSA_VEHICLES",
     "SEC_FORMS",
+    "YAHOO_ALLOWED",
     "NewsPoller",
     "SourceSpec",
     "close_news_pool",
@@ -192,6 +193,25 @@ def _nasdaq_allowed() -> bool:
     from tbot.data.nasdaq_chain import nasdaq_allowed
 
     return nasdaq_allowed()
+
+
+YAHOO_ALLOWED: bool = _yahoo_allowed()
+"""The one Yahoo decision, frozen at import.
+
+Three specs below (the two Yahoo news feeds and the Yahoo option chain) used
+to each call `_yahoo_allowed()` on their own. All three read the same
+environment variable at the same import, so they could never disagree in
+practice, but nothing enforced that: an edit to any one call site, or a
+caller elsewhere reading the environment on its own terms (`app.py`'s
+`bars_allowed` does today), could quietly put the news feeds and the chain on
+different answers to what is meant to be a single operator decision. Every
+Yahoo-gated spec below reads this constant instead of asking the question
+again, and so does any other reader of the same decision.
+
+This is a pure refactor: the value is identical to calling
+`_yahoo_allowed()` at each of the three sites, because nothing changes the
+environment mid-import.
+"""
 
 
 def _ir_tesla_allowed() -> bool:
@@ -1492,7 +1512,7 @@ NEWS_SOURCES: list[SourceSpec] = [
     SourceSpec("yahoo_finance",
                "https://feeds.finance.yahoo.com/rss/2.0/headline?s=TSLA&region=US&lang=en-US",
                parse_rss,
-               enabled=_yahoo_allowed(), expected_gap_s=1440,
+               enabled=YAHOO_ALLOWED, expected_gap_s=1440,
                note=(
                    "DISABLED by the terms-of-service rule: "
                    "feeds.finance.yahoo.com/robots.txt is a blanket "
@@ -1594,7 +1614,7 @@ NEWS_SOURCES: list[SourceSpec] = [
     SourceSpec("yahoo_topstories",
                "https://feeds.finance.yahoo.com/rss/2.0/headline?s=TSLA,TSLL&region=US&lang=en-US",
                parse_rss,
-               enabled=_yahoo_allowed(), expected_gap_s=1800,
+               enabled=YAHOO_ALLOWED, expected_gap_s=1800,
                note=(
                    "DISABLED by the terms-of-service rule: "
                    "feeds.finance.yahoo.com/robots.txt is a blanket "
@@ -1752,7 +1772,7 @@ CHAIN_SOURCES: list[SourceSpec] = [
     SourceSpec("yahoo_chain",
                "https://query1.finance.yahoo.com/v7/finance/options/TSLA",
                parser="yahoo_chain", expected_gap_s=900,
-               enabled=_yahoo_allowed(), critical=True,
+               enabled=YAHOO_ALLOWED, critical=True,
                min_interval_s=120.0,
                note=("DISABLED by the terms-of-service rule: "
                      "query1.finance.yahoo.com/robots.txt is a blanket "
