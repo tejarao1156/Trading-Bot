@@ -452,8 +452,19 @@ class CycleResult:
     Including -- especially -- the readings BELOW the acting threshold, which are
     the overwhelming majority. They are claims about where the underlying goes
     next, and grading them costs nothing and risks nothing, which is how a bot
-    making three round trips a day can still gather hundreds of independent
-    observations from one session.
+    making three round trips a day can still gather graded facts between
+    trades.
+
+    How many is a MEASURED number, and it is small. Readings arrive in bursts
+    of consecutive one-minute cycles and overlap on the grading horizon, so
+    only the non-overlapping ones count as independent. An earlier version of
+    this docstring promised hundreds of independent facts from one
+    session; that was a theoretical ceiling, never measured. On
+    2026-09-28 ``/api/learning`` reported 39 observations in total, and no
+    category was at its floor of 30 independent observations
+    (``tbot.learning.learned_rate``; ``docs/audit/DESIGN-learning-speedup-
+    2026-09-27.md`` F4-F5 measured the busiest tag at a handful a day). Below
+    that floor a statistic is reported as insufficient, never as a finding.
     """
 
     priced_candidates: list[tuple[OrderIntent, RiskDecision]] = field(default_factory=list)

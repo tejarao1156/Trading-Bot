@@ -22,7 +22,7 @@ Legend — **DONE** shipped and verified live · **BUILDING** in progress ·
 | A1 | "confidence rate on each and every contract" | **DONE** | every row carries `break_even`, its own bar |
 | A2 | "on the top what confidence it has to reach to buy" | **DONE** | header reads `buys at 40%+`, note spells it out |
 | A3 | "current confidence that it WILL MAKE MONEY" | **BUILDING** | see A3 detail — the number does not exist yet in trustworthy form |
-| A4 | "it has to be learning, iteratively incremented" | **BUILDING** | `learned_rate.py` written; needs wiring |
+| A4 | "it has to be learning, iteratively incremented" | **BUILDING** | `learned_rate.py` written; needs wiring. Measured 2026-09-28 (`/api/learning`): 39 observations, all thresholds at their priors, nothing at the 30-per-category floor, so nothing has yet learned. No date is promised; the "one session" speed once claimed here was wrong (see A3/A4 detail) |
 | A5 | "scale when confidence above 80%" | **WON'T WORK** | highest ever recorded is **0.76** across 31 decisions; the rule cannot fire, and the score is 5x overconfident |
 
 ### A3/A4 detail — what is actually being built
@@ -32,11 +32,13 @@ They are not comparable and the page invites comparing them.
 
 Root cause found: **two graded records exist, only one gates anything.**
 
-    signal_reading    ~78 INDEPENDENT obs per tag per DAY -- gates nothing
-    path_performance  ~3 obs per day                      -- gates everything
+    signal_reading    independent obs a handful per day -- gates nothing
+                      ("~78 a day" was an unmeasured ceiling, never measured)
+    path_performance  ~3 obs per day                    -- gates everything
 
 `earned_confidence` reads only the slow one, which is why its 30-observation
-floor means ten trading days instead of one session.
+floor means ten trading days. The fast record does not remove that wait: measured,
+it is a handful of independent observations a day, not one session's worth.
 
 **Upstream:** `signal_reading` (writer shipped 2026-09-17, verified populating),
 `score_by_tag`'s independent count, `evidence._wilson_lower`.
@@ -148,7 +150,7 @@ through it.
 
 | # | item | status |
 |---|---|---|
-| F1 | signal grading, ~78 obs/day | **DONE** 2026-09-17 |
+| F1 | signal grading (writer only; the "~78 obs/day" once written here was an unmeasured ceiling, wrong) | **DONE** 2026-09-17 |
 | F2 | venue provenance through the loop | **DONE** — three separate defects, each fixed at the link being looked at while the chain stayed broken |
 | F3 | `path_performance` populating | **DONE** — `mean_reversion` 3/4, `opening_drive` 1/3, both correctly `insufficient` |
 | F4 | connect the fast record to the gate | **BUILDING** — A3/A4 |
