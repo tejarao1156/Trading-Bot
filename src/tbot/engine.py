@@ -83,6 +83,7 @@ __all__ = [
     "EXIT_BUDGET_FLOOR_S",
     "PROTECTIVE_LIMIT_SLIP_FRACTION",
     "PROTECTIVE_ORDERS_KEY",
+    "ROUTINE_CYCLE_NOTES",
     "VENUE_FILL_KEY_PREFIX",
     "CycleResult",
     "Engine",
@@ -291,6 +292,45 @@ def _as_booked(order: PlacedOrder, base: str, fills: list[Fill],
     return DiscoveredBooking(**values)
 
 
+ROUTINE_CYCLE_NOTES = (
+    "inside the session-end flatten window",
+    "signal desk: ",
+    "signal desk (paper-only",
+)
+"""Entries this engine puts on ``CycleResult.errors`` that are not failures.
+
+``tick`` has one list to record on, so declining to open inside the
+session-end flatten window (this module, below) lands beside a genuine
+exception -- and that is the exit rules working exactly as designed, on every
+cycle of the last twenty minutes of every session. ``summary()`` used to count
+all of ``errors`` for its ``errors N`` token, so that token lit on every open-
+market cycle: measured live, 60 of 60 recent cycles carried it, 16 of them
+with ``errors: []`` underneath. An operator greps the log, not the API, and a
+token that is never zero cannot be used as a signal.
+
+Must be kept identical to ``tbot.web.api.NORMAL_CYCLE_NOTES``, which classifies
+the same list for ``/api/cycles`` and cannot be imported here -- ``api.py``
+imports :class:`CycleResult` from this module, so the reverse import would be
+circular. Matched on the engine's own wording rather than on a code, because
+the engine has no code to give: if either sentence ever changes without the
+other, an entry goes back to being counted as an error, which is the safe
+direction for the two lists to drift apart in.
+
+The two ``"signal desk"`` patterns are the live signal desk's own
+(:mod:`tbot.compute.signal_desk`, appended by the injected ``propose``
+callable), and they are its two ROUTINE, every-cycle shapes of "here is what
+each signal read" rather than a fault. Both carry the trailing colon-and-space
+or the open paren deliberately, so neither matches the desk's own outright
+failure, worded differently on purpose -- ``"signal desk crashed: ..."`` --
+so that one specific case still counts: the desk no longer working at all is
+exactly the kind of thing this token should still light for.
+"""
+
+
+def _is_routine_cycle_note(entry: str) -> bool:
+    return any(pattern in entry for pattern in ROUTINE_CYCLE_NOTES)
+
+
 @dataclass(slots=True)
 class CycleResult:
     """What one tick did. Everything is recorded, including doing nothing."""
@@ -469,8 +509,9 @@ class CycleResult:
             bits.append("DRAWDOWN HALT")
         if self.consecutive_loss_halt:
             bits.append("LOSING STREAK HALT")
-        if self.errors:
-            bits.append(f"errors {len(self.errors)}")
+        real_errors = [e for e in self.errors if not _is_routine_cycle_note(e)]
+        if real_errors:
+            bits.append(f"errors {len(real_errors)}")
         if self.truncated:
             bits.append("TRUNCATED")
         return "  ".join(bits)
