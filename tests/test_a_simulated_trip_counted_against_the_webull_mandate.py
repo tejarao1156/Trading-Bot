@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import logging
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -116,10 +117,27 @@ def _webull_fill(occ=OCC, qty=1, price=1.0, venue="webull", at=None):
 
 
 # ----------------------------------------------------------------- T-M1
-def test_a_simulated_trip_counted_against_the_webull_mandate(ledger, tmp_path):  # noqa: F811
-    """cash, reserve and float equity equal a Webull-only replay of the same trips."""
+def test_a_simulated_trip_counted_against_the_webull_mandate(
+        ledger, tmp_path, caplog):  # noqa: F811
+    """cash, reserve and float equity equal a Webull-only replay of the same trips.
+
+    The money alone cannot pin the replay's own exclusion: the live book refuses
+    a simulated fill too (`SimulatedFillRefused`), so a replay that stopped
+    excluding would still end at the right cash -- and print an ERROR for each
+    simulated fill it then "skipped" on every boot for the life of the ledger.
+    So this also pins the replay's own record: the two fills were excluded on
+    purpose (counted, named), not refused (an ERROR).
+    """
     _live_shaped(ledger)
-    pf = rebuild_portfolio(ledger, 1000.0, fills=load_fills(ledger, strict=True))
+    with caplog.at_level(logging.INFO, logger="tbot.storage.trades"):
+        pf = rebuild_portfolio(ledger, 1000.0,
+                               fills=load_fills(ledger, strict=True))
+    assert pf.mandate_exclusion.fills == 2, "the replay did not count what it left out"
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], (
+        "the replay handed simulated fills to the book to refuse instead of "
+        "excluding them: an ERROR on every boot")
+    assert "2 simulated fill(s) recorded and not counted" in (
+        _mandate_lines(caplog)[0].getMessage())
 
     from tbot.storage.db import connect, migrate
     only = connect(tmp_path / "webull-only.sqlite3")
@@ -138,28 +156,72 @@ def test_a_simulated_trip_counted_against_the_webull_mandate(ledger, tmp_path): 
 
 
 # ----------------------------------------------------------------- T-M2
+def _writes_during(conn, work):
+    """Run ``work`` and return (its result, every non-read the database was asked).
+
+    An authorizer sees the statement before SQLite runs it, so an INSERT, UPDATE,
+    DELETE, DROP or ALTER is caught even if it changes no row or is rolled back.
+    """
+    reads = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
+             sqlite3.SQLITE_RECURSIVE}
+    seen: list[tuple] = []
+
+    def authorizer(action, arg1, arg2, _db, _trigger):
+        if action in reads:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_PRAGMA and arg1 == "table_info" and arg2 is not None:
+            return sqlite3.SQLITE_OK                    # `has_column`: a read
+        seen.append((action, arg1, arg2))
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(authorizer)
+    try:
+        result = work()
+    finally:
+        conn.set_authorizer(None)
+    return result, seen
+
+
 def test_a_simulated_fill_was_deleted_to_remove_it(ledger):  # noqa: F811
-    """Rows and bytes are identical before and after a replay and a live refusal."""
+    """Excluding a simulated fill is arithmetic. The ledger is never written to.
+
+    The operator asked for the -$65.08 to stop counting, and the cheap way to
+    make a number go away is `DELETE FROM fill`. Every path this group added --
+    the replay, the round-trip pairing, the desk guard -- is run against a
+    ledger holding two simulated fills, with the database asked to report any
+    statement that is not a read. Rows, row order and the connection's own
+    change counter must be identical afterwards.
+
+    (The live half -- a simulated fill reaching a real desk's book -- is pinned
+    by `test_a_webull_fill_that_lost_its_venue_label_was_quietly_excluded` and
+    `test_a_flat_book_forgot_it_was_a_real_desk`. `Portfolio` holds no database
+    handle, so a refusal there cannot touch the ledger and a test of it here
+    could only pass; the engine books BEFORE it records, engine.py `tick`, so a
+    refused fill is never written.)
+    """
+    from tbot.app import ledger_venues
+
     _live_shaped(ledger)
     before = _fill_rows(ledger)
+    changes_before = ledger.total_changes
     assert len(before) == 6
 
-    pf = rebuild_portfolio(ledger, 1000.0, fills=load_fills(ledger, strict=True))
-    assert pf.real_desk is True
-    # A "live cycle": a simulated order reaches the real desk's book and is
-    # refused. The book does not write the ledger, and nothing else may either.
-    order = PlacedOrder(
-        order_id="sim-x", idempotency_key="live-cycle", status=OrderStatus.FILLED,
-        intent=OrderIntent(legs=[Leg(quote=quote(), side=Side.BUY)], quantity=1,
-                           limit_price=1.0, submitted_at=TRADING_TS,
-                           profit_target=1000.0),
-        submitted_at=TRADING_TS,
-        fills=[_webull_fill(venue="simulator")], venue="simulator")
-    with pytest.raises(VenueMismatch):
-        pf.apply_order(order)
+    def every_path():
+        fills = load_fills(ledger, strict=True)
+        pf = rebuild_portfolio(ledger, 1000.0, fills=fills)
+        rebuild_portfolio(ledger, 1000.0)                      # reads for itself
+        trips, orphans = load_round_trips(ledger)
+        read_round_trips(ledger)
+        pnl_summary(trips, now=NOW)
+        return pf, ledger_venues(ledger, fills=fills), trips, orphans
 
+    (pf, venues, trips, _orphans), writes = _writes_during(ledger, every_path)
+
+    assert pf.real_desk is True and venues and len(trips) == 3, (
+        "the fixture no longer exercises the exclusion")
+    assert writes == [], f"a replay or a reader wrote to the ledger: {writes}"
+    assert ledger.total_changes == changes_before
     assert _fill_rows(ledger) == before, "a replay or a refusal touched the fill table"
-    assert ledger.execute("SELECT count(*) FROM fill").fetchone()[0] == 6
     assert ledger.execute(
         "SELECT count(*) FROM fill WHERE venue = 'simulator'").fetchone()[0] == 2
 
@@ -405,10 +467,33 @@ def test_the_lab_lost_its_own_simulated_fills(ledger):  # noqa: F811
     assert pf.apply_fill(_webull_fill(venue="simulator", qty=-1, price=2.0,
                                       at=_at(15, 15)), fill_key="b")
     assert pf.realised_pnl == pytest.approx(100.0)
-    # The two other places that build their own books never name the fact.
-    for name in ("research/lab.py", "research/intraday_exit_replay.py"):
-        assert "real_desk" not in (SRC / name).read_text(), (
-            f"{name} was given the real-desk fact and would stop booking")
+    # The two other places that build their own books are RUN, not grepped: a
+    # source-text search would pass if either were handed the fact under another
+    # name. Each must be a not-real desk and must go on booking a fill labelled
+    # with the simulator's own venue.
+    from tbot.broker.simulator import SimulatedBroker
+    from tbot.research import intraday_exit_replay as replay_mod
+    from tbot.research.lab import BookSpec, LabBook
+
+    simulator = SimulatedBroker().venue
+    lab_book = LabBook.build(BookSpec(
+        book_id="T_rule_m", name="rule m", dte_min=1, dte_max=45,
+        max_cost_per_contract=800.0, max_hold_hours=2.0, target_fraction=0.5,
+        hypothesis="a fixture, not a strategy", capital=1000.0))
+    replay_book = replay_mod._ReplayBook.opened(
+        replay_mod.ReplayConfig.from_live_config(
+            {"capital": 1000.0, "max_cost_per_contract": 250.0, "min_premium": 0.5,
+             "max_spread_fraction": 0.05, "min_open_interest": 200,
+             "max_concurrent_positions": 5, "max_dte": 45, "cycle_seconds": 60,
+             "profile": "test"}))
+    for name, portfolio in (("lab", lab_book.portfolio),
+                            ("intraday replay", replay_book.portfolio)):
+        assert portfolio.real_desk is False, f"the {name} book was made a real desk"
+        assert portfolio.apply_fill(
+            _webull_fill(occ=OCC_C, venue=simulator, price=1.0),
+            fill_key=f"{name}-probe") is True, (
+            f"the {name} book refused its own simulator's fill")
+        assert portfolio.cash == pytest.approx(1000.0 - 100.0 - FEES)
     # Hand-built trips default to "counts".
     trip = RoundTrip(occ_symbol=OCC, quantity=1, entry_price=1.0, exit_price=2.0,
                      entry_fees=0.0, exit_fees=0.0, opened_at=_at(15), closed_at=_at(16),
@@ -484,24 +569,63 @@ def test_the_real_desk_predicates_share_the_apps_semantics():
 
 
 # ----------------------------------------------------------------- T-M10
-def test_a_restart_rebuilt_a_different_mandate(ledger, tmp_path, monkeypatch):  # noqa: F811
-    """CM1: armed and unarmed restarts, and two connections, give one book."""
-    _live_shaped(ledger)
-    books = []
-    records = []
-    for armed in ("1", None, "1"):
-        if armed:
-            monkeypatch.setenv("TBOT_ALLOW_WEBULL", armed)
-        else:
-            monkeypatch.delenv("TBOT_ALLOW_WEBULL", raising=False)
-        pf = rebuild_portfolio(ledger, 1000.0)
-        books.append(_book(pf))
+def _booted_book(data_dir, monkeypatch, env_extra):
+    """The book ``app.build`` hands the engine, from the real boot path.
+
+    ``build`` is what reads the environment, opens the ledger, reads it strictly
+    and replays it, so a restart that rebuilt a different mandate can only be
+    caught by going through it. ``.env`` loading is neutralised (the repo's own
+    file is not this test's input) and the venue adapter is stubbed to "not
+    available", so nothing here can reach a network or a venue whatever the
+    variables say.
+    """
+    import tbot.app as app_module
+    monkeypatch.setattr(app_module, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(app_module, "_live_broker", lambda *a, **k: None)
+    for key in ("TBOT_ALLOW_WEBULL", "TBOT_DRY_RUN"):
+        monkeypatch.delenv(key, raising=False)
+    env = {"TBOT_DATA_DIR": str(data_dir), "TBOT_DRY_RUN": "true", **env_extra}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    booted = app_module.build(env)
+    try:
+        pf = booted.engine.portfolio
         ex = pf.mandate_exclusion
-        records.append((ex.real_desk, ex.fills, ex.round_trips, ex.net,
-                        ex.cross_venue_sells, ex.real_fills_without_counted_lot,
-                        ex.shift_cash, ex.shift_reserve, ex.shift_float_equity))
-    assert books[0] == books[1] == books[2]
-    assert records[0] == records[1] == records[2]
+        return (_book(pf),
+                (ex.real_desk, ex.fills, ex.round_trips, ex.net,
+                 ex.cross_venue_sells, ex.real_fills_without_counted_lot,
+                 ex.shift_cash, ex.shift_reserve, ex.shift_float_equity),
+                pf.real_desk)
+    finally:
+        booted.close()
+
+
+def test_a_restart_rebuilt_a_different_mandate(tmp_path, monkeypatch):
+    """CM1: armed and unarmed boots of one ledger give one book -- through ``build``.
+
+    On 21 Sep the environment is what failed: an unarmed restart over Webull
+    fills booted a different desk from the armed one. Rule M's fact ("this is a
+    real desk's ledger") is a property of the rows, so it must not depend on the
+    variables ``app.build`` reads. Run through ``build`` itself, with the
+    variables actually varying, so a change anywhere between the environment and
+    the book -- ``build``, ``rebuild_portfolio`` or the ``Portfolio`` -- is seen.
+    """
+    from tbot.storage.db import connect, migrate
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    conn = connect(data_dir / "tbot.sqlite3")
+    migrate(conn)
+    _live_shaped(conn)
+    conn.close()
+
+    boots = [_booted_book(data_dir, monkeypatch, extra)
+             for extra in ({}, {"TBOT_ALLOW_WEBULL": "1"}, {},
+                           {"TBOT_ALLOW_WEBULL": "1"})]
+    books = [b[0] for b in boots]
+    records = [b[1] for b in boots]
+    assert books[0] == books[1] == books[2] == books[3]
+    assert records[0] == records[1] == records[2] == records[3]
+    assert all(b[2] is True for b in boots), "a boot did not treat this as a real desk"
     cash, reserve, float_equity = books[0][:3]
     assert (cash, reserve, float_equity) == (
         pytest.approx(1119.80), pytest.approx(169.90), pytest.approx(949.90))
@@ -606,7 +730,7 @@ def test_the_first_webull_fill_quietly_orphaned_the_simulated_history(
 
 # ----------------------------------------------------------------- T-M13
 def test_excluding_the_simulated_trip_cleared_a_halt_nobody_acknowledged(
-        ledger, tmp_path, monkeypatch):  # noqa: F811
+        ledger, tmp_path):  # noqa: F811
     """CM10: Rule M never clears a latch, though it raises float equity above it."""
     from tbot.risk.drawdown import FILENAME as DD_FILE
     from tbot.risk.drawdown import DrawdownHalt, float_state
@@ -637,8 +761,6 @@ def test_excluding_the_simulated_trip_cleared_a_halt_nobody_acknowledged(
     assert float_state(whole, config).breached and losing_streak(whole, config).breached
 
     data_dir = tmp_path / "data"
-    monkeypatch.setattr("tbot.config.load_config",
-                        lambda *a, **k: {"data_dir": str(data_dir)})
     dd = DrawdownHalt(data_dir / DD_FILE)
     st = ConsecutiveLossHalt(data_dir / STREAK_FILE)
     now = dt.datetime(2026, 9, 17, 14, tzinfo=dt.UTC)
@@ -652,13 +774,32 @@ def test_excluding_the_simulated_trip_cleared_a_halt_nobody_acknowledged(
     assert not float_state(counted, config).breached
     assert not losing_streak(counted, config).breached
 
+    # The real consumer. `Engine._drawdown_gate` and `_consecutive_loss_gate`
+    # are what read the counted book every cycle, decide "breached or not" and
+    # either arm, expire an acknowledgement or leave the latch alone. Nothing in
+    # `rebuild_portfolio` can reach a latch file, so the question is whether the
+    # gate lifts a halt it armed because the book has since risen above the
+    # level. It must not: only the operator's clear command does.
+    from tbot.config import load_config
+    from tests.test_halts_book_exits import engine_for, snapshot_of
+    full = {**load_config(env={}), **config}
+    eng = engine_for(counted, snapshot_of(), now=now, config=full,
+                     drawdown_halt=DrawdownHalt(data_dir / DD_FILE),
+                     consecutive_loss_halt=ConsecutiveLossHalt(data_dir / STREAK_FILE))
+    drawdown_says = eng._drawdown_gate({})
+    streak_says = eng._consecutive_loss_gate()
+    assert drawdown_says and drawdown_says.startswith("DRAWDOWN HALT"), (
+        f"the engine lifted a drawdown halt nobody acknowledged: {drawdown_says!r}")
+    assert streak_says and streak_says.startswith("LOSING STREAK HALT"), (
+        f"the engine lifted a losing-streak halt nobody acknowledged: {streak_says!r}")
+
     after = {p.name: p.read_bytes() for p in data_dir.iterdir()}
-    assert after == before, "rebuilding the book touched a latch file"
-    dd2 = DrawdownHalt(data_dir / DD_FILE)
-    st2 = ConsecutiveLossHalt(data_dir / STREAK_FILE)
-    assert dd2.record().halted and st2.record().halted
-    assert dd2.expire_acknowledgement(float_state(counted, config)) is False
-    assert dd2.record().halted and st2.record().halted
+    assert after == before, "rebuilding the book or gating on it touched a latch file"
+    dd3 = DrawdownHalt(data_dir / DD_FILE)
+    st3 = ConsecutiveLossHalt(data_dir / STREAK_FILE)
+    assert dd3.record().halted and st3.record().halted
+    assert dd3.expire_acknowledgement(float_state(counted, config)) is False
+    assert dd3.record().halted and st3.record().halted
     assert {p.name: p.read_bytes() for p in data_dir.iterdir()} == before
 
 
@@ -721,3 +862,50 @@ def test_the_simulated_venue_list_was_spelled_out_twice_again():
                 offenders.add(str(path.relative_to(SRC)))
     assert offenders == {"broker/base.py"}, (
         f"exactly one place may spell the list out, found: {sorted(offenders)}")
+
+
+# ----------------------------------------------------------------- T-M16
+def test_a_simulated_sell_was_blamed_for_a_real_fill_with_no_lot(
+        ledger, caplog):  # noqa: F811
+    """Only an excluded BUY can be why a counted sell found no lot.
+
+    The boot line says "N counted fill(s) with no counted lot" so an operator
+    told to reconcile by hand knows a simulated buy took the lot away. That
+    claim needs an excluded buy. A simulated SELL on the contract opens no lot
+    and removes none, so a real sell that finds nothing to close on the same
+    contract has some other cause (an unreconciled position, a lost row), and
+    blaming the exclusion would send the operator looking in the wrong place.
+    """
+    _webull_trip(ledger, day=15, entry=1.00, exit_=2.00, occ=OCC, key="w1")
+    _fill(ledger, occ=OCC_A, key="sim-orphan-out", qty=-1, price=1.0,
+          at=_at(16, 13), venue="simulator")           # a simulated SELL only
+    _fill(ledger, occ=OCC_A, key="real-orphan-out", qty=-1, price=1.5,
+          at=_at(16, 15), venue="webull")               # a real sell, no lot
+
+    with caplog.at_level(logging.INFO, logger="tbot.storage.trades"):
+        pf = rebuild_portfolio(ledger, 1000.0,
+                               fills=load_fills(ledger, strict=True))
+    assert pf.mandate_exclusion.fills == 1
+    assert pf.mandate_exclusion.real_fills_without_counted_lot == 0, (
+        "a simulated sell was named as the reason a real sell had no lot")
+    assert "0 counted fill(s) with no counted lot" in (
+        _mandate_lines(caplog)[0].getMessage())
+
+
+# ----------------------------------------------------------------- T-M17
+@pytest.mark.parametrize(("amount", "text"), [
+    (65.08, "+$65.08"),
+    (-65.08, "-$65.08"),
+    (65.079, "+$65.08"),      # rounded to the cent, not truncated
+    (-65.076, "-$65.08"),
+    (0.0, "+$0.00"),
+    (-0.0, "+$0.00"),
+    (0.004, "+$0.00"),
+    (-0.004, "+$0.00"),       # float noise around zero is zero, never "-$0.00"
+    (-1e-12, "+$0.00"),
+    (1234.5, "+$1234.50"),
+])
+def test_a_dollar_amount_near_zero_was_printed_with_a_minus_sign(amount, text):
+    """The mandate line picks INFO or WARNING on the exact zero this prints."""
+    from tbot.risk.portfolio import signed_usd
+    assert signed_usd(amount) == text
