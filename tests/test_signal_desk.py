@@ -338,8 +338,12 @@ def test_calibration_grades_a_signal_and_its_mirror_as_separate_paths():
     assert "momentum_inverted" in cal.path_performance
     assert cal.path_performance["momentum"] is not cal.path_performance[
         "momentum_inverted"]
-    assert cal.path_performance["momentum"]["n"] == 5
-    assert cal.path_performance["momentum_inverted"]["n"] == 5
+    # `lots`, not `n`: all five share one resolved_at/holding_s here, so
+    # they are one overlapping window under `_independent`. This test is
+    # about the two paths getting separate dict entries, not about
+    # independence.
+    assert cal.path_performance["momentum"]["lots"] == 5
+    assert cal.path_performance["momentum_inverted"]["lots"] == 5
 
 
 # --------------------------------------------------------------------- wiring

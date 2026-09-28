@@ -568,8 +568,14 @@ def test_each_evidence_path_is_graded_on_its_own_record():
     now = dt.datetime(2026, 9, 8, 16, 0, tzinfo=dt.UTC)
 
     def refl(i, path, won):
+        # Two hours apart against a one-hour hold, so 32 lots on one path are
+        # 32 INDEPENDENT windows rather than one overlapping block. Identical
+        # timestamps would collapse to n=1 under `_independent` and the path
+        # would never leave `insufficient` -- which is not what this test is
+        # about.
         return Reflection(
-            decision_id=f"{path}-{i}", resolved_at=now, direction="up",
+            decision_id=f"{path}-{i}",
+            resolved_at=now + dt.timedelta(hours=2 * i), direction="up",
             event_class="STRUCTURAL", sources=("cboe",),
             outcome=Outcome(
                 realised_pnl=40.0 if won else -40.0, friction=8.0, fees=0.5,
@@ -613,7 +619,12 @@ def test_a_path_below_the_sample_floor_reports_insufficient_not_a_rate():
 
     now = dt.datetime(2026, 9, 8, 16, 0, tzinfo=dt.UTC)
     rows = [
-        Reflection(decision_id=f"c{i}", resolved_at=now, direction="up",
+        # Spaced beyond the one-hour hold so these are 11 INDEPENDENT trades,
+        # not one overlapping block that `_independent` would collapse to
+        # n=1 -- this test is about the floor applied to a genuine sample of
+        # eleven, not about the independence sweep itself.
+        Reflection(decision_id=f"c{i}", resolved_at=now + dt.timedelta(hours=2 * i),
+                   direction="up",
                    event_class="STRUCTURAL", sources=("cboe",),
                    outcome=Outcome(realised_pnl=50.0, friction=8.0, fees=0.5,
                                    holding_s=3600.0, benchmark_move=0.01),
@@ -638,7 +649,11 @@ def test_an_unmeasured_cost_makes_the_net_unknown_rather_than_zero():
 
     now = dt.datetime(2026, 9, 8, 16, 0, tzinfo=dt.UTC)
     rows = [
-        Reflection(decision_id=f"n{i}", resolved_at=now, direction="up",
+        # Spaced beyond the one-hour hold, so these 31 lots are 31
+        # INDEPENDENT windows and the path genuinely clears `MIN_PATH_SAMPLE`
+        # rather than being collapsed to n=1 by `_independent`.
+        Reflection(decision_id=f"n{i}",
+                   resolved_at=now + dt.timedelta(hours=2 * i), direction="up",
                    event_class="STRUCTURAL", sources=("cboe",),
                    outcome=Outcome(realised_pnl=50.0,
                                    friction=None if i == 0 else 8.0,

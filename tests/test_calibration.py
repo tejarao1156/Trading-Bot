@@ -216,7 +216,12 @@ def test_the_per_path_record_is_not_thrown_away_by_the_save(tmp_path):
         for i in range(31)
     ]
     cal = run(rows)
-    assert cal.path_performance["chart"]["n"] == 31
+    # All 31 lots share one resolved_at/holding_s, so they are one
+    # overlapping window, not 31 independent ones -- `lots` is the raw tiered
+    # count this test is actually about; `n` (independent windows) is a
+    # different question, covered by
+    # `tests/test_a_paths_n_counts_independent_windows_not_lots.py`.
+    assert cal.path_performance["chart"]["lots"] == 31
 
     path = tmp_path / "calibration.json"
     cal.save(path)

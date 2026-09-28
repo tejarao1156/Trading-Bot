@@ -45,10 +45,10 @@ POOL = 240.75
 
 
 def _lot(px, *, realised=POOL, fees=0.2494, path="mean_reversion",
-         venue="webull"):
+         venue="webull", resolved_at=NOW):
     did = f"entry|2026-09-18|{OCC}:buy:1|1|{px:.2f}#0"
     return Reflection(
-        decision_id=did, resolved_at=NOW, direction="up",
+        decision_id=did, resolved_at=resolved_at, direction="up",
         event_class="STRUCTURAL", sources=("chart",), venue=venue,
         outcome=Outcome(realised_pnl=realised, friction=6.0, fees=fees,
                         holding_s=3600.0, benchmark_move=0.01),
@@ -138,7 +138,13 @@ def test_an_unmeasured_cost_still_makes_the_net_unknown_with_a_ledger():
 
 def test_a_positive_verdict_is_never_reached_on_an_unknown_net():
     """`positive` unlocks a path's confidence, and it needs a measured net."""
-    rows = [_lot(1.0 + i / 100, realised=40.0) for i in range(31)]
+    # Spaced two hours apart against a one-hour hold, so these 31 lots are 31
+    # INDEPENDENT windows rather than one overlapping block -- otherwise the
+    # sweep in `_independent` collapses them to n=1 and the path never leaves
+    # `insufficient`, which would test nothing about the verdict branch.
+    rows = [_lot(1.0 + i / 100, realised=40.0,
+                 resolved_at=NOW + dt.timedelta(hours=2 * i))
+            for i in range(31)]
     for i, r in enumerate(rows):
         object.__setattr__(r, "decision_id", f"win-{i}")
         object.__setattr__(r.outcome, "benchmark_move", 0.01)
@@ -162,7 +168,10 @@ def test_the_simulator_tier_is_still_set_aside_when_the_ledger_is_supplied():
     ledger = {r.decision_id: 10.0 for r in rows}
     cal = _call(rows, ledger)
     path = cal.path_performance["mean_reversion"]
-    assert path["n"] == 3, "a simulated venue entered the graded sample"
+    # `lots`, not `n`: this is about TIERING (the simulated lot excluded from
+    # the graded bucket), not independence -- all three graded lots share one
+    # resolved_at/holding_s, so `n` (independent windows) is 1 regardless.
+    assert path["lots"] == 3, "a simulated venue entered the graded sample"
     assert path["set_aside"] == 1
     assert path["set_aside_simulated"] == 1, (
         "a correctly excluded simulated trip was filed under a reason an "

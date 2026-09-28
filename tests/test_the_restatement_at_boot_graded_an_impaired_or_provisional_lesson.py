@@ -70,10 +70,28 @@ def _decision_ids(conn) -> list[str]:
     return dids
 
 
-def _row(did, *, impaired, provisional):
-    """One resolved lesson exactly as `LearningLoop.save` writes it."""
+def _row(did, slot, *, impaired, provisional):
+    """One resolved lesson exactly as `LearningLoop.save` writes it.
+
+    ``slot`` gives each lot its own ``[resolved_at - holding_s, resolved_at)``
+    window, back to back with the others (``holding_s`` is 3600 for every
+    lot, so slot ``i`` resolves exactly ``holding_s`` after slot ``i - 1``).
+    Before this, all four lots shared the identical window -- the same
+    shortcut nine other fixtures made before `_independent`
+    (`tests/test_a_paths_n_counts_independent_windows_not_lots.py`) existed,
+    and that W3-11 fix restaged for exactly this reason: `grade_paths` now
+    collapses concurrent lots to one observation, so four DIFFERENT
+    decisions sharing one stored window were graded as one lot, not four,
+    and this test's own `n == 2` / `n == 4` assertions -- about the
+    impaired/provisional filter, never about independence -- failed for a
+    reason unrelated to what they test. Spacing the windows is the same fix
+    applied there: it changes nothing the ledger, the fills or the
+    impaired/provisional flags say, only makes the four lots the genuinely
+    separate observations they always were meant to be.
+    """
     return {"decision_id": did,
-            "resolved_at": (BASE + dt.timedelta(hours=2)).isoformat(),
+            "resolved_at": (BASE + dt.timedelta(hours=2, seconds=3600 * slot)
+                            ).isoformat(),
             "direction": "up", "event_class": "STRUCTURAL",
             "sources": ["chart"], "lesson": "", "impaired": impaired,
             "provisional": provisional, "carried_by": PATH,
@@ -86,8 +104,9 @@ def _row(did, *, impaired, provisional):
 def _store(tmp_path, dids):
     """A `lessons.json` with a stored path row for the boot to restate."""
     path = tmp_path / "lessons.json"
-    rows = [_row(d, impaired=imp, provisional=prov)
-            for d, (_e, _x, imp, prov) in zip(dids, LOTS, strict=True)]
+    rows = [_row(d, i, impaired=imp, provisional=prov)
+            for i, (d, (_e, _x, imp, prov))
+            in enumerate(zip(dids, LOTS, strict=True))]
     path.write_text(json.dumps({
         "resolved": rows, "observations": [], "pending": [],
         "entry": {}, "attributed": {},
