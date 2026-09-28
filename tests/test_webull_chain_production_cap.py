@@ -614,3 +614,238 @@ def test_the_default_ledger_lived_under_the_bots_own_data_dir(tmp_path: Path, mo
     assert _max_in_any_window(
         readers[0].snapshot_at + readers[1].snapshot_at
     ) <= SNAPSHOT_REQUESTS_PER_60S
+
+
+# ================================================== round 2: the ledger's failure modes
+# The shared request ledger was added so a second process on the key sees what
+# the first one spent. Its degraded modes were not proved, and one of them
+# removed the cap altogether. Everything below is about the one hard
+# requirement: THIS process never exceeds its own cap, whatever any file does.
+import errno  # noqa: E402
+import fcntl  # noqa: E402
+import inspect  # noqa: E402
+import os  # noqa: E402
+import re  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from tbot.data import webull_chain, webull_quotes  # noqa: E402
+from tbot.data.webull_chain import _RollingRequestLimiter  # noqa: E402
+
+
+def _burst(limiter: _RollingRequestLimiter, at: dt.datetime) -> list[dt.datetime]:
+    """Send as the builder does: ask ``remaining`` before each request, record
+    each one; stops when the limiter says the window is spent."""
+    sent = []
+    while limiter.remaining(at) > 0 and len(sent) < 1000:
+        limiter.record(at)
+        sent.append(at)
+    return sent
+
+
+def _widest_window(times: list[dt.datetime], window_s: float = 60.0) -> int:
+    return _max_in_any_window([t.timestamp() for t in times], window_s)
+
+
+def _refuse_every_write(monkeypatch) -> None:
+    """A full disk: the ledger can be read, and nothing can be written to it."""
+    def _no_space(*_a, **_k):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(webull_chain.tempfile, "mkstemp", _no_space)
+
+
+def test_a_ledger_that_could_be_read_but_not_written_lifted_the_cap(
+    tmp_path: Path, monkeypatch,
+):
+    """Round-2 blocker B1. ``_absorb_ledger`` REPLACED the in-memory list with
+    the file's contents on every ``remaining``. When the file could be read but
+    not written (a full disk, a read-only directory) a send was kept only in
+    memory, the next ``remaining`` re-read the old file over it and forgot it,
+    and once the file's own entries aged out the count was 0 on every call:
+    600 requests in 22 s against a cap of 48. A send this process made is
+    counted until it leaves the 60 s window, whatever happens to any file."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    limiter = _RollingRequestLimiter(48, path)
+    limiter.record(NOW - dt.timedelta(seconds=300))  # the file now exists and reads fine
+    assert path.exists()
+    _refuse_every_write(monkeypatch)
+
+    sent = []
+    for burst_at in range(3):
+        sent += _burst(limiter, NOW + dt.timedelta(seconds=10 * burst_at))
+
+    assert _widest_window(sent) <= 48, (
+        f"{_widest_window(sent)} requests inside one 60 s window with a cap "
+        f"of 48 (vendor limit {PRODUCTION_LIMIT}): a ledger that could be "
+        "read but not written lifted the cap")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_a_read_only_ledger_directory_lifted_the_cap(tmp_path: Path):
+    """The same blocker reached the other way: the directory really is
+    read-only (mode r-x) while the file inside it still reads."""
+    rate = tmp_path / "rate"
+    rate.mkdir()
+    path = rate / "option_snapshot.json"
+    limiter = _RollingRequestLimiter(48, path)
+    limiter.record(NOW - dt.timedelta(seconds=300))
+    rate.chmod(0o500)
+    try:
+        sent = []
+        for burst_at in range(3):
+            sent += _burst(limiter, NOW + dt.timedelta(seconds=10 * burst_at))
+    finally:
+        rate.chmod(0o700)
+
+    assert _widest_window(sent) <= 48
+
+
+def test_another_process_with_an_older_clock_erased_this_ones_sends(tmp_path: Path):
+    """Round-2 blocker B1b. Process A sends 48 at T. Process B (a replay, a
+    fake clock, a measurement script pointed at the default directory) records
+    one request stamped T - 1 h. B pruned the file by ITS 'now' and the file
+    then replaced A's memory: A found its window empty and sent 48 more (96
+    inside a minute). Neither A's own memory nor the file a third process
+    reads may lose A's sends."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    a = _RollingRequestLimiter(48, path)
+    b = _RollingRequestLimiter(48, path)
+    third = _RollingRequestLimiter(48, path)
+
+    sent_by_a = _burst(a, NOW)
+    assert len(sent_by_a) == 48
+    b.record(NOW - dt.timedelta(hours=1))
+
+    later = NOW + dt.timedelta(seconds=1)
+    assert a.remaining(later) == 0, "A forgot its own sends after B wrote"
+    assert third.remaining(later) == 0, (
+        "B's older clock pruned A's sends out of the file for everyone else")
+    assert _burst(a, later) == []
+
+
+def test_a_process_counted_its_own_sends_twice_and_stopped_early(tmp_path: Path):
+    """The cost of the fix, bounded: the file holds this process's own sends
+    too, and counting them from both places would halve the cap (24 sends,
+    then 'spent'). Own sends are recognised by their writer and counted once;
+    another writer's identical timestamp is still counted."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    solo = _RollingRequestLimiter(48, path)
+    assert len(_burst(solo, NOW)) == 48
+
+    a = _RollingRequestLimiter(48, path)
+    assert a.remaining(NOW) == 0  # solo's 48, in the file, are another writer's
+
+    one = _RollingRequestLimiter(48, tmp_path / "rate" / "two.json")
+    two = _RollingRequestLimiter(48, tmp_path / "rate" / "two.json")
+    one.record(NOW)
+    two.record(NOW)  # the very same instant, a different writer
+    assert one.remaining(NOW) == 46
+    assert two.remaining(NOW) == 46
+
+
+def test_a_held_rate_lock_stopped_the_trading_cycle(tmp_path: Path):
+    """Round-2 N1. ``fcntl.flock(LOCK_EX)`` blocks without limit; a process
+    that stops while holding the ledger lock (bot_guard SIGSTOPs test
+    processes) would freeze the trading cycle on its next request. A limit is
+    honoured by not asking, never by waiting (CLAUDE.md, the Crawl-delay
+    incident): with the lock held elsewhere a send is still counted, from this
+    process's own memory, and the call returns at once."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    path.parent.mkdir()
+    holder = open(path.with_suffix(".lock"), "a")  # noqa: SIM115 - held on purpose
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    limiter = _RollingRequestLimiter(48, path)
+    outcome: dict = {}
+
+    def cycle():
+        started = time.monotonic()
+        sent = _burst(limiter, NOW)
+        outcome["took"] = time.monotonic() - started
+        outcome["sent"] = len(sent)
+
+    worker = threading.Thread(target=cycle, daemon=True)
+    try:
+        worker.start()
+        worker.join(timeout=10.0)
+        assert not worker.is_alive(), (
+            "the trading cycle was blocked on a lock another process held")
+        assert outcome["took"] < 2.0
+        assert outcome["sent"] == 48, "a held lock lifted or lowered the cap"
+        assert limiter.remaining(NOW) == 0
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        holder.close()
+        worker.join(timeout=10.0)
+
+
+def test_a_write_skipped_under_a_held_lock_was_never_shared_afterwards(tmp_path: Path):
+    """A send whose write was skipped (lock held) must reach the file once the
+    lock is free: the next write carries every live own send, so a second
+    process sees them after that."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    path.parent.mkdir()
+    holder = open(path.with_suffix(".lock"), "a")  # noqa: SIM115
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    limiter = _RollingRequestLimiter(48, path)
+
+    def five_sends():
+        for _ in range(5):
+            limiter.record(NOW)
+
+    worker = threading.Thread(target=five_sends, daemon=True)
+    try:
+        worker.start()
+        worker.join(timeout=10.0)
+        assert not worker.is_alive(), "record() waited on a lock held elsewhere"
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        holder.close()
+        worker.join(timeout=10.0)
+    limiter.record(NOW)
+
+    other = _RollingRequestLimiter(48, path)
+    assert other.remaining(NOW) == 48 - 6
+
+
+def test_the_suite_wrote_rate_stamps_into_the_live_directory():
+    """Round-2 N3. ``~/.trading-bot/webull-rate/`` on the machine the live
+    paper bot runs on held fake-clock stamps from test runs. The suite's
+    isolation fixture (conftest) must point every test at a scratch directory;
+    remove it and this fails."""
+    live = (Path.home() / ".trading-bot" / "webull-rate").resolve()
+    env = os.environ.get(webull_chain.RATE_LEDGER_ENV)
+    assert env, "no test isolation for the request ledger: TBOT_CHAIN_RATE_DIR is unset"
+    chosen = Path(env).resolve()
+    assert chosen != live and live not in chosen.parents
+    assert (Path.home() / ".trading-bot").resolve() not in chosen.parents
+    default = webull_chain._default_rate_ledger_dir()
+    assert default is not None and default.resolve() == chosen
+
+
+def test_the_snapshot_cap_docstring_stated_a_cooldown_the_code_never_had():
+    """Round-2 N2. The constant's docstring promised 'a 429 costs a 120 s
+    cooldown (design D4)'; D4 was never implemented, and the reader's breaker
+    opens for ``BREAKER_COOLDOWN_S`` (900 s)."""
+    source = inspect.getsource(webull_chain)
+    start = source.index("SNAPSHOT_REQUESTS_PER_60S = ")
+    doc = source[start:source.index("LISTING_REQUESTS_PER_60S = ")]
+    assert "120 s cooldown" not in doc
+    assert re.search(rf"\b{int(webull_quotes.BREAKER_COOLDOWN_S)} s\b", doc), (
+        "the docstring does not state the reader's real breaker cooldown")
+
+
+def test_a_ledger_emptied_under_a_reader_made_it_forget_what_it_had_seen(tmp_path: Path):
+    """The file is other processes' to rewrite (a cleanup, a corrupt-file
+    reset, a writer whose clock disagrees). What this process has already seen
+    another writer send stays counted until it ages out; the vendor has not
+    forgotten it because a file did."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    other = _RollingRequestLimiter(48, path)
+    _burst(other, NOW)
+    me = _RollingRequestLimiter(48, path)
+    assert me.remaining(NOW) == 0
+
+    path.write_text("[]")
+
+    assert me.remaining(NOW + dt.timedelta(seconds=5)) == 0
+    assert me.remaining(NOW + dt.timedelta(seconds=61)) == 48

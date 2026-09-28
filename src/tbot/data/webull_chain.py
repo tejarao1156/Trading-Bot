@@ -102,6 +102,7 @@ import os
 import statistics
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -210,10 +211,12 @@ limit page; 30 in sandbox), and 48 is 80% of it -- the same margin the
 sandbox-sized 24-of-30 kept. The margin is not a budget for other callers
 (nothing else uses the data key in session); it is what covers the vendor
 not saying whether its window is rolling or fixed, and any request that lands
-later than the instant it was counted at. A 429 costs a 120 s cooldown
-(design D4), so this cap is meant to stay under the limit, not merely to
-survive tripping it; a 429 still opens the reader's own breaker as a second
-line of defence.
+later than the instant it was counted at. A 429 opens the reader's breaker
+for 900 s (the credentialed reader's ``BREAKER_COOLDOWN_S``): a quarter hour with no
+option book and every held position unpriced. (Design D4 recommended 120 s;
+that was never implemented.) So this cap is meant to stay under the limit, not
+merely to survive tripping it; the breaker is a second line of defence, not a
+plan.
 
 Measured on 2026-09-28 at the previous figure of 24: every in-session cycle
 logged "rolling 60s rate limit spent; 2-3 of 6 batches left unasked".
@@ -393,68 +396,110 @@ class _RollingRequestLimiter:
     boots with its own), and every ``remaining`` re-reads it: a second process
     sees what the first one spent.
 
-    Degraded mode, stated: a ledger that cannot be read, parsed or written
-    leaves this limiter counting its own sends in memory exactly as it did
-    before the ledger existed -- one process stays under its cap, and only the
-    cross-process guarantee is lost, with one warning logged. It never raises
-    (a cycle never raises, and construction is on the boot path). An entry
-    stamped later than the largest skew one wall clock can produce is ignored
-    rather than counted, so a clock stepped backwards cannot hold the window
-    shut. What this does NOT cover: a process running code from before the
-    ledger existed writes nothing to it, so the one restart that deploys this
-    change cannot see the outgoing process's sends. And the check-then-record
-    pair is not one atomic step across processes, so two processes deciding in
-    the same few milliseconds can each pass by one request; the 12 requests of
-    margin under the vendor's 60 are what cover that.
+    **The one hard requirement: this process never exceeds its own cap, in
+    any state of any file.** Two collections are kept and never confused.
+    ``_own`` is every send THIS process made; nothing a file holds can remove
+    an entry from it, only the entry's own age. ``_foreign`` is the sends of
+    other writers that the ledger showed us; the ledger tags each entry with
+    its writer, so our own sends read back from the file are skipped rather
+    than counted twice, and a foreign entry, once seen, stays counted until it
+    ages out whatever the file later says (another writer's clock may have
+    pruned it from the file; the vendor has not forgotten it). The file is
+    pruned only of entries older than the window, never of entries that merely
+    look like the future to the writer. The count is ``own + foreign``. The
+    failure this replaced: the file REPLACED memory on every read, so a ledger
+    that could be read but not written (a full disk, a read-only directory)
+    made every send forgettable, and a second writer with an older clock
+    pruned the first one's sends out of the file; either lifted the cap to 600
+    requests in 22 s. If the two ever disagree the cost is counting a send
+    twice, never forgetting one.
+
+    **It never waits.** The write takes the ledger's lock with ``LOCK_NB``; if
+    another process holds it (a test process that bot_guard has stopped can
+    hold it indefinitely) the write is skipped and the send stays counted from
+    memory, and the next write carries every live own send, so the file
+    catches up. Reads take no lock: the file is replaced atomically, never
+    edited in place.
+
+    Degraded mode, stated: a ledger that cannot be read, parsed, locked or
+    written leaves this limiter counting its own sends in memory exactly as it
+    did before the ledger existed -- one process stays under its cap, and only
+    the cross-process guarantee is lost, with one warning logged. It never
+    raises (a cycle never raises, and construction is on the boot path). An
+    entry stamped later than the largest skew one wall clock can produce is
+    ignored rather than counted, so a clock stepped backwards cannot hold the
+    window shut. What this does NOT cover: a process running code from before
+    the ledger existed writes nothing to it, so the one restart that deploys
+    this change cannot see the outgoing process's sends. And the
+    check-then-record pair is not one atomic step across processes, so two
+    processes deciding in the same few milliseconds can each pass by one
+    request; the 12 requests of margin under the vendor's 60 are what cover
+    that.
     """
 
-    __slots__ = ("_limit", "_path", "_sent", "_warned")
+    __slots__ = ("_foreign", "_limit", "_own", "_path", "_warned", "_writer")
 
     def __init__(self, limit: int, ledger_path: Path | None = None) -> None:
         self._limit = int(limit)
         self._path = ledger_path
-        self._sent: list[dt.datetime] = []
+        self._own: list[dt.datetime] = []
+        # (unix stamp, writer id) -> how many such sends other writers made.
+        # A count, not a set: one writer can send twice in the same instant,
+        # and a re-read of the same file must not count an entry twice.
+        self._foreign: dict[tuple[float, str], int] = {}
+        self._writer = uuid.uuid4().hex
         self._warned = False
 
     def remaining(self, now: dt.datetime) -> int:
         self._absorb_ledger()
-        return max(0, self._limit - len(self._live(now)))
+        used = len(self._live_own(now)) + len(self._live_foreign(now))
+        return max(0, self._limit - used)
 
     def record(self, now: dt.datetime) -> None:
+        # Counted first, in memory, before any file is touched: nothing below
+        # may fail in a way that forgets this send.
+        self._own.append(now)
+        self._own = self._live_own(now)
         if self._path is None:
-            self._sent.append(now)
-            self._sent = self._live(now)
             return
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            lock_path = self._path.with_suffix(".lock")
-            with open(lock_path, "a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with open(self._path.with_suffix(".lock"), "a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    log.debug("webull_chain: rate ledger lock busy; "
+                              "counted from memory, write deferred")
+                    return
                 try:
                     self._absorb_ledger()
-                    self._sent.append(now)
-                    self._sent = self._live(now)
-                    self._write_ledger()
+                    self._write_ledger(now)
                 finally:
                     fcntl.flock(lock, fcntl.LOCK_UN)
         except Exception as exc:  # a cycle never raises
             self._warn(f"could not write {self._path} ({type(exc).__name__})")
-            if now not in self._sent:
-                self._sent.append(now)
-            self._sent = self._live(now)
 
-    def _live(self, now: dt.datetime) -> list[dt.datetime]:
-        window_start = now - dt.timedelta(seconds=60.0)
-        latest = now + dt.timedelta(seconds=_LEDGER_MAX_FUTURE_S)
-        return [t for t in self._sent if window_start < t <= latest]
+    @staticmethod
+    def _window(now: dt.datetime) -> tuple[float, float]:
+        """(oldest stamp still inside the window, latest stamp believable)."""
+        t = now.timestamp()
+        return (t - 60.0, t + _LEDGER_MAX_FUTURE_S)
+
+    def _live_own(self, now: dt.datetime) -> list[dt.datetime]:
+        start, latest = self._window(now)
+        return [t for t in self._own if start < t.timestamp() <= latest]
+
+    def _live_foreign(self, now: dt.datetime) -> list[tuple[float, str]]:
+        start, latest = self._window(now)
+        return [key for key, n in self._foreign.items()
+                if start < key[0] <= latest for _ in range(n)]
 
     def _absorb_ledger(self) -> None:
-        """Adopt the ledger as the record of what was sent, if it can be read.
+        """Add what other writers sent to ``_foreign``; never touch ``_own``.
 
-        The file holds every process's sends (each rewrites the whole list
-        under the lock), so it REPLACES the in-memory list rather than being
-        merged into it -- merging would count this process's own sends twice.
-        A missing file is a process nobody has sent from yet, not an error."""
+        MERGES, never replaces. A missing file is a process nobody has sent
+        from yet, not an error. An entry that is not a stamp is skipped, not
+        the whole file."""
         if self._path is None:
             return
         try:
@@ -465,15 +510,41 @@ class _RollingRequestLimiter:
             self._warn(f"could not read {self._path} ({type(exc).__name__})")
             return
         try:
-            stamps = json.loads(raw)
-            self._sent = [dt.datetime.fromtimestamp(float(t), dt.UTC)
-                          for t in stamps]
-        except (ValueError, TypeError, OverflowError, OSError):
+            entries = json.loads(raw)
+            if not isinstance(entries, list):
+                raise TypeError("not a list")
+        except (ValueError, TypeError):
             self._warn(f"{self._path} is not a list of timestamps")
+            return
+        seen: dict[tuple[float, str], int] = {}
+        for item in entries:
+            try:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    stamp, writer = float(item[0]), str(item[1])
+                else:
+                    stamp, writer = float(item), ""  # a bare stamp: older format
+                dt.datetime.fromtimestamp(stamp, dt.UTC)  # rejects nan/inf/huge
+            except (ValueError, TypeError, OverflowError, OSError):
+                continue
+            if writer != self._writer:
+                seen[(stamp, writer)] = seen.get((stamp, writer), 0) + 1
+        for key, n in seen.items():
+            self._foreign[key] = max(self._foreign.get(key, 0), n)
 
-    def _write_ledger(self) -> None:
+    def _write_ledger(self, now: dt.datetime) -> None:
+        """Rewrite the file as every live foreign entry plus every live own
+        send. Pruned only of what is older than the window BY THIS CLOCK; an
+        entry that looks like the future to this clock is kept, because it may
+        be the present to the clock that wrote it."""
         assert self._path is not None
-        payload = json.dumps([t.timestamp() for t in self._sent])
+        start = now.timestamp() - 60.0
+        keep_until = now.timestamp() + 86400.0  # a day ahead: beyond it is junk
+        entries = [[stamp, writer] for (stamp, writer), n in self._foreign.items()
+                   if start < stamp <= keep_until for _ in range(n)]
+        entries += [[t.timestamp(), self._writer] for t in self._own
+                    if t.timestamp() > start]
+        entries = sorted(entries)[-10 * max(1, self._limit):]
+        payload = json.dumps(entries)
         fd, tmp = tempfile.mkstemp(dir=str(self._path.parent),
                                    prefix=".webull_rate_", suffix=".tmp")
         try:
