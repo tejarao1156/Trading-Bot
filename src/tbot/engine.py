@@ -84,6 +84,7 @@ __all__ = [
     "PROTECTIVE_LIMIT_SLIP_FRACTION",
     "PROTECTIVE_ORDERS_KEY",
     "ROUTINE_CYCLE_NOTES",
+    "STALE_HELD_QUOTE_FINDING_S",
     "VENUE_FILL_KEY_PREFIX",
     "CycleResult",
     "Engine",
@@ -200,6 +201,38 @@ theta at $2.40 a contract at 915s against a $15-46 round trip. It is used for a
 *spread* and a bid ceiling, never for a theta and never to decide whether a
 position is priceable: a remembered quote can make a position sellable, and it
 can neither relax a guard nor lift a freeze.
+"""
+
+STALE_HELD_QUOTE_FINDING_S = 300.0
+"""How old an exit's own quote may get before it is a per-cycle finding.
+
+DESIGN-webull-only-2026-09-27.md section 4.5 (gap F18) and section 4.6, closing
+OPEN finding ``engine-3#6``: once Webull is the only chain source, a no-book
+outage freezes the app's own cross-snapshot history (``_safe_held_quotes``,
+wired to ``app.get_held_quotes``) exactly where it stood, and that layer's own
+docstring gives no age bound at all -- it will go on handing back the same
+frozen print for as long as no fresher snapshot ever re-quotes the contract.
+This engine's own memory (:data:`REMEMBERED_QUOTE_MAX_AGE_S`) does expire, at
+900s, but the history layer is consulted *first* (``_held_quote_map``), so a
+long outage is priced off the frozen history the whole time, never off the
+900s memory.
+
+**This is visibility, not a ceiling** (design decision D1). Freshness may only
+ever *add* an exit, never remove one -- refusing to act on a stale mark cost
+-$54,470 over 139,000 replayed positions (F10, ``exits.py``) -- so no code here
+withdraws a quote, a mark or an exit because of its age. What this bound does
+is put a name on a condition that used to have none: once a held position's
+exit quote came from the frozen history or this engine's own memory rather
+than this cycle's own book, and that layer's own stamp says it is older than
+this many seconds -- or carries no stamp at all, in which case "unknown is not
+zero" counts it as older than the bound rather than as fresh -- every cycle it
+stays that way is said out loud, the same way ``EXIT NOT FILLING`` is.
+
+300s because it is the same horizon the D3 entry clamp uses
+(``WEBULL_ENTRY_MAX_AGE_S``) and the same age at which the capability ladder
+already reads a Webull-only book DEAD (health.py, 5x a 60s expected gap): a
+position held past this point is being priced on data the rest of the system
+has already stopped trusting for anything new.
 """
 
 UNFILLED_EXIT_CYCLES = 3
@@ -2308,8 +2341,10 @@ class Engine:
         # the fallback only fills a gap, and only for contracts the book holds.
         from_memory: set[str] = set()
         book_by_symbol: dict[str, str | None] = {}
+        age_by_symbol: dict[str, float] = {}
         by_symbol = self._held_quote_map(snapshot, now, remembered=from_memory,
-                                         book_by_symbol=book_by_symbol)
+                                         book_by_symbol=book_by_symbol,
+                                         age_by_symbol=age_by_symbol)
         # VAL-3 survivor 2: an exit line said what fired and what it fired on,
         # never how old the book behind it was. After Webull is armed,
         # `snapshot.source` flips between `webull_chain` (seconds old,
@@ -2338,6 +2373,30 @@ class Engine:
         # either `book` or `book_by_symbol` to decide whether or at what price
         # an exit fires.
         book = self._exit_book_provenance(snapshot)
+        # F18 / G1-G2 (WO-G, design section 4.5 gap F18 and section 4.6),
+        # closing OPEN finding engine-3#6: a sibling of "EXIT NOT FILLING",
+        # for the other silent failure mode -- not a sell that will not go
+        # out, but a sell that *would* go out priced off a book nobody has
+        # checked the age of. `age_by_symbol` is filled only for a position
+        # the history or the remembered layer answered, never one this
+        # cycle's own snapshot quoted directly (whose own age is already on
+        # the exit line through `book_by_symbol`'s fresh-book string and on
+        # the header through the capability ladder). This is visibility, not
+        # a ceiling (decision D1): nothing here withholds, delays or reprices
+        # an exit -- the position is still evaluated and sold exactly as it
+        # would be without this loop -- it only names a condition that used
+        # to have no name at all.
+        for pos in self.portfolio.open_positions:
+            age = age_by_symbol.get(pos.occ_symbol)
+            if age is None or age <= STALE_HELD_QUOTE_FINDING_S:
+                continue
+            price_desc = ("a quote of unknown age (unstamped)" if math.isinf(age)
+                         else f"a quote {age:.0f}s old")
+            from_where = book_by_symbol.get(pos.occ_symbol) or "an unstamped print"
+            self._exit_stage_findings.append(
+                f"HELD ON A STALE BOOK: {pos.occ_symbol} is marked and would "
+                f"be sold off {price_desc} ({from_where}), not this cycle's "
+                f"own book.")
         # A position that has left the book stops being counted for non-fills,
         # and for exits the protective interlock held back.
         held_now = {p.occ_symbol for p in self.portfolio.open_positions}
@@ -4237,7 +4296,8 @@ class Engine:
                         now: dt.datetime | None = None, *,
                         allow_remembered: bool = True,
                         remembered: set[str] | None = None,
-                        book_by_symbol: dict[str, str | None] | None = None
+                        book_by_symbol: dict[str, str | None] | None = None,
+                        age_by_symbol: dict[str, float] | None = None
                         ) -> dict:
         """This cycle's quote for every contract the book holds, if there is one.
 
@@ -4268,12 +4328,12 @@ class Engine:
         ``_mark_the_unsellable`` lifts the L1 freeze, which is the loosening
         direction, and it is reached by counting five consecutive cycles of a
         bid-less quote. Both fallback layers can hand back the very same quote
-        object on every call -- the history layer's own docstring gives no age
-        bound at all -- so either one, left ungated, lets one reading be
-        counted five times: "a rule that asks the same frozen book the same
-        question four times learns nothing from the repetition." That caller
-        sees only books fetched this cycle, in full (BLIND-RUN-DEFERRED,
-        engine-3#5).
+        object on every call -- neither layer drops it for being old, by
+        design (see :data:`STALE_HELD_QUOTE_FINDING_S`) -- so either one, left
+        ungated, lets one reading be counted five times: "a rule that asks the
+        same frozen book the same question four times learns nothing from the
+        repetition." That caller sees only books fetched this cycle, in full
+        (BLIND-RUN-DEFERRED, engine-3#5).
 
         ``remembered`` is filled with the symbols answered from memory, because
         a caller has to be able to charge them differently. See ``_run_exits``:
@@ -4292,15 +4352,28 @@ class Engine:
         had fired it. Three distinct answers, one per layer:
         - the fresh snapshot: the cycle's own ``"{source} {age}s
           measured|assumed"`` -- the only case that answer was ever right for;
-        - the app's bounded snapshot history (``_safe_held_quotes``): ``None``
-          -- that layer hands back a bare quote with no source or age of its
-          own, and inventing "this cycle's book" for it would repeat exactly
-          the mistake being fixed. Unknown is not zero, and it is not this
-          cycle's book either;
+        - the app's bounded snapshot history (``_safe_held_quotes``):
+          ``"history quoted {age:.0f}s ago"`` -- that layer states no source
+          of its own (OPEN finding ``engine-3#6``: it has none to state), but
+          every ``Quote`` it hands back carries the vendor's own
+          ``quoted_at`` stamp, so the *age* is real and the label reads it
+          from there, never from "now" and never from this cycle's own book.
+          ``None`` only when the quote itself carries no stamp -- unknown is
+          not zero, and it is not this cycle's book either;
         - this engine's own remembered quote: the *remembered* source and age
           (``"{source} {age}s remembered"``), computed by
           :meth:`_remembered_quote` from what was actually stored, not from
           whatever snapshot this cycle happened to fetch.
+
+        ``age_by_symbol``, when given, is filled **only** for a position
+        answered by the history or the remembered layer -- never for one this
+        cycle's own snapshot quoted directly, whose own age is already
+        visible through ``book_by_symbol``'s fresh-book string and through
+        the capability ladder. It is how :meth:`_run_exits` finds what
+        :data:`STALE_HELD_QUOTE_FINDING_S` measures against, in seconds, with
+        ``float("inf")`` for an unstamped history quote -- "unknown is not
+        zero" means unstamped must count as older than any bound, never as
+        fresh enough to pass one silently.
         """
         by_symbol = ({q.occ_symbol: q for q in snapshot.quotes}
                      if snapshot is not None else {})
@@ -4312,20 +4385,28 @@ class Engine:
                          if snapshot is not None else None)
             for occ in out:
                 book_by_symbol[occ] = fresh_book
-        if missing and allow_remembered:
-            for occ, quote in self._safe_held_quotes(missing).items():
-                out.setdefault(occ, quote)
-                if book_by_symbol is not None:
-                    # The history layer states neither a source nor an age
-                    # for what it hands back -- see the docstring above.
-                    book_by_symbol.setdefault(occ, None)
         # Two different instants, and conflating them is how a memory stops
         # expiring. `stamp` is how old the *quote* is -- the snapshot's own
         # timestamp, never "now" -- and `clock` is the moment the age is
-        # measured from.
+        # measured from. Computed here, before the history layer is asked,
+        # so both fallback layers age their answers off the one clock this
+        # cycle actually has, rather than off "now" read twice.
         stamp = getattr(snapshot, "snapshot_ts", None)
         source = getattr(snapshot, "source", None)
         clock = now or stamp
+        if missing and allow_remembered:
+            for occ, hist_quote in self._safe_held_quotes(missing).items():
+                out.setdefault(occ, hist_quote)
+                age = self._history_quote_age_s(hist_quote, clock)
+                if book_by_symbol is not None:
+                    # The history layer states no source of its own -- see
+                    # the docstring above -- but the quote's own vendor stamp
+                    # gives a real age wherever one was recorded.
+                    book_by_symbol.setdefault(
+                        occ, None if math.isinf(age)
+                        else f"history quoted {age:.0f}s ago")
+                if age_by_symbol is not None:
+                    age_by_symbol.setdefault(occ, age)
         self._remember_held_quotes(by_symbol, held, stamp, source)
         if allow_remembered:
             for occ in held:
@@ -4333,13 +4414,47 @@ class Engine:
                     continue
                 remembered_entry = self._remembered_quote(occ, clock)
                 if remembered_entry is not None:
-                    quote, remembered_book = remembered_entry
+                    quote, remembered_book, remembered_age = remembered_entry
                     out[occ] = quote
                     if remembered is not None:
                         remembered.add(occ)
                     if book_by_symbol is not None:
                         book_by_symbol[occ] = remembered_book
+                    if age_by_symbol is not None:
+                        age_by_symbol[occ] = remembered_age
         return out
+
+    @staticmethod
+    def _history_quote_age_s(quote: object, clock: dt.datetime | None) -> float:
+        """How old the history layer's own vendor stamp is, now.
+
+        F12 / G1 (WO-G, DESIGN-webull-only-2026-09-27.md section 4.5),
+        closing OPEN finding ``engine-3#6``: the history layer
+        (``_safe_held_quotes``, wired to ``app.get_held_quotes``) carries no
+        clock of its own, but every ``Quote`` it hands back is the same
+        object a chain parser built, and every parser stamps ``quoted_at``
+        from the vendor's own print. Reporting only -- the one reader is
+        :meth:`_held_quote_map`'s ``book_by_symbol`` label and
+        :meth:`_run_exits`'s stale-held finding, and neither decides whether
+        or at what price an exit fires.
+
+        Returns ``float("inf")`` -- never ``None`` -- when the quote carries
+        no stamp of its own, the caller has no clock to measure from, or the
+        clock and the stamp cannot be subtracted (a naive datetime slipping
+        through, for instance). "Unknown is not zero": the one reader compares
+        this to a bound, and an unstamped quote must read as **older** than
+        any bound, never as fresh enough to pass one silently. A negative
+        result -- a clock that went backwards -- is not evidence about the
+        quote's age either, so it reads the same way.
+        """
+        quoted_at = getattr(quote, "quoted_at", None)
+        if quoted_at is None or clock is None:
+            return float("inf")
+        try:
+            age = (clock - quoted_at).total_seconds()
+        except TypeError:
+            return float("inf")
+        return age if age >= 0.0 else float("inf")
 
     def _remember_held_quotes(self, by_symbol: dict, held: list[str],
                               stamp: dt.datetime | None,
@@ -4376,15 +4491,18 @@ class Engine:
                 self._last_held_quote[occ] = (stamp, quote, source)
 
     def _remembered_quote(self, occ: str, clock: dt.datetime | None):
-        """The last print for ``occ`` and its book, or ``None`` once too old.
+        """The last print for ``occ``, its book and its age, or ``None`` if too old.
 
-        Returns ``(quote, book)`` where ``book`` is
+        Returns ``(quote, book, age_s)`` where ``book`` is
         ``"{source} {age:.0f}s remembered"`` -- the source this print
         actually came from and how old it is *now*, never the current
         cycle's own book (VAL-3 review round 2) -- or ``None`` for ``book``
         when no source was recorded for this entry (a memory written before
         this field existed cannot state one, and inventing one would be the
-        exact mistake this fix closes).
+        exact mistake this fix closes). ``age_s`` is the same number
+        ``book`` is built from, for :meth:`_run_exits`'s stale-held finding
+        (:data:`STALE_HELD_QUOTE_FINDING_S`), which needs it whether or not
+        a source was ever recorded.
 
         Never raises. A timestamp that cannot be subtracted is an unknown age,
         and an unknown age is too old -- this sits inside the exit stage, and
@@ -4409,7 +4527,7 @@ class Engine:
                     "off this engine's own last print for it, %.0fs old",
                     occ, age)
         book = f"{source} {age:.0f}s remembered" if source else None
-        return quote, book
+        return quote, book, age
 
     def _mark_the_unsellable(self, marks: dict[str, float],
                              snapshot: ChainSnapshot | None, *,
