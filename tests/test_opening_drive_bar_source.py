@@ -321,9 +321,28 @@ def test_an_unreadable_chart_lost_its_source_on_the_way_out():
 
 def test_adding_a_source_field_changed_how_a_regime_compares_and_builds():
     # Every existing construction is by keyword and none names `source`, so the
-    # field must default and must not disturb equality of two unlabelled ones.
+    # field must default, must default to None, must not displace the positional
+    # slots ahead of it, and must take part in equality: two readings of the
+    # same numbers from different feeds are not the same reading.
     kw = dict(momentum=Momentum.FLAT, extension=Extension.NEUTRAL, rsi=50.0,
               macd_line=0.0, macd_signal=0.0, macd_histogram=0.0, bars_used=200)
-    assert Regime(**kw) == Regime(**kw)
-    assert Regime(**kw).source is None
-    assert Regime(**kw) != Regime(**kw, source="webull, real time")
+    unlabelled = Regime(**kw)             # TypeError if `source` had no default
+    assert unlabelled.source is None      # not "" and not "unknown"
+    labelled = Regime(**kw, source="webull, real time")
+    assert labelled.source == "webull, real time"
+    assert unlabelled != labelled         # fails if source is compare=False
+    assert labelled != Regime(**kw, source="stockanalysis")
+    assert labelled == Regime(**kw, source="webull, real time")
+
+    # Positional order: the fields that existed before `source` keep their
+    # slots, so a positional caller's `notes` is still `notes`.
+    positional = Regime(Momentum.FLAT, Extension.NEUTRAL, 50.0, 0.0, 0.0, 0.0,
+                        200, "up", ["a note"])
+    assert positional.just_crossed == "up"
+    assert positional.notes == ["a note"]
+    assert positional.source is None      # fails if source was inserted earlier
+
+    # The label reaches nothing but the wording: an unlabelled reading is
+    # described exactly as before, a labelled one names its feed.
+    assert unlabelled.describe().endswith("from 200 five-minute bars")
+    assert labelled.describe().endswith("from 200 five-minute bars (webull, real time)")
