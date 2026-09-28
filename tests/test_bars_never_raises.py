@@ -71,12 +71,20 @@ def test_an_implausible_bar_stamp_does_not_poison_earlier_bars():
     assert [b.ts for b in closed.bars] == [normal]
 
 
-def test_closed_only_still_trims_the_forming_bar_and_nothing_else():
-    """Requirement zero: the overflow guard must not change ordinary behaviour.
+def test_the_overflow_guard_also_dropped_a_bar_that_had_already_closed():
+    """An over-eager fix for V1 that changed the forming-bar comparison from
+    strict ``>`` to ``>=`` -- trying to be extra careful about the boundary
+    instant -- would trim a bar that has already closed, not only the one
+    still forming.
 
-    Reproduces the existing `test_closed_only_drops_the_forming_bar_and_
-    nothing_else` shape with hand-built bars, so this file's own suite proves
-    the refactor of the trimming loop left the normal path untouched.
+    Counter-case (`fix-EXV-3-round2-required.md`): a bar stamped exactly at a
+    session boundary -- 09:30:00 open, 16:00:00 close, or a 13:00:00 early
+    close from the exchange calendar -- is ordinary. `closed_only`'s own
+    contract is ``[T, T + interval)``: a bar closes the *instant* `now`
+    reaches ``T + interval``, so ``now == T + interval`` must count as
+    closed, not still forming. A guard using ``>=`` instead of ``>`` treats
+    that exact instant as still forming and pops one bar too many -- the
+    over-eager mistake the round-2 note's counter-case describes.
     """
     bars = [Bar(ts=dt.datetime(2026, 9, 4, 9, 30 + 5 * i, tzinfo=dt.UTC),
                 open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0)
@@ -84,10 +92,17 @@ def test_closed_only_still_trims_the_forming_bar_and_nothing_else():
     series = BarSeries("TSLA", "5m", bars)
 
     mid_last_bar = dt.datetime(2026, 9, 4, 9, 42, tzinfo=dt.UTC)
-    assert len(series.closed_only(mid_last_bar)) == 2
+    assert len(series.closed_only(mid_last_bar)) == 2, (
+        "the still-forming 09:40 bar must be trimmed"
+    )
 
+    # 09:40 + 5m == 09:45 exactly: the last bar has JUST closed, the
+    # session-boundary instant in miniature -- not "still forming".
     at_close = dt.datetime(2026, 9, 4, 9, 45, tzinfo=dt.UTC)
-    assert len(series.closed_only(at_close)) == 3
+    assert len(series.closed_only(at_close)) == 3, (
+        "a bar that closed exactly now is closed, not still forming -- an "
+        "over-eager `>=` guard would drop it too"
+    )
 
     well_after = dt.datetime(2026, 9, 5, 9, 0, tzinfo=dt.UTC)
     assert len(series.closed_only(well_after)) == 3
@@ -149,9 +164,17 @@ def test_a_negative_infinite_volume_was_kept_as_a_number():
     assert math.isnan(series.bars[0].volume)
 
 
-def test_a_missing_volume_still_reads_nan_not_affected_by_the_finite_guard():
-    """Requirement zero for V2: the existing "missing volume" behaviour, which
-    already reads `nan`, must be unchanged by the new finiteness check.
+def test_a_missing_volume_read_as_zero_instead_of_nan():
+    """An over-eager refactor that folded the SA parser's ``None`` case into
+    the same ``_finite_or_nan(float(volume or 0.0))`` shape that ``parse_
+    chart`` already uses for Yahoo's missing volume would read a missing
+    stockanalysis.com volume as ``0.0``.
+
+    Unknown is not zero (CLAUDE.md #2): the two vendors are not
+    interchangeable here -- this parser's own missing-volume sentinel has
+    always been `nan`, never `0.0` -- so folding them together would be the
+    over-eager mistake the round-2 note's second bullet names, even though
+    it reuses an existing, correct pattern from the *other* parser.
     """
     payload = {"status": 200, "data": [
         {"t": 1788514200, "o": 1.0, "h": 1.0, "l": 1.0, "c": 1.0},
@@ -159,6 +182,9 @@ def test_a_missing_volume_still_reads_nan_not_affected_by_the_finite_guard():
     series = parse_sa_candles(payload, "TSLA", "5m")
     assert math.isnan(series.bars[0].volume)
 
+    # Yahoo's own, deliberately different, pre-existing convention -- a
+    # missing volume there reads 0.0 -- is untouched by this guard and must
+    # stay that way; it is not the mistake this test guards.
     yahoo_payload = {"chart": {"result": [{
         "timestamp": [1788514200],
         "indicators": {"quote": [{
@@ -173,10 +199,17 @@ def test_a_missing_volume_still_reads_nan_not_affected_by_the_finite_guard():
     )
 
 
-def test_a_finite_volume_is_carried_through_unchanged():
-    """The finite path must not be perturbed by the new guard."""
+def test_the_finite_volume_guard_turned_an_ordinary_reading_into_nan():
+    """An over-eager ``_finite_or_nan`` -- e.g. one whose ternary branches got
+    swapped while wiring in the V2 guard -- would nan out every ordinary,
+    finite volume instead of only the non-finite ones, which is the mirror
+    mistake to V2 itself: turning a real reading into "unknown" is exactly
+    as wrong as turning "unknown" into a real reading.
+    """
     payload = {"status": 200, "data": [
         {"t": 1788514200, "o": 1.0, "h": 1.0, "l": 1.0, "c": 1.0, "v": 4418189},
     ]}
     series = parse_sa_candles(payload, "TSLA", "5m")
-    assert series.bars[0].volume == 4418189.0
+    assert series.bars[0].volume == 4418189.0, (
+        "an ordinary finite volume must survive the finiteness guard unchanged"
+    )
