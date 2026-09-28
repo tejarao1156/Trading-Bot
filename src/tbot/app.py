@@ -93,20 +93,18 @@ from tbot.data.bars import (
     YahooBarClient,
 )
 from tbot.data.chain import ChainSnapshot, OptionQuote
-from tbot.data.chain_router import ChainRouter, SourceNotDue
+from tbot.data.chain_router import ChainRouter
 from tbot.data.events import is_in_event_window
 from tbot.data.fetch import Fetcher
-from tbot.data.nasdaq_chain import NasdaqChainClient
 from tbot.data.news import NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
 from tbot.data.quote_overlay import apply_overlay as apply_quote_overlay
 from tbot.data.rates import refresh_rates
 from tbot.data.sources import (
-    CHAIN_SOURCES,
     NEWS_SOURCES,
+    YAHOO_ALLOWED,
     NewsPoller,
     close_news_pool,
-    fetch_chain,
 )
 from tbot.data.spot import (
     MIN_POLL_INTERVAL_S,
@@ -123,7 +121,6 @@ from tbot.data.webull_quotes import (
 from tbot.data.webull_quotes import (
     armed_for as webull_armed_for,
 )
-from tbot.data.yahoo_chain import YahooChainClient
 from tbot.engine import CycleResult, DiscoveredBooking, Engine
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
@@ -2568,57 +2565,104 @@ def configure_logging(level: int = logging.INFO) -> None:
 
 
 CHAIN_GROUP = "option_chain"
-"""The capability-ladder group Cboe and Webull's chain share (design §2/§9-D1).
+"""The capability-ladder group ``webull_chain`` sits in, alone.
 
-Deliberately not applied to every member of ``CHAIN_SOURCES``: Nasdaq and
-Yahoo's chain clients are independent cross-checks, not a peer Cboe or Webull
-can stand in for, and putting them in this group would let an unrelated
-source's health excuse a dead primary -- the opposite of what the group exists
-to do. Only ``cboe_delayed`` and (when armed) ``webull_chain`` are members.
+Design ``docs/audit/DESIGN-webull-only-2026-09-27.md`` §0 (the operator's
+2026-09-27 decision): Cboe, Nasdaq and Yahoo's option chains are removed
+entirely, so ``webull_chain`` is now this group's only member, registered
+unconditionally by ``_register_sources`` below. A one-member group behaves
+exactly like an ungrouped source -- ``group_members``/``critical_dead``
+already read "no other member registered" that way (health.py) -- so keeping
+the group costs nothing and leaves a production caller on the group-rule
+code rather than the "built, tested and never called" defect (design §2.2,
+§3.4).
+"""
+
+
+WEBULL_CHAIN_EXPECTED_GAP_S = 60.0
+"""The cadence ``webull_chain`` health is judged against. PROVISIONAL.
+
+Design §3.1: with Cboe gone, ``webull_chain`` is the only critical chain
+source, so this number alone decides how fast a breaker-open outage (which
+records nothing -- a ``SourceNotDue`` attempt is neither a success nor a
+failure) reaches DEGRADED (2x, health.py) and DEAD (5x). The old value,
+900.0, was the SANDBOX's delayed cadence and would let such an outage run 75
+minutes before DEAD (design F7) -- with no other source left to cover for it,
+that is 75 minutes of silent no-book cycles read as merely "unknown".
+
+60.0 is the loop's own cadence, chosen to err toward stopping early: a real
+book's content age at success was measured at 6-13s (design F4). It is a
+stand-in for the number that actually belongs here -- the measured p90 of
+in-session ``webull_chain.staleness_s`` over at least 30 in-session cycles
+(design gate M2, §7.2) -- and must be REPLACED by that measurement, never
+re-derived from memory once it exists.
+"""
+
+WEBULL_ENTRY_MAX_AGE_S = 300.0
+"""The D3 clamp (design §3.1, §9-D3; operator-approved 2026-09-27): the most a
+chain's own age may be and still license a NEW entry, whatever a settings row
+asks for.
+
+Applied in :func:`build`, after the settings overlay, as
+``min(configured, this)`` -- a CEILING, never a setting, on the same
+principle as :data:`tbot.config.PROD_CEILINGS`: a ``min`` can only lower the
+bound, so a shared settings row can no longer loosen entry freshness on this
+host the way it did before this clamp existed. Design F21: this host's
+``max_chain_staleness_s`` came from a seeded row of 1200 -- the same as the
+code default -- and even a code-default change alone would not have reached
+it; only a clamp applied after the overlay can.
+
+300.0 because it is the same horizon at which the capability ladder already
+reads a Webull-only book DEAD: ``5 * WEBULL_CHAIN_EXPECTED_GAP_S``. No entry
+may ever be licensed against a book the ladder itself has already stopped
+trusting for anything new
+(``test_the_only_real_time_source_was_gated_on_a_delayed_feeds_twenty_
+minutes``, C11, locks the relationship, not just the number).
 """
 
 
 def _register_sources(registry: SourceRegistry, env: Mapping[str, str] | None = None
                       ) -> None:
-    """Register every source, and never let a disabled one count as critical.
+    """Register every source. ``webull_chain`` is unconditional, critical, alone.
 
-    This was the reason the bot could not open a position at all. `yahoo_chain`
-    is marked critical and is deliberately switched off, because Yahoo publishes
-    a blanket `User-agent: * / Disallow: /` and the standing rule is that
-    sources prohibiting automated access are disabled by default. The registry
-    then reported a dead critical source on every cycle, the capability ladder
-    read that as a degraded system and held at L2_DEFENSIVE, and `L2.may_open`
-    is False.
+    **Why unconditional.** Design §3.1: before this design, an unarmed
+    ``webull_chain`` was never registered at all, so its health stayed
+    UNKNOWN forever -- neither dead nor impaired (health.py). With Cboe gone
+    that would let an armed-but-unbuilt host read "all observed sources
+    healthy" with NO option book at all. Registering it here regardless of
+    arming, together with ``_webull_chain`` (below) recording a real FAILURE
+    rather than raising ``SourceNotDue`` while unarmed, makes "no reader was
+    ever built" show up as a dead critical source and correctly pin the
+    ladder at L2 -- CLAUDE.md §7, "stale data is always visibly stale,"
+    applies just as much to "no data at all".
 
-    So a compliance decision silently disabled trading, through a health check,
-    for the life of the project. The ladder was working exactly as designed on
-    an input that was wrong: **a source we chose not to use is not evidence that
-    the system is degraded.** Its absence is a decision, not a failure, and a
-    health signal must only carry things that could have gone otherwise.
+    **Why `yahoo_chain` (kept for every OTHER source, i.e. news) is still
+    read as critical-but-disabled rather than dropped from the registry.**
+    This was the reason the bot could not open a position at all, once:
+    Yahoo publishes a blanket `User-agent: * / Disallow: /`, the standing
+    rule disables it by default, and a disabled-but-still-"critical" entry
+    with `critical=spec.critical and spec.enabled` reads as never critical --
+    so the registry never reports it dead. The ladder was working exactly as
+    designed on an input that was wrong: **a source we chose not to use is
+    not evidence that the system is degraded.** Its absence is a decision,
+    not a failure, and a health signal must only carry things that could have
+    gone otherwise.
 
-    Redundancy is unaffected -- Cboe is critical and healthy, and Nasdaq answers
-    as the cross-check -- so nothing here weakens the guarantee the flag exists
-    to provide.
-
-    **Design §2/§9-D1.** ``cboe_delayed`` is registered with ``group=CHAIN_GROUP``.
-    When this host is armed for the Webull chain (``"chain" in webull_armed_for
-    (env)``), ``webull_chain`` is ALSO registered here, critical, with the same
-    group, ``expected_gap_s=900`` (the only cadence measured so far, sandbox;
-    tightened after arming per §7-M1) -- so a dead Cboe with a healthy Webull
-    book no longer pins the ladder at L2, and vice versa. Unarmed, nothing named
-    ``webull_chain`` is registered at all, which is what
-    ``group_members``/``critical_dead`` already read as "an ungrouped source, or
-    a group with no other member" -- exactly today's behaviour.
+    That is a DIFFERENT claim from ``webull_chain``'s: choosing not to call a
+    source we still have alternatives for is a decision; having no option
+    source at all, once Webull is the only one, is a degraded system, and
+    "unused" and "absent" are no longer distinguishable outcomes for it. So
+    ``webull_chain`` gets the opposite treatment from every disabled news
+    spec, deliberately.
     """
-    for spec in NEWS_SOURCES + CHAIN_SOURCES:
-        group = CHAIN_GROUP if spec.name == "cboe_delayed" else None
+    for spec in NEWS_SOURCES:
         registry.register(spec.name,
                           critical=spec.critical and spec.enabled,
                           expected_gap_s=spec.expected_gap_s, sparse=spec.sparse,
-                          group=group)
-    if "chain" in webull_armed_for(env):
-        registry.register(WEBULL_CHAIN_SOURCE_NAME, critical=True,
-                          expected_gap_s=900.0, sparse=False, group=CHAIN_GROUP)
+                          group=None)
+    registry.register(WEBULL_CHAIN_SOURCE_NAME, critical=True,
+                      expected_gap_s=WEBULL_CHAIN_EXPECTED_GAP_S, sparse=False,
+                      group=CHAIN_GROUP)
 
 
 def publish_view(state, snapshot, clusters, *, config: dict,
@@ -4625,26 +4669,41 @@ def _make_proposer(config: dict, state: DashboardState,
 
 
 TBOT_STANDBY_CBOE = "TBOT_STANDBY_CBOE"
+"""Read NOWHERE any more. Kept only so a host that still sets it is told so.
+
+The Cboe option chain this switch used to gate is removed entirely (design
+``docs/audit/DESIGN-webull-only-2026-09-27.md`` §0, the operator's 2026-09-27
+decision): Webull is the only option-chain source now, armed or not, and
+there is no alternative left for this switch to choose between. ``build``
+logs one boot WARNING naming this variable, and nothing else, when it finds
+it set -- the same treatment a legacy trading-credential name still set in
+``.env`` gets (``legacy_trading_env_names_present``, read inside ``build``
+below): a name that used to matter and now does nothing deserves saying out
+loud rather than being discovered later from a switch that silently never
+fires.
+"""
+
 TBOT_STANDBY_PYTH = "TBOT_STANDBY_PYTH"
 TBOT_STANDBY_STOCKANALYSIS = "TBOT_STANDBY_STOCKANALYSIS"
 """Design §11.3 (2026-09-24 evening, operator decision -- overrides §2/§4/§8).
 
-Webull is the primary price source (chain and spot). Every OTHER source of the
-same price data gets its own explicit switch, read at construction in
-``build``, never buried in a config-table row: ``TBOT_STANDBY_CBOE`` (the Cboe
-option chain), ``TBOT_STANDBY_PYTH`` (Pyth's independent spot vote) and
-``TBOT_STANDBY_STOCKANALYSIS`` (the stockanalysis quote noted into the spot
-consensus -- NOT the stockanalysis five-minute/daily bar chart, which is a
-separate concern, `bars.py`, out of scope here per design §8-D4).
+Webull is the primary spot source. Every OTHER source of the same spot data
+still gets its own explicit switch, read at construction in ``build``, never
+buried in a config-table row: ``TBOT_STANDBY_PYTH`` (Pyth's independent spot
+vote) and ``TBOT_STANDBY_STOCKANALYSIS`` (the stockanalysis quote noted into
+the spot consensus -- NOT the stockanalysis five-minute/daily bar chart,
+which is a separate concern, `bars.py`, out of scope here per design §8-D4).
+``TBOT_STANDBY_CBOE``, the option-chain counterpart of these two, is above:
+unlike spot, the option chain has no remaining alternative for a standby
+switch to choose between (design §0), so it is read nowhere rather than kept
+functional.
 
 **Default: ON.** A standby stays in the rotation and is used only when Webull
-is not the better measured source this cycle (§9-D2: the router ranks both by
-measured quality every cycle, never by list position) -- "no single point of
-failure" (CLAUDE.md §6). Writing the switch as ``0`` (or ``false``/``no``/
-``off``) removes that source **entirely**: it is never constructed and never
-asked, which is a stronger statement than "usually loses" and is what an
-operator who wants to *prove* Webull-only behaviour, or shed a paid feed,
-needs.
+is not the better measured source this cycle -- "no single point of failure"
+(CLAUDE.md §6). Writing the switch as ``0`` (or ``false``/``no``/``off``)
+removes that source **entirely**: it is never constructed and never asked,
+which is a stronger statement than "usually loses" and is what an operator
+who wants to *prove* Webull-only spot behaviour, or shed a paid feed, needs.
 
 There is a fourth existing switch this design names, ``TBOT_ALLOW_MARKETDATA``
 (marketdata.app) -- see ``docs/RUNBOOK-enable-webull-data.md`` for why it is
@@ -4760,6 +4819,24 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # TBOT_* variable set on this host is no longer overruled by a shared table
     # that cannot know about this host.
     config = apply_overlay(config, settings.load(config), env=env)
+    # D3 clamp (design §3.1, §9-D3; operator-approved 2026-09-27): applied
+    # HERE, after the settings overlay, so a shared row can no longer loosen
+    # entry freshness past what a real-time-only source justifies -- the same
+    # `min`-after-overlay shape as `config.PROD_CEILINGS`, and the reason it
+    # cannot live in the code default: this host's `max_chain_staleness_s`
+    # comes from a seeded settings ROW (design F21), and a row beats a
+    # default every time. Only lowers; see `WEBULL_ENTRY_MAX_AGE_S`'s own
+    # docstring for why 300.0.
+    _staleness_before_clamp = config["max_chain_staleness_s"]
+    config["max_chain_staleness_s"] = min(
+        _staleness_before_clamp, WEBULL_ENTRY_MAX_AGE_S)
+    if config["max_chain_staleness_s"] < _staleness_before_clamp:
+        log.warning(
+            "max_chain_staleness_s clamped from %ss to %ss (design D3): "
+            "Webull is real-time, and an entry may not be licensed against a "
+            "chain older than the capability ladder's own DEAD horizon for "
+            "it (5 * webull_chain's expected gap)",
+            _staleness_before_clamp, config["max_chain_staleness_s"])
     # The store's snapshot bucket, re-declared from the cadence the loop will
     # actually run. `ConfigTable.load` declares it from the rows it accepted,
     # and `apply_overlay` then drops any row the environment pins -- so with
@@ -4776,34 +4853,28 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     registry = SourceRegistry()
     _register_sources(registry, env)
     fetcher = Fetcher(registry=registry)
-    for spec in NEWS_SOURCES + CHAIN_SOURCES:
+    for spec in NEWS_SOURCES:
         fetcher.set_rate_limit(urlsplit(spec.url).netloc, spec.min_interval_s)
 
-    # The router entry below is named ``cboe_delayed`` and ``get_chain`` writes
-    # every outcome from it into *that* source's health record, so this list
-    # must hold that source and nothing else. It used to be every enabled chain
-    # spec except Yahoo, which meant a Cboe outage sent the Nasdaq spec through
-    # ``fetch_chain`` -- a parser that function cannot drive, so a warning and a
-    # None every cycle -- and then recorded the miss against Cboe. Nasdaq has
-    # its own router entry and its own client, which is where it belongs.
-    standby_cboe = _standby_on(_merged_env, TBOT_STANDBY_CBOE)
-    if not standby_cboe:
-        log.warning("%s=0: Cboe's option chain is removed entirely, not just "
-                    "deprioritised. If Webull is also unavailable this cycle, "
-                    "there is no chain source at all.", TBOT_STANDBY_CBOE)
-    enabled_chain = [s for s in CHAIN_SOURCES
-                     if s.enabled and s.name == "cboe_delayed" and standby_cboe]
-    yahoo = YahooChainClient()
-    nasdaq = NasdaqChainClient()
-    yahoo_enabled = any(s.name == "yahoo_chain" and s.enabled for s in CHAIN_SOURCES)
-    # Read off the SAME spec the health layer and `fetch_chain` read, exactly
-    # as `yahoo_enabled` above is. Calling `nasdaq_allowed()` here instead
-    # would read `os.environ` AFTER `load_dotenv()` ran at the top of `build`,
-    # so a `TBOT_ALLOW_NASDAQ` in `.env` would arm this call site while leaving
-    # the source list disabled -- one decision, two answers, and the permissive
-    # one winning.
-    nasdaq_enabled = any(s.name == "nasdaq_chain" and s.enabled
-                         for s in CHAIN_SOURCES)
+    # Design §0 (2026-09-27 operator decision, overriding CLAUDE.md §6's "no
+    # single point of failure" for OPTION PRICES only, before Monday's open):
+    # Cboe's delayed chain, the Nasdaq chain and the Yahoo chain are removed
+    # entirely, not merely deprioritised. Webull is the only option-chain
+    # source now -- see `_webull_chain` and `WEBULL_CHAIN_EXPECTED_GAP_S`
+    # below for its degraded mode. A switch that used to arm a peer source and
+    # now reaches nothing is worth saying at boot, once, rather than
+    # discovering it from an adapter that silently never fires (the same
+    # reasoning as the legacy trading-credential warning above).
+    for _removed_switch, _removed_what in (
+        (TBOT_STANDBY_CBOE, "Cboe's delayed option chain"),
+        ("TBOT_ALLOW_NASDAQ", "the Nasdaq option chain"),
+    ):
+        if _merged_env.get(_removed_switch) not in (None, ""):
+            log.warning(
+                "%s is set but IGNORED: %s is removed entirely "
+                "(docs/audit/DESIGN-webull-only-2026-09-27.md §0). Webull "
+                "is the only option-chain source now, armed or not.",
+                _removed_switch, _removed_what)
 
     # The news stage: every enabled feed at once, under one wall clock.
     #
@@ -4864,13 +4935,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                     TBOT_STANDBY_STOCKANALYSIS)
     bars_client = YahooBarClient()
     daily_client = StockAnalysisBarClient()
-    # Off the SAME spec the chain router and the source list read, exactly as
-    # `yahoo_enabled` and `nasdaq_enabled` above are. `yahoo_allowed()` reads
-    # `os.environ` when called -- after `load_dotenv()` -- while the spec was
-    # frozen at import, so a `TBOT_ALLOW_YAHOO` in `.env` armed bars from a
-    # host whose robots.txt is `Disallow: /` while the source list and the
-    # health layer reported Yahoo disabled. One decision, one answer.
-    bars_allowed = yahoo_enabled
+    # The single import-time decision (design §2.1/§2.2), `sources.YAHOO_
+    # ALLOWED`, frozen at import from `_yahoo_allowed()` -- the same constant
+    # the two remaining Yahoo news feeds read (the Yahoo CHAIN spec that used
+    # to share this decision is gone, design §0). Reading a live
+    # `_yahoo_allowed()` call here instead would re-read `os.environ` AFTER
+    # `load_dotenv()` ran at the top of `build`, so a `TBOT_ALLOW_YAHOO` set
+    # only in `.env` would arm bars from a host whose robots.txt is a blanket
+    # `Disallow: /` while every other reader of the same decision said
+    # disabled. One decision, one answer, read once.
+    bars_allowed = YAHOO_ALLOWED
     bar_cache: dict[str, object] = {"series": None, "at": None,
                                     "daily": [], "daily_at": None,
                                     "daily_failed_at": None}
@@ -5273,140 +5347,33 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 break
         return out
 
-    def _cboe(now: dt.datetime) -> ChainSnapshot | None:
-        """Cboe, unless its breaker is open, in which case nothing is asked.
-
-        The breaker check happens **here**, before ``fetch_chain``, because a
-        skipped host must not acquire a failure history for requests nobody
-        made. It was acquiring two a cycle: ``Fetcher.get`` records one when it
-        finds the breaker open, and the router's "no data" attempt made
-        ``get_chain`` record a second.
-
-        That is not bookkeeping. Cboe is the critical chain source, three
-        failures make a source DEAD, and a dead critical source pins the ladder
-        at L2_DEFENSIVE whose ``may_open`` is False. So a breaker that opened
-        for one bad minute kept the bot out of the market for the whole
-        fifteen-minute cooldown and past it, because the count it accrued while
-        being skipped is what kept it dead. The breaker exists to protect the
-        cycle budget from a bad host, not to take the bot off the desk.
-
-        ``SourceNotDue`` is the router's existing word for "nothing was asked,
-        so this is not a verdict on the source" -- the same signal the crawl
-        delay already raises.
-        """
-        asked, why = False, []
-        for spec in enabled_chain:
-            host = urlsplit(spec.url).netloc
-            if fetcher.breaker.is_open(host, now):
-                why.append(f"{host}: breaker open")
-                continue
-            asked = True
-            snap = fetch_chain(fetcher, spec, now=now)
-            if snap is not None:
-                return snap
-        if not asked:
-            raise SourceNotDue("; ".join(why) or "no Cboe chain source enabled")
-        return None
-
-    # KNOWN GAP FOR G5 (design §4 row 1, docs/RUNBOOK-enable-webull-data.md §7):
-    # design §4's action table assigns deleting this wiring -- these two
-    # imports, `_yahoo`/`_nasdaq` below, and their two `fetchers` entries --
-    # to G4 (this file, WB-4). It was deliberately NOT done here: the paired
-    # deletions in `sources.py`/`nasdaq_chain.py`/`yahoo_chain.py` are G5's,
-    # none of those files are in WB-4's set, and cutting only this side first
-    # would orphan the still-registered specs and touch ~40 tests G5 owns.
-    # Zero live effect either way: both sources are OFF by default
-    # (terms-of-service rule) and `_register_sources` already treats a
-    # disabled source as never critical, so neither can pin the ladder.
-    def _yahoo(now: dt.datetime) -> ChainSnapshot | None:
-        """Yahoo's chain, when the operator has accepted its terms risk.
-
-        Switched off, this raises rather than returning ``None``. Returning
-        ``None`` made the router record "no data", and ``get_chain`` turned that
-        into a health failure for a source that was never asked anything.
-        Measured on the live bot at 2026-09-09 00:29 ET: ``yahoo_chain`` read
-        ``dead`` on 21 consecutive "failures" with the detail ``no data``, and
-        because any impaired source caps the ladder at L3_REDUCED, the bot ran
-        the whole project at half size under a 0.75 confidence ceiling -- every
-        order in the ledger is stamped ``capability_level: L3``.
-
-        ``_register_sources`` already made this point for the *critical* flag:
-        "a source we chose not to use is not evidence that the system is
-        degraded". The health record has to say the same thing.
-        """
-        if not yahoo_enabled:
-            raise SourceNotDue("switched off: Yahoo's robots.txt is a blanket "
-                               "disallow, so it is never asked")
-        return yahoo.fetch(config["symbol"], now=now)
-
-    def _nasdaq(now: dt.datetime) -> ChainSnapshot | None:
-        """A third, independent chain. Greeks solved locally, not vendor-supplied.
-
-        Added 2026-09-04 after Yahoo began returning 429 on every request, which
-        left Cboe as the only working chain source — a single point of failure
-        for the data every trade is priced from.
-
-        Cross-validated against Cboe the same minute over 2,348 shared contracts:
-        median mid-price difference **$0.000** (p90 $0.05), and locally-solved
-        implied volatility within **0.3 percentage points** of Cboe's vendor
-        figure on 1,933 contracts five or more days out. So this is a real
-        alternative rather than a worse one, and it publishes a fresher
-        timestamp: 38 seconds against Cboe's fifteen-minute delay.
-        """
-        # Nasdaq publishes no underlying price with the chain, so one has to be
-        # supplied. It used to come only from the previous cycle's snapshot,
-        # which made this source unavailable on the first cycle after every
-        # start -- and the bot restarts often enough for that to matter: measured
-        # this morning, Nasdaq reported "failed (no data)" after each restart
-        # while the router fell back to Cboe at 0.605 quality against Nasdaq's
-        # 0.861. A 42% worse data factor, on a term that multiplies straight
-        # into the action threshold, for a circularity rather than a market
-        # condition.
-        #
-        # The intraday bars break it. They are already fetched every 180
-        # seconds from a permitted source for MACD and RSI, and their last close
-        # is a real traded price -- five minutes old at worst. That is strictly
-        # better than what it replaces, because the prior snapshot's spot came
-        # from Cboe, whose *own* prices are fifteen minutes delayed.
-        #
-        # Switched off, this RAISES rather than returning None -- the same
-        # distinction `_yahoo` above is written for, and for the same measured
-        # reason. A None makes the router record "no data", `get_chain` turns
-        # that into a health failure for a source nothing asked, any impaired
-        # source caps the ladder at L3_REDUCED, and the bot runs at half size
-        # under a 0.75 confidence ceiling. That happened once already, for 21
-        # consecutive fake failures on 2026-09-09. A source we chose not to
-        # call is not evidence that the system is degraded.
-        if not nasdaq_enabled:
-            raise SourceNotDue(
-                "switched off: api.nasdaq.com/robots.txt is User-agent: * / "
-                "Disallow: / , so it is never asked. TBOT_ALLOW_NASDAQ=true "
-                "to override")
-
-        # Still not a guess: if neither a bar nor a prior chain is available the
-        # source stays unavailable, because inventing a spot would mis-solve the
-        # implied volatility of every contract in the book.
-        spot = None
-        series = bar_cache.get("series")
-        if series is not None and getattr(series, "bars", None):
-            spot = series.bars[-1].close
-        if not spot:
-            prior = latest.get("chain")
-            spot = prior.spot if prior else None
-        if not spot:
-            return None
-        return nasdaq.fetch(config["symbol"], spot=spot,
-                            asof=market_date(now), ingest_ts=now)
-
-    # Ordered by expected quality, but the router measures rather than trusts
-    # the order: a source that answers is not a source that is usable.
+    # Cboe, Nasdaq and Yahoo's chain fetchers, and the cross-check they fed,
+    # are removed here (design §0/§2.1, WO-C; the matching deletions in
+    # `sources.py`/`nasdaq_chain.py`/`yahoo_chain.py` are WO-B's, which waits
+    # on this group merging first so the validator never sees an orphaned
+    # spec between the two). `webull_chain` (`_webull_chain`, below) is the
+    # only fetcher left.
     def _publish(snap: ChainSnapshot) -> None:
-        """Make the winning snapshot's spot available to the cross-check source."""
+        """Record the winning snapshot as the book every other reader sees."""
         latest["chain"] = snap
         # A short history, so a contract the current source does not quote can
-        # still be marked. Bounded at four: enough to cross a source switch,
-        # small enough that a mark can never be minutes old without anyone
-        # noticing.
+        # still be marked. Bounded at four: enough to cross the router picking
+        # a different book than last cycle.
+        #
+        # **This does not bound how OLD that history can get.** With Webull
+        # the only source, a refused or not-asked cycle publishes nothing at
+        # all here (`get_chain` calls this only when `selection.snapshot` is
+        # not `None`), so on a no-book minute the history simply FREEZES at
+        # whatever it last held -- it does not grow, and it does not clear.
+        # The comment this replaced claimed the opposite ("small enough that a
+        # mark can never be minutes old without anyone noticing"), which was
+        # true only because some other source answered nearly every cycle
+        # (design F18). Once Webull is the only source, a held position's mark
+        # and exit quote can be exactly as old as the outage, with no ceiling
+        # here or anywhere else (design D1, F10): what WO-D and WO-G add is
+        # that this age is REPORTED -- `Mark.effective_age_s` on every held
+        # contract, and the per-cycle "HELD ON A STALE BOOK" finding past
+        # `engine.STALE_HELD_QUOTE_FINDING_S` -- never a silent freeze.
         recent = latest.setdefault("recent", [])
         recent.append(snap)
         del recent[:-4]
@@ -5450,13 +5417,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         log.info("measured quotes armed: the contracts under consideration "
                  "will carry a venue stamp and filled greeks")
 
-    # Design §6/G4: the primary chain builder. Built and wired into the
-    # router ONLY when this host is armed for it (`TBOT_WEBULL_CHAIN`) and the
-    # shared reader above actually built -- unarmed, `webull_chain_builder`
-    # stays `None`, nothing of this section constructs a `WebullChainBuilder`,
-    # and the router's fetchers are exactly `[cboe_delayed, nasdaq_chain,
-    # yahoo_chain]`, unchanged from before this design. That is requirement
-    # zero: with the switch off the bot behaves exactly as it did.
+    # Design §0/§3.1: Webull is the ONLY option-chain source now, whatever
+    # `TBOT_WEBULL_CHAIN` says. The switch still controls whether a REAL
+    # reader gets built -- `webull_chain_builder` stays `None` unarmed, or
+    # armed with no usable Webull reader -- but it no longer controls whether
+    # the source EXISTS: `webull_chain` is registered (`_register_sources`,
+    # above) and is the router's only fetcher (below) either way. Requirement
+    # zero does not apply here the way it does to WO-A's cold probe: this
+    # design's whole point, approved by the operator 2026-09-27, is that the
+    # no-option-source case must no longer read as a healthy, unimpaired
+    # system (design §3.1's "why an unarmed chain now records a failure").
     webull_chain_armed = "chain" in webull_armed_for(env)
     webull_chain_builder: WebullChainBuilder | None = None
     if webull_chain_armed:
@@ -5472,57 +5442,48 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         else:
             log.error("%s is set, but the shared Webull reader could not be "
                       "built (no TBOT_ALLOW_WEBULL/TBOT_WEBULL_QUOTES "
-                      "credentials); webull_chain stays off this boot",
+                      "credentials); webull_chain stays off this boot -- and "
+                      "with no other option source left, that is a no-book "
+                      "process, not a degraded one",
                       TBOT_WEBULL_CHAIN)
 
     def _webull_chain(now: dt.datetime) -> ChainSnapshot | None:
-        """The primary chain, when armed and built. Never asked otherwise.
+        """The only chain. `None`, never `SourceNotDue`, when nothing was built.
 
-        ``SourceNotDue`` here, not ``None``: the same distinction ``_yahoo``
-        and ``_nasdaq`` are written for. A ``None`` records a health FAILURE
-        for a source nobody asked, and a critical source with a failure
-        history pins the capability ladder -- exactly the defect this design
-        exists to fix for Cboe, reintroduced for Webull by a bare `return None`
-        here.
+        Before this design an unbuilt reader raised ``SourceNotDue`` -- correct
+        while Cboe covered for it, because a source we chose not to call is not
+        evidence the system is degraded (``_register_sources``'s own
+        docstring). With no other source left, "chose not to call" and "have
+        no option book at all" are the same fact, and design §3.1 says the
+        second one MUST read as a failure: a bare `SourceNotDue` here would
+        again leave `webull_chain` at health UNKNOWN forever, which
+        ``critical_dead``/``group_impaired`` read as neither dead nor impaired
+        -- "all observed sources healthy" with no book of any kind. Returning
+        ``None`` instead makes ``get_chain`` (below) call
+        ``health.record_failure`` on every such cycle, exactly as any other
+        failed fetch would.
         """
         if webull_chain_builder is None:
-            raise SourceNotDue(
-                "switched off: TBOT_WEBULL_CHAIN is not set, or the shared "
-                "Webull reader could not be built")
+            return None
         return webull_chain_builder.fetch(now)
 
     fetchers: list[tuple[str, Callable[[dt.datetime], ChainSnapshot | None]]] = [
-        ("cboe_delayed", _cboe),
-        ("nasdaq_chain", _nasdaq),
-        ("yahoo_chain", _yahoo),
+        (WEBULL_CHAIN_SOURCE_NAME, _webull_chain),
     ]
-    if webull_chain_armed:
-        # Position is cosmetic, not a preference: design §9-D2 (the operator's
-        # decision, which overrides §2's first-past-the-bar reading) has the
-        # router rank every fetcher by MEASURED quality each cycle, never by
-        # list position -- "choose between alternatives by measured quality
-        # every cycle, never by position in a list" (CLAUDE.md §2).
-        fetchers.insert(0, (WEBULL_CHAIN_SOURCE_NAME, _webull_chain))
 
     chain_router = ChainRouter(
         fetchers=fetchers,
         publish_chosen=_publish,
         count_tradeable=_count_tradeable,
-        # Design §9-D2 (the operator's decision, binding over §2's
-        # first-past-the-bar reading): "rank BOTH every cycle by measured
-        # quality ... No 'ask Webull first, fall back to Cboe' ordering."
-        # `rank_every_cycle` defaults to False (chain_router.py) precisely so
-        # every OTHER caller of this router keeps first-past-the-bar -- this
-        # is the one call site (G4 wiring the armed router) its own docstring
-        # names as the setter. Left at the default, `fetch()` returns on the
-        # FIRST fetcher that clears the bar (webull_chain, inserted at index
-        # 0 above), so cboe_delayed would never even be asked as a full
-        # candidate on a cycle where Webull merely clears it -- exactly the
-        # "choose by position in a list" defect CLAUDE.md §2 forbids.
-        # Unarmed there is no `webull_chain` fetcher at all, so this stays
-        # False and the router behaves exactly as it did before this design
-        # (requirement zero) --
-        # test_an_unarmed_router_kept_first_past_the_bar.
+        # `rank_every_cycle` picks between several fetchers by measured
+        # quality each cycle rather than first-past-the-bar (design §9-D2,
+        # from when Cboe was still a peer). With exactly one fetcher there is
+        # nothing left to rank against, so this is inert either way
+        # (chain_router.py's own ranking loop and the cross-check it once fed
+        # both still run over a single-element list without incident) --
+        # left at `webull_chain_armed` rather than hardcoded, since flipping
+        # it costs nothing and changing it is not this group's decision to
+        # make unprompted.
         rank_every_cycle=webull_chain_armed,
     )
 
@@ -5702,7 +5663,24 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                         now - dt.timedelta(seconds=max(0.0, attempt.age_s)))
                 health.record_success(now, content_ts=content)
             else:
-                health.record_failure(now, attempt.error)
+                detail = attempt.error
+                if attempt.name == WEBULL_CHAIN_SOURCE_NAME:
+                    # Design §3.1: the router can only ever say "no data" for
+                    # a fetcher that returned `None` -- it has no way to know
+                    # WHY. The builder does: `last_refusal` holds the coverage
+                    # line on a refused cycle ("hot coverage 31% (200/640)",
+                    # WO-A) and is `None` on the very first, unbuilt cycle, in
+                    # which case this is simply not armed. Either beats the
+                    # router's generic constant reaching `/api/health` and
+                    # `/api/blockers` as the reason the only chain source is
+                    # down.
+                    detail = (
+                        (webull_chain_builder.last_refusal
+                         if webull_chain_builder is not None else None)
+                        or ("not armed: TBOT_WEBULL_CHAIN unset or the data "
+                            "reader could not be built"
+                            if webull_chain_builder is None else detail))
+                health.record_failure(now, detail)
         snap = _measure_quotes(selection.snapshot)
         if snap is not None:
             # Through _publish, so the snapshot also joins the short history
@@ -6016,10 +5994,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                        standby_stockanalysis_spot=standby_stockanalysis,
                        config=config, engine=engine, fetcher=fetcher,
                        registry=registry, dashboard=dashboard,
-                       _closers=[yahoo.close, bars_client.close,
+                       _closers=[bars_client.close,
                                  intraday_client.close, daily_client.close,
                                  quote_client.close,
-                                 nasdaq.close, mirror.close, option_book.flush,
+                                 mirror.close, option_book.flush,
                                  *agent_closers,
                                  *spot_closers])
 
@@ -6737,10 +6715,29 @@ def _print_status(app: Application) -> None:
     except Exception as exc:                          # pragma: no cover - guard
         print(f"  equity on file    could not be read: {type(exc).__name__}")
     print("\nSources")
-    for spec in NEWS_SOURCES + CHAIN_SOURCES:
+    for spec in NEWS_SOURCES:
         state = "enabled " if spec.enabled else "disabled"
         note = f"  {spec.note}" if spec.note else ""
         print(f"  {state} {spec.name:<16}{note}")
+    # Design §0/§2.1: Cboe, Nasdaq and Yahoo's option chains are gone, and
+    # `webull_chain` is not one of `NEWS_SOURCES`'s `SourceSpec` rows -- it is
+    # registered unconditionally (`_register_sources`) with no on/off `enabled`
+    # flag of its own, since a host's arming decision now decides whether a
+    # REAL reader was built, not whether the source exists. One line either
+    # way, so `--status` never goes silent about the only option-chain source.
+    #
+    # `getattr` rather than `app.registry`: a report that fails is worse than
+    # one that is silent about a field this Application does not carry, and
+    # test_the_status_line_is_actually_printed builds a minimal stub
+    # `Application` with no `registry` at all to prove `inventory` is reached
+    # without needing the whole app running.
+    registry = getattr(app, "registry", None)
+    webull_registered = (registry is not None
+                         and WEBULL_CHAIN_SOURCE_NAME in registry.sources)
+    state = "enabled " if webull_registered else "MISSING "
+    note = ("  the only option-chain source; Cboe/Nasdaq/Yahoo removed "
+            "(design 2026-09-27)")
+    print(f"  {state} {WEBULL_CHAIN_SOURCE_NAME:<16}{note}")
     # What health actually did, from the store rather than from this process's
     # memory, which is empty in a `--status` run that has not polled anything.
     # Before this, an outage left no trace once it recovered.
