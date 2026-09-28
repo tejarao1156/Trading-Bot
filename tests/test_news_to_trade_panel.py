@@ -24,10 +24,12 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from freezegun import freeze_time
 
 from tbot.compute.regime import Extension, Momentum, Regime
 from tbot.data.news import EventClass, NewsCluster, NewsItem
@@ -262,19 +264,35 @@ def test_the_rating_direction_and_band_are_the_ones_the_news_panel_published(
         snapshot, now):
     """Not re-derived here. The dashboard has already shipped a panel that
     resolved direction its own way and then disagreed with the engine it was
-    displaying; that is why `direction_for_cluster` exists as one resolver."""
+    displaying; that is why `direction_for_cluster` exists as one resolver.
+
+    OPENE-1 review (2026-09-27): `/api/news` and `/api/news_to_trade` each
+    stamp their own `dt.datetime.now(UTC)` (`news()` in api.py is called a
+    second time, in-process, by the `/api/news_to_trade` handler). This test
+    used to call both with the real clock running underneath, betting that
+    two calls made microseconds apart could never move the continuously
+    decaying recency term past the 1e-6 tolerance below. On a quiet host
+    that held; on a254f33's full-suite run, with a dozen other worktrees'
+    pytest processes competing for CPU, the gap between the two reads
+    widened enough to break it -- one failure in 6471 tests, absent when the
+    test was re-run alone. Freezing the clock for both calls removes the
+    dependence on how fast the host happens to be, rather than loosening the
+    tolerance and hiding a real second scorer.
+    """
     client = _client(_state(snapshot, [_cluster(now)]))
-    published = client.get("/api/news").json()
-    rows = {r["cluster_id"]: r for bucket in ("unscheduled", "unknown", "scheduled")
-            for r in published[bucket]}
-    for story in client.get(ENDPOINT).json()["stories"]:
+    with freeze_time(now):
+        published = client.get("/api/news").json()
+        rows = {r["cluster_id"]: r
+                for bucket in ("unscheduled", "unknown", "scheduled")
+                for r in published[bucket]}
+        stories = client.get(ENDPOINT).json()["stories"]
+    for story in stories:
         row = rows[story["cluster_id"]]
         assert story["direction"] == row["direction"]
         assert story["band"] == row["band"]
         assert story["blockers"] == row["blockers"]
-        # Recency decays continuously, so the two handlers stamp `now` a few
-        # microseconds apart and D differs in the twelfth decimal. Compared
-        # loosely on purpose: the claim under test is that the panel carries
+        # Frozen above, so this is now bit-for-bit rather than merely close.
+        # The tolerance stays: the claim under test is that the panel carries
         # the published reading through rather than deriving its own, and a
         # tolerance of 1e-6 cannot hide a second scorer.
         assert story["news_confidence"] == pytest.approx(
@@ -282,6 +300,53 @@ def test_the_rating_direction_and_band_are_the_ones_the_news_panel_published(
         assert set(story["components"]) == set(row["components"])
         for term, value in row["components"].items():
             assert story["components"][term] == pytest.approx(value, abs=1e-6)
+
+
+def test_a_real_clock_gap_between_the_two_internal_now_reads_must_not_flake_the_comparison(
+        snapshot, now):
+    """Named after the mistake in the test above: it flaked, once, in
+    a254f33's full-suite run (6471 tests, 1 failure, disappeared when the
+    test was re-run alone), because the real clock kept running between its
+    two internal `dt.datetime.now(UTC)` reads and a busy host widened that
+    gap past the 1e-6 tolerance the "D" (recency) component is compared with.
+    `news_confidence` itself is rounded to 3 places before it is served
+    (``ConfidenceReading.confidence = round(confidence, 3)``,
+    tbot/compute/confidence.py) and so almost always absorbs the drift; the
+    unrounded "D" entry in ``components`` -- compared in the test above at
+    the same 1e-6 tolerance -- does not, and is the actual comparison this
+    file's own flake hit.
+
+    This test measures the mechanism deterministically instead of waiting on
+    ambient host load: a real 500ms sleep between the two calls -- measured
+    on this checkout to move "D" by ~1.6e-5, sixteen times the 1e-6
+    tolerance, for this fixture's own RECALL/8-minute/6h-half-life numbers --
+    stands in for the scheduling delay a loaded host produced. With the fix
+    (the clock frozen for both calls, as above) that real delay must have
+    zero effect, because the mocked clock does not advance on its own; only
+    `freeze_time` or an explicit `.tick()` moves it.
+
+    Mutation check performed by hand: remove the `with freeze_time(now):`
+    wrapper (i.e. reinstate the bug the test above used to have) and this
+    test fails on the "D" assertion, every run
+    (measured: 0.9846976199791003 != 0.9847138675444763 +/- 1e-06), because
+    the injected 500ms sleep now lands on the real clock the handlers read.
+    Restoring the wrapper makes it pass again regardless of the sleep.
+    """
+    client = _client(_state(snapshot, [_cluster(now)]))
+    with freeze_time(now):
+        published = client.get("/api/news").json()
+        time.sleep(0.5)  # the load-induced gap the review caught
+        stories = client.get(ENDPOINT).json()["stories"]
+    rows = {r["cluster_id"]: r for bucket in ("unscheduled", "unknown", "scheduled")
+            for r in published[bucket]}
+    assert stories, "fixture produced no story to compare"
+    for story in stories:
+        row = rows[story["cluster_id"]]
+        assert story["components"]["D"] == pytest.approx(
+            row["components"]["D"], abs=1e-6), (
+            "a real clock gap between the two internal now() reads moved "
+            "the comparison past tolerance -- the clock is not frozen for "
+            "both calls")
 
 
 def test_the_chart_is_read_for_the_story_s_own_direction_not_always_up(
