@@ -4156,7 +4156,26 @@ class WebullBroker(Broker):
         arrives where the question is asked. It is appended *after* the clip and
         the clip makes room for it, so a long SDK failure string can never push
         the register off the end of the line.
+
+        **The balance's own age rides along too, for the same reason (A18,
+        OPENW-1 recheck).** ``VenueHealth.balance_at`` records when
+        :attr:`_balance` was actually fetched, but an independent review of
+        that fix traced that the field reaches no reader: neither
+        ``tbot.app.Application._venue_status`` nor ``tbot.web.api.VenueStatus``
+        carries it, and wiring that in touches ``src/tbot/app.py`` and
+        ``src/tbot/web/api.py``, both outside this file's file-disjoint build
+        group. ``detail`` needs no such wire -- it already reaches
+        ``/api/webull`` verbatim -- so the age (never the dollar figure: see
+        :meth:`_refresh_balance` and
+        ``test_the_venues_million_dollar_balance_never_reaches_a_risk_rule``)
+        is folded in here instead. This closes the operational half of A18
+        ("stale data is always visibly stale") through a surface this group
+        can reach; the dedicated ``balance_at``-named field crossing into
+        ``VenueStatus`` is a separate, still-open, tracked polish (see
+        ``tests/test_a18_balance_age_hid_past_venue_status.py``), not claimed
+        as fixed by this.
         """
+        checked_at = self.now()
         register = ""
         if self._unsettled:
             # The switch rides with the count, because the count alone cannot
@@ -4171,12 +4190,21 @@ class WebullBroker(Broker):
             register = (f"; {len(self._unsettled)} order(s) unsettled"
                         f" (clearing "
                         f"{'armed' if clear_absent_unsettled_armed(os.environ) else 'off'})")
-        room = _HEALTH_DETAIL_CHARS - len(register)
+        balance_note = ""
+        if self._balance is not None and self._balance_checked_at is not None:
+            # Never the figure itself -- only how old it is. `checked_at` is
+            # fresh on every call; the balance behind it can lag by up to
+            # `_BALANCE_REFRESH_S`, and before this a reader of `detail` alone
+            # (which is what `/api/webull` actually serves) had no way to tell.
+            age_s = max(0.0,
+                       (checked_at - self._balance_checked_at).total_seconds())
+            balance_note = f"; balance checked {age_s:.0f}s ago"
+        room = _HEALTH_DETAIL_CHARS - len(register) - len(balance_note)
         if len(detail) > room:
             detail = detail[:room - 1].rstrip() + "\u2026"
-        detail += register
+        detail += register + balance_note
         reading = VenueHealth(connected=connected, detail=detail,
-                              checked_at=self.now(),
+                              checked_at=checked_at,
                               balance=self._balance,
                               balance_at=self._balance_checked_at,
                               account=self._account_id)
