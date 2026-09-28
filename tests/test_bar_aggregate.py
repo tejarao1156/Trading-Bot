@@ -146,8 +146,20 @@ def test_a_bucket_that_crossed_the_early_close_was_served():
     late = dt.datetime(2026, 11, 27, 21, 0, tzinfo=dt.UTC)
     got = aggregate_bars(mins, 5, now=late, is_final=_all_final)
     assert len(got.bars) == 42
+    assert got.withheld == 0            # buckets 42 and 43 do not exist, so are not holes
     assert got.bars[-1].ts == dt.datetime(2026, 11, 27, 12, 55, tzinfo=ET)
     assert all(b.ts < dt.datetime(2026, 11, 27, 13, 0, tzinfo=ET) for b in got.bars)
+
+    # Rows past the early bell must not exist for the aggregator either: if they
+    # did, 11-27 would be the first day seen and the Monday after it would have
+    # its leading buckets, which the tape never reached back to, counted as holes.
+    after_bell = [Bar(ts=dt.datetime(2026, 11, 27, 13, 5, tzinfo=ET) + dt.timedelta(minutes=i),
+                      open=1, high=2, low=0.5, close=1.5, volume=10) for i in range(3)]
+    monday = dt.date(2026, 11, 30)
+    tape = after_bell + _minutes(20, 60, monday)
+    got_mon = aggregate_bars(tape, 5, now=late + dt.timedelta(days=4), is_final=_all_final)
+    assert got_mon.withheld == 0, got_mon.withheld_starts
+    assert got_mon.bars[0].ts == _open(monday) + dt.timedelta(minutes=20)
 
     # A synthetic 385-minute session (close 15:55) does not divide by 10; the
     # trailing half bucket is never served even when rows past the close exist.
@@ -160,6 +172,7 @@ def test_a_bucket_that_crossed_the_early_close_was_served():
     got = aggregate_bars(mins, 10, now=much_later, is_final=_all_final,
                          sessions=odd_session)
     assert len(got.bars) == 38
+    assert got.withheld == 0            # the trailing half bucket is not a hole either
     assert got.bars[-1].ts == _open() + dt.timedelta(minutes=370)
     got5 = aggregate_bars(mins, 5, now=much_later, is_final=_all_final,
                           sessions=odd_session)
@@ -231,3 +244,19 @@ def test_a_whole_missing_session_between_two_present_ones_was_not_counted():
     got = aggregate_bars(mins, 10, now=LATE + dt.timedelta(hours=1), is_final=_all_final)
     assert len(got.bars) == 78
     assert got.withheld == 39                     # Friday's 39 buckets are holes
+
+
+def test_a_row_past_the_bell_moved_the_start_of_hole_counting():
+    """The close bound on the rows and the bucket count are separate guards.
+    A row stamped after Friday's bell must not exist for the aggregator: if it
+    did, Friday would be the first day seen and Monday's leading buckets, which
+    the tape simply does not reach back to, would be counted as holes."""
+    friday = dt.date(2026, 9, 25)
+    after_bell = [Bar(ts=dt.datetime(2026, 9, 25, 16, 5, tzinfo=ET) + dt.timedelta(minutes=i),
+                      open=1, high=2, low=0.5, close=1.5, volume=10) for i in range(3)]
+    monday = _minutes(20, 60)                      # the tape begins at 09:50
+    got = aggregate_bars(after_bell + monday, 5, now=LATE + dt.timedelta(days=1),
+                         is_final=_all_final)
+    assert friday < DAY
+    assert got.withheld == 0, got.withheld_starts
+    assert got.bars[0].ts == _open() + dt.timedelta(minutes=20)

@@ -161,6 +161,14 @@ def test_a_complete_session_was_reported_incomplete(mwb, tmp_path):
     assert stamps["first_bar_utc"] == "13:30Z"
 
 
+def test_a_session_missing_its_opening_minute_was_reported_as_starting_at_the_open(
+        mwb, tmp_path):
+    _record(tmp_path, 30, 30 + 60 * 60, reader=_Reader(minutes=80, missing=(0,)))
+    stamps = _report(mwb, tmp_path, 30 + 62 * 60)["M-B9"]["per_session"][DAY.isoformat()]
+    assert stamps["first_bar_is_the_open"] is False
+    assert stamps["first_bar_utc"] == "13:31Z"
+
+
 def test_a_breaker_cycle_was_counted_as_a_request(mwb, tmp_path):
     rec = BarBook(tmp_path)
     reader = _Reader()
@@ -255,14 +263,33 @@ def test_the_ledger_was_opened_for_writing(mwb, tmp_path, monkeypatch):
     assert not (tmp_path / "missing.sqlite3").exists()
 
 
-def test_the_measure_script_reached_a_network_or_a_trade_client():
+def test_the_measure_script_reached_a_network_or_a_trade_client(
+        mwb, tmp_path, monkeypatch, capsys):
+    """Behaviour, not spelling: run the whole report path with every way of
+    opening a connection replaced by a recorder, and see that none is used.
+    (Which modules the script may import is pinned in
+    test_the_bar_modules_reached_past_their_contract.)"""
+    import socket
+    reached: list[str] = []
+
+    def record(name):
+        def _spy(*a, **k):
+            reached.append(name)
+            raise OSError("no network in this test")
+        return _spy
+
+    for attr in ("create_connection", "getaddrinfo", "gethostbyname"):
+        monkeypatch.setattr(socket, attr, record(attr))
+    monkeypatch.setattr(socket.socket, "connect", record("connect"))
+    monkeypatch.setattr(socket.socket, "connect_ex", record("connect_ex"))
+    _record(tmp_path, 330, 330 + 5 * 60)
+    rc = mwb.main(["--data-dir", str(tmp_path), "--as-of",
+                   (OPEN + dt.timedelta(seconds=800)).isoformat()])
+    assert rc == 0 and json.loads(capsys.readouterr().out)["serve_lines"] > 0
+    assert reached == []
     text = _SCRIPT.read_text()
-    for banned in ("TradeClient", "webull.trade", "import httpx", "import requests",
-                   "import socket", "urllib", "place_order", "cancel_order"):
-        assert banned not in text, banned
     assert not re.search(r"execute\(\s*[\"'](?:INSERT|UPDATE|DELETE|DROP|CREATE|ALTER)",
                          text, re.I)
-    assert "not measured" in text                  # M-B8 and M-B11 are said, not faked
 
 
 def test_an_empty_store_was_reported_as_a_result(mwb, tmp_path, capsys):

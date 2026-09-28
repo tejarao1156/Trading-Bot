@@ -191,6 +191,7 @@ class WebullBarBook:
         self.last_problem: str | None = None
         self.excluded_copies = 0
         self.dropped_rows = 0
+        self.recorder_failures = 0
 
     # ------------------------------------------------------------- labels
     def _label(self, delay: float | None) -> str:
@@ -341,6 +342,22 @@ class WebullBarBook:
         return RefreshOutcome(at, True, count, answered, problem,
                               new_versions, newly_final)
 
+    def _record(self, name: str, **kwargs: Any) -> bool:
+        """Call one recorder writer; a recorder that raises stops nothing.
+
+        ``BarBook`` never raises, but the book does not trust that: the tape is
+        what trading reads and the disk is only a record of it, so a failing
+        write is counted and logged and the cycle carries on (a cycle never
+        raises, and a cycle that stops before ``_finalise`` serves nothing).
+        """
+        try:
+            getattr(self._recorder, name)(**kwargs)
+            return True
+        except Exception as exc:
+            self.recorder_failures += 1
+            log.warning("bar book %s failed: %r", name, exc)
+            return False
+
     def _breaker_reason(self) -> str | None:
         try:
             reason = self._reader.bar_breaker_reason()
@@ -355,7 +372,6 @@ class WebullBarBook:
             return "the bars answer carried no timezone-aware request time", 0, False
         endpoint = getattr(fetch, "endpoint", None)
         delay = _clean_delay(getattr(fetch, "delay_minutes", None))
-        self._last_success_at = at
         self._last_requested_at = requested
         self._prov = (endpoint, delay)
         series = getattr(fetch, "series", None)
@@ -365,6 +381,7 @@ class WebullBarBook:
 
         one = dt.timedelta(minutes=1)
         fresh: list[Bar] = []
+        accepted = 0                             # rows that passed every guard
         sessions: dict[dt.date, Any] = {}        # one calendar lookup per date
         for b in bars:
             try:
@@ -380,6 +397,7 @@ class WebullBarBook:
             except (AttributeError, ValueError, OverflowError, TypeError):
                 self.dropped_rows += 1
                 continue
+            accepted += 1
             h = content_hash(b)
             cur = self._tape.get(ts)
             if cur is not None and cur.hash == h and (cur.endpoint, cur.delay) \
@@ -390,9 +408,16 @@ class WebullBarBook:
             self._tape[ts] = _Copy(bar=b, hash=h, endpoint=endpoint, delay=delay,
                                    first_seen=requested, last_confirmed=requested)
             fresh.append(b)
+        if accepted:
+            # The window advances only on an answer that DELIVERED minutes
+            # (design 5.1: "minutes since last success"). An answer with no
+            # rows, or none the guards accepted, delivered nothing, so the
+            # minutes it failed to bring are asked for again on recovery.
+            self._last_success_at = at
         self._trim()
         if fresh and self._recorder is not None:
-            self._recorder.record_versions(
+            self._record(
+                "record_versions",
                 symbol=self.symbol, source=self._label(delay), endpoint=endpoint,
                 delay_minutes=delay, bars=fresh, first_seen=requested, at=at)
         return None, len(fresh), True
@@ -420,8 +445,8 @@ class WebullBarBook:
         if self._recorder is not None:
             for c in self._tape.values():
                 if c.final_at is not None and not c.final_recorded:
-                    c.final_recorded = True
-                    self._recorder.record_final(
+                    c.final_recorded = self._record(
+                        "record_final",
                         symbol=self.symbol, source=self._label(c.delay),
                         endpoint=c.endpoint, delay_minutes=c.delay, bar=c.bar,
                         final_at=c.final_at, confirmed_by=c.last_confirmed)
@@ -501,11 +526,13 @@ class WebullBarBook:
                              "count": len(ls.bars), "withheld": ls.withheld}
             if agg is not None and agg.bars and self._prov is not None:
                 endpoint, delay = self._prov
-                self._recorder.record_aggregates(
+                self._record(
+                    "record_aggregates",
                     symbol=self.symbol, interval=interval,
                     source=self._label(delay), endpoint=endpoint,
                     delay_minutes=delay, bars=agg.bars, served_at=at)
-        self._recorder.record_serve(
+        self._record(
+            "record_serve",
             source=self.recording_source, cycle_at=at, intervals=per,
             request={"asked": True, "count": count, "answered": answered,
                      "requested_at": self._last_requested_at if answered else None,

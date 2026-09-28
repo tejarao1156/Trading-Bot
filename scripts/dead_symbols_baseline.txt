@@ -244,3 +244,21 @@ tbot.storage.signal_reading_hold:update_level_tracking  # pending G-L4: J5.4 bui
 tbot.storage.signal_reading_hold:worse_level  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
 tbot.storage.trades:next_protective_generation
 tbot.storage.trades:record_protective_event
+
+# WB-B (docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5-6): the Webull bar book, its aggregator and its
+# recorder are built and tested but nothing calls them until build group WB-D wires them from app.py. WB-D
+# owns deleting every line below; the pending check fails the build the moment they are reachable.
+tbot.data.bar_aggregate:Aggregation  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
+tbot.data.bar_aggregate:aggregate_bars  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
+tbot.data.webull_bars:BarFetchLike  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
+tbot.data.webull_bars:BarReader  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
+tbot.data.webull_bars:LabelledSeries  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
+tbot.data.webull_bars:RefreshOutcome  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
+tbot.data.webull_bars:WebullBarBook  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
+tbot.storage.bar_book:BarBook.load_seed  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
+tbot.storage.bar_book:BarBook.record_aggregates  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
+tbot.storage.bar_book:BarBook.record_closed_bars  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
+tbot.storage.bar_book:BarBook.record_final  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
+tbot.storage.bar_book:BarBook.record_serve  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
+tbot.storage.bar_book:BarBook.record_versions  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
+tbot.storage.bar_book:content_hash  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6

@@ -316,3 +316,47 @@ def test_the_session_window_bounded_a_load_by_sessions_and_not_by_files(tmp_path
     assert len(bb.load_bars("TSLA", "1m", "webull", as_of=_at(40), sessions=1)) == 1
     assert len(bb.load_bars("TSLA", "1m", "webull", as_of=_at(40), sessions=5)) == 1
     assert len(bb.load_bars("TSLA", "1m", "webull", as_of=_at(40), sessions=6)) == 2
+
+
+def test_one_unwritable_row_stopped_the_rest_of_the_batch(tmp_path):
+    """The per-row handler and the per-call handler are different guarantees.
+    A row whose stamp cannot be compared (naive) fails inside the row loop; the
+    rows on either side of it must still be written."""
+    bb = BarBook(tmp_path)
+    naive = Bar(dt.datetime(2026, 9, 28, 9, 32), 1, 2, 1, 1, 1)
+    good = [_bar(0), _bar(1), _bar(3), _bar(4)]
+    assert _write(bb, [good[0], good[1], naive, good[2], good[3]], at=_at(60)) == 4
+    assert bb.write_failures == 1
+    span = [Bar(_at(0), 1, 2, 1, 1, 1), naive, Bar(_at(10), 1, 2, 1, 1, 1)]
+    assert bb.record_aggregates(symbol="TSLA", interval="5m", source="webull",
+                                endpoint=None, delay_minutes=0.0, bars=span,
+                                served_at=_at(60)) == 2
+    assert bb.record_closed_bars(symbol="TSLA", interval="5m", source="stockanalysis",
+                                 bars=span, at=_at(60)) == 2
+    assert bb.write_failures == 3
+
+
+def test_a_bad_argument_to_a_writer_raised_into_the_cycle(tmp_path):
+    """Arguments the call itself rejects (a naive clock, a nonsense interval)
+    fail outside the row loop. None of them may raise; each is counted."""
+    bb = BarBook(tmp_path)
+    b = _bar(0)
+    naive_clock = dt.datetime(2026, 9, 28, 10, 0)
+    assert bb.record_versions(symbol="TSLA", source="webull", endpoint=None,
+                              delay_minutes=0.0, bars=[b], first_seen=naive_clock,
+                              at=_at(60)) == 0
+    assert bb.record_versions(symbol="TSLA", source="webull", endpoint=None,
+                              delay_minutes=0.0, bars=[b], first_seen=_at(60),
+                              at=naive_clock) == 0
+    assert bb.record_aggregates(symbol="TSLA", interval="5x", source="webull",
+                                endpoint=None, delay_minutes=0.0, bars=[b],
+                                served_at=_at(60)) == 0
+    assert bb.record_aggregates(symbol="TSLA", interval="5m", source="webull",
+                                endpoint=None, delay_minutes=0.0, bars=[b],
+                                served_at=naive_clock) == 0
+    assert bb.record_closed_bars(symbol="TSLA", interval="5x", source="v",
+                                 bars=[b], at=_at(60)) == 0
+    assert bb.record_closed_bars(symbol="TSLA", interval="5m", source="v",
+                                 bars=[b], at=naive_clock) == 0
+    assert bb.write_failures == 6
+    assert not (tmp_path / "bars").exists()

@@ -11,6 +11,7 @@ import ast
 import datetime as dt
 import json
 import math
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +66,7 @@ class FakeReader:
         self.breaker: str | None = None
         self.fail = False
         self.raises = False
+        self.empty = False               # answers 200 with no rows at all
         self.transform = None            # callable(now, bar) -> bar
         self.extra: list[Bar] = []       # rows the vendor returns that it should not
 
@@ -77,6 +79,9 @@ class FakeReader:
             raise RuntimeError("the reader blew up")
         if self.breaker or self.fail:
             return None
+        if self.empty:
+            return FakeFetch(None, self.delay, self.endpoint,
+                             now + dt.timedelta(seconds=self.lag_s), count)
         one = dt.timedelta(minutes=1)
         bars = [b for b in self.truth.values() if b.ts + one <= now]
         bars.sort(key=lambda b: b.ts)
@@ -152,6 +157,25 @@ def test_a_series_was_judged_at_the_time_of_the_last_refresh_not_the_time_asked(
     later = book.trading_series("1m", now + dt.timedelta(minutes=30))
     assert _ts_set(later) == _ts_set(at_now)
 
+    # and the built intervals obey the same clock. Minute 09:34 is held at the
+    # first look and confirmed only at 09:40:00, after the 09:30 bucket's own
+    # grace has passed, so only the minutes' final_at keeps that bucket out of
+    # a read made at 09:38:20.
+    reader2 = FakeReader(lag_s=0.0)
+    book2 = WebullBarBook(reader2, recorder=BarBook(tmp_path / 'second'))
+    book2.refresh(_s(300.5))                       # minutes 0-3 final, minute 4 held
+    reader2.fail = True
+    book2.refresh(_s(400))
+    book2.refresh(_s(500))
+    reader2.fail = False
+    book2.refresh(_s(600))                         # minute 4 confirmed: final_at = 600
+    early = book2.series("5m", _s(500))
+    assert _ts_set(early.bars) == [] and early.withheld == 1
+    assert book2.trading_series("5m", _s(500)) is None
+    assert _ts_set(book2.series("5m", _s(600)).bars) == [OPEN]
+    assert [b.ts for b in book2.series("1m", _s(500)).bars.bars] == \
+        [OPEN + dt.timedelta(minutes=i) for i in range(4)]
+
 
 def test_a_naive_clock_was_read_as_utc_by_the_bar_book(tmp_path):
     book = WebullBarBook(FakeReader(), recorder=BarBook(tmp_path))
@@ -214,23 +238,34 @@ def test_one_cycle_asked_the_bars_endpoint_twice(tmp_path):
 
 
 def test_the_bar_request_slept_to_honour_a_rate_limit(tmp_path, monkeypatch):
-    def no_sleep(*_a, **_k):
-        raise AssertionError("the bar book slept")
-    monkeypatch.setattr(time, "sleep", no_sleep)
+    """Two layers, each able to fail alone. The BEHAVIOURAL one records every
+    sleep or timed wait the run makes (it records rather than raises: a raise
+    inside a cycle is swallowed by "a cycle never raises" and proves nothing).
+    The STATIC one catches a sleep bound at import (``from time import sleep``)
+    that patching ``time.sleep`` cannot see."""
+    slept: list[str] = []
+    monkeypatch.setattr(time, "sleep", lambda *a, **k: slept.append("time.sleep"))
+    monkeypatch.setattr(threading.Event, "wait",
+                        lambda self, *a, **k: slept.append("Event.wait") or False)
     reader = FakeReader()
     book = WebullBarBook(reader, recorder=BarBook(tmp_path))
     reader.breaker = "rate limited (HTTP 429); not asking again until 14:32:05 ET"
-    _run(book, 330, 450)
+    _run(book, 330, 450)                       # an open breaker: no request, no wait
     reader.breaker = None
     reader.fail = True
-    _run(book, 510, 630)
+    _run(book, 510, 630)                       # answers that never come
+    reader.fail = False
+    _run(book, 690, 900)
+    assert slept == []
+    assert len(reader.calls) > 0
     tree = ast.parse(SRC.read_text())
-    slept = [n for n in ast.walk(tree)
-             if (isinstance(n, ast.Attribute) and n.attr == "sleep")
+    named = [n for n in ast.walk(tree)
+             if (isinstance(n, ast.Attribute) and n.attr in ("sleep", "wait"))
              or (isinstance(n, ast.Name) and n.id == "sleep")]
     imports_time = [n for n in ast.walk(tree)
-                    if isinstance(n, ast.Import) and any(a.name == "time" for a in n.names)]
-    assert not slept and not imports_time
+                    if (isinstance(n, ast.Import) and any(a.name == "time" for a in n.names))
+                    or (isinstance(n, ast.ImportFrom) and n.module == "time")]
+    assert not named and not imports_time
 
 
 def test_a_holiday_cycle_asked_the_bars_endpoint(tmp_path):
@@ -274,6 +309,19 @@ def test_the_closing_minute_was_never_refetched_after_the_bell(tmp_path):
               and r["bar_ts"] == last.ts.isoformat()}
     assert closes == {last.close, revised.close}
 
+    # and the one finalising ask is sized 10 whatever gap preceded it (design
+    # 5.1); a gap-sized count would be 34 here.
+    reader2 = FakeReader()
+    book2 = WebullBarBook(reader2, recorder=BarBook(tmp_path / 'second'))
+    first = (CLOSE - OPEN).total_seconds() - 29 * 60 + 30   # 15:31:30
+    book2.refresh(_s(first))
+    reader2.fail = True
+    _run(book2, first + 60, (CLOSE - OPEN).total_seconds() + 90)   # to 16:01:30, all unanswered
+    reader2.fail = False
+    book2.refresh(CLOSE + dt.timedelta(seconds=150))          # 16:02:30, the finalising ask
+    asked = [(at.astimezone(ET).strftime("%H:%M:%S"), n) for at, n in reader2.calls]
+    assert asked[-1] == ("16:02:30", 10), asked
+
 
 def test_the_request_count_did_not_follow_the_gap_since_the_last_answer(tmp_path):
     reader = FakeReader()
@@ -294,6 +342,50 @@ def test_a_failed_cycle_advanced_the_request_window(tmp_path):
     reader.fail = False
     book.refresh(_s(390 + 20 * 60))
     assert reader.calls[-1][1] == 24            # 21 minutes + 3 from the last ANSWER, not 23 from the failed try
+
+
+def test_an_empty_answer_advanced_the_request_window(tmp_path):
+    """Design 5.1 sizes ``count`` by minutes since the last SUCCESS. An answer
+    with no rows is not one: the minutes it failed to deliver must be asked for
+    again once the vendor recovers, or they stay holes for the whole session."""
+    reader = FakeReader()
+    book = WebullBarBook(reader, recorder=BarBook(tmp_path))
+    _run(book, 330, 630)                                    # healthy to 09:40:30
+    reader.empty = True
+    _run(book, 690, 690 + 25 * 60)                          # 25 minutes of 200-and-nothing
+    reader.empty = False
+    resume = 690 + 26 * 60
+    book.refresh(_s(resume))
+    counts = [n for _, n in reader.calls]
+    assert counts[-1] >= 25 + 3, counts                      # sized from 09:40:30, not the last empty answer
+    at = _s(resume)
+    minutes = _ts_set(book.series("1m", at).bars)
+    want = [OPEN + dt.timedelta(minutes=i) for i in range(len(minutes))]
+    assert minutes == want and len(minutes) == 37, "the outage minutes never entered the tape"
+    five = book.series("5m", at)
+    assert five.withheld == 0, five.withheld
+
+
+def test_a_first_empty_answer_shrank_the_boot_window(tmp_path):
+    reader = FakeReader()
+    book = WebullBarBook(reader, recorder=BarBook(tmp_path))
+    reader.empty = True
+    book.refresh(_s(330))                                    # boot: answered, nothing in it
+    reader.empty = False
+    book.refresh(_s(390))
+    assert [n for _, n in reader.calls] == [1200, 1200]      # nothing was ever received
+
+
+def test_an_answer_no_guard_accepted_advanced_the_request_window(tmp_path):
+    """Rows came back, but every one was refused (pre-market here): as much a
+    non-delivery as an empty answer, so the window must not move."""
+    reader = FakeReader(minutes=0)
+    reader.extra = [Bar(dt.datetime(2026, 9, 28, 8, 0, tzinfo=ET), 1, 2, 1, 1, 1)]
+    book = WebullBarBook(reader, recorder=BarBook(tmp_path))
+    book.refresh(_s(330))
+    book.refresh(_s(390))
+    assert [n for _, n in reader.calls] == [1200, 1200]
+    assert book.dropped_rows == 2
 
 
 # ---------------------------------------------------- provenance, no blending
@@ -405,31 +497,120 @@ def test_a_reader_that_raised_stopped_the_cycle(tmp_path):
     assert book.trading_series("1m", _s(600)) is None
 
 
+class _NoisyDiskBarBook(BarBook):
+    """A recorder whose reads succeed (empty) and whose every write fails."""
+
+    def _read(self, path):
+        return []
+
+
 def test_a_bar_book_write_failure_stopped_the_bars_stage(tmp_path):
+    healthy = BarBook(tmp_path / "healthy")
+    book = WebullBarBook(FakeReader(), recorder=healthy)
+    book.refresh(_s(330))
+    lines = len(_lines(healthy))
+    assert lines > 5
+
     blocker = tmp_path / "file"
     blocker.write_text("x")
-    rec = BarBook(blocker)                            # every write will fail
-    book = WebullBarBook(FakeReader(), recorder=rec)
-    _run(book, 330, 900)
-    assert rec.write_failures > 0
-    assert book.trading_series("5m", _s(900)) is not None
+    rec = _NoisyDiskBarBook(blocker)                  # every write will fail
+    broken = WebullBarBook(FakeReader(), recorder=rec)
+    broken.refresh(_s(330))
+    # every line the healthy run wrote was attempted and failed on its own,
+    # so one bad row did not take the rest of its batch down with it
+    assert rec.write_failures == lines, (rec.write_failures, lines)
+    _run(broken, 390, 900)
+    assert broken.trading_series("5m", _s(900)) is not None
 
 
-def test_rows_the_calendar_or_the_clock_forbade_entered_the_tape(tmp_path):
-    reader = FakeReader()
-    naive = Bar(dt.datetime(2026, 9, 28, 13, 40), 1, 2, 1, 1, 1)
-    premarket = Bar(dt.datetime(2026, 9, 28, 8, 0, tzinfo=ET), 1, 2, 1, 1, 1)
-    holiday = Bar(dt.datetime(2026, 7, 3, 10, 0, tzinfo=ET), 1, 2, 1, 1, 1)
-    no_close = Bar(_bar(3).ts, 1, 2, 1, math.nan, 1)
-    forming = Bar(_s(600 - 30 + 30) - dt.timedelta(seconds=30), 1, 2, 1, 1, 1)
-    reader.extra = [naive, premarket, holiday, no_close, forming]
-    book = WebullBarBook(reader, recorder=BarBook(tmp_path))
-    at = _s(600)
-    book.refresh(at)
-    bars = book.series("1m", at).bars.bars
-    assert all(OPEN <= b.ts < CLOSE for b in bars)
-    assert len({b.ts for b in bars}) == len(bars)
-    assert book.dropped_rows >= 4
+class _RaisingRecorder:
+    """A recorder that breaks its own contract (``BarBook`` never raises)."""
+    write_failures = 0
+
+    def load_seed(self, *a, **k):
+        raise RuntimeError("no disk")
+
+    def record_versions(self, **k):
+        raise RuntimeError("no disk")
+
+    record_final = record_aggregates = record_serve = record_versions
+
+
+def test_a_malformed_answer_stopped_the_cycle(tmp_path):
+    """An answer object that blows up when read is one more thing the reader
+    contract cannot rule out. The cycle records it and carries on."""
+    class Hostile(FakeFetch):
+        @property
+        def series(self):
+            raise RuntimeError("the answer cannot be read")
+
+        @series.setter
+        def series(self, _value):
+            pass
+
+    class HostileReader(FakeReader):
+        def stock_bars_fetch(self, symbol, count=200, *, now, end_time=None):
+            good = super().stock_bars_fetch(symbol, count, now=now)
+            return Hostile(good.series, good.delay_minutes, good.endpoint,
+                           good.requested_at, good.count)
+
+    book = WebullBarBook(HostileReader(), recorder=BarBook(tmp_path))
+    out = book.refresh(_s(600))                       # must not raise
+    assert out.answered is False and out.problem and "failed" in out.problem
+    assert book.trading_series("1m", _s(600)) is None
+
+
+def test_a_recorder_that_raised_stopped_the_bars_stage(tmp_path):
+    """The book must serve what it fetched even if the recorder raises: the
+    tape is what trading reads, the disk is only a record of it."""
+    book = WebullBarBook(FakeReader(), recorder=_RaisingRecorder())
+    _run(book, 330, 900)                              # must not raise
+    served = book.trading_series("5m", _s(900))
+    assert served is not None and len(served) >= 1
+    assert book.trading_series("1m", _s(900)) is not None
+    assert book.last_problem is None or "record" in book.last_problem
+
+
+def _naive_local_clock(monkeypatch):
+    """Make a naive datetime mean Eastern to ``astimezone``, so the naive row's
+    only defence is the book's own timezone guard and not a coincidental
+    session filter on a machine set to another zone."""
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+
+
+@pytest.mark.parametrize("label,junk,gap", [
+    ("premarket", Bar(dt.datetime(2026, 9, 28, 8, 0, tzinfo=ET), 1, 2, 1, 1, 1), None),
+    ("a full closure", Bar(dt.datetime(2026, 7, 3, 10, 0, tzinfo=ET), 1, 2, 1, 1, 1), None),
+    ("the previous session's closing bell",
+     Bar(dt.datetime(2026, 9, 25, 16, 0, tzinfo=ET), 1, 2, 1, 1, 1), None),
+    ("seconds", Bar(OPEN + dt.timedelta(minutes=3, seconds=30), 1, 2, 1, 1, 1), 3),
+    ("microseconds", Bar(OPEN + dt.timedelta(minutes=3, microseconds=5), 1, 2, 1, 1, 1), 3),
+    ("a nan close", Bar(OPEN + dt.timedelta(minutes=3), 1, 2, 1, math.nan, 1), 3),
+    ("an infinite close", Bar(OPEN + dt.timedelta(minutes=3), 1, 2, 1, math.inf, 1), 3),
+    ("a forming minute", Bar(OPEN + dt.timedelta(minutes=10), 1, 2, 1, 1, 1), None),
+    ("a naive stamp", Bar(dt.datetime(2026, 9, 28, 9, 33), 1, 2, 1, 1, 1), 3),
+])
+def test_rows_the_calendar_or_the_clock_forbade_entered_the_tape(
+        tmp_path, monkeypatch, label, junk, gap):
+    """One junk row per case, on its own, at a minute the vendor gave no real bar
+    for, so a guard removed shows up as an extra tape entry and nothing masks it.
+    The count of new tape entries is the book's own measure of what it accepted."""
+    _naive_local_clock(monkeypatch)
+    try:
+        reader = FakeReader()
+        if gap is not None:
+            del reader.truth[_bar(gap).ts]
+        reader.extra = [junk]
+        book = WebullBarBook(reader, recorder=None)
+        at = _s(630)                          # 09:40:30: minutes 0-9 have ended
+        out = book.refresh(at)
+        real = 10 - (1 if gap is not None else 0)
+        assert out.new_versions == real, (label, out.new_versions)
+        assert book.dropped_rows == 1, label
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 # --------------------------------------------------------------- restart
@@ -497,20 +678,6 @@ def test_the_tape_grew_past_five_sessions(tmp_path):
 
 
 # ---------------------------------------------------- inert, no trade path
-def test_the_bar_book_reached_past_its_own_contract():
-    tree = ast.parse(SRC.read_text())
-    imported: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported += [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            imported.append(node.module or "")
-    text = SRC.read_text()
-    assert not any("webull_quotes" in m or m.startswith("webull") for m in imported), imported
-    assert "TradeClient" not in text and "webull.trade" not in text
-    assert "BarFetch" not in [n.id for n in ast.walk(tree) if isinstance(n, ast.Name)]
-
-
 def test_a_measurement_reader_was_wired_to_a_trading_consumer():
     # load_versions returns held versions; load_bars is the replay read. The
     # live book reads its own seed through load_seed and nothing else.
