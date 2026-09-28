@@ -532,23 +532,26 @@ def r8_limit_orders_only(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     check, and IEEE 754 makes every ordered comparison against ``nan`` False,
     including ``nan <= 0``. A NaN never legitimately reaches here -- no
     producer emits one -- but this is the last gate before the adapter, and
-    the adapter's own ``isfinite`` check (``webull.py:1331``) was untested. A
-    non-finite limit must fail here explicitly rather than rely on a producer
-    that could regress.
+    the adapter's own ``isfinite`` check (``webull.py:1792``) was untested
+    until ``test_a_nan_limit_order_survived_untested_at_the_adapter`` closed
+    that gap too. A non-finite limit must fail here explicitly rather than
+    rely on a producer that could regress.
 
     **A zero or negative quantity passed here too**, for the same reason: this
     rule is titled "limit orders only" and read only ``order_type`` and
     ``limit_price``, never ``quantity``. Every producer already refuses
     ``quantity <= 0`` (``app._sized_for_level``'s callers) and the adapter
-    refuses it again (``webull.py:1302``), so this is defence in depth, not
+    refuses it again (``webull.py:1767``), so this is defence in depth, not
     the first line -- but a negative quantity makes ``net_debit`` negative,
     which would let R2, R14, R15 and R16 pass vacuously on a producer
     regression, so the house's own first rule should not be the one that lets
     it through.
 
     Guarded by ``test_r8_a_nan_limit_price_survived_the_nonpositive_check``,
-    ``test_r8_a_zero_quantity_passed_every_rule`` and
-    ``test_r8_a_negative_quantity_passed_every_rule``.
+    ``test_r8_a_zero_quantity_passed_every_rule``,
+    ``test_r8_a_negative_quantity_passed_every_rule``, and, on the adapter
+    side, ``test_a_zero_quantity_order_survived_untested_at_the_adapter`` and
+    ``test_a_nan_limit_order_survived_untested_at_the_adapter``.
     """
     if intent.order_type is not OrderType.LIMIT:
         return Verdict.fail("R8", f"{intent.order_type.value} orders are never allowed")
