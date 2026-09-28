@@ -117,6 +117,71 @@ def _identity_records(session: m.LoadedSession) -> list[report.RTHCycleRecord]:
     return records
 
 
+_INDEPENDENT_SUMMARY = re.compile(
+    r"^(?P<date>\d{4}-\d\d-\d\d) \d\d:\d\d:\d\d ET INFO\s+(?P<clock>\d\d:\d\d:\d\d) "
+    r"(?P<level>L\d)\s+news (?P<seen>\d+)/(?P<total>\d+)\s+chain (?P<chain>\d+)\s+cand (?P<cand>\d+)"
+)
+
+
+def _independent_records(stores, day: dt.date, stamps) -> list[report.RTHCycleRecord]:
+    """The replay a perfect arm would produce, built from the raw stores by a
+    DIFFERENT route than the loader takes: levels, candidate counts and chains come
+    from a regex over the log's own text (not `parse_summary_line`), and buys and
+    exits from SQL joined to `option_contract` (not `_ledger_rows`). Only the cycle
+    stamp is borrowed from the session, to pair a whole-second log clock with its
+    microsecond stamp. If the loader mis-reads a summary, drops a row or gets a
+    column wrong, this record and the loader's side disagree and V1/V2/V3/V5 fail;
+    a record built from the loader's own rows would agree with any error."""
+    by_clock = {s.replace(microsecond=0): s for s in stamps}
+    prefix = day.isoformat() + " "
+    summaries = []
+    with open(stores["log"], encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if not line.startswith(prefix):
+                continue
+            hit = _INDEPENDENT_SUMMARY.match(line)
+            if hit is None:
+                continue
+            clock = dt.datetime.combine(day, dt.time.fromisoformat(hit.group("clock")), tzinfo=ET)
+            if clock in by_clock:
+                summaries.append((by_clock[clock], hit))
+    conn = sqlite3.connect(f"file:{stores['ledger']}?mode=ro", uri=True)
+    lo, hi = f"{day.isoformat()}T00:00", f"{(day + dt.timedelta(days=1)).isoformat()}T23:59"
+    buys: dict[dt.datetime, list[dict]] = {}
+    for as_of, occ, limit in conn.execute(
+        "SELECT d.as_of, c.occ_symbol, d.limit_price FROM decision d "
+        "JOIN option_contract c ON c.contract_id = d.contract_id "
+        "WHERE d.action = 'buy' AND d.as_of >= ? AND d.as_of <= ?",
+        (lo, hi),
+    ):
+        at = dt.datetime.fromisoformat(as_of).astimezone(ET)
+        if at.date() == day:
+            buys.setdefault(at, []).append({"side": "buy", "occ": occ, "limit": limit})
+    exits: dict[dt.datetime, list[dict]] = {}
+    ordered = sorted(stamps)
+    for filled_at, occ in conn.execute(
+        "SELECT f.filled_at, c.occ_symbol FROM fill f "
+        "JOIN option_contract c ON c.contract_id = f.contract_id "
+        "WHERE f.qty < 0 AND f.filled_at >= ? AND f.filled_at <= ?",
+        (lo, hi),
+    ):
+        at = dt.datetime.fromisoformat(filled_at).astimezone(ET)
+        if at.date() == day:
+            owner = max(s for s in ordered if s <= at)
+            exits.setdefault(owner, []).append({"occ": occ})
+    conn.close()
+    return [
+        report.RTHCycleRecord(
+            at=stamp, segment_sha="independent", level=hit.group("level"),
+            acting_level=hit.group("level"), market_open=True,
+            news_items=int(hit.group("seen")), clusters=0,
+            chain_contracts=int(hit.group("chain")), candidates=int(hit.group("cand")),
+            orders=buys.get(stamp, []), exits=exits.get(stamp, []),
+        )
+        for stamp, hit in sorted(summaries, key=lambda pair: pair[0])
+    ]
+
+
 def _v_checks(records, session, tolerances):
     return {
         "V1": validate.check_v1_level_match(records, session.summaries, tolerances=tolerances),
@@ -169,12 +234,26 @@ def test_the_replay_harness_only_ever_saw_synthetic_data(friday, real_stores, to
     assert len(friday.cycle_stamps) == 388
 
     # -- CR-5 reproduces its known result on the real session ----------------
-    checks = _v_checks(_identity_records(friday), friday, tolerances)
+    # The replay judged is built from the raw stores by a route that shares no code
+    # with the loader (see `_independent_records`), so V1/V2/V3/V5 compare two
+    # separate readings of the recording, not the loader with itself.
+    independent = _independent_records(real_stores, FRIDAY, friday.cycle_stamps)
+    assert len(independent) == 388 == len(friday.summaries)
+    assert sum(len(r.orders) for r in independent) == 5
+    assert sum(len(r.exits) for r in independent) == 6
+    checks = _v_checks(independent, friday, tolerances)
     assert {k: v.passed for k, v in checks.items()} == dict.fromkeys(("V1", "V2", "V3", "V5"), True)
     assert checks["V1"].measured["total"] == checks["V2"].measured["total"] == 388
     assert checks["V3"].measured["live_total"] == checks["V3"].measured["replay_total"] == 5
     assert checks["V3"].measured["matched"] == 5
     assert checks["V5"].measured["live_total"] == 6 and checks["V5"].measured["matched"] == 6
+    # ... and the two routes agree cycle by cycle, not just in the totals
+    by_at = {r.at: r for r in independent}
+    for reading in friday.summaries:
+        mine = by_at[reading.at]
+        assert (mine.level, mine.candidates, mine.chain_contracts, mine.news_items) == (
+            reading.level, reading.cand, reading.chain, reading.news_seen
+        )
 
 
 def test_a_broken_replay_passed_validation_on_the_real_session(friday, tolerances):
@@ -250,6 +329,24 @@ def test_a_session_with_no_recorded_book_was_loaded(real_stores):
     with pytest.raises(m.SessionRecordingGap) as caught:
         _load(real_stores, dt.date(2026, 9, 23))
     assert caught.value.gaps[0].kind == "book_partition_missing"
+
+
+def test_a_session_whose_log_could_not_be_read_loaded_with_the_book_check_off(real_stores):
+    """2026-09-18: the log's RTH lines carry no date, so not one summary is read. It
+    used to LOAD -- 373 cycles, no summary, the book-gap check silently skipped, a
+    mixed nasdaq/cboe book. It is refused, and the cause is named. The premise is
+    re-derived from the store: the ledger holds no health event on or before that
+    day (F9), which is why the session's health tier is `unrecorded`."""
+    with pytest.raises(m.SessionRecordingGap) as caught:
+        _load(real_stores, dt.date(2026, 9, 18))
+    assert [g.kind for g in caught.value.gaps] == ["log_summary_missing"]
+    assert caught.value.gaps[0].seconds == pytest.approx(6.5 * 3600)
+    conn = sqlite3.connect(f"file:{real_stores['ledger']}?mode=ro", uri=True)
+    first = conn.execute("SELECT MIN(at) FROM source_health_event").fetchone()[0]
+    conn.close()
+    assert first is not None and dt.datetime.fromisoformat(first) >= dt.datetime(
+        2026, 9, 19, tzinfo=ET
+    ), "the ledger holds health events from before 9/19; F9's premise no longer holds"
 
 
 def test_the_real_seed_carried_the_future(friday):

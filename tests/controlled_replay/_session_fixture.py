@@ -150,12 +150,19 @@ def build_session(
     book_rows_hook: Callable[[list[dict[str, object]]], None] | None = None,
     drive_pct: dict[int, float] | None = None,
     book_lag_s: float = 0.0,
+    no_summary_for: Sequence[int] = (),
+    spot_offset_s: int = 1,
 ) -> MiniSession:
     """`skip_cycles` removes a cycle from EVERY store (the bot was down);
     `chain_zero` makes the log report `chain 0` and records no book for it;
     `no_book_for` records a chain in the log but drops that cycle's book;
     `book_lag_s` makes the book read land that long AFTER its cycle's stamp (the
-    Webull chain's behaviour), where 0 is the Cboe book's (ingest == cycle clock)."""
+    Webull chain's behaviour), where 0 is the Cboe book's (ingest == cycle clock).
+    `no_summary_for` leaves a cycle's summary line out of the log while every other
+    store still records it (a log that lost the line, or an era whose log is not
+    readable). `spot_offset_s` is how many whole seconds after the cycle's stamp
+    its spot print is logged: the real log writes it 0 to 1 s after the stamp, and
+    a print in the SAME second as the stamp is the commonest real case."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     s = MiniSession(tmp_path)
     conn = make_ledger(s.ledger)
@@ -171,7 +178,7 @@ def build_session(
             (iso(clock), iso(clock + dt.timedelta(seconds=9))),
         )
         whole = clock.replace(microsecond=0)
-        spot_at = whole + dt.timedelta(seconds=1)
+        spot_at = whole + dt.timedelta(seconds=spot_offset_s)
         wrote = whole + dt.timedelta(seconds=9)
         price = 370.0 + (i % 50) / 100
         lines.append(
@@ -179,10 +186,11 @@ def build_session(
             f"pyth ${price + 0.01:.2f} +/-$0.1000 (agree to $0.01)"
         )
         chain = 0 if i in chain_zero else 5142
-        lines.append(
-            f"{DAY.isoformat()} {wrote:%H:%M:%S} ET INFO    {whole:%H:%M:%S} L3  "
-            f"news 516/321  chain {chain}  cand 0  errors 3"
-        )
+        if i not in no_summary_for:
+            lines.append(
+                f"{DAY.isoformat()} {wrote:%H:%M:%S} ET INFO    {whole:%H:%M:%S} L3  "
+                f"news 516/321  chain {chain}  cand 0  errors 3"
+            )
         if drive_pct and i in drive_pct:
             lines.append(
                 f"{DAY.isoformat()} {wrote:%H:%M:%S} ET WARNING cycle error: opening drive "

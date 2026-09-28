@@ -1720,6 +1720,10 @@ def detect_recording_gaps(
        `max_book_age_s`. An older-than-live book inside that bound is the
        delayed vendor's normal re-serve (F2) and errs in the pessimistic
        direction, so it is not a gap.
+    4. `log_summary_missing`: checks 2 and 3 need the log's summary line for the
+       cycle. A stretch of cycles with no readable summary, longer than
+       `max_gap_s`, is a stretch on which they were not run; it is refused
+       rather than passed vacuously.
     """
     gaps: list[RecordingGap] = []
     rth = [s for s in cycle_stamps if window_open <= s <= window_close]
@@ -1738,6 +1742,30 @@ def detect_recording_gaps(
                 )
             )
     by_at = {s.at: s for s in summaries}
+    # 2b. `log_summary_missing`: the book checks below are driven by the log's
+    # per-cycle summary (`chain N`). A cycle with no readable summary is a cycle the
+    # book cannot be checked on -- and a session whose log gave NO summaries (an era
+    # whose lines carry no date, or a log that was rotated away) would otherwise skip
+    # the checks entirely and load with a hole in its book served as current. So the
+    # unchecked stretch is held to the same tolerance as a missing cycle: longer than
+    # `max_gap_s` between two checked cycles (the session's open and close being the
+    # ends) is refused, never waved through.
+    if any(stamp not in by_at for stamp in rth):
+        checked = [stamp for stamp in rth if stamp in by_at]
+        for earlier, later in itertools.pairwise([window_open, *checked, window_close]):
+            seconds = (later - earlier).total_seconds()
+            if seconds > tolerances.max_gap_s:
+                gaps.append(
+                    RecordingGap(
+                        "log_summary_missing",
+                        earlier,
+                        later,
+                        seconds,
+                        f"{seconds:.0f}s with no readable log summary between {earlier:%H:%M:%S} "
+                        f"and {later:%H:%M:%S} (tolerance {tolerances.max_gap_s:.0f}s), so the "
+                        f"recorded book cannot be checked against what the bot logged it saw",
+                    )
+                )
     missing: list[dt.datetime] = []
     stale: list[dt.datetime] = []
     for stamp in rth:
@@ -2015,10 +2043,13 @@ def load_session(
         news_rows = _ledger_rows(
             conn, "news_item", tz=tz, since=window_open - dt.timedelta(hours=4), until=window_end
         )
-        health_seen = conn.execute(
-            "SELECT COUNT(*) FROM source_health_event WHERE at < ?",
-            ((day_end + dt.timedelta(days=1)).astimezone(dt.UTC).isoformat(),),
-        ).fetchone()[0]
+        # Was health being recorded BY THE END OF THIS SESSION'S DAY? The count runs
+        # up to `day_end`, never past it: the recorder started on 9/19 (F9), so an
+        # event stamped the next morning says nothing about 9/18, and counting it
+        # called an unrecorded day recorded (a modelled input quoted as recorded).
+        health_seen = len(
+            _ledger_rows(conn, "source_health_event", tz=tz, since=None, until=day_end)
+        )
     finally:
         conn.close()
 

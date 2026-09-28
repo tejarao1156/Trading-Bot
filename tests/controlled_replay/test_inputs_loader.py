@@ -13,6 +13,7 @@ Mutation proof: each test was run with its defect reinstated and confirmed to fa
 from __future__ import annotations
 
 import ast
+import contextlib
 import datetime as dt
 import socket
 import sqlite3
@@ -171,29 +172,83 @@ def test_a_cycle_written_after_midnight_was_dated_a_day_late():
     assert m._cycle_datetime(log_at, "00:00:01", ET) == dt.datetime(2026, 9, 26, 0, 0, 1, tzinfo=ET)
 
 
-def test_the_replay_served_a_quote_fresher_than_live_saw_from_the_real_log(baseline):
-    """Each cycle's own print is attached to that cycle (it was logged a second
-    after the cycle's stamp, inside it), so the cycle sees ITS price -- and a
-    stamp one second earlier sees the previous cycle's, never the next."""
-    _, session = baseline
+@pytest.mark.parametrize("spot_offset_s", [0, 1])
+def test_the_replay_served_a_quote_fresher_than_live_saw_from_the_real_log(tmp_path, spot_offset_s):
+    """Each cycle's own print is attached to that cycle, so the cycle sees ITS price
+    -- and a stamp one second earlier sees the previous cycle's, never the next.
+    The real log writes the print in the cycle stamp's own second (offset 0, the
+    commonest case) or one second after it (offset 1); both must hold."""
+    session = _load(fx.build_session(tmp_path, spot_offset_s=spot_offset_s))
     k = 7
     own = session.quote_at(fx.cycle_clock(k))
     assert own is not None and own.price == pytest.approx(370.0 + (k % 50) / 100)
     assert own.fetched_at == fx.cycle_clock(k) and own.tier == "logged"
     earlier = session.quote_at(fx.cycle_clock(k) - dt.timedelta(seconds=1))
     assert earlier.price == pytest.approx(370.0 + ((k - 1) % 50) / 100)
+    assert session.provenance["log"]["unattached_in_window"] == 0
 
 
 def test_a_spot_print_from_between_cycles_was_attached_to_one(tmp_path):
     """A print logged 30 s after a cycle's summary belongs to no cycle: it is
-    counted, kept at its own write time, and never attached to a neighbour."""
+    counted, kept at its own write time, and never attached to a neighbour. The
+    edge is pinned too: one written 3 s after the summary (the grace is 2 s) is
+    equally nobody's."""
     stray = f"{DAY.isoformat()} 09:36:00 ET INFO    spot: stockanalysis $111.11 (uncorroborated, one source)"
-    session = _load(fx.build_session(tmp_path, extra_log_lines=[stray]))
-    assert session.provenance["log"]["unattached_in_window"] == 1
+    # cycle 9 = 09:39:30, its summary written 09:39:39: 09:39:42 is 3 s after it
+    edge = f"{DAY.isoformat()} 09:39:42 ET INFO    spot: stockanalysis $222.22 (uncorroborated, one source)"
+    session = _load(fx.build_session(tmp_path, extra_log_lines=[stray, edge]))
+    assert session.provenance["log"]["unattached_in_window"] == 2
     at5 = session.quote_at(fx.cycle_clock(5))  # cycle 5 = 09:35:30
     assert at5.price == pytest.approx(370.0 + 5 / 100)
     late = session.quote_at(fx.cycle_clock(6) - dt.timedelta(seconds=0.5))
     assert late.price == 111.11  # visible only from its own write time (09:36:00)
+    at9 = session.quote_at(fx.cycle_clock(9))
+    assert at9.price == pytest.approx(370.0 + 9 / 100)  # not the 3-s-late print
+    assert session.quote_at(dt.datetime(2026, 9, 25, 9, 39, 42, tzinfo=ET)).price == 222.22
+
+
+def test_a_spot_print_in_its_cycles_own_second_was_attached_to_the_cycle_before(tmp_path):
+    """The commonest real case: the print is logged in the SAME whole second as the
+    cycle's stamp (the summary says `09:31:30`, the spot line was written
+    `09:31:30`). `bisect_left` reads that as "before this cycle" and hands the print
+    to the previous one -- whose summary was written 50 s earlier -- so it falls
+    outside the grace and every print in the session is called unattached."""
+    s = fx.build_session(tmp_path, spot_offset_s=0)
+    session = _load(s)
+    parsed = m.parse_session_log(s.log, DAY)
+    assert parsed.unattached == () and parsed.counts["unattached_lines"] == 0
+    assert session.provenance["log"]["unattached_in_window"] == 0
+    assert len(parsed.spot) == fx.N_CYCLES
+    k = 7  # cycle 7 = 09:37:30.4; its print is logged at 09:37:30
+    own = next(r for r in parsed.spot if r.logged_at == dt.datetime(2026, 9, 25, 9, 37, 30, tzinfo=ET))
+    assert own.at == fx.cycle_clock(k).replace(microsecond=0)  # its OWN cycle, not cycle 6
+    assert session.quote_at(fx.cycle_clock(k)).price == pytest.approx(370.0 + k / 100)
+
+
+def test_a_line_logged_after_its_summary_was_left_unattached_by_a_zero_grace(tmp_path):
+    """The grace exists for the drive warning, written in the summary's own second
+    or just after. It is exactly two seconds: a line two seconds after the summary
+    still belongs to its cycle, one written three seconds after does not (it is
+    kept at its own write time and counted, never handed to a neighbour)."""
+
+    def drive(at: str, pct: float) -> str:
+        return (
+            f"{DAY.isoformat()} {at} ET WARNING cycle error: opening drive {pct:+.2f}% from the "
+            f"open: {pct:+.2f}% from the 384.21 open"
+        )
+
+    # cycle 20 = 09:50:30 (summary written 09:50:39); cycle 40 = 10:10:30 (10:10:39)
+    session = _load(
+        fx.build_session(
+            tmp_path, extra_log_lines=[drive("09:50:41", -1.11), drive("10:10:42", -2.22)]
+        )
+    )
+    by_at = {d.at: d.pct_from_open for d in session.drive}
+    assert by_at[fx.cycle_clock(20)] == -1.11  # +2 s: still cycle 20's
+    stray = dt.datetime(2026, 9, 25, 10, 10, 42, tzinfo=ET)
+    assert by_at[stray] == -2.22  # +3 s: nobody's; kept at its own write time
+    assert fx.cycle_clock(40) not in by_at
+    assert session.provenance["log"]["unattached_in_window"] == 1
 
 
 def test_a_drive_reading_was_attached_to_the_wrong_cycle(tmp_path):
@@ -355,6 +410,42 @@ def test_a_snapshot_with_no_recorded_age_was_served_with_an_invented_one(tmp_pat
     assert load.unservable[0][:2] == ("k", "no_single_data_age_s")
 
 
+def test_a_snapshot_with_no_recorded_age_was_dropped_from_a_session_that_loaded(tmp_path):
+    """`load_book_rows` reports the snapshot it cannot serve; `load_session` is what
+    must act on it. A snapshot read DURING the session that has no recorded age is a
+    hole in the book, so the session is refused (`book_snapshot_unservable`), not
+    loaded without it. One read outside the session (a 9/28 read filed under 9/25)
+    could never have been served to it and does not refuse it; one with no ingest
+    stamp at all cannot be shown to be outside it, and does."""
+    inside = fx.cycle_clock(50).astimezone(UTC) + dt.timedelta(seconds=4)
+
+    def no_age(rows):
+        rows.append(fx.book_row(key="k-noage", occ="TSLA260930C00370000", ingest=inside,
+                                data_age_s=None))
+
+    with pytest.raises(m.SessionRecordingGap) as caught:
+        _load(fx.build_session(tmp_path / "inside", book_rows_hook=no_age))
+    gap = next(g for g in caught.value.gaps if g.kind == "book_snapshot_unservable")
+    assert "k-noage" in gap.detail and "no_single_data_age_s" in gap.detail
+
+    def after_the_session(rows):
+        late = dt.datetime(2026, 9, 28, 8, 53, tzinfo=UTC)
+        rows.append(fx.book_row(key="k-late", occ="TSLA260930C00370000", ingest=late,
+                                data_age_s=None))
+
+    session = _load(fx.build_session(tmp_path / "outside", book_rows_hook=after_the_session))
+    assert len(session.cycle_stamps) == fx.N_CYCLES
+
+    def no_stamp(rows):
+        rows.append(fx.book_row(key="k-nostamp", occ="TSLA260930C00370000", ingest=inside,
+                                ingest_ts=None))
+
+    with pytest.raises(m.SessionRecordingGap) as unstamped:
+        _load(fx.build_session(tmp_path / "unstamped", book_rows_hook=no_stamp))
+    assert any(g.kind == "book_snapshot_unservable" and "no_ingest_ts" in g.detail
+               for g in unstamped.value.gaps)
+
+
 def test_a_book_read_after_the_session_was_served_during_it(tmp_path):
     """The 9/25 partition holds a Webull key ingested on 9/28. It is invisible to
     every 9/25 cycle -- and not counted among the session's sources."""
@@ -421,6 +512,28 @@ def test_a_read_between_cycles_was_attributed_to_the_earlier_cycle():
     assert moved == 2
 
 
+def test_a_read_in_a_hole_between_cycles_was_served_to_the_cycle_before_the_hole(tmp_path):
+    """In a real session the cadence is 60 s, so a read is almost never further than
+    a cycle from the stamp before it -- except inside a hole the tolerance allows
+    (here cycles 100 and 101 are missing). A read 90 s after cycle 99 happened
+    between cycles: opt-in `ingesting_cycle` must not move it back to cycle 99, or a
+    quote taken after 99 is served to a moment before it."""
+    hole_read = fx.cycle_clock(99).astimezone(UTC) + dt.timedelta(seconds=90)
+
+    def extra(rows):
+        rows.append(fx.book_row(key="k-in-the-hole", occ="TSLA260930C00370000", ingest=hole_read))
+
+    s = fx.build_session(tmp_path, book_lag_s=6.0, skip_cycles=[100, 101], book_rows_hook=extra)
+    session = _load(s, book_visibility="ingesting_cycle")
+    (row,) = [r for r in session.book if r.key == "k-in-the-hole"]
+    assert row.visible_from is None  # visible only from its own ingest_ts
+    at99 = fx.cycle_clock(99)
+    assert session.book_at(at99 + dt.timedelta(seconds=89)).served.key != "k-in-the-hole"
+    assert session.book_at(at99 + dt.timedelta(seconds=91)).served.key == "k-in-the-hole"
+    # every ordinary read was still moved to the cycle that made it
+    assert session.provenance["book"]["reads_moved_to_their_cycle"] == fx.N_CYCLES - 2
+
+
 def test_the_strict_rule_is_still_the_default_and_exact_for_the_cboe_book(tmp_path):
     session = _load(fx.build_session(tmp_path))
     assert session.provenance["book"]["visibility"] == "ingest_ts"
@@ -450,6 +563,76 @@ def test_a_gap_of_exactly_three_cycles_was_refused(tmp_path):
     _load(fx.build_session(tmp_path / "in", skip_cycles=[100, 101]))  # 180 s: accepted
     with pytest.raises(m.SessionRecordingGap):
         _load(fx.build_session(tmp_path / "out", skip_cycles=[100, 101, 102]))  # 240 s
+
+
+def test_a_recording_that_opened_late_was_accepted_as_the_whole_session(tmp_path):
+    """The hole at the OPEN edge: the first cycle is at 09:30:30, so skipping cycles
+    0 and 1 leaves 150 s between the bell and the first record -- inside the
+    tolerance -- and skipping 0, 1 and 2 leaves 210 s, which is not. A gap check
+    that only looks between two recorded cycles never sees the session start
+    late."""
+    _load(fx.build_session(tmp_path / "in", skip_cycles=[0, 1]))
+    with pytest.raises(m.SessionRecordingGap) as caught:
+        _load(fx.build_session(tmp_path / "out", skip_cycles=[0, 1, 2]))
+    gap = next(g for g in caught.value.gaps if g.kind == "cycle_stamps")
+    assert gap.start == dt.datetime(2026, 9, 25, 9, 30, tzinfo=ET)
+    assert gap.seconds == pytest.approx(210.4)
+
+
+def test_a_recording_that_stopped_early_was_accepted_as_the_whole_session(tmp_path):
+    """The same at the CLOSE edge: the last cycle is at 15:59:30, so skipping the
+    last two leaves 149.6 s to the bell and skipping the last three leaves 209.6 s."""
+    n = fx.N_CYCLES
+    _load(fx.build_session(tmp_path / "in", skip_cycles=[n - 2, n - 1]))
+    with pytest.raises(m.SessionRecordingGap) as caught:
+        _load(fx.build_session(tmp_path / "out", skip_cycles=[n - 3, n - 2, n - 1]))
+    gap = next(g for g in caught.value.gaps if g.kind == "cycle_stamps")
+    assert gap.end == dt.datetime(2026, 9, 25, 16, 0, tzinfo=ET)
+    assert gap.seconds == pytest.approx(209.6)
+
+
+def test_a_session_whose_log_gave_no_summaries_loaded_with_the_book_check_off(tmp_path):
+    """The book-gap check is driven by the log's per-cycle `chain N`. With NO
+    summary line readable (an era whose log lines carry no date, a rotated log)
+    every cycle was skipped by that check, so a session with a 40-minute hole in
+    its book loaded, and `book_at` served a 21-minute-old key as current. It is
+    refused, and the refusal says the log is why."""
+    hole = range(100, 140)
+    s = fx.build_session(tmp_path / "hole", no_summary_for=range(fx.N_CYCLES), no_book_for=hole)
+    with pytest.raises(m.SessionRecordingGap) as caught:
+        _load(s)
+    kinds = {g.kind for g in caught.value.gaps}
+    assert "log_summary_missing" in kinds
+    first = next(g for g in caught.value.gaps if g.kind == "log_summary_missing")
+    assert "log summary" in first.detail
+    # ... and the same hole WITH its summaries is what the book check refuses
+    with pytest.raises(m.SessionRecordingGap) as with_log:
+        _load(fx.build_session(tmp_path / "logged", no_book_for=hole))
+    logged_kinds = {g.kind for g in with_log.value.gaps}
+    assert "book_stale" in logged_kinds and "log_summary_missing" not in logged_kinds
+    # a clean book but still no summaries: the check cannot run, so it is refused too
+    with pytest.raises(m.SessionRecordingGap) as clean:
+        _load(fx.build_session(tmp_path / "clean", no_summary_for=range(fx.N_CYCLES)))
+    assert [g.kind for g in clean.value.gaps] == ["log_summary_missing"]
+
+
+def test_a_stretch_of_cycles_with_no_summary_was_checked_by_nothing(tmp_path):
+    """The summaries may be missing for a few cycles (tolerance 3 x the cycle, the
+    same as every other hole), never for longer -- in the middle or at either end."""
+    _load(fx.build_session(tmp_path / "mid_in", no_summary_for=[100, 101]))  # 180 s
+    with pytest.raises(m.SessionRecordingGap) as mid:
+        _load(fx.build_session(tmp_path / "mid_out", no_summary_for=[100, 101, 102]))  # 240 s
+    assert [g.kind for g in mid.value.gaps] == ["log_summary_missing"]
+    assert mid.value.gaps[0].seconds == pytest.approx(240.0)
+    _load(fx.build_session(tmp_path / "open_in", no_summary_for=[0, 1]))  # 150 s from the bell
+    with pytest.raises(m.SessionRecordingGap) as opened:
+        _load(fx.build_session(tmp_path / "open_out", no_summary_for=[0, 1, 2]))
+    assert opened.value.gaps[0].start == dt.datetime(2026, 9, 25, 9, 30, tzinfo=ET)
+    n = fx.N_CYCLES
+    _load(fx.build_session(tmp_path / "close_in", no_summary_for=[n - 2, n - 1]))
+    with pytest.raises(m.SessionRecordingGap) as closed:
+        _load(fx.build_session(tmp_path / "close_out", no_summary_for=[n - 3, n - 2, n - 1]))
+    assert closed.value.gaps[0].end == dt.datetime(2026, 9, 25, 16, 0, tzinfo=ET)
 
 
 def test_the_gap_tolerance_was_hard_coded(tmp_path):
@@ -550,6 +733,46 @@ def test_the_live_ledger_was_opened_writable(tmp_path, monkeypatch):
     with pytest.raises(sqlite3.OperationalError):
         conn.execute("DELETE FROM option_contract")
     conn.close()
+
+
+def test_the_live_ledger_was_opened_read_write_to_make_the_copy(tmp_path, monkeypatch):
+    """`copy_live_ledger_readonly` is the ONE place the loader touches the live
+    ledger. Every connection it makes to that file must be `mode=ro` at the SQLite
+    layer -- proved by what the connection can DO, not by a string: the moment it is
+    opened, a write is attempted inside a transaction that is rolled back. A
+    read-write open (WAL/shm side effects, a lock on the bot's ledger) writes
+    nothing and so leaves the file's size and mtime untouched; only the connection
+    itself can tell."""
+    live = _fake_live(tmp_path, monkeypatch)
+    real_connect = sqlite3.connect
+    touched: list[dict] = []
+
+    def spy(database, *a, **k):
+        conn = real_connect(database, *a, **k)
+        text = str(database)
+        target = Path(text[len("file:"):].split("?")[0]) if text.startswith("file:") else Path(text)
+        if target.resolve() == live.resolve():
+            try:
+                conn.execute("BEGIN")
+                conn.execute("CREATE TABLE _write_probe (x)")
+                writable = True
+            except sqlite3.OperationalError:
+                writable = False
+            finally:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    conn.execute("ROLLBACK")
+            touched.append({"database": text, "uri": bool(k.get("uri")), "writable": writable})
+        return conn
+
+    monkeypatch.setattr(m.sqlite3, "connect", spy)
+    copy = m.copy_live_ledger_readonly(tmp_path / "copy.sqlite3")
+    assert copy.is_file()
+    assert touched, "the copy never opened the live ledger (the test is not looking at it)"
+    assert [t["writable"] for t in touched] == [False] * len(touched), touched
+    assert all(t["uri"] and "mode=ro" in t["database"] for t in touched), touched
+    check = real_connect(f"file:{live}?mode=ro", uri=True)
+    assert check.execute("SELECT name FROM sqlite_master WHERE name = '_write_probe'").fetchall() == []
+    check.close()
 
 
 def _seed_contract(conn: sqlite3.Connection) -> None:
@@ -764,9 +987,47 @@ def test_a_health_status_was_flattened_to_success_or_failure(tmp_path):
 
 
 def test_an_unrecorded_health_session_was_called_recorded(tmp_path):
-    session = _load(fx.build_session(tmp_path))
-    assert session.health == () and session.health_recorded is False
-    assert session.provenance["health"]["tier"] == "unrecorded"
+    """No `source_health_event` row exists before 9/19 (F9). The real 9/18 ledger
+    HAS rows -- the first is stamped the NEXT MORNING (9/19 05:51Z) -- and a count
+    that ran a day past the session's end called 9/18 recorded, so the stated
+    "feed the non-chain sources success at cadence" assumption never applied and a
+    modelled input was quoted as recorded. Health is recorded for a session only if
+    an event exists by the end of ITS day."""
+    empty = _load(fx.build_session(tmp_path / "none"))
+    assert empty.health == () and empty.health_recorded is False
+    assert empty.provenance["health"]["tier"] == "unrecorded"
+
+    def first_event_next_morning(conn):
+        conn.execute(
+            "INSERT INTO source_health_event (source, at, status, error_count) VALUES "
+            "('nasdaq_chain', '2026-09-26T05:51:00+00:00', 'healthy', 0)"
+        )
+
+    next_day = _load(fx.build_session(tmp_path / "next", ledger_hook=first_event_next_morning))
+    assert next_day.health == () and next_day.health_recorded is False
+    assert next_day.provenance["health"]["tier"] == "unrecorded"
+
+
+def test_a_health_event_at_the_edge_of_the_session_day_moved_the_tier(tmp_path):
+    """The session's day ends at midnight EASTERN (04:00Z in September), not at
+    midnight UTC: an event one second before is the day's, one at the stroke is
+    the next day's."""
+
+    def at(stamp: str):
+        def hook(conn):
+            conn.execute(
+                "INSERT INTO source_health_event (source, at, status, error_count) "
+                "VALUES ('nasdaq_chain', ?, 'healthy', 0)",
+                (stamp,),
+            )
+        return hook
+
+    late = _load(fx.build_session(tmp_path / "late", ledger_hook=at("2026-09-26T03:59:59+00:00")))
+    assert late.health_recorded is True and late.provenance["health"]["tier"] == "recorded"
+    stroke = _load(fx.build_session(tmp_path / "stroke", ledger_hook=at("2026-09-26T04:00:00+00:00")))
+    assert stroke.health_recorded is False and stroke.provenance["health"]["tier"] == "unrecorded"
+    earlier = _load(fx.build_session(tmp_path / "earlier", ledger_hook=at("2026-09-24T15:00:00+00:00")))
+    assert earlier.health_recorded is True  # the recorder was already running
 
 
 # ---------------------------------------------------------------------------
