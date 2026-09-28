@@ -608,12 +608,14 @@ def test_the_store_kept_the_settings_rows_cadence_after_the_environment_won(tmp_
         declare_cycle_seconds(before)
 
 
-# ------------ 39: the Yahoo terms gate has one answer, the chain spec's
+# ------------ 39: the Yahoo terms gate has one answer, frozen at import
 def test_dotenv_allow_yahoo_armed_the_bar_fallback_while_the_chain_stayed_off(
         tmp_path, monkeypatch):
-    from tbot.data.sources import CHAIN_SOURCES
+    from tbot.data.sources import YAHOO_ALLOWED
 
-    assert not next(s for s in CHAIN_SOURCES if s.name == "yahoo_chain").enabled
+    # The chain spec that used to carry this answer is gone (WO-B); the one
+    # decision every remaining Yahoo reader shares is `YAHOO_ALLOWED`.
+    assert not YAHOO_ALLOWED
     asked: list = []
 
     class NoBars:

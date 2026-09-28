@@ -27,7 +27,8 @@ money"* is today: **nobody knows.** `mean_reversion` is 3 wins from 4,
 
 ## 2. The root cause — two records, only one of which gates anything
 
-    signal_reading    ~78 independent graded observations per signal PER DAY
+    signal_reading    graded every cycle; independent count a handful per day
+                      (the "~78 a day" once written here is an unmeasured ceiling)
                       read by: engine, app, signal_desk, storage
                       read by anything in learning/: NOTHING
 
@@ -36,9 +37,10 @@ money"* is today: **nobody knows.** `mean_reversion` is 3 wins from 4,
                       learning stack -- this is the one that GATES
 
 `earned_confidence` reads `path_performance` only. **The fast record grades
-itself every minute and gates nothing.** That single disconnection is why the
-30-observation floor means ten trading days per strategy instead of one session,
-and it is why no number on the page has ever earned the right to be trusted.
+itself every minute and gates nothing.** That single disconnection is one reason the
+30-observation floor is slow to reach; measured, the fast record is itself only
+a handful of independent observations a day, so it shortens the wait without
+removing it, and it is why no number on the page has ever earned the right to be trusted.
 
 ## 3. What gets built
 
@@ -95,9 +97,18 @@ This is what makes it "learn":
 * `earned_confidence` recomputes the Wilson lower bound
 * the panel shows the new number
 
-At ~78 independent observations per signal per day, a tag crosses the
-30-observation floor **within one session**. The number genuinely moves between
-one trade and the next, which is what was asked for.
+**Correction (2026-09-28).** This section used to say that a tag would cross
+the 30-observation floor inside a single session, on the strength of a figure of
+78 independent observations per signal per day. That was wrong. 78 is a
+theoretical ceiling (390 one-minute readings over a 5-minute horizon) that was
+never measured; readings arrive in bursts and overlap, and the measured
+independent count is a handful a day
+(`docs/audit/DESIGN-learning-speedup-2026-09-27.md` F4-F5). On 2026-09-28
+`/api/learning` reported 39 observations in the learning record and nothing at
+its 30-per-category floor. Until a category reaches 30 independent observations
+the panel says "learning, N of 30" and no rate is shown; how many sessions that
+takes is **not established**, and no date is promised here. The number moves
+between one trade and the next only once a floor is reached.
 
 **Learning moves part way, never all the way.** `earned_confidence` already
 takes `min(max(prior, lower), ceiling)` and demotes rather than promotes when the
@@ -122,8 +133,9 @@ evidence is poor. That property is preserved exactly.
 ## 5. Edge cases
 
 1. **n < 30** -> "learning, N of 30". Never a number, never a default.
-2. **Overlapping readings.** 390 readings a day on a 5-minute horizon are ~78
-   independent facts, not 390. `score_by_tag`'s greedy pass is the only count
+2. **Overlapping readings.** 390 readings a day on a 5-minute horizon are at
+   most ~78 independent facts (a ceiling, never measured; the live count is far
+   lower), not 390. `score_by_tag`'s greedy pass is the only count
    that may be used; a naive count inflated a z of 5.36 out of ~15 real
    observations once already.
 3. **Tier blending.** The reading record and the fill record are never averaged.
@@ -145,7 +157,7 @@ evidence is poor. That property is preserved exactly.
 * Every contract row shows either a learned rate or "learning, N of 30"
 * The header states the buy condition in one sentence, per contract, not a
   global score
-* At least one tag crosses 30 independent observations within one session and
-  its number visibly moves
+* When a tag crosses 30 independent observations its number is shown and
+  visibly moves. No date is promised: on 2026-09-28 nothing was at its floor.
 * No uncalibrated score is ever labelled as a probability
 * Full suite green, ruff clean, dashboard-only files touched, safe merge

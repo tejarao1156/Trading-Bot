@@ -42,7 +42,6 @@ from tbot.compute.greeks import (
 from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.nasdaq_chain import parse_nasdaq, quotes_struck_at
-from tbot.data.yahoo_chain import build_quote
 
 FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "tsla_chain_20260903.json.gz"
 
@@ -97,15 +96,6 @@ def test_vega_is_computed_not_declared_zero():
     # share per volatility point, not tens of dollars and not thousandths.
     assert 0.2 < call.vega < 1.0
 
-    # Yahoo's path too. Its implied volatility is the vendor's and the greeks
-    # are ours, which is what `greeks_source="vendor_iv_solved_greeks"` says.
-    row = {"contractSymbol": "TSLA261016C00370000", "strike": 370.0,
-           "expiration": int(dt.datetime(2026, 10, 16, tzinfo=dt.UTC).timestamp()),
-           "bid": 9.6, "ask": 9.8, "lastPrice": 9.7, "volume": 19315,
-           "openInterest": 10604, "impliedVolatility": 0.45}
-    yq = build_quote(row, spot=NASDAQ_SPOT, asof=NASDAQ_ASOF, right="C", r=0.04)
-    assert yq is not None and yq.vega_known is True and yq.vega > 0.0
-
 
 def test_an_unsolvable_row_still_reports_its_vega_as_unknown():
     """The flag has to keep meaning something, or T7 below has nothing to read.
@@ -119,15 +109,6 @@ def test_an_unsolvable_row_still_reports_its_vega_as_unknown():
     # what makes this a check on the call and not on an empty parse.
     snap = _nasdaq_snapshot(bid="0.00", ask="0.00")
     assert [q.right for q in snap.quotes] == ["P"]
-
-    row = {"contractSymbol": "TSLA261016C00370000", "strike": 370.0,
-           "expiration": int(dt.datetime(2026, 10, 16, tzinfo=dt.UTC).timestamp()),
-           "bid": 9.6, "ask": 9.8, "lastPrice": 9.7, "volume": 1,
-           "openInterest": 1, "impliedVolatility": 0.0}
-    yq = build_quote(row, spot=NASDAQ_SPOT, asof=NASDAQ_ASOF, right="C", r=0.04)
-    assert yq is not None
-    assert yq.vega == 0.0
-    assert yq.vega_known is False
 
 
 def test_a_computed_vega_is_on_the_vendors_per_point_scale():
@@ -243,22 +224,6 @@ def test_neither_parser_writes_the_per_1_00_vega_into_the_per_point_column():
     """
     expiry = dt.date(2026, 10, 16)
     strike = 370.0
-    iv, r = 0.45, 0.04
-
-    # ---- Yahoo. `build_quote` dates an undated row at 12:00 UTC on `asof`.
-    row = {"contractSymbol": "TSLA261016C00370000", "strike": strike,
-           "expiration": int(dt.datetime(2026, 10, 16, tzinfo=dt.UTC).timestamp()),
-           "bid": 9.6, "ask": 9.8, "lastPrice": 9.7, "volume": 19315,
-           "openInterest": 10604, "impliedVolatility": iv}
-    yq = build_quote(row, spot=NASDAQ_SPOT, asof=NASDAQ_ASOF, right="C", r=r)
-    assert yq is not None and yq.vega_known
-    instant = dt.datetime.combine(NASDAQ_ASOF, dt.time(12), tzinfo=dt.UTC)
-    years = years_to_expiry(instant, expiry)
-    assert yq.vega == pytest.approx(
-        bs_vega_per_point(NASDAQ_SPOT, strike, years, iv, r)), (
-        "yahoo_chain stopped writing the per-POINT vega")
-    assert yq.vega != pytest.approx(bs_vega(NASDAQ_SPOT, strike, years, iv, r)), (
-        "yahoo_chain is writing the per-1.00 vega into a per-point column")
 
     # ---- Nasdaq, in the same test, because one guarded site is how this
     # happened. Its IV is solved from the mid rather than handed over, so the
@@ -279,11 +244,10 @@ def test_neither_parser_writes_the_per_1_00_vega_into_the_per_point_column():
     # `greeks.py` can still see which convention landed: a ~37-day
     # at-the-money TSLA call near $368 is worth tens of cents per share per
     # volatility point, not tens of dollars.
-    for q, name in ((yq, "yahoo_chain"), (call, "nasdaq_chain")):
-        assert 0.2 < q.vega < 1.0, (
-            f"{name} wrote vega {q.vega:.4f}: that is the per-1.00 scale, "
-            f"a factor of {VEGA_POINT:g} out, into the column Cboe publishes "
-            f"per point")
+    assert 0.2 < call.vega < 1.0, (
+        f"nasdaq_chain wrote vega {call.vega:.4f}: that is the per-1.00 scale, "
+        f"a factor of {VEGA_POINT:g} out, into the column Cboe publishes "
+        f"per point")
 
 
 def test_bs_vega_is_the_derivative_of_the_price_in_volatility():

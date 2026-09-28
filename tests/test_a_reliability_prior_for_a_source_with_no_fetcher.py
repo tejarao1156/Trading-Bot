@@ -37,7 +37,10 @@ SPECS = {spec.name for spec in NEWS_SOURCES}
 # The seven removed on 2026-09-20, named so that putting one back has to be
 # deliberate and has to come with a fetcher.
 REMOVED = ("x_syndication", "alpaca_news", "business_wire", "nasdaq_rss",
-           "gdelt", "polymarket", "reddit")
+           "gdelt", "polymarket", "reddit",
+           # removed by the Webull-only sweep (WO-B, 2026-09-28): its spec was
+           # disabled for read timeouts and went with the other Nasdaq sources
+           "nasdaq_tsla")
 
 
 def test_a_reliability_prior_for_a_source_with_no_fetcher():

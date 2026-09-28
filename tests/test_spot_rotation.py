@@ -16,7 +16,6 @@ from tbot.data.spot import (
     MIN_POLL_INTERVAL_S,
     RotatingSpot,
     SpotReading,
-    nasdaq_allowed,
 )
 
 T0 = dt.datetime(2026, 9, 11, 14, 0, tzinfo=dt.UTC)
@@ -160,23 +159,7 @@ def test_no_sources_at_all_is_a_refusal_not_a_crash():
     assert "no live spot" in r.describe(T0)
 
 
-# ------------------------------------------------------------ permission
-def test_a_host_that_says_disallow_all_is_off_unless_the_operator_says_otherwise():
-    """`api.nasdaq.com` publishes `User-agent: * / Disallow: /`.
-
-    That is the same blanket prohibition that disables every Yahoo source here.
-    Its own comment says the intent is to stop search-engine indexing rather
-    than API use, so the position is arguable -- and the standing rule resolves
-    an arguable position by disabling. This mirrors `TBOT_ALLOW_YAHOO` exactly.
-    """
-    assert nasdaq_allowed({}) is False
-    assert nasdaq_allowed({"TBOT_ALLOW_NASDAQ": ""}) is False
-    assert nasdaq_allowed({"TBOT_ALLOW_NASDAQ": "0"}) is False
-    assert nasdaq_allowed({"TBOT_ALLOW_NASDAQ": "false"}) is False
-    for yes in ("1", "true", "TRUE", "yes", "on"):
-        assert nasdaq_allowed({"TBOT_ALLOW_NASDAQ": yes}) is True
-
-
+# ------------------------------------------------------------ provenance
 def test_the_reading_carries_its_own_source_so_provenance_travels():
     r = SpotReading(price=100.0, source="stockanalysis", at=T0)
     assert r.source == "stockanalysis"

@@ -577,9 +577,10 @@ def test_every_chain_parser_states_whose_greeks_it_is_shipping():
     """
     import tbot.data.chain
     import tbot.data.nasdaq_chain
-    import tbot.data.yahoo_chain
+    import tbot.data.webull_chain
 
-    for module in (tbot.data.chain, tbot.data.nasdaq_chain, tbot.data.yahoo_chain):
+    for module in (tbot.data.chain, tbot.data.nasdaq_chain,
+                   tbot.data.webull_chain):
         tree = ast.parse(pathlib.Path(module.__file__).read_text())
         declared = {
             node.value.value

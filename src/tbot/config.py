@@ -967,7 +967,6 @@ DEFAULTS: dict[str, Any] = {
     # decision -- only what can be studied afterwards.
     "news_persistence_enabled": True,
     # --- sources (each independently switchable; PRD 4.2) ---
-    "source_cboe_enabled": False,       # off by default: terms prohibit automated extraction
     "source_alpaca_enabled": True,
     "source_x_syndication_enabled": True,
     "source_google_news_enabled": False,  # off by default: robots.txt disallows

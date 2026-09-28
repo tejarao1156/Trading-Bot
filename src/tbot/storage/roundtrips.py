@@ -33,9 +33,13 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field, replace
 
-from tbot.broker.base import VENUE_UNKNOWN
+from tbot.broker.base import SIMULATED_VENUES, VENUE_UNKNOWN
 from tbot.market_calendar import ET
-from tbot.risk.portfolio import venues_disagree
+from tbot.risk.portfolio import (
+    is_positively_simulated,
+    real_venues_named,
+    venues_disagree,
+)
 from tbot.storage.db import has_column, write_lock
 
 log = logging.getLogger(__name__)
@@ -49,21 +53,11 @@ log = logging.getLogger(__name__)
 # `ledger_join` re-exports all five names, so every existing import site is
 # unchanged.
 
-SIMULATED_VENUES = frozenset({"simulator", "sim", "paper_sim", "backtest", "lab"})
-"""Venues that were their own counterparty, in one place.
-
-This set was once spelled out twice -- `web.api` held ``{"simulator"}`` and
-`calibration.calibrate` held all five as a local -- so the API and the
-calibrator could disagree about whether ``paper_sim`` was a real fill. One
-definition, and the wider of the two, because a venue wrongly called real is
-the failure that costs money and a venue wrongly called simulated only costs
-evidence.
-
-`test_the_simulator_venue_name_matches_the_broker` pins it against
-`SimulatedBroker.venue` by EQUALITY as well as membership: membership alone was
-satisfied by four names the broker has never used, so a rename could have
-landed with the guard still green.
-"""
+# `SIMULATED_VENUES` is defined in `tbot.broker.base` and imported above, so this
+# module re-exports the SAME object rather than holding a second frozenset. Its
+# docstring lives there, including the sentence that changed under Rule M: a
+# venue wrongly called simulated no longer only costs evidence, it drops real
+# money from the mandate.
 
 RECORDED = "recorded"
 """Both halves filled at one real venue. The only tier live-money readiness may
@@ -150,6 +144,15 @@ twice would be two places the sentence lives.
 """
 
 
+NOT_COUNTED_WHY = (
+    "simulated, not counted: this desk's ledger has recorded fills at a real "
+    "venue, so a round trip with a simulated leg is kept as history and left "
+    "out of the mandate book (a trip that straddles a simulated and a real "
+    "venue is left out whole, because the book booked neither leg)")
+"""Why `book_total.not_counted` lists trips beside the total instead of adding
+them. One sentence, served verbatim by `/api/pnl`."""
+
+
 def is_cross_venue(trip: RoundTrip) -> bool:
     """Whether this round trip's two halves executed at different venues.
 
@@ -175,6 +178,15 @@ def cross_venue_note(trip: RoundTrip) -> str | None:
     """
     if not is_cross_venue(trip):
         return None
+    if (not trip.counts_toward_mandate
+            and is_positively_simulated(trip.entry_venue)
+            and not is_positively_simulated(trip.exit_venue)):
+        # Rule M, the straddling trip: the book booked neither leg (booking the
+        # real sell alone would record an uncovered short), and book_total
+        # counts neither. The gap to the venue is named here rather than hidden.
+        return (f"opened at {trip.entry_venue} and not counted, closed at "
+                f"{trip.exit_venue}; the mandate book booked neither leg; "
+                f"reconcile by hand")
     return (f"bought at {trip.entry_venue} and sold at {trip.exit_venue}: "
             f"{HELD_APART_REASONS[CROSS_VENUE]}")
 
@@ -277,6 +289,18 @@ class RoundTrip:
     field nothing in the ledger said the lesson was still the phantom's: the
     learning loop re-admitted all six, three of them as wins where the venue
     paid one. See :func:`phantom_close_note`.
+    """
+
+    counts_toward_mandate: bool = True
+    """Does this trip's money belong to the $1,000 mandate book? (Rule M.)
+
+    ``False`` only for a trip read off a ledger that has recorded a fill at a
+    real venue **and** has a positively simulated leg. A trip built by hand, and
+    every trip on a ledger with no real venue, defaults to ``True`` -- so every
+    test and reader that predates Rule M is unchanged. It does not move the trip
+    out of its tier; it decides only whether ``pnl_summary``'s ``book_total``
+    adds it, so ``book_total`` drops exactly the trips the replayed book did not
+    book and still reconciles with ``/api/account`` to the cent.
     """
 
     @property
@@ -603,6 +627,13 @@ def read_round_trips(
             log.warning("could not read the trade ledger: %s", exc)
             return None
         meta = _meta_by_order(conn)
+    # Rule M. Whether this is a real desk's ledger is a fact about EVERY row --
+    # the same question `rebuild_portfolio` asks of the same fills -- so it is
+    # asked of the whole read before any trip is paired. A trip with a
+    # positively simulated leg on such a ledger is history: it is still paired,
+    # tiered and shown, but `pnl_summary` does not add it to `book_total`,
+    # because the replayed book did not book it.
+    real_desk = bool(real_venues_named(r[5] for r in rows if len(r) == 7))
     # A lot is (price, fees, opened_at, meta, venue, order_id, row index,
     # serial). The row index is the ledger's own order, and it is how the
     # cross-venue pass below asks "was this lot open when that sell happened".
@@ -631,6 +662,9 @@ def read_round_trips(
             why_sold=_why_sold(meta.get(order_id, {})),
             entry_venue=e_venue, exit_venue=venue,
             entry_order_id=e_order, exit_order_id=order_id,
+            counts_toward_mandate=not (
+                real_desk and (is_positively_simulated(e_venue)
+                               or is_positively_simulated(venue))),
         )
 
     for i, row in enumerate(rows):
@@ -802,6 +836,16 @@ def pnl_summary(trips: list[RoundTrip], *, now: dt.datetime) -> dict:
     found to be the outlier in the first place. Dropping it would have replaced
     one silent disagreement with another; it says how many tiers it spans so no
     reader can take it for a venue's record.
+
+    **Rule M: ``book_total`` is the MANDATE book, not every trip.** On a ledger
+    that has recorded a fill at a real venue, a trip with a positively
+    simulated leg (:attr:`RoundTrip.counts_toward_mandate` false) is left out of
+    the total and listed in ``book_total["not_counted"]`` as ``{trades, net,
+    tiers, why}`` -- beside it, never added. The replayed book books neither leg
+    of a trip that straddles a simulated and a real venue, so ``book_total``
+    counts neither, and ``book_total.net == equity - float`` still holds to the
+    cent on a flat book. On a ledger with no real venue every trip counts and
+    the ``not_counted`` key is absent, exactly as before.
     """
     today = now.astimezone(ET).date()
     monday = today - dt.timedelta(days=today.weekday())
@@ -839,7 +883,22 @@ def pnl_summary(trips: list[RoundTrip], *, now: dt.datetime) -> dict:
             for name, rows_in in sorted(by_tier.items())
         ]
         out["held_apart"] = [name for name in sorted(by_tier) if name != head]
-        out["book_total"] = {**_totals(rows), "tiers": len(by_tier)}
+        # Rule M: the mandate book's own arithmetic. A trip with a positively
+        # simulated leg on a real desk's ledger is left out -- the replayed
+        # book did not book it -- and LISTED beside the total, never added to
+        # it. On a ledger with no real venue every trip counts, as before, and
+        # the `not_counted` key is absent rather than zero-filled.
+        counted = [t for t in rows if t.counts_toward_mandate]
+        left_out = [t for t in rows if not t.counts_toward_mandate]
+        out["book_total"] = {**_totals(counted),
+                             "tiers": len({tier_of(t) for t in counted})}
+        if left_out:
+            out["book_total"]["not_counted"] = {
+                "trades": len(left_out),
+                "net": round(sum(t.net for t in left_out), 2),
+                "tiers": sorted({tier_of(t) for t in left_out}),
+                "why": NOT_COUNTED_WHY,
+            }
         return out
 
     by_day: dict[str, dict] = {}

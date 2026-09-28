@@ -31,14 +31,10 @@ the mean, which one bad print drags.
   ``/api/`` is permitted. Measured 2026-09-09: 899 requests, **0 failures**,
   vendor-stamp age p50 4.87s / p90 9.99s, agreeing with an independent real-time
   reading to a median of **-$0.010**. On by default.
-* ``api.nasdaq.com`` -- publishes a blanket ``User-agent: * / Disallow: /``,
-  the same prohibition that disables every Yahoo source in this repository. Its
-  own comment says the intent is to stop *search-engine indexing of API
-  endpoints* rather than API use, and ``www.nasdaq.com`` separately permits most
-  of the site, so the position is arguable and **unresolved**. The standing rule
-  is disable by default, so both Nasdaq readers here are **off** unless
-  ``TBOT_ALLOW_NASDAQ`` is set -- exactly the shape of the existing
-  ``TBOT_ALLOW_YAHOO`` gate. Deciding it is an operator call, not this module's.
+* ``api.nasdaq.com`` -- publishes a blanket ``User-agent: * / Disallow: /``.
+  Its two readers here, and the ``TBOT_ALLOW_NASDAQ`` switch that gated them,
+  are removed (WO-B, design ``DESIGN-webull-only-2026-09-27.md``); nothing in
+  this module calls it.
 * ``quote.cnbc.com`` and ``api.twelvedata.com`` -- blanket ``Disallow: /``.
   Not included at all; there is no flag for them.
 
@@ -47,7 +43,8 @@ the mean, which one bad print drags.
   ``User-agent: * / Allow: /``. Access is by an issued key rather than by
   crawling: without an ``Authorization: Bearer`` header the endpoint answers
   **401**. Clean, and it is what lets this bot stop depending on the Nasdaq
-  reader above. Measured the same night over 13 polls: the publish stamp was a
+  reader (since removed). Measured the same night over 13 polls: the publish
+  stamp was a
   median **0.49-0.56s** old, worst 1.09s, with a distinct ``publish_time`` on
   every single poll -- ten times fresher than any other source here.
 
@@ -103,7 +100,6 @@ __all__ = [
     "PythSpotClient",
     "RotatingSpot",
     "SpotReading",
-    "nasdaq_allowed",
     "parse_pyth",
     "pyth_key",
     "pyth_source",
@@ -217,17 +213,6 @@ the request rate at one per cycle, so this is not about politeness volume: it is
 so a dead or angry host cannot spend the cycle budget on a call that is going to
 fail, three cycles running and then every cycle after.
 """
-
-
-def nasdaq_allowed(env: dict | None = None) -> bool:
-    """Whether the operator has opted in to a host that says ``Disallow: /``.
-
-    Default **False**. See the module docstring: the prohibition is real, its
-    stated intent is arguably about indexing rather than API use, and the
-    standing rule resolves that ambiguity by disabling.
-    """
-    raw = (env or os.environ).get("TBOT_ALLOW_NASDAQ", "")
-    return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
 
 @dataclass(frozen=True, slots=True)

@@ -29,6 +29,7 @@ from typing import Any
 from tbot.risk.order import OrderIntent
 
 __all__ = [
+    "SIMULATED_VENUES",
     "VENUE_UNKNOWN",
     "Broker",
     "BrokerError",
@@ -56,6 +57,35 @@ ledger written before the venue column existed reads as, and what a `Broker`
 that has not named itself declares. The alternative -- defaulting an unlabelled
 row to "simulator" -- is the exact failure this module's venue field exists to
 prevent: a positive claim about where money moved, made on no evidence.
+"""
+
+SIMULATED_VENUES = frozenset({"simulator", "sim", "paper_sim", "backtest", "lab"})
+"""Venues that were their own counterparty, in one place.
+
+Defined here, beside :data:`VENUE_UNKNOWN`, because this module is a leaf for
+the purpose: ``tbot.risk.portfolio`` (the live book) and
+``tbot.storage.roundtrips`` (which imports the book) both need the list and
+neither can import the other's home. ``roundtrips`` re-exports this very
+object, so every existing ``from tbot.storage.roundtrips import
+SIMULATED_VENUES`` still gets the *same* object, not an equal copy. There is no
+second frozenset anywhere under ``src/`` and a test says so.
+
+This set was once spelled out twice -- `web.api` held ``{"simulator"}`` and
+`calibration.calibrate` held all five as a local -- so the API and the
+calibrator could disagree about whether ``paper_sim`` was a real fill.
+
+**Widening it is a money change.** It used to cost evidence only: a venue
+wrongly called simulated lost a lesson, nothing more. Under Rule M (the $1,000
+mandate counts real-venue fills only; DESIGN-webull-only-trades-2026-09-28
+section 2) a fill whose venue is *positively* in this set is left out of the
+book on a real desk's ledger. A real venue wrongly listed here would take real
+money out of the mandate at the next restart. Add a name only for a venue that
+is provably the bot's own counterparty, and pin the change with a test.
+
+`test_the_simulator_venue_name_matches_the_broker` pins it against
+`SimulatedBroker.venue` by EQUALITY as well as membership: membership alone was
+satisfied by four names the broker has never used, so a rename could have
+landed with the guard still green.
 """
 
 

@@ -28,7 +28,8 @@ import inspect
 
 from tbot.data import sources
 
-_KNOWN_YAHOO_SPECS = frozenset({"yahoo_finance", "yahoo_topstories", "yahoo_chain"})
+# `yahoo_chain` left this set when the Yahoo chain spec was deleted (WO-B).
+_KNOWN_YAHOO_SPECS = frozenset({"yahoo_finance", "yahoo_topstories"})
 
 
 def _source_spec_calls(tree: ast.Module) -> list[ast.Call]:
@@ -81,6 +82,6 @@ def test_the_bars_and_the_yahoo_feeds_answered_the_yahoo_question_twice() -> Non
     # value agrees with it (necessary, though not sufficient on its own --
     # see the module docstring for why the AST check above is load-bearing).
     assert isinstance(sources.YAHOO_ALLOWED, bool)
-    for spec in sources.NEWS_SOURCES + sources.CHAIN_SOURCES:
+    for spec in sources.NEWS_SOURCES:
         if spec.name in _KNOWN_YAHOO_SPECS:
             assert spec.enabled == sources.YAHOO_ALLOWED

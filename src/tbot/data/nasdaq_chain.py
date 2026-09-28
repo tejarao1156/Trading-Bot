@@ -1,98 +1,42 @@
-"""Option chain from Nasdaq. No API key, and a third independent source.
+"""Parser for the recorded Nasdaq option chain. The live client is gone.
 
-This exists because the bot was down to **one** chain provider. Yahoo began
-returning 429 on every request on 2026-09-04 — chain, quote and search alike —
-so the router had Cboe and nothing else. A system whose standing rule is "no
-single point of failure" cannot depend on one vendor for the data every trade is
-priced from.
+**There is no client here any more.** Design
+``docs/audit/DESIGN-webull-only-2026-09-27.md`` section 0 (the operator's
+2026-09-27 decision) makes Webull the only option-chain source, and build group
+WO-B removed ``NasdaqChainClient``, its ``TBOT_ALLOW_NASDAQ`` switch and its
+source-list row. What stays is the parser, because the store holds a large
+record written by it (design section 2.2, finding F1 has the count and the
+instant it was read), and reading a recorded book must
+not depend on a network client that no longer exists. The provenance string
+``"nasdaq_chain"`` on those rows is an identifier and is never renamed.
 
-Nasdaq gives bid, ask, last, volume and open interest, and **no greeks and no
+Why it was never a source the bot was entitled to call, kept because the
+lesson is the point: ``api.nasdaq.com/robots.txt`` is a blanket
+``User-agent: * / Disallow: /`` (re-fetched 2026-09-21, HTTP 200) and
+``www.nasdaq.com/legal`` forbids "any process, whether automated or manual, to
+capture data or content from the Service". It was added on the strength of a
+200 response without either check. A source that answers is not a source you
+are permitted to use.
+
+Nasdaq gave bid, ask, last, volume and open interest, and **no greeks and no
 implied volatility at all**. Those are solved here: implied volatility from the
-quoted mid, then delta, gamma and theta from that. This is the same choice the
-Yahoo client makes and for the same reason — a vendor's greeks carry whatever
-rate, dividend and day-count conventions it happened to use, and computing them
-keeps one convention across every source, so two sources can actually be
-compared.
+quoted mid, then delta, gamma and theta from that, at one convention across
+every source so two sources can actually be compared.
 
-**DISABLED BY DEFAULT under the terms-of-service rule.** Re-fetched and
-re-read 2026-09-21T02:4xZ. ``api.nasdaq.com/robots.txt`` -- the host this
-module calls -- answers HTTP/2 200, ``last-modified: Wed, 25 Feb 2026
-15:13:26 GMT``, in full::
+Three things this parser demands care about:
 
-    # This robots.txt file disallows all web crawlers from indexing any pages
-    # in this API application to prevent search engine indexing of API endpoints
-
-    User-agent: *
-    Disallow: /
-
-That is the same blanket prohibition that disables every Yahoo source here, and
-this source was added on the strength of a 200 response without the check.
-
-**The two mitigating arguments, and why neither settles it.**
-
-* *"The comment says the intent is to stop search-engine indexing, not API
-  use."* An intent stated in a comment is not the directive. The directive is
-  ``User-agent: * / Disallow: /``, and reading a comment as a carve-out is
-  reading the half that suits us.
-* *"``www.nasdaq.com/robots.txt`` disallows only ``/api/v1/*`` and permits the
-  rest of the site."* True -- line 77 is ``Disallow: /api/v1/*`` -- and it was
-  quoted here without the rest of that file, which also sets ``User-agent: *``
-  / ``Crawl-delay: 30``. A mitigating citation that quotes the permissive half
-  and drops the rate limit is not a complete reading. And it governs
-  ``www.nasdaq.com``, a **different host** from the one this module calls, so
-  it does not bind ``api.nasdaq.com`` either way -- which cuts against using it
-  as a defence at all.
-
-**And robots.txt turns out to be the weaker of the two prohibitions.**
-``https://www.nasdaq.com/legal`` -- fetched 2026-09-21T03:13Z, HTTP/2 200, the
-site's own Terms of Service -- says, verbatim, that you agree to::
-
-    Not access or use the Service, or any process, whether automated or
-    manual, to capture data or content from the Service [...]
-
-and, separately::
-
-    You agree not to use, copy, or extract any part of the Content, including
-    but not limited to text, images, data, code, databases, [...] for the
-    purpose of training, coding or development of artificial intelligence
-    systems, machine learning models, or any other form of data analysis
-    software without Nasdaq's express written permission, including, but not
-    limited to, scraping, data mining, and the use of any automated or manual
-    process to capture or compile content for the purposes mentioned above.
-
-That is not an arguable position. It names automated capture, it names data
-analysis software, and this module is a program that captures the option chain
-every sixty seconds to feed a trading model. The robots.txt debate above is
-moot beside it, and is kept only because the debate itself is the lesson: a
-source that answers is not a source you are permitted to use, and the check
-costs one request.
-
-So this source is off unless the operator turns it on, which is what the
-standing rule requires of a source that is not clearly permitted. It is a real
-cost and it is stated rather than hidden: the chain drops to Cboe alone, and
-"no single point of failure" is not satisfied for the data every trade is
-priced from. Recording an unresolved question in a docstring while continuing
-to call the host is not a neutral position -- it is the call, made silently.
-
-Set ``TBOT_ALLOW_NASDAQ=true`` to override, as was done for Cboe. The parser,
-the clamp and the recorded book are unaffected: this gate is on the network
-call and on the source list, never on reading what is already on disk.
-
-Three things this source demands care about:
-
-* **Browser headers are required.** Without a real User-Agent, an Accept header
-  and a Referer, the endpoint times out rather than refusing, which reads as a
-  network fault instead of a rejection.
 * **`--` means unknown, not zero.** Nasdaq writes `--` for the volume and open
   interest of strikes it has no figure for -- 36.8% of quoted rows for volume
   and 28.9% for open interest, measured 2026-09-09. It parses to ``None`` here
   and reaches the quote as a conservative zero *carrying
-  ``volume_known=False``*, because the docstring used to stop at "it becomes
-  ``None``" while `_build` quietly substituted a zero that nothing marked as
-  ours.
-* **The whole chain arrives in one call.** Measured 2026-09-04: 1,288 rows in
-  514 KB with `limit=1500`. Paging at the default 20 would be 65 requests for
-  one snapshot, which is neither polite nor fast enough for a cycle.
+  ``volume_known=False``*.
+* **The book is 15 minutes old and says nothing about it.** No field in the
+  payload dates the option quotes; :data:`ASSUMED_DELAY_S` and
+  :func:`quotes_struck_at` carry that, and ``publisher_stamped`` is
+  deliberately ``False`` on every parsed book.
+* **The whole chain arrived in one call** (1,288 rows in 514 KB with
+  `limit=1500`), so a parsed book may be truncated at the request limit; the
+  parser says so when ``totalRecord`` exceeds the rows it was given.
 """
 
 from __future__ import annotations
@@ -100,10 +44,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
-import os
 import re
-
-import httpx
 
 from tbot.compute.greeks import (
     bs_delta,
@@ -112,7 +53,6 @@ from tbot.compute.greeks import (
     bs_vega_per_point,
     implied_vol,
 )
-from tbot.compute.parity import implied_spot
 from tbot.compute.timeto import years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote, occ_symbol
 from tbot.data.rates import merge_source, rate_basis
@@ -120,10 +60,7 @@ from tbot.market_calendar import ET, session_for
 
 log = logging.getLogger(__name__)
 
-__all__ = ["ASSUMED_DELAY_S", "NasdaqChainClient", "nasdaq_allowed",
-           "parse_nasdaq", "quotes_struck_at"]
-
-_URL = "https://api.nasdaq.com/api/quote/{symbol}/option-chain"
+__all__ = ["ASSUMED_DELAY_S", "parse_nasdaq", "quotes_struck_at"]
 
 # The option book carries no timestamp of its own, so its age is always assumed.
 #
@@ -155,14 +92,6 @@ _URL = "https://api.nasdaq.com/api/quote/{symbol}/option-chain"
 # about when the *prices* were true." Nasdaq's case is worse -- its stamp
 # describes a different instrument.
 ASSUMED_DELAY_S = 900.0
-
-_HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nasdaq.com/market-activity/stocks/tsla/option-chain",
-}
 
 _AS_OF = re.compile(r"AS OF\s+([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}\s*[AP]M)",
                     re.I)
@@ -946,181 +875,3 @@ def parse_nasdaq(payload: dict, *, symbol: str, ingest_ts: dt.datetime,
         # designed, in the rows the draft said did not exist.
         greeks_solved_at=priced_at,
     )
-
-
-def _truthy(raw: str) -> bool:
-    return raw.strip().lower() in ("1", "true", "yes")
-
-
-#: Was this source armed by the HOST, before anything read a file?
-#:
-#: Read at import, which is before ``app.build`` calls ``load_dotenv()`` and
-#: therefore before ``.env`` has been merged into ``os.environ``. That ordering
-#: is the safety property, and it is the same one ``_WEBULL_ARMED_AT_START``
-#: exists for: a switch read after the merge would let a ``.env`` file point
-#: this bot at a host whose robots.txt forbids it, on the next unattended
-#: restart, with nobody having decided anything.
-#:
-#: It also makes the two gates agree BY CONSTRUCTION. ``CHAIN_SOURCES`` is
-#: built at import and freezes its ``enabled`` flag there; if the client read
-#: the live environment instead, a ``TBOT_ALLOW_NASDAQ`` in ``.env`` would arm
-#: the client while leaving the source list disabled -- the host called while
-#: the policy said otherwise, which is the permissive half of a split decision
-#: winning. One frozen value, read by both.
-_ARMED_AT_IMPORT: bool = _truthy(os.environ.get("TBOT_ALLOW_NASDAQ", ""))
-
-
-def nasdaq_allowed(env: dict | None = None) -> bool:
-    """Whether the operator has accepted the Nasdaq terms risk for the chain.
-
-    ``api.nasdaq.com/robots.txt`` is a blanket ``User-agent: *`` /
-    ``Disallow: /`` -- re-fetched 2026-09-21, HTTP/2 200, last modified
-    2026-02-25. The standing rule is that such a source is disabled by default
-    with the reason stated in code, so this is False unless the operator sets
-    ``TBOT_ALLOW_NASDAQ`` **in the process environment**, not only in ``.env``:
-    see :data:`_ARMED_AT_IMPORT` for why that distinction is the safety
-    property rather than an inconvenience.
-
-    ``env`` is for tests and for callers that hold their own mapping; with it
-    the answer is computed fresh from that mapping.
-
-    **What turning it off costs, stated rather than discovered.** This is the
-    third chain source, added after Yahoo began returning 429 on every request.
-    Without it the chain is Cboe alone, so a Cboe outage is a chain outage and
-    the router has nothing to choose between. That is a real regression against
-    "no single point of failure" -- and it is the operator's call to make
-    knowingly, not one made silently by leaving an unresolved terms question in
-    a docstring while the code kept calling the host every cycle.
-
-    Reading the recorded book is NOT gated: the parquet on disk was lawfully
-    obtained under the operator's own earlier decision, and refusing to read it
-    would destroy a record rather than stop a request.
-    """
-    if env is not None:
-        return _truthy(env.get("TBOT_ALLOW_NASDAQ", ""))
-    return _ARMED_AT_IMPORT
-
-
-class NasdaqChainClient:
-    """Fetches the whole chain in one request.
-
-    Refuses to make the request at all unless :func:`nasdaq_allowed`. The gate
-    is here as well as in ``CHAIN_SOURCES`` because a source list is a policy
-    statement and this is the only place the socket is actually opened: a
-    caller that constructs this client directly -- ``app.py`` does -- would
-    otherwise walk straight past the policy.
-    """
-
-    # Logged once per process, not once per cycle: a 60-second loop would
-    # otherwise write 1,440 identical lines a day.
-    _refusal_logged = False
-
-    def __init__(self, *, timeout_s: float = 40.0,
-                 client: httpx.Client | None = None):
-        self._client = client or httpx.Client(
-            timeout=timeout_s, follow_redirects=True, headers=_HEADERS)
-
-    def close(self) -> None:
-        self._client.close()
-
-    def fetch(self, symbol: str = "TSLA", *, spot: float, asof: dt.date,
-              ingest_ts: dt.datetime | None = None,
-              max_dte: int = 90) -> ChainSnapshot | None:
-        """Fetch and parse, or ``None`` on any failure.
-
-        Never raises: a dead alternative source must not take down the cycle
-        that was only consulting it for redundancy.
-        """
-        now = ingest_ts or dt.datetime.now(dt.UTC)
-        if not nasdaq_allowed():
-            # Not an error and not a health event: a source the operator has
-            # not armed simply does not answer, exactly as a disabled
-            # `SourceSpec` does. A cycle never raises.
-            if not NasdaqChainClient._refusal_logged:
-                NasdaqChainClient._refusal_logged = True
-                log.info("nasdaq_chain not fetched: api.nasdaq.com/robots.txt "
-                         "is User-agent: * / Disallow: / , so this source is "
-                         "disabled by default. Set TBOT_ALLOW_NASDAQ=true to "
-                         "override.")
-            return None
-        try:
-            resp = self._client.get(
-                _URL.format(symbol=symbol),
-                params={
-                    "assetclass": "stocks", "limit": "1500",
-                    "fromdate": asof.isoformat(),
-                    "todate": (asof + dt.timedelta(days=max_dte)).isoformat(),
-                    "excode": "oprac", "callput": "callput",
-                    "money": "all", "type": "all",
-                },
-            )
-        except httpx.HTTPError:
-            return None
-        if resp.status_code != 200:
-            return None
-        try:
-            payload = resp.json()
-        except ValueError:
-            return None
-        snap = parse_nasdaq(payload, symbol=symbol, ingest_ts=now, spot=spot,
-                            asof=asof)
-        # Judged on what can be PRICED, not on what arrived. `_build` now keeps
-        # a published zero bid and a crossed quote, so a book in which nothing
-        # is two-sided would pass `not snap.quotes`; it was refused as "no data"
-        # before that change and it still is.
-        if not snap.quotable():
-            return None
-
-        # Second pass, on the spot the chain itself implies.
-        #
-        # The `spot` the caller supplied is a bootstrap: this endpoint needs one
-        # to be asked for, and the only source available was the close of the
-        # last five-minute bar. That price then sets every implied volatility
-        # and every greek in the snapshot, so its staleness does not merely
-        # skew a comparison -- it corrupts the book. Measured on 297 of one
-        # session's five-minute bars, TSLA's median absolute move over five
-        # minutes is $0.38, which mis-prices a delta-0.50 contract by $19,
-        # against a $15-46 round-trip friction.
-        #
-        # Put-call parity reads the spot back out of the quotes that just
-        # arrived, so it is exactly as fresh as the book it prices and costs no
-        # request. The re-parse costs about 0.05s against a 60-second cycle.
-        # A refusal keeps the bootstrap: `implied_spot` returns None rather than
-        # a guess when too few pairs agree, and a spot invented from thin quotes
-        # would mis-solve every greek -- which is the failure this prevents, not
-        # one to relocate.
-        #
-        # At the instant the quotes were struck, like everything else solved
-        # from this book. Put-call parity discounts the strike by `exp(-rT)`,
-        # so reading T from the arrival instant makes a FROZEN book imply a
-        # DRIFTING spot: measured over the weekend of 2026-09-20, the same
-        # unchanged Friday-close book implied 364.418094 at 03:38 UTC and
-        # 364.420993 at 05:23 UTC. That is $0.0029 over 1.75 hours, and it is
-        # exactly `K * r * dT` -- $370 x 4.00% x 1.75/8760 = $0.00296 -- so it
-        # is the discount factor moving, not the market, which was shut.
-        implied = implied_spot(snap.quotes, quotes_struck_at(now),
-                               reference=spot)
-        if implied is None:
-            log.info("no parity estimate; keeping the supplied spot %.2f", spot)
-            return snap
-        if abs(implied - spot) / spot > 0.05:
-            # Five percent apart is not a stale bar -- TSLA's measured move over
-            # thirty minutes is 0.25% at the median and 1.05% at the ninetieth
-            # percentile -- it is a mismatch: a wrong symbol, a corrupted
-            # payload, a chain from another day.
-            #
-            # The source is refused rather than resolved. Two independent
-            # readings of one underlying that disagree this far mean one of them
-            # is broken and nothing here can say which, so the honest answer is
-            # that this source is not usable this cycle. The router then scores
-            # the alternatives and picks one, which is what it is for. Keeping
-            # the supplied spot would have been the worse half of the guess:
-            # the seed is an unrelated five-minute bar, while parity is computed
-            # from the very quotes it would be pricing.
-            log.warning("parity spot %.2f disagrees with the supplied %.2f by "
-                        "%.1f%%; refusing this chain rather than choosing one",
-                        implied, spot, abs(implied - spot) / spot * 100)
-            return None
-        log.debug("parity spot %.2f (supplied %.2f)", implied, spot)
-        return parse_nasdaq(payload, symbol=symbol, ingest_ts=now,
-                            spot=implied, asof=asof)

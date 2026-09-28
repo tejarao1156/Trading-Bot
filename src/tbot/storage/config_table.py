@@ -70,10 +70,10 @@ NOT_YET_READ: frozenset[str] = frozenset({
     "fee_taf_per_contract_sell", "fee_sec_per_million_sell",
     # Cadence. The loop runs on `cycle_seconds`; these two are read by nothing.
     "chain_poll_seconds", "news_poll_seconds",
-    # Source switches. `sources.py` carries `enabled` on each spec and tells the
-    # operator in prose that TBOT_SOURCE_CBOE_ENABLED turns Cboe off. Nothing
-    # reads the config key, so the prose is wrong and the switch is inert.
-    "source_cboe_enabled", "source_alpaca_enabled",
+    # Source switches. `sources.py` carries `enabled` on each spec; nothing
+    # reads these config keys, so the switches are inert. (`source_cboe_enabled`
+    # was deleted with the Cboe source, WO-B.)
+    "source_alpaca_enabled",
     "source_x_syndication_enabled", "source_google_news_enabled",
     # Pattern-day-trade handling, declared and never consulted.
     "day_trade_policy",

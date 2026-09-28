@@ -80,6 +80,25 @@ def _agent_layer_off_unless_a_test_asks(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _the_suite_never_shares_a_request_window_with_the_live_bot(
+    monkeypatch, tmp_path_factory,
+):
+    """No test reads or writes the live bot's shared Webull request ledger.
+
+    The chain builder counts its requests in a file so a second process on the
+    same key (a restart, a blue-green candidate) sees them; by default that file
+    is ``~/.trading-bot/webull-rate/``, on the very machine the live paper bot
+    runs on. Without this a test would write fake-clock timestamps into the
+    live bot's window, and two tests would share one window with each other.
+    One fresh directory per test, so a test's request count depends on that
+    test alone.
+    """
+    monkeypatch.setenv(
+        "TBOT_CHAIN_RATE_DIR",
+        str(tmp_path_factory.mktemp("webull-rate")))
+
+
+@pytest.fixture(autouse=True)
 def _the_suite_never_reaches_a_real_venue(monkeypatch):
     """No test arms the Webull adapter, whatever this machine's ``.env`` says.
 
@@ -578,10 +597,10 @@ def config_derived_env_override_names() -> frozenset[str]:
       ships ``False`` is, by that rule, a switch an inherited ``.env`` must
       never be able to flip to ``True`` inside a test. It is what catches
       ``protective_orders_enabled``, whatever it or the next switch like it
-      is named. (Two more keys ship ``False`` today, ``source_cboe_enabled``
-      and ``source_google_news_enabled`` -- ordinary feature flags, not money
-      switches, but blanking them costs nothing: both already default to
-      ``False``, so an empty override changes nothing a test would observe.)
+      is named. (One more key ships ``False`` today, ``source_google_news_enabled``
+      -- an ordinary feature flag, not a money switch, but blanking it costs
+      nothing: it already defaults to ``False``, so an empty override changes
+      nothing a test would observe.)
 
     Deliberately **not** every key ``ENV_OVERRIDES`` can generate:
     ``TBOT_COMMISSION_PER_CONTRACT`` (default ``0.0``, no credential shape) is

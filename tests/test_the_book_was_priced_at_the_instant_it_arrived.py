@@ -56,26 +56,6 @@ CLOSURE_MONDAY = dt.date(2026, 7, 6)
 
 
 
-@pytest.fixture
-def nasdaq_armed(monkeypatch):
-    """Arm the Nasdaq client for tests about PARSING rather than about policy.
-
-    ``api.nasdaq.com/robots.txt`` is a blanket ``User-agent: *`` /
-    ``Disallow: /``, so ``NasdaqChainClient.fetch`` refuses before the socket
-    unless ``TBOT_ALLOW_NASDAQ`` is set. Nothing here reaches a network -- the
-    transport is a mock -- but the gate is on the call and not on the response,
-    which is the whole point of it. The policy has its own test in
-    ``test_a_source_that_answers_is_not_a_source_we_are_permitted_to_call.py``.
-
-    The flag is frozen at import -- deliberately, so a ``.env`` read after
-    startup cannot arm a forbidden host -- so this patches the module
-    attribute rather than the environment.
-    """
-    from tbot.data import nasdaq_chain as module
-
-    monkeypatch.setattr(module, "_ARMED_AT_IMPORT", True)
-
-
 def _row(**kw) -> dict:
     """One strike row in the shape the 2026-09-09 capture publishes."""
     base = {
@@ -291,57 +271,6 @@ def test_a_frozen_book_is_priced_at_one_instant_however_late_it_is_fetched():
     assert [q.iv for q in first.quotes] == [q.iv for q in later.quotes]
     assert [q.delta for q in first.quotes] == [q.delta for q in later.quotes]
     assert [q.vega for q in first.quotes] == [q.vega for q in later.quotes]
-
-
-@pytest.mark.usefixtures("nasdaq_armed")
-def test_the_parity_spot_of_a_frozen_book_drifted_with_the_wall_clock():
-    """``implied_spot`` discounts the strike, so it needs the pricing instant.
-
-    The second pass in ``fetch`` reads the spot back out of the quotes that
-    just arrived. It was reading the tenor from the arrival instant, which made
-    the SAME unchanged weekend book imply a different spot every cycle --
-    measured on the bot's own record, 364.418094 at 03:38 UTC and 364.420993 at
-    05:23 UTC, which is ``K * r * dT`` to three decimal places and not a market
-    that was shut.
-    """
-    import httpx
-
-    from tbot.data.nasdaq_chain import NasdaqChainClient
-
-    rows = [_row(strike=f"{k:.2f}",
-                 c_Bid=f"{max(SPOT - k, 0.0) + 4.0:.2f}",
-                 c_Ask=f"{max(SPOT - k, 0.0) + 4.2:.2f}",
-                 p_Bid=f"{max(k - SPOT, 0.0) + 4.0:.2f}",
-                 p_Ask=f"{max(k - SPOT, 0.0) + 4.2:.2f}",
-                 drillDownURL=("/x/call-put-options/tsla--260925c"
-                               f"{int(k * 1000):08d}"))
-            # MIN_PAIRS is 8: a thinner book makes `implied_spot` refuse, and
-            # a refusal keeps the seeded spot on both passes, which would let
-            # this test pass with the defect reinstated.
-            for k in (350.0, 355.0, 360.0, 362.5, 365.0, 367.5, 370.0, 372.5,
-                      375.0, 380.0, 385.0, 390.0)]
-    payload = {"data": {"lastTrade": "LAST TRADE: $368.16 (AS OF SEP 18, 2026)",
-                        "table": {"rows": rows}}}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=payload)
-
-    spots = []
-    for hour, minute in ((3, 38), (5, 23)):
-        client = NasdaqChainClient(
-            client=httpx.Client(transport=httpx.MockTransport(handler)))
-        try:
-            snap = client.fetch(
-                "TSLA", spot=SPOT, asof=ASOF,
-                ingest_ts=dt.datetime(2026, 9, 20, hour, minute, tzinfo=dt.UTC))
-        finally:
-            client.close()
-        assert snap is not None
-        spots.append(snap.spot)
-    assert spots[0] != SPOT, (
-        "parity refused, so this test would pass however the spot is dated")
-    assert spots[0] == spots[1], (
-        "a frozen book implied two different spots because the clock moved")
 
 
 def test_a_naive_ingest_stamp_is_an_error_rather_than_a_guessed_zone():

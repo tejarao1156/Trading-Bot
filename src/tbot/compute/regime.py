@@ -52,6 +52,11 @@ class Regime:
     bars_used: int
     just_crossed: str | None = None      # "up" | "down" | None
     notes: list[str] = field(default_factory=list)
+    source: str | None = None
+    """Which feed the bars came from, e.g. ``"webull, real time"``; ``None`` when
+    the caller did not say. Carried on every reading -- the unreadable ones too,
+    since a chart that cannot be read is exactly when an operator asks whose bars
+    they were -- and shown by :meth:`describe`. It never enters a threshold."""
 
     @property
     def is_known(self) -> bool:
@@ -185,14 +190,19 @@ class Regime:
             # -- too few bars and bars too far behind -- and an operator staring
             # at "not enough bars" while the feed is frozen is being told the
             # wrong thing about which fault to chase.
-            return "chart unreadable: " + (self.notes[0] if self.notes
-                                           else "not enough bars")
+            return ("chart unreadable: " + (self.notes[0] if self.notes
+                                            else "not enough bars")
+                    + self._from())
         r = f"RSI {self.rsi:.0f}" if self.rsi is not None else "RSI n/a"
         return (
             f"{r} ({self.extension}), momentum {self.momentum}"
             + (f", just crossed {self.just_crossed}" if self.just_crossed else "")
             + f", from {self.bars_used} five-minute bars"
+            + self._from()
         )
+
+    def _from(self) -> str:
+        return f" ({self.source})" if self.source else ""
 
 
 MIN_BARS = 200
@@ -229,6 +239,7 @@ def read_regime(
     oversold: float = 30.0,
     overbought: float = 70.0,
     flat_band: float = 0.02,
+    source: str | None = None,
 ) -> Regime:
     """Read the chart. Returns an explicitly unknown regime when it cannot.
 
@@ -236,6 +247,9 @@ def read_regime(
     instant. It decides two things that a pure function of the series cannot:
     which bar has finished forming, and whether the series is still describing
     this market.
+
+    ``source`` names the feed the series came from and is stamped on the result,
+    unreadable ones included. It is a label only: no threshold reads it.
     """
     now = now or dt.datetime.now(dt.UTC)
 
@@ -259,6 +273,7 @@ def read_regime(
             bars_used=len(regular),
             notes=[f"{missed} five-minute bars missing since the newest one; "
                    f"the chart is absent rather than stale"],
+            source=source,
         )
 
     # Gap-adjusted, because `regular_session()` alone leaves the overnight move
@@ -281,6 +296,7 @@ def read_regime(
             # the threshold again: this said 250 while the gate was 200.
             notes=[f"only {len(closes)} bars; the chart needs {MIN_BARS} "
                    f"for the recursive indicators to converge"],
+            source=source,
         )
 
     r_values = rsi(closes, rsi_period)
@@ -319,4 +335,5 @@ def read_regime(
         macd_histogram=round(hist, 4) if hist is not None else None,
         bars_used=len(closes),
         just_crossed=crossed,
+        source=source,
     )

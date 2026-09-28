@@ -48,6 +48,17 @@ through a :class:`~tbot.research.readiness.Readiness` verdict that
 (:func:`fingerprint_of`). There is no argument, field or code path anywhere in
 this module that marks a path promoted directly. The only hand lever is
 `demoted`, and it can only ever remove a path, never add one.
+
+**The reading prior may only veto** (DESIGN-learning-speedup-2026-09-27.md
+section 4.3, build group L7). :func:`prior_vetoes` reads the
+``reading_prior_verdict`` table the hold-horizon study writes
+(:mod:`tbot.learning.reading_prior`) and names every signal-desk path whose own
+readings that study has refuted; :meth:`PromotionBook.with_prior_veto` removes
+those paths from a book. That is the whole of it. The prior never admits a path
+(a `supported` or `unsettled` status is no finding), is never counted toward the
+30 trades, 30 windows or 15 days, and never touches ``n_trials`` -- the veto
+runs after :func:`evaluate` and cannot reach it. An unreadable verdict is a
+veto, never a pass: unknown is not the favourable value.
 """
 
 from __future__ import annotations
@@ -57,6 +68,7 @@ import datetime as dt
 import hashlib
 import importlib.util
 import inspect
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +81,7 @@ from tbot.compute import signal_desk as _signal_desk_mod
 from tbot.compute.conviction import INSTRUMENT_READ_BY, EvidencePath, combine_paths
 from tbot.compute.signal_desk import LIVE_SIGNALS, SIGNAL_CONFIG_KEYS
 from tbot.compute.timeto import market_date
+from tbot.learning import reading_prior as _reading_prior
 from tbot.learning.calibration import (
     MIN_PATH_SAMPLE,
     _independent,
@@ -76,6 +89,7 @@ from tbot.learning.calibration import (
 )
 from tbot.learning.reflection import Reflection
 from tbot.research.readiness import Readiness, assess_readiness
+from tbot.storage.db import write_lock
 
 __all__ = [
     "ALL_PATHS",
@@ -89,6 +103,7 @@ __all__ = [
     "evaluate",
     "fingerprint_of",
     "path_of",
+    "prior_vetoes",
 ]
 
 OPENING_DRIVE: str = _opening_drive_mod.STRATEGY
@@ -734,6 +749,82 @@ def evaluate(reflections: list[Reflection], *,
     return verdicts
 
 
+# ------------------------------------------------------------------ prior veto
+
+_PRIOR_STATUSES: frozenset[str] = frozenset(
+    {"insufficient", "unsettled", "refuted", "supported"})
+"""Every acted-on status `reading_prior` writes. A status outside this set is
+one this code has never seen, and is treated as unreadable, not as a pass."""
+
+
+def _prior_veto_reason(conn: sqlite3.Connection, tag: str, *,
+                       horizon_min: float, as_of: dt.date) -> str | None:
+    """Why ``tag`` is vetoed, or ``None`` when the prior has no objection.
+
+    Reads only the persisted ``status`` -- the acted-on state after
+    hysteresis -- never a single look's raw ``verdict`` and never the ``armed``
+    flag: ``armed`` gates whether the PROPOSER holds a refuted tag, and a
+    refutation recorded while that switch was off is still a refutation. A
+    tag with no row is the study before its first look: no finding.
+    """
+    try:
+        with write_lock():
+            found = _reading_prior.latest_verdict(
+                conn, tag=tag, horizon_min=horizon_min, as_of=as_of)
+        if found is None:
+            return None
+        if found.status not in _PRIOR_STATUSES:
+            raise ValueError(f"unrecognised prior status {found.status!r}")
+    except (sqlite3.Error, ValueError, TypeError, KeyError, IndexError,
+            AttributeError) as exc:
+        return (f"reading prior unreadable for {tag} at {horizon_min:g} min "
+                f"({type(exc).__name__}): unknown is not the favourable "
+                f"value, so it is not promoted")
+    if found.status == "refuted":
+        return (f"reading prior refuted {tag} at {horizon_min:g} min "
+                f"(look {found.look_date.isoformat()}, "
+                f"{found.underlying_direction_hold_n} independent readings "
+                f"over {found.underlying_direction_hold_sessions} sessions)")
+    return None
+
+
+def prior_vetoes(conn: sqlite3.Connection | None, *, horizon_min: float,
+                 as_of: dt.date) -> dict[str, str]:
+    """``{path: reason}`` for every signal-desk path the reading prior vetoes.
+
+    Only :data:`DESK_TAGS` can appear: the drive, the news / chart / structure
+    readings and both composites make no hold-horizon direction claim, so the
+    prior has nothing to say about them. A tag is vetoed when its latest
+    persisted status, as of ``as_of`` and at ``horizon_min``, is `refuted`
+    (a mirror reads its parent's row, reflected -- see
+    :func:`tbot.learning.reading_prior.latest_verdict`).
+
+    **Point in time**: ``as_of`` is the Eastern market date the promotion is
+    being decided for; a look dated after it had not been made yet and is not
+    read. It is required, never defaulted to "today".
+
+    **Unknown is not the favourable value.** A ``None`` or closed connection,
+    a missing table, a connection that does not yield ``sqlite3.Row`` rows, a
+    row that cannot be parsed, an unrecognised status, and an ``as_of`` that
+    is not a date all veto (every desk tag, or the one tag whose row failed),
+    each with a reason containing "unreadable". This function never raises and
+    never writes: the real desk reads the paper desk's store read-only.
+    """
+    day = _as_market_date(as_of)
+    out: dict[str, str] = {}
+    for tag in sorted(DESK_TAGS):
+        if conn is None or day is None:
+            out[tag] = (f"reading prior unreadable for {tag} at "
+                        f"{horizon_min:g} min (no store or no date): unknown "
+                        f"is not the favourable value, so it is not promoted")
+            continue
+        reason = _prior_veto_reason(
+            conn, tag, horizon_min=horizon_min, as_of=day)
+        if reason is not None:
+            out[tag] = reason
+    return out
+
+
 # ----------------------------------------------------------------- PromotionBook
 
 def _summary_of(verdict: Any) -> str:
@@ -830,6 +921,28 @@ class PromotionBook:
                 continue
             promoted.add(path)
         return cls(_promoted=frozenset(promoted), _reasons=reasons)
+
+    def with_prior_veto(self, vetoes: Mapping[str, str]) -> PromotionBook:
+        """This book with every path in ``vetoes`` removed -- never one added.
+
+        ``vetoes`` is :func:`prior_vetoes`'s ``{path: reason}``. The result
+        holds a subset of this book's promoted paths: a name that is not in
+        the book (or not a path at all) changes nothing, so a veto can never
+        turn into an admission. Each removed path keeps the veto's reason for
+        `/api/promotion`.
+
+        The open book (paper) has no promotions to veto and is returned
+        unchanged: the prior's hold on a paper tag is the proposer's own
+        switch, not the promotion gate's.
+        """
+        if self._promoted is None:
+            return self
+        removed = self._promoted & frozenset(vetoes)
+        reasons = dict(self._reasons)
+        for path in removed:
+            reasons[path] = vetoes[path]
+        return PromotionBook(_promoted=self._promoted - removed,
+                             _reasons=reasons)
 
     def admits(self, path: str | None) -> bool:
         """Whether ``path`` may reach the venue on this desk right now.

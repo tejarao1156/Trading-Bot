@@ -32,8 +32,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
-from tbot.data.chain import ChainSnapshot, parse_cboe
-from tbot.data.chain_router import SourceNotDue
 from tbot.data.fetch import (
     _MAX_BLOCKING_WAIT_S,
     _NOT_DUE,
@@ -73,7 +71,6 @@ class UnreadableBody(ValueError):
     """
 
 __all__ = [
-    "CHAIN_SOURCES",
     "DEFAULT_NEWS_MAX_CONCURRENCY",
     "DEFAULT_NEWS_STAGE_DEADLINE_S",
     "HALT_SYMBOLS",
@@ -87,7 +84,6 @@ __all__ = [
     "NewsPoller",
     "SourceSpec",
     "close_news_pool",
-    "fetch_chain",
     "fetch_news",
     "parse_ir_tesla",
     "parse_nasdaq_halts",
@@ -181,18 +177,6 @@ def _yahoo_allowed() -> bool:
     import os
 
     return os.environ.get("TBOT_ALLOW_YAHOO", "").strip().lower() in ("1", "true", "yes")
-
-
-def _nasdaq_allowed() -> bool:
-    """Whether the operator has accepted the Nasdaq terms risk for the chain.
-
-    The one definition lives in :func:`tbot.data.nasdaq_chain.nasdaq_allowed`;
-    this forwards to it so the source list and the client can never disagree
-    about whether the host may be called.
-    """
-    from tbot.data.nasdaq_chain import nasdaq_allowed
-
-    return nasdaq_allowed()
 
 
 YAHOO_ALLOWED: bool = _yahoo_allowed()
@@ -1333,12 +1317,10 @@ class SourceSpec:
 
     name: str
     url: str
-    # A news feed carries its own callable; a chain source names its parser,
-    # because chain parsers do not share one signature — parse_cboe reads a body
-    # and parse_nasdaq additionally needs a spot price. The annotation used to
-    # claim every spec held a NewsItem callable while the chain specs held None
-    # or a string, and fetch_chain then ignored the field entirely.
-    parser: Callable[[bytes, str], list[NewsItem]] | str
+    # Every spec is a news feed and carries its own callable. (Chain specs used
+    # to name a parser by string here; there are none now -- Webull is the only
+    # option-chain source and is built by `webull_chain.py`, not listed.)
+    parser: Callable[[bytes, str], list[NewsItem]]
     expected_gap_s: float
     enabled: bool = True
     critical: bool = False
@@ -1603,14 +1585,6 @@ NEWS_SOURCES: list[SourceSpec] = [
                note=("aggregator, so it can only corroborate through the "
                      "originating domain, never on its own")),
 
-    SourceSpec("nasdaq_tsla",
-               "https://www.nasdaq.com/feed/rssoutbound?symbol=TSLA",
-               parse_rss, expected_gap_s=14400, min_interval_s=120.0,
-               enabled=False,
-               note=("DISABLED: read timeout on every attempt, measured "
-                     "2026-09-04 across four probes. Nasdaq's option-chain API "
-                     "on the same host works fine and is used for the chain; "
-                     "it is only this RSS path that hangs.")),
     SourceSpec("yahoo_topstories",
                "https://feeds.finance.yahoo.com/rss/2.0/headline?s=TSLA,TSLL&region=US&lang=en-US",
                parse_rss,
@@ -1763,74 +1737,6 @@ NEWS_SOURCES: list[SourceSpec] = [
                      "live publication to settle it."),
                ),
 ]
-
-CHAIN_SOURCES: list[SourceSpec] = [
-    # Default. No API key, no account, no terms restriction beyond personal use.
-    # Yahoo publishes no greeks, so they are computed from the quoted implied
-    # volatility. Cross-checked against Cboe's vendor greeks on the same book:
-    # net gamma exposure agreed to within 0.6%.
-    SourceSpec("yahoo_chain",
-               "https://query1.finance.yahoo.com/v7/finance/options/TSLA",
-               parser="yahoo_chain", expected_gap_s=900,
-               enabled=YAHOO_ALLOWED, critical=True,
-               min_interval_s=120.0,
-               note=("DISABLED by the terms-of-service rule: "
-                     "query1.finance.yahoo.com/robots.txt is a blanket "
-                     "User-agent: * / Disallow: / , verified 2026-09-04. "
-                     "Set TBOT_ALLOW_YAHOO=true to override. Nasdaq now "
-                     "provides the third chain instead, with greeks solved "
-                     "locally and cross-checked against Cboe to $0.000 median "
-                     "mid difference.")),
-    # Enabled at the operator's instruction on 2026-09-04, after a live
-    # comparison in the same minute: Yahoo returned 52 usable quotes out of
-    # 1,005 while this returned 4,516 out of 4,854, and this one publishes a
-    # real timestamp (23 seconds) rather than requiring a 15-minute assumption.
-    # Cboe's page notice discourages automated extraction, so it is polled once
-    # a minute at most, with a descriptive user agent.
-    #
-    # **There is no runtime switch for it.** This comment used to say it "can be
-    # turned off" with an environment variable, and nothing read that variable:
-    # `config` maps it onto `source_cboe_enabled`, which `config_table` lists in
-    # NOT_YET_READ, and `enabled=True` below is a constant. An operator
-    # following that instruction mid-incident would have changed nothing. The
-    # key is not wired here either, and deliberately: `config.DEFAULTS` gives
-    # it a default of False, so reading it as declared would switch off the
-    # critical chain source the operator enabled. Turning Cboe off today means
-    # editing `enabled` on this spec and restarting.
-    SourceSpec("cboe_delayed",
-               "https://cdn.cboe.com/api/global/delayed_quotes/options/TSLA.json",
-               parser="cboe", expected_gap_s=900, enabled=True, critical=True,
-               min_interval_s=60.0,
-               note="publishes a real timestamp; 93% two-sided quotes measured live"),
-    SourceSpec(
-        name="nasdaq_chain",
-        url="https://api.nasdaq.com/api/quote/TSLA/option-chain",
-        parser="nasdaq_chain",
-        expected_gap_s=900,
-        enabled=_nasdaq_allowed(),
-        critical=False,
-        note=("DISABLED by the terms-of-service rule. www.nasdaq.com/legal "
-              "(fetched 2026-09-21, HTTP 200) forbids 'any process, whether "
-              "automated or manual, to capture data or content from the "
-              "Service' and separately forbids extraction for 'development "
-              "of artificial intelligence systems, machine learning models, "
-              "or any other form of data analysis software'. And "
-              "api.nasdaq.com/robots.txt "
-              "is a blanket User-agent: * / Disallow: / , re-fetched "
-              "2026-09-21 (HTTP 200, last modified 2026-02-25). Set "
-              "TBOT_ALLOW_NASDAQ=true to override. The mitigating citation this "
-              "list used to rely on -- www.nasdaq.com/robots.txt disallowing "
-              "only /api/v1/* -- governs a DIFFERENT HOST and omits that the "
-              "same file sets Crawl-delay: 30. Cost of leaving it off, stated: "
-              "the chain drops to Cboe alone. Third chain source, added "
-              "2026-09-04 after Yahoo began returning 429 on every request. No "
-              "greeks or implied volatility published; both are solved locally. "
-              "Cross-checked against Cboe over 2,348 shared contracts: median "
-              "mid difference $0.000, implied volatility within 0.3 points on "
-              "contracts five or more days out."),
-    ),
-]
-
 
 # What each feed last returned, replayed while the feed reports 304. Items carry
 # their own publication time, so the recency term retires them naturally rather
@@ -2617,109 +2523,3 @@ class NewsPoller:
         return fetch_news(self.fetcher, self.specs, now=now,
                           max_workers=self.max_workers,
                           stage_deadline_s=self.stage_deadline_s)
-
-
-# The chain parsers this function can drive on a response body alone. Cboe is
-# the only one: parse_nasdaq needs a spot price and the Yahoo client needs its
-# own session, and neither input exists here. Both of those sources are reached
-# through their own clients in app.py, which do have what they need.
-_CHAIN_PARSERS: dict[str, Callable[..., ChainSnapshot]] = {"cboe": parse_cboe}
-
-
-def fetch_chain(
-    fetcher: Fetcher, spec: SourceSpec, *, asof: dt.date | None = None,
-    now: dt.datetime | None = None,
-) -> ChainSnapshot | None:
-    """Fetch and parse one option-chain snapshot, or ``None`` on failure.
-
-    Dispatch is on ``spec.parser``. It used to call ``parse_cboe`` whatever the
-    spec said, and app.py walks every enabled chain spec until one answers, so
-    the first Cboe outage handed Nasdaq's JSON to the Cboe parser. Nasdaq
-    publishes no top-level ``timestamp``, so that is a ``KeyError`` raised
-    inside a cycle by the very source that exists to stop Cboe being a single
-    point of failure.
-
-    Three outcomes, and they are three different facts about the source:
-    a snapshot, ``None`` for "asked and it did not answer usefully", and
-    ``SourceNotDue`` for "not asked at all". A host inside its crawl delay is
-    the third, and it now yields a snapshot re-parsed from the body that host
-    last sent rather than the refusal -- see the comment on that branch for what
-    the missing replay cost.
-    """
-    now = now or dt.datetime.now(dt.UTC)
-    if not spec.enabled:
-        return None
-
-    parse = _CHAIN_PARSERS.get(spec.parser) if isinstance(spec.parser, str) else None
-    if parse is None:
-        # Checked before the request, not after: a body this function cannot
-        # read is not worth a slot in the host's crawl budget or a share of the
-        # 60-second cycle. Returning None with the reason is the honest answer —
-        # inventing a spot price to reach parse_nasdaq would mis-solve the
-        # implied volatility of every contract in the book.
-        log.warning("chain source %s declares parser %r, which fetch_chain cannot "
-                    "drive here; no snapshot taken", spec.name, spec.parser)
-        return None
-
-    result = fetcher.get(spec.url, source=spec.name, headers=spec.headers, now=now)
-    if result.not_due:
-        # We chose not to ask, because the host's minimum interval had not
-        # elapsed. That is not a verdict on the source, and the caller must not
-        # record it as one: a dead *critical* source pins the capability ladder
-        # at L2_DEFENSIVE, which cannot open a position, so mislabelling a skip
-        # as a failure stops the bot trading entirely.
-        #
-        # But it is also not "this chain does not exist this cycle", which is
-        # what returning nothing made it mean. The standing rule is to skip the
-        # source and **replay what it last returned**, and the news path has
-        # always done exactly that; the chain path never could, because the body
-        # was dropped at the fetch layer.
-        #
-        # What that cost, measured on the running bot: `cboe_delayed`'s floor is
-        # 60 seconds and the cycle is 60 seconds, so the router's cross-check --
-        # asking a second source purely to answer "does an independent provider
-        # agree" -- was refused by the slot the router's own first request had
-        # claimed moments earlier. Whenever the winner is not the source asked
-        # first, the check cannot happen at all: `nasdaq_chain` won 410 of the
-        # last 410 cycles, `/api/blockers` reported "using nasdaq_chain at 64%
-        # quality" with no agreement clause on every one of them, and both
-        # sources had answered in the same cycle. `assess_data`'s agreement term
-        # therefore sits on its single-source default of 0.85 -- 0.030 off a data
-        # score that multiplies every rating and must clear 0.75 to act.
-        #
-        # Re-parsed at the *current* ingest time rather than replayed as a
-        # finished snapshot, which is what keeps this honest. `snapshot_ts` is
-        # the payload's own stamp, so `data_age_s` grows on every replay and the
-        # staleness gates bind on a replayed book exactly as they bind on a
-        # fetched one -- past `max_chain_staleness_s` it is refused upstream,
-        # which is where that judgement belongs. Measured: re-parsing Cboe's
-        # whole 2.1 MB, 4,720-contract book costs 63 ms, against a 60-second
-        # cycle and the HTTP request it replaces.
-        # Health is deliberately untouched on this path: a skipped host must not
-        # acquire a history, success or failure, for a request nobody sent. This
-        # repository has already paid for the mirror image -- a breaker that was
-        # skipping Cboe still accrued two failures a cycle, and three failures
-        # make a critical source DEAD.
-        if result.body is None:
-            raise SourceNotDue(spec.name)
-        try:
-            # Marked, so the caller can tell a replay from an answer. Without it
-            # the snapshot is indistinguishable from a fetched one and the health
-            # loop records a SUCCESS for a request nobody sent -- exactly what
-            # the paragraph above says must not happen.
-            return dataclasses.replace(
-                parse(result.body, ingest_ts=now, asof=asof), replayed=True)
-        except Exception:
-            # Nothing was asked, so an unreadable held body is still not a
-            # verdict on the source. Raising here would hand the router an
-            # exception it records as a failure for a request nobody made --
-            # the same mislabel, arriving through a different door.
-            log.warning("chain source %s: the held body could not be replayed",
-                        spec.name)
-            raise SourceNotDue(spec.name) from None
-    if not result.ok:
-        return None
-    snap = parse(result.body, ingest_ts=now, asof=asof)
-    if (health := fetcher.registry.sources.get(spec.name)) is not None:
-        health.record_success(now, content_ts=snap.snapshot_ts)
-    return snap

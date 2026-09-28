@@ -12,7 +12,7 @@ import pytest
 import respx
 
 from tbot.app import Application, _make_proposer, _print_status, build, main
-from tbot.data.sources import CHAIN_SOURCES, NEWS_SOURCES
+from tbot.data.sources import NEWS_SOURCES
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
@@ -40,20 +40,6 @@ def test_dry_run_is_on_by_default(app):
 def test_google_news_stays_disabled_by_default():
     """Its robots.txt disallows crawling, so it is opt-in only."""
     assert not next(s for s in NEWS_SOURCES if s.name == "google_news").enabled
-
-
-def test_cboe_is_enabled_by_operator_decision_and_switchable():
-    """Enabled 2026-09-04 after a live comparison: Yahoo gave 52 usable quotes
-    out of 1,005 while Cboe gave 4,516 out of 4,854, and Cboe publishes a real
-    timestamp. The operator accepted the terms risk; the switch remains.
-    """
-    from tbot.config import load_config
-
-    spec = next(s for s in CHAIN_SOURCES if s.name == "cboe_delayed")
-    assert spec.enabled
-    assert "TBOT_SOURCE_CBOE_ENABLED" in {
-        k for k in load_config(env={}) if False
-    } or "source_cboe_enabled" in load_config(env={})
 
 
 def test_a_network_marked_test_does_not_run_unless_it_was_asked_for(request):
@@ -278,11 +264,15 @@ def test_the_entry_point_instantiates_the_agent_layer(tmp_path, monkeypatch):
     """
     from tbot.agents.panel import AgentPanel
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-test-key-not-used")
     # No refresh: the catalogue is not reachable from a test, and a failed
     # refresh must leave the seed roster standing rather than empty the layer.
     monkeypatch.setattr("tbot.llm.catalog.fetch_free_models", lambda **kw: None)
-    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    # The key travels in the `env` build is given. It used to be planted in
+    # `os.environ` and found there, which is the defect
+    # `test_a_practice_build_reached_openrouter` names: a build handed no key
+    # reached OpenRouter with the process's.
+    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+               "OPENROUTER_API_KEY": "sk-or-v1-test-key-not-used"})
     try:
         assert isinstance(a.dashboard.agents, AgentPanel)
         assert a.dashboard.agents.router is not None
@@ -1216,9 +1206,6 @@ def test_a_failed_chart_read_leaves_the_previous_regime_standing(app):
     for spec in NEWS_SOURCES:
         if spec.enabled:
             respx.get(spec.url).mock(return_value=httpx.Response(200, content=RSS))
-    for spec in CHAIN_SOURCES:
-        if spec.enabled:
-            respx.get(spec.url).mock(return_value=httpx.Response(404))
 
     sentinel = object()
     app.dashboard.regime = sentinel
