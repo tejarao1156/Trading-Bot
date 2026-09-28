@@ -117,6 +117,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "BUDGET_S",
     "COLD_IV",
+    "COLD_SKEW_MARGIN_IV",
     "DELTA_CACHE_MAX_AGE_S",
     "HOT_MIN_COVERAGE",
     "LISTING_MAX_AGE_S",
@@ -280,6 +281,34 @@ the same caution the design gives every other n=1 figure. It matters only for
 the rare case this module has no better information at all: the very first
 cycle after a restart, before any vendor delta or vendor IV has ever been
 observed.
+"""
+
+COLD_SKEW_MARGIN_IV = 0.04
+"""Added to a *learned* at-the-money IV before it estimates any other
+contract's delta -- never added to the flat :data:`COLD_IV` fallback, which
+stays a fit in its own right.
+
+**Why a learned ATM figure needs a margin at all.** This underlying's
+volatility skews with moneyness: the wings trade at a higher implied vol than
+the at-the-money strike, so a Black-Scholes delta estimated from the bare ATM
+figure alone systematically UNDERSTATES a wing's true delta and drops it out
+of the hot band -- exactly the "rank only what you can buy" mistake
+(CLAUDE.md), reached from the direction of a cold-start estimate rather than a
+post-ranking filter.
+
+**Measured, the same way as** :data:`COLD_IV`, **against the same captured
+2026-09-03 book** (``tests/fixtures/tsla_chain_20260903.json.gz``, design
+section 5.2): probing the at-the-money call and put per expiry and using that
+expiry's own IV with no margin at all covers 364 of the 350-contract trade
+band's needs but still leaves 11 tradeable contracts unselected, to the skew
+above; +0.04 is the smallest 0.01 step, swept from 0.00, that covers all 350.
+``tests/test_webull_chain_cold_start.py::
+test_the_cold_probe_left_tradeable_contracts_out_of_the_band`` reproduces that
+boundary directly, so a change to this margin that drifts back toward 0.00
+fails the build rather than silently reopening the same 11-contract gap.
+
+This is a single day's book (n=1) and is stated as such, the same caution
+:data:`COLD_IV`'s own docstring gives.
 """
 
 
@@ -542,9 +571,15 @@ def _estimate_delta(
                 now - observed_at).total_seconds() <= max_age_s:
             return abs(value)
     t = years_to_expiry(now, row.expiry)
-    sigma = atm_iv_by_expiry.get(row.expiry)
-    if sigma is None or sigma <= 0:
-        sigma = COLD_IV
+    # A LEARNED at-the-money figure -- from a prior cycle's answers or this
+    # cycle's own cold probe -- gets the skew margin (see COLD_SKEW_MARGIN_IV's
+    # own docstring): the wings trade at a higher implied vol than the money,
+    # so the bare ATM number alone understates a wing's delta. The flat
+    # COLD_IV fallback is a fit in its own right and never gets this margin
+    # added on top.
+    atm_iv = atm_iv_by_expiry.get(row.expiry)
+    sigma = (atm_iv + COLD_SKEW_MARGIN_IV
+             if atm_iv is not None and atm_iv > 0 else COLD_IV)
     try:
         d = bs_delta(ref_spot, row.strike, t, sigma, row.right)
     except (ValueError, ZeroDivisionError, OverflowError):
@@ -781,6 +816,17 @@ class WebullChainBuilder:
         # than the previous cycle's counts. --
         self.last_cycle_stats: dict[str, Any] | None = None
 
+        # -- the refusal reason, for a caller (WO-C) that reports it as the
+        # source's health detail instead of a bare "no data" (design section
+        # 5.3, point 5). Holds the line from the most recent REFUSED cycle
+        # (a `None` return from `_fetch_uncached`) and is cleared back to
+        # `None` the moment a cycle ships a book -- so a caller reading it
+        # right after a success never sees a stale reason from minutes ago.
+        # Untouched by a cycle that raises `SourceNotDue`: that is "nothing
+        # was asked", a different case entirely, and the router's own
+        # `attempt.error` or "not armed" detail covers it instead.
+        self.last_refusal: str | None = None
+
         # -- the warm sweep cache and its staleness clocks. `_warm_last_asked`
         # orders the sweep (stalest-asked first); `_warm_received_at` is when
         # the cached answer ARRIVED, the only honest age for an answer the
@@ -859,6 +905,7 @@ class WebullChainBuilder:
         listing = self._ensure_listing(now, budget_left)
         if listing is None:
             log.warning("webull_chain: no usable listing; refusing the cycle")
+            self.last_refusal = "no usable listing"
             return None
 
         ref_spot, stock_print = self._reference_spot(now, budget_left)
@@ -867,15 +914,29 @@ class WebullChainBuilder:
                 "webull stock snapshot: no reference spot available")
         self._prune_memory(listing, now)
 
+        # The cold-start probe (design section 5.3), BEFORE selection: a
+        # freshly learned (and margined -- COLD_SKEW_MARGIN_IV) at-the-money
+        # IV lets `select_universe`'s own hot pass estimate a realistic delta
+        # for every expiry it covers, instead of the flat COLD_IV guess whose
+        # deliberately wide band is what makes a cold restart's hot band too
+        # big for the endpoint's rolling rate limit (section 5.1).
+        probe_answers = self._probe_atm_iv(listing, ref_spot, now, budget_left)
+
         held = frozenset(self._held_provider()) if self._held_provider else (
             frozenset())
         universe = select_universe(listing, ref_spot, self._atm_iv_by_expiry,
                                    now, held, self._band, self._last_delta,
                                    underlying=self._underlying)
 
-        hot_answers, _hot_asked = self._ask(
-            [r.occ_symbol for r in universe.hot], budget_left, now,
-            request_cap=None)
+        hot_symbols = [r.occ_symbol for r in universe.hot]
+        # Probe answers join `hot_answers` rather than being asked again here
+        # (point 3): only symbols the probe actually ANSWERED are excluded --
+        # a probed symbol that got no answer still needs asking, exactly like
+        # any other hot candidate nobody has data for yet.
+        to_ask = [s for s in hot_symbols if s not in probe_answers]
+        asked_answers, _hot_asked = self._ask(
+            to_ask, budget_left, now, request_cap=None)
+        hot_answers = {**probe_answers, **asked_answers}
         asked_hot = len(universe.hot)
         # Cache whatever was actually observed now, before the coverage
         # check below -- not only on a cycle that goes on to ship a book.
@@ -934,16 +995,25 @@ class WebullChainBuilder:
                     "webull_chain: hot band asked nothing (0 candidates "
                     "selected); refusing the cycle rather than reporting "
                     "an empty book as fully covered and fresh")
+                self.last_refusal = "hot band asked nothing (0 candidates selected)"
             else:
                 log.warning(
                     "webull_chain: hot coverage %.0f%% (%d/%d) below the "
                     "%.0f%% floor; refusing the cycle rather than shipping "
                     "a partial book", coverage * 100, answered_hot,
                     asked_hot, self._hot_min_coverage * 100)
+                self.last_refusal = (
+                    f"hot coverage {coverage * 100:.0f}% "
+                    f"({answered_hot}/{asked_hot})")
             return None
 
+        # Excludes anything the probe (or the hot ask above) already
+        # answered: a probe symbol landing in the wider warm band -- an
+        # expiry inside both the hot and warm DTE windows -- must not be
+        # asked a second time here (point 3 again, from the warm side).
         warm_targets = self._stalest_first(
-            [r.occ_symbol for r in universe.warm], now)
+            [r.occ_symbol for r in universe.warm
+             if r.occ_symbol not in hot_answers], now)
         warm_to_ask = warm_targets[
             : self._warm_requests_per_cycle * SYMBOLS_PER_REQUEST]
         warm_answers, warm_asked = self._ask(
@@ -1037,6 +1107,9 @@ class WebullChainBuilder:
                     "webull_chain: no quotable hot row carries a "
                     "quote_time or a declared delay; refusing the cycle "
                     "rather than reporting an unmeasured book as zero age")
+                self.last_refusal = (
+                    "no quotable hot row carries a quote_time or a "
+                    "declared delay")
                 return None
 
         measured_age_s = max(0.0, (ingest_ts - snapshot_ts).total_seconds())
@@ -1068,6 +1141,8 @@ class WebullChainBuilder:
                     "webull_chain: parity refused and this cycle has no "
                     "stock print; refusing rather than shipping a previous "
                     "cycle's spot as this book's")
+                self.last_refusal = (
+                    "parity refused and this cycle has no stock print")
                 return None
             print_age_s = (
                 (now - stock_print.quote_time).total_seconds()
@@ -1077,6 +1152,8 @@ class WebullChainBuilder:
                     "webull_chain: parity refused and the hot book is "
                     "%.0fs old -- refusing to pair a delayed book with a "
                     "live stock print", hot_age_s)
+                self.last_refusal = (
+                    f"parity refused and the hot book is {hot_age_s:.0f}s old")
                 return None
             if print_age_s is None or print_age_s > _SPOT_PAIRING_MAX_AGE_S:
                 # The mirror case: a fresh book and a print that is old, or
@@ -1086,6 +1163,10 @@ class WebullChainBuilder:
                     "-- refusing to make it a fresh book's spot",
                     "unstamped" if print_age_s is None
                     else f"{print_age_s:.0f}s old")
+                self.last_refusal = (
+                    "parity refused and the stock print is " + (
+                        "unstamped" if print_age_s is None
+                        else f"{print_age_s:.0f}s old"))
                 return None
             spot = stock_print.price
 
@@ -1102,6 +1183,9 @@ class WebullChainBuilder:
                 underlying_realtime = stock_age_s <= MAX_PYTH_STAMP_AGE_S
 
         self._last_book_spot = (spot, now)
+        # A book is shipping: any refusal reason from an earlier cycle is
+        # stale the moment this one succeeds (design section 5.3, point 5).
+        self.last_refusal = None
         declared = [a.delay_minutes for a in quotable_hot
                     if a.delay_minutes is not None]
         # (FU-2 round-2 verifier B1): computed and tested since F2.1, but
@@ -1190,6 +1274,103 @@ class WebullChainBuilder:
             for sym, ans in answered.items():
                 out[sym] = ans
         return out, asked
+
+    # --------------------------------------------------------- cold probe
+    def _missing_atm_expiries(
+        self, listing: Sequence[ListingRow], now: dt.datetime,
+    ) -> list[dt.date]:
+        """Every expiry within :attr:`_band`'s hot DTE window, present in
+        today's listing, that this builder has not yet learned an
+        at-the-money IV for (design section 5.3, point 1: "any expiry within
+        hot_max_dte has no at-the-money IV learned").
+
+        Sorted, so the probe's own request order -- and therefore which
+        symbols land in which batch -- is deterministic across identical
+        inputs, exactly like :func:`select_universe`'s own ordering.
+        """
+        asof = market_date(now)
+        seen: set[dt.date] = set()
+        missing: list[dt.date] = []
+        for row in listing:
+            if row.expiry in seen:
+                continue
+            dte = (row.expiry - asof).days
+            if not (0 <= dte <= self._band.hot_max_dte):
+                continue
+            seen.add(row.expiry)
+            if row.expiry not in self._atm_iv_by_expiry:
+                missing.append(row.expiry)
+        return sorted(missing)
+
+    @staticmethod
+    def _probe_symbols_for(
+        listing: Sequence[ListingRow], expiries: frozenset[dt.date],
+        ref_spot: float,
+    ) -> list[str]:
+        """The OCC symbol(s) at the listed strike nearest ``ref_spot``, for
+        every expiry in ``expiries`` -- design section 5.3, point 1: "the
+        call and put at the listed strike nearest ref_spot for each such
+        expiry". Both legs when the listing carries both at that strike, one
+        leg when it does not (an unusual listing is served honestly rather
+        than skipped outright)."""
+        by_expiry: dict[dt.date, list[ListingRow]] = {}
+        for row in listing:
+            if row.expiry in expiries:
+                by_expiry.setdefault(row.expiry, []).append(row)
+        symbols: list[str] = []
+        for expiry in sorted(expiries):
+            rows = by_expiry.get(expiry)
+            if not rows:
+                continue
+            nearest_strike = min(rows, key=lambda r: abs(r.strike - ref_spot)).strike
+            for row in rows:
+                if row.strike == nearest_strike:
+                    symbols.append(row.occ_symbol)
+        return symbols
+
+    def _probe_atm_iv(
+        self, listing: Sequence[ListingRow], ref_spot: float, now: dt.datetime,
+        budget_left: Callable[[], float],
+    ) -> dict[str, VendorQuote]:
+        """The cold-start probe (design section 5.3): ask the near-the-money
+        legs of every expiry this builder has no at-the-money IV for yet,
+        before selection runs, so :func:`select_universe`'s own hot pass
+        estimates delta from a real (margined) vendor IV rather than the
+        flat :data:`COLD_IV` guess -- the fix for the measured 586-667
+        contract cold-start band (design section 5.1) that a 24-request
+        rolling cap and a 6-second budget cannot otherwise cover.
+
+        Costs at most two option-snapshot requests on a typical listing (22
+        symbols across the expiries inside the hot DTE window, design section
+        5.2) -- accounted for against the same rolling 60s limiter and the
+        same cycle budget every other request here uses, never a separate
+        allowance. Returns every answer it got, keyed by symbol, so the
+        caller can fold them into ``hot_answers`` and never ask the same
+        symbol again this cycle (point 3).
+        """
+        missing = self._missing_atm_expiries(listing, now)
+        if not missing:
+            return {}
+        symbols = self._probe_symbols_for(listing, frozenset(missing), ref_spot)
+        if not symbols:
+            return {}
+        answers, _asked = self._ask(symbols, budget_left, now, request_cap=None)
+        self._learn_atm_iv(answers, ref_spot)
+        still_missing = [e for e in missing if e not in self._atm_iv_by_expiry]
+        if still_missing:
+            # A refused or partial probe must never guess an IV in silence
+            # (CLAUDE.md, "missing data must never become invented data"):
+            # COLD_IV remains exactly what it always was, the flat fallback,
+            # for every expiry the probe could not learn -- stated here
+            # rather than left for a reader to infer from an unfilled map.
+            log.warning(
+                "webull_chain: cold probe found no usable at-the-money IV "
+                "for %d expiry(ies) (%s); COLD_IV %.2f stands as the "
+                "estimate there",
+                len(still_missing),
+                ", ".join(e.isoformat() for e in still_missing[:3]),
+                COLD_IV)
+        return answers
 
     def _stalest_first(self, symbols: list[str], now: dt.datetime) -> list[str]:
         """Warm symbols ordered stalest-asked first; never-asked sorts as the
