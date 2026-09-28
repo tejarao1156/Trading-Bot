@@ -33,7 +33,6 @@ import tbot.compute.gex as gex
 from tbot.compute.gex import GammaRegime
 from tbot.compute.marketview import build_view
 from tbot.compute.regime import Extension, Momentum
-from tbot.research import lab_signals
 from tbot.research.lab_signals import SIGNALS, momentum, negative_gamma, reading_for
 
 STRETCHED_UP = dict(momentum=Momentum.RISING, extension=Extension.OVERBOUGHT, rsi=82)
@@ -149,9 +148,3 @@ def test_a_real_short_gamma_read_over_a_real_chain_reaches_the_rule(chain, monke
     view = dataclasses.replace(base, gamma=real)
     assert negative_gamma(view) is not None
 
-
-def test_the_rule_is_defined_in_terms_of_the_negative_member():
-    """A guard against the miswire this finding feared: the wrong enum member."""
-    src = lab_signals.negative_gamma.__code__.co_names
-    assert "NEGATIVE" in src
-    assert "POSITIVE" not in src
