@@ -244,6 +244,7 @@ from tbot.broker.fees import SCHEDULES, schedule_for
 from tbot.compute.repricer import round_to_tick
 from tbot.compute.timeto import market_date
 from tbot.data.chain import OptionQuote, occ_symbol, parse_occ_symbol
+from tbot.market_calendar import ET, is_trading_day, session_for
 from tbot.risk.order import Leg, OrderIntent, OrderType, Side
 
 __all__ = [
@@ -1126,10 +1127,14 @@ def webull_session_scoped_protective_coid_enabled(config: Mapping[str, Any]) -> 
     Off by default: every placement continues to key on
     ``(venue, occ_symbol, opened_at, gen)`` alone, reproducing webull-2#8
     exactly as measured. Armed, :meth:`WebullBroker._protective_coid` also
-    digests ``tbot.compute.timeto.market_date`` of the moment the id is
-    computed, so a re-protect on a later session -- or right after a release
-    -- never recomputes the id a now-dead order from an earlier session was
-    placed under. See ``test_a_protective_coid_was_reused_across_sessions``.
+    digests :func:`_protective_session` of the moment the id is computed --
+    the close-aware session, not the bare Eastern calendar date -- so a
+    re-protect on a later session, right after a release, or minutes after
+    THIS SESSION's own close never recomputes the id a now-dead order from
+    an earlier session was placed under. A calendar-date fold alone would
+    still collide for hours after the close, before midnight arrives -- see
+    ``test_a_same_day_post_close_reprotect_reused_the_id_the_close_had_just_expired``.
+    See also ``test_a_protective_coid_was_reused_across_sessions``.
     """
     return bool(config.get(WEBULL_SESSION_SCOPED_PROTECTIVE_COID_KEY, False))
 
@@ -1461,6 +1466,61 @@ def _legacy_protective_client_order_id(venue: str, occ_symbol: str,
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
+_MAX_SESSION_ROLL_DAYS = 10
+"""How far forward :func:`_protective_session` searches for the next trading
+day before giving up. Ten days covers the longest closure this calendar
+produces -- Good Friday into a Monday is three days, Christmas against a
+weekend is four -- the same bound :data:`tbot.market_calendar._MAX_CLOSED_LOOKBACK_DAYS`
+uses for the mirror-image walk backward. Past it the loop still returns a
+date (never ``None``): a placement that outlives this by ten calendar days is
+already a data emergency this switch is not the place to raise on -- a cycle
+never raises -- and any single, deterministic date recomputed the same way by
+every process is enough to keep placements idempotent.
+"""
+
+
+def _protective_session(now: dt.datetime) -> dt.date:
+    """Which trading session a protective placement made at ``now`` belongs to.
+
+    **Not** ``market_date(now)`` alone -- that was the gap in webull-2#8's
+    first cut. The standing sell this id names is DAY, so it dies at that
+    session's *close* (16:00 Eastern, earlier on a half day), hours before
+    the Eastern calendar date rolls over at midnight. A re-protect minutes
+    after the close -- the very first cycle after the morning's DAY order
+    expired -- still has the same ``market_date`` as the morning, so keying
+    the session on the calendar date alone reproduces the exact reuse the
+    fix exists to close, just hours sooner than "the next session".
+    (``test_a_same_day_post_close_reprotect_reused_the_id_the_close_had_just_expired``.)
+
+    So this is close-aware: while ``now`` falls inside a session that is
+    still open (before its close), that session's own date is the key,
+    unchanged from before. Once that session has closed -- or today never
+    had one at all, a weekend or a holiday -- the key rolls forward to the
+    next *trading* day, the same date a placement made after the bell
+    already resolves under, so an evening re-protect and next morning's
+    in-session one agree. Landing on a date ``session_for`` refuses (a
+    naive "+1 calendar day") would silently re-introduce the same bug one
+    step later, so the walk keeps advancing until it finds one
+    (``test_a_weekend_and_holiday_rolled_forward_to_the_next_real_session``).
+
+    Stateless and restart-safe, the same property :func:`market_date` and
+    ``protective_client_order_id`` both need: every process recomputes this
+    from its own clock and the shared exchange calendar, never from memory
+    of what an earlier process decided.
+    """
+    local = now.astimezone(ET)
+    today = local.date()
+    session = session_for(today)
+    if session is not None and local < session.close:
+        return today
+    probe = today + dt.timedelta(days=1)
+    for _ in range(_MAX_SESSION_ROLL_DAYS):
+        if is_trading_day(probe):
+            return probe
+        probe += dt.timedelta(days=1)
+    return probe
+
+
 def _sessioned_protective_client_order_id(venue: str, occ_symbol: str,
                                           opened_at: dt.datetime, gen: int,
                                           session: dt.date) -> str:
@@ -1469,8 +1529,10 @@ def _sessioned_protective_client_order_id(venue: str, occ_symbol: str,
 
     ``sha256("protect|{venue}|{occ_symbol}|{opened_at}|g{gen}|s{session}")``,
     first 32 hex characters -- exactly :func:`base.protective_client_order_id`'s
-    own shape, with one more input appended: the calendar day (Eastern, via
-    :func:`tbot.compute.timeto.market_date`) the id is being computed on.
+    own shape, with one more input appended: the trading session (Eastern,
+    close-aware -- see :func:`_protective_session`, its only caller) the id
+    is being computed on. This function itself takes that session as a plain
+    ``dt.date`` and does not decide how it was derived.
 
     Reproduced here, in this file, rather than folded into
     ``base.protective_client_order_id`` itself, for the reason
@@ -2835,9 +2897,11 @@ class WebullBroker(Broker):
         Off (the default), returns that id unchanged: byte for byte what
         every existing caller and test already computes and expects. Armed
         via :data:`WEBULL_SESSION_SCOPED_PROTECTIVE_COID_KEY`, folds in
-        ``market_date(self.now())`` through
-        :func:`_sessioned_protective_client_order_id`, so a placement made
-        today never recomputes the id a previous session's now-expired DAY
+        :func:`_protective_session` of ``self.now()`` through
+        :func:`_sessioned_protective_client_order_id` -- the *close-aware*
+        session, not the bare calendar date -- so a placement made after
+        this position's DAY order has expired, same session close or a
+        later calendar day alike, never recomputes the id that now-dead
         order was placed under. ``resting_sell_on`` remains the backstop
         against a duplicate under *any* spelling of the id, on either side of
         this switch, exactly as it already is for the gen/legacy split.
@@ -2846,7 +2910,7 @@ class WebullBroker(Broker):
         if not self._session_scoped_protective_coid:
             return coid
         return _sessioned_protective_client_order_id(
-            self.venue, occ_symbol, opened_at, gen, market_date(self.now()))
+            self.venue, occ_symbol, opened_at, gen, _protective_session(self.now()))
 
     def protect(self, occ_symbol: str, quantity: int, opened_at: dt.datetime,
                 stop_price: float | None,

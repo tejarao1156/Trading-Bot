@@ -40,6 +40,21 @@ SESSION_2_NOW = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)   # the next session
 SESSION_1_MORNING = dt.datetime(2026, 9, 2, 10, 30, tzinfo=ET)
 SESSION_1_AFTERNOON = dt.datetime(2026, 9, 2, 15, 55, tzinfo=ET)
 
+# 2 September 2026 is a normal full session, closing at 16:00 ET. These probe
+# the close, not the calendar date: still hours before midnight, so
+# `market_date` alone cannot tell them apart from `SESSION_1_MORNING`.
+SESSION_1_POST_CLOSE = dt.datetime(2026, 9, 2, 16, 5, tzinfo=ET)   # 5 minutes after the close
+SESSION_1_LATE_EVENING = dt.datetime(2026, 9, 2, 22, 0, tzinfo=ET)  # same calendar day, long after
+
+# 4 September 2026 is a Friday; 5-6 September is a weekend; 7 September is
+# Labor Day (a holiday, session_for returns None); 8 September (Tuesday) is
+# the next real session. Guards the roll-forward itself against landing on a
+# date the market never opens.
+FRIDAY_POST_CLOSE = dt.datetime(2026, 9, 4, 20, 0, tzinfo=ET)
+SATURDAY = dt.datetime(2026, 9, 5, 12, 0, tzinfo=ET)
+LABOR_DAY = dt.datetime(2026, 9, 7, 12, 0, tzinfo=ET)
+TUESDAY_MORNING = dt.datetime(2026, 9, 8, 10, 0, tzinfo=ET)
+
 CREDS = dict(app_key="k", app_secret="s", account_id="ACC",
              endpoint="api.sandbox.webull.com")
 
@@ -143,6 +158,95 @@ def test_protection_state_read_back_the_same_id_protect_placed_under():
     reading = b.protection_state(OCC, OPENED_AT, open_rows=[])
 
     assert reading.client_order_id == expected
+
+
+def test_a_same_day_post_close_reprotect_reused_the_id_the_close_had_just_expired():
+    """Armed: a re-protect minutes after THIS SAME DAY's close -- the very
+    first cycle after the DAY order that held this exact id just expired at
+    16:00 ET -- must not recompute that id. A session key folded only from
+    ``market_date`` (the Eastern calendar date) does not change until
+    midnight, so it cannot tell 15:55 ET (order still resting) from 16:05 ET
+    (order just expired) apart, reproducing the exact reuse webull-2#8
+    reports, just same-day rather than "next session".
+
+    Reinstating the defect (keying the session on ``market_date(now)`` alone,
+    with no close check) makes this fail: both sides would be equal, exactly
+    as measured against the real code before this test existed.
+    """
+    morning = broker(FakeVenue(), clock=lambda: SESSION_1_MORNING,
+                     session_scoped_protective_coid=True)
+    post_close = broker(FakeVenue(), clock=lambda: SESSION_1_POST_CLOSE,
+                        session_scoped_protective_coid=True)
+    late_evening = broker(FakeVenue(), clock=lambda: SESSION_1_LATE_EVENING,
+                          session_scoped_protective_coid=True)
+
+    coid_morning = morning._protective_coid(OCC, OPENED_AT)
+    coid_post_close = post_close._protective_coid(OCC, OPENED_AT)
+    coid_late_evening = late_evening._protective_coid(OCC, OPENED_AT)
+
+    assert coid_post_close != coid_morning, (
+        f"the post-close coid ({coid_post_close}) reused the still-morning "
+        f"coid ({coid_morning}) -- market_date alone doesn't change until "
+        f"midnight, hours after the DAY order it names already expired")
+    # And every re-protect for the rest of that same evening must agree with
+    # each other -- it is still one session's worth of "the order is gone,
+    # place a new one", not a fresh id every cycle.
+    assert coid_post_close == coid_late_evening
+
+
+def test_a_same_day_post_close_protect_end_to_end_did_not_reuse_the_expired_order_id():
+    """End to end, armed: a position is protected mid-morning; the same
+    calendar day, minutes after the close, the venue shows nothing open (the
+    DAY order expired at 16:00) and the position is re-protected. The id sent
+    that evening must differ from the morning's."""
+    venue1 = FakeVenue()
+    morning = broker(venue1, clock=lambda: SESSION_1_MORNING,
+                     session_scoped_protective_coid=True)
+    reading1 = morning.protect(OCC, 2, OPENED_AT, stop_price=1.00, limit_price=0.90)
+    assert reading1.is_protected
+    coid_morning = venue1.placed[0]["client_order_id"]
+
+    # Same calendar day, after the close: the DAY order is gone (expired at
+    # 16:00 ET), so the open book is empty and `protect` is free to place
+    # again -- the exact scenario the finding traces through `Engine.tick`
+    # running unconditionally, with no market-hours gate.
+    venue2 = FakeVenue(open_orders=Resp({"data": []}))
+    post_close = broker(venue2, clock=lambda: SESSION_1_POST_CLOSE,
+                        session_scoped_protective_coid=True)
+    reading2 = post_close.protect(OCC, 2, OPENED_AT, stop_price=1.00, limit_price=0.90)
+
+    assert reading2.is_protected
+    coid_post_close = venue2.placed[0]["client_order_id"]
+    assert coid_post_close != coid_morning, (
+        "the same-day, post-close placement reused the morning's now-expired "
+        "client_order_id -- exactly the reuse webull-2#8 reports, just hours "
+        "sooner than the next session")
+
+
+def test_a_weekend_and_holiday_rolled_forward_to_the_next_real_session():
+    """Armed: the close-aware session must still land on the next *trading*
+    day, not merely the next calendar day. A naive '+1 day' rollover would
+    send Friday's post-close into Saturday -- a date the market never opens
+    -- and Labor Day (7 September 2026, a holiday) into a date `session_for`
+    also refuses. All three clocks below must agree on the same session: the
+    next real one, Tuesday 8 September."""
+    friday_close = broker(FakeVenue(), clock=lambda: FRIDAY_POST_CLOSE,
+                          session_scoped_protective_coid=True)
+    saturday = broker(FakeVenue(), clock=lambda: SATURDAY,
+                      session_scoped_protective_coid=True)
+    labor_day = broker(FakeVenue(), clock=lambda: LABOR_DAY,
+                       session_scoped_protective_coid=True)
+    tuesday = broker(FakeVenue(), clock=lambda: TUESDAY_MORNING,
+                     session_scoped_protective_coid=True)
+
+    coid_friday = friday_close._protective_coid(OCC, OPENED_AT)
+    coid_saturday = saturday._protective_coid(OCC, OPENED_AT)
+    coid_labor_day = labor_day._protective_coid(OCC, OPENED_AT)
+    coid_tuesday = tuesday._protective_coid(OCC, OPENED_AT)
+
+    assert coid_friday == coid_saturday == coid_labor_day == coid_tuesday, (
+        "the weekend/holiday roll-forward did not converge on the next real "
+        "trading session")
 
 
 def test_a_re_protect_the_next_session_did_not_reuse_the_expired_order_id():
