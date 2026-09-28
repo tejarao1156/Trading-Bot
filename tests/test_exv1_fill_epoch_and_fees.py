@@ -3,7 +3,25 @@
 DESIGN-exits-v2-prereqs.md §EXV-1.3 (a venue fill epoch in 1e10-1e11 read as
 seconds would date a fill in the year 2286) and §EXV-1.4 (the venue's own
 itemised per-row fee, booked rather than modelled, the $0.08 row included).
+
+**Every EXV-1.4 fee fixture that stands for a venue row is on the venue's
+live nesting, ``orders[i].fees``** -- ``LIVE_FILLED_BUY`` itself, or
+:func:`live_shaped_row`, which copies it and swaps only the nested ``fees``
+list (and, for the sell, the side). That is the shape ``_venue_itemised_fee``
+reads, and the only one the venue has been seen to send. Three of these
+fixtures used to put ``fees`` at the top of the row instead, a shape
+``order_records`` also accepts because it yields the row itself first; so
+"an empty list is not a stated $0" and "a stated $0 is a measurement" were
+proven only on a shape the venue never sends, and a reader that broke
+either rule for the nested list alone passed every test (G-VENUE-2 round 2,
+the independent verifier's R2-B1, mutants M2n and M0n).
+
+The one deliberate exception is
+``test_the_fee_reader_was_proven_only_on_a_shape_the_venue_never_sends``. It
+puts an invented top-level ``"fee"`` field on the row on purpose, because
+what it asserts is that this shape is *not* read as the venue's number.
 """
+import copy
 import datetime as dt
 
 import pytest
@@ -41,11 +59,42 @@ def quote(**kw) -> OptionQuote:
     return OptionQuote(**base)
 
 
-def intent(**kw) -> OrderIntent:
-    base = dict(legs=[Leg(quote=quote(), side=Side.BUY)], quantity=1,
+def intent(*, side: Side = Side.BUY, **kw) -> OrderIntent:
+    base = dict(legs=[Leg(quote=quote(), side=side)], quantity=1,
                 limit_price=1.42, submitted_at=TRADING_TS, profit_target=1000.0)
     base.update(kw)
     return OrderIntent(**base)
+
+
+def live_shaped_row(fees: list, *, side: str = "BUY") -> dict:
+    """``LIVE_FILLED_BUY`` -- the venue's own bytes -- with its nested
+    ``orders[0].fees`` replaced by ``fees`` and nothing else moved.
+
+    The fee stays exactly where the venue puts it, one level below the row;
+    the row itself carries no ``fees`` key, so a reader that looks only at
+    the top level finds nothing, and a reader that treats the nested list
+    differently from a top-level one is exercised on the shape that matters.
+    """
+    row = copy.deepcopy(LIVE_FILLED_BUY)
+    assert "fees" not in row, "the live row states its fee one level down"
+    record = row["orders"][0]
+    record["fees"] = copy.deepcopy(fees)
+    if side != "BUY":
+        record["side"] = side
+        record["position_intent"] = f"{side}_TO_CLOSE"
+        for leg in record["legs"]:
+            leg["side"] = side
+    return row
+
+
+SELL_ROW_EIGHT_CENTS = live_shaped_row(
+    [{"type": "REGULATORY_FEE", "actual_value": "0.05"},
+     {"type": "CLEARING_FEE", "actual_value": "0.03"}], side="SELL")
+"""The design's $0.08 row (DESIGN-S5 G-VENUE-2, DESIGN-exits-v2-prereqs
+§EXV-1.4): a filled sell whose itemised fees sum to $0.08, nested as the
+venue nests them. Neither entry alone is $0.08, and it is not the $0.05 of
+``LIVE_FILLED_BUY``, so a reader that takes one entry, or a flat per-side
+constant, cannot land on both rows by accident."""
 
 
 # --------------------------------------------------------------- EXV-1.3
@@ -124,6 +173,11 @@ def test_venue_row_fees_are_booked_not_modelled():
     "0.03"}]``, which sums to $0.05. A reader that looks for a top-level
     ``"fee"`` field -- the shape the venue never sends -- would find nothing
     on this row and silently fall back to the model instead.
+
+    The design requires this test to include the $0.08 row
+    (``SELL_ROW_EIGHT_CENTS``, a filled sell nested the same way), so both
+    sides are covered here: a reader that booked a flat per-side constant
+    labelled ``venue_recorded`` could match one of these rows at most.
     """
     b = broker()
 
@@ -136,59 +190,70 @@ def test_venue_row_fees_are_booked_not_modelled():
         f"not booked at that figure (got {fills[0].fees!r})")
     assert fills[0].fee_basis == "venue_recorded"
 
+    sold = b._fills_from_row(SELL_ROW_EIGHT_CENTS, intent(side=Side.SELL),
+                             OrderStatus.FILLED, TRADING_TS)
+
+    assert len(sold) == 1
+    assert sold[0].fees == pytest.approx(0.08), (
+        f"the $0.08 sell row, nested under orders[0] as the venue sends it, "
+        f"was not booked at the venue's own figure (got {sold[0].fees!r})")
+    assert sold[0].fee_basis == "venue_recorded"
+
 
 def test_a_sell_rows_itemised_fees_sum_to_eight_cents():
-    """A sell whose ``fees`` rows sum to $0.08 -- the design's own figure --
-    is booked at the sum, not any single entry."""
+    """A sell whose nested ``orders[0].fees`` entries sum to $0.08 -- the
+    design's own figure -- is booked at the sum, not any single entry."""
     b = broker()
-    row = {
-        "symbol": "TSLA", "side": "SELL", "status": "FILLED",
-        "filled_quantity": "1", "avg_filled_price": "1.41",
-        "filled_time": str(int(TRADING_TS.timestamp() * 1000)),
-        "fees": [{"type": "REGULATORY_FEE", "actual_value": "0.05"},
-                 {"type": "CLEARING_FEE", "actual_value": "0.03"}],
-    }
 
-    fills = b._fills_from_row(row, intent(), OrderStatus.FILLED, TRADING_TS)
+    fills = b._fills_from_row(SELL_ROW_EIGHT_CENTS, intent(side=Side.SELL),
+                              OrderStatus.FILLED, TRADING_TS)
 
-    assert fills[0].fees == pytest.approx(0.08)
+    assert fills[0].fees == pytest.approx(0.08), (
+        f"booked {fills[0].fees!r}, not the $0.08 sum of the two itemised "
+        f"entries ($0.05 + $0.03)")
     assert fills[0].fee_basis == "venue_recorded"
 
 
 def test_a_row_with_no_stated_fee_still_falls_back_to_the_model():
-    """An empty ``fees`` list -- unfilled, or the venue stating none -- falls
-    back to the modelled schedule, labelled as such, never silence."""
+    """An empty nested ``orders[0].fees`` list -- the venue stating none --
+    falls back to the modelled schedule, labelled as such, never silence.
+
+    The live venue does send ``fees: []`` at exactly this depth (every
+    standing sell in
+    ``tests/test_the_venue_nests_the_order_one_level_below_the_row.py``).
+    A reader that took that nested empty list as a stated $0.00 would book a
+    filled row at no cost and label the invented zero ``venue_recorded``.
+    """
     from tbot.broker.fees import schedule_for
 
     b = broker()
-    row = {
-        "filled_quantity": "1", "avg_filled_price": "1.41",
-        "filled_time": str(int(TRADING_TS.timestamp() * 1000)),
-        "fees": [],
-    }
+    row = live_shaped_row([])
 
     fills = b._fills_from_row(row, intent(), OrderStatus.FILLED, TRADING_TS)
 
     expected = schedule_for(TRADING_TS.date()).buy_fees(1)
+    assert fills[0].fee_basis == "modelled", (
+        f"an empty nested fees list was read as the venue stating a fee "
+        f"(booked {fills[0].fees!r} as {fills[0].fee_basis!r}); it states "
+        f"none, so the model must price it, labelled")
     assert fills[0].fees == pytest.approx(expected)
-    assert fills[0].fee_basis == "modelled"
 
 
 def test_a_zero_venue_fee_is_booked_as_zero_not_modelled():
     """A ``fees`` list that itemises an entry of exactly $0.00 is a
     measurement, not an absence -- "unknown is not zero" cuts the other way
-    too, and it must still be booked as ``venue_recorded``."""
+    too, and it must still be booked as ``venue_recorded``. The entry sits
+    in ``orders[0].fees``, where the venue states it."""
     b = broker()
-    row = {
-        "filled_quantity": "1", "avg_filled_price": "1.41",
-        "filled_time": str(int(TRADING_TS.timestamp() * 1000)),
-        "fees": [{"type": "REGULATORY_FEE", "actual_value": "0"}],
-    }
+    row = live_shaped_row([{"type": "REGULATORY_FEE", "actual_value": "0"}])
 
     fills = b._fills_from_row(row, intent(), OrderStatus.FILLED, TRADING_TS)
 
+    assert fills[0].fee_basis == "venue_recorded", (
+        f"a nested fee stated as exactly $0.00 was treated as absent and "
+        f"replaced by the model (booked {fills[0].fees!r} as "
+        f"{fills[0].fee_basis!r})")
     assert fills[0].fees == 0.0
-    assert fills[0].fee_basis == "venue_recorded"
 
 
 def test_a_stated_fee_is_never_blended_with_the_modelled_figure():
