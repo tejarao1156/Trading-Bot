@@ -171,3 +171,83 @@ def test_an_outage_longer_than_the_engine_memory_priced_a_held_position_in_silen
     result = CycleResult(at=outage_end.astimezone(ET), level=Level.L4_FULL,
                          market_open=True, errors=list(findings))
     assert "errors 1" in result.summary(), result.summary()
+
+
+def test_an_unstamped_quote_never_raised_the_stale_book_finding():
+    """M9 (fix-WO-G-verify.md section 2.2): "unknown is not zero" has to reach
+    the finding, not just the label.
+
+    The original G1 test proved only that an unstamped history quote gets no
+    *invented* book label (``book_by_symbol`` stays ``None``). It never
+    checked the other half of the same design row (design section 4.5, F18:
+    "an unstamped quote counts as older than the bound"): that the quote
+    still reaches ``exit_findings()``. A mutant that special-cased an
+    infinite age to skip "HELD ON A STALE BOOK" passed both of WO-G's
+    original tests untouched, because neither one reads ``exit_findings()``
+    for the unstamped case -- G1 checks only the exit line's ``(book ...)``
+    fragment.
+    """
+    unstamped = quote(occ_symbol=HELD, expiry=dt.date(2026, 9, 18), bid=2.15,
+                      ask=2.25, delta=0.30071118, theta=-0.6)
+
+    def frozen_unstamped(missing):
+        return {HELD: unstamped} if HELD in missing else {}
+
+    eng = _engine(_book(), None, held_quotes=frozen_unstamped,
+                 broker=SimulatedBroker(clock=NOW,
+                                        corrected_marks=lambda: {HELD: 1.059}))
+    lines = eng._run_exits(NOW, marks={HELD: 1.059}, snapshot=None)
+    assert lines, "the stop did not fire at all"
+    findings = eng.exit_findings()
+    stale = [f for f in findings if "HELD ON A STALE BOOK" in f and HELD in f]
+    assert stale, (
+        "an unstamped (infinite-age) history quote never raised the "
+        f"stale-book finding: {findings}")
+    assert "unstamped" in stale[0], (
+        f"the finding did not say the quote's age is unknown: {stale[0]}")
+
+
+def test_a_remembered_layer_quote_never_reached_the_stale_book_finding():
+    """M10 (fix-WO-G-verify.md section 2.2): the remembered layer's own age
+    has to flow into the same finding as the history layer's.
+
+    ``_held_quote_map`` fills ``age_by_symbol`` from three layers (design
+    docstring), but both of WO-G's original tests only ever reached it
+    through the *history* layer's vendor stamp (``held_quotes`` answering).
+    A mutant that dropped ``age_by_symbol.setdefault(occ, remembered_age)``
+    from the remembered-layer branch passed both original tests untouched,
+    because the history layer answers first whenever ``held_quotes`` returns
+    anything at all. Here ``held_quotes`` never answers, so the *only* way
+    this contract's price can reach a later cycle is this engine's own
+    remembered print of a fresh book it saw directly (``_remembered_quote``,
+    never the history callback).
+    """
+    t0 = NOW
+    pf = _book(at=t0)
+    eng = _engine(pf, None, held_quotes=lambda missing: {})
+
+    # T0: a fresh book, quoted directly by this cycle's own snapshot and
+    # remembered for later. `held_quotes` never answers, so the history layer
+    # contributes nothing at any point in this test.
+    q = quote(occ_symbol=HELD, expiry=dt.date(2026, 9, 18), bid=2.15, ask=2.25,
+              delta=0.30071118, theta=-0.6, quoted_at=t0)
+    lines = eng._run_exits(t0, marks={HELD: 2.28}, snapshot=_snap([q], t0))
+    assert not lines, "a mark equal to entry must not fire an exit on its own"
+    assert eng.exit_findings() == [], (
+        "a fresh book's own age is already visible elsewhere; it must not "
+        "also raise this finding")
+
+    # T0+600s: no book at all, and `held_quotes` still answers nothing, so
+    # the only layer left standing is this engine's own memory of the T0
+    # print -- 600s old, past STALE_HELD_QUOTE_FINDING_S (300s) and under
+    # REMEMBERED_QUOTE_MAX_AGE_S (900s).
+    over = t0 + dt.timedelta(seconds=600)
+    lines = eng._run_exits(over, marks={HELD: 2.28}, snapshot=None)
+    assert not lines, "the finding must not fire, withhold or reprice an exit"
+    findings = eng.exit_findings()
+    stale = [f for f in findings if "HELD ON A STALE BOOK" in f and HELD in f]
+    assert stale, (
+        "a remembered-layer quote's own age never reached the stale-book "
+        f"finding: {findings}")
+    assert "600" in stale[0] and "remembered" in stale[0], (
+        f"the finding did not name the remembered layer's own age: {stale[0]}")
