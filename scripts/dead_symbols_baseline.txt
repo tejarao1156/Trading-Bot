@@ -83,7 +83,9 @@ tbot.data.webull_chain:ChainReader
 tbot.data.webull_chain:StockPrint
 tbot.data.webull_chain:VendorQuote
 tbot.data.webull_quotes:WebullQuotes
+tbot.data.webull_quotes:WebullQuotes.bar_breaker_reason  # pending WB-D: WEBULL-BARS design section 2.4 reader contract (WB-A); the bar book (WB-B) reads it through its own Protocol and WB-D's wiring in app.py is the first real caller -- WB-D removes this line
 tbot.data.webull_quotes:WebullQuotes.stock_bars  # REST3-25 round 3: EX-E's own G-E (DESIGN-exits-v2.md section 3), reads TSLA's closed 1-minute bars for the trend exit; only tests/test_webull_quotes_stock_bars.py calls it today, which is not an operator entry point -- not yet called from tbot.app or a scripts/ tool
+tbot.data.webull_quotes:WebullQuotes.stock_bars_fetch  # pending WB-D: WEBULL-BARS design section 2.4 reader contract (WB-A); the bar book (WB-B) calls it through its own Protocol and WB-D's wiring in app.py is the first real caller -- WB-D removes this line
 tbot.data.webull_quotes:overlay_from_snapshot
 tbot.data.webull_quotes:quote_from_snapshot
 tbot.data.yahoo_chain:YahooChainClient  # WO-C (DESIGN-webull-only-2026-09-27.md sec 2.1, operator-approved 2026-09-27): app.py stops importing YahooChainClient now that webull_chain is the only chain fetcher; WO-B deletes the whole module

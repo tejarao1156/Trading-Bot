@@ -168,7 +168,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from tbot.data.bars import Bar, BarSeries
+from tbot.data.bars import Bar, BarSeries, _finite_or_nan
 from tbot.data.chain import OptionQuote, parse_occ_symbol
 from tbot.data.quote_overlay import Overlay
 from tbot.market_calendar import ET
@@ -180,7 +180,9 @@ __all__ = [
     "DEFAULT_DATA_ENDPOINT",
     "MAX_SYMBOLS_PER_REQUEST",
     "RATE_LIMIT_HTTP_STATUS",
+    "TBOT_WEBULL_BARS",
     "TBOT_WEBULL_CHAIN",
+    "BarFetch",
     "StockPrint",
     "WebullQuotes",
     "armed_for",
@@ -206,6 +208,25 @@ Kept as a second name rather than reusing `ARM_KEY`, because `armed_for`
 below has to be able to say which of "the overlay" and "the chain" a host
 actually asked for even though, once either is set, `from_env` builds the one
 reader both features share.
+"""
+
+TBOT_WEBULL_BARS = "TBOT_WEBULL_BARS"
+"""The 1-minute stock-bars feed's own switch (WEBULL-BARS design section 8, WB-A).
+
+A third name, for the reason `TBOT_WEBULL_CHAIN` is a second one: `armed_for`
+must be able to say which feature a host asked for, even though `from_env`
+builds the one shared reader (one credentialed client, one per-host breaker)
+once any of them is set. ``shadow`` and ``1`` arm it; the design's rollout
+(shadow, then on) is decided by whoever reads it, not here. **Unset on every
+host today, and nothing under ``src/`` reads the answer yet (WB-D wires it)**,
+so arming it changes nothing until then. **For WB-D:** `from_env` builds the
+shared reader on this switch alone, and `app.build` treats any built reader as
+"measured quotes armed" (it logs that and passes the reader to the overlay, which
+today returns a Webull-chain snapshot unchanged). Gate anything that must mean
+"the overlay was asked for" on ``"quotes" in armed_for(env)``, not on the reader
+existing. It reads exactly like its siblings:
+``0``, ``false``, ``off`` and ``no`` disarm
+(`test_an_explicit_off_spelling_armed_the_bars_switch`).
 """
 
 
@@ -239,9 +260,9 @@ def _switch_value(raw: object) -> str:
 
 
 def armed_for(env: dict | None = None) -> frozenset[str]:
-    """Which of ``{"quotes", "chain"}`` this host's environment switches on.
+    """Which of ``{"quotes", "chain", "bars"}`` this host's environment arms.
 
-    Both switches are read the same way: a non-empty string that is not one
+    All three switches are read the same way: a non-empty string that is not one
     of :data:`_OFF_SPELLINGS` arms, anything else -- absent, ``""``,
     whitespace, or an explicit off spelling -- does not. This is the one
     place that decision is made; `WebullQuotes.from_env` and (per design §5)
@@ -261,6 +282,8 @@ def armed_for(env: dict | None = None) -> frozenset[str]:
         armed.add("quotes")
     if _switch_value(e.get(TBOT_WEBULL_CHAIN)) not in ({"", *_OFF_SPELLINGS}):
         armed.add("chain")
+    if _switch_value(e.get(TBOT_WEBULL_BARS)) not in ({"", *_OFF_SPELLINGS}):
+        armed.add("bars")
     return frozenset(armed)
 
 
@@ -695,7 +718,19 @@ would make a quiet feed indistinguishable from a live one, and the trend exit
 
 
 def _bar_rows_for_symbol(body: Any, symbol: str) -> list[dict]:
-    """Every individual bar row for ``symbol`` in a batch-bars response body.
+    """Every individual bar row for ``symbol``: :func:`_bar_group_for_symbol`'s
+    rows, kept as its own name for the callers and tests that read only rows."""
+    return _bar_group_for_symbol(body, symbol)[1]
+
+
+def _bar_group_for_symbol(body: Any, symbol: str) -> tuple[dict | None, list[dict]]:
+    """The matched group and every individual bar row for ``symbol`` in a
+    batch-bars response body, as ``(group, rows)``.
+
+    **The group and its rows can never come from different groups** (WB-A,
+    design section 2.4): the same match yields both, so a ``delay_minutes``
+    read off the group is the delay of exactly the rows returned. A flat
+    (group-less) body, or no match, has no group (``None``).
 
     **Measured, round 3**: the real shape is a list of per-symbol groups, each
     holding its own nested bar list under ``result`` -- both the published
@@ -721,7 +756,7 @@ def _bar_rows_for_symbol(body: Any, symbol: str) -> list[dict]:
     top = [r for r in _rows_from_body(body, _BATCH_BAR_GROUP_KEYS)
            if isinstance(r, dict)]
     if not top:
-        return []
+        return None, []
     wanted = symbol.strip().upper()
 
     def is_group(row: dict) -> bool:
@@ -741,14 +776,16 @@ def _bar_rows_for_symbol(body: Any, symbol: str) -> list[dict]:
                 # nothing else was asked for on a batch of one. A lone group
                 # that names another symbol is never mixed in (CLAUDE.md §2).
                 group = lone
-        return ([r for r in _rows_from_body(group, _BAR_LIST_KEYS)
-                 if isinstance(r, dict)] if group is not None else [])
+        if group is None:
+            return None, []
+        return group, [r for r in _rows_from_body(group, _BAR_LIST_KEYS)
+                       if isinstance(r, dict)]
     # Flat shape: the top-level rows are the bars themselves. A `symbol`
     # field per row, if present, is honoured rather than assumed, so a vendor
     # that ignored the batch filter cannot have another symbol's bars folded
     # silently into this one's series.
-    return [r for r in top
-            if str(r.get("symbol") or wanted).strip().upper() == wanted]
+    return None, [r for r in top
+                  if str(r.get("symbol") or wanted).strip().upper() == wanted]
 
 
 def _bar_ts_from_value(raw: Any) -> dt.datetime | None:
@@ -844,7 +881,10 @@ def _bar_from_row(row: dict) -> Bar | None:
         high=high if high is not None else math.nan,
         low=low if low is not None else math.nan,
         close=close,
-        volume=volume if volume is not None else math.nan,
+        # A present-but-non-finite volume is unknown, not a huge number
+        # (EXV-3 V2): the same shared rule the `bars.py` parsers use.
+        # `test_an_infinite_volume_was_kept_as_a_number` guards this.
+        volume=(_finite_or_nan(volume) if volume is not None else math.nan),
     )
 
 
@@ -873,6 +913,136 @@ def _in_regular_session_by_calendar(ts: dt.datetime) -> bool:
     return session is not None and session.contains(ts)
 
 
+def _regular_session_bar(row: dict, bar: Bar) -> bool:
+    """Whether this parsed bar belongs to the regular session. Never raises.
+
+    The row's own ``trading_session`` tag decides when it has one (Webull tags
+    every recorded row); an untagged row falls back to the **exchange
+    calendar** (:func:`_in_regular_session_by_calendar`), never the clock alone.
+
+    **A stamp the calendar cannot place is not regular session (EXV-3 V1).**
+    ``docs/audit/fix-EX-E-verify.md`` section 6 fuzzed two of these: an
+    untagged ISO stamp in year 1500 (``ValueError``, a nonexistent DST time,
+    from ``pandas_market_calendars``) and an untagged epoch of
+    -62135596800000 (``OverflowError`` from ``astimezone``). Either escaped
+    the reader, which is documented "never raises" (CLAUDE.md section 6).
+    A bar that cannot be placed cannot be judged in-session, so it is dropped
+    like every other unreadable row -- guarded here in its own right, not left
+    to the plausibility window upstream of it to make the case unreachable.
+    `test_an_implausible_bar_stamp_escaped_the_reader` and
+    `test_the_session_check_raised_on_a_stamp_the_calendar_cannot_place`
+    guard this.
+    """
+    try:
+        session = row.get("trading_session")
+        if session is not None:
+            return str(session).strip().upper() == "RTH"
+        return _in_regular_session_by_calendar(bar.ts)
+    except (OverflowError, ValueError, OSError):
+        return False
+
+
+PLAUSIBLE_SESSIONS_BACK = 10
+"""A bar stamped earlier than this many SESSIONS before ``now`` is dropped
+(EXV-3 V1). A 1200-count request of 1-minute bars reaches about three sessions
+back, so ten is generous; it exists to refuse a corrupt stamp, not to trim."""
+
+
+def _earliest_plausible_stamp(now: dt.datetime) -> dt.datetime:
+    """The open of the session :data:`PLAUSIBLE_SESSIONS_BACK` sessions before
+    the latest session at or before ``now``. Counted on the exchange calendar
+    (CLAUDE.md section 1), so weekends and holidays are not sessions.
+
+    Raises ``ValueError`` only if the calendar has no such session within
+    sixty days, and ``OverflowError`` for a ``now`` at the datetime bounds;
+    the caller reads either as an unreadable answer.
+    """
+    from tbot.market_calendar import session_for
+
+    today = now.astimezone(ET).date()
+    seen_latest = False
+    back = 0
+    for offset in range(60):
+        session = session_for(today - dt.timedelta(days=offset))
+        if session is None:
+            continue
+        if not seen_latest:
+            seen_latest = True
+            continue
+        back += 1
+        if back == PLAUSIBLE_SESSIONS_BACK:
+            return session.open
+    raise ValueError("no session found "
+                     f"{PLAUSIBLE_SESSIONS_BACK} sessions back within 60 days")
+
+
+def _delay_minutes_from_group(group: dict | None) -> float | None:
+    """The matched symbol group's declared ``delay_minutes``, or ``None``.
+
+    **Never defaulted to 0** (CLAUDE.md section 2, unknown is not zero): a
+    feed that declares nothing is not a real-time feed, it is a feed that has
+    not said. Absent, ``None``, a bool, a non-numeric string, a non-finite
+    number or a negative one are all ``None``. Numeric strings read as numbers
+    because Webull sends most of its numbers as strings. WB-B refuses to trade
+    on anything but a declared ``0``.
+    """
+    if not isinstance(group, dict):
+        return None
+    raw = group.get("delay_minutes")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        if isinstance(raw, (int, float)):
+            value = float(raw)
+        elif isinstance(raw, str):
+            value = float(raw.strip())
+        else:
+            return None
+    except (ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _series_from_rows(symbol: str, rows: list[dict],
+                      now: dt.datetime) -> BarSeries | None:
+    """``rows`` as an oldest-first, closed-only, regular-session 1-minute
+    series, or ``None`` when nothing survives. May raise ``ValueError`` or
+    ``OverflowError`` only from :func:`_earliest_plausible_stamp` (a ``now``
+    the calendar cannot place); the caller treats that as an unreadable answer.
+
+    Each row is dropped, never raised, when it is unparseable
+    (:func:`_bar_from_row`), earlier than :data:`PLAUSIBLE_SESSIONS_BACK`
+    sessions back (EXV-3 V1) or not regular session
+    (:func:`_regular_session_bar`). The floor is applied BEFORE the session
+    check so an absurd past stamp never reaches the calendar. Bars are stamped
+    at their OPEN (bars.py); ``closed_only`` then removes the minute still
+    forming and every bar stamped after ``now``. That is STRICTER than EXV-3
+    V1's "no later than now plus one minute" (a bar stamped in the future has
+    not closed), so the ceiling is not coded a second time: a separate check
+    could never change an answer, and a test of it would pass with the check
+    deleted. `test_a_bar_stamped_in_the_future_was_served` guards the
+    behaviour through ``closed_only``. `BarSeries.closed_only` is itself guarded against an overflowing
+    stamp (EXV-3, 820b8a9) and is called here without re-implementing that.
+    """
+    floor = _earliest_plausible_stamp(now)
+    bars = []
+    for row in rows:
+        bar = _bar_from_row(row)
+        if bar is None:
+            continue
+        if bar.ts < floor:
+            continue
+        if not _regular_session_bar(row, bar):
+            continue
+        bars.append(bar)
+    bars.sort(key=lambda b: b.ts)
+    try:
+        closed = BarSeries(symbol, "1m", bars).closed_only(now)
+    except (OverflowError, ValueError):
+        return None
+    return closed if closed.bars else None
+
+
 def _rows_from_body(body: Any, keys: tuple[str, ...]) -> list[dict]:
     """Every record in an SDK response body, whatever it is wrapped in.
 
@@ -895,6 +1065,61 @@ def _rows_from_body(body: Any, keys: tuple[str, ...]) -> list[dict]:
         if isinstance(value, dict):
             return [value]
     return []
+
+
+BAR_COUNT_MAX = 1200
+"""The most 1-minute bars one request asks for. The SDK docstring says "maximum
+is 1200"; Webull's raw reference says 1200 "(M1 supports up to 1650)". The two
+sources disagree (design F4), so the LOWER one is used until a read-only probe
+settles it (CLAUDE.md section 8)."""
+
+DEFAULT_BAR_COUNT = 200
+"""The SDK's own default, used when a caller's count is not a usable number."""
+
+
+@dataclass(frozen=True, slots=True)
+class BarFetch:
+    """One answered 1-minute bars request (design section 2.4).
+
+    The bar book (WB-B) reads these five fields **by name** through its own
+    structural Protocol and never imports this class, so the names are the
+    contract.
+    """
+
+    series: BarSeries | None
+    """RTH 1-minute bars, oldest first, ``closed_only(now)`` applied. ``None``
+    when no row survived: the venue answered and had nothing usable."""
+
+    delay_minutes: float | None
+    """The matched symbol group's declared delay. ``None`` when absent,
+    non-numeric, non-finite or negative -- **never defaulted to 0**."""
+
+    endpoint: str
+    """The data host that was asked (``self._endpoint``)."""
+
+    requested_at: dt.datetime
+    """Aware UTC wall clock read immediately BEFORE the POST. The vendor's
+    snapshot is taken after the request is sent, so stamping before errs toward
+    "not yet final"; stamping after the response would err the other way."""
+
+    count: int
+    """The count actually sent, clamped to ``1..BAR_COUNT_MAX``."""
+
+
+def _require_aware(value: dt.datetime, name: str) -> None:
+    if not isinstance(value, dt.datetime) or value.tzinfo is None:
+        raise ValueError(f"{name} must be a timezone-aware datetime")
+
+
+def _clamp_bar_count(count: Any) -> int:
+    """``count`` as an int in ``1..BAR_COUNT_MAX``; the SDK default if it is
+    not a finite number. What was actually sent is reported on
+    :class:`BarFetch`, so a substituted default is visible, not silent."""
+    try:
+        n = int(count)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_BAR_COUNT
+    return max(1, min(BAR_COUNT_MAX, n))
 
 
 class WebullQuotes:
@@ -957,6 +1182,12 @@ class WebullQuotes:
         # `test_a_bar_rate_limit_silenced_the_option_chain` guards this.
         self._bar_failures = 0
         self._bar_open_until: float | None = None
+        self._bar_open_reason: str | None = None
+        # The wall clock, read for exactly one purpose: `BarFetch.requested_at`
+        # (and the reopen time `bar_breaker_reason` prints). Never used to
+        # decide whether the breaker is open -- that is `_clock`, monotonic.
+        self._wall_clock: Callable[[], dt.datetime] = (
+            lambda: dt.datetime.now(dt.UTC))
 
     # ------------------------------------------------------------------ arming
     @classmethod
@@ -1176,6 +1407,9 @@ class WebullQuotes:
         rate_limited = getattr(exc, "http_status", None) == RATE_LIMIT_HTTP_STATUS
         if rate_limited or self._bar_failures >= BREAKER_THRESHOLD:
             self._bar_open_until = self._clock() + BREAKER_COOLDOWN_S
+            self._bar_open_reason = (
+                "rate limited (HTTP 429)" if rate_limited else
+                f"{self._bar_failures} consecutive failures")
             log.warning(
                 "webull quotes: bars %s against %s; not asking again for "
                 "%.0fs. The option-chain snapshot and listing calls on this "
@@ -1190,6 +1424,25 @@ class WebullQuotes:
                      "closed", self._endpoint)
         self._bar_failures = 0
         self._bar_open_until = None
+        self._bar_open_reason = None
+
+    def bar_breaker_reason(self) -> str | None:
+        """Why the bars breaker is open and until when, or ``None`` if closed.
+
+        A public, read-only view of the existing private state (design 2.4),
+        for the dashboard's "unavailable since ..." line. For example
+        ``"rate limited (HTTP 429); not asking again until 14:32:05 ET"``.
+        The reopen time is the monotonic deadline's remaining seconds added
+        to the wall clock, shown in Eastern time; reading it changes nothing.
+        """
+        if not self._bar_breaker_open() or self._bar_open_until is None:
+            return None
+        remaining = max(0.0, self._bar_open_until - self._clock())
+        reopen = (self._wall_clock().astimezone(dt.UTC)
+                  + dt.timedelta(seconds=remaining)).astimezone(ET)
+        cause = self._bar_open_reason or "breaker open"
+        return (f"{cause}; not asking again until "
+                f"{reopen.strftime('%H:%M:%S')} ET")
 
     # ------------------------------------------------------------------- reads
     def snapshot(self, symbols: list[str]) -> dict[str, Snapshot]:
@@ -1349,9 +1602,39 @@ class WebullQuotes:
         return StockPrint(price=price, bid=_f(row, "bid"), ask=_f(row, "ask"),
                           quote_time=_when(row, "quote_time"))
 
-    def stock_bars(self, symbol: str, count: int = 200, *,
-                    now: dt.datetime | None = None) -> BarSeries | None:
-        """``symbol``'s regular-session 1-minute bars, or ``None`` unreadable.
+    def stock_bars_fetch(self, symbol: str, count: int = 200, *,
+                         now: dt.datetime,
+                         end_time: dt.datetime | None = None,
+                         ) -> BarFetch | None:
+        """One 1-minute bars request, answered as a :class:`BarFetch`.
+
+        **The WEBULL-BARS reader contract (design section 2.4, WB-A).** This
+        is :meth:`stock_bars` with everything the bar book needs kept instead
+        of thrown away: the matched group's declared ``delay_minutes``, the
+        wall-clock instant the request was made, the endpoint and the count
+        actually sent. ``stock_bars`` is now this method's ``.series``.
+
+        **``None`` only when no answer was read**: an empty symbol, an open
+        bars breaker, a request exception, an unreadable body, or a body the
+        reader crashed on (logged). A readable answer with no surviving row is
+        ``BarFetch(series=None, ...)``, so "asked and got nothing" is
+        distinguishable from "could not ask"
+        (`test_an_empty_bar_answer_was_reported_as_an_unreachable_venue`).
+        ``now`` is required and must be aware, and so must ``end_time``; a
+        naive value raises ``ValueError`` -- the one place this may raise, a
+        caller's programming error rather than a vendor answer. ``end_time``
+        (aware) is sent as epoch milliseconds and only when given, so a
+        request without one is unchanged
+        (`test_a_paged_bar_request_dropped_its_end_time`).
+
+        **EXV-3 is folded in here, not built twice** (its ``bars.py`` half
+        merged at 820b8a9 and is reused): the implausible-stamp window, the
+        guarded session check and the non-finite volume live in
+        :func:`_series_from_rows`, :func:`_regular_session_bar` and
+        :func:`_bar_from_row`.
+
+        The rest of this docstring is the original :meth:`stock_bars` one,
+        unchanged, because everything in it still holds.
 
         Added for the trend exit (design DESIGN-exits-v2 §3, group G-E). The
         engine has no bar input today; this is the one new read this module
@@ -1435,13 +1718,26 @@ class WebullQuotes:
         stale (or absent) data must always be visibly stale, never quietly
         read as healthy.
         """
+        _require_aware(now, "now")
+        if end_time is not None:
+            _require_aware(end_time, "end_time")
         if not symbol:
             return None
         if self._bar_breaker_open():
             return None
+        sent = _clamp_bar_count(count)
+        kwargs: dict[str, Any] = {"count": str(sent)}
+        if end_time is not None:
+            try:
+                kwargs["end_time"] = int(end_time.timestamp() * 1000)
+            except (OverflowError, OSError) as exc:
+                raise ValueError("end_time is outside the representable "
+                                 "range") from exc
+        # Read BEFORE the request, not after the response (design 4.1).
+        requested_at = self._wall_clock().astimezone(dt.UTC)
         try:
             resp = self._market_client().get_batch_history_bar(
-                [symbol], _STOCK_CATEGORY, _BAR_TIMESPAN_1M, count=str(count))
+                [symbol], _STOCK_CATEGORY, _BAR_TIMESPAN_1M, **kwargs)
         except Exception as exc:
             self._record_bar_failure(exc)
             return None
@@ -1452,26 +1748,35 @@ class WebullQuotes:
             log.warning("webull quotes: bars body for %r was not readable "
                         "JSON", symbol)
             return None
-        rows = _bar_rows_for_symbol(body, symbol)
-        bars = []
-        for row in rows:
-            bar = _bar_from_row(row)
-            if bar is None:
-                continue
-            session = row.get("trading_session")
-            if session is not None:
-                if str(session).strip().upper() != "RTH":
-                    continue
-            elif not _in_regular_session_by_calendar(bar.ts):
-                continue
-            bars.append(bar)
-        bars.sort(key=lambda b: b.ts)
-        series = BarSeries(symbol, "1m", bars)
-        when = now if now is not None else dt.datetime.now(dt.UTC)
-        closed = series.closed_only(when)
-        if not closed.bars:
+        try:
+            group, rows = _bar_group_for_symbol(body, symbol)
+            delay = _delay_minutes_from_group(group)
+            series = _series_from_rows(symbol, rows, now)
+        except Exception as exc:
+            # A cycle never raises (CLAUDE.md section 6): whatever a body did
+            # to the parser, the answer is "could not read", logged by type.
+            log.warning("webull quotes: bars body for %r could not be read "
+                        "(%s)", symbol, type(exc).__name__)
             return None
-        return closed
+        return BarFetch(series=series, delay_minutes=delay,
+                        endpoint=self._endpoint, requested_at=requested_at,
+                        count=sent)
+
+    def stock_bars(self, symbol: str, count: int = 200, *,
+                   now: dt.datetime | None = None) -> BarSeries | None:
+        """``symbol``'s regular-session 1-minute bars, or ``None`` unreadable.
+
+        Unchanged signature and semantics; it is :meth:`stock_bars_fetch`'s
+        ``.series``, and that method's docstring holds the reasoning. ``None``
+        for no bars of any kind (never an empty series), the bars breaker
+        open, or an unreadable answer. ``now`` defaults to the wall clock and
+        must be aware when given. The WEBULL-BARS book does not use this: it
+        needs the delay and the request time too.
+        """
+        fetch = self.stock_bars_fetch(
+            symbol, count,
+            now=now if now is not None else self._wall_clock())
+        return fetch.series if fetch is not None else None
 
     def overlays(self, symbols: list[str]) -> dict[str, Overlay]:
         """:meth:`snapshot`, translated into what the chain layer can use.
