@@ -12,6 +12,7 @@ Every test below fails when the list rots, which is the only thing that can
 stand in for the exchange calendar this event has never had.
 """
 import datetime as dt
+import logging
 import re
 
 import pytest
@@ -405,3 +406,163 @@ def test_r17_hands_the_operator_the_whole_reason_it_has_stopped():
     assert earnings_coverage(after).gap in v.detail
     assert "extrapolated" in v.detail, (
         "the refusal must say the date it ran out on was a guess, not a reading")
+
+
+# --------------------------------------------- CAL-1: the cliff had no slope
+# `earnings_coverage` (and `deliveries_coverage`, `macro_schedule_coverage`
+# beside it, sharing `_schedule_coverage`) returned a clean, warning-free
+# ``EarningsCoverage`` for every moment up to the instant an unconfirmed
+# entry's date passed, then went blind one second later with R17 refusing
+# every intent from that moment on. An operator watching the log saw nothing
+# wrong until the halt itself: a cliff with zero lead time to confirm the
+# date or replace the entry before it started costing trades. This is the
+# real defect TSLA_SCHEDULE's own Q3 2026 earnings and deliveries entries sit
+# in right now -- both unconfirmed, both still ahead as of this commit.
+def test_the_calendar_ran_out_with_no_warning_before_every_entry_was_refused(caplog):
+    when_event = dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET)
+    schedule = [ScheduledEvent(
+        "Q3 2026 earnings", when_event, "earnings",
+        source="extrapolated from the quarterly cadence", confirmed=False)]
+
+    # A trading week out: still answering (no refusal), and the operator must
+    # already have something in the log naming the date and the deadline.
+    soon = dt.datetime(2026, 10, 14, 11, 0, tzinfo=ET)
+    with caplog.at_level(logging.WARNING, logger="tbot.data.events"):
+        coverage = earnings_coverage(soon, schedule=schedule)
+    assert coverage.covered, (
+        "a lead-time warning must never refuse a candidate that the calendar "
+        "still covers -- it is a warning, not a second halt")
+    assert coverage.lead_time_warning, (
+        "an unconfirmed date inside the lead-time window must warn before it "
+        "becomes the halt, not only report the halt after it happens")
+    assert "2026-10-21" in coverage.lead_time_warning
+    assert "extrapolated from the quarterly cadence" in coverage.lead_time_warning, (
+        "the warning must carry the same provenance the eventual halt message "
+        "does, or the operator has a deadline with nothing to act on")
+    assert any("2026-10-21" in r.message for r in caplog.records), (
+        "the warning must reach the log -- the only place an operator sees it "
+        "before the halt, since the dashboard only ever renders `gap` after "
+        "`covered` has already gone false")
+
+    # Comfortably outside the window: still no warning, so this never turns
+    # into background noise for a whole quarter.
+    early = dt.datetime(2026, 9, 1, 11, 0, tzinfo=ET)
+    assert earnings_coverage(early, schedule=schedule).lead_time_warning == "", (
+        "a date months out is not yet a lead-time warning; firing this early "
+        "would make every log line during a normal quarter look the same as "
+        "one that actually needs attention")
+
+    # A confirmed date inside the same window: no warning, because a reading
+    # off the company's own announcement is not a guess that can go stale.
+    confirmed = [ScheduledEvent(
+        "Q3 2026 earnings", when_event, "earnings",
+        source="Tesla IR press release", confirmed=True)]
+    assert earnings_coverage(soon, schedule=confirmed).lead_time_warning == "", (
+        "a confirmed date must never warn -- only an unconfirmed guess can go "
+        "stale before it happens")
+
+
+def test_the_lead_time_warning_never_fires_past_the_halt_itself():
+    """Once the entry has actually gone blind, the field is `gap`'s job.
+
+    A caller reading `lead_time_warning` on a coverage that has already gone
+    uncovered would see an empty string and could wrongly conclude nothing was
+    ever wrong -- `covered` must be checked first, and this pins that the two
+    fields never both carry the story at once.
+
+    A verifier flagged this test as decorative (docs/audit/fix-CAL-1-verify.md,
+    finding N1): with the code as it stands in `_schedule_coverage`
+    (src/tbot/data/events.py), `warning` is a local assigned only inside the
+    ``if event.when > now:`` branch, which always returns immediately, so the
+    sibling ``if not event.confirmed:`` branch that produces `gap` can never
+    read a stale `warning` value -- no *single-token* mutation inside that
+    function can make this assertion fail. That is a real, checked property of
+    this test, not a reason to delete or weaken it, and it was re-verified
+    against two mutations rather than taken on the verifier's word:
+
+    1. Hoisting the `warning` computation above ``if event.when > now:`` and
+       threading it into both `return EarningsCoverage(...)` calls (the exact
+       "compute it unconditionally and return it on both branches" mutation
+       the verifier's note describes) -- this test FAILS on the assertion
+       below with the leaked sentence, confirmed by an actual run.
+    2. Appending only ``, lead_time_warning=warning)`` to the existing `gap`
+       return statement, a genuine single *line* edit -- this does not
+       silently pass either: `warning` is unbound in that branch's scope, so
+       the mutation raises `UnboundLocalError` and the test still fails, just
+       via an error rather than an assertion.
+
+    Deliberately not fixed by adding a raising invariant to `EarningsCoverage`
+    (e.g. in `__post_init__`): `Engine.tick`'s per-candidate loop calls
+    `evaluate(intent, ctx)` (src/tbot/engine.py, the `for n, intent in
+    enumerate(intents):` loop) with no surrounding `try/except`, unlike the
+    calls before and after it in `Application.run_once`. `earnings_coverage`
+    is reachable from there through R17, so a raise on this invariant would
+    escape uncaught into the live 30-second cycle -- exactly the shape of
+    tonight's near-miss, just moved from boot to the trading loop, and a
+    strictly worse failure mode than the display-only leak it would be
+    guarding against. `events.py` is otherwise untouched by that finding;
+    fixing the unguarded `evaluate()` call belongs to whichever group owns
+    `engine.py`, not to this file-disjoint CAL-1 fix.
+    """
+    when_event = dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET)
+    schedule = [ScheduledEvent(
+        "Q3 2026 earnings", when_event, "earnings",
+        source="extrapolated from the quarterly cadence", confirmed=False)]
+    after = dt.datetime(2026, 10, 26, 11, 0, tzinfo=ET)
+    coverage = earnings_coverage(after, schedule=schedule)
+    assert not coverage.covered
+    assert coverage.lead_time_warning == ""
+    assert coverage.gap
+
+
+def test_the_lead_time_warning_repeated_once_per_candidate_every_cycle(caplog):
+    """CAL-1's own warning must not become the wall of warnings this repo
+    already paid for once: 56,669 unread lines, ``tbot/storage/trades.py``.
+
+    ``earnings_coverage`` is read from ``r17_no_premium_across_earnings``, and
+    ``evaluate()`` runs every rule for every candidate intent the engine
+    proposes, every ~60-second cycle -- unlike the other ``log.warning`` sites
+    in ``engine.py``, which run once per cycle rather than once per candidate.
+    Before this test, calling it N times with one cycle's shared ``now`` (one
+    call per candidate that reaches R17) logged the identical sentence N
+    times; a session with even a modest number of candidates per cycle would
+    have produced dozens of duplicate lines per cycle for the length of the
+    lead-time window.
+    """
+    when_event = dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET)
+    schedule = [ScheduledEvent(
+        "Q3 2026 earnings", when_event, "earnings",
+        source="extrapolated from the quarterly cadence", confirmed=False)]
+    soon = dt.datetime(2026, 10, 14, 11, 0, tzinfo=ET)
+
+    # Twelve candidates sharing one cycle's `now`, exactly as `evaluate()`
+    # calls R17 -- and therefore `earnings_coverage` -- once per candidate
+    # with the engine's one `now` for that whole tick.
+    with caplog.at_level(logging.WARNING, logger="tbot.data.events"):
+        coverages = [earnings_coverage(soon, schedule=schedule) for _ in range(12)]
+
+    warnings = [r for r in caplog.records if "2026-10-21" in r.message]
+    assert len(warnings) == 1, (
+        f"expected exactly one log line for 12 candidates sharing one "
+        f"cycle's `now`, got {len(warnings)} -- this is the "
+        f"56,669-unread-warnings failure mode with a slower fuse")
+
+    # The log dedup must never reach the returned value: a caller reading
+    # `lead_time_warning` off the coverage -- there is none today besides the
+    # log, but nothing guarantees that stays true -- must see it on every
+    # call, never a stale or suppressed empty string.
+    assert all(c.lead_time_warning for c in coverages), (
+        "the log line may be deduped, but `lead_time_warning` itself must be "
+        "recomputed and returned on every call, never suppressed to match "
+        "the log")
+
+    # A new calendar day, still inside the window: the warning must fire
+    # again. This is a daily reminder for the length of the lead time, not a
+    # single line that fires once and goes dark for the rest of the window.
+    caplog.clear()
+    next_day = dt.datetime(2026, 10, 15, 11, 0, tzinfo=ET)
+    with caplog.at_level(logging.WARNING, logger="tbot.data.events"):
+        earnings_coverage(next_day, schedule=schedule)
+    assert any("2026-10-21" in r.message for r in caplog.records), (
+        "the dedup is per calendar day, not forever -- a new day inside the "
+        "lead-time window must still log")

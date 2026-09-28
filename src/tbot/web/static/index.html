@@ -389,7 +389,7 @@
   <section class="s6">
     <h2>Potential buys <span class="tag" id="t-watch"></span></h2>
     <table><thead><tr><th>Contract</th><th>Dir</th><th>Cost</th><th>Needs</th>
-      <th>If it fires</th><th>Target</th><th>Odds</th><th>Decay</th></tr></thead>
+      <th>If it fires</th><th>Target</th><th id="th-odds">Odds</th><th>Decay</th></tr></thead>
       <tbody id="watchlist"></tbody></table>
     <div class="muted" style="font-size:10.5px;margin-top:6px" id="watchnote"></div>
   </section>
@@ -517,6 +517,7 @@
     </div>
     <div class="halt" id="webullhalt"></div>
     <dl class="kv" id="webullmandate"></dl>
+    <div id="webullunpriced" class="muted" style="font-size:10.5px;margin-top:4px"></div>
     <div class="wbal" id="webullbroker"></div>
     <table><thead><tr><th>Held here</th><th>Qty</th><th>Bought</th><th>Now</th>
       <th>Committed</th><th>P&amp;L</th></tr></thead>
@@ -611,6 +612,24 @@ function etTime(v){
   const g=ET_PARTS(v,{hour:"2-digit",minute:"2-digit",second:"2-digit"});
   return g?`${g("hour")}:${g("minute")}:${g("second")} ET`:"—";
 }
+// The Odds column prints `x.probability`, the chance of touching the level
+// within a HOLD, not by expiry -- and until this existed nothing on the page
+// said which. `/api/watchlist` has always served `hold_horizon_hours` beside
+// it and `probability_note` spelling the window out in words; this reads both
+// rather than a caption that never mentioned the window at all
+// (docs/audit/UI-LINE-BY-LINE.md finding 1). Pure, so it is tested without a
+// DOM: see test_the_odds_column_never_named_its_own_horizon.py.
+function oddsHeader(w){
+  return (w&&w.hold_horizon_hours!=null)
+    ? `Odds (${Math.round(w.hold_horizon_hours)}h)` : "Odds";
+}
+function watchNote(w){
+  const base="Read-only. The risk engine is the only route to an order.";
+  const prob=(w&&w.probability_note)
+    || "Odds are the option's own implied probability of touching the level, not a forecast.";
+  const outcomes=(w&&w.outcomes_note) ? " "+w.outcomes_note : "";
+  return `${base} ${prob}${outcomes}`;
+}
 function renderWatchlist(w){
   const tb=$("watchlist"); if(!tb) return;
   if(!w||!w.available){
@@ -619,6 +638,7 @@ function renderWatchlist(w){
   }
   const rows=w.watches||[];
   $("t-watch").textContent=`${rows.length} waiting · news now ${Math.round((w.news_now||0)*100)}%`;
+  const oddsHead=$("th-odds"); if(oddsHead) oddsHead.textContent=oddsHeader(w);
   tb.innerHTML = rows.map(x=>{
     const up = x.direction==="up";
     const dir = `<span style="color:${up?'#5fd97a':'#ff6b6b'}">${up?"CALL":"PUT"}</span>`;
@@ -630,7 +650,16 @@ function renderWatchlist(w){
     const tgt = x.target!=null
       ? `$${x.target.toFixed(0)}<span class="muted"> ${x.target_move!=null
           ? (x.target_move>0?"+":"")+(x.target_move*100).toFixed(1)+"%" : ""}</span>` : "—";
-    const odds = x.probability!=null ? Math.round(x.probability*100)+"%" : "—";
+    // The row's own horizon, when it differs from the column header's --
+    // `years_to_expiry` can cap it shorter than `hold_horizon_hours` for a
+    // contract expiring inside the hold.
+    const rowHorizon = (x.probability_horizon_hours!=null
+        && w.hold_horizon_hours!=null
+        && Math.round(x.probability_horizon_hours)!==Math.round(w.hold_horizon_hours))
+      ? `<span class="muted" style="font-size:9px"> /${Math.round(x.probability_horizon_hours)}h</span>`
+      : "";
+    const odds = x.probability!=null
+      ? Math.round(x.probability*100)+"%"+rowHorizon : "—";
     const badge = x.validated
       ? `<span style="color:#5fd97a">${Math.round((x.hit_rate||0)*100)}% n=${x.sample}</span>`
       : '<span class="muted">unvalidated</span>';
@@ -641,9 +670,7 @@ function renderWatchlist(w){
       <td>${Math.round(x.confidence_if_triggered*100)}% ${badge}</td>
       <td>${tgt}</td><td>${odds}</td><td style="font-size:10.5px">${decay}</td></tr>`;
   }).join("") || '<tr><td colspan="8" class="muted">nothing close</td></tr>';
-  $("watchnote").textContent =
-    "Read-only. The risk engine is the only route to an order. "
-    + "Odds are the option's own implied probability of touching the level, not a forecast.";
+  $("watchnote").textContent = watchNote(w);
 }
 
 // Unknown is never zero, and `||` cannot tell the two apart.
@@ -761,7 +788,7 @@ function renderBlockers(bl){
   $("t-block").textContent = best==null ? "not measurable"
     : best>=th ? "clear to trade" : `${best}% of ${th}% needed`;
   el.innerHTML = rows + `<div class="muted" style="margin-top:7px;font-size:10.5px">`
-    + reachLine(bl) + `</div>` + chainCounterLine(bl);
+    + reachLine(bl) + `</div>` + chainAttemptsLine(bl) + chainCounterLine(bl);
 }
 
 // Cumulative across cycles, unlike the "data" factor row above (this cycle
@@ -781,6 +808,53 @@ function chainCounterLine(bl){
   return `<div class="muted" style="margin-top:5px;font-size:10px">`
     + `chain source wins: ${winParts||"none yet"}`
     + (refParts?` — refused: ${refParts}`:"") + `</div>`;
+}
+
+// This cycle only, unlike the cumulative counter above: every source the
+// router tried and what it said, including a source that was never asked at
+// all -- "nasdaq_chain: not asked (robots.txt disallows this path)" -- which
+// is the one line that answers "why is there no fallback" rather than merely
+// "why is the chosen book stale". `/api/blockers` has served `chain_attempts`
+// since the router existed and nothing on the page read it
+// (docs/audit/UI-LINE-BY-LINE.md finding 4; the `data` factor's own `why`
+// covers the chosen source, this covers the ones that were not chosen).
+function chainAttemptsLine(bl){
+  const attempts=(bl&&bl.chain_attempts)||[];
+  if(!attempts.length) return "";
+  return `<div class="muted" style="margin-top:5px;font-size:10px">`
+    + `this cycle: ${attempts.map(esc).join(" · ")}</div>`;
+}
+
+// The learning panel dropped its own summary, observation count and
+// timestamp whenever `adjustments` was empty -- exactly the branch a fresh
+// calibration with nothing yet learned sits in for its first thirty
+// observations, and exactly the branch calibration.py's refusal message
+// (`summary`, e.g. "2 name(s) reached the source bucket that are not sources
+// and were refused") exists to surface. `/api/learning` has always served
+// `summary`, `observations` and `updated_at`; this reads all three in both
+// branches instead of only where `adjustments.length` happens to be nonzero
+// (docs/audit/UI-LINE-BY-LINE.md finding 3). Pure, so the branch that used to
+// be unreachable from a DOM-less test is exercised directly.
+function learningPanelHtml(lr){
+  const floorNote = `<div class="muted" style="font-size:10.5px;text-align:center">`
+    + `thresholds adapt once 30 outcomes exist</div>`;
+  if(!lr||!lr.available)
+    return `<div class="empty">${esc((lr&&lr.note)||"nothing learned yet")}</div>` + floorNote;
+  const summaryLine = lr.summary
+    ? `<div class="muted" style="margin-bottom:6px">${esc(lr.summary)}</div>` : "";
+  const obsLine = (lr.observations!=null || lr.updated_at)
+    ? `<div class="muted" style="font-size:10.5px">`
+      + (lr.observations!=null ? `${lr.observations} observation(s) recorded` : "")
+      + (lr.updated_at ? ` · last updated ${esc(String(lr.updated_at))}` : "")
+      + `</div>` : "";
+  const adjustments = lr.adjustments||[];
+  if(adjustments.length)
+    return summaryLine + obsLine
+      + adjustments.map(a=>`<div style="margin-bottom:4px"><span class="learned">${esc(a.key)}</span>
+        <div class="muted" style="font-size:10.5px">${esc(a.describe)}</div></div>`).join("");
+  return summaryLine
+    + `<div class="empty">${esc(lr.note||"nothing learned yet")}</div>` + floorNote
+    + obsLine;
 }
 
 // ---- Will this news make it buy?
@@ -965,14 +1039,32 @@ function renderNewsToTrade(x){
 // already stamped in the exchange's own zone; `new Date(...).toLocaleTimeString()`
 // would re-cast it into whatever zone the browser happens to be in, and the
 // market's clock is Eastern.
-function sessionChip(s,open){
+// `now` is the third argument on purpose, defaulted from the wall clock: a
+// close (or open) time that has already gone by must never be printed as
+// though it were still ahead. Before this the chip named the SAME close time
+// whether the market had 6 hours left or had been shut for 3: at 19:36 ET on
+// a 16:00 close it still read "market closed · closes 16:00", and before the
+// open it named the close instead of the next open at all
+// (docs/audit/UI-LINE-BY-LINE.md finding 6). Compared against the wall clock
+// rather than against `open`, because `open` is only as fresh as the last
+// cycle and the close/open TIME on the page is independently either past or
+// not, regardless of which cycle last looked.
+function sessionChip(s,open,now){
   // `null` is "no cycle has looked yet", not a measured "closed": the header
   // read "market closed" through every startup, mid-session included
   // (BLIND-RUN-BCD-W5, survivor 61).
   if(open==null) return {text:"market state unknown — no cycle yet", cls:"warn"};
   const base = open ? "market open" : "market closed";
   if(!s) return {text:base, cls:open?"live":""};
+  const openT=String(s.open).slice(11,16);
   const close=String(s.close).slice(11,16);
+  const halfDayTag = s.early_close ? " · HALF DAY" : "";
+  const at = now==null ? Date.now() : (typeof now==="number" ? now : Date.parse(now));
+  const openMs=Date.parse(s.open), closeMs=Date.parse(s.close);
+  if(!open && Number.isFinite(at) && Number.isFinite(closeMs) && at>=closeMs)
+    return {text:`${base}${halfDayTag} · closed at ${close}`, cls:s.early_close?"warn":""};
+  if(!open && Number.isFinite(at) && Number.isFinite(openMs) && at<openMs)
+    return {text:`${base}${halfDayTag} · opens ${openT}`, cls:s.early_close?"warn":""};
   if(s.early_close)
     return {text:`${base} · HALF DAY, closes ${close}`, cls:"warn"};
   return {text:`${base} · closes ${close}`, cls:open?"live":""};
@@ -1054,6 +1146,24 @@ function chainChip(mk){
 // last twenty minutes of every session — was painted in var(--bad) beside
 // genuine exceptions. Red that fires on purpose is red the operator stops
 // reading, so only a real failure gets the colour.
+// How long a cycle took, and what it saw, named rather than left to the
+// heartbeat's idle-time reading. `/api/cycles` has always served `elapsed_s`,
+// `news_items` and `top_confidence`, and nothing on the page read any of the
+// three -- the same shape as the Crawl-delay incident this repository already
+// paid for: 8 of 22 live cycles ran 601s against a 60s budget with nothing on
+// the dashboard saying a cycle was slow (docs/audit/UI-LINE-BY-LINE.md finding
+// 2). `budgetS` is the ordinary cycle length this desk targets; past it is
+// coloured as an overrun rather than left the same muted grey as a fast cycle.
+function cycleTimingCell(c, budgetS){
+  budgetS = budgetS==null ? 60 : budgetS;
+  const overrun = c.elapsed_s!=null && c.elapsed_s > budgetS;
+  const elapsed = c.elapsed_s!=null
+    ? `<span${overrun?' style="color:var(--warn)"':''}>${c.elapsed_s.toFixed(1)}s</span>`
+    : '<span class="muted">—</span>';
+  const conf = c.top_confidence!=null ? Math.round(c.top_confidence*100)+"%" : "—";
+  const news = c.news_items!=null ? c.news_items : 0;
+  return `${elapsed}<span class="muted" style="font-size:9.5px"> · ${news}n · ${conf}</span>`;
+}
 function cycleDetail(c){
   const errors=c.errors||[], notes=c.notes||[], rej=c.rejections||[];
   if(errors.length) return {kind:"error", text:errors[0],
@@ -1632,6 +1742,41 @@ function protectionRows(p){
 // is not aged against this: unknown is not fresh.
 const WEBULL_CHECK_STALE_S=300;
 
+// `_venue_halt` (api.py) tells apart two reasons trading is stopped:
+// "cycle" -- the desk itself refused to send anything, recorded on a cycle
+// that ran -- and "reading" -- the venue's last check did not answer, which
+// can mean the trading loop itself has stopped rather than that it chose to
+// withhold orders. `/api/webull` has served `halt_basis` since `_venue_halt`
+// existed and the banner drew only `halt_reason`/`halt_note`, so an operator
+// could not tell "the desk is being careful" from "nothing may be running at
+// all" (docs/audit/UI-LINE-BY-LINE.md finding 5). Pure: never touches the raw
+// enum value in markup, only picks one of two fixed sentences by it, so no
+// server string reaches innerHTML unescaped here.
+function haltBasisLine(basis){
+  if(basis==="cycle")
+    return "the desk itself refused to send anything this cycle";
+  if(basis==="reading")
+    return "the venue's last check did not answer -- the trading loop itself may have stopped";
+  return "";
+}
+
+// `/api/webull`'s `mandate.equity` and `mandate.float_equity` carry any open
+// position with no mark this cycle at its cost, never inventing a mark for
+// it (unknown is not zero) -- but until `mandate.unpriced` was read here that
+// was silent, so the panel could show a healthier float than the one the kill
+// switch and drawdown halt actually size against once the engine's own
+// no-bid or expiry write-off has priced the same position at $0.00 a cycle
+// later (docs/audit/OPEN-2026-09-27.json survivor api-1#5). `.textContent`,
+// not innerHTML: this is plain text, so no escaping is needed to be safe.
+function unpricedNote(m){
+  const u=(m&&m.unpriced)||[];
+  if(!u.length) return "";
+  return `⚠ ${u.length} open position(s) have no live mark this cycle and are `
+    + `carried at cost in equity/float_equity above, not at the $0.00 the `
+    + `engine's own no-bid or expiry write-off gives one once confirmed: `
+    + u.join(", ");
+}
+
 function renderWebull(w){
   const pb=$("webullpos"); if(!pb) return;
   const tb=$("webulltrades"), chipEl=$("c-webull"), det=$("webulldetail"),
@@ -1693,7 +1838,9 @@ function renderWebull(w){
             +` · ${money(w.stranded_cost_basis)} at risk in total</span>`
           : `<span class="held">Nothing is open, so nothing is stranded.</span>`)
         +`<span class="why">${esc(w.halt_reason||"no reason recorded")}`
-        +` · ${esc(w.halt_note||"")}</span>`;
+        +` · ${esc(w.halt_note||"")}`
+        +(haltBasisLine(w.halt_basis)?` · <b>${haltBasisLine(w.halt_basis)}</b>`:"")
+        +`</span>`;
     }else{
       halt.className="halt"; halt.innerHTML="";
     }
@@ -1730,6 +1877,8 @@ function renderWebull(w){
     rows.push(["Committed at another venue", money(m.committed_elsewhere), "warn"]);
   kvEl.innerHTML=rows.map(([a,b,c])=>
     `<dt>${a}</dt><dd${c?` class="${c}"`:""}>${b}</dd>`).join("");
+  const unpricedEl=$("webullunpriced");
+  if(unpricedEl) unpricedEl.textContent=unpricedNote(m);
 
   // ---- the VENUE's balance, in its own box, saying what it is not.
   // The Webull paper account is funded with about $1,000,000 and the mandate
@@ -3191,15 +3340,7 @@ async function refresh(){
   }
 
   // ---- learning
-  const L=$("learning");L.innerHTML="";
-  if(lr&&lr.available&&lr.adjustments.length){
-    L.innerHTML=`<div class="muted" style="margin-bottom:6px">${lr.summary}</div>`
-      +lr.adjustments.map(a=>`<div style="margin-bottom:4px"><span class="learned">${a.key}</span>
-        <div class="muted" style="font-size:10.5px">${a.describe}</div></div>`).join("");
-  } else {
-    L.innerHTML=`<div class="empty">${lr&&lr.note?lr.note:"nothing learned yet"}</div>`
-      +`<div class="muted" style="font-size:10.5px;text-align:center">thresholds adapt once 30 outcomes exist</div>`;
-  }
+  $("learning").innerHTML=learningPanelHtml(lr);
   renderReadiness((lr&&lr.readiness)||null);
 
   // ---- health, positions, rejections, cycles
@@ -3478,12 +3619,13 @@ async function refresh(){
     tr.innerHTML=`<td>${c.at.slice(11,19)}</td><td>${c.level}</td>`
       +`<td class="muted">${c.clusters}n</td><td>${c.candidates}c</td>`
       +`<td>${c.orders?'<span style="color:var(--accent)">'+c.orders+'</span>':'·'}</td>`
+      +`<td style="font-size:10px">${cycleTimingCell(c, n2t&&n2t.cycle_seconds)}</td>`
       +`<td>${det.html}</td>`;
     cb.appendChild(tr);
   }
-  if(cy==null)cb.innerHTML='<tr><td colspan="6" class="empty">/api/cycles did not answer'
+  if(cy==null)cb.innerHTML='<tr><td colspan="7" class="empty">/api/cycles did not answer'
     +' — nothing here is current</td></tr>';
-  else if(!cy.length)cb.innerHTML='<tr><td colspan="6" class="empty">no cycles yet</td></tr>';
+  else if(!cy.length)cb.innerHTML='<tr><td colspan="7" class="empty">no cycles yet</td></tr>';
 }
 // One refresh at a time, and a header that ages on the client.
 //
