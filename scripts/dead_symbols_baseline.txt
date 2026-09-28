@@ -206,5 +206,14 @@ tbot.storage.shadow:DegradedWindow.covers
 tbot.storage.shadow:degraded_windows
 tbot.storage.shadow:graded_by_signal
 tbot.storage.shadow:load_shadow_predictions
+tbot.storage.signal_reading_hold:HoldReadingRow  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
+tbot.storage.signal_reading_hold:confirm_entry  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
+tbot.storage.signal_reading_hold:expire_stale_hold  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
+tbot.storage.signal_reading_hold:pending_rows  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
+tbot.storage.signal_reading_hold:record_reading_hold  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
+tbot.storage.signal_reading_hold:resolve_due_hold  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
+tbot.storage.signal_reading_hold:row_by_id  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
+tbot.storage.signal_reading_hold:update_level_tracking  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
+tbot.storage.signal_reading_hold:worse_level  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
 tbot.storage.trades:next_protective_generation
 tbot.storage.trades:record_protective_event

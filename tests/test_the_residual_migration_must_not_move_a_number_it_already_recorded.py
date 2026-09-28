@@ -127,7 +127,11 @@ def test_a_live_ledger_keeps_its_rows_and_gains_the_columns(tmp_path):
     old_fill(conn, "a", qty=1, price=0.87, limit=1.81)
     old_fill(conn, "b", qty=-1, price=1.91, limit=0.99)
 
-    assert migrate(conn) == SCHEMA_VERSION == 8
+    # This pins `migrate()`'s actual return to `SCHEMA_VERSION`, which is the
+    # live invariant. The version bumped from 8 to 9 with the `signal_reading_
+    # hold`/`reading_prior_verdict` migration (J5.4 design, build group L1),
+    # additive and unrelated to this file's v8 residual-column migration.
+    assert migrate(conn) == SCHEMA_VERSION
     for c in RESIDUAL_COLUMNS:
         assert has_column(conn, "fill", c), f"v8 did not add {c}"
     assert conn.execute("SELECT COUNT(*) FROM fill").fetchone()[0] == 2

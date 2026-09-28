@@ -33,7 +33,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -862,6 +862,38 @@ def _migrate_v8(conn: sqlite3.Connection, *,
         log.warning("schema v8: %s", settled.describe())
 
 
+def _migrate_v9(conn: sqlite3.Connection) -> None:
+    """Four nullable columns that let the 5-minute grade state its own honesty.
+
+    Design: ``docs/audit/DESIGN-learning-speedup-2026-09-27.md`` section 4.1.
+    ``signal_reading`` (the 5-minute grade) could not previously say whether the
+    spot it graded against was real-time, how old it was, what capability level
+    the bot was running at, or when it was actually resolved -- so 341 of 363
+    live rows were graded on a 900-second-delayed tape and counted exactly like
+    a real-time one, and F10 in that design found no ``resolved_at`` at all: the
+    controlled-replay harness reset resolutions by columns that do not exist,
+    so a reading seeded before a replay's ``t0`` kept ``correct=1`` with its
+    window ending after ``t0``.
+
+    **Additive and defaultless**, like every migration in this file since v4.
+    Existing rows read NULL on all four: they were recorded before any of this
+    was tracked, and a default would assert a provenance nobody measured. The
+    design's own display rule follows from that: a reader shows only rows with
+    ``underlying_realtime = 1`` and states how many are held out, so the
+    5-minute display restarts from zero rather than silently trusting NULL as
+    real-time.
+
+    This migration does not add a writer. Nothing in this version populates
+    these columns -- that is build group L4 in the design's section 7 -- so
+    behaviour is unchanged: every existing reader of ``signal_reading`` still
+    sees exactly the columns and rows it always has, plus four columns of NULL.
+    """
+    _add_column(conn, "signal_reading", "underlying_realtime", "INTEGER")
+    _add_column(conn, "signal_reading", "spot_age_s", "REAL")
+    _add_column(conn, "signal_reading", "capability_level", "TEXT")
+    _add_column(conn, "signal_reading", "resolved_at", "TEXT")
+
+
 def migrate(conn: sqlite3.Connection, *,
             parquet_dir: str | Path | None = None) -> int:
     """Apply the schema. Idempotent: safe to call on every start.
@@ -882,6 +914,7 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v6(conn)
     _migrate_v7(conn)
     _migrate_v8(conn, parquet_dir=parquet_dir)
+    _migrate_v9(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying
     # version 1 would have gone on reporting 1 after this migration ran.
