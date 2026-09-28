@@ -98,6 +98,10 @@ tbot.learning.evidence:independent_windows
 tbot.learning.learned_rate:tag_eligibility
 tbot.learning.learned_rate:verdict_for
 tbot.learning.loop:LearningLoop.repair_from_ledger
+tbot.learning.promotion:PromotionBook  # RM-B (DESIGN-real-money-switch.md section 6.2): the promotion gate's core, built ahead of RM-C/RM-H, which wire evaluate/PromotionBook into the money gate and the composition root
+tbot.learning.promotion:evaluate  # RM-B, as above -- called from app.py's boot/first-cycle-of-the-day path by RM-H (design section 3.5)
+tbot.learning.promotion:fingerprint_of  # RM-B, as above -- called by RM-H to build running_fingerprint_of/frozen_fingerprint_of for PromotionBook.from_verdicts (design section 3.4)
+tbot.learning.promotion:path_of  # RM-B, as above -- called by RM-C at each gate call site (the drive, the desk, the news loop) and by the promoted_only backstop (design section 3.6)
 tbot.learning.reflection:ReflectionLog.lessons_asof
 tbot.learning.reflection:ReflectionLog.resolvable
 tbot.learning.shadow:independent_n
@@ -202,6 +206,10 @@ tbot.storage.exit_shadow:record_exit_shadow_verdict  # pending G-C: EXV-2 storag
 tbot.storage.exit_shadow:resolve_exit_shadow_verdict  # pending G-C: EXV-2 storage owner; G-C calls it -- see docs/audit/fix-REST3-25-round2-required.md
 tbot.storage.option_book:book_files
 tbot.storage.option_book:column_coverage
+tbot.storage.promotion:PromotionRecord  # RM-B (DESIGN-real-money-switch.md section 6.2): promotion.py's storage row, built ahead of RM-H, which persists a verdict per (market_date, path, fingerprint) at boot and on the first cycle of each Eastern market date
+tbot.storage.promotion:ensure_schema  # RM-B, as above -- called once by RM-H before the first read/write of promotion_verdict
+tbot.storage.promotion:load_promotion_verdict  # RM-B, as above -- called by RM-H to read the frozen verdict for today's market date (design section 3.5)
+tbot.storage.promotion:record_promotion_verdict  # RM-B, as above -- called by RM-H's idempotent upsert, which freezes the first verdict recorded per (market_date, path) by insertion order
 tbot.storage.roundtrips:load_round_trips  # REST3-3 (e48321a) moved every dashboard caller to the stricter read_round_trips; research/option_book_replay.py:799 still calls this but not from tbot.app's entry point
 tbot.storage.shadow:DegradedWindow.covers
 tbot.storage.shadow:degraded_windows
