@@ -249,6 +249,8 @@ def test_an_unreadable_prior_verdict_promoted_the_path(tmp_path):
         vetoes = _vetoes(conn)
         assert set(vetoes) == set(p.DESK_TAGS)
         assert all("unreadable" in reason for reason in vetoes.values())
+        if conn is None:                    # the explicit branch, not a caught error
+            assert all("no store or no date" in r for r in vetoes.values())
     # A row that exists but cannot be read vetoes its own tag; a tag with no
     # row at all is still "no finding".
     only_row = _vetoes(_plain_row_factory(tmp_path))
@@ -347,7 +349,10 @@ def test_the_promotion_veto_wrote_to_the_prior_it_reads(tmp_path):
 
 def test_a_prior_veto_lowered_n_trials(tmp_path, monkeypatch):
     """Vetoing paths must not shrink the search that is running: ``n_trials``
-    stays at the width of ALL_PATHS (16), whether or not a veto exists."""
+    stays at the width of ALL_PATHS (16). The natural way to apply a veto
+    BEFORE evaluating is to judge only the unvetoed paths
+    (``paths=ALL_PATHS - vetoes``); that must not narrow the multiple-testing
+    bound -- 16 paths ran, so 16 is what the bound pays for."""
     conn = _conn(tmp_path)
     for tag in p.DESK_TAGS:
         if not tag.endswith("_inverted"):
@@ -363,16 +368,33 @@ def test_a_prior_veto_lowered_n_trials(tmp_path, monkeypatch):
 
     vetoes = _vetoes(conn)
     assert vetoes                                            # premise
-    baseline = p.evaluate([], starting_capital=1000.0)
-    p.PromotionBook.from_verdicts(
-        baseline, running_fingerprint_of={}, frozen_fingerprint_of={},
-    ).with_prior_veto(vetoes)
-    after = p.evaluate([], starting_capital=1000.0)
+    unvetoed = p.ALL_PATHS - frozenset(vetoes)
+    assert 0 < len(unvetoed) < len(p.ALL_PATHS)              # premise
+    full = p.evaluate([], starting_capital=1000.0)
+    seen.clear()
+    narrowed = p.evaluate([], starting_capital=1000.0, paths=unvetoed)
 
     assert len(p.ALL_PATHS) == 16
+    assert set(narrowed) == unvetoed
     assert seen and set(seen) == {16}
-    assert {k: v.readiness.n_trials for k, v in after.items()} == {
-        k: v.readiness.n_trials for k, v in baseline.items()}
+    assert all(narrowed[k].readiness.n_trials == full[k].readiness.n_trials == 16
+               for k in narrowed)
+
+
+def test_the_prior_veto_reached_the_evaluator():
+    """The veto is applied to a BOOK, after `evaluate`. `evaluate` takes no
+    veto/prior input and never reads the prior, so no reading of the prior can
+    be counted as a trade, a window or a day, or change the search width."""
+    import ast
+    import inspect
+
+    params = set(inspect.signature(p.evaluate).parameters)
+    assert not {n for n in params if "veto" in n or "prior" in n}, params
+    tree = ast.parse(inspect.getsource(p.evaluate).lstrip())
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    assert not {n for n in names if "veto" in n.lower() or "prior" in n.lower()
+                or n in {"_reading_prior", "DESK_TAGS"}}, names
 
 
 def test_the_promotion_gate_reached_a_trading_client():
