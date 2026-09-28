@@ -28,6 +28,7 @@ import math
 import os
 import stat
 from collections.abc import Iterable, Mapping, MutableMapping
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
@@ -45,6 +46,7 @@ __all__ = [
     "LIVE_CREDENTIAL_NAMES",
     "MONEY_KEY",
     "PROD_FIRST_SESSIONS",
+    "FirstSessionsRefused",
     "MoneyMode",
     "first_sessions_clamp",
     "load_live_credentials",
@@ -275,6 +277,23 @@ Eastern market dates with a live fill -- or the count is unknown --
 :func:`first_sessions_clamp` applies its ceilings. Operator decision D5."""
 
 
+@dataclass(frozen=True, slots=True)
+class FirstSessionsRefused:
+    """What :func:`first_sessions_clamp` returns, **instead of** ``cfg``, when it
+    cannot prove every first-sessions ceiling landed.
+
+    Not a ``dict`` and not falsy-by-accident: a caller that treats the return
+    value as the configuration fails at its first ``.get``, so a refusal can
+    never pass for a clamp that succeeded. B12 (design section 2.6) is the
+    caller that acts on it: entries halted, exits run. The ``cfg`` passed in
+    has also been halted in place wherever that was possible -- see
+    :data:`_HALT_CEILINGS` -- so a caller that ignores the return value
+    entirely still runs with no entry the consumers would admit.
+    """
+
+    reason: str
+
+
 def sessions_seen(fills: Iterable[_VenueFill], *,
                    venue: str = DEFAULT_LIVE_VENUE) -> int:
     """How many distinct Eastern market dates hold a fill at ``venue``.
@@ -299,30 +318,127 @@ def sessions_seen(fills: Iterable[_VenueFill], *,
     })
 
 
-def _first_sessions_daily_budget(cfg: Mapping[str, Any]) -> float:
-    """``capital * max_position_fraction`` -- $250 at the recommended $1,000
-    float and 0.25 fraction (D5). A missing or malformed input reads as 0.0,
-    the tightest budget there is, rather than raising: unknown is not room.
+def _is_number(value: Any) -> bool:
+    """A real, finite number -- never a bool, never NaN or an infinity.
+
+    An ``int`` is finite by construction and is never handed to
+    ``math.isfinite``, which raises ``OverflowError`` on one too large for a
+    float (a 401-digit count). Comparing such an int against a float ceiling
+    is exact in Python and does not raise.
     """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _first_sessions_daily_budget(capital: Any, fraction: Any) -> float | None:
+    """``capital * max_position_fraction`` -- $250 at the recommended $1,000
+    float and 0.25 fraction (D5) -- or ``None`` when that cannot be known.
+
+    ``None``, never 0.0: R16 asks ``if budget:`` (``risk/rules.py``
+    ``r16_operator_limits``), so a 0.0 budget is *no* budget, the loosest there
+    is. ``test_an_unknown_capital_set_a_no_limit_first_sessions_budget`` is the
+    regression: a missing, malformed, non-positive or non-finite capital or
+    fraction, or a product that is not a finite positive number (two negatives
+    multiply to a positive; ``float(10**400)`` raises ``OverflowError``), is an
+    unknown ceiling, and the caller refuses on it. Never raises.
+    """
+    if not (_is_number(capital) and _is_number(fraction)):
+        return None
     try:
-        capital = float(cfg.get("capital", 0.0))
-        fraction = float(cfg.get("max_position_fraction", 0.0))
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(capital) or not math.isfinite(fraction):
-        return 0.0
-    if capital < 0 or fraction < 0:
-        return 0.0
-    return capital * fraction
+        capital_f = float(capital)
+        fraction_f = float(fraction)
+        budget = capital_f * fraction_f
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+    if not (capital_f > 0 and fraction_f > 0):
+        return None
+    if not math.isfinite(budget) or budget <= 0:
+        return None
+    return budget
 
 
-def first_sessions_clamp(cfg: dict[str, Any], *, money: MoneyMode,
-                          sessions_seen: int | None) -> dict[str, Any]:
-    """Tighten, never loosen, the real desk's first five sessions. Mutates and
-    returns ``cfg``, the same convention as ``config.enforce_profile``.
+_ZERO_IS_NO_LIMIT = frozenset({"max_trades_per_day", "daily_trading_budget"})
+"""Clamped keys whose consumer reads exactly zero as *no limit*.
+
+Per key, from the consumer, never "every zero is loose". R16 asks ``if
+budget:`` and ``if max_trades and ...`` (``risk/rules.py``,
+``r16_operator_limits``), so 0 -- and only 0 -- switches either check off.
+A *negative* is truthy there, and every spend or count exceeds it, so it
+refuses everything: tighter than any ceiling, and kept as written, the same
+reading ``config._CEILINGS`` gives it. Not in this set:
+``max_concurrent_positions``, where R15's ``open >= max_open`` makes 0 refuse
+every entry (``test_a_zero_concurrent_cap_was_loosened``), and
+``opening_drive_max_fires_per_day``, which ``compute/opening_drive.py`` reads
+as ``max(1, limit)`` so that 0 is already the ceiling of 1.
+"""
+
+_HALT_CEILINGS: dict[str, float] = {
+    "max_concurrent_positions": 0,
+    "max_trades_per_day": 2,
+    "daily_trading_budget": -1.0,
+    "opening_drive_max_fires_per_day": 1,
+}
+"""The ceilings a refusal applies: no entry any consumer would admit.
+
+``max_concurrent_positions`` 0 refuses every entry in R15 (``open >=
+max_open``), whatever it costs or pays -- the one reading that halts credits
+as well as debits. A -1.0 budget refuses every debit in R16 (``config.py``'s
+``_CEILINGS`` uses -1 the same way, as the finite stand-in for "refuses
+everything"). The other two stay at their D5 values, already at or below
+every first-sessions ceiling. Exits never pass through R15 or R16, so this
+halts entries and leaves exits running -- B12's action (design section 2.6).
+"""
+
+
+def _loose(key: str, asked: Any, ceiling: float) -> bool:
+    """Whether ``asked`` admits more than ``ceiling`` does, as the key's own
+    consumer reads it. Unknown is not room: a missing, non-numeric or
+    non-finite value is loose. Never raises."""
+    if not _is_number(asked):
+        return True
+    if key in _ZERO_IS_NO_LIMIT and asked == 0:
+        return True
+    return asked > ceiling
+
+
+def _tighten(cfg: dict[str, Any], ceilings: Mapping[str, float]) -> None:
+    """Lower every key in ``cfg`` that is looser than its ceiling, in one
+    ``dict.update``. Reads through ``cfg.get``; may raise, and the caller's
+    guard turns that into a refusal.
+
+    One ``dict.update`` -- never a per-key ``cfg[key] = ceiling`` -- so that a
+    ``cfg`` whose own ``__setitem__`` is overridden can never abort part way
+    and leave a later key loose: ``dict.update`` on a ``dict`` writes straight
+    into the table without calling an overridden ``__setitem__``
+    (``test_a_failing_clamp_left_the_first_sessions_loose``). On a mapping
+    that is not a ``dict`` it raises ``TypeError``, and the clamp refuses.
+    """
+    to_tighten = {key: ceiling for key, ceiling in ceilings.items()
+                  if _loose(key, cfg.get(key), ceiling)}
+    if to_tighten:
+        dict.update(cfg, to_tighten)
+
+
+def _refuse(reason: str) -> FirstSessionsRefused:
+    log.error("REFUSED the first-sessions ceiling: %s. The real desk's entries "
+              "are halted (B12); exits run", reason)
+    return FirstSessionsRefused(reason)
+
+
+def first_sessions_clamp(
+        cfg: dict[str, Any], *, money: MoneyMode, sessions_seen: int | None,
+) -> dict[str, Any] | FirstSessionsRefused:
+    """Tighten, never loosen, the real desk's first five sessions. Mutates
+    ``cfg`` in place, the same convention as ``config.enforce_profile``, and
+    returns it -- or returns :class:`FirstSessionsRefused` when it cannot
+    prove the ceilings landed.
 
     A no-op when ``money`` is :data:`MoneyMode.PAPER` -- paper's ceilings are
-    never touched by this function, whatever ``sessions_seen`` says.
+    never touched by this function, whatever ``sessions_seen`` says, and it
+    returns ``cfg`` exactly as it came in.
 
     When ``money`` is :data:`MoneyMode.REAL`: while ``sessions_seen`` is
     ``None`` or below :data:`PROD_FIRST_SESSIONS`, four keys are clamped down
@@ -334,15 +450,40 @@ def first_sessions_clamp(cfg: dict[str, Any], *, money: MoneyMode,
     * ``opening_drive_max_fires_per_day``: 1
 
     Exactly like ``enforce_profile``, a value already at or below its ceiling
-    is left exactly as it was -- this only ever lowers, matching
-    ``test_the_first_sessions_clamp_loosened_a_value``, named after the
-    mistake where a clamp mistakenly raised an already-tighter value up to its
-    ceiling instead of leaving it alone. A missing, non-numeric or non-finite
-    value on a clamped key is treated as looser than any ceiling -- unknown is
-    not room -- and is set to the ceiling, matching
-    ``test_an_unknown_session_count_relaxed_the_clamp``, named after the
-    mistake where an unreadable session count was read as "seasoned" and the
-    clamp was skipped instead of applied.
+    is left exactly as it was -- this only ever lowers
+    (``test_the_first_sessions_clamp_loosened_a_value``). "At or below" is
+    read the way each key's own consumer reads it (:data:`_ZERO_IS_NO_LIMIT`):
+    0 on ``max_trades_per_day`` or ``daily_trading_budget`` is R16's *no
+    limit* and is clamped to the ceiling
+    (``test_a_zero_trade_cap_meant_no_limit_in_the_first_sessions``,
+    ``test_a_zero_daily_budget_meant_no_limit_in_the_first_sessions``), while
+    0 concurrent positions refuses every entry in R15 and is kept
+    (``test_a_zero_concurrent_cap_was_loosened``). A missing, non-numeric or
+    non-finite value is looser than any ceiling -- unknown is not room -- and
+    so is an unknown session count
+    (``test_an_unknown_session_count_relaxed_the_clamp``).
+
+    **Fail-tight, on every path.** Afterwards either every clamped key is at or
+    below its ceiling and ``cfg`` is returned, or the function has refused:
+
+    * the budget ceiling cannot be known (``capital`` or
+      ``max_position_fraction`` missing, malformed, non-positive, non-finite
+      or overflowing) -- never read as 0.0, which R16 treats as no budget;
+    * anything raised, while *computing* the ceilings (a ``get`` that raises)
+      or while *writing* them (a ``cfg`` that is not a ``dict``).
+
+    A refusal returns :class:`FirstSessionsRefused`, which the caller (B12)
+    cannot mistake for the configuration, and halts ``cfg`` in place with
+    :data:`_HALT_CEILINGS` wherever it can be written: through the
+    never-loosen rule when ``cfg`` can still be read, and by a blind
+    ``dict.update`` when it cannot. The blind write may replace a value that
+    was tighter still on ``max_trades_per_day`` or ``daily_trading_budget``;
+    it lands atomically with ``max_concurrent_positions = 0``, so R15 already
+    refuses every entry those two keys could have limited. "Leave the
+    configuration in hand" is never an outcome
+    (``test_a_failing_ceiling_computation_left_the_first_sessions_loose``,
+    ``test_a_failing_clamp_left_the_first_sessions_loose``,
+    ``test_first_sessions_clamp_never_raises_when_cfg_is_hostile``).
 
     Once seasoned (``sessions_seen >= PROD_FIRST_SESSIONS``), this is a no-op:
     the ceiling relaxes only at the next restart that reads a higher count,
@@ -357,46 +498,24 @@ def first_sessions_clamp(cfg: dict[str, Any], *, money: MoneyMode,
                     and sessions_seen >= PROD_FIRST_SESSIONS)
         if seasoned:
             return cfg
-        ceilings: dict[str, float] = {
+        budget = _first_sessions_daily_budget(
+            cfg.get("capital"), cfg.get("max_position_fraction"))
+        if budget is None:
+            _tighten(cfg, _HALT_CEILINGS)
+            return _refuse("the daily-budget ceiling (capital x "
+                           "max_position_fraction) cannot be known from this "
+                           "configuration")
+        _tighten(cfg, {
             "max_concurrent_positions": 1,
             "max_trades_per_day": 2,
-            "daily_trading_budget": _first_sessions_daily_budget(cfg),
+            "daily_trading_budget": budget,
             "opening_drive_max_fires_per_day": 1,
-        }
-        to_tighten: dict[str, float] = {}
-        for key, ceiling in ceilings.items():
-            asked = cfg.get(key)
-            loose = (not isinstance(asked, (int, float))
-                     or isinstance(asked, bool)
-                     or not math.isfinite(asked)
-                     or asked > ceiling)
-            if loose:
-                to_tighten[key] = ceiling
-        if to_tighten:
-            # A single dict.update -- never a per-key `cfg[key] = ceiling`
-            # inside this loop -- so that a `cfg` whose own `__setitem__` is
-            # overridden (deliberately hostile in a test, or a future
-            # subclass) can never abort partway and leave a later key loose.
-            # `dict.update` on a `dict` (or an un-overridden-`update` `dict`
-            # subclass, which is what CLAUDE.md's own type hint -- `cfg:
-            # dict[str, Any]` -- already promises this is) writes straight
-            # into the underlying hash table without calling an overridden
-            # `__setitem__` at all; that is the documented reason
-            # `collections.UserDict` exists for a mapping that wants every
-            # mutation observed, and it is the property this clamp needs:
-            # either every ceiling in this batch lands, or none of the
-            # per-key writes below it were ever attempted this way in the
-            # first place. Before this, the whole loop sat inside the one
-            # `try` below, so `cfg[key] = ceiling` raising on
-            # ``max_concurrent_positions`` (the first key) aborted the loop
-            # before ``max_trades_per_day`` or ``daily_trading_budget`` were
-            # ever touched, leaving them at 20 and 900 with only an ERROR
-            # logged -- money-path "unknown means tight" (CLAUDE.md sec. 4),
-            # violated by a *known* value never being tightened at all.
-            # test_a_failing_clamp_left_the_first_sessions_loose is the
-            # regression.
-            dict.update(cfg, to_tighten)
-    except Exception as exc:                        # pragma: no cover - guard
-        log.error("could not apply the first-sessions ceiling (%s); leaving "
-                  "the configuration in hand stands", type(exc).__name__)
-    return cfg
+        })
+        return cfg
+    except Exception as exc:                        # guard: see docstring
+        try:
+            dict.update(cfg, _HALT_CEILINGS)
+            where = "entries halted in the configuration itself"
+        except Exception:
+            where = "and the configuration could not be written at all"
+        return _refuse(f"could not apply it ({type(exc).__name__}); {where}")

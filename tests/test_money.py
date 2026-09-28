@@ -6,6 +6,7 @@ its helpers behave correctly in isolation.
 """
 import datetime as dt
 import os
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from tbot.money import (
     LIVE_CREDENTIALS_FILENAME,
     MONEY_KEY,
     PROD_FIRST_SESSIONS,
+    FirstSessionsRefused,
     MoneyMode,
     first_sessions_clamp,
     load_live_credentials,
@@ -261,6 +263,40 @@ def test_load_live_credentials_never_raises_on_a_directory_in_place_of_the_file(
     assert any("not a regular file" in rec.message for rec in caplog.records)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a 0o000 file")
+def test_an_unreadable_credentials_file_fell_through_to_the_catch_all(tmp_path, caplog):
+    """Named after the mistake: a 0o000 file owned by this user passes the
+    permission check (no group or world bits) and the ownership check, so it
+    is the one case that reaches ``read_text`` and fails there. Its refusal
+    must name the file it could not read -- the inner guard's own line --
+    rather than fall through to the anonymous outer catch-all."""
+    path = tmp_path / LIVE_CREDENTIALS_FILENAME
+    _write_credentials(path, mode=0o000)
+    host_env = {"TBOT_DATA_DIR": str(tmp_path)}
+    try:
+        with caplog.at_level("ERROR"):
+            result = load_live_credentials(host_env, money=MoneyMode.REAL)
+    finally:
+        os.chmod(path, 0o600)
+    assert result is False
+    assert LIVE_APP_KEY_ENV not in host_env
+    assert any("could not read" in rec.message and str(path) in rec.message
+               for rec in caplog.records)
+
+
+def test_the_credentials_loader_raised_on_a_hostile_environment():
+    """Named after the mistake: the loader raising into boot. A host mapping
+    whose own ``get`` raises reaches nothing but the loader's outer guard,
+    which must read it as "load nothing" rather than raise."""
+    class _Hostile(dict):
+        def get(self, key, default=None):
+            raise RuntimeError("boom")
+
+    host_env = _Hostile()
+    assert load_live_credentials(host_env, money=MoneyMode.REAL) is False
+    assert LIVE_APP_KEY_ENV not in dict.keys(host_env)
+
+
 # ------------------------------------------------------------- sessions_seen
 
 def test_sessions_seen_counts_distinct_market_dates_once():
@@ -388,17 +424,190 @@ def test_first_sessions_clamp_treats_nan_as_looser():
     assert cfg["max_trades_per_day"] == 2
 
 
-def test_first_sessions_clamp_never_raises_when_cfg_is_hostile():
-    class _Hostile(dict):
-        def __setitem__(self, key, value):
+# What "tight" means is taken from each key's own consumer, never from the
+# arithmetic alone: R15 (risk/rules.py, `open >= max_open`) and R16
+# (`if budget:` / `if max_trades and ...`). These helpers run the real rules,
+# so a test here is a statement about what the desk would actually admit.
+
+_D5_CEILINGS = {
+    "max_concurrent_positions": 1,
+    "max_trades_per_day": 2,
+    "daily_trading_budget": 250.0,     # capital 1000 x fraction 0.25, in _cfg()
+    "opening_drive_max_fires_per_day": 1,
+}
+_NO_LIMIT_AT_ZERO = ("max_trades_per_day", "daily_trading_budget")
+
+
+def _raw(cfg, key):
+    """Read past any override a hostile test mapping installs."""
+    if isinstance(cfg, dict):
+        return dict.get(cfg, key)
+    return cfg.data.get(key)
+
+
+def _assert_tight_or_refused(cfg, result):
+    """Every clamped key at or below its D5 ceiling and read by its consumer
+    as a limit -- or an explicit refusal, never a success-shaped return."""
+    if isinstance(result, FirstSessionsRefused):
+        assert result.reason
+        if not isinstance(cfg, dict):
+            return  # nothing could be written; the refusal is the whole answer
+    else:
+        assert result is cfg
+    for key, ceiling in _D5_CEILINGS.items():
+        value = _raw(cfg, key)
+        assert isinstance(value, (int, float)) and not isinstance(value, bool), (key, value)
+        assert value <= ceiling, (key, value)
+        if key in _NO_LIMIT_AT_ZERO:
+            assert value != 0, (key, value)
+    if isinstance(result, FirstSessionsRefused):
+        # A refusal halts entries through R15's own reading.
+        assert _raw(cfg, "max_concurrent_positions") <= 0
+
+
+def _intent(limit_price=1.42):
+    from tbot.data.chain import OptionQuote
+    from tbot.risk.order import Leg, OrderIntent, Side
+
+    ts = dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.UTC)
+    q = OptionQuote(
+        occ_symbol="TSLA260918C00405000", root="TSLA", expiry=dt.date(2026, 9, 18),
+        right="C", strike=405.0, bid=1.38, ask=1.42, bid_size=50, ask_size=50,
+        last=1.40, volume=1000, open_interest=3000, iv=0.45, delta=0.12,
+        gamma=0.01, theta=-0.6, vega=0.3)
+    return OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                       limit_price=limit_price, submitted_at=ts,
+                       profit_target=1000.0, quote_age_s=60.0,
+                       underlying_age_s=5.0)
+
+
+def _r16_admits(cfg, *, trades_today=0, spent_today=0.0):
+    from tbot.risk.order import AccountState
+    from tbot.risk.rules import RuleContext, r16_operator_limits
+
+    account = AccountState(equity=1000.0, cash=1000.0, buying_power=1000.0,
+                           trades_today=trades_today, spent_today=spent_today)
+    ctx = RuleContext(account=account, config=dict(cfg),
+                      now=dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.UTC),
+                      asof=dt.date(2026, 9, 3))
+    return r16_operator_limits(_intent(), ctx).passed
+
+
+def _r15_admits(cfg):
+    from tbot.risk.order import AccountState
+    from tbot.risk.rules import RuleContext, r15_concurrent_exposure
+
+    account = AccountState(equity=1000.0, cash=1000.0, buying_power=1000.0,
+                           open_positions=0)
+    ctx = RuleContext(account=account, config=dict(cfg),
+                      now=dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.UTC),
+                      asof=dt.date(2026, 9, 3))
+    return r15_concurrent_exposure(_intent(), ctx).passed
+
+
+class _RaisingGet(dict):
+    """A dict whose `get` raises on one key -- a failure while COMPUTING the
+    ceilings, before anything is written."""
+
+    def __init__(self, data, *, on, exc):
+        super().__init__(data)
+        self._on = on
+        self._exc = exc
+
+    def get(self, key, default=None):
+        if key == self._on:
+            raise self._exc
+        return super().get(key, default)
+
+
+@pytest.mark.parametrize(
+    ("make_cfg", "expect_refused", "reason_has"),
+    [
+        pytest.param(lambda: _RaisingGet(_cfg(), on="max_trades_per_day",
+                                         exc=RuntimeError("boom")),
+                     True, "RuntimeError", id="get-raises-on-max_trades_per_day"),
+        pytest.param(lambda: _RaisingGet(_cfg(), on="capital",
+                                         exc=RuntimeError("boom")),
+                     True, "RuntimeError", id="get-raises-on-capital"),
+        pytest.param(lambda: _RaisingGet(_cfg(), on="max_concurrent_positions",
+                                         exc=OverflowError("boom")),
+                     True, "OverflowError", id="get-raises-OverflowError-on-the-first-key"),
+        # A 401-digit count is a number, just a loose one: the ceiling applies
+        # and nothing is refused. math.isfinite() raised OverflowError on it.
+        pytest.param(lambda: _cfg(max_concurrent_positions=10**400),
+                     False, None, id="401-digit-max_concurrent_positions"),
+        # The budget helper caught only TypeError/ValueError, so float(10**400)
+        # escaped it. The budget ceiling is then unknown: a refusal that says
+        # so, not the catch-all's anonymous one.
+        pytest.param(lambda: _cfg(capital=10**400),
+                     True, "cannot be known", id="401-digit-capital"),
+        pytest.param(lambda: _cfg(max_position_fraction=10**400),
+                     True, "cannot be known", id="401-digit-max_position_fraction"),
+    ],
+)
+def test_a_failing_ceiling_computation_left_the_first_sessions_loose(
+        make_cfg, expect_refused, reason_has, caplog):
+    """Named after the mistake: an exception raised while COMPUTING the
+    ceilings -- a `get` that raises, `math.isfinite` on a huge int, the budget
+    helper's uncaught OverflowError -- reached the clamp's catch-all, which
+    logged "leaving the configuration in hand stands" and returned `cfg` with
+    every key loose: 20 trades and a $900 budget in a real desk's first
+    sessions, after an ERROR line. Round 2 closed one trigger (a raising
+    `__setitem__`); this pins the property for every trigger: afterwards the
+    keys are tight, or the function has refused in a way the caller cannot
+    mistake for success."""
+    cfg = make_cfg()
+    with caplog.at_level("ERROR"):
+        result = first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
+    _assert_tight_or_refused(cfg, result)
+    assert isinstance(result, FirstSessionsRefused) is expect_refused
+    if expect_refused:
+        assert reason_has in result.reason
+    assert not any("in hand" in rec.message for rec in caplog.records)
+
+
+class _RaisesOnFirstKeyOnly(dict):
+    def __setitem__(self, key, value):
+        if key == "max_concurrent_positions":
             raise RuntimeError("boom")
-
-    cfg = _Hostile(_cfg())
-    # Must not raise, even though every assignment inside fails.
-    first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
+        super().__setitem__(key, value)
 
 
-def test_a_failing_clamp_left_the_first_sessions_loose():
+class _UnwritableMapping(MutableMapping):
+    """Not a dict: its own `__setitem__` is the only way in, and it refuses
+    the first key. Nothing the clamp does can land a ceiling atomically."""
+
+    def __init__(self, data):
+        self.data = dict(data)
+
+    def __getitem__(self, key):
+        return self.data[key]
+
+    def __setitem__(self, key, value):
+        if key == "max_concurrent_positions":
+            raise RuntimeError("boom")
+        self.data[key] = value
+
+    def __delitem__(self, key):
+        del self.data[key]
+
+    def __iter__(self):
+        return iter(self.data)
+
+    def __len__(self):
+        return len(self.data)
+
+
+@pytest.mark.parametrize(
+    ("make_cfg", "expect_refused"),
+    [
+        pytest.param(lambda: _RaisesOnFirstKeyOnly(_cfg()), False,
+                     id="dict-whose-setitem-raises-on-the-first-key"),
+        pytest.param(lambda: _UnwritableMapping(_cfg()), True,
+                     id="mapping-whose-setitem-raises-on-the-first-key"),
+    ],
+)
+def test_a_failing_clamp_left_the_first_sessions_loose(make_cfg, expect_refused):
     """Named after the mistake: the clamp applied its four ceilings one key at
     a time, each write a plain `cfg[key] = ceiling` inside a loop wrapped by a
     single try/except around the whole function. A `cfg` whose own
@@ -406,27 +615,145 @@ def test_a_failing_clamp_left_the_first_sessions_loose():
     therefore aborted the loop before max_trades_per_day or
     daily_trading_budget were ever touched, leaving them exactly as loose as
     they started (20 and 900) with nothing to show for it but one ERROR line.
-    CLAUDE.md sec. 4/sec. 2: a known value must never be left looser than its
-    ceiling just because one sibling key's write failed -- "unknown is not
-    room" extends to "unwritable is not room" too.
 
-    The counter-case this also proves: a fix that only keeps the loop going
-    past a failure (so later keys still get set directly) would still leave
-    THIS key -- the one whose own write fails -- loose. Only a fix that never
-    lets `cfg`'s own __setitem__ decide whether the ceiling lands closes both
-    holes at once."""
-    class _RaisesOnFirstKeyOnly(dict):
+    Two shapes. A dict subclass is written in one `dict.update`, which its own
+    `__setitem__` cannot interrupt, so every ceiling lands (a per-key write
+    loop fails this case, including one that carries on past the failing key).
+    A mapping that is not a dict can only be written through its own
+    `__setitem__`; when that fails the clamp must REFUSE -- returning `cfg` as
+    though it had been clamped is the fail-open catch-all this test exists
+    for."""
+    cfg = make_cfg()
+    result = first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
+    _assert_tight_or_refused(cfg, result)
+    assert isinstance(result, FirstSessionsRefused) is expect_refused
+    if not expect_refused:
+        assert cfg["max_concurrent_positions"] == 1
+        assert cfg["max_trades_per_day"] == 2
+        assert cfg["daily_trading_budget"] == pytest.approx(250.0)
+        assert cfg["opening_drive_max_fires_per_day"] == 1
+
+
+def test_first_sessions_clamp_never_raises_when_cfg_is_hostile():
+    """Named after the mistake it guards: the clamp raising into `build` at
+    boot. Every read on this mapping raises -- `get`, `[]`, `in`, iteration --
+    so no ceiling can even be computed, and the only thing between it and the
+    caller is the clamp's outer guard. That guard must refuse, and must still
+    leave the keys halted (written past the hostile overrides), never raise and
+    never return the configuration as it came in."""
+    class _Hostile(dict):
+        def get(self, key, default=None):
+            raise RuntimeError("boom")
+
+        def __getitem__(self, key):
+            raise RuntimeError("boom")
+
+        def __contains__(self, key):
+            raise RuntimeError("boom")
+
+        def __iter__(self):
+            raise RuntimeError("boom")
+
         def __setitem__(self, key, value):
-            if key == "max_concurrent_positions":
-                raise RuntimeError("boom")
-            super().__setitem__(key, value)
+            raise RuntimeError("boom")
 
-    cfg = _RaisesOnFirstKeyOnly(_cfg())
-    first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
-    assert cfg["max_concurrent_positions"] == 1
+        def update(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    cfg = _Hostile(_cfg())
+    result = first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
+    assert isinstance(result, FirstSessionsRefused)
+    _assert_tight_or_refused(cfg, result)
+
+
+@pytest.mark.parametrize("zero", [0, 0.0])
+def test_a_zero_trade_cap_meant_no_limit_in_the_first_sessions(zero):
+    """Named after the mistake: `asked > ceiling` read 0 as tighter than 2 and
+    kept it. R16 asks `if max_trades and ...` (risk/rules.py), so 0 is NO trade
+    cap at all -- a real desk in its first sessions with unlimited round trips.
+    The consumer is run here, before and after, so the test states what the
+    desk would admit, not what the arithmetic says."""
+    cfg = _cfg(max_trades_per_day=zero)
+    assert _r16_admits(cfg, trades_today=50)       # 0 is no limit to R16
+    result = first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
+    assert result is cfg
     assert cfg["max_trades_per_day"] == 2
+    assert not _r16_admits(cfg, trades_today=2)
+
+
+@pytest.mark.parametrize("zero", [0, 0.0, -0.0])
+def test_a_zero_daily_budget_meant_no_limit_in_the_first_sessions(zero):
+    """Named after the mistake: R16 asks `if budget:`, so a 0 budget is no
+    budget -- unlimited daily premium in the first sessions, where D5 says
+    $250. The clamp kept it as "already tighter"."""
+    cfg = _cfg(daily_trading_budget=zero)
+    assert _r16_admits(cfg, spent_today=5000.0)     # 0 is no limit to R16
+    result = first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
+    assert result is cfg
     assert cfg["daily_trading_budget"] == pytest.approx(250.0)
-    assert cfg["opening_drive_max_fires_per_day"] == 1
+    assert not _r16_admits(cfg, spent_today=200.0)  # 200 + 142 > 250
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"capital": None}, id="capital-None"),
+        pytest.param({"capital": "1000"}, id="capital-a-string"),
+        pytest.param({"capital": -1000.0}, id="capital-negative"),
+        pytest.param({"capital": float("nan")}, id="capital-nan"),
+        pytest.param({"capital": 0.0}, id="capital-zero"),
+        pytest.param({"max_position_fraction": 0.0}, id="fraction-zero"),
+        pytest.param({"capital": -1000.0, "max_position_fraction": -0.25},
+                     id="both-negative-multiply-positive"),
+    ],
+)
+def test_an_unknown_capital_set_a_no_limit_first_sessions_budget(overrides):
+    """Named after the mistake: the budget helper returned 0.0 for a missing,
+    malformed or negative capital and called it "the tightest budget there
+    is". R16 reads 0.0 as no budget at all. An unknown ceiling is a refusal,
+    never a zero -- and the refusal halts entries through the consumers'
+    own readings (R15 at 0 open, R16 against a negative budget)."""
+    cfg = _cfg(**overrides)
+    if "capital" in overrides and overrides["capital"] is None:
+        del cfg["capital"]
+    result = first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
+    assert isinstance(result, FirstSessionsRefused)
+    assert cfg["daily_trading_budget"] != 0
+    assert not _r16_admits(cfg)
+    assert not _r15_admits(cfg)
+    _assert_tight_or_refused(cfg, result)
+
+
+def test_a_zero_concurrent_cap_was_loosened():
+    """Named after the mistake, and the counter-case to the two zero tests
+    above: "every zero is loose" is wrong. R15 asks `open >= max_open`, so
+    `max_concurrent_positions = 0` refuses every entry -- it is the tightest
+    value there is and must stay 0, never be raised to the ceiling of 1. The
+    opening drive reads its fire count as `max(1, limit)`, so 0 there is
+    already at the ceiling and stays as written."""
+    cfg = _cfg(max_concurrent_positions=0, opening_drive_max_fires_per_day=0)
+    assert not _r15_admits(cfg)
+    result = first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
+    assert result is cfg
+    assert cfg["max_concurrent_positions"] == 0
+    assert cfg["opening_drive_max_fires_per_day"] == 0
+    assert not _r15_admits(cfg)
+
+
+def test_a_negative_first_sessions_limit_was_loosened_to_the_ceiling():
+    """Named after the mistake a "<= 0 means no limit" rule would make: R16's
+    `if budget:` and `if max_trades` are truthiness tests, and a negative is
+    truthy, so a negative budget or trade cap REFUSES every debit and every
+    trade (config.py's `_CEILINGS` keeps a negative as written for exactly
+    this reason). Only 0 is no limit. Raising -1 to the ceiling of 2 would
+    loosen a desk that had refused everything."""
+    cfg = _cfg(max_trades_per_day=-1, daily_trading_budget=-5.0)
+    assert not _r16_admits(cfg)
+    result = first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
+    assert result is cfg
+    assert cfg["max_trades_per_day"] == -1
+    assert cfg["daily_trading_budget"] == -5.0
+    assert not _r16_admits(cfg)
 
 
 def test_first_sessions_clamp_returns_the_same_object_it_mutates():
