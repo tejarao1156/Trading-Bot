@@ -80,6 +80,25 @@ def _agent_layer_off_unless_a_test_asks(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _the_suite_never_shares_a_request_window_with_the_live_bot(
+    monkeypatch, tmp_path_factory,
+):
+    """No test reads or writes the live bot's shared Webull request ledger.
+
+    The chain builder counts its requests in a file so a second process on the
+    same key (a restart, a blue-green candidate) sees them; by default that file
+    is ``~/.trading-bot/webull-rate/``, on the very machine the live paper bot
+    runs on. Without this a test would write fake-clock timestamps into the
+    live bot's window, and two tests would share one window with each other.
+    One fresh directory per test, so a test's request count depends on that
+    test alone.
+    """
+    monkeypatch.setenv(
+        "TBOT_CHAIN_RATE_DIR",
+        str(tmp_path_factory.mktemp("webull-rate")))
+
+
+@pytest.fixture(autouse=True)
 def _the_suite_never_reaches_a_real_venue(monkeypatch):
     """No test arms the Webull adapter, whatever this machine's ``.env`` says.
 
