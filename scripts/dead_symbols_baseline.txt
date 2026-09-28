@@ -244,3 +244,72 @@ tbot.storage.signal_reading_hold:update_level_tracking  # pending G-L4: J5.4 bui
 tbot.storage.signal_reading_hold:worse_level  # pending G-L4: J5.4 build group L4 calls this from Application._record_signal_readings -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md §7
 tbot.storage.trades:next_protective_generation
 tbot.storage.trades:record_protective_event
+
+# PM-A (docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1): the
+# watch-only pre-market call is built, tested and NOT WIRED into the bot. Its
+# recorder is constructed and run from Application.run_once by build group PM-C;
+# PM-C removes every 'pending PM-C' line below (and stock_bars' line 86) in the
+# same change that gives the symbol a caller. The view and its panel belong to
+# PM-B (GET /api/premarket), so those symbols say 'pending PM-B'. Until then the
+# bot behaves exactly as before: nothing imports these modules but their tests.
+# The regex behind test_a_pending_wiring_entry_outlived_its_owner only reads
+# 'pending G-<x>', so the owner of these lines must remove them by hand.
+tbot.compute.premarket:BarsRead  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:Decision  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:EventMark  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:GapQuote  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:GapReading  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:GexReading  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:GexRow  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:NewsFeedState  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:NewsReading  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:NewsVote  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:Outcome  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:base_rate  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:break_even  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:call_window  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:classify_move  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:cost_fraction  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:decide  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:gap_quote_from_extended  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:grade_due_at  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:lead_seconds  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:measure_outcome  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:news_window_start  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:params_fingerprint  # PM-A: pinned by tests/test_premarket_report.py (a constant changed without a new RULE_VERSION); a test is its only caller by design, so this is permanent, not pending
+tbot.compute.premarket:params_json  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:previous_session  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:read_gap  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:read_gex  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:read_news  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:result_for  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.compute.premarket:rule_params  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:ClaimResult  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:Descriptives  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:InputView  # pending PM-B: read by GET /api/premarket and the panel -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 9
+tbot.learning.premarket:LookVerdict  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:OutageStreak  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:PremarketRecorder  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:PremarketReport  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:PremarketView  # pending PM-B: read by GET /api/premarket and the panel -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 9
+tbot.learning.premarket:ProcessStats  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:Stratum  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:TodayView  # pending PM-B: read by GET /api/premarket and the panel -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 9
+tbot.learning.premarket:analyze  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:boot_line  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:build_report  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:build_view  # pending PM-B: read by GET /api/premarket and the panel -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 9
+tbot.learning.premarket:outage_streak  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.learning.premarket:votes_from_clusters  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:finalize_row  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:get_row  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:gex_candidates  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:iso_utc  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:note_grade_attempt  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:open_rows  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:parse_iso  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:rows_for  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:write_call  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:write_exclusion  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:write_grade  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1
+tbot.storage.premarket_call:write_missed  # pending PM-C: reached once Application.build constructs the recorder and run_once calls it -- see docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1

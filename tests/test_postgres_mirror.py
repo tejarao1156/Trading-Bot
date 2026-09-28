@@ -71,8 +71,10 @@ def test_the_real_schema_translates_without_leftovers():
     # would have sold before it is ever allowed to act on it, and
     # `signal_reading_hold`/`reading_prior_verdict`
     # (DESIGN-learning-speedup-2026-09-27.md §4.1), the hold-horizon grade of a
-    # signal reading and its refute-only prior.
-    assert out.count("BIGSERIAL") == 15
+    # signal reading and its refute-only prior, and `premarket_call`
+    # (DESIGN-premarket-predictor-2026-09-28.md §6), the watch-only pre-market
+    # call: one row per market date, graded in place, mirrored like `exit_shadow`.
+    assert out.count("BIGSERIAL") == 16
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]
