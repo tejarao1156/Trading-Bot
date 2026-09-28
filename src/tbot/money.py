@@ -138,15 +138,26 @@ never holds this path or these names.
 
 
 def load_live_credentials(
-        host_env: MutableMapping[str, str]) -> bool:
+        host_env: MutableMapping[str, str], *, money: MoneyMode) -> bool:
     """Read the real desk's credentials file and put its three names into
     ``host_env``. Returns whether it did.
 
-    A no-op, returning ``False``, unless ``money_mode(host_env)`` is
-    :data:`MoneyMode.REAL` -- so calling this unconditionally at every boot is
-    safe, and the paper desk's environment is never touched by it. When money
-    is real, every one of these must hold or nothing is loaded and the real
-    desk arms no venue (B1, ``DESIGN-real-money-switch.md`` section 2.6):
+    ``money`` is the mode the caller already decided -- once, at process
+    start, the same single read :func:`money_mode` itself performs -- and is
+    never re-derived here by calling ``money_mode(host_env)`` again. Section
+    2.2 of the design requires exactly one call to ``money_mode`` in the
+    running process (at module level in ``app.py``); a second call here,
+    against whatever ``host_env`` happens to hold at the moment this function
+    runs (potentially after ``load_dotenv`` has merged ``.env`` into it), is
+    the regression ``test_the_credentials_loader_read_the_switch_again``
+    guards: it would let a file the operator can edit re-decide the switch a
+    second time, after the one place that switch is supposed to be read.
+
+    A no-op, returning ``False``, unless ``money`` is :data:`MoneyMode.REAL`
+    -- so calling this unconditionally at every boot is safe, and the paper
+    desk's environment is never touched by it. When money is real, every one
+    of these must hold or nothing is loaded and the real desk arms no venue
+    (B1, ``DESIGN-real-money-switch.md`` section 2.6):
 
     * ``TBOT_DATA_DIR`` is set in ``host_env``;
     * ``$TBOT_DATA_DIR/venue-live.env`` exists and is a regular file;
@@ -172,14 +183,14 @@ def load_live_credentials(
     credentials and arm no venue.
     """
     try:
-        if money_mode(host_env) is not MoneyMode.REAL:
+        if money is not MoneyMode.REAL:
             return False
 
         data_dir = (host_env.get("TBOT_DATA_DIR") or "").strip()
         if not data_dir:
             log.error("TBOT_MONEY=real but TBOT_DATA_DIR is not set; the real "
                       "desk has no path to its credentials file and arms no "
-                      "venue")
+                      "venue -- there is no ~/.trading-bot or cwd fallback")
             return False
 
         path = Path(data_dir).expanduser() / LIVE_CREDENTIALS_FILENAME
@@ -352,6 +363,7 @@ def first_sessions_clamp(cfg: dict[str, Any], *, money: MoneyMode,
             "daily_trading_budget": _first_sessions_daily_budget(cfg),
             "opening_drive_max_fires_per_day": 1,
         }
+        to_tighten: dict[str, float] = {}
         for key, ceiling in ceilings.items():
             asked = cfg.get(key)
             loose = (not isinstance(asked, (int, float))
@@ -359,7 +371,31 @@ def first_sessions_clamp(cfg: dict[str, Any], *, money: MoneyMode,
                      or not math.isfinite(asked)
                      or asked > ceiling)
             if loose:
-                cfg[key] = ceiling
+                to_tighten[key] = ceiling
+        if to_tighten:
+            # A single dict.update -- never a per-key `cfg[key] = ceiling`
+            # inside this loop -- so that a `cfg` whose own `__setitem__` is
+            # overridden (deliberately hostile in a test, or a future
+            # subclass) can never abort partway and leave a later key loose.
+            # `dict.update` on a `dict` (or an un-overridden-`update` `dict`
+            # subclass, which is what CLAUDE.md's own type hint -- `cfg:
+            # dict[str, Any]` -- already promises this is) writes straight
+            # into the underlying hash table without calling an overridden
+            # `__setitem__` at all; that is the documented reason
+            # `collections.UserDict` exists for a mapping that wants every
+            # mutation observed, and it is the property this clamp needs:
+            # either every ceiling in this batch lands, or none of the
+            # per-key writes below it were ever attempted this way in the
+            # first place. Before this, the whole loop sat inside the one
+            # `try` below, so `cfg[key] = ceiling` raising on
+            # ``max_concurrent_positions`` (the first key) aborted the loop
+            # before ``max_trades_per_day`` or ``daily_trading_budget`` were
+            # ever touched, leaving them at 20 and 900 with only an ERROR
+            # logged -- money-path "unknown means tight" (CLAUDE.md sec. 4),
+            # violated by a *known* value never being tightened at all.
+            # test_a_failing_clamp_left_the_first_sessions_loose is the
+            # regression.
+            dict.update(cfg, to_tighten)
     except Exception as exc:                        # pragma: no cover - guard
         log.error("could not apply the first-sessions ceiling (%s); leaving "
                   "the configuration in hand stands", type(exc).__name__)
