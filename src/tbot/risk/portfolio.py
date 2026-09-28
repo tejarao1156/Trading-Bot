@@ -13,20 +13,31 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 
-from tbot.broker.base import VENUE_UNKNOWN, Fill, PlacedOrder, booked_delta
+from tbot.broker.base import (
+    SIMULATED_VENUES,
+    VENUE_UNKNOWN,
+    Fill,
+    PlacedOrder,
+    booked_delta,
+)
 from tbot.compute.timeto import market_date
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "Book",
+    "MandateExclusion",
     "Portfolio",
     "Position",
+    "SimulatedFillRefused",
     "VenueMismatch",
     "affordable_cap",
+    "is_positively_simulated",
+    "real_venues_named",
+    "signed_usd",
     "venue_parts",
     "venues_disagree",
 ]
@@ -117,6 +128,135 @@ def venues_disagree(held: str | None, other: str | None) -> bool:
     if not left or not right:
         return False
     return left.isdisjoint(right)
+
+
+# ------------------------------------------------------------------ Rule M
+# The $1,000 mandate is the Webull desk's book (DESIGN-webull-only-trades-
+# 2026-09-28, section 2). The two predicates below are the whole of "may this
+# money be ignored?" and they live beside `venue_parts`, this codebase's venue-
+# label algebra, because `storage` (which imports this module) and the live book
+# both need them and neither can import the other's home.
+
+
+def is_positively_simulated(venue: str | None) -> bool:
+    """Is this fill label PROVEN to be the bot's own counterparty?
+
+    ``True`` only when the label names at least one venue **and every part of it**
+    is in :data:`~tbot.broker.base.SIMULATED_VENUES`. Positive evidence, never a
+    whitelist of real venues: excluding a fill removes money from the book, so
+    only a fill proven simulated may be dropped. ``None``, ``""``,
+    ``VENUE_UNKNOWN``, a venue nobody recognises and a combined label such as
+    ``"simulator+webull"`` are all **not** positively simulated, so they count.
+
+    This is the opposite direction from execution, where only Webull is allowed.
+    Accounting asks "may this money be ignored?" and needs proof; execution asks
+    "may an order go here?" and needs permission.
+    """
+    parts = venue_parts(venue)
+    return bool(parts) and all(part in SIMULATED_VENUES for part in parts)
+
+
+def real_venues_named(venues: Iterable[str | None]) -> tuple[str, ...]:
+    """The real venues a set of fill labels names, in first-seen order.
+
+    Empty means "not a real desk's ledger". Each label is split with
+    :func:`venue_parts`; :data:`SIMULATED_VENUES` members and ``VENUE_UNKNOWN``
+    are dropped. This is the exact semantics of ``app._venues_of`` -- one
+    spelling of "has this ledger ever recorded a fill at a real venue", and
+    ``test_the_two_answers_to_is_this_a_real_desk_disagreed`` pins the two equal.
+    """
+    seen: list[str] = []
+    for venue in venues:
+        for name in venue_parts(venue):
+            if (name not in SIMULATED_VENUES and name != VENUE_UNKNOWN
+                    and name not in seen):
+                seen.append(name)
+    return tuple(seen)
+
+
+def signed_usd(amount: float) -> str:
+    """``+$65.08`` / ``-$65.08`` / ``+$0.00``. Never ``-$0.00``.
+
+    Rounded to the cent first, so float noise around zero reads as the exact
+    zero the mandate line's INFO/WARNING decision is made on.
+    """
+    cents = round(float(amount), 2) + 0.0
+    return f"{'-' if cents < 0 else '+'}${abs(cents):.2f}"
+
+
+class SimulatedFillRefused(VenueMismatch):
+    """A simulated fill reached a book that belongs to a real desk.
+
+    A :class:`VenueMismatch` on purpose: the engine's exit path already catches
+    that class and records it durably (``_late_venue_findings``,
+    ``last_exit_look``, ``log.error``), and the entry path's ``except Exception``
+    records it as a cycle error, so no engine edit is needed to make this loud.
+
+    Refused **flat or not**. The fact that makes a book a real desk's is set once
+    at construction from the whole ledger (see :class:`Portfolio`) and is never
+    derived from open positions, so a book that has gone flat is still refused.
+
+    The message does not read "held at ..." -- against a flat book that would
+    describe a position that does not exist. It names the fill's venue, says the
+    ledger is a real venue's, and states the two consequences an operator needs:
+    the engine books before it records, so the refused fill is **not written** to
+    the ledger; and a real venue may hold a lot this book does not.
+    """
+
+    def __init__(self, occ_symbol: str, fill_venue: str | None,
+                 quantity: int) -> None:
+        # Deliberately not `VenueMismatch.__init__`: that message describes a
+        # position "held at" another venue, which is false here.
+        self.occ_symbol = occ_symbol
+        self.held_at = "the real venue this desk's ledger records"
+        self.fill_venue = fill_venue or VENUE_UNKNOWN
+        self.held = 0
+        self.quantity = quantity
+        RuntimeError.__init__(
+            self,
+            f"refused a fill of {quantity:+g} {occ_symbol} reported by "
+            f"{self.fill_venue}: this desk's ledger has recorded fills at a real "
+            f"venue, so a simulated fill is never booked (the mandate counts "
+            f"real-venue fills only). Nothing was booked, and the row is not "
+            f"written to the ledger because the engine books before it records. "
+            f"If the fill really came from a real venue its venue stamp was "
+            f"lost, and that venue may hold a lot this book does not: reconcile "
+            f"by hand.")
+
+
+@dataclass(frozen=True, slots=True)
+class MandateExclusion:
+    """What Rule M left out of a real desk's book, computed once at replay.
+
+    Immutable and never changed by a live fill: it describes the ledger as it
+    stood at boot. ``shift_*`` is the counted book's figure minus the figure the
+    same rows give under the old whole-book rule (a second pure replay), so the
+    boot line and the page can say -- with a dollar amount, never silently --
+    what excluding the simulated fills did to the basis every risk rule sizes
+    from. ``shift_float_equity`` is the one that moves a cap.
+
+    ``as_of`` is the boot time and the only field that differs between two
+    replays of one ledger, so it is excluded from equality.
+    """
+
+    real_desk: bool
+    fills: int = 0
+    """Simulated fills recorded in the ledger and not counted."""
+    fills_booked_by_whole_book: int = 0
+    """Of those, how many the whole-book rule would have booked."""
+    round_trips: int = 0
+    """Round trips (under the whole-book rule) that a simulated fill was part of."""
+    net: float = 0.0
+    """Realised profit and loss less fees, on the simulated fills the
+    whole-book rule would have booked. -65.08 on the live ledger."""
+    cross_venue_sells: int = 0
+    """Simulated fills the whole-book rule already refused as cross-venue."""
+    real_fills_without_counted_lot: int = 0
+    """Counted real-venue sells whose lot was a simulated buy, and so not counted."""
+    shift_cash: float = 0.0
+    shift_reserve: float = 0.0
+    shift_float_equity: float = 0.0
+    as_of: dt.datetime | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -517,6 +657,37 @@ class Portfolio:
     """
     _book: Book | None = None
     _seen_fills: set[str] = field(default_factory=set)
+    real_desk: bool = False
+    """Is this the book of a desk whose ledger has ever recorded a real-venue fill?
+
+    **Rule M.** ``True`` means the $1,000 mandate is a real venue's book: a fill
+    labelled with a positively simulated venue is REFUSED, flat book or not, by
+    :class:`SimulatedFillRefused`. ``False`` -- the default, and what the
+    Strategy Lab, the research replays and every test that constructs a
+    ``Portfolio`` directly get -- is today's behaviour, byte for byte.
+
+    It is a fact about the *ledger*, set once at construction by
+    ``storage.trades.rebuild_portfolio`` from the whole list of fills it replays
+    (:func:`real_venues_named`). Three things it is deliberately not:
+
+    * **Not derived from open positions.** A real desk that has gone flat is
+      still a real desk; ``/api/account`` reads ``open_positions: 0`` today.
+    * **Never changed by a live fill.** One process has one broker
+      (``app.py``: a broker cannot be swapped under a running engine), so a
+      production book never sees two venues; a book that rewrote its own rules
+      at its first real fill would change eight test files that book both.
+      :meth:`_track_venue_history` reports the one mid-process transition
+      instead, and the next restart applies it.
+    * **Not read from the environment.** An armed and an unarmed restart build
+      the same book: the environment is what failed on 21 Sep.
+    """
+    mandate_exclusion: MandateExclusion | None = field(
+        default=None, compare=False, repr=False)
+    """Set by ``rebuild_portfolio`` and only there. ``None`` on a book that never
+    measured it -- unknown is not zero, so no reader is handed invented zeros."""
+    _simulated_fills_counted: int = field(default=0, repr=False, compare=False)
+    _simulated_net_counted: float = field(default=0.0, repr=False, compare=False)
+    _first_real_fill_reported: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.float_amount is None:
@@ -626,6 +797,11 @@ class Portfolio:
             log.error("refused a fill on %s with a naive timestamp: %s",
                       fill.occ_symbol, fill.filled_at.isoformat())
             return False
+        if self.real_desk and is_positively_simulated(fill.venue):
+            # Rule M, live half. Before the key is retained and before anything
+            # is mutated, so a retry after the label is repaired still books.
+            # Raised, never returned: `False` already means "already applied".
+            raise SimulatedFillRefused(fill.occ_symbol, fill.venue, fill.quantity)
         key = fill_key or f"{fill.occ_symbol}:{fill.filled_at.isoformat()}:{fill.quantity}:{fill.price}"
         if key in self._seen_fills:
             return False
@@ -826,7 +1002,34 @@ class Portfolio:
             realised_by_day=realised_by_day,
             reserve=book.reserve,
         ).swept(self.float_amount)
+        if not self.real_desk:
+            self._track_venue_history(fill, realised_pnl - book.realised_pnl)
         return True
+
+    def _track_venue_history(self, fill: Fill, realised_delta: float) -> None:
+        """Remember what simulated fills this (not-real-desk) book has counted.
+
+        CM7 of the design: a store with no real-venue fill at boot records its
+        first one mid-process. The book's rules do not change (``real_desk`` is
+        set once), but the transition is never silent: **one ERROR**, at the
+        first real-venue fill, names the net dollar amount of simulated fills
+        this book has counted and says they stop counting at the next restart.
+        Bookkeeping only -- it never refuses, books or writes anything.
+        """
+        if is_positively_simulated(fill.venue):
+            self._simulated_fills_counted += 1
+            self._simulated_net_counted += realised_delta - fill.fees
+        elif (self._simulated_fills_counted and not self._first_real_fill_reported
+                and real_venues_named([fill.venue])):
+            self._first_real_fill_reported = True
+            log.error(
+                "the first real-venue fill (%s) has been booked on a book that "
+                "has counted %d simulated fill(s), net %s. From the next restart "
+                "the mandate counts real-venue fills only, so they stop counting "
+                "and cash and reserve will shift by their amount (Rule M); this "
+                "process keeps its book until then",
+                fill.venue, self._simulated_fills_counted,
+                signed_usd(self._simulated_net_counted))
 
     # ------------------------------------------------------- the float split
     @property
@@ -907,6 +1110,9 @@ class Portfolio:
         cumulative books only its difference.
         """
         for fill in order.fills:
+            if self.real_desk and is_positively_simulated(fill.venue):
+                raise SimulatedFillRefused(fill.occ_symbol, fill.venue,
+                                           fill.quantity)
             pos = self._book.positions.get(fill.occ_symbol)
             if (pos is not None and pos.quantity != 0
                     and venues_disagree(pos.venue, fill.venue)):

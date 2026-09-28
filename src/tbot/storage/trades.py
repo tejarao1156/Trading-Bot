@@ -991,12 +991,74 @@ def load_fills(conn: sqlite3.Connection, *,
     return out
 
 
+def _whole_book_replay(rows: list[tuple[str, str, Fill]], starting_cash: float):
+    """The ledger replayed under the OLD rule: every fill counts, whatever its venue.
+
+    A second pure replay of the same rows, used only to measure what Rule M
+    excluded (the shift in cash, reserve and float equity; the simulated sells
+    the old rule already refused as cross-venue). It writes nothing, calls
+    nothing and is discarded.
+
+    Returns ``(portfolio, measures)``.
+    """
+    from tbot.risk.portfolio import Portfolio, VenueMismatch, is_positively_simulated
+
+    # `_first_real_fill_reported=True`: this book is a measuring instrument, and
+    # the mid-process ERROR ("the first real-venue fill ... they stop counting")
+    # would fire on every boot, from a replay that is not live, about a
+    # transition that has already happened.
+    whole = Portfolio(starting_cash=starting_cash, _first_real_fill_reported=True)
+    booked = trips = cross = 0
+    net = 0.0
+    touched: set[str] = set()
+    cross_messages: list[str] = []
+    for _order_id, key, fill in rows:
+        simulated = is_positively_simulated(fill.venue)
+        before = whole.positions.get(fill.occ_symbol)
+        held_before = before.quantity if before is not None else 0
+        realised_before = whole.realised_pnl
+        try:
+            done = whole.apply_fill(fill, fill_key=key)
+        except VenueMismatch as exc:
+            if simulated:
+                cross += 1
+                cross_messages.append(str(exc))
+            continue
+        if not done:
+            continue
+        if simulated:
+            booked += 1
+            net += (whole.realised_pnl - realised_before) - fill.fees
+            touched.add(fill.occ_symbol)
+        if whole.positions[fill.occ_symbol].quantity == 0:
+            if held_before != 0 and fill.occ_symbol in touched:
+                trips += 1
+            touched.discard(fill.occ_symbol)
+    return whole, {"booked": booked, "round_trips": trips, "net": net,
+                   "cross_venue": cross, "cross_messages": cross_messages}
+
+
 def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
-                      fills: list[tuple[str, str, Fill]] | None = None):
+                      fills: list[tuple[str, str, Fill]] | None = None,
+                      as_of: dt.datetime | None = None):
     """Replay the ledger into a fresh Portfolio.
 
     Pure: it applies fills and does nothing else — no order is submitted, no
     model is called. That is what makes it safe to run unconditionally at boot.
+
+    **Rule M: the mandate counts real-venue fills only** (DESIGN-webull-only-
+    trades-2026-09-28 sections 2-3). On a ledger that has ever recorded a fill
+    at a real venue, a fill whose venue is *positively* simulated is history:
+    it is not booked here, the returned book is marked ``real_desk`` (so a live
+    simulated fill is refused too, flat or not), and ``mandate_exclusion``
+    records what was left out and what leaving it out did to cash, reserve and
+    float equity -- also printed as one ``mandate:`` line. Nothing in the ledger
+    is deleted or edited. A ledger that has never recorded a real-venue fill (a
+    temporary store, a laptop) replays exactly as before and prints no line.
+
+    A pure function of the rows: no environment, no clock (``as_of`` is a
+    label, excluded from equality), so an armed and an unarmed restart rebuild
+    the same book.
 
     ``fills`` is the ledger already read, so a caller that has to know whether
     the read succeeded (``app.build``) replays the very rows it judged rather
@@ -1009,12 +1071,42 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     depends on `record_order` writing that exact shape for every ordinary
     order, not only for a venue-discovered one -- see the comment there.
     """
-    from tbot.risk.portfolio import Portfolio, VenueMismatch
+    from tbot.risk.portfolio import (
+        MandateExclusion,
+        Portfolio,
+        VenueMismatch,
+        is_positively_simulated,
+        real_venues_named,
+        signed_usd,
+    )
 
-    pf = Portfolio(starting_cash=starting_cash)
+    rows = list(load_fills(conn) if fills is None else fills)
+    # A fact about the WHOLE ledger, asked once, before anything is booked, and
+    # never from open positions (a real desk that has gone flat is still one).
+    real_desk = bool(real_venues_named(f.venue for _o, _k, f in rows))
+    pf = Portfolio(starting_cash=starting_cash, real_desk=real_desk)
     applied = 0
     refused: list[str] = []
-    for _order_id, key, fill in (load_fills(conn) if fills is None else fills):
+    excluded = 0
+    excluded_lots: set[str] = set()      # contracts a simulated buy was left out of
+    without_counted_lot = 0
+    for _order_id, key, fill in rows:
+        if real_desk and is_positively_simulated(fill.venue):
+            # Rule M: history, not the mandate. Recorded (the row stays in the
+            # ledger, untouched), counted for the boot line, and never booked.
+            excluded += 1
+            if fill.quantity > 0:
+                excluded_lots.add(fill.occ_symbol)
+            continue
+        if (real_desk and fill.quantity < 0 and fill.occ_symbol in excluded_lots
+                and not pf.has_fill(key)):
+            held = pf.positions.get(fill.occ_symbol)
+            if held is None or held.quantity == 0:
+                # A counted real fill whose lot was a simulated buy. The book
+                # refuses it below as "a sell with no position" -- correct, since
+                # booking the proceeds alone would record an uncovered short --
+                # but that generic error never said WHY. Name it.
+                without_counted_lot += 1
         # The stored key itself, which is already
         # "{idempotency_key}:{leg}:{quantity:g}" -- or, for a venue-discovered
         # delta, "{base}:{leg}:{cumulative}", the
@@ -1045,9 +1137,52 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
                 applied += 1
         except VenueMismatch as exc:
             refused.append(str(exc))
+    measured = None
+    if real_desk:
+        whole, measured = _whole_book_replay(rows, starting_cash)
+        # The simulated sells the OLD rule already refused as cross-venue keep
+        # the words "cross-venue" in the boot record, and the one ERROR below.
+        refused = measured["cross_messages"] + refused
+        def cents(x: float) -> float:
+            return round(float(x), 2) + 0.0          # never -0.0
+
+        pf.mandate_exclusion = MandateExclusion(
+            real_desk=True,
+            fills=excluded,
+            fills_booked_by_whole_book=measured["booked"],
+            round_trips=measured["round_trips"],
+            net=cents(measured["net"]),
+            cross_venue_sells=measured["cross_venue"],
+            real_fills_without_counted_lot=without_counted_lot,
+            shift_cash=cents(pf.cash - whole.cash),
+            shift_reserve=cents(pf.reserve - whole.reserve),
+            shift_float_equity=cents(pf.float_equity(None)
+                                     - whole.float_equity(None)),
+            as_of=as_of or dt.datetime.now(dt.UTC),
+        )
+    else:
+        pf.mandate_exclusion = MandateExclusion(
+            real_desk=False, as_of=as_of or dt.datetime.now(dt.UTC))
     if applied:
         log.info("replayed %d fills from the ledger: cash $%.2f, %d open",
                  applied, pf.cash, len(pf.open_positions))
+    if measured is not None:
+        ex = pf.mandate_exclusion
+        trips = ex.round_trips
+        line = (
+            f"mandate: counting real-venue fills only; {ex.fills} simulated "
+            f"fill(s) recorded and not counted "
+            f"({ex.fills_booked_by_whole_book} in {trips} round "
+            f"trip{'' if trips == 1 else 's'}, net {signed_usd(ex.net)}; "
+            f"{ex.cross_venue_sells} cross-venue sell(s) already refused; "
+            f"{ex.real_fills_without_counted_lot} counted fill(s) with no "
+            f"counted lot); vs counting them: cash {signed_usd(ex.shift_cash)}, "
+            f"reserve {signed_usd(ex.shift_reserve)}, float equity "
+            f"{signed_usd(ex.shift_float_equity)}")
+        # INFO when the sizing basis did not move, WARNING when it did: a float
+        # change is reported with its dollar amount, never silent.
+        log.log(logging.INFO if ex.shift_float_equity == 0.0 else logging.WARNING,
+                "%s", line)
     if refused:
         # One line, not one per fill. This is permanent history: it prints on
         # every boot for the life of the ledger, and a repeating wall of ERROR

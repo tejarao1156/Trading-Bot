@@ -272,10 +272,15 @@ def test_a_simulator_round_trip_is_never_added_to_a_venue_headline(ledger):
     assert v["net_after_costs"] == summary["all_time"]["net"]
     assert v["trades"] == summary["all_time"]["trades"]
     assert v["reconciles_with_pnl"] is True
-    # And the across-tier sum still exists, under a name that says what it is.
-    assert summary["all_time"]["book_total"]["net"] == round(
-        tiers["recorded"]["net"] + tiers["simulated"]["net"], 2)
-    assert summary["all_time"]["book_total"]["tiers"] == 2
+    # And the mandate book's total still exists, under a name that says what it
+    # is. Rule M: this ledger holds Webull fills, so it is a real desk's, and
+    # the simulated trip is listed beside the total (`not_counted`) and never
+    # added to it -- the book the account reconciles to did not book it.
+    book = summary["all_time"]["book_total"]
+    assert book["net"] == tiers["recorded"]["net"]
+    assert book["tiers"] == 1
+    assert book["not_counted"]["net"] == tiers["simulated"]["net"]
+    assert book["not_counted"]["tiers"] == ["simulated"]
 
 
 def test_a_round_trip_whose_halves_ran_at_two_venues_is_its_own_tier(ledger):
