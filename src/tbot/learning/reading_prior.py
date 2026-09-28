@@ -31,12 +31,19 @@ from; that is structural, the same enforcement the model boundary uses.
 **The drift-removed base.** A falling week makes every short call look like
 skill (`tbot.learning.evidence`'s own history names this exact mistake). The
 base this study compares against is the mean, over the tag's own counted
-readings, of each reading's own SESSION's realised up/down split -- reading-
-weighted, not session-weighted, because the statistic under test is wins/n
-and under the null each reading wins with probability equal to its own
-session's split. Weighting by session instead would compare a reading-
-weighted numerator against a differently-weighted base, and on a day the tag
-fires often that manufactures an edge out of nothing but trend-following.
+readings, of each reading's own SESSION's realised up/down split, ON THE
+SAME `spot_source` AS THAT READING -- reading-weighted, not session-weighted,
+because the statistic under test is wins/n and under the null each reading
+wins with probability equal to its own session's, same-source split.
+Weighting by session instead would compare a reading-weighted numerator
+against a differently-weighted base, and on a day the tag fires often that
+manufactures an edge out of nothing but trend-following. Pooling across
+`spot_source` within one session would do the same kind of damage a
+different way: CLAUDE.md's own precedent is two providers disagreeing on one
+day's volume by a factor of three, and this system chooses its real-time
+source by measured quality every cycle (F17), so a mid-session failover is
+an expected event, not an edge case -- see
+``test_a_source_switch_mid_session_pooled_two_disagreeing_bases_into_one``.
 
 **A parent and its mirror are one claim.** `momentum` and `momentum_inverted`
 grade the exact same cycle's move with opposite called directions, so a
@@ -171,6 +178,13 @@ class _Reading:
     resolve_after: dt.datetime
     correct: bool
     direction: str
+    spot_source: str | None = None
+    """The source this reading's window was graded on. Drives which
+    session's rows the drift-removed base may pool from -- see
+    :func:`_moved_up_fraction`. Defaulted, not required, so the many tests
+    that predate multi-source sessions and construct a bare ``_Reading``
+    keep working unchanged, all implicitly agreeing on the one ``None``
+    source."""
 
 
 def _rows_for(conn: sqlite3.Connection, *, tag: str, horizon_min: float,
@@ -188,7 +202,8 @@ def _rows_for(conn: sqlite3.Connection, *, tag: str, horizon_min: float,
     toward_a_prior``).
     """
     rows = conn.execute(
-        "SELECT market_date, entry_at, resolve_after, correct, direction"
+        "SELECT market_date, entry_at, resolve_after, correct, direction,"
+        " spot_source"
         " FROM signal_reading_hold"
         " WHERE tag = ? AND horizon_min = ? AND market_date >= ?"
         " AND resolved = 1 AND resolved_at IS NOT NULL AND resolved_at <= ?"
@@ -203,24 +218,46 @@ def _rows_for(conn: sqlite3.Connection, *, tag: str, horizon_min: float,
             cycle_at=dt.datetime.fromisoformat(str(r["entry_at"])),
             resolve_after=dt.datetime.fromisoformat(str(r["resolve_after"])),
             correct=bool(r["correct"]),
-            direction=str(r["direction"])))
+            direction=str(r["direction"]),
+            spot_source=(None if r["spot_source"] is None
+                        else str(r["spot_source"]))))
     return out
 
 
 def _moved_up_fraction(conn: sqlite3.Connection, *, horizon_min: float,
-                       market_date: dt.date) -> float | None:
-    """The share of every COUNTABLE hold-horizon window in this one session
-    whose underlying actually moved up -- across every tag, because this is a
-    fact about the session's drift, not about any one tag's skill.
+                       market_date: dt.date,
+                       spot_source: str | None = None) -> float | None:
+    """The share of every COUNTABLE hold-horizon window in this one session,
+    ON THE SAME ``spot_source``, whose underlying actually moved up -- across
+    every tag, because this is a fact about the session's drift on that one
+    source, not about any one tag's skill (design section 4.2 step 4: "the
+    share of all H-windows in session s, on the same source, whose move went
+    that way").
 
-    ``None`` on a session with no countable window at all: unknown is not
-    zero, and a missing base must never silently become 0.5.
+    Two real-time sources can disagree on the same day's direction (CLAUDE.md
+    section 2's own precedent: "two providers disagreed on the same day's
+    volume by a factor of three"), and this system fails over between
+    real-time sources by measured quality every cycle (design F17), so a
+    mid-session source switch is expected, not exotic. Pooling both sources'
+    windows into one base would compare a reading against a blend of regimes
+    it was never actually graded against, silently flipping a verdict --
+    ``test_a_source_switch_mid_session_pooled_two_disagreeing_bases_into_one``
+    pins this.
+
+    ``spot_source=None`` matches rows recorded with no source at all (the
+    shape every existing single-source fixture and test uses) -- it is never
+    treated as "any source", which would be exactly the bug this guards
+    against.
+
+    ``None`` on a session with no countable, same-source window at all:
+    unknown is not zero, and a missing base must never silently become 0.5.
     """
     rows = conn.execute(
         "SELECT direction, correct FROM signal_reading_hold"
-        " WHERE horizon_min = ? AND market_date = ? AND resolved = 1"
+        " WHERE horizon_min = ? AND market_date = ? AND spot_source IS ?"
+        " AND resolved = 1"
         " AND correct IS NOT NULL AND excluded_reason IS NULL",
-        (float(horizon_min), market_date.isoformat())).fetchall()
+        (float(horizon_min), market_date.isoformat(), spot_source)).fetchall()
     if not rows:
         return None
     up = sum(1 for r in rows
@@ -228,10 +265,17 @@ def _moved_up_fraction(conn: sqlite3.Connection, *, horizon_min: float,
     return up / len(rows)
 
 
+_BaseKey = tuple[dt.date, str | None]
+"""(market_date, spot_source) -- the base is a fact about one session ON one
+source (see :func:`_moved_up_fraction`), so a plain ``market_date`` key would
+silently blend two sources sharing a session. ``spot_source=None`` is its own
+key, matching only other sourceless rows, never "any source"."""
+
+
 @dataclass(frozen=True, slots=True)
 class _Study:
     independent: tuple[_Reading, ...]
-    base_cache: dict[dt.date, float | None]
+    base_cache: dict[_BaseKey, float | None]
 
 
 def _study(conn: sqlite3.Connection, *, tag: str, horizon_min: float,
@@ -239,24 +283,31 @@ def _study(conn: sqlite3.Connection, *, tag: str, horizon_min: float,
     readings = _rows_for(conn, tag=tag, horizon_min=horizon_min,
                          study_start_date=study_start_date, as_of=as_of)
     independent = tuple(independent_rows(readings))
-    base_cache: dict[dt.date, float | None] = {}
+    base_cache: dict[_BaseKey, float | None] = {}
     for r in independent:
-        if r.market_date not in base_cache:
-            base_cache[r.market_date] = _moved_up_fraction(
-                conn, horizon_min=horizon_min, market_date=r.market_date)
+        key = (r.market_date, r.spot_source)
+        if key not in base_cache:
+            base_cache[key] = _moved_up_fraction(
+                conn, horizon_min=horizon_min, market_date=r.market_date,
+                spot_source=r.spot_source)
     return _Study(independent=independent, base_cache=base_cache)
 
 
 def _weighted_base(independent: list[_Reading],
-                   base_cache: dict[dt.date, float | None]) -> float | None:
+                   base_cache: dict[_BaseKey, float | None]) -> float | None:
     """The mean, over the counted READINGS (not the sessions), of each
     reading's own session's realised rate in the direction that reading
-    called. Reading-weighted by construction -- see this module's docstring
-    and ``test_a_busy_trend_day_counted_once_in_the_base_and_three_times_
-    in_the_wins``, which pins the rejected session-weighted alternative."""
+    called, ON THAT READING'S OWN `spot_source`. Reading-weighted by
+    construction -- see this module's docstring and
+    ``test_a_busy_trend_day_counted_once_in_the_base_and_three_times_
+    in_the_wins``, which pins the rejected session-weighted alternative.
+    Keyed by ``(market_date, spot_source)``, never ``market_date`` alone --
+    see ``test_a_source_switch_mid_session_pooled_two_disagreeing_bases_
+    into_one``, which pins the rejected same-session-any-source alternative.
+    """
     vals = []
     for r in independent:
-        p_up = base_cache.get(r.market_date)
+        p_up = base_cache.get((r.market_date, r.spot_source))
         if p_up is None:
             continue
         vals.append(p_up if r.direction == "up" else (1.0 - p_up))

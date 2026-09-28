@@ -96,12 +96,19 @@ def insert_hold_row(conn: sqlite3.Connection, *, tag: str, market_date: dt.date,
                     resolved: bool = True,
                     resolved_at: dt.datetime | None = None,
                     excluded_reason: str | None = None,
-                    cycle_at: dt.datetime | None = None) -> None:
+                    cycle_at: dt.datetime | None = None,
+                    spot_source: str | None = None) -> None:
     """One `signal_reading_hold` row, shaped like L1's writer would leave it.
 
     Defaults are the COUNTABLE shape: resolved, a verdict, no exclusion.
     Pass `excluded_reason` to build a held-out row instead, and
     `resolved=False`/`correct=None` for a still-pending one.
+
+    `spot_source` defaults to `None`, matching every fixture written before
+    multi-source sessions existed -- so a caller that does not pass it keeps
+    building rows that pool together exactly as they did before, and only a
+    test that explicitly wants two disagreeing sources in one session needs
+    to say so.
     """
     if resolved_at is None and resolved:
         resolved_at = resolve_after
@@ -110,8 +117,8 @@ def insert_hold_row(conn: sqlite3.Connection, *, tag: str, market_date: dt.date,
     conn.execute(
         "INSERT INTO signal_reading_hold (cycle_at, market_date, tag,"
         " direction, horizon_min, entry_at, resolve_after, resolved,"
-        " resolved_at, correct, excluded_reason, recorded_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        " resolved_at, correct, excluded_reason, spot_source, recorded_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (cycle_at.astimezone(dt.UTC).isoformat(), market_date.isoformat(),
          tag, direction, float(horizon_min),
          entry_at.astimezone(dt.UTC).isoformat(),
@@ -119,4 +126,4 @@ def insert_hold_row(conn: sqlite3.Connection, *, tag: str, market_date: dt.date,
          1 if resolved else 0,
          None if resolved_at is None else resolved_at.astimezone(dt.UTC).isoformat(),
          None if correct is None else (1 if correct else 0),
-         excluded_reason, dt.datetime.now(dt.UTC).isoformat()))
+         excluded_reason, spot_source, dt.datetime.now(dt.UTC).isoformat()))

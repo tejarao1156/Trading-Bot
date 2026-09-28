@@ -331,12 +331,12 @@ def test_a_down_week_made_every_down_call_look_like_skill(conn):
     unsettled, because it does no better than the day's own bias."""
     z = _z_for(60)
     n = 40
-    base_cache = {dt.date(2026, 9, 14) + dt.timedelta(days=i): 0.2
-                 for i in range(n)}
+    days = [dt.date(2026, 9, 14) + dt.timedelta(days=i) for i in range(n)]
+    base_cache = {(d, None): 0.2 for d in days}
     readings = [
         rp._Reading(market_date=d, cycle_at=_ts(d), resolve_after=_ts(d, H),
                    correct=(i < 32), direction="down")
-        for i, d in enumerate(base_cache)
+        for i, d in enumerate(days)
     ]
     base = rp._weighted_base(readings, base_cache)
     assert base == pytest.approx(0.8)
@@ -358,7 +358,7 @@ def test_a_busy_trend_day_counted_once_in_the_base_and_three_times_in_the_wins(c
     SESSIONS."""
     quiet_day = dt.date(2026, 9, 14)
     busy_day = dt.date(2026, 9, 21)
-    base_cache = {quiet_day: 0.9, busy_day: 0.1}
+    base_cache = {(quiet_day, None): 0.9, (busy_day, None): 0.1}
     readings = [
         rp._Reading(market_date=quiet_day, cycle_at=_ts(quiet_day),
                    resolve_after=_ts(quiet_day, H), correct=True,
@@ -371,10 +371,110 @@ def test_a_busy_trend_day_counted_once_in_the_base_and_three_times_in_the_wins(c
     ]
 
     reading_weighted = rp._weighted_base(readings, base_cache)
-    session_weighted_rejected = (base_cache[quiet_day] + base_cache[busy_day]) / 2
+    session_weighted_rejected = (base_cache[(quiet_day, None)]
+                                 + base_cache[(busy_day, None)]) / 2
 
     assert reading_weighted == pytest.approx((0.9 * 1 + 0.1 * 3) / 4)
     assert reading_weighted != pytest.approx(session_weighted_rejected)
+
+
+def test_a_source_switch_mid_session_pooled_two_disagreeing_bases_into_one(conn):
+    """Design section 4.2 step 4: the base is the share of H-windows in
+    session s ON THE SAME SOURCE as the reading being graded, never every
+    source in the session pooled together. This system fails over between
+    real-time sources by measured quality every cycle (design F17), and
+    CLAUDE.md's own precedent is two providers disagreeing on one day's
+    volume by a factor of three -- so a session with two disagreeing
+    real-time sources is an expected event, not a corner case.
+
+    Seeds one session where source A moved up 90% of its windows and source
+    B moved up only 10% of its own -- a real disagreement, not noise. Pooled
+    together (the bug), the two cancel to a base near a flat 0.50 coin,
+    exactly the naive bar the drift-removed base exists to replace (I4). Kept
+    apart (the fix), each source's own base is recovered."""
+    day = _trading_days(dt.date(2026, 9, 14), 1)[0]
+
+    for i in range(20):
+        entry_at = _ts(day, i * (H + 5))
+        insert_hold_row(conn, tag=PROBE_TAG, market_date=day,
+                        entry_at=entry_at,
+                        resolve_after=entry_at + dt.timedelta(minutes=H),
+                        direction="up", correct=(i < 18), horizon_min=H,
+                        spot_source="source_a")
+    for i in range(20):
+        entry_at = _ts(day, 3000.0 + i * (H + 5))
+        insert_hold_row(conn, tag=PROBE_TAG, market_date=day,
+                        entry_at=entry_at,
+                        resolve_after=entry_at + dt.timedelta(minutes=H),
+                        direction="down", correct=(i < 18), horizon_min=H,
+                        spot_source="source_b")
+
+    frac_a = rp._moved_up_fraction(conn, horizon_min=H, market_date=day,
+                                   spot_source="source_a")
+    frac_b = rp._moved_up_fraction(conn, horizon_min=H, market_date=day,
+                                   spot_source="source_b")
+    assert frac_a == pytest.approx(0.9)
+    assert frac_b == pytest.approx(0.1)
+    # Same session, same horizon, opposite drifts -- the two sources must
+    # never collapse to one shared number. Reinstate the defect (drop the
+    # `spot_source` filter from the SQL) and both calls above return the
+    # SAME pooled figure -- (18 + 2) / 40 = 0.5 -- erasing the disagreement
+    # this test exists to catch.
+    assert frac_a != pytest.approx(frac_b)
+
+    # A call naming no source matches only rows recorded with NO source at
+    # all (there are none here) -- it must never silently mean "any source"
+    # and blend the two tapes into a guess. Unknown is not zero, and it is
+    # not a blend either.
+    assert rp._moved_up_fraction(conn, horizon_min=H, market_date=day) is None
+
+
+def test_a_tag_riding_its_own_sources_drift_was_called_supported(conn):
+    """End-to-end through `evaluate()`. A tag whose readings are ALL graded
+    on ONE real-time source that itself drifts up 90% of the time, and whose
+    own win rate simply matches that drift, is trend-following (I4) -- not
+    skill, and must not come out `supported`. A second, disagreeing source
+    present in the very same sessions must not dilute the base toward 0.50
+    and manufacture a false edge out of the tag doing nothing but following
+    its own source's own drift."""
+    days = _trading_days(dt.date(2026, 9, 14), 40)
+    study_start = days[0]
+    wrong_indices = {0, 10, 20}  # 27 of 30 correct, spread across sessions
+
+    idx = 0
+    for d in days[:10]:
+        for i in range(9):
+            entry_at = _ts(d, i * (H + 5))
+            insert_hold_row(conn, tag=PROBE_TAG, market_date=d,
+                            entry_at=entry_at,
+                            resolve_after=entry_at + dt.timedelta(minutes=H),
+                            direction="up", correct=(i < 8), horizon_min=H,
+                            spot_source="source_a")
+            insert_hold_row(conn, tag=PROBE_TAG, market_date=d,
+                            entry_at=entry_at + dt.timedelta(minutes=1),
+                            resolve_after=entry_at
+                            + dt.timedelta(minutes=1 + H),
+                            direction="down", correct=(i < 8), horizon_min=H,
+                            spot_source="source_b")
+        for j in range(3):
+            _seed_reading(conn, TAG, d, correct=(idx not in wrong_indices),
+                         direction="up", offset_min=1000.0 + j * (H + 10),
+                         spot_source="source_a")
+            idx += 1
+
+    look1 = _look_date(days, study_start, look_no=1)
+    pv = rp.evaluate(conn, tag=TAG, horizon_min=H, market_date=look1,
+                     as_of=_as_of(look1), armed=True)
+    assert pv is not None
+    assert pv.underlying_direction_hold_n == 30
+    assert pv.underlying_direction_hold_wins == 27
+    # The same-source base must track source A's own drift, nowhere near the
+    # flat 0.50 a blend with source B (which itself drifts down) would give.
+    assert pv.underlying_direction_hold_base > 0.7
+    # 27/30 barely exceeds -- or matches -- its own source's ~0.89 drift, so
+    # it is riding the tape, never a finding this refute-only study may act
+    # on as an edge.
+    assert pv.verdict != "supported"
 
 
 # =========================================================================
