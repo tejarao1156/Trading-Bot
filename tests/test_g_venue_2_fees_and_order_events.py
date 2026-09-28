@@ -1,25 +1,35 @@
-"""G-VENUE-2 round 2 (DESIGN-S5-and-venue-2026-09-24.md, FG-VENUE items 2 and
-3; scope this round: `src/tbot/broker/webull.py`, `src/tbot/storage/trades.py`
-and tests only -- see `docs/audit/fix-G-VENUE-2-round2-required.md`).
+"""G-VENUE-2 (DESIGN-S5-and-venue-2026-09-24.md, FG-VENUE items 2 and 3;
+scope: `src/tbot/broker/webull.py`, `src/tbot/storage/trades.py` and tests
+only -- see `docs/audit/fix-G-VENUE-2-round2-required.md` and
+`fix-G-VENUE-2-round3-required.md`).
 
 **V4 -- the ledger modelled Webull's fees instead of reading them -- was
 already fixed in source by `17df14c`, before this branch changed anything.**
-Its tests already live in `tests/test_exv1_fill_epoch_and_fees.py`
-(`test_venue_row_fees_are_booked_not_modelled`,
-`test_a_sell_rows_itemised_fees_sum_to_eight_cents`,
-`test_a_row_with_no_stated_fee_still_falls_back_to_the_model`, and the rest),
-each against a row nested the way the venue actually sends it
-(`orders[i].fees`; see `_venue_itemised_fee`). Round 1 of this file duplicated
-that coverage under a fixture with `fees` at the top level of the row instead
--- a shape `order_records` also accepts, because it walks the row itself
-first and what is nested under it second, so the duplicate passed a mutant
-that reads only the top level and never walks into `orders[i]` (the
-independent verifier's M1e, `docs/audit/fix-G-VENUE-2-verify.md`). That
-duplicate is removed here rather than patched in place, so V4 keeps exactly
-one copy of each assertion, proven against the shape the venue actually
-sends -- `test_exv1_fill_epoch_and_fees.py`'s own mutation coverage (M1,
-M1b, M1c, M1d, M2 and M1e, none of them new here) is unchanged by that
-removal.
+Its tests live in `tests/test_exv1_fill_epoch_and_fees.py`, one copy each:
+`test_venue_row_fees_are_booked_not_modelled` (the $0.05 live buy and the
+design's $0.08 sell), `test_a_sell_rows_itemised_fees_sum_to_eight_cents`,
+`test_a_row_with_no_stated_fee_still_falls_back_to_the_model`,
+`test_a_zero_venue_fee_is_booked_as_zero_not_modelled` and
+`test_a_stated_fee_is_never_blended_with_the_modelled_figure`. **All five
+use the venue's live nesting, `orders[i].fees`** -- `LIVE_FILLED_BUY`, the
+live paper account's own bytes, or `live_shaped_row`, a copy of it with only
+the nested `fees` list (and, for the sell, the side) swapped -- which is the
+shape `_venue_itemised_fee` reads.
+
+That was not true of round 2 of this branch, which said it was: three of
+those five still put `fees` at the top of the row, a shape `order_records`
+also accepts because it yields the row itself before what is nested under
+it. So a reader that took a *nested* empty `fees: []` as a stated $0.00
+(the verifier's M2n), or a *nested* stated `"0"` as absent (M0n), passed
+every test, although the live venue sends `fees: []` at exactly that depth
+(R2-B1, `docs/audit/fix-G-VENUE-2-verify.md`). Round 1 of this file had
+duplicated the coverage on the same top-level shape and missed M1e (a reader
+that never walks into `orders[i]`); that duplicate was removed in round 2.
+
+**One test in that file uses a non-live shape on purpose:**
+`test_the_fee_reader_was_proven_only_on_a_shape_the_venue_never_sends` puts
+an invented top-level `"fee"` field on the row, because it asserts that this
+shape is *not* read as the venue's number.
 
 **V7 -- four venue orders had no `order_events` row.** Three standing sells
 and one lost entry, none of which ever filled. `WebullBroker.reconcile()`
@@ -98,10 +108,11 @@ def intent(*, side: Side = Side.BUY, **kw) -> OrderIntent:
 # already in `tests/test_exv1_fill_epoch_and_fees.py` -- and
 # `test_a_row_that_states_no_fee_still_falls_back_to_the_model_labelled`), on
 # a `fees`-at-top-level fixture that missed the M1e mutant (see the module
-# docstring). Both are removed here as pure duplication (N3 in
+# docstring). Both are removed as pure duplication (N3 in
 # docs/audit/fix-G-VENUE-2-round2-required.md): every assertion they made is
-# already made in `test_exv1_fill_epoch_and_fees.py` against a correctly
-# nested row, and this build group changed no source those tests cover.
+# made once in `test_exv1_fill_epoch_and_fees.py`, against a row nested under
+# `orders[0]` as the venue sends it, and this build group changed no source
+# those tests cover.
 
 
 # ------------------------------------------- V7: every venue order, recorded
