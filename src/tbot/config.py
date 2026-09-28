@@ -458,6 +458,28 @@ DEFAULTS: dict[str, Any] = {
     # to the adapter. Every protective method is a no-op while it is off: no
     # request of any kind, not a cheaper one.
     "protective_orders_enabled": False,
+    # The live trailing stop (DESIGN-live-trail-2026-09-28.md), which is what
+    # lets a winner keep running past the fixed +50% target while the price is
+    # still rising and sells it when the price actually turns down, rather
+    # than at a level fixed the moment the position opened. The operator's
+    # own instruction: "as you're having real data you can control what price
+    # you sell when it's coming down you can sell it right."
+    #
+    # True is the operator's explicit decision for this key -- the opposite
+    # of the usual "off by default" posture, and safe only because
+    # `ExitRules.trailing_enabled` (`risk/exits.py`), the field this actually
+    # reaches, keeps its own default of `False`: an `ExitRules()` built
+    # without reading this config (every existing test, the research replay,
+    # the Strategy Lab) is completely unaffected, and Requirement Zero holds
+    # for every one of them without their needing to know this key exists.
+    # Only `app.build`'s own `ExitRules(...)` construction reads it, and only
+    # the live desk is built that way.
+    #
+    # Disarming is one environment line (`TBOT_EXIT_TRAILING_ENABLED=false`)
+    # plus a restart; it needs no code change. Read by `app.build` and passed
+    # into the `ExitRules` the engine is built with; see
+    # `test_exit_trailing_enabled_config.py`.
+    "exit_trailing_enabled": True,
     # Learning mode risks no money and exists to find out which evidence paths
     # work. The chart path has no measured standalone edge -- 1 of 42 indicator
     # rules survived over 4,626 five-minute bars, which is chance -- so outside

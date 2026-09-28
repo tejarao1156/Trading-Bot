@@ -53,13 +53,17 @@ from tbot.ops.health import (
 from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt, float_state
 from tbot.risk.exits import (
     MIN_TICK,
+    ExitReason,
     ExitRules,
     SpotTrail,
+    desired_stop,
     exit_limit,
     sellable_mark,
     should_exit,
     too_late_to_open,
     trading_hours_between,
+    trail_distance,
+    update_high_water_mark,
 )
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
@@ -555,6 +559,107 @@ def _no_fallback_quotes(_missing: list[str]) -> dict:
     return {}
 
 
+TRAIL_SIGMA_MAX_RETURNS = 240
+"""How many consecutive-minute returns :class:`MinuteSpotSigma` keeps.
+
+Four hours' worth at one return a minute -- past :attr:`ExitRules.
+max_hold_hours_ceiling` (4.0h), so no position this engine ever holds can
+need a longer memory than this to have its whole life inside the sample.
+Bounded rather than unbounded so a multi-day process does not grow this list
+forever; the sample floor (:attr:`ExitRules.trail_min_sample`, 30) is by far
+the more binding limit in practice.
+"""
+
+
+class MinuteSpotSigma:
+    """The engine's own record of one 1-minute return per Eastern minute.
+
+    DESIGN-live-trail-2026-09-28.md section S3: the live trail's ``sigma_1m``
+    comes from this, never from the research replay's precomputed bars and
+    never from :class:`SpotTrail`. ``SpotTrail`` answers "which way has the
+    underlying moved over the last 15 minutes" and is fed every reading
+    regardless of which calendar minute it fell in; it is also shared with
+    the Strategy Lab (one copy of that predicate). This answers a different
+    question -- "how noisy has one minute of this underlying been, in
+    minutes that actually followed one another" -- and section S3 draws it
+    from the live engine's own record alone.
+
+    **Only a consecutive pair of minutes is ever differenced.** A gap of any
+    length -- a missed cycle, an outage, the close, the overnight or weekend
+    gap -- breaks the chain: the reading that follows a gap starts a new
+    chain rather than being differenced against whatever was last seen
+    before it. Counting a return across a gap would price a weekend's whole
+    drift as one minute's noise and hand :func:`tbot.risk.exits.
+    trail_distance` a number many times too large.
+
+    In memory only (sections S3 and S5): a restart starts the sample over at
+    zero, and :meth:`sigma_1m` reports ``(None, 0)`` -- unknown, never zero
+    -- until thirty consecutive-minute returns have been rebuilt, exactly
+    the sample floor :func:`tbot.risk.exits.trail_distance` itself enforces.
+    """
+
+    __slots__ = ("_last_minute", "_last_price", "_returns")
+
+    def __init__(self) -> None:
+        self._last_minute: dt.datetime | None = None
+        self._last_price: float | None = None
+        self._returns: list[float] = []
+
+    def note(self, spot: object, now: dt.datetime) -> None:
+        """Record one *fetched* spot reading -- never a reused one.
+
+        The one caller, :meth:`Engine.tick`, notes this only on a cycle that
+        actually fetched the chain, right beside where it feeds
+        :attr:`Engine.spot_trail` -- re-noting a reused snapshot would count
+        a flat, closed market as a dense run of zero-return minutes and
+        manufacture a sigma of zero, which is the optimistic direction
+        "unknown is not zero" forbids.
+
+        Only the last reading inside a given Eastern minute counts: a second
+        reading in the same minute (a faster cadence, or a retried cycle)
+        updates the price kept for that minute rather than starting a new
+        one, so it is never counted as its own return.
+        """
+        try:
+            price = float(spot)                      # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return
+        if price != price or price <= 0:              # NaN, zero, negative
+            return
+        minute = now.astimezone(ET).replace(second=0, microsecond=0)
+        if self._last_minute is not None and minute == self._last_minute:
+            self._last_price = price
+            return
+        if (self._last_minute is not None and self._last_price is not None
+                and self._last_price > 0
+                and minute == self._last_minute + dt.timedelta(minutes=1)):
+            self._returns.append(math.log(price / self._last_price))
+            if len(self._returns) > TRAIL_SIGMA_MAX_RETURNS:
+                del self._returns[:-TRAIL_SIGMA_MAX_RETURNS]
+        # else: not consecutive (a gap, or this is the very first reading)
+        # -- the chain breaks here and starts fresh from this reading,
+        # exactly what section S3 requires.
+        self._last_minute = minute
+        self._last_price = price
+
+    def sigma_1m(self) -> tuple[float | None, int]:
+        """Sample stdev of the recorded 1-minute log returns, and the count.
+
+        ``(None, n)`` below two returns -- unknown is not zero, and a single
+        return has no spread to measure. The sample floor itself
+        (:attr:`ExitRules.trail_min_sample`) is enforced by
+        :func:`tbot.risk.exits.trail_distance`, not here, so this always
+        reports the true count: freezing early would hide how close the
+        sample is to clearing the floor.
+        """
+        n = len(self._returns)
+        if n < 2:
+            return None, n
+        mean = sum(self._returns) / n
+        variance = sum((x - mean) ** 2 for x in self._returns) / (n - 1)
+        return math.sqrt(variance), n
+
+
 @dataclass
 class Engine:
     """Wires the pieces into one tick.
@@ -641,6 +746,46 @@ class Engine:
 
     The same class the Strategy Lab uses, deliberately: two copies of the
     predicate an exit fires on is the discrepancy nobody investigates.
+    """
+
+    process_started_at: dt.datetime = field(
+        default_factory=lambda: dt.datetime.now(dt.UTC), repr=False)
+    """When this ``Engine`` object was constructed -- this process's boot
+    moment.
+
+    DESIGN-live-trail-2026-09-28.md section S5: the live trail applies only
+    to positions opened at or after this instant. A position carried across
+    a restart has no high-water mark this process ever measured, and
+    rebuilding one from the position's current price would size a stop that
+    can be *below* the level the previous process may already have been
+    resting at -- the one direction ``update_high_water_mark`` and
+    ``desired_stop`` must never move. Such a position keeps the fixed +50%
+    target for the rest of its life, which is today's behaviour and the
+    shorter, safer hold: it takes the profit rather than holding on a stop
+    the running process never actually watched rise. See
+    ``test_a_restart_lowered_the_trailing_stop``.
+    """
+    _minute_sigma: MinuteSpotSigma = field(
+        default_factory=MinuteSpotSigma, repr=False)
+    """This process's own 1-minute-return record of the underlying (section
+    S3), fed only on a real chain fetch -- see ``tick``, next to
+    ``spot_trail.note``.
+    """
+    _trail_hwm: dict[str, float] = field(default_factory=dict, repr=False)
+    """Per-position high-water mark this process has confirmed (section S2).
+
+    Never falls, and forgotten (popped) only once the position leaves the
+    open book -- see ``_run_exits``'s per-cycle cleanup.
+    """
+    _trail_last_stop: dict[str, float] = field(default_factory=dict, repr=False)
+    """Per-position last confirmed trailing stop (sections S2-S3), moved only
+    by ``desired_stop`` -- which itself only ever holds or raises it.
+    """
+    _trail_prev_reading: dict[str, tuple[dt.datetime, float, float | None]] = field(
+        default_factory=dict, repr=False)
+    """Per-position ``(ts, sellable, quote_age_s)`` last fed to
+    ``update_high_water_mark``, pairing consecutive readings so a one-cycle
+    bid flash cannot raise the mark on its own (design section 2.3).
     """
 
     last_exit_look: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -1036,6 +1181,12 @@ class Engine:
             # like a dense, calm market to anything reading the trail.
             self.last_snapshot = snapshot
             self.spot_trail.note(snapshot.spot, now)
+            # DESIGN-live-trail-2026-09-28.md section S3: fed on exactly the
+            # same "a real fetch, never a reused one" condition as the line
+            # above, for the same reason -- re-noting a reused snapshot on a
+            # closed or backed-off cycle would count a flat market as a run
+            # of zero-return minutes and manufacture volatility from nothing.
+            self._minute_sigma.note(snapshot.spot, now)
             # VAL-3 survivor 4: tagged with the book's own source, as a
             # second statement rather than a `source=` kwarg on the call
             # above, so `test_both_call_sites_measure_a_trend_and_hand_it_
@@ -2311,6 +2462,122 @@ class Engine:
             log.exception("broker refused a cycle budget; the submit goes ahead "
                           "on whatever ceiling it has of its own")
 
+    def _trail_step(self, pos, *, now: dt.datetime, quote, mark: float | None,
+                    sellable: float | None, spot: float | None,
+                    quote_age_s: float | None, sigma_1m: float | None,
+                    sigma_1m_sample_count: int,
+                    ) -> tuple[float | None, bool]:
+        """This cycle's trailing stop for ``pos``, and whether it was
+        freshly sized this cycle -- DESIGN-live-trail-2026-09-28.md sections
+        S2-S4.
+
+        Mirrors ``tbot.research.intraday_exit_replay.ExitLadder.observe``'s
+        own trail block line for line: the same three functions
+        (``update_high_water_mark``, ``trail_distance``, ``desired_stop``),
+        in the same order, with the same "freeze, never guess" contract --
+        because that one implementation is what section S2 requires the live
+        engine and the research replay to share. See
+        ``test_the_live_trail_and_the_replay_trail_agree_on_identical_inputs``.
+
+        ``(None, False)`` -- no trail at all this cycle -- while the switch
+        is off, while this position was opened by an earlier process
+        (section S5: a restart loses the high-water mark, and such a
+        position keeps the fixed target for the rest of its life rather
+        than a trail rebuilt lower than the one that was lost), or while
+        ``sellable`` cannot be read this cycle (a one-sided or crossed
+        quote, or none at all) -- the same gate
+        ``ExitLadder.observe`` applies before it will touch its own state.
+
+        The second element of the pair is ``True`` only on a cycle whose own
+        ``trail_distance`` call accepted every one of its inputs -- never
+        merely because a trail is active from an earlier cycle. Section S4
+        reads this to decide whether TARGET may be suppressed this cycle:
+        an active trail that is *frozen* this cycle (a feed gap, a stale
+        quote, a spread gone wide) must give TARGET back, because an
+        un-raisable trail must not be what keeps a spiking winner open with
+        no exit able to act on new information.
+        """
+        r = self.exit_rules or ExitRules()
+        occ = pos.occ_symbol
+        if not r.trailing_enabled:
+            return None, False
+        if pos.opened_at is None or pos.opened_at < self.process_started_at:
+            return None, False
+        if not (sellable is not None and math.isfinite(sellable)
+                and sellable > 0):
+            return None, False
+        prior_hwm = self._trail_hwm.get(occ, pos.avg_cost)
+        prev = self._trail_prev_reading.get(occ)
+        hwm = update_high_water_mark(
+            prior_hwm=prior_hwm,
+            entry_price=pos.avg_cost,
+            previous=None if prev is None else (prev[0], prev[1]),
+            current=(now, sellable),
+            previous_quote_age_s=None if prev is None else prev[2],
+            current_quote_age_s=quote_age_s,
+            rules=r,
+        )
+        self._trail_hwm[occ] = hwm
+        self._trail_prev_reading[occ] = (now, sellable, quote_age_s)
+        abs_delta = None if quote is None else getattr(quote, "delta", None)
+        spread = None if quote is None else getattr(quote, "spread", None)
+        # A quote is two-sided exactly where it has a usable ``spread`` --
+        # `OptionQuote.spread` is itself `None` on a one-sided, crossed or
+        # non-finite quote (see `tbot.data.chain.OptionQuote.mid`), the same
+        # condition this needs. `quote is None` (nothing quoted this
+        # position at all this cycle) reads as unknown, never as "known
+        # two-sided" -- `trail_distance` freezes on `one_sided=None` exactly
+        # as it does on `True`.
+        one_sided = None if quote is None else spread is None
+        distance = trail_distance(
+            abs_delta=None if abs_delta is None else abs(abs_delta),
+            spot=spot,
+            sigma_1m=sigma_1m,
+            sigma_1m_sample_count=sigma_1m_sample_count,
+            spread=spread,
+            mid=mark,
+            hwm=hwm,
+            quote_age_s=quote_age_s,
+            one_sided=one_sided,
+            rules=r,
+        )
+        base_stop = pos.avg_cost * (1.0 - r.stop_fraction)
+        desired = desired_stop(
+            hwm=hwm,
+            entry_price=pos.avg_cost,
+            base_stop=base_stop,
+            last_confirmed_stop=self._trail_last_stop.get(occ),
+            distance=distance,
+        )
+        if desired is not None:
+            # `desired_stop` already floors at `last_confirmed_stop`, so
+            # this can only ever hold or raise it (section 2.3).
+            self._trail_last_stop[occ] = desired
+        return self._trail_last_stop.get(occ), distance is not None
+
+    def _trail_look_text(self, pos, *, trail_stop: float | None,
+                         trail_sized: bool) -> str:
+        """One line of trail provenance for ``last_exit_look`` (section S6):
+        active / frozen / not eligible, and why; the high-water mark; the
+        stop.
+
+        Called only while ``rules.trailing_enabled`` is ``True`` -- with the
+        switch off ``last_exit_look`` is left exactly as it was before this
+        feature existed (Requirement Zero). See
+        ``test_the_switch_off_left_the_exit_look_exactly_as_before``.
+        """
+        if pos.opened_at is None or pos.opened_at < self.process_started_at:
+            return "trail: not eligible (opened before this process started)"
+        hwm = self._trail_hwm.get(pos.occ_symbol)
+        if trail_stop is None:
+            if hwm is None:
+                return "trail: not yet active (no sizable reading yet)"
+            return (f"trail: not yet active, high-water mark {hwm:.2f} "
+                    f"(has not cleared entry plus the sizing distance)")
+        state = "active" if trail_sized else "frozen (last reading kept)"
+        hwm_text = f"{hwm:.2f}" if hwm is not None else "unknown"
+        return f"trail: {state}, high-water mark {hwm_text}, stop {trail_stop:.2f}"
+
     def _run_exits(self, now: dt.datetime, marks: dict[str, float],
                    snapshot: ChainSnapshot | None,
                    started: float | None = None) -> list[str]:
@@ -2407,6 +2674,17 @@ class Engine:
         for occ in [o for o in self._unsent_exit_cycles if o not in held_now]:
             self._unsent_exit_cycles.pop(occ, None)
         self._exit_outcome_unknown &= held_now
+        # The trail's own per-position state (section S2), forgotten the same
+        # way and for the same reason: a contract that leaves the book and is
+        # later reopened -- the same OCC symbol, a new lot -- must start with
+        # no high-water mark and no resting stop from the position that just
+        # closed, never one inherited from it.
+        for occ in [o for o in self._trail_hwm if o not in held_now]:
+            self._trail_hwm.pop(occ, None)
+        for occ in [o for o in self._trail_last_stop if o not in held_now]:
+            self._trail_last_stop.pop(occ, None)
+        for occ in [o for o in self._trail_prev_reading if o not in held_now]:
+            self._trail_prev_reading.pop(occ, None)
         for pos in list(self.portfolio.open_positions):
             # Per position, not per stage.
             #
@@ -2469,6 +2747,36 @@ class Engine:
                 # TSLA260914C00370000: STOP at -56%, limit $2.15, fill priced
                 # at $1.009, ACCEPTED with zero fills, re-placed every cycle.
                 sellable = sellable_mark(mark, quote)
+                # DESIGN-live-trail-2026-09-28.md section S2: the live trail
+                # is computed every cycle, for every open position that
+                # reaches this point, through the exact functions the
+                # research replay's `ExitLadder.observe` calls -- one
+                # implementation. `quote_age_s` mirrors `age_by_symbol`'s own
+                # rule (`_held_quote_map`'s docstring): a history/remembered
+                # answer reads the age already computed for it (an unstamped
+                # one as "unknown", never as fresh); this cycle's own fresh
+                # snapshot quote reads its age through
+                # `ChainSnapshot.quote_age_for`, the *per-contract*,
+                # worse-of-book-and-vendor-stamp age -- never the book's flat
+                # `data_age_s` alone, which is the exact spelling
+                # `test_every_order_intent_in_the_tree_reads_the_per_contract_age`
+                # refuses anywhere in this tree (it is what left R9 unable to
+                # ever read a real measurement); and no quote at all this
+                # cycle -- the position dropped out of every layer -- is
+                # unknown too, never assumed fresh off the book it is not in.
+                if pos.occ_symbol in age_by_symbol:
+                    _quote_age = age_by_symbol[pos.occ_symbol]
+                    quote_age_s = None if math.isinf(_quote_age) else _quote_age
+                elif snapshot is not None and quote is not None:
+                    quote_age_s = snapshot.quote_age_for(quote)
+                else:
+                    quote_age_s = None
+                sigma_1m, sigma_1m_n = self._minute_sigma.sigma_1m()
+                trail_stop, trail_sized = self._trail_step(
+                    pos, now=now, quote=quote, mark=mark, sellable=sellable,
+                    spot=getattr(snapshot, "spot", None),
+                    quote_age_s=quote_age_s, sigma_1m=sigma_1m,
+                    sigma_1m_sample_count=sigma_1m_n)
                 decision = should_exit(
                     now=now,
                     entry_price=pos.avg_cost,
@@ -2509,10 +2817,44 @@ class Engine:
                     # effect of restoring an execution.
                     theta=(None if pos.occ_symbol in from_memory
                            else (quote.theta if quote else None)),
+                    trail_stop=trail_stop,
+                    trail_sized_this_cycle=trail_sized,
                     rules=self.exit_rules,
                 )
-                self.last_exit_look[pos.occ_symbol] = (
-                    str(decision.reason), decision.detail)
+                if decision.reason is ExitReason.TRAIL:
+                    # Section S6: every TRAIL exit's detail records the
+                    # high-water mark, the stop and the sellable it fired on
+                    # (the last two are already in `decision.detail`, from
+                    # `should_exit` itself) and whether the old +target level
+                    # was ever reached during the hold -- derivable, never
+                    # invented, from the high-water mark this process
+                    # actually measured: the mark only ever ratchets up, so
+                    # it reached the target level at some point during the
+                    # hold if and only if it is at or above it now.
+                    _hwm = self._trail_hwm.get(pos.occ_symbol)
+                    _target = pos.avg_cost * (1.0 + (self.exit_rules or ExitRules()).target_fraction)
+                    if _hwm is None:
+                        _trail_extra = " -- high-water mark unknown"
+                    else:
+                        _reached = "reached" if _hwm >= _target else "never reached"
+                        _trail_extra = (
+                            f" -- high-water mark {_hwm:.2f}, the "
+                            f"{(self.exit_rules or ExitRules()).target_fraction:+.0%} "
+                            f"target (${_target:.2f}) was {_reached} during "
+                            f"the hold")
+                    decision = replace(decision, detail=decision.detail + _trail_extra)
+                if self.exit_rules is not None and self.exit_rules.trailing_enabled:
+                    # Requirement Zero: this second element of the tuple is
+                    # enriched only while the switch is on, so a switch-off
+                    # process's `last_exit_look` is untouched by this feature
+                    # -- see `test_the_switch_off_left_the_exit_look_exactly_as_before`.
+                    self.last_exit_look[pos.occ_symbol] = (
+                        str(decision.reason),
+                        decision.detail + " | " + self._trail_look_text(
+                            pos, trail_stop=trail_stop, trail_sized=trail_sized))
+                else:
+                    self.last_exit_look[pos.occ_symbol] = (
+                        str(decision.reason), decision.detail)
                 if not decision.should_close:
                     # The rules no longer want out of this one, so any run of
                     # unfilled exits behind it is over. Without this the
