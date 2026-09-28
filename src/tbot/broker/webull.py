@@ -264,6 +264,7 @@ __all__ = [
     "UNSETTLED_ABSENT_CONFIRMATIONS",
     "UNSETTLED_REPEAT_EVERY",
     "VENUE",
+    "WEBULL_SESSION_SCOPED_PROTECTIVE_COID_KEY",
     "WEBULL_TRUE_LEG_QUANTITY_KEY",
     "WebullBroker",
     "clear_absent_unsettled_armed",
@@ -272,6 +273,7 @@ __all__ = [
     "protective_orders_armed",
     "webull_armed",
     "webull_credentials",
+    "webull_session_scoped_protective_coid_enabled",
     "webull_true_leg_quantity_enabled",
 ]
 
@@ -1089,6 +1091,49 @@ def webull_true_leg_quantity_enabled(config: Mapping[str, Any]) -> bool:
     return bool(config.get(WEBULL_TRUE_LEG_QUANTITY_KEY, False))
 
 
+WEBULL_SESSION_SCOPED_PROTECTIVE_COID_KEY = "webull_session_scoped_protective_coid"
+"""The switch for webull-2#8's fix. Off in every config today.
+
+**The finding.** ``base.protective_client_order_id`` digests only
+``(venue, occ_symbol, opened_at, gen)`` -- no session. The standing sell it
+names is DAY, so it expires at the close, and neither caller in this
+codebase advances ``gen`` between sessions (``engine.py`` always passes the
+default, 0). The next session's re-protect of the same position -- or a
+re-protect right after a release -- therefore recomputes the *identical* 32
+characters and asks the venue to accept a ``client_order_id`` it may already
+hold, EXPIRED or CANCELLED, from the session before. Whether Webull actually
+refuses that reuse has never been observed (the finding's own triage note);
+this switch removes the dependency on the answer, the same way ``gen`` itself
+removed it for a same-session cancel-then-replace.
+
+**Why a switch, not a default change.** ``base.protective_client_order_id``
+is depended on verbatim, byte for byte, by tests and callers this file does
+not own (``tests/test_protection_identity.py`` states outright that it "is a
+pure function of (venue, OCC, opened_at, gen)"). Changing what a *placement*
+is keyed under is a decision for the operator to arm, not a default this file
+may flip alone -- the same posture :func:`webull_true_leg_quantity_enabled`
+takes for a different inferred-not-proven venue behaviour.
+
+**Not yet a `config.DEFAULTS` key**, for the same reason
+:data:`WEBULL_TRUE_LEG_QUANTITY_KEY` is not: that addition belongs to the
+group that owns ``config.py``. Absent means off.
+"""
+
+
+def webull_session_scoped_protective_coid_enabled(config: Mapping[str, Any]) -> bool:
+    """Does the protective id this adapter places under fold in the session?
+
+    Off by default: every placement continues to key on
+    ``(venue, occ_symbol, opened_at, gen)`` alone, reproducing webull-2#8
+    exactly as measured. Armed, :meth:`WebullBroker._protective_coid` also
+    digests ``tbot.compute.timeto.market_date`` of the moment the id is
+    computed, so a re-protect on a later session -- or right after a release
+    -- never recomputes the id a now-dead order from an earlier session was
+    placed under. See ``test_a_protective_coid_was_reused_across_sessions``.
+    """
+    return bool(config.get(WEBULL_SESSION_SCOPED_PROTECTIVE_COID_KEY, False))
+
+
 def client_order_id(idempotency_key: str) -> str:
     """The venue's id for a decision: deterministic, and stable across restarts.
 
@@ -1416,6 +1461,42 @@ def _legacy_protective_client_order_id(venue: str, occ_symbol: str,
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
+def _sessioned_protective_client_order_id(venue: str, occ_symbol: str,
+                                          opened_at: dt.datetime, gen: int,
+                                          session: dt.date) -> str:
+    """The id a standing sell is placed under **once the session is folded in**
+    -- webull-2#8, behind :func:`webull_session_scoped_protective_coid_enabled`.
+
+    ``sha256("protect|{venue}|{occ_symbol}|{opened_at}|g{gen}|s{session}")``,
+    first 32 hex characters -- exactly :func:`base.protective_client_order_id`'s
+    own shape, with one more input appended: the calendar day (Eastern, via
+    :func:`tbot.compute.timeto.market_date`) the id is being computed on.
+
+    Reproduced here, in this file, rather than folded into
+    ``base.protective_client_order_id`` itself, for the reason
+    :data:`WEBULL_SESSION_SCOPED_PROTECTIVE_COID_KEY`'s docstring gives: that
+    function is depended on verbatim by callers and tests this file does not
+    own. This one exists solely for :meth:`WebullBroker._protective_coid` to
+    call when the switch is armed.
+
+    **Stateless, restart-safe, on purpose** -- the same property
+    ``protective_client_order_id`` itself documents needing. A process that
+    restarts mid-session recomputes the same ``session`` from its own clock
+    and finds the order it placed earlier that same day; a process starting a
+    new session recomputes a *different* one, which is the entire fix: it
+    never depends on remembering which id a previous, now-dead process used.
+
+    Not given a docstring's worth of "what is deliberately absent" the way
+    the base function has, because every one of those reasons (no price, no
+    uuid) applies here unchanged -- this only adds one more fixed input.
+    """
+    occ = "".join(occ_symbol.split()).upper()
+    name = venue.strip()
+    key = (f"protect|{name}|{occ}|{opened_at.isoformat()}|g{gen}"
+           f"|s{session.isoformat()}")
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
 class WebullBroker(Broker):
     """Webull, behind the same interface the simulator implements.
 
@@ -1446,6 +1527,7 @@ class WebullBroker(Broker):
         protective_orders_enabled: bool = False,
         protective_venue_budget_limit_60s: int = PROTECTIVE_VENUE_BUDGET_LIMIT_60S,
         true_leg_quantity: bool = False,
+        session_scoped_protective_coid: bool = False,
         orders: Any = None,
         clock: Callable[[], dt.datetime] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -1510,6 +1592,17 @@ class WebullBroker(Broker):
         ``test_the_true_leg_quantity_switch_changed_orders_while_off`` for the
         proof that every payload this adapter sends is unchanged while it is
         off.
+        """
+
+        self._session_scoped_protective_coid = bool(session_scoped_protective_coid)
+        """Fold the session into the protective client_order_id? Defaulted
+        **off** (webull-2#8). See
+        :data:`WEBULL_SESSION_SCOPED_PROTECTIVE_COID_KEY`,
+        :func:`webull_session_scoped_protective_coid_enabled` and
+        :meth:`_protective_coid`. Off, :meth:`_protective_coid` returns
+        exactly what ``base.protective_client_order_id`` always has --
+        ``test_a_protective_coid_was_reused_across_sessions`` is the proof
+        that nothing here changes while the switch is off.
         """
 
         self._last_open_rows: list[Mapping[str, Any]] | None = None
@@ -2728,6 +2821,33 @@ class WebullBroker(Broker):
     # the venue is the risk reduction they exist to permit, and a halt that
     # cancelled the standing sells would take the desk's protection off at
     # exactly the moment it decided things were going badly.
+    def _protective_coid(self, occ_symbol: str, opened_at: dt.datetime,
+                         gen: int = 0) -> str:
+        """The id this process places/reads/amends/cancels THIS position's
+        standing sell under -- the single place every protective method below
+        computes it, so all of them agree on the same 32 characters.
+
+        webull-2#8. Always computes ``base.protective_client_order_id`` first
+        -- which validates ``venue``, ``occ_symbol``, ``opened_at`` and
+        ``gen``, and raises on a naive ``opened_at`` -- so that validation
+        fires whether the switch is armed or not, exactly as it always has.
+
+        Off (the default), returns that id unchanged: byte for byte what
+        every existing caller and test already computes and expects. Armed
+        via :data:`WEBULL_SESSION_SCOPED_PROTECTIVE_COID_KEY`, folds in
+        ``market_date(self.now())`` through
+        :func:`_sessioned_protective_client_order_id`, so a placement made
+        today never recomputes the id a previous session's now-expired DAY
+        order was placed under. ``resting_sell_on`` remains the backstop
+        against a duplicate under *any* spelling of the id, on either side of
+        this switch, exactly as it already is for the gen/legacy split.
+        """
+        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
+        if not self._session_scoped_protective_coid:
+            return coid
+        return _sessioned_protective_client_order_id(
+            self.venue, occ_symbol, opened_at, gen, market_date(self.now()))
+
     def protect(self, occ_symbol: str, quantity: int, opened_at: dt.datetime,
                 stop_price: float | None,
                 limit_price: float | None, *, gen: int = 0) -> Protection:
@@ -2789,7 +2909,7 @@ class WebullBroker(Broker):
         than as a stranger's or as absent. See
         ``test_a_stop_placed_by_the_old_code_was_read_as_a_strangers_order``.
         """
-        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
+        coid = self._protective_coid(occ_symbol, opened_at, gen)
         # Computed before the switch is consulted, so a naive `opened_at` raises
         # whether the feature is armed or not. The id digests the *spelling* of
         # that stamp; an unzoned one read back as Eastern gives one position two
@@ -2974,7 +3094,7 @@ class WebullBroker(Broker):
         this parameter is additive, and wiring a caller to set it is future
         work for the engine, not this adapter.
         """
-        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
+        coid = self._protective_coid(occ_symbol, opened_at, gen)
         if not self._protective_enabled:
             return self._disarmed(coid)
 
@@ -3103,7 +3223,7 @@ class WebullBroker(Broker):
         possible to withdraw an order this adapter placed while it was armed
         even after the switch has since been turned off.
         """
-        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
+        coid = self._protective_coid(occ_symbol, opened_at, gen)
         if not self._protective_enabled:
             return self._disarmed(coid)
 
@@ -3164,7 +3284,7 @@ class WebullBroker(Broker):
         fresh read before saying so, the same asymmetry
         :meth:`release_protection` uses armed.
         """
-        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
+        coid = self._protective_coid(occ_symbol, opened_at, gen)
         standing = self._protection_by_id_ignoring_switch(coid)
         if not standing.is_protected:
             return standing
@@ -3394,7 +3514,7 @@ class WebullBroker(Broker):
         close on its own, and ``reconcile`` skips that read when the cycle budget
         is short.
         """
-        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
+        coid = self._protective_coid(occ_symbol, opened_at, gen)
         if not self._protective_enabled:
             return self._disarmed(coid)
 
@@ -3466,8 +3586,7 @@ class WebullBroker(Broker):
         which licenses nothing: not a further placement, not a sale. See
         ``test_adoption_hid_two_resting_sells_on_one_lot``.
         """
-        placeholder = protective_client_order_id(self.venue, occ_symbol,
-                                                  opened_at, 0)
+        placeholder = self._protective_coid(occ_symbol, opened_at, 0)
         if not self._protective_enabled:
             return self._disarmed(placeholder)
         if open_rows is _UNSUPPLIED:
@@ -3923,7 +4042,7 @@ class WebullBroker(Broker):
         had -- a generation nobody has vouched for is still read the way EX-B
         N2 always read a burned-but-never-sent one.
         """
-        coid = protective_client_order_id(self.venue, occ_symbol, opened_at, gen)
+        coid = self._protective_coid(occ_symbol, opened_at, gen)
         return self._protective_order_detail_by_id(
             coid, risk_reducing=risk_reducing,
             generation_accepted=generation_accepted)
