@@ -52,6 +52,8 @@ __all__ = [
     "TolerancesChangedAfterRun",
     "any_seam_missing",
     "assert_tolerances_unchanged",
+    "check_result_from_jsonable",
+    "check_result_to_jsonable",
     "check_v1_level_match",
     "check_v2_candidate_count",
     "check_v3_buy_match",
@@ -63,8 +65,12 @@ __all__ = [
     "check_v9_determinism",
     "harness_validated",
     "load_tolerances",
+    "load_validation_report",
     "session_is_valid",
+    "session_validation_from_jsonable",
+    "session_validation_to_jsonable",
     "tolerances_hash",
+    "write_validation_report",
 ]
 
 
@@ -840,3 +846,113 @@ def harness_validated(sessions: Sequence[SessionValidation], tolerances: Toleran
     usable for any OLD-vs-NEW comparison at all.
     """
     return any(session_is_valid(s, tolerances) for s in sessions)
+
+
+# ---------------------------------------------------------------------------
+# Serialising a validation run to and from disk.
+#
+# A real V1-V9 run reads the live ledger and per-cycle logs (§7's "Compare
+# the output with the recorded ledger and the per-cycle log") -- inputs
+# `scripts/controlled_replay.py compare` never touches, since that CLI's own
+# docstring is explicit that it starts one step later, at "two arms' JSONL
+# already exist". Validation is therefore necessarily a separate run in a
+# separate process, on a fixed historical fact (whether *this harness code*
+# reproduces reality), reusable across every later OLD-vs-NEW comparison.
+# These functions are the file format that carries that run's verdict across
+# that process boundary, so a caller can gate `report.VerdictInputs
+# .sessions_valid` on `harness_validated` actually having been called against
+# real checks -- instead of a literal `True`, which is the defect
+# `test_the_cli_validated_a_comparison_with_no_validation_evidence` guards
+# against, one layer up in `scripts/controlled_replay.py`.
+# ---------------------------------------------------------------------------
+
+
+def check_result_to_jsonable(result: CheckResult) -> dict[str, Any]:
+    """`result` as a plain JSON-shaped mapping. `measured`/`threshold` are
+    already JSON-shaped by `CheckResult`'s own contract (every check builds
+    them from plain numbers, strings and nested mappings -- see each
+    `check_v*` function above), so this only has to convert the mappings
+    themselves, not walk their contents."""
+    return {
+        "check_id": result.check_id,
+        "passed": bool(result.passed),
+        "measured": dict(result.measured),
+        "threshold": dict(result.threshold),
+        "detail": result.detail,
+    }
+
+
+def check_result_from_jsonable(payload: Mapping[str, Any]) -> CheckResult:
+    """The inverse of `check_result_to_jsonable`."""
+    return CheckResult(
+        check_id=payload["check_id"],
+        passed=bool(payload["passed"]),
+        measured=dict(payload.get("measured", {})),
+        threshold=dict(payload.get("threshold", {})),
+        detail=payload.get("detail", ""),
+    )
+
+
+def session_validation_to_jsonable(validation: SessionValidation) -> dict[str, Any]:
+    """`validation` as a plain JSON-shaped mapping."""
+    return {
+        "session": validation.session,
+        "seam_missing": bool(validation.seam_missing),
+        "checks": {
+            check_id: check_result_to_jsonable(result)
+            for check_id, result in validation.checks.items()
+        },
+    }
+
+
+def session_validation_from_jsonable(payload: Mapping[str, Any]) -> SessionValidation:
+    """The inverse of `session_validation_to_jsonable`."""
+    return SessionValidation(
+        session=payload["session"],
+        seam_missing=bool(payload.get("seam_missing", False)),
+        checks={
+            check_id: check_result_from_jsonable(result)
+            for check_id, result in payload.get("checks", {}).items()
+        },
+    )
+
+
+def write_validation_report(
+    sessions: Sequence[SessionValidation], tolerances: Tolerances, path: Path | str
+) -> None:
+    """Write every session's V1-V9 results, plus the hash of the
+    `tolerances.json` they were judged against (§7: "its hash is written
+    into every report"), to `path`. This is the one artifact
+    `load_validation_report` -- and, through it,
+    `scripts/controlled_replay.py compare --validation-report` -- reads back
+    to gate a verdict on real checks instead of an assumption.
+    """
+    payload = {
+        "tolerances_hash": tolerances.source_hash,
+        "sessions": [session_validation_to_jsonable(s) for s in sessions],
+    }
+    Path(path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+def load_validation_report(
+    path: Path | str, *, tolerances: Tolerances
+) -> list[SessionValidation]:
+    """The inverse of `write_validation_report`.
+
+    Fails closed exactly like `assert_tolerances_unchanged`: if the hash
+    recorded in `path` does not match `tolerances.source_hash`, the
+    tolerances changed between that validation run and now, so the run is
+    void (§7: "A change after a run voids the run") and this raises
+    `TolerancesChangedAfterRun` rather than silently returning whatever
+    sessions the stale report happened to record.
+    """
+    payload = json.loads(Path(path).read_text())
+    recorded_hash = payload.get("tolerances_hash")
+    if recorded_hash != tolerances.source_hash:
+        raise TolerancesChangedAfterRun(
+            f"{path!s} was written against tolerances hash {recorded_hash!r}, "
+            f"but the tolerances now loaded hash to {tolerances.source_hash!r}: "
+            "the validation run this report came from is void; rerun "
+            "validation before trusting sessions_valid computed from it."
+        )
+    return [session_validation_from_jsonable(s) for s in payload.get("sessions", ())]

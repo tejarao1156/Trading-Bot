@@ -8,7 +8,8 @@ with the code §6.5's table names.
         --old OLD.jsonl --new NEW.jsonl --out report.json \\
         [--repo-root . --old-sha 1ff0438 --new-sha 20b69fe \\
          --merge-ledger docs/audit/MERGE-LEDGER.md] \\
-        [--min-sample 30]
+        [--min-sample 30] \\
+        [--validation-report VALIDATION.json --tolerances TOLERANCES.json]
 
 This script is deliberately narrow: it never builds an arm export, a
 harness venv or a subprocess itself (that machinery lives in
@@ -22,9 +23,18 @@ against a real recorded session -- an operational run this repository does
 not yet have a recorded dataset to perform (design §0, §9 D1/D3), so this
 CLI's own job starts one step later, at "two JSONL files already exist".
 
+`--validation-report` is likewise not produced here: it is a
+`research.controlled_replay.validate.write_validation_report` artifact from
+a separate, real V1-V9 run (§7) against the live ledger and per-cycle log --
+inputs this script never reads either. Without one, `sessions_valid` fails
+closed to `False` (CLAUDE.md §2 "unknown is not zero"): this harness has not
+been shown to reproduce reality, so the verdict can never exceed INVALID,
+regardless of how good OLD-vs-NEW looks on paper.
+
 **The exit code is the verdict, not a banner** (§6.5's own table): 0 only
-when both arms cleared the sample floor and NEW is not worse beyond one
-standard error; 2 INVALID; 3 REGRESSION; 4 INSUFFICIENT (expected until
+when the harness validated, both arms cleared the sample floor and NEW is
+not worse beyond one standard error; 2 INVALID (unvalidated, a missing seam,
+or a multi-tier comparison); 3 REGRESSION; 4 INSUFFICIENT (expected until
 more sessions are recorded, per design §0). A caller that only reads a
 banner and ignores the exit code would treat every one of these the same,
 which is exactly the ambiguity CLAUDE.md section 8's honesty rules exist
@@ -43,7 +53,10 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from research.controlled_replay import compare, report
+from research.controlled_replay import compare, report, validate
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_TOLERANCES_PATH = REPO_ROOT / "research" / "controlled_replay" / "tolerances.json"
 
 
 def _default_merge_ledger(path: str | None) -> dict[str, str]:
@@ -200,11 +213,26 @@ def build_report(
     *,
     merge_ledger: dict[str, str],
     git_log_search: compare.GitLogSearch,
+    sessions_valid: bool,
+    validation_note: str = "",
     min_sample: int = report.MIN_SAMPLE,
 ) -> dict[str, Any]:
     """Assemble the whole OLD-vs-NEW report (§6) from both arms' parsed
     records. Pure -- no file I/O, no subprocess, no clock -- so this is
-    directly unit-testable without a real CLI invocation."""
+    directly unit-testable without a real CLI invocation.
+
+    `sessions_valid` is a required keyword, with no default, on purpose --
+    mirroring `report.VerdictInputs.sessions_valid`'s own docstring ("a
+    caller that forgets to set it gets a `TypeError`, never a silent
+    'assume valid'"). It must come from `validate.harness_validated` run
+    against real V1-V9 checks (via `_cmd_compare`'s `--validation-report`),
+    never a literal `True`: hardcoding it here was exactly
+    `test_the_cli_validated_a_comparison_with_no_validation_evidence`'s
+    defect -- the one real caller of a `sessions_valid` flag passed `True`
+    unconditionally, so a comparison could reach `VerdictExit.VALIDATED`
+    with the harness never shown to reproduce reality, regardless of what
+    every one of V1-V9 would have said on the same data (design §7).
+    """
     old_mappings = [report.record_as_mapping(r) for r in old_records]
     new_mappings = [report.record_as_mapping(r) for r in new_records]
 
@@ -239,7 +267,7 @@ def build_report(
     any_multi_tier = len(all_tiers) > 1
 
     verdict_inputs = report.VerdictInputs(
-        sessions_valid=True,  # group G5's validate.py is this run's real gate; see docstring
+        sessions_valid=sessions_valid,
         any_missing_seam=False,
         any_multi_tier=any_multi_tier,
         new_raised=False,
@@ -254,6 +282,14 @@ def build_report(
     return {
         "verdict": verdict.name,
         "verdict_exit_code": int(verdict),
+        "validation": {
+            # §7: "It is trusted only if it reproduces reality" -- named
+            # here, not just checked, so a reader of the JSON report can see
+            # *why* sessions_valid was true or false, the same reasoning
+            # CLAUDE.md §5 applies to tier provenance a few keys down.
+            "sessions_valid": sessions_valid,
+            "note": validation_note,
+        },
         "tiers": {
             # CLAUDE.md §5: "Data provenance travels with every result and
             # tiers are never blended" -- named here, not just checked, so
@@ -300,18 +336,68 @@ def build_report(
     }
 
 
+def _sessions_valid_for_run(args: argparse.Namespace) -> tuple[bool, str]:
+    """§7's fail-closed gate, applied at the one call site that actually
+    reaches `compute_verdict`: without a real `--validation-report` (a
+    `validate.write_validation_report` artifact from an actual V1-V9 run
+    against the live ledger and logs), there is no evidence this harness
+    reproduces reality, so `sessions_valid` defaults to `False` -- never the
+    `True` this function replaces (CLAUDE.md §2 "unknown is not zero" /
+    §7 "fail closed"). Returns `(sessions_valid, a note explaining why)`,
+    both of which land in the JSON report so a reader never has to guess.
+    """
+    tolerances = validate.load_tolerances(args.tolerances)
+    if args.validation_report is None:
+        return False, (
+            "no --validation-report supplied: this harness has not been shown "
+            "to reproduce reality for this run (design §7); failing closed "
+            "per CLAUDE.md \"unknown is not zero\" rather than assuming valid"
+        )
+    sessions = validate.load_validation_report(args.validation_report, tolerances=tolerances)
+    sessions_valid = validate.harness_validated(sessions, tolerances)
+    if sessions_valid:
+        detail = (
+            f"harness_validated=True against {len(sessions)} session(s) in "
+            f"{args.validation_report}"
+        )
+    else:
+        per_session = ", ".join(
+            f"{s.session}: "
+            + (
+                "seam missing"
+                if s.seam_missing
+                else "failed "
+                + ", ".join(
+                    check_id
+                    for check_id in tolerances.gating_checks
+                    if s.checks.get(check_id) is None or not s.checks[check_id].passed
+                )
+            )
+            for s in sessions
+        )
+        detail = (
+            f"harness_validated=False against {len(sessions)} session(s) in "
+            f"{args.validation_report} ({per_session})" if sessions else
+            f"harness_validated=False: {args.validation_report} recorded no sessions"
+        )
+    return sessions_valid, detail
+
+
 def _cmd_compare(args: argparse.Namespace) -> int:
     old_records = report.read_jsonl(Path(args.old))
     new_records = report.read_jsonl(Path(args.new))
 
     merge_ledger = _default_merge_ledger(args.merge_ledger)
     git_log_search = _git_log_search(args)
+    sessions_valid, validation_note = _sessions_valid_for_run(args)
 
     result = build_report(
         old_records,
         new_records,
         merge_ledger=merge_ledger,
         git_log_search=git_log_search,
+        sessions_valid=sessions_valid,
+        validation_note=validation_note,
         min_sample=args.min_sample,
     )
 
@@ -323,7 +409,9 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         f"controlled_replay compare: verdict={result['verdict']} "
         f"(exit {result['verdict_exit_code']}), "
         f"n=old:{result['n']['old_round_trips']} new:{result['n']['new_round_trips']} "
-        f"against a floor of {result['n']['min_sample']}; report written to {out_path}"
+        f"against a floor of {result['n']['min_sample']}; "
+        f"sessions_valid={result['validation']['sessions_valid']} "
+        f"({result['validation']['note']}); report written to {out_path}"
     )
     return result["verdict_exit_code"]
 
@@ -341,6 +429,20 @@ def main(argv: list[str] | None = None) -> int:
     compare_ap.add_argument("--new-sha", default=None)
     compare_ap.add_argument("--merge-ledger", default=None)
     compare_ap.add_argument("--min-sample", type=int, default=report.MIN_SAMPLE)
+    compare_ap.add_argument(
+        "--validation-report",
+        default=None,
+        help=(
+            "a validate.write_validation_report() artifact from a real V1-V9 "
+            "run (design §7); without it sessions_valid fails closed to False "
+            "(never a silent True) and the verdict cannot exceed INVALID"
+        ),
+    )
+    compare_ap.add_argument(
+        "--tolerances",
+        default=str(DEFAULT_TOLERANCES_PATH),
+        help="tolerances.json to check --validation-report's recorded hash against",
+    )
     compare_ap.set_defaults(func=_cmd_compare)
 
     args = ap.parse_args(argv)
