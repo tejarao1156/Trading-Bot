@@ -236,8 +236,14 @@ def test_a_wing_quote_from_five_minutes_ago_was_presented_as_this_cycles(tmp_pat
     fresh_stamp = NOW - dt.timedelta(seconds=2)
     old_stamp = NOW - dt.timedelta(minutes=5)
     answers = {
+        # iv=COLD_IV: the cold-start probe (WO-A) learns this expiry's ATM IV
+        # from this very answer before selection runs, and a lower value
+        # here would narrow the estimated delta for the far-OTM warm_sym
+        # below what COLD_IV alone used to clear -- a fixture artefact, not
+        # what this test is about (see _paired_book's own docstring).
         hot_sym: VendorAnswer(
-            _q(hot_sym, "TSLA", EXPIRY, "C", 100.0, delta=0.55), fresh_stamp),
+            _q(hot_sym, "TSLA", EXPIRY, "C", 100.0, delta=0.55, iv=0.76),
+            fresh_stamp),
         warm_sym: VendorAnswer(
             _q(warm_sym, "TSLA", EXPIRY, "C", 150.0, bid=0.20, ask=0.25,
               delta=0.03), old_stamp),
@@ -526,8 +532,12 @@ def test_a_hot_band_that_asked_nothing_was_reported_as_fully_covered(tmp_path):
     the cycle in ``None`` for the unrelated, later reason, and the test
     would pass whether or not the guard did anything at all. A WARM-only
     listing tells the two apart: with the guard doing its job, an empty hot
-    band refuses BEFORE the warm sweep is ever attempted, so the reader
-    is asked nothing at all this cycle.
+    band refuses BEFORE the warm sweep is ever attempted, so the WARM-only
+    symbol is never among the symbols dispatched this cycle -- the
+    cold-start probe (WO-A) may still ask about ``far_otm``'s own expiry
+    (it precedes selection and does not yet know the hot band will end up
+    empty), so a bare "nothing was asked at all" is no longer the right
+    check.
     """
     # A strike so far from any plausible spot that its estimated delta clears
     # neither the hot nor the warm band, whatever COLD_IV is.
@@ -551,11 +561,12 @@ def test_a_hot_band_that_asked_nothing_was_reported_as_fully_covered(tmp_path):
     assert snap is None, (
         "an empty hot band (asked_hot == 0) was shipped as a fully-covered, "
         "zero-quote book instead of refusing the cycle")
-    assert not reader.snapshot_calls, (
-        f"an empty hot band still spent {len(reader.snapshot_calls)} "
-        "snapshot request(s) on the warm sweep -- the empty-hot guard was "
-        "bypassed (defaulted to 'fully covered') rather than refusing "
-        "before the warm sweep was ever attempted")
+    dispatched = {s for batch in reader.snapshot_calls for s in batch}
+    warm_only_sym = f"TSLA{warm_expiry:%y%m%d}C00100000"
+    assert warm_only_sym not in dispatched, (
+        "an empty hot band still spent a request on the warm sweep -- the "
+        "empty-hot guard was bypassed (defaulted to 'fully covered') "
+        "rather than refusing before the warm sweep was ever attempted")
 
 
 def test_a_cycle_that_never_cleared_coverage_never_learned_a_real_delta(
@@ -583,7 +594,15 @@ def test_a_cycle_that_never_cleared_coverage_never_learned_a_real_delta(
     stock = StockPrint(price=350.0, bid=349.9, ask=350.1,
                        quote_time=NOW - dt.timedelta(seconds=1))
     reader = FakeReader(listing_pages=[rows], answers=answers, stock=stock)
-    builder = _builder(reader, tmp_path, budget_s=120.0)
+    # A tight per-endpoint rate cap, not a wide selection band, is what must
+    # fail coverage here: the cold-start probe (WO-A) learns a real (if
+    # still flat, delta=0.50-implied) ATM IV from this scenario's own
+    # answers before selection runs, which can narrow the estimated band
+    # enough to fit the *default* 24-request cap on its own -- and this test
+    # is about the caching behaviour on ANY under-coverage cycle, not about
+    # reproducing one specific band width.
+    builder = _builder(reader, tmp_path, budget_s=120.0,
+                       snapshot_requests_per_60s=2)
 
     assert builder._last_delta == {}, "nothing observed yet"
     snap = builder.fetch(NOW)
@@ -1211,11 +1230,19 @@ _PAIRED_STRIKES = (92.0, 94.0, 96.0, 98.0, 100.0, 102.0, 104.0, 106.0, 108.0)
 
 def _paired_book(clock: dict, *, age_s: float = 2.0,
                  delay_minutes: float | None = None, rights=("C", "P"),
-                 iv: float = 0.50) -> tuple[list[dict], dict]:
+                 iv: float = 0.76) -> tuple[list[dict], dict]:
     """A hot band parity can solve (a call and a put at nine strikes around
     100), every answer stamped ``age_s`` before the clock box's CURRENT
     instant, so a test that advances ``clock["t"]`` gets fresh stamps on the
-    next cycle without rebuilding the reader."""
+    next cycle without rebuilding the reader.
+
+    ``iv`` defaults to :data:`~tbot.data.webull_chain.COLD_IV`'s own value,
+    not a smaller round number: the cold-start probe (WO-A) learns this
+    book's own at-the-money IV from these very strikes before selection
+    runs, and a lower default here would narrow the estimated delta for a
+    far-OTM wing tests add on top of this fixture below what COLD_IV alone
+    used to clear -- a fixture artefact, not something any of those tests are
+    actually about."""
     rows, answers = [], {}
     for strike in _PAIRED_STRIKES:
         for right in rights:
@@ -1504,9 +1531,29 @@ def test_a_wing_sweeps_iv_overwrote_this_cycles_at_the_money_iv(tmp_path):
 
     snap = builder.fetch(NOW)
     assert snap is not None
-    warm_asked = {s for batch in reader.snapshot_calls[1:] for s in batch}
-    assert "TSLA261020C00090000" in warm_asked, (
-        "the scenario needs the in-the-money calls in the WARM pass")
+
+    # Scenario precondition, not the regression guard below. The cold-start
+    # probe (WO-A) answers the single nearest-to-spot strike per expiry and
+    # folds its answers into `hot_answers` (webull_chain.py:939), so
+    # `reader.snapshot_calls[1:]` -- everything after that one probe call --
+    # is hot-PLUS-warm, not warm alone: a symbol lands there whether the
+    # delta filter kept it in hot or pushed it to warm. Asserting membership
+    # in that union would still pass even if this scenario stopped producing
+    # a genuine hot/warm split, which would make the assertion below pass
+    # for the wrong reason -- exactly the shape of a decorative test.
+    # `_warm_cache` is what `_learn_atm_iv`'s join actually reads
+    # (webull_chain.py:1055), so it is the one signal that is true only when
+    # the in-the-money call was answered into the WARM pass specifically.
+    assert "TSLA261020C00090000" in builder._warm_cache, (
+        "the scenario needs the in-the-money calls answered into the WARM "
+        "cache, not the hot pass -- if a hot pass had already seen this "
+        "call's IV, the join this test guards would be indistinguishable "
+        "from the overwrite it replaced")
+
+    # The substantive assertion. Mutation-confirmed: reverting the join at
+    # webull_chain.py:1055 from `self._learn_atm_iv({**self._warm_cache,
+    # **hot_answers}, ref_spot)` to `self._learn_atm_iv(self._warm_cache,
+    # ref_spot)` alone makes this fail with ATM IV 0.90, not 0.50.
     assert builder._atm_iv_by_expiry[EXPIRY] == pytest.approx(0.50), (
         f"ATM IV {builder._atm_iv_by_expiry[EXPIRY]:.2f}: the warm pass "
         "replaced this cycle's hot at-the-money IV instead of joining it")
@@ -1579,7 +1626,14 @@ def test_the_cycle_line_reported_warm_coverage_against_symbols_never_asked(
              if r.getMessage().startswith("webull_chain: hot ")]
     assert len(lines) == 1, lines
     line = lines[0]
-    warm_dispatched = sum(len(b) for b in reader.snapshot_calls[1:])
+    # Identified by symbol (the warm expiry's own date), not by call
+    # position: the cold-start probe (WO-A) may dispatch a batch of its own
+    # before the hot ask, so "everything after the first call" is no longer
+    # necessarily the warm sweep.
+    warm_tag = f"TSLA{warm_expiry:%y%m%d}"
+    warm_dispatched = sum(
+        1 for batch in reader.snapshot_calls for s in batch
+        if s.startswith(warm_tag))
     import re
     m = re.search(r"warm (\d+)/(\d+)", line)
     assert m is not None, line
