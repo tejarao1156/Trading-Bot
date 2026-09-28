@@ -236,6 +236,17 @@ class BarSeries:
         bar is the same-bar fill in another costume: the value it produces
         cannot be acted on, because by the time it is final the moment has
         passed.
+
+        **An implausible stamp is dropped, not raised (EXV-3 V1).** A bar dated
+        near the ``datetime`` bound overflows this method's own arithmetic --
+        measured live against `stock_bars` (`docs/audit/fix-EX-E-verify.md` V1):
+        a bar tagged ``RTH`` with stamp ``9999-12-31T23:59:00+0000`` raised
+        ``OverflowError`` right here, out of a reader documented as "never
+        raises". Such a bar cannot be judged open or closed, so it is treated
+        as unreadable and dropped, the same answer every other unparseable row
+        in this file gets -- never stamped `now` and never left to crash the
+        cycle that called `closed_only`. `test_an_implausible_bar_stamp_
+        escaped_the_reader` guards this.
         """
         if now.tzinfo is None:
             raise ValueError("timestamp must be timezone-aware")
@@ -243,7 +254,14 @@ class BarSeries:
         if interval is None:
             return BarSeries(self.symbol, self.interval, list(self.bars))
         kept = list(self.bars)
-        while kept and kept[-1].ts + dt.timedelta(seconds=interval) > now:
+        while kept:
+            try:
+                still_forming = kept[-1].ts + dt.timedelta(seconds=interval) > now
+            except (OverflowError, ValueError):
+                kept.pop()
+                continue
+            if not still_forming:
+                break
             kept.pop()
         return BarSeries(self.symbol, self.interval, kept)
 
@@ -309,11 +327,39 @@ class BarSeries:
         return (self.bars[-1].ts - self.bars[0].ts).total_seconds() / 86400.0
 
 
+def _finite_or_nan(value: float) -> float:
+    """``value`` if it is a finite number, else ``nan``.
+
+    Shared by both parsers below (EXV-3 V2, `docs/audit/fix-EX-E-verify.md`):
+    a vendor field of ``"inf"``/``"Infinity"`` parses cleanly through
+    ``float()`` into a non-finite number rather than raising, and a volume of
+    infinity is not a plausible reading any more than a missing one is --
+    "unknown is not zero" (CLAUDE.md #2) applies just as much to a value that
+    is present but impossible. ``nan`` is the sentinel both parsers already
+    use for "the vendor did not say", so a non-finite reading is folded into
+    the same sentinel rather than surviving as ``inf`` to poison downstream
+    arithmetic silently. ``nan`` itself is not finite, so this is also the
+    identity on the existing "missing" case. `test_an_infinite_volume_was_
+    kept_as_a_number` guards this.
+    """
+    return value if math.isfinite(value) else math.nan
+
+
 def parse_chart(payload: dict, symbol: str, interval: str) -> BarSeries:
     """Parse Yahoo's chart response, dropping incomplete bars.
 
     A null close means the bar has no trades yet. Carrying the previous value
     forward would invent a price, so the row is dropped instead.
+
+    **Never raises, even on an implausible stamp (EXV-3 V1).** An epoch far
+    outside the platform's representable range -- a corrupted or malformed
+    vendor row -- makes ``datetime.fromtimestamp`` raise ``OverflowError`` or
+    ``OSError`` rather than ``ValueError``; measured directly
+    (``10**20`` overflows, a very large-but-finite epoch raises ``OSError``).
+    Neither was in this loop's except clause, so one bad stamp used to escape
+    this "drop the row" parser as an unhandled exception instead of costing
+    only that row. `test_an_overflowing_epoch_escaped_the_chart_parser`
+    guards this.
     """
     result = (payload.get("chart", {}).get("result") or [None])[0]
     if not result:
@@ -336,9 +382,9 @@ def parse_chart(payload: dict, symbol: str, interval: str) -> BarSeries:
                 high=float(highs[i] if highs[i] is not None else c),
                 low=float(lows[i] if lows[i] is not None else c),
                 close=float(c),
-                volume=float(volumes[i] or 0.0),
+                volume=_finite_or_nan(float(volumes[i] or 0.0)),
             ))
-        except (IndexError, TypeError, ValueError):
+        except (IndexError, TypeError, ValueError, OverflowError, OSError):
             continue
     return BarSeries(symbol, interval, bars)
 
@@ -608,6 +654,12 @@ def parse_sa_candles(payload: dict, symbol: str, interval: str) -> BarSeries:
     poisons any arithmetic downstream instead of quietly reading as "no shares
     traded". Every one of the 390 rows measured carried a volume, so this is a
     guard rather than a routine path.
+
+    **A non-finite volume also reads ``nan`` (EXV-3 V2).** A vendor value of
+    ``"inf"``/``"Infinity"`` parses through ``float()`` without error, so it
+    used to survive as an infinite volume rather than the "unknown" sentinel a
+    missing one gets. `_finite_or_nan` folds both into the same reading.
+    `test_an_infinite_volume_was_kept_as_a_number` guards this.
     """
     # Any shape but a list of rows is no data, never a raise: ``fetch`` is
     # documented "Never raises" and ``{"status": 200, "data": 5}`` used to
@@ -631,7 +683,8 @@ def parse_sa_candles(payload: dict, symbol: str, interval: str) -> BarSeries:
                 high=float(row["h"]) if row.get("h") is not None else c,
                 low=float(row["l"]) if row.get("l") is not None else c,
                 close=c,
-                volume=float(volume) if volume is not None else math.nan,
+                volume=(_finite_or_nan(float(volume))
+                        if volume is not None else math.nan),
             ))
         except (OSError, OverflowError, TypeError, ValueError):
             continue
