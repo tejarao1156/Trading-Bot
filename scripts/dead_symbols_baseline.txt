@@ -103,6 +103,7 @@ tbot.learning.promotion:PromotionBook  # RM-B (DESIGN-real-money-switch.md secti
 tbot.learning.promotion:evaluate  # RM-B, as above -- called from app.py's boot/first-cycle-of-the-day path by RM-H (design section 3.5)
 tbot.learning.promotion:fingerprint_of  # RM-B, as above -- called by RM-H to build running_fingerprint_of/frozen_fingerprint_of for PromotionBook.from_verdicts (design section 3.4)
 tbot.learning.promotion:path_of  # RM-B, as above -- called by RM-C at each gate call site (the drive, the desk, the news loop) and by the promoted_only backstop (design section 3.6)
+tbot.learning.promotion:prior_vetoes  # pending RM-H (L7, DESIGN-learning-speedup-2026-09-27.md section 4.3): RM-H calls it beside PromotionBook.from_verdicts and applies the result with PromotionBook.with_prior_veto; veto-only, so it is unwired until the real desk's book is built
 tbot.learning.reading_prior:PriorVerdict  # pending L4: wired into compute/signal_desk.py's `prior=` kwarg and app.py's look-date evaluation -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6/section 7 (build group L4)
 tbot.learning.reading_prior:evaluate  # pending L4: called once per LIVE_SIGNALS tag per cycle from app.py's per-cycle stage -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 4.6 (build group L4)
 tbot.learning.reading_prior:is_armed  # pending L4: reads the config switch L4 declares in config.DEFAULTS -- see docs/audit/DESIGN-learning-speedup-2026-09-27.md section 5 (build group L4)
