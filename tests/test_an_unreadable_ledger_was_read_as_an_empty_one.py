@@ -36,7 +36,7 @@ class _Engine:
     def __init__(self):
         self.seeded: list[tuple] = []
 
-    def seed_spend(self, day, spent):
+    def seed_spend(self, day, spent, entries=None):
         self.seeded.append((day, spent))
 
 

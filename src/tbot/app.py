@@ -2808,7 +2808,8 @@ def _prompt_secrets(environ: Mapping[str, str], api_key: str) -> tuple[str, ...]
     return tuple(out)
 
 
-def _build_agents(config: dict) -> tuple[AgentPanel | None, list]:
+def _build_agents(config: dict, env: Mapping[str, str] | None = None
+                  ) -> tuple[AgentPanel | None, list]:
     """Assemble the model layer, or return nothing and say why.
 
     This function is the whole point of the change it arrived with. Every piece
@@ -2821,11 +2822,18 @@ def _build_agents(config: dict) -> tuple[AgentPanel | None, list]:
     Returns ``(panel, closers)``. ``None`` when the layer is switched off or has
     no key, which is a supported configuration rather than an error: the
     deterministic path is the floor and it does not need a model.
+
+    ``env`` is the environment ``build`` was given (``None``: the process's own,
+    which is what the service passes). The key and the prompt scrub list are
+    read from it and from nowhere else: a scratch build handed a blank env used
+    to find the operator's OpenRouter key in ``os.environ`` (filled from
+    ``.env`` by ``load_dotenv``) and fetched the live model list (AC-1, C2-F3).
     """
     if not config.get("llm_enabled", True):
         log.info("agent layer disabled by config; the deterministic path decides")
         return None, []
-    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    env = os.environ if env is None else env
+    api_key = str(env.get("OPENROUTER_API_KEY", "") or "").strip()
     if not api_key:
         log.info("no OPENROUTER_API_KEY; the agent layer stays off and the "
                  "deterministic path decides")
@@ -2860,7 +2868,7 @@ def _build_agents(config: dict) -> tuple[AgentPanel | None, list]:
         # value as well as by pattern. An Alpaca secret, a Supabase service key
         # and a Webull app key have no recognisable shape, so the patterns
         # alone would miss them. See `_prompt_secrets`.
-        secrets=_prompt_secrets(os.environ, api_key),
+        secrets=_prompt_secrets(env, api_key),
     )
     panel = AgentPanel(
         router=router,
@@ -3767,6 +3775,24 @@ def _refusal_code(err: str) -> str:
         # The desk wants out, or wants a position protected, and cannot. 838
         # of these were under NO_CANDIDATE on the live ledger, 2026-09-22.
         return "EXIT_BLOCKED"
+    if err.startswith("BOOK SHORT") or (
+            err.startswith("the standing sell for ") and " is not repriced" in err
+    ) or err.startswith("the venue publishes no resting stop for the standing "
+                        "sell"):
+        # The same family, missed by the prefix list above (AC-1, critic#6).
+        # A short this bot only sells to close: nothing is evaluated or sent
+        # and a person must reconcile it. A protective stop left where it rests
+        # because the lot is held at another venue, or because the venue
+        # publishes no stop to compare a walk against. Anchored on the
+        # engine's own openings, so a sentence that merely mentions them stays
+        # where it was.
+        return "EXIT_BLOCKED"
+    if err.startswith("HELD ON A STALE BOOK"):
+        # Its own code, and deliberately not EXIT_BLOCKED: WO-G's finding is
+        # visibility only -- the exit is still evaluated and sent, priced off a
+        # quote older than 300 s. Filing it beside exits that CANNOT go out
+        # would turn "the book is old" into "the desk is stuck".
+        return "STALE_BOOK"
     if err.startswith("signal desk crashed"):
         # A whole proposer stage raised. "signal desk crashed: KeyError" has
         # one colon, so `record_rejection`'s exception relabel cannot catch it.
@@ -3810,7 +3836,11 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
                     "fall back to open exposure", type(exc).__name__)
         return
     spent = 0.0
-    for _order_id, _leg, fill in rows:
+    # Entry ORDERS, not fills and not contracts: `Engine._charge_entry` counts
+    # one trade per order however many pieces it filled in, and the book counts
+    # per contract, which is what made a restart forget a repeat entry.
+    entry_orders: set[str] = set()
+    for order_id, _leg, fill in rows:
         at = fill.filled_at
         if fill.quantity <= 0 or at is None:
             continue
@@ -3823,11 +3853,13 @@ def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
             return
         if market_date(at) == day:
             spent += fill.price * 100.0 * fill.quantity
-    engine.seed_spend(day, spent)
+            entry_orders.add(str(order_id))
+    engine.seed_spend(day, spent, entries=len(entry_orders))
     if spent > 0:
         log.info("recovered $%.2f of premium already committed on %s from the "
-                 "ledger; R16 continues from there rather than from zero",
-                 spent, day)
+                 "ledger, across %d entry order(s); R16 and the trade limit "
+                 "continue from there rather than from zero",
+                 spent, day, len(entry_orders))
 
 
 def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
@@ -4803,7 +4835,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
 
     # Postgres mirror. Absent credentials this disables itself quietly, which is
     # a supported configuration rather than an error.
+    #
+    # The DSN comes from the SAME merged environment every other reader here
+    # sees. `PostgresMirror(dsn=None)` falls back to `os.environ`, so a scratch
+    # build handed a blank `env` reached the production database that
+    # `load_dotenv()` had just filled in, and ran the settings seed there
+    # (AC-1, C2-F3). An empty string is "no database", and the mirror stays off.
     mirror = PostgresMirror(
+        dsn=str(_merged_env.get("SUPABASE_DB_URL", "") or "").strip(),
         queue_path=Path(config["data_dir"]) / "mirror_queue.db")
     settings = ConfigTable(
         mirror=mirror, cache_path=Path(config["data_dir"]) / "config_cache.json")
@@ -5729,7 +5768,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # The agent layer. Reached from the proposer through ``state.agents``; there
     # is no dashboard route that touches it, because an interface that could act
     # on the bot is a second path into the risk engine.
-    agents, agent_closers = _build_agents(config)
+    agents, agent_closers = _build_agents(config, _merged_env)
     dashboard.agents = agents
     # The ledger, for the profit-and-loss and per-trade panels. Read
     # only: the dashboard has no route that writes, and that is enforced
@@ -5910,7 +5949,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         consecutive_loss_halt=streak_halt,
         exit_rules=exit_rules,
         broker=broker or _live_broker(
-            os.environ, armed=_WEBULL_ARMED_AT_START,
+            _merged_env, armed=_WEBULL_ARMED_AT_START,
             protective=protective_orders_armed(config)) or _desk_broker(
             portfolio,
             allowed=_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START,
