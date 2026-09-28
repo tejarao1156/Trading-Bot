@@ -15,8 +15,10 @@ network, no credentialed SDK, nothing that can place an order.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
+import json
 from pathlib import Path
 
 import pytest
@@ -159,22 +161,45 @@ def _max_in_any_window(times: list[float], window_s: float = 60.0) -> int:
     return best
 
 
-# ============================================================ the constants
-def test_the_snapshot_cap_stayed_at_the_sandbox_figure_in_production():
+# ============================================================ the defaults
+def test_the_snapshot_cap_stayed_at_the_sandbox_figure_in_production(tmp_path: Path):
     """The live log of 2026-09-28: every in-session cycle said 'option-snapshot
     endpoint's rolling 60s rate limit spent; 2-3 of 6 batches left unasked',
     because the cap was sized for the 30/60 s SANDBOX while production
-    allows 60/60 s. 48 = 80% of 60: the margin the sandbox figure (24/30)
-    already kept, and never the ceiling itself."""
-    assert SNAPSHOT_REQUESTS_PER_60S == 48
-    assert SNAPSHOT_REQUESTS_PER_60S <= 0.8 * PRODUCTION_LIMIT
+    allows 60/60 s. A builder made the way the app makes it -- no cap
+    argument -- must send 48 in a window (80% of 60: the margin the sandbox
+    figure, 24 of 30, already kept), not 24 and not the ceiling itself. The
+    number is written out here, not read from the constant, so a constant
+    moved back to 24 or up to 60 fails this test."""
+    rows, answers = _wide_hot_book()
+    timeline = Timeline()
+    reader = TimedReader(timeline, listing_pages=[rows], answers=answers,
+                         stock=_stock())
+    builder = WebullChainBuilder(
+        reader, tmp_path, budget_s=600.0, clock=timeline,
+        wall_clock=timeline.wall)
+
+    builder.fetch(timeline.wall())
+
+    assert len(reader.snapshot_at) == 48
 
 
-def test_the_listing_cap_stayed_at_the_sandbox_figure_in_production():
+def test_the_listing_cap_stayed_at_the_sandbox_figure_in_production(tmp_path: Path):
     """The contract-list endpoint has the same confirmed 60/60 s and its own
-    counter; the design keeps both caps at the same 80% margin."""
-    assert LISTING_REQUESTS_PER_60S == 48
-    assert LISTING_REQUESTS_PER_60S <= 0.8 * PRODUCTION_LIMIT
+    counter. A default-built builder paging a listing that never ends must
+    stop at 48 requests in one window, written out here rather than read from
+    the constant."""
+    pages = [[_raw(f"TSLA261020C00{100 + i:03d}000")] for i in range(200)]
+    timeline = Timeline()
+    reader = TimedReader(timeline, listing_pages=pages, stock=_stock())
+    builder = WebullChainBuilder(
+        reader, tmp_path, budget_s=600.0, clock=timeline,
+        wall_clock=timeline.wall)
+
+    with pytest.raises(SourceNotDue):
+        builder.fetch(timeline.wall())
+
+    assert len(reader.list_at) == 48
 
 
 # ============================================================ E1
@@ -197,13 +222,27 @@ def test_the_chain_budget_left_no_time_for_news():
     assert router_deadline_s > BUDGET_S
 
 
-def test_the_wall_clock_still_cut_the_sweep_at_the_sandbox_six_seconds():
-    """The other direction: the raised cap is worth nothing if the wall clock
-    still cuts the sweep at 6 s. At the venue's worst measured latency
-    (0.231 s per request) 6 s fits 25 requests; the 48 the cap now allows
-    need about 11 s, and the design settles on 9 s as the most the ingest
-    arithmetic (E1) can afford."""
-    assert BUDGET_S == 9.0
+def test_the_wall_clock_still_cut_the_sweep_at_the_sandbox_six_seconds(tmp_path: Path):
+    """The raised cap is worth nothing if the wall clock still cuts the sweep
+    at 6 s. Run a default-built builder (no ``budget_s`` argument, the way the
+    app makes it) against a venue that takes half a second a request, with the
+    request cap out of the way: the sweep must run to the 9 s budget -- 18
+    requests -- and no further. Under the old 6 s it stops at 12; with no
+    budget it runs to the hot band's whole width. The bounds are written out,
+    not read from ``BUDGET_S``, so the constant cannot move them."""
+    rows, answers = _wide_hot_book()
+    timeline = Timeline()
+    reader = TimedReader(timeline, listing_pages=[rows], answers=answers,
+                         stock=_stock(), tick_s=0.5)
+    builder = WebullChainBuilder(
+        reader, tmp_path, clock=timeline, wall_clock=timeline.wall,
+        snapshot_requests_per_60s=10_000)
+
+    builder.fetch(timeline.wall())
+
+    assert 18 <= len(reader.snapshot_at) <= 19, (
+        f"{len(reader.snapshot_at)} requests at 0.5 s each: the wall-clock "
+        "budget is not 9 s")
 
 
 # ============================================================ the cap
@@ -373,3 +412,205 @@ def test_a_fetch_that_failed_unexpectedly_repeated_the_previous_refusal(tmp_path
         f"last_refusal still read {stale!r} after a cycle that raised")
     assert builder.last_refusal is not None
     assert "unexpectedly" in builder.last_refusal
+
+
+# ============================================================ the warm refresh
+def test_a_warm_refresh_page_late_in_a_slow_cycle_was_counted_at_the_cycle_start(
+    tmp_path: Path,
+):
+    """The third dispatch-instant site. An intraday warm refresh of the
+    listing pages after the cycle has already spent 8 s; the limiter must
+    hold those two requests until 60 s after they LEFT (cycle start + 8 s),
+    not 60 s after the cycle's ``now``. Read off the limiter: 65 s past the
+    cycle start the window still holds them, where counted at the cycle
+    start it would already have forgotten them."""
+    pages = [[_raw(f"TSLA261020C00{100 + i:03d}000")] for i in range(5)]
+    timeline = Timeline()
+    reader = TimedReader(timeline, listing_pages=[pages[0]], stock=_stock())
+    builder = WebullChainBuilder(
+        reader, tmp_path, clock=timeline, wall_clock=timeline.wall,
+        listing_max_age_s=1.0, rate_ledger_dir=tmp_path / "rate")
+    builder._ensure_listing(NOW, lambda: 10.0)
+    assert len(reader.list_at) == 1
+
+    reader.listing_pages = pages
+    reader.list_at.clear()
+    cycle_now = NOW + dt.timedelta(seconds=10)
+    builder._cycle_started = timeline.t       # what `fetch` does on entry
+    timeline.t += 8.0                         # the cycle spent 8 s already
+    builder._ensure_listing(cycle_now, lambda: 10.0)
+    assert len(reader.list_at) == 2, "the scenario did not page twice"
+
+    # The cold page (recorded at NOW) has aged out by then; the two warm
+    # pages left at cycle_now + 8 s and are 57 s old.
+    later = cycle_now + dt.timedelta(seconds=65)
+    assert builder._listing_limiter.remaining(later) == (
+        LISTING_REQUESTS_PER_60S - 2), (
+        "the warm refresh's pages were counted at the cycle start, not when "
+        "they went out")
+
+
+# ============================================================ a second process
+def _two_processes_on_one_key(tmp_path: Path, rows, answers, timeline):
+    """A running bot and a candidate booted beside it: own data dirs, own
+    readers, one vendor key -- so one shared request ledger directory."""
+    rate = tmp_path / "rate"
+    readers, builders = [], []
+    for name in ("live", "candidate"):
+        reader = TimedReader(timeline, listing_pages=[rows], answers=answers,
+                             stock=_stock())
+        readers.append(reader)
+        builders.append(WebullChainBuilder(
+            reader, tmp_path / name, budget_s=600.0, clock=timeline,
+            wall_clock=timeline.wall, rate_ledger_dir=rate))
+    return readers, builders
+
+
+def test_a_second_process_on_the_same_key_started_with_an_empty_window(tmp_path: Path):
+    """Webull counts per app_key, not per process. The limiter lived in one
+    process's memory, so a blue-green candidate (or a launchd restart) booted
+    10 s after the bot's warm burst saw an empty window and sent its own cold
+    cycle on top: two processes at a cap of 48 put up to 96 requests inside
+    the vendor's 60, the 429 opened the reader's breaker for 900 s, and there
+    was no option book for a quarter hour. The candidate must find the bot's
+    48 already spent and ask nothing until they age out."""
+    rows, answers = _wide_hot_book()
+    timeline = Timeline()
+    (live_reader, cand_reader), (live, cand) = _two_processes_on_one_key(
+        tmp_path, rows, answers, timeline)
+
+    live.fetch(timeline.wall())
+    assert len(live_reader.snapshot_at) == SNAPSHOT_REQUESTS_PER_60S
+
+    timeline.t = 10.0
+    with contextlib.suppress(SourceNotDue):
+        cand.fetch(timeline.wall())
+
+    both = live_reader.snapshot_at + cand_reader.snapshot_at
+    assert _max_in_any_window(both) <= SNAPSHOT_REQUESTS_PER_60S, (
+        f"{_max_in_any_window(both)} snapshot requests from two processes "
+        f"inside one 60 s window (Webull's limit {PRODUCTION_LIMIT})")
+
+
+def test_the_shared_ledger_never_let_the_second_process_ask_again(tmp_path: Path):
+    """The contrast that keeps the fix honest: a ledger that simply never
+    forgot would pass the test above. Once the bot's burst is over 60 s old
+    the candidate's window has room and it asks."""
+    rows, answers = _wide_hot_book()
+    timeline = Timeline()
+    (live_reader, cand_reader), (live, cand) = _two_processes_on_one_key(
+        tmp_path, rows, answers, timeline)
+
+    live.fetch(timeline.wall())
+    timeline.t = 10.0
+    with contextlib.suppress(SourceNotDue):
+        cand.fetch(timeline.wall())
+    assert cand_reader.snapshot_at == []
+
+    timeline.t = 70.0
+    with contextlib.suppress(SourceNotDue):
+        cand.fetch(timeline.wall())
+    assert cand_reader.snapshot_at, "the window never reopened for the candidate"
+    both = live_reader.snapshot_at + cand_reader.snapshot_at
+    assert _max_in_any_window(both) <= SNAPSHOT_REQUESTS_PER_60S
+
+
+def test_a_restart_on_the_same_data_dir_started_with_an_empty_window(tmp_path: Path):
+    """The crash-and-relaunch shape of the same defect: same data dir, a new
+    builder object, the previous process's requests still inside the vendor's
+    minute."""
+    rows, answers = _wide_hot_book()
+    timeline = Timeline()
+    reader1 = TimedReader(timeline, listing_pages=[rows], answers=answers,
+                          stock=_stock())
+    reader2 = TimedReader(timeline, listing_pages=[rows], answers=answers,
+                          stock=_stock())
+    rate = tmp_path / "rate"
+
+    def make(reader):
+        return WebullChainBuilder(
+            reader, tmp_path / "data", budget_s=600.0, clock=timeline,
+            wall_clock=timeline.wall, rate_ledger_dir=rate)
+
+    make(reader1).fetch(timeline.wall())
+    timeline.t = 5.0
+    with contextlib.suppress(SourceNotDue):
+        make(reader2).fetch(timeline.wall())
+
+    assert _max_in_any_window(reader1.snapshot_at + reader2.snapshot_at) <= (
+        SNAPSHOT_REQUESTS_PER_60S)
+
+
+def test_an_unusable_ledger_stopped_the_cycle_or_lifted_the_cap(tmp_path: Path):
+    """Degraded mode. A ledger that cannot be written (its directory is a
+    file) or read (its content is not a list of timestamps) must neither
+    raise -- a cycle never raises, and the builder is constructed on the boot
+    path -- nor lift the per-process cap: it falls back to counting this
+    process's own requests."""
+    rows, answers = _wide_hot_book()
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file where the directory should be")
+    corrupt = tmp_path / "corrupt"
+    corrupt.mkdir()
+    (corrupt / "option_snapshot.json").write_text("{not json")
+    for rate in (blocked, corrupt):
+        timeline = Timeline()
+        reader = TimedReader(timeline, listing_pages=[rows], answers=answers,
+                             stock=_stock())
+        builder = WebullChainBuilder(
+            reader, tmp_path / f"data-{rate.name}", budget_s=600.0,
+            clock=timeline, wall_clock=timeline.wall, rate_ledger_dir=rate)
+
+        builder.fetch(timeline.wall())
+
+        assert len(reader.snapshot_at) == SNAPSHOT_REQUESTS_PER_60S, rate.name
+
+
+def test_a_ledger_entry_from_the_future_held_the_window_shut(tmp_path: Path):
+    """An entry stamped an hour ahead (a wall clock stepped back after it was
+    written, or a test's fake clock) is not evidence of a request within the
+    last minute, and would count against the window for that whole hour. It is
+    ignored."""
+    rows, answers = _wide_hot_book()
+    timeline = Timeline()
+    rate = tmp_path / "rate"
+    rate.mkdir()
+    ahead = (NOW + dt.timedelta(hours=1)).timestamp()
+    (rate / "option_snapshot.json").write_text(json.dumps([ahead] * 48))
+    reader = TimedReader(timeline, listing_pages=[rows], answers=answers,
+                         stock=_stock())
+    builder = WebullChainBuilder(
+        reader, tmp_path / "data", budget_s=600.0, clock=timeline,
+        wall_clock=timeline.wall, rate_ledger_dir=rate)
+
+    builder.fetch(timeline.wall())
+
+    assert len(reader.snapshot_at) == SNAPSHOT_REQUESTS_PER_60S
+
+
+def test_the_default_ledger_lived_under_the_bots_own_data_dir(tmp_path: Path, monkeypatch):
+    """A candidate boots with its own data dir, so a ledger under the data dir
+    is a ledger the live bot never sees. Built the way the app builds it (no
+    ``rate_ledger_dir``), two builders with different data dirs must still
+    share a window; the directory comes from the environment, which the suite
+    points at a scratch directory so no test touches the live bot's."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("TBOT_CHAIN_RATE_DIR", str(shared))
+    rows, answers = _wide_hot_book()
+    timeline = Timeline()
+    readers = []
+    for name in ("live", "candidate"):
+        readers.append(TimedReader(timeline, listing_pages=[rows],
+                                   answers=answers, stock=_stock()))
+        b = WebullChainBuilder(
+            readers[-1], tmp_path / name, budget_s=600.0, clock=timeline,
+            wall_clock=timeline.wall)
+        timeline.t += 10.0
+        with contextlib.suppress(SourceNotDue):
+            b.fetch(timeline.wall())
+
+    assert (shared / "option_snapshot.json").exists()
+    assert not (tmp_path / "live" / "option_snapshot.json").exists()
+    assert _max_in_any_window(
+        readers[0].snapshot_at + readers[1].snapshot_at
+    ) <= SNAPSHOT_REQUESTS_PER_60S
