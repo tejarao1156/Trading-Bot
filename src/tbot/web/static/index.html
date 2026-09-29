@@ -233,6 +233,18 @@
   .pair .blegend span{white-space:normal}
   .pairscroll{overflow:auto;padding-right:0;
     max-height:max(260px,calc(100vh - var(--pair-top,560px) - 24px))}
+  /* Money confidence (MC-1). Grey while the sample is below its floor, red
+     under 50%, amber 50-70%, green at or above the bar with the days behind it. */
+  .mc-muted{color:var(--dim);border-color:var(--dim)}
+  .mc-bad{color:var(--bad);border-color:var(--bad)}
+  .mc-warn{color:var(--warn);border-color:var(--warn)}
+  .mc-good{color:var(--good);border-color:var(--good)}
+  .mcwrap{padding:12px 18px 0}
+  .mcbanner{border:1px solid var(--dim);padding:8px 10px;font-size:11px;line-height:1.7}
+  .mcbanner .mcrow{display:flex;flex-wrap:wrap;gap:6px 14px;margin:2px 0}
+  .mcbanner .mcitem{white-space:normal}
+  .mcchip{display:inline-block;border:1px solid;border-radius:9px;padding:0 6px;
+    font-size:9.5px;margin-left:4px;white-space:nowrap}
   .cap{font-size:10.5px;color:var(--dim);margin:0 0 8px;line-height:1.5}
   .cap.warn{color:var(--warn)}
   .cap.dead{color:var(--bad);font-weight:700}
@@ -295,6 +307,12 @@
   <span class="chip" id="c-pnl-all">all time —</span>
   <span class="chip" id="c-updated">—</span>
 </header>
+
+<!-- Money confidence (MC-1): the first thing on the page, above every panel. A
+     reading of the ledger, never a control -- eligibility is text for the
+     operator, and the real-money switch is not on this page. Placed before the
+     main element so the float stays the first panel inside it. -->
+<div class="mcwrap"><div class="mcbanner mc-muted" id="mcbanner">Money confidence: no reading yet</div></div>
 
 <main>
   <!-- The float, the reserve and the halt. First on the page, above the news,
@@ -732,6 +750,94 @@ function setPairTop(){
     }
     root.style.setProperty("--pair-top",Math.round(top)+"px");
   }catch(e){ /* layout is a convenience; never a reason to fail a refresh */ }
+}
+// ---- Money confidence (MC-1). A reading of /api/money_confidence, never a control.
+let moneyConf=null;
+const MC_UNATTRIBUTED="unattributed";
+// Mirrors the server: the trip's strategy, else the thing that carried it, else
+// "unattributed". "unknown" is the ledger's word for "not recorded".
+function mcStrategyOf(why){
+  const b=why||{};
+  for(const k of ["strategy","carried_by"]){
+    const v=b[k];
+    if(typeof v==="string"&&v.trim()&&!["unknown","none","—"].includes(v.trim().toLowerCase()))
+      return v.trim();
+  }
+  return MC_UNATTRIBUTED;
+}
+// Stale after three cycles, at whatever cadence the bot runs.
+function mcIsStale(d,nowMs,cycleS){
+  if(!d||!d.as_of) return true;
+  const t=Date.parse(d.as_of); if(isNaN(t)) return true;
+  const cyc=cycleS>0?cycleS:60;
+  return (nowMs-t)/1000>3*cyc;
+}
+function mcLook(e,bar){
+  if(!e) return {cls:"mc-muted",pct:"—",note:"no reading"};
+  const n=Number(e.n_days)||0, floor=Number(e.floor_days)||30;
+  const pct=e.p==null?"—":Math.round(e.p*100)+"%";
+  if(e.status==="insufficient")
+    return {cls:"mc-muted",pct,note:`not enough days yet (${n} of ${floor})`};
+  if(e.status==="eligible_for_review")
+    return {cls:"mc-good",pct,note:`${n} of ${floor} days · eligible for your review`};
+  const b=Math.round((bar==null?0.7:bar)*100);
+  return {cls:(e.p!=null&&e.p<0.5)?"mc-bad":"mc-warn",pct,
+          note:`${n} of ${floor} days · bar ${b}% · not eligible`};
+}
+function mcChipHtml(e,label,bar,stale,who){
+  const l=mcLook(e,bar);
+  const said=label+" confidence now (not at entry)"+(who?": "+who:"")+" · "+l.note
+    +(stale?" · not current":"");
+  return ` <span class="mcchip ${stale?"mc-muted":l.cls}" title="${esc(said)}">conf ${l.pct}${stale?" ?":""}</span>`;
+}
+function mcChip(strategy){
+  const d=moneyConf;
+  if(!d||d.available===false)
+    return ' <span class="mcchip mc-muted" title="money confidence did not answer">conf —</span>';
+  const e=(d.strategies||{})[strategy];
+  if(!e) return ' <span class="mcchip mc-muted" title="'+esc(strategy)
+    +' has no counted real-venue days">conf n/a</span>';
+  return mcChipHtml(e,"strategy's",d.bar,mcIsStale(d,Date.now(),pageCycleS),strategy);
+}
+// /api/positions does not carry a strategy, so an open position shows the
+// overall reading, and its title says so.
+function mcAllChip(){
+  const d=moneyConf;
+  if(!d||d.available===false)
+    return ' <span class="mcchip mc-muted" title="money confidence did not answer">conf —</span>';
+  return mcChipHtml(d.all,"all strategies'",d.bar,mcIsStale(d,Date.now(),pageCycleS),
+    "this position's own strategy is not on /api/positions");
+}
+function renderMoneyConfidence(d,nowMs,cycleS){
+  const el=$("mcbanner"); if(!el) return;
+  const head='<b>Money confidence</b> <span class="muted">— the chance each strategy\'s true average profit per trading day is above zero, after fees, from closed real-venue trades, one Eastern day = one observation. A reading, not a promise; nothing here is armed.</span>';
+  if(!d){
+    el.className="mcbanner mc-warn";
+    el.innerHTML=head+'<div>/api/money_confidence did not answer — nothing here is current</div>'; return;
+  }
+  if(d.available===false){
+    el.className="mcbanner mc-warn";
+    el.innerHTML=head+`<div>${esc(d.note||"unavailable")} — not "no days yet"</div>`; return;
+  }
+  const stale=mcIsStale(d,nowMs,cycleS);
+  const item=(name,e)=>{
+    const l=mcLook(e,d.bar);
+    return `<span class="mcitem ${stale?"mc-muted":l.cls}" style="border:0"><b>${esc(name)}</b> `
+      +`${l.pct} · ${esc(l.note)}</span>`;
+  };
+  const strat=Object.entries(d.strategies||{});
+  const rows=[item("all strategies",d.all)]
+    .concat(strat.map(([k,e])=>item(k,e)));
+  const bar=Math.round((d.bar==null?0.7:d.bar)*100);
+  el.className="mcbanner "+(stale?"mc-warn":mcLook(d.all,d.bar).cls);
+  el.innerHTML=head
+    +`<div class="mcrow">${rows.join("")}</div>`
+    +`<div class="muted" style="font-size:10px">Bar ${bar}% and at least ${Number(d.floor_days)||30} trading days `
+    +`before a strategy is "eligible for your review"; that is text, and the real-money switch stays yours. `
+    +(d.skipped>0?`${d.skipped} unreadable trip${d.skipped===1?"":"s"} skipped. `:"")
+    +(d.as_of?`As of ${esc(etTime(d.as_of))}.`:"No time served.")
+    +(stale?' <span style="color:var(--warn)">Not current: older than three checks.</span>':"")
+    +`</div>`;
 }
 function draw(id, fn, kind){
   try{ fn(); }
@@ -1971,7 +2077,7 @@ function renderTrades(d, pl){
     // the two would be false about the other half of the trade.
     const cname = esc(occLabel(t.occ_symbol));
     return `<tr class="trade${art?" muted":""}" data-i="${i}">`
-      +`<td><span class="caret">+</span>${cname}${art?' <span class="muted">held apart</span>':""}</td>`
+      +`<td><span class="caret">+</span>${cname}${mcChip(mcStrategyOf(b))}${art?' <span class="muted">held apart</span>':""}</td>`
       +`<td class="muted">${esc(etStamp(t.closed_at))}</td>`
       +`<td>${Number(t.quantity)||1}</td>`
       +`<td>${money(t.entry_price)}</td>`
@@ -3037,7 +3143,7 @@ function renderPositions(pos, acct, mk, fr, st){
     // written before the venue column existed: it reads "unknown", never
     // "simulator", because a label nobody recorded is not evidence that the
     // paper venue filled it.
-    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}<br>${expiryCell(p.symbol, p.dte)}</td>`
+    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}${mcAllChip()}<br>${expiryCell(p.symbol, p.dte)}</td>`
       +`<td>${p.quantity}</td>`
       +`<td title="cost basis ${money(p.cost_basis)} for ${p.quantity} contract${p.quantity===1?"":"s"}">${money(p.bought_at)}</td>`
       +`<td title="${esc(markTitle)}">${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}</td>`
@@ -3766,7 +3872,7 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 32 GETs per refresh.
+  // times. 33 GETs per refresh (the last is /api/money_confidence).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -3779,13 +3885,15 @@ async function refresh(){
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
     get("/api/opening_drive"),get("/api/drawdown"),
     get("/api/protection"),get("/api/forecast"),get("/api/news_to_trade"),
-    get("/api/shadow")]);
+    get("/api/shadow"),get("/api/money_confidence")]);
   if(n2t&&n2t.cycle_seconds>0) pageCycleS=Number(n2t.cycle_seconds);
   const marketOpen = st ? st.market_open : null;
+  moneyConf=mc;
+  draw("mcbanner",()=>renderMoneyConfidence(mc,Date.now(),pageCycleS));
 
   // Every renderer is drawn through `draw`: a panel that throws says so where
   // it failed and lets the rest of the page, and the header, be drawn.

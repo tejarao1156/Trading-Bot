@@ -236,7 +236,7 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
     assert not unread, f"served and read by nothing that draws it: {unread}"
 
 
-def test_the_page_makes_thirty_two_reads_per_refresh(tmp_path):
+def test_the_page_makes_thirty_three_reads_per_refresh(tmp_path):
     routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []}}
     fetches = run_page(f"""
 __responses={js(routes)};
@@ -245,7 +245,9 @@ await refresh();
 const made={{}};
 for(const k of Object.keys(__fetches)) made[k]=__fetches[k]-(before[k]||0);
 __out=made;""", tmp_path=tmp_path)
-    assert sum(fetches.values()) == 32, sorted(fetches.items())
+    # 32 + /api/money_confidence (MC-1).
+    assert sum(fetches.values()) == 33, sorted(fetches.items())
+    assert fetches["/api/money_confidence"] == 1
     assert "/api/closed" not in fetches and "/api/rejections" not in fetches
     assert fetches["/api/shadow"] == 1 and fetches["/api/potential"] == 1
     assert fetches["/api/freshness"] == 1 and fetches["/api/trades"] == 1

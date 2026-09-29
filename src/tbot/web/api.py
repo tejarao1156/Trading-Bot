@@ -63,6 +63,7 @@ from tbot.data.news import (
     score_cluster,
 )
 from tbot.engine import CycleResult
+from tbot.learning.money_confidence import money_confidence
 from tbot.market_calendar import ET, age_at_least_s, session_for
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
@@ -5507,6 +5508,32 @@ def create_app(state: DashboardState) -> FastAPI:
         rows = [t.as_row() for t in ordered][:limit]
         return {"available": True, "trades": rows,
                 "count": len(trips), "unmatched_sells": orphans}
+
+    @app.get("/api/money_confidence")
+    def money_confidence_endpoint() -> dict[str, Any]:
+        """How sure the ledger lets us be that each strategy makes money.
+
+        MC-1 (docs/audit/DESIGN-money-confidence-2026-09-29.md). The round trips
+        are read exactly as ``/api/trades`` reads them, and the counted
+        real-venue filter, the one-observation-per-Eastern-day rule and the
+        statistic all live in :mod:`tbot.learning.money_confidence`, so this
+        handler adds nothing but the read and the time it was made. Display
+        only: nothing that trades reads this, and the page has no control.
+
+        An unreadable ledger is ``available: false``, never an empty result
+        that would read as "no days yet".
+        """
+        if state.conn is None:
+            return {"available": False, "note": "no ledger"}
+        read = read_round_trips(state.conn)
+        if read is None:
+            return {"available": False,
+                    "note": "the trade ledger could not be read"}
+        trips, _orphans = read
+        out = money_confidence(trips)
+        out["available"] = True
+        out["as_of"] = dt.datetime.now(dt.UTC).astimezone(ET).isoformat()
+        return out
 
     @app.get("/api/webull")
     def webull(limit: Limit = 100) -> dict[str, Any]:
