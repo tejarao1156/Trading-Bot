@@ -257,6 +257,13 @@ def test_a_frozen_age_was_served_from_the_cache(ledger, monkeypatch):
     monkeypatch.setattr(api, "_read_shadow_facts",
                         lambda ro: reads.append(1) or real(ro))
     st, client = _client(ledger, publish=True)
+    # `_client` warms the route on the REAL clock, so the warm-up read is cached
+    # under today's Eastern date and counted. The test passed only on the day it
+    # was written (the real date equalled the frozen one) and failed on the next:
+    # the frozen 28 Sep is a cache miss against a warm-up cached under 29 Sep.
+    # The warm-up is not what is under test, so forget it.
+    reads.clear()
+    st._ledger_cache.clear()
     first_at = dt.datetime(2026, 9, 28, 15, 31, 0, tzinfo=ET).astimezone(dt.UTC)
     with freeze_time(first_at):
         a = client.get("/api/shadow").json()

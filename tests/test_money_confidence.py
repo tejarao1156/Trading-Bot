@@ -81,13 +81,22 @@ def test_trades_on_one_day_were_counted_as_independent():
     out = money_confidence(trips)
     assert out["all"]["n_days"] == 1
     assert out["all"]["total"] == pytest.approx(sum(nets), abs=0.005)
-    assert out["strategies"]["opening_drive"]["n_days"] == 1
+    # The strategy the page leads with: its one day is the SUM of the six
+    # trips (-31.72), not the last of them (-8.20).
+    one = out["strategies"]["opening_drive"]
+    assert one["n_days"] == 1
+    assert one["total"] == pytest.approx(sum(nets), abs=0.005)
+    assert one["mean_per_day"] == pytest.approx(sum(nets), abs=1e-3)
     # And the same six trips over three days are three observations, each the
-    # sum of its own two.
+    # sum of its own two -- overall AND per strategy.
     spread = [trip(d(i // 2), v) for i, v in enumerate(nets)]
     out3 = money_confidence(spread)
     assert out3["all"]["n_days"] == 3
     assert out3["all"]["mean_per_day"] == pytest.approx(sum(nets) / 3, abs=1e-3)
+    per = out3["strategies"]["opening_drive"]
+    assert per["n_days"] == 3
+    assert per["total"] == pytest.approx(sum(nets), abs=0.005)
+    assert per["mean_per_day"] == pytest.approx(sum(nets) / 3, abs=1e-3)
 
 
 def test_the_simulated_trip_counted_toward_money_confidence():
@@ -318,8 +327,12 @@ def test_the_endpoint_read_the_ledger_differently_from_api_trades(tmp_path):
     assert body["available"] is True
     assert body["all"]["n_days"] == 1
     as_of = dt.datetime.fromisoformat(body["as_of"])
-    assert as_of.utcoffset() is not None
     assert abs((dt.datetime.now(dt.UTC) - as_of).total_seconds()) < 60
+    # The stamp is Eastern, not merely aware: a UTC stamp is aware too, and
+    # would print tomorrow's date after 20:00 Eastern (CLAUDE.md section 1).
+    assert as_of.utcoffset() == dt.datetime.now(ET).utcoffset()
+    assert as_of.utcoffset() != dt.timedelta(0)
+    assert not body["as_of"].endswith(("+00:00", "Z"))
 
 
 def test_an_unreadable_ledger_was_served_as_no_days_yet():

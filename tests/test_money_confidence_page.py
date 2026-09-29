@@ -6,6 +6,7 @@ greps the page for a phrase it merely contains.
 from __future__ import annotations
 
 import re
+from html.parser import HTMLParser
 
 from tests.page_harness import js, run_page
 from tests.test_no_control_exists_anywhere_on_the_page import violations
@@ -86,14 +87,98 @@ def test_the_page_armed_real_money_when_the_bar_was_crossed(tmp_path):
     assert violations(INDEX.read_text(encoding="utf-8")) == []
 
 
+class _Tree(HTMLParser):
+    """Just enough of a DOM: each element with its parent and attributes."""
+
+    VOID = ("meta", "link", "br", "hr", "img", "input")
+
+    def __init__(self):
+        super().__init__()
+        self.root: dict = {"tag": "#root", "attrs": {}, "parent": None,
+                           "children": []}
+        self.stack: list[dict] = [self.root]
+        self.by_id: dict[str, dict] = {}
+        self.order: list[dict] = []
+
+    def handle_starttag(self, tag, attrs):
+        node = {"tag": tag, "attrs": dict(attrs), "parent": self.stack[-1],
+                "children": []}
+        self.stack[-1]["children"].append(node)
+        self.order.append(node)
+        if "id" in node["attrs"]:
+            self.by_id[node["attrs"]["id"]] = node
+        if tag not in self.VOID:
+            self.stack.append(node)
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i]["tag"] == tag:
+                del self.stack[i:]
+                return
+
+
+def _tree(html: str) -> _Tree:
+    # Only the markup: script and style bodies are not elements.
+    html = re.sub(r"(?is)<(script|style)\b.*?</\1>", "", html)
+    t = _Tree()
+    t.feed(html)
+    return t
+
+
+def _within(node: dict, ident: str) -> bool:
+    return node["attrs"].get("id") == ident or any(
+        _within(c, ident) for c in node["children"])
+
+
+_HIDES = ("display:none", "visibility:hidden", "height:0", "opacity:0",
+          "max-height:0", "position:absolute", "position:fixed", "clip:",
+          "left:-", "top:-")
+
+
+def _hiding_rules(html: str, names: list[str]) -> list[str]:
+    """CSS declarations in the page that would hide an element carrying one of
+    these class names."""
+    css = "\n".join(re.findall(r"(?is)<style\b[^>]*>(.*?)</style>", html))
+    found = []
+    for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+        if not any(re.search(rf"\.{re.escape(n)}\b", sel) for n in names):
+            continue
+        if any(x in re.sub(r"\s+", "", body).lower() for x in _HIDES):
+            found.append(f"{sel.strip()} {{{body.strip()}}}")
+    return found
+
+
 def test_the_money_banner_sat_below_the_panels_it_should_lead():
-    """The banner is the first thing in the body after the header strip: before
-    <main>, so before every panel, and the float stays the first panel in it."""
+    """The banner is on screen and leads: under <body> after the header and
+    before <main>, with nothing hiding it, and the float stays the first panel
+    in <main>. Read off the parsed page, not off where a string sits in the
+    source -- ``hidden`` on the wrapper leaves the source order untouched."""
     from tests.test_dashboard_render import INDEX
     html = INDEX.read_text(encoding="utf-8")
-    at = html.index('id="mcbanner"')
-    assert at < html.index("<main>") < html.index('id="ddkv"')
-    assert html.index("</header>") < at
+    t = _tree(html)
+    banner = t.by_id["mcbanner"]
+    header = next(n for n in t.order if n["tag"] == "header")
+    main = next(n for n in t.order if n["tag"] == "main")
+    # The banner's chain of ancestors, up to (not including) <body>.
+    chain, node = [], banner
+    while node["tag"] != "body":
+        chain.append(node)
+        node = node["parent"]
+    body, top = node, chain[-1]
+    kids = body["children"]
+    assert header in kids and main in kids
+    assert kids.index(header) < kids.index(top) < kids.index(main)
+    classes: list[str] = []
+    for n in chain:
+        a = n["attrs"]
+        assert "hidden" not in a, f"<{n['tag']}> is hidden"
+        assert a.get("aria-hidden") != "true"
+        style = re.sub(r"\s+", "", a.get("style") or "").lower()
+        assert not any(x in style for x in _HIDES), style
+        classes += (a.get("class") or "").split()
+    assert _hiding_rules(html, classes) == []
+    first = next(n for n in main["children"] if n["tag"] == "section")
+    assert _within(first, "ddkv") or _within(first, "ddhalt")
 
 
 def test_a_stale_money_confidence_looked_current(tmp_path):
@@ -210,3 +295,24 @@ def test_the_refresh_never_asked_for_money_confidence(tmp_path):
                                                   "heartbeat_age_s": 1}})
     assert out["fetched"] >= 1
     assert "not enough days yet (1 of 30)" in out["banner"]
+
+
+def test_a_replayed_money_confidence_looked_current_after_a_real_refresh(tmp_path):
+    """The stale branch is reachable in production: ``as_of`` is stamped when the
+    server answers, but the page is served through a public tunnel, so a cache
+    that replays an old body, or a viewer whose clock is minutes off, hands the
+    page an ``as_of`` far from its own ``Date.now()``. Driven through the page's
+    own ``refresh()``, not by calling the renderer with a chosen clock: the
+    banner and the chips both have to say so."""
+    body = payload(as_of="2026-01-05T09:00:00-05:00")         # a replayed answer
+    out = run_page("""
+      await refresh();
+      __out={banner:__els["mcbanner"].innerHTML, cls:__els["mcbanner"].className,
+             chip:mcChip("opening_drive"), all:mcAllChip()};
+    """, tmp_path=tmp_path, boot={"/api/money_confidence": body,
+                                  "/api/status": {"live": True, "run_state": "live",
+                                                  "level": "L4", "market_open": False,
+                                                  "heartbeat_age_s": 1}})
+    assert "Not current" in out["banner"] and "mc-warn" in out["cls"]
+    for k in ("chip", "all"):
+        assert "not current" in out[k] and "mc-muted" in out[k]
