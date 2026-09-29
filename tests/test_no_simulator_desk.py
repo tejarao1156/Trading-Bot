@@ -470,11 +470,32 @@ def test_the_opt_in_is_a_bare_false_read_from_nothing():
 
 
 def test_the_suite_wide_opt_in_is_installed_by_conftest_only():
-    """The fixture that lets the ~147 temporary-store tests keep a simulated
-    desk is in ``tests/conftest.py`` and sets the name with ``raising=True``,
-    so a rename of the constant fails every test at setup."""
-    src = (Path(__file__).resolve().parent / "conftest.py").read_text()
-    assert "_TEST_ONLY_SIMULATED_DESK" in src
+    """The autouse fixture in ``tests/conftest.py`` is what turns the opt-in on.
+    Run its real body against a scratch ``MonkeyPatch``: it is autouse, it
+    makes the constant True, and its ``setattr`` is strict (a rename of the
+    constant raises rather than quietly leaving the suite on halted desks)."""
+    from tests import conftest
+
+    fixture = conftest._the_suite_opts_into_a_simulated_desk_on_its_temporary_stores
+    assert fixture._fixture_function_marker.autouse is True
+    body = fixture._get_wrapped_function()
+
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(tbot_app, "_TEST_ONLY_SIMULATED_DESK", False)
+        body(mp)
+        assert tbot_app._TEST_ONLY_SIMULATED_DESK is True
+    finally:
+        mp.undo()
+
+    # Strict: with the constant absent the fixture body must raise.
+    absent = pytest.MonkeyPatch()
+    try:
+        absent.delattr(tbot_app, "_TEST_ONLY_SIMULATED_DESK")
+        with pytest.raises(AttributeError):
+            body(absent)
+    finally:
+        absent.undo()
 
 
 def test_a_simulated_desk_still_refuses_a_venue_book(monkeypatch):
@@ -520,10 +541,62 @@ def test_a_halt_with_no_venue_is_visible_to_the_panel(through_main):
     assert "Webull paper" in broker.health().detail
 
 
-def test_ledger_evidence_still_shuts_a_desk_the_opt_in_would_open(tmp_path):
+def _write_flat_round_trip(tmp_path, *, venue: str) -> None:
+    """A ledger that recorded a real-venue buy and its full sell: the book is
+    flat, so only the fill history says this store is a real desk's."""
+    conn = connect(str(tmp_path / "tbot.sqlite3"))
+    migrate(conn)
+    q = quote()
+    for i, side in enumerate((Side.BUY, Side.SELL)):
+        intent = OrderIntent(legs=[Leg(quote=q, side=side)], quantity=1,
+                             limit_price=1.2, submitted_at=UTC_OPEN)
+        record_order(conn, PlacedOrder(
+            order_id=f"rt-{i}", idempotency_key=f"rt:{i}",
+            status=OrderStatus.FILLED, intent=intent, submitted_at=UTC_OPEN,
+            venue=venue,
+            fills=[Fill(occ_symbol=q.occ_symbol,
+                        quantity=1 if side is Side.BUY else -1,
+                        price=1.2,
+                        fees=0.04, filled_at=UTC_OPEN + dt.timedelta(minutes=i),
+                        spread_at_fill=0.04, venue=venue)]))
+    conn.close()
+
+
+def test_ledger_evidence_still_shuts_a_desk_the_opt_in_would_open(
+        tmp_path, monkeypatch):
     """A ledger that has recorded a real-venue fill is a real desk's, so even a
-    test-opted process over it halts (unchanged from the boot guard)."""
-    seeded_ledger(tmp_path)
+    test-opted process over it halts. Driven through ``build`` with the opt-in
+    ON over a FLAT book, so the only thing that can shut the desk is the
+    ledger evidence (``traded_at``) reaching ``_desk_broker``; an open lot
+    would halt it for a different reason and hide a broken evidence path."""
+    _write_flat_round_trip(tmp_path, venue="webull")
     conn = _conn(tmp_path)
     assert ledger_venues(conn) == ("webull",)
     conn.close()
+
+    monkeypatch.setattr(tbot_app, "_TEST_ONLY_SIMULATED_DESK", True)
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+                 "TBOT_SQLITE_PATH": str(tmp_path / "tbot.sqlite3")})
+    try:
+        assert app.engine.portfolio.open_positions == [], \
+            "the fixture is not the flat-book shape this test is named for"
+        assert tbot_app.stranded_book(app.engine.portfolio) is None, \
+            "the open-lot check answered, so the ledger evidence is untested"
+        broker = app.engine.broker
+        assert not isinstance(broker, SimulatedBroker), (
+            "the test opt-in opened a desk whose ledger recorded a Webull fill")
+        assert _is_halting(broker)
+        assert broker.traded_at == ("webull",)
+    finally:
+        app.close()
+
+    # The control: the same opt-in over a store with no real-venue fill is
+    # what it is for, a simulated desk.
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    app = build({"TBOT_DATA_DIR": str(fresh), "TBOT_DRY_RUN": "true",
+                 "TBOT_SQLITE_PATH": str(fresh / "tbot.sqlite3")})
+    try:
+        assert type(app.engine.broker) is SimulatedBroker
+    finally:
+        app.close()
