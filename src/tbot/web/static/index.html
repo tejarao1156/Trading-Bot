@@ -258,7 +258,11 @@
   .dsk{display:grid;grid-template-columns:auto 1fr;gap:1px 12px;font-size:10.5px;
     margin:4px 0 8px}
   .dsk dt{color:var(--dim)} .dsk dd{margin:0}
-  @media(max-width:1100px){section,.s6,.s8{grid-column:span 12}
+  @media(max-width:1100px){section,.s6,.s8{grid-column:span 12}}
+  /* The design: side by side at 1100 px AND WIDER, stacked BELOW it. `max-width`
+     is inclusive, so the stacking query is 1099px; at 1100 the two columns sit
+     together (measured by tests/test_the_page_fits_the_screen.py). */
+  @media(max-width:1099px){
     .pair{grid-template-columns:minmax(0,1fr)}
     .pairscroll{max-height:60vh}}
 </style></head>
@@ -3081,8 +3085,13 @@ function renderShadow(d){
   const hh=Number(d.hold_hours);
   tag.textContent=`hold ${isFinite(hh)?hh.toFixed(1):"?"} h`
     +(d.flatten_at?` · flat by ${d.flatten_at}`:"")+" · modelled prices, not fills";
-  note.textContent=String(d.definition||"")+" Modelled from the recorded option chain, "
-    +"before fees. Not fills, and not the bot's real exits: no target, stop or "
+  // The provenance is the SERVER's sentence, printed as served: a constant here
+  // would go on saying "modelled" if the record ever changed what it holds.
+  // When this process does not serve it, that is said -- never a default.
+  const prov = d.provenance ? String(d.provenance)
+    : "provenance not served by this process yet";
+  note.textContent=String(d.definition||"")+" Provenance: "+prov+". "
+    +"Not the bot's real exits: no target, stop or "
     +"trailing stop. Rows from overlapping holds are one observation, so the "
     +"non-overlapping count is the sample size.";
   const floor=Number(d.floor)||30;

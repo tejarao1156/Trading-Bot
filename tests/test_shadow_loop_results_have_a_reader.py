@@ -129,20 +129,86 @@ def test_a_shadow_win_rate_below_thirty_independent_windows_was_shown_as_a_findi
     result = html.split("<td", 6)[5]
     assert "made" not in result and "lost" not in result and "%" not in result
 
-    # At thirty-one non-overlapping holds the rate and its range are drawn, as a
-    # modelled counterfactual and never as an outcome.
-    ledger.execute("DELETE FROM shadow_prediction")
+
+def _windows_with_decoys(conn, n_holds: int, rows_per_hold: int = 3, wins_every=3):
+    """`n_holds` non-overlapping holds of `rows_per_hold` rows a minute apart.
+    The row the independent sweep KEEPS (the first of each hold) wins every
+    `wins_every`th hold; the overlapping rows beside it have the OPPOSITE result.
+    So "wins over the independent windows" and "wins over all rows" are different
+    numbers, and only one of them is the sample."""
+    for k in range(n_holds):
+        first_wins = (k % wins_every == 0)
+        for r in range(rows_per_hold):
+            won = first_wins if r == 0 else not first_wins
+            _predict(conn, at=BASE + dt.timedelta(hours=3 * k, minutes=r),
+                     occ=f"TSLA26092{5 + r % 3}C00400000",
+                     resolution="WIN" if won else "LOSS", pnl=40.0 if won else -30.0)
+
+
+@pytest.mark.parametrize("holds,measured", [(29, False), (30, True), (31, True)])
+def test_the_shadow_floor_is_thirty_independent_windows_not_thirty_rows(
+        ledger, tmp_path, holds, measured):
+    """The floor is CLAUDE.md's thirty observations, and the observations are the
+    NON-OVERLAPPING holds. Three rows per hold means 87 / 90 / 93 rows across the
+    boundary, so a floor of twenty, a strict "more than thirty", or a floor
+    counted in rows all read differently at 29, 30 or 31 holds."""
+    _windows_with_decoys(ledger, holds)
+    _, client = _client(ledger)
+    body = client.get("/api/shadow").json()
+    (row,) = body["by_signal"]
+    assert row["n"] == 3 * holds and row["effective_n"] == holds
+    won_holds = len(range(0, holds, 3))                  # holds whose kept row won
+    html = _result_cell(tmp_path, body)
+    if not measured:
+        assert row["verdict"] == "insufficient"
+        for leaked in ("independent_wins", "win_rate", "interval"):
+            assert row[leaked] is None, f"{leaked} leaked at {holds} independent holds"
+        assert f"{holds} of 30" in html and "not enough yet" in html
+        assert "would have made money" not in html and "%" not in html.split("<td", 6)[5]
+        return
+    assert row["verdict"] == "measured"
+    # Counted over the independent windows, never over every row: the decoy rows
+    # win exactly where the kept rows lose, so all-rows wins is a different figure.
+    all_rows_wins = ledger.execute(
+        "SELECT count(*) FROM shadow_prediction WHERE resolution = 'WIN'").fetchone()[0]
+    assert all_rows_wins != won_holds, "premise: the decoys must make the two differ"
+    assert row["independent_wins"] == won_holds
+    assert row["win_rate"] == pytest.approx(won_holds / holds)
+    lo, hi = row["interval"]
+    assert lo < won_holds / holds < hi
+    assert (f"would have made money in {won_holds} of {holds} non-overlapping holds"
+            in html)
+    assert "(modelled, before fees)" in html and "true rate likely" in html
+
+
+def test_a_measured_shadow_row_is_drawn_as_modelled_and_never_as_an_outcome(
+        ledger, tmp_path):
     _windows(ledger, 31)
     _, client = _client(ledger)
     body = client.get("/api/shadow").json()
     (row,) = body["by_signal"]
     assert row["effective_n"] == 31 and row["verdict"] == "measured"
     assert row["independent_wins"] == 11 and 0.0 < row["win_rate"] < 1.0
-    lo, hi = row["interval"]
-    assert lo < row["independent_wins"] / 31 < hi
     html = _result_cell(tmp_path, body)
     assert "would have made money in 11 of 31 non-overlapping holds" in html
     assert "(modelled, before fees)" in html and "true rate likely" in html
+
+
+def test_the_shadow_provenance_the_server_serves_is_the_one_the_page_prints(tmp_path):
+    """`provenance` was served and the page printed a constant of its own beside
+    it: change what the record holds and the panel goes on saying the old thing.
+    A sentence nobody could have written on the page proves it is read."""
+    body = {"available": True, "hold_hours": 2.0, "flatten_at": None, "floor": 30,
+            "definition": "What the picks would have done.", "by_signal": [],
+            "provenance": "MODELLED-SENTINEL from a recorded chain, not any venue's"}
+    out = run_page(f"renderShadow({js(body)}); __out=__els['shadownote'].textContent;",
+                   tmp_path=tmp_path)
+    assert "MODELLED-SENTINEL from a recorded chain, not any venue's" in out
+    gone = {k: v for k, v in body.items() if k != "provenance"}
+    out = run_page(f"renderShadow({js(gone)}); __out=__els['shadownote'].textContent;",
+                   tmp_path=tmp_path)
+    assert "provenance not served by this process yet" in out
+    assert "MODELLED-SENTINEL" not in out
 
 
 def test_a_stalled_grader_read_as_a_normal_wait(ledger, tmp_path):
@@ -197,6 +263,21 @@ def test_a_frozen_age_was_served_from_the_cache(ledger, monkeypatch):
     with freeze_time(first_at + dt.timedelta(minutes=10)):
         b = client.get("/api/shadow").json()
     assert len(reads) == 1, f"the ledger was read {len(reads)} times for one view"
+    # The ABSOLUTE ages, not only the difference between two reads: a delta of
+    # ten minutes is the same whichever row the age is measured from, so a
+    # 'last recorded' taken from the OLDEST row (min for max) moved by exactly
+    # 600 s too. The view was published at 15:30 ET, the newest prediction is
+    # the second hold's at BASE + 3 h, the oldest is BASE, and the newest
+    # outcome is that hold's exit at BASE + 5 h.
+    newest_at, oldest_at = BASE + dt.timedelta(hours=3), BASE
+    newest_exit = BASE + dt.timedelta(hours=5)
+    assert a["computed_age_s"] == pytest.approx(60.0, abs=0.5)
+    assert a["last_recorded_age_s"] == pytest.approx(
+        (first_at - newest_at).total_seconds(), abs=0.5)
+    assert a["last_recorded_age_s"] != pytest.approx(
+        (first_at - oldest_at).total_seconds(), abs=0.5), "measured from the oldest row"
+    assert next(r["last_graded_age_s"] for r in a["by_signal"]) == pytest.approx(
+        (first_at - newest_exit).total_seconds(), abs=0.5)
     assert b["computed_age_s"] - a["computed_age_s"] == pytest.approx(600.0)
     assert b["last_recorded_age_s"] - a["last_recorded_age_s"] == pytest.approx(600.0)
     for key in ("waiting", "due", "overdue", "undatable"):
@@ -366,3 +447,38 @@ def test_the_shadow_route_writes_nothing(ledger):
     after = ledger.execute("SELECT count(*), sum(resolved), max(id) "
                            "FROM shadow_prediction").fetchone()[:]
     assert tuple(before) == tuple(after)
+
+
+@pytest.mark.parametrize("statement", [
+    "INSERT INTO rejection (as_of, rule_code, detail, recorded_at) "
+    "VALUES ('2026-09-28T10:00:00-04:00', 'R1', 'written by the page', 'now')",
+    "DELETE FROM shadow_prediction",
+    "CREATE TABLE written_by_the_dashboard (x)",
+])
+def test_the_dashboards_private_ledger_connection_was_writable(ledger, statement):
+    """Read-only is a property of the CONNECTION, not of the handlers that use
+    it. The private reader is opened with ``?mode=ro``; open it ``rwc`` and every
+    reader test still passes, because reading works either way -- while the
+    dashboard holds a second path to write the ledger the risk engine guards.
+    So the connection itself is asked to write, and must refuse."""
+    _windows(ledger, 2)
+    before = ledger.execute("SELECT (SELECT count(*) FROM shadow_prediction), "
+                            "(SELECT count(*) FROM rejection)").fetchone()[:]
+    st = DashboardState(config={"symbol": "TSLA", "capital": 1000.0}, conn=ledger)
+
+    def try_write(ro):
+        ro.execute(statement)
+        ro.commit()
+
+    ok, reason = api._ro_read(st, try_write)
+    assert ok is False, "the dashboard's private connection accepted a write"
+    assert "readonly" in reason.lower() or "read-only" in reason.lower(), reason
+    after = ledger.execute("SELECT (SELECT count(*) FROM shadow_prediction), "
+                           "(SELECT count(*) FROM rejection)").fetchone()[:]
+    assert tuple(before) == tuple(after)
+    assert not ledger.execute("SELECT 1 FROM sqlite_master "
+                              "WHERE name = 'written_by_the_dashboard'").fetchall()
+    # And it still READS after refusing: the next request reopens it.
+    ok, n = api._ro_read(st, lambda ro: ro.execute(
+        "SELECT count(*) FROM shadow_prediction").fetchone()[0])
+    assert ok is True and n == before[0]

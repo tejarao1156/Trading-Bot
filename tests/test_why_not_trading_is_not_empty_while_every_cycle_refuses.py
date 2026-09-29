@@ -127,6 +127,16 @@ def test_a_dead_refusal_writer_read_as_nothing_refused_today(ledger, tmp_path):
                    "t:__els['t-refusals'].textContent};", tmp_path=tmp_path)
     assert "none of it reached the record" in out["w"] and "var(--bad)" in out["w"]
     assert "Nothing refused today" not in out["w"]
+    # The calm sentence must be withheld BY THE WITNESS, not by luck of the
+    # fixture: with the same silent writer and a Today count of zero -- the
+    # exact reading a dead recorder produces -- it is the only thing standing
+    # between the reader and "all quiet".
+    zero = {**body, "today": {**body["today"], "total": 0, "by_rule": {}}}
+    assert zero["today"]["total"] == 0 and zero["writer"]["silent"] is True
+    out0 = run_page(f"renderRefusals({js(zero)}); __out=__els['refusalwriter'].innerHTML;",
+                    tmp_path=tmp_path)
+    assert "none of it reached the record" in out0
+    assert "Nothing refused today" not in out0, "a dead recorder was read as a quiet day"
 
 
 def test_a_live_writer_is_quiet_and_the_same_microsecond_row_is_today(ledger, tmp_path):

@@ -14,6 +14,7 @@ Three things the page must not do, each named by a test below:
   of the record's own ``shift`` figures.
 """
 import datetime as dt
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -42,10 +43,19 @@ def test_the_simulated_trip_was_labelled_paper(tmp_path):
               "__els['account'].innerHTML")
     assert "(paper)" not in out and "paper" not in out.replace("Webull paper", "")
     assert "simulated, not counted" in out
-    row = out[out.index("Realised in the simulator"):]
-    row = row[:row.index("</dd>")]
-    assert "muted" in row and "pos" not in row.split("<dd>")[-1].split("muted")[0], (
-        "the simulated row is coloured as profit or loss")
+    # The amount cell of the simulated row, read out of its own <dd>: the span
+    # holding -$65.08 carries the class "muted" and NOTHING that colours it as
+    # profit ("pos") or loss ("neg"). The label above it contains "muted" too,
+    # so the class is matched on the amount's span, not on the row as a whole.
+    dd = re.search(r"Realised in the simulator.*?<dd[^>]*>(.*?)</dd>", out, re.S).group(1)
+    amount = re.search(r'<span class="([^"]*)">-\$65\.08</span>', dd)
+    assert amount, dd
+    assert amount.group(1).split() == ["muted"], (
+        f"the simulated row is coloured as profit or loss: class={amount.group(1)!r}")
+    # The real-venue row beside it IS coloured: the rule is 'simulated is muted',
+    # not 'nothing is coloured'.
+    real = re.search(r'<span class="([^"]*)">-\$4\.13</span>', out)
+    assert real and real.group(1) == "neg", real
     # A simulated row a real-venue-less ledger DOES count is not called "not counted".
     counted = _split()
     counted[1]["counted"] = True

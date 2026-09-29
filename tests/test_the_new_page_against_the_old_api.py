@@ -19,6 +19,7 @@ from tests.page_harness import js, run_page
 from tests.test_dashboard_render import INDEX, script_code
 from tests.ui7_support import (
     FIXTURE,
+    account,
     load_pre_ui7_fixture,
     market,
     run,
@@ -91,6 +92,43 @@ def test_one_panel_that_threw_blanked_the_header(tmp_path):
     assert "TypeError" in out["pot"] and "TypeError" in out["sh"]
 
 
+def test_every_ui7_panel_that_threw_left_the_header_and_its_neighbours_drawn(tmp_path):
+    """The two panels above cover `potential` and `shadow`. UI-7 also wrapped the
+    open-positions chip, the calendar chip, the Account panel and the Signals
+    panel in `draw()`; removing any one of those wrappers lets its exception out
+    of `refresh()` and blanks everything drawn after it, including `c-live`.
+
+    Where a JSON body can make the renderer throw it is used (`null` entries
+    where objects are read); the open-positions chip reads only through `||`
+    and `Number()`, so no body can throw it, and its renderer is replaced by one
+    that throws, which is what the wrapper exists for."""
+    routes = {
+        "/api/status": status(), "/api/market": market(),
+        "/api/account": account(realised_by_venue=[None]),
+        "/api/news": {"fresh_clusters": 0, "window_hours": 24, "filtered_as_old": 0,
+                      "social_count": 0, "unscheduled": [], "scheduled": [],
+                      "unknown": [], "social": [], "upcoming": [],
+                      "calendar": [None]},
+        "/api/signals": {"available": True, "signals": [None], "actionable": 0,
+                         "threshold": 0.4},
+    }
+    ids = ["c-live", "c-open", "c-cal", "account", "signals", "c-updated"]
+    read = ("Object.fromEntries(" + js(ids) + ".map(i=>[i,{t:__els[i].textContent,"
+            "h:__els[i].innerHTML,k:__els[i].className}]))")
+    out = run(tmp_path, routes, read,
+              pre='renderOpenChip=function(){ throw new RangeError("boom"); };')
+    assert out["c-live"]["t"] == "live", "a panel that threw blanked the header"
+    assert out["c-updated"]["t"].endswith(" ET")
+    for chip_id in ("c-open", "c-cal"):
+        assert out[chip_id]["t"].startswith("this panel failed to draw: "), (
+            chip_id, out[chip_id])
+        assert "dead" in out[chip_id]["k"].split(), (chip_id, out[chip_id])
+    assert out["c-open"]["t"].endswith("RangeError")
+    for panel in ("account", "signals"):
+        assert "this panel failed to draw: TypeError" in out[panel]["h"], (
+            panel, out[panel])
+
+
 def test_a_chip_that_threw_says_so_in_the_chip(tmp_path):
     out = run_page("""
 draw("c-open", ()=>{ throw new RangeError("x"); });
@@ -120,40 +158,82 @@ def test_every_id_the_page_writes_exists_in_the_markup():
         assert f'id="{gone}"' not in html, gone
 
 
+def _renderer_source(code: str, name: str) -> str:
+    """The text of one top-level page function, from its ``function name(`` to
+    the next top-level ``function``. A key is a reader's only if it is read IN
+    the function that draws that route, not merely somewhere on the page."""
+    starts = [(m.start(), m.group(1)) for m in
+              re.finditer(r"(?m)^(?:async\s+)?function\s+(\w+)", code)]
+    for i, (pos, fn) in enumerate(starts):
+        if fn == name:
+            end = starts[i + 1][0] if i + 1 < len(starts) else len(code)
+            return code[pos:end]
+    raise AssertionError(f"the page has no top-level function {name!r}")
+
+
 def test_every_key_ui7_adds_has_a_reader_in_the_page():
-    """A served key nobody reads is the repository's own named failure. Comments
-    stripped (a comment is not a reader) and matched on word boundaries."""
+    """A served key nobody reads is the repository's own named failure.
+
+    The first version of this guard matched each key as a bare WORD anywhere in
+    the script, which ``today``, ``line``, ``label``, ``source`` and ``basis``
+    satisfy from unrelated code, and which ``provenance`` satisfied from the
+    sentence "provenance not recorded" -- while the shadow panel printed a
+    constant instead of the served field. So: comments stripped (a comment is not
+    a reader), and each key must be PROPERTY-READ (``.key`` or ``["key"]``) inside
+    the function that draws its route, named below. A key a shared helper reads
+    is listed with the helper."""
     code = script_code()
-    keys = {
-        "/api/positions": ["dte"],
-        "/api/potential": ["cycle_at"],
-        "/api/quote": ["regular_session_now"],
-        "/api/account": ["label", "mandate_basis", "counted"],
-        "/api/pnl": ["orphan_orders"],
-        "/api/refusals": ["today", "writer", "plain", "unrecorded_checks", "silent",
-                          "undated", "last_age_s", "by_rule", "today_note"],
-        "/api/signals": ["desk", "entries", "line", "age_s", "crash",
-                         "cycles_scanned", "oldest_scanned_at"],
-        "/api/news": ["confirmed", "source", "calendar", "covered", "warning", "lapse",
-                      "refuses_new_positions_when_blind"],
-        "/api/contracts": ["snapshot_ts", "age_at_least_s", "age_is_measured", "stale"],
-        "/api/market": ["age_reason"],
-        "/api/shadow": ["hold_hours", "flatten_at", "provenance", "definition", "floor",
-                        "computed_at", "computed_age_s", "last_recorded_at",
-                        "last_recorded_age_s", "waiting", "due", "overdue",
-                        "undatable", "grace_hours", "refused_by_risk", "excluded_rows",
-                        "excluded_windows", "searched_for", "by_signal", "label",
-                        "effective_n", "sessions", "verdict", "independent_wins",
-                        "interval", "unknown", "excluded_degraded", "last_graded_at",
-                        "last_graded_age_s"],
-        "/api/blockers": ["verdict", "binding_factor"],
-        "/api/freshness": ["effective_age_s", "basis"],
-        "/api/account.mandate_basis": ["real_desk", "counts", "not_counted", "shift",
-                                       "float_equity", "reserve", "fills", "round_trips"],
+    # route -> {renderer function(s) -> keys read there}. Most keys are read as
+    # `.key`; the few that need a receiver to be told from a homonym elsewhere
+    # on the page are given as (key, regex).
+    readers = {
+        "/api/positions": {("renderPositions",): ["dte"]},
+        "/api/potential": {("renderPositions", "pairCaption"): ["cycle_at"]},
+        "/api/quote": {("renderQuote",): ["regular_session_now"]},
+        "/api/account": {("renderAccount",): [
+            ("label", r"\bfb\.label\b"), "mandate_basis", "counted"]},
+        "/api/pnl": {("orphanBlock",): ["orphan_orders"]},
+        "/api/refusals": {("renderRefusals",): [
+            "today", "writer", "plain", "unrecorded_checks", "silent", "undated",
+            "last_age_s", "by_rule", "today_note"]},
+        "/api/signals": {("renderSignals",): ["desk"],
+                         ("signalDeskBlock",): [
+                             "entries", "line", "age_s", "crash", "cycles_scanned",
+                             "oldest_scanned_at"]},
+        "/api/news": {("calendarBlock", "renderCalChip"): [
+            "calendar", "covered", "warning", "lapse",
+            "refuses_new_positions_when_blind"],
+            ("refresh",): [("confirmed", r"\be\.confirmed\b"),
+                           ("source", r"\be\.source\b")]},
+        "/api/contracts": {("ctxCaption", "pairCaption"): [
+            "snapshot_ts", "age_at_least_s", "age_is_measured", "stale"]},
+        "/api/market": {("chainChip",): ["age_reason"]},
+        "/api/shadow": {("renderShadow",): [
+            "hold_hours", "flatten_at", "provenance", "definition", "floor",
+            "computed_at", "computed_age_s", "last_recorded_at", "last_recorded_age_s",
+            "waiting", "due", "overdue", "undatable", "grace_hours", "refused_by_risk",
+            "excluded_rows", "excluded_windows", "searched_for", "by_signal",
+            ("label", r"\br\.label\b"), "effective_n", "sessions", "verdict",
+            "independent_wins", "interval", "unknown", "excluded_degraded",
+            "last_graded_at", "last_graded_age_s"]},
+        "/api/blockers": {("renderBlockers",): ["verdict", "binding_factor"]},
+        "/api/freshness": {("renderPositions",): ["effective_age_s"],
+                           ("renderFreshness",): ["basis"]},
+        "/api/account.mandate_basis": {("renderAccount",): [
+            "real_desk", "counts", "not_counted", "shift", "float_equity", "reserve",
+            "fills", "round_trips"]},
     }
-    unread = [f"{route}:{k}" for route, ks in keys.items() for k in ks
-              if not re.search(rf"\b{re.escape(k)}\b", code)]
-    assert not unread, f"served and read by nothing on the page: {unread}"
+    unread = []
+    for route, by_fn in readers.items():
+        for fns, keys in by_fn.items():
+            body = "\n".join(_renderer_source(code, fn) for fn in fns)
+            for entry in keys:
+                key, pattern = (entry if isinstance(entry, tuple)
+                                else (entry, rf"(?:\??\.{re.escape(entry)}\b"
+                                             rf"|\[\s*[\"'`]{re.escape(entry)}[\"'`]\s*\])"))
+                if not re.search(pattern, body):
+                    unread.append(f"{route}:{key} (not read in {'/'.join(fns)})")
+    assert not unread, f"served and read by nothing that draws it: {unread}"
 
 
 def test_the_page_makes_thirty_two_reads_per_refresh(tmp_path):

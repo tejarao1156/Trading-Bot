@@ -16,7 +16,9 @@ import datetime as dt
 import re
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
+from freezegun import freeze_time
 
 from tbot.compute.signal_desk import LIVE_SIGNALS
 from tbot.engine import CycleResult
@@ -80,13 +82,21 @@ def test_the_cycles_panel_hid_the_signal_desk_line_behind_a_forty_character_erro
     older, newest = _check(-3, line), _check(0, LONG_ERROR, line)
     for ranked in (False, True):
         st = _state(older, newest, ranked=ranked)
-        body = TestClient(create_app(st)).get("/api/signals").json()
+        client = TestClient(create_app(st))
+        client.get("/api/signals")              # warm every lazy import outside the clock
+        with freeze_time((T0 + dt.timedelta(minutes=5)).astimezone(dt.UTC)):
+            body = client.get("/api/signals").json()
         assert body["available"] is ranked
         desk = body["desk"]
         assert desk["line"] == line, "the desk line is not served whole"
         assert len(desk["entries"]) == 2 * len(LIVE_SIGNALS) == 10
         assert all(e["label"] and e["label"] != e["tag"] for e in desk["entries"])
-        assert desk["cycles_scanned"] == 2 and desk["age_s"] is not None
+        # The age is the time since the NEWEST report (T0), read against the
+        # clock: 300 s, not 0.0, not None, and not the older check's 480 s.
+        assert desk["cycles_scanned"] == 2
+        assert desk["age_s"] == pytest.approx(300.0, abs=1.0), desk["age_s"]
+        assert dt.datetime.fromisoformat(desk["at"]) == T0
+        assert dt.datetime.fromisoformat(desk["oldest_scanned_at"]) == older.at
         # The page: every entry's label appears, in BOTH branches of renderSignals.
         html = _draw(tmp_path, desk, ranked=ranked)
         for entry in desk["entries"]:

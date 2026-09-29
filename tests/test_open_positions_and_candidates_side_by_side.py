@@ -70,7 +70,9 @@ def test_open_positions_and_what_it_is_looking_at_sat_six_thousand_pixels_apart(
     # an automatic minimum of its content, and a 697px table pushed the page to
     # 734px wide at a 390px viewport.
     assert compact.count("grid-template-columns:minmax(0,1fr)minmax(0,1fr)") == 1
-    assert re.search(r"@media\(max-width:1100px\)\{[^}]*\}?[^{]*\.pair\{"
+    # Stacked BELOW 1100 px, so the inclusive query is 1099px (the browser test
+    # measures 1099 stacked and 1100 side by side).
+    assert re.search(r"@media\(max-width:1099px\)\{\.pair\{"
                      r"grid-template-columns:minmax\(0,1fr\)\}", compact)
     assert ".pair>div{min-width:0}" in compact
     assert re.search(r"\.scrollthead\s*th\{position:sticky;top:0", compact)

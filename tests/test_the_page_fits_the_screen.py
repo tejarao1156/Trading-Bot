@@ -190,3 +190,84 @@ def test_a_stale_chain_reads_red_in_the_caption_and_the_page_still_fits(browser)
     assert m["cap"].startswith("NOT current") and "dead" in m["cls"]
     assert m["color"] == "rgb(255, 77, 77)", "the stale caption is not red"
     assert m["sw"] == m["cw"]
+
+
+EDGES = """() => {
+  const cols = document.querySelectorAll('#pair .pair > div');
+  const b1 = cols[0].getBoundingClientRect(), b2 = cols[1].getBoundingClientRect();
+  return {top1: b1.top, top2: b2.top, bottom1: b1.bottom, right1: b1.right, left2: b2.left,
+          scrollW: document.documentElement.scrollWidth,
+          clientW: document.documentElement.clientWidth,
+          headerPos: getComputedStyle(document.querySelector('header')).position};
+}"""
+
+
+@pytest.mark.parametrize("width,side_by_side,sticky", [
+    (700, False, False),      # a narrow window: stacked, header scrolls away
+    (900, False, False),      # the header's last static width (`max-width:900px`)
+    (901, False, True),       # the first width the header sticks again
+    (1099, False, True),      # ONE below the pair breakpoint: still stacked
+    (1100, True, True),       # the design says "1100 px and wider": side by side
+    (1101, True, True),
+])
+def test_the_two_breakpoints_sit_where_the_design_puts_them(
+        browser, width, side_by_side, sticky):
+    """The four sizes above test the extremes; both CSS breakpoints sit BETWEEN
+    them, where an off-by-one (`max-width` is inclusive) or a breakpoint moved
+    from 1100 to 700 changes nothing that was measured."""
+    page, errors = _open(browser, width, 800)
+    m = page.evaluate(EDGES)
+    page.close()
+    assert not errors, errors
+    if side_by_side:
+        assert abs(m["top1"] - m["top2"]) <= 2, (
+            f"the columns are stacked at {width}: {m['top1']} vs {m['top2']}")
+        assert m["right1"] <= m["left2"] + 1
+    else:
+        assert m["top2"] >= m["bottom1"] - 1, f"the columns are side by side at {width}"
+    assert m["headerPos"] == ("sticky" if sticky else "static"), (width, m["headerPos"])
+    assert m["scrollW"] == m["clientW"], f"the page scrolls sideways at {width}"
+
+
+CELLS = """() => {
+  const legend = document.getElementById('potlegend');
+  const cells = [...document.querySelectorAll(
+      '#potential-scroll tbody tr:not(.why) td, #positions-scroll tbody tr:not(.why) td')];
+  const rows = [...document.querySelectorAll(
+      '#potential-scroll tbody tr:not(.why), #positions-scroll tbody tr:not(.why)')];
+  const num = cells.find(c => /^[+-]?\\$?[0-9.,]+%?$/.test(c.textContent.trim()));
+  return {legendScroll: legend.querySelector('.blegend').scrollWidth,
+          legendClient: legend.querySelector('.blegend').clientWidth,
+          widest: Math.max(...[...legend.querySelectorAll('.blegend span')]
+                    .map(s => s.getBoundingClientRect().width)),
+          numericWrap: num ? getComputedStyle(num).whiteSpace : null,
+          lineHeight: parseFloat(getComputedStyle(cells[0]).lineHeight),
+          tallest: Math.max(...rows.map(r => r.getBoundingClientRect().height)),
+          rows: rows.length};
+}"""
+
+
+@pytest.mark.parametrize("width,height", [(1101, 800), (1280, 800), (390, 844)])
+def test_a_legend_item_and_a_number_do_not_break_the_half_width_panels(
+        browser, width, height):
+    """Two rules that keep a HALF-width column readable, each with a survivor
+    before this test: `.pair .blegend span{white-space:normal}` (without it a
+    legend item wider than the column overflows it: 808px in a 513px legend) and
+    `.stick td{white-space:nowrap}` (without it every numeric cell wraps and the
+    rows grow from 24-46px to 59-93px). Measured, not read off the stylesheet."""
+    page, errors = _open(browser, width, height)
+    m = page.evaluate(CELLS)
+    page.close()
+    assert not errors, errors
+    assert m["rows"] > 0, "premise: the fixture drew rows"
+    # The legend wraps INSIDE its column: nothing in it is wider than the box.
+    assert m["legendScroll"] <= m["legendClient"], (
+        f"the legend overflows its column at {width}: {m['legendScroll']} > "
+        f"{m['legendClient']} (widest item {m['widest']})")
+    assert m["widest"] <= m["legendClient"] + 1
+    # A number stays on one line, so no data row is taller than two lines of its
+    # own text plus padding. (48.5px at this machine's 17.25px line height; the
+    # bound is derived from the measured line height, not from a font.)
+    assert m["numericWrap"] == "nowrap", m["numericWrap"]
+    assert m["tallest"] <= 2 * m["lineHeight"] + 14, (
+        f"a data row is {m['tallest']}px tall at {width}: a cell wrapped")

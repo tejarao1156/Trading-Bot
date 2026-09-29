@@ -98,6 +98,32 @@ __out={{split:split, unreconciled:__els['t-trades'].textContent}};""",
     assert "newest 3 of 37" in out["unreconciled"]
 
 
+def test_a_split_that_does_not_sum_to_the_count_was_still_drawn(tmp_path):
+    """The guard that leaves the split OFF is the sum check, and a single tier
+    cannot exercise it (one tier has nothing to name beside it). Two tiers that
+    each look sensible but add to 38, beside a count of 37, must leave the split
+    off; the same two adding to exactly 37 must draw it."""
+    def tag(recorded, simulated):
+        tiers = [{"tier": "recorded", "venues": ["webull"], "trades": recorded, "net": -35.85},
+                 {"tier": "simulated", "venues": ["simulator"], "trades": simulated,
+                  "net": -65.08}]
+        pnl = {"available": True, "all_time": {
+            "trades": recorded, "net": -35.85, "tier": "recorded", "tiers": tiers,
+            "held_apart": ["simulated"],
+            "book_total": {"net": -35.85, "tiers": 1,
+                           "not_counted": {"trades": simulated, "net": -65.08}}}}
+        return run_page(
+            f"renderTrades({{available:true, count:37, trades:{js([_row()] * 37)}}}, "
+            f"{js(pnl)}); __out=__els['t-trades'].textContent;", tmp_path=tmp_path)
+
+    assert "36 at webull, 1 simulated" in tag(36, 1)
+    off = tag(36, 2)                                       # 38 tier trips, 37 in the list
+    assert "at webull" not in off and "simulated" not in off, off
+    assert "37 closed round trips" in off
+    off = tag(35, 1)                                       # 36, one short
+    assert "at webull" not in off and "simulated" not in off, off
+
+
 def test_the_unreadable_ledger_says_so_and_never_lists_the_books_rows(tmp_path):
     """The degraded mode, decided rather than dropped: no list of closed trips is
     shown when none can be read correctly. The realised totals stay in the

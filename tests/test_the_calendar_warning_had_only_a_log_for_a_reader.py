@@ -162,8 +162,44 @@ def test_two_kinds_warning_at_once_say_different_consequences(tmp_path):
     assert "every new position is refused (the earnings rule)" in out["b"]
     assert "nothing is refused, but that blackout stops working" in out["b"]
     assert out["b"].count("<div") == 2, "a quiet calendar drew a block"
-    # The chip names the worse kind first.
+    # The two faces here are of EQUAL severity, so the chip cannot show which
+    # is worse: the ordering is proved below with faces that are not equal.
     assert out["c"].startswith("earnings")
+
+
+def test_the_chip_named_the_milder_lapse_when_a_worse_one_was_present(tmp_path):
+    """Unequal severities, the MILD one listed first. A lapsed earnings date
+    refuses every new position (dead, "no buys"); a lapsed deliveries calendar
+    refuses nothing (warn). The single chip has room for one, and it must be the
+    earnings one wherever it sits in the served list."""
+    def kind(name, *, covered, blind, warning=""):
+        return {"kind": name, "covered": covered, "warning": warning,
+                "lapse": "" if covered else f"{name} passed unconfirmed",
+                "refuses_new_positions_when_blind": blind,
+                "next": ({"name": "n", "when": "2026-10-02T09:01:00-04:00",
+                          "confirmed": False, "source": "s"} if warning else None)}
+
+    def chip(*cals):
+        return run_page(f"renderCalChip({js({'calendar': list(cals)})}); "
+                        "__out={c:__els['c-cal'].textContent, k:__els['c-cal'].className,"
+                        " t:__els['c-cal'].title};", tmp_path=tmp_path)
+
+    mild = kind("deliveries", covered=False, blind=False)
+    worse = kind("earnings", covered=False, blind=True)
+    for order in ((mild, worse), (worse, mild)):
+        out = chip(*order)
+        assert out["c"] == "earnings date lapsed: no buys", out
+        assert "dead" in out["k"].split(), out
+        # Both consequences stay reachable in the tooltip, so the milder lapse
+        # is shown second, not lost.
+        assert "deliveries passed unconfirmed" in out["t"] and "earnings passed" in out["t"]
+    # A lapse (sev 1) and a mere unconfirmed date (sev 1) are of one rank; a
+    # BLIND lapse outranks a pencilled-in date even when listed last.
+    pencilled = kind("deliveries", covered=True, blind=False, warning="pencilled in")
+    out = chip(pencilled, worse)
+    assert out["c"] == "earnings date lapsed: no buys", out
+    out = chip(pencilled, kind("macro", covered=False, blind=False))
+    assert out["c"].startswith("deliveries") and "warn" in out["k"], out
 
 
 def test_a_dashboard_poll_logged_the_calendar_warning(caplog):
