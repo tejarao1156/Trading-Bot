@@ -170,8 +170,9 @@ are **18**.
 
 ### 4.6 Dead schema
 15 tables have no writer, including `position`, `reflection`, `news_item`,
-`source_health`, `capability_event` and `heartbeat`. `/api/closed` serves
-`bought_at`/`sold_at` permanently null.
+`source_health`, `capability_event` and `heartbeat`. (`/api/closed`'s
+permanently null `bought_at`/`sold_at` is closed: UI-7 retired the route with
+its panel, and `/api/trades` serves `opened_at`/`closed_at`.)
 
 ---
 

@@ -195,7 +195,7 @@ def buy_state(
     if friction is None:
         return BuyState("NO", "NO", "friction is not computable from this quote")
     if cap is not None and cost is not None and cost > cap:
-        return BuyState("NO", "NO", f"costs ${cost:,.0f}, over the ${cap:,.0f} cap")
+        return BuyState("NO", "NO", f"costs ${cost:,.2f}, over the ${cap:,.2f} cap")
     if quote is not None and not passes_liquidity(quote, config):
         return BuyState(
             "NO", "NO",
@@ -235,8 +235,8 @@ def buy_state(
             if cap is not None and ask_cost is not None and ask_cost > cap:
                 return BuyState(
                     "CLOSE", "CLOSE",
-                    f"scores {conf:.0%}, but the ask is ${ask_cost:,.0f} against "
-                    f"a ${cap:,.0f} cap", confidence=conf)
+                    f"scores {conf:.0%}, but the ask is ${ask_cost:,.2f} against "
+                    f"a ${cap:,.2f} cap", confidence=conf)
             # The proposer's remaining pre-order gates -- reprice(), then
             # entry_limit(), then the level's own sizing -- read exactly as
             # `app.py`'s candidate loop applies them, in that order, and only

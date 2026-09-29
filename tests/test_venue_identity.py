@@ -401,10 +401,8 @@ def test_the_trades_endpoint_cannot_say_which_venue_executed_a_trade(
     assert body["trades"] and body["trades"][0]["venue"] == "webull"
 
 
-def test_the_closed_endpoint_cannot_say_which_venue_executed_a_trade(
-        venue_client):
-    rows = venue_client.get("/api/closed").json()
-    assert rows and rows[0]["venue"] == "webull"
+# (`/api/closed` was retired with its panel; the `/api/trades` twin above
+# is the one list and carries the same venue.)
 
 
 def test_the_page_serves_a_venue_it_never_renders():

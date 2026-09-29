@@ -559,8 +559,13 @@ def test_the_extended_session_price_is_rendered_and_says_when_it_is_stale():
     assert fn, "renderQuote is gone"
     body = fn.group(0)
     assert "is_stale" in body and "warn" in body
-    assert "no trades" in body, \
+    # "no quote", not "no trades" (which was false: TSLA trades overnight, this
+    # vendor simply does not quote it), and hidden altogether while the regular
+    # session is on.
+    assert "no quote" in body, \
         "an absent extended session must say so, not show the close relabelled"
+    assert "regular_session_now" in body, \
+        "the chip is not hidden in the regular session"
     assert "renderQuote(" in src.split("async function refresh(")[1], \
         "renderQuote is defined and never called"
 
@@ -584,8 +589,17 @@ def test_no_server_authored_string_reaches_innerhtml_unescaped():
     The rule is the class, not the field: every string this process did not
     author goes through `esc()` before it reaches the DOM as markup.
     """
+    # Extended by UI-7 with every field name the new panels read off the wire:
+    # a calendar event's `name`/`kind`/`source`, a refusal's `rule_code` and
+    # `plain`, a signal line's `state`/`line`, a warning's `warning`/`lapse`,
+    # an orphan's `order_id`/`occ_symbol`, and any `note`. (`gap` is left out on
+    # purpose: the page has three numeric locals of that name, and the served
+    # key is `lapse`.)
     untrusted = ("headline", "event_class", "band", "action", "blockers[0]",
-                 "needs", "why", "label", "reason", "detail", "venue")
+                 "needs", "why", "label", "reason", "detail", "venue",
+                 "name", "kind", "note", "occ_symbol", "rule_code", "line",
+                 "warning", "lapse", "source", "order_id", "signal", "plain",
+                 "state")
     bad = []
     for line in _without_comments(script_source()).splitlines():
         # `textContent` never parses markup, so a string assigned to it cannot

@@ -1,0 +1,174 @@
+"""A mid-session set of API answers for the UI-7 tests that need a whole page.
+
+The base is the OLD API's routes, captured read-only after the close
+(``tests/fixtures/dashboard_api_pre_ui7.json``: real shapes, real ids). On top of
+it goes a SYNTHETIC mid-session overlay: a fresh chain, two open positions, a
+long candidates list, a signal-desk line, a calendar warning, refusals with
+today's count, an orphan classification and a shadow record. No mid-session row
+shape has been recorded from the live bot (it was flat and closed when UI-7 was
+designed), so every overlay key is one the current API handlers serve, in the
+shape they serve it -- and the file says so, here and in the tests that use it.
+"""
+from __future__ import annotations
+
+from tests.ui7_support import (
+    load_pre_ui7_fixture,
+    market,
+    now_et,
+    position,
+    potential,
+    potential_row,
+    status,
+)
+
+
+def shadow_payload(*, n_holds: int = 31, wins: int = 12, **extra) -> dict:
+    """A `/api/shadow` body as `_shadow_payload` serves it (synthetic numbers)."""
+    enough = n_holds >= 30
+    return {
+        "available": True, "note": None, "hold_hours": 2.0, "flatten_at": "15:40 ET",
+        "provenance": "modelled from the recorded option chain, before fees; not "
+                      "fills, and not any venue's",
+        "definition": "What the bot's top 5 ranked picks would have done if bought "
+                      "at their limit price and sold at the bid when the 2.0-hour "
+                      "hold ends, or at 15:40 ET if that comes first, because the "
+                      "bot never holds into the close.",
+        "floor": 30, "computed_at": now_et(seconds=20), "computed_age_s": 20.0,
+        "last_recorded_at": now_et(hours=4.6), "last_recorded_age_s": 16560.0,
+        "waiting": 2, "due": 0, "overdue": 0, "undatable": 0, "grace_hours": 4.0,
+        "refused_by_risk": 3, "excluded_rows": 1, "excluded_windows": 1,
+        "searched_for": "the desk could not exit",
+        "by_signal": [{
+            "signal": "opening_drive", "label": "opening_drive", "n": 174,
+            "effective_n": n_holds, "sessions": 3,
+            "verdict": "measured" if enough else "insufficient",
+            "independent_wins": wins if enough else None,
+            "win_rate": wins / n_holds if enough else None,
+            "interval": [0.23, 0.57] if enough else None,
+            "unknown": 2, "excluded_degraded": 3, "undated": 0,
+            "last_graded_at": now_et(hours=4.7), "last_graded_age_s": 16900.0}],
+        **extra,
+    }
+
+
+DESK_LINE = ("signal desk: conviction: up 0.31 (<0.40); conviction_inverted: no view; "
+             "momentum: off; momentum_inverted: off; mean_reversion: up 0.44 (held: "
+             "re-fire waits 30 min); mean_reversion_inverted: no view; "
+             "macd_cross: up 0.44; macd_cross_inverted: no view; "
+             "negative_gamma: no view; negative_gamma_inverted: no view")
+
+
+def _unentity(value):
+    """Replace the HTML entities the FEEDS put in headlines (`I&#39;ll`) with the
+    characters they stand for, recursively. That is upstream data, not the page:
+    the page escapes a headline exactly once, so a literal `&#39;` in the data
+    prints as `&#39;` -- correct for the string it was given, and noise for a test
+    that asserts "no markup printed as text". (Decoding entities in ingestion is a
+    separate matter and out of this group's files.)"""
+    if isinstance(value, str):
+        return value.replace("&#39;", "'").replace("&amp;", "&").replace("&quot;", '"')
+    if isinstance(value, list):
+        return [_unentity(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _unentity(v) for k, v in value.items()}
+    return value
+
+
+def in_session_routes(*, potential_rows: int = 30) -> dict:
+    r = load_pre_ui7_fixture()
+    r["/api/news"] = _unentity(r["/api/news"])
+    r["/api/status"] = status(level="L4", profile="paper", cycles=168,
+                              capital=1000.0, symbol="TSLA",
+                              drawdown_halt_fraction=0.8,
+                              kill_switch_daily_loss_fraction=0.5)
+    r["/api/market"] = {**r["/api/market"], **market(chain_age_s=6.0)}
+    r["/api/quote"] = {"available": True, "symbol": "TSLA", "close": 357.45,
+                       "session": "open", "extended": None,
+                       "regular_session_now": True}
+    r["/api/account"] = {
+        **r["/api/account"], "open_positions": 2,
+        "fee_basis": {"basis": "venue_measured", "measured": True,
+                      "label": "venue rate, inferred", "note": "n"},
+        "realised_by_venue": [
+            {"venue": "webull", "trips": 36, "net": -35.85, "gross": -32.0,
+             "fees": 3.85, "simulated": False, "cross_venue": False, "counted": True},
+            {"venue": "simulator", "trips": 1, "net": -65.08, "gross": -65.0,
+             "fees": 0.08, "simulated": True, "cross_venue": False, "counted": False}],
+        "mandate_basis": {
+            "real_desk": True, "counts": "real_venue_fills_only",
+            "not_counted": {"fills": 5, "round_trips": 1, "net": -65.08,
+                            "cross_venue_sells": 3,
+                            "real_fills_without_counted_lot": 0},
+            "shift": {"cash": 65.08, "reserve": 65.08, "float_equity": 0.0},
+            "as_of": now_et(hours=2)}}
+    r["/api/positions"] = [position(),
+                           position("TSLA261002C00360000", dte=4, mark=None)]
+    kinds = ("HELD", "BUYING", "CLOSE", "WAITING")
+    rows = [potential_row(f"TSLA2610{9 + i // 8:02d}C00{360 + i:03d}000",
+                          state=kinds[i] if i < 4 else "WAITING",
+                          confidence=0.31 if i % 3 == 0 else None, dte=4 + i // 8)
+            for i in range(potential_rows)]
+    r["/api/potential"] = potential(
+        rows, cycle_at=r["/api/status"]["view"]["cycle_at"],
+        counts={"HELD": 1, "BUYING": 1, "CLOSE": 1, "WAITING": potential_rows - 3},
+        buy_condition="a strategy must read 40% on it")
+    r["/api/freshness"] = {**r["/api/freshness"], "marks": [
+        {"occ_symbol": "TSLA261002P00335000", "recorded": 0.95, "corrected": 0.95,
+         "basis": "recorded", "shift": 0.0, "effective_age_s": 6.0,
+         "divergence_dollars": 0.0}]}
+    r["/api/shadow"] = shadow_payload()
+    r["/api/signals"] = {
+        "available": False, "threshold": 0.4, "signals": [], "actionable": 0,
+        "contracts": 493, "had_reading": False, "last_ranked_at": None,
+        "note": "no strategy formed a view",
+        "desk": {"line": DESK_LINE, "at": now_et(seconds=25), "age_s": 25.0,
+                 "crash": None, "cycles_scanned": 168,
+                 "oldest_scanned_at": now_et(hours=2),
+                 "entries": [
+                     {"tag": "conviction", "label": "News strength", "direction": "up",
+                      "score": 0.31, "bar": 0.4, "cleared": False, "state": None,
+                      "held": None},
+                     {"tag": "momentum", "label": "Momentum", "direction": None,
+                      "score": None, "bar": None, "cleared": None, "state": "off",
+                      "held": None}]}}
+    r["/api/news"] = {
+        **r["/api/news"],
+        "upcoming": [
+            {"name": "Q3 2026 deliveries", "when": "2026-10-02T09:01:00-04:00",
+             "kind": "deliveries", "days": 3.7, "confirmed": False, "source": "cadence"},
+            {"name": "jobs report Oct", "when": "2026-10-02T08:30:00-04:00",
+             "kind": "macro", "days": 3.7, "confirmed": True, "source": "bls"}],
+        "calendar": [
+            {"kind": "earnings", "covered": True, "warning": "", "lapse": "",
+             "refuses_new_positions_when_blind": True,
+             "next": {"name": "Q3 2026 earnings", "when": "2026-10-21T16:05:00-04:00",
+                      "confirmed": False, "source": "s"}},
+            {"kind": "deliveries", "covered": True,
+             "warning": "deliveries calendar: Q3 2026 deliveries is pencilled in for "
+                        "2026-10-02 and still unconfirmed, with 4 trading day(s) left.",
+             "lapse": "", "refuses_new_positions_when_blind": False,
+             "next": {"name": "Q3 2026 deliveries", "when": "2026-10-02T09:01:00-04:00",
+                      "confirmed": False, "source": "s"}},
+            {"kind": "macro", "covered": True, "warning": "", "lapse": "",
+             "refuses_new_positions_when_blind": False, "next": None}]}
+    r["/api/contracts"] = {**r["/api/contracts"], **{
+        k: r["/api/market"][k] for k in ("snapshot_ts", "data_age_s", "age_at_least_s",
+                                         "age_is_measured", "stale")}}
+    r["/api/refusals"] = {
+        **r["/api/refusals"],
+        "today": {"market_date": "2026-09-28", "total": 412,
+                  "by_rule": {"NO_CANDIDATE": 400}, "undated": 0},
+        "writer": {"last_at": now_et(seconds=25), "last_age_s": 25.0,
+                   "unrecorded_checks": 0, "silent": False},
+        "today_note": None,
+        "rules": [{**x, "plain": "nothing worth buying was found"
+                   if x["rule_code"] == "NO_CANDIDATE" else None}
+                  for x in r["/api/refusals"]["rules"]]}
+    r["/api/pnl"] = {**r["/api/pnl"], "orphan_orders": [
+        {"order_id": "sim-20dd", "occ_symbol": "TSLA260925C00400000", "contracts": 3,
+         "price": 0.8, "venue": "simulator", "closed_at": "2026-09-22T09:32:41-04:00",
+         "class": "explained", "today": False, "reason": "cross_venue",
+         "held_at": ["webull"], "note": "n"}]}
+    r["/api/blockers"] = {**r["/api/blockers"], "binding_factor": "news",
+                          "verdict": "News is the binding factor."}
+    return r

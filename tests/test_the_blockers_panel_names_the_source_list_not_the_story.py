@@ -484,7 +484,7 @@ def test_the_instrumentation_reaches_the_page(snapshot, ledger, now):
     assert "0%" not in blank, "an unscored cycle was drawn as a measured zero"
 
 
-def test_the_measured_ceiling_reaches_the_page(snapshot, ledger, now):
+def test_the_measured_ceiling_reaches_the_page(snapshot, ledger, now, tmp_path):
     """The page said "waiting for a strong enough story" too.
 
     Fixing the endpoint and leaving the sentence would leave the operator
@@ -495,10 +495,26 @@ def test_the_measured_ceiling_reaches_the_page(snapshot, ledger, now):
     body = _blockers(snapshot, [_story(now)], ledger)
     out = _render(["esc", "factorPct", "reachLine"], body, "reachLine(x)")
 
-    assert "has ever reached" in out
-    assert f"{RECORDED_CLUSTERS} clusters" in out
-    assert "the constraint is the source list, not the story" in out
+    # NUMBERS ONLY (UI-7). `reachLine` used to end "the constraint is the
+    # source list, not the story", and it fires whenever the record is
+    # unreachable whichever factor binds -- the server says "source list" only
+    # when news binds, so the two could contradict each other on one panel. The
+    # sentence now lives in the server's verdict, which `renderBlockers` prints
+    # first; `reachLine` keeps the measurement that backs it.
+    assert "Best story ever recorded" in out
+    assert f"{RECORDED_CLUSTERS:,} clusters" in out
+    assert "the constraint is the source list" not in out
     assert "Weakest factor caps it" not in out
+    # The whole panel, through the page's own renderer: the server's verdict
+    # (compared case-insensitively -- the endpoint writes SOURCE LIST) leads it.
+    from tests.page_harness import js, run_page
+
+    panel = run_page(
+        f"renderBlockers({js(body)}); __out=__els['blockers'].innerHTML;",
+        tmp_path=tmp_path)
+    assert "source list" in panel.lower(), (
+        "the server's verdict, which names the source list, is not on the panel")
+    assert "Binding now" in panel
 
 
 def test_the_page_does_not_claim_a_measured_ceiling_below_the_sample_floor(
@@ -583,3 +599,40 @@ def test_the_source_list_is_not_blamed_when_news_is_not_what_binds(
     assert "SOURCE LIST" not in (body.get("verdict") or ""), (
         f"news is {news['value']:.0%} and {binding!r} binds, yet the verdict "
         f"blames the source list: {body.get('verdict')!r}")
+
+
+def test_the_blockers_panel_blamed_the_source_list_while_the_server_named_another_factor(
+        tmp_path):
+    """The page could say "source list" beside a server verdict naming another factor.
+
+    `reachLine`'s first branch fired whenever the record was unreachable,
+    whichever factor bound, and ended "the constraint is the source list, not
+    the story". The server writes "source list" only when NEWS is the binding
+    factor (`/api/blockers`), so with the data factor binding the panel could
+    print the server's data-factor verdict and, under it, a sentence of its own
+    contradicting it. Two deciders of one fact is one too many: the sentence
+    was removed from the page and the server's is the one printed.
+    """
+    from tests.page_harness import js, run_page
+
+    body = {
+        "threshold": 0.40, "current_best": 0.31,
+        "reachable": False, "reachable_on_the_record": False,
+        "ceiling_with_best_recorded_news": 0.31, "ceiling_with_perfect_news": 0.62,
+        "news_ceiling_measured": {"sample": 4586, "sample_floor": 30,
+                                  "best_confidence": 0.50},
+        "binding_factor": "data",
+        "verdict": "The data factor is the constraint: the chain arrives too old.",
+        "factors": [
+            {"name": "news", "value": 0.31, "why": "best story", "fix": None},
+            {"name": "data", "value": 0.42, "why": "old chain", "fix": "fetch sooner"},
+        ],
+    }
+    out = run_page(
+        f"renderBlockers({js(body)}); __out=__els['blockers'].innerHTML;",
+        tmp_path=tmp_path)
+    assert "data factor is the constraint" in out
+    assert "the constraint is the source list" not in out.lower(), (
+        "the page blamed the source list under a verdict that names the data factor")
+    assert "not the story" not in out
+    assert "Best story ever recorded: 50% across 4,586 clusters" in out

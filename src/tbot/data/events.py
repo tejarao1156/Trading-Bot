@@ -528,8 +528,9 @@ line.
 
 `EarningsCoverage.lead_time_warning` is unaffected by this cache: it is
 computed and returned on every call regardless of whether the line is logged,
-so a caller that reads the field (there is none today; the log is the only
-reader) never sees a stale or suppressed value. Only the log line is deduped.
+so a caller that reads the field never sees a stale or suppressed value. Only
+the log line is deduped. `/api/news` reads it, with ``quiet=True`` so a page
+poll neither logs the line nor takes the loop's once-a-day slot for it.
 
 Cleared between tests by `tests/conftest.py`'s
 `_reset_lead_time_warning_dedup`, for the same reason `_reset_learned_state`
@@ -563,7 +564,8 @@ def _trading_days_until(now: dt.datetime, when: dt.datetime) -> int | None:
 
 def _schedule_coverage(now: dt.datetime, kind: str,
                        schedule: list[ScheduledEvent],
-                       refresh_hint: str) -> EarningsCoverage:
+                       refresh_hint: str, *,
+                       quiet: bool = False) -> EarningsCoverage:
     """Shared by :func:`earnings_coverage`, :func:`deliveries_coverage` and
     :func:`macro_schedule_coverage`. Same three-way question -- is there an
     entry of this ``kind`` ahead of ``now``, has the list run out, or has an
@@ -578,6 +580,14 @@ def _schedule_coverage(now: dt.datetime, kind: str,
     the way the earnings half was before 2026-09-15: ``is_in_event_window``
     quietly returns ``None`` past the end of a hard-coded list, and nothing
     said the list itself had stopped covering the present.
+
+    ``quiet`` is for a READER that is not the trading loop -- the dashboard's
+    ``/api/news``. With it set the lead-time warning is still built and still
+    returned (the sentence is the thing the page wants), but it is neither
+    logged nor recorded in ``_LEAD_TIME_WARNING_SAID``. Without it, a page poll
+    on the web thread could log the day's WARNING line and take the loop's
+    once-a-day slot for it: a GET that changes state the loop reads. Every
+    existing caller leaves it at its default and is unchanged.
     """
     events = sorted((e for e in schedule if e.kind == kind), key=lambda e: e.when)
     if not events:
@@ -607,7 +617,7 @@ def _schedule_coverage(now: dt.datetime, kind: str,
                     # See `_LEAD_TIME_WARNING_SAID`'s docstring.
                     dedup_key = (kind, event.name, event.when.isoformat(),
                                  now.astimezone(ET).date().isoformat())
-                    if dedup_key not in _LEAD_TIME_WARNING_SAID:
+                    if not quiet and dedup_key not in _LEAD_TIME_WARNING_SAID:
                         _LEAD_TIME_WARNING_SAID.add(dedup_key)
                         log.warning("%s", warning)
             return EarningsCoverage(event, lead_time_warning=warning)
@@ -633,7 +643,8 @@ def _schedule_coverage(now: dt.datetime, kind: str,
 
 
 def earnings_coverage(now: dt.datetime,
-                      schedule: list[ScheduledEvent] | None = None) -> EarningsCoverage:
+                      schedule: list[ScheduledEvent] | None = None, *,
+                      quiet: bool = False) -> EarningsCoverage:
     """The next earnings announcement this calendar can still be trusted about.
 
     Three outcomes, and the two that are not an event are the whole reason this
@@ -658,11 +669,13 @@ def earnings_coverage(now: dt.datetime,
     cheerful ``None`` that reads the same as "nothing is near".
     """
     schedule = TSLA_SCHEDULE if schedule is None else schedule
-    return _schedule_coverage(now, "earnings", schedule, _REFRESH_IN_PLACE)
+    return _schedule_coverage(now, "earnings", schedule, _REFRESH_IN_PLACE,
+                              quiet=quiet)
 
 
 def deliveries_coverage(now: dt.datetime,
-                        schedule: list[ScheduledEvent] | None = None) -> EarningsCoverage:
+                        schedule: list[ScheduledEvent] | None = None, *,
+                        quiet: bool = False) -> EarningsCoverage:
     """The next deliveries release this calendar can still be trusted about.
 
     Mirrors :func:`earnings_coverage` exactly, for the other half of
@@ -678,7 +691,8 @@ def deliveries_coverage(now: dt.datetime,
     hand-written list, and only one of them had a guard.
     """
     schedule = TSLA_SCHEDULE if schedule is None else schedule
-    return _schedule_coverage(now, "deliveries", schedule, _REFRESH_IN_PLACE)
+    return _schedule_coverage(now, "deliveries", schedule, _REFRESH_IN_PLACE,
+                              quiet=quiet)
 
 
 _MACRO_REFRESH = (
@@ -688,8 +702,8 @@ _MACRO_REFRESH = (
 
 
 def macro_schedule_coverage(now: dt.datetime,
-                            schedule: list[ScheduledEvent] | None = None
-                            ) -> EarningsCoverage:
+                            schedule: list[ScheduledEvent] | None = None, *,
+                            quiet: bool = False) -> EarningsCoverage:
     """Whether ``MACRO_SCHEDULE`` still has an FOMC/CPI/jobs entry ahead of
     ``now``.
 
@@ -708,7 +722,8 @@ def macro_schedule_coverage(now: dt.datetime,
     ``test_the_macro_calendar_goes_red_before_it_runs_out``.
     """
     schedule = MACRO_SCHEDULE if schedule is None else schedule
-    return _schedule_coverage(now, "macro", schedule, _MACRO_REFRESH)
+    return _schedule_coverage(now, "macro", schedule, _MACRO_REFRESH,
+                              quiet=quiet)
 
 
 def is_in_event_window(now: dt.datetime,

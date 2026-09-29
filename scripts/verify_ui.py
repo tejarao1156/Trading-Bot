@@ -22,28 +22,33 @@ PANELS = [
     ("session",             "c-session",    False),
     ("Breaking news",       "news-unsched", True),
     ("Put/call balance",    "pcboxes",      False),
-    ("This week contracts", "week",         False),
+    ("Busiest contracts",   "week",         False),
     ("Account",             "account",      False),
-    ("Forward view",        "forward",      False),
-    ("Forward contracts",   "fwdcontracts", False),
+    ("By expiry date",      "forward",      False),
+    ("Every traded contract", "fwdcontracts", False),
     ("Gamma by strike",     "gex",          False),
     ("Confidence bands",    "bands",        False),
     ("Chart read",          "regime",       True),
     ("Data accuracy",       "accuracy",     False),
     ("What it has learned", "learning",     True),
     ("Potential buys",      "watchlist",    False),
-    ("Why not trading",     "blockers",     False),
+    ("What is stopping a trade", "blockers", False),
     ("Staying online",      "resilience",   False),
     ("Source health",       "health",       False),
-    ("Open positions",      "positions",    True),
-    ("Closed trades",       "closed",       True),
-    ("Rejections",          "rejections",   True),
+    ("Open positions",      "positions",    False),
+    ("Pair caption",        "pairasof",     False),
+    ("Standing sell",       "protection",   False),
+    ("Signal block",        "deskline",     False),
+    ("Top picks, graded",   "shadow",       False),
+    ("Refusals it recorded", "refusals",    False),
+    # Empty is legitimate here: nothing may be scheduled inside the horizon.
+    ("Known ahead",         "upcoming",     True),
     ("Cycle log",           "cycles",       False),
     ("Feature status",      "features",     True),
     # Added 2026-09-08 with the panels themselves. A panel this script does not
     # know about is a panel that can go blank without anyone finding out, which
     # is the exact failure this script exists to catch.
-    ("What it is looking at","potential",   False),
+    ("What it is looking at", "potential",  False),
     ("Unplaceable news",    "news-unknown", True),
     ("Strategy lab",        "lab",          False),
     ("Trading days",        "days",         True),
@@ -77,8 +82,15 @@ def main() -> int:
         page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
         page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}")
                 if m.type == "error" else None)
-        page.goto(URL, wait_until="networkidle", timeout=45_000)
-        page.wait_for_timeout(6_000)          # let one refresh cycle land
+        # NOT `networkidle`: the page polls every five seconds, so the network
+        # may never go idle (a probe timed out at 60s). Wait instead for the
+        # header's own "updated" chip to show an Eastern time, which is drawn
+        # only once a refresh has landed.
+        page.goto(URL, wait_until="domcontentloaded", timeout=45_000)
+        page.wait_for_function(
+            "() => /ET$/.test((document.getElementById('c-updated')"
+            " || {}).textContent || '')", timeout=90_000)
+        page.wait_for_timeout(2_000)          # let the rest of that refresh land
 
         print(f"{URL}\n")
         print(f"{'panel':<22}{'id':<15}{'chars':>7}  state")
