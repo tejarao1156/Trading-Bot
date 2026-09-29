@@ -458,6 +458,23 @@ DEFAULTS: dict[str, Any] = {
     # to the adapter. Every protective method is a no-op while it is off: no
     # request of any kind, not a cheaper one.
     "protective_orders_enabled": False,
+    # webull-2#8 (G-VENUE-1): the standing sell's client_order_id digested no
+    # session, so the next session's re-protect of the same lot recomputed the
+    # identical 32 characters and asked the venue to accept an id it may
+    # already hold, EXPIRED or CANCELLED, from the session before. The fix
+    # (`WebullBroker(session_scoped_protective_coid=...)`, read by
+    # `broker.webull.webull_session_scoped_protective_coid_enabled`) merged
+    # behind a switch that had no key here and was passed by neither
+    # construction, so it could never take effect (CP1-3).
+    #
+    # **True** because the design (DESIGN-S5-and-venue-2026-09-24.md G-VENUE-1)
+    # states no default and this only repairs the id of an order path that is
+    # disarmed today: `protective_orders_enabled` above is still False, so
+    # `protect()` sends nothing at all until an operator arms it, and Webull's
+    # resting stop stays OFF. Read by `app._live_broker` and
+    # `broker.registry._webull_sandbox`; `WebullBroker`'s own constructor
+    # default stays False, so every other construction is unchanged.
+    "webull_session_scoped_protective_coid": True,
     # The live trailing stop (DESIGN-live-trail-2026-09-28.md), which is what
     # lets a winner keep running past the fixed +50% target while the price is
     # still rising and sells it when the price actually turns down, rather

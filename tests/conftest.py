@@ -140,6 +140,36 @@ def disarm_the_venue(monkeypatch) -> None:
     monkeypatch.setattr(tbot.app, "_WEBULL_ARMED_AT_START", False)
 
 
+@pytest.fixture(autouse=True)
+def _the_suite_opts_into_a_simulated_desk_on_its_temporary_stores(monkeypatch):
+    """The suite's own, explicit opt-in to a simulated desk (G-V1, CV8).
+
+    Trades execute only at Webull paper, so a production ``build`` on a store
+    that has never recorded a real-venue fill now halts instead of getting a
+    ``SimulatedBroker``. About 147 tests build the application on a temporary
+    store and trade on a simulator, so they opt in here, through the one
+    test-only module constant ``app._TEST_ONLY_SIMULATED_DESK``.
+
+    That constant is a bare literal ``False`` in ``src`` that nothing reads from
+    the environment, ``.env`` or a settings row, which is the whole point: this
+    fixture is the only thing that can turn it on, and
+    ``test_the_suite_opt_in_was_reachable_from_the_host`` holds it there. A test
+    about production behaviour turns it back off explicitly.
+
+    ``raising`` is left at its default of True, so a rename of the constant
+    fails every test at setup instead of quietly leaving the suite on halted
+    desks or, worse, the opt-in silently unwired.
+
+    The retired ``TBOT_ALLOW_SIMULATOR_ON_VENUE_BOOK`` warning flag is forced
+    False as well, so a suite run from a shell that still exports the variable
+    does not log a warning from every build.
+    """
+    import tbot.app
+
+    monkeypatch.setattr(tbot.app, "_TEST_ONLY_SIMULATED_DESK", True)
+    monkeypatch.setattr(tbot.app, "_IGNORED_SIMULATOR_SWITCH_SET_AT_START", False)
+
+
 WEBULL_DATA_SWITCHES = ("TBOT_WEBULL_QUOTES", "TBOT_WEBULL_CHAIN")
 """The two host switches that arm the Webull DATA reader (design section 5)."""
 

@@ -41,7 +41,7 @@ from tbot.app import (
     _held_away_venues,
     build,
     ledger_venues,
-    simulator_on_venue_book_allowed,
+    simulator_switch_is_set,
     stranded_book,
 )
 from tbot.broker.base import (
@@ -83,14 +83,15 @@ HELD = "TSLA260918C00380000"      # what `quote()` describes
 # ------------------------------------------------------------------ fixtures
 @pytest.fixture(autouse=True)
 def _guard_armed_whatever_this_host_exports(monkeypatch):
-    """Every test below states the switch it is run under.
+    """Every test below states the flag it is run under.
 
-    ``_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START`` is read from the host
-    environment at import, so a machine that exports the disarm variable would
-    otherwise run this whole file against a guard that is off -- and every
-    assertion here would pass for the wrong reason.
+    G-V1 retired the disarm switch: ``_IGNORED_SIMULATOR_SWITCH_SET_AT_START``
+    is read from the host environment at import and drives one WARNING only.
+    It is pinned False here so a machine that still exports the variable does
+    not log from every build in this file; the tests that are about the ignored
+    switch set it themselves.
     """
-    monkeypatch.setattr(tbot_app, "_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START",
+    monkeypatch.setattr(tbot_app, "_IGNORED_SIMULATOR_SWITCH_SET_AT_START",
                         False)
 
 
@@ -431,15 +432,14 @@ def test_the_six_the_simulator_closed_were_gone_from_the_book(tmp_path):
 
 
 # ================================================================ the switch
-def test_the_switch_that_disarms_the_guard_reached_nothing(tmp_path,
-                                                           monkeypatch):
-    """``protective_orders_enabled`` was read, published as ``armed: true``,
-    and wired to nothing for four days. One switch, and it must reach the code
-    that acts.
+def test_the_retired_switch_reached_the_code_that_chooses_the_broker(
+        tmp_path, monkeypatch):
+    """G-V1 (P6, CV3): the switch that used to disarm this guard is IGNORED.
 
-    Both directions, because a switch that can only ever say "on" is not a
-    switch: armed gives the stranded desk, disarmed gives back the plain
-    simulator that shipped before this guard existed.
+    It used to be the one input that turned the stranded desk back into a plain
+    simulator. Both settings of the flag now give the stranded desk: trades
+    execute only at Webull paper, and setting a variable is not a reason to
+    trade anywhere else.
     """
     seeded_ledger(tmp_path)
 
@@ -449,31 +449,29 @@ def test_the_switch_that_disarms_the_guard_reached_nothing(tmp_path,
     finally:
         app.close()
 
-    monkeypatch.setattr(tbot_app, "_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START",
+    monkeypatch.setattr(tbot_app, "_IGNORED_SIMULATOR_SWITCH_SET_AT_START",
                         True)
     app = built(tmp_path)
     try:
-        assert type(app.engine.broker) is SimulatedBroker, \
-            "the disarm switch did not reach the code that chooses the broker"
+        assert isinstance(app.engine.broker, StrandedBookBroker), \
+            "the retired switch put a simulator on a desk held at a venue"
+        assert not isinstance(app.engine.broker, SimulatedBroker)
     finally:
         app.close()
 
 
 def test_a_safety_default_arrived_disarmed():
-    """Off by default is for capabilities. A guard against a fake fill is not
-    one, so it ships ON and the switch DISARMS it.
-
-    The direction matters and it is the safe one: the plist edit that caused
-    this incident *dropped* a variable, and an absent variable here can only
-    ever make the desk more careful.
+    """The retired switch's spelling of "on" is still ``webull_armed``'s, so the
+    "ignored" WARNING fires on exactly the values that used to disarm the guard
+    and on no others. It drives a log line and nothing else.
     """
-    assert simulator_on_venue_book_allowed({}) is False, \
-        "a host that sets nothing got a disarmed guard"
+    assert simulator_switch_is_set({}) is False, \
+        "a host that sets nothing was told a switch was ignored"
     for off in ("", "   ", "0", "no", "off", "false", "maybe", "TRUE-ish"):
-        assert simulator_on_venue_book_allowed(
+        assert simulator_switch_is_set(
             {ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV: off}) is False, off
     for on in ("1", "true", "TRUE", "yes", " Yes "):
-        assert simulator_on_venue_book_allowed(
+        assert simulator_switch_is_set(
             {ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV: on}) is True, on
     assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV == \
         "TBOT_ALLOW_SIMULATOR_ON_VENUE_BOOK"
@@ -482,14 +480,11 @@ def test_a_safety_default_arrived_disarmed():
 def test_the_shipped_default_was_flipped_and_nothing_failed():
     """The one line the whole guard rests on, and it was asserted by nothing.
 
-    ``_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START`` is derived from the host
-    environment at import. The two tests either side of this one cover
-    env -> function and constant -> broker; nobody covered env -> constant, so
-    replacing the initialiser with the literal ``True`` -- shipping the safety
-    default DISARMED -- left the whole suite green. A bad conflict resolution
-    during the merge, a "simplification", or a reorder that moved the read after
-    ``load_dotenv()`` would all do it, and the next dropped plist variable would
-    then be 2026-09-22 again.
+    ``_IGNORED_SIMULATOR_SWITCH_SET_AT_START`` is derived from the host
+    environment at import, and after G-V1 it drives the "ignored" WARNING only.
+    Nobody covered env -> constant, so replacing the initialiser with a literal
+    would have left the whole suite green while the warning lied in one
+    direction or the other.
 
     The module is re-executed under a private name rather than
     ``importlib.reload``: reload would rebind ``tbot.app``'s globals under every
@@ -511,17 +506,17 @@ def test_the_shipped_default_was_flipped_and_nothing_failed():
             with pytest.MonkeyPatch.context() as mp:
                 mp.setattr(tbot_app.os, "environ", dict(env))
                 spec.loader.exec_module(module)
-            return module._SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START
+            return module._IGNORED_SIMULATOR_SWITCH_SET_AT_START
         finally:
             sys.modules.pop(name, None)
 
     assert constant_under({}) is False, \
-        "an absent variable armed nothing: the guard shipped DISARMED"
+        "an absent variable was reported as an ignored switch"
     assert constant_under({"TBOT_ALLOW_WEBULL": "1"}) is False, \
-        "an unrelated variable disarmed the guard"
+        "an unrelated variable was reported as the ignored switch"
     assert constant_under({ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV: "0"}) is False
     assert constant_under({ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV: "1"}) is True, \
-        "the host asked for a simulator over a venue book and was refused"
+        "the ignored switch was set and the process never noticed"
     assert constant_under({ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV: "yes"}) is True
 
 
@@ -645,7 +640,7 @@ def test_a_lot_whose_venue_the_ledger_never_recorded_was_read_as_the_simulator(
 
     # Through the chooser, not only through the reader: an unknown-provenance
     # book must shut the desk where the broker is actually picked.
-    chosen = _desk_broker(pf, allowed=False, corrected_marks=lambda: {})
+    chosen = _desk_broker(pf, corrected_marks=lambda: {})
     assert isinstance(chosen, StrandedBookBroker)
 
 
@@ -681,14 +676,13 @@ def test_a_book_that_could_not_be_read_was_assumed_flat():
         assert stranded is not None, type(book).__name__
         assert stranded.unreadable is True, type(book).__name__
         assert "unknown is not zero" in stranded.describe()
-        chosen = _desk_broker(book, allowed=False, corrected_marks=lambda: {})
+        chosen = _desk_broker(book, corrected_marks=lambda: {})
         assert isinstance(chosen, StrandedBookBroker), (
             f"an unreadable book ({type(book).__name__}) reached a simulator "
             f"through the code that chooses the broker")
         assert chosen.last_health.connected is False
-        # The switch still reaches it, in the other direction.
-        assert type(_desk_broker(book, allowed=True,
-                                 corrected_marks=lambda: {})) is SimulatedBroker
+        # The retired switch is not an argument any more: there is no way to
+        # ask this chooser for a simulator over an unreadable book.
 
 
 def test_a_compound_venue_label_hid_the_venue_inside_it():
@@ -854,9 +848,8 @@ def test_the_reason_was_cut_before_the_part_that_was_true():
         assert "close any open lot by hand" in cut, f"{name}: {cut}"
         # ... and the remedy is a whole clause, never severed mid-word.
         assert cut.index("hand. ") < 200, name
-        # The switch that rolls this back is named in the reason itself, not
-        # only in a log line that has scrolled away by the third restart.
-        assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV in book.describe(), name
+        # G-V1: no reason advertises a way to put a simulator on the desk.
+        assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV not in book.describe(), name
 
 
 def test_unknown_was_rendered_as_a_venue_name():
@@ -883,45 +876,28 @@ def test_unknown_was_rendered_as_a_venue_name():
     assert f"{HELD} x1 at {VENUE_UNKNOWN}" in only, only
 
 
-def test_the_disarmed_guard_was_invisible_on_every_surface(tmp_path,
-                                                           monkeypatch):
-    """A read path before a write path, for the dangerous direction too.
+def test_the_ignored_switch_left_the_desk_looking_like_a_paper_session(
+        tmp_path, monkeypatch):
+    """G-V1: with the retired switch set, the panel does not show a healthy
+    paper desk. The desk is the halting broker, ``connected`` is false, and no
+    surface names the switch as something to set.
 
-    Disarmed, the desk is a plain ``SimulatedBroker`` -- so ``_venue_status``
-    took the no-health branch and published "in-process simulator: this venue is
-    the bot", ``connected: true``, ``halted: false``. That is the 2026-09-22
-    configuration rendered as a normal paper session, with the one ERROR line
-    naming the switch already scrolled out of the log. ``/api/protection``
-    publishes ``armed`` for the protective-orders switch; this one published
-    nothing anywhere.
+    This replaces the read-path test for the disarmed guard: there is no
+    disarmed guard any more, so the dangerous configuration it described
+    (a simulator trading a desk whose money is at a venue, published as a
+    normal paper session) cannot be reached and must not be reachable again.
     """
     seeded_ledger(tmp_path)
-    monkeypatch.setattr(tbot_app, "_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START",
+    monkeypatch.setattr(tbot_app, "_IGNORED_SIMULATOR_SWITCH_SET_AT_START",
                         True)
     app = built(tmp_path)
     try:
-        assert type(app.engine.broker) is SimulatedBroker, \
-            "the disarm switch did not reach the code that chooses the broker"
+        assert isinstance(app.engine.broker, StrandedBookBroker)
         status = app._venue_status(UTC_OPEN)
         assert status is not None
-        assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV in status.detail, \
-            "nothing on any surface says the guard is off"
-        assert "SIMULATOR TRADING A VENUE DESK" in status.detail
-        # This branch of `_venue_status` does not truncate today -- only the
-        # `health()` branch does -- but the switch's name is inside the first
-        # 200 characters anyway (193, measured), so making the two branches
-        # consistent later cannot silently drop it.
-        assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV in status.detail[:200], \
-            status.detail[:200]
-    finally:
-        app.close()
-
-    # ... and armed, the same field is the unremarkable sentence it always was.
-    monkeypatch.setattr(tbot_app, "_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START",
-                        False)
-    app = built(tmp_path)
-    try:
-        assert isinstance(app.engine.broker, StrandedBookBroker)
+        assert status.connected is False and status.remote is True
+        assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV not in status.detail
+        assert "WILL NOT REOPEN BY ITSELF" in status.detail
     finally:
         app.close()
 
@@ -929,7 +905,7 @@ def test_the_disarmed_guard_was_invisible_on_every_surface(tmp_path,
     try:
         assert type(plain.engine.broker) is SimulatedBroker
         assert plain._venue_status(UTC_OPEN).detail.startswith(
-            "in-process simulator"), "a flat laptop's panel changed"
+            "in-process simulator"), "a flat test desk's panel changed"
     finally:
         plain.close()
 
@@ -965,25 +941,17 @@ def test_a_second_narrower_spelling_of_the_simulator_venue():
 
 # ============================================= the decision, said out loud
 def test_the_dangerous_configuration_was_silent(caplog):
-    """Disarming this guard is a choice an operator may make, and it is not one
-    that may be made quietly: a book held at a venue and traded by a simulator
-    has to leave a line naming the switch that allowed it.
+    """A book held at a venue with no adapter halts, loudly, at ERROR, and the
+    line names the venue and never the retired switch. (It used to be the line
+    that named the switch that had allowed a simulator; that path is gone.)
     """
     with caplog.at_level(logging.ERROR, logger="tbot.app"):
-        chosen = _desk_broker(book_at("webull"), allowed=True,
-                              corrected_marks=lambda: {})
-    assert type(chosen) is SimulatedBroker
-    said = "\n".join(r.getMessage() for r in caplog.records)
-    assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV in said, said
-    assert "webull" in said, said
-
-    caplog.clear()
-    with caplog.at_level(logging.ERROR, logger="tbot.app"):
-        halted = _desk_broker(book_at("webull"), allowed=False,
-                              corrected_marks=lambda: {})
+        halted = _desk_broker(book_at("webull"), corrected_marks=lambda: {})
     assert isinstance(halted, StrandedBookBroker)
     said = "\n".join(r.getMessage() for r in caplog.records)
     assert "HALTED" in said, said
+    assert "webull" in said, said
+    assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV not in said, said
 
 
 def test_the_stranded_desk_answered_a_request_it_could_not_make():
