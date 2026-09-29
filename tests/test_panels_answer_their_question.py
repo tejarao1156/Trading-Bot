@@ -44,19 +44,28 @@ def test_the_ranked_panel_reports_the_contract_count_it_looked_at():
     assert '"had_reading": reading is not None' in src
 
 
-def test_the_why_not_trading_panel_falls_through_to_the_binding_factor():
+def test_the_blockers_panel_leads_with_the_servers_binding_factor_and_verdict():
     """A rejection exists only once something was proposed.
 
-    So on a cycle where nothing was proposed the panel went blank at exactly
-    the moment its own question mattered, while /api/blockers held the answer.
+    So on a cycle where nothing was proposed the "Why not trading" panel went
+    blank at exactly the moment its own question mattered, while /api/blockers
+    held the answer -- and that fallback was the ONLY reader of the endpoint's
+    `verdict` and `binding_factor`. UI-7 retired that panel (its in-memory count
+    was empty whenever every check refused, which is 99% of refusals) and moved
+    the reader to where the answer belongs: the blockers panel, "What is stopping
+    a trade right now", which leads with both.
     """
+    import re
+
     import tbot.web.api as api_mod
 
     page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
-    assert "nothing was proposed, so nothing was" in page
-    assert "bl.binding_factor" in page, (
-        "the panel no longer reads the binding factor when there is nothing "
-        "to reject")
+    fn = re.search(r"function renderBlockers\(.*?\n\}\n", page, re.S).group(0)
+    assert "bl.binding_factor" in fn and "bl.verdict" in fn, (
+        "the blockers panel no longer reads the server's own answer")
+    assert "Binding now" in fn
+    assert "nothing was proposed, so nothing was" not in page, (
+        "the retired fallback is back")
 
 
 def test_the_learning_panel_shows_progress_toward_the_floor():

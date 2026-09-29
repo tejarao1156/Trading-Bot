@@ -144,8 +144,13 @@ def test_the_buy_threshold_is_shown_at_the_top_of_the_panel():
 
     page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
     assert "d.threshold" in page, "the page still ignores the threshold it is sent"
-    assert "conviction bar ${bar}%" in page, (
+    # UI-7 dropped the word "conviction" from the tag (the column heading now
+    # says "Buy score (bar 40%)"), but the bar is still stated twice: in the
+    # tag and in the heading of the column it is the bar for.
+    assert "bar ${bar}% · " in page, (
         "the header chip does not state the bar")
+    assert "Buy score (bar ${bar}%)" in page, (
+        "the Buy score column does not name the bar it is judged against")
     assert "learning —" in page or "learning \u2014" in page, (
         "the header does not lead with the learned state")
     assert "A contract is bought when a strategy reads" in page, (
@@ -157,10 +162,14 @@ def test_a_reading_is_shown_against_the_bar_not_on_its_own():
     import tbot.web.api as api_mod
 
     page = (pathlib.Path(api_mod.__file__).parent / "static" / "index.html").read_text()
-    assert "confPct-barPct" in page, "the gap to the bar is not computed"
-    i = page.index("confPct-barPct")
-    window = page[i:i + 600]
-    assert "+${Math.round(gap)}" in window, "a clearing reading shows no margin"
+    # UI-7: the Buy score cell says "31% · 9 short" or "43% · clears" instead
+    # of a bare "+9"/"-9" suffix. The reading is still stated against the bar,
+    # and both directions still say how far.
+    assert "barPct-confPct" in page, "the gap to the bar is not computed"
+    i = page.index("barPct-confPct")
+    window = page[i - 300:i + 300]
+    assert "clears" in window and "short" in window, (
+        "a reading does not say whether it clears the bar, or by how much it falls short")
 
 
 def test_the_threshold_is_actually_served_by_the_endpoint():

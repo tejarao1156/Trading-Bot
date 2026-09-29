@@ -37,6 +37,7 @@ __all__ = [
     "PredictionRow",
     "SignalRecord",
     "TimestampRepair",
+    "UnresolvedRows",
     "degraded_windows",
     "graded_by_signal",
     "load_shadow_predictions",
@@ -44,6 +45,7 @@ __all__ = [
     "pending_predictions",
     "record_shadow_candidate",
     "resolve_prediction",
+    "unresolved_due_times",
 ]
 
 
@@ -460,6 +462,53 @@ def normalise_prediction_timestamps(
     return repair
 
 
+@dataclass(frozen=True, slots=True)
+class UnresolvedRows:
+    """When every still-unresolved prediction falls due, and what cannot be dated.
+
+    ``due_times`` are parsed, timezone-aware instants (UTC). ``unparseable``
+    and ``naive`` are counted apart and never guessed into a due time: the same
+    two cases `pending_predictions` leaves pending for ever by design, so a
+    reader built on this and the grader agree about which rows are datable.
+    """
+
+    due_times: tuple[dt.datetime, ...]
+    unparseable: int
+    naive: int
+
+    @property
+    def undatable(self) -> int:
+        return self.unparseable + self.naive
+
+
+def unresolved_due_times(conn: sqlite3.Connection) -> UnresolvedRows:
+    """The due instant of every unresolved prediction. A READ: nothing is written.
+
+    Built for the dashboard's shadow panel, which needs to say how many rows are
+    still waiting for their hold to end, how many are due and inside the grader's
+    grace, how many are past it, and how many can never be graded. It uses this
+    module's own `_parse_dt` and the same rules as :func:`pending_predictions`
+    -- an unparseable or naive ``resolve_after`` is left out of ``due_times`` and
+    counted -- so the page and the grader can never disagree about which rows
+    are datable. The comparison against "now" is the CALLER's, per request, on
+    these instants: a count cached with its verdict would freeze an age.
+    """
+    times: list[dt.datetime] = []
+    unparseable = naive = 0
+    for row in conn.execute(
+            "SELECT resolve_after FROM shadow_prediction "
+            "WHERE resolved = 0").fetchall():
+        when = _parse_dt(row["resolve_after"])
+        if when is None:
+            unparseable += 1
+        elif when.tzinfo is None:
+            naive += 1
+        else:
+            times.append(when.astimezone(dt.UTC))
+    times.sort()
+    return UnresolvedRows(tuple(times), unparseable, naive)
+
+
 def load_shadow_predictions(conn: sqlite3.Connection, *,
                             start: dt.date | None = None,
                             end: dt.date | None = None) -> list[PredictionRow]:
@@ -619,8 +668,21 @@ def degraded_windows(conn: sqlite3.Connection, *,
     through ``tbot.storage.trades``: this is a read, and the two tables are
     joined only here.
     """
+    # The marker filter runs in SQL so a reader on a 60,000-row table does not
+    # drag every row into Python: `instr(detail, ?) > 0` per marker, joined by
+    # OR and built from `DESK_BLOCKED_MARKERS` as it stands NOW, with bound
+    # parameters. `instr` is case-sensitive and has no wildcards, exactly like
+    # Python's `in` below -- `LIKE` would be neither (it folds ASCII case and
+    # treats `%` and `_` as wildcards), and a hard-coded clause would ignore a
+    # third marker added to the tuple. The Python check stays after it, so the
+    # SQL can only ever be a narrowing of what the Python already decides.
+    markers = tuple(DESK_BLOCKED_MARKERS)
+    if not markers:
+        return []
+    clause = " OR ".join("instr(detail, ?) > 0" for _ in markers)
     rows = conn.execute(
-        "SELECT as_of, detail FROM rejection WHERE detail IS NOT NULL"
+        "SELECT as_of, detail FROM rejection WHERE detail IS NOT NULL "
+        f"AND ({clause})", markers
     ).fetchall()
     seen: dict[dt.datetime, set[str]] = {}
     for r in rows:
@@ -729,6 +791,12 @@ class SignalRecord:
     """Rows whose outcome instant will not parse, so they could not be tested
     against the degraded windows. Kept in the counts and reported here rather
     than dropped, which would be survivorship bias by another door."""
+    independent_wins: int = 0
+    """Wins among the ``effective_n`` non-overlapping rows -- the SAME subset
+    `effective_n` counts, taken from `independent_rows(graded)` once, so no
+    reader (the dashboard's shadow panel included) re-implements the grouping
+    and drifts from it. Additive, with a default, so every existing
+    construction is unchanged."""
 
     @property
     def win_rate(self) -> float | None:
@@ -836,6 +904,7 @@ def graded_by_signal(conn: sqlite3.Connection, *,
         pct = [r.pnl_pct for r in graded if r.pnl_pct is not None]
         stamps = [w for w in (_placeable(r.outcome_at) for r in graded)
                   if w is not None]
+        independent = independent_rows(graded)
         out.append(SignalRecord(
             signal=name,
             n=len(graded),
@@ -847,10 +916,12 @@ def graded_by_signal(conn: sqlite3.Connection, *,
             net_dollars=(sum(pnl) if pnl else None),
             median_pnl_pct=_median(pct),
             sessions=len({r.market_date for r in graded}),
-            effective_n=len(independent_rows(graded)),
+            effective_n=len(independent),
             resolved_from=(min(stamps) if stamps else None),
             resolved_to=(max(stamps) if stamps else None),
             excluded_degraded=dropped.get(name, 0),
-            undated=undated.get(name, 0)))
+            undated=undated.get(name, 0),
+            independent_wins=sum(1 for r in independent
+                                 if r.resolution == "WIN")))
     return GradedShadowRecord(by_signal=tuple(out), windows=found,
                               rows_read=len(rows), excluded_degraded=excluded)

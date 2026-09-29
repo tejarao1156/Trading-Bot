@@ -18,7 +18,6 @@ from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
-from tbot.risk.portfolio import Portfolio, Position
 from tbot.web import api
 from tbot.web.api import DashboardState, _view_disagreement, create_app
 
@@ -76,7 +75,7 @@ def test_a_venue_nobody_checked_was_served_as_measured_disconnected():
 
 
 # ------------------------------------------------------------------ 66
-@pytest.mark.parametrize("path", ["/api/cycles", "/api/closed", "/api/trades",
+@pytest.mark.parametrize("path", ["/api/cycles", "/api/trades",
                                   "/api/webull", "/api/signals", "/api/potential",
                                   "/api/refusals", "/api/news_to_trade"])
 def test_a_zero_or_negative_limit_returned_everything_or_a_surprising_slice(path):
@@ -87,9 +86,11 @@ def test_a_zero_or_negative_limit_returned_everything_or_a_surprising_slice(path
 
 
 def test_the_page_limits_are_still_accepted():
-    """The page asks for 200 closed trades and 30 cycles; both must still work."""
+    """The page asks for 200 trades (the one list of closed round trips), 400
+    potential rows and 30 cycles; all must still work."""
     c = _client()
-    assert c.get("/api/closed?limit=200").status_code == 200
+    assert c.get("/api/trades?limit=200").status_code == 200
+    assert c.get("/api/potential?limit=400").status_code == 200
     assert c.get("/api/cycles?limit=30").status_code == 200
 
 
@@ -159,16 +160,9 @@ def test_a_cross_venue_round_trip_was_split_out_as_a_real_venue(monkeypatch):
 
 
 # ------------------------------------------------------------------ 39
-def test_the_no_ledger_closed_list_changed_zone_with_the_ledger(monkeypatch):
-    pf = Portfolio(starting_cash=1000.0)
-    pos = Position(occ_symbol="TSLA260918C00350000", quantity=0, avg_cost=2.0,
-                   opened_at=dt.datetime(2026, 9, 15, 14, 0, tzinfo=dt.UTC),
-                   closed_at=dt.datetime(2026, 9, 15, 19, 45, tzinfo=dt.UTC),
-                   venue="webull")
-    pf.positions[pos.occ_symbol] = pos
-    rows = _client(portfolio=pf).get("/api/closed").json()
-    assert rows and rows[0]["closed_at"].startswith("2026-09-15T15:45:00")
-    assert rows[0]["closed_at"].endswith("-04:00")
+# (Survivor 39, the no-ledger closed list changing zone, went with
+# `/api/closed`: every `/api/trades` row is a ledger row in Eastern
+# (`RoundTrip.as_row`), so there is no book-derived list left to differ.)
 
 
 # ------------------------------------------------------------------ 38

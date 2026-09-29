@@ -19,7 +19,7 @@ from tbot.config import DEFAULTS
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
-from tbot.risk.portfolio import Portfolio, Position
+from tbot.risk.portfolio import Portfolio
 from tbot.storage.db import connect, migrate
 from tbot.storage.history import record_snapshot
 from tbot.web.api import DashboardState, create_app
@@ -497,36 +497,10 @@ def test_api_trades_reported_available_on_an_unreadable_ledger(tmp_path):
     assert bad_body["trades"] == []
 
 
-def test_api_closed_falls_through_to_the_book_on_an_unreadable_ledger(tmp_path):
-    """An unreadable ledger must fall through to the book fallback, not
-    short-circuit to an empty list that looks identical to it.
-
-    An earlier version of this test used an empty portfolio, so its
-    assertion (``body == []``) passed whether the handler actually reached
-    the book fallback OR whether the pre-fix defect (``load_round_trips``,
-    which never raises and answers an unreadable ledger with ``([], [])``)
-    returned ``[]`` directly without ever reaching that fallback -- the two
-    are indistinguishable on an empty book. The portfolio here holds one
-    CLOSED position, so only the real fallback branch can produce this row;
-    the pre-fix short-circuit still returns ``[]``.
-    """
-    closed_at = dt.datetime(2026, 9, 2, 15, 30, tzinfo=ET)
-    pf = Portfolio(starting_cash=5000.0)
-    pf.positions["TSLA260918C00450000"] = Position(
-        occ_symbol="TSLA260918C00450000", quantity=0, avg_cost=1.70,
-        realised=42.0, fees_paid=1.5,
-        opened_at=closed_at - dt.timedelta(days=1), closed_at=closed_at,
-        venue="webull")
-    bad = DashboardState(config={"symbol": "TSLA", "capital": 5000.0},
-                         portfolio=pf)
-    bad.conn = _unreadable_ledger(tmp_path)
-    body = TestClient(create_app(bad)).get("/api/closed").json()
-    assert body != [], (
-        "an unreadable ledger with a closed position on the book must fall "
-        "through to that book, not short-circuit to an empty list"
-    )
-    assert body[0]["symbol"] == "TSLA260918C00450000"
-    assert body[0]["realised"] == 42.0
+# (`/api/closed` and its symbol-keyed book fallback were retired with the
+# panel. With an unreadable ledger "Every trade" now says so rather than
+# listing the book's per-symbol rows -- the guard above,
+# `test_api_trades_reported_available_on_an_unreadable_ledger`, holds it.)
 
 
 def test_api_webull_reported_available_on_an_unreadable_ledger(tmp_path):

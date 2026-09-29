@@ -33,18 +33,23 @@ await refresh();
 __out=__els['c-mode'].textContent;
 """)
     assert "simulated" not in out, "orders routed to Webull were labelled simulated"
-    assert "webull" in out
+    assert "webull" in out.lower()
 
 
 def test_the_header_names_the_simulator_when_the_simulator_fills(tmp_path):
-    """The other direction: the in-process venue is still called simulated."""
+    """The other direction: the in-process venue is named -- and since G-D1 it
+    is a red ALARM, never a quiet "simulated fills (...)". Trades execute at
+    Webull paper or not at all, so a desk whose venue is anything else is a fault
+    the header must shout, not describe."""
     out = _run(tmp_path, f"""
 __responses={{'/api/status':{js(STATUS)},
   '/api/webull':{{venue:'simulator', is_webull:false}}}};
 await refresh();
-__out=__els['c-mode'].textContent;
+__out={{text:__els['c-mode'].textContent, cls:__els['c-mode'].className}};
 """)
-    assert "simulated" in out and "simulator" in out
+    assert "simulator" in out["text"] and "NOT WEBULL" in out["text"]
+    assert "simulated fills" not in out["text"]
+    assert "dead" in out["cls"]
 
 
 def test_the_header_does_not_guess_a_venue_nobody_named(tmp_path):
@@ -302,10 +307,13 @@ __out={{restarts:__els['restarts'].innerHTML, updated:__els['c-updated'].textCon
 
 def test_a_closed_trade_carries_the_date_it_closed_on(tmp_path):
     out = _run(tmp_path, f"""
-__responses={{'/api/status':{js(STATUS)}, '/api/closed':[{{symbol:'TSLA260918C00380000',
-  venue:'webull', realised:5, fees:0.1, closed_at:'2026-09-17T15:45:12-04:00'}}]}};
+__responses={{'/api/status':{js(STATUS)}, '/api/trades':{{available:true, count:1,
+  trades:[{{occ_symbol:'TSLA260918C00380000', quantity:1, venue:'webull',
+  entry_price:1.0, exit_price:1.5, gross:5, fees:0.1, net:4.9, held_minutes:20,
+  opened_at:'2026-09-17T15:25:12-04:00', closed_at:'2026-09-17T15:45:12-04:00',
+  why_bought:{{}}, why_sold:{{}}}}]}}}};
 await refresh();
-__out=__els['closed'].innerHTML;
+__out=__els['trades'].innerHTML;
 """)
     assert "09-17 15:45 ET" in out
 

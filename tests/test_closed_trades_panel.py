@@ -1,5 +1,9 @@
 """Why the Closed trades panel showed eight of thirteen.
 
+(UI-7 retired the panel and its `/api/closed` route: it listed the same round
+trips as "Every trade", from the same call, in the same order. These guards now
+run against `/api/trades`, the one list -- the mistake they name is unchanged.)
+
 The operator held Webull's order export beside the dashboard and asked why not
 all the trades were showing. They were all in the ledger; the panel was reading
 somewhere else.
@@ -98,13 +102,13 @@ def test_a_contract_traded_three_times_is_not_collapsed_into_one_closed_row(
               buy_at=t0 + dt.timedelta(hours=i),
               sell_at=t0 + dt.timedelta(hours=i, minutes=20))
 
-    rows = _client(ledger).get("/api/closed").json()
+    rows = _client(ledger).get("/api/trades").json()["trades"]
     assert len(rows) == 3, (
         "three round trips on one contract rendered as "
         f"{len(rows)} row(s): the symbol-keyed book is back")
-    # Distinct closes, not one row wearing three trips' realised.
+    # Distinct closes, not one row wearing three trips' P&L.
     assert len({r["closed_at"] for r in rows}) == 3
-    assert all(r["realised"] == pytest.approx(50.0) for r in rows), \
+    assert all(r["gross"] == pytest.approx(50.0) for r in rows), \
         "realised is cumulative on a Position; each row must be its own trip"
 
 
@@ -116,16 +120,17 @@ def test_a_reopened_contract_does_not_hide_the_round_trips_it_already_finished(
     _pair(ledger, OCC, "done", buy_at=t0, sell_at=t0 + dt.timedelta(minutes=20))
     _open(ledger, OCC, "again", at=t0 + dt.timedelta(hours=1))
 
-    rows = _client(ledger).get("/api/closed").json()
+    rows = _client(ledger).get("/api/trades").json()["trades"]
     assert len(rows) == 1, \
         "buying a contract again erased the round trip it had already finished"
 
 
-def test_the_closed_panel_and_the_trades_panel_never_disagree_on_the_count(
-        ledger):
+def test_the_one_list_counts_every_round_trip_the_ledger_holds(ledger):
     """Two panels on one page, two different answers, neither citing the other.
 
     This is the assertion that would have failed on 2026-09-18: 13 against 8.
+    With one list there is nothing to disagree with, so the guard is that the
+    list is the whole count: every trip, no more and no fewer.
     """
     t0 = dt.datetime(2026, 9, 18, 9, 54, tzinfo=ET)
     for i, occ in enumerate((OCC, OCC, OTHER)):
@@ -133,13 +138,11 @@ def test_the_closed_panel_and_the_trades_panel_never_disagree_on_the_count(
               buy_at=t0 + dt.timedelta(hours=i),
               sell_at=t0 + dt.timedelta(hours=i, minutes=20))
 
-    client = _client(ledger)
-    closed = client.get("/api/closed").json()
-    trades = client.get("/api/trades").json()
-    assert len(closed) == trades["count"] == 3
+    trades = _client(ledger).get("/api/trades").json()
+    assert len(trades["trades"]) == trades["count"] == 3
 
 
-def test_the_closed_panel_stamps_eastern_like_the_venues_own_statements(ledger):
+def test_the_trade_list_stamps_eastern_like_the_venues_own_statements(ledger):
     """It served UTC while `/api/trades` beside it served Eastern, so one trade
     appeared on the same page four hours apart and neither could be checked
     against the export the operator was holding.
@@ -151,23 +154,24 @@ def test_the_closed_panel_stamps_eastern_like_the_venues_own_statements(ledger):
     t0 = dt.datetime(2026, 9, 18, 13, 54, tzinfo=dt.UTC)   # 09:54 Eastern
     _pair(ledger, OCC, "t0", buy_at=t0, sell_at=t0 + dt.timedelta(minutes=20))
 
-    (row,) = _client(ledger).get("/api/closed").json()
+    (row,) = _client(ledger).get("/api/trades").json()["trades"]
     assert dt.datetime.fromisoformat(row["closed_at"]).utcoffset() == \
-        dt.timedelta(hours=-4), "the closed panel is not stamping Eastern"
-    # The page renders `closed_at.slice(11,19)` verbatim, so this string is
-    # what the operator compares against the venue's export.
+        dt.timedelta(hours=-4), "the trade list is not stamping Eastern"
+    # The page draws this through `etStamp`, so this string is what the
+    # operator compares against the venue's export.
     assert row["closed_at"][11:19] == "10:14:00"
 
 
-def test_a_closed_row_says_when_it_was_bought(ledger):
+def test_a_trade_row_says_when_it_was_bought(ledger):
     """`bought_at` and `sold_at` were served as a literal `None` on every row
-    from the day the endpoint was written."""
+    from the day `/api/closed` was written. `/api/trades` names them
+    `opened_at` and `closed_at`."""
     t0 = dt.datetime(2026, 9, 18, 9, 54, tzinfo=ET)
     _pair(ledger, OCC, "t0", buy_at=t0, sell_at=t0 + dt.timedelta(minutes=20))
 
-    (row,) = _client(ledger).get("/api/closed").json()
-    assert row["bought_at"] and row["sold_at"]
-    assert row["bought_at"][11:19] == "09:54:00"
+    (row,) = _client(ledger).get("/api/trades").json()["trades"]
+    assert row["opened_at"] and row["closed_at"]
+    assert row["opened_at"][11:19] == "09:54:00"
 
 
 # ------------------------------------------- the headline nobody could check

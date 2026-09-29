@@ -154,20 +154,21 @@ __out={dead, off, empty:__els['trades'].innerHTML};
     assert "no closed trades yet" in out["empty"], "the true empty case changed"
 
 
-def test_a_failed_closed_health_rejections_or_cycles_read_is_not_an_empty_one(
+def test_a_failed_trades_health_refusals_or_cycles_read_is_not_an_empty_one(
         tmp_path):
     """``(cl||[])``, ``Object.entries(rj||{})``, ``(hp||[])`` and ``(cy||[])``
-    each turned "did not answer" into "nothing there"."""
+    each turned "did not answer" into "nothing there". (``/api/closed`` and
+    ``/api/rejections`` are retired; the one list of closed trips is
+    ``/api/trades`` and the durable refusal record is ``/api/refusals``.)"""
     out = _render(tmp_path, f"""
 __responses={{'/api/status':{js(GOOD['/api/status'])}}};
 await refresh();
-__out={{closed:__els['closed'].innerHTML, rej:__els['rejections'].innerHTML,
+__out={{closed:__els['trades'].innerHTML, rej:__els['refusals'].innerHTML,
         health:__els['health'].innerHTML, cycles:__els['cycles'].innerHTML}};
 """)
-    assert "nothing closed yet" not in out["closed"]
+    assert "no closed trades yet" not in out["closed"]
     assert "did not answer" in out["closed"]
-    assert "nothing was proposed" not in out["rej"]
-    assert "nothing rejected" not in out["rej"]
+    assert "nothing has been refused yet" not in out["rej"]
     assert "did not answer" in out["rej"]
     assert "did not answer" in out["health"], "a dead health read drew an empty table"
     assert "no cycles yet" not in out["cycles"]

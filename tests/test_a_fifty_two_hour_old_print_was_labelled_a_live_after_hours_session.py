@@ -102,5 +102,10 @@ def test_no_extended_session_still_says_so_rather_than_showing_the_close():
     must not show the close wearing an after-hours label."""
     out = _chip({"available": True, "close": FRIDAY_CLOSE,
                  "session": "closed", "extended": None})
-    assert "no trades" in out["textContent"]
+    # "no quote", not "no trades": TSLA does trade overnight (Blue Ocean ATS);
+    # it is this vendor that does not quote it. The chip used to say "open · no
+    # trades" all through the regular session and the operator read it as the
+    # bot having no trades (see test_the_header_said_no_trades_while_the_bot_was_trading).
+    assert "no quote" in out["textContent"]
+    assert "no trades" not in out["textContent"]
     assert str(FRIDAY_CLOSE) not in out["textContent"]

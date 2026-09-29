@@ -177,12 +177,22 @@ def test_cycles_are_returned_newest_first(client, state):
     assert rows[0]["at"] > rows[-1]["at"]
 
 
-def test_rejections_are_aggregated(client, state):
-    from tbot.risk.rules import RiskDecision, Verdict
+def test_rejections_are_aggregated(tmp_path):
+    """``/api/rejections`` (an in-memory count of the last 50 ticks) is retired;
+    the ledger is a strict superset of it, is durable, and now counts by day."""
+    from tbot.storage.db import connect, migrate
+    from tbot.storage.trades import record_rejection
 
-    d = RiskDecision(allowed=False, verdicts=[Verdict.fail("R7", "budget")])
-    state.record_cycle(cycle(decisions=[d, d]))
-    assert client.get("/api/rejections").json()["R7"] == 2
+    conn = connect(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+    at = dt.datetime.now(dt.UTC)
+    for i in range(2):
+        record_rejection(conn, as_of=at + dt.timedelta(seconds=i),
+                         rule_code="R7", detail=f"budget {i}")
+    body = TestClient(create_app(DashboardState(conn=conn))).get(
+        "/api/refusals").json()
+    assert body["today"]["by_rule"]["R7"] == 2
+    assert {r["rule_code"]: r["count"] for r in body["rules"]}["R7"] == 2
 
 
 def test_the_cycle_log_is_capped(client, state):

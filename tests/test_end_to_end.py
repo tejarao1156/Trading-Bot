@@ -251,8 +251,9 @@ def test_every_endpoint_answers_after_a_real_cycle(app):
     for path in ("/api/status", "/api/account", "/api/positions", "/api/health",
                  "/api/market", "/api/news", "/api/contracts", "/api/signals",
                  "/api/confidence", "/api/learning", "/api/regime",
-                 "/api/blockers", "/api/cycles", "/api/rejections",
-                 "/api/router", "/api/resilience", "/api/watchlist"):
+                 "/api/blockers", "/api/cycles", "/api/refusals",
+                 "/api/shadow", "/api/router", "/api/resilience",
+                 "/api/watchlist"):
         assert client.get(path).status_code == 200, path
 
 

@@ -1,0 +1,270 @@
+"""The new page meeting the old API, and one panel's failure meeting the rest (UI-7).
+
+``/`` is ``FileResponse(index.html)``, read from disk on EVERY request. A merge
+therefore changes the live page at once while the running process still serves
+the OLD API until the restart. Every field UI-7 adds must be optional on the
+page, and a panel that cannot draw must say so where it failed instead of
+skipping the rest of ``refresh()`` -- the header chips are drawn AFTER the
+panels, so one malformed answer used to blank the header, and the chip that
+says whether the page is alive with it.
+
+``tests/fixtures/dashboard_api_pre_ui7.json`` is every route's JSON, captured
+read-only (GET only) from the live bot after the close on build day, before the
+merge. Its ``_provenance`` says when, from where, and that ``positions`` and
+``potential.rows`` are empty because the bot was flat.
+"""
+import re
+
+from tests.page_harness import js, run_page
+from tests.test_dashboard_render import INDEX, script_code
+from tests.ui7_support import (
+    FIXTURE,
+    account,
+    load_pre_ui7_fixture,
+    market,
+    run,
+    status,
+)
+
+
+def test_the_fixture_says_where_it_came_from():
+    import json
+
+    doc = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    prov = doc["_provenance"]
+    assert prov["captured_at"] and prov["worktree_head"]
+    assert "GET requests only" in prov["captured_from"]
+    assert "flat" in prov["note"] and "empty" in prov["note"]
+    assert doc["routes"]["/api/positions"] == []
+    assert "/api/shadow" not in doc["routes"], "it is the OLD API: no shadow route"
+    assert all("__capture_error__" not in v for v in doc["routes"].values()
+               if isinstance(v, dict))
+
+
+def test_the_new_page_against_the_old_api_did_not_blank_every_panel(tmp_path):
+    routes = load_pre_ui7_fixture()
+    out = run(tmp_path, routes, "Object.fromEntries("
+              "['c-live','c-open','c-cal','c-ext','c-chain','c-pnl-day','c-pnl-all',"
+              "'pairasof','positions','potential','shadow','deskline','refusalwriter',"
+              "'daysorphans','calendar','floatbasis','account','cap-week','cap-fwd',"
+              "'trades','t-trades','refusals','blockers','upcoming','t-pot'].map("
+              "id=>[id,{t:__els[id].textContent,h:__els[id].innerHTML,"
+              "cls:__els[id].className,hidden:__els[id].hidden}]))")
+    assert out["c-live"]["t"] in ("live", "starting up") or "stale" in out["c-live"]["t"], (
+        "the header did not get drawn")
+    # New blocks say "not served" or keep their old behaviour -- never a bare
+    # number, never a "0", never hidden.
+    assert "did not answer" in out["shadow"]["h"]
+    assert "not served by this process yet" in out["deskline"]["h"]
+    assert "not classified by this process" in out["daysorphans"]["h"]
+    assert out["c-cal"]["t"] == "calendar: not checked by this process"
+    assert out["c-cal"]["hidden"] is False
+    assert "not served by this process yet" in out["floatbasis"]["t"]
+    assert "basis label not served by this process yet" in out["account"]["h"]
+    assert "not served by this process yet" in out["cap-week"]["t"]
+    assert "not shown" in out["refusalwriter"]["h"], "the missing Today count was hidden"
+    # The chain chip keeps the OLD rule, and the extended-hours chip is never hidden.
+    assert out["c-ext"]["hidden"] is False
+    # The flat book reads as flat because the account said so, not by default.
+    assert "Nothing is open right now." in out["positions"]["h"]
+    assert out["c-open"]["t"] == "open positions: none"
+    # The unified list is /api/trades, which the old process serves.
+    assert out["trades"]["h"].count('class="trade') > 0
+    assert "closed round trip" in out["t-trades"]["t"]
+    # A page that has drawn everything and carries no "failed to draw".
+    everything = " ".join(v["h"] + v["t"] for v in out.values())
+    assert "failed to draw" not in everything
+
+
+def test_one_panel_that_threw_blanked_the_header(tmp_path):
+    """Two panels handed a malformed answer: `/api/potential` (drawn BEFORE the
+    header code) and `/api/shadow`. Neither may stop `c-live` being drawn, and
+    each says so where it failed."""
+    routes = {"/api/status": status(), "/api/market": market(),
+              "/api/potential": {"available": True, "rows": 7, "counts": 3},
+              "/api/shadow": {"available": True, "by_signal": [None], "definition": 1}}
+    out = run(tmp_path, routes,
+              "{live:__els['c-live'].textContent, upd:__els['c-updated'].textContent,"
+              " pot:__els['potential'].innerHTML, sh:__els['shadow'].innerHTML}")
+    assert out["live"] == "live", "one malformed panel blanked the header"
+    assert out["upd"].endswith(" ET")
+    assert "failed to draw" in out["pot"] and "failed to draw" in out["sh"]
+    assert "TypeError" in out["pot"] and "TypeError" in out["sh"]
+
+
+def test_every_ui7_panel_that_threw_left_the_header_and_its_neighbours_drawn(tmp_path):
+    """The two panels above cover `potential` and `shadow`. UI-7 also wrapped the
+    open-positions chip, the calendar chip, the Account panel and the Signals
+    panel in `draw()`; removing any one of those wrappers lets its exception out
+    of `refresh()` and blanks everything drawn after it, including `c-live`.
+
+    Where a JSON body can make the renderer throw it is used (`null` entries
+    where objects are read); the open-positions chip reads only through `||`
+    and `Number()`, so no body can throw it, and its renderer is replaced by one
+    that throws, which is what the wrapper exists for."""
+    routes = {
+        "/api/status": status(), "/api/market": market(),
+        "/api/account": account(realised_by_venue=[None]),
+        "/api/news": {"fresh_clusters": 0, "window_hours": 24, "filtered_as_old": 0,
+                      "social_count": 0, "unscheduled": [], "scheduled": [],
+                      "unknown": [], "social": [], "upcoming": [],
+                      "calendar": [None]},
+        "/api/signals": {"available": True, "signals": [None], "actionable": 0,
+                         "threshold": 0.4},
+    }
+    ids = ["c-live", "c-open", "c-cal", "account", "signals", "c-updated"]
+    read = ("Object.fromEntries(" + js(ids) + ".map(i=>[i,{t:__els[i].textContent,"
+            "h:__els[i].innerHTML,k:__els[i].className}]))")
+    out = run(tmp_path, routes, read,
+              pre='renderOpenChip=function(){ throw new RangeError("boom"); };')
+    assert out["c-live"]["t"] == "live", "a panel that threw blanked the header"
+    assert out["c-updated"]["t"].endswith(" ET")
+    for chip_id in ("c-open", "c-cal"):
+        assert out[chip_id]["t"].startswith("this panel failed to draw: "), (
+            chip_id, out[chip_id])
+        assert "dead" in out[chip_id]["k"].split(), (chip_id, out[chip_id])
+    assert out["c-open"]["t"].endswith("RangeError")
+    for panel in ("account", "signals"):
+        assert "this panel failed to draw: TypeError" in out[panel]["h"], (
+            panel, out[panel])
+
+
+def test_a_chip_that_threw_says_so_in_the_chip(tmp_path):
+    out = run_page("""
+draw("c-open", ()=>{ throw new RangeError("x"); });
+draw("blockers", ()=>{ throw new Error("y"); });
+__out={chip:__els['c-open'].textContent, cls:__els['c-open'].className,
+        panel:__els['blockers'].innerHTML};""", tmp_path=tmp_path)
+    assert out["chip"] == "this panel failed to draw: RangeError" and "dead" in out["cls"]
+    assert "this panel failed to draw: Error" in out["panel"]
+
+
+def test_every_id_the_page_writes_exists_in_the_markup():
+    """`tests/page_harness.py`'s `__els` Proxy INVENTS any element id, so a
+    renderer writing to a missing id passes in node and throws in a browser."""
+    html = INDEX.read_text(encoding="utf-8")
+    markup_ids = set(re.findall(r'\bid="([^"]+)"', html))
+    written = set(re.findall(r'\$\(\s*"([A-Za-z0-9_-]+)"\s*\)', script_code()))
+    written |= set(re.findall(r'getElementById\(\s*"([A-Za-z0-9_-]+)"\s*\)', script_code()))
+    # Dynamic ids the page builds itself (`why-0`, `why-1`, ...) are prefixes.
+    missing = sorted(i for i in written if i not in markup_ids and not i.startswith("why-"))
+    assert not missing, f"the page writes to ids that are not in the markup: {missing}"
+    for new in ("pair", "pairasof", "t-pos", "positions-scroll", "potential-scroll",
+                "potlearned", "c-open", "c-cal", "deskline", "daysorphans", "shadow",
+                "t-shadow", "shadownote", "shadowstatus", "refusalwriter", "calendar",
+                "floatbasis"):
+        assert f'id="{new}"' in html, new
+    for gone in ("closed", "rejections"):
+        assert f'id="{gone}"' not in html, gone
+
+
+def _renderer_source(code: str, name: str) -> str:
+    """The text of one top-level page function, from its ``function name(`` to
+    the next top-level ``function``. A key is a reader's only if it is read IN
+    the function that draws that route, not merely somewhere on the page."""
+    starts = [(m.start(), m.group(1)) for m in
+              re.finditer(r"(?m)^(?:async\s+)?function\s+(\w+)", code)]
+    for i, (pos, fn) in enumerate(starts):
+        if fn == name:
+            end = starts[i + 1][0] if i + 1 < len(starts) else len(code)
+            return code[pos:end]
+    raise AssertionError(f"the page has no top-level function {name!r}")
+
+
+def test_every_key_ui7_adds_has_a_reader_in_the_page():
+    """A served key nobody reads is the repository's own named failure.
+
+    The first version of this guard matched each key as a bare WORD anywhere in
+    the script, which ``today``, ``line``, ``label``, ``source`` and ``basis``
+    satisfy from unrelated code, and which ``provenance`` satisfied from the
+    sentence "provenance not recorded" -- while the shadow panel printed a
+    constant instead of the served field. So: comments stripped (a comment is not
+    a reader), and each key must be PROPERTY-READ (``.key`` or ``["key"]``) inside
+    the function that draws its route, named below. A key a shared helper reads
+    is listed with the helper."""
+    code = script_code()
+    # route -> {renderer function(s) -> keys read there}. Most keys are read as
+    # `.key`; the few that need a receiver to be told from a homonym elsewhere
+    # on the page are given as (key, regex).
+    readers = {
+        "/api/positions": {("renderPositions",): ["dte"]},
+        "/api/potential": {("renderPositions", "pairCaption"): ["cycle_at"]},
+        "/api/quote": {("renderQuote",): ["regular_session_now"]},
+        "/api/account": {("renderAccount",): [
+            ("label", r"\bfb\.label\b"), "mandate_basis", "counted"]},
+        "/api/pnl": {("orphanBlock",): ["orphan_orders"]},
+        "/api/refusals": {("renderRefusals",): [
+            "today", "writer", "plain", "unrecorded_checks", "silent", "undated",
+            "last_age_s", "by_rule", "today_note"]},
+        "/api/signals": {("renderSignals",): ["desk"],
+                         ("signalDeskBlock",): [
+                             "entries", "line", "age_s", "crash", "cycles_scanned",
+                             "oldest_scanned_at"]},
+        "/api/news": {("calendarBlock", "renderCalChip"): [
+            "calendar", "covered", "warning", "lapse",
+            "refuses_new_positions_when_blind"],
+            ("refresh",): [("confirmed", r"\be\.confirmed\b"),
+                           ("source", r"\be\.source\b")]},
+        "/api/contracts": {("ctxCaption", "pairCaption"): [
+            "snapshot_ts", "age_at_least_s", "age_is_measured", "stale"]},
+        "/api/market": {("chainChip",): ["age_reason"]},
+        "/api/shadow": {("renderShadow",): [
+            "hold_hours", "flatten_at", "provenance", "definition", "floor",
+            "computed_at", "computed_age_s", "last_recorded_at", "last_recorded_age_s",
+            "waiting", "due", "overdue", "undatable", "grace_hours", "refused_by_risk",
+            "excluded_rows", "excluded_windows", "searched_for", "by_signal",
+            ("label", r"\br\.label\b"), "effective_n", "sessions", "verdict",
+            "independent_wins", "interval", "unknown", "excluded_degraded",
+            "last_graded_at", "last_graded_age_s"]},
+        "/api/blockers": {("renderBlockers",): ["verdict", "binding_factor"]},
+        "/api/freshness": {("renderPositions",): ["effective_age_s"],
+                           ("renderFreshness",): ["basis"]},
+        "/api/account.mandate_basis": {("renderAccount",): [
+            "real_desk", "counts", "not_counted", "shift", "float_equity", "reserve",
+            "fills", "round_trips"]},
+    }
+    unread = []
+    for route, by_fn in readers.items():
+        for fns, keys in by_fn.items():
+            body = "\n".join(_renderer_source(code, fn) for fn in fns)
+            for entry in keys:
+                key, pattern = (entry if isinstance(entry, tuple)
+                                else (entry, rf"(?:\??\.{re.escape(entry)}\b"
+                                             rf"|\[\s*[\"'`]{re.escape(entry)}[\"'`]\s*\])"))
+                if not re.search(pattern, body):
+                    unread.append(f"{route}:{key} (not read in {'/'.join(fns)})")
+    assert not unread, f"served and read by nothing that draws it: {unread}"
+
+
+def test_the_page_makes_thirty_two_reads_per_refresh(tmp_path):
+    routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []}}
+    fetches = run_page(f"""
+__responses={js(routes)};
+const before=Object.assign({{}}, __fetches);     // the load-time bootstrap's own reads
+await refresh();
+const made={{}};
+for(const k of Object.keys(__fetches)) made[k]=__fetches[k]-(before[k]||0);
+__out=made;""", tmp_path=tmp_path)
+    assert sum(fetches.values()) == 32, sorted(fetches.items())
+    assert "/api/closed" not in fetches and "/api/rejections" not in fetches
+    assert fetches["/api/shadow"] == 1 and fetches["/api/potential"] == 1
+    assert fetches["/api/freshness"] == 1 and fetches["/api/trades"] == 1
+
+
+def test_the_potential_fetch_asks_for_the_depth_and_the_trades_fetch_for_two_hundred():
+    code = script_code()
+    assert 'get("/api/potential?limit=400")' in code
+    assert 'get("/api/trades?limit=200")' in code
+
+
+def test_a_lone_pair_region_survives_no_other_panel_answering(tmp_path):
+    """Everything dead except status: the header, the region and the captions all
+    say what they cannot read, and nothing throws."""
+    out = run(tmp_path, {"/api/status": status()},
+              "{pos:__els['positions'].innerHTML, cap:__els['pairasof'].textContent,"
+              " capcls:__els['pairasof'].className, open:__els['c-open'].textContent,"
+              " pot:__els['potential'].innerHTML}")
+    assert "did not answer" in out["pos"] and "did not answer" in out["pot"]
+    assert "/api/market did not answer" in out["cap"]
+    assert "warn" in out["capcls"]
+    assert "no reading" in out["open"]
