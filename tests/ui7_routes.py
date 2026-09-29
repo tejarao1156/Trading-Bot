@@ -117,6 +117,18 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
          "basis": "recorded", "shift": 0.0, "effective_age_s": 6.0,
          "divergence_dollars": 0.0}]}
     r["/api/shadow"] = shadow_payload()
+    # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
+    # moment ago so the banner is not drawn stale).
+    r["/api/money_confidence"] = {
+        "available": True, "as_of": now_et(seconds=5), "bar": 0.7,
+        "floor_days": 30, "skipped": 0,
+        "strategies": {"opening_drive": {
+            "n_days": 8, "days_needed": 22, "floor_days": 30,
+            "mean_per_day": -41.2, "total": -329.6, "p": 0.04,
+            "status": "insufficient"}},
+        "all": {"n_days": 8, "days_needed": 22, "floor_days": 30,
+                "mean_per_day": -41.2, "total": -329.6, "p": 0.04,
+                "status": "insufficient"}}
     r["/api/signals"] = {
         "available": False, "threshold": 0.4, "signals": [], "actionable": 0,
         "contracts": 493, "had_reading": False, "last_ranked_at": None,
