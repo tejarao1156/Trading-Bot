@@ -140,6 +140,16 @@ request conflicts with one, say so before building.
 - Verify facts against primary sources rather than memory. Recalled figures have
   been wrong twice here, including a published reference table.
 - `ruff check` and the full suite pass before anything is called done.
+- **Market hours are for research; implementation happens outside them.** On a
+  trading day, from 09:30 to 16:00 ET, nothing is built, reviewed, verified or
+  merged. That time goes to read-only research for the tasks queued next. Each
+  task's findings are stored in `docs/audit/research/<task>.md`: the problem,
+  the evidence, the options, the recommended approach, the exact files and
+  tests, and the risks. Every build outside market hours starts by reading its
+  brief. Test suites have driven the machine load past 50; the live bot must
+  not share its CPU with them while it trades. Research runs on the cheaper
+  model; the stronger model is kept for design decisions and money-path
+  verdicts. (Operator, 29 Sep 2026.)
 
 - **Rank only what you can buy.** Filtering for affordability *after* ranking
   put contracts the account could never afford at the top of every list, and the
