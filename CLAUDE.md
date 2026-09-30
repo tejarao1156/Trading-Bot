@@ -146,7 +146,8 @@ request conflicts with one, say so before building.
   task's findings are stored in `docs/audit/research/<task>.md`: the problem,
   the evidence, the options, the recommended approach, the exact files and
   tests, and the risks. Every build outside market hours starts by reading its
-  brief. Test suites have driven the machine load past 50; the live bot must
+  brief. Once the task has merged, its brief is deleted; the design and the
+  commit message carry what it concluded, so research notes do not pile up. Test suites have driven the machine load past 50; the live bot must
   not share its CPU with them while it trades. Research runs on the cheaper
   model; the stronger model is kept for design decisions and money-path
   verdicts. (Operator, 29 Sep 2026.)
