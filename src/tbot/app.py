@@ -177,12 +177,15 @@ from tbot.storage.db import (
     declare_cycle_seconds,
     migrate,
     utcnow_iso,
+    write_lock,
 )
 from tbot.storage.health_log import outages, record_source_health
 from tbot.storage.history import record_snapshot
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
+from tbot.storage.postmortem import RETRY_AFTER_S as POSTMORTEM_RETRY_S
+from tbot.storage.postmortem import settle_postmortems
 from tbot.storage.roundtrips import SIMULATED_VENUES
 from tbot.storage.sessions import record_exchange_session, recorded_session
 from tbot.storage.trades import (
@@ -1055,6 +1058,20 @@ class Application:
     a few hundred upserts that record nothing, so the repeat is refused on
     identity, exactly as ``_last_lab_snapshot`` refuses a repeated chain.
     """
+    _postmortem_ran: bool = False
+    """Has ``_settle_postmortems`` run since this process started?
+
+    The first cycle after a start always runs it: that is the catch-up that
+    explains every day the stage was not alive for. Nothing is persisted, on
+    purpose -- the rows are in the ledger and an unsettled trip is found by its
+    key, so a restart loses this flag and the retry time below and nothing else.
+    """
+    _postmortem_fill_id: int | None = None
+    """``MAX(fill_id)`` when the stage last looked. A quiet minute (no new fill)
+    costs one indexed read and stops there."""
+    _postmortem_retry_at: object | None = None
+    """When to ask again, set while a trip is waiting on the book, the book
+    could not be read, or the two-a-cycle cap left more to do."""
     _last_session_date: object | None = None
     """The Eastern trading date whose exchange session is already recorded.
 
@@ -1139,6 +1156,9 @@ class Application:
 
     def run_once(self, now: dt.datetime | None = None) -> CycleResult:
         at = now or dt.datetime.now(dt.UTC)
+        # The cycle's own stopwatch, for the one stage that must not add to a
+        # cycle that is already late (`_settle_postmortems`).
+        cycle_started = time.monotonic()
         # The bar clock, FIRST, before anything that can raise (WB-D, design
         # 4.4): every read of the Webull book this cycle is made at this one
         # instant, so a failing rate refresh or bar refresh cannot leave a stale
@@ -1263,6 +1283,15 @@ class Application:
             self._record_history(result)
         except Exception:
             log.exception("history write failed; cycle unaffected")
+
+        # Why each closed trade won or lost. After the history write, because
+        # the option book for this cycle is on disk by then, and before the
+        # observability writes. Display only: nothing that trades reads what it
+        # writes, it never raises, and it never makes a late cycle later.
+        try:
+            self._settle_postmortems(at, cycle_started=cycle_started)
+        except Exception:
+            log.exception("post-mortem failed; cycle unaffected")
 
         # The exchange's own day, and every change in source health. Two tables
         # that have been in the schema since the first commit with a writer for
@@ -1639,6 +1668,72 @@ class Application:
         if self.conn is None:
             return
         self._mirror_ledger()
+
+    def _settle_postmortems(self, at: dt.datetime, *,
+                            cycle_started: float | None = None) -> None:
+        """Explain the round trips that have closed since it last looked.
+
+        **The writer, and the cycle it runs on.** Every cycle, after
+        ``_record_history``; the stored rows are what ``/api/trades`` serves.
+        The split is computed by ``tbot.storage.postmortem`` from the recorded
+        option book; this method only decides *whether to ask*.
+
+        **It asks only when there is something to ask about**: on the first
+        cycle after a start (the catch-up that explains the days it was not
+        alive for), when ``MAX(fill_id)`` has changed, or when a trip it left
+        waiting has reached its retry time. A quiet minute is one indexed read.
+        At most two trips are written a cycle (the trading loop does not wait on
+        this), so a backlog of forty is cleared over twenty cycles by asking
+        again at once while the cap is the only thing that stopped the run.
+
+        **It stays out of the way.** Skipped in a reporting process
+        (``read_only`` holds no instance lock and must write nothing the
+        service owns), when ``trade_postmortem_enabled`` is false, and when the
+        cycle has already used its cadence. A skipped cycle leaves the gate
+        where it was, so the next one asks.
+
+        **Across a restart** only the flag, the last fill id and the retry time
+        are lost; the rows and the key that finds an unsettled trip are in the
+        ledger. **Replay** (``rebuild_portfolio``) never calls this.
+        Never raises.
+        """
+        if self.read_only or self.conn is None:
+            return
+        config = getattr(self, "config", None) or {}
+        if not bool(config.get("trade_postmortem_enabled", True)):
+            return
+        if cycle_started is not None:
+            budget = float(config.get("cycle_seconds") or 0.0)
+            if budget > 0 and time.monotonic() - cycle_started >= budget:
+                log.warning("post-mortem skipped: the cycle has already used "
+                            "its %.0f seconds", budget)
+                return
+        try:
+            with write_lock():
+                row = self.conn.execute("SELECT MAX(fill_id) FROM fill").fetchone()
+            newest = row[0] if row is not None else None
+        except Exception:
+            log.exception("post-mortem gate: the ledger could not be read; "
+                          "cycle unaffected")
+            return
+        due = (self._postmortem_retry_at is not None
+               and at >= self._postmortem_retry_at)
+        if self._postmortem_ran and newest == self._postmortem_fill_id and not due:
+            return
+        done = settle_postmortems(
+            self.conn, parquet_dir=config.get("parquet_dir") or None, now=at,
+            max_trips=POSTMORTEM_MAX_TRIPS_PER_CYCLE)
+        self._postmortem_ran = True
+        self._postmortem_fill_id = newest
+        retry = done.retry_at
+        if done.inserted >= POSTMORTEM_MAX_TRIPS_PER_CYCLE:
+            retry = at                      # the cap stopped it, not the work
+        elif retry is None and (done.errors or (
+                done.reason and "already has a post-mortem" not in done.reason)):
+            retry = at + dt.timedelta(seconds=POSTMORTEM_RETRY_S)
+        self._postmortem_retry_at = retry
+        if done.inserted or done.errors:
+            log.info("%s", done.describe())
 
     def _record_observability(self, now: dt.datetime) -> None:
         """Write the two tables that had a schema and no writer.
@@ -2327,6 +2422,10 @@ class Application:
                 continue          # the option book is the service's to flush
             closer()
 
+
+POSTMORTEM_MAX_TRIPS_PER_CYCLE = 2
+"""Trade post-mortems written in one cycle. A parquet read and a split are
+0.3-0.5 s; the trading loop does not wait on more than two of them."""
 
 BAR_REFRESH_S = 60.0
 """How often the five-minute series is re-fetched.

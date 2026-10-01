@@ -64,6 +64,28 @@ from tbot.data.news import (
 )
 from tbot.engine import CycleResult
 from tbot.learning.money_confidence import money_confidence
+from tbot.learning.postmortem import (
+    COMPLETE as PM_COMPLETE,
+)
+from tbot.learning.postmortem import (
+    METHOD_VERSION as PM_METHOD,
+)
+from tbot.learning.postmortem import (
+    PARTIAL as PM_PARTIAL,
+)
+from tbot.learning.postmortem import (
+    UNAVAILABLE as PM_UNAVAILABLE,
+)
+from tbot.learning.postmortem import (
+    UNEXPLAINED_P90_USD,
+    PostMortem,
+    aggregate,
+    bundles,
+    trip_keys,
+)
+from tbot.learning.postmortem import (
+    reading as pm_reading,
+)
 from tbot.market_calendar import ET, age_at_least_s, session_for
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
@@ -85,6 +107,7 @@ from tbot.storage.ledger_join import (
     join_round_trips,
     tier_of,
 )
+from tbot.storage.postmortem import read_postmortems
 from tbot.storage.roundtrips import order_details, pnl_summary, read_round_trips
 from tbot.storage.trades import fill_residuals, residual_summary
 from tbot.web.buystate import (
@@ -4229,6 +4252,240 @@ def _ledger_cached(state: DashboardState, name: str, view: CycleView,
     return ok, value
 
 
+# ---- the trade post-mortem: what the stored rows say, as the page draws them ----
+#
+# PM-2. The writer is `Application._settle_postmortems` (every cycle, behind a
+# gate); this is the reader. It only reads: one SELECT on the private read-only
+# connection, once per published view. Every word and every dollar on the
+# page is authored here, so the page decides nothing.
+
+POSTMORTEM_LATE_S = 15 * 60.0
+"""A closed trip with no row after this long means the stage is not running."""
+
+_LEG_SHORT = {"move": "move", "volatility": "vol", "decay": "decay"}
+
+
+def _dollars(x: float) -> str:
+    return f"${abs(x):,.2f}"
+
+
+def _signed_dollars(x: float) -> str:
+    return ("-" if x < 0 and round(abs(x), 2) > 0 else "+") + _dollars(x)
+
+
+def _round2(x: object) -> float | None:
+    """A stored dollar figure to cents, or None. Unknown is never zero."""
+    if x is None or isinstance(x, bool):
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return round(v, 2) if math.isfinite(v) else None
+
+
+def _unknown_or(value: object, fmt) -> str:
+    """``fmt(value)``, or the word ``unknown`` -- never a zero for an absent figure."""
+    if value is None or isinstance(value, bool):
+        return "unknown"
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "unknown"
+    return fmt(v) if math.isfinite(v) else "unknown"
+
+
+def _read_postmortems_or_fail(ro: sqlite3.Connection) -> dict[str, dict]:
+    """``read_postmortems``, with a failed read raised so `_ro_read` reports it.
+
+    The reader answers ``None`` for an unreadable table, which is different from
+    ``{}`` (read, nothing computed yet). Returned as a value, ``None`` would be
+    cached as a good answer and drawn as "none computed".
+    """
+    rows = read_postmortems(ro)
+    if rows is None:
+        raise sqlite3.OperationalError("the trade_postmortem table could not be read")
+    return rows
+
+
+def _et_text(raw: object) -> str | None:
+    when = _parse_instant(raw)
+    return when.astimezone(ET).isoformat() if when is not None else None
+
+
+def _stored_postmortem(stored: dict) -> PostMortem:
+    """The stored columns as the pure module's dataclass, so ``reading`` and
+    ``bundles`` are the ones the tests pin and not a second copy."""
+    def f(key: str) -> float | None:
+        v = stored.get(key)
+        return None if v is None else float(v)
+    return PostMortem(
+        status=str(stored.get("status")), why=tuple(stored.get("why") or ()),
+        quantity=int(stored.get("quantity") or 1), gross=float(stored.get("gross") or 0.0),
+        fees=float(stored.get("fees") or 0.0), net=float(stored.get("net") or 0.0),
+        move_usd=f("move_usd"), volatility_usd=f("volatility_usd"), decay_usd=f("decay_usd"),
+        spread_usd=f("spread_usd"), venue_fill_usd=f("venue_fill_usd"),
+        unexplained_usd=f("unexplained_usd"), iv_in=f("iv_in"), iv_out=f("iv_out"))
+
+
+def _entry_lines(cond: dict | None) -> list[dict[str, str]]:
+    """What was knowable at the entry, as labelled sentences. ``unknown`` where it is."""
+    c = cond or {}
+    seen = _unknown_or(c.get("move_seen"), lambda v: f"{v * 100:+.2f}%")
+    age = c.get("bar_age_s")
+    on_bar = f" on a {age / 60:.1f}-minute-old bar" if age is not None else ""
+    at_fill = _unknown_or(c.get("move_at_fill"), lambda v: f"{v * 100:+.2f}%")
+    lag = _unknown_or(c.get("move_lag_pp"), lambda v: f"a difference of {abs(v):.2f} points")
+    if c.get("move_seen") is None and c.get("move_at_fill") is None:
+        move = "unknown (this strategy records no move from the open)"
+    else:
+        move = f"seen {seen}{on_bar}; at the fill {at_fill} ({lag})"
+    n = c.get("realised_n")
+    enough = bool(c.get("realised_sufficient"))
+    if c.get("realised_1h") is None:
+        realised = f"1h realised unknown ({n if n is not None else 'unknown'} returns)"
+    else:
+        real = _unknown_or(c.get("realised_1h"), lambda v: f"{v * 100:.1f}%")
+        realised = (f"1h realised {real}{'' if enough else '*'}, {n} returns"
+                    + ("" if enough else " (*under 30: description only)"))
+    vol = f"{_unknown_or(c.get('iv'), lambda v: f'{v * 100:.2f}%')} ({realised})"
+    own_n = c.get("own_last_hour_n")
+    own = (_unknown_or(c.get("iv_minus_own_last_hour_pts"), lambda v: f"{v:+.2f} points")
+           + (f" over {own_n} earlier readings" if own_n else ""))
+    contract = " · ".join([
+        "delta " + _unknown_or(c.get("delta"), lambda v: f"{v:.3f}"),
+        "days to expiry " + _unknown_or(c.get("dte_days"), lambda v: f"{v:.0f}"),
+        "decay a day " + _unknown_or(c.get("theta_pct_of_mid_per_day"),
+                                     lambda v: f"{v:.0f}% of the price"),
+        "spread " + _unknown_or(c.get("spread_pct_of_mid"), lambda v: f"{v:.1f}% of the price"),
+    ])
+    held = (_unknown_or(c.get("hold_minutes"), lambda v: f"{v:.0f} minutes")
+            + ", closed by " + (str(c["exit_reason"]) if c.get("exit_reason") else "unknown"))
+    return [{"label": "move from the open", "text": move},
+            {"label": "implied volatility", "text": vol},
+            {"label": "against its own last hour", "text": own},
+            {"label": "the contract", "text": contract},
+            {"label": "held", "text": held}]
+
+
+def _served_postmortem(trip, stored: dict | None, now: dt.datetime) -> dict[str, Any]:
+    """One trade's post-mortem as served, or its waiting / late placeholder.
+
+    A closed trip with no stored row is ``waiting`` -- and ``late`` once it has
+    been closed for :data:`POSTMORTEM_LATE_S`, so a stage that is not running
+    looks like one that is not running and not like a trade with nothing to say.
+    """
+    if stored is None:
+        late = (now - trip.closed_at).total_seconds() >= POSTMORTEM_LATE_S
+        state = ("late: the post-mortem stage has not run for this trade" if late
+                 else "waiting for the book")
+        return {"status": "waiting", "late": late, "state": state,
+                "chip": "late" if late else "waiting", "chip_title": state,
+                "method": PM_METHOD, "why": []}
+    status = str(stored.get("status"))
+    pm = _stored_postmortem(stored)
+    why = [str(w) for w in (stored.get("why") or [])]
+    out: dict[str, Any] = {"status": status, "late": False, "method": PM_METHOD, "why": why}
+    if status == PM_UNAVAILABLE:
+        reason = why[0] if why else "no reason was recorded"
+        out.update(state="could not be explained", chip="no breakdown",
+                   chip_title="; ".join(why) or reason)
+        return out
+    root = str(stored.get("occ_symbol") or "")[:-15].strip() or "the stock"
+    qty = max(int(stored.get("quantity") or 1), 1)
+    noise = UNEXPLAINED_P90_USD * qty
+    iv_in, iv_out = stored.get("iv_in"), stored.get("iv_out")
+    vol_detail = (f"{iv_in * 100:.2f}% -> {iv_out * 100:.2f}%, {(iv_out - iv_in) * 100:+.2f} points"
+                  if iv_in is not None and iv_out is not None else None)
+    unexplained = _round2(stored.get("unexplained_usd"))
+    legs: list[dict[str, Any]] = [
+        {"key": "move", "label": f"{root}'s move", "usd": _round2(stored.get("move_usd"))},
+        {"key": "volatility", "label": "implied-volatility change",
+         "usd": _round2(stored.get("volatility_usd")), "detail": vol_detail},
+        {"key": "decay", "label": "time decay", "usd": _round2(stored.get("decay_usd")),
+         "detail": "calendar-day clock"},
+        {"key": "spread", "label": "spread crossed", "usd": _round2(stored.get("spread_usd"))},
+        {"key": "venue_fill", "label": "paper venue filled inside the quote",
+         "usd": _round2(stored.get("venue_fill_usd"))},
+        {"key": "unexplained", "label": "unexplained", "usd": unexplained,
+         "detail": (f"above the usual noise of {_dollars(noise)}"
+                    if unexplained is not None and abs(unexplained) > noise
+                    else f"usual noise up to {_dollars(noise)}"),
+         "large": (abs(unexplained) > noise) if unexplained is not None else None},
+        {"key": "fees", "label": "fees", "usd": _round2(-float(stored.get("fees") or 0.0))},
+    ]
+    net = _round2(stored.get("net"))
+    fill = _round2(stored.get("venue_fill_usd"))
+    out.update(legs=legs, net=net,
+               net_at_the_quote=(round(net - fill, 2) if net is not None and fill is not None
+                                 else None),
+               reading=pm_reading(pm))
+    grouped = bundles(pm)
+    if grouped is not None:
+        labels = {"move": f"{root}'s move",
+                  "time_and_volatility": "time decay and volatility together",
+                  "costs": "spread and fees"}
+        out["bundles"] = [{"key": k, "label": labels[k], "usd": round(v, 2)}
+                          for k, v in grouped.items()]
+        out["driver"] = max(grouped, key=lambda k: abs(grouped[k]))
+    known = [leg for leg in legs if leg["key"] in _LEG_SHORT and leg["usd"] is not None]
+    if status == PM_COMPLETE and known:
+        top = max(known, key=lambda leg: abs(leg["usd"]))
+        out["chip"] = f"{_LEG_SHORT[top['key']]} {_signed_dollars(top['usd'])}"
+        out["state"] = "explained"
+    else:
+        out["chip"] = "partial"
+        out["state"] = "partly explained"
+    out["chip_title"] = out["reading"]
+    out["entry"] = _entry_lines(stored.get("conditions"))
+    out["proof"] = {
+        "source": stored.get("book_source"),
+        "entry_snapshot_at": _et_text(stored.get("entry_snapshot_ts")),
+        "entry_gap_s": _round2(stored.get("entry_gap_s")),
+        "exit_snapshot_at": _et_text(stored.get("exit_snapshot_ts")),
+        "exit_gap_s": _round2(stored.get("exit_gap_s"))}
+    return out
+
+
+def _postmortem_summary(trips: list, keys: list[str], stored: dict[str, dict],
+                        now: dt.datetime) -> dict[str, Any]:
+    """The counts, and the 30-trial floor applied once, in code (`aggregate`).
+
+    One observation is one Eastern market date per strategy; the floor is the
+    one money confidence imports, not a number retyped here.
+    """
+    counts = {PM_COMPLETE: 0, PM_PARTIAL: 0, PM_UNAVAILABLE: 0}
+    waiting = late = 0
+    rows = []
+    for trip, key in zip(trips, keys, strict=True):
+        row = stored.get(key)
+        if row is None:
+            waiting += 1
+            if (now - trip.closed_at).total_seconds() >= POSTMORTEM_LATE_S:
+                late += 1
+            continue
+        status = str(row.get("status"))
+        counts[status] = counts.get(status, 0) + 1
+        rows.append(row)
+    strategies = aggregate(rows)
+    parts = [f"{counts[PM_COMPLETE]} explained", f"{counts[PM_PARTIAL]} partly explained",
+             f"{counts[PM_UNAVAILABLE]} could not be explained", f"{waiting} waiting for the book"]
+    sentences = ["Why trades won or lost: " + ", ".join(parts) + "."]
+    for name, e in strategies.items():
+        sentences.append(
+            f"{name}: {e['n_days']} of {e['floor_days']} {e['unit']}"
+            + (f" ({e['needed']} more needed)" if e["needed"] else "") + ".")
+        if e.get("lesson"):
+            sentences.append(e["lesson"])
+    sentences.append("Description only, not a finding.")
+    if late:
+        sentences.append(f"{late} closed trade{'s' if late != 1 else ''} late: the "
+                         f"post-mortem stage has not run for {'them' if late != 1 else 'it'}.")
+    return {"complete": counts[PM_COMPLETE], "partial": counts[PM_PARTIAL],
+            "unavailable": counts[PM_UNAVAILABLE], "waiting": waiting, "late": late,
+            "strategies": strategies, "line": " ".join(sentences)}
+
+
 def _parse_instant(raw: object) -> dt.datetime | None:
     """A timezone-aware instant from a stored ISO string, or ``None``.
 
@@ -5507,9 +5764,34 @@ def create_app(state: DashboardState) -> FastAPI:
         # (-04:00 summer, -05:00 winter) compare by their hour field before
         # their offset, so an autumn close could list before a summer one.
         ordered = sorted(trips, key=lambda t: t.closed_at, reverse=True)
-        rows = [t.as_row() for t in ordered][:limit]
-        return {"available": True, "trades": rows,
-                "count": len(trips), "unmatched_sells": orphans}
+        # Each trip's post-mortem is found by its own KEY (the order pair and
+        # an ordinal), never by contract: a contract traded twice has two trips
+        # and two different explanations. One read per published view, on the
+        # private read-only connection; the loop never waits on it.
+        now = dt.datetime.now(dt.UTC)
+        keys = dict(zip(map(id, trips), trip_keys(trips), strict=True))
+        pm_ok, stored = _ledger_cached(
+            state, "postmortem", state.view, market_date(now),
+            lambda: _ro_read(state, _read_postmortems_or_fail))
+        out_rows = []
+        for t in ordered[:limit]:
+            row = t.as_row()
+            row["postmortem"] = (_served_postmortem(t, stored.get(keys[id(t)]), now)
+                                 if pm_ok else None)
+            out_rows.append(row)
+        out: dict[str, Any] = {"available": True, "trades": out_rows,
+                               "count": len(trips), "unmatched_sells": orphans}
+        if pm_ok:
+            out["postmortem_summary"] = _postmortem_summary(
+                trips, list(keys.values()), stored, now)
+            out["postmortem_note"] = None
+        else:
+            # A read that failed is not "none computed".
+            out["postmortem_summary"] = None
+            out["postmortem_note"] = (
+                f"the trade post-mortems could not be read ({stored}); "
+                "nothing here says whether they exist")
+        return out
 
     @app.get("/api/money_confidence")
     def money_confidence_endpoint() -> dict[str, Any]:
