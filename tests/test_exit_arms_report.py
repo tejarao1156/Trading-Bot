@@ -1,0 +1,147 @@
+"""What the arm report counts, and what it refuses to call evidence (EA-1).
+
+The report's unit is a lot graded against an arm. Three disciplines decide
+whether its numbers mean anything, each paid for elsewhere in this repository:
+only the Webull venue counts (a simulator lot is a different market), a window
+the desk could not exit in is not a market condition, and lots held together are
+one trial repeated, not many. Models:
+``test_the_shadow_report_counted_degraded_periods.py`` and
+``test_concurrent_lots_counted_as_independent_promotion_evidence.py``.
+"""
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+
+from tbot.market_calendar import ET
+from tbot.risk.exit_arms import (
+    ArmOutcome,
+    PricedVerdict,
+    ReportRow,
+    arm_report,
+    independent_window_count,
+    lot_net,
+    pair_with_real,
+)
+
+D0 = dt.datetime(2026, 9, 28, 10, 0, tzinfo=ET)
+FLOOR_W, FLOOR_D = 30, 15
+
+
+def row(i=0, *, venue="webull", start_min=0, minutes=30, day=0, arm="HOLD60",
+        status="compared", d0=1.0, d1=1.0, unevaluable=0):
+    opened = D0 + dt.timedelta(days=day, minutes=start_min)
+    return ReportRow(venue, f"lot{i}", arm, opened.date(), opened,
+                     opened + dt.timedelta(minutes=minutes), status, d0, d1, unevaluable)
+
+
+def report(rows, degraded=(), **kw):
+    return arm_report(rows, list(degraded), min_windows=FLOOR_W, min_days=FLOOR_D, **kw)
+
+
+def test_a_simulator_lot_counted_in_the_webull_arm_comparison():
+    rows = [row(0), row(1, start_min=60), row(2, venue="simulator", start_min=120, d1=500.0)]
+    r = report(rows)["HOLD60"]
+    assert r.lots == 2 and r.excluded_other_venue == 1
+    assert r.independent_windows == 2
+    assert r.mean_diff_s1 == pytest.approx(1.0)      # the simulator's +500 is not in it
+
+
+def test_the_arm_report_counted_a_degraded_window():
+    """A lot whose holding window overlaps a span the desk could not exit in is a
+    fact about the plumbing, not the strategy."""
+    outage = (D0 + dt.timedelta(minutes=100), D0 + dt.timedelta(minutes=140))
+    rows = [row(0, d1=2.0),                               # 0-30: clear
+            row(1, start_min=90, minutes=30, d1=-900.0),   # 90-120: overlaps the outage
+            row(2, start_min=130, minutes=30, d1=-900.0),  # 130-160: overlaps its tail
+            row(3, start_min=200, d1=4.0)]                # clear
+    r = report(rows, degraded=[outage])["HOLD60"]
+    assert r.excluded_degraded == 2 and r.lots == 2
+    assert r.mean_diff_s1 == pytest.approx(3.0)
+    assert report(rows)["HOLD60"].lots == 4               # without the outage they count
+
+
+def test_the_arm_report_counted_concurrent_lots_as_independent():
+    """Five lots opened and closed together are ONE window, not five."""
+    five_together = [row(i, start_min=0, minutes=60) for i in range(5)]
+    r = report(five_together)["HOLD60"]
+    assert r.lots == 5 and r.independent_windows == 1
+    assert report([*five_together, row(9, start_min=120)])["HOLD60"].independent_windows == 2
+
+
+def test_the_independent_window_sweep_matches_the_calibrations_own():
+    a = (D0, D0 + dt.timedelta(minutes=30))
+    b = (D0 + dt.timedelta(minutes=30), D0 + dt.timedelta(minutes=60))   # starts at a's end
+    c = (D0 + dt.timedelta(minutes=10), D0 + dt.timedelta(minutes=50))   # straddles both
+    assert independent_window_count([a, b]) == 2
+    assert independent_window_count([a, b, c]) == 2
+    assert independent_window_count([]) == 0
+
+
+def test_the_arm_report_ruled_below_the_floor():
+    """Thirty rows are not thirty observations. INSUFFICIENT until 30 independent
+    windows over 15 trading days, whatever the means look like."""
+    def spread(windows, days):
+        return [row(i, day=i % days, start_min=60 * (i // days)) for i in range(windows)]
+
+    assert report(spread(29, 15))["HOLD60"].verdict == "INSUFFICIENT"
+    assert report(spread(30, 14))["HOLD60"].verdict == "INSUFFICIENT"
+    assert report(spread(30, 15))["HOLD60"].verdict == "AT_FLOOR"
+    assert report([row(i) for i in range(60)])["HOLD60"].verdict == "INSUFFICIENT"   # one window
+
+
+def test_the_arm_report_zero_filled_a_missing_next_bid():
+    """S1 is the next observation's bid; with none yet the S1 difference is
+    unknown, counted as unpriced, never averaged in as zero."""
+    rows = [row(0, d0=2.0, d1=None), row(1, start_min=60, d0=2.0, d1=4.0)]
+    r = report(rows)["HOLD60"]
+    assert r.mean_diff_s1 == pytest.approx(4.0) and r.s1_unpriced == 1
+    assert r.mean_diff_s0 == pytest.approx(2.0)
+    assert report([row(0, d0=None, d1=None)])["HOLD60"].mean_diff_s1 is None
+
+
+def test_a_restart_lot_was_averaged_into_the_giveback_comparison():
+    rows = [row(0, arm="GB30C", d1=3.0),
+            row(1, arm="GB30C", start_min=60, status="ineligible_restart", d0=None, d1=None)]
+    r = report(rows)["GB30C"]
+    assert r.lots == 1 and r.ineligible_restart == 1 and r.mean_diff_s1 == pytest.approx(3.0)
+
+
+def test_the_report_blended_two_arms_into_one_row():
+    rows = [row(0, arm="HOLD60", d1=1.0), row(1, arm="GB30C", d1=-7.0)]
+    out = report(rows)
+    assert out["HOLD60"].mean_diff_s1 == 1.0 and out["GB30C"].mean_diff_s1 == -7.0
+
+
+def _outcome(status, at_min, bid_sig, bid_next, price=1.00):
+    verdict = PricedVerdict(bid_sig, bid_next, lot_net(price, bid_sig), lot_net(price, bid_next))
+    return ArmOutcome("HOLD60", status, 3, D0 + dt.timedelta(minutes=at_min), verdict, 0)
+
+
+def _pair(outcome, real_decided_min=60, real_net=-5.0):
+    return pair_with_real(outcome, venue="webull", lot_key="x", market_day=D0.date(),
+                          opened_at=D0, closed_at=D0 + dt.timedelta(minutes=real_decided_min + 1),
+                          real_decided_at=D0 + dt.timedelta(minutes=real_decided_min),
+                          real_net=real_net)
+
+
+def test_an_arm_that_fired_after_the_real_exit_was_credited_with_a_difference():
+    """Arm P&L is its own only if it fired BEFORE the real exit; otherwise the real
+    exit's, so the paired difference is exactly zero -- also on a tie."""
+    early = _pair(_outcome("fired", 30, 1.10, 1.05))
+    assert early.diff_s0 == pytest.approx(9.88 + 5.0)
+    assert early.diff_s1 == pytest.approx(4.88 + 5.0)
+    for later in (_outcome("fired", 61, 1.50, 1.50), _outcome("fired", 60, 1.50, 1.50)):
+        paired = _pair(later)
+        assert (paired.diff_s0, paired.diff_s1) == (0.0, 0.0)
+
+
+def test_an_arm_flatten_was_credited_as_an_arm_fire():
+    assert _pair(_outcome("session_end", 30, 1.5, 1.5)).diff_s0 == 0.0
+
+
+def test_a_paired_difference_carried_float_residue():
+    """Whole cents on both sides: ``-4.12 - -4.12`` must be exactly zero, not -1e-15."""
+    out = _pair(_outcome("fired", 30, 0.95, 0.95), real_net=-5.12)
+    assert out.diff_s0 == 0.0 and out.diff_s1 == 0.0
