@@ -67,9 +67,25 @@ nothing durable does: the bot's own number survives only in the decision
 rationale of the days it fired. So the open is read from ``--opens`` (a JSON map
 ``{"2026-09-28": 368.75}``) first, then from the rationale of the ledger's own
 buys, earliest reading first. A date with no open is excluded and counted, not
-estimated. **A rationale-sourced open exists only on days the drive fired, so a
-sample that leans on them is selected by the drive's own signal**; the report
-says how many opens came from where.
+estimated.
+
+**A rationale-sourced open is a look-ahead, and the verdict knows it.** It exists
+only on days the drive bought, at 09:46 or later. A session whose move faded
+before then has no logged open and is dropped from the 09:31, 09:35 and 09:40
+clocks, so the sessions that remain are those where the move persisted: chosen by
+a print the early clock could not have seen, which can only flatter continuation.
+Every trade therefore carries where its open came from, each clock's block says
+so, and when the rule's numbers pass on a sample containing any open that is not
+from ``--opens``, the verdict is ``withheld``, not ``rule satisfied``, and the run
+exits ``SELECTED_EXIT`` (5), not 0. A sample that fails the rule is still "no
+edge shown": selection cannot have hurt it. Exit codes: 0 only at the floor on an
+unselected sample; 4 below the floor; 5 at the floor on a selected one.
+
+**Not built, and why.** A durable writer of the official open (one number per
+session, written once the 09:30 bar is final) would remove the selection, but it
+lives in ``src/`` (the recorder or the bar store) and this tool touches nothing
+there. Until the architect decides it, the operator supplies ``--opens`` for every
+recorded session, or the verdict stays withheld.
 """
 
 from __future__ import annotations
@@ -139,6 +155,25 @@ BOOTSTRAP_SEED = 20261001
 INSUFFICIENT_EXIT = 4
 """Below the sample floor. Deliberately not 0: an insufficient run measured the
 pipeline, not an edge, and a cron job reads an exit code and not a banner."""
+
+SELECTED_EXIT = 5
+"""At the sample floor, but at least one session's open came from a source that
+exists only on days the drive later fired. Not 0 for the same reason."""
+
+OPEN_FROM_FILE = "opens file"
+"""The operator's ``--opens`` map: supplied for a session whether or not the
+drive fired, so it does not select the sample."""
+
+OPEN_FROM_LEDGER = "ledger rationale"
+"""The open the drive printed in the rationale of one of its own buys. It exists
+only for a session the drive bought in, at 09:46 or later."""
+
+OPEN_UNKNOWN = "unknown"
+
+UNSELECTED_OPEN_SOURCES = frozenset({OPEN_FROM_FILE})
+"""The only provenance that does not condition a session on a later print.
+Anything else, including a source this code has never heard of, counts as
+selected: the safe direction for a verdict is to withhold it."""
 
 EXTRA_COLUMNS = ["source", "ingest_ts", "underlying_last", "root", "open_interest",
                  "iv", "gamma", "vega", "volume", "last"]
@@ -477,6 +512,8 @@ class Trade:
     entered_at: dt.datetime
     base: Mapping[int, Leg]
     pess: Mapping[int, Leg]
+    open_source: str = OPEN_UNKNOWN
+    """Where ``official_open`` was read from. Travels to the verdict."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -496,8 +533,14 @@ def _chain_for(book: DayBook, i: int) -> list[OptionQuote]:
 def replay_day(book: DayBook, *, official_open: float | None,
                account: AccountPoint | None, cfg: Mapping,
                clocks: Sequence[str] = CLOCKS,
-               holds: Sequence[int] = HOLDS_MIN) -> list[ClockResult]:
-    """Every clock of one session, each with the reason it did or did not trade."""
+               holds: Sequence[int] = HOLDS_MIN,
+               open_source: str = OPEN_UNKNOWN) -> list[ClockResult]:
+    """Every clock of one session, each with the reason it did or did not trade.
+
+    ``open_source`` is where the official open was read from; it is stamped on
+    every trade so the verdict can tell a sample that was selected by a later
+    print from one that was not.
+    """
     out: list[ClockResult] = []
     threshold = float(cfg["opening_drive_move_threshold"])
     budget = None if account is None else entry_budget(account, cfg)
@@ -536,7 +579,7 @@ def replay_day(book: DayBook, *, official_open: float | None,
             official_open=official_open, underlying=float(snap.underlying_last),
             symbol=chosen.occ_symbol, delta=float(chosen.delta), ask=ask,
             bid=float(chosen.bid), budget=budget, entered_at=snap.ingest_ts,
-            base=base, pess=pess)))
+            base=base, pess=pess, open_source=open_source)))
     return out
 
 
@@ -659,7 +702,7 @@ def read_ledger(sqlite_path: str | Path
             if not m:
                 continue
             day = _utc(as_of).astimezone(ET).date()
-            logged.setdefault(day, []).append(("ledger rationale", float(m.group(1))))
+            logged.setdefault(day, []).append((OPEN_FROM_LEDGER, float(m.group(1))))
         return accounts, logged
     except (sqlite3.Error, ValueError):
         return [], {}
@@ -725,11 +768,30 @@ PROMOTION_RULE = (
     "date), and the pessimistic arm is also above zero. Otherwise: no edge shown.")
 
 
+def is_selected(trades: Sequence[Trade]) -> bool:
+    """Does any session in the 45-minute sample rest on a conditioned open?
+
+    The drive logs its open only when it buys, at 09:46 or later. A session whose
+    move faded before then has no logged open and is dropped, so a sample built
+    from logged opens keeps the sessions where the move persisted: it is chosen by
+    a print the early clocks could not have seen. Only an open supplied for the
+    session regardless (``--opens``) leaves the sample unconditioned.
+    """
+    return any(t.open_source not in UNSELECTED_OPEN_SOURCES
+               for t in trades if t.base[PROMOTION_HOLD_MIN].pnl is not None)
+
+
 def promotion_check(trades: Sequence[Trade]) -> tuple[str, str]:
     """``(verdict, reason)`` for one clock. Informational only.
 
-    verdict is ``INSUFFICIENT``, ``no edge shown`` or ``rule satisfied``. The
-    last is eligibility for an operator decision, not a claim of an edge.
+    verdict is ``INSUFFICIENT``, ``no edge shown``, ``withheld`` or ``rule
+    satisfied``. The last is eligibility for an operator decision, not a claim
+    of an edge. ``withheld`` is the rule's numbers passing on a sample that a
+    later print selected (see :func:`is_selected`): that is the look-ahead the
+    frozen protocol exists to prevent, so the verdict is not given. A sample
+    that fails the rule is "no edge shown" either way: selection toward
+    sessions where the move persisted can only flatter continuation, so there
+    is nothing to withhold from a failure.
     """
     ordered = sorted(trades, key=lambda t: t.day)
     dated = [(t.day, t.base[PROMOTION_HOLD_MIN].pnl) for t in ordered]
@@ -752,6 +814,14 @@ def promotion_check(trades: Sequence[Trade]) -> tuple[str, str]:
                                      f"bound {lo:+.2f} is not above zero")
     if not float(np.mean(pess)) > 0:
         return "no edge shown", f"pessimistic arm mean {np.mean(pess):+.2f} is not above zero"
+    if is_selected(ordered):
+        chosen = sum(1 for t in ordered if t.base[PROMOTION_HOLD_MIN].pnl is not None
+                     and t.open_source not in UNSELECTED_OPEN_SOURCES)
+        return "withheld", (
+            f"the numbers pass, but {chosen} of {len(values)} sessions use an open read "
+            "from the drive's own rationale, which exists only on days the drive later "
+            "fired: the sample is selected by a print the clock could not have seen. "
+            "Supply every session's official open with --opens to get a verdict")
     return "rule satisfied", ("eligible for an operator decision about a paper shadow; "
                               "this is not a claim of an edge")
 
@@ -814,7 +884,7 @@ def replay_sessions(parquet_dir: str | Path, *, accounts: Sequence[AccountPoint]
         unreadable += book.unreadable_files
         candidates: list[tuple[str, float]] = []
         if day in opens_file:
-            candidates.append(("opens file", opens_file[day]))
+            candidates.append((OPEN_FROM_FILE, opens_file[day]))
         candidates.extend(logged_opens.get(day, ()))
         used, others = choose_open(candidates)
         sources[used[0] if used else "none"] += 1
@@ -823,7 +893,8 @@ def replay_sessions(parquet_dir: str | Path, *, accounts: Sequence[AccountPoint]
         at_open = dt.datetime.combine(day, dt.time(9, 30), tzinfo=ET)
         account = account_at(accounts, at_open)
         results.extend(replay_day(book, official_open=used[1] if used else None,
-                                  account=account, cfg=cfg))
+                                  account=account, cfg=cfg,
+                                  open_source=used[0] if used else OPEN_UNKNOWN))
     return Replay(results=results, days_on_disk=len(on_disk), days_replayed=replayed,
                   days_without_snapshots=empty, foreign_snapshots=foreign,
                   undated_snapshots=undated, unreadable_files=unreadable,
@@ -882,6 +953,11 @@ def render_report(rp: Replay) -> str:
                      f"{c[STATUS_TRADED]} traded.")
         excluded = [f"{k}: {v}" for k, v in sorted(c.items()) if k != STATUS_TRADED]
         lines.append("  not traded -- " + ("; ".join(excluded) if excluded else "none"))
+        used = Counter(t.open_source for t in trades)
+        lines.append("  opens in this sample: "
+                     + (", ".join(f"{k} {v}" for k, v in sorted(used.items())) or "none")
+                     + ("; a rationale-sourced open exists only on days the drive fired"
+                        if any(k not in UNSELECTED_OPEN_SOURCES for k in used) else ""))
         for hold in HOLDS_MIN:
             lines.append(_row(f"{hold}m", summarise(_values(trades, hold, "base")),
                               _unresolved(trades, hold, "base")))
@@ -943,6 +1019,14 @@ def main(argv: list[str] | None = None) -> int:
               f"{MIN_SAMPLE}. Refusing to conclude is the correct outcome at this sample "
               "size; this run measured the pipeline, not an edge.")
         return INSUFFICIENT_EXIT
+    chosen = [c for c in CLOCKS if is_selected(rp.trades(c))]
+    if chosen:
+        print(f"\nVERDICT: WITHHELD at clock(s) {', '.join(chosen)}. Every clock is at the "
+              f"sample floor of {MIN_SAMPLE}, but some sessions' opens come from the "
+              "drive's own rationale, which exists only on days the drive fired. That "
+              "sample is selected by a later print; no verdict is given on it. Supply "
+              "every session's official open with --opens and run again.")
+        return SELECTED_EXIT
     print(f"\nVERDICT: every clock is at or above the sample floor of {MIN_SAMPLE}. "
           "Read the rule check above; nothing has been promoted.")
     return 0

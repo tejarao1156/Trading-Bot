@@ -19,6 +19,7 @@ import gzip
 import importlib.util
 import json
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -63,7 +64,8 @@ def at(hh: int, mm: int, ss: int = 0, *, day: dt.date = DAY) -> dt.datetime:
 # ----------------------------------------------------------- a synthetic book
 def _row(*, ingest: dt.datetime, und: float, occ: str, bid: float | None,
          ask: float | None, source: str = "webull_chain", lag_s: float = 5.0,
-         day: dt.date = DAY) -> dict:
+         day: dt.date = DAY, oi: float | None = 500.0, theta: float | None = -0.20,
+         expiry: dt.date = EXPIRY) -> dict:
     """One recorded row of a contract that passes every filter of the drive."""
     taken = ingest - dt.timedelta(seconds=lag_s)
     mid = None if bid is None or ask is None else (bid + ask) / 2.0
@@ -71,12 +73,13 @@ def _row(*, ingest: dt.datetime, und: float, occ: str, bid: float | None,
     return {
         "snapshot_key": f"{source}@{ingest.isoformat()}",
         "occ_symbol": occ, "root": "TSLA", "right": right,
-        "strike": float(occ[-8:]) / 1000.0, "expiry": EXPIRY, "dte": 3,
+        "strike": float(occ[-8:]) / 1000.0, "expiry": expiry,
+        "dte": (expiry - day).days,
         "bid": bid, "ask": ask, "bid_size": 10.0, "ask_size": 10.0, "mid": mid,
         "last": None, "last_trade_at": None, "volume": 100.0, "volume_known": True,
-        "open_interest": 500.0, "open_interest_known": True,
+        "open_interest": oi, "open_interest_known": oi is not None,
         "iv": 0.45, "iv_known": True,
-        "delta": 0.30 if right == "C" else -0.30, "gamma": 0.01, "theta": -0.20,
+        "delta": 0.30 if right == "C" else -0.30, "gamma": 0.01, "theta": theta,
         "vega": 0.10, "vega_known": True,
         "snapshot_ts": taken, "ingest_ts": ingest, "market_date": day,
         "source": source, "spot": und, "underlying_last": und,
@@ -98,14 +101,20 @@ class S:
     ask: float | None = 1.02
     source: str = "webull_chain"
     lag_s: float = 5.0
+    occs: tuple[str, ...] = (PUT, CALL)
+    """Which contracts this snapshot quotes: a contract can be absent from one."""
+    oi: float | None = 500.0
+    theta: float | None = -0.20
+    expiry: dt.date = EXPIRY
 
 
 def _write_book(root: Path, snaps: list[S], *, day: dt.date = DAY) -> Path:
     rows = []
     for s in snaps:
-        for occ in (PUT, CALL):
+        for occ in s.occs:
             rows.append(_row(ingest=s.ingest, und=s.und, occ=occ, bid=s.bid, ask=s.ask,
-                             source=s.source, lag_s=s.lag_s, day=day))
+                             source=s.source, lag_s=s.lag_s, day=day, oi=s.oi,
+                             theta=s.theta, expiry=s.expiry))
     directory = root / DIR_NAME / f"date={day.isoformat()}"
     directory.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(
@@ -423,24 +432,28 @@ def test_a_session_with_no_buying_power_reading_was_given_a_budget(tmp_path):
 
 
 # ------------------------------------------------------------ the sample floor
-def _trade(day_offset: int, pnl45: float | None, *, pess45: float | None = 1.0):
+def _trade(day_offset: int, pnl45: float | None, *, pess45: float | None = 1.0,
+           open_source: str | None = None, clock: str = "09:31"):
+    """A finished trade. Its open comes from the operator's file unless said."""
     leg = rc.Leg
     return rc.Trade(
-        day=dt.date(2026, 9, 1) + dt.timedelta(days=day_offset), clock="09:31",
+        day=dt.date(2026, 9, 1) + dt.timedelta(days=day_offset), clock=clock,
         direction="down", move=-0.01, official_open=100.0, underlying=99.0,
         symbol=PUT, delta=-0.3, ask=1.02, bid=1.00, budget=200.0,
         entered_at=at(9, 31, 5),
         base={h: leg(pnl45 if h == 45 else 1.0, 1.0) for h in rc.HOLDS_MIN},
-        pess={h: leg(pess45 if h == 45 else 1.0, 1.0) for h in rc.HOLDS_MIN})
+        pess={h: leg(pess45 if h == 45 else 1.0, 1.0) for h in rc.HOLDS_MIN},
+        open_source=open_source or rc.OPEN_FROM_FILE)
 
 
 def _replay_of(trades: list) -> object:
-    results = [rc.ClockResult(t.day, "09:31", rc.STATUS_TRADED, t) for t in trades]
+    results = [rc.ClockResult(t.day, t.clock, rc.STATUS_TRADED, t) for t in trades]
     return rc.Replay(results=results, days_on_disk=len(trades),
-                     days_replayed=[t.day for t in trades], days_without_snapshots=[],
+                     days_replayed=sorted({t.day for t in trades}),
+                     days_without_snapshots=[],
                      foreign_snapshots=0, undated_snapshots=0, unreadable_files=0,
-                     open_sources=rc.Counter(), sensitivity=[], notes=[],
-                     cfg=rc.rule_config())
+                     open_sources=rc.Counter(t.open_source for t in trades),
+                     sensitivity=[], notes=[], cfg=rc.rule_config())
 
 
 def test_the_open_clock_replay_published_a_statistic_below_thirty_sessions():
@@ -618,3 +631,394 @@ def test_the_open_clock_replay_is_actually_called_by_something():
                  "iter_book_snapshots", "load_option_book", "value_exit",
                  "summarise", "bootstrap_interval", "promotion_check"):
         assert name in reachable, f"nothing on the path from main() reaches {name}"
+
+
+# ----------------------------------- recording gaps: the branches nobody guarded
+def _exit_book(root: Path, *, snapshots_after_entry: list[S]) -> Path:
+    """Quiet until 09:54 at bid 1.00 / ask 1.02, then whatever the test builds."""
+    snaps = _minutes((9, 30), (9, 54), 99.0, bid=1.00, ask=1.02) + snapshots_after_entry
+    return _write_book(root, snaps)
+
+
+def _exit_leg(root: Path, hold: int = 15, arm: str = "base"):
+    """The 09:40 entry (bought at the 1.02 ask) and one leg of it."""
+    trade = _result(_replay(root), "09:40").trade
+    assert trade is not None and trade.ask == pytest.approx(1.02)
+    return getattr(trade, arm)[hold]
+
+
+def test_an_exit_with_the_contract_absent_was_valued_at_zero(tmp_path):
+    """The put is missing from the exit snapshot and the next three.
+
+    A contract that is not quoted has no price. Valued at zero it is a total loss
+    that no one saw; carried to the first snapshot that quotes it again it is a
+    price from an hour that did not exist. The exit is unresolved.
+    """
+    after = (_minutes((9, 55), (9, 58), 99.0, bid=1.30, ask=1.32, occs=(CALL,))
+             + _minutes((9, 59), (11, 59), 99.0, bid=1.30, ask=1.32))
+    _exit_book(tmp_path, snapshots_after_entry=after)
+    leg = _exit_leg(tmp_path)
+    assert leg.pnl is None and leg.exit_bid is None, f"an absent contract was priced: {leg}"
+    assert "absent" in leg.why and "not counted as zero" in leg.why
+
+
+def test_the_exit_search_for_an_absent_contract_went_on_past_three_snapshots(tmp_path):
+    """The documented fallback is the exit snapshot plus three more, not 'until found'.
+
+    Absent for three snapshots and back on the fourth is used, and says so. Four
+    absent is unresolved (the test above); a search that never stops would find
+    a bid an hour later and call it the exit.
+    """
+    after = (_minutes((9, 55), (9, 57), 99.0, bid=1.30, ask=1.32, occs=(CALL,))
+             + _minutes((9, 58), (11, 59), 99.0, bid=1.30, ask=1.32))
+    _exit_book(tmp_path, snapshots_after_entry=after)
+    leg = _exit_leg(tmp_path)
+    assert leg.exit_bid == pytest.approx(1.30)
+    assert leg.pnl == pytest.approx((1.30 - 1.02) * 100 - 0.12)
+    assert "+3 snapshot" in leg.why
+
+
+def test_an_exit_with_a_missing_bid_was_read_as_a_zero_bid(tmp_path):
+    """Unknown is not zero: a quote with no bid is not a quote with a bid of 0.00."""
+    after = [S(at(9, 55, 5), 99.0, bid=None, ask=1.32),
+             *_minutes((9, 56), (11, 59), 99.0, bid=1.30, ask=1.32)]
+    _exit_book(tmp_path, snapshots_after_entry=after)
+    leg = _exit_leg(tmp_path)
+    assert leg.exit_bid == pytest.approx(1.30), f"a missing bid became {leg.exit_bid}"
+    assert leg.pnl == pytest.approx((1.30 - 1.02) * 100 - 0.12)
+    assert "+1 snapshot" in leg.why
+
+
+def test_a_recorded_bid_of_zero_was_dropped_as_if_it_were_missing(tmp_path):
+    """The converse: a bid the venue quoted at 0.00 is a price, valued at zero and flagged."""
+    after = [S(at(9, 55, 5), 99.0, bid=0.0, ask=1.32),
+             *_minutes((9, 56), (11, 59), 99.0, bid=1.30, ask=1.32)]
+    _exit_book(tmp_path, snapshots_after_entry=after)
+    leg = _exit_leg(tmp_path)
+    assert leg.exit_bid == pytest.approx(0.0)
+    assert leg.pnl == pytest.approx((0.0 - 1.02) * 100 - 0.12)
+    assert "bid is 0" in leg.why
+
+
+def test_an_absent_contract_was_searched_for_across_a_recording_hole(tmp_path):
+    """Absent at the exit snapshot, then ten minutes of nothing, then a bid.
+
+    The first snapshot after the hole is not the next snapshot, it is a different
+    moment. The search stops at the hole and the exit is unresolved.
+    """
+    after = [S(at(9, 55, 5), 99.0, bid=1.30, ask=1.32, occs=(CALL,)),
+             *_minutes((10, 5), (11, 59), 99.0, bid=1.30, ask=1.32)]
+    _exit_book(tmp_path, snapshots_after_entry=after)
+    leg = _exit_leg(tmp_path)
+    assert leg.pnl is None, f"the search walked across a recording hole: {leg}"
+    assert "absent" in leg.why
+
+
+def test_a_delayed_exit_was_taken_across_a_recording_hole(tmp_path):
+    """The pessimistic sale is one snapshot later; ten minutes later is not a delay."""
+    snaps = _minutes((9, 30), (10, 26), 99.0) + _minutes((10, 36), (11, 59), 99.0)
+    _write_book(tmp_path, snaps)
+    trade = _result(_replay(tmp_path), "09:40").trade
+    assert trade is not None
+    assert trade.base[45].pnl is not None                   # the control: 10:25 is fine
+    assert trade.pess[15].pnl is not None                   # and a short hold is fine
+    leg = trade.pess[45]                                    # nominal 10:26:05, +1 = 10:36:05
+    assert leg.pnl is None, f"a delay across a recording hole was priced: {leg}"
+    assert "recording gap" in leg.why
+
+
+def test_a_delayed_entry_was_priced_across_a_recording_hole(tmp_path):
+    """One snapshot of entry delay that lands ten minutes later is not one snapshot."""
+    snaps = _minutes((9, 30), (9, 46), 99.0) + _minutes((9, 56), (11, 59), 99.0)
+    _write_book(tmp_path, snaps)
+    trade = _result(_replay(tmp_path), "09:46").trade
+    assert trade is not None
+    assert trade.base[15].pnl is not None                    # the control
+    for hold in rc.HOLDS_MIN:
+        assert trade.pess[hold].pnl is None, trade.pess[hold]
+        assert "delayed entry" in trade.pess[hold].why
+
+
+def test_the_pessimistic_entry_was_priced_on_a_contract_nobody_quoted(tmp_path):
+    """The delayed entry needs the contract quoted, with an ask, at the later snapshot."""
+    snaps = [*_minutes((9, 30), (9, 40), 99.0),
+             S(at(9, 41, 5), 99.0, occs=(CALL,)),
+             *_minutes((9, 42), (11, 59), 99.0)]
+    _write_book(tmp_path, snaps)
+    trade = _result(_replay(tmp_path), "09:40").trade
+    assert trade is not None and trade.base[45].pnl is not None
+    for hold in rc.HOLDS_MIN:
+        assert trade.pess[hold].pnl is None
+        assert "not quoted" in trade.pess[hold].why
+
+
+# ------------------------------------ the glue between the book and the drive's rule
+def test_the_open_clock_threshold_was_not_the_drives_point_three_percent(tmp_path):
+    """The signal is 0.30% from the open, at the boundary and a tick either side.
+
+    The unit that decides is ``rule_config``'s threshold and ``read_signal``; a
+    0.20% or 0.50% threshold in either place trades other mornings. The exact
+    boundary fires (``_MOVE_EPS`` forgives the float).
+    """
+    assert rc.rule_config()["opening_drive_move_threshold"] == 0.003
+    cases = [(99.75, rc.STATUS_INSIDE), (100.25, rc.STATUS_INSIDE),
+             (99.65, rc.STATUS_TRADED), (100.35, rc.STATUS_TRADED),
+             (99.70, rc.STATUS_TRADED), (100.30, rc.STATUS_TRADED)]
+    for price, expected in cases:
+        root = tmp_path / f"p{price}"
+        _write_book(root, _minutes((9, 30), (11, 59), price))
+        assert _result(_replay(root), "09:35").status == expected, price
+
+
+@pytest.mark.parametrize("days_out", [1, 45])
+def test_the_open_clock_replay_chose_expiries_as_of_the_wrong_date(tmp_path, days_out):
+    """The drive counts days to expiry from the session's own Eastern date.
+
+    A contract expiring tomorrow is 1 day out, the shortest the drive accepts; one
+    expiring in 45 days is the longest. Counting from the day after (or before)
+    moves them out of the window.
+    """
+    expiry = DAY + dt.timedelta(days=days_out)
+    _write_book(tmp_path, _minutes((9, 30), (11, 59), 99.0, expiry=expiry))
+    assert _result(_replay(tmp_path), "09:35").status == rc.STATUS_TRADED
+
+
+@pytest.mark.parametrize("days_out", [0, 46])
+def test_the_open_clock_replay_bought_an_expiry_outside_the_window(tmp_path, days_out):
+    """The converse, so the pair above can tell a shifted date from a loose window."""
+    expiry = DAY + dt.timedelta(days=days_out)
+    _write_book(tmp_path, _minutes((9, 30), (11, 59), 99.0, expiry=expiry))
+    assert _result(_replay(tmp_path), "09:35").status == rc.STATUS_NO_CONTRACT
+
+
+def test_the_open_clock_replay_bought_a_contract_the_budget_could_not_afford(tmp_path):
+    """R2's cap is 25% of buying power: $200 on $800. A $210 contract is refused.
+
+    Between R2's cap and the lab's own $250 ceiling, where only a budget that
+    was loosened, or taken from equity ($900 -> $225), would buy it.
+    """
+    pricey = {"bid": 2.08, "ask": 2.10}
+    root = tmp_path / "bp800"
+    _write_book(root, _minutes((9, 30), (11, 59), 99.0, **pricey))
+    refused = _replay(root, accounts=[rc.AccountPoint(at(9, 29), 900.0, 800.0)])
+    assert _result(refused, "09:35").status == rc.STATUS_NO_CONTRACT
+    assert _result(refused, "09:35").trade is None
+
+    # the control: the same book on an account whose cap is $250 buys it
+    rich = _replay(root, accounts=[rc.AccountPoint(at(9, 29), 1100.0, 1000.0)])
+    trade = _result(rich, "09:35").trade
+    assert trade is not None and trade.budget == pytest.approx(250.0)
+    assert trade.ask == pytest.approx(2.10)
+
+
+def test_the_budget_of_a_replayed_entry_is_the_one_it_was_decided_on(tmp_path):
+    """The trade records the budget the pick was made under: 25% of buying power."""
+    _write_book(tmp_path, _minutes((9, 30), (11, 59), 99.0))
+    trade = _result(_replay(tmp_path), "09:35").trade
+    assert trade is not None
+    assert trade.budget == pytest.approx(0.25 * 800.0)
+
+
+def test_the_open_clock_replay_assumed_open_interest_it_did_not_have(tmp_path):
+    """Thin open interest and unknown open interest are both refused, never assumed."""
+    control = tmp_path / "ok"
+    _write_book(control, _minutes((9, 30), (11, 59), 99.0, oi=500.0))
+    assert _result(_replay(control), "09:35").status == rc.STATUS_TRADED
+    for label, oi in (("thin", 50.0), ("unknown", None)):
+        root = tmp_path / label
+        _write_book(root, _minutes((9, 30), (11, 59), 99.0, oi=oi))
+        assert _result(_replay(root), "09:35").status == rc.STATUS_NO_CONTRACT, label
+
+
+def test_the_open_clock_replay_read_a_missing_theta_as_a_number(tmp_path):
+    """A missing theta stays missing, so the drive charges it the assumed decay.
+
+    Both through the conversion and through the whole replay: a NaN theta passes
+    every comparison in the drive's decay test, and a zero is silently the
+    permissive reading the drive was built to refuse.
+    """
+    bq = BookQuote(
+        occ_symbol=PUT, snapshot_key="k", taken_at=at(9, 35), source="webull_chain",
+        expiry=EXPIRY, right="P", strike=335.0, bid=1.0, ask=1.02, bid_size=10.0,
+        ask_size=10.0, recorded_mid=None, theta=None, delta=-0.3)
+    assert rc.to_option_quote(bq, {"open_interest": 500.0}).theta is None
+
+    root = tmp_path / "no-theta"
+    _write_book(root, _minutes((9, 30), (11, 59), 99.0, theta=None))
+    assert _result(_replay(root), "09:35").status == rc.STATUS_NO_CONTRACT
+
+
+# --------------------------------------------------------- the promotion verdict
+def test_the_promotion_rule_was_satisfied_without_a_lower_bound_above_zero():
+    """A positive mean whose 95% interval reaches below zero is not an edge.
+
+    Thirty fixed draws with mean +$10.20 and standard deviation $30: standard
+    error $5.5, so the 95% lower bound is -$1.06 while a 90% bound is +$0.93.
+    Dropping the lower-bound condition, or quietly using a 90% interval, passes
+    this sample (a two-point sample would not do: its bootstrap means move in
+    steps of $2 and 90% and 95% land on the same step).
+    """
+    z = [0.505, 0.867, 0.17, -0.58, -0.049, -0.702, 0.577, 2.134, -0.095, -0.251,
+         1.099, 0.938, 0.632, -0.628, 0.468, 1.349, -1.131, -0.053, -1.809, -1.065,
+         -1.736, 0.218, -1.038, 0.834, 0.694, 0.276, -2.557, -0.152, 0.445, 0.641]
+    noisy = [_trade(i, round(10.2 + 30.0 * v, 2)) for i, v in enumerate(z)]
+    lo95 = rc.bootstrap_interval([t.base[45].pnl for t in noisy])[0]
+    lo90 = rc.bootstrap_interval([t.base[45].pnl for t in noisy], level=0.90)[0]
+    assert lo95 < -0.5 and lo90 > 0.5, "the fixture no longer separates 90% from 95%"
+    verdict, reason = rc.promotion_check(noisy)
+    assert verdict == "no edge shown", (verdict, reason)
+    assert reason.startswith("whole sample") and "lower bound" in reason, reason
+
+
+def test_the_promotion_halves_were_split_in_the_order_trades_arrived():
+    """The halves are by date. Handed over in any order, a sample splits the same way.
+
+    Fifteen early sessions at +$40 and fifteen late sessions at -$4, interleaved
+    on the way in. Split by arrival the halves are alike and both pass; split by
+    date the second half is the losing one.
+    """
+    early = [_trade(i, 40.0 + (i % 3)) for i in range(15)]
+    late = [_trade(15 + i, -3.0 - (i % 3)) for i in range(15)]
+    interleaved = [t for pair in zip(early, late, strict=True) for t in pair]
+    verdict, reason = rc.promotion_check(interleaved)
+    assert verdict == "no edge shown" and "second half" in reason, (verdict, reason)
+    assert rc.promotion_check(early + late) == (verdict, reason)
+    assert rc.promotion_check(list(reversed(early + late))) == (verdict, reason)
+
+
+def test_the_pessimistic_arm_was_judged_on_fewer_than_thirty_sessions():
+    """Thirty base sessions with 29 resolved pessimistic ones is not a pessimistic check.
+
+    The sample passes every other condition; the pessimistic arm has one
+    unresolved session, so it cannot be called above zero.
+    """
+    good = [_trade(i, 5.0 + (i % 3)) for i in range(29)]
+    one_short = [*good, _trade(29, 5.0, pess45=None)]
+    verdict, reason = rc.promotion_check(one_short)
+    assert verdict == "INSUFFICIENT", (verdict, reason)
+    assert "pessimistic arm has 29" in reason
+    # the control: with the thirtieth resolved the same sample is satisfied
+    assert rc.promotion_check([*good, _trade(29, 5.0)])[0] == "rule satisfied"
+
+
+def test_the_base_floor_of_the_promotion_check_was_hidden_behind_the_pessimistic_one():
+    """Twenty-nine of both: the verdict must say it is the base arm that is short."""
+    both = [_trade(i, 5.0 + (i % 3)) for i in range(29)]
+    verdict, reason = rc.promotion_check(both)
+    assert verdict == "INSUFFICIENT"
+    assert reason.startswith("29 resolved session(s) at 45 minutes"), reason
+
+
+def test_the_bootstrap_interval_was_not_a_ninety_five_percent_interval():
+    """The default level is 95%: the interval of the mean of 1..30 is about 15.5 +/- 3.1.
+
+    Analytic: the standard error is sd/sqrt(n) = 8.66/5.48 = 1.58, so the 2.5th
+    and 97.5th percentiles sit near 15.5 -/+ 1.96 x 1.58 = 12.4 and 18.6.
+    """
+    values = [float(v) for v in range(1, 31)]
+    lo, hi = rc.bootstrap_interval(values)
+    assert lo == pytest.approx(12.4, abs=0.2) and hi == pytest.approx(18.6, abs=0.2)
+    assert (lo, hi) == rc.bootstrap_interval(values), "the same sample printed two intervals"
+    narrow = rc.bootstrap_interval(values, level=0.5)
+    assert narrow[1] - narrow[0] < (hi - lo) / 2
+
+
+# ---------------------------------------- the open that the drive selected for us
+def test_the_promotion_rule_was_satisfied_on_a_sample_the_drive_selected():
+    """A rationale-sourced open exists only on days the drive later fired.
+
+    A session whose move faded before 09:46 has no logged open and is dropped, so
+    the sessions that remain are those where the move persisted: a look-ahead
+    that flatters every early clock. The rule cannot be called satisfied on such
+    a sample, whatever its numbers.
+    """
+    good = [_trade(i, 5.0 + (i % 3), open_source=rc.OPEN_FROM_FILE) for i in range(30)]
+    assert rc.promotion_check(good)[0] == "rule satisfied"
+
+    chosen = [_trade(i, 5.0 + (i % 3), open_source=rc.OPEN_FROM_LEDGER)
+              for i in range(30)]
+    verdict, reason = rc.promotion_check(chosen)
+    assert verdict == "withheld", (verdict, reason)
+    assert "selected" in reason and "--opens" in reason
+
+    # one selected session among thirty is enough: the sample is no longer unselected
+    mixed = [*good[:29], chosen[29]]
+    assert rc.promotion_check(mixed)[0] == "withheld"
+
+    # and a source the code does not know is treated as selected, never as clean
+    unknown = [_trade(i, 5.0 + (i % 3), open_source="somewhere else") for i in range(30)]
+    assert rc.promotion_check(unknown)[0] == "withheld"
+
+    # a sample that fails the rule is still "no edge shown": nothing to withhold
+    losing = [_trade(i, -5.0 - (i % 3), open_source=rc.OPEN_FROM_LEDGER)
+              for i in range(30)]
+    assert rc.promotion_check(losing)[0] == "no edge shown"
+    # below the floor the answer is still INSUFFICIENT, not "withheld"
+    assert rc.promotion_check(chosen[:29])[0] == "INSUFFICIENT"
+
+
+def test_the_open_provenance_of_a_trade_was_lost_between_the_log_and_the_verdict(tmp_path):
+    """Each trade carries where its open came from, from the log to the verdict."""
+    _write_book(tmp_path, _minutes((9, 30), (11, 59), 99.0))
+    from_log = rc.replay_sessions(tmp_path, accounts=ACCOUNT, opens_file={},
+                                  logged_opens={DAY: [(rc.OPEN_FROM_LEDGER, 100.0)]})
+    trade = _result(from_log, "09:35").trade
+    assert trade is not None and trade.open_source == rc.OPEN_FROM_LEDGER
+    from_file = _replay(tmp_path)                        # DAY: OPEN_PX in the opens file
+    assert _result(from_file, "09:35").trade.open_source == rc.OPEN_FROM_FILE
+    # and the report says it for the clock it is about, not only in the header
+    text = rc.render_report(from_log)
+    block = text.split("CLOCK 09:35")[1].split("CLOCK 09:40")[0]
+    assert "opens in this sample" in block and f"{rc.OPEN_FROM_LEDGER} 1" in block
+
+
+def _full_replay(source: str):
+    """Thirty good sessions at every clock, so every clock is at the sample floor."""
+    return _replay_of([_trade(i, 5.0 + (i % 3), open_source=source, clock=c)
+                       for c in rc.CLOCKS for i in range(30)])
+
+
+def test_a_run_at_the_floor_on_selected_opens_exited_zero(tmp_path, monkeypatch, capsys):
+    """Exit 0 means 'every clock is at the floor and the opens were not selected'."""
+    _write_book(tmp_path / "pq", _minutes((9, 30), (11, 59), 99.0))
+    args = ["--parquet", str(tmp_path / "pq"), "--sqlite", str(tmp_path / "none.sqlite3")]
+
+    monkeypatch.setattr(rc, "replay_sessions",
+                        lambda *a, **k: _full_replay(rc.OPEN_FROM_FILE))
+    assert rc.main(args) == 0
+    out = capsys.readouterr().out
+    assert "rule satisfied" in out and "VERDICT: every clock" in out
+
+    monkeypatch.setattr(rc, "replay_sessions",
+                        lambda *a, **k: _full_replay(rc.OPEN_FROM_LEDGER))
+    code = rc.main(args)
+    out = capsys.readouterr().out
+    assert code == rc.SELECTED_EXIT != 0
+    assert "rule satisfied" not in out
+    assert "VERDICT: WITHHELD" in out and "--opens" in out
+
+
+# ------------------------------------------------------------- off the path, at runtime
+def test_the_open_clock_replay_loaded_a_trading_adapter_at_runtime():
+    """The static import check cannot see a transitive import; a fresh interpreter can.
+
+    ``tbot.broker.base`` and ``tbot.broker.fees`` come in through the drive's own
+    imports and are data types. Any adapter, the application, or a brokerage SDK
+    in the module table is a path that can place an order.
+    """
+    code = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('replay_probe', {str(_SCRIPT)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['replay_probe'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "print('\\n'.join(sorted(sys.modules)))\n")
+    run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         check=True, timeout=120)
+    loaded = set(run.stdout.split())
+    assert "replay_probe" in loaded
+    brokers = {m for m in loaded if m.startswith("tbot.broker")}
+    assert brokers <= {"tbot.broker", "tbot.broker.base", "tbot.broker.fees"}, sorted(brokers)
+    assert "tbot.app" not in loaded and "tbot.engine" not in loaded
+    sdk = sorted(m for m in loaded if m.split(".")[0] in ("webull", "alpaca", "ib_insync"))
+    assert not sdk, f"a brokerage SDK is loaded by the replay: {sdk}"
