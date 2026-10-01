@@ -284,6 +284,10 @@ _IDENTITY: dict[str, tuple[str, ...]] = {
     # premarket_call). `graded`, the outcome columns and `final` change in place
     # after the row is first written; the market date and symbol never do.
     "premarket_call": ("market_date", "symbol"),
+    # The post-mortem's natural key (schema.sql's UNIQUE on trade_postmortem). A
+    # row is never rewritten, so both columns are immutable and a fresh ledger
+    # reusing id 1 is told apart from our own row 1.
+    "trade_postmortem": ("trip_key", "method_version"),
 }
 """What a surrogate-keyed row *is*, for tables the mirror keys on a local
 AUTOINCREMENT id.
@@ -409,6 +413,12 @@ LEDGER_TABLES: tuple[_Mirrored, ...] = (
     # `exit_shadow`. Six to nine weeks of mornings cannot be replayed from
     # anywhere else, and the 30-call floor is counted over them.
     _Mirrored("premarket_call", "id", refresh=True, rewritten=True),
+    # `storage/postmortem.py` (PM-1): why each closed Webull trade made or lost
+    # money, computed from the recorded option book on one Mac's disk. A row is
+    # written once with a definitive answer and never rewritten, so it is
+    # append-only here. Not rebuildable if that disk is lost (the inputs are the
+    # same disk), which is why it is on the mirror at all.
+    _Mirrored("trade_postmortem", "id"),
     _Mirrored("account_snapshot", "as_of", refresh=True),
     _Mirrored("chain_summary", "snapshot_key", fallback_key="snapshot_ts",
               refresh=True),
