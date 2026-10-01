@@ -889,3 +889,55 @@ CREATE TABLE IF NOT EXISTS premarket_call (
 );
 CREATE INDEX IF NOT EXISTS ix_premarket_call_pending
     ON premarket_call(graded, final);
+
+-- Why each closed Webull round trip made or lost money (TRADE-POSTMORTEM, PM-1).
+-- Display only: nothing that trades reads it (a test scans the trading path for
+-- the name). One row per (round trip, method version), written ONCE with a
+-- definitive answer and never rewritten: INSERT ... ON CONFLICT DO NOTHING. A new
+-- table is not a change to an existing one, so there is no migration and no
+-- SCHEMA_VERSION bump (precedent: premarket_call).
+CREATE TABLE IF NOT EXISTS trade_postmortem (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    trip_key          TEXT NOT NULL,     -- "<entry_order_id>><exit_order_id>#<n>": deterministic, restart-proof
+    method_version    TEXT NOT NULL,     -- "pm1": rows of two versions are never pooled
+    entry_order_id    TEXT NOT NULL,
+    exit_order_id     TEXT NOT NULL,
+    occ_symbol        TEXT NOT NULL,
+    quantity          INTEGER NOT NULL,
+    venue             TEXT,              -- NULL when the halves disagree
+    strategy          TEXT,              -- NULL when unattributed
+    market_date       TEXT NOT NULL,     -- Eastern date of the close
+    opened_at         TEXT NOT NULL,     -- UTC ISO with offset
+    closed_at         TEXT NOT NULL,
+    status            TEXT NOT NULL,     -- complete | partial | unavailable
+    why               TEXT,              -- JSON list: every reason a leg is unknown
+    book_source       TEXT,              -- "webull_chain"; tiers are never blended
+    entry_snapshot_ts TEXT,
+    entry_quoted_at   TEXT,
+    entry_gap_s       REAL,
+    exit_snapshot_ts  TEXT,
+    exit_quoted_at    TEXT,
+    exit_gap_s        REAL,
+    gross             REAL,              -- the ledger's, copied for the identity test
+    fees              REAL,
+    net               REAL,
+    move_usd          REAL,
+    volatility_usd    REAL,
+    decay_usd         REAL,
+    spread_usd        REAL,
+    venue_fill_usd    REAL,
+    unexplained_usd   REAL,              -- includes the dollars of any NULL leg
+    identity_error    REAL,
+    spot_in           REAL,
+    spot_out          REAL,
+    iv_in             REAL,
+    iv_out            REAL,
+    mid_in            REAL,
+    mid_out           REAL,
+    elapsed_book_s    REAL,
+    conditions_json   TEXT,              -- entry conditions; a new condition needs no migration
+    computed_at       TEXT NOT NULL,
+    UNIQUE (trip_key, method_version)
+);
+CREATE INDEX IF NOT EXISTS ix_trade_postmortem_day
+    ON trade_postmortem(market_date, strategy);

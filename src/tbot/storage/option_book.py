@@ -129,6 +129,7 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -859,7 +860,8 @@ def _dates_on_disk(root: Path) -> list[dt.date]:
 def load_option_book(root: str | Path,
                      start: dt.date | None = None,
                      end: dt.date | None = None,
-                     *, columns: list[str] | None = None):
+                     *, columns: list[str] | None = None,
+                     occ_symbols: Iterable[str] | None = None):
     """Load a date range of the recorded book into memory, as a DataFrame.
 
     ``start`` and ``end`` are **Eastern market dates** and both are inclusive,
@@ -876,6 +878,13 @@ def load_option_book(root: str | Path,
     before it deletes the parts it came from, deliberately, so that an
     interruption loses nothing; the cost of that ordering is a window in which
     both copies exist, and this is what closes it.
+
+    ``occ_symbols`` keeps only the rows of those contracts, and the filter is
+    pushed into the parquet read, so the other 2,000-odd contracts of each
+    snapshot are never decoded: one whole Webull day read with 14 columns took
+    292 MB at peak, a one-contract read 118 MB (the live bot is 286 MB). ``None``
+    is no filter and an empty collection is a filter that keeps nothing: a
+    caller that asked about no contract is not handed the whole chain.
 
     ``columns`` is passed through to parquet, which reads only those column
     chunks off disk. ``snapshot_key``, ``occ_symbol`` and ``recorded_at`` are
@@ -899,6 +908,11 @@ def load_option_book(root: str | Path,
             raise ValueError(f"not option-book columns: {unknown}")
         wanted = list(dict.fromkeys(
             [*columns, "snapshot_key", "occ_symbol", "recorded_at", "snapshot_ts"]))
+    # Typed, because an empty Python list reaches pyarrow as a NULL-typed array
+    # and every file then fails "string vs null" and is reported as unreadable.
+    row_filter = (None if occ_symbols is None
+                  else [("occ_symbol", "in",
+                         pa.array(sorted({str(o) for o in occ_symbols}), type=pa.string()))])
     frames = []
     # Every file skipped as unreadable, on ``frame.attrs["skipped_files"]``. A
     # skipped file is not an empty one: a caller that records a verdict from
@@ -927,8 +941,8 @@ def load_option_book(root: str | Path,
                 # 18,690 rows of a 39-column file read back as 42 columns with
                 # the three new ones null.
                 frames.append(
-                    pq.read_table(path, columns=wanted,
-                                  schema=SCHEMA).to_pandas())
+                    pq.read_table(path, columns=wanted, schema=SCHEMA,
+                                  filters=row_filter).to_pandas())
             except Exception as exc:
                 # A file this reader cannot parse is reported and skipped. The
                 # alternative -- raising -- turns one bad file into "there is no

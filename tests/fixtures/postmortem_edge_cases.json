@@ -1,0 +1,832 @@
+{
+ "note": "inputs and the prototype's answers; the real module must reproduce the statuses and the dollar legs",
+ "cases": [
+  {
+   "name": "baseline",
+   "change": "trade #1 unchanged: the real put",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:14.690000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:19.126966+00:00"
+   },
+   "expected": {
+    "status": "complete",
+    "why": [],
+    "gross": -7.9999999999999964,
+    "net": -8.119999999999996,
+    "delta": 22.84657499999996,
+    "theta": -3.218348619097222,
+    "vega": -25.07759999999997,
+    "spread": -1.5000000000000013,
+    "fill_vs_touch": 0.0,
+    "greek_residual": -1.050626380902763,
+    "unexplained": -1.050626380902763,
+    "identity_error": 0.0
+   }
+  },
+  {
+   "name": "quantity_two",
+   "change": "quantity 2: every dollar leg is exactly twice the baseline (fees are the caller's totals)",
+   "quantity": 2,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:14.690000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:19.126966+00:00"
+   },
+   "expected": {
+    "status": "complete",
+    "why": [],
+    "gross": -15.999999999999993,
+    "net": -16.119999999999994,
+    "delta": 45.69314999999992,
+    "theta": -6.436697238194444,
+    "vega": -50.15519999999994,
+    "spread": -3.0000000000000027,
+    "fill_vs_touch": 0.0,
+    "greek_residual": -2.101252761805526,
+    "unexplained": -2.101252761805526,
+    "identity_error": 0.0
+   }
+  },
+  {
+   "name": "vega_unknown",
+   "change": "exit row iv_known False (the vendor wrote a placeholder zero): the volatility leg is None, partial, and the vega dollars stay inside unexplained",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:14.690000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": false,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:19.126966+00:00"
+   },
+   "expected": {
+    "status": "partial",
+    "why": [
+     "the vendor flagged iv/vega as not solved at an end (a placeholder zero): the volatility leg is unknown"
+    ],
+    "gross": -7.9999999999999964,
+    "net": -8.119999999999996,
+    "delta": 22.84657499999996,
+    "theta": -3.218348619097222,
+    "vega": null,
+    "spread": -1.5000000000000013,
+    "fill_vs_touch": 0.0,
+    "greek_residual": null,
+    "unexplained": -26.12822638090273,
+    "identity_error": -1.7763568394002505e-15
+   }
+  },
+  {
+   "name": "iv_in_percent_points",
+   "change": "exit iv 52.01 instead of 0.5201 (a unit error): the volatility leg is unknown, never 100x",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:14.690000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 52.01,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:19.126966+00:00"
+   },
+   "expected": {
+    "status": "partial",
+    "why": [
+     "iv is outside (0, 10) as a decimal: a unit error is possible, so the volatility leg is unknown"
+    ],
+    "gross": -7.9999999999999964,
+    "net": -8.119999999999996,
+    "delta": 22.84657499999996,
+    "theta": -3.218348619097222,
+    "vega": null,
+    "spread": -1.5000000000000013,
+    "fill_vs_touch": 0.0,
+    "greek_residual": null,
+    "unexplained": -26.12822638090273,
+    "identity_error": -1.7763568394002505e-15
+   }
+  },
+  {
+   "name": "one_sided_exit_quote",
+   "change": "exit bid 0.0: no mid, no split",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:14.690000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.0,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:19.126966+00:00"
+   },
+   "expected": {
+    "status": "unavailable",
+    "why": [
+     "a one-sided, crossed or zero quote at an end: no mid, so no split"
+    ],
+    "gross": -7.9999999999999964,
+    "net": -8.119999999999996,
+    "delta": null,
+    "theta": null,
+    "vega": null,
+    "spread": null,
+    "fill_vs_touch": null,
+    "greek_residual": null,
+    "unexplained": null,
+    "identity_error": null
+   }
+  },
+  {
+   "name": "exit_row_after_the_fill",
+   "change": "exit snapshot_ts one second after the exit fill: refused (point-in-time)",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:26.074000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:19.126966+00:00"
+   },
+   "expected": {
+    "status": "unavailable",
+    "why": [
+     "the exit row is later than the exit fill: refused (point-in-time)"
+    ],
+    "gross": -7.9999999999999964,
+    "net": -8.119999999999996,
+    "delta": null,
+    "theta": null,
+    "vega": null,
+    "spread": null,
+    "fill_vs_touch": null,
+    "greek_residual": null,
+    "unexplained": null,
+    "identity_error": null
+   }
+  },
+  {
+   "name": "ingest_after_the_fill",
+   "change": "exit ingest_ts one second after the fill: refused",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:14.690000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:26.074000+00:00"
+   },
+   "expected": {
+    "status": "unavailable",
+    "why": [
+     "the exit row is later than the exit fill: refused (point-in-time)"
+    ],
+    "gross": -7.9999999999999964,
+    "net": -8.119999999999996,
+    "delta": null,
+    "theta": null,
+    "vega": null,
+    "spread": null,
+    "fill_vs_touch": null,
+    "greek_residual": null,
+    "unexplained": null,
+    "identity_error": null
+   }
+  },
+  {
+   "name": "quote_older_than_two_cycles",
+   "change": "entry quoted_at 200 s before the entry fill: over the 120 s ceiling",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:43:47.578000+00:00",
+    "quoted_at": "2026-09-28T13:43:46.578000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:14.690000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:19.126966+00:00"
+   },
+   "expected": {
+    "status": "unavailable",
+    "why": [
+     "the nearest earlier quote is 200s before the fill, over the 120s ceiling"
+    ],
+    "gross": -7.9999999999999964,
+    "net": -8.119999999999996,
+    "delta": null,
+    "theta": null,
+    "vega": null,
+    "spread": null,
+    "fill_vs_touch": null,
+    "greek_residual": null,
+    "unexplained": null,
+    "identity_error": null
+   }
+  },
+  {
+   "name": "sources_differ",
+   "change": "exit row source cboe_delayed: never blended",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:14.690000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "cboe_delayed",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:19.126966+00:00"
+   },
+   "expected": {
+    "status": "unavailable",
+    "why": [
+     "entry and exit rows come from different sources ('webull_chain', 'cboe_delayed'): never blended"
+    ],
+    "gross": -7.9999999999999964,
+    "net": -8.119999999999996,
+    "delta": null,
+    "theta": null,
+    "vega": null,
+    "spread": null,
+    "fill_vs_touch": null,
+    "greek_residual": null,
+    "unexplained": null,
+    "identity_error": null
+   }
+  },
+  {
+   "name": "same_snapshot",
+   "change": "a 20-second round trip: entry and exit use one snapshot: partial, no move, decay or volatility measurable",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T13:47:26.578000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "expected": {
+    "status": "partial",
+    "why": [
+     "entry and exit fell inside one recorded snapshot: no move, decay or volatility change can be measured"
+    ],
+    "gross": -7.9999999999999964,
+    "net": -8.119999999999996,
+    "delta": null,
+    "theta": null,
+    "vega": null,
+    "spread": -1.0000000000000009,
+    "fill_vs_touch": -6.999999999999995,
+    "greek_residual": null,
+    "unexplained": 0.0,
+    "identity_error": -8.881784197001252e-16
+   }
+  },
+  {
+   "name": "outside_validated_hold",
+   "change": "a 6-hour hold (past the 300 minutes measured): legs shown, status partial",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T19:47:02.347000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T19:46:54.347000+00:00",
+    "quoted_at": "2026-09-28T19:46:52.347000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T19:46:56.347000+00:00"
+   },
+   "expected": {
+    "status": "partial",
+    "why": [
+     "outside the validated hold range (300 minutes): shown, not vouched for"
+    ],
+    "gross": -7.9999999999999964,
+    "net": -8.119999999999996,
+    "delta": 22.84657499999996,
+    "theta": -9.62625,
+    "vega": -25.07759999999997,
+    "spread": -1.5000000000000013,
+    "fill_vs_touch": 0.0,
+    "greek_residual": null,
+    "unexplained": 5.3572750000000156,
+    "identity_error": 0.0
+   }
+  },
+  {
+   "name": "naive_timestamp",
+   "change": "entry fill time without an offset: ValueError, never read as UTC",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T09:47:06.578000"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:14.690000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:19.126966+00:00"
+   },
+   "expected": {
+    "raises": "ValueError",
+    "message": "entry.at is a naive datetime: a timestamp is timezone-aware or it is an error"
+   }
+  },
+  {
+   "name": "a_real_call_interim",
+   "change": "today's call bought $1.62 at 11:10:23, sold at the 11:21:12 snapshot's bid (not a closed trade; real rows)",
+   "quantity": 1,
+   "entry_fill": {
+    "price": 1.62,
+    "fees": 0.05,
+    "at": "2026-10-01T15:10:23.735000+00:00"
+   },
+   "exit_fill": {
+    "price": 1.84,
+    "fees": 0.0,
+    "at": "2026-10-01T15:21:17.695998+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261007C00377500",
+    "snapshot_ts": "2026-10-01T15:10:10.607000+00:00",
+    "quoted_at": "2026-10-01T15:10:09.742000+00:00",
+    "bid": 1.57,
+    "ask": 1.62,
+    "mid": 1.5950000000000002,
+    "iv": 0.4203,
+    "delta": 0.1629,
+    "theta": -0.383,
+    "vega": 0.1154,
+    "underlying_last": 356.59,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-10-01T15:10:14.730649+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261007C00377500",
+    "snapshot_ts": "2026-10-01T15:21:12.551000+00:00",
+    "quoted_at": "2026-10-01T15:21:11.332000+00:00",
+    "bid": 1.84,
+    "ask": 1.88,
+    "mid": 1.8599999999999999,
+    "iv": 0.4126,
+    "delta": 0.1803,
+    "theta": -0.4061,
+    "vega": 0.1235,
+    "underlying_last": 358.7305,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-10-01T15:21:17.695998+00:00"
+   },
+   "expected": {
+    "status": "complete",
+    "why": [],
+    "gross": 21.999999999999996,
+    "net": 21.949999999999996,
+    "delta": 36.730980000000535,
+    "theta": -0.3021184427083334,
+    "vega": -9.197649999999982,
+    "spread": -4.499999999999971,
+    "fill_vs_touch": 0.0,
+    "greek_residual": -0.7312115572922515,
+    "unexplained": -0.7312115572922515,
+    "identity_error": 0.0
+   }
+  }
+ ]
+}

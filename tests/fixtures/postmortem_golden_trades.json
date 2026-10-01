@@ -1,0 +1,1095 @@
+{
+ "method_version": "pm1",
+ "note": "legs are dollars to the holder of the whole position; computed with average Greeks and the calendar-day clock",
+ "trades": [
+  {
+   "trip": 1,
+   "market_date": "2026-09-28",
+   "occ_symbol": "TSLA261002P00335000",
+   "quantity": 1,
+   "entry_order_id": "5f96c211dabfe56effb3e95863994279",
+   "exit_order_id": "2dd9772ffbfc42981845c3a3398d311c",
+   "entry_fill": {
+    "price": 0.95,
+    "fees": 0.05,
+    "at": "2026-09-28T13:47:06.578000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.87,
+    "fees": 0.07,
+    "at": "2026-09-28T15:47:25.074000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T13:46:55.182000+00:00",
+    "quoted_at": "2026-09-28T13:46:52.347000+00:00",
+    "bid": 0.94,
+    "ask": 0.95,
+    "mid": 0.945,
+    "iv": 0.5588,
+    "delta": -0.0908,
+    "theta": -0.3924,
+    "vega": 0.0645,
+    "underlying_last": 362.2699,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T13:46:58.920583+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:47:14.690000+00:00",
+    "quoted_at": "2026-09-28T15:47:13.885000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5201,
+    "delta": -0.0942,
+    "theta": -0.3777,
+    "vega": 0.0651,
+    "underlying_last": 359.8,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:47:19.126966+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -1.58% from the open: -1.58% from the 368.75 open clears +/-0.30% on a bar 6.9 minutes old",
+    "greeks": {
+     "delta": -0.0908,
+     "theta": -0.3924,
+     "vega": 0.0645,
+     "iv": 0.5588
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.015783050847457607,
+     "session_open": 368.75,
+     "last": 362.93
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.52165,
+     "realised": 0.42463304611326264,
+     "premium": 0.012966398972860838
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "time",
+    "detail": "held 2.0 trading hours against a 2.0h limit"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": -7.9999999999999964,
+    "fees": 0.12000000000000001,
+    "net": -8.119999999999996,
+    "delta": 22.84657499999996,
+    "theta": -3.218348619097222,
+    "vega": -25.07759999999997,
+    "spread": -1.5000000000000013,
+    "fill_vs_touch": 0.0,
+    "greek_residual": -1.050626380902763,
+    "d_mid": -6.499999999999995,
+    "theta_plus_vega": -28.29594861909719,
+    "elapsed_book_s": 7221.538,
+    "spot_in": 362.2699,
+    "spot_out": 359.8,
+    "iv_in": 0.5588,
+    "iv_out": 0.5201
+   },
+   "bar_age_s": 414.0
+  },
+  {
+   "trip": 2,
+   "market_date": "2026-09-28",
+   "occ_symbol": "TSLA261002P00335000",
+   "quantity": 1,
+   "entry_order_id": "752b8a3247db6d4a01aefcbddcf4e6d3",
+   "exit_order_id": "33e3b90e19f1b91f117aa29a60949885",
+   "entry_fill": {
+    "price": 0.83,
+    "fees": 0.05,
+    "at": "2026-09-28T14:21:09.047000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.86,
+    "fees": 0.07,
+    "at": "2026-09-28T15:48:21.197000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T14:21:00.920000+00:00",
+    "quoted_at": "2026-09-28T14:21:00.382000+00:00",
+    "bid": 0.83,
+    "ask": 0.85,
+    "mid": 0.84,
+    "iv": 0.5297,
+    "delta": -0.0887,
+    "theta": -0.3641,
+    "vega": 0.0631,
+    "underlying_last": 361.16,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T14:21:04.695398+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T15:48:14.087000+00:00",
+    "quoted_at": "2026-09-28T15:48:11.857000+00:00",
+    "bid": 0.86,
+    "ask": 0.88,
+    "mid": 0.87,
+    "iv": 0.519,
+    "delta": -0.0928,
+    "theta": -0.3723,
+    "vega": 0.0644,
+    "underlying_last": 359.91,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T15:48:18.138267+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -1.91% from the open: -1.91% from the 368.11 open clears +/-0.30% on a bar 6.0 minutes old",
+    "greeks": {
+     "delta": -0.0887,
+     "theta": -0.3641,
+     "vega": 0.0631,
+     "iv": 0.5297
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.019056803672815155,
+     "session_open": 368.11,
+     "last": 361.095
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.50265,
+     "realised": 0.42463304611326264,
+     "premium": 0.00408164831570762
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "time",
+    "detail": "held 2.0 trading hours against a 2.0h limit"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": 3.0000000000000027,
+    "fees": 0.12000000000000001,
+    "net": 2.8800000000000026,
+    "delta": 11.34375,
+    "theta": -2.2294318229166663,
+    "vega": -6.8212499999999565,
+    "spread": -2.0000000000000018,
+    "fill_vs_touch": 2.0000000000000018,
+    "greek_residual": 0.7069318229166255,
+    "d_mid": 3.0000000000000027,
+    "theta_plus_vega": -9.050681822916623,
+    "elapsed_book_s": 5231.475,
+    "spot_in": 361.16,
+    "spot_out": 359.91,
+    "iv_in": 0.5297,
+    "iv_out": 0.519
+   },
+   "bar_age_s": 360.0
+  },
+  {
+   "trip": 3,
+   "market_date": "2026-09-28",
+   "occ_symbol": "TSLA260930P00347500",
+   "quantity": 1,
+   "entry_order_id": "968283a6f2ce0ba78b5043ff6e025ee7",
+   "exit_order_id": "e53d95bfd49d12b6024ddd1bb39a90ce",
+   "entry_fill": {
+    "price": 1.01,
+    "fees": 0.05,
+    "at": "2026-09-28T14:53:12.758000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.78,
+    "fees": 0.07,
+    "at": "2026-09-28T16:53:35.852000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA260930P00347500",
+    "snapshot_ts": "2026-09-28T14:53:05.267000+00:00",
+    "quoted_at": "2026-09-28T14:53:04.915000+00:00",
+    "bid": 0.99,
+    "ask": 1.01,
+    "mid": 1.0,
+    "iv": 0.4427,
+    "delta": -0.1535,
+    "theta": -0.6362,
+    "vega": 0.067,
+    "underlying_last": 359.715,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T14:53:09.666859+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA260930P00347500",
+    "snapshot_ts": "2026-09-28T16:53:25.345000+00:00",
+    "quoted_at": "2026-09-28T16:53:24.116000+00:00",
+    "bid": 0.76,
+    "ask": 0.78,
+    "mid": 0.77,
+    "iv": 0.4178,
+    "delta": -0.1317,
+    "theta": -0.5312,
+    "vega": 0.0594,
+    "underlying_last": 359.9025,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T16:53:30.152882+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -2.24% from the open: -2.24% from the 368.06 open clears +/-0.30% on a bar 8.1 minutes old",
+    "greeks": {
+     "delta": -0.1535,
+     "theta": -0.6362,
+     "vega": 0.067,
+     "iv": 0.4427
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.02236048470358099,
+     "session_open": 368.06,
+     "last": 359.83
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.42815000000000003,
+     "realised": 0.42463304611326264,
+     "premium": -0.058631468930591624
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "time",
+    "detail": "held 2.0 trading hours against a 2.0h limit"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": -23.0,
+    "fees": 0.12000000000000001,
+    "net": -23.12,
+    "delta": -2.67375,
+    "theta": -4.877138453356481,
+    "vega": -15.736799999999986,
+    "spread": -2.0000000000000018,
+    "fill_vs_touch": 2.0000000000000018,
+    "greek_residual": 0.2876884533564663,
+    "d_mid": -23.0,
+    "theta_plus_vega": -20.613938453356468,
+    "elapsed_book_s": 7219.201,
+    "spot_in": 359.715,
+    "spot_out": 359.9025,
+    "iv_in": 0.4427,
+    "iv_out": 0.4178
+   },
+   "bar_age_s": 486.0
+  },
+  {
+   "trip": 4,
+   "market_date": "2026-09-28",
+   "occ_symbol": "TSLA261002P00337500",
+   "quantity": 1,
+   "entry_order_id": "05b5d4cbd70b190057d23d67a5086b49",
+   "exit_order_id": "57f8db758ed1d5c24281ab597cae7167",
+   "entry_fill": {
+    "price": 0.94,
+    "fees": 0.05,
+    "at": "2026-09-28T16:23:31.154000+00:00"
+   },
+   "exit_fill": {
+    "price": 1.04,
+    "fees": 0.07,
+    "at": "2026-09-28T18:12:43.965000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00337500",
+    "snapshot_ts": "2026-09-28T16:23:20.262000+00:00",
+    "quoted_at": "2026-09-28T16:23:19.384000+00:00",
+    "bid": 0.93,
+    "ask": 0.95,
+    "mid": 0.94,
+    "iv": 0.5053,
+    "delta": -0.1001,
+    "theta": -0.3885,
+    "vega": 0.0681,
+    "underlying_last": 360.89,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T16:23:24.513163+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00337500",
+    "snapshot_ts": "2026-09-28T18:12:36.936000+00:00",
+    "quoted_at": "2026-09-28T18:12:34.281000+00:00",
+    "bid": 1.04,
+    "ask": 1.05,
+    "mid": 1.045,
+    "iv": 0.5149,
+    "delta": -0.1112,
+    "theta": -0.435,
+    "vega": 0.0727,
+    "underlying_last": 360.08,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T18:12:41.042006+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -1.87% from the open: -1.87% from the 368.06 open clears +/-0.30% on a bar 3.3 minutes old",
+    "greeks": {
+     "delta": -0.1001,
+     "theta": -0.3885,
+     "vega": 0.0681,
+     "iv": 0.5053
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.018692604466663033,
+     "session_open": 368.06,
+     "last": 361.18
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.48624999999999996,
+     "realised": 0.42463304611326264,
+     "premium": -0.006479870145497557
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "trail",
+    "detail": "bid 1.04 at or within one tick of the trailing stop 1.04 -- marketable, exiting rather than resting an order (design section 1.3) -- high-water mark 1.20, the +50% target ($1.41) was never reached during the hold"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": 10.000000000000009,
+    "fees": 0.12000000000000001,
+    "net": 9.88000000000001,
+    "delta": 8.557650000000024,
+    "theta": -3.1238181015625,
+    "vega": 6.758400000000036,
+    "spread": -1.4999999999999902,
+    "fill_vs_touch": 1.0000000000000009,
+    "greek_residual": -1.6922318984375622,
+    "d_mid": 10.499999999999998,
+    "theta_plus_vega": 3.634581898437536,
+    "elapsed_book_s": 6554.897,
+    "spot_in": 360.89,
+    "spot_out": 360.08,
+    "iv_in": 0.5053,
+    "iv_out": 0.5149
+   },
+   "bar_age_s": 198.0
+  },
+  {
+   "trip": 5,
+   "market_date": "2026-09-28",
+   "occ_symbol": "TSLA261002P00335000",
+   "quantity": 1,
+   "entry_order_id": "4244013236c9a3147341b4fdb934cefe",
+   "exit_order_id": "dd9ae693f7d59db2f27725797d3bd90e",
+   "entry_fill": {
+    "price": 0.92,
+    "fees": 0.05,
+    "at": "2026-09-28T17:48:43.600000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.83,
+    "fees": 0.07,
+    "at": "2026-09-28T19:41:00.865000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T17:48:34.119000+00:00",
+    "quoted_at": "2026-09-28T17:48:33.343000+00:00",
+    "bid": 0.9,
+    "ask": 0.92,
+    "mid": 0.91,
+    "iv": 0.5243,
+    "delta": -0.0971,
+    "theta": -0.3943,
+    "vega": 0.0659,
+    "underlying_last": 359.3391,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T17:48:38.608544+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T19:40:51.646000+00:00",
+    "quoted_at": "2026-09-28T19:40:50.600000+00:00",
+    "bid": 0.83,
+    "ask": 0.85,
+    "mid": 0.84,
+    "iv": 0.4955,
+    "delta": -0.0966,
+    "theta": -0.3727,
+    "vega": 0.0649,
+    "underlying_last": 357.97,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T19:40:56.676806+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -2.36% from the open: -2.36% from the 368.06 open clears +/-0.30% on a bar 3.5 minutes old",
+    "greeks": {
+     "delta": -0.0971,
+     "theta": -0.3943,
+     "vega": 0.0659,
+     "iv": 0.5243
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.023569526707602054,
+     "session_open": 368.06,
+     "last": 359.385
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.5024,
+     "realised": 0.42463304611326264,
+     "premium": 0.011187029782351587
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "session_end",
+    "detail": "19 min to close"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": -9.000000000000007,
+    "fees": 0.12000000000000001,
+    "net": -9.120000000000006,
+    "delta": 13.259733499999479,
+    "theta": -2.99043756886574,
+    "vega": -18.835199999999993,
+    "spread": -2.0000000000000018,
+    "fill_vs_touch": 0.0,
+    "greek_residual": 1.5659040688662484,
+    "d_mid": -7.000000000000006,
+    "theta_plus_vega": -21.825637568865734,
+    "elapsed_book_s": 6737.257,
+    "spot_in": 359.3391,
+    "spot_out": 357.97,
+    "iv_in": 0.5243,
+    "iv_out": 0.4955
+   },
+   "bar_age_s": 210.0
+  },
+  {
+   "trip": 6,
+   "market_date": "2026-09-28",
+   "occ_symbol": "TSLA261002P00335000",
+   "quantity": 1,
+   "entry_order_id": "a47a891e14019df12b86c288123573fe",
+   "exit_order_id": "e4f3ff6b0e477c8da630e72b818bc497",
+   "entry_fill": {
+    "price": 0.86,
+    "fees": 0.05,
+    "at": "2026-09-28T19:05:55.565000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.82,
+    "fees": 0.07,
+    "at": "2026-09-28T19:42:00.116000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T19:05:47.314000+00:00",
+    "quoted_at": "2026-09-28T19:05:46.354000+00:00",
+    "bid": 0.84,
+    "ask": 0.87,
+    "mid": 0.855,
+    "iv": 0.4991,
+    "delta": -0.0976,
+    "theta": -0.3777,
+    "vega": 0.0654,
+    "underlying_last": 358.005,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T19:05:51.086273+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-28T19:41:52.621000+00:00",
+    "quoted_at": "2026-09-28T19:41:49.830000+00:00",
+    "bid": 0.82,
+    "ask": 0.84,
+    "mid": 0.83,
+    "iv": 0.495,
+    "delta": -0.0946,
+    "theta": -0.3661,
+    "vega": 0.0639,
+    "underlying_last": 358.01,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-28T19:41:56.294789+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -2.75% from the open: -2.75% from the 368.06 open clears +/-0.30% on a bar 5.8 minutes old",
+    "greeks": {
+     "delta": -0.0976,
+     "theta": -0.3777,
+     "vega": 0.0654,
+     "iv": 0.4991
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.027481932293647798,
+     "session_open": 368.06,
+     "last": 357.945
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.47875,
+     "realised": 0.42463304611326264,
+     "premium": 0.0027158402980781426
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "session_end",
+    "detail": "18 min to close"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": -4.0000000000000036,
+    "fees": 0.12000000000000001,
+    "net": -4.120000000000004,
+    "delta": -0.0480499999999563,
+    "theta": -0.9312462087962964,
+    "vega": -2.650649999999995,
+    "spread": -2.500000000000002,
+    "fill_vs_touch": 1.0000000000000009,
+    "greek_residual": 1.1299462087962455,
+    "d_mid": -2.500000000000002,
+    "theta_plus_vega": -3.5818962087962913,
+    "elapsed_book_s": 2163.476,
+    "spot_in": 358.005,
+    "spot_out": 358.01,
+    "iv_in": 0.4991,
+    "iv_out": 0.495
+   },
+   "bar_age_s": 348.0
+  },
+  {
+   "trip": 7,
+   "market_date": "2026-09-29",
+   "occ_symbol": "TSLA261002P00332500",
+   "quantity": 1,
+   "entry_order_id": "b5ade42320bd9f238b6ef8662d929b86",
+   "exit_order_id": "8cb63443f51c636dc6fd19bc011a8fbb",
+   "entry_fill": {
+    "price": 0.89,
+    "fees": 0.05,
+    "at": "2026-09-29T13:47:03.389000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.6,
+    "fees": 0.07,
+    "at": "2026-09-29T15:48:25.454000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00332500",
+    "snapshot_ts": "2026-09-29T13:46:53.802000+00:00",
+    "quoted_at": "2026-09-29T13:46:51.722000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.5083,
+    "delta": -0.1064,
+    "theta": -0.4453,
+    "vega": 0.0618,
+    "underlying_last": 352.375,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-29T13:46:58.820214+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00332500",
+    "snapshot_ts": "2026-09-29T15:48:16.776000+00:00",
+    "quoted_at": "2026-09-29T15:48:15.046000+00:00",
+    "bid": 0.6,
+    "ask": 0.62,
+    "mid": 0.61,
+    "iv": 0.4984,
+    "delta": -0.08,
+    "theta": -0.3429,
+    "vega": 0.0497,
+    "underlying_last": 354.355,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-29T15:48:21.325628+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -1.70% from the open: -1.70% from the 358.40 open clears +/-0.30% on a bar 6.9 minutes old",
+    "greeks": {
+     "delta": -0.1064,
+     "theta": -0.4453,
+     "vega": 0.0618,
+     "iv": 0.5083
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.017047991071428452,
+     "session_open": 358.4,
+     "last": 352.29
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.4767,
+     "realised": 0.4413984884124313,
+     "premium": -0.03628804102837513
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "time",
+    "detail": "held 2.0 trading hours against a 2.0h limit"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": -29.000000000000004,
+    "fees": 0.12000000000000001,
+    "net": -29.120000000000005,
+    "delta": -18.45360000000017,
+    "theta": -3.322173597685185,
+    "vega": -5.51924999999998,
+    "spread": -2.0000000000000018,
+    "fill_vs_touch": 0.0,
+    "greek_residual": 0.2950235976853328,
+    "d_mid": -27.0,
+    "theta_plus_vega": -8.841423597685164,
+    "elapsed_book_s": 7283.324,
+    "spot_in": 352.375,
+    "spot_out": 354.355,
+    "iv_in": 0.5083,
+    "iv_out": 0.4984
+   },
+   "bar_age_s": 414.0
+  },
+  {
+   "trip": 8,
+   "market_date": "2026-09-29",
+   "occ_symbol": "TSLA261002P00335000",
+   "quantity": 1,
+   "entry_order_id": "8d953498e274b6295766adefde638b6d",
+   "exit_order_id": "7d7ebc07c97a01c0af8f1fcc89510f78",
+   "entry_fill": {
+    "price": 0.92,
+    "fees": 0.05,
+    "at": "2026-09-29T14:17:06.559000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.88,
+    "fees": 0.07,
+    "at": "2026-09-29T16:17:31.632000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-29T14:16:59.232000+00:00",
+    "quoted_at": "2026-09-29T14:16:58.933000+00:00",
+    "bid": 0.93,
+    "ask": 0.95,
+    "mid": 0.94,
+    "iv": 0.5043,
+    "delta": -0.1138,
+    "theta": -0.4719,
+    "vega": 0.0649,
+    "underlying_last": 354.25,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-29T14:17:04.028412+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-29T16:17:23.482000+00:00",
+    "quoted_at": "2026-09-29T16:17:21.979000+00:00",
+    "bid": 0.87,
+    "ask": 0.89,
+    "mid": 0.88,
+    "iv": 0.4918,
+    "delta": -0.1136,
+    "theta": -0.4625,
+    "vega": 0.0638,
+    "underlying_last": 353.6401,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-29T16:17:27.247106+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -1.07% from the open: -1.07% from the 358.40 open clears +/-0.30% on a bar 7.0 minutes old",
+    "greeks": {
+     "delta": -0.1138,
+     "theta": -0.4719,
+     "vega": 0.0649,
+     "iv": 0.5043
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.01071986607142853,
+     "session_open": 358.4,
+     "last": 354.558
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.48065,
+     "realised": 0.4413984884124313,
+     "premium": -0.0340729660870856
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "time",
+    "detail": "held 2.0 trading hours against a 2.0h limit"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": -4.0000000000000036,
+    "fees": 0.12000000000000001,
+    "net": -4.120000000000004,
+    "delta": 6.934562999999794,
+    "theta": -3.9057952444444446,
+    "vega": -8.04374999999997,
+    "spread": -2.0000000000000018,
+    "fill_vs_touch": 3.9999999999999925,
+    "greek_residual": -0.985017755555373,
+    "d_mid": -5.999999999999995,
+    "theta_plus_vega": -11.949545244444415,
+    "elapsed_book_s": 7223.046,
+    "spot_in": 354.25,
+    "spot_out": 353.6401,
+    "iv_in": 0.5043,
+    "iv_out": 0.4918
+   },
+   "bar_age_s": 420.0
+  },
+  {
+   "trip": 9,
+   "market_date": "2026-09-29",
+   "occ_symbol": "TSLA261002P00335000",
+   "quantity": 1,
+   "entry_order_id": "591aff0b26a4d7e0a7951cad1d7df179",
+   "exit_order_id": "42bc05af62df36ce2c9f966a8c18dbce",
+   "entry_fill": {
+    "price": 0.96,
+    "fees": 0.05,
+    "at": "2026-09-29T15:25:20.666000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.91,
+    "fees": 0.07,
+    "at": "2026-09-29T16:18:31.994000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-29T15:25:12.246000+00:00",
+    "quoted_at": "2026-09-29T15:25:11.874000+00:00",
+    "bid": 0.94,
+    "ask": 0.96,
+    "mid": 0.95,
+    "iv": 0.4938,
+    "delta": -0.1169,
+    "theta": -0.4748,
+    "vega": 0.0654,
+    "underlying_last": 353.415,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-29T15:25:17.336083+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-29T16:18:21.473000+00:00",
+    "quoted_at": "2026-09-29T16:18:20.344000+00:00",
+    "bid": 0.91,
+    "ask": 0.93,
+    "mid": 0.92,
+    "iv": 0.4912,
+    "delta": -0.1148,
+    "theta": -0.4658,
+    "vega": 0.0642,
+    "underlying_last": 353.335,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-29T16:18:26.677645+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -1.40% from the open: -1.40% from the 358.43 open clears +/-0.30% on a bar 5.2 minutes old",
+    "greeks": {
+     "delta": -0.1169,
+     "theta": -0.4748,
+     "vega": 0.0654,
+     "iv": 0.4938
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.014005524091175352,
+     "session_open": 358.43,
+     "last": 353.41
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.47214999999999996,
+     "realised": 0.4413984884124313,
+     "premium": -0.041473772478717696
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "time",
+    "detail": "held 2.0 trading hours against a 2.0h limit"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": -4.999999999999993,
+    "fees": 0.12000000000000001,
+    "net": -5.119999999999993,
+    "delta": 0.9268000000004742,
+    "theta": -1.7355757418981481,
+    "vega": -1.6847999999999943,
+    "spread": -2.0000000000000018,
+    "fill_vs_touch": 0.0,
+    "greek_residual": -0.5064242581023235,
+    "d_mid": -2.9999999999999916,
+    "theta_plus_vega": -3.4203757418981424,
+    "elapsed_book_s": 3188.47,
+    "spot_in": 353.415,
+    "spot_out": 353.335,
+    "iv_in": 0.4938,
+    "iv_out": 0.4912
+   },
+   "bar_age_s": 312.0
+  },
+  {
+   "trip": 10,
+   "market_date": "2026-09-29",
+   "occ_symbol": "TSLA261002P00335000",
+   "quantity": 1,
+   "entry_order_id": "2f63f1d9dd1d2cc3da9f8cba77374483",
+   "exit_order_id": "dba76872f20380f7bc4295e186305a14",
+   "entry_fill": {
+    "price": 0.79,
+    "fees": 0.05,
+    "at": "2026-09-29T18:44:03.665000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.9,
+    "fees": 0.07,
+    "at": "2026-09-29T19:40:13.193000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-29T18:43:51.759000+00:00",
+    "quoted_at": "2026-09-29T18:43:50.103000+00:00",
+    "bid": 0.78,
+    "ask": 0.8,
+    "mid": 0.79,
+    "iv": 0.489,
+    "delta": -0.1039,
+    "theta": -0.4327,
+    "vega": 0.059,
+    "underlying_last": 353.98,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-29T18:43:58.365588+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-29T19:40:03.848000+00:00",
+    "quoted_at": "2026-09-29T19:40:02.311000+00:00",
+    "bid": 0.9,
+    "ask": 0.91,
+    "mid": 0.905,
+    "iv": 0.4914,
+    "delta": -0.1181,
+    "theta": -0.4855,
+    "vega": 0.064,
+    "underlying_last": 352.86,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-29T19:40:09.221744+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -1.08% from the open: -1.08% from the 358.43 open clears +/-0.30% on a bar 3.9 minutes old",
+    "greeks": {
+     "delta": -0.1039,
+     "theta": -0.4327,
+     "vega": 0.059,
+     "iv": 0.489
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.010824986747761056,
+     "session_open": 358.43,
+     "last": 354.55
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.46775,
+     "realised": 0.4413984884124313,
+     "premium": -0.02730817083935566
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "session_end",
+    "detail": "20 min to close"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": 10.999999999999998,
+    "fees": 0.12000000000000001,
+    "net": 10.879999999999999,
+    "delta": 12.43200000000005,
+    "theta": -1.791875801851852,
+    "vega": 1.4760000000000082,
+    "spread": -1.5000000000000013,
+    "fill_vs_touch": 1.0000000000000009,
+    "greek_residual": -0.6161241981482064,
+    "d_mid": 11.5,
+    "theta_plus_vega": -0.3158758018518437,
+    "elapsed_book_s": 3372.208,
+    "spot_in": 353.98,
+    "spot_out": 352.86,
+    "iv_in": 0.489,
+    "iv_out": 0.4914
+   },
+   "bar_age_s": 234.0
+  },
+  {
+   "trip": 11,
+   "market_date": "2026-09-29",
+   "occ_symbol": "TSLA261002P00335000",
+   "quantity": 1,
+   "entry_order_id": "bd1772849d3997dd01b2d2f85e7b6506",
+   "exit_order_id": "c3b1f2e84635bb8518637d5510bed4e8",
+   "entry_fill": {
+    "price": 0.86,
+    "fees": 0.05,
+    "at": "2026-09-29T19:21:08.630000+00:00"
+   },
+   "exit_fill": {
+    "price": 0.89,
+    "fees": 0.07,
+    "at": "2026-09-29T19:41:11.956000+00:00"
+   },
+   "entry_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-29T19:20:59.566000+00:00",
+    "quoted_at": "2026-09-29T19:20:58.414000+00:00",
+    "bid": 0.84,
+    "ask": 0.86,
+    "mid": 0.85,
+    "iv": 0.4882,
+    "delta": -0.1114,
+    "theta": -0.458,
+    "vega": 0.0617,
+    "underlying_last": 353.2,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-29T19:21:04.738530+00:00"
+   },
+   "exit_row": {
+    "occ_symbol": "TSLA261002P00335000",
+    "snapshot_ts": "2026-09-29T19:41:04+00:00",
+    "quoted_at": "2026-09-29T19:41:02.977000+00:00",
+    "bid": 0.89,
+    "ask": 0.91,
+    "mid": 0.9,
+    "iv": 0.4925,
+    "delta": -0.116,
+    "theta": -0.4796,
+    "vega": 0.0632,
+    "underlying_last": 352.88,
+    "source": "webull_chain",
+    "iv_known": true,
+    "vega_known": true,
+    "ingest_ts": "2026-09-29T19:41:08.120714+00:00"
+   },
+   "entry_meta": {
+    "headline": "opening drive -1.43% from the open: -1.43% from the 358.43 open clears +/-0.30% on a bar 6.0 minutes old",
+    "greeks": {
+     "delta": -0.1114,
+     "theta": -0.458,
+     "vega": 0.0617,
+     "iv": 0.4882
+    },
+    "drive": {
+     "direction": "down",
+     "move": -0.014312418045364494,
+     "session_open": 358.43,
+     "last": 353.3
+    },
+    "volatility": {
+     "richness": "fair",
+     "implied": 0.4679,
+     "realised": 0.4413984884124313,
+     "premium": -0.023165223583692995
+    },
+    "strategy": "opening_drive",
+    "confidence": 0.55
+   },
+   "exit_meta": {
+    "reason": "session_end",
+    "detail": "19 min to close"
+   },
+   "expected": {
+    "status": "complete",
+    "gross": 3.0000000000000027,
+    "fees": 0.12000000000000001,
+    "net": 2.8800000000000026,
+    "delta": 3.638399999999922,
+    "theta": -0.6535869611111111,
+    "vega": 2.685349999999982,
+    "spread": -2.0000000000000018,
+    "fill_vs_touch": 0.0,
+    "greek_residual": -0.6701630388887887,
+    "d_mid": 5.000000000000004,
+    "theta_plus_vega": 2.0317630388888706,
+    "elapsed_book_s": 1204.563,
+    "spot_in": 353.2,
+    "spot_out": 352.88,
+    "iv_in": 0.4882,
+    "iv_out": 0.4925
+   },
+   "bar_age_s": 360.0
+  }
+ ]
+}
