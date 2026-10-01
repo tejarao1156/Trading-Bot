@@ -4260,6 +4260,8 @@ _SYNTHETIC_REFUSALS: dict[str, str] = {
     "VENUE_MISMATCH": "the book and the venue disagree about a position",
     "EXIT_BLOCKED": "an exit or a standing sell could not be sent",
     "STALE_BOOK": "a position was held on an old option chain",
+    "CALENDAR_STALE": ("the event calendar ran out of dates; it refused nothing, "
+                       "but the list needs refreshing"),
     "TRUNCATED": "the candidate list was cut short",
 }
 """A plain reason for each synthetic code ``app._refusal_code`` (and the engine's
