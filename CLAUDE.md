@@ -150,7 +150,9 @@ request conflicts with one, say so before building.
   commit message carry what it concluded, so research notes do not pile up. Test suites have driven the machine load past 50; the live bot must
   not share its CPU with them while it trades. Research runs on the cheaper
   model; the stronger model is kept for design decisions and money-path
-  verdicts. (Operator, 29 Sep 2026.)
+  verdicts. The operator can authorise one named item to run in market hours (for example "start and safe merge even"). The authorisation, its time and the
+  operator's words are recorded under "In-session authorisations" in `docs/BUILD-STATUS.md`; it covers only that item, and every gate (reviews, independent
+  verifier, full suite, ledger replay, blue-green restart while flat) still applies. (Operator, 29 Sep 2026.)
 
 - **Rank only what you can buy.** Filtering for affordability *after* ranking
   put contracts the account could never afford at the top of every list, and the
