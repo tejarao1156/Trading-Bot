@@ -305,7 +305,8 @@ def explain(*, quantity: int, entry: Fill, exit: Fill, e: BookRow | None,
     e_bid, e_ask, e_mid = _num(e.bid), _num(e.ask), _num(e.mid)
     x_bid, x_ask, x_mid = _num(x.bid), _num(x.ask), _num(x.mid)
     if (None in (e_bid, e_ask, e_mid, x_bid, x_ask, x_mid)
-            or e_bid <= 0 or x_bid <= 0 or e_bid > e_ask or x_bid > x_ask):
+            or e_bid <= 0 or x_bid <= 0 or e_bid > e_ask or x_bid > x_ask
+            or e_mid <= 0 or x_mid <= 0):
         return unavailable("a one-sided, crossed or zero quote at an end: no mid, so no split")
 
     d_mid = (x_mid - e_mid) * scale

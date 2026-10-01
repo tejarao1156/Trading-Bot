@@ -151,14 +151,17 @@ def test_a_missing_leg_was_spread_across_the_others(missing, leg):
     assert abs(out.identity_error) < 1e-9
 
 
-def test_a_one_sided_quote_became_a_mid():
-    for bad in (0.0, None):
-        case = baseline()
-        case["exit_row"]["bid"] = bad
-        out = run(case)
-        assert out.status == pm.UNAVAILABLE, f"bid={bad!r} was priced"
-        assert "one-sided, crossed or zero quote" in out.why[0]
-        assert out.move_usd is None and out.spread_usd is None and out.unexplained_usd is None
+@pytest.mark.parametrize("side", ["entry_row", "exit_row"])
+@pytest.mark.parametrize("field", ["bid", "ask", "mid"])
+@pytest.mark.parametrize("bad", [0.0, None])
+def test_a_one_sided_quote_became_a_mid(side, field, bad):
+    """A missing or zero price at EITHER end leaves no mid, so no split."""
+    case = baseline()
+    case[side][field] = bad
+    out = run(case)
+    assert out.status == pm.UNAVAILABLE, f"{side}.{field}={bad!r} was priced"
+    assert "one-sided, crossed or zero quote" in out.why[0]
+    assert out.move_usd is None and out.spread_usd is None and out.unexplained_usd is None
 
 
 def test_a_crossed_quote_became_a_mid():

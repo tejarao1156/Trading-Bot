@@ -75,16 +75,38 @@ def _settle(conn, root, **kw):
 
 
 # ------------------------------------------------------------ written once
-def test_a_rerun_duplicated_the_postmortem_row(ledger, tmp_path):
+def test_a_rerun_duplicated_the_postmortem_row(ledger, tmp_path, monkeypatch):
     _trade(ledger)
     _book(tmp_path / "pq")
 
     first = _settle(ledger, tmp_path / "pq")
+    (original,) = _rows(ledger)
     second = _settle(ledger, tmp_path / "pq")
 
     assert first.inserted == 1 and first.complete == 1, first.describe()
     assert second.inserted == 0
-    assert len(_rows(ledger)) == 1
+    assert _rows(ledger) == [original], "the rerun touched the stored row"
+
+    # The pre-read of existing keys makes the sequential rerun a no-op by itself, so
+    # that half cannot tell INSERT from INSERT ... DO NOTHING. A writer that lands
+    # BETWEEN the read and the insert (a second process, a restart) can: the run must
+    # neither raise, nor replace the row that won, nor add a second.
+    ledger.execute("DELETE FROM trade_postmortem")
+    racer = {k: v for k, v in original.items() if k != "id"}
+    real_answer = store._answer
+
+    def lose_the_race(*args, **kw):
+        verdict = real_answer(*args, **kw)
+        store._insert_row(ledger, racer)
+        return verdict
+
+    monkeypatch.setattr(store, "_answer", lose_the_race)
+    raced = _settle(ledger, tmp_path / "pq")
+
+    assert raced.errors == 0 and raced.inserted == 0, raced.describe()
+    (kept,) = _rows(ledger)
+    assert kept["computed_at"] == original["computed_at"], "the row that won was replaced"
+    assert kept["trip_key"] == original["trip_key"]
 
 
 def test_the_insert_itself_is_idempotent_on_the_natural_key(ledger, tmp_path):
@@ -182,7 +204,7 @@ def test_a_trade_with_the_book_behind_it_was_recorded_as_unexplainable(ledger, t
 
     assert out.waiting == 1 and out.inserted == 0, out.describe()
     assert _rows(ledger) == [], "nothing is written for a trade the book has not caught up with"
-    assert out.retry_at == during + dt.timedelta(seconds=store.RETRY_AFTER_S)
+    assert out.retry_at == during + dt.timedelta(seconds=300)     # five minutes, typed, not the constant
 
     write_book(tmp_path / "pq", [later_row(TRADE["exit_row"])] )
     done = _settle(ledger, tmp_path / "pq", now=during + dt.timedelta(minutes=2))
@@ -307,15 +329,20 @@ def test_the_postmortem_stage_blocked_the_trading_loop(ledger, tmp_path):
 
 
 def test_a_waiting_trip_at_the_head_of_the_list_starved_every_trip_behind_it(ledger, tmp_path):
-    """Two trips the book cannot answer yet must not stop an older, answerable one."""
-    _trade(ledger, qty=1)
-    other = dict(TRADE["entry_row"])          # the book holds only the entry: the exit is behind
-    write_book(tmp_path / "pq", [other, dict(TRADE["exit_row"])])
-    during = EXIT_AT + dt.timedelta(seconds=40)
+    """Trips the book cannot answer yet are looked at and left, and they write nothing,
+    so the inserted cap never stops the loop. Only the examined bound does: five
+    waiting trips and ``max_trips=1`` look at exactly three (1 x MAX_EXAMINED_FACTOR),
+    not all five and not fewer."""
+    _trade(ledger, qty=5)
+    write_book(tmp_path / "pq", [dict(TRADE["entry_row"]), dict(TRADE["exit_row"])])
+    during = EXIT_AT + dt.timedelta(seconds=40)           # the book has not caught up
 
     out = _settle(ledger, tmp_path / "pq", now=during, max_trips=1)
 
-    assert out.waiting == 1 and out.examined == 1
+    assert (out.examined, out.waiting, out.inserted) == (3, 3, 0), out.describe()
+    wide = _settle(ledger, tmp_path / "pq", now=during, max_trips=2)
+    assert (wide.examined, wide.waiting) == (5, 5), "the bound scales with max_trips"
+    assert _rows(ledger) == []
 
 
 def test_a_naive_now_raised_into_the_cycle(ledger, tmp_path):

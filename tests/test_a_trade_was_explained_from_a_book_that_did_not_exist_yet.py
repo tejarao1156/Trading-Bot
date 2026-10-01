@@ -71,26 +71,35 @@ def test_a_row_ingested_after_the_fill_was_usable_when_only_its_quote_time_was_c
 
 
 # ------------------------------------------------------------ a stale quote
-def test_a_quote_older_than_two_cycles_was_taken_as_the_state_at_the_fill():
+_SIDES = [("entry_row", "entry_fill"), ("exit_row", "exit_fill")]
+
+
+def _age(case, row_key, fill_key, gap):
+    """Make the quote in ``row_key`` ``gap`` seconds older than its fill."""
+    fill_at = case[fill_key]["at"]
+    case[row_key]["snapshot_ts"] = shifted(fill_at, -gap)
+    case[row_key]["quoted_at"] = shifted(fill_at, -gap)
+    case[row_key]["ingest_ts"] = shifted(fill_at, -gap + 1)
+
+
+@pytest.mark.parametrize("row_key,fill_key", _SIDES)
+def test_a_quote_older_than_two_cycles_was_taken_as_the_state_at_the_fill(row_key, fill_key):
     case = baseline()
-    fill_at = case["entry_fill"]["at"]
-    case["entry_row"]["snapshot_ts"] = shifted(fill_at, -199.0)
-    case["entry_row"]["quoted_at"] = shifted(fill_at, -200.0)
+    _age(case, row_key, fill_key, 200.0)
 
     out = run(case)
 
-    assert out.status == pm.UNAVAILABLE
+    assert out.status == pm.UNAVAILABLE, f"a 200 s old {row_key} priced its fill"
     assert "over the 120s ceiling" in out.why[0], out.why
+    assert out.move_usd is None and out.unexplained_usd is None
 
 
-def test_the_gap_ceiling_is_two_cycles_and_the_boundary_is_inclusive():
+@pytest.mark.parametrize("row_key,fill_key", _SIDES)
+def test_the_gap_ceiling_is_two_cycles_and_the_boundary_is_inclusive(row_key, fill_key):
     assert pm.DEFAULT_MAX_GAP_S == 120.0
     on_the_line, over = baseline(), baseline()
-    fill_at = on_the_line["entry_fill"]["at"]
-    for case, gap in ((on_the_line, 120.0), (over, 120.5)):
-        case["entry_row"]["snapshot_ts"] = shifted(fill_at, -gap)
-        case["entry_row"]["quoted_at"] = shifted(fill_at, -gap)
-        case["entry_row"]["ingest_ts"] = shifted(fill_at, -gap + 1)
+    _age(on_the_line, row_key, fill_key, 120.0)
+    _age(over, row_key, fill_key, 120.5)
 
     assert run(on_the_line).status != pm.UNAVAILABLE
     assert run(over).status == pm.UNAVAILABLE
