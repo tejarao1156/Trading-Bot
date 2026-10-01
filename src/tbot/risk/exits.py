@@ -88,7 +88,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
 from tbot.compute.timeto import market_date
@@ -402,6 +402,22 @@ class ExitRules:
     worthless and a short-dated one gaps.
     """
 
+    pre_release_extra_flatten_min: float = 10.0
+    """How much earlier the session-end flatten starts before a release.
+
+    R17D-B. In the two calendar days before a Tesla deliveries or earnings
+    release the bot may trade, and the bot is flat at the bell every day, so a
+    position cannot be carried through the release -- provided the flatten
+    completes. A slow or partial fill at the normal start leaves it open into
+    the one night where that is worst. :func:`event_aware_rules` adds this many
+    minutes to ``close_before_end_min`` (20 -> 30, 15:40 -> 15:30) on those two
+    days and returns the rules untouched on every other.
+
+    ``0.0`` switches it off and reproduces the previous behaviour exactly. It
+    is not read from configuration: ``config.py`` belongs to another group and
+    the value is a safety margin, not a tuning knob.
+    """
+
     expiry_close_before_end_min: float = field(
         default_factory=lambda: float(load_config()["expiry_close_before_end_min"])
     )
@@ -711,6 +727,47 @@ def _require_aware(now: dt.datetime) -> None:
     """Refuse a naive clock rather than let ``astimezone`` guess the host's zone."""
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("timestamps must be timezone-aware")
+
+
+PRE_RELEASE_DAYS = (1, 2)
+"""Calendar days before a release on which the earlier flatten applies."""
+
+_RELEASE_KINDS = ("deliveries", "earnings")
+
+
+def event_aware_rules(now: dt.datetime, rules: ExitRules,
+                      schedule: list | None = None) -> ExitRules:
+    """The rules for the session containing ``now``, with the release-aware flatten.
+
+    On a market date one or two calendar days before a deliveries or earnings
+    release, ``close_before_end_min`` is lengthened by
+    ``pre_release_extra_flatten_min`` so a slow or partial fill still closes the
+    position before the bell and nothing is carried through the release. On every
+    other day -- including the release day itself, three or more days out, and
+    after it -- ``rules`` is returned *unchanged* (the same object), so the
+    default is provably today's behaviour.
+
+    The date is the market's (Eastern), never UTC, and a naive clock is an
+    error. Only the entries in ``schedule`` of kind ``deliveries`` or
+    ``earnings`` count; macro and product events do not. Minutes, not a wall-clock
+    time, so a half day flattens at 12:30 rather than 15:30.
+    """
+    _require_aware(now)
+    if rules.pre_release_extra_flatten_min <= 0.0:
+        return rules
+    if schedule is None:
+        from tbot.data.events import TSLA_SCHEDULE  # lazy: events imports news
+        schedule = TSLA_SCHEDULE
+    today = market_date(now)
+    for event in schedule:
+        if event.kind not in _RELEASE_KINDS:
+            continue
+        if (event.when.astimezone(ET).date() - today).days in PRE_RELEASE_DAYS:
+            return replace(
+                rules,
+                close_before_end_min=(rules.close_before_end_min
+                                      + rules.pre_release_extra_flatten_min))
+    return rules
 
 
 def _hours_until_close(now: dt.datetime) -> float | None:

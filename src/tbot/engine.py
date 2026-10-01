@@ -57,6 +57,7 @@ from tbot.risk.exits import (
     ExitRules,
     SpotTrail,
     desired_stop,
+    event_aware_rules,
     exit_limit,
     sellable_mark,
     should_exit,
@@ -1674,7 +1675,7 @@ class Engine:
         # for SESSION_END -- a full round trip of spread to hold a contract for
         # under twenty minutes, with the outcome decided by the clock rather
         # than by the thesis that bought it.
-        if too_late_to_open(now, self.exit_rules):
+        if too_late_to_open(now, self._rules_at(now)):
             result.errors.append(
                 "inside the session-end flatten window; no new positions")
             result.elapsed_s = time.monotonic() - started
@@ -2685,6 +2686,26 @@ class Engine:
         hwm_text = f"{hwm:.2f}" if hwm is not None else "unknown"
         return f"trail: {state}, high-water mark {hwm_text}, stop {trail_stop:.2f}"
 
+    def _rules_at(self, now: dt.datetime) -> ExitRules | None:
+        """``exit_rules`` with the release-aware session-end flatten (R17D-B).
+
+        Two days before a deliveries or earnings release the flatten starts ten
+        minutes earlier; every other day this returns ``self.exit_rules`` itself.
+        Used by both the exit side (``should_exit``) and the entry side
+        (``too_late_to_open``) so a position is never opened inside the window
+        that would sell it on the next tick. A cycle never raises: if the
+        calendar lookup fails the unchanged rules apply and the failure is
+        logged.
+        """
+        if self.exit_rules is None:
+            return None
+        try:
+            return event_aware_rules(now, self.exit_rules)
+        except Exception:
+            log.exception("release-aware flatten lookup failed; the normal "
+                          "flatten lead applies this cycle")
+            return self.exit_rules
+
     def _run_exits(self, now: dt.datetime, marks: dict[str, float],
                    snapshot: ChainSnapshot | None,
                    started: float | None = None) -> list[str]:
@@ -2951,7 +2972,7 @@ class Engine:
                            else (quote.theta if quote else None)),
                     trail_stop=trail_stop,
                     trail_sized_this_cycle=trail_sized,
-                    rules=self.exit_rules,
+                    rules=self._rules_at(now),
                 )
                 if decision.reason is ExitReason.TRAIL:
                     # Section S6: every TRAIL exit's detail records the
