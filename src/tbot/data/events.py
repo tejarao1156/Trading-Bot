@@ -391,9 +391,25 @@ MACRO_SCHEDULE: list[ScheduledEvent] = [
                    (7, 2), (8, 7), (9, 4), (10, 2), (11, 6), (12, 4))),
 ]
 
+# A deliveries release refuses a new position for this long from the release
+# minute, and for no time before it. R17's evidence (-11% at t=19.55) is for
+# EARNINGS; for deliveries it is an analogy, and the old two-days-before,
+# one-day-after window blacked out three sessions (Wed 30 Sep 09:01 to Sat 3 Oct
+# 09:01 for the Q3 2026 release) for a bot that is flat by 15:40 every night and
+# so cannot be holding on the morning the number prints.
+#
+# Thirty minutes from a 09:01 release ends at 09:31: after the number is in the
+# opening print, before the opening drive can fire (09:46) and before the first
+# entry in practice. Earnings keep exactly their day window, and macro keeps its
+# own; see `MACRO_NOTE`.
+_DELIVERIES_BEFORE = dt.timedelta(0)
+_DELIVERIES_AFTER = dt.timedelta(minutes=30)
+
 TSLA_SCHEDULE: list[ScheduledEvent] = [
     ScheduledEvent("Q3 2026 deliveries", dt.datetime(2026, 10, 2, 9, 1, tzinfo=ET),
                    "deliveries", source=_DELIVERIES_CADENCE,
+                   blackout_before=_DELIVERIES_BEFORE,
+                   blackout_after=_DELIVERIES_AFTER,
                    note="pre-open release"),
     ScheduledEvent("Q3 2026 earnings", dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET),
                    "earnings",
@@ -401,6 +417,8 @@ TSLA_SCHEDULE: list[ScheduledEvent] = [
                    blackout_days_before=3, note="after the close"),
     ScheduledEvent("Q4 2026 deliveries", dt.datetime(2027, 1, 2, 9, 1, tzinfo=ET),
                    "deliveries",
+                   blackout_before=_DELIVERIES_BEFORE,
+                   blackout_after=_DELIVERIES_AFTER,
                    source=_DELIVERIES_CADENCE + "; 2027-01-02 is a Saturday, so "
                                                 "this one cannot be right"),
     ScheduledEvent("Q4 2026 earnings", dt.datetime(2027, 1, 27, 16, 5, tzinfo=ET),
