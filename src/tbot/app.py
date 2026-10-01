@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -90,6 +90,7 @@ from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.compute.timeto import market_date
 from tbot.config import load_config
 from tbot.data.bars import (
+    BarSeries,
     StockAnalysisBarClient,
     StockAnalysisIntradayClient,
     YahooBarClient,
@@ -113,10 +114,12 @@ from tbot.data.spot import (
     RotatingSpot,
     pyth_source,
 )
+from tbot.data.webull_bars import WebullBarBook
 from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
 from tbot.data.webull_chain import WebullChainBuilder
 from tbot.data.webull_quotes import (
     MAX_SYMBOLS_PER_REQUEST,
+    TBOT_WEBULL_BARS,
     TBOT_WEBULL_CHAIN,
     WebullQuotes,
 )
@@ -165,6 +168,7 @@ from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import affordable_cap, venue_parts
 from tbot.risk.rules import passes_liquidity
 from tbot.storage import news_store, signal_reading
+from tbot.storage.bar_book import BarBook
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import (
@@ -930,6 +934,14 @@ class Application:
     """
     learning: LearningLoop | None = None
     quote_reader: object | None = None
+    bar_stage: object | None = None
+    """The Webull bar book's loop-side owner (:class:`_BarStage`, WB-D).
+
+    ``run_once`` stamps its cycle clock FIRST and asks the endpoint at most once;
+    ``get_regime`` and the Opening Drive read the book through it at that same
+    clock. ``None`` (a hand-built ``Application``) means no stage; a built one
+    is always a stage, and in ``off`` mode it does nothing at all.
+    """
     spot_rotation: object | None = None
     """The rotating real-time underlying, polled once a cycle in ``run_once``.
 
@@ -1127,6 +1139,12 @@ class Application:
 
     def run_once(self, now: dt.datetime | None = None) -> CycleResult:
         at = now or dt.datetime.now(dt.UTC)
+        # The bar clock, FIRST, before anything that can raise (WB-D, design
+        # 4.4): every read of the Webull book this cycle is made at this one
+        # instant, so a failing rate refresh or bar refresh cannot leave a stale
+        # clock behind. Never raises; a no-op unless TBOT_WEBULL_BARS is set.
+        if self.bar_stage is not None:
+            self.bar_stage.begin_cycle(at)
         # The declared wiring, and until now it did not exist: `rates.py` was
         # built, tested and imported by nobody, so the curve was refreshed
         # lazily by whichever pricing call happened to touch it first. The
@@ -1140,6 +1158,11 @@ class Application:
             # value, which is what the lazy path was already relying on.
             log.exception("rate refresh failed; the cycle continues on the "
                           "last good curve")
+        # The Webull bars, asked here and nowhere else: at most one request,
+        # before the chart is read so the chart and the drive see the same
+        # book. Guarded inside the stage; never sleeps; never a second request.
+        if self.bar_stage is not None:
+            self.bar_stage.refresh(at)
         # The chart is read BEFORE the cycle, because the proposer reads
         # ``state.regime`` and this is the only thing that sets it. Refreshing
         # it afterwards left the first cycle with no chart read at all and every
@@ -2345,6 +2368,345 @@ computed from old bars is worse than no number at all.
 """
 
 
+WEBULL_BARS_SOURCE_NAME = "webull_bars"
+"""The ladder row for the Webull 1-minute bars. Registered in ``on`` mode only."""
+
+WEBULL_BARS_EXPECTED_GAP_S = 120.0
+"""DEGRADED beyond 240 s and DEAD beyond 600 s of market time since the newest
+final bar ended (``ops/health.py``: 2x and 5x the expected gap). A healthy feed's
+content is 5-65 s old at the cycle, and up to 125 s after one missed fetch."""
+
+WEBULL_BARS_FAILURE_CYCLES = 3
+"""In-session cycles with no usable series before a failure is recorded. One
+recorded failure makes a source DEGRADED, and a degraded source lowers the desk
+to L3 (``ops/health.py``), so a single missed fetch must not be one."""
+
+_BARS_OFF = frozenset({"", "0", "false", "off", "no"})
+"""The spellings ``armed_for`` already reads as off."""
+_BARS_ON = frozenset({"1", "true", "yes", "on"})
+
+
+def bars_mode(env: Mapping[str, str] | None = None) -> str:
+    """``'off'`` | ``'shadow'`` | ``'on'`` from the host's ``TBOT_WEBULL_BARS``.
+
+    ``off`` is the shipped default and changes nothing. ``shadow`` fetches,
+    records and measures but decides nothing. ``on`` decides on Webull's bars
+    and never asks stockanalysis or Yahoo for intraday bars. **An unknown
+    spelling is ``shadow`` plus an ERROR line, never ``on``**: a typo must not
+    be able to move a live decision. Never raises. ``armed_for`` and this agree:
+    any value that arms the reader gets a mode.
+    """
+    raw = str((env if env is not None else os.environ).get(TBOT_WEBULL_BARS)
+              or "").strip().lower()
+    if raw in _BARS_OFF:
+        return "off"
+    if raw == "shadow":
+        return "shadow"
+    if raw in _BARS_ON:
+        return "on"
+    log.error("%s=%r is not off, shadow or on; running SHADOW (it records and "
+              "measures, it decides nothing)", TBOT_WEBULL_BARS, raw)
+    return "shadow"
+
+
+def _aware(ts: object) -> bool:
+    return isinstance(ts, dt.datetime) and ts.tzinfo is not None
+
+
+def _in_session(at: dt.datetime) -> bool:
+    """Whether the exchange calendar says a regular session is open at ``at``."""
+    session = session_for(at.astimezone(ET).date())
+    return session is not None and session.open <= at < session.close
+
+
+def _fmt_move(move: float | None) -> str:
+    return "unknown" if move is None else f"{move:+.2%}"
+
+
+def _fmt_age(age_s: float | None) -> str:
+    return "unknown" if age_s is None else f"{age_s:.0f}"
+
+
+class _BarStage:
+    """What the loop owns of the Webull bar book (WB-D, design section 5).
+
+    One object, created early in ``build`` so that the chart, the proposer and,
+    later, the exits can all close over it. ``Application.run_once`` stamps the
+    cycle clock first (``begin_cycle``) and asks the endpoint at most once
+    (``refresh``); every reader then reads the book **at that same clock**.
+
+    Three modes, chosen by the host at boot and never by a failure:
+
+    ``off``     Nothing is built and nothing is asked. Every method is a no-op
+                or returns what it was given: the bot behaves exactly as before.
+    ``shadow``  Webull is fetched, recorded and measured; stockanalysis still
+                decides. No ladder row, so a bars outage cannot change a live
+                decision's size or ceiling.
+    ``on``      Webull decides. Stockanalysis intraday and Yahoo are not asked
+                and there is no automatic fallback: a failing feed produces no
+                bar and therefore no signal (fail closed).
+
+    Only the loop thread calls ``refresh`` (the SDK client's thread safety is
+    unverified). No method raises, sleeps or makes a second request in a cycle.
+    """
+
+    def __init__(self, mode: str, *, symbol: str, data_dir, registry=None,
+                 read_only: bool = False) -> None:
+        self.mode = mode if mode in ("off", "shadow", "on") else "off"
+        self.symbol = symbol
+        self.read_only = read_only
+        self.at: dt.datetime | None = None
+        self.book: WebullBarBook | None = None
+        self.recorder: BarBook | None = None
+        self.no_book_reason = "the Webull bars are switched off"
+        self._reader = None
+        self._row = None
+        self._unusable_run = 0
+        if self.mode != "off" and not read_only:
+            self.recorder = BarBook(data_dir)
+        if self.mode == "on" and registry is not None:
+            self._row = registry.register(
+                WEBULL_BARS_SOURCE_NAME, critical=False,
+                expected_gap_s=WEBULL_BARS_EXPECTED_GAP_S, sparse=False, group=None)
+
+    @property
+    def vendor_label(self) -> str | None:
+        """The label the stockanalysis path carries: ``None`` when off."""
+        return "stockanalysis" if self.mode == "shadow" else None
+
+    # ------------------------------------------------------------ building
+    def attach(self, reader) -> None:
+        """Wire the shared Webull reader. Once, after ``measured_quotes`` exists.
+
+        No reader, or one lacking the two contract methods, is an ERROR once and
+        no book: in ``on`` that means no chart and no drive from Webull and no
+        stockanalysis (fail closed), and the health row says why.
+        """
+        if self.mode == "off":
+            return
+        if reader is None:
+            self.no_book_reason = ("no Webull reader could be built (no data "
+                                   "credentials)")
+            log.error("webull bars: mode=%s but the shared Webull reader could "
+                      "not be built; there will be no Webull bars this boot",
+                      self.mode)
+            return
+        missing = [n for n in ("stock_bars_fetch", "bar_breaker_reason")
+                   if not callable(getattr(reader, n, None))]
+        if missing:
+            self.no_book_reason = f"the Webull reader lacks {', '.join(missing)}"
+            log.error("webull bars: mode=%s but the reader lacks %s; there "
+                      "will be no Webull bars this boot", self.mode,
+                      ", ".join(missing))
+            return
+        self._reader = reader
+        self.no_book_reason = "no bars have been fetched or seeded yet"
+        if self.read_only:
+            self.no_book_reason = "a read-only process never asks the bars endpoint"
+            return
+        self.book = WebullBarBook(reader, symbol=self.symbol, recorder=self.recorder)
+
+    def describe_boot(self) -> str:
+        """The one boot line: the mode, and what it will and will not ask."""
+        if self.mode == "off":
+            return "webull bars: mode=off (stockanalysis decides, as before)"
+        endpoint = getattr(self._reader, "_endpoint", None) or "-"
+        asks = ("stockanalysis intraday NOT consulted" if self.mode == "on"
+                else "stockanalysis still decides")
+        return (f"webull bars: mode={self.mode} reader={endpoint} "
+                f"book={'yes' if self.book is not None else 'no'} "
+                f"seed=from disk at the first cycle's clock; {asks}")
+
+    # --------------------------------------------------------------- cycle
+    def begin_cycle(self, at: dt.datetime) -> None:
+        """Store the cycle clock. FIRST thing ``run_once`` does; never raises.
+
+        A naive value is logged and ignored, never stored: guessing a zone is
+        how sessions end up an hour wrong.
+        """
+        if self.mode == "off":
+            return
+        if not _aware(at):
+            log.warning("webull bars: the cycle clock %r is naive (no "
+                        "timezone); ignored, not guessed", at)
+            return
+        self.at = at
+
+    def refresh(self, at: dt.datetime) -> None:
+        """At most one request, then health and the one log line. Never raises.
+
+        Never sleeps and never makes a second request: the book is idempotent
+        per ``at`` and honours the breaker by not asking.
+        """
+        if self.mode == "off" or self.read_only:
+            return
+        started = time.monotonic()
+        try:
+            if not _aware(at):
+                log.warning("webull bars: the cycle clock %r is naive (no "
+                            "timezone); no request made", at)
+                return
+            outcome = self.book.refresh(at) if self.book is not None else None
+            if not _in_session(at):
+                return
+            ls1 = self.book.series("1m", at) if self.book is not None else None
+            self._health(at, ls1)
+            self._log_cycle(at, outcome, ls1, started)
+        except Exception:
+            log.exception("webull bars: the stage failed; the cycle continues "
+                          "without Webull bars")
+
+    def _health(self, at: dt.datetime, ls1) -> None:
+        """The ``webull_bars`` row (``on`` only): content freshness, not requests.
+
+        A usable series records a success stamped with when its newest final bar
+        ENDED, so the status machinery ages the content (DEGRADED beyond 240 s,
+        DEAD beyond 600 s of market time). A failure is recorded only after
+        three consecutive in-session cycles with no usable series.
+        """
+        row = self._row
+        if row is None:
+            return
+        if ls1 is not None and ls1.usable and ls1.newest_final_ts is not None:
+            self._unusable_run = 0
+            row.record_success(
+                at, content_ts=ls1.newest_final_ts + dt.timedelta(minutes=1),
+                usable=True)
+            return
+        self._unusable_run += 1
+        if self._unusable_run >= WEBULL_BARS_FAILURE_CYCLES:
+            row.record_failure(at, self.reason("1m", at))
+
+    def _log_cycle(self, at, outcome, ls1, started: float) -> None:
+        ms = (time.monotonic() - started) * 1000.0
+        if outcome is None or ls1 is None:
+            log.warning("webull_bars: mode=%s asked=0 problem=%s", self.mode,
+                        self.no_book_reason)
+            return
+        ls5 = self.book.series("5m", at)
+        newest = ls1.newest_final_ts
+        age = None if newest is None else (at - newest).total_seconds()
+        n5 = ls5.newest_final_ts
+        newest_s = "-" if newest is None else f"{newest.astimezone(ET):%H:%M}"
+        newest5_s = "-" if n5 is None else f"{n5.astimezone(ET):%H:%M}"
+        line = (
+            f"webull_bars: mode={self.mode} asked={int(outcome.asked)} "
+            f"count={outcome.count if outcome.count is not None else '-'} "
+            f"answered={int(outcome.answered)} problem={outcome.problem or '-'} "
+            f"new={outcome.new_versions} final={outcome.newly_final} "
+            f"delay={ls1.delay_minutes} endpoint={ls1.endpoint or '-'} "
+            f"newest_1m={newest_s} age_1m_s={_fmt_age(age)} "
+            f"n_5m={len(ls5.bars)} newest_5m={newest5_s} "
+            f"withheld_5m={ls5.withheld} ms={ms:.0f}")
+        if outcome.asked and not outcome.answered:
+            log.warning("%s", line)
+        else:
+            log.info("%s", line)
+
+    # --------------------------------------------------------------- reads
+    def trading_series(self, interval: str, now: dt.datetime | None = None
+                       ) -> BarSeries | None:
+        """The only read a trading consumer uses: a usable series, or ``None``.
+
+        Always at an explicit clock: ``now``, else the cycle clock. Never the
+        time of the last refresh, or a failed refresh would leave a dead feed
+        reading as fresh.
+        """
+        if self.book is None:
+            return None
+        clock = now if now is not None else self.at
+        if not _aware(clock):
+            return None
+        try:
+            return self.book.trading_series(interval, clock)
+        except Exception:
+            log.exception("webull bars: reading the %s series failed", interval)
+            return None
+
+    def drive_input(self, fallback, at: dt.datetime):
+        """``(series, source, final_only)`` for ``read_drive``.
+
+        ``off`` hands back the stockanalysis series untouched and unlabelled;
+        ``shadow`` labels it; ``on`` reads the book's 1-minute final series.
+        """
+        if self.mode == "on":
+            return self.trading_series("1m", at), "webull", True
+        return fallback, self.vendor_label, False
+
+    def reason(self, interval: str, now: dt.datetime) -> str:
+        """Words for 'no series': the breaker text, 'delayed N min', or the problem."""
+        if self.book is None:
+            return self.no_book_reason
+        try:
+            why = self.book.series(interval, now).reason or ""
+            breaker = None
+            try:
+                breaker = self._reader.bar_breaker_reason()
+            except Exception:
+                breaker = None
+            if breaker and breaker not in why:
+                why = f"{why}; {breaker}" if why else breaker
+            return why or "no usable Webull bars"
+        except Exception as exc:
+            return f"the Webull bars could not be read ({type(exc).__name__})"
+
+    # ------------------------------------------------------------ recording
+    def record_vendor(self, series: BarSeries | None, at: dt.datetime) -> None:
+        """Shadow only: the stockanalysis 5-minute bars, in their own file."""
+        if self.mode != "shadow" or self.recorder is None or series is None \
+                or not _aware(at):
+            return
+        try:
+            self.recorder.record_closed_bars(
+                symbol=self.symbol, interval="5m", source="stockanalysis",
+                bars=series.bars, at=at, endpoint="stockanalysis.com",
+                delay_minutes=None)
+        except Exception:
+            log.exception("webull bars: the vendor comparison rows were not "
+                          "recorded")
+
+    def observe_drive(self, live, at: dt.datetime, *, config: dict,
+                      venue_is_remote: bool | None,
+                      chain_print: float | None) -> None:
+        """Log-only, in ``shadow`` and ``on``, inside the drive window.
+
+        ``webull_bars_agree:`` compares the newest final bar with the chain's
+        live stock print (a cheap independent check of a feed nobody has seen
+        live; an absent print is ``unknown``, never 0). In ``shadow`` one more
+        line says how the drive would have read on Webull's bars; that reading
+        is made with ``drive_log=None`` so no cooldown logic runs and nothing is
+        written, and it never touches the live reading, the drive log, the
+        intents or the ladder.
+        """
+        if self.mode == "off" or self.book is None or not live.in_window:
+            return
+        try:
+            series = self.trading_series("1m", at)
+            if series is not None and series.bars:
+                newest = series.bars[-1]
+                age = (at - newest.ts).total_seconds()
+                if chain_print is not None and chain_print > 0:
+                    delta = (newest.close - chain_print) / chain_print * 1e4
+                    printed, delta_s = f"{chain_print:.2f}", f"{delta:.1f}"
+                else:
+                    printed, delta_s = "unknown", "unknown"
+                log.info("webull_bars_agree: bar_close=%.2f bar_ts=%s "
+                         "chain_print=%s delta_bp=%s bar_age_s=%.0f",
+                         newest.close, f"{newest.ts.astimezone(ET):%H:%M}",
+                         printed, delta_s, age)
+            if self.mode == "shadow":
+                cf = read_drive(now=at, series=series, config=config,
+                                drive_log=None, venue_is_remote=venue_is_remote,
+                                final_only=True, source="webull")
+                log.info("webull_drive_shadow: fires=%d move=%s bar_age_s=%s | "
+                         "live: fires=%d move=%s bar_age_s=%s",
+                         int(cf.fires), _fmt_move(cf.move), _fmt_age(cf.bar_age_s),
+                         int(live.fires), _fmt_move(live.move),
+                         _fmt_age(live.bar_age_s))
+        except Exception:
+            log.exception("webull bars: the agreement/counterfactual line failed")
+
+
 DAILY_CLOSES_MAX_AGE_S = 5 * 24 * 3600.0
 """How old the cached daily-close series may be before it is served as ``[]``.
 
@@ -3102,7 +3464,7 @@ def _median_move(hold_hours: float) -> float:
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
-    view=None,
+    view=None, bar_stage: _BarStage | None = None,
 ) -> list[OrderIntent]:
     """The Opening Drive's proposal for this cycle: one intent at most, or none.
 
@@ -3147,11 +3509,36 @@ def _opening_drive_intents(
     # moment a second adaptor lands. `None` is the unknown case and `read_drive`
     # refuses on it while orders are being submitted: unknown is not zero.
     venue = state.venue_status
-    reading = read_drive(now=result.at, series=state.intraday,
+    # Where the price comes from (WB-D). `off`: the stockanalysis series exactly
+    # as before, unlabelled. `shadow`: the same series, labelled. `on`: the
+    # Webull book's final 1-minute series at THIS cycle's clock, and nothing
+    # else -- a feed that is down produces no bar and therefore no signal.
+    series, source, final_only = state.intraday, None, False
+    if bar_stage is not None:
+        series, source, final_only = bar_stage.drive_input(state.intraday,
+                                                           result.at)
+    venue_is_remote = None if venue is None else bool(venue.remote)
+    reading = read_drive(now=result.at, series=series,
                          config=config, drive_log=drive_log,
-                         venue_is_remote=(None if venue is None
-                                          else bool(venue.remote)))
+                         venue_is_remote=venue_is_remote,
+                         final_only=final_only, source=source)
+    if (bar_stage is not None and bar_stage.mode == "on" and series is None
+            and reading.in_window):
+        # `read_drive` with no series says "no bar stamped at the official
+        # open", which misdescribes a dead, rate-limited or delayed feed.
+        reading = replace(reading, why=(
+            f"no Webull 1-minute bars ({bar_stage.reason('1m', result.at)})"))
     state.opening_drive = reading
+    if bar_stage is not None:
+        # Log-only (agreement with the chain's live print; in shadow, what the
+        # drive would have read on Webull's bars). Never acts, never raises.
+        try:
+            chain_print = snapshot.correction_spot
+        except Exception:
+            chain_print = None
+        bar_stage.observe_drive(reading, result.at, config=config,
+                                venue_is_remote=venue_is_remote,
+                                chain_print=chain_print)
     if not reading.fires:
         # Recorded only inside the window. Outside it the answer is "not yet"
         # on every one of the day's several hundred cycles, and a log line that
@@ -4034,7 +4421,8 @@ def decision_levels(config: dict) -> tuple[float, float]:
 
 def _make_proposer(config: dict, state: DashboardState,
                    drive_log: OpeningDriveLog | None = None, *,
-                   desk_fires: dict | None = None):
+                   desk_fires: dict | None = None,
+                   bar_stage: _BarStage | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -4194,7 +4582,7 @@ def _make_proposer(config: dict, state: DashboardState,
             drive_intents = _opening_drive_intents(
                 snapshot, result, config=config, state=state,
                 drive_log=drive_log, surface=view.surface, asof=asof,
-                view=view)
+                view=view, bar_stage=bar_stage)
         # Everything `build_view` could not measure, recorded on EVERY cycle.
         #
         # This line used to sit four lines below, inside the `best_reading is
@@ -4954,6 +5342,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     )
 
     latest: dict[str, ChainSnapshot | None] = {"chain": None}
+    # The Webull bar book's loop-side owner (WB-D), built EARLY so that the
+    # chart, the proposer and, later, the exits all close over the one object.
+    # The mode is read once, here, from the merged environment (a host setting:
+    # no config.py key and no settings-table row, because a shared table must
+    # not be able to arm a data source on a machine that did not agree). `off`
+    # builds nothing and registers nothing. The reader is attached below, once
+    # `measured_quotes` exists.
+    bar_stage = _BarStage(bars_mode(_merged_env), symbol=config["symbol"],
+                          data_dir=config["data_dir"], registry=registry,
+                          read_only=read_only)
     intraday_client = StockAnalysisIntradayClient()
     quote_client = StockAnalysisQuoteClient()
 
@@ -5038,8 +5436,15 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # as the entire $15-46 round-trip friction. Three minutes of cache on
         # top of that was the cheapest thing in the whole chain to remove: it
         # costs one request a minute to a source whose robots.txt permits it.
+        #
+        # WB-D: in `on` mode this whole block is skipped -- stockanalysis and
+        # Yahoo are NOT asked for intraday bars and there is no fallback -- and
+        # the chart reads Webull's book below. In `off` and `shadow` the block
+        # runs exactly as it always has. WB-F deletes the guarded block.
+        use_webull = bar_stage.mode == "on"
         last = bar_cache["at"]
-        if last is None or (now_ - last).total_seconds() > BAR_REFRESH_S:
+        if not use_webull and (
+                last is None or (now_ - last).total_seconds() > BAR_REFRESH_S):
             series = intraday_client.fetch(config["symbol"], interval="5m",
                                            now=now_)
             if series is None and bars_allowed:
@@ -5076,6 +5481,24 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             dashboard.daily_closes = _stale_daily_closes(
                 bar_cache["daily"], bar_cache["daily_at"], now_)
 
+        if use_webull:
+            # The cycle's own clock, never the wall clock and never the time of
+            # the last refresh: the chart and the drive must judge the book at
+            # the same instant, and a failed refresh must not make a dead feed
+            # look fresh. A bare call outside a cycle (a test) uses the wall
+            # clock.
+            at_ = bar_stage.at or now_
+            series5 = bar_stage.trading_series("5m", at_)
+            if dashboard is not None:
+                dashboard.intraday = series5      # what the forecast reads
+            if series5 is None:
+                log.warning("webull bars: no usable 5-minute series (%s); the "
+                            "chart reads as absent; stockanalysis is not "
+                            "consulted in on mode",
+                            bar_stage.reason("5m", at_))
+                return None
+            return read_regime(series5, now=at_, source="webull")
+
         # A cached series is kept when a fetch fails, which is right -- one bad
         # response must not erase the chart. Measured live: this vendor returned
         # 400 for a single cycle at 04:19 and 200 again minutes later, with no
@@ -5109,7 +5532,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             return None
         if dashboard is not None:
             dashboard.intraday = series
-        return read_regime(series)
+        # Shadow only: the same closed bars, in their own file for the
+        # comparison; `vendor_label` is None in `off`, so that read is the
+        # same call it always was.
+        bar_stage.record_vendor(series, bar_stage.at or now_)
+        return read_regime(series, source=bar_stage.vendor_label)
 
     def get_marks() -> dict[str, float]:
         """Current mid for every held contract, from the chosen source first.
@@ -5476,6 +5903,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     if measured_quotes is not None:
         log.info("measured quotes armed: the contracts under consideration "
                  "will carry a venue stamp and filled greeks")
+    # The same shared reader serves the bars (one credentialed client, one
+    # per-host breaker). A no-op in `off`; in `shadow`/`on` a missing or
+    # incomplete reader is one ERROR and no book, never a guess.
+    bar_stage.attach(measured_quotes)
+    log.info("%s", bar_stage.describe_boot())
 
     # Design §0/§3.1: Webull is the ONLY option-chain source now, whatever
     # `TBOT_WEBULL_CHAIN` says. The switch still controls whether a REAL
@@ -5984,7 +6416,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         fetch_news=news_poller,
         fetch_chain=get_chain,
         propose=_make_proposer(config, dashboard, drive_log,
-                               desk_fires=desk_fires),
+                               desk_fires=desk_fires, bar_stage=bar_stage),
         on_order=_on_order,
         known_order_key=_known_order_key,
         marks=get_marks,
@@ -6058,6 +6490,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         discovered_entries=discovered_entries,
         notifier=notifier,
         webull_chain_armed=webull_chain_armed,
+        bar_stage=bar_stage,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         option_book=option_book,
         quote_reader=lambda: quote_client.fetch(config["symbol"]),

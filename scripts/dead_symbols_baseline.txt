@@ -83,9 +83,7 @@ tbot.data.webull_chain:ChainReader
 tbot.data.webull_chain:StockPrint
 tbot.data.webull_chain:VendorQuote
 tbot.data.webull_quotes:WebullQuotes
-tbot.data.webull_quotes:WebullQuotes.bar_breaker_reason  # pending WB-D: WEBULL-BARS design section 2.4 reader contract (WB-A); the bar book (WB-B) reads it through its own Protocol and WB-D's wiring in app.py is the first real caller -- WB-D removes this line
 tbot.data.webull_quotes:WebullQuotes.stock_bars  # REST3-25 round 3: EX-E's own G-E (DESIGN-exits-v2.md section 3), reads TSLA's closed 1-minute bars for the trend exit; only tests/test_webull_quotes_stock_bars.py calls it today, which is not an operator entry point -- not yet called from tbot.app or a scripts/ tool
-tbot.data.webull_quotes:WebullQuotes.stock_bars_fetch  # pending WB-D: WEBULL-BARS design section 2.4 reader contract (WB-A); the bar book (WB-B) calls it through its own Protocol and WB-D's wiring in app.py is the first real caller -- WB-D removes this line
 tbot.data.webull_quotes:overlay_from_snapshot
 tbot.data.webull_quotes:quote_from_snapshot
 tbot.learning.backfill:DailyBar
@@ -245,23 +243,18 @@ tbot.storage.signal_reading_hold:worse_level  # pending G-L4: J5.4 build group L
 tbot.storage.trades:next_protective_generation
 tbot.storage.trades:record_protective_event
 
-# WB-B (docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5-6): the Webull bar book, its aggregator and its
-# recorder are built and tested but nothing calls them until build group WB-D wires them from app.py. WB-D
-# owns deleting every line below; the pending check fails the build the moment they are reachable.
-tbot.data.bar_aggregate:Aggregation  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
-tbot.data.bar_aggregate:aggregate_bars  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
-tbot.data.webull_bars:BarFetchLike  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
-tbot.data.webull_bars:BarReader  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
-tbot.data.webull_bars:LabelledSeries  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
-tbot.data.webull_bars:RefreshOutcome  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
-tbot.data.webull_bars:WebullBarBook  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
-tbot.storage.bar_book:BarBook.load_seed  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
-tbot.storage.bar_book:BarBook.record_aggregates  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
-tbot.storage.bar_book:BarBook.record_closed_bars  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
-tbot.storage.bar_book:BarBook.record_final  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
-tbot.storage.bar_book:BarBook.record_serve  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
-tbot.storage.bar_book:BarBook.record_versions  # WB-D wires this through WebullBarBook (the WebullBarBook line above carries the enforced marker; the wiring check's own graph already counts this method as reached, so it cannot carry one itself) -- delete with the WebullBarBook line when WB-D lands
-tbot.storage.bar_book:content_hash  # pending G-WBD: called from app.py once build group WB-D (wiring) lands -- see docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5 and 6
+# WB-D (docs/audit/DESIGN-webull-bars-2026-09-27.md sections 5-6) wired the Webull bar book, its aggregator and
+# its recorder from app.py (`_BarStage`), and deleted every line that became reachable. What remains is dead by
+# construction of the call graph, not by neglect: two Protocols that exist only as annotations (the book reads
+# the reader's result by attribute name, on purpose, so the two sides can be built by different hands), and four
+# recorder writers that `WebullBarBook` calls by NAME through `_record(name, **kwargs)`, a dynamic dispatch the
+# graph cannot resolve. `tests/test_webull_bars_wiring.py` proves they run (W15 reads back what they wrote).
+tbot.data.webull_bars:BarFetchLike  # a Protocol used only as documentation of the fetch result's shape
+tbot.data.webull_bars:BarReader  # a Protocol used only as documentation of the reader contract
+tbot.storage.bar_book:BarBook.record_aggregates  # called by name through WebullBarBook._record; W15 proves it runs
+tbot.storage.bar_book:BarBook.record_final  # called by name through WebullBarBook._record; W15 proves it runs
+tbot.storage.bar_book:BarBook.record_serve  # called by name through WebullBarBook._record; W15 proves it runs
+tbot.storage.bar_book:BarBook.record_versions  # called by name through WebullBarBook._record; W15 proves it runs
 # PM-A (docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 15.1): the
 # watch-only pre-market call is built, tested and NOT WIRED into the bot. Its
 # recorder is constructed and run from Application.run_once by build group PM-C;

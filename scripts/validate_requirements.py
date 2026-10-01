@@ -1907,6 +1907,8 @@ def build_checks(reach: Reachability, config: dict[str, Setting]) -> list[Check]
 
     # -- chart -------------------------------------------------------------
     wired("Candles: 5-minute bars", f"{PACKAGE}.data.bars:YahooBarClient")
+    wired("Candles: Webull 1-minute bars",
+          f"{PACKAGE}.data.webull_bars:WebullBarBook")
     wired("MACD implemented", f"{PACKAGE}.compute.indicators:macd")
     wired("RSI implemented", f"{PACKAGE}.compute.indicators:rsi")
     wired("MACD/RSI reach the DECISION", f"{PACKAGE}.compute.regime:read_regime",
