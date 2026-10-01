@@ -593,6 +593,7 @@
        fees, fees) and the quantity now live here. -->
   <section class="s8">
     <h2>Every trade <span class="tag" id="t-trades">click a row for why</span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="pmsummary"></div>
     <div class="scroll" style="max-height:340px;overflow:auto">
       <table class="stick"><thead><tr><th>Contract</th><th>Closed</th><th>Qty</th>
         <th>Paid per share</th><th>Sold per share</th><th>Held</th>
@@ -1987,8 +1988,56 @@ function whyList(pairs){
     .map(p=>`<dt>${p[0]}</dt><dd>${p[1]}</dd>`).join("")+"</dl>";
 }
 
+// ---- The trade post-mortem (PM-2). Display only: every figure and every
+// sentence below is served by /api/trades; this draws it and decides nothing.
+// An absent figure is the word "unknown", never $0.00 -- `signed` turns null
+// into zero, so it is not used on a leg that may be unknown.
+function pmUsd(v){
+  return (v==null||Number.isNaN(Number(v)))?"unknown":signed(v);
+}
+function pmChip(pm){
+  if(pm===undefined) return "";      // an API that predates the post-mortem
+  if(pm===null)                      // a read that failed: not "none computed"
+    return ' <span class="mcchip mc-bad" title="the post-mortems could not be read">unreadable</span>';
+  return ` <span class="mcchip ${pm.late?"mc-bad":"mc-muted"}" title="${esc(pm.chip_title||"")}">${esc(pm.chip||pm.status||"")}</span>`;
+}
+function pmLegs(pm){
+  const state=`<div class="${pm.late?"neg":"muted"}">${esc(pm.state||pm.status||"")}</div>`
+    +(Array.isArray(pm.why)?pm.why.map(w=>`<div class="muted">${esc(w)}</div>`).join(""):"");
+  if(!Array.isArray(pm.legs)) return state;
+  const legs=pm.legs.map(l=>{
+    const cls=(l.usd==null)?"muted":l.usd>0?"pos":l.usd<0?"neg":"muted";
+    const det=l.detail?` <span class="${l.large?"neg":"muted"}">${esc(l.detail)}</span>`:"";
+    return `<div data-leg="${esc(l.key)}"><span style="display:inline-block;min-width:21em">${esc(l.label)}</span>`
+      +`<span class="${cls}">${pmUsd(l.usd)}</span>${det}</div>`;
+  }).join("");
+  const net=`<div><span style="display:inline-block;min-width:21em">net</span>`
+    +`<b>${pmUsd(pm.net)}</b> <span class="muted">at the quote: ${pmUsd(pm.net_at_the_quote)}</span></div>`;
+  const read=pm.reading?`<div>${esc(pm.reading)}</div>`:"";
+  const grouped=Array.isArray(pm.bundles)
+    ? `<div class="muted">`+pm.bundles.map(b=>
+        `${b.key===pm.driver?"<b>":""}${esc(b.label)} ${pmUsd(b.usd)}${b.key===pm.driver?"</b>":""}`
+      ).join(" · ")+`</div>` : "";
+  return state+legs+net+read+grouped;
+}
+function pmEntry(pm){
+  if(!pm||!Array.isArray(pm.entry)) return null;
+  return pm.entry.map(l=>`<div><span class="muted">${esc(l.label)}</span> ${esc(l.text)}</div>`).join("");
+}
+function pmProof(pm){
+  const p=pm&&pm.proof; if(!p) return null;
+  const gap=v=>(v==null?"unknown":`${Number(v).toFixed(1)} s`);
+  const at=v=>(v==null?"unknown":etTime(v));
+  return `${esc(p.source||"unknown source")} (method ${esc(pm.method||"unknown")}) · entry quote ${gap(p.entry_gap_s)} before the fill `
+    +`(snapshot ${at(p.entry_snapshot_at)}) · exit quote ${gap(p.exit_gap_s)} before the fill `
+    +`(snapshot ${at(p.exit_snapshot_at)})`;
+}
+
 function renderTrades(d, pl){
   const tb=$("trades"); if(!tb) return;
+  // Cleared first, so an answer that never arrives cannot leave the last
+  // cycle's sentence standing as if it were current.
+  const pms=$("pmsummary"); if(pms) pms.textContent="";
   // Three answers, not one. A read that failed, and a ledger that is not
   // attached, were both drawn "no closed trades yet" -- a statement about the
   // account made from a read that never happened (BLIND-RUN-BCD-W5,
@@ -2037,6 +2086,9 @@ function renderTrades(d, pl){
     "Both halves come from the record the engine wrote at the time: the belief "
     +"the entry was made on, and the exit rule that fired with its own numbers. "
     +"Neither is reconstructed here. Prices are per share.";
+  // A failed read says so; an API that predates the post-mortem says nothing.
+  if(pms) pms.textContent=d.postmortem_summary
+    ? (d.postmortem_summary.line||"") : (d.postmortem_note||"");
   tb.innerHTML=rows.map((t,i)=>{
     // A cross-venue artifact is held apart from the record, and the row says
     // so where a human looks first -- `as_row` serves `artifact` and
@@ -2071,13 +2123,21 @@ function renderTrades(d, pl){
       ["exit detail", sold.detail],
       ["opened", etStamp(t.opened_at)], ["closed", etStamp(t.closed_at)],
       ["gross / fees", `${signed(t.gross)} / -$${Number(t.fees).toFixed(3)}`],
+      // `null` is a read that failed; absent is an API that predates this.
+      ["what moved the money", t.postmortem
+        ? pmLegs(t.postmortem)
+        : (t.postmortem===null
+            ? `<span class="neg">${esc(d.postmortem_note||"the post-mortem could not be read")}</span>`
+            : null)],
+      ["entered under", pmEntry(t.postmortem)],
+      ["explained from", pmProof(t.postmortem)],
     ]);
     // A round trip is two executions. `t.venue` is the one venue when both
     // halves agree and "entry->exit" when they do not, because naming one of
     // the two would be false about the other half of the trade.
     const cname = esc(occLabel(t.occ_symbol));
     return `<tr class="trade${art?" muted":""}" data-i="${i}">`
-      +`<td><span class="caret">+</span>${cname}${mcChip(mcStrategyOf(b))}${art?' <span class="muted">held apart</span>':""}</td>`
+      +`<td><span class="caret">+</span>${cname}${mcChip(mcStrategyOf(b))}${pmChip(t.postmortem)}${art?' <span class="muted">held apart</span>':""}</td>`
       +`<td class="muted">${esc(etStamp(t.closed_at))}</td>`
       +`<td>${Number(t.quantity)||1}</td>`
       +`<td>${money(t.entry_price)}</td>`

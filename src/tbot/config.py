@@ -985,6 +985,19 @@ DEFAULTS: dict[str, Any] = {
     # to a short ranked list before this point, and this mirrors that -- wide
     # enough to see what the risk rules refused beside what they allowed.
     "shadow_loop_top_n": 5,
+    # --- the trade post-mortem (tbot.storage.postmortem, PM-2) ---
+    # Why each closed round trip won or lost, split into the move, volatility,
+    # time decay, spread and fees, from the option book already on disk. On by
+    # default because it is display only, bounded (at most two trips a cycle,
+    # behind a gate that costs one indexed read on a quiet minute),
+    # idempotent on a natural key and rebuildable from the persistent book, so
+    # shipping it off would lose nothing but would delay the evidence.
+    #
+    # A NEW key on purpose. A settings-table row outranks a changed default
+    # (the R17D-A lesson), and a key nobody has seen has no stale row. The
+    # rollback is this set to false plus a restart: rows stay, nothing is
+    # written. Nothing that trades reads the table it writes.
+    "trade_postmortem_enabled": True,
     # --- persisting the news that was being thrown away (tbot.storage.news_store) ---
     # On by default because it is free and because the evidence is perishable.
     # The loop already fetches, parses and clusters ~486 items and ~299
