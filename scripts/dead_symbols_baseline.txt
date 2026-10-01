@@ -51,7 +51,6 @@ tbot.broker.webull:WebullBroker.unsettled_legs
 tbot.broker.webull:clear_absent_unsettled_armed
 tbot.broker.webull:webull_live_credentials  # pending RM-D: DESIGN-real-money-switch.md row I27, the live registry row calls it; nothing is armed (operator decision 2026-09-28)
 tbot.broker.webull:webull_true_leg_quantity_enabled  # pending G-F: exits v2 prerequisite EXV-1, wiring deferred to G-F (EXV-4 N5) -- see docs/audit/fix-REST3-25-round2-required.md
-tbot.broker.webull:webull_session_scoped_protective_coid_enabled  # pending G-F (exits v2, owns config.py): webull-2#8 fix, same posture as webull_true_leg_quantity_enabled above -- off until config.py wires this key into DEFAULTS and app.build passes it through
 tbot.compute.conviction:news_path
 tbot.compute.flow:FlowTable.unusual_rows
 tbot.compute.flow:interval_flow

@@ -343,13 +343,20 @@ def test_an_unrelated_malformed_config_variable_refused_the_venue_with_a_named_r
     assert "webull" in messages.lower()
 
 
-def test_a_refused_venue_promises_that_the_simulator_trades(
+def test_a_refused_venue_promised_the_simulator_would_trade(
         monkeypatch, caplog):
-    """#27: every refusal logged "The simulator trades". Once wired, that is
-    false: `_desk_broker` decides, and it HALTS rather than substitute a
-    simulator for a book held at a venue -- the fallback that "closed" six
-    Webull calls with simulator fills on 2026-09-22. A log that promises the
-    fallback `_desk_broker` exists to refuse sends the operator the wrong way."""
+    """T-V7 (CV6, prose half). Replaces the assertion of
+    ``test_a_refused_venue_promises_that_the_simulator_trades``, whose wording
+    became false under P8.
+
+    #27: every refusal logged "The simulator trades". Once wired, that is
+    false, and after G-V1 so is the narrower sentence that replaced it ("halts
+    rather than substitute a simulator for a book held at a venue"), which
+    implied a simulator might trade any other book. `_desk_broker` never puts a
+    simulator on a production desk: it halts, and every refusal says so.
+
+    The registry half of CV6 (``TBOT_VENUE=simulator`` gives ``None``) is the
+    existing ``test_no_spelling_of_nothing_reaches_a_venue``."""
     monkeypatch.setitem(VENUES, "t", Venue(name="t", build=lambda e: _Fake(),
                                            arm_key="ARM_T"))
     monkeypatch.setitem(VENUES, "funded",
@@ -364,7 +371,11 @@ def test_a_refused_venue_promises_that_the_simulator_trades(
     assert len(msgs) == 4, msgs
     for m in msgs:
         assert "simulator trades" not in m, m
+        assert "rather than substitute" not in m, m
         assert "_desk_broker" in m, m
+        assert "halts" in m, m
+        assert ("trades execute only at Webull paper, and no other venue or "
+                "simulator is used") in m, m
 
 
 def test_an_arming_switch_read_after_load_dotenv_arms_the_venue(monkeypatch):

@@ -45,7 +45,9 @@ from tbot.broker.webull import (
     protective_orders_armed,
     webull_armed,
     webull_credentials,
+    webull_session_scoped_protective_coid_enabled,
 )
+from tbot.broker.webull import VENUE as WEBULL_VENUE
 from tbot.compute.confidence import TradeableBand
 from tbot.compute.conviction import (
     CHART_CAP_WHEN_LIVE,
@@ -260,7 +262,8 @@ already in ``os.environ``; a later read would see what an earlier build wrote.
 
 
 def _live_broker(env: Mapping[str, str], *, armed: bool,
-                 protective: bool = False) -> Broker | None:
+                 protective: bool = False,
+                 session_scoped_protective_coid: bool = False) -> Broker | None:
     """The Webull adapter, or ``None`` -- and a line saying which, and why.
 
     ``None`` is the answer unless the host asked for the venue *and* every
@@ -274,10 +277,10 @@ def _live_broker(env: Mapping[str, str], *, armed: bool,
         if webull_armed(env):
             log.warning(
                 "TBOT_ALLOW_WEBULL is set in .env but not in this process's own "
-                "environment, so the Webull adapter stays OFF. What trades "
-                "instead -- if anything does -- is decided by `_desk_broker`, "
-                "which refuses to substitute a simulator for a book held at a "
-                "venue. Arming a real venue is a host decision, not a file's: "
+                "environment, so the Webull adapter stays OFF and the desk "
+                "halts (`_desk_broker`): trades execute only at Webull paper "
+                "and no simulator is substituted. Arming a real venue is a "
+                "host decision, not a file's: "
                 "`launchctl setenv TBOT_ALLOW_WEBULL 1`, an EnvironmentVariables "
                 "entry in the launchd plist, or an export in the shell that "
                 "starts the bot.")
@@ -289,9 +292,9 @@ def _live_broker(env: Mapping[str, str], *, armed: bool,
                        f"trading -- only the _PAPER names arm this venue)"
                        if legacy else "")
         log.error("TBOT_ALLOW_WEBULL is set, but %s, %s and %s are not all "
-                  "present.%s Nothing reaches a venue from this process; what "
-                  "trades instead is decided by `_desk_broker`, which refuses "
-                  "to substitute a simulator for a book held at a venue.",
+                  "present.%s Nothing reaches a venue from this process and the "
+                  "desk halts (`_desk_broker`): trades execute only at Webull "
+                  "paper and no simulator is substituted.",
                   PAPER_APP_KEY_ENV, PAPER_APP_SECRET_ENV, PAPER_ACCOUNT_ID_ENV,
                   legacy_note)
         return None
@@ -307,12 +310,21 @@ def _live_broker(env: Mapping[str, str], *, armed: bool,
         # sell, and not one `webull:` line in the log because the disarmed
         # return is silent by design. `protective_orders_enabled=` appeared in
         # zero callers anywhere in `src`.
-        broker = WebullBroker(**creds, protective_orders_enabled=protective)
+        #
+        # **The same holds for webull-2#8's fix** (CP1-3). The standing sell's
+        # `client_order_id` folds the session in only when the adapter is
+        # constructed with `session_scoped_protective_coid=True`; the switch
+        # existed, merged, with no config key and no caller, so it read False
+        # here for as long as it existed. `build` passes the config value.
+        broker = WebullBroker(
+            **creds, protective_orders_enabled=protective,
+            session_scoped_protective_coid=session_scoped_protective_coid)
     except Exception as exc:
         log.error("the Webull adapter could not be constructed (%s: %s); "
-                  "nothing reaches a venue from this process, and "
-                  "`_desk_broker` decides what happens to a book that is "
-                  "already held at one", type(exc).__name__, exc)
+                  "nothing reaches a venue from this process and the desk "
+                  "halts (`_desk_broker`): trades execute only at Webull "
+                  "paper and no simulator is substituted",
+                  type(exc).__name__, exc)
         return None
     log.warning("LIVE VENUE ARMED: orders go to Webull at %s, account "
                 "<redacted>. The simulator is not in the path.", creds["endpoint"])
@@ -355,47 +367,54 @@ def _live_broker(env: Mapping[str, str], *, armed: bool,
 # `apply_fill`'s interlock splits with, for the same reason.
 
 ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV = "TBOT_ALLOW_SIMULATOR_ON_VENUE_BOOK"
-"""The one switch that disarms the guard below. Absent means ARMED.
+"""The name of a switch that no longer does anything.
 
-A new capability never arrives armed. This is not a capability: it is a guard
-that prevents a fake fill against a real position, so it ships **on** and the
-switch **disarms** it. Rollback is therefore a configuration change and never a
-code change -- ``launchctl setenv TBOT_ALLOW_SIMULATOR_ON_VENUE_BOOK 1``, an
-``EnvironmentVariables`` entry in the plist, or an ``export`` in the shell that
-starts the bot.
+It used to disarm the boot guard below so that a simulator could trade a desk
+whose money is at a venue. The operator's rule is that trades execute only at
+Webull paper (DESIGN-webull-only-trades-2026-09-28.md, P6 and CV3/CV4), so
+setting it now changes nothing: the desk is Webull or a halt. The name is kept
+only so the process can say, once, at boot, that it saw the variable and
+ignored it -- a switch that silently stopped working is the same defect as one
+that silently started. It is never named in a halt reason, because a reason an
+operator reads must not advertise a way to put a simulator on the desk.
 
-Read from the **host** environment at import, before ``build`` calls
-``load_dotenv()``, for exactly the reason ``_WEBULL_ARMED_AT_START`` is: a file
-that travels with the checkout must not be able to switch a safety default off.
-The direction matters and it is the safe one -- an absent variable arms the
-guard, so the plist edit that caused this incident (a *dropped* variable) can
-only ever make this desk more careful, never less.
+Bringing a simulator desk back is a reviewed code change, not a host decision.
 """
 
-def simulator_on_venue_book_allowed(env: Mapping[str, str]) -> bool:
-    """Has the host asked for a simulator to trade a book held at a venue?
 
-    ``env`` is passed in rather than read off ``os.environ`` for the same reason
-    ``webull_armed`` takes it: ``build`` hands it the process environment **as
-    it was before** ``load_dotenv()`` ran.
+def simulator_switch_is_set(env: Mapping[str, str]) -> bool:
+    """Is the retired simulator switch present in ``env``, on any spelling of on?
 
-    Truthiness follows ``webull_armed`` exactly, so there is one spelling of
-    "on" in this system. Absent, empty, ``0``, ``no`` and anything unrecognised
-    all mean the guard stays armed -- a switch whose unreadable value silently
-    disarmed a safety default would be the same defect wearing a different hat.
+    Used only to decide whether to log the "ignored" WARNING. Truthiness follows
+    ``webull_armed`` so there is one spelling of "on" in this system. It is
+    never an input to which broker is chosen.
     """
     return env.get(ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV,
                    "").strip().lower() in ("1", "true", "yes")
 
 
-_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START: bool = (
-    simulator_on_venue_book_allowed(os.environ))
-"""The answer, frozen at import, which is what ``build`` reads.
+_IGNORED_SIMULATOR_SWITCH_SET_AT_START: bool = simulator_switch_is_set(os.environ)
+"""Whether the retired switch was in the host environment at import.
 
-A module-level constant rather than a read inside ``build`` for the same reason
-``_WEBULL_ARMED_AT_START`` is one: ``build`` runs many times in a test session
-and after the first call ``.env`` is already merged into ``os.environ``, so a
-later read would see what an earlier build wrote.
+Read before ``build`` calls ``load_dotenv()`` for the same reason
+``_WEBULL_ARMED_AT_START`` is, so the warning can say where it came from. It
+only ever drives a log line.
+"""
+
+
+_TEST_ONLY_SIMULATED_DESK: bool = False
+"""The test suite's opt-in to a simulated desk on a temporary store.
+
+**False, and nothing in ``src`` ever sets it.** It is a plain literal, not read
+from ``os.environ``, ``.env``, the configuration or a settings row, so no host
+decision can reach it (CV8). ``tests/conftest.py`` turns it on for the suite by
+``monkeypatch.setattr`` with ``raising=True``, because about 147 tests build
+the application on a temporary store and trade on a simulator; without it those
+stores get the same halt a production process does.
+
+It only ever covers the case that used to be "an ordinary ``SimulatedBroker``":
+a book with no lot held away and a ledger with no real-venue fill. A book or a
+ledger that names a real venue halts whatever this says.
 """
 
 
@@ -432,6 +451,11 @@ def _held_away_venues(label: str | None) -> list[str]:
     return [p for p in parts if p not in SIMULATED_VENUES]
 
 
+WEBULL_ONLY = ("trades execute only at Webull paper; no other venue or "
+               "simulator is used.")
+"""The one statement about where orders go, in every halt reason (section 4.2)."""
+
+
 @dataclass(frozen=True)
 class StrandedBook:
     """Open lots this process has no way to reach, read off the book itself.
@@ -464,6 +488,16 @@ class StrandedBook:
     Non-empty only on the other shape this guard refuses: a book that is flat
     right now, in a store whose history says this desk's money has been at a
     venue. See :func:`ledger_venues`.
+    """
+
+    no_venue: bool = False
+    """No venue adapter is running here and nothing else is wrong with the book.
+
+    The commonest shape on a fresh host: Webull is not armed, its credentials
+    are missing, its endpoint was refused or the adapter would not construct,
+    the book is flat and the ledger has no real-venue fill. There used to be a
+    plain simulator for this; there is none. The desk halts, and this says why
+    (P5, CV1, CV2).
     """
 
     # ------------------------------------------------------------------
@@ -525,10 +559,17 @@ class StrandedBook:
         follows. ``CycleResult.venue_halt`` carries the whole string untruncated
         and so does the boot ERROR line.
         """
-        switch = (f" To let a simulator trade this book anyway -- it will stamp "
-                  f"fills 'simulator' against lots that are not here -- set "
-                  f"{ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV}=1 in the host "
-                  f"environment.")
+        # The last sentence of every reason, and the only thing said about
+        # simulators: there is no switch to name (P6). The remedy is in
+        # `_NEVER_RECOVERS`, so it is inside the first 200 characters whatever
+        # follows.
+        switch = f" Halted: {WEBULL_ONLY}"
+        if self.no_venue and not self.lots and not self.unreadable:
+            return (self._NEVER_RECOVERS
+                    + "No Webull adapter is running in this process (the venue "
+                      "is not armed, its credentials are missing, its endpoint "
+                      "was refused, or it could not be constructed), so "
+                      "nothing can be opened or closed." + switch)
         if self.unreadable:
             return (self._NEVER_RECOVERS
                     + "The book could not be read at all, so whether it holds a "
@@ -710,9 +751,12 @@ class StrandedBookBroker(Broker):
     """
 
     def __init__(self, portfolio: object, *, venue: str,
-                 traded_at: tuple[str, ...] = (), unreadable: bool = False):
+                 traded_at: tuple[str, ...] = (), unreadable: bool = False,
+                 no_venue: bool = False):
         self.portfolio = portfolio
         self.venue = venue
+        self.no_venue = no_venue
+        """Halted because no adapter is running, not because of anything held."""
         self.unreadable = unreadable
         """The ledger could not be read at boot, so the flat book says nothing."""
         self.traded_at = traded_at
@@ -736,7 +780,8 @@ class StrandedBookBroker(Broker):
             # venue has never been asked.
             stranded = StrandedBook(venue=self.venue,
                                     traded_at=self.traded_at,
-                                    unreadable=self.unreadable)
+                                    unreadable=self.unreadable,
+                                    no_venue=self.no_venue)
         detail = stranded.describe()
         return VenueHealth(connected=False, detail=detail,
                            checked_at=dt.datetime.now(dt.UTC))
@@ -789,39 +834,41 @@ def _read_ledger_at_boot(conn: object) -> tuple[list, str | None]:
         return [], why
 
 
-def _desk_broker(portfolio: object, *, allowed: bool, corrected_marks,
+def _desk_broker(portfolio: object, *, corrected_marks,
                  traded_at: tuple[str, ...] = (),
                  ledger_unreadable: str | None = None,
-                 notifier: Notifier | None = None) -> Broker:
-    """The simulator, or a halt -- and never a simulator over a venue desk.
+                 notifier: Notifier | None = None,
+                 simulated_desk: bool = False) -> Broker:
+    """A halt -- and a simulator only for a test that explicitly asked for one.
 
     Third and last in ``build``'s ``or`` chain, reached only when no broker was
-    injected and no live venue was armed. It asks two questions the chain never
-    used to ask, and either one is enough to shut the desk:
+    injected and no live venue was armed. **Trades execute only at Webull
+    paper** (DESIGN-webull-only-trades-2026-09-28.md section 4), so this never
+    hands a production process a simulator: it either returns a
+    :class:`StrandedBookBroker`, which halts the desk every cycle and says why,
+    or -- only when ``simulated_desk`` is True, which only the test suite can
+    make so (:data:`_TEST_ONLY_SIMULATED_DESK`) -- an ordinary
+    ``SimulatedBroker`` on a book that names no real venue.
+
+    It asks two questions and either answer is enough to shut the desk with a
+    reason that names it:
 
     * *is this book held somewhere this process cannot reach?* --
       :func:`stranded_book`, off the open lots. This is the 2026-09-22 shape:
       six Webull calls open, no adapter, a simulator that closed them.
     * *has this desk's money ever been at a real venue?* -- :func:`ledger_venues`,
       off the fill history, passed in as ``traded_at`` because only ``build``
-      holds the connection. This is the shape the review found the first draft
-      missing: a **flat** book at boot, which on this configuration is the
-      common state, and a simulator writing phantom buys and sells into the very
-      store the real fills live in. The operator's requirement is "only webull,
-      no phantom or fake buys", and open lots alone do not deliver it.
+      holds the connection.
 
-    Three answers:
+    And a third that used to return a plain simulator: **neither**. A fresh
+    host, a store whose only fills are its own simulator's, a laptop. Under the
+    operator's rule that is not a reason to trade somewhere else, so it halts
+    too, with ``no_venue`` set, and the reason says trades execute only at
+    Webull paper.
 
-    * neither -- an ordinary ``SimulatedBroker``, byte for byte what shipped
-      before this guard existed. A flat laptop, every tmp-path store in the
-      suite and the Strategy Lab all land here and none of them changes.
-    * either, and the host disarmed the guard -- the simulator again, with the
-      decision recorded at ERROR naming the switch that made it **and** written
-      onto the broker so ``Application._venue_status`` publishes it: a dangerous
-      configuration that is only in a log line has scrolled away by the third
-      restart, and requirement zero asks for a read path before a write path.
-    * either, guard armed -- :class:`StrandedBookBroker`, which halts the desk
-      every cycle and says why.
+    **The retired switch.** ``TBOT_ALLOW_SIMULATOR_ON_VENUE_BOOK`` used to make
+    this return a simulator over a stranded book. It is not a parameter any
+    more and nothing here reads it; ``build`` logs a WARNING that it is ignored.
 
     **Once, or every cycle?** Both, and the split is deliberate. *Which broker
     object* is decided once, here, because a broker cannot be swapped under a
@@ -831,15 +878,11 @@ def _desk_broker(portfolio: object, *, allowed: bool, corrected_marks,
     asks -- so a lot that arrives later is named by the halt, and the halt never
     goes stale.
 
-    The one direction a boot-time choice could miss -- a flat desk that is
-    handed a venue lot later in the same process -- is closed by construction
-    rather than by a second check: a ``SimulatedBroker`` stamps
-    ``venue="simulator"`` on every fill it produces and its ``reconcile()``
-    returns only its own orders, so the only fills that can enter a book whose
-    broker is the simulator are the simulator's own. Change that and this
-    reasoning has to change with it, which is why
-    ``test_a_simulator_desk_was_handed_a_venue_lot_mid_process`` asserts it
-    rather than leaving it to be remembered.
+    The one direction a boot-time choice could miss -- a simulated test desk
+    that is handed a venue lot later in the same process -- is closed by
+    construction: a ``SimulatedBroker`` stamps ``venue="simulator"`` on every
+    fill it produces and its ``reconcile()`` returns only its own orders.
+    ``test_a_simulator_desk_was_handed_a_venue_lot_mid_process`` asserts it.
     """
     stranded = stranded_book(portfolio)
     if stranded is None and ledger_unreadable:
@@ -853,38 +896,21 @@ def _desk_broker(portfolio: object, *, allowed: bool, corrected_marks,
         # `is_webull` stays true -- the panel that has to alarm is the one
         # keyed on the venue name.
         stranded = StrandedBook(venue="+".join(traded_at), traded_at=traded_at)
-    if stranded is None:
+    if stranded is None and simulated_desk:
+        # The test suite's temporary stores, and only them (CV8).
         return SimulatedBroker(corrected_marks=corrected_marks)
-    if allowed:
-        message = (
-            f"{ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV} is set, so the simulator "
-            f"trades a desk whose money is at {stranded.venue}. Fills it "
-            f"produces will be stamped 'simulator' against lots that are not "
-            f"here, and the ledger this system judges itself on will carry "
-            f"trades that never happened. {stranded.describe()}")
-        log.error("%s", message)
-        # FM13/CAP-3: a dangerous configuration that is only in a log line
-        # has scrolled away by the third restart. Best-effort and throttled
-        # per message (`Notifier`), so a notifier that cannot be reached
-        # never becomes a second reason the boot log is the only place this
-        # is ever seen.
-        if notifier is not None:
-            notifier.notify(message, level="error")
-        broker = SimulatedBroker(corrected_marks=corrected_marks)
-        # The read path for the switch, and the reason it is an attribute on
-        # the broker rather than a new field anywhere: `_venue_status` already
-        # asks the broker what it is every cycle, and `/api/webull` already
-        # serves that answer as `detail`, which `index.html` prints verbatim
-        # into the venue panel. One writer, one reader, both already running.
-        broker.disarmed_over = stranded            # type: ignore[attr-defined]
-        return broker
+    if stranded is None:
+        # The desk that should be on Webull and is not (P5). Named "webull" so
+        # `/api/webull` and the header keep alarming on the venue's name.
+        stranded = StrandedBook(venue=WEBULL_VENUE, no_venue=True)
     halt_message = f"DESK HALTED AT BOOT: {stranded.describe()}"
     log.error("%s", halt_message)
     if notifier is not None:
         notifier.notify(halt_message, level="error")
     return StrandedBookBroker(portfolio, venue=stranded.venue,
                               traded_at=traded_at,
-                              unreadable=bool(ledger_unreadable))
+                              unreadable=bool(ledger_unreadable),
+                              no_venue=stranded.no_venue)
 
 
 @dataclass
@@ -1375,54 +1401,15 @@ class Application:
                 # or a second venue cannot quietly switch the alarm off.
                 remote=True,
             )
-        # No health method: the only venue in that position today is the
-        # simulator, which is this process. Balance stays None because the
+        # No health method: the only venue in that position is the in-process
+        # simulator, which after G-V1 exists only on a test's temporary store
+        # (`_TEST_ONLY_SIMULATED_DESK`). Balance stays None because the
         # simulator has no venue-side balance -- and None is "not known", never
         # zero, and never the mandate.
-        #
-        # **Unless an operator disarmed the boot guard.** `_desk_broker` writes
-        # `disarmed_over` onto the simulator it hands back in that case, and it
-        # is read here because this is the one place the page asks the broker
-        # what it is. Without it the most dangerous configuration this system
-        # has is also its most invisible one: a simulator trading a desk whose
-        # money is at a venue publishes itself as a healthy in-process paper
-        # desk, halted=false, connected=true -- the exact 2026-09-22 picture,
-        # looking like a normal session. `connected` and `remote` are unchanged
-        # because they are both still true statements: this venue IS the bot and
-        # the bot IS reachable. What is wrong is not the connection, so the
-        # correction goes where the operator reads prose, and `/api/webull`
-        # serves it as `detail`, which `index.html` prints verbatim.
-        disarmed = getattr(broker, "disarmed_over", None)
-        # `disarmed_over` is the book `_desk_broker` saw ONCE, at boot, and
-        # `StrandedBook`'s own docstring says the opposite is meant: "a
-        # snapshot of a condition that moves is how this repository got here
-        # in the first place." A lot closed, or a new one opened, since boot
-        # left this panel describing a book that no longer exists -- so the
-        # inventory is re-read from the live portfolio on every request
-        # rather than trusted from the one taken at boot. Only WHETHER the
-        # guard is disarmed is a boot-time fact (`_desk_broker` picks the
-        # broker once); WHAT is currently stranded under it is not.
-        current = stranded_book(self.engine.portfolio) if disarmed is not None else None
         return VenueStatus(
             venue=venue, connected=True, checked_at=at,
             detail=("in-process simulator: this venue is the bot, so it is "
-                    "reachable exactly when the loop is running"
-                    if disarmed is None else
-                    f"⚠ the boot guard is OFF because "
-                    f"{ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV} is set: no lot is "
-                    f"currently stranded, but a fill written from here for "
-                    f"a venue lot would still not be a real one. Unset it "
-                    f"and restart."
-                    if current is None else
-                    # 193 characters before the venue is ever named, measured,
-                    # against `VenueStatus.detail`'s 200-character cut -- so the
-                    # switch's own name survives on a panel whose every other
-                    # field reads as a healthy paper desk. What is stranded, and
-                    # where, follows in the untruncated remainder.
-                    f"⚠ SIMULATOR TRADING A VENUE DESK: the boot guard is OFF "
-                    f"because {ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV} is set, so "
-                    f"fills that never happened are being written for a real "
-                    f"desk. Unset it and restart. {current.describe()}"),
+                    "reachable exactly when the loop is running"),
             # Not remote, and therefore not haltable. A venue that is this
             # process cannot become unreachable while the process is asking.
             remote=False,
@@ -4180,6 +4167,16 @@ def _refusal_code(err: str) -> str:
         # quote older than 300 s. Filing it beside exits that CANNOT go out
         # would turn "the book is old" into "the desk is stuck".
         return "STALE_BOOK"
+    if err.startswith(("deliveries calendar:", "macro calendar:")):
+        # CAL-51. A hand-written calendar that has stopped covering the
+        # present -- `Engine.tick` appends `f"{name} calendar: {gap}"` for the
+        # deliveries and macro halves. It refuses NO order, so it is neither a
+        # halt nor EXIT_BLOCKED, and it is not "the universe held nothing worth
+        # buying" either: the fix is to refresh the list, not to wait for a
+        # better candidate. Anchored on the engine's own opening. Unfiled, it
+        # was ~1,440 mislabelled NO_CANDIDATE rows a day once the unconfirmed
+        # Q3 deliveries entry lapsed.
+        return "CALENDAR_STALE"
     if err.startswith("signal desk crashed"):
         # A whole proposer stage raised. "signal desk crashed: KeyError" has
         # one colon, so `record_rejection`'s exception relabel cannot catch it.
@@ -5202,6 +5199,18 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # `_desk_broker` because a boot halt is exactly the failure this exists
     # to report, and `_desk_broker` runs inside the `Engine(...)` call below.
     notifier = build_notifier(_merged_env)
+
+    # The retired simulator switch (G-V1, CV3/CV4): seen and ignored, once, and
+    # said so. Trades execute only at Webull paper, so this variable can no
+    # longer put a simulator on the desk -- and a switch that quietly stopped
+    # working would be believed to still work.
+    if (_IGNORED_SIMULATOR_SWITCH_SET_AT_START
+            or simulator_switch_is_set(_merged_env)):
+        log.warning(
+            "%s is set, and it is IGNORED: it no longer does anything. Trades "
+            "execute only at Webull paper; a desk that cannot reach Webull "
+            "halts, and no simulator is put on it. Unset it.",
+            ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV)
 
     # Design §11.1: the paper venue reads ONLY the `_PAPER` credential names.
     # A `.env` that still carries a legacy plain name (`WEBULL_APP_KEY` etc.)
@@ -6384,9 +6393,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         exit_rules=exit_rules,
         broker=broker or _live_broker(
             _merged_env, armed=_WEBULL_ARMED_AT_START,
-            protective=protective_orders_armed(config)) or _desk_broker(
+            protective=protective_orders_armed(config),
+            session_scoped_protective_coid=(
+                webull_session_scoped_protective_coid_enabled(config))
+        ) or _desk_broker(
             portfolio,
-            allowed=_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START,
+            simulated_desk=_TEST_ONLY_SIMULATED_DESK,
             traded_at=desk_traded_at,
             ledger_unreadable=ledger_unreadable,
             notifier=notifier,

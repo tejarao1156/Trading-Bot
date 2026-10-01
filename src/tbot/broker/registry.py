@@ -37,9 +37,9 @@ written ``=0``, ``=false``, ``=no`` or ``=off``: a switch is on only when it
 says 1, true or yes, the spelling `webull_armed` uses.
 
 `None` means *no venue from this selection*, not *run the simulator*. What runs
-instead is `app._desk_broker`'s decision, and it halts rather than substitute a
-simulator for a book held at a venue -- the fallback that, on 2026-09-22,
-"closed" six Webull calls with simulator fills.
+instead is `app._desk_broker`'s decision, and it halts: trades execute only at
+Webull paper, and no simulator is substituted for a venue -- the fallback that,
+on 2026-09-22, "closed" six Webull calls with simulator fills.
 
 ---
 
@@ -121,9 +121,9 @@ to `webull_armed` for every spelling an operator might write.
 """
 
 _WHAT_TRADES_INSTEAD = (
-    "Nothing reaches a venue from this selection; what trades instead is "
-    "decided by `app._desk_broker`, which halts rather than substitute a "
-    "simulator for a book held at a venue.")
+    "Nothing reaches a venue from this selection; the desk halts "
+    "(`app._desk_broker`): trades execute only at Webull paper, and no other "
+    "venue or simulator is used.")
 """Said at every refusal, in place of "the simulator trades".
 
 That promise was the fallback `_desk_broker` was written to refuse: on
@@ -131,6 +131,11 @@ That promise was the fallback `_desk_broker` was written to refuse: on
 calls with simulator fills. Once this module is wired, ``None`` goes through
 `_desk_broker`, and a log line that promises the simulator sends the operator
 looking for the wrong thing.
+
+G-V1 (P8) went further than the book-held-at-a-venue case this used to name:
+`_desk_broker` never hands a production process a simulator at all, so the
+sentence no longer implies that a simulator might trade a book that is not
+held at a venue.
 """
 
 
@@ -162,6 +167,7 @@ def _webull_sandbox(env: Mapping[str, str]) -> Broker | None:
             legacy_trading_env_names_present,
             protective_orders_armed,
             webull_credentials,
+            webull_session_scoped_protective_coid_enabled,
             webull_true_leg_quantity_enabled,
         )
     except ImportError as exc:                       # pragma: no cover - env
@@ -221,8 +227,17 @@ def _webull_sandbox(env: Mapping[str, str]) -> Broker | None:
     # one: a config that will not parse refuses this venue with the variable
     # named, never an unnamed failure the operator has to go read a
     # traceback to place.
+    #
+    # `webull_session_scoped_protective_coid` (webull-2#8, CP1-3) is read off
+    # the same merged config, in the same guarded read: it is a real
+    # `config.DEFAULTS` key (default on), and before this line it was passed by
+    # neither construction, so the fix for the reused protective
+    # client_order_id could never take effect.
     try:
-        true_leg_quantity = webull_true_leg_quantity_enabled(load_config(env))
+        merged = load_config(env)
+        true_leg_quantity = webull_true_leg_quantity_enabled(merged)
+        session_scoped_coid = webull_session_scoped_protective_coid_enabled(
+            merged)
     except ConfigError as exc:
         log.error("%s=webull, but the merged environment does not parse as "
                   "config (%s), so webull_true_leg_quantity cannot be read "
@@ -236,7 +251,8 @@ def _webull_sandbox(env: Mapping[str, str]) -> Broker | None:
             # construction argument, and the venue budget belongs beside
             # them rather than as an implicit fallback nothing here names.
             protective_venue_budget_limit_60s=PROTECTIVE_VENUE_BUDGET_LIMIT_60S,
-            true_leg_quantity=true_leg_quantity)
+            true_leg_quantity=true_leg_quantity,
+            session_scoped_protective_coid=session_scoped_coid)
     except Exception as exc:
         log.error("the Webull adapter could not be constructed (%s: %s). %s",
                   type(exc).__name__, exc, _WHAT_TRADES_INSTEAD)

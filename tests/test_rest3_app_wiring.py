@@ -32,7 +32,6 @@ from tbot.app import (
     main,
 )
 from tbot.broker.base import Fill
-from tbot.broker.simulator import SimulatedBroker
 from tbot.data.chain import ChainSnapshot
 from tbot.llm.router import DEFAULT_MODELS, FreeFirstRouter
 from tbot.market_calendar import ET
@@ -98,31 +97,30 @@ def test_dashboard_exit_rules_had_no_writer(monkeypatch):
 #         `Service.publish_cycle` (whatever built the dashboard's venue
 #         panel). Reader: `/api/webull`'s `detail`, rendered verbatim by
 #         `index.html`, on every poll. Across a restart: recomputed from
-#         scratch (`disarmed_over` is a boot-time broker attribute, not
-#         persisted). Venue: this desk's own broker only.
-def test_the_disarmed_guard_kept_describing_the_boot_time_book_after_it_changed(
-        tmp_path, monkeypatch):
+#         scratch. Venue: this desk's own broker only.
+#
+# G-V1: the disarmed guard (a simulator over a stranded book) that this test
+# was written for no longer exists. The property it protected -- a venue panel
+# that describes the live book and not the one taken at boot -- is kept, on
+# the halting desk, which recomputes its reading from the live portfolio on
+# every call.
+def test_the_halted_desk_kept_describing_the_boot_time_book_after_it_changed(
+        tmp_path):
     """`StrandedBook`'s own docstring: "a snapshot of a condition that moves
-    is how this repository got here in the first place." `disarmed_over` was
-    exactly that snapshot, read straight back out of `_venue_status` forever,
-    however the book moved after boot."""
+    is how this repository got here in the first place." """
     from tests.test_boot_venue_guard import THE_SIX, built, seeded_ledger
 
     seeded_ledger(tmp_path)
-    monkeypatch.setattr(app_mod, "_SIMULATOR_ON_VENUE_BOOK_ALLOWED_AT_START",
-                        True)
     at = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET).astimezone(UTC)
     a = built(tmp_path)
     try:
-        assert type(a.engine.broker) is SimulatedBroker
+        assert type(a.engine.broker) is StrandedBookBroker
         before = a._venue_status(at)
-        assert "webull" in before.detail, before.detail
+        assert "TSLA260925C00402500 x1 at webull" in \
+            a.engine.broker.health().detail
 
         # The book clears after boot: every stranded lot closes at the SAME
-        # venue it was opened at (a simulator cannot close a webull position
-        # -- `apply_fill` correctly refuses that as a `VenueMismatch` -- the
-        # way an operator's manual close, found by venue discovery on a
-        # later cycle, actually reaches the ledger).
+        # venue it was opened at.
         for i, (occ, _px) in enumerate(THE_SIX):
             a.engine.portfolio.apply_fill(
                 Fill(occ_symbol=occ, quantity=-1, price=1.00, fees=0.0,
@@ -130,11 +128,11 @@ def test_the_disarmed_guard_kept_describing_the_boot_time_book_after_it_changed(
                 fill_key=f"cleared-{i}")
 
         after = a._venue_status(at)
-        assert "webull" not in after.detail, (
-            "the panel kept naming a book that had already closed: "
-            + after.detail)
-        assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV in after.detail, (
-            "the guard is still disarmed and that must still be said")
+        full = a.engine.broker.health().detail
+        assert "x1 at webull" not in full, (
+            "the panel kept naming a book that had already closed: " + full)
+        assert after.connected is False and before.connected is False, (
+            "a desk with no adapter never reopens by itself")
     finally:
         a.close()
 
@@ -748,42 +746,38 @@ def test_the_boot_halt_was_never_reported_to_a_human():
              fees=0.04, filled_at=dt.datetime(2026, 9, 3, 11, 0, tzinfo=UTC),
              spread_at_fill=0.04, venue="webull"),
         fill_key="opened-at-webull")
-    broker = _desk_broker(pf, allowed=False, corrected_marks=lambda: {},
-                          notifier=notifier)
+    broker = _desk_broker(pf, corrected_marks=lambda: {}, notifier=notifier)
     assert isinstance(broker, StrandedBookBroker)
     assert len(calls) == 1, "the boot halt produced no notification"
     assert "HALTED AT BOOT" in calls[0]
+    assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV not in calls[0]
 
 
-def test_the_disarmed_guard_was_never_reported_to_a_human():
+def test_a_desk_with_no_venue_was_never_reported_to_a_human():
+    """G-V1: a flat book on a fresh host used to get a silent simulator; it now
+    halts, and the halt is reported like any other boot halt."""
     calls: list = []
     notifier = Notifier("https://example.invalid/hook",
                         post=lambda *a, **k: calls.append(k["json"]["text"]))
-    pf = Portfolio(starting_cash=5000.0)
-    pf.apply_fill(
-        Fill(occ_symbol="TSLA260918C00380000", quantity=1, price=1.20,
-             fees=0.04, filled_at=dt.datetime(2026, 9, 3, 11, 0, tzinfo=UTC),
-             spread_at_fill=0.04, venue="webull"),
-        fill_key="opened-at-webull")
-    broker = _desk_broker(pf, allowed=True, corrected_marks=lambda: {},
-                          notifier=notifier)
-    assert type(broker) is SimulatedBroker
-    assert len(calls) == 1, "the disarmed-guard configuration was never reported"
-    assert ALLOW_SIMULATOR_ON_VENUE_BOOK_ENV in calls[0]
+    broker = _desk_broker(Portfolio(starting_cash=5000.0),
+                          corrected_marks=lambda: {}, notifier=notifier)
+    assert isinstance(broker, StrandedBookBroker)
+    assert len(calls) == 1, "a desk with no venue was halted without a word"
+    assert "HALTED AT BOOT" in calls[0] and "Webull paper" in calls[0]
 
 
 def test_desk_broker_never_raises_when_no_notifier_is_given():
     """`notifier` is optional: every existing caller and every existing test
     that builds `_desk_broker` without one must keep working -- including the
-    two branches that actually touch `notifier` (the boot-halt and disarmed-
-    guard messages), which are exactly the two this fix group added.
+    branch that actually touches `notifier` (the boot-halt message).
 
     fix-REST3-1-verify-r3 section 2/7: a FLAT portfolio (no stranded book)
     returns from `_desk_broker` before either `if notifier is not None:`
     check ever runs, so the original version of this test passed unchanged
     even with that guard removed -- decorative for the property it named. A
     stranded book (open lots at a venue with no adapter) is what actually
-    reaches both guards, in both directions of the `allowed` switch."""
+    reaches the guard. (G-V1 removed the `allowed` switch and its second
+    branch.)"""
     pf = Portfolio(starting_cash=5000.0)
     pf.apply_fill(
         Fill(occ_symbol="TSLA260918C00380000", quantity=1, price=1.20,
@@ -791,14 +785,9 @@ def test_desk_broker_never_raises_when_no_notifier_is_given():
              spread_at_fill=0.04, venue="webull"),
         fill_key="opened-at-webull")
 
-    halted = _desk_broker(pf, allowed=False, corrected_marks=lambda: {})
+    halted = _desk_broker(pf, corrected_marks=lambda: {})
     assert isinstance(halted, StrandedBookBroker), (
         "test setup: expected the boot-halt broker over a stranded book")
-
-    disarmed = _desk_broker(pf, allowed=True, corrected_marks=lambda: {})
-    assert type(disarmed) is SimulatedBroker, (
-        "test setup: expected the disarmed-guard simulator over a stranded "
-        "book")
 
 
 # =====================================================================
