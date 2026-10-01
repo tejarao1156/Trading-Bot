@@ -43,14 +43,17 @@ def make_app(tmp_path, *, env: dict | None = None):
     return app
 
 
-def trade_one(conn, *, venue="webull", exit_venue=None, suffix="1", occ=OCC):
-    """Trade #1 in the ledger: one buy order, one sell order."""
-    record_order(conn, order(f"e{suffix}", qty=1, price=TRADE["entry_fill"]["price"], limit=1.0,
-                             venue=venue, at=when(TRADE["entry_fill"]["at"]), occ=occ,
-                             fees=TRADE["entry_fill"]["fees"], meta=TRADE["entry_meta"]))
-    record_order(conn, order(f"x{suffix}", qty=-1, price=TRADE["exit_fill"]["price"], limit=0.5,
-                             venue=exit_venue or venue, at=EXIT_AT, occ=occ,
-                             fees=TRADE["exit_fill"]["fees"], meta=TRADE["exit_meta"]))
+def trade_one(conn, *, venue="webull", exit_venue=None, suffix="1", occ=None, n=0):
+    """Trade ``n`` of the eleven real ones (default #1) in the ledger: one buy order, one
+    sell order. ``n`` picks the golden trade; the contract is its own unless ``occ`` says."""
+    t = golden()[n]
+    occ = occ or t["occ_symbol"]
+    record_order(conn, order(f"e{suffix}", qty=1, price=t["entry_fill"]["price"], limit=1.0,
+                             venue=venue, at=when(t["entry_fill"]["at"]), occ=occ,
+                             fees=t["entry_fill"]["fees"], meta=t["entry_meta"]))
+    record_order(conn, order(f"x{suffix}", qty=-1, price=t["exit_fill"]["price"], limit=0.5,
+                             venue=exit_venue or venue, at=when(t["exit_fill"]["at"]), occ=occ,
+                             fees=t["exit_fill"]["fees"], meta=t["exit_meta"]))
 
 
 def second_trip_on_the_same_contract(conn, *, suffix="2"):
@@ -65,6 +68,19 @@ def book(root):
     """Both book rows of trade #1 and the next minute's snapshot (the book has caught up)."""
     rows = [dict(TRADE["entry_row"]), dict(TRADE["exit_row"]), later_row(TRADE["exit_row"])]
     return write_book(root, rows)
+
+
+def book_of(root, *ns, mutate=None):
+    """The recorded book of golden trades ``ns``: both rows of each and the next minute's
+    snapshot. ``mutate(n, entry_row, exit_row)`` may edit a copy of the rows first."""
+    out = []
+    for n in ns:
+        t = golden()[n]
+        entry, exit_ = dict(t["entry_row"]), dict(t["exit_row"])
+        if mutate is not None:
+            mutate(n, entry, exit_)
+        out += [entry, exit_, later_row(exit_)]
+    return write_book(root, out)
 
 
 def book_behind(root):

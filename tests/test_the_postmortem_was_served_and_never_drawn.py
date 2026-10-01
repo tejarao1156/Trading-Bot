@@ -24,6 +24,7 @@ from tests.page_harness import js, run_page
 from tests.postmortem_wiring_support import (
     AFTER,
     book,
+    book_of,
     client,
     other_contract,
     second_trip_on_the_same_contract,
@@ -49,6 +50,31 @@ def settled(ledger, tmp_path):
     book(tmp_path / "pq")
     done = store.settle_postmortems(ledger, parquet_dir=tmp_path / "pq", now=AFTER)
     assert done.inserted == 1 and done.complete == 1, done.describe()
+
+
+LATER = dt.datetime(2026, 9, 30, 14, 0, tzinfo=dt.UTC)
+"""After every session the eleven real trades closed in."""
+
+
+def settled_n(ledger, tmp_path, *ns, mutate=None):
+    """Golden trades ``ns`` explained through the real writer. Only trades on DIFFERENT
+    contracts go in one ledger (trade 0 and 3, say), so FIFO has one way to pair them."""
+    for n in ns:
+        trade_one(ledger, n=n, suffix=str(n))
+    book_of(tmp_path / "pq", *ns, mutate=mutate)
+    done = store.settle_postmortems(ledger, parquet_dir=tmp_path / "pq", now=LATER)
+    assert done.inserted == len(ns), done.describe()
+
+
+def served(ledger, **columns):
+    """The endpoint's answer after the stored rows are edited (a column the writer would
+    not produce on this book, such as a three-lot trade), on a fresh client so no
+    cached view stands between the edit and the read."""
+    if columns:
+        sets = ", ".join(f"{k} = ?" for k in columns)
+        ledger.execute(f"UPDATE trade_postmortem SET {sets}", tuple(columns.values()))
+        ledger.commit()
+    return trades(ledger)
 
 
 def fresh_trip(ledger, *, closed_minutes_ago=2):
@@ -214,8 +240,8 @@ def test_a_failed_read_was_cached_as_a_good_answer(ledger, tmp_path):
 
 # ------------------------------------------------------------ waiting and late
 def test_a_waiting_trade_was_drawn_as_zero(ledger, tmp_path):
-    """Unknown is not zero. A trade with no row is *waiting*; a leg that is unknown is
-    the word ``unknown``. Neither is ever ``+$0.00``."""
+    """Unknown is not zero. A trade with no row is *waiting*, and neither a waiting
+    trade nor a leg the book could not measure is ever ``+$0.00``."""
     fresh_trip(ledger)
     payload = trades(ledger)
     pm = payload["trades"][0]["postmortem"]
@@ -225,21 +251,28 @@ def test_a_waiting_trade_was_drawn_as_zero(ledger, tmp_path):
     assert "waiting for the book" in html
     assert "$0.00" not in html.split("what moved the money")[-1]
 
-    # A partial row: a leg the book could not measure is unknown, never a zero.
-    out = run_page(f"""
-      const pm={js({"status": "partial", "late": False, "state": "partly explained",
-                    "why": ["theta is missing at an end: the decay leg is unknown"],
-                    "legs": [{"key": "move", "label": "TSLA's move", "usd": 22.85},
-                             {"key": "decay", "label": "time decay", "usd": None,
-                              "detail": "calendar-day clock"},
-                             {"key": "fees", "label": "fees", "usd": -0.12}],
-                    "net": -8.12, "net_at_the_quote": None, "chip": "partial",
-                    "chip_title": "t", "method": "pm1"})};
-      __out=pmLegs(pm);
-    """, tmp_path=tmp_path)
-    decay = out.split('data-leg="decay"')[1].split("</div>")[0]
+
+def test_an_unmeasured_leg_was_served_and_drawn_as_zero(ledger, tmp_path):
+    """The partial row, end to end through the real writer: the entry quote carries no
+    theta, so the decay leg is unknown. The SERVER must say ``None`` for it (a stored
+    NULL turned into 0.0 by the rounding helper is the invented number), and the page
+    must say ``unknown`` and show a zero nowhere on that line."""
+    settled_n(ledger, tmp_path, 0, mutate=lambda n, entry, exit_: entry.__setitem__("theta", None))
+    stored = dict(ledger.execute(
+        "SELECT status, decay_usd FROM trade_postmortem").fetchone())
+    assert stored["status"] == "partial" and stored["decay_usd"] is None, stored
+
+    payload = trades(ledger)
+    pm = payload["trades"][0]["postmortem"]
+    legs = {leg["key"]: leg["usd"] for leg in pm["legs"]}
+    assert pm["status"] == "partial" and pm["chip"] == "partial"
+    assert legs["decay"] is None, "an unmeasured leg was served as a number"
+    assert legs["move"] is not None and legs["fees"] == pytest.approx(-0.12)
+    assert "bundles" not in pm, "a bundle was summed over a leg that is unknown"
+
+    html = draw(payload, tmp_path)
+    decay = html.split('data-leg="decay"')[1].split("</div>")[0]
     assert "unknown" in decay and "$0.00" not in decay
-    assert "at the quote: unknown" in out
 
 
 def test_a_dead_postmortem_stage_looked_like_nothing_to_explain(ledger, tmp_path):
@@ -376,13 +409,88 @@ def test_the_endpoint_read_the_table_through_the_private_connection(ledger, tmp_
 
 def test_the_postmortem_served_a_figure_that_was_not_the_ledgers(ledger, tmp_path):
     """The legs add to the ledger's own net to the cent: what the page prints is the
-    book the operator holds beside it."""
-    settled(ledger, tmp_path)
+    book the operator holds beside it.
+
+    On a trade where the paper venue filled INSIDE the quote (golden trade 2: a $2.00
+    venue-fill leg, net +$2.88), so that ``net_at_the_quote`` is not the same number as
+    ``net`` and its sign means something. On a trade with a zero venue-fill leg the
+    figure is the net either way, which is how a flipped sign once passed."""
+    settled_n(ledger, tmp_path, 1)
     row = trades(ledger)["trades"][0]
     legs = {leg["key"]: leg["usd"] for leg in row["postmortem"]["legs"]}
+    assert legs["venue_fill"] == pytest.approx(2.00)
     assert sum(legs.values()) == pytest.approx(row["net"], abs=0.02)
-    assert row["postmortem"]["net"] == row["net"]
-    assert row["postmortem"]["net_at_the_quote"] == pytest.approx(row["net"] - legs["venue_fill"])
+    assert row["postmortem"]["net"] == row["net"] == pytest.approx(2.88)
+    # what the trade would have made had the venue filled at the quote: net less the gift
+    assert row["postmortem"]["net_at_the_quote"] == pytest.approx(0.88)
+    out = run_page(f"""
+      const d={js(trades(ledger))};
+      renderTrades(d, null);
+      __out=__els['trades'].innerHTML;
+    """, tmp_path=tmp_path)
+    assert "at the quote: +$0.88" in out
+
+
+def test_the_postmortem_named_the_wrong_driver(ledger, tmp_path):
+    """The served ``driver`` is the bundle with the largest MAGNITUDE, and the page
+    bolds exactly that one.
+
+    Two real trades whose answers differ in kind: trade 1 lost mostly to the
+    time-and-volatility bundle (-$28.30, larger in size than the +$22.85 move that is
+    the biggest SIGNED figure), trade 4 made it on the move (+$8.56 against +$3.63 and
+    -$1.62). A driver picked by signed value, by position or by the smallest passes
+    one and fails the other.
+    """
+    settled_n(ledger, tmp_path, 0, 3)
+    payload = trades(ledger)
+    first, fourth = by_entry(payload, "webull-e0")["postmortem"], by_entry(payload, "webull-e3")["postmortem"]
+
+    for pm in (first, fourth):
+        by_key = {b["key"]: b["usd"] for b in pm["bundles"]}
+        assert pm["driver"] == max(by_key, key=lambda k: abs(by_key[k])), by_key
+    assert first["driver"] == "time_and_volatility"
+    assert fourth["driver"] == "move"
+    assert {b["key"]: b["usd"] for b in first["bundles"]} == {
+        "move": pytest.approx(22.85), "time_and_volatility": pytest.approx(-28.30),
+        "costs": pytest.approx(-1.62)}
+
+    html = draw(payload, tmp_path)
+    assert "<b>time decay and volatility together -$28.30</b>" in html
+    assert "<b>TSLA&#39;s move +$8.56</b>" in html
+    assert html.count("<b>time decay and volatility together") == 1
+    assert html.count("together -$28.30</b>") == 1
+
+
+def test_the_unexplained_noise_was_not_scaled_to_the_lots_traded(ledger, tmp_path):
+    """The usual noise in ``unexplained`` is per contract ($3.50, the 90th percentile of
+    the real trades), so a three-lot trade is allowed three times that before the page
+    calls the remainder large. An unscaled ceiling flags every large position's ordinary
+    rounding as an alarm; a ceiling that never moves hides a real gap on a small one."""
+    settled_n(ledger, tmp_path, 0)
+
+    def unexplained(**cols):
+        leg = next(leg for leg in served(ledger, **cols)["trades"][0]["postmortem"]["legs"]
+                   if leg["key"] == "unexplained")
+        return leg
+
+    one_lot = unexplained(quantity=1, unexplained_usd=-5.00)
+    assert one_lot["large"] is True and one_lot["detail"] == "above the usual noise of $3.50"
+    three_lots_inside = unexplained(quantity=3, unexplained_usd=-9.00)
+    assert three_lots_inside["large"] is False
+    assert three_lots_inside["detail"] == "usual noise up to $10.50"
+    three_lots_over = unexplained(quantity=3, unexplained_usd=-12.00)
+    assert three_lots_over["large"] is True
+    assert three_lots_over["detail"] == "above the usual noise of $10.50"
+    unknown = unexplained(quantity=3, status="partial", unexplained_usd=None)
+    assert unknown["usd"] is None and unknown["large"] is None
+    assert unknown["detail"] == "usual noise up to $10.50", "an unknown remainder was called large"
+
+    served(ledger, quantity=3, status="complete", unexplained_usd=-12.00)
+    html = draw(trades(ledger), tmp_path)
+    assert '<span class="neg">above the usual noise of $10.50</span>' in html
+    served(ledger, quantity=3, status="complete", unexplained_usd=-9.00)
+    html = draw(trades(ledger), tmp_path)
+    assert '<span class="muted">usual noise up to $10.50</span>' in html
 
 
 def test_the_floor_was_a_number_the_page_printed_from_its_own_head(ledger, tmp_path):

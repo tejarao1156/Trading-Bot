@@ -24,6 +24,8 @@ Every cycle here is the real ``run_once``.
 import ast
 import datetime as dt
 import pathlib
+import sys
+import time
 
 import pytest
 
@@ -106,21 +108,69 @@ def test_the_cycle_never_called_the_postmortem_stage(app, tmp_path):
     assert row["book_source"] == "webull_chain"
 
 
-def test_replay_ran_the_postmortem(app, tmp_path, monkeypatch):
-    """Replay is pure: rebuilding state from the event log re-submits no order,
-    calls no model, and writes no display table."""
+def _postmortem_calls(run):
+    """Every function in the two post-mortem modules that ``run()`` enters, by name.
+
+    ``sys.setprofile`` sees the real call path, whatever it is spelled as: a direct
+    call, a lazy import inside a function, a call through a helper. A text scan of one
+    file or a monkeypatch of one name sees only the spelling the author thought of.
+    """
+    from tbot.learning import postmortem as pure
+    watched = {pathlib.Path(store.__file__).resolve(), pathlib.Path(pure.__file__).resolve()}
+    entered: list[str] = []
+
+    def watch(frame, event, arg):
+        if event == "call" and pathlib.Path(frame.f_code.co_filename).resolve() in watched:
+            entered.append(frame.f_code.co_name)
+
+    sys.setprofile(watch)
+    try:
+        run()
+    finally:
+        sys.setprofile(None)
+    return entered
+
+
+def test_replay_ran_the_postmortem(app, tmp_path):
+    """Replay is pure: rebuilding state from the event log re-submits no order, calls
+    no model, and neither reads nor writes the post-mortem.
+
+    Measured on the real call path (``rebuild_portfolio`` on a ledger holding a closed
+    trade and its recorded book), not by scanning one file for a word.
+    """
     trade_one(app.conn)
     book(tmp_path / "pq")
+    statements: list[str] = []
+    app.conn.set_trace_callback(statements.append)
+    try:
+        entered = _postmortem_calls(lambda: rebuild_portfolio(app.conn, 1000.0))
+    finally:
+        app.conn.set_trace_callback(None)
 
-    def forbidden(*a, **k):
-        raise AssertionError("replay reached the post-mortem")
-
-    monkeypatch.setattr(store, "settle_postmortems", forbidden)
-    monkeypatch.setattr(app_mod, "settle_postmortems", forbidden)
-    rebuild_portfolio(app.conn, 1000.0)
+    assert entered == [], f"replay entered the post-mortem: {entered}"
+    assert [s for s in statements if "trade_postmortem" in s] == [], "replay touched its table"
     assert rows(app.conn) == []
-    text = (SRC / "storage" / "trades.py").read_text()
-    assert "postmortem" not in text.lower(), "the replay module mentions the post-mortem"
+
+
+def test_a_restart_replayed_through_the_postmortem(tmp_path):
+    """The other replay: a process that starts on a ledger already holding closed
+    trades and their book. Booting rebuilds the portfolio from the event log; it must
+    not enter the post-mortem or leave a row (the stage belongs to the cycle)."""
+    first = make_app(tmp_path)
+    try:
+        trade_one(first.conn)
+        book(tmp_path / "pq")
+    finally:
+        first.close()
+
+    built: list = []
+    entered = _postmortem_calls(lambda: built.append(make_app(tmp_path)))
+    (again,) = built
+    try:
+        assert entered == [], f"boot entered the post-mortem: {entered}"
+        assert rows(again.conn) == []
+    finally:
+        again.close()
 
 
 # ------------------------------------------------------------ never raises
@@ -285,15 +335,46 @@ def test_a_finished_ledger_was_asked_again_every_five_minutes(app, tmp_path, spy
     assert len(spy) == 2, "a finished ledger was read again on a timer"
 
 
-def test_a_book_that_could_not_be_found_was_never_asked_again(app, spy):
-    """No recorded book on this disk is not a verdict on the trade: the stage
-    looks again after the retry interval (the directory may be mounted later)."""
+def test_a_missing_book_was_written_off_instead_of_retried_after_the_interval(app, spy):
+    """No recorded book on this disk is not a verdict on the trade: the stage looks
+    again after the retry interval (the directory may be mounted later) -- not every
+    minute, and not never."""
     trade_one(app.conn)                                  # and no book directory at all
     app.run_once(AFTER)
     assert len(spy) == 1 and spy[0]["out"].reason
-    assert app._postmortem_retry_at is not None
+    assert app._postmortem_retry_at == AFTER + dt.timedelta(seconds=RETRY_AFTER_S)
+    app.run_once(AFTER + dt.timedelta(seconds=RETRY_AFTER_S - 1))
+    assert len(spy) == 1, "the missing book was asked about again before its retry time"
     app.run_once(AFTER + dt.timedelta(seconds=RETRY_AFTER_S + 1))
     assert len(spy) == 2
+
+
+def test_a_trip_that_failed_to_explain_was_never_asked_again(app, tmp_path, spy, monkeypatch):
+    """The other retry path: the writer ran, one trip raised, and it reports an error
+    count and NO reason (the run did something). That is not a finished ledger and not
+    a trip waiting on the book; nothing but the error count says "look again", so the
+    stage must read it -- otherwise a trip that failed once is left unexplained until a
+    new fill happens to open the gate."""
+    trade_one(app.conn)
+    book(tmp_path / "pq")
+    real = store._answer
+
+    def broken(*a, **k):
+        raise RuntimeError("the parquet part was half written")
+
+    monkeypatch.setattr(store, "_answer", broken)
+    app.run_once(AFTER)
+    out = spy[0]["out"]
+    assert out.errors == 1 and out.reason is None and out.retry_at is None, out
+    assert rows(app.conn) == []
+    assert app._postmortem_retry_at == AFTER + dt.timedelta(seconds=RETRY_AFTER_S)
+
+    app.run_once(AFTER + dt.timedelta(seconds=RETRY_AFTER_S - 1))
+    assert len(spy) == 1, "a failed trip was asked about every minute"
+
+    monkeypatch.setattr(store, "_answer", real)          # the part is whole again
+    app.run_once(AFTER + dt.timedelta(seconds=RETRY_AFTER_S + 1))
+    assert len(spy) == 2 and [r["status"] for r in rows(app.conn)] == ["complete"]
 
 
 # ------------------------------------------------------------ the cost
@@ -319,18 +400,75 @@ def test_the_postmortem_stage_blocked_the_trading_loop(app, tmp_path, spy):
     assert len(rows(app.conn)) == 5
 
 
-def test_a_late_cycle_was_made_later_by_the_postmortem(app, tmp_path, spy):
-    """A cycle that has already used its cadence does not get a parquet read added
-    to it. The gate is left where it was, so the next cycle asks."""
+class SkewedTime:
+    """``app.py``'s view of the ``time`` module, with a monotonic clock the test can push.
+
+    Only the application module sees it (the real module is untouched), so a breaker or
+    a lock elsewhere keeps its honest clock.
+    """
+
+    def __init__(self):
+        self.skew = 0.0
+
+    def monotonic(self):
+        return time.monotonic() + self.skew
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def _slow_history(app, monkeypatch, clock, *, seconds):
+    """Make ``_record_history`` (the stage just before the post-mortem) take ``seconds``
+    of the cycle on the first cycle only. The real ``run_once`` takes the stopwatch."""
+    real = app._record_history
+    spent = {"once": False}
+
+    def slow(*a, **k):
+        out = real(*a, **k)
+        if not spent["once"]:
+            spent["once"] = True
+            clock.skew += seconds
+        return out
+
+    monkeypatch.setattr(app, "_record_history", slow)
+
+
+def test_a_late_cycle_was_made_later_by_the_postmortem(app, tmp_path, spy, monkeypatch):
+    """A cycle that has already used its cadence does not get a parquet read added to
+    it. Driven through the REAL ``run_once``: it is ``run_once`` that takes the
+    stopwatch and passes it, and a stage tested only by calling it with a hand-made
+    stopwatch passes just as well when ``run_once`` never passes one.
+
+    The slow part is an earlier stage (the history write) that takes 61 of the 60
+    seconds. The gate is left where it was, so the next cycle asks."""
     trade_one(app.conn)
     book(tmp_path / "pq")
     app.config["cycle_seconds"] = 60.0
+    clock = SkewedTime()
+    monkeypatch.setattr(app_mod, "time", clock)
+    _slow_history(app, monkeypatch, clock, seconds=61.0)
 
-    import time
-    app._settle_postmortems(AFTER, cycle_started=time.monotonic() - 61.0)
-    assert spy == [] and rows(app.conn) == []
+    app.run_once(AFTER)
+    assert spy == [], "the post-mortem was added to a cycle that had already overrun"
+    assert rows(app.conn) == []
+    assert app._postmortem_ran is False, "a skipped cycle closed the gate"
 
-    app._settle_postmortems(AFTER, cycle_started=time.monotonic())
+    app.run_once(AFTER + dt.timedelta(minutes=1))        # an on-time cycle
+    assert len(spy) == 1 and len(rows(app.conn)) == 1
+
+
+def test_a_slow_but_on_time_cycle_lost_its_postmortem(app, tmp_path, spy, monkeypatch):
+    """The skip is for a cycle that has used ALL of its seconds, not one that is merely
+    slow: 30 of 60 still gets the stage."""
+    trade_one(app.conn)
+    book(tmp_path / "pq")
+    app.config["cycle_seconds"] = 60.0
+    clock = SkewedTime()
+    monkeypatch.setattr(app_mod, "time", clock)
+    _slow_history(app, monkeypatch, clock, seconds=30.0)
+
+    app.run_once(AFTER)
+
     assert len(spy) == 1 and len(rows(app.conn)) == 1
 
 
