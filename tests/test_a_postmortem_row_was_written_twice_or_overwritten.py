@@ -364,10 +364,116 @@ def test_a_missing_book_directory_wrote_unavailable_rows_for_a_disk_that_was_unp
     assert _rows(ledger) == []
 
 
-def test_the_ledger_that_could_not_be_read_wrote_nothing(tmp_path):
+def test_the_ledger_that_could_not_be_read_wrote_nothing(tmp_path, caplog):
+    """An unreadable ledger is reported as that, by the guard on ``read_round_trips``
+    returning None. Without the guard the next line indexes None, the wrapper's
+    catch-all swallows the TypeError, and the run reports 'the settlement raised' and
+    one error: a different, worse answer (a raise the cycle had to absorb, and a
+    reason that points at the log instead of the ledger)."""
     conn = sqlite3.connect(":memory:")           # no tables at all
-    out = store.settle_postmortems(conn, parquet_dir=tmp_path, now=AFTER)
-    assert out.inserted == 0 and out.reason
+    root = tmp_path / "pq"
+    root.mkdir()
+
+    out = store.settle_postmortems(conn, parquet_dir=root, now=AFTER)
+
+    assert out.reason == "the trade ledger could not be read", out.describe()
+    assert out.errors == 0 and out.inserted == 0 and out.examined == 0
+    assert not [r for r in caplog.records if r.levelname == "ERROR"], "an exception was logged"
+
+
+def _shifted_trade(conn, root, *, exit_at: dt.datetime, with_later_row: bool):
+    """Trade #1 moved in time so its exit fills at ``exit_at`` (aware); the book holds
+    the entry row and the exit row, plus the next minute's snapshot when asked."""
+    delta = exit_at - EXIT_AT
+
+    def mvrow(row):
+        return {**row, **{k: (when(row[k]) + delta).isoformat()
+                          for k in ("snapshot_ts", "quoted_at", "ingest_ts")}}
+
+    record_order(conn, order("e1", qty=1, price=TRADE["entry_fill"]["price"], limit=1.0,
+                             venue="webull", at=when(TRADE["entry_fill"]["at"]) + delta, occ=OCC,
+                             fees=TRADE["entry_fill"]["fees"], meta=TRADE["entry_meta"]))
+    record_order(conn, order("x1", qty=-1, price=TRADE["exit_fill"]["price"], limit=0.5,
+                             venue="webull", at=exit_at, occ=OCC,
+                             fees=TRADE["exit_fill"]["fees"], meta=TRADE["exit_meta"]))
+    rows = [mvrow(TRADE["entry_row"]), mvrow(TRADE["exit_row"])]
+    if with_later_row:
+        rows.append(later_row(rows[1]))
+    write_book(root, rows)
+
+
+@pytest.fixture()
+def cadence():
+    """Declare a loop cadence for one test and put the old one back."""
+    previous = dbmod.cycle_seconds()
+    yield dbmod.declare_cycle_seconds
+    dbmod.declare_cycle_seconds(previous)
+
+
+def test_the_writer_handed_the_pure_module_a_gap_ceiling_that_ignored_the_cadence(
+        ledger, tmp_path, cadence):
+    """The touch ceiling is TOUCH_GAP_CYCLES x the declared cycle length, not a literal
+    and not infinity. Trade #1's quotes sit 14.2 s (entry) and 11.2 s (exit) before
+    their fills: a ceiling just under that must refuse the trip, one just over must
+    explain it. A ceiling of 'never' or of three cycles explains both."""
+    _trade(ledger)
+    _book(tmp_path / "pq")
+
+    cadence(14.0 / store.TOUCH_GAP_CYCLES)
+    refused = _settle(ledger, tmp_path / "pq")
+
+    (row,) = _rows(ledger)
+    assert refused.unavailable == 1 and row["status"] == "unavailable", refused.describe()
+    assert "ceiling" in json.loads(row["why"])[0]
+    assert row["move_usd"] is None
+
+    ledger.execute("DELETE FROM trade_postmortem")
+    cadence(14.5 / store.TOUCH_GAP_CYCLES)
+    allowed = _settle(ledger, tmp_path / "pq")
+
+    assert allowed.complete == 1, allowed.describe()
+    assert _rows(ledger)[0]["status"] == "complete"
+
+
+CLOSE_UTC = dt.datetime(2026, 9, 28, 20, 0, tzinfo=UTC)                # 16:00 ET, a full session
+
+
+def test_a_trade_closed_at_the_bell_waited_until_tomorrow_for_a_book_that_was_over(
+        ledger, tmp_path):
+    """Sold at 15:59 ET, the recorder has no later minute to write: once the session
+    is over (the close plus the recorder's last cycle) the answer is 'unavailable',
+    written today. Before that margin it still waits for the book."""
+    _shifted_trade(ledger, tmp_path / "pq", exit_at=CLOSE_UTC - dt.timedelta(seconds=30),
+                   with_later_row=False)
+    bell = CLOSE_UTC + dt.timedelta(seconds=30)                        # 16:00:30 ET, inside the margin
+
+    inside = _settle(ledger, tmp_path / "pq", now=bell)
+
+    assert inside.waiting == 1 and inside.inserted == 0, inside.describe()
+    assert _rows(ledger) == []
+
+    margin = store.SESSION_OVER_MARGIN_CYCLES * dbmod.cycle_seconds()
+    over = _settle(ledger, tmp_path / "pq", now=CLOSE_UTC + dt.timedelta(seconds=margin + 1))
+
+    (row,) = _rows(ledger)
+    assert over.unavailable == 1 and over.waiting == 0, over.describe()
+    assert row["status"] == "unavailable" and "the book ends at" in json.loads(row["why"])[0]
+    assert row["market_date"] == "2026-09-28"
+
+
+def test_a_row_of_another_method_version_hid_the_trip_from_the_current_one(ledger, tmp_path):
+    """The 'already have' set is per method version. A trip explained under an older
+    method still needs its row under the current one; without the version in the
+    filter it never gets it."""
+    _trade(ledger)
+    _book(tmp_path / "pq")
+    _settle(ledger, tmp_path / "pq")
+    ledger.execute("UPDATE trade_postmortem SET method_version = 'pm0'")
+
+    out = _settle(ledger, tmp_path / "pq")
+
+    assert out.inserted == 1 and out.complete == 1, out.describe()
+    assert sorted(r["method_version"] for r in _rows(ledger)) == ["pm0", pm.METHOD_VERSION]
 
 
 # ------------------------------------------------------------ the reader
