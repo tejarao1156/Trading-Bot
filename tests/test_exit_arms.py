@@ -254,12 +254,44 @@ def test_a_giveback_arm_reused_the_breakeven_gate_and_never_fired_on_a_loser():
 
 
 def test_a_giveback_arm_was_armed_only_after_a_gain_and_missed_the_first_cycle():
-    """Armed from the FIRST evaluation: the first reading seeds the high and is
-    already evaluated against it."""
-    state, fired = giveback_trigger(None, price_paid=1.0, now=T0, sellable=0.80,
+    """Armed from the FIRST evaluation. The first reading seeds the high (and so can
+    never itself fire: it IS the high); the very next reading is judged against it with
+    no gain required. A lot that never rises above its price paid -- the bid is 1.00
+    against 1.10 paid, 9 of the 11 real lots were under water at the first bid -- fires
+    on the second reading when it falls to 0.69. A gate on a gain (``high > price_paid``),
+    or a first reading that is not kept, leaves it unarmed."""
+    paid = 1.10
+    state, fired = giveback_trigger(None, price_paid=paid, now=T0, sellable=1.00,
                                     quote_age_s=5.0, giveback=0.30, rules=RULES)
     assert fired is False
-    assert state.high == 0.80 and state.cycles == 1
+    assert state.high == 1.00 and state.cycles == 1 and state.prev == (T0, 1.00)
+    assert state.high < paid                       # never in the money
+    state, fired = giveback_trigger(state, price_paid=paid, now=T0 + dt.timedelta(minutes=1),
+                                    sellable=0.69, quote_age_s=5.0, giveback=0.30, rules=RULES)
+    assert fired is True
+    assert state.high == 1.00 and state.cycles == 2
+
+
+def test_a_giveback_at_exactly_the_threshold_was_not_a_fire():
+    """'At or below': a bid of exactly 0.70 against a confirmed high of 1.00 fires GB30C,
+    and 0.71 does not. The comparison is inclusive; the binary residue of 1 - 0.30 must
+    not decide it."""
+    def second(bid):
+        state, _ = giveback_trigger(None, price_paid=1.0, now=T0, sellable=1.00, quote_age_s=5.0,
+                                    giveback=0.30, rules=RULES)
+        return giveback_trigger(state, price_paid=1.0, now=T0 + dt.timedelta(minutes=1),
+                                sellable=bid, quote_age_s=5.0, giveback=0.30, rules=RULES)[1]
+    assert second(0.70) is True
+    assert second(0.71) is False
+
+
+def test_a_lot_net_charged_one_round_trip_for_a_multi_contract_lot():
+    """Fees are per contract: 3 contracts bought at 1.00 and sold at 1.10 net
+    3 x (10.00 - 0.12)."""
+    assert arms.lot_net(1.00, 1.10, 3) == pytest.approx(3 * (10.00 - 0.12))
+    assert arms.lot_net(1.00, 1.10) == pytest.approx(10.00 - 0.12)
+    assert arms.lot_net(1.00, None) is None
+    assert arms.lot_net(1.00, float("inf")) is None
 
 
 def test_one_bid_flash_raised_the_giveback_reference():
@@ -285,7 +317,7 @@ def test_an_unreadable_bid_was_read_as_no_giveback():
     unknown age all return None and leave the state untouched."""
     base = ArmState(high=1.0, prev=(T0, 1.0), prev_age_s=5.0, cycles=3)
     later = T0 + dt.timedelta(minutes=1)
-    for sellable, age in [(None, 5.0), (0.0, 5.0), (float("nan"), 5.0), (0.5, 31.0),
+    for sellable, age in [(None, 5.0), (0.0, 5.0), (float("nan"), 5.0), (float("inf"), 5.0), (0.5, 31.0),
                           (0.5, None), (0.5, float("nan")), (0.5, -1.0)]:
         state, fired = giveback_trigger(base, price_paid=1.0, now=later, sellable=sellable,
                                         quote_age_s=age, giveback=0.30, rules=RULES)

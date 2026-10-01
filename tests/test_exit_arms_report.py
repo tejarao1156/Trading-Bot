@@ -11,9 +11,12 @@ one trial repeated, not many. Models:
 from __future__ import annotations
 
 import datetime as dt
+import random
+import types
 
 import pytest
 
+from tbot.learning import calibration
 from tbot.market_calendar import ET
 from tbot.risk.exit_arms import (
     ArmOutcome,
@@ -70,13 +73,42 @@ def test_the_arm_report_counted_concurrent_lots_as_independent():
     assert report([*five_together, row(9, start_min=120)])["HOLD60"].independent_windows == 2
 
 
+def _calibration_count(windows):
+    """What ``learning.calibration._independent`` keeps of the same windows. It reads
+    only ``resolved_at`` and ``outcome.holding_s``, so a stand-in carrying those two is
+    the real input."""
+    rows = [types.SimpleNamespace(
+        resolved_at=end, outcome=types.SimpleNamespace(holding_s=(end - start).total_seconds()))
+        for start, end in windows]
+    return len(calibration._independent(rows))
+
+
+def _w(start_min, end_min):
+    return (D0 + dt.timedelta(minutes=start_min), D0 + dt.timedelta(minutes=end_min))
+
+
 def test_the_independent_window_sweep_matches_the_calibrations_own():
-    a = (D0, D0 + dt.timedelta(minutes=30))
-    b = (D0 + dt.timedelta(minutes=30), D0 + dt.timedelta(minutes=60))   # starts at a's end
-    c = (D0 + dt.timedelta(minutes=10), D0 + dt.timedelta(minutes=50))   # straddles both
-    assert independent_window_count([a, b]) == 2
-    assert independent_window_count([a, b, c]) == 2
-    assert independent_window_count([]) == 0
+    """Compared with ``calibration._independent`` on the same windows, including the
+    case that separates sweeping by END from sweeping by START: one long window opened
+    first with two short ones inside it. By end the short two are independent (2); by
+    start the long one is kept first and swallows both (1)."""
+    a, b, c = _w(0, 30), _w(30, 60), _w(10, 50)       # b starts at a's end; c straddles both
+    long_, early, late = _w(0, 100), _w(10, 20), _w(20, 30)
+    for windows, expected in (([a, b], 2), ([a, b, c], 2), ([], 0),
+                              ([long_, early, late], 2), ([late, long_, early], 2)):
+        assert independent_window_count(windows) == expected == _calibration_count(windows)
+
+
+def test_the_independent_window_sweep_disagreed_with_the_calibration_on_random_windows():
+    """The same sweep, compared with ``calibration._independent`` itself on 300 random
+    sets of windows (ties, abutting ends and containment all occur at 5-minute steps)."""
+    rng = random.Random(20261001)
+    for _ in range(300):
+        windows = []
+        for _ in range(rng.randint(0, 12)):
+            start = rng.randrange(0, 120, 5)
+            windows.append(_w(start, start + rng.randrange(5, 90, 5)))
+        assert independent_window_count(windows) == _calibration_count(windows), windows
 
 
 def test_the_arm_report_ruled_below_the_floor():
