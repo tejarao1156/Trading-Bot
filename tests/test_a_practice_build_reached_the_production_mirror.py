@@ -144,7 +144,8 @@ def test_the_venue_credentials_come_from_the_env_build_was_given(
     environment, a blank scratch env must arm nothing."""
     handed: list = []
 
-    def spy(env, *, armed, protective=False):
+    def spy(env, *, armed, protective=False,
+            session_scoped_protective_coid=False):
         handed.append(dict(env))
         return None
 
