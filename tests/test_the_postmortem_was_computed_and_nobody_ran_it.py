@@ -273,14 +273,16 @@ def test_a_finished_ledger_was_asked_again_every_five_minutes(app, tmp_path, spy
     """Every trip explained is a finished job: no retry timer. (The stage tells
     "nothing left" from "could not look" by the reason the writer gives, and a
     reworded reason would turn this into a read every five minutes.)"""
-    trade_one(app.conn)
+    for i in range(2):
+        trade_one(app.conn, suffix=str(i), occ=other_contract(i))
     book(tmp_path / "pq")
-    app.run_once(AFTER)
-    app.run_once(AFTER + dt.timedelta(minutes=1))     # fill id unchanged, nothing waiting
-    assert len(spy) == 1
+    app.run_once(AFTER)                               # two written: the cap, so ask again at once
+    assert len(spy) == 1 and spy[0]["out"].inserted == 2
+    app.run_once(AFTER + dt.timedelta(minutes=1))     # nothing left to explain
+    assert len(spy) == 2 and "already has" in spy[1]["out"].reason
     assert app._postmortem_retry_at is None
     app.run_once(AFTER + dt.timedelta(seconds=RETRY_AFTER_S * 3))
-    assert len(spy) == 1
+    assert len(spy) == 2, "a finished ledger was read again on a timer"
 
 
 def test_a_book_that_could_not_be_found_was_never_asked_again(app, spy):
