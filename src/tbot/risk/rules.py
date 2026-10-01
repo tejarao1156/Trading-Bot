@@ -957,7 +957,17 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     # The blackout window applies to any scheduled catalyst, earnings and
     # deliveries alike: opening premium in the days immediately before one is
     # the case the measurement is most directly about.
-    event = is_in_event_window(ctx.now)
+    #
+    # A deliveries release is blacked out only for an intraday window from its
+    # release minute (see `_DELIVERIES_AFTER` in `tbot.data.events`): the bot is
+    # flat by 15:40, so a Wednesday or Thursday entry cannot be holding when
+    # Friday's number prints. Earnings keep their day window. The config key
+    # `deliveries_blackout_intraday` is the rollback: False restores the old
+    # two-days-before, one-day-after deliveries window. A config that does not
+    # carry the key reads as the default (True).
+    event = is_in_event_window(
+        ctx.now,
+        deliveries_intraday=bool(ctx.config.get("deliveries_blackout_intraday", True)))
     if event is not None and event.kind in ("earnings", "deliveries"):
         return Verdict.fail(
             "R17", f"inside the blackout for {event.name}: buying premium into a "

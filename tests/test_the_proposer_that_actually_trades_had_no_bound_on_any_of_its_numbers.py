@@ -303,33 +303,36 @@ def test_a_settings_row_below_the_chain_delay_is_refused_not_clamped():
 
 # ----------------------------------- a bound that admitted its own exception
 def test_the_cost_fraction_ceiling_admitted_the_value_the_invariant_excludes():
-    """The bound said 1.0 and the invariant said strictly less than full size.
+    """Rewritten 2026-10-01 for the operator-approved whole-cap budget.
 
-    ``validate_overlay`` tests ``lo <= value <= hi``, so a ceiling of 1.0 let
-    through the one value at which ``lab_budget(config) < desk`` is false --
-    the inequality `test_the_lab_budget_cannot_reach_full_size` and
-    `test_app.py`'s live-path assertion both rest on. A bound whose comment
-    appeals to an invariant it does not enforce is worse than no bound, because
-    the next reader stops checking.
+    This used to say the bound's 1.0 ceiling admitted the one value at which
+    ``lab_budget(config) < desk`` is false, because ``validate_overlay`` tests
+    ``lo <= value <= hi``. The invariant is now "the drive never spends more
+    than the desk's cap" (``<=``), the key is ``opening_drive_budget_share``,
+    and the bound is made to agree with THAT: 1.0 is the whole cap and is
+    allowed, and nothing above it is, because a budget above R2's cap is an
+    order the risk engine can only refuse. A bound whose comment appeals to an
+    invariant it does not enforce is worse than no bound.
     """
-    key = "opening_drive_max_cost_fraction"
+    key = "opening_drive_budget_share"
     lo, hi = BOUNDS[key]
-    assert hi < 1.0, (
-        f"{key} ceilings at {hi}, which the inclusive check accepts, and at "
-        f"1.0 the drive takes the desk's whole per-contract budget")
+    assert hi == 1.0, f"{key} ceilings at {hi}, not the desk's whole cap"
 
-    accepted, complaints = validate_overlay({key: 1.0}, DEFAULTS)
-    assert key not in accepted
-    assert any(key in c for c in complaints), complaints
+    ok, _ = validate_overlay({key: 1.0}, DEFAULTS)
+    assert ok[key] == 1.0
+    for over in (1.0000001, 1.01, 2.0):
+        accepted, complaints = validate_overlay({key: over}, DEFAULTS)
+        assert key not in accepted, over
+        assert any(key in c for c in complaints), complaints
 
-    # Every value the bound admits keeps the invariant the comment claims.
+    # Every value the bound admits keeps the invariant: never above the cap.
     desk = min(DEFAULTS["capital"] * DEFAULTS["max_position_fraction"],
                DEFAULTS["max_cost_per_contract"])
     for value in (lo, hi):
         ok, _ = validate_overlay({key: value}, DEFAULTS)
         assert ok[key] == value
-        assert lab_budget({**DEFAULTS, key: value}) < desk, (
-            f"at {key}={value} the lab strategy reaches the desk's full size")
+        assert lab_budget({**DEFAULTS, key: value}) <= desk, (
+            f"at {key}={value} the drive spends more than the desk's cap")
 
 
 # -------------------------------------- what a scalar range cannot say alone

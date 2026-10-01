@@ -850,17 +850,45 @@ def test_r17_blackout_covers_deliveries_but_spanning_does_not():
 
 
 def test_r17_still_refuses_opening_inside_a_deliveries_blackout():
-    """The window itself covers any scheduled catalyst: opening premium in the
-    days immediately before one is what the measurement is most directly about."""
+    """Updated 2026-10-01 to the new meaning, not loosened.
+
+    This test used to assert that the day BEFORE a deliveries release was
+    refused ("opening premium in the days immediately before one is what the
+    measurement is most directly about"). That measurement (-11% at t=19.55) is
+    for EARNINGS; for deliveries it is an analogy, and a bot that is flat by
+    15:40 every night cannot be holding on the morning the number prints. The
+    deliveries window is now intraday, from the release minute, so what R17
+    still refuses is an entry INSIDE that window, and what it now allows is the
+    Wednesday and Thursday before. The earnings half keeps its three-days-
+    before window exactly, and is pinned here so the two cannot be confused.
+    """
     from tbot.data.events import TSLA_SCHEDULE
     from tbot.risk.rules import r17_no_premium_across_earnings
 
     deliveries = next(e for e in TSLA_SCHEDULE if e.kind == "deliveries")
-    inside = deliveries.when - dt.timedelta(days=1)
+
+    # Inside the release window: still refused, and says so.
+    inside = deliveries.when + dt.timedelta(minutes=10)
     v = r17_no_premium_across_earnings(
         single_leg(quote=quote(expiry=inside.date())), ctx(now=inside))
     assert not v.passed
     assert "blackout" in v.detail
+
+    # The days before are allowed: Thursday morning and the day before that.
+    for before in (deliveries.when - dt.timedelta(days=1),
+                   deliveries.when - dt.timedelta(days=2)):
+        v = r17_no_premium_across_earnings(
+            single_leg(quote=quote(expiry=before.date())), ctx(now=before))
+        assert v.passed, f"{before}: {v.detail}"
+
+    # The earnings analogue, unchanged: three days before is still refused.
+    earnings = next(e for e in TSLA_SCHEDULE if e.kind == "earnings")
+    for before in (earnings.when - dt.timedelta(days=3) + dt.timedelta(minutes=1),
+                   earnings.when - dt.timedelta(days=1)):
+        v = r17_no_premium_across_earnings(
+            single_leg(quote=quote(expiry=before.date())), ctx(now=before))
+        assert not v.passed, f"{before} was allowed"
+        assert "blackout" in v.detail
 
 
 # --------------------------------------------- R9 is fed a real underlying age

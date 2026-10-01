@@ -70,9 +70,22 @@ CHOSEN = "TSLA260909C00410000"                    # what the fixture picks at $1
 # repricer refusing it, and the $125 budget is the only thing that can.
 
 
+# Every number in this file ($125, $75, $50, $143 against $125) is the HALF-share
+# geometry the defects were measured on. The shipped share became 1.0 on
+# 2026-10-01 (the whole of R2's cap), at which `drive_budget` is simply
+# `min(lab_budget, affordable_cap)` and the "fraction applies to the live cap
+# too" defect cannot show: a share of 1.0 is the live cap. So the share is
+# pinned to 0.5 here ON PURPOSE -- the mechanisms (one budget applied twice,
+# the share taken of the live cap, rank-then-filter) are what these tests
+# guard, and they only have teeth below 1.0. The shipped 1.0 is pinned in
+# `test_the_drive_budget_followed_half_of_the_account_cap.py`.
+HALF = 0.5
+
+
 @pytest.fixture()
 def app(tmp_path):
     a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    a.config["opening_drive_budget_share"] = HALF
     yield a
     a.close()
 
@@ -203,8 +216,9 @@ def test_a_drawn_down_float_picked_the_drive_contract_r2_would_refuse(
 
 @pytest.fixture()
 def config():
-    """The shipped defaults: $1,000 float, so a $125 lab budget."""
-    return load_config({})
+    """The shipped defaults at the HALF share this file was measured on: a $1,000
+    float, so a $125 lab budget. See `HALF` above for why it is pinned."""
+    return load_config({}) | {"opening_drive_budget_share": HALF}
 
 
 def test_a_drawn_down_float_still_buys_the_contract_its_lab_fraction_affords(

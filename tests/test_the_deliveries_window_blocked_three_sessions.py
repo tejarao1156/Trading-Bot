@@ -204,3 +204,105 @@ def test_the_dashboard_blackout_banner_agrees_with_the_gate():
     for now in (_et(9, 30, 11, 0), _et(10, 1, 11, 0)):
         assert is_in_event_window(now) is None
         assert _r17(now).passed
+
+
+# ----------------------------------------------------------------- the rollback
+# The change is the DEFAULT (the operator approved it), so requirement zero is
+# met by a switch that restores today's window, not by shipping it off.
+SWITCH = "deliveries_blackout_intraday"
+
+
+def _r17_with(now: dt.datetime, **config):
+    cfg = {**ctx().config, **config}
+    intent = single_leg(quote=quote(expiry=EXPIRY), submitted_at=now)
+    return r17_no_premium_across_earnings(
+        intent, ctx(now=now, asof=now.date(), config=cfg))
+
+
+def test_the_deliveries_rollback_switch_was_declared_and_reached_nothing():
+    """A key in DEFAULTS that no gate reads is a promise not kept.
+
+    Flip it and R17 must change, in both directions, at the exact edges of the
+    OLD window (two days before the release, one day after) -- so "restores
+    today's behaviour" is proven against the number, not against the code that
+    computes it.
+    """
+    from tbot.config import DEFAULTS
+
+    assert DEFAULTS[SWITCH] is True, "the operator-approved behaviour is the default"
+
+    old_start = DELIVERIES.when - dt.timedelta(days=2)     # Wed 30 Sep 09:01
+    old_end = DELIVERIES.when + dt.timedelta(days=1)       # Sat  3 Oct 09:01
+    old_only = (old_start, _et(9, 30, 15, 0), _et(10, 1, 11, 0),
+                _et(10, 2, 7, 30), old_end)
+    outside_old = (old_start - dt.timedelta(seconds=1),
+                   old_end + dt.timedelta(seconds=1), _et(10, 5, 10, 0))
+
+    for now in old_only:
+        off = _r17_with(now, **{SWITCH: False})
+        assert not off.passed, f"switch off: R17 allowed {now:%a %d %b %H:%M:%S}"
+        assert "Q3 2026 deliveries" in off.detail
+        # Flipped back: the intraday window again, so these pass.
+        assert _r17_with(now, **{SWITCH: True}).passed, now
+    for now in outside_old:
+        assert _r17_with(now, **{SWITCH: False}).passed, now
+
+    # The release half hour is refused either way.
+    for flag in (True, False):
+        assert not _r17_with(_et(10, 2, 9, 15), **{SWITCH: flag}).passed
+    assert _r17_with(_et(10, 2, 9, 31, 1), **{SWITCH: True}).passed
+    assert not _r17_with(_et(10, 2, 9, 31, 1), **{SWITCH: False}).passed
+
+    # A config that does not carry the key behaves as the default does.
+    bare = {k: v for k, v in ctx().config.items() if k != SWITCH}
+    now = _et(10, 1, 11, 0)
+    intent = single_leg(quote=quote(expiry=EXPIRY), submitted_at=now)
+    assert r17_no_premium_across_earnings(
+        intent, ctx(now=now, asof=now.date(), config=bare)).passed
+
+
+def test_the_rollback_switch_leaves_earnings_and_macro_alone():
+    fomc = next(e for e in MACRO_SCHEDULE if e.name == "FOMC statement Oct 28")
+    for flag in (True, False):
+        for now in (_et(10, 18, 16, 6), _et(10, 21, 10, 0), _et(10, 22, 10, 0)):
+            assert not _r17_with(now, **{SWITCH: flag}).passed, (flag, now)
+        assert _r17_with(_et(10, 14, 12, 0), **{SWITCH: flag}).passed
+        assert not _r17_with(fomc.when, **{SWITCH: flag}).passed
+
+
+def test_the_switch_reaches_the_service_through_the_real_config_path():
+    """Env, the settings-table validator and the overlay: a brand-new key has
+    no stale row, so the default arrives; a row that says False is accepted and
+    wins (that is the rollback a human performs)."""
+    from tbot.config import load_config
+    from tbot.storage.config_sync import apply_overlay
+    from tbot.storage.config_table import validate_overlay
+
+    cfg = load_config(env={})
+    assert cfg[SWITCH] is True
+    assert load_config(
+        env={"TBOT_DELIVERIES_BLACKOUT_INTRADAY": "false"})[SWITCH] is False
+
+    accepted, complaints = validate_overlay({SWITCH: False}, cfg)
+    assert accepted == {SWITCH: False}, complaints
+    merged = apply_overlay(cfg, accepted, env={})
+    assert merged[SWITCH] is False
+    assert not _r17_with(_et(10, 1, 11, 0), **{SWITCH: merged[SWITCH]}).passed
+
+
+def test_a_caller_with_the_config_in_hand_cannot_disagree_with_the_gate():
+    """`is_in_event_window` and `classify_timing` take the switch."""
+    wed = _et(9, 30, 11, 0)
+    assert is_in_event_window(wed) is None
+    assert is_in_event_window(wed, deliveries_intraday=False).name == DELIVERIES.name
+    assert is_in_event_window(_et(10, 3, 9, 1), deliveries_intraday=False).name == DELIVERIES.name
+    assert is_in_event_window(_et(10, 3, 9, 2), deliveries_intraday=False) is None
+
+    item = NewsItem(news_id="n1", source="x", title="Tesla shares move",
+                    published_ts=wed, ts_kind="published",
+                    origin_domain="example.com", url="https://example.com/a")
+    cluster = NewsCluster(cluster_id="c1", items=[item],
+                          event_class=EventClass.UNCLASSIFIED)
+    assert classify_timing(cluster, now=wed) is Timing.UNKNOWN
+    assert classify_timing(cluster, now=wed,
+                           deliveries_intraday=False) is Timing.SCHEDULED

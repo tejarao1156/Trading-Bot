@@ -63,8 +63,12 @@ the -2% to -6% above.
    make ``OpeningDriveLog.record`` unreachable in every configuration the bot
    has: nothing fills in dry run, so the once-a-day record would never be
    written by anything.
-2. Its per-contract budget is ``opening_drive_max_cost_fraction`` of the desk's,
-   so it **cannot reach full size** by construction, not by convention.
+2. Its per-contract budget is ``opening_drive_budget_share`` of the desk's. The
+   share was one half until 2026-10-01 and is now 100% (operator-approved):
+   the drive may spend up to R2's per-position cap and **never more**, because
+   the share is capped at 1.0 in code and in the bounds, and R2 still refuses
+   any order above 25% of the float. It is a new key because a row in the
+   settings table outranks a default; see :data:`BUDGET_SHARE_KEY`.
 3. It buys one contract, once a day, and the day is written to disk.
 4. It will not buy an expiry the volatility surface calls RICH, and it refuses
    the session rather than dropping to a cheaper tenor that does not exist. On
@@ -518,35 +522,72 @@ class OpeningDriveLog:
             return False
 
 
+BUDGET_SHARE_KEY = "opening_drive_budget_share"
+"""The config key for the drive's share of the desk's per-contract cap.
+
+A NEW key, not the old ``opening_drive_max_cost_fraction``. A row in the
+settings table outranks a default in ``config.py`` ("a row seeded from an old
+default is never revisited", ``storage/config_sync.py``), and the live table
+holds ``opening_drive_max_cost_fraction = 0.5``. Changing that default to 1.0
+changed nothing on the running bot; a key with no stale row takes its default
+at the next start. The old key is retired (no longer in ``DEFAULTS``), so its
+row is refused with a complaint and nothing reads it.
+"""
+
+DEFAULT_BUDGET_SHARE = 1.0
+"""What a config that does not carry the key reads as: the shipped default."""
+
+
+def _budget_share(config: dict) -> float:
+    """The drive's share of the desk's cap, never above 1.0.
+
+    **Capped at 1.0 here as well as in the bounds.** The settings-row bound
+    refuses a row above 1.0, but the environment is allowed more than a row
+    (`config._refuse_meaningless`), and a share above 1.0 would be a drive
+    budget above R2's per-position cap: orders the risk engine can only refuse.
+    ``min(1.0, share)`` keeps a negative share as written (it refuses every
+    contract, the tightest reading) and turns a NaN into 1.0, which is the
+    desk's own cap and no looser than it.
+    """
+    return min(1.0, float(config.get(BUDGET_SHARE_KEY, DEFAULT_BUDGET_SHARE)))
+
+
 def lab_budget(config: dict) -> float:
     """The most the drive may spend on one contract.
 
-    A fraction of the desk's per-contract cap, so this path cannot reach full
-    size however the desk's budget is later raised. The desk cap itself is
-    already the tighter of the 25% per-position rule and the operator's dollar
-    limit; taking a fraction of that keeps both constraints binding.
+    ``opening_drive_budget_share`` of the desk's per-contract cap: **100% by
+    default** (operator-approved 2026-09-30), so $250 on the declared $1,000
+    float, which is exactly R2's cap and no more. It used to be half, and on a
+    $764.44 float that was $95.55, a budget at which the drive found no put all
+    of a Wednesday (0-2 contracts pass its other filters; at $191.11, 8-10
+    do). The desk cap itself is the tighter of the 25% per-position rule and
+    the operator's dollar limit, so both stay binding: **no risk limit is
+    loosened.** R2 still refuses any order above 25% of the float, and
+    :func:`_budget_share` never lets the share exceed 1.0.
     """
     desk = min(float(config["capital"]) * float(config["max_position_fraction"]),
                float(config.get("max_cost_per_contract", 1e9)))
-    return desk * float(config.get("opening_drive_max_cost_fraction", 0.5))
+    return desk * _budget_share(config)
 
 
 def drive_budget(config: dict, live_cap: float | None = None) -> float:
-    """The drive's budget against what THIS account can pay: the same fraction.
+    """The drive's budget against what THIS account can pay: the same share.
 
     ``live_cap`` is the desk's per-contract cap measured on live float equity
     (``affordable_cap``, the number R2 sizes off). The drive takes
-    ``opening_drive_max_cost_fraction`` of it, exactly as :func:`lab_budget`
-    takes that fraction of the declared desk cap, and the tighter of the two
-    wins.
+    ``opening_drive_budget_share`` of it, exactly as :func:`lab_budget` takes
+    that share of the declared desk cap, and the tighter of the two wins.
+    At the default share of 1.0 that is ``min(lab_budget, affordable_cap)``:
+    $250 at the declared float, $191.11 at a $764.44 float -- R2's own cap in
+    both cases, never above it.
 
-    **The fraction applies to both, or the lab reaches full size in a
-    drawdown.** The first composition was ``min(lab_budget, affordable_cap)``,
-    and on a $400 float that is ``min($125, $100)`` -- the desk's WHOLE live
-    cap, handed to a lab path whose contract is that it "cannot reach full size
-    by construction", and handed to it precisely when the account is drawn
-    down and the lab should be smallest. Fraction-consistent, the same float
-    gives $50.
+    **The share applies to both, so a share below 1.0 still means a lab path
+    smaller than the desk in a drawdown.** The first composition was
+    ``min(lab_budget, affordable_cap)`` with a half-size ``lab_budget``, and on
+    a $400 float that is ``min($125, $100)`` -- the desk's WHOLE live cap, handed
+    to the path precisely when the account is drawn down. Share-consistent, a
+    0.5 share gives $50 on that float. The mechanism is unchanged; only the
+    shipped share moved.
 
     ``lab_budget`` is the first argument to ``min`` so a NaN ``live_cap`` falls
     back to it: ``min`` keeps its first argument unless a later one is strictly
@@ -556,8 +597,7 @@ def drive_budget(config: dict, live_cap: float | None = None) -> float:
     lab = lab_budget(config)
     if live_cap is None:
         return lab
-    frac = float(config.get("opening_drive_max_cost_fraction", 0.5))
-    return min(lab, float(live_cap) * frac)
+    return min(lab, float(live_cap) * _budget_share(config))
 
 
 def official_open_price(series: BarSeries | None,

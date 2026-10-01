@@ -25,7 +25,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from tbot.data.news import EventClass, NewsCluster
@@ -427,8 +427,25 @@ TSLA_SCHEDULE: list[ScheduledEvent] = [
 ]
 
 
+def _legacy_deliveries(schedule: list[ScheduledEvent],
+                       deliveries_intraday: bool) -> list[ScheduledEvent]:
+    """The schedule with the deliveries windows put back, when the switch is off.
+
+    `deliveries_blackout_intraday` is the rollback for the intraday window: with
+    it ``False`` a deliveries entry loses its ``blackout_before``/``after`` and
+    ``window()`` returns the day-granularity default it always had (two days
+    before, one day after). Earnings and macro entries are returned as they
+    are. With the switch on, the very same list comes back untouched.
+    """
+    if deliveries_intraday:
+        return schedule
+    return [replace(e, blackout_before=None, blackout_after=None)
+            if e.kind == "deliveries" else e for e in schedule]
+
+
 def classify_timing(cluster: NewsCluster, *, now: dt.datetime | None = None,
-                    schedule: list[ScheduledEvent] | None = None) -> Timing:
+                    schedule: list[ScheduledEvent] | None = None,
+                    deliveries_intraday: bool = True) -> Timing:
     """Whether this cluster was foreseeable.
 
     A headline merely *announcing* a future event is scheduled news about it, not
@@ -437,7 +454,9 @@ def classify_timing(cluster: NewsCluster, *, now: dt.datetime | None = None,
     # Both calendars: the company's own events and the macro releases are
     # different risks refused by different rules, but "is now inside some
     # published event window" is one question with one answer.
-    schedule = (TSLA_SCHEDULE + MACRO_SCHEDULE) if schedule is None else schedule
+    schedule = _legacy_deliveries(
+        (TSLA_SCHEDULE + MACRO_SCHEDULE) if schedule is None else schedule,
+        deliveries_intraday)
     now = now or cluster.first_seen or dt.datetime.now(dt.UTC)
 
     titles = " ".join(i.title for i in cluster.items)
@@ -745,13 +764,23 @@ def macro_schedule_coverage(now: dt.datetime,
 
 
 def is_in_event_window(now: dt.datetime,
-                       schedule: list[ScheduledEvent] | None = None
+                       schedule: list[ScheduledEvent] | None = None, *,
+                       deliveries_intraday: bool = True
                        ) -> ScheduledEvent | None:
-    """The scheduled event whose blackout window contains ``now``, if any."""
+    """The scheduled event whose blackout window contains ``now``, if any.
+
+    ``deliveries_intraday`` is the config switch
+    ``deliveries_blackout_intraday``: ``True`` (the default) uses the intraday
+    deliveries window, ``False`` restores the two-days-before, one-day-after
+    window. A caller that holds the configuration passes it, so no reader can
+    disagree with R17 about whether a day is blacked out.
+    """
     # Both calendars: the company's own events and the macro releases are
     # different risks refused by different rules, but "is now inside some
     # published event window" is one question with one answer.
-    schedule = (TSLA_SCHEDULE + MACRO_SCHEDULE) if schedule is None else schedule
+    schedule = _legacy_deliveries(
+        (TSLA_SCHEDULE + MACRO_SCHEDULE) if schedule is None else schedule,
+        deliveries_intraday)
     for event in schedule:
         if event.contains(now):
             return event
