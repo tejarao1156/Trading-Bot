@@ -140,6 +140,9 @@ request conflicts with one, say so before building.
 - Verify facts against primary sources rather than memory. Recalled figures have
   been wrong twice here, including a published reference table.
 - `ruff check` and the full suite pass before anything is called done.
+- **Outbound requests carry no identity.** No email address, name, account id or other personal identifier goes into a User-Agent, URL, header or payload sent to
+  a third party. Research fetches use a neutral agent string such as `Mozilla/5.0 (compatible; research-check)`, and honour robots.txt and the site's terms. An agent put
+  the operator's email in the User-Agent of about 25 fetches to six sites on 1 Oct 2026; its prompt had never said not to.
 - **Market hours are for research; implementation happens outside them.** On a
   trading day, from 09:30 to 16:00 ET, nothing is built, reviewed, verified or
   merged. That time goes to read-only research for the tasks queued next. Each
