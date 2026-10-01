@@ -1300,8 +1300,15 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
     assert intent.limit_price * 100.0 <= (
         min(app.config["capital"] * app.config["max_position_fraction"],
             app.config["max_cost_per_contract"])
-        * app.config["opening_drive_max_cost_fraction"]), \
-        "a lab strategy cannot reach the desk's full size"
+        * app.config["opening_drive_budget_share"]), \
+        "the drive offered more than its share of the desk's per-contract cap"
+    # Updated 2026-10-01: the share is 1.0 by operator decision, so the drive
+    # may spend up to the desk's cap -- and never above it, which is what R2
+    # (asked just below) enforces independently of the drive's own budget.
+    assert app.config["opening_drive_budget_share"] <= 1.0
+    assert intent.limit_price * 100.0 <= min(
+        app.config["capital"] * app.config["max_position_fraction"],
+        app.config["max_cost_per_contract"])
 
     decision = evaluate(intent, RuleContext(
         account=app.engine._account_state(at, {}), config=app.config,

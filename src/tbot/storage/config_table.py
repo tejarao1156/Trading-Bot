@@ -376,25 +376,22 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # this session. One minute is the floor because that is one bar, and a
     # threshold below the sampling interval refuses every cycle.
     "opening_drive_max_bar_age_s": (60.0, 900.0),
-    # The share of the desk's per-contract budget this proposer may spend. The
-    # risk engine's own caps still apply above this, so a row here can tighten
-    # and never loosen, and the floor keeps a row from silencing the strategy
+    # The share of the desk's per-contract cap this proposer may spend. The
+    # risk engine's own caps still apply above this (R2 refuses any order above
+    # 25% of the float), and the floor keeps a row from silencing the strategy
     # with a budget no contract can fit inside.
     #
-    # **The ceiling is 0.99, and the missing hundredth is the whole of it.**
-    # `lab_budget` is `desk * this`, and two tests rest on the STRICT
-    # inequality that makes this a lab strategy rather than the desk itself:
-    # `test_the_lab_budget_cannot_reach_full_size` asserts
-    # `lab_budget(config) < desk`, and `test_app.py`'s live-path assertion says
-    # "a lab strategy cannot reach the desk's full size". The check below is
-    # inclusive (`lo <= value <= hi`), so a ceiling of 1.0 admitted the one
-    # value at which that invariant is FALSE -- the bound excluded everything
-    # except the case it existed to exclude.
-    #
-    # 0.99 is not a judgement about how much of the desk the drive should get.
-    # 0.50 in `DEFAULTS` is that judgement. This is the bound made to agree with
-    # the invariant its own comment appealed to.
-    "opening_drive_max_cost_fraction": (0.05, 0.99),
+    # **The ceiling is 1.0 and the check below is inclusive, so 1.0 is allowed.**
+    # That is the whole of the share: the drive may spend up to the desk's cap
+    # and never more, and `opening_drive.lab_budget` caps the share at 1.0 in
+    # code as well, so an environment value above it cannot loosen anything
+    # either. Until 2026-10-01 this key was `opening_drive_max_cost_fraction`
+    # with a ceiling of 0.99, there to keep `lab_budget(config) < desk`; the
+    # operator approved the full cap, those two strict-inequality tests were
+    # rewritten to `<=`, and the new name is what lets the new default reach the
+    # running bot (a settings row outranks a default, and the old key's live row
+    # is 0.5).
+    "opening_drive_budget_share": (0.05, 1.0),
     # Entries per session. One is the strategy as designed and measured; the
     # ceiling is the operator's own all-day paper setting with room above it,
     # and zero is outside the range because a row that means "off" should say

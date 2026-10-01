@@ -152,14 +152,14 @@ def test_a_sign_typo_on_a_drive_limit_loosened_it_to_the_paper_default():
     """
     from tbot.compute.opening_drive import lab_budget
 
-    for var, raw in (("TBOT_OPENING_DRIVE_MAX_COST_FRACTION", "-0.5"),
+    for var, raw in (("TBOT_OPENING_DRIVE_BUDGET_SHARE", "-0.5"),
                      ("TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY", "-8"),
                      ("TBOT_OPENING_DRIVE_END_MIN", "-28"),
                      ("TBOT_OPENING_DRIVE_MAX_BAR_AGE_S", "-780")):
         key = ENV_OVERRIDES[var]
         cfg = load_config({var: raw})
         assert cfg[key] == type(DEFAULTS[key])(raw), f"{var} loaded as {cfg[key]!r}"
-    assert lab_budget(load_config({"TBOT_OPENING_DRIVE_MAX_COST_FRACTION": "-0.5"})) < 0
+    assert lab_budget(load_config({"TBOT_OPENING_DRIVE_BUDGET_SHARE": "-0.5"})) < 0
 
 
 def test_a_sign_typo_outside_the_risk_engine_loosened_a_ceiling_to_the_paper_default():

@@ -675,6 +675,16 @@ DEFAULTS: dict[str, Any] = {
     # observations on days when the news path (about 33% of cycles against a 75%
     # bar) collects none.
     "opening_drive_enabled": True,
+    # --- R17 for Tesla deliveries releases ---
+    # True (the default, approved by the operator 30 Sep 2026): a deliveries
+    # release refuses a new position only in an INTRADAY window from the
+    # release minute (30 minutes, 09:01-09:31 for a 09:01 release), because the
+    # bot is flat by 15:40 and cannot be holding when the number prints. False
+    # is the rollback: the old window of two days before to one day after,
+    # which blacked out Wed 30 Sep 09:01 to Sat 3 Oct 09:01. Earnings keep
+    # their own day window whatever this says, and so do macro releases. Read
+    # by `risk/rules.py` (R17) and `app.py`'s event-window readers.
+    "deliveries_blackout_intraday": True,
     # Minutes after the OFFICIAL session open, not a wall clock. 09:46 to 09:58
     # on a normal day, and unchanged on a 13:00 half day because the open does
     # not move -- which a hard-coded "09:46" would also get right today and
@@ -709,10 +719,21 @@ DEFAULTS: dict[str, Any] = {
     # 30 bp is under one opening bar of movement: this selects the direction of
     # an ordinary opening, it does not identify an unusual one.
     "opening_drive_move_threshold": 0.0030,
-    # Half the desk's per-contract budget. The cap exists so a hypothesis with a
-    # measured premium expectancy of -2% to -6% cannot reach full size, and a
-    # test fails if it is ever set to 1.0 or above.
-    "opening_drive_max_cost_fraction": 0.50,
+    # The drive's share of the desk's per-contract cap (R2's 25% of the float,
+    # bounded by `max_cost_per_contract`): 1.0, i.e. up to R2's cap and never
+    # more. It was half (`opening_drive_max_cost_fraction`, 0.50) until
+    # 2026-10-01, and on a $764.44 float that was $95.55, a budget at which the
+    # drive found no put all of a Wednesday. The operator approved the whole
+    # cap. R2 still refuses any order above it, and the code caps this at 1.0.
+    #
+    # **A NEW key, deliberately.** The settings table holds a row
+    # `opening_drive_max_cost_fraction = 0.5`, and a row outranks a default
+    # ("a row seeded from an old default is never revisited",
+    # `storage/config_sync.py`), so raising the old key's default would have
+    # changed nothing on the running bot. The old key is retired -- not in
+    # DEFAULTS, so its row is refused with a complaint and read by nothing --
+    # and this one has no row, so its default arrives at the next start.
+    "opening_drive_budget_share": 1.0,
     # How old the newest five-minute bar may be before the move reads as
     # unknown. Measured against the live vendor rather than argued from bar
     # lengths -- 600.0 was the argued number and it was wrong.
@@ -1183,7 +1204,7 @@ _CEILINGS = frozenset({
     "spread_width_max",
     "max_underlying_staleness_s",
     "max_chain_staleness_s",
-    "opening_drive_max_cost_fraction",
+    "opening_drive_budget_share",
     "opening_drive_max_fires_per_day",
     "opening_drive_end_min",
     "opening_drive_max_bar_age_s",
@@ -1208,7 +1229,7 @@ every cost or count exceeds it); R15 ``open >= max_open`` and ``deployed +
 debit > equity * max_total``; R3 ``spread_fraction > max_spread``; R5 against
 ``spread_width_max``; R7 ``basis * frac`` with ``basis = min(equity,
 capital)``; R9 ``quote_age_s > max_c``; the opening drive's budget
-``capital * max_position_fraction * max_cost_fraction``, its window end
+``capital * max_position_fraction * budget_share``, its window end
 ``open + end_min``, its bar age, and its fire count ``max(1, limit)``.
 
 Six more, added 2026-09-24 (audit W4, survivor B1: these were still taking the

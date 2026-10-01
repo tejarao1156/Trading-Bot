@@ -591,6 +591,11 @@ def test_the_blackout_window_reached_only_the_news_path(snapshot):
     position. Measured through `build_view` at 2026-10-01 14:00 UTC, inside the
     2026-09-30/2026-10-03 window: the reading came back at 0.80 with an empty
     blockers list and `is_actionable` True.
+
+    Updated 2026-10-01 (R17D-A): the deliveries blackout is now the half hour
+    from the release minute, so the instant moved from the day before the
+    release (no longer a blackout) to 09:15 ET on release day, 13:15 UTC,
+    inside 09:01-09:31. The defect it guards is unchanged.
     """
     import datetime as dt
 
@@ -600,7 +605,7 @@ def test_the_blackout_window_reached_only_the_news_path(snapshot):
     for i in range(29):                       # ~92% realised: the front is CHEAP
         closes.append(closes[-1] * (1.06 if i % 2 else 1 / 1.06))
     view = build_view(
-        snapshot, [], now=dt.datetime(2026, 10, 1, 14, 0, tzinfo=dt.UTC),
+        snapshot, [], now=dt.datetime(2026, 10, 2, 13, 15, tzinfo=dt.UTC),
         chart=_hot_chart(), sources_agreeing=2, daily_closes=closes)
 
     assert view.carried_by == "structure"

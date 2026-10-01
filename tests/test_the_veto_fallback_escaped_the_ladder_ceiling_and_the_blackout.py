@@ -33,8 +33,8 @@ def test_the_veto_fallback_escaped_the_ladder_ceiling_and_the_blackout(
 
     # One blackout, seen identically by `build_view` and by the fallback.
     window = SimpleNamespace(name="TSLA earnings (test)")
-    monkeypatch.setattr(mv, "is_in_event_window", lambda at: window)
-    monkeypatch.setattr(app_mod, "is_in_event_window", lambda at: window,
+    monkeypatch.setattr(mv, "is_in_event_window", lambda at, **kw: window)
+    monkeypatch.setattr(app_mod, "is_in_event_window", lambda at, **kw: window,
                         raising=False)
 
     asked: list[tuple[str, dict]] = []

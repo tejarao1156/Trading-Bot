@@ -4159,7 +4159,9 @@ def _make_proposer(config: dict, state: DashboardState,
                     # default to a ceiling of 1.0 and no blackout, which on an
                     # L3 cycle re-opened here the gap `build_view` closed.
                     best_cluster = None
-                    window = is_in_event_window(now)
+                    window = is_in_event_window(
+                        now, deliveries_intraday=bool(
+                            config.get("deliveries_blackout_intraday", True)))
                     blackout = window.name if window else None
                     ceiling = float(result.level.confidence_ceiling)
                     best_reading = (

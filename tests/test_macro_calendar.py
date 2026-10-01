@@ -149,5 +149,17 @@ def test_the_company_calendar_is_unchanged():
     assert {e.kind for e in TSLA_SCHEDULE} == {"earnings", "deliveries"}
     for e in TSLA_SCHEDULE:
         start, end = e.window()
-        assert end - start >= dt.timedelta(days=3), \
-            f"{e.name}: the company blackout collapsed to an intraday window"
+        if e.kind == "earnings":
+            # Earnings keep exactly their window: three days before, one after.
+            assert (start, end) == (e.when - dt.timedelta(days=3),
+                                    e.when + dt.timedelta(days=1)), \
+                f"{e.name}: the earnings blackout moved"
+        else:
+            # Updated 2026-10-01 (R17D-A, operator-approved): a deliveries
+            # release is blacked out only from its release minute, for under
+            # an hour. This assertion used to say "at least three days" of
+            # every company entry; that is now true of earnings alone, and the
+            # deliveries entries are pinned to the other side so neither can
+            # drift back unseen.
+            assert start == e.when and end - start < dt.timedelta(hours=1), \
+                f"{e.name}: the deliveries window is not the intraday one"

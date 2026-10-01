@@ -72,7 +72,22 @@ def config():
     numbers are stated rather than inherited; `paper_config` is the other half.
     """
     return load_config({}) | {"opening_drive_max_fires_per_day": 1,
-                              "opening_drive_end_min": 28.0}
+                              "opening_drive_end_min": 28.0,
+                              # Pinned to the half-size geometry these tests
+                              # were measured on, ON PURPOSE (2026-10-01). The
+                              # shipped share became 1.0 (the whole of R2's
+                              # cap), and these fixtures price their quotes
+                              # off `lab_budget` while holding theta absolute,
+                              # so a doubled budget silently halves every
+                              # contract's decay rate and the decay-ceiling
+                              # tests would stop testing a fast-decaying
+                              # contract. What is under test here is the
+                              # mechanism, not the number; the shipped share is
+                              # pinned by `test_the_shipped_share_is_the_whole_
+                              # desk_cap` below and in
+                              # test_the_drive_budget_followed_half_of_the_
+                              # account_cap.py.
+                              "opening_drive_budget_share": 0.5}
 
 
 @pytest.fixture()
@@ -392,13 +407,28 @@ def test_it_can_be_switched_off(config, log):
                       config=off, drive_log=log).fires is False
 
 
-def test_the_lab_budget_cannot_reach_full_size(config):
-    """A hypothesis with negative measured expectancy does not get the desk's
-    per-contract budget."""
+def test_the_lab_budget_cannot_exceed_the_desks_cap(config, paper_config):
+    """Rewritten 2026-10-01 from `..._cannot_reach_full_size` (a STRICT `<`).
+
+    The operator approved giving the drive the whole of R2's per-contract cap,
+    so the invariant is now "never above it", not "always below it". What the
+    old test protected against -- a drive budget the risk engine can only
+    refuse -- is still held: the share is capped at 1.0 in code, so even a
+    share of 3.0 in the config cannot exceed the desk's cap.
+    """
     desk = min(config["capital"] * config["max_position_fraction"],
                config["max_cost_per_contract"])
-    assert lab_budget(config) < desk
-    assert config["opening_drive_max_cost_fraction"] < 1.0
+    assert lab_budget(config) <= desk
+    assert config["opening_drive_budget_share"] <= 1.0
+    for share in (1.0, 1.5, 3.0, 1e9):
+        assert lab_budget({**config, "opening_drive_budget_share": share}) <= desk
+    assert lab_budget(paper_config) <= desk
+
+
+def test_the_shipped_share_is_the_whole_desk_cap(paper_config):
+    """250 on the declared $1,000 float: equal to R2's cap, not above it."""
+    assert paper_config["opening_drive_budget_share"] == 1.0
+    assert lab_budget(paper_config) == pytest.approx(250.0)
 
 
 # -------------------------------------------------------- contract selection
