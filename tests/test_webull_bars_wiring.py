@@ -332,6 +332,9 @@ def _comparable(app, spies, *, at):
         regime=None if regime is None else dataclasses.replace(regime, source=None),
         drive=dataclasses.replace(reading, why=reading.why.replace(
             "stockanalysis 5m bar", "bar")),
+        # the provenance labels, kept apart so they can be asserted on their own
+        regime_source=None if regime is None else regime.source,
+        drive_why=reading.why,
         level=app.engine.ladder.level,
         orders=[(o.intent.legs[0].quote.occ_symbol, o.intent.quantity)
                 for o in result.orders])
@@ -343,7 +346,9 @@ def test_shadow_bars_changed_a_decision(tmp_path, monkeypatch, reader_state):
     stockanalysis inputs under ``off`` and ``shadow`` (with the Webull reader
     working, raising, or rate limited in the shadow run) give the same regime,
     the same drive reading apart from the provenance label, the same orders and
-    the same ladder level."""
+    the same ladder level. The label is asserted on its own, on both sides: the
+    comparison strips it, so without that a shadow run that dropped (or an off
+    run that gained) the ``stockanalysis`` provenance would pass unseen."""
     series = _series(DAY, open_px=400.0, last_px=402.4)
     outs = {}
     for name, bars in (("off", None), ("shadow", "shadow")):
@@ -371,6 +376,14 @@ def test_shadow_bars_changed_a_decision(tmp_path, monkeypatch, reader_state):
     assert shadow.drive == off.drive
     assert shadow.orders == off.orders and off.orders, "the drive should fire"
     assert shadow.level == off.level
+    # the label itself: shadow names the vendor on the chart and on the drive's
+    # reason; off reads exactly as before, with no label at all
+    assert shadow.regime_source == "stockanalysis", (
+        "a shadow chart did not say it was stockanalysis' bars")
+    assert "stockanalysis 5m bar" in shadow.drive_why, shadow.drive_why
+    assert off.regime_source is None, "off gained a provenance label"
+    assert "stockanalysis" not in off.drive_why, off.drive_why
+    assert "webull" not in shadow.drive_why.lower()
 
 
 @pytest.mark.parametrize("spelling", [None, "", "0", "false", "off", "no",
@@ -481,9 +494,23 @@ def test_the_chart_and_the_drive_read_the_book_at_different_clocks(
 
 def test_a_failed_bar_refresh_left_the_chart_reading_at_the_last_good_clock(
         tmp_path):
-    """W7. A failed refresh must not make a dead feed look fresh. The reader
-    fails for four cycles: every read is at the cycle's own clock, so the
-    drive's bar ages 69, 129, 189 seconds and it refuses from the third cycle."""
+    """W7. A failed refresh must not make a dead feed look fresh. The stage's
+    clock is what every consumer without its own clock falls back on
+    (``get_regime`` reads ``bar_stage.at``), so it must be the CYCLE's clock,
+    not the clock of the last refresh that worked. The reader fails from the
+    second cycle on; each cycle is then read the way the fallback readers read
+    it, at ``stage.at`` and nothing else.
+
+    * the drive's bar ages 69, 129, 189 seconds and it refuses from the third
+      cycle (a stage clock stuck at the last good cycle reads 69 forever);
+    * the chart, a quarter of an hour later, is missing five-minute bars and
+      reads as unknown (stuck, it reads as perfectly fresh).
+
+    The chart half is also guarded end to end by
+    ``test_a_dead_bar_feed_left_the_chart_reading_fresh`` (through
+    ``run_once`` and ``get_regime``)."""
+    from tbot.compute.regime import read_regime
+
     reader = history_reader(drive_args())
     stage, _ = new_stage(tmp_path, reader=reader)
     ages, fires = [], []
@@ -492,14 +519,28 @@ def test_a_failed_bar_refresh_left_the_chart_reading_at_the_last_good_clock(
         reader.raises = k >= 1
         stage.begin_cycle(at)
         stage.refresh(at)
-        assert stage.at == at
-        reading, _, _ = run_drive(stage, tmp_path, at=at)
+        assert stage.at == at, "the stage kept the last good cycle's clock"
+        reading, _, _ = run_drive(stage, tmp_path, at=stage.at)
         ages.append(reading.bar_age_s)
         fires.append(reading.fires)
-    assert ages[:3] == pytest.approx([69.0, 129.0, 189.0], abs=1.0)
-    assert fires[:3] == [True, True, False], (
+    assert ages == pytest.approx([69.0, 129.0, 189.0, 249.0, 309.0], abs=1.0), (
+        f"the drive's bar did not age with the cycle clock: {ages}")
+    assert fires == [True, True, False, False, False], (
         f"the drive kept pricing on an ageing bar: {ages} {fires}")
-    assert not any(fires[2:])
+
+    def chart():
+        series5 = stage.trading_series("5m")          # no clock: the stage's own
+        assert series5 is not None, "the book lost its held bars"
+        return read_regime(series5, now=stage.at, source="webull")
+
+    assert chart().is_known
+    later = WINDOW + dt.timedelta(minutes=25)
+    stage.begin_cycle(later)
+    stage.refresh(later)
+    regime = chart()
+    assert not regime.is_known, (
+        "a dead feed's last bars still read as a fresh chart")
+    assert "missing" in " ".join(regime.notes)
 
 
 def test_a_dead_bar_feed_left_the_chart_reading_fresh(tmp_path, monkeypatch):
@@ -956,14 +997,34 @@ def test_no_webull_reader_in_on_mode_failed_closed_without_stockanalysis(
 
 
 def test_every_bar_stage_method_has_a_caller_in_the_cycle():
-    """W1's guard, structural: the stage's writer and readers are called from
-    ``run_once`` / ``get_regime`` / the drive, not merely defined."""
+    """W1's guard, structural: every public method of the stage is called, on
+    the stage, from the cycle's own code (``run_once`` / ``get_regime`` / the
+    drive / ``build``). A call made by the stage to itself, or to the book it
+    wraps (``self.book.refresh(...)``, ``self.trading_series(...)``), is not a
+    caller: it was what let ``refresh`` and ``trading_series`` pass with no
+    consumer. The method list is read off the class, so a method added later
+    with no caller fails here instead of waiting to be remembered."""
     import ast
+    import inspect
     from pathlib import Path
 
-    src = Path(app_mod.__file__).read_text()
-    called = {n.func.attr for n in ast.walk(ast.parse(src))
-              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
-    for name in ("begin_cycle", "refresh", "trading_series", "drive_input",
-                 "record_vendor", "observe_drive", "reason", "attach"):
-        assert name in called, f"_BarStage.{name} has no caller"
+    tree = ast.parse(Path(app_mod.__file__).read_text())
+    stage_cls = next(n for n in tree.body
+                     if isinstance(n, ast.ClassDef) and n.name == "_BarStage")
+    inside = {id(n) for n in ast.walk(stage_cls)}
+
+    def on_the_stage(func: ast.Attribute) -> bool:
+        owner = func.value
+        return ((isinstance(owner, ast.Name) and owner.id == "bar_stage")
+                or (isinstance(owner, ast.Attribute) and owner.attr == "bar_stage"))
+
+    called = {n.func.attr for n in ast.walk(tree)
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+              and id(n) not in inside and on_the_stage(n.func)}
+    public = {name for name, member in inspect.getmembers(_BarStage)
+              if not name.startswith("_") and inspect.isfunction(member)}
+    assert {"begin_cycle", "refresh", "trading_series", "drive_input",
+            "record_vendor", "observe_drive", "reason", "attach",
+            "describe_boot"} <= public, public
+    orphans = sorted(public - called)
+    assert not orphans, f"_BarStage methods with no caller in the cycle: {orphans}"
