@@ -915,8 +915,58 @@ def test_the_alternatives_recorder_is_actually_called_by_something(tmp_path, mon
     assert "no durable scheduler" in flat and "refuses to run in session" in flat
 
 
+RUNNER = ROOT / "scripts" / "nightly_learning.py"
+_LOADERS = {"import_module", "__import__", "spec_from_file_location", "run_path", "run_module"}
+
+
+def _loads_the_recorder(path: Path) -> bool:
+    """True if the file IMPORTS or loads the recorder module or its script, by any route.
+
+    Naming it is not importing it: the nightly runner has to name the script to start
+    it as a child process, and a text search made that a failure of the build.
+    """
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            if any("cost_alternatives" in a.name for a in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if "cost_alternatives" in (node.module or "") or any(
+                    "cost_alternatives" in a.name for a in node.names):
+                return True
+        elif isinstance(node, ast.Call):
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) else getattr(f, "attr", "")
+            if name in _LOADERS and any(
+                    isinstance(a, ast.Constant) and isinstance(a.value, str)
+                    and "cost_alternatives" in a.value for a in ast.walk(node)):
+                return True
+    return False
+
+
+def test_the_guard_on_the_recorder_failed_the_build_for_naming_it(tmp_path):
+    """The nightly runner names the script to run it as a subprocess; that is not an import.
+
+    It also must still catch an import, a from-import and a dynamic load by that runner.
+    """
+    runner = RUNNER.read_text()
+    assert "cost_alternatives" in runner and not _loads_the_recorder(RUNNER)
+    for body in ("import cost_alternatives_report",
+                 "from tbot.research import cost_alternatives",
+                 "from tbot.research.cost_alternatives import Pair",
+                 "import importlib\nimportlib.import_module('tbot.research.cost_alternatives')",
+                 "import importlib.util as u\n"
+                 "u.spec_from_file_location('x', 'scripts/cost_alternatives_report.py')"):
+        probe = tmp_path / "probe.py"
+        probe.write_text(body + "\n")
+        assert _loads_the_recorder(probe), body
+
+
 def test_nothing_in_the_bot_imports_the_cost_alternatives_recorder():
-    """Switched off by having no caller: the bot cannot behave differently because of it."""
+    """Switched off by having no caller: the bot cannot behave differently because of it.
+
+    Nothing under ``src`` may even name it. Of the scripts, only its own and the nightly
+    runner's (which starts it as a child process and never imports it) may.
+    """
     users = []
     for path in (ROOT / "src" / "tbot").rglob("*.py"):
         if path == MODULE:
@@ -924,7 +974,12 @@ def test_nothing_in_the_bot_imports_the_cost_alternatives_recorder():
         if "cost_alternatives" in path.read_text():
             users.append(str(path.relative_to(ROOT)))
     for path in (ROOT / "scripts").glob("*.py"):
-        if path != SCRIPT and "cost_alternatives" in path.read_text():
+        if path == SCRIPT:
+            continue
+        if path == RUNNER:
+            if _loads_the_recorder(path):
+                users.append(str(path.relative_to(ROOT)))
+        elif "cost_alternatives" in path.read_text():
             users.append(str(path.relative_to(ROOT)))
     assert not users, f"something imports the shadow recorder: {users}"
     # the module has no import-time effect: importing it creates no file and no thread

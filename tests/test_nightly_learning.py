@@ -334,6 +334,46 @@ def test_the_log_health_notes_counted_another_days_lines(night, tmp_path):
     assert mode["status"] == nl.NOT_MEASURED
 
 
+def test_the_webull_host_breaker_opening_went_uncounted(night, tmp_path, caplog):
+    """The breaker that blinded the 1 Oct open words its opening differently from pyth's.
+
+    The log lines are not typed here: they are what the real reader writes when its
+    chain breaker, its 429 fast path and its bars breaker open and close. A fixture
+    typed from memory only proved the pyth wording (the 1 Oct digest said "pyth: 149"
+    beside a Webull closing and no Webull opening).
+    """
+    import logging
+
+    from tbot.data.webull_quotes import WebullQuotes
+
+    class RateLimited(Exception):
+        http_status = 429
+
+    caplog.set_level(logging.INFO, logger="tbot.data.webull_quotes")
+    chain = WebullQuotes(app_key="k", app_secret="s", endpoint="api.webull.com")
+    for _ in range(3):
+        chain._record_failure(RuntimeError("down"), 1)        # opens on the third
+    chain._record_success()
+    rate = WebullQuotes(app_key="k", app_secret="s", endpoint="api.webull.com")
+    rate._record_failure(RateLimited("slow down"), 1)         # 429: opens on the first
+    bars = WebullQuotes(app_key="k", app_secret="s", endpoint="api.webull.com")
+    for _ in range(3):
+        bars._record_bar_failure(RuntimeError("down"))
+    bars._record_bar_success()
+    lines = [f"{DAY} 09:30:{i:02d} ET {r.levelname:<7} {r.getMessage()}"
+             for i, r in enumerate(caplog.records)]
+    assert sum("not asking again" in ln for ln in lines) == 3, lines   # the real wording
+    assert sum("breaker closed" in ln for ln in lines) == 2, lines
+    lines.append(f"{DAY} 11:00:00 ET INFO    pyth breaker open for 300s after 3 failures")
+    fine = fake_tool(tmp_path, "fine", "")
+    night.run([fine], log=make_log(tmp_path, "\n".join(lines) + "\n"))
+    b = night.digest()["data_health"]["breaker_openings"]
+    assert b["by_breaker"] == {"webull quotes (api.webull.com)": 2,
+                               "webull bars (api.webull.com)": 1, "pyth": 1}, b
+    assert b["total"] == 4 and b["closings"] == 2
+    assert "webull quotes (api.webull.com)" in night.page()   # and the page says so
+
+
 def test_the_digest_called_a_sample_below_the_floor_a_finding(night, tmp_path):
     """Thirty explained market dates, not 29. Below it: a description, never a finding."""
     fine = fake_tool(tmp_path, "fine", "")
@@ -382,9 +422,13 @@ def test_a_later_date_leaked_into_an_earlier_digest(night, tmp_path):
     conn = make_ledger(tmp_path)
     add_pm(conn, 1, DAY)
     add_pm(conn, 2, DAY + dt.timedelta(days=1), net=-99.0)
+    trade_one(conn, suffix="1", n=0)            # a real round trip that closed on the 28th
+    trade_one(conn, suffix="2", n=6)            # and one that closed on the 29th: not yet
     conn.close()
     night.run([fine], ledger=tmp_path / "tbot.sqlite3")
     d = night.digest()
+    # money confidence reads round trips, not post-mortems: the 29th's must not be counted
+    assert d["money_confidence"]["n_days"] == 1 and d["money_confidence"]["p"] is None
     assert d["explained_dates"]["n_days"] == 1
     assert d["leg_totals"]["n_trades"] == 1 and d["leg_totals"]["description"]["net"] == -10.0
     assert d["trades"]["count"] == 1
@@ -553,13 +597,13 @@ def test_the_nightly_runner_reached_a_network_or_a_trade_client(night, tmp_path,
     ro.close()
 
 
-def test_the_nightly_runner_is_actually_called_by_something(night, tmp_path):
+def test_a_nightly_helper_was_built_and_never_reached_from_main():
     """A component that is built, tested and never called is not a feature.
 
-    The call path is traced from ``main`` rather than assumed. The honest answer to
-    "what calls ``main``" is: nothing today. The script says so, the plist it ships
-    as text is for the operator to install, and this test fails if the statement
-    and the repository disagree.
+    The call path is traced from ``main`` rather than assumed, so a section or a tool
+    runner that main() no longer reaches fails the build. This proves the runner is
+    wired INTERNALLY. It does not prove anything outside calls it: see the next test,
+    which makes the docstring's claim about that agree with the repository.
     """
     src = _SCRIPT.read_text()
     tree = ast.parse(src)
@@ -603,6 +647,27 @@ def test_the_nightly_runner_is_actually_called_by_something(night, tmp_path):
     assert (_ROOT / "scripts" / "replay_open_clocks.py").is_file()
     installed = {t.key for t in nl.TOOLS if (_ROOT / "scripts" / t.script).is_file()}
     assert {"open_clocks", "cost_alternatives", "exit_arms"} <= installed
+
+
+def test_the_nightly_script_could_not_be_started_as_a_script():
+    """The entry point a scheduler would use: ``python scripts/nightly_learning.py``."""
+    tree = ast.parse(_SCRIPT.read_text())
+    guard = [n for n in tree.body if isinstance(n, ast.If) and "__main__" in ast.dump(n.test)]
+    assert guard and "main" in ast.dump(guard[0]) and "SystemExit" in ast.dump(guard[0])
+    done = subprocess.run([sys.executable, str(_SCRIPT), "--help"], capture_output=True,
+                          text=True, timeout=120)
+    assert done.returncode == 0 and "--date" in done.stdout and "--out" in done.stdout, done.stderr
+
+
+def test_the_nightly_docstring_named_a_caller_that_does_not_exist():
+    """The script states what calls it today; the repository must agree with the statement.
+
+    Today that is nothing: no scheduler is installed, and the plist is text in the
+    docstring for the operator. This test cannot create a caller. It fails if a caller
+    appears and the docstring still says "nothing", or if the docstring claims a caller
+    the repository lacks, and it checks that the plist text parses and is safe.
+    """
+    tree = ast.parse(_SCRIPT.read_text())
 
     # the plist is text in the docstring, parses, and says what the operator asked for
     doc = ast.get_docstring(tree)

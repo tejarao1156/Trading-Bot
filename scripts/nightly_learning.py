@@ -520,6 +520,15 @@ def confidence_section(day: dt.date, trips: Sequence[Any] | None) -> dict[str, A
 
 _STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2}):\d{2} ET ")
 _BREAKER_OPEN = re.compile(r"(\S+) breaker open for (\d+)s after (\d+) failures")
+# The Webull host breakers word their opening differently (src/tbot/data/webull_quotes.py,
+# ``_record_failure`` for the chain and quotes, ``_record_bar_failure`` for bars):
+#   "webull quotes: 3 consecutive failures against api.webull.com; not asking again for 900s."
+#   "webull quotes: rate limited (HTTP 429) against api.webull.com; not asking again for 900s."
+#   "webull quotes: bars 3 consecutive failures against api.webull.com; not asking again ..."
+# This is the breaker that blinded the 1 Oct open, so it is counted by name, not skipped.
+_WEBULL_BREAKER_OPEN = re.compile(
+    r"webull quotes: (bars )?(?:rate limited \(HTTP \d+\)|\d+ consecutive failures) "
+    r"against (\S+?); not asking again for (\d+)s")
 _BARS_MODE = re.compile(r"webull bars: mode=(\w+)")
 
 
@@ -553,6 +562,9 @@ def log_section(path: str | Path | None, day: dt.date) -> dict[str, Any]:
                 b = _BREAKER_OPEN.search(line)
                 if b:
                     breakers[b.group(1)] += 1
+                w = _WEBULL_BREAKER_OPEN.search(line)
+                if w:
+                    breakers[f"webull {'bars' if w.group(1) else 'quotes'} ({w.group(2)})"] += 1
                 if "breaker closed" in line:
                     closed += 1
                 bm = _BARS_MODE.search(line)
