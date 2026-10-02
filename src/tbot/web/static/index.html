@@ -211,7 +211,8 @@
   .notexplained{overflow-x:auto}
   /* Switches panel (UI-2b). */
   .sw-on{color:var(--good)}.sw-off{color:var(--dim)}.sw-unknown{color:var(--warn);font-weight:700}
-  td.swline{text-align:left}td.swline code{font-size:10.5px;color:var(--fg)}
+  td.swline{text-align:left;white-space:nowrap}td.swline code{font-size:10.5px;color:var(--fg)}
+  td.swwhat{text-align:left;white-space:normal;min-width:220px}
   .easet{font-size:10px;line-height:1.5}
   .ca-struct{margin:10px 0 4px}
   .ca-struct h4{margin:0 0 3px}
@@ -915,7 +916,7 @@
     <h2>Switches <span class="tag" id="t-switches"></span></h2>
     <div class="cap" id="switches-asof">No reading yet</div>
     <div class="scroll" style="max-height:420px">
-      <table class="stick"><thead><tr><th>Switch</th><th>State</th><th>Set by</th>
+      <table><thead><tr><th>Switch</th><th>State</th><th>Set by</th>
         <th style="text-align:left">What it does</th>
         <th style="text-align:left">To change it, put this line in .env</th></tr></thead>
         <tbody id="switches"></tbody></table>
@@ -3691,7 +3692,7 @@ function renderCostAlt(d){
   }
   if(d.available===false||!Array.isArray(d.structures)){
     const missing=d.status==="not_produced";
-    el.innerHTML=`<div class="empty">${missing?"Not produced yet":"Could not be read"} — ${esc(d.note||"")}</div>`;
+    el.innerHTML=`<div class="empty">${missing?"Not produced yet":"Could not be read"} — ${esc(d.note||"no reason was given")}</div>`;
     tag.textContent=missing?"not produced yet":"could not be read";
     cap(missing?"No report is on disk, so there is nothing to show. That is not a table of zeros."
                 :"A report file is there but could not be used. That is not a table of zeros.",missing?"":"warn");
@@ -3760,7 +3761,7 @@ function renderSwitches(d){
     const extra = r.detail ? ` <span style="color:var(--warn)">${esc(r.detail)}</span>` : "";
     return `<tr><td title="${esc(r.env)}">${esc(r.name)}</td><td class="${cls}">${esc(r.state)}</td>`
       +`<td class="muted">${esc(r.source)}</td>`
-      +`<td class="muted" style="text-align:left">${esc(r.what)}${extra}</td>`
+      +`<td class="muted swwhat">${esc(r.what)}${extra}</td>`
       +`<td class="swline"><code>${esc(r.change_line)}</code></td></tr>`;
   }).join("");
   note.textContent=String(d.note||"")+(d.settings_copy_note?` Settings table: ${d.settings_copy_note}.`:"");

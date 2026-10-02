@@ -5267,19 +5267,19 @@ def _cost_alternatives_payload(state: DashboardState, now: dt.datetime) -> dict[
     path = Path(str(data_dir)).expanduser() / COST_ALTERNATIVES_FILE
     if not path.exists():
         return _ca_unproduced(
-            "not produced yet: scripts/cost_alternatives_report.py writes this file "
-            "once after the close, and nothing schedules it", "not_produced", path)
+            "no report has been written: scripts/cost_alternatives_report.py writes this file "
+            "by hand once after the close, and nothing schedules it", "not_produced", path)
     try:
         doc = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
-        return _ca_unproduced(f"could not be read ({type(exc).__name__})",
+        return _ca_unproduced(f"the file could not be opened or parsed ({type(exc).__name__})",
                               "unreadable", path)
     summary = doc.get("summary") if isinstance(doc, dict) else None
     structures = summary.get("structures") if isinstance(summary, dict) else None
     if (not isinstance(structures, dict) or doc.get("schema") != ca.SCHEMA_VERSION
             or not all(isinstance(v, dict) for v in structures.values())):
         return _ca_unproduced(
-            "could not be read: it is not a version-"
+            "the file is not a version-"
             f"{ca.SCHEMA_VERSION} cost-alternatives report", "unreadable", path)
 
     floor_n, floor_days = ca.GATE_WINDOWS, ca.GATE_SESSIONS
@@ -8142,7 +8142,7 @@ def create_app(state: DashboardState) -> FastAPI:
         except Exception as exc:                    # a panel never raises
             log.exception("cost alternatives not readable")
             return {"available": False, "status": "unreadable", "structures": None,
-                    "note": f"could not be read ({type(exc).__name__})"}
+                    "note": f"reading the report raised {type(exc).__name__}"}
 
     @app.get("/api/switches")
     def switches() -> dict[str, Any]:

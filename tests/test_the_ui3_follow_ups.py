@@ -76,6 +76,34 @@ def test_the_trades_table_kept_its_columns_on_a_phone(browser):
     assert not errors and sw[0] == sw[1]
 
 
+@pytest.mark.parametrize("width,height", [(1440, 900), (1280, 800)])
+def test_the_env_line_column_of_the_switches_sat_behind_a_scrollbar(browser, width, height):
+    """The first Switches table kept the sticky-column class, whose cells never wrap:
+    'what it does' ran 841 px and the .env line, the column the panel exists for, was
+    off the right edge of its box."""
+    import datetime as dt
+
+    from tbot.config import load_config
+    from tbot.web.api import DashboardState, _switches_payload
+    from tests.test_the_tabbed_page_in_a_real_browser import routes_for_the_tabs
+    real = _switches_payload(DashboardState(config=load_config({})), dt.datetime.now(dt.UTC))
+    page, errors, _ = open_page(browser, width, height, tab="system",
+                                routes=routes_for_the_tabs(**{"/api/switches": real}))
+    m = page.evaluate("""() => {
+      const table = document.querySelector('#switches').closest('table');
+      const box = table.parentElement;
+      const th = [...table.querySelectorAll('thead th')].pop().getBoundingClientRect();
+      return {boxClient: box.clientWidth, boxScroll: box.scrollWidth,
+              lastRight: th.right, boxRight: box.getBoundingClientRect().right,
+              rows: table.querySelectorAll('tbody tr').length};
+    }""")
+    page.close()
+    assert not errors, errors
+    assert m["rows"] >= 3
+    assert m["boxScroll"] <= m["boxClient"], "the switches table is wider than its panel"
+    assert m["lastRight"] <= m["boxRight"], "the .env column is clipped"
+
+
 # ------------------------------------------------------------ (b) not explained
 def test_the_not_explained_list_was_cut_off_in_its_scroll_box(tmp_path):
     why = [{"t": {"occ_symbol": "TSLA261002P00335000", "closed_at": "2026-09-28T15:40:00-04:00",

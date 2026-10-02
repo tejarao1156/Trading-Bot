@@ -64,7 +64,7 @@ def exit_arms_on(**over) -> dict:
 
 def cost_alt_missing() -> dict:
     return {"available": False, "status": "not_produced",
-            "note": "not produced yet: scripts/cost_alternatives_report.py writes this file "
+            "note": "no report has been written: scripts/cost_alternatives_report.py writes this file "
                     "once after the close, and nothing schedules it",
             "path": "cost_alternatives.json", "structures": None}
 
