@@ -1,0 +1,1079 @@
+"""``scripts/check_webull_bars_session.py``: the WB-D live-session gate (G1 to G10).
+
+The script judges one finished session from the bot's log, the recorded bar
+files, the ledger and the option-book parquet, and prints PASS / FAIL /
+NOT MEASURED per item. It reads; it asks nobody and writes nothing it was not
+told to. Every test here is named after the mistake it guards, and each was
+shown to fail with that mistake put back (the mutation list is in the commit
+message).
+
+The fixtures are synthetic: log lines built by ``_log``, a ledger built by
+``_ledger``, a parquet book built by ``_book`` and bars recorded by the real
+``WebullBarBook`` against a fake reader. No network, no real data directory.
+"""
+from __future__ import annotations
+
+import ast
+import dataclasses
+import datetime as dt
+import importlib.util
+import json
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from tbot.data.bars import Bar, BarSeries
+from tbot.data.webull_bars import WebullBarBook
+from tbot.market_calendar import ET
+from tbot.storage.bar_book import BarBook
+from tbot.storage.option_book import DIR_NAME, SCHEMA
+
+ROOT = Path(__file__).resolve().parents[1]
+_SCRIPT = ROOT / "scripts" / "check_webull_bars_session.py"
+_MEASURE = ROOT / "scripts" / "measure_webull_bars.py"
+DAY = dt.date(2026, 9, 28)                       # a Monday, a normal 390-minute session
+OPEN = dt.datetime(2026, 9, 28, 9, 30, tzinfo=ET)
+CLOSE = dt.datetime(2026, 9, 28, 16, 0, tzinfo=ET)
+AFTER = dt.datetime(2026, 9, 28, 17, 0, tzinfo=ET)
+CYCLE_S = 11
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module                  # dataclass annotations resolve through it
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def gate():
+    return _load("check_webull_bars_session_under_test", _SCRIPT)
+
+
+@pytest.fixture(scope="module")
+def mwb():
+    return _load("measure_webull_bars_for_the_gate_tests", _MEASURE)
+
+
+# ------------------------------------------------------------ recorded bars
+def _bar(idx: int) -> Bar:
+    return Bar(ts=OPEN + dt.timedelta(minutes=idx), open=100.0 + idx * 0.01,
+               high=100.5, low=99.5, close=100.25 + idx * 0.01, volume=1000.0 + idx)
+
+
+@dataclass
+class _Fetch:
+    series: BarSeries | None
+    delay_minutes: float | None
+    endpoint: str
+    requested_at: dt.datetime
+    count: int
+
+
+class _Reader:
+    def __init__(self, minutes=390, missing=(), endpoint="api.webull.com", delay=0.0):
+        self.bars = [_bar(i) for i in range(minutes) if i not in set(missing)]
+        self.endpoint, self.delay, self.transform = endpoint, delay, None
+
+    def bar_breaker_reason(self):
+        return None
+
+    def stock_bars_fetch(self, symbol, count=200, *, now, end_time=None):
+        got = [b for b in self.bars if b.ts + dt.timedelta(minutes=1) <= now][-count:]
+        if self.transform:
+            got = [self.transform(now, b) for b in got]
+        return _Fetch(BarSeries(symbol, "1m", got), self.delay, self.endpoint,
+                      now + dt.timedelta(seconds=0.2), count)
+
+
+def _record(root: Path, cycles: int, reader=None, *, close_out: bool = False) -> Path:
+    book = WebullBarBook(reader or _Reader(), recorder=BarBook(root))
+    for k in range(cycles):
+        book.refresh(OPEN + dt.timedelta(seconds=CYCLE_S + 60 * k))
+    if close_out:
+        book.refresh(OPEN + dt.timedelta(minutes=392))
+    return root
+
+
+@pytest.fixture(scope="module")
+def good_bars(tmp_path_factory):
+    """One whole clean session, recorded once (about 7 s) and copied per test."""
+    return _record(tmp_path_factory.mktemp("good-bars"), 390, close_out=True)
+
+
+# --------------------------------------------------------------- synthetic log
+def _stamp(t: dt.datetime) -> str:
+    return f"{t:%Y-%m-%d %H:%M:%S} ET"
+
+
+def _cycle_t(k: int, sec: float = 0) -> dt.datetime:
+    return OPEN + dt.timedelta(minutes=k, seconds=CYCLE_S + sec)
+
+
+def _log(path: Path, *, cycles=range(390), mode="on", skip_stage=(), unanswered=(),
+         old_source=(), yahoo=(), agree=None, chain_n=29, level=3, extra=(),
+         yesterday_noise=True) -> Path:
+    """One session's log lines in the bot's real format.
+
+    ``extra`` is ``(minute, second, level, message)``. Yesterday's lines hold an
+    old-source request and a 429 at session hours: they must not count today.
+    """
+    out: list[str] = []
+    if yesterday_noise:
+        y = (OPEN - dt.timedelta(days=1)).replace(hour=10)
+        out += [f'{_stamp(y)} INFO    HTTP Request: GET '
+                f'https://stockanalysis.com/api/charts/s/tsla/5D/c "HTTP/1.1 200 OK"',
+                f'{_stamp(y)} WARNING webull quotes: rate limited (HTTP 429) against '
+                f'api.webull.com; not asking again for 900s.']
+    out.append("09:28:02 ET INFO    an older-format line with no date at all")
+    for k in cycles:
+        t = _cycle_t(k)
+        out.append(f'{_stamp(t)} INFO    HTTP Request: GET '
+                   f'https://stockanalysis.com/api/quotes/s/TSLA "HTTP/1.1 200 OK"')
+        if k in old_source:
+            out.append(f'{_stamp(t)} INFO    HTTP Request: GET '
+                       f'https://stockanalysis.com/api/charts/s/tsla/5D/c "HTTP/1.1 200 OK"')
+        if k in yahoo:
+            out.append(f'{_stamp(t)} INFO    HTTP Request: GET https://query1.finance.yahoo'
+                       f'.com/v8/finance/chart/TSLA?interval=5m "HTTP/1.1 200 OK"')
+        if k not in skip_stage:
+            ok = k not in unanswered
+            body = (f"webull_bars: mode={mode} asked=1 count=3 answered={int(ok)} "
+                    f"problem={'-' if ok else 'rate limited (HTTP 429)'} new=1 final=1 "
+                    f"delay=0.0 endpoint=api.webull.com newest_1m=09:30 age_1m_s=69 "
+                    f"n_5m=336 newest_5m=09:25 withheld_5m=0 ms=112")
+            out.append(f"{_stamp(_cycle_t(k, 1))} {'INFO   ' if ok else 'WARNING'} {body}")
+        if k >= 16:
+            delta = agree(k) if agree else (3.0 if k % 2 else -4.0)
+            shown = "unknown" if delta is None else f"{delta:.1f}"
+            printed = "unknown" if delta is None else "100.25"
+            out.append(f"{_stamp(_cycle_t(k, 2))} INFO    webull_bars_agree: bar_close="
+                       f"100.25 bar_ts=09:45 chain_print={printed} delta_bp={shown} "
+                       f"bar_age_s=69")
+        out.append(f"{_stamp(_cycle_t(k, 5))} INFO    webull_chain: hot 424/424 warm "
+                   f"120/120 tradeable 423/424, {chain_n} requests in 4.60s, age 4s "
+                   f"(measured_stamps: measured 4s, declared 0s), stock 0s, spot 356.43")
+        out.append(f"{_stamp(_cycle_t(k, 8))} INFO    {_cycle_t(k):%H:%M:%S} L{level}  "
+                   f"news 516/326  chain 1107  cand 0  errors 1")
+    for minute, sec, lvl, msg in extra:
+        out.append(f"{_stamp(_cycle_t(minute, sec))} {lvl:<7} {msg}")
+    path.write_text("\n".join(out) + "\n")
+    return path
+
+
+# ------------------------------------------------------------------- ledger
+DRIVE_OK = ("opening drive +0.40% from the open: +0.40% from the 100.00 open clears "
+            "+/-0.30% on a webull 1m bar 1.3 minutes old")
+DRIVE_OLD = ("opening drive +0.69% from the open: +0.69% from the 356.81 open clears "
+             "+/-0.30% on a bar 5.2 minutes old")
+DRIVE_REFUSED = ("opening drive: the newest webull 1m bar is 5.0 minutes old, past "
+                 "the 3-minute limit")
+
+
+def _utc(k: int) -> str:
+    return _cycle_t(k).astimezone(dt.UTC).isoformat()
+
+
+def _ledger(path: Path, *, drive=None, health=None) -> Path:
+    """``drive`` is ``[(minute, text)]``; ``health`` is ``[(minute, status)]``."""
+    drive = [(16 + i, DRIVE_OK) for i in range(40)] if drive is None else drive
+    health = [(-60, "healthy")] if health is None else health
+    path.unlink(missing_ok=True)
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE decision (as_of TEXT, rationale TEXT)")
+    con.execute("CREATE TABLE rejection (as_of TEXT, detail TEXT)")
+    con.execute("CREATE TABLE source_health_event (source TEXT, at TEXT, status TEXT, "
+                "previous TEXT)")
+    for i, (minute, text) in enumerate(drive):
+        table = "decision" if i % 2 else "rejection"
+        con.execute(f"INSERT INTO {table} VALUES (?, ?)", (_utc(minute), text))
+    for minute, status in health:
+        con.execute("INSERT INTO source_health_event VALUES ('webull_bars', ?, ?, NULL)",
+                    (_utc(minute), status))
+    con.commit()
+    con.close()
+    return path
+
+
+# ------------------------------------------------------------ option-book parquet
+def _book(root: Path, n: int = 40) -> Path:
+    rows = []
+    for k in range(n):
+        t = _cycle_t(k).astimezone(dt.UTC)
+        r = dict.fromkeys(SCHEMA.names)
+        r.update(snapshot_key=f"webull_chain@{t.isoformat()}", occ_symbol="TSLA261016C00380000",
+                 snapshot_ts=t, ingest_ts=t, recorded_at=t, market_date=DAY,
+                 source="webull_chain", underlying_last=100.25)
+        rows.append(r)
+    directory = root / DIR_NAME / f"date={DAY.isoformat()}"
+    directory.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), directory / "book-0001-t.parquet")
+    return root
+
+
+# --------------------------------------------------------------------- the day
+@dataclasses.dataclass
+class Day:
+    root: Path
+    data_dir: Path
+    log: Path
+    ledger: Path
+    parquet: Path
+
+    def result(self, gate, *, now=AFTER, **kw):
+        return gate.evaluate(DAY, data_dir=self.data_dir, log_path=self.log,
+                             ledger_path=self.ledger, parquet_dir=self.parquet,
+                             now=now, **kw)
+
+    def items(self, gate, **kw):
+        return {i["id"]: i for i in self.result(gate, **kw)["items"]}
+
+
+@pytest.fixture
+def day(tmp_path, good_bars):
+    data = tmp_path / "data"
+    shutil.copytree(good_bars / "bars", data / "bars")
+    return Day(tmp_path, data, _log(tmp_path / "tbot.err.log"),
+               _ledger(tmp_path / "tbot.sqlite3"), _book(tmp_path / "parquet"))
+
+
+def _short_bars(tmp_path: Path, cycles: int, reader=None) -> Path:
+    """A partial recording in a data dir of its own, for the bar-derived failures."""
+    data = tmp_path / "short"
+    _record(data, cycles, reader)
+    return data
+
+
+# ============================================================ the control day
+def test_a_clean_on_session_passed_every_item(gate, day):
+    """The control: if a clean day does not pass, no failing test below means anything."""
+    result = day.result(gate)
+    got = {i["id"]: i["status"] for i in result["items"]}
+    assert got == {"G1": "PASS", "G2": "PASS", "G3": "PASS", "G4": "PASS", "G5": "PASS",
+                   "G6": "PASS", "G7": "PASS", "G8": "REPORTED", "G9": "PASS",
+                   "G10": "PASS"}, got
+    assert result["mode"]["status"] == "PASS"
+    assert result["overall"]["passes"] is True
+    text = gate.render(result)
+    assert "two consecutive" in text and "not a statistical result" in text
+
+
+def test_the_exit_code_followed_the_verdict(gate, day, capsys):
+    argv = ["2026-09-28", "--data-dir", str(day.data_dir), "--log", str(day.log),
+            "--ledger", str(day.ledger), "--parquet-dir", str(day.parquet),
+            "--now", AFTER.isoformat()]
+    assert gate.main(argv) == 0
+    assert "THIS SESSION PASSES" in capsys.readouterr().out
+    _log(day.log, old_source=(100,))
+    assert gate.main(argv) == 1
+    assert "DOES NOT PASS" in capsys.readouterr().out
+
+
+# ================================================================== G1
+@pytest.mark.parametrize("kind", ["stockanalysis", "yahoo"])
+def test_a_session_that_asked_stockanalysis_passed_the_gate(gate, day, kind):
+    """One in-session request to the old intraday source is a FAIL, whatever else is clean."""
+    _log(day.log, **{"old_source" if kind == "stockanalysis" else "yahoo": (120,)})
+    items = day.items(gate)
+    assert items["G1"]["status"] == "FAIL", items["G1"]
+    assert items["G1"]["figures"]["old_source_requests"] == 1
+    assert day.result(gate)["overall"]["passes"] is False
+    assert "G1" in day.result(gate)["overall"]["blockers"]
+
+
+def test_a_request_outside_the_session_or_to_another_endpoint_failed_the_old_source_check(
+        gate, day):
+    """Only the intraday chart host counts, and only inside the session."""
+    _log(day.log, extra=[
+        *[(m, 0, "INFO", 'HTTP Request: GET https://stockanalysis.com/api/charts/s/tsla/5D/c'
+                         ' "HTTP/1.1 200 OK"') for m in (-90, 395)],
+        (50, 0, "INFO", 'HTTP Request: GET https://stockanalysis.com/api/symbol/s/tsla/'
+                        'history?range=10Y "HTTP/1.1 200 OK"')])
+    assert day.items(gate)["G1"]["status"] == "PASS"
+
+
+# ================================================================== G2
+def test_a_stage_that_missed_cycles_passed_the_coverage_gate(gate, day):
+    _log(day.log, skip_stage=range(100, 110))              # 10 of 390 cycles: 97.4%
+    g2 = day.items(gate)["G2"]
+    assert g2["status"] == "FAIL" and g2["figures"]["stage_lines"] == 380
+    _log(day.log, skip_stage=(100, 101, 102))               # 3 of 390: 99.2%, inside the bar
+    assert day.items(gate)["G2"]["status"] == "PASS"
+
+
+def test_unanswered_cycles_were_counted_as_answered(gate, day):
+    _log(day.log, unanswered=range(200, 215))
+    g2 = day.items(gate)["G2"]
+    assert g2["status"] == "FAIL"
+    assert g2["figures"]["answered"] == 375 and g2["figures"]["stage_lines"] == 390
+
+
+# ================================================================== G3
+def test_a_slow_feed_passed_the_drive_bar_age_gate(gate, tmp_path, day):
+    """The tape stops at 09:38, so the newest final bar grows older every cycle."""
+    data = _short_bars(tmp_path, 40, _Reader(minutes=8))
+    g3 = dataclasses.replace(day, data_dir=data).items(gate)["G3"]
+    assert g3["status"] == "FAIL" and g3["figures"]["p90"] > 2.5
+
+
+def test_a_drive_age_over_a_dozen_cycles_was_called_a_pass(gate, tmp_path, day):
+    data = _short_bars(tmp_path, 12)
+    g3 = dataclasses.replace(day, data_dir=data).items(gate)["G3"]
+    assert g3["status"] == "INSUFFICIENT" and "p90" not in g3["figures"]
+
+
+def test_a_clean_session_failed_the_drive_bar_age_gate(gate, day):
+    g3 = day.items(gate)["G3"]
+    assert g3["status"] == "PASS" and g3["figures"]["p90"] == pytest.approx(1.1833, abs=0.01)
+
+
+# ================================================================== G4
+def test_a_session_with_a_hole_passed_the_completeness_gate(gate, tmp_path, day):
+    data = _short_bars(tmp_path, 60, _Reader(minutes=80, missing=(20,)))
+    g4 = dataclasses.replace(day, data_dir=data).items(gate)["G4"]
+    assert g4["status"] == "FAIL"
+    assert "09:50" in g4["figures"]["holes"]
+
+
+def test_a_withheld_bucket_inside_the_drive_window_passed_the_completeness_gate(
+        gate, day):
+    """A complete tape that still withheld a 5m bucket while the feed answered."""
+    path = day.data_dir / "bars" / "webull-2026-09-28.jsonl"
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+    hit = 0
+    for r in rows:
+        if r.get("kind") == "serve" and r["cycle_at"].startswith("2026-09-28T11:2"):
+            r["intervals"]["5m"]["withheld"] = 1
+            hit += 1
+    assert hit
+    path.write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n")
+    g4 = day.items(gate)["G4"]
+    assert g4["status"] == "FAIL", g4
+    assert g4["figures"]["withheld_5m_cycles_in_drive_window"] == hit
+
+
+def test_a_withheld_bucket_across_a_logged_outage_was_a_failure(gate, day):
+    """The same withheld buckets are excused when the feed was unanswered at the time."""
+    path = day.data_dir / "bars" / "webull-2026-09-28.jsonl"
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+    for r in rows:
+        if r.get("kind") == "serve" and r["cycle_at"][:16] in (
+                "2026-09-28T11:20", "2026-09-28T11:21"):
+            r["request"]["answered"] = False
+            r["intervals"]["5m"]["withheld"] = 1
+    path.write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n")
+    g4 = day.items(gate)["G4"]
+    assert g4["figures"]["withheld_5m_cycles_in_drive_window"] == 0
+    assert g4["figures"]["withheld_5m_cycles_excused_by_a_logged_outage"] == 2
+    assert g4["status"] == "PASS"
+
+
+def test_an_outage_hours_earlier_excused_a_withheld_bucket(gate, day):
+    """An unanswered cycle excuses only the buckets within one bucket length of it."""
+    path = day.data_dir / "bars" / "webull-2026-09-28.jsonl"
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+    for r in rows:
+        if r.get("kind") != "serve":
+            continue
+        if r["cycle_at"][:16] == "2026-09-28T10:30":
+            r["request"]["answered"] = False                 # the outage
+        if r["cycle_at"][:16] == "2026-09-28T14:20":
+            r["intervals"]["5m"]["withheld"] = 1             # hours later, feed answering
+    path.write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n")
+    g4 = day.items(gate)["G4"]
+    assert g4["status"] == "FAIL", g4
+    assert g4["figures"]["withheld_5m_cycles_in_drive_window"] == 1
+
+
+def test_a_hole_the_book_never_flagged_passed_the_completeness_gate(gate, day):
+    """Minutes missing from the tape while every serve line says nothing was withheld.
+
+    The bar is 99% of minutes final (design section 10), so one hole in 390 is
+    inside it and must be LISTED, not hidden; four holes (98.97%) are outside.
+    """
+    path = day.data_dir / "bars" / "webull-2026-09-28.jsonl"
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+
+    def without(minutes):
+        stamps = tuple(f"2026-09-28T{m}" for m in minutes)
+        return [r for r in rows
+                if not (r.get("kind") in ("version", "final")
+                        and str(r.get("bar_ts", "")).startswith(stamps))]
+
+    kept = without(["10:00:00"])
+    assert len(kept) < len(rows)
+    path.write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in kept) + "\n")
+    g4 = day.items(gate)["G4"]
+    assert g4["status"] == "PASS" and g4["figures"]["holes"] == ["10:00"], g4
+    assert "10:00" in g4["detail"]                      # inside the bar, and still listed
+    assert g4["figures"]["withheld_5m_cycles_in_drive_window"] == 0
+    kept = without(["10:00:00", "10:01:00", "10:02:00", "10:03:00"])
+    path.write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in kept) + "\n")
+    g4 = day.items(gate)["G4"]
+    assert g4["status"] == "FAIL", g4
+    assert g4["figures"]["holes"] == ["10:00", "10:01", "10:02", "10:03"]
+    assert g4["figures"]["withheld_5m_cycles_in_drive_window"] == 0
+
+
+# ================================================================== G5
+def test_a_served_minute_revised_after_the_fact_passed_the_revision_gate(gate, tmp_path, day):
+    reader = _Reader()
+    revised = Bar(reader.bars[30].ts, 1.0, 2.0, 0.5, 9.99, 5555.0)
+    reader.transform = lambda now, b: (revised if b.ts == reader.bars[30].ts
+                                       and now >= OPEN + dt.timedelta(minutes=34) else b)
+    data = _short_bars(tmp_path, 60, reader)
+    g5 = dataclasses.replace(day, data_dir=data).items(gate)["G5"]
+    assert g5["status"] == "FAIL" and g5["figures"]["revised_excluding_closing"] == 1
+
+
+def test_the_closing_minute_revision_failed_the_gate_or_went_unreported(gate):
+    """D7: the auction revises the last minute. Excluded from the bar, never hidden."""
+    def report(revised, closing, served=390):
+        return {"M-B3": {"minutes_with_a_served_version": served,
+                         "served_then_revised": revised,
+                         "of_which_the_closing_minute": closing,
+                         "held_copies_changed_before_confirmation": 0}}
+    only_closing = gate.gate_g5(report(1, 1), "")
+    assert only_closing["status"] == "PASS"
+    assert only_closing["figures"]["closing_minute_revised"] == 1
+    assert "last minute was revised" in only_closing["detail"]
+    one_more = gate.gate_g5(report(2, 1), "")
+    assert one_more["status"] == "FAIL" and one_more["figures"]["revised_excluding_closing"] == 1
+    assert gate.gate_g5(report(0, 0, served=0), "")["status"] == "NOT MEASURED"
+    assert gate.gate_g5(report(0, 0, served=12), "")["status"] == "INSUFFICIENT"
+
+
+# ================================================================== G6
+def test_a_chain_429_in_the_session_passed_the_gate(gate, day):
+    """The option-snapshot breaker line, once, inside the session: a FAIL."""
+    _log(day.log, extra=[(150, 3, "WARNING",
+                          "webull quotes: rate limited (HTTP 429) against api.webull.com; "
+                          "not asking again for 900s. The chain is unaffected -- the "
+                          "contracts under consideration simply carry no measured quote "
+                          "meanwhile.")])
+    items = day.items(gate)
+    assert items["G6"]["status"] == "FAIL", items["G6"]
+    assert items["G6"]["figures"]["option_snapshot_429"] == 1
+    assert day.result(gate)["overall"]["passes"] is False
+
+
+def test_a_429_from_another_host_or_outside_the_session_failed_the_budget_gate(gate, day):
+    _log(day.log, extra=[
+        (50, 0, "INFO", 'HTTP Request: GET https://api.stocktwits.com/api/2/streams/symbol/'
+                        'TSLA.json "HTTP/1.1 429 Too Many Requests"'),
+        (50, 1, "INFO", 'HTTP Request: GET https://stockanalysis.com/api/quotes/s/TSLA '
+                        '"HTTP/1.1 429 Too Many Requests"'),
+        (-60, 0, "WARNING", "webull quotes: rate limited (HTTP 429) against api.webull.com;"
+                            " not asking again for 900s."),
+        (400, 0, "WARNING", "webull quotes: rate limited (HTTP 429) against api.webull.com;"
+                            " not asking again for 900s.")])
+    assert day.items(gate)["G6"]["status"] == "PASS"
+
+
+def test_a_bars_429_was_counted_as_an_option_snapshot_429(gate, day):
+    _log(day.log, extra=[(150, 3, "WARNING", "webull quotes: bars rate limited (HTTP 429) "
+                                             "against api.webull.com; not asking again")])
+    g6 = day.items(gate)["G6"]
+    assert g6["status"] == "FAIL"
+    assert g6["figures"]["bars_429_in_log"] == 1 and g6["figures"]["option_snapshot_429"] == 0
+
+
+def test_a_burst_of_bars_requests_passed_the_budget_gate(gate, day):
+    rec = BarBook(day.data_dir)
+    for i in range(5):
+        at = OPEN + dt.timedelta(minutes=200, seconds=i * 5)
+        rec.record_serve(source="webull", cycle_at=at, intervals={},
+                         request={"asked": True, "answered": True, "requested_at": at,
+                                  "problem": None})
+    g6 = day.items(gate)["G6"]
+    assert g6["status"] == "FAIL" and g6["figures"]["max_bars_requests_in_60s"] > 3
+
+
+def test_a_changed_chain_request_count_passed_as_unchanged(gate, day):
+    _log(day.log, chain_n=45)
+    g6 = day.items(gate)["G6"]
+    assert g6["status"] == "FAIL" and "not unchanged" in g6["detail"]
+    _log(day.log, chain_n=28)
+    assert day.items(gate)["G6"]["status"] == "PASS"
+
+
+# ================================================================== G7
+def test_a_session_on_another_host_passed_the_provenance_gate(gate, day):
+    path = day.data_dir / "bars" / "webull-2026-09-28.jsonl"
+    path.write_text(path.read_text().replace('"endpoint":"api.webull.com"',
+                                             '"endpoint":"api.example"'))
+    g7 = day.items(gate)["G7"]
+    assert g7["status"] == "FAIL" and "api.example" in g7["detail"]
+
+
+@pytest.mark.parametrize("declared", ['"delay_minutes":1.0', '"delay_minutes":null'])
+def test_a_row_with_a_declared_or_missing_delay_in_the_realtime_file_passed_the_gate(
+        gate, day, declared):
+    path = day.data_dir / "bars" / "webull-2026-09-28.jsonl"
+    text = path.read_text()
+    assert '"delay_minutes":0.0' in text
+    path.write_text(text.replace('"delay_minutes":0.0', declared))
+    g7 = day.items(gate)["G7"]
+    assert g7["status"] == "FAIL", g7
+    assert "not (webull" in g7["detail"]
+
+
+def test_a_delayed_file_beside_the_webull_file_passed_the_provenance_gate(gate, day):
+    (day.data_dir / "bars" / "webull-delayed-2026-09-28.jsonl").write_text("")
+    g7 = day.items(gate)["G7"]
+    assert g7["status"] == "FAIL" and "webull-delayed" in g7["detail"]
+
+
+def test_a_session_that_started_after_the_open_passed_the_provenance_gate(
+        gate, tmp_path, day):
+    data = _short_bars(tmp_path, 60, _Reader(minutes=80, missing=(0,)))
+    g7 = dataclasses.replace(day, data_dir=data).items(gate)["G7"]
+    assert g7["status"] == "FAIL" and "not the open" in g7["detail"]
+
+
+def test_a_delayed_feed_recorded_as_realtime_passed_the_provenance_gate(
+        gate, tmp_path, day):
+    """A feed that declares 15 minutes writes its rows under the delayed source."""
+    data = _short_bars(tmp_path, 60, _Reader(endpoint="api.webull.com", delay=15.0))
+    g7 = dataclasses.replace(day, data_dir=data).items(gate)["G7"]
+    assert g7["status"] == "FAIL", g7
+
+
+# ================================================================== G8
+def test_the_agreement_gate_invented_a_pass_bar(gate, day):
+    """G8 reports a distribution. It is never PASS and never FAIL, even for a wild one."""
+    assert day.items(gate)["G8"]["status"] == "REPORTED"
+    _log(day.log, agree=lambda k: 250.0)
+    g8 = day.items(gate)["G8"]
+    assert g8["status"] == "REPORTED"
+    assert g8["figures"]["abs_delta_bp"]["median"] == pytest.approx(250.0)
+    assert day.result(gate)["overall"]["passes"] is True        # and it gates nothing
+
+
+def test_an_unknown_chain_print_was_read_as_zero_basis_points(gate, day):
+    _log(day.log, agree=lambda k: None if k % 2 else 10.0)
+    g8 = day.items(gate)["G8"]
+    assert g8["figures"]["unknown_chain_print"] == 187
+    assert g8["figures"]["abs_delta_bp"]["median"] == pytest.approx(10.0)
+    assert g8["figures"]["abs_delta_bp"]["n"] == 187
+    _log(day.log, agree=lambda k: None)
+    assert day.items(gate)["G8"]["status"] == "INSUFFICIENT"
+
+
+def test_a_disagreement_in_the_first_two_minutes_was_listed_and_a_later_one_was_not(gate, day):
+    """Over 30 bp is listed outside the first two minutes of the agreement lines."""
+    _log(day.log, agree=lambda k: 90.0 if k in (16, 17, 18, 200) else 5.0)
+    far = day.items(gate)["G8"]["figures"]["over_30bp_outside_first_2_min"]
+    assert [x["delta_bp"] for x in far] == [90.0, 90.0]         # minute 18 and minute 200
+    assert far[0]["at"] == f"{_cycle_t(18, 2):%H:%M:%S}"
+
+
+def test_a_day_with_no_agreement_lines_was_called_a_distribution(gate, day):
+    _log(day.log, cycles=range(0, 16))
+    assert day.items(gate)["G8"]["status"] == "NOT MEASURED"
+
+
+# ================================================================== G9
+def test_a_drive_priced_on_the_old_bar_passed_the_gate(gate, day):
+    _ledger(day.ledger, drive=[*[(16 + i, DRIVE_OK) for i in range(40)], (60, DRIVE_OLD)])
+    g9 = day.items(gate)["G9"]
+    assert g9["status"] == "FAIL" and "not Webull's" in g9["detail"]
+
+
+def test_a_drive_that_fired_on_a_stale_webull_bar_passed_the_gate(gate, day):
+    stale = DRIVE_OK.replace("1.3 minutes", "4.1 minutes")
+    _ledger(day.ledger, drive=[*[(16 + i, DRIVE_OK) for i in range(40)], (60, stale)])
+    g9 = day.items(gate)["G9"]
+    assert g9["status"] == "FAIL" and "4.1" in g9["detail"]
+
+
+def test_a_counted_age_refusal_on_the_webull_bar_failed_the_drive_gate(gate, day):
+    """A refusal for age is the system working: it is evidence, and it is not a failure."""
+    _ledger(day.ledger, drive=[*[(16 + i, DRIVE_OK) for i in range(35)],
+                               *[(60 + i, DRIVE_REFUSED) for i in range(5)]])
+    g9 = day.items(gate)["G9"]
+    assert g9["status"] == "PASS"
+    assert g9["figures"]["by_kind"]["webull-refusal"] == 5
+
+
+def test_a_quiet_drive_day_was_called_a_pass(gate, day):
+    _ledger(day.ledger, drive=[])
+    assert day.items(gate)["G9"]["status"] == "NOT MEASURED"
+    _ledger(day.ledger, drive=[(16 + i, DRIVE_OK) for i in range(10)])
+    assert day.items(gate)["G9"]["status"] == "INSUFFICIENT"
+
+
+def test_a_drive_row_from_another_day_or_a_naive_stamp_was_read_into_the_session(gate, day):
+    con = sqlite3.connect(day.ledger)
+    yesterday = (OPEN - dt.timedelta(days=1)).astimezone(dt.UTC).isoformat()
+    con.execute("INSERT INTO decision VALUES (?, ?)", (yesterday, DRIVE_OLD))
+    con.execute("INSERT INTO decision VALUES (?, ?)", ("2026-09-28T10:00:00", DRIVE_OLD))
+    con.commit()
+    con.close()
+    g9 = day.items(gate)["G9"]
+    assert g9["status"] == "PASS"
+    assert g9["figures"]["naive_rows_skipped"] == 1
+
+
+def test_the_ledger_was_opened_for_writing(gate, day, monkeypatch):
+    opened: list[str] = []
+    real = sqlite3.connect
+
+    def spy(target, *a, **k):
+        opened.append(str(target))
+        return real(target, *a, **k)
+
+    monkeypatch.setattr(gate.sqlite3, "connect", spy)
+    before = day.ledger.read_bytes()
+    day.result(gate)
+    assert opened and all("mode=ro" in u for u in opened), opened
+    assert day.ledger.read_bytes() == before
+    con = gate._ro_connect(day.ledger)
+    with pytest.raises(sqlite3.OperationalError):
+        con.execute("INSERT INTO decision VALUES ('x', 'y')")
+    # the second lock, on the connection itself rather than the URI
+    assert con.execute("PRAGMA query_only").fetchone()[0] == 1
+    con.close()
+    # and a ledger that is not there is an error, never a new empty file
+    with pytest.raises(sqlite3.Error):
+        gate._ro_connect(day.root / "missing.sqlite3")
+    assert not (day.root / "missing.sqlite3").exists()
+
+
+# ================================================================== G10
+def test_a_degraded_bars_feed_passed_the_ladder_gate(gate, day):
+    _ledger(day.ledger, health=[(-60, "healthy"), (100, "degraded"), (160, "healthy")])
+    g10 = day.items(gate)["G10"]
+    assert g10["status"] == "FAIL", g10
+    assert g10["figures"]["not_healthy_cycles"] == 60
+
+
+def test_an_unattributable_degraded_stretch_passed_the_ladder_gate(gate, day):
+    """Two unhealthy cycles are inside 99%, but the ladder's reason is not logged."""
+    _ledger(day.ledger, health=[(-60, "healthy"), (100, "degraded"), (102, "healthy")])
+    g10 = day.items(gate)["G10"]
+    assert g10["status"] == "NOT MEASURED" and "cannot be shown" in g10["detail"]
+
+
+def test_a_feed_with_no_recorded_state_was_called_healthy(gate, day):
+    _ledger(day.ledger, health=[])
+    assert day.items(gate)["G10"]["status"] == "NOT MEASURED"
+
+
+def test_a_state_recorded_from_the_log_alone_failed_the_ladder_gate(gate, day):
+    """With the ledger gone, the log's own transition lines carry the state."""
+    _ledger(day.ledger, health=[])
+    _log(day.log, extra=[(0, 0, "INFO", "source health: webull_bars first observation "
+                                        "-> healthy (judged age 5s of 5s)"),
+                         (100, 0, "INFO", "source health: webull_bars healthy -> dead "
+                                          "(no usable series)")])
+    g10 = day.items(gate)["G10"]
+    assert g10["status"] == "FAIL" and g10["figures"]["events_from_log"] == 2
+
+
+# =========================================================== unmeasured, floor
+def test_an_unmeasured_gate_item_was_reported_as_a_pass(gate, day, tmp_path):
+    """Nothing measured, nothing passes -- at three depths, so no one layer hides another.
+
+    1. Nothing at all: the session mode is unknown and every item is NOT MEASURED.
+    2. A good 'on' log and nothing else: the items that need the bars, the ledger or
+       the book are NOT MEASURED one by one (the mode override must not carry them).
+    3. The gate functions themselves, handed an unreadable log.
+    """
+    result = gate.evaluate(DAY, data_dir=tmp_path / "none", log_path=tmp_path / "none.log",
+                           ledger_path=tmp_path / "none.sqlite3",
+                           parquet_dir=tmp_path / "none-book", now=AFTER)
+    got = {i["id"]: i["status"] for i in result["items"]}
+    assert "PASS" not in got.values(), got
+    for ident in ("G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10"):
+        assert got[ident] in ("NOT MEASURED", "INSUFFICIENT"), (ident, got[ident])
+    assert result["overall"]["passes"] is False
+    printed = [x for x in gate.render(result).splitlines() if re.match(r"G\d+ ", x)]
+    assert len(printed) == 10
+    assert all(not re.match(r"G\d+\s+PASS\b", x) for x in printed), printed
+    assert not (tmp_path / "none").exists()                # reading created nothing
+
+    only_log = gate.evaluate(DAY, data_dir=tmp_path / "none", log_path=day.log,
+                             ledger_path=tmp_path / "none.sqlite3",
+                             parquet_dir=tmp_path / "none-book", now=AFTER)
+    assert only_log["mode"]["state"] == "on"
+    got = {i["id"]: i["status"] for i in only_log["items"]}
+    for ident in ("G3", "G4", "G5", "G7", "G9", "G10"):
+        assert got[ident] == "NOT MEASURED", (ident, got[ident])
+    assert got["G6"] != "PASS"                              # bars half unknown
+    assert only_log["overall"]["passes"] is False
+
+    unreadable = gate.parse_log(tmp_path / "none.log", DAY)
+    assert unreadable.readable is False
+    session = gate.session_for(DAY)
+    for fn in (gate.gate_g1, gate.gate_g2, gate.gate_g8):
+        assert fn(unreadable, session)["status"] == "NOT MEASURED", fn.__name__
+    assert gate.gate_g6(None, "no bars", unreadable, session)["status"] == "NOT MEASURED"
+    assert gate.gate_g10(unreadable, None, session)["status"] == "NOT MEASURED"
+
+
+def test_a_recording_with_no_serve_line_was_measured_as_zero_percent_complete(gate, day):
+    """Bars rows with no serve line: an absent record, not a 0% completeness FAIL."""
+    path = day.data_dir / "bars" / "webull-2026-09-28.jsonl"
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+    kept = [r for r in rows if r.get("kind") != "serve"]
+    assert 0 < len(kept) < len(rows)
+    path.write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in kept) + "\n")
+    items = day.items(gate)
+    for ident in ("G3", "G4"):
+        assert items[ident]["status"] == "NOT MEASURED", items[ident]
+        assert "no serve line" in items[ident]["detail"]
+
+
+def test_an_unreadable_bar_store_was_reported_as_measured(gate, day, monkeypatch):
+    """A recorder that raises, or that answers for another day, measures nothing."""
+    def boom(*a, **k):
+        raise RuntimeError("the store is corrupt")
+
+    monkeypatch.setattr(gate, "build_report", boom)
+    items = day.items(gate)
+    for ident in ("G3", "G4", "G5", "G7"):
+        assert items[ident]["status"] == "NOT MEASURED", items[ident]
+        assert "corrupt" in items[ident]["detail"]
+    assert items["G6"]["status"] != "PASS"
+    assert day.result(gate)["overall"]["passes"] is False
+    monkeypatch.undo()
+    # a clock before the bell makes the recorder answer for the previous session
+    before = day.items(gate, now=OPEN - dt.timedelta(hours=1))
+    assert before["G3"]["status"] == "NOT MEASURED"
+    assert "reported" in before["G3"]["detail"]
+
+
+def test_an_undated_log_was_read_as_a_clean_session(gate, day):
+    """Lines with a time of day and no date are not attributed to any day."""
+    day.log.write_text("\n".join(
+        f"{_cycle_t(k):%H:%M:%S} INFO    {_cycle_t(k):%H:%M:%S} L3  news 1/1  chain 1"
+        for k in range(390)) + "\n")
+    facts = gate.parse_log(day.log, DAY)
+    assert facts.readable and facts.day_lines == 0 and facts.cycles == []
+    session = gate.session_for(DAY)
+    assert gate.gate_g1(facts, session)["status"] == "NOT MEASURED"
+    assert gate.gate_g2(facts, session)["status"] == "NOT MEASURED"
+    items = day.items(gate)
+    assert items["G1"]["status"] == "NOT MEASURED"
+    assert items["G2"]["status"] == "NOT MEASURED"
+    assert day.result(gate)["overall"]["passes"] is False
+
+
+def test_a_short_clean_session_was_called_a_pass(gate, day):
+    """Twelve clean cycles say nothing: below the floor is INSUFFICIENT, not PASS."""
+    _log(day.log, cycles=range(12))
+    items = day.items(gate)
+    assert items["G1"]["status"] == "INSUFFICIENT"
+    assert items["G2"]["status"] == "INSUFFICIENT"
+    assert items["G10"]["status"] == "INSUFFICIENT"
+
+
+def test_the_sample_floor_was_not_the_measure_scripts(gate, mwb):
+    assert gate.SAMPLE_FLOOR == mwb.SAMPLE_FLOOR == 30
+
+
+# ============================================================ the session itself
+BOOT_ON = ("webull bars: mode=on reader=api.webull.com book=yes seed=from disk at the "
+           "first cycle's clock; stockanalysis intraday NOT consulted")
+BOOT_OFF = "webull bars: mode=off (stockanalysis decides, as before)"
+BOOT_SHADOW = "webull bars: mode=shadow reader=api.webull.com book=yes"
+
+
+def _all_not_measured(result):
+    got = {i["id"]: i["status"] for i in result["items"]}
+    assert set(got.values()) == {"NOT MEASURED"}, got
+    assert len(got) == 10 and result["overall"]["passes"] is False
+
+
+def test_a_shadow_session_passed_the_gate_as_an_on_session(gate, day):
+    """Shadow decides nothing and asks the old source too: it is not an 'on' session.
+
+    Every item is NOT MEASURED (a clean shadow log must not read as a pass, and
+    its G1 figures would be the old source's), and the verdict says why.
+    """
+    _log(day.log, mode="shadow", extra=[(-30, 0, "INFO", BOOT_SHADOW)])
+    result = day.result(gate)
+    assert result["mode"]["state"] == "shadow" and result["mode"]["status"] == "NOT MEASURED"
+    _all_not_measured(result)
+    assert "mode=shadow" in result["mode"]["detail"]
+    assert result["overall"]["verdict"].startswith("NOT AN 'ON' SESSION")
+
+
+def test_an_off_session_passed_the_gate_with_no_stage_lines_to_contradict_it(gate, day):
+    """Off logs no stage line at all; the boot line is the only thing that says off.
+
+    The old reading called the silence a FAIL of G2 and the wrong item list.
+    Off must say so, once, and mark every item NOT MEASURED.
+    """
+    _log(day.log, skip_stage=range(390), extra=[(-30, 0, "INFO", BOOT_OFF)])
+    result = day.result(gate)
+    assert result["mode"]["state"] == "off"
+    _all_not_measured(result)
+    assert "mode=off" in result["mode"]["detail"]
+    assert result["overall"]["verdict"].startswith("NOT AN 'ON' SESSION")
+    text = gate.render(result)
+    assert "mode=off" in text and "NOT MEASURED" in text
+
+
+def test_a_session_whose_log_never_said_its_mode_was_judged(gate, day):
+    """No stage line and no boot line: the mode is unknown, not 'on', not 'off'."""
+    _log(day.log, skip_stage=range(390))
+    result = day.result(gate)
+    assert result["mode"]["state"] == "unknown" and result["mode"]["status"] == "NOT MEASURED"
+    _all_not_measured(result)
+
+
+def test_an_on_boot_line_with_no_stage_line_after_it_passed_as_silence(gate, day):
+    """The stage is wired and never spoke: that is a failure, not an absent record."""
+    _log(day.log, skip_stage=range(390), extra=[(-30, 0, "INFO", BOOT_ON)])
+    result = day.result(gate)
+    assert result["mode"]["state"] == "silent" and result["mode"]["status"] == "FAIL"
+    assert {i["id"]: i["status"] for i in result["items"]}["G2"] == "FAIL"
+    assert result["overall"]["passes"] is False
+
+
+def test_an_earlier_boot_in_another_mode_condemned_an_on_session(gate, day):
+    """The 07:00 boot said off; the 09:00 boot said on. The session is judged on 'on'."""
+    _log(day.log, extra=[(-150, 0, "INFO", BOOT_OFF), (-30, 0, "INFO", BOOT_ON)])
+    result = day.result(gate)
+    assert result["mode"]["state"] == "on" and result["overall"]["passes"] is True
+
+
+def test_a_session_that_restarted_into_another_mode_passed_the_gate(gate, day):
+    """On for the morning, then a restart into off: the afternoon is not 'on'."""
+    _log(day.log, extra=[(120, 0, "INFO", BOOT_OFF)])
+    result = day.result(gate)
+    assert result["mode"]["state"] == "mixed" and result["mode"]["status"] == "FAIL"
+    assert result["overall"]["passes"] is False
+    # and stage lines of two modes in one session are mixed too
+    _log(day.log, extra=[(200, 0, "INFO", "webull_bars: mode=shadow asked=1 count=3 "
+                                           "answered=1 problem=- new=1 final=1 delay=0.0 "
+                                           "endpoint=api.webull.com")])
+    assert day.result(gate)["mode"]["state"] == "mixed"
+    # a restart into on again is not a change of mode
+    _log(day.log, extra=[(120, 0, "INFO", BOOT_ON)])
+    assert day.result(gate)["mode"]["state"] == "on"
+
+
+def test_a_session_still_in_progress_was_called_a_gate_result(gate, day):
+    result = day.result(gate, now=dt.datetime(2026, 9, 28, 14, 0, tzinfo=ET))
+    assert result["session"]["complete"] is False
+    assert result["overall"]["passes"] is False
+    assert result["overall"]["verdict"].startswith("INCOMPLETE")
+
+
+def test_a_session_still_in_progress_with_every_item_green_was_a_gate_result(
+        gate, day, monkeypatch):
+    """Even when every item reads green, a session that has not ended is not a result."""
+    for n in range(1, 11):
+        monkeypatch.setattr(
+            gate, f"gate_g{n}",
+            lambda *a, _n=n, **k: gate._item(f"G{_n}", "t", "REPORTED" if _n == 8 else "PASS",
+                                             "green"))
+    monkeypatch.setattr(gate, "session_mode",
+                        lambda *a: {"status": "PASS", "state": "on", "detail": "on"})
+    done = day.result(gate)
+    assert done["overall"]["passes"] is True and done["overall"]["blockers"] == []
+    live = day.result(gate, now=dt.datetime(2026, 9, 28, 15, 59, tzinfo=ET))
+    assert live["session"]["complete"] is False
+    assert live["overall"]["passes"] is False
+    assert live["overall"]["verdict"].startswith("INCOMPLETE")
+
+
+def test_a_day_with_no_session_or_a_bad_date_was_judged(gate, day, capsys):
+    base = ["--data-dir", str(day.data_dir), "--log", str(day.log),
+            "--now", AFTER.isoformat()]
+    assert gate.main(["2026-09-27", *base]) == 2             # a Sunday
+    assert gate.main(["not-a-date", *base]) == 2
+    assert gate.main(["2026-09-28", "--now", "2026-09-28T17:00:00"]) == 2   # naive
+    with pytest.raises(ValueError):
+        gate.evaluate(DAY, data_dir=day.data_dir, log_path=day.log,
+                      now=dt.datetime(2026, 9, 28, 17, 0))
+    capsys.readouterr()
+
+
+def test_the_option_book_cross_check_changed_a_verdict(gate, day):
+    cross = day.result(gate)["inputs"]["option_book"]
+    assert cross["status"] == "read" and cross["snapshots_in_session"] == 40
+    shutil.rmtree(day.parquet)
+    result = day.result(gate)
+    assert result["inputs"]["option_book"]["status"].startswith("not read")
+    assert result["overall"]["passes"] is True               # a cross-check, not a gate
+
+
+# ============================================ writes nothing, reaches nothing
+def _tree(root: Path) -> dict[str, tuple[int, int]]:
+    return {str(p.relative_to(root)): (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_the_gate_wrote_a_file_it_was_not_asked_to(gate, day, tmp_path, monkeypatch, capsys):
+    before = _tree(day.root)
+    writes: list[str] = []
+    real_open = open
+
+    def spy_open(file, mode="r", *a, **k):
+        if any(c in str(mode) for c in "wax+"):
+            writes.append(f"open {file} {mode}")
+        return real_open(file, mode, *a, **k)
+
+    monkeypatch.setattr("builtins.open", spy_open)
+    monkeypatch.setattr(Path, "write_text",
+                        lambda self, *a, **k: writes.append(f"write_text {self}"))
+    monkeypatch.setattr(Path, "write_bytes",
+                        lambda self, *a, **k: writes.append(f"write_bytes {self}"))
+    monkeypatch.setattr(Path, "mkdir", lambda self, *a, **k: writes.append(f"mkdir {self}"))
+    argv = ["2026-09-28", "--data-dir", str(day.data_dir), "--log", str(day.log),
+            "--ledger", str(day.ledger), "--parquet-dir", str(day.parquet),
+            "--now", AFTER.isoformat()]
+    assert gate.main(argv) == 0
+    monkeypatch.undo()
+    capsys.readouterr()
+    assert writes == [], writes
+    assert _tree(day.root) == before                        # not one byte moved or made
+    # and an explicit --out is the one file it writes, and it holds the verdict
+    out = tmp_path / "gate.json"
+    assert gate.main([*argv, "--out", str(out)]) == 0
+    saved = json.loads(out.read_text())
+    assert saved["overall"]["passes"] is True and len(saved["items"]) == 10
+    after = _tree(day.root)
+    assert set(after) - set(before) == {"gate.json"}
+    assert {k: v for k, v in after.items() if k != "gate.json"} == before
+
+
+def test_the_gate_reached_a_network_or_a_trade_client(gate, day, monkeypatch, capsys):
+    """Behaviour, then imports: every way of opening a socket is replaced by a recorder."""
+    import socket
+    reached: list[str] = []
+
+    def record(name):
+        def _spy(*a, **k):
+            reached.append(name)
+            raise OSError("no network in this test")
+        return _spy
+
+    for attr in ("create_connection", "getaddrinfo", "gethostbyname"):
+        monkeypatch.setattr(socket, attr, record(attr))
+    monkeypatch.setattr(socket.socket, "connect", record("connect"))
+    monkeypatch.setattr(socket.socket, "connect_ex", record("connect_ex"))
+    rc = gate.main(["2026-09-28", "--data-dir", str(day.data_dir), "--log", str(day.log),
+                    "--ledger", str(day.ledger), "--parquet-dir", str(day.parquet),
+                    "--now", AFTER.isoformat()])
+    assert rc == 0 and "G10" in capsys.readouterr().out
+    assert reached == []
+    text = _SCRIPT.read_text()
+    assert not re.search(r"execute\(\s*[\"'](?:INSERT|UPDATE|DELETE|DROP|CREATE|ALTER)",
+                         text, re.I)
+    tree = ast.parse(text)
+    modules = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            modules.update(a.name for a in n.names)
+        elif isinstance(n, ast.ImportFrom) and n.module:
+            modules.add(n.module)
+            modules.update(f"{n.module}.{a.name}" for a in n.names)
+    net_libs = {"httpx", "requests", "urllib", "urllib3", "socket", "http", "aiohttp",
+                "ssl", "websockets", "webull"}
+    fragments = ("webull_quotes", "webull_chain", "webull.trade", "TradeClient",
+                 "tbot.broker", "tbot.app")
+    bad = sorted(m for m in modules
+                 if m.split(".")[0] in net_libs or any(f in m for f in fragments))
+    assert not bad, f"the gate imports a path that can reach a venue: {bad}"
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    assert not names & {"TradeClient", "place_order", "cancel_order", "replace_order",
+                        "preview_order", "submit_order", "OrderApi", "TradeApi"}
+
+
+_PROBE = """
+import importlib.util, json, sys
+sys.path.insert(0, sys.argv[2])
+sys.meta_path[:] = [f for f in sys.meta_path if "editable" not in type(f).__module__
+                    and "editable" not in getattr(f, "__name__", "")]
+spec = importlib.util.spec_from_file_location("probe_gate", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules["probe_gate"] = mod
+spec.loader.exec_module(mod)
+bad = sorted(m for m in sys.modules
+             if m.split(".")[0] in ("webull", "requests", "aiohttp")
+             or m.startswith(("tbot.broker", "tbot.app", "tbot.data.webull_quotes",
+                              "tbot.data.webull_chain")))
+print(json.dumps(bad))
+"""
+
+
+def test_importing_the_gate_loaded_a_network_or_order_path():
+    """The import closure of a fresh interpreter, which no statement in the file shows.
+
+    ``httpx`` is not on the list: ``tbot.data.bars`` imports it for the bot's own
+    clients and the already-accepted measure script loads it the same way. What
+    matters is that this script imports and calls no client; the socket test above
+    shows it opens no connection.
+    """
+    done = subprocess.run([sys.executable, "-c", _PROBE, str(_SCRIPT), str(ROOT / "src")],
+                          capture_output=True, text=True, timeout=120, check=False)
+    assert done.returncode == 0, done.stderr[-800:]
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == []
+
+
+# ================================================== built, tested, and called
+def test_the_gate_script_is_actually_called_by_something():
+    """A component that is built, tested and never called is not a feature.
+
+    The call path is traced from ``main`` rather than assumed, and the measure
+    script's report is imported rather than copied: a local ``build_report`` is
+    the second copy of a measurement this repository exists to forbid. The module
+    also has to say who runs it, because there is no scheduler.
+    """
+    src = _SCRIPT.read_text()
+    tree = ast.parse(src)
+    defined = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    for name in ("build_report", "serve_lines", "summarise", "percentile", "measure_ages",
+                 "measure_revisions", "measure_completeness", "measure_requests",
+                 "measure_stamps", "measure_provenance"):
+        assert name not in defined, f"{name} is copied into the gate, not imported"
+    imported = {a.name for n in tree.body if isinstance(n, ast.ImportFrom)
+                for a in n.names}
+    assert {"build_report", "SAMPLE_FLOOR", "serve_lines", "summarise"} <= imported
+
+    calls: dict[str, set[str]] = {}
+    for fn in (n for n in tree.body if isinstance(n, ast.FunctionDef)):
+        names = set()
+        for c in ast.walk(fn):
+            if isinstance(c, ast.Call):
+                if isinstance(c.func, ast.Name):
+                    names.add(c.func.id)
+                elif isinstance(c.func, ast.Attribute):
+                    names.add(c.func.attr)
+        calls[fn.name] = names
+    reachable: set[str] = set()
+    frontier = ["main"]
+    while frontier:
+        cur = frontier.pop()
+        if cur in reachable:
+            continue
+        reachable.add(cur)
+        frontier.extend(calls.get(cur, ()))
+    for name in ("evaluate", "render", "parse_log", "build_report", "serve_lines",
+                 "summarise", "gate_g1", "gate_g2", "gate_g3", "gate_g4", "gate_g5",
+                 "gate_g6", "gate_g7", "gate_g8", "gate_g9", "gate_g10", "session_mode",
+                 "read_drive_texts", "read_health_events", "classify_drive_text",
+                 "chain_snapshots", "withheld_in_window", "_ro_connect"):
+        assert name in reachable, f"nothing on the path from main() reaches {name}"
+
+    doc = " ".join((ast.get_docstring(tree) or "").split()).lower()
+    assert "who runs it" in doc and "there is no scheduler today" in doc
+    assert "two consecutive" in doc and "not a statistical result" in doc
+    # and nothing under src/ may depend on a script
+    for path in (ROOT / "src").rglob("*.py"):
+        assert "check_webull_bars_session" not in path.read_text(), path
