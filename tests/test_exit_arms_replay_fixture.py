@@ -235,3 +235,158 @@ def test_a_shadow_arm_priced_a_real_lot_on_the_snapshot_that_fired_it(script, re
     assert out.verdict.bid_at_signal == rec.obs[k][1]
     assert out.verdict.would_exit_price == rec.obs[k + 1][1]
     assert out.verdict.would_exit_price != out.verdict.bid_at_signal
+
+
+def test_the_point_in_time_harness_missed_a_leak_through_a_later_underlying_print(script, recorded):
+    """B3 for the MOM3 half: the harness overwrites the later UNDERLYING prints as well as
+    the later bids. A rule that peeks at the first underlying print after the observation
+    it is deciding on -- the history the module is handed carries the whole day -- must
+    be flagged, or a harness that garbled only the bids would say 'zero moved' of a leak
+    through the underlying. This rule reads no bid after the decision at all."""
+    lots, _ = recorded
+
+    def leaky_spot(_script, rec, _arm, observations):
+        for k, obs in enumerate(observations):
+            later = [p for t, p in obs.spot_history if t > obs.at]
+            if later and obs.underlying is not None and later[0] > obs.underlying:
+                return (k, obs.at, obs.sellable)
+        return None
+
+    moved, tested = _moved(script, lots, leaky_spot)
+    assert tested == 44
+    assert moved >= 10
+
+
+def test_the_fixture_was_not_the_file_the_writer_writes(script, recorded):
+    """The committed fixture is exactly what ``--write-fixture`` writes for the lots it
+    holds (one lot a line, same keys, same order), so regenerating it from the research
+    data is a no-op and a hand edit shows."""
+    lots, degraded = recorded
+    doc = json.loads(FIXTURE.read_text())
+    assert script.fixture_text(script.fixture_dict(lots, degraded, doc["provenance"])) \
+        == FIXTURE.read_text()
+    assert script.fixture_dict(lots, degraded, {})["version"] == script.FIXTURE_VERSION
+    assert script.fixture_dict([], [], {})["lots"] == []
+    bad = dict(doc, version=script.FIXTURE_VERSION + 1)
+    with pytest.raises(ValueError):
+        script.lots_from_fixture(bad)
+
+
+def test_the_standalone_table_counted_a_fire_and_a_flatten_as_the_same_thing(script, recorded):
+    """The per-rule table on the eleven real lots. Every lot ends either by the rule or by
+    the session-end flatten (so ``by rule + flatten = n``), a win is a positive S0 net, and
+    the mean hold is in trading-clock minutes from the lot's own fill. The figures are the
+    replay's own (a regression pin: the research tables do not carry these columns)."""
+    lots, degraded = recorded
+    s = script.run(lots, degraded).standalone
+    expected = {
+        "HOLD60": (3, 8, 3, 54.3), "HOLD30": (3, 10, 1, 30.1), "GB30C": (3, 6, 5, 111.1),
+        "MOM3": (1, 11, 0, 4.8), "HOLD45": (3, 9, 2, 42.5),
+    }
+    for name, (wins, by_arm, flatten, hold) in expected.items():
+        row = s[name]
+        assert (row["wins"], row["by_arm"], row["flatten"]) == (wins, by_arm, flatten), name
+        assert row["by_arm"] + row["flatten"] == row["n"] == 11, name
+        assert round(row["mean_hold_min"], 1) == hold, name
+    assert s["MOM3"]["unevaluable_cycles"] == 33
+    assert all(s[n]["unevaluable_cycles"] == 0 for n in ("HOLD60", "HOLD30", "GB30C", "HOLD45"))
+
+
+def test_an_unknown_net_was_counted_as_a_win_or_as_a_zero(script, recorded):
+    """A rule whose firing observation has no readable bid has an UNKNOWN S0 net: it is
+    neither a win nor a loss, and the win count must not move for it in either direction.
+    HOLD60 fires on the clock, so blanking the firing row's bid changes nothing but that
+    one net: the lot that was a win drops out of the wins and nothing else changes."""
+    import dataclasses
+
+    lots, degraded = recorded
+    rules = script.replay_rules()
+    base = script.run(lots, degraded).standalone["HOLD60"]
+    for i, rec in enumerate(lots):
+        out = script.replay_lot(rec, ARMS["HOLD60"], rules)
+        if out.status != "fired" or out.verdict.net_at_signal <= 0 or out.index == rec.actual_idx:
+            continue
+        at, _bid, ask, age = rec.obs[out.index]
+        blanked = list(rec.obs)
+        blanked[out.index] = (at, None, ask, age)
+        changed = list(lots)
+        changed[i] = dataclasses.replace(rec, obs=blanked)
+        row = script.run(changed, degraded).standalone["HOLD60"]
+        assert row["wins"] == base["wins"] - 1
+        assert row["n"] == base["n"] and row["by_arm"] == base["by_arm"]
+        break
+    else:
+        raise AssertionError("no winning HOLD60 lot to blank in the fixture")
+
+
+def test_a_win_was_a_net_of_zero_or_under_a_dollar_or_a_missing_verdict(script):
+    """Win means a net above zero, however small: $0.88 (a one-cent gain after the $0.12
+    of fees) is a win, exactly zero is not, a loss is not, and an outcome with no verdict
+    is not."""
+    def outcome(net, verdict=True):
+        pv = arms.PricedVerdict(1.0, None, net, None) if verdict else None
+        return arms.ArmOutcome("HOLD60", "fired", 3, None, pv, 0)
+
+    assert script._is_win(outcome(0.88)) is True
+    assert script._is_win(outcome(0.0)) is False
+    assert script._is_win(outcome(-0.12)) is False
+    assert script._is_win(outcome(None)) is False
+    assert script._is_win(outcome(5.0, verdict=False)) is False
+
+
+def test_the_history_window_cannot_reach_the_momentum_lookback(script):
+    """The underlying history handed to an observation must reach back at least as far as
+    the momentum arm may look: its 180 s look-back plus the 40 s tolerance."""
+    assert script.HISTORY_WINDOW_S >= arms.MOM_LOOKBACK_S + arms.MOM_LOOKBACK_TOLERANCE_S
+
+
+def test_the_replay_report_printed_numbers_and_verdicts_it_did_not_have(script, recorded):
+    """The rendered report: signed two-decimal figures, a 'n/a' for what is unknown, one
+    line per arm in the paired table, and the INSUFFICIENT sentence naming exactly the
+    four arms and never claiming the floor."""
+    lots, degraded = recorded
+    out = script.render(script.run(lots, degraded))
+    assert "INSUFFICIENT: HOLD60, HOLD30, GB30C, MOM3 are below the floor." in out
+    assert "AT THE FLOOR" not in out
+    assert "ledger net (A)                         -56.32" in out
+    assert "real exit times at the recorded bid    -59.32  (S1 -55.32)" in out
+    assert "HOLD60   INSUFFICIENT     11        5     2     +1.82     +1.27       4      2     5" in out
+    assert "MOM3     INSUFFICIENT     11        5     2     +0.55     +0.00       6      5     0       0          33" in out
+    assert script._f(None) == "n/a" and script._hold(None) == "n/a"
+    assert script._f(1.2345) == "+1.23" and script._f(-1.2345, 3) == "-1.234"
+    assert script._f(-1e-13) == "+0.00" and script._f(0.0) == "+0.00"
+    assert script._hold(12.34) == "12.3"
+
+
+def test_the_replay_exited_zero_when_it_measured_nothing_or_had_not_reached_the_floor(
+        script, tmp_path, monkeypatch, capsys):
+    """Exit 4 for a run below the floor and for a run with no closed round trips at all (and
+    a sentence that says nothing was measured, not 'at the floor'); exit 0 only when every
+    arm has reached the floors, with the sentence that says the decision rule is not built."""
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({"version": script.FIXTURE_VERSION, "provenance": {},
+                                 "degraded_windows": [], "lots": []}))
+    assert script.main(["--fixture", str(empty)]) == script.INSUFFICIENT_EXIT == 4
+    out = capsys.readouterr().out
+    assert "NO CLOSED WEBULL ROUND TRIPS WERE RECORDED" in out and "AT THE FLOOR" not in out
+    assert script.main(["--fixture", str(FIXTURE)]) == 4
+    capsys.readouterr()
+    monkeypatch.setattr(script, "MIN_WINDOWS", 1)
+    monkeypatch.setattr(script, "MIN_DAYS", 1)
+    assert script.main(["--fixture", str(FIXTURE)]) == 0
+    out = capsys.readouterr().out
+    assert "AT THE FLOOR" in out and "INSUFFICIENT:" not in out
+
+
+def test_the_replay_script_needed_the_test_runners_import_path():
+    """Run as a script, in a fresh interpreter with no PYTHONPATH and from another
+    directory, the file finds ``tbot`` by itself and exits 4 (below the floor) printing the
+    reproduced ledger figure."""
+    import os
+    import subprocess
+
+    r = subprocess.run([sys.executable, str(SCRIPT), "--fixture", str(FIXTURE)], cwd="/",
+                       capture_output=True, text=True, timeout=300,
+                       env={"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/")})
+    assert r.returncode == 4, r.stderr[-800:]
+    assert "ledger net (A)" in r.stdout and "-56.32" in r.stdout

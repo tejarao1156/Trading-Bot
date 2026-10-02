@@ -214,7 +214,6 @@ class ArmState:
     first sellable."""
     prev: tuple[dt.datetime, float] | None = None
     prev_age_s: float | None = None
-    cycles: int = 0
     unevaluable_cycles: int = 0
 
 
@@ -297,7 +296,7 @@ def giveback_trigger(
             current=(now, sellable), previous_quote_age_s=prior.prev_age_s,
             current_quote_age_s=quote_age_s, rules=rules)
     new = ArmState(high=high, prev=(now, sellable), prev_age_s=quote_age_s,
-                   cycles=prior.cycles + 1, unevaluable_cycles=prior.unevaluable_cycles)
+                   unevaluable_cycles=prior.unevaluable_cycles)
     return new, sellable <= (1.0 - giveback) * high + _BID_EPSILON
 
 
@@ -309,7 +308,8 @@ def underlying_change(
     """The underlying's change over ~``lookback_s``, or ``None`` if unknowable.
 
     The earlier print is the reading nearest ``now - lookback_s`` among those
-    strictly before ``now``; it counts only within ``tolerance_s`` of the target
+    strictly before ``now`` (of two equally near, the EARLIER, so the window is
+    never shortened); it counts only within ``tolerance_s`` of the target
     and only if it was taken **at or after the lot's fill**. A window that began
     before the fill measures a move the lot never held through, and is ignored
     (``test_a_momentum_window_began_before_the_fill``).
@@ -361,7 +361,6 @@ def momentum_trigger(
         assert sellable is not None
         high = sellable if high is None else max(high, sellable)
     new = ArmState(high=high, prev=prior.prev, prev_age_s=prior.prev_age_s,
-                   cycles=prior.cycles + (1 if bid_ok else 0),
                    unevaluable_cycles=prior.unevaluable_cycles)
 
     bid_leg: bool | None = None
@@ -419,8 +418,7 @@ def evaluate_arm(
     new: ArmState
     if arm.kind == KIND_CAP:
         fired = cap_trigger(opened_at=lot.opened_at, now=obs.at, minutes=arm.param)
-        new = ArmState(high=prior.high, prev=prior.prev, prev_age_s=prior.prev_age_s,
-                       cycles=prior.cycles + 1, unevaluable_cycles=prior.unevaluable_cycles)
+        new = prior
     elif arm.kind == KIND_GIVEBACK:
         new, fired = giveback_trigger(
             prior, price_paid=lot.price, now=obs.at, sellable=obs.sellable,
@@ -437,7 +435,7 @@ def evaluate_arm(
     bid = obs.sellable if _positive(obs.sellable) else None
     if fired is None:
         new = ArmState(high=new.high, prev=new.prev, prev_age_s=new.prev_age_s,
-                       cycles=new.cycles, unevaluable_cycles=new.unevaluable_cycles + 1)
+                       unevaluable_cycles=new.unevaluable_cycles + 1)
         return ArmStep(arm.name, new, UNEVALUABLE, None, None, "an input was unreadable")
     if fired:
         return ArmStep(arm.name, new, FIRED, True, bid, "")
@@ -577,7 +575,7 @@ class ReportRow(NamedTuple):
     """``compared`` or ``ineligible_restart``."""
     diff_s0: float | None
     diff_s1: float | None
-    unevaluable_cycles: int = 0
+    unevaluable_cycles: int
 
 
 def pair_with_real(

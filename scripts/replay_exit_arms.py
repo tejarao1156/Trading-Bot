@@ -331,7 +331,6 @@ def load_recorded_lots(parquet_dir: Path, sqlite_path: Path, since: str = WEBULL
                         None if pd.isna(bid) else float(bid),
                         None if pd.isna(ask) else float(ask),
                         None if pd.isna(age) else float(age)))
-        first_clock = obs[0][0]
         last_clock = obs[-1][0]
         spot = []
         for j, t in enumerate(ing_all):
@@ -340,7 +339,6 @@ def load_recorded_lots(parquet_dir: Path, sqlite_path: Path, since: str = WEBULL
             if (entry_at - dt.timedelta(seconds=SPOT_BEFORE_FILL_S) <= clock <= last_clock
                     and not pd.isna(px)):
                 spot.append((clock, float(px)))
-        del first_clock
         actual_idx = None
         if b["exit_at"] is not None:
             decided = b["decided_at"] or (b["exit_at"] - dt.timedelta(seconds=12))
@@ -449,7 +447,7 @@ def run(lots: list[RecordedLot], degraded: list[tuple[dt.datetime, dt.datetime]]
             "ineligible": sum(1 for _, o in per if o.status == "ineligible_restart"),
             "total_s0": s0,
             "total_s1": None if any(x is None for x in s1) else sum(s1),
-            "wins": sum(1 for _, o in done if (o.verdict.net_at_signal or 0) > 0),
+            "wins": sum(1 for _, o in done if _is_win(o)),
             "by_arm": sum(1 for _, o in done if o.status == "fired"),
             "flatten": sum(1 for _, o in done if o.status == "session_end"),
             "mean_hold_min": (sum((o.at - r.entry_at).total_seconds() for r, o in done)
@@ -464,6 +462,13 @@ def run(lots: list[RecordedLot], degraded: list[tuple[dt.datetime, dt.datetime]]
         ledger_windows=ledger_windows, standalone=standalone, rows=rows, reports=reports,
         trading_days=len({r.market_day for r in closed}),
         obs_rows_to_actual_exit=sum(r.actual_idx + 1 for r in closed))
+
+
+def _is_win(outcome: ArmOutcome) -> bool:
+    """A positive S0 net. An unknown net (the firing bid was unreadable) is not a win and
+    is not a loss: it is left out of the count, not read as zero."""
+    net = outcome.verdict.net_at_signal if outcome.verdict else None
+    return net is not None and net > 0
 
 
 def _f(x: float | None, nd: int = 2) -> str:
@@ -510,7 +515,10 @@ def render(res: Results) -> str:
     w(f"independent windows of the real holds: {res.ledger_windows} of {res.lots} lots; "
       f"floor {MIN_WINDOWS} windows over {MIN_DAYS} trading days")
     insufficient = [n for n, r in res.reports.items() if r.verdict == "INSUFFICIENT"]
-    if insufficient:
+    if not res.reports:
+        w("NO CLOSED WEBULL ROUND TRIPS WERE RECORDED: nothing was measured, and a run that "
+          "measured nothing is not a run that reached the floor.")
+    elif insufficient:
         w("INSUFFICIENT: " + ", ".join(insufficient) + " are below the floor. These are "
           "descriptions of the recorded paths, not findings; nothing is promoted or rejected.")
     else:
@@ -532,11 +540,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.fixture:
         lots, degraded = lots_from_fixture(json.loads(Path(args.fixture).read_text()))
     else:
-        from tbot.config import load_config
-        cfg = load_config()
-        parquet = Path(args.parquet or cfg["parquet_dir"])
-        sqlite = Path(args.sqlite or cfg["sqlite_path"])
-        lots, degraded = load_recorded_lots(parquet, sqlite, args.since)
+        parquet, sqlite = args.parquet, args.sqlite
+        if not (parquet and sqlite):
+            # Only the path that was not given is looked up; a run that names both reads
+            # no configuration at all.
+            from tbot.config import load_config
+            cfg = load_config()
+            parquet = parquet or cfg["parquet_dir"]
+            sqlite = sqlite or cfg["sqlite_path"]
+        lots, degraded = load_recorded_lots(Path(parquet), Path(sqlite), args.since)
         if args.write_fixture:
             closed = [r for r in lots if r.actual_idx is not None]
             prov = {

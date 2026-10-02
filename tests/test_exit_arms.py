@@ -264,12 +264,12 @@ def test_a_giveback_arm_was_armed_only_after_a_gain_and_missed_the_first_cycle()
     state, fired = giveback_trigger(None, price_paid=paid, now=T0, sellable=1.00,
                                     quote_age_s=5.0, giveback=0.30, rules=RULES)
     assert fired is False
-    assert state.high == 1.00 and state.cycles == 1 and state.prev == (T0, 1.00)
+    assert state.high == 1.00 and state.prev == (T0, 1.00)
     assert state.high < paid                       # never in the money
     state, fired = giveback_trigger(state, price_paid=paid, now=T0 + dt.timedelta(minutes=1),
                                     sellable=0.69, quote_age_s=5.0, giveback=0.30, rules=RULES)
     assert fired is True
-    assert state.high == 1.00 and state.cycles == 2
+    assert state.high == 1.00
 
 
 def test_a_giveback_at_exactly_the_threshold_was_not_a_fire():
@@ -315,7 +315,7 @@ def test_one_bid_flash_raised_the_giveback_reference():
 def test_an_unreadable_bid_was_read_as_no_giveback():
     """Unknown is not zero: no bid, a zero bid, a NaN, a stale quote and an
     unknown age all return None and leave the state untouched."""
-    base = ArmState(high=1.0, prev=(T0, 1.0), prev_age_s=5.0, cycles=3)
+    base = ArmState(high=1.0, prev=(T0, 1.0), prev_age_s=5.0)
     later = T0 + dt.timedelta(minutes=1)
     for sellable, age in [(None, 5.0), (0.0, 5.0), (float("nan"), 5.0), (float("inf"), 5.0), (0.5, 31.0),
                           (0.5, None), (0.5, float("nan")), (0.5, -1.0)]:
@@ -333,7 +333,7 @@ def test_an_arm_step_on_an_unreadable_bid_was_counted_as_evaluated():
     bad = ArmObservation("webull", OCC, T0 + dt.timedelta(minutes=1), None, None)
     step = evaluate_arm(gb, lot(), bad, None, process_started_at=STARTED, rules=RULES)
     assert step.status == "unevaluable" and step.fired is None
-    assert step.state.unevaluable_cycles == 1 and step.state.cycles == 0
+    assert step.state.unevaluable_cycles == 1
 
 
 # ------------------------------------------------------------------ the momentum window
@@ -527,15 +527,35 @@ def test_a_restart_gave_a_giveback_arm_a_high_water_mark_it_never_measured():
 
 def test_a_simulator_lot_shared_arm_state_with_a_webull_lot():
     """State is keyed by venue as well as contract and fill time, and a lot is
-    only graded against the book of its own venue."""
-    wb = lot(venue="webull")
-    sim = lot(venue="simulator")
-    o = path(T0 + dt.timedelta(minutes=1), [1.0], venue="webull")[0]
-    states, steps = evaluate_lots([ARMS["GB30C"]], [wb, sim], o, {},
+    only graded against the book of its own venue.
+
+    The ``states`` mapping is carried from call to call, so the KEY is what keeps two
+    venues apart (the observation filter only decides who is stepped). A Webull
+    observation seeds the Webull lot's confirmed high at 1.00; the simulator's book
+    for the SAME contract and fill time then shows its own first sellable, 0.69. The
+    simulator lot must seed at 0.69 (it is its own high: it cannot have given anything
+    back) and not fire; a key without the venue hands it the Webull high of 1.00 and
+    0.69 fires."""
+    gb = ARMS["GB30C"]
+    wb, sim = lot(venue="webull"), lot(venue="simulator")
+    wb_key, sim_key = (ArmKey(v, OCC, T0, "GB30C") for v in ("webull", "simulator"))
+    wb_obs = path(T0 + dt.timedelta(minutes=1), [1.00, 1.00], venue="webull")
+    states, steps = {}, []
+    for o in wb_obs:
+        states, steps = evaluate_lots([gb], [wb, sim], o, states,
+                                      process_started_at=STARTED, rules=RULES)
+        assert [k.venue for k, _ in steps] == ["webull"]      # the simulator lot is skipped
+    assert set(states) == {wb_key}
+    assert states[wb_key].high == 1.00
+
+    sim_obs = path(T0 + dt.timedelta(minutes=3), [0.69], venue="simulator")[0]
+    states, steps = evaluate_lots([gb], [wb, sim], sim_obs, states,
                                   process_started_at=STARTED, rules=RULES)
-    assert [k.venue for k, _ in steps] == ["webull"]
-    assert set(states) == {ArmKey("webull", OCC, T0, "GB30C")}
-    assert ArmKey("webull", OCC, T0, "GB30C") != ArmKey("simulator", OCC, T0, "GB30C")
+    assert [k.venue for k, _ in steps] == ["simulator"]
+    assert set(states) == {wb_key, sim_key}
+    assert states[wb_key].high == 1.00                        # the Webull lot's state is untouched
+    assert states[sim_key].high == 0.69                       # the simulator lot seeded itself
+    assert steps[0][1].fired is False and steps[0][1].status == "not_fired"
 
 
 def test_an_arm_graded_a_lot_against_another_contracts_book():
@@ -611,7 +631,7 @@ def test_a_quote_exactly_as_old_as_the_freshness_limit_was_called_stale():
     """The trail's own gate is inclusive at both ends: age 0 s and age exactly
     ``trail_max_quote_age_s`` are fresh, the next hundredth is not."""
     later = T0 + dt.timedelta(minutes=1)
-    base = ArmState(high=1.0, prev=(T0, 1.0), prev_age_s=5.0, cycles=1)
+    base = ArmState(high=1.0, prev=(T0, 1.0), prev_age_s=5.0)
     limit = RULES.trail_max_quote_age_s
     for age in (0.0, limit):
         _, fired = giveback_trigger(base, price_paid=1.0, now=later, sellable=0.5,
@@ -626,7 +646,7 @@ def test_a_stale_previous_reading_was_paired_with_a_fresh_one_to_raise_the_high(
     """The high moves only on two FRESH consecutive readings. Here the previous
     reading (1.10) is 31 s old and the current (1.20) is fresh: the confirmed high
     stays at 1.00. Judging the pair by the current age alone would raise it to 1.10."""
-    base = ArmState(high=1.0, prev=(T0, 1.10), prev_age_s=31.0, cycles=2)
+    base = ArmState(high=1.0, prev=(T0, 1.10), prev_age_s=31.0)
     state, fired = giveback_trigger(base, price_paid=1.0, now=T0 + dt.timedelta(minutes=1),
                                     sellable=1.20, quote_age_s=5.0, giveback=0.30, rules=RULES)
     assert fired is False and state.high == 1.0
@@ -750,3 +770,103 @@ def test_a_replay_lost_count_of_the_cycles_it_could_not_read():
     ended = replay_arm(gb, lot(), path(T0 + dt.timedelta(minutes=1), [1.0, None, 1.0]),
                        flatten_at=None, process_started_at=STARTED, rules=RULES)
     assert ended.status == "open" and ended.unevaluable_cycles == 1
+
+
+def test_a_flatten_outcome_forgot_the_cycles_the_arm_could_not_read():
+    """The session-end outcome is an outcome like the others: it carries the number of
+    unreadable cycles lived through before the flatten took the lot (two here), and
+    zero when the flatten was the very first observation."""
+    gb = ARMS["GB30C"]
+    obs = path(T0 + dt.timedelta(minutes=1), [1.0, None, None, 1.0])
+    out = replay_arm(gb, lot(), obs, flatten_at=obs[3].at, process_started_at=STARTED,
+                     rules=RULES)
+    assert (out.status, out.index, out.unevaluable_cycles) == ("session_end", 3, 2)
+    first = replay_arm(gb, lot(), obs, flatten_at=obs[0].at, process_started_at=STARTED,
+                       rules=RULES)
+    assert (first.status, first.index, first.unevaluable_cycles) == ("session_end", 0, 0)
+
+
+class _NoOffset(dt.tzinfo):
+    """A tzinfo that is present but answers no offset: ``tzinfo is not None`` and
+    ``utcoffset() is None`` at once, which Python itself calls a naive datetime."""
+
+    def utcoffset(self, d):
+        return None
+
+    def dst(self, d):
+        return None
+
+    def tzname(self, d):
+        return "none"
+
+
+def test_a_timezone_that_answered_no_offset_was_accepted_as_aware():
+    """Aware means BOTH a tzinfo and an offset. A stamp whose tzinfo cannot say its
+    offset is naive by Python's own definition and is as much a guess as no zone."""
+    odd = dt.datetime(2026, 9, 28, 10, 0, tzinfo=_NoOffset())
+    assert odd.tzinfo is not None and odd.utcoffset() is None
+    with pytest.raises(ValueError):
+        cap_trigger(opened_at=odd, now=odd, minutes=30)
+    with pytest.raises(ValueError):
+        underlying_change(now=odd, underlying=101.0, history=[], opened_at=odd)
+    with pytest.raises(ValueError):
+        underlying_change(now=T0, underlying=101.0, history=[(odd, 100.0)], opened_at=T0)
+    with pytest.raises(ValueError):
+        session_flatten_at(odd, RULES, [])
+
+
+def test_a_momentum_lookback_tie_went_to_the_later_print_not_the_earlier():
+    """Two prints exactly as far from the 180 s target (170 s and 190 s back): the
+    EARLIER one is the look-back, whichever order they are offered in. The longer
+    window is the one the 'about three minutes' claim can be checked against; picking
+    the later would shorten it silently."""
+    now = T0 + dt.timedelta(minutes=10)
+    # the lower price is the earlier print in one case and the later in the other, so a
+    # tie broken by price, by list order or by 'latest' each gives a wrong answer
+    for early_px, late_px in ((100.0, 104.0), (104.0, 100.0)):
+        early = (now - dt.timedelta(seconds=190), early_px)
+        late = (now - dt.timedelta(seconds=170), late_px)
+        for history in ([early, late], [late, early]):
+            assert underlying_change(now=now, underlying=105.0, history=history, opened_at=T0) \
+                == pytest.approx(105.0 - early_px), (early_px, late_px)
+
+
+def test_an_arm_step_on_another_books_naive_clock_was_called_unevaluable_not_refused():
+    """The clock is checked before the book is: an observation from another venue or
+    contract is 'not this lot's evidence', but a naive stamp on it is still a guessed
+    zone, and says so loudly rather than being filed as one more unevaluable cycle."""
+    naive = dt.datetime(2026, 9, 28, 10, 1)
+    for other in (ArmObservation("simulator", OCC, naive, 1.0, 5.0),
+                  ArmObservation("webull", "TSLA261002P00340000", naive, 1.0, 5.0)):
+        with pytest.raises(ValueError):
+            evaluate_arm(ARMS["HOLD30"], lot(), other, None, process_started_at=STARTED,
+                         rules=RULES)
+
+
+def test_a_public_arm_record_was_mutable():
+    """Every record this module hands around is frozen and slotted: a step returns a new
+    state and nothing edits one in place, nor sprouts an attribute the next reader never
+    sees."""
+    records = [arms.ArmSpec, arms.ArmLot, arms.ArmObservation, arms.ArmKey, arms.ArmState,
+               arms.ArmStep, arms.PricedVerdict, arms.ArmOutcome, arms.ArmReport]
+    for cls in records:
+        assert dataclasses.is_dataclass(cls)
+        assert cls.__dataclass_params__.frozen, cls.__name__
+        assert hasattr(cls, "__slots__"), cls.__name__
+    state = ArmState(high=1.0)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        state.high = 2.0  # type: ignore[misc]
+    with pytest.raises((AttributeError, TypeError)):
+        state.invented = 1  # type: ignore[attr-defined]
+
+
+def test_a_priced_verdict_defaulted_to_the_wrong_quantity():
+    """One contract unless said otherwise: the default quantity is 1, so a single-lot
+    verdict carries one round trip of fees."""
+    v = arms.price_verdict(lot_price=1.00, bid_at_signal=1.10, next_bid=0.90)
+    assert v.net_at_signal == pytest.approx(10.00 - 0.12)
+    assert v.net_at_next == pytest.approx(-10.00 - 0.12)
+    assert v.bid_at_signal == 1.10 and v.would_exit_price == 0.90
+    two = arms.price_verdict(lot_price=1.00, bid_at_signal=1.10, next_bid=None, qty=2)
+    assert two.net_at_signal == pytest.approx(2 * (10.00 - 0.12))
+    assert two.would_exit_price is None and two.net_at_next is None
