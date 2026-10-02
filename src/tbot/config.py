@@ -497,6 +497,25 @@ DEFAULTS: dict[str, Any] = {
     # into the `ExitRules` the engine is built with; see
     # `test_exit_trailing_enabled_config.py`.
     "exit_trailing_enabled": True,
+    # The exit-arms SHADOW (docs/audit/research/exits-replay.md sections 4.2 and
+    # 5; build group EA-2). For every real lot, each cycle, four pre-registered
+    # exit rules (HOLD60, HOLD30, GB30C, MOM3) are evaluated on the very snapshot
+    # and quote `should_exit` used, and the first would-fire is recorded in the
+    # `exit_shadow` table, paired with the real exit. It decides NOTHING: no
+    # order is placed, cancelled, amended or previewed, and the live exits do not
+    # change. Eleven real round trips cannot tell any rule from the ladder, so
+    # the evidence has to accrue lot by lot.
+    #
+    # **False by default**: the plan arms it, after its own gates. With it off
+    # the step is skipped before it touches anything and the bot decides byte for
+    # byte as it did before (`test_the_exit_arms_switched_off_changed_nothing`).
+    #
+    # A NEW key on purpose. A settings-table row outranks a changed default (the
+    # R17D-A lesson), and a key nobody has seen has no stale row. Rollback is
+    # this set to false plus a restart; rows already written stay. Arms are code
+    # constants (`tbot.risk.exit_arms.ARMS`), never settings: changing one later
+    # is a new trial, not an edit. Read by `app.build` and handed to the Engine.
+    "exit_arms_enabled": False,
     # Learning mode risks no money and exists to find out which evidence paths
     # work. The chart path has no measured standalone edge -- 1 of 42 indicator
     # rules survived over 4,626 five-minute bars, which is chance -- so outside

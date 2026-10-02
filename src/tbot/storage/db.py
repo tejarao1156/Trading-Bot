@@ -33,7 +33,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -894,6 +894,24 @@ def _migrate_v9(conn: sqlite3.Connection) -> None:
     _add_column(conn, "signal_reading", "resolved_at", "TEXT")
 
 
+def _migrate_v10(conn: sqlite3.Connection) -> None:
+    """One nullable column: ``exit_shadow.bid_at_signal`` (EA-2).
+
+    Design: ``docs/audit/research/exits-replay.md`` sections 4.2 and 5. A shadow
+    verdict is decided on one observation and priced on the next
+    (``would_exit_price``); the firing observation's own bid is stored beside it
+    so the report can state both pricing conventions (S0 and S1) and judge on
+    the pessimistic one.
+
+    **Additive and defaultless**, like every migration here since v4: the live
+    table has no rows today, and any row that did exist was written before the
+    column and must read NULL -- a default would assert a bid nobody observed.
+    The mirror needs nothing: ``declared_columns(schema.sql)`` makes it ALTER the
+    column onto Postgres the next time it connects.
+    """
+    _add_column(conn, "exit_shadow", "bid_at_signal", "REAL")
+
+
 def migrate(conn: sqlite3.Connection, *,
             parquet_dir: str | Path | None = None) -> int:
     """Apply the schema. Idempotent: safe to call on every start.
@@ -915,6 +933,7 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v7(conn)
     _migrate_v8(conn, parquet_dir=parquet_dir)
     _migrate_v9(conn)
+    _migrate_v10(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying
     # version 1 would have gone on reporting 1 after this migration ran.

@@ -10,7 +10,22 @@ never called" a day longer than it has to: three primitives, each idempotent
 and each never-raising the way every other writer in this package is, so that
 when G-C wires the trend rule to them there is one correct place to call.
 
-**Nothing calls these yet.** ``record_exit_shadow_verdict``,
+**EA-2 gives them a caller.** ``Engine._exit_arms_step`` (switched off by default,
+``exit_arms_enabled``) writes one row per ``(lot, arm)`` through
+:func:`record_exit_shadow_verdict`, prices it at the next observation's bid through
+:func:`price_exit_shadow_verdict` and resolves it when the lot closes through
+:func:`resolve_exit_shadow_verdict`; ``tests/test_exit_shadow_had_no_writer.py`` holds
+the wiring test the paragraph below demanded. For the exit arms the row's key is
+``(venue, occ_symbol, opened_at = the lot's fill time, rule = the arm, bar_ts =
+the lot's fill time again)``: a constant ``bar_ts`` per lot is what makes the table's
+own UNIQUE write-once per ``(lot, rule)``. A naive writer that put each cycle's
+clock in ``bar_ts`` would write a row a cycle for as long as an arm stayed true
+(about 60 rows a lot). ``avg_cost`` is the LOT's price, never the position's
+blended one, and ``bid_at_signal`` is the firing observation's own bid (S0) beside
+``would_exit_price`` (S1, the next observation's bid).
+
+*The history of this module, before EA-2:* nothing called these yet.
+``record_exit_shadow_verdict``,
 ``resolve_exit_shadow_verdict`` and ``count_resolved_exit_shadows`` have no
 caller anywhere in ``src`` as of this module's introduction -- G-C is what
 gives them one, wiring the trend exit's ``should_exit(trend=...)`` verdict to
@@ -50,12 +65,25 @@ from tbot.storage.db import utcnow_iso, write_lock
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "INELIGIBLE_RESTART_REASON",
     "ExitShadowRow",
     "count_resolved_exit_shadows",
     "load_exit_shadow",
+    "price_exit_shadow_verdict",
+    "record_exit_shadow_ineligible",
     "record_exit_shadow_verdict",
     "resolve_exit_shadow_verdict",
 ]
+
+INELIGIBLE_RESTART_REASON = "ineligible_restart"
+"""``exit_reason`` of a row that records NOT a verdict but a lot an arm could not
+grade: the lot was opened before this process started, so no high-water mark of
+this process's own exists for it. Written already resolved (``resolved = 1``) so
+the resolve path, which acts only on ``resolved = 0``, can never overwrite it, and
+excluded from :func:`count_resolved_exit_shadows`: it is a statement that nothing
+was measured, and counting it toward a sample floor would be the opposite. Equals
+``tbot.risk.exit_arms.INELIGIBLE_RESTART`` (pinned by test; this module does not
+import the risk layer)."""
 
 
 def _iso(value: dt.datetime, *, label: str) -> str:
@@ -68,8 +96,14 @@ def record_exit_shadow_verdict(conn: sqlite3.Connection, *, venue: str,
                                occ_symbol: str, opened_at: dt.datetime,
                                rule: str, bar_ts: dt.datetime,
                                signal_at: dt.datetime, avg_cost: float,
-                               qty: int) -> bool:
-    """Write one would-fire trend-exit verdict. Idempotent; never raises.
+                               qty: int,
+                               bid_at_signal: float | None = None) -> bool:
+    """Write one would-fire verdict. Idempotent; never raises.
+
+    ``bid_at_signal`` is the firing observation's own bid (the exit arms' S0);
+    ``None`` -- never ``0`` -- when there is none or the caller predates the
+    column (the trend rule). The verdict's price is ``would_exit_price``, set
+    later from the NEXT observation.
 
     ``False`` (logged, not raised -- a cycle never raises) when any of
     ``opened_at``, ``bar_ts`` or ``signal_at`` is naive: a naive datetime is an
@@ -99,16 +133,95 @@ def record_exit_shadow_verdict(conn: sqlite3.Connection, *, venue: str,
             conn.execute(
                 """INSERT INTO exit_shadow
                      (venue, occ_symbol, opened_at, rule, bar_ts, signal_at,
-                      avg_cost, qty, resolved, recorded_at)
-                   VALUES (?,?,?,?,?,?,?,?,0,?)
+                      avg_cost, qty, bid_at_signal, resolved, recorded_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,0,?)
                    ON CONFLICT(venue, occ_symbol, opened_at, rule, bar_ts)
                    DO NOTHING""",
                 (venue, occ_symbol, opened_iso, rule, bar_iso, signal_iso,
-                 avg_cost, int(qty), now),
+                 avg_cost, int(qty), bid_at_signal, now),
             )
         return True
     except sqlite3.Error as exc:
         log.warning("exit shadow verdict for %s/%s not recorded: %s",
+                    occ_symbol, rule, exc)
+        return False
+
+
+def record_exit_shadow_ineligible(conn: sqlite3.Connection, *, venue: str,
+                                  occ_symbol: str, opened_at: dt.datetime,
+                                  rule: str, recorded_for: dt.datetime,
+                                  avg_cost: float, qty: int) -> bool:
+    """Record that ``rule`` could not grade this lot (opened before the process
+    started). Idempotent on the lot's key, never raises.
+
+    Written already resolved with ``exit_reason`` :data:`INELIGIBLE_RESTART_REASON`,
+    under the same key a verdict for the lot would use, so a lot that already has
+    a real verdict keeps it (``DO NOTHING``) and a marker can never be turned
+    into one. Carries no price and no P&L: it says nothing was measured.
+    """
+    try:
+        opened_iso = _iso(opened_at, label="opened_at")
+        stamp_iso = _iso(recorded_for, label="recorded_for")
+    except ValueError as exc:
+        log.warning("exit shadow marker for %s not recorded: %s", occ_symbol, exc)
+        return False
+    try:
+        with write_lock():
+            conn.execute(
+                """INSERT INTO exit_shadow
+                     (venue, occ_symbol, opened_at, rule, bar_ts, signal_at,
+                      avg_cost, qty, resolved, resolved_at, exit_reason,
+                      recorded_at)
+                   VALUES (?,?,?,?,?,?,?,?,1,?,?,?)
+                   ON CONFLICT(venue, occ_symbol, opened_at, rule, bar_ts)
+                   DO NOTHING""",
+                (venue, occ_symbol, opened_iso, rule, opened_iso, stamp_iso,
+                 avg_cost, int(qty), stamp_iso, INELIGIBLE_RESTART_REASON,
+                 utcnow_iso()),
+            )
+        return True
+    except sqlite3.Error as exc:
+        log.warning("exit shadow marker for %s/%s not recorded: %s",
+                    occ_symbol, rule, exc)
+        return False
+
+
+def price_exit_shadow_verdict(conn: sqlite3.Connection, *, venue: str,
+                              occ_symbol: str, opened_at: dt.datetime,
+                              rule: str, bar_ts: dt.datetime,
+                              would_exit_at: dt.datetime,
+                              would_exit_price: float) -> bool:
+    """Set the verdict's price from the NEXT observation, once. Never raises.
+
+    ``False`` (logged, not raised) on a naive timestamp, on a key with no
+    unresolved row, or on a row that is already priced: the guard
+    ``would_exit_price IS NULL`` is part of the ``WHERE``, so the first price
+    stands and a retry (or a restarted process that re-fired the same arm) can
+    never move it. The price is written the moment it is known rather than held
+    in memory until the lot closes, so a restart in between cannot lose it.
+    """
+    try:
+        opened_iso = _iso(opened_at, label="opened_at")
+        bar_iso = _iso(bar_ts, label="bar_ts")
+        at_iso = _iso(would_exit_at, label="would_exit_at")
+    except ValueError as exc:
+        log.warning("exit shadow verdict for %s/%s not priced: %s",
+                    occ_symbol, rule, exc)
+        return False
+    try:
+        with write_lock():
+            cur = conn.execute(
+                """UPDATE exit_shadow
+                     SET would_exit_at = ?, would_exit_price = ?
+                   WHERE venue = ? AND occ_symbol = ? AND opened_at = ?
+                     AND rule = ? AND bar_ts = ? AND resolved = 0
+                     AND would_exit_price IS NULL""",
+                (at_iso, would_exit_price, venue, occ_symbol, opened_iso, rule,
+                 bar_iso),
+            )
+        return cur.rowcount > 0
+    except sqlite3.Error as exc:
+        log.warning("exit shadow verdict for %s/%s not priced: %s",
                     occ_symbol, rule, exc)
         return False
 
@@ -144,6 +257,9 @@ def resolve_exit_shadow_verdict(conn: sqlite3.Connection, *, venue: str,
     bar, never the firing bar's own close (DESIGN-exits-v2.md §3.5), which is
     why it travels with the resolution rather than the write: the shadow rule
     "would have" gotten this price, but that fact is only known once graded.
+    A price already set by :func:`price_exit_shadow_verdict` is kept when the
+    caller passes ``None`` here (``COALESCE``): a resolve that does not know the
+    price must not erase one that was measured.
     """
     try:
         opened_iso = _iso(opened_at, label="opened_at")
@@ -161,7 +277,8 @@ def resolve_exit_shadow_verdict(conn: sqlite3.Connection, *, venue: str,
             cur = conn.execute(
                 """UPDATE exit_shadow
                      SET resolved = 1, resolved_at = ?, exit_reason = ?,
-                         would_exit_at = ?, would_exit_price = ?,
+                         would_exit_at = COALESCE(?, would_exit_at),
+                         would_exit_price = COALESCE(?, would_exit_price),
                          pnl_dollars = ?, pnl_pct = ?
                    WHERE venue = ? AND occ_symbol = ? AND opened_at = ?
                      AND rule = ? AND bar_ts = ? AND resolved = 0""",
@@ -201,12 +318,16 @@ def count_resolved_exit_shadows(conn: sqlite3.Connection, *,
         with write_lock():
             if rule is None:
                 row = conn.execute(
-                    "SELECT COUNT(*) FROM exit_shadow WHERE resolved = 1"
+                    "SELECT COUNT(*) FROM exit_shadow WHERE resolved = 1 "
+                    "AND COALESCE(exit_reason, '') <> ?",
+                    (INELIGIBLE_RESTART_REASON,)
                 ).fetchone()
             else:
                 row = conn.execute(
                     "SELECT COUNT(*) FROM exit_shadow "
-                    "WHERE resolved = 1 AND rule = ?", (rule,)
+                    "WHERE resolved = 1 AND rule = ? "
+                    "AND COALESCE(exit_reason, '') <> ?",
+                    (rule, INELIGIBLE_RESTART_REASON)
                 ).fetchone()
     except sqlite3.Error as exc:
         log.warning("could not count resolved exit shadow rows: %s", exc)
@@ -235,6 +356,7 @@ class ExitShadowRow:
     pnl_dollars: float | None
     pnl_pct: float | None
     recorded_at: str
+    bid_at_signal: float | None = None
 
 
 def load_exit_shadow(conn: sqlite3.Connection, *,
@@ -264,6 +386,7 @@ def load_exit_shadow(conn: sqlite3.Connection, *,
             would_exit_price=r["would_exit_price"],
             resolved=bool(r["resolved"]), resolved_at=r["resolved_at"],
             exit_reason=r["exit_reason"], pnl_dollars=r["pnl_dollars"],
-            pnl_pct=r["pnl_pct"], recorded_at=r["recorded_at"])
+            pnl_pct=r["pnl_pct"], recorded_at=r["recorded_at"],
+            bid_at_signal=r["bid_at_signal"])
         for r in rows
     ]
