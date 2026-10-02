@@ -1586,8 +1586,9 @@ class WebullQuotes:
         market with no bid.
 
         After ``BREAKER_THRESHOLD`` consecutive failed requests the host is not
-        asked at all for ``BREAKER_COOLDOWN_S``, and this returns ``{}`` at
-        once. The log says so when it opens and names each failure's cause.
+        asked at all for ``BREAKER_COOLDOWN_S`` (a run made only of timeouts:
+        ``TIMEOUT_COOLDOWN_BASE_S`` doubling up to it; a 429 always the full
+        time), and this returns ``{}`` at once. The log says so when it opens and names each failure's cause.
         """
         if not symbols:
             return {}
