@@ -182,10 +182,13 @@ __all__ = [
     "RATE_LIMIT_HTTP_STATUS",
     "TBOT_WEBULL_BARS",
     "TBOT_WEBULL_CHAIN",
+    "TIMEOUT_COOLDOWN_BASE_S",
     "BarFetch",
     "StockPrint",
     "WebullQuotes",
     "armed_for",
+    "breaker_cooldown_s",
+    "classify_failure",
     "endpoint_problem",
     "overlay_from_snapshot",
     "quote_from_snapshot",
@@ -436,7 +439,107 @@ Fifteen minutes. A probe that fails re-opens it at once rather than granting
 another ``BREAKER_THRESHOLD`` attempts, and a probe that succeeds closes it
 fully. The state is in memory only, so a restart closes it: the first cycle
 after boot asks once, which is the same one request a fresh arming would make.
+
+Since group O-B this is the cooldown for a 429 and for every failure that is not
+purely a timeout, and the ceiling of the escalating timeout cooldown
+(:data:`TIMEOUT_COOLDOWN_BASE_S`): a 429 means STOP and keeps the full fifteen
+minutes exactly as before.
 """
+
+TIMEOUT_COOLDOWN_BASE_S = 30.0
+"""The first cooldown after a run made ONLY of timeouts (group O-B).
+
+**Named after what it cost.** On 2026-10-01 at 09:30:09, :11 and :13 ET three
+read timeouts (``read timeout=2.0``) in one cycle opened the breaker for the full
+900 s: hot coverage fell to 44 % and the chain returned nothing until 09:46:07,
+so the recorded book has no 1 Oct open. The same three-in-four-seconds shape had
+opened it four times in four days. The 900 s exists because a 429 means STOP; a
+slow answer is not a refusal.
+
+So a run of timeouts, and ONLY timeouts, waits :data:`TIMEOUT_COOLDOWN_BASE_S`,
+then twice that on each further consecutive opening (30, 60, 120, 240, 480 s),
+capped at :data:`BREAKER_COOLDOWN_S`: a persistent outage converges on the old
+behaviour instead of probing a struggling host forever. The cycle is 60 s, so
+30 s means the very next cycle asks again.
+
+**The budget, measured (``tests/test_the_open_time_breaker.py``).** After the
+opening burst of :data:`BREAKER_THRESHOLD` requests the breaker lets through ONE
+request per cooldown (it stays half open: the failure count is not reset when the
+cooldown ends, so a failed probe re-opens at once). The floor of 30 s means at most
+2 requests in any 60 s window once the burst is over and at most 4 including it,
+against 48 for the snapshot endpoint (``webull_chain.SNAPSHOT_REQUESTS_PER_60S``,
+vendor limit 60). Over a persistent two-hour outage, hammered every second: 3 + 6
+requests in the first 15 minutes (the old rule sent 3 + 1).
+
+Every other failure, and any 429 at any moment, keeps :data:`BREAKER_COOLDOWN_S`.
+"""
+
+FAILURE_TIMEOUT = "timeout"
+FAILURE_RATE_LIMIT = "rate_limit"
+FAILURE_CONNECTION = "connection"
+FAILURE_SERVER = "server"
+FAILURE_UNCLASSIFIED = "unclassified"
+
+_TIMEOUT_TYPE_NAMES = frozenset({
+    "Timeout", "ReadTimeout", "ConnectTimeout", "ReadTimeoutError",
+    "ConnectTimeoutError", "TimeoutError"})
+_SDK_TRANSPORT_ERROR_CODE = "SDK.HttpError"
+
+
+def classify_failure(exc: BaseException) -> str:
+    """What kind of failure this was: ``timeout``, ``rate_limit``,
+    ``connection``, ``server`` or ``unclassified``. Never raises.
+
+    **Shapes read, measured against the SDK 3.0.0 source and the 1 Oct log.**
+    ``webull.core.client`` turns every transport ``IOError`` into
+    ``ClientException(code="SDK.HttpError", msg=str(error))`` - the
+    ``requests`` exception arrives as TEXT (``... Read timed out. (read
+    timeout=2.0)``) - and turns every non-2xx answer into ``ServerException``
+    carrying ``http_status``. So: an ``http_status`` of 429 is a rate limit
+    (exactly the test the breaker always used), 5xx is a server error, any other
+    status is unclassified; a timeout type, or an ``SDK.HttpError`` whose text
+    says "timed out", is a timeout; any other ``SDK.HttpError`` is a connection
+    failure (DNS, refused, reset).
+
+    **Unknown is the conservative case.** Anything else, including a plain
+    ``RuntimeError("read timed out")`` that is not shaped like a transport
+    failure, is ``unclassified`` and takes the long cooldown: the classifier
+    never guesses its way to a shorter wait.
+    """
+    try:
+        status = getattr(exc, "http_status", None)
+        if status == RATE_LIMIT_HTTP_STATUS:
+            return FAILURE_RATE_LIMIT
+        if isinstance(status, int) and not isinstance(status, bool):
+            return FAILURE_SERVER if 500 <= status <= 599 else FAILURE_UNCLASSIFIED
+        if isinstance(exc, TimeoutError) or any(
+                c.__name__ in _TIMEOUT_TYPE_NAMES for c in type(exc).__mro__):
+            return FAILURE_TIMEOUT
+        if getattr(exc, "error_code", None) == _SDK_TRANSPORT_ERROR_CODE:
+            text = str(getattr(exc, "error_msg", "") or "").lower()
+            return FAILURE_TIMEOUT if "timed out" in text else FAILURE_CONNECTION
+    except Exception:       # a classifier that raises would raise inside a cycle
+        pass
+    return FAILURE_UNCLASSIFIED
+
+
+def breaker_cooldown_s(only_timeouts: bool, openings: int) -> float:
+    """Seconds the breaker stays shut. ``openings`` is how many times it has
+    already opened since the last success. A run that was not made only of
+    timeouts (a 429 included) gets :data:`BREAKER_COOLDOWN_S`, as it always did."""
+    if not only_timeouts:
+        return BREAKER_COOLDOWN_S
+    return min(TIMEOUT_COOLDOWN_BASE_S * (2.0 ** min(max(openings, 0), 16)),
+               BREAKER_COOLDOWN_S)
+
+
+def _opening_cause(rate_limited: bool, only_timeouts: bool, failures: int) -> str:
+    """The words the log and ``bar_breaker_reason`` use for why it opened."""
+    if rate_limited:
+        return "rate limited (HTTP 429)"
+    if only_timeouts:
+        return f"{failures} consecutive timeouts"
+    return f"{failures} consecutive failures"
 
 TOKEN_CHECK_DURATION_S = 1
 TOKEN_CHECK_INTERVAL_S = 1
@@ -1175,6 +1278,11 @@ class WebullQuotes:
         self._clock: Callable[[], float] = time.monotonic
         self._failures = 0
         self._open_until: float | None = None
+        # Group O-B: was every failure since the last success a timeout, and
+        # how many times has the breaker opened since. In memory only: a
+        # restart starts closed, with a clean slate.
+        self._run_timeouts_only = True
+        self._openings = 0
         # `stock_bars` (design §3, G-E) gets its OWN breaker state, kept
         # entirely separate from the pair above. Design §5's "one reader, one
         # per-host breaker" is about credentials and connection, not about
@@ -1185,6 +1293,8 @@ class WebullQuotes:
         self._bar_failures = 0
         self._bar_open_until: float | None = None
         self._bar_open_reason: str | None = None
+        self._bar_run_timeouts_only = True
+        self._bar_openings = 0
         # The wall clock, read for exactly one purpose: `BarFetch.requested_at`
         # (and the reopen time `bar_breaker_reason` prints). Never used to
         # decide whether the breaker is open -- that is `_clock`, monotonic.
@@ -1370,21 +1480,30 @@ class WebullQuotes:
 
     def _record_failure(self, exc: BaseException, n: int) -> None:
         self._failures += 1
+        kind = classify_failure(exc)
+        if kind != FAILURE_TIMEOUT:
+            # One failure of another kind, or a 429, ends the "only timeouts"
+            # run until the next success: failure types are never mixed.
+            self._run_timeouts_only = False
         log.warning("webull quotes: snapshot failed for %d symbol(s) "
                     "(%s: %s)", n, type(exc).__name__, self._redacted(exc))
         # A 429 means the venue is actively telling us to stop, right now --
         # waiting for `BREAKER_THRESHOLD` more failures would mean asking
         # again inside the very cycle the venue just refused.
-        rate_limited = getattr(exc, "http_status", None) == RATE_LIMIT_HTTP_STATUS
+        rate_limited = kind == FAILURE_RATE_LIMIT
         if rate_limited or self._failures >= BREAKER_THRESHOLD:
-            self._open_until = self._clock() + BREAKER_COOLDOWN_S
+            cooldown = breaker_cooldown_s(self._run_timeouts_only,
+                                          self._openings)
+            self._openings += 1
+            self._open_until = self._clock() + cooldown
             log.warning(
                 "webull quotes: %s against %s; not asking again for %.0fs. "
-                "The chain is unaffected -- the contracts under consideration "
-                "simply carry no measured quote meanwhile.",
-                ("rate limited (HTTP 429)" if rate_limited else
-                 f"{self._failures} consecutive failures"),
-                self._endpoint, BREAKER_COOLDOWN_S)
+                "The chain builder skips its snapshot cycles while this is "
+                "open, and the contracts under consideration carry no "
+                "measured quote meanwhile.",
+                _opening_cause(rate_limited, self._run_timeouts_only,
+                               self._failures),
+                self._endpoint, cooldown)
 
     def _record_success(self) -> None:
         if self._open_until is not None:
@@ -1392,6 +1511,8 @@ class WebullQuotes:
                      self._endpoint)
         self._failures = 0
         self._open_until = None
+        self._run_timeouts_only = True
+        self._openings = 0
 
     # -------------------------------------------------------- the bars breaker
     # A second, independent breaker for `stock_bars` alone (round 4, N5). Same
@@ -1404,21 +1525,25 @@ class WebullQuotes:
 
     def _record_bar_failure(self, exc: BaseException) -> None:
         self._bar_failures += 1
+        kind = classify_failure(exc)
+        if kind != FAILURE_TIMEOUT:
+            self._bar_run_timeouts_only = False
         log.warning("webull quotes: bars fetch failed (%s: %s)",
                     type(exc).__name__, self._redacted(exc))
-        rate_limited = getattr(exc, "http_status", None) == RATE_LIMIT_HTTP_STATUS
+        rate_limited = kind == FAILURE_RATE_LIMIT
         if rate_limited or self._bar_failures >= BREAKER_THRESHOLD:
-            self._bar_open_until = self._clock() + BREAKER_COOLDOWN_S
-            self._bar_open_reason = (
-                "rate limited (HTTP 429)" if rate_limited else
-                f"{self._bar_failures} consecutive failures")
+            cooldown = breaker_cooldown_s(self._bar_run_timeouts_only,
+                                          self._bar_openings)
+            self._bar_openings += 1
+            self._bar_open_until = self._clock() + cooldown
+            cause = _opening_cause(rate_limited, self._bar_run_timeouts_only,
+                                   self._bar_failures)
+            self._bar_open_reason = cause
             log.warning(
                 "webull quotes: bars %s against %s; not asking again for "
                 "%.0fs. The option-chain snapshot and listing calls on this "
                 "reader are unaffected -- they have their own breaker.",
-                ("rate limited (HTTP 429)" if rate_limited else
-                 f"{self._bar_failures} consecutive failures"),
-                self._endpoint, BREAKER_COOLDOWN_S)
+                cause, self._endpoint, cooldown)
 
     def _record_bar_success(self) -> None:
         if self._bar_open_until is not None:
@@ -1427,6 +1552,8 @@ class WebullQuotes:
         self._bar_failures = 0
         self._bar_open_until = None
         self._bar_open_reason = None
+        self._bar_run_timeouts_only = True
+        self._bar_openings = 0
 
     def bar_breaker_reason(self) -> str | None:
         """Why the bars breaker is open and until when, or ``None`` if closed.

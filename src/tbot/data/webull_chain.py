@@ -214,7 +214,12 @@ not saying whether its window is rolling or fixed, and any request that lands
 later than the instant it was counted at. A 429 opens the reader's breaker
 for 900 s (the credentialed reader's ``BREAKER_COOLDOWN_S``): a quarter hour with no
 option book and every held position unpriced. (Design D4 recommended 120 s;
-that was never implemented.) So this cap is meant to stay under the limit, not
+that was never implemented.) Only a 429, and any failure that is not purely a
+timeout, still costs the full 900 s: since group O-B a run made ONLY of read or
+connect timeouts waits 30 s, doubling to the same 900 s cap, and then sends a
+single probe, so three slow reads at the open (1 Oct 2026, 09:30:09-:13) no
+longer blind the chain for sixteen minutes; the probes stay far inside this cap
+(``tests/test_the_open_time_breaker.py``). So this cap is meant to stay under the limit, not
 merely to survive tripping it; the breaker is a second line of defence, not a
 plan.
 
