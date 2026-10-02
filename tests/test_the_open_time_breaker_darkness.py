@@ -1,0 +1,242 @@
+"""Group O-B, round 2: how long the chain stays DARK, against the old rule.
+
+Round 1 compared the number of requests with the old flat 900 s rule but never
+how long the chain stayed dark. An independent review (Opus, Fri 2 Oct 2026)
+found that for a continuous timeout outage that ends 12 to 16 minutes after it
+begins the chain stayed dark up to five minutes LONGER than under the old rule,
+and the bars up to four: the ladder 30+60+120+240+480 sums to 930 s, not 900, and
+every endpoint restarts its own climb at 30 s when it becomes the probe.
+
+THE SEMANTICS NOW PINNED (per breaker: the shared quotes breaker, and the bars
+breaker separately):
+
+* for a run made only of timeouts a breaker NEVER stays shut past that run's
+  first opening + 900 s, which is the instant the old rule would have let its
+  probe through;
+* only a failure at or after that instant moves the deadline, to that failure
+  + 900 s;
+* a 429, a mixed run or an unclassifiable error keeps exactly now + 900 s and is
+  never shortened by the cap.
+
+These tests carry a tiny model of the OLD rule inside the test (the old file is
+not imported) and compare, on identical input, with a fake venue and a fake clock:
+no network, no sleeping.
+"""
+from __future__ import annotations
+
+from tbot.data.webull_quotes import BREAKER_THRESHOLD, WebullQuotes
+from tests.test_the_open_time_breaker import (
+    _CLOSE,
+    _RECORDED,
+    LIVE_ROW,
+    _Api,
+    _bar_reader,
+    _Clock,
+    _fetch,
+    _Market,
+    _rate_limited,
+    _reader,
+    _symbols,
+    _timeout,
+)
+
+
+class _OutageVenue:
+    """One fake venue for every endpoint: a request times out (and costs 2 s of
+    the fake clock, as a 2.0 s read timeout does) while ``failing(endpoint, t)``."""
+
+    def __init__(self, clock: _Clock, failing) -> None:
+        self.clock, self.failing = clock, failing
+        self.sent: list[tuple[str, float]] = []
+
+    def request(self, endpoint: str) -> bool:
+        self.sent.append((endpoint, self.clock.t))
+        if self.failing(endpoint, self.clock.t):
+            self.clock.t += 2.0
+            return False
+        return True
+
+    # the SDK shapes the reader calls
+    def get_option_snapshot(self, symbols, category):
+        if not self.request("option"):
+            raise _timeout()
+        return [dict(LIVE_ROW, symbol=s) for s in symbols[:1]]
+
+    def get_snapshot(self, symbols, category, **kw):
+        if not self.request("stock"):
+            raise _timeout()
+        return [{"symbol": "TSLA", "price": "350.00", "bid": "349.95",
+                 "ask": "350.05"}]
+
+    def list_option_contracts(self, **kw):
+        if not self.request("listing"):
+            raise _timeout()
+        return {"instruments": []}
+
+    def get_batch_history_bar(self, *args, **kwargs):
+        if not self.request("bars"):
+            raise _timeout()
+        return _RECORDED
+
+
+class _OldRule:
+    """The flat rule of ba7d227 in a dozen lines: three consecutive failures of
+    ANY endpoint open ONE shared breaker for 900 s; a failed request after the
+    cooldown re-opens it at once; any answer closes it."""
+
+    def __init__(self, clock: _Clock, venue: _OutageVenue) -> None:
+        self.clock, self.venue = clock, venue
+        self.failures, self.until = 0, None
+
+    def _shut(self) -> bool:
+        return self.until is not None and self.clock.t < self.until
+
+    def call(self, endpoint: str) -> bool | None:
+        if self._shut():
+            return None
+        ok = self.venue.request(endpoint)
+        if ok:
+            self.failures, self.until = 0, None
+        else:
+            self.failures += 1
+            if self.failures >= BREAKER_THRESHOLD:
+                self.until = self.clock.t + 900.0
+        return ok
+
+    def chain_cycle(self) -> bool:
+        stock = self.call("stock")
+        answered = 0
+        for _ in range(3):
+            got = self.call("option")
+            if got is None:
+                break
+            answered += bool(got)
+        return stock is True and answered == 3
+
+    def bars_cycle(self) -> bool:
+        return self.call("bars") is True
+
+
+_FAILING = {
+    "host": lambda r: (lambda ep, t: ep != "bars" and t < r),
+    "option": lambda r: (lambda ep, t: ep == "option" and t < r),
+    "bars": lambda r: (lambda ep, t: ep == "bars" and t < r),
+}
+
+
+def _first_answer(kind: str, outage_s: float, *, old: bool) -> float:
+    """The start of the first 60 s cycle that got a full answer (a stock print
+    plus all three option batches, or the bars) when every request of ``kind``
+    times out from 0 s until ``outage_s``. The new reader is the REAL one."""
+    clock = _Clock()
+    venue = _OutageVenue(clock, _FAILING[kind](outage_s))
+    if old:
+        rule = _OldRule(clock, venue)
+        step = rule.bars_cycle if kind == "bars" else rule.chain_cycle
+    else:
+        q = _reader(venue, clock)
+        if kind == "bars":
+            def step() -> bool:
+                return q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is not None
+        else:
+            def step() -> bool:
+                stock = q.stock_snapshot("TSLA")
+                options = q.snapshot(_symbols(60))   # asked even if the stock print failed
+                return stock is not None and len(options) == 3
+    for k in range(400):
+        clock.t = 60.0 * k
+        start = clock.t
+        if step():
+            return start
+    raise AssertionError("the venue recovered but no cycle ever got an answer")
+
+
+def test_a_thirteen_minute_outage_kept_the_chain_dark_past_the_old_rule():
+    """The reviewer's trace: every Webull request times out from 09:30:00 to
+    09:43:00 ET, then the venue answers. The old rule shipped the first book at
+    09:46:00; round 1 shipped it at 09:51:00. A breaker never stays shut past the
+    moment the old rule would have let its probe through."""
+    outage = 13 * 60.0
+    old = _first_answer("host", outage, old=True)
+    new = _first_answer("host", outage, old=False)
+    assert old == 16 * 60.0, f"the reference model drifted: {old}"
+    assert new <= old, (f"first book at +{new:.0f}s against the old rule's "
+                        f"+{old:.0f}s: dark {new - old:.0f}s LONGER")
+    # and the 4-second shape of 1 Oct is still answered one cycle later
+    assert _first_answer("host", 4.0, old=False) == 60.0
+
+
+def test_the_new_breaker_was_never_later_than_the_old_one_for_any_outage_length():
+    """Sweep outages of 10 s to 3,690 s, for a whole host timing out, for the
+    option endpoint alone (the stock print answers and closes the shared breaker
+    in between) and for the bars breaker, each against the old rule on identical
+    input. The bands the reviewer found (670-960, 730-960 and 790-1080 s) are
+    inside the sweep, and the step is far finer than a probe period."""
+    worse, earlier = [], 0
+    for kind in ("host", "option", "bars"):
+        for outage in range(10, 3700, 10):
+            old = _first_answer(kind, float(outage), old=True)
+            new = _first_answer(kind, float(outage), old=False)
+            if new > old:
+                worse.append((kind, outage, old, new))
+            earlier += new < old
+    assert not worse, (f"{len(worse)} outage lengths were dark LONGER than the "
+                       f"old rule; first: {worse[:6]}")
+    assert earlier > 100, "the sweep never showed the gain: it proves nothing"
+
+
+def _wait_until_shut_no_more(q: WebullQuotes, clock: _Clock) -> None:
+    """Step the fake clock a second at a time until the quotes breaker lets a
+    request through."""
+    while q.breaker_reason() is not None:
+        clock.t += 1.0
+
+
+def test_a_429_after_a_timeout_run_kept_the_full_cooldown():
+    """A timeout run opens the breaker at t=0. When a probe is finally answered
+    with a 429 (after the 5th minute), the breaker stays shut for the FULL 900 s
+    from that 429: the cap that bounds a run of timeouts must never shorten it."""
+    clock = _Clock()
+
+    def script(n, c):
+        if n <= 3 or c.t < 300.0:
+            return _timeout()
+        return _rate_limited()
+
+    q = _reader(_Api(clock, script), clock)
+    q.snapshot(_symbols(60))                         # t=0: timeouts open it
+    while True:
+        _wait_until_shut_no_more(q, clock)
+        if clock.t >= 300.0:
+            break
+        q.snapshot(_symbols(20))                     # probes keep timing out
+    q.snapshot(_symbols(20))                         # the 429
+    hit = clock.t
+    assert hit >= 300.0
+    clock.t = hit + 899.0
+    assert q.breaker_reason() is not None, "the 429 cooldown was cut short"
+    clock.t = hit + 900.0
+    assert q.breaker_reason() is None
+
+
+def test_a_429_after_a_timeout_run_kept_the_full_cooldown_on_the_bars_breaker():
+    clock = _Clock()
+
+    def script(n, c):
+        return _timeout() if (n <= 3 or c.t < 300.0) else _rate_limited()
+
+    q = _bar_reader(_Market(clock, script), clock)
+    for _ in range(3):
+        _fetch(q)
+    while True:
+        while q.bar_breaker_reason() is not None:
+            clock.t += 1.0
+        if clock.t >= 300.0:
+            break
+        _fetch(q)                                    # probes keep timing out
+    _fetch(q)                                        # the 429
+    hit = clock.t
+    clock.t = hit + 899.0
+    assert q.bar_breaker_reason() is not None, "the 429 cooldown was cut short"
+    clock.t = hit + 900.0
+    assert q.bar_breaker_reason() is None

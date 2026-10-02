@@ -303,7 +303,7 @@ def test_a_connect_timeout_was_not_recognised_as_a_timeout():
 
 
 def test_the_timeout_cooldown_doubled_and_capped_at_the_full_cooldown():
-    """A persistent timeout is not transient: 30, 60, 120, 240, 480, 900, 900."""
+    """A persistent timeout is not transient: 30, 60, 120, 240, 450 (the 480 cut to the first opening + 900), then 900, 900."""
     clock = _Clock()
     api = _Api(clock, lambda n, c: _timeout(), cost_s=0.0)
     q = _reader(api, clock)
@@ -317,7 +317,7 @@ def test_the_timeout_cooldown_doubled_and_capped_at_the_full_cooldown():
             waited += 1.0
         waits.append(waited)
         q.snapshot(_symbols(20))             # the probe fails again
-    assert waits == [30.0, 60.0, 120.0, 240.0, 480.0, 900.0, 900.0, 900.0], waits
+    assert waits == [30.0, 60.0, 120.0, 240.0, 450.0, 900.0, 900.0, 900.0], waits
 
 
 def test_a_success_forgot_the_escalation_so_the_next_burst_started_short_again():
@@ -491,13 +491,14 @@ def test_a_healthy_stock_endpoint_made_the_timing_out_option_endpoint_forget_its
         f"{len(venue.option_times)} option requests in an hour against a "
         "persistently timing-out endpoint while the stock endpoint answered")
     # Steady state: after the escalation has had 10 minutes to climb, no more
-    # than one burst of three per cooldown (>= 480 s), never one per cycle.
+    # than one burst of three per 250 s (the gap after the cut to the first
+    # opening + 900 is 300 s, then 900 s), never one per cycle.
     late = [t for t in venue.option_times if t > 600.0]
-    assert _rolling_max(late, window=400.0) <= BREAKER_THRESHOLD, late
+    assert _rolling_max(late, window=250.0) <= BREAKER_THRESHOLD, late
 
 
 def test_the_option_cooldown_still_doubled_while_the_stock_endpoint_answered():
-    """30, 60, 120, 240, 480, 900 between the bursts, with a healthy stock
+    """30, 60, 120, 240, 450 (cut to the first opening + 900), 900 between the bursts, with a healthy stock
     endpoint probing and closing the shared breaker in between."""
     clock = _Clock()
     venue = _TwoEndpoints(clock, option=lambda n: _timeout(), option_cost_s=0.0)
@@ -512,7 +513,7 @@ def test_the_option_cooldown_still_doubled_while_the_stock_endpoint_answered():
         waits.append(waited)
         assert q.stock_snapshot("TSLA") is not None    # the healthy probe
         q.snapshot(_symbols(60))                       # three more timeouts
-    assert waits == [30.0, 60.0, 120.0, 240.0, 480.0, 900.0, 900.0], waits
+    assert waits == [30.0, 60.0, 120.0, 240.0, 450.0, 900.0, 900.0], waits
 
 
 def test_a_stock_success_did_not_reset_the_shared_failure_count():
@@ -551,7 +552,7 @@ def test_the_listing_cooldown_doubled_while_the_stock_endpoint_answered():
         assert q.stock_snapshot("TSLA") is not None
         for _ in range(3):
             q.list_contracts("TSLA")
-    assert waits == [30.0, 60.0, 120.0, 240.0, 480.0], waits
+    assert waits == [30.0, 60.0, 120.0, 240.0, 450.0], waits
 
 
 def test_a_connection_error_on_the_listing_then_option_timeouts_took_the_short_cooldown():

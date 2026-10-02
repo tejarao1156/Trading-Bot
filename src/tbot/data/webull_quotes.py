@@ -188,6 +188,7 @@ __all__ = [
     "WebullQuotes",
     "armed_for",
     "breaker_cooldown_s",
+    "breaker_deadline",
     "classify_failure",
     "endpoint_problem",
     "overlay_from_snapshot",
@@ -539,6 +540,40 @@ def breaker_cooldown_s(only_timeouts: bool, openings: int) -> float:
         return BREAKER_COOLDOWN_S
     return min(TIMEOUT_COOLDOWN_BASE_S * (2.0 ** min(max(openings, 0), 16)),
                BREAKER_COOLDOWN_S)
+
+
+def breaker_deadline(now: float, only_timeouts: bool, openings: int,
+                     run_opened_at: float | None) -> tuple[float, float | None]:
+    """When a breaker that is opening NOW may be asked again, and the (possibly
+    new) instant its timeout run first opened it: ``(open_until, run_opened_at)``.
+
+    **The semantics, per breaker (the shared quotes breaker, and the bars
+    breaker separately; never per endpoint).**
+
+    * A run made only of timeouts NEVER keeps the breaker shut past that run's
+      first opening + :data:`BREAKER_COOLDOWN_S`: the escalating cooldown
+      (30, 60, 120, 240, 480 s) is cut to end there. That instant is exactly when
+      the pre-O-B flat rule would have let its probe through. The ladder alone
+      sums to 930 s, and each endpoint starts its own climb at 30 s, so without
+      the cut a 13 minute outage kept the chain dark five minutes longer than the
+      flat rule (review of 3fb52df, finding B1).
+    * Only a failure at or after that instant moves the deadline, to that
+      failure + :data:`BREAKER_COOLDOWN_S`, and starts a new run there: from that
+      point on the breaker keeps the flat rule's own schedule.
+    * A 429, a mixed run or an unclassifiable error (``only_timeouts`` is False)
+      keeps exactly ``now + BREAKER_COOLDOWN_S``. The cut never shortens it, and
+      it does not move ``run_opened_at``.
+
+    Pure: the caller keeps the state and passes the clock in.
+    """
+    if not only_timeouts:
+        return now + BREAKER_COOLDOWN_S, run_opened_at
+    if run_opened_at is None:
+        return now + breaker_cooldown_s(True, openings), now
+    cut = run_opened_at + BREAKER_COOLDOWN_S
+    if now >= cut:
+        return now + BREAKER_COOLDOWN_S, now
+    return min(now + breaker_cooldown_s(True, openings), cut), run_opened_at
 
 
 def _opening_cause(rate_limited: bool, only_timeouts: bool, failures: int) -> str:
@@ -1304,6 +1339,11 @@ class WebullQuotes:
         # is non-empty the run is not "only timeouts" for any endpoint.
         self._non_timeout_sources: set[str] = set()
         self._openings: dict[str, int] = {}
+        # The instant the current run of timeouts first opened the SHARED
+        # breaker (see :func:`breaker_deadline`): the cut-off that keeps the
+        # escalation from out-waiting the flat 900 s rule. One per breaker, not
+        # per endpoint; ``None`` while no run is outstanding.
+        self._run_opened_at: float | None = None
         # `stock_bars` (design §3, G-E) gets its OWN breaker state, kept
         # entirely separate from the pair above. Design §5's "one reader, one
         # per-host breaker" is about credentials and connection, not about
@@ -1316,6 +1356,7 @@ class WebullQuotes:
         self._bar_open_reason: str | None = None
         self._bar_run_timeouts_only = True
         self._bar_openings = 0
+        self._bar_run_opened_at: float | None = None
         # The wall clock, read for exactly one purpose: `BarFetch.requested_at`
         # (and the reopen time `bar_breaker_reason` prints). Never used to
         # decide whether the breaker is open -- that is `_clock`, monotonic.
@@ -1521,9 +1562,11 @@ class WebullQuotes:
         # again inside the very cycle the venue just refused.
         rate_limited = kind == FAILURE_RATE_LIMIT
         if rate_limited or self._failures >= BREAKER_THRESHOLD:
-            cooldown = breaker_cooldown_s(only_timeouts, openings)
+            now = self._clock()
+            self._open_until, self._run_opened_at = breaker_deadline(
+                now, only_timeouts, openings, self._run_opened_at)
+            cooldown = self._open_until - now
             self._openings[source] = openings + 1
-            self._open_until = self._clock() + cooldown
             log.warning(
                 "webull quotes: %s against %s; not asking again for %.0fs. "
                 "The chain builder skips its snapshot cycles while this is "
@@ -1532,16 +1575,34 @@ class WebullQuotes:
                 _opening_cause(rate_limited, only_timeouts, self._failures),
                 self._endpoint, cooldown)
 
-    def _record_success(self, source: str = "snapshot") -> None:
+    def _record_success(self, source: str = "snapshot", *,
+                        forget: bool = True) -> None:
+        """The host answered ``source``. Closes the shared breaker.
+
+        ``forget`` is True when the ENDPOINT has fully answered, and then (only
+        then) it forgets its own escalation; a partial answer (the first option
+        batch came back, the rest timed out) closes the breaker but leaves the
+        endpoint's climb where it was, or it would restart at 30 s every cycle
+        (review of 3fb52df, concern C2)."""
         if self._open_until is not None:
             log.info("webull quotes: %s answered again; breaker closed",
                      self._endpoint)
         self._failures = 0
         self._open_until = None
-        # Only the endpoint that answered forgets its escalation; another
-        # endpoint that is still timing out keeps climbing toward the cap.
-        self._non_timeout_sources.discard(source)
-        self._openings.pop(source, None)
+        if forget:
+            # Only the endpoint that answered forgets its escalation; another
+            # endpoint that is still timing out keeps climbing toward the cap.
+            self._non_timeout_sources.discard(source)
+            self._openings.pop(source, None)
+        # The run that opened the breaker is over once nothing is escalating, or
+        # once the flat rule's own probe moment has passed: an answer then is
+        # what would have closed the old breaker. An answer BEFORE it (a healthy
+        # stock print while the option endpoint keeps timing out) must not move
+        # the cut-off, or the option endpoint's climb would outlast the flat rule.
+        if self._run_opened_at is not None and (
+                not self._openings
+                or self._clock() >= self._run_opened_at + BREAKER_COOLDOWN_S):
+            self._run_opened_at = None
 
     # -------------------------------------------------------- the bars breaker
     # A second, independent breaker for `stock_bars` alone (round 4, N5). Same
@@ -1561,10 +1622,12 @@ class WebullQuotes:
                     type(exc).__name__, self._redacted(exc))
         rate_limited = kind == FAILURE_RATE_LIMIT
         if rate_limited or self._bar_failures >= BREAKER_THRESHOLD:
-            cooldown = breaker_cooldown_s(self._bar_run_timeouts_only,
-                                          self._bar_openings)
+            now = self._clock()
+            self._bar_open_until, self._bar_run_opened_at = breaker_deadline(
+                now, self._bar_run_timeouts_only, self._bar_openings,
+                self._bar_run_opened_at)
+            cooldown = self._bar_open_until - now
             self._bar_openings += 1
-            self._bar_open_until = self._clock() + cooldown
             cause = _opening_cause(rate_limited, self._bar_run_timeouts_only,
                                    self._bar_failures)
             self._bar_open_reason = cause
@@ -1583,6 +1646,7 @@ class WebullQuotes:
         self._bar_open_reason = None
         self._bar_run_timeouts_only = True
         self._bar_openings = 0
+        self._bar_run_opened_at = None
 
     def bar_breaker_reason(self) -> str | None:
         """Why the bars breaker is open and until when, or ``None`` if closed.
@@ -1623,6 +1687,9 @@ class WebullQuotes:
             return {}
         wanted = list(symbols)
         out: dict[str, Snapshot] = {}
+        # True until a batch fails (or is skipped by an open breaker): only a
+        # snapshot whose EVERY batch answered clears the endpoint's escalation.
+        every_batch_answered = True
         # Chunked here rather than in the caller. The cap is the venue's and it
         # is enforced with a 417, so a caller that forgets does not get a short
         # answer -- it gets a source that stopped working, mid-session, with a
@@ -1637,10 +1704,16 @@ class WebullQuotes:
                 resp = self._client().get_option_snapshot(batch, _CATEGORY)
             except Exception as exc:
                 self._record_failure(exc, len(batch), "snapshot")
+                every_batch_answered = False
                 continue
             # The venue answered. What it answered is judged below, row by
-            # row; a request that completes is a host that is reachable.
-            self._record_success("snapshot")
+            # row; a request that completes is a host that is reachable. A
+            # PARTIAL answer (the first batch came back, a later one timed out)
+            # closes the breaker but does not clear the endpoint's escalation:
+            # only the last batch of a snapshot whose every batch answered does.
+            self._record_success(
+                "snapshot", forget=every_batch_answered
+                and i + MAX_SYMBOLS_PER_REQUEST >= len(wanted))
             try:
                 body = resp.json() if hasattr(resp, "json") else resp
             except Exception:
