@@ -76,6 +76,52 @@ def test_a_chart_drew_a_missing_value_as_zero(tmp_path):
     assert "not drawn" in out["gr-equity"] or "gap" in out["gr-equity"]
 
 
+def parse_pts(attr: str) -> list[tuple[str, float | None]]:
+    """``data-pts`` as (label, value); a gap is ``None``."""
+    out = []
+    for item in attr.split(";"):
+        label, _, v = item.rpartition(":")
+        out.append((label, None if v == "gap" else float(v)))
+    return out
+
+
+def mixed_tier_days():
+    """Four days: recorded, simulated ONLY (+500), recorded, and one that mixes the
+    tiers (+300). Neither of the last-but-one kinds is Webull money."""
+    return [S.by_day("2026-09-28", trades=2, wins=1, net=10.0),
+            S.by_day("2026-09-29", trades=4, wins=4, net=500.0, tier="simulated"),
+            S.by_day("2026-09-30", trades=2, wins=1, net=-4.0),
+            S.by_day("2026-10-01", trades=3, wins=2, net=300.0, tier=None)]
+
+
+def test_the_equity_curve_blended_simulated_money_into_the_webull_line(tmp_path):
+    """CLAUDE.md section 5: tiers are never blended. A simulated-only day is left
+    out and COUNTED; a day that mixes tiers has no single figure, so the running
+    sum stops there as a gap. Neither is added to the float as if it were money
+    at the venue."""
+    r = S.routes(**{"/api/pnl": S.pnl(mixed_tier_days())})
+    out = frames(tmp_path, r, ["gr-equity", "home-ch-equity"])
+    for key in ("gr-equity", "home-ch-equity"):
+        path = next(e for e in S.one_svg(out[key]).iter("path") if "ch-line" in S.cls(e))
+        # +10 and -4 only: 1000 -> 1010 -> 1006; the simulated +500 is not in it and has no
+        # point of its own, and the mixed +300 is a gap, not a number.
+        assert parse_pts(path.get("data-pts")) == [
+            ("start", 1000.0), ("09-28", 1010.0), ("09-30", 1006.0), ("10-01", None)], key
+    foot = re.sub(r"<[^>]+>", " ", out["gr-equity"])
+    assert "1 simulated-only day left out" in foot, foot
+    assert "1 day mixing tiers cannot be added" in foot, foot
+    # The daily bars: the same two rules, per day.
+    daily = frames(tmp_path, r, ["gr-daily"])["gr-daily"]
+    svg = S.one_svg(daily)
+    bars = {e.get("data-x"): float(e.get("data-v")) for e in S.with_class(svg, "rect", "ch-bar")}
+    assert bars == {"09-28": 10.0, "09-30": -4.0}, bars
+    group = next(e for e in svg.iter("g") if "ch-bars" in S.cls(e))
+    assert parse_pts(group.get("data-pts")) == [("09-28", 10.0), ("09-30", -4.0), ("10-01", None)]
+    assert S.with_class(svg, "line", "ch-gapline"), "the mixed-tier day is not marked as a gap"
+    text = re.sub(r"<[^>]+>", " ", daily)
+    assert "1 simulated-only day left out" in text and "1 day that mix tiers" in text, text
+
+
 def test_a_chart_drew_a_trade_with_no_net_as_a_zero_step(tmp_path):
     rows = S.standard_trades()
     rows[1] = {**rows[1], "net": None}                  # a today trade with no net
@@ -158,7 +204,29 @@ def test_a_chart_axis_did_not_match_its_marks(tmp_path):
         for m in marks:
             assert abs(f(float(m.get("data-v"))) - float(m.get("data-y"))) < 0.05, m.attrib
             seen += 1
+        seen += check_price_line_on_axes(price, f)
     assert seen > 30
+
+
+def check_price_line_on_axes(price, f) -> int:
+    """Every vertex of the TSLA line sits where the AXES put it: y from the value
+    scale fitted off the labels, x from the session clock fitted off the hour
+    ticks. Neither is read from a mark's self-reported coordinates."""
+    ticks = sorted((float(e.get("data-t")), float(e.get("x1"))) for e in price.iter("line")
+                   if "ch-grid" in S.cls(e) and e.get("data-t") is not None)
+    assert len(ticks) >= 3, "no hour ticks to fit the time axis from"
+    (t0, x0), (t1, x1) = ticks[0], ticks[-1]
+    fx = lambda t: x0 + (x1 - x0) * (t - t0) / (t1 - t0)  # noqa: E731
+    for t, x in ticks:
+        assert abs(fx(t) - x) < 0.05, "an hour tick is off the time axis' own line"
+    path = next(e for e in price.iter("path") if "ch-line" in S.cls(e))
+    series = parse_pts(path.get("data-pts"))
+    vertices = [pt for run in S.path_points(path.get("d")) for pt in run]
+    assert len(vertices) == len(series) > 10, "the drawn line and its own data disagree in length"
+    for (ms, v), (x, y) in zip(series, vertices, strict=True):
+        assert abs(f(v) - y) < 0.05, f"price {v} drawn at y={y}, the axis puts it at {f(v):.2f}"
+        assert abs(fx(float(ms)) - x) < 0.05, f"{ms} drawn at x={x}, the clock puts it at {fx(float(ms)):.2f}"
+    return len(vertices)
 
 
 # ================================================================ staleness
@@ -182,6 +250,19 @@ def test_a_stale_chart_looked_fresh(tmp_path):
                  ["gr-tsla", "home-ch-tsla", "gr-equity"])
     assert "chstale" in old["gr-tsla"] and "chstale" in old["home-ch-tsla"]
     assert "8h old" in old["gr-tsla"] or "newest bar is" in old["gr-tsla"]
+    # 1b. the server did not serve the bar series' age (stale is null, or absent): unknown
+    # is not fresh. The chart says it cannot tell, in the frame, on Home and on Graphs.
+    for what, ib in (("null", {**S.intraday(), "stale": None, "last_bar_age_s": None}),
+                     ("absent", {k: v for k, v in S.intraday().items()
+                                 if k not in ("stale", "last_bar_age_s")}),
+                     ("null and no bars today", {**S.intraday(), "bars": [], "stale": None,
+                                                 "last_bar_age_s": None})):
+        unk = frames(tmp_path, S.routes(**{"/api/intraday": ib}), ["gr-tsla", "home-ch-tsla"])
+        for i in ("gr-tsla", "home-ch-tsla"):
+            assert "chstale" in unk[i], f"{i} looked fresh with an age that was not served ({what})"
+    served = frames(tmp_path, S.routes(**{"/api/intraday": {**S.intraday(), "stale": None,
+                                                           "last_bar_age_s": None}}), ["gr-tsla"])
+    assert "age of the newest bar is not served" in served["gr-tsla"]
     # 2. the page's reads are older than its refresh bound: every chart says so.
     aged = go(tmp_path, S.routes(),
               "lastD.at=Date.now()-90000; renderGraphs(lastD); renderHomeCharts(lastD);"
@@ -242,11 +323,46 @@ def test_the_landing_page_hid_the_halt_banner(tmp_path):
             assert hidden is False and word in html, f"{what} is not shown on the {tab} tab"
     quiet = go(tmp_path, S.routes(), "__out=[__els.gstrip.hidden,__els.gstrip.innerHTML];")
     assert quiet[0] is True and quiet[1] == "", "the strip is lit with nothing wrong"
-    # An endpoint that did not answer is 'unknown', never 'calm'.
-    r = S.routes()
-    del r["/api/drawdown"]
-    unk = go(tmp_path, r, "__out=__els.gstrip.innerHTML;")
-    assert "HALT STATE UNKNOWN" in unk
+    # An endpoint that did not answer is 'unknown', never 'calm' -- on every tab.
+    silent = {"/api/drawdown": "HALT STATE UNKNOWN", "/api/webull": "VENUE STATE UNKNOWN",
+              "/api/status": "NO ANSWER FROM THE BOT"}
+    for path, word in silent.items():
+        r = S.routes()
+        del r[path]
+        for tab in TABS:
+            hidden, html = go(tmp_path, r, "__out=[__els.gstrip.hidden, __els.gstrip.innerHTML];",
+                              pre=f"window.location={{hash:'#{tab}'}}; applyTab();")
+            assert hidden is False and word in html, f"{path} gave no answer and the {tab} tab is calm"
+    # A bot that is still starting says so (a warning, not a stopped bot).
+    starting = go(tmp_path, S.routes(**{"/api/status": {**status(), "run_state": "starting",
+                                                        "live": False}}),
+                  "__out=__els.gstrip.innerHTML;")
+    assert "STARTING UP" in starting and "BOT NOT RUNNING" not in starting
+
+
+def test_the_dead_feed_banner_fired_after_the_close(tmp_path):
+    """A feed is dead only INSIDE the session. After the close an old option book
+    is the ordinary state; shouting DEAD FEED all evening teaches the operator to
+    ignore the strip. Inside the session the same book, or no book, is the alarm."""
+    old_book = {**S.routes()["/api/market"], "stale": True, "age_at_least_s": 5000,
+                "data_age_s": 5000}
+    no_book = {"available": False}
+    read = "__out=[__els.gstrip.hidden, __els.gstrip.innerHTML];"
+    for what, mk in (("an old chain", old_book), ("no chain at all", no_book)):
+        for tab in TABS:
+            pre = f"window.location={{hash:'#{tab}'}}; applyTab();"
+            shut = go(tmp_path, S.routes(**{"/api/status": status(market_open=False),
+                                            "/api/market": mk}), read, pre=pre)
+            assert shut[0] is True and "DEAD FEED" not in shut[1], (
+                f"{what}: DEAD FEED after the close on the {tab} tab")
+            live = go(tmp_path, S.routes(**{"/api/status": status(market_open=True),
+                                            "/api/market": mk}), read, pre=pre)
+            assert live[0] is False and "DEAD FEED" in live[1], (
+                f"{what}: no DEAD FEED inside the session on the {tab} tab")
+    # Whether the market is open is itself unknown: the strip does not claim a dead feed.
+    unknown = go(tmp_path, S.routes(**{"/api/status": status(market_open=None),
+                                       "/api/market": old_book}), read)
+    assert "DEAD FEED" not in unknown[1]
 
 
 # ================================================================== routing
@@ -401,13 +517,22 @@ def test_the_money_went_chart_drew_an_unexplained_trade(tmp_path):
             S.trade(S.TODAY, "11:10", "12:05", net=10.0, occ="TSLA261002C00360000"),
             S.trade(S.TODAY, "09:50", "10:40", net=-20.24, pm="unavailable"),
             S.trade("2026-09-30", "14:00", "15:00", net=18.0, pm=None),
+            # PARTIAL, as the server really serves it: legs ARE present (two unmeasured).
+            # Only the status keeps this one off the chart; an Array.isArray test would not.
+            S.trade("2026-09-29", "10:15", "12:15", net=-24.6, occ="TSLA260930P00340000",
+                    pm=S.partial_with_legs(-24.6)),
             sim_row()]
     r = S.routes(**{"/api/trades": S.trades_payload(rows)})
     out = frames(tmp_path, r, ["gr-legs", "gr-legs-totals", "gr-legs-unexplained"])
     svg = S.one_svg(out["gr-legs"])
-    assert len({e.get("data-i") for e in S.with_class(svg, "rect", "ch-seg")}) == 2
+    assert len({e.get("data-i") for e in S.with_class(svg, "rect", "ch-seg")}) == 2, (
+        "a trade whose post-mortem is not complete was drawn as an explained bar")
     unex = out["gr-legs-unexplained"]
-    assert unex.count("not explained:") == 2 and "Not explained: 2 of 4" in unex
+    assert unex.count("not explained:") == 3 and "Not explained: 3 of 5" in unex
+    assert "partly explained" in unex and "the exit book was not recorded" in unex
+    assert "-$24.60" in unex
+    # ...and the totals are the two complete trades only, to the cent.
+    assert "-$5.12" in out["gr-legs-totals"] and "-$29.72" not in out["gr-legs-totals"]
     assert "the book was not recorded at 10:40" in unex and "could not be read" in unex
     assert "1 simulated trade not counted" in unex
     assert "-$20.24" in unex and "net" in out["gr-legs-totals"]

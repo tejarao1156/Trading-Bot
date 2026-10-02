@@ -60,9 +60,21 @@ def test_an_early_close_was_drawn_as_a_full_session():
     """The session's hours come from the exchange calendar: Black Friday closes at
     13:00 and the chart's x axis must end there."""
     black_friday = dt.datetime(2026, 11, 27, 11, 0, 30, tzinfo=ET)
-    _state, c = _client([_bar(black_friday.date(), 12, 55)])
+    day = black_friday.date()
+    # 12:55 is the last bar of the half day; 13:00, 13:05 and 15:55 are after it. A
+    # fixed 16:00 would serve them as part of the session and the chart would draw
+    # three more hours of a market that was shut.
+    _state, c = _client([_bar(day, 12, 55, 351.0), _bar(day, 13, 0, 352.0),
+                         _bar(day, 13, 5, 353.0), _bar(day, 15, 55, 354.0)])
     d = _get(c, black_friday)
     assert d["session_close"].startswith("2026-11-27T13:00"), d["session_close"]
+    assert [b["t"][11:16] for b in d["bars"]] == ["12:55"], [b["t"] for b in d["bars"]]
+    assert [b["c"] for b in d["bars"]] == [351.0]
+    # On an ordinary day the same bars ARE session bars: the cut comes from the calendar.
+    thursday = dt.datetime(2026, 11, 25, 11, 0, 30, tzinfo=ET)
+    _s2, c2 = _client([_bar(thursday.date(), 12, 55), _bar(thursday.date(), 13, 5),
+                       _bar(thursday.date(), 15, 55)])
+    assert [b["t"][11:16] for b in _get(c2, thursday)["bars"]] == ["12:55", "13:05", "15:55"]
 
 
 def test_a_bar_with_no_price_was_served_as_zero():
@@ -103,6 +115,28 @@ def test_the_intraday_bars_are_held_once_per_published_view():
     later = _get(c, NOW + dt.timedelta(seconds=120))
     assert later["last_bar_age_s"] > again["last_bar_age_s"] + 100
     assert later["bars"] == again["bars"]
+
+
+def test_the_intraday_cache_served_yesterdays_session_after_the_date_changed():
+    """The cache key is (published view, Eastern date). One published view that is
+    still the current one when the market date turns over (a loop that has stalled
+    overnight, or a read just after the 9:30 boundary of a long-lived view) must
+    NOT answer with the date it was first asked on."""
+    thu, fri = dt.date(2026, 10, 1), dt.date(2026, 10, 2)
+    state, c = _client([_bar(thu, 9, 30, 350.0), _bar(thu, 15, 55, 351.0),
+                        _bar(fri, 9, 30, 360.0), _bar(fri, 9, 35, 361.0)], publish=True)
+    first = _get(c, NOW)
+    assert first["session_date"] == "2026-10-01" and [b["c"] for b in first["bars"]] == [350.0, 351.0]
+    assert state._ledger_cache["intraday"][1] == thu, "the cache does not record the date it holds"
+    next_day = _get(c, dt.datetime(2026, 10, 2, 9, 40, tzinfo=ET))
+    assert next_day["session_date"] == "2026-10-02", "served the previous session's date"
+    assert [b["c"] for b in next_day["bars"]] == [360.0, 361.0], "served the previous session's bars"
+    assert next_day["session_open"].startswith("2026-10-02T09:30")
+    assert state._ledger_cache["intraday"][1] == fri
+    # Asked again on the same date and view, the held answer is reused (not recomputed).
+    held = state._ledger_cache["intraday"][2]
+    _get(c, dt.datetime(2026, 10, 2, 9, 41, tzinfo=ET))
+    assert state._ledger_cache["intraday"][2] is held
 
 
 def test_the_intraday_endpoint_is_read_only():

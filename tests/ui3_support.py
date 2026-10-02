@@ -82,6 +82,18 @@ def trade(day: str = TODAY, opened: str = "10:30", closed: str = "11:45", *,
     return row
 
 
+def partial_with_legs(net: float = -24.6, *, fees: float = 0.12) -> dict:
+    """A post-mortem as the server really serves a PARTIAL one: ``legs`` present
+    (``_served_postmortem`` returns early only for ``unavailable``), two of them
+    unmeasured, and the chip/state that say it is only partly explained."""
+    ls = legs(net, fees=fees)
+    ls[0]["usd"] = None                       # the move was not measured
+    ls[1]["usd"] = None                       # nor the volatility change
+    return {"status": "partial", "late": False, "legs": ls, "net": net,
+            "net_at_the_quote": None, "state": "partly explained",
+            "why": ["the exit book was not recorded"], "chip": "partial", "chip_title": ""}
+
+
 def by_day(day: str, *, trades: int, wins: int, net: float, fees: float = 0.5,
            tier: str | None = "recorded", tiers=None) -> dict:
     return {"day": day, "trades": trades, "wins": wins, "net": net, "fees": fees,
