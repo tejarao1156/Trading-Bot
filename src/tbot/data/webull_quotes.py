@@ -452,9 +452,9 @@ TIMEOUT_COOLDOWN_BASE_S = 30.0
 **Named after what it cost.** On 2026-10-01 at 09:30:09, :11 and :13 ET three
 read timeouts (``read timeout=2.0``) in one cycle opened the breaker for the full
 900 s: hot coverage fell to 44 % and the chain returned nothing until 09:46:07,
-so the recorded book has no 1 Oct open. The same three-in-four-seconds shape had
-opened it four times in four days. The 900 s exists because a 429 means STOP; a
-slow answer is not a refusal.
+so the recorded book has no 1 Oct open. It happened on 1 of the 4 recorded
+Webull mornings. The 900 s exists because a 429 means STOP; a slow answer is
+not a refusal.
 
 So a run of timeouts, and ONLY timeouts, waits :data:`TIMEOUT_COOLDOWN_BASE_S`,
 then twice that on each further consecutive opening (30, 60, 120, 240, 480 s),

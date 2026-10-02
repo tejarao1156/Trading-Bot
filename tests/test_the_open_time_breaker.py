@@ -4,9 +4,9 @@ THE DEFECT, MEASURED. On Thursday 1 Oct 2026 at 09:30:09, :11 and :13 ET three
 Webull read timeouts (``read timeout=2.0``) opened the reader's per-host breaker
 for ``BREAKER_COOLDOWN_S`` = 900 s. Hot coverage fell to 44 % (181 of 413) against
 the 90 % floor, the log said "no chain snapshot this cycle" every minute until
-09:46:07, and the recorded book has no 1 Oct open. The same three-timeouts-in-4-s
-shape opened the breaker four times in four days. The 900 s exists because a 429
-means STOP; it was being paid for a venue that was merely slow for four seconds.
+09:46:07, and the recorded book has no 1 Oct open. It happened on 1 of the 4
+recorded Webull mornings. The 900 s exists because a 429 means STOP; it was being
+paid for a venue that was merely slow for four seconds.
 
 THE DESIGN (written before the code; the numbers are measured below).
 
