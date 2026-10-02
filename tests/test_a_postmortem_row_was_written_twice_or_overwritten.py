@@ -513,7 +513,7 @@ def test_the_reader_only_serves_the_current_method_version(ledger, tmp_path):
 # ------------------------------------------------------------ the table and the mirror
 def test_the_trade_postmortem_table_needed_a_migration(tmp_path):
     """A new table is CREATE TABLE IF NOT EXISTS: no migration, no version bump."""
-    assert dbmod.SCHEMA_VERSION == 9
+    assert dbmod.SCHEMA_VERSION >= 9      # EA-2 added v10 for a column; this table needed none
     conn = connect(tmp_path / "t.sqlite3")
     migrate(conn)
     migrate(conn)                                 # runs the whole file at every start

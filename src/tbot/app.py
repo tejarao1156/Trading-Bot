@@ -6521,6 +6521,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         marks=get_marks,
         held_quotes=get_held_quotes,
         dry_run=bool(config["dry_run"]),
+        # EA-2: the exit-arms shadow. Off unless the key is set; the ledger
+        # connection is where the `exit_shadow` rows go and nothing else.
+        exit_arms_enabled=bool(config["exit_arms_enabled"]),
+        exit_shadow_conn=conn,
     )
     # What `get_marks` keys "the first write of a cycle" on. See there.
     latest["cycle_of"] = lambda: getattr(engine, "cycles", None)

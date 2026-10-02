@@ -275,21 +275,24 @@ def test_a_new_table_bumped_the_schema_version(tmp_path):
     """Section 6 and F27: `premarket_call` is a `CREATE TABLE IF NOT EXISTS`, so
     there is no migration and no version to race for. `SCHEMA_VERSION` is unchanged,
     and the table exists after `migrate()` on a fresh store and on a v9 store."""
-    assert dbmod.SCHEMA_VERSION == 9
-    assert not [f for f in dir(dbmod) if f.startswith("_migrate_v") and int(
-        f.removeprefix("_migrate_v")) > 9], "a premarket migration was added"
+    # EA-2 later added v10 (`exit_shadow.bid_at_signal`, an added COLUMN, which is
+    # a version); what this pins is that the premarket table needed none.
+    assert dbmod.SCHEMA_VERSION >= 9
+    import inspect
+    assert "premarket_call" not in inspect.getsource(dbmod), (
+        "a premarket migration was added")
 
     fresh = make_db(tmp_path / "fresh")
     tables = {r[0] for r in fresh.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "premarket_call" in tables
-    assert fresh.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 9
+    assert fresh.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == dbmod.SCHEMA_VERSION
 
     # A store already at v9 that never had the table (the live ledger today).
     fresh.execute("DROP TABLE premarket_call")
-    assert dbmod.migrate(fresh) == 9
+    assert dbmod.migrate(fresh) == dbmod.SCHEMA_VERSION
     tables = {r[0] for r in fresh.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "premarket_call" in tables
-    assert fresh.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 9
+    assert fresh.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == dbmod.SCHEMA_VERSION
     # migrate() is idempotent on the new table too.
     put_row(fresh, MON, call="up", move=0.01)
     dbmod.migrate(fresh)

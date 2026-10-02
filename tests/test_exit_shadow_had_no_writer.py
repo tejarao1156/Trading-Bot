@@ -185,3 +185,51 @@ def test_an_unreadable_ledger_counted_as_not_enough_not_zero(db):
     must not silently satisfy a floor check written as `count and count >= 30`."""
     db.close()   # the simplest unreadable connection: sqlite3.ProgrammingError
     assert count_resolved_exit_shadows(db) is None
+
+
+# ----------------------------------------------------------------- the wiring
+# EA-2 gives the owner its writer. The module's own docstring demanded exactly
+# this: a component with passing tests and zero callers is not a feature, so the
+# engine's call path is held by the build, not by memory.
+def _engine_calls() -> set[str]:
+    import ast
+    import pathlib
+
+    import tbot.engine as engine_module
+
+    tree = ast.parse(pathlib.Path(engine_module.__file__).read_text())
+    return {n.func.attr for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name) and n.func.value.id == "shadow_store"}
+
+
+def test_the_engine_calls_record_exit_shadow_verdict():
+    """The writer, the pricing, the marker and the resolution each have a caller
+    in the engine -- the module's functions are reached from production code."""
+    called = _engine_calls()
+    assert {"record_exit_shadow_verdict", "price_exit_shadow_verdict",
+            "record_exit_shadow_ineligible", "resolve_exit_shadow_verdict",
+            "load_exit_shadow"} <= called, called
+
+
+def test_app_build_hands_the_ledger_to_the_engine():
+    """The other half of the call path: ``app.build`` gives the Engine the ledger
+    connection the rows are written to (the switch itself is covered in
+    ``test_exit_arms_enabled_config.py``)."""
+    import pathlib
+
+    import tbot.app as app_module
+
+    assert "exit_shadow_conn=conn," in pathlib.Path(app_module.__file__).read_text()
+
+
+def test_a_held_lot_reached_the_exit_shadow_table_through_the_engine(tmp_path):
+    """End to end: a position held for 30 minutes with the switch on leaves a
+    ``HOLD30`` row in the ledger the engine was handed."""
+    from tests.test_exit_arms_engine import Rig, _at
+
+    rig = Rig(tmp_path)
+    rig.buy(0.95, _at(0), "lot1")
+    for m in range(0, 32):
+        rig.cycle(_at(m), 0.92)
+    assert [r.rule for r in load_exit_shadow(rig.conn)] == ["HOLD30"]
