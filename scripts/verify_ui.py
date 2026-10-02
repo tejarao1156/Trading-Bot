@@ -80,6 +80,14 @@ PANELS = [
     # MC-1-FOLLOW: the money-confidence banner. A banner that goes blank is the
     # one verdict on whether this bot may trade a funded account, gone.
     ("Money confidence banner", "mcbanner", False),
+    # UI-2b. The readers for the shadow work and the switches. None may be blank:
+    # each says "switched off", "not produced yet", "could not be read" or
+    # "did not answer" in words when it has nothing to draw, so a blank one is the
+    # panel failing and not the record being quiet.
+    ("Exit arms",           "exitarms",     False),
+    ("Exit arms state",     "exitarms-state", False),
+    ("Cost alternatives",   "costalt",      False),
+    ("Switches",            "switches",     False),
 ]
 
 # UI-3. Every figure the Home tab shows and every container a chart is drawn
