@@ -472,6 +472,14 @@ vendor limit 60). Over a persistent two-hour outage, hammered every second: 3 + 
 requests in the first 15 minutes (the old rule sent 3 + 1).
 
 Every other failure, and any 429 at any moment, keeps :data:`BREAKER_COOLDOWN_S`.
+
+**The escalation is kept per endpoint, not per breaker.** The breaker is shared
+by ``snapshot``, ``list_contracts`` and ``stock_snapshot``, and the chain builder
+calls ``stock_snapshot`` first every cycle, so after a cooldown that call is the
+probe. A success on one endpoint closes the breaker but forgets only THAT
+endpoint's escalation: an option snapshot that keeps timing out while the stock
+snapshot answers still climbs 30, 60, 120 ... 900 s and converges on the old
+rule, instead of sending three timed-out requests every cycle.
 """
 
 FAILURE_TIMEOUT = "timeout"
@@ -1280,9 +1288,22 @@ class WebullQuotes:
         self._open_until: float | None = None
         # Group O-B: was every failure since the last success a timeout, and
         # how many times has the breaker opened since. In memory only: a
-        # restart starts closed, with a clean slate.
-        self._run_timeouts_only = True
-        self._openings = 0
+        # restart starts closed, with a clean slate. KEYED PER ENDPOINT
+        # (``snapshot``, ``list_contracts``, ``stock_snapshot``): the breaker
+        # itself is shared, but the escalation is not, because the chain
+        # builder asks ``stock_snapshot`` first every cycle and that call is
+        # the probe after a cooldown. A healthy stock answer must close the
+        # shared breaker, yet it must not make a still-timing-out option
+        # snapshot forget its escalation, or the option endpoint is hit with
+        # three timeouts every cycle for as long as the stock endpoint answers
+        # (measured: 180 requests in 60 one-minute cycles against about 12
+        # under the old rule). ``test_a_healthy_stock_endpoint_made_the_
+        # timing_out_option_endpoint_forget_its_escalation`` guards this.
+        # ``_non_timeout_sources`` holds the endpoints whose failures since
+        # their last success included something other than a timeout; while it
+        # is non-empty the run is not "only timeouts" for any endpoint.
+        self._non_timeout_sources: set[str] = set()
+        self._openings: dict[str, int] = {}
         # `stock_bars` (design §3, G-E) gets its OWN breaker state, kept
         # entirely separate from the pair above. Design §5's "one reader, one
         # per-host breaker" is about credentials and connection, not about
@@ -1478,13 +1499,21 @@ class WebullQuotes:
         remaining = max(0.0, self._open_until - self._clock())
         return f"{self._endpoint}: breaker open ({remaining:.0f}s)"
 
-    def _record_failure(self, exc: BaseException, n: int) -> None:
+    def _record_failure(self, exc: BaseException, n: int,
+                        source: str = "snapshot") -> None:
         self._failures += 1
         kind = classify_failure(exc)
         if kind != FAILURE_TIMEOUT:
             # One failure of another kind, or a 429, ends the "only timeouts"
-            # run until the next success: failure types are never mixed.
-            self._run_timeouts_only = False
+            # run of THIS endpoint until its next success: failure types are
+            # never mixed.
+            self._non_timeout_sources.add(source)
+        # Failures are counted across endpoints, so the "only timeouts" test is
+        # too: a connection error on the listing followed by two option
+        # timeouts is a mixed run and takes the full cooldown. Unknown is the
+        # conservative case.
+        only_timeouts = not self._non_timeout_sources
+        openings = self._openings.get(source, 0)
         log.warning("webull quotes: snapshot failed for %d symbol(s) "
                     "(%s: %s)", n, type(exc).__name__, self._redacted(exc))
         # A 429 means the venue is actively telling us to stop, right now --
@@ -1492,27 +1521,27 @@ class WebullQuotes:
         # again inside the very cycle the venue just refused.
         rate_limited = kind == FAILURE_RATE_LIMIT
         if rate_limited or self._failures >= BREAKER_THRESHOLD:
-            cooldown = breaker_cooldown_s(self._run_timeouts_only,
-                                          self._openings)
-            self._openings += 1
+            cooldown = breaker_cooldown_s(only_timeouts, openings)
+            self._openings[source] = openings + 1
             self._open_until = self._clock() + cooldown
             log.warning(
                 "webull quotes: %s against %s; not asking again for %.0fs. "
                 "The chain builder skips its snapshot cycles while this is "
                 "open, and the contracts under consideration carry no "
                 "measured quote meanwhile.",
-                _opening_cause(rate_limited, self._run_timeouts_only,
-                               self._failures),
+                _opening_cause(rate_limited, only_timeouts, self._failures),
                 self._endpoint, cooldown)
 
-    def _record_success(self) -> None:
+    def _record_success(self, source: str = "snapshot") -> None:
         if self._open_until is not None:
             log.info("webull quotes: %s answered again; breaker closed",
                      self._endpoint)
         self._failures = 0
         self._open_until = None
-        self._run_timeouts_only = True
-        self._openings = 0
+        # Only the endpoint that answered forgets its escalation; another
+        # endpoint that is still timing out keeps climbing toward the cap.
+        self._non_timeout_sources.discard(source)
+        self._openings.pop(source, None)
 
     # -------------------------------------------------------- the bars breaker
     # A second, independent breaker for `stock_bars` alone (round 4, N5). Same
@@ -1607,11 +1636,11 @@ class WebullQuotes:
             try:
                 resp = self._client().get_option_snapshot(batch, _CATEGORY)
             except Exception as exc:
-                self._record_failure(exc, len(batch))
+                self._record_failure(exc, len(batch), "snapshot")
                 continue
             # The venue answered. What it answered is judged below, row by
             # row; a request that completes is a host that is reachable.
-            self._record_success()
+            self._record_success("snapshot")
             try:
                 body = resp.json() if hasattr(resp, "json") else resp
             except Exception:
@@ -1666,9 +1695,9 @@ class WebullQuotes:
                 category=_CATEGORY, underlying_symbols=underlying,
                 status="LISTING", pagination_key=pagination_key)
         except Exception as exc:
-            self._record_failure(exc, 1)
+            self._record_failure(exc, 1, "list_contracts")
             return None
-        self._record_success()
+        self._record_success("list_contracts")
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
@@ -1708,9 +1737,9 @@ class WebullQuotes:
         try:
             resp = self._market_client().get_snapshot([symbol], _STOCK_CATEGORY)
         except Exception as exc:
-            self._record_failure(exc, 1)
+            self._record_failure(exc, 1, "stock_snapshot")
             return None
-        self._record_success()
+        self._record_success("stock_snapshot")
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:

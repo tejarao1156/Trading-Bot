@@ -414,6 +414,240 @@ def test_the_log_named_the_cause_and_the_cooldown(caplog):
         "the 1 Oct log line said the chain was unaffected; it went dark")
 
 
+# ------------------------------------- one breaker, several endpoints (review round)
+class _TwoEndpoints:
+    """Option snapshot, listing and stock print as separate scripts on ONE
+    reader: the chain builder calls the stock print first every cycle, so after
+    a cooldown that call is the probe."""
+
+    def __init__(self, clock: _Clock, option=None, stock=None, listing=None,
+                 option_cost_s: float = 2.0) -> None:
+        self.clock = clock
+        self.option = option or (lambda n: None)
+        self.stock = stock or (lambda n: None)
+        self.listing = listing or (lambda n: None)
+        self.option_cost_s = option_cost_s
+        self.option_times: list[float] = []
+        self.stock_times: list[float] = []
+        self.listing_times: list[float] = []
+
+    def get_option_snapshot(self, symbols, category):
+        self.option_times.append(self.clock.t)
+        exc = self.option(len(self.option_times))
+        if exc is not None:
+            self.clock.t += self.option_cost_s
+            raise exc
+        return [dict(LIVE_ROW, symbol=s) for s in symbols[:1]]
+
+    def get_snapshot(self, symbols, category, **kw):
+        self.stock_times.append(self.clock.t)
+        exc = self.stock(len(self.stock_times))
+        if exc is not None:
+            raise exc
+        return [{"symbol": "TSLA", "price": "350.00", "bid": "349.95",
+                 "ask": "350.05"}]
+
+    def list_option_contracts(self, **kw):
+        self.listing_times.append(self.clock.t)
+        exc = self.listing(len(self.listing_times))
+        if exc is not None:
+            raise exc
+        return {"instruments": []}
+
+
+def _two_endpoint_reader(venue: _TwoEndpoints, clock: _Clock) -> WebullQuotes:
+    q = WebullQuotes(app_key="k", app_secret="s")
+    q._api = venue
+    q._instrument_api = venue
+    q._market_api = venue
+    q._clock = clock
+    q._wall_clock = clock.wall
+    return q
+
+
+def _chain_cycle(q: WebullQuotes) -> None:
+    """What the chain builder does each cycle: the stock print first, then the
+    option snapshot (``webull_chain.py``)."""
+    q.stock_snapshot("TSLA")
+    q.snapshot(_symbols(60))
+
+
+def test_a_healthy_stock_endpoint_made_the_timing_out_option_endpoint_forget_its_escalation():
+    """Review finding, measured: every endpoint shares ONE breaker, and the
+    chain asks the stock print first each cycle. After the 30 s cooldown that
+    healthy stock answer is the probe, and its success zeroed the escalation, so
+    the option snapshot was hit with 3 timed-out requests EVERY 60 s cycle (180
+    requests in an hour; the old rule sent about 12). The escalation belongs to
+    the endpoint that keeps failing."""
+    clock = _Clock()
+    venue = _TwoEndpoints(clock, option=lambda n: _timeout())
+    q = _two_endpoint_reader(venue, clock)
+    for _ in range(60):                      # sixty one-minute cycles
+        start = clock.t
+        _chain_cycle(q)
+        clock.t = start + 60.0
+    assert len(venue.stock_times) > 0, "the stock endpoint was never asked"
+    assert len(venue.option_times) <= 27, (
+        f"{len(venue.option_times)} option requests in an hour against a "
+        "persistently timing-out endpoint while the stock endpoint answered")
+    # Steady state: after the escalation has had 10 minutes to climb, no more
+    # than one burst of three per cooldown (>= 480 s), never one per cycle.
+    late = [t for t in venue.option_times if t > 600.0]
+    assert _rolling_max(late, window=400.0) <= BREAKER_THRESHOLD, late
+
+
+def test_the_option_cooldown_still_doubled_while_the_stock_endpoint_answered():
+    """30, 60, 120, 240, 480, 900 between the bursts, with a healthy stock
+    endpoint probing and closing the shared breaker in between."""
+    clock = _Clock()
+    venue = _TwoEndpoints(clock, option=lambda n: _timeout(), option_cost_s=0.0)
+    q = _two_endpoint_reader(venue, clock)
+    q.snapshot(_symbols(60))                 # the opening burst
+    waits = []
+    for _ in range(7):
+        waited = 0.0
+        while q.breaker_reason() is not None:
+            clock.t += 1.0
+            waited += 1.0
+        waits.append(waited)
+        assert q.stock_snapshot("TSLA") is not None    # the healthy probe
+        q.snapshot(_symbols(60))                       # three more timeouts
+    assert waits == [30.0, 60.0, 120.0, 240.0, 480.0, 900.0, 900.0], waits
+
+
+def test_a_stock_success_did_not_reset_the_shared_failure_count():
+    """The per-endpoint escalation leaves the shared failure COUNT as it was: a
+    healthy answer from any endpoint zeroes it, so two later timeouts are a run
+    of two and the breaker stays shut."""
+    clock = _Clock()
+    venue = _TwoEndpoints(clock, option=lambda n: _timeout(), option_cost_s=0.0)
+    q = _two_endpoint_reader(venue, clock)
+    q.snapshot(_symbols(60))                 # opens (3 failures)
+    clock.t += 31.0
+    assert q.stock_snapshot("TSLA") is not None
+    assert q.breaker_reason() is None
+    n = len(venue.option_times)
+    q.snapshot(_symbols(40))                 # two batches, two timeouts
+    assert len(venue.option_times) == n + 2
+    assert q.breaker_reason() is None, (
+        "failures from before a healthy stock answer were still counted")
+
+
+def test_the_listing_cooldown_doubled_while_the_stock_endpoint_answered():
+    """The escalation is kept for whichever endpoint is failing, not only for
+    the option snapshot: a listing that keeps timing out climbs too."""
+    clock = _Clock()
+    venue = _TwoEndpoints(clock, listing=lambda n: _timeout())
+    q = _two_endpoint_reader(venue, clock)
+    for _ in range(3):
+        q.list_contracts("TSLA")             # the opening burst
+    waits = []
+    for _ in range(5):
+        waited = 0.0
+        while q.breaker_reason() is not None:
+            clock.t += 1.0
+            waited += 1.0
+        waits.append(waited)
+        assert q.stock_snapshot("TSLA") is not None
+        for _ in range(3):
+            q.list_contracts("TSLA")
+    assert waits == [30.0, 60.0, 120.0, 240.0, 480.0], waits
+
+
+def test_a_connection_error_on_the_listing_then_option_timeouts_took_the_short_cooldown():
+    """Failures are counted across endpoints, so a mixed run is judged across
+    endpoints: a DNS failure on the listing and two option timeouts reach the
+    threshold together and must take the FULL cooldown (named after the mistake
+    of judging each endpoint on its own, which calls this 'only timeouts')."""
+    clock = _Clock()
+    venue = _TwoEndpoints(clock, option=lambda n: _timeout(),
+                          listing=lambda n: _dns(), option_cost_s=0.0)
+    q = _two_endpoint_reader(venue, clock)
+    assert q.list_contracts("TSLA") is None
+    q.snapshot(_symbols(60))                 # two timeouts reach the threshold
+    assert len(venue.option_times) == 2
+    t = clock.t
+    clock.t = t + 61.0
+    assert q.breaker_reason() is not None, "a mixed run got the short cooldown"
+    clock.t = t + BREAKER_COOLDOWN_S + 1.0
+    assert q.breaker_reason() is None
+
+
+def test_a_429_on_the_stock_endpoint_then_option_timeouts_kept_the_full_cooldown():
+    """A 429 stops the whole reader for the full time; the endpoint that
+    answers the probe afterwards does not launder it for the others."""
+    clock = _Clock()
+    venue = _TwoEndpoints(clock, option=lambda n: _timeout(),
+                          stock=lambda n: _rate_limited() if n == 1 else None,
+                          option_cost_s=0.0)
+    q = _two_endpoint_reader(venue, clock)
+    assert q.stock_snapshot("TSLA") is None
+    t = clock.t
+    clock.t = t + 400.0
+    assert q.breaker_reason() is not None
+    assert venue.option_times == []
+    clock.t = t + BREAKER_COOLDOWN_S + 1.0
+    q.snapshot(_symbols(60))                 # three timeouts, 429 not forgotten
+    t2 = clock.t
+    clock.t = t2 + 61.0
+    assert q.breaker_reason() is not None, (
+        "the option endpoint's timeouts took the short cooldown while the "
+        "stock endpoint's 429 had never been answered")
+
+
+# ---------------------- a success forgot nothing / forgot too little (survivors)
+def test_a_success_did_not_reset_the_failure_count_so_two_old_failures_counted_again():
+    """Two timeouts, then an answer, then ONE more timeout is a run of one, not
+    three: the breaker must stay shut."""
+    clock = _Clock()
+    calls = {"n": 0}
+
+    def script(n, c):
+        calls["n"] += 1
+        return None if calls["n"] == 3 else _timeout()
+
+    api = _Api(clock, script, cost_s=0.0)
+    q = _reader(api, clock)
+    q.snapshot(_symbols(20))                 # timeout (1)
+    q.snapshot(_symbols(20))                 # timeout (2)
+    assert q.breaker_reason() is None
+    q.snapshot(_symbols(20))                 # answers: the count is forgotten
+    q.snapshot(_symbols(20))                 # exactly one more timeout
+    assert calls["n"] == 4
+    assert q.breaker_reason() is None, (
+        "failures from before an answer were counted into the next run")
+
+
+def test_a_success_did_not_forget_a_non_timeout_so_the_next_timeouts_took_the_long_cooldown():
+    """Two connection errors, an answer, then three timeouts: a fresh run made
+    only of timeouts, so the SHORT cooldown. The old run is forgotten."""
+    clock = _Clock()
+    calls = {"n": 0}
+
+    def script(n, c):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return _dns()
+        if calls["n"] == 3:
+            return None
+        return _timeout()
+
+    api = _Api(clock, script, cost_s=0.0)
+    q = _reader(api, clock)
+    q.snapshot(_symbols(20))                 # dns (1 failure, closed)
+    q.snapshot(_symbols(20))                 # dns (2 failures, closed)
+    assert q.breaker_reason() is None
+    q.snapshot(_symbols(20))                 # answers: the run is forgotten
+    for _ in range(3):
+        q.snapshot(_symbols(20))             # three timeouts
+    assert q.breaker_reason() is not None
+    t = clock.t
+    clock.t = t + 31.0
+    assert q.breaker_reason() is None, (
+        "a connection error from before an answer lengthened the next, purely "
+        "transient, cooldown")
+
+
 # ================================================================= the bars breaker
 class _Market:
     def __init__(self, clock: _Clock, script, cost_s: float = 0.0) -> None:
@@ -534,6 +768,36 @@ def test_a_bar_timeout_burst_silenced_the_option_chain():
         _fetch(q)
     assert q.bar_breaker_reason() is not None
     assert q._breaker_open() is False
+
+
+def test_a_bars_success_did_not_reset_the_failure_count_so_old_failures_counted_again():
+    clock = _Clock()
+    seq = {1: _timeout(), 2: _timeout(), 4: _timeout()}      # call 3 answers
+    market = _Market(clock, lambda n, c: seq.get(n))
+    q = _bar_reader(market, clock)
+    for _ in range(3):
+        _fetch(q)                            # fail, fail, answer
+    assert len(market.times) == 3
+    _fetch(q)                                # one more failure: a run of one
+    assert len(market.times) == 4
+    assert q.bar_breaker_reason() is None, (
+        "bar failures from before an answer were counted into the next run")
+
+
+def test_a_bars_success_did_not_forget_a_non_timeout_so_the_next_timeouts_were_lengthened():
+    clock = _Clock()
+    seq = {1: _server_error(), 2: _server_error()}           # call 3 answers
+    market = _Market(clock, lambda n, c: seq.get(n) if n <= 3 else _timeout())
+    q = _bar_reader(market, clock)
+    for _ in range(3):
+        _fetch(q)                            # 5xx, 5xx, answer
+    for _ in range(3):
+        _fetch(q)                            # three timeouts: a fresh run
+    assert q.bar_breaker_reason() is not None
+    t = clock.t
+    clock.t = t + 31.0
+    assert q.bar_breaker_reason() is None, (
+        "a 5xx from before an answer lengthened the next transient cooldown")
 
 
 # ===================================================== the real 1 Oct sequence
