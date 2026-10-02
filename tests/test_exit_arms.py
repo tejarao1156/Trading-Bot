@@ -579,3 +579,174 @@ def test_a_naive_clock_was_guessed_as_utc_by_an_arm():
         eligibility(ARMS["GB30C"], opened_at=naive, process_started_at=T0)
     with pytest.raises(ValueError):
         session_flatten_at(naive, RULES, [])
+
+
+# ------------------------------------------------------------------ boundaries (EA-1 round 3 sweep)
+# Each test below is the twin of a rule a plausible-but-wrong implementation would
+# still satisfy under the tests above: a threshold at a value where < and <= agree,
+# a choice among several candidates when only one was offered, a field that no
+# assertion read.
+def test_a_cap_called_a_lot_at_the_instant_of_its_fill_a_clock_running_backwards():
+    """Age zero is an age: ``now == opened_at`` is not yet due (False), and only a
+    ``now`` BEFORE the fill is unknowable (None). ``<=`` would make the fill cycle
+    itself unevaluable."""
+    assert cap_trigger(opened_at=T0, now=T0, minutes=30) is False
+
+
+def test_a_giveback_fired_a_hair_above_a_threshold_that_float_rounding_put_below():
+    """1 - 0.30 times a confirmed high of 1.30 is 0.9099999999999999 in binary, so a
+    bid of exactly 0.91 -- 70.0% of the high to the cent -- is 'above' it. The
+    inclusive comparison must absorb that residue, or a lot sitting exactly on the
+    line is not sold (the same at 1.40 / 0.98)."""
+    for high, bid in ((1.30, 0.91), (1.40, 0.98)):
+        assert (1 - 0.30) * high < bid                     # the trap exists in binary
+        state, _ = giveback_trigger(None, price_paid=1.0, now=T0, sellable=high,
+                                    quote_age_s=5.0, giveback=0.30, rules=RULES)
+        _, fired = giveback_trigger(state, price_paid=1.0, now=T0 + dt.timedelta(minutes=1),
+                                    sellable=bid, quote_age_s=5.0, giveback=0.30, rules=RULES)
+        assert fired is True, (high, bid)
+
+
+def test_a_quote_exactly_as_old_as_the_freshness_limit_was_called_stale():
+    """The trail's own gate is inclusive at both ends: age 0 s and age exactly
+    ``trail_max_quote_age_s`` are fresh, the next hundredth is not."""
+    later = T0 + dt.timedelta(minutes=1)
+    base = ArmState(high=1.0, prev=(T0, 1.0), prev_age_s=5.0, cycles=1)
+    limit = RULES.trail_max_quote_age_s
+    for age in (0.0, limit):
+        _, fired = giveback_trigger(base, price_paid=1.0, now=later, sellable=0.5,
+                                    quote_age_s=age, giveback=0.30, rules=RULES)
+        assert fired is True, age
+    _, fired = giveback_trigger(base, price_paid=1.0, now=later, sellable=0.5,
+                                quote_age_s=limit + 0.01, giveback=0.30, rules=RULES)
+    assert fired is None
+
+
+def test_a_stale_previous_reading_was_paired_with_a_fresh_one_to_raise_the_high():
+    """The high moves only on two FRESH consecutive readings. Here the previous
+    reading (1.10) is 31 s old and the current (1.20) is fresh: the confirmed high
+    stays at 1.00. Judging the pair by the current age alone would raise it to 1.10."""
+    base = ArmState(high=1.0, prev=(T0, 1.10), prev_age_s=31.0, cycles=2)
+    state, fired = giveback_trigger(base, price_paid=1.0, now=T0 + dt.timedelta(minutes=1),
+                                    sellable=1.20, quote_age_s=5.0, giveback=0.30, rules=RULES)
+    assert fired is False and state.high == 1.0
+    assert state.prev == (T0 + dt.timedelta(minutes=1), 1.20) and state.prev_age_s == 5.0
+
+
+def test_an_unusable_underlying_print_was_used_as_a_lookback():
+    """A zero, NaN or missing underlying now, or a zero print in the history, is
+    unknown; a bad print nearest the target is skipped for a good one in tolerance."""
+    now = T0 + dt.timedelta(minutes=10)
+    good = (now - dt.timedelta(seconds=160), 100.0)
+    for und in (0.0, float("nan"), float("inf"), None):
+        assert underlying_change(now=now, underlying=und, history=[good], opened_at=T0) is None
+    history = [(now - dt.timedelta(seconds=180), 0.0), (now - dt.timedelta(seconds=181), float("nan")),
+               good]
+    assert underlying_change(now=now, underlying=105.0, history=history, opened_at=T0) \
+        == pytest.approx(5.0)
+
+
+def test_a_momentum_lookback_took_the_first_print_it_found_not_the_nearest():
+    """Three prints are offered, unsorted, all inside the tolerance of a 180 s
+    look-back; the reading 2 s from the target is the one used. 'First in the list',
+    'earliest' and 'latest' each give a different answer (105 - 104, 105 - 99)."""
+    now = T0 + dt.timedelta(minutes=10)
+    history = [(now - dt.timedelta(seconds=150), 104.0), (now - dt.timedelta(seconds=200), 99.0),
+               (now - dt.timedelta(seconds=178), 102.0)]
+    assert underlying_change(now=now, underlying=105.0, history=history, opened_at=T0) \
+        == pytest.approx(3.0)
+
+
+def test_a_momentum_window_that_began_at_the_fill_instant_was_ignored():
+    """'At or after the fill': a print stamped exactly at the fill is the lot's own
+    first reading, and the look-back that starts there is the lot's to use. Only one
+    strictly before the fill is unknowable."""
+    now = T0 + dt.timedelta(seconds=180)
+    assert underlying_change(now=now, underlying=105.0, history=[(T0, 100.0)],
+                             opened_at=T0) == pytest.approx(5.0)
+    assert underlying_change(now=now, underlying=105.0,
+                             history=[(T0 - dt.timedelta(microseconds=1), 100.0)],
+                             opened_at=T0) is None
+
+
+def _mom(sellable, *, high, spot=100.0, age=5.0, right="P"):
+    now = T0 + dt.timedelta(minutes=10)
+    hist = [(now - dt.timedelta(seconds=180), 100.0)]
+    return momentum_trigger(ArmState(high=high), right=right, opened_at=T0, now=now,
+                            sellable=sellable, quote_age_s=age, underlying=spot,
+                            spot_history=hist, bid_giveback=0.25, rules=RULES)
+
+
+def test_the_momentum_bid_leg_threshold_was_not_inclusive_at_three_quarters_of_the_high():
+    """0.75 x the raw high fires, a cent above does not; the binary residue of
+    0.75 x 1.2 (0.8999999999999999) must not leave a bid of 0.90 unsold. A flat
+    underlying keeps the other leg out of it."""
+    assert _mom(0.75, high=1.00)[1] is True
+    assert _mom(0.76, high=1.00)[1] is False
+    assert (1 - 0.25) * 1.2 < 0.90                      # the trap exists in binary
+    assert _mom(0.90, high=1.20)[1] is True
+
+
+def test_an_unreadable_bid_made_momentum_say_it_had_not_fired():
+    """A stale bid with a flat underlying is unknown, not 'held': None. The spot leg
+    alone can still fire."""
+    assert _mom(0.5, high=1.0, age=31.0)[1] is None
+    assert _mom(None, high=1.0)[1] is None
+    assert _mom(0.5, high=1.0, age=31.0, spot=101.0)[1] is True
+
+
+def test_a_step_dropped_the_bid_it_was_fired_on():
+    """The firing observation's bid travels on the step (the engine's S0), and only
+    a fired step carries one."""
+    gb = ARMS["GB30C"]
+    o1, o2 = path(T0 + dt.timedelta(minutes=1), [1.00, 0.69])
+    s1 = evaluate_arm(gb, lot(), o1, None, process_started_at=STARTED, rules=RULES)
+    s2 = evaluate_arm(gb, lot(), o2, s1.state, process_started_at=STARTED, rules=RULES)
+    assert (s1.status, s1.bid_at_signal) == ("not_fired", None)
+    assert (s2.status, s2.bid_at_signal) == ("fired", 0.69)
+    bad = ArmObservation("webull", OCC, o2.at, None, None)
+    assert evaluate_arm(gb, lot(), bad, s1.state, process_started_at=STARTED,
+                        rules=RULES).bid_at_signal is None
+
+
+def test_an_arm_graded_a_lot_against_another_venues_book():
+    """Direct, not through ``evaluate_lots``: the same contract on the simulator's
+    book is not a webull lot's evidence."""
+    sim = ArmObservation("simulator", OCC, T0 + dt.timedelta(minutes=1), 1.0, 5.0)
+    step = evaluate_arm(ARMS["HOLD30"], lot(venue="webull"), sim, None,
+                        process_started_at=STARTED, rules=RULES)
+    assert step.status == "unevaluable" and step.fired is None
+
+
+def test_a_lot_of_another_contract_was_stepped_against_this_contracts_book():
+    """``evaluate_lots`` skips it: no step, no state, rather than a recorded
+    'unevaluable' that would be counted against a book the lot was never on."""
+    elsewhere = lot(occ="TSLA261002P00340000")
+    o = path(T0 + dt.timedelta(minutes=1), [1.0])[0]
+    states, steps = evaluate_lots([ARMS["HOLD30"]], [elsewhere], o, {},
+                                  process_started_at=STARTED, rules=RULES)
+    assert steps == [] and states == {}
+
+
+def test_a_multi_contract_lot_was_priced_as_one_contract_in_a_replay():
+    """A lot of 3 contracts: both nets of the verdict scale by 3 and carry 3 round trips
+    of fees."""
+    three = ArmLot("webull", OCC, "P", T0, 1.00, 3)
+    bids = [1.00] * 29 + [1.10, 0.90]
+    out = replay_arm(ARMS["HOLD30"], three, path(T0 + dt.timedelta(minutes=1), bids),
+                     flatten_at=None, process_started_at=STARTED, rules=RULES)
+    assert out.status == "fired"
+    assert out.verdict.net_at_signal == pytest.approx(3 * ((1.10 - 1.00) * 100 - 0.12))
+    assert out.verdict.net_at_next == pytest.approx(3 * ((0.90 - 1.00) * 100 - 0.12))
+
+
+def test_a_replay_lost_count_of_the_cycles_it_could_not_read():
+    """An outcome carries the number of unreadable cycles the arm lived through,
+    whether it fired or the path ended first."""
+    gb = ARMS["GB30C"]
+    fired = replay_arm(gb, lot(), path(T0 + dt.timedelta(minutes=1), [1.0, None, None, 0.69]),
+                       flatten_at=None, process_started_at=STARTED, rules=RULES)
+    assert fired.status == "fired" and fired.unevaluable_cycles == 2
+    ended = replay_arm(gb, lot(), path(T0 + dt.timedelta(minutes=1), [1.0, None, 1.0]),
+                       flatten_at=None, process_started_at=STARTED, rules=RULES)
+    assert ended.status == "open" and ended.unevaluable_cycles == 1

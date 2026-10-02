@@ -50,7 +50,10 @@ def _snap(at_min: float, bid: float, *, spot: float, source="webull_chain",
     return row
 
 
-def _book(tmp_path):
+def _book(tmp_path, *, near_the_decision: bool = False):
+    """The recorded book. ``near_the_decision`` adds one snapshot taken at 10m10s and
+    ingested at 10m19s: after the 10m18s that is twelve seconds before the fill, and
+    before the exit order's first event at 10m20s."""
     rows = [
         _snap(-10, 0.99, spot=369.0),               # 13:20 - before the spot window
         _snap(3, 0.99, spot=370.0),                 # 13:33 - before the fill, inside the window
@@ -68,11 +71,13 @@ def _book(tmp_path):
         # a different tier at an in-between instant: another book, never merged in
         _snap(7.5, 0.50, spot=998.0, source="cboe_delayed"),
     ]
+    if near_the_decision:
+        rows.append(_snap(610 / 60, 0.925, spot=374.2, lag=dt.timedelta(seconds=9)))
     _write(tmp_path, rows)
     return tmp_path
 
 
-def _ledger(tmp_path, *, later_buy: bool = False):
+def _ledger(tmp_path, *, later_buy: bool = False, events: bool = True):
     """One Webull round trip (buy 1.00, sell 0.90), a simulator buy that must be left
     out and, with ``later_buy``, a second Webull buy at 1.20 half a minute after the
     first that the sell must NOT be paired with (FIFO)."""
@@ -95,16 +100,17 @@ def _ledger(tmp_path, *, later_buy: bool = False):
             "idempotency_key, venue) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (order, cid, qty, price, fees, at.isoformat(), f"k{n}", venue))
     # the exit order's FIRST event is the decision (10:20); the fill it ends in is 10:30
-    conn.execute(
-        "INSERT INTO order_events (order_id, seq, event_type, payload_json, occurred_at, "
-        "recorded_at, idempotency_key, venue) VALUES ('o-sell', 1, 'submitted', '{}', ?, ?, "
-        "'ev0', 'webull')", (REAL_DECIDED.isoformat(), REAL_DECIDED.isoformat()))
-    conn.execute(
-        "INSERT INTO order_events (order_id, seq, event_type, payload_json, occurred_at, "
-        "recorded_at, idempotency_key, venue) VALUES ('o-sell', 2, 'filled', ?, ?, ?, 'ev1', "
-        "'webull')",
-        (json.dumps({"meta": {"exit": True, "reason": "stop"}}),
-         REAL_EXIT.isoformat(), REAL_EXIT.isoformat()))
+    if events:
+        conn.execute(
+            "INSERT INTO order_events (order_id, seq, event_type, payload_json, occurred_at, "
+            "recorded_at, idempotency_key, venue) VALUES ('o-sell', 1, 'submitted', '{}', ?, "
+            "?, 'ev0', 'webull')", (REAL_DECIDED.isoformat(), REAL_DECIDED.isoformat()))
+        conn.execute(
+            "INSERT INTO order_events (order_id, seq, event_type, payload_json, occurred_at, "
+            "recorded_at, idempotency_key, venue) VALUES ('o-sell', 2, 'filled', ?, ?, ?, "
+            "'ev1', 'webull')",
+            (json.dumps({"meta": {"exit": True, "reason": "stop"}}),
+             REAL_EXIT.isoformat(), REAL_EXIT.isoformat()))
     for i in range(3):
         record_rejection(conn, as_of=OPEN + dt.timedelta(minutes=60 + i), rule_code="NO_CANDIDATE",
                          detail=f"EXIT NOT SENT: {OCC} held back #{i}")
@@ -183,3 +189,26 @@ def test_the_loaded_lots_replayed_through_the_arms_as_the_fixture_ones_do(loaded
     res = script.run(lots, degraded)
     assert res.lots == 1 and res.ledger_net == pytest.approx(-10.12)
     assert res.obs_rows_to_actual_exit == 5
+
+
+def test_the_loader_dated_a_real_exit_decision_from_the_fill_when_the_order_had_events(script, tmp_path):
+    """With the order's events recorded, the decision is the first observation ingested
+    after the FIRST event (10m20s). A snapshot ingested at 10m19s -- after the fill
+    minus twelve seconds (10m18s), before the first event -- is not it: dating every
+    decision 'fill minus 12 s' would pick it and price the real exit on a book the
+    order had not yet been sent against."""
+    book = _book(tmp_path / "pq", near_the_decision=True)
+    lots, _ = script.load_recorded_lots(book, _ledger(tmp_path), since=SESSION.isoformat())
+    lot = lots[0]
+    assert [b for _at, b, _a, _age in lot.obs][4:6] == [0.925, 0.92]
+    assert lot.obs[lot.actual_idx][1] == 0.92 and lot.actual_idx == 5
+
+
+def test_the_loader_had_no_fallback_for_an_exit_order_with_no_recorded_events(script, tmp_path):
+    """With no order event at all the decision falls back to twelve seconds before the
+    fill (10m18s): the 10m19s ingest is then the first observation after it."""
+    book = _book(tmp_path / "pq", near_the_decision=True)
+    ledger = _ledger(tmp_path, events=False)
+    lots, _ = script.load_recorded_lots(book, ledger, since=SESSION.isoformat())
+    lot = lots[0]
+    assert lot.obs[lot.actual_idx][1] == 0.925 and lot.actual_idx == 4

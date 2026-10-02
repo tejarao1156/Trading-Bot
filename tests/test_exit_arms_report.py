@@ -123,6 +123,62 @@ def test_the_arm_report_ruled_below_the_floor():
     assert report([row(i) for i in range(60)])["HOLD60"].verdict == "INSUFFICIENT"   # one window
 
 
+def test_the_arm_report_counted_concurrent_lots_toward_the_floor():
+    """Sixty lots are not sixty observations: four lots held together each day for
+    fifteen days are 15 independent windows, below the floor of 30, even though the
+    lot count (60) and the day count (15) both clear theirs."""
+    rows = [row(4 * d + k, day=d, start_min=0, minutes=60) for d in range(15) for k in range(4)]
+    r = report(rows)["HOLD60"]
+    assert r.lots == 60 and r.independent_windows == 15
+    assert r.verdict == "INSUFFICIENT"
+    # the same fifteen days with two distinct windows a day are 30 and reach the floor
+    two_a_day = [row(4 * d + k, day=d, start_min=0 if k < 2 else 120, minutes=60)
+                 for d in range(15) for k in range(4)]
+    assert report(two_a_day)["HOLD60"].verdict == "AT_FLOOR"
+
+
+def test_the_arm_report_dropped_a_lot_that_only_touched_an_outage():
+    """Overlap is strict: a lot that closed the instant the outage began, or opened the
+    instant it ended, was never inside it and still counts."""
+    start, end = D0 + dt.timedelta(minutes=100), D0 + dt.timedelta(minutes=140)
+    rows = [row(0, start_min=70, minutes=30),        # 70-100: ends as the outage starts
+            row(1, start_min=140, minutes=30),       # 140-170: starts as it ends
+            row(2, start_min=99, minutes=2)]         # 99-101: one minute inside
+    r = report(rows, degraded=[(start, end)])["HOLD60"]
+    assert r.lots == 2 and r.excluded_degraded == 1
+
+
+def test_the_arm_report_counted_a_lot_it_never_compared_toward_the_floor():
+    """An ineligible-restart lot is not an observation: its window and its day do not
+    count toward the floor, each separately: the windows are enough but the days are
+    not, then the days are enough but the windows are not."""
+    def ineligible(i, **kw):
+        return row(i, status="ineligible_restart", d0=None, d1=None, **kw)
+
+    # 30 compared windows on 14 days; an ineligible lot on a 15th day
+    short_days = [row(i, day=i % 14, start_min=60 * (i // 14)) for i in range(30)]
+    r = report([*short_days, ineligible(99, day=14)])["HOLD60"]
+    assert (r.independent_windows, r.trading_days, r.ineligible_restart) == (30, 14, 1)
+    assert r.verdict == "INSUFFICIENT"
+    # 29 compared windows on 15 days; an ineligible lot in a 30th window
+    short_windows = [row(i, day=i % 15, start_min=60 * (i // 15)) for i in range(29)]
+    r = report([*short_windows, ineligible(98, day=3, start_min=600)])["HOLD60"]
+    assert (r.independent_windows, r.trading_days, r.ineligible_restart) == (29, 15, 1)
+    assert r.verdict == "INSUFFICIENT"
+
+
+def test_the_arm_report_miscounted_better_worse_same_and_unevaluable():
+    """The paired tally: strictly better, strictly worse, exactly equal, and the cycles
+    an arm could not read, summed over the compared lots only."""
+    rows = [row(0, d1=3.0, unevaluable=2), row(1, start_min=60, d1=-1.0, unevaluable=1),
+            row(2, start_min=120, d1=0.0), row(3, start_min=180, d1=5.0),
+            row(4, start_min=240, d1=None, unevaluable=4),
+            row(5, start_min=300, status="ineligible_restart", d0=None, d1=None, unevaluable=9)]
+    r = report(rows)["HOLD60"]
+    assert (r.better_s1, r.worse_s1, r.same_s1, r.s1_unpriced) == (2, 1, 1, 1)
+    assert r.unevaluable_cycles == 7
+
+
 def test_the_arm_report_zero_filled_a_missing_next_bid():
     """S1 is the next observation's bid; with none yet the S1 difference is
     unknown, counted as unpriced, never averaged in as zero."""
