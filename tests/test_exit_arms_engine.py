@@ -441,16 +441,72 @@ def test_the_shadow_never_placed_an_order(tmp_path):
     assert len(rig.verdicts()) == 2
 
 
+def test_the_arm_code_touched_the_broker_by_a_method_the_spy_did_not_know(tmp_path, monkeypatch):
+    """Behavioural, and the real proof that the shadow cannot trade: a broker that
+    records EVERY method called on it (not only submit and cancel, which a spy
+    subclass names by hand and so can never see a verb nobody thought of) is
+    watched across a whole life of a lot -- restart marker, fires, pricing, sale,
+    resolution, orphan sweep -- and the arm code, step and settle, must not have
+    called a single one. Both entry points are asserted to have run, so a green
+    test cannot mean the code was never reached."""
+    class Recording:
+        def __init__(self, inner):
+            self._inner = inner
+            self.calls: list[str] = []
+
+        def __getattr__(self, name):
+            attr = getattr(self._inner, name)
+            if not callable(attr):
+                return attr
+
+            def call(*args, **kwargs):
+                self.calls.append(name)
+                return attr(*args, **kwargs)
+            return call
+
+    broker = Recording(SimulatedBroker(clock=D0))
+    rig = Rig(tmp_path, venue="simulator", broker=broker)
+    rig.eng.reconciled = True                      # let the orphan sweep run too
+    ran: list[str] = []
+    seen_by_arm_code: list[str] = []
+    for name in ("_exit_arms_step", "_exit_arms_settle"):
+        real = getattr(Engine, name)
+
+        def wrapped(self, *a, _real=real, _name=name, **k):
+            before = len(broker.calls)
+            try:
+                return _real(self, *a, **k)
+            finally:
+                ran.append(_name)
+                seen_by_arm_code.extend(broker.calls[before:])
+        monkeypatch.setattr(Engine, name, wrapped)
+
+    rig.buy(0.95, _at(-5), "before_the_restart")
+    rig.buy(0.95, _at(0), "after")
+    for m in range(0, 65):
+        rig.cycle(_at(m), 0.92 if m < 40 else 0.80)
+    rig.pf.apply_fill(Fill(occ_symbol=OCC, quantity=-2, price=0.80, fees=0.10,
+                           filled_at=_at(65), spread_at_fill=0.04, venue="simulator"),
+                      fill_key="out")
+    rig.cycle(_at(65), 0.80)
+
+    assert "_exit_arms_step" in ran and "_exit_arms_settle" in ran, ran
+    assert rig.verdicts() and all(r.resolved for r in rig.verdicts()), "control: it did its work"
+    assert seen_by_arm_code == [], f"the arm code called the broker: {seen_by_arm_code}"
+
+
 def test_the_arm_step_has_no_path_to_a_broker():
-    """Structural: nothing the shadow calls names a trading verb, and the pure
-    module imports no broker."""
+    """A coarse structural tripwire, kept because it is free: nothing the shadow
+    calls names a trading verb or the broker at all, and the pure module imports no
+    broker. A verb nobody listed passes it; the behavioural test above
+    (``..._by_a_method_the_spy_did_not_know``) is the proof."""
     import ast
     import inspect
     import textwrap
 
     import tbot.risk.exit_arms as arms_mod
     banned = {"submit", "cancel", "amend", "preview", "place_order", "protect",
-              "TradeClient"}
+              "TradeClient", "broker"}
     for name in ("_exit_arms_step", "_exit_arms_settle", "_exit_arms_apply",
                  "_exit_arms_sweep", "_exit_arms_resolve_row", "_arm_lots_of"):
         tree = ast.parse(textwrap.dedent(inspect.getsource(getattr(Engine, name))))
