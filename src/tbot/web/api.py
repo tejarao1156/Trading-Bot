@@ -7027,6 +7027,68 @@ def create_app(state: DashboardState) -> FastAPI:
             "note": "a filter on news, never an entry on its own",
         }
 
+    @app.get("/api/intraday")
+    def intraday() -> dict[str, Any]:
+        """Today's regular-session five-minute bars, for the Graphs tab only.
+
+        UI-3. The TSLA chart had no series to draw: ``/api/regime`` and
+        ``/api/forecast`` serve an age and a verdict, never the bars. This
+        serves the very series the chart read and the forecast band are built
+        from (``view.intraday``), cut to the regular session of the market's
+        own date (Eastern, from the exchange calendar -- early closes
+        included), and nothing else: no signal, no level, no direction.
+
+        Unknown is not zero: no series is ``available: false`` with the
+        reason, and a series that ends before today's open is ``available:
+        true`` with ``bars: []`` and the instant it does end, so the page can
+        say "no bars yet today" rather than draw yesterday. The bars are held
+        once per published view; their age is computed per request.
+        """
+        view = state.view
+        series = getattr(view, "intraday", None)
+        raw = getattr(series, "bars", None)
+        if not raw:
+            return {"available": False,
+                    "note": "no five-minute series this cycle; nothing is drawn "
+                            "rather than a line that was not measured",
+                    **_last_bar(view)}
+        now = dt.datetime.now(dt.UTC)
+        day = market_date(now)
+
+        def compute() -> tuple[bool, Any]:
+            sess = session_for(day)
+            bars = []
+            for b in raw:
+                ts = getattr(b, "ts", None)
+                if not isinstance(ts, dt.datetime) or ts.tzinfo is None:
+                    continue
+                et = ts.astimezone(ET)
+                if et.date() != day or not getattr(b, "is_regular_session", True):
+                    continue
+                if sess is not None and not (sess.open <= et < sess.close):
+                    continue
+                vals = [getattr(b, k, None) for k in ("open", "high", "low", "close")]
+                # A bar with an unreadable price is a gap, never a zero.
+                ok = all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                         and math.isfinite(v) and v > 0 for v in vals)
+                bars.append({"t": et.isoformat(),
+                             "o": vals[0] if ok else None,
+                             "h": vals[1] if ok else None,
+                             "l": vals[2] if ok else None,
+                             "c": vals[3] if ok else None})
+            return True, {
+                "symbol": getattr(series, "symbol", None),
+                "interval": getattr(series, "interval", None),
+                "session_date": day.isoformat(),
+                "session_open": sess.open.isoformat() if sess else None,
+                "session_close": sess.close.isoformat() if sess else None,
+                "bars": bars}
+
+        _ok, held = _ledger_cached(state, "intraday", view, day, compute)
+        return {"available": True, **held, **_last_bar(view),
+                "note": "regular-session bars of the market's date, from the "
+                        "same series the chart read is built on"}
+
     @app.get("/api/precedent")
     def precedent() -> dict[str, Any]:
         """How each news class has moved the stock before."""

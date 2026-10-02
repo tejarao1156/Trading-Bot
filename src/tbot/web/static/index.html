@@ -31,7 +31,109 @@
      legend that will not wrap must scroll INSIDE its own panel, never push the
      page sideways (a bare `1fr` track has an automatic minimum of its content;
      measured at 390px: scrollWidth 840 against a clientWidth of 390). */
-  main{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px;padding:12px 18px 40px}
+  /* The tabs (UI-3). One pane is shown at a time; the others are display:none,
+     which keeps their elements in the document (so every panel's id is still
+     there) while taking no room. With no tab chosen yet the Home pane shows, so a
+     page whose script has not run is never blank. The active tab is written to
+     body[data-tab] by applyTab(), from the URL hash. */
+  .shell{display:grid;grid-template-columns:132px minmax(0,1fr);align-items:start}
+  .tabs{position:sticky;top:var(--hdr-h,56px);display:flex;flex-direction:column;gap:2px;
+    padding:12px 0 12px 18px;min-width:0}
+  .tab{display:block;padding:7px 12px;border:1px solid var(--line);border-left:3px solid var(--line);
+    color:var(--dim);text-decoration:none;font-size:11px;letter-spacing:.14em;
+    text-transform:uppercase;background:var(--panel)}
+  .tab:hover{color:var(--fg);border-left-color:var(--accent2)}
+  .tab.on{color:var(--accent);border-color:var(--accent2);border-left-color:var(--accent);
+    background:rgba(255,122,24,.08)}
+  .content{min-width:0}
+  .pane{display:none;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px;padding:12px 18px 40px}
+  body:not([data-tab]) #pane-home,
+  body[data-tab="home"] #pane-home,body[data-tab="trades"] #pane-trades,
+  body[data-tab="graphs"] #pane-graphs,body[data-tab="news"] #pane-news,
+  body[data-tab="market"] #pane-market,body[data-tab="learning"] #pane-learning,
+  body[data-tab="system"] #pane-system{display:grid}
+  .pane .mcwrap{padding:0}
+  /* The global strip: under the header on every tab. */
+  .gstrip{position:sticky;top:var(--hdr-h,56px);z-index:19;padding:8px 18px;
+    border-bottom:2px solid var(--bad);background:var(--panel);color:var(--bad);
+    font-size:11.5px;line-height:1.5}
+  .gstrip[hidden]{display:none}
+  .gstrip .gs{margin:2px 0}
+  .gstrip .gs.warn{color:var(--warn)}
+  .gstrip .gs b{letter-spacing:.05em}
+  .gstrip a{color:inherit;text-decoration:underline}
+  /* Narrow screens: the navigation becomes a scrolling bar along the top. */
+  @media(max-width:900px){
+    .shell{display:block}
+    .tabs{position:sticky;top:0;z-index:18;flex-direction:row;overflow-x:auto;gap:4px;
+      padding:8px 18px;background:var(--bg);border-bottom:1px solid var(--line)}
+    .tab{flex:0 0 auto;border-left:1px solid var(--line);white-space:nowrap}
+    .tab.on{border-left-color:var(--accent2);border-bottom:2px solid var(--accent)}
+    .gstrip{position:static}
+  }
+  /* Home. */
+  .homefigs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+  .hfig{border:1px solid var(--line);padding:9px 12px;background:rgba(255,255,255,.015)}
+  .hfig .hl{font-size:9.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--dim)}
+  .hfig .hbig{font-size:22px;font-variant-numeric:tabular-nums;margin:2px 0}
+  .hfig .hrow{display:flex;gap:14px;flex-wrap:wrap;font-variant-numeric:tabular-nums;font-size:11.5px}
+  .homestop{margin-top:8px;font-size:11.5px}
+  .minicharts{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+  /* Charts (UI-3): inline SVG, every colour a theme token. */
+  figure.chart{margin:0;min-width:0}
+  figure.chart figcaption{display:flex;justify-content:space-between;gap:8px;align-items:baseline;
+    font-size:10.5px;color:var(--dim);margin-bottom:4px}
+  figure.chart .chtitle{color:var(--fg)}
+  figure.chart a.chlink{color:var(--accent);font-size:10px;letter-spacing:.06em}
+  .chsvg{display:block;width:100%;height:auto}
+  .chsvg text{fill:var(--dim);font-family:var(--mono);font-size:10px}
+  .chsvg.mini text{font-size:9px}
+  .chsvg .ch-strong{fill:var(--fg)}
+  .chsvg .ch-grid{stroke:var(--line);stroke-width:1;fill:none}
+  .chsvg .ch-zero{stroke:var(--dim);stroke-width:1;fill:none}
+  .chsvg .ch-axis{stroke:var(--dim);stroke-width:1;fill:none}
+  .chsvg .ch-line{stroke:var(--accent);stroke-width:1.8;fill:none;stroke-linejoin:round}
+  .chsvg .ch-line.price{stroke:var(--blue);stroke-width:1.4}
+  .chsvg .ch-pt{fill:var(--accent);stroke:var(--panel);stroke-width:1}
+  .chsvg .ch-pos{fill:var(--good)}
+  .chsvg .ch-neg{fill:var(--bad)}
+  .chsvg .ch-gapline{stroke:var(--warn);stroke-width:1;stroke-dasharray:3 3;fill:none}
+  .chsvg .ch-entry{fill:var(--blue);stroke:var(--panel);stroke-width:1}
+  .chsvg .ch-exit{stroke:var(--panel);stroke-width:1}
+  .chsvg .ch-exit.pos{fill:var(--good)}
+  .chsvg .ch-exit.neg{fill:var(--bad)}
+  .chsvg .ch-exit.flat{fill:var(--dim)}
+  .chsvg .ch-netmark{stroke:var(--fg);stroke-width:2;fill:none}
+  .chsvg .ch-floor{stroke:var(--warn);stroke-width:1.5;stroke-dasharray:4 3;fill:none}
+  .chsvg .ch-barfill{fill:var(--accent)}
+  .chsvg .ch-track{fill:var(--grid);stroke:var(--line);stroke-width:1}
+  .chsvg .ch-leg-move{fill:var(--blue)}
+  .chsvg .ch-leg-volatility{fill:var(--accent)}
+  .chsvg .ch-leg-decay{fill:var(--warn)}
+  .chsvg .ch-leg-spread{fill:var(--bad)}
+  .chsvg .ch-leg-venue_fill{fill:var(--good)}
+  .chsvg .ch-leg-fees{fill:var(--accent2)}
+  .chsvg .ch-leg-unexplained{fill:var(--dim)}
+  .chsvg .ch-leg-other{fill:var(--line)}
+  .chsw{display:inline-block;width:10px;height:10px;margin-right:4px;vertical-align:-1px;border:1px solid var(--line)}
+  .chsw.ch-leg-move{background:var(--blue)}.chsw.ch-leg-volatility{background:var(--accent)}
+  .chsw.ch-leg-decay{background:var(--warn)}.chsw.ch-leg-spread{background:var(--bad)}
+  .chsw.ch-leg-venue_fill{background:var(--good)}.chsw.ch-leg-fees{background:var(--accent2)}
+  .chsw.ch-leg-unexplained{background:var(--dim)}.chsw.ch-leg-other{background:var(--line)}
+  .chasof{font-size:10px;color:var(--dim);margin-top:3px}
+  .chasof .chstale{color:var(--warn);font-weight:700;border:1px solid var(--warn);padding:0 5px;
+    letter-spacing:.06em;text-transform:uppercase;font-size:9.5px}
+  .chempty{border:1px dashed var(--line);color:var(--dim);padding:28px 12px;text-align:center;
+    font-size:11px;line-height:1.6}
+  .chlegend{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:10px;color:var(--dim);margin-top:5px}
+  .chnote{font-size:10px;color:var(--dim);margin-top:5px;line-height:1.55}
+  /* News feed. */
+  .feed .fi{border-left:3px solid var(--line);padding:5px 0 6px 10px;margin-bottom:6px}
+  .feed .fi.placed{border-left-color:var(--accent2)}
+  .feed .fi.unplaced{border-left-color:var(--warn)}
+  .feed .fi .fh{font-size:12px;line-height:1.35}
+  .feed .fi .fm{display:flex;flex-wrap:wrap;gap:3px 12px;font-size:10px;color:var(--dim);margin-top:2px}
+  .feed .fi .fage{color:var(--fg);font-variant-numeric:tabular-nums}
   section{border:1px solid var(--line);background:var(--panel);padding:11px 13px;min-width:0;
     grid-column:span 4;overflow-x:auto}
   .s6{grid-column:span 6}.s8{grid-column:span 8}.s12{grid-column:span 12}
@@ -308,19 +410,72 @@
   <span class="chip" id="c-updated">—</span>
 </header>
 
-<!-- Money confidence (MC-1): the first thing on the page, above every panel. A
-     reading of the ledger, never a control -- eligibility is text for the
-     operator, and the real-money switch is not on this page. Placed before the
-     main element so the float stays the first panel inside it. -->
-<div class="mcwrap"><div class="mcbanner mc-muted" id="mcbanner">Money confidence: no reading yet</div></div>
+<!-- The global strip. A halt, a dead feed or the drawdown banner is shown HERE, under
+     the header, on every tab: a halt the reader has to go to another tab to find is a
+     halt that stops the desk in silence. Written by renderGlobalStrip each refresh. -->
+<div class="gstrip" id="gstrip" role="alert" hidden></div>
 
-<main>
+<div class="shell">
+  <!-- Navigation, not control. Every link only changes which tab is shown (the
+       URL hash); nothing on this page can act on the bot. -->
+  <nav class="tabs" id="tabs" aria-label="Sections">
+    <a class="tab" data-tab="home" href="#home">Home</a>
+    <a class="tab" data-tab="trades" href="#trades">Trades</a>
+    <a class="tab" data-tab="graphs" href="#graphs">Graphs</a>
+    <a class="tab" data-tab="news" href="#news">News</a>
+    <a class="tab" data-tab="market" href="#market">Market</a>
+    <a class="tab" data-tab="learning" href="#learning">Learning</a>
+    <a class="tab" data-tab="system" href="#system">System</a>
+  </nav>
+<main class="content">
+  <div class="pane" id="pane-home" data-pane="home" role="region" aria-label="Home">
+  <!-- Money confidence (MC-1): the first panel on Home, above every other. A
+       reading of the ledger, never a control -- eligibility is text for the
+       operator, and the real-money switch is not on this page. -->
+  <div class="s12 mcwrap"><div class="mcbanner mc-muted" id="mcbanner">Money confidence: no reading yet</div></div>
+
+  <section class="s12" id="home-figs">
+    <h2 class="big">Today <span class="tag" id="t-home">realised, after fees, Webull trades only</span></h2>
+    <div class="homefigs" id="home-today"></div>
+    <div class="homestop" id="home-stop"></div>
+  </section>
+
+  <section class="s12" id="home-charts">
+    <h2 class="big">At a glance <span class="tag">the same drawings as the Graphs tab, smaller</span></h2>
+    <div class="minicharts">
+      <div id="home-ch-equity"></div>
+      <div id="home-ch-today"></div>
+      <div id="home-ch-tsla"></div>
+    </div>
+  </section>
+
+  <section class="s6" id="home-trades-sec">
+    <h2 class="big">Today's trades <span class="tag" id="t-home-trades"></span></h2>
+    <div class="scroll" style="max-height:300px">
+      <table><thead><tr><th>Closed</th><th>Contract</th><th>In</th><th>Out</th>
+        <th>Net</th><th>Why it ended</th></tr></thead>
+        <tbody id="home-trades"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="home-trades-note"></div>
+  </section>
+
+  <section class="s6" id="home-pos-sec">
+    <h2 class="big">Current trades <span class="tag" id="t-home-pos"></span></h2>
+    <div class="cap" id="homeposasof">Prices: no reading yet</div>
+    <div class="scroll" style="max-height:300px">
+      <table><thead><tr><th>Contract</th><th>Qty</th><th>Entry</th><th>Now</th>
+        <th>Unrealised</th><th>Held</th></tr></thead>
+        <tbody id="homepos"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="homepos-note"></div>
+  </section>
+
   <!-- The float, the reserve and the halt. First on the page, above the news,
        because a halted desk is the one thing that changes how everything below
        it should be read -- and because this halt, unlike every other control in
        the system, does not resolve itself. It waits for the operator, so the
        operator has to see it without going to look. -->
-  <section class="s12">
+  <section class="s6" id="home-float">
     <h2 class="big">The float <span class="tag" id="t-float">the only money that trades · reserve ratchets up · halt waits for you</span></h2>
     <div class="halt" id="ddhalt"></div>
     <dl class="kv" id="ddkv"></dl>
@@ -330,58 +485,112 @@
     <div class="muted" id="floatbasis" style="font-size:10.5px;margin-top:6px"></div>
   </section>
 
-  <!-- Open positions beside what the bot is looking at. They sat 5,500 to 6,500
-       px apart, and the first had no scroll area. One region, two columns,
-       each scrolling inside itself. Read-only, like everything on this page:
-       there is no control in this section and there must never be one. -->
-  <section class="s12" id="pair">
-    <div class="cap" id="pairasof">Prices: no reading yet</div>
-    <div class="pair">
-      <div>
-        <h2 class="big">Open positions <span class="tag" id="t-pos"></span></h2>
-        <div class="scroll pairscroll" id="positions-scroll">
-          <table class="stick"><thead><tr><th>Contract</th><th>Qty</th>
-            <th>Paid per share</th><th>Now</th><th>P&amp;L</th><th>Sells at</th>
-            <th>Stops at</th><th>Held</th><th>Venue</th></tr></thead>
-          <tbody id="positions"></tbody></table>
-        </div>
-        <div id="targetwhy" class="muted" style="font-size:10px;margin-top:5px"></div>
-      </div>
-      <div>
-        <h2 class="big">What it is looking at <span class="tag" id="t-pot"></span></h2>
-        <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="potnote"></div>
-        <div class="scroll pairscroll" id="potential-scroll">
-          <table class="stick"><thead><tr><th>Contract</th><th>State</th>
-            <th id="th-buyscore">Buy score</th><th>Break-even win rate</th>
-            <th>Would pay</th><th>Qty</th><th>Spread</th><th>Delta</th>
-            <th>Volume</th><th>Open interest</th><th>Why</th></tr></thead>
-            <tbody id="potential"></tbody></table>
-        </div>
-        <div class="muted" style="font-size:10.5px;margin-top:6px" id="potlearned"></div>
-        <div id="potlegend"></div>
-      </div>
+  <section class="s6" id="home-account">
+    <h2>Account</h2>
+    <dl class="kv" id="account"></dl>
+    <div style="margin-top:9px">
+      <div class="muted" style="font-size:9.5px;letter-spacing:.13em;text-transform:uppercase">Daily friction budget</div>
+      <div class="bar" style="margin-top:3px"><i id="frictionbar" style="width:0%"></i></div>
+      <div class="muted" id="frictiontext" style="font-size:10.5px;margin-top:2px"></div>
     </div>
   </section>
 
-  <!-- The standing sell. A WINDOW, NOT A CONSOLE: there is no control in this
-       section and there must never be one. CLAUDE.md section 7 -- "an interface
-       that can act on the bot is a second path to trading that bypasses the
-       risk engine" -- and here the act would be a SELL, which is exactly why a
-       button looks harmless. Two sells against one long contract is a naked
-       short the moment the first fills.
-       tests/test_protection_panel.py::test_the_dashboard_cannot_touch_a_protective_order
-       parses this markup for <button>, <form>, <input>, <select> and onclick. -->
-  <section class="s12">
-    <h2>Standing sell <span class="tag" id="t-protection">what closes a position if this machine does not</span></h2>
-    <div style="margin:0 0 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <span class="chip" id="c-protection">—</span>
-      <span class="muted" id="protectionhead" style="font-size:10px"></span>
+  <section class="s12" id="home-blockers">
+    <h2>What is stopping a trade right now <span class="tag" id="t-block"></span></h2>
+    <div id="blockers"></div>
+  </section>
+  </div>
+  <div class="pane" id="pane-trades" data-pane="trades" role="region" aria-label="Trades">
+  <!-- The ONE list of closed round trips. "Closed trades" listed the same rows
+       from the same call in the same order; its two visible columns (before
+       fees, fees) and the quantity now live here. -->
+  <section class="s8">
+    <h2>Every trade <span class="tag" id="t-trades">click a row for why</span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="pmsummary"></div>
+    <div class="scroll" style="max-height:340px;overflow:auto">
+      <table class="stick"><thead><tr><th>Contract</th><th>Closed</th><th>Qty</th>
+        <th>Paid per share</th><th>Sold per share</th><th>Held</th>
+        <th>Before fees</th><th>Fees</th><th>After fees</th><th>Closed by</th>
+        <th>Venue</th></tr></thead>
+        <tbody id="trades"></tbody></table>
     </div>
-    <div class="halt" id="protectionbanner"></div>
-    <table><thead><tr><th>Contract</th><th>Held</th><th>Protection</th>
-      <th>Stop</th><th>Limit</th><th>Covers</th><th>Read</th><th>What that means</th></tr></thead>
-    <tbody id="protection"></tbody></table>
-    <div id="protectionnote" class="muted" style="font-size:10px;margin-top:6px"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="tradesnote"></div>
+  </section>
+
+  <section class="s4">
+    <h2>Trading days <span class="tag" id="t-days"></span></h2>
+    <table><thead><tr><th>Day</th><th>Trades</th><th>Won</th><th>Gross</th>
+      <th>Fees</th><th>Net</th></tr></thead>
+      <tbody id="days"></tbody></table>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="daysnote"></div>
+    <div style="font-size:10.5px;margin-top:6px;line-height:1.6" id="daysorphans"></div>
+  </section>
+
+  <section class="s12">
+    <h2>Webull Trading <span class="tag" id="t-webull">the mandate · every trade at the venue</span></h2>
+    <div style="margin:0 0 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="chip" id="c-webull">—</span>
+      <span class="muted" id="webulldetail" style="font-size:10px"></span>
+    </div>
+    <div class="halt" id="webullhalt"></div>
+    <dl class="kv" id="webullmandate"></dl>
+    <div id="webullunpriced" class="muted" style="font-size:10.5px;margin-top:4px"></div>
+    <div class="wbal" id="webullbroker"></div>
+    <table><thead><tr><th>Held here</th><th>Qty</th><th>Bought</th><th>Now</th>
+      <th>Committed</th><th>P&amp;L</th></tr></thead>
+    <tbody id="webullpos"></tbody></table>
+    <div class="scroll" style="max-height:360px;margin-top:9px">
+    <table><thead><tr><th>Trade</th><th>Side</th><th>Qty</th>
+      <th>Limit</th><th>Fill</th><th>Fees</th><th>Status</th><th>Venue ref</th><th>Net</th></tr></thead>
+    <tbody id="webulltrades"></tbody></table>
+    </div>
+    <div id="webullnote" class="muted" style="font-size:10px;margin-top:6px"></div>
+  </section>
+  </div>
+  <div class="pane" id="pane-graphs" data-pane="graphs" role="region" aria-label="Graphs">
+  <section class="s12" id="gr-intro">
+    <h2 class="big">Graphs <span class="tag">drawn in this page, from the numbers the other tabs show</span></h2>
+    <div class="cap" style="margin:0">Every chart is drawn from one scale: the marks, the axis numbers and the labels
+      all come from the same place. A missing figure is a gap, never a zero. Each chart says
+      when it was read and says so loudly when it is not current. Realised results only,
+      after fees, from trades recorded at Webull; simulated trades are counted but never drawn.</div>
+  </section>
+  <section class="s6" id="gr-equity-sec">
+    <h2 class="big">Equity, trading day by trading day <span class="tag" id="t-gr-equity"></span></h2>
+    <div id="gr-equity"></div>
+  </section>
+  <section class="s6" id="gr-daily-sec">
+    <h2 class="big">Net profit and loss, by day <span class="tag" id="t-gr-daily"></span></h2>
+    <div id="gr-daily"></div>
+  </section>
+  <section class="s6" id="gr-cum-sec">
+    <h2 class="big">Cumulative net, trade by trade <span class="tag" id="t-gr-cum"></span></h2>
+    <div id="gr-cum"></div>
+  </section>
+  <section class="s6" id="gr-today-sec">
+    <h2 class="big">Today, trade by trade <span class="tag" id="t-gr-today"></span></h2>
+    <div id="gr-today"></div>
+  </section>
+  <section class="s12" id="gr-tsla-sec">
+    <h2 class="big">TSLA today, with the day's trades <span class="tag" id="t-gr-tsla"></span></h2>
+    <div id="gr-tsla"></div>
+  </section>
+  <section class="s12" id="gr-legs-sec">
+    <h2 class="big">Where the money went <span class="tag" id="t-gr-legs"></span></h2>
+    <div id="gr-legs"></div>
+    <div id="gr-legs-totals"></div>
+    <div id="gr-legs-unexplained"></div>
+  </section>
+  <section class="s12" id="gr-mc-sec">
+    <h2 class="big">Money confidence, days against the floor <span class="tag" id="t-gr-mc"></span></h2>
+    <div id="gr-mc"></div>
+  </section>
+  </div>
+  <div class="pane" id="pane-news" data-pane="news" role="region" aria-label="News">
+  <section class="s12" id="news-feed-sec">
+    <h2 class="big">News feed <span class="tag" id="t-feed"></span></h2>
+    <div class="cap" id="feed-fresh">No reading yet</div>
+    <div id="news-feed" class="feed"></div>
   </section>
 
   <section class="s12">
@@ -419,6 +628,40 @@
     <div id="n2t"></div>
     <div class="muted" style="font-size:10px;margin-top:8px" id="n2tnote"></div>
   </section>
+  </div>
+  <div class="pane" id="pane-market" data-pane="market" role="region" aria-label="Market">
+  <!-- Open positions beside what the bot is looking at. They sat 5,500 to 6,500
+       px apart, and the first had no scroll area. One region, two columns,
+       each scrolling inside itself. Read-only, like everything on this page:
+       there is no control in this section and there must never be one. -->
+  <section class="s12" id="pair">
+    <div class="cap" id="pairasof">Prices: no reading yet</div>
+    <div class="pair">
+      <div>
+        <h2 class="big">Open positions <span class="tag" id="t-pos"></span></h2>
+        <div class="scroll pairscroll" id="positions-scroll">
+          <table class="stick"><thead><tr><th>Contract</th><th>Qty</th>
+            <th>Paid per share</th><th>Now</th><th>P&amp;L</th><th>Sells at</th>
+            <th>Stops at</th><th>Held</th><th>Venue</th></tr></thead>
+          <tbody id="positions"></tbody></table>
+        </div>
+        <div id="targetwhy" class="muted" style="font-size:10px;margin-top:5px"></div>
+      </div>
+      <div>
+        <h2 class="big">What it is looking at <span class="tag" id="t-pot"></span></h2>
+        <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="potnote"></div>
+        <div class="scroll pairscroll" id="potential-scroll">
+          <table class="stick"><thead><tr><th>Contract</th><th>State</th>
+            <th id="th-buyscore">Buy score</th><th>Break-even win rate</th>
+            <th>Would pay</th><th>Qty</th><th>Spread</th><th>Delta</th>
+            <th>Volume</th><th>Open interest</th><th>Why</th></tr></thead>
+            <tbody id="potential"></tbody></table>
+        </div>
+        <div class="muted" style="font-size:10.5px;margin-top:6px" id="potlearned"></div>
+        <div id="potlegend"></div>
+      </div>
+    </div>
+  </section>
 
   <section class="s12">
     <h2>Put / call balance <span class="tag">by traded volume, refreshed every check</span></h2>
@@ -446,16 +689,6 @@
       <tbody id="week"></tbody>
     </table>
     <div id="weeklegend"></div>
-  </section>
-
-  <section>
-    <h2>Account</h2>
-    <dl class="kv" id="account"></dl>
-    <div style="margin-top:9px">
-      <div class="muted" style="font-size:9.5px;letter-spacing:.13em;text-transform:uppercase">Daily friction budget</div>
-      <div class="bar" style="margin-top:3px"><i id="frictionbar" style="width:0%"></i></div>
-      <div class="muted" id="frictiontext" style="font-size:10.5px;margin-top:2px"></div>
-    </div>
   </section>
 
   <section class="s6">
@@ -498,25 +731,6 @@
     <div id="regimeeffect" class="muted" style="font-size:10px;margin-top:6px"></div>
   </section>
 
-  <section>
-    <h2>Book freshness</h2>
-    <dl class="kv" id="freshness"></dl>
-    <table id="freshmarks"><thead><tr><th>contract</th><th>recorded</th>
-      <th>corrected</th><th>basis</th><th>per contract</th></tr></thead>
-      <tbody id="freshrows"></tbody></table>
-  </section>
-
-  <section>
-    <h2>Data accuracy</h2>
-    <dl class="kv" id="accuracy"></dl>
-    <div id="accnotes" style="margin-top:6px"></div>
-  </section>
-
-  <section>
-    <h2>What it has learned</h2>
-    <div id="learning"></div>
-  </section>
-
   <section class="s6">
     <h2>Potential buys <span class="tag" id="t-watch"></span></h2>
     <table><thead><tr><th>Contract</th><th>Dir</th><th>Cost</th><th>Needs</th>
@@ -524,116 +738,11 @@
       <tbody id="watchlist"></tbody></table>
     <div class="muted" style="font-size:10.5px;margin-top:6px" id="watchnote"></div>
   </section>
-
+  </div>
+  <div class="pane" id="pane-learning" data-pane="learning" role="region" aria-label="Learning">
   <section>
-    <h2>What is stopping a trade right now <span class="tag" id="t-block"></span></h2>
-    <div id="blockers"></div>
-  </section>
-
-  <section class="s8">
-    <h2>What it ranked this cycle <span class="tag" id="t-signals"></span></h2>
-    <!-- What each signal read. The desk reports once per in-session check and
-         stops when the market closes, so this is the LATEST line and its age. -->
-    <div id="deskline" style="margin-bottom:8px"></div>
-    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="signalsnote"></div>
-    <div class="scroll" style="max-height:260px">
-      <table><thead><tr><th>Contract</th><th>Dir</th><th>Conf</th><th>News</th>
-        <th>Flow</th><th>Prec</th><th>Chart</th><th>Data</th><th>Carried by</th>
-        <th>Action</th></tr></thead>
-        <tbody id="signals"></tbody></table>
-    </div>
-  </section>
-
-  <section>
-    <h2>What happened last time <span class="tag" id="t-prec"></span></h2>
-    <div class="scroll" style="max-height:230px">
-      <table><thead><tr><th>Event class</th><th>n</th><th>Median</th>
-        <th>Up rate</th><th>Read</th></tr></thead>
-        <tbody id="precedent"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="precnote"></div>
-  </section>
-
-  <section>
-    <h2>Staying online <span class="tag" id="t-resil"></span></h2>
-    <dl class="kv" id="resilience"></dl>
-    <div id="restarts" class="scroll" style="max-height:110px;margin-top:6px"></div>
-  </section>
-
-  <section>
-    <h2>Source health</h2>
-    <table><tbody id="health"></tbody></table>
-  </section>
-
-  <section>
-    <h2>Model layer <span class="tag" id="t-router"></span></h2>
-    <dl class="kv" id="router"></dl>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="routernote"></div>
-  </section>
-
-  <section>
-    <h2>Feature status <span class="tag" id="t-features"></span></h2>
-    <div class="scroll" style="max-height:200px">
-      <table><thead><tr><th>Feature</th><th>State</th><th>Since</th></tr></thead>
-        <tbody id="features"></tbody></table>
-    </div>
-  </section>
-
-  <section class="s4">
-    <h2>Trading days <span class="tag" id="t-days"></span></h2>
-    <table><thead><tr><th>Day</th><th>Trades</th><th>Won</th><th>Gross</th>
-      <th>Fees</th><th>Net</th></tr></thead>
-      <tbody id="days"></tbody></table>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="daysnote"></div>
-    <div style="font-size:10.5px;margin-top:6px;line-height:1.6" id="daysorphans"></div>
-  </section>
-
-  <!-- The ONE list of closed round trips. "Closed trades" listed the same rows
-       from the same call in the same order; its two visible columns (before
-       fees, fees) and the quantity now live here. -->
-  <section class="s8">
-    <h2>Every trade <span class="tag" id="t-trades">click a row for why</span></h2>
-    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="pmsummary"></div>
-    <div class="scroll" style="max-height:340px;overflow:auto">
-      <table class="stick"><thead><tr><th>Contract</th><th>Closed</th><th>Qty</th>
-        <th>Paid per share</th><th>Sold per share</th><th>Held</th>
-        <th>Before fees</th><th>Fees</th><th>After fees</th><th>Closed by</th>
-        <th>Venue</th></tr></thead>
-        <tbody id="trades"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="tradesnote"></div>
-  </section>
-
-  <section>
-    <h2>Strategy lab <span class="tag" id="t-lab"></span></h2>
-    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="labnote"></div>
-    <div class="scroll" style="max-height:300px">
-      <table><thead><tr><th>Book</th><th>Signal</th><th>Trades</th><th>Net</th>
-        <th>Open</th><th>Equity</th><th>Verdict</th><th>Why</th></tr></thead>
-        <tbody id="lab"></tbody></table>
-    </div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="labgate"></div>
-  </section>
-
-  <section class="s6">
-    <h2>Webull Trading <span class="tag" id="t-webull">the mandate · every trade at the venue</span></h2>
-    <div style="margin:0 0 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <span class="chip" id="c-webull">—</span>
-      <span class="muted" id="webulldetail" style="font-size:10px"></span>
-    </div>
-    <div class="halt" id="webullhalt"></div>
-    <dl class="kv" id="webullmandate"></dl>
-    <div id="webullunpriced" class="muted" style="font-size:10.5px;margin-top:4px"></div>
-    <div class="wbal" id="webullbroker"></div>
-    <table><thead><tr><th>Held here</th><th>Qty</th><th>Bought</th><th>Now</th>
-      <th>Committed</th><th>P&amp;L</th></tr></thead>
-    <tbody id="webullpos"></tbody></table>
-    <div class="scroll" style="max-height:360px;margin-top:9px">
-    <table><thead><tr><th>Trade</th><th>Side</th><th>Qty</th>
-      <th>Limit</th><th>Fill</th><th>Fees</th><th>Status</th><th>Venue ref</th><th>Net</th></tr></thead>
-    <tbody id="webulltrades"></tbody></table>
-    </div>
-    <div id="webullnote" class="muted" style="font-size:10px;margin-top:6px"></div>
+    <h2>What it has learned</h2>
+    <div id="learning"></div>
   </section>
 
   <section class="s6">
@@ -679,6 +788,106 @@
     <div id="shadowstatus" style="font-size:10.5px;margin-top:6px;line-height:1.6"></div>
   </section>
 
+  <section>
+    <h2>Strategy lab <span class="tag" id="t-lab"></span></h2>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="labnote"></div>
+    <div class="scroll" style="max-height:300px">
+      <table><thead><tr><th>Book</th><th>Signal</th><th>Trades</th><th>Net</th>
+        <th>Open</th><th>Equity</th><th>Verdict</th><th>Why</th></tr></thead>
+        <tbody id="lab"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="labgate"></div>
+  </section>
+
+  <section>
+    <h2>What happened last time <span class="tag" id="t-prec"></span></h2>
+    <div class="scroll" style="max-height:230px">
+      <table><thead><tr><th>Event class</th><th>n</th><th>Median</th>
+        <th>Up rate</th><th>Read</th></tr></thead>
+        <tbody id="precedent"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="precnote"></div>
+  </section>
+
+  <section class="s8">
+    <h2>What it ranked this cycle <span class="tag" id="t-signals"></span></h2>
+    <!-- What each signal read. The desk reports once per in-session check and
+         stops when the market closes, so this is the LATEST line and its age. -->
+    <div id="deskline" style="margin-bottom:8px"></div>
+    <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="signalsnote"></div>
+    <div class="scroll" style="max-height:260px">
+      <table><thead><tr><th>Contract</th><th>Dir</th><th>Conf</th><th>News</th>
+        <th>Flow</th><th>Prec</th><th>Chart</th><th>Data</th><th>Carried by</th>
+        <th>Action</th></tr></thead>
+        <tbody id="signals"></tbody></table>
+    </div>
+  </section>
+
+  <!-- Room for two panels a later group mounts here: the exit arms (UI-2) and the
+       cost alternatives (CA-1). Each is a section of its own; nothing else belongs
+       in this slot. -->
+  </div>
+  <div class="pane" id="pane-system" data-pane="system" role="region" aria-label="System">
+  <!-- The standing sell. A WINDOW, NOT A CONSOLE: there is no control in this
+       section and there must never be one. CLAUDE.md section 7 -- "an interface
+       that can act on the bot is a second path to trading that bypasses the
+       risk engine" -- and here the act would be a SELL, which is exactly why a
+       button looks harmless. Two sells against one long contract is a naked
+       short the moment the first fills.
+       tests/test_protection_panel.py::test_the_dashboard_cannot_touch_a_protective_order
+       parses this markup for <button>, <form>, <input>, <select> and onclick. -->
+  <section class="s12">
+    <h2>Standing sell <span class="tag" id="t-protection">what closes a position if this machine does not</span></h2>
+    <div style="margin:0 0 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="chip" id="c-protection">—</span>
+      <span class="muted" id="protectionhead" style="font-size:10px"></span>
+    </div>
+    <div class="halt" id="protectionbanner"></div>
+    <table><thead><tr><th>Contract</th><th>Held</th><th>Protection</th>
+      <th>Stop</th><th>Limit</th><th>Covers</th><th>Read</th><th>What that means</th></tr></thead>
+    <tbody id="protection"></tbody></table>
+    <div id="protectionnote" class="muted" style="font-size:10px;margin-top:6px"></div>
+  </section>
+
+  <section>
+    <h2>Book freshness</h2>
+    <dl class="kv" id="freshness"></dl>
+    <table id="freshmarks"><thead><tr><th>contract</th><th>recorded</th>
+      <th>corrected</th><th>basis</th><th>per contract</th></tr></thead>
+      <tbody id="freshrows"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Data accuracy</h2>
+    <dl class="kv" id="accuracy"></dl>
+    <div id="accnotes" style="margin-top:6px"></div>
+  </section>
+
+  <section>
+    <h2>Staying online <span class="tag" id="t-resil"></span></h2>
+    <dl class="kv" id="resilience"></dl>
+    <div id="restarts" class="scroll" style="max-height:110px;margin-top:6px"></div>
+  </section>
+
+  <section>
+    <h2>Source health</h2>
+    <table><tbody id="health"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Model layer <span class="tag" id="t-router"></span></h2>
+    <dl class="kv" id="router"></dl>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="routernote"></div>
+  </section>
+
+  <section>
+    <h2>Feature status <span class="tag" id="t-features"></span></h2>
+    <div class="scroll" style="max-height:200px">
+      <table><thead><tr><th>Feature</th><th>State</th><th>Since</th></tr></thead>
+        <tbody id="features"></tbody></table>
+    </div>
+  </section>
+
   <section class="s6">
     <h2>Refusals it recorded, by reason <span class="tag" id="t-refusals"></span></h2>
     <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="refusalnote"></div>
@@ -697,7 +906,9 @@
       <table><tbody id="cycles"></tbody></table>
     </div>
   </section>
+  </div>
 </main>
+</div>
 
 <footer>Read-only: this interface cannot place, cancel or modify an order. Simulated trading only. Not financial advice.</footer>
 
@@ -3927,12 +4138,976 @@ function renderForecast(fc){
   });
 }
 
+// ============================================================================
+// Tabs (UI-3). NAVIGATION, NOT CONTROL.
+//
+// A tab link only changes which pane is visible: the URL hash is the whole
+// state, so a link to #graphs works, survives a reload, and needs nothing the
+// browser may refuse (localStorage is a per-viewer convenience, wrapped in
+// try/catch, and the page works without it). Nothing here issues a request,
+// writes to the bot, or is a handler on a click; the one listener is the
+// browser's own `hashchange`, and it calls applyTab and repaints from the reads
+// already in hand.
+//
+// `currentTab` is null when this page cannot tell which tab is shown (no
+// `window.location`: the fake DOM the node tests run in). A page that cannot
+// tell draws EVERY pane, which is also the safe answer.
+// ============================================================================
+const TABS=["home","trades","graphs","news","market","learning","system"];
+const TAB_KEY="tbot.tab";
+let currentTab=null;
+let lastD=null;           // the reads of the last refresh, redrawn when a tab opens
+function tabFromHash(h){
+  const t=String(h==null?"":h).replace(/^#\/?/,"").split(/[\/?&=]/)[0].toLowerCase();
+  return TABS.indexOf(t)>=0?t:null;
+}
+function rememberedTab(){
+  try{
+    const v=window.localStorage.getItem(TAB_KEY);
+    return TABS.indexOf(v)>=0?v:null;
+  }catch(e){ return null; }          // blocked storage is an empty answer, not an error
+}
+function chooseTab(loc){
+  if(!loc) return null;
+  return tabFromHash(loc.hash)||rememberedTab()||"home";
+}
+function applyTab(){
+  const t=chooseTab(typeof window!=="undefined"?window.location:null);
+  currentTab=t;
+  if(!t) return null;
+  try{ window.localStorage.setItem(TAB_KEY,t); }catch(e){ /* a convenience only */ }
+  try{
+    if(document.body&&typeof document.body.setAttribute==="function")
+      document.body.setAttribute("data-tab",t);
+    if(typeof document.querySelectorAll==="function")
+      for(const a of document.querySelectorAll("a.tab")){
+        const on=a.getAttribute("data-tab")===t;
+        a.className="tab"+(on?" on":"");
+        if(on) a.setAttribute("aria-current","page"); else a.removeAttribute("aria-current");
+      }
+    if(!tabFromHash(window.location.hash)&&window.history&&window.history.replaceState)
+      window.history.replaceState(null,"","#"+t);
+  }catch(e){ /* the tab still shows; only its highlight failed */ }
+  setPairTop();
+  return t;
+}
+// Home, and the active tab, are drawn on every refresh; the other tabs are drawn
+// when they are opened (onHashChange), so the cost of a refresh does not grow
+// with the number of tabs.
+function want(tab){ return currentTab==null||tab==="home"||tab===currentTab; }
+function onHashChange(){
+  applyTab();
+  if(lastD) paint(lastD);
+}
+
+// ============================================================================
+// The global strip: a halt, a dead feed or a stopped page, on EVERY tab.
+// Written from the reads each refresh; the one thing it never does is decide:
+// every sentence is the sentence an endpoint already serves.
+// ============================================================================
+let stripItems=[], stripWatch=null;
+function globalAlerts(D){
+  const out=[];
+  const {st,dd,wb,mk}=D;
+  if(!st){
+    out.push({head:"NO ANSWER FROM THE BOT",cls:"dead",
+      text:"/api/status did not answer, so nothing on this page is current."});
+  }else{
+    const rsx=st.run_state||(st.live?"live":"stale");
+    if(rsx==="starting")
+      out.push({head:"STARTING UP",cls:"warn",text:"the first cycle has not finished."});
+    else if(rsx!=="live")
+      out.push({head:"BOT NOT RUNNING",cls:"dead",
+        text:st.heartbeat_age_s!=null?`last heartbeat ${ago(st.heartbeat_age_s)} ago.`:"no heartbeat."});
+  }
+  if(!dd||!dd.available){
+    out.push({head:"HALT STATE UNKNOWN",cls:"warn",link:"home",
+      text:"/api/drawdown did not answer, so this page cannot say whether new positions are blocked."});
+  }else{
+    if(dd.armed)
+      out.push({head:"DRAWDOWN HALT",cls:"dead",link:"home",
+        text:`no new position will be opened; exits still run. Float equity ${money(dd.realised_float_equity)} against a halt level of ${money(dd.halt_level)}.`});
+    const s=dd.consecutive_losses;
+    if(s&&s.armed)
+      out.push({head:"LOSING-STREAK HALT",cls:"dead",link:"home",
+        text:`no new position will be opened; exits still run. ${(s.days||[]).length} losing days in a row against a limit of ${s.required}.`});
+  }
+  if(wb&&wb.halted)
+    out.push({head:"VENUE HALT",cls:"dead",link:"trades",
+      text:"the venue is unreachable: entries AND exits are stopped, and a position held there cannot be closed."});
+  else if(!wb)
+    out.push({head:"VENUE STATE UNKNOWN",cls:"warn",link:"trades",
+      text:"/api/webull did not answer, so this page cannot say whether orders can reach the venue."});
+  // A feed is only "dead" inside the session; after the close an old book is the
+  // ordinary state and the header's chain chip already says how old it is.
+  if(st&&st.market_open===true){
+    if(!mk||!mk.available)
+      out.push({head:"DEAD FEED",cls:"dead",link:"market",
+        text:"no option chain this cycle while the market is open."});
+    else{
+      const cc=chainChip(mk);
+      if(cc.cls==="dead")
+        out.push({head:"DEAD FEED",cls:"dead",link:"market",
+          text:`the option chain is not current (${cc.text}) while the market is open.`});
+    }
+  }
+  return out;
+}
+function paintStrip(){
+  const el=$("gstrip"); if(!el) return;
+  const items=(stripWatch?[stripWatch]:[]).concat(stripItems);
+  if(!items.length){ el.hidden=true; el.innerHTML=""; return; }
+  el.hidden=false;
+  el.innerHTML=items.map(i=>`<div class="gs${i.cls==="warn"?" warn":""}"><b>${esc(i.head)}</b> ${esc(i.text)}`
+    +(i.link?` <a data-tab="${esc(i.link)}" href="#${esc(i.link)}">see ${esc(i.link)}</a>`:"")+`</div>`).join("");
+}
+function renderGlobalStrip(D){
+  stripItems=globalAlerts(D); stripWatch=null; paintStrip();
+}
+
+// ============================================================================
+// Charts (UI-3). Inline SVG, no script, library or font from outside.
+//
+// The rules every chart below obeys, each guarded by a test named after the
+// mistake it prevents:
+//  * ONE scale places the marks, the axis numbers and the labels. A tick label
+//    is a value the chart reaches, drawn at `scale.px(value)`; a mark is a value
+//    drawn at `scale.px(value)`. There is no second place a coordinate is made.
+//  * A missing figure is a GAP, never a zero: `chN(null)` is null, a null point
+//    breaks the line and draws no bar, and a gap is marked on the axis.
+//  * Every chart carries its own as-of and a stale marker (chFrame).
+//  * Colour comes from the theme tokens (CSS classes over var(--token)); no
+//    chart draws a literal colour.
+//  * An empty chart says why; it is never blank.
+//  * Marks and labels stay inside the drawing.
+//
+// The page decides nothing here: every number is a number an endpoint served,
+// or a running sum of served cents (shown as such, with what it is made of).
+// ============================================================================
+const CH_FULL={w:640,h:264,l:70,r:18,t:18,b:40,mini:false};
+const CH_MINI={w:360,h:158,l:64,r:16,t:14,b:28,mini:true};
+const CH_WIDE={w:960,h:300,l:76,r:20,t:20,b:40,mini:false};
+// On a phone the same drawing is made narrower (not shrunk): text drawn for a
+// 640-unit-wide chart is 5px high on a 390px screen. Chosen when the chart is
+// drawn; the next refresh follows a rotated screen.
+const CH_NARROW={w:340,h:240,l:62,r:18,t:18,b:38,mini:false};
+const chNarrow=()=>typeof window!=="undefined"&&window.innerWidth>0&&window.innerWidth<=900;
+const chFull=()=>chNarrow()?CH_NARROW:CH_FULL;
+const chWide=()=>chNarrow()?CH_NARROW:CH_WIDE;
+// null, undefined, "", booleans and non-finite values are NOT numbers. Never
+// `Number(x)||0`: that is how an unknown becomes a zero.
+const chN=v=>{
+  if(v==null||typeof v==="boolean"||v==="") return null;
+  const x=Number(v); return Number.isFinite(x)?x:null;
+};
+const chR=(v,d=2)=>Number(Number(v).toFixed(d));
+const chCents=v=>Math.round(v*100)/100;
+function chNiceStep(raw){
+  const e=Math.pow(10,Math.floor(Math.log10(raw))), f=raw/e;
+  return (f<=1?1:f<=2?2:f<=5?5:10)*e;
+}
+// A domain whose ends ARE ticks: every label names a value the chart reaches.
+function chDomain(lo,hi,o){
+  o=o||{};
+  if(o.zero){ lo=Math.min(lo,0); hi=Math.max(hi,0); }
+  if(!(hi>lo)){ const pad=hi===0?1:Math.abs(hi)*0.05; lo-=pad; hi+=pad; }
+  if(o.pad&&hi>lo){ const p=(hi-lo)*0.06; lo-=p; hi+=p; }
+  const step=chNiceStep((hi-lo)/(o.ticks||4));
+  const tlo=Math.floor(lo/step+1e-9)*step, thi=Math.ceil(hi/step-1e-9)*step;
+  const nt=Math.round((thi-tlo)/step), ticks=[];
+  for(let i=0;i<=nt;i++) ticks.push(chR(tlo+i*step,8));
+  return {lo:ticks[0],hi:ticks[ticks.length-1],step,ticks};
+}
+// The vertical scale. The ONLY place a y coordinate is made.
+function chScaleY(dom,top,bottom){
+  return {dom,px:v=>bottom-(v-dom.lo)/(dom.hi-dom.lo)*(bottom-top)};
+}
+const chTickMoney=v=>money(v);
+function chXs(g,n){
+  const L=g.l, R=g.w-g.r;
+  return i=>n<=1?(L+R)/2:L+i*(R-L)/(n-1);
+}
+function chBand(g,n){
+  const L=g.l, R=g.w-g.r, bw=(R-L)/Math.max(n,1);
+  return {x:i=>L+(i+0.5)*bw, w:bw};
+}
+function chYAxis(g,sy,fmt){
+  let out="";
+  for(const t of sy.dom.ticks){
+    const y=chR(sy.px(t));
+    out+=`<line class="${t===0?"ch-zero":"ch-grid"}" x1="${g.l}" x2="${g.w-g.r}" y1="${y}" y2="${y}" data-v="${t}"/>`
+      +`<text class="ch-ytick" x="${g.l-6}" y="${chR(y+3)}" text-anchor="end" data-v="${t}">${esc(fmt(t))}</text>`;
+  }
+  return out;
+}
+// Which category labels fit: every k-th, plus the last when it clears the one
+// before it. Labels are only ever drawn for points the chart has.
+// Which category labels fit: walking left to right, a label is drawn only if it
+// clears the last one drawn by its own width (so "start" and "09-17" never print
+// on top of each other). Labels are only ever drawn for points the chart has.
+function chXLabels(g,xfn,labels){
+  const cw=g.mini?5.2:6.2;            // the monospace face's advance, per character
+  let out="", lastRight=-Infinity;
+  labels.forEach((t,i)=>{
+    if(t==null||t==="") return;
+    const w=String(t).length*cw, x=xfn(i);
+    // A label that would run off the right edge ends AT the edge instead.
+    const edge=x+w/2>g.w-1, ax=edge?g.w-2:x, left=ax-(edge?w:w/2);
+    if(left<lastRight+6) return;
+    lastRight=ax+(edge?0:w/2);
+    out+=`<text class="ch-xtick" x="${chR(ax)}" y="${g.h-g.b+14}" text-anchor="${edge?"end":"middle"}" data-i="${i}">${esc(t)}</text>`;
+  });
+  return out;
+}
+function chSvg(g,inner,aria){
+  return `<svg class="chsvg${g.mini?" mini":""}" viewBox="0 0 ${g.w} ${g.h}" width="${g.w}" style="max-width:${g.w}px" role="img" aria-label="${esc(aria)}">${inner}</svg>`;
+}
+// "start:1000;10-01:864.19;10-02:gap": the series exactly as drawn, so a twin
+// chart can be compared with this one point for point.
+function chPtsAttr(pts){
+  return pts.map(p=>`${p.x}:${chN(p.v)==null?"gap":chR(chN(p.v),2)}`).join(";");
+}
+function chLastLabel(g,sy,x,v,fmt,prevV){
+  // On the side the line did not arrive from, so the label does not sit on it.
+  const below=prevV!=null&&prevV>v;
+  let y=chR(below?sy.px(v)+15:sy.px(v)-7);
+  if(y<g.t+8) y=chR(sy.px(v)+15);
+  if(y>g.h-g.b-2) y=chR(sy.px(v)-7);
+  const ax=chR(Math.min(x,g.w-g.r));
+  return `<text class="ch-vlabel ch-strong" x="${ax}" y="${y}" text-anchor="end" data-v="${chR(v,4)}">${esc(fmt(v))}</text>`;
+}
+
+// A line (or a step line) through points {x, v, tick}. v null is a GAP.
+function chLine(o){
+  const g=o.g, pts=o.pts, n=pts.length;
+  const vals=pts.map(p=>chN(p.v)).filter(v=>v!=null);
+  const dom=chDomain(Math.min(...vals),Math.max(...vals),{zero:!!o.zero,pad:true});
+  const sy=chScaleY(dom,g.t,g.h-g.b), xs=chXs(g,n);
+  let d="", prev=null, marks="", gaps=0, gaplines="", lastI=-1;
+  pts.forEach((p,i)=>{
+    const v=chN(p.v);
+    if(v==null){
+      gaps++; prev=null;
+      const x=chR(xs(i));
+      gaplines+=`<line class="ch-gapline" x1="${x}" x2="${x}" y1="${g.t}" y2="${g.h-g.b}"><title>${esc(p.x)}: no figure</title></line>`;
+      return;
+    }
+    const x=chR(xs(i)), y=chR(sy.px(v));
+    if(prev==null) d+=`M${x} ${y}`;
+    else if(o.step) d+=`L${x} ${prev.y}L${x} ${y}`;
+    else d+=`L${x} ${y}`;
+    prev={x,y}; lastI=i;
+    if(n<=60)
+      marks+=`<circle class="ch-pt" cx="${x}" cy="${y}" r="${g.mini?2:2.6}" data-v="${chR(v,4)}" data-x="${esc(p.x)}">`
+        +`<title>${esc(p.x)}: ${esc(o.fmt(v))}</title></circle>`;
+  });
+  const labels=pts.map(p=>p.tick!==undefined?p.tick:p.x);
+  let prevV=null;
+  for(let j=lastI-1;j>=0;j--){ if(chN(pts[j].v)!=null){ prevV=chN(pts[j].v); break; } }
+  const svg=chSvg(g,
+    chYAxis(g,sy,o.fmt)+gaplines
+    +`<path class="ch-line" d="${d}" data-series="${esc(o.key)}" data-pts="${esc(chPtsAttr(pts))}"/>`
+    +marks+chXLabels(g,xs,labels)
+    +(lastI>=0?chLastLabel(g,sy,xs(lastI),chN(pts[lastI].v),o.fmt,prevV):""),
+    o.aria);
+  return {svg,gaps,domain:dom};
+}
+
+// Bars from zero: pts {x, v}. v null draws NO bar and marks the gap.
+function chBars(o){
+  const g=o.g, pts=o.pts, n=pts.length;
+  const vals=pts.map(p=>chN(p.v)).filter(v=>v!=null);
+  const dom=chDomain(Math.min(...vals),Math.max(...vals),{zero:true,pad:true});
+  const sy=chScaleY(dom,g.t,g.h-g.b), band=chBand(g,n);
+  const bw=Math.min(band.w*0.68,44), y0=chR(sy.px(0));
+  let bars="", gaps=0, vl="";
+  pts.forEach((p,i)=>{
+    const v=chN(p.v), cx=band.x(i);
+    if(v==null){
+      gaps++;
+      bars+=`<line class="ch-gapline" x1="${chR(cx)}" x2="${chR(cx)}" y1="${g.t}" y2="${g.h-g.b}"><title>${esc(p.x)}: no figure</title></line>`;
+      return;
+    }
+    const y=chR(sy.px(v)), top=Math.min(y,y0), h=Math.max(chR(Math.abs(y-y0)),v===0?1:0);
+    bars+=`<rect class="ch-bar ${v>=0?"ch-pos":"ch-neg"}" x="${chR(cx-bw/2)}" y="${v===0?chR(y0-0.5):top}" `
+      +`width="${chR(bw)}" height="${h}" data-v="${chR(v,4)}" data-x="${esc(p.x)}">`
+      +`<title>${esc(p.x)}: ${esc(o.fmt(v))}</title></rect>`;
+    if(n<=14){
+      let ly=v>=0?chR(y-4):chR(y+11);
+      ly=Math.max(g.t+8,Math.min(g.h-g.b-3,ly));
+      vl+=`<text class="ch-vlabel" x="${chR(cx)}" y="${ly}" text-anchor="middle" data-v="${chR(v,4)}">${esc(o.fmt(v))}</text>`;
+    }
+  });
+  const labels=pts.map(p=>p.tick!==undefined?p.tick:p.x);
+  const svg=chSvg(g,
+    chYAxis(g,sy,o.fmt)
+    +`<g class="ch-bars" data-series="${esc(o.key)}" data-pts="${esc(chPtsAttr(pts))}">${bars}</g>`
+    +vl+chXLabels(g,i=>band.x(i),labels),o.aria);
+  return {svg,gaps,domain:dom};
+}
+
+// Stacked legs per trade: positives stack up from zero, negatives down from it.
+// items: [{x, tick, legs:[{key,usd}], net}]. A null leg is a gap in the stack.
+function chStack(o){
+  const g=o.g, items=o.items, n=items.length;
+  let lo=0, hi=0;
+  for(const it of items){
+    let up=0, dn=0;
+    for(const l of it.legs){ const v=chN(l.usd); if(v==null) continue; if(v>0) up+=v; else dn+=v; }
+    hi=Math.max(hi,up); lo=Math.min(lo,dn);
+    const nt=chN(it.net); if(nt!=null){ hi=Math.max(hi,nt); lo=Math.min(lo,nt); }
+  }
+  const dom=chDomain(lo,hi,{zero:true,pad:true});
+  const sy=chScaleY(dom,g.t,g.h-g.b), band=chBand(g,n);
+  const bw=Math.min(band.w*0.66,34);
+  let rects="", marks="";
+  items.forEach((it,i)=>{
+    const cx=band.x(i); let up=0, dn=0;
+    for(const l of it.legs){
+      const v=chN(l.usd); if(v==null||v===0) continue;
+      const a=v>0?up:dn, b=a+v;
+      if(v>0) up=b; else dn=b;
+      const ya=chR(sy.px(a)), yb=chR(sy.px(b));
+      rects+=`<rect class="ch-seg ch-leg-${esc(l.cls)}" x="${chR(cx-bw/2)}" y="${Math.min(ya,yb)}" width="${chR(bw)}" `
+        +`height="${chR(Math.abs(ya-yb))}" data-leg="${esc(l.key)}" data-v="${chR(v,4)}" `
+        +`data-from="${chR(a,4)}" data-to="${chR(b,4)}" data-i="${i}">`
+        +`<title>${esc(l.label)}: ${esc(o.fmt(v))}</title></rect>`;
+    }
+    const nt=chN(it.net);
+    if(nt!=null){
+      const y=chR(sy.px(nt));
+      marks+=`<line class="ch-netmark" x1="${chR(cx-bw/2-3)}" x2="${chR(cx+bw/2+3)}" y1="${y}" y2="${y}" data-v="${chR(nt,4)}" data-i="${i}">`
+        +`<title>${esc(it.x)}: net ${esc(o.fmt(nt))}</title></line>`;
+    }
+  });
+  const svg=chSvg(g,chYAxis(g,sy,o.fmt)+rects+marks
+    +chXLabels(g,i=>band.x(i),items.map(it=>it.tick)),o.aria);
+  return {svg,domain:dom};
+}
+
+// A price over a session. bars: [{ms, c}] (c null = gap); marks: [{ms, role, net, tip}].
+// The x scale is the session itself (open to close, from the exchange calendar,
+// so a half day is a half day); a bar is joined to the next only when the next
+// is the very next bar: a missing bar is a gap, not a straight line across it.
+function chPrice(o){
+  const g=o.g, open=o.openMs, close=o.closeMs, step=o.stepMs||300000;
+  const xpx=ms=>g.l+(ms-open)/(close-open)*(g.w-g.l-g.r);
+  const inside=o.bars.filter(b=>b.ms>=open&&b.ms<=close);
+  const vals=inside.map(b=>chN(b.c)).filter(v=>v!=null);
+  const dom=chDomain(Math.min(...vals),Math.max(...vals),{pad:true});
+  const sy=chScaleY(dom,g.t,g.h-g.b);
+  let d="", prev=null, gaps=0, gapl="";
+  const plotted=[];
+  inside.forEach(b=>{
+    const v=chN(b.c);
+    if(v==null){
+      gaps++; prev=null;
+      const x=chR(xpx(b.ms));
+      gapl+=`<line class="ch-gapline" x1="${x}" x2="${x}" y1="${g.t}" y2="${g.h-g.b}"><title>no figure for this bar</title></line>`;
+      return;
+    }
+    const x=chR(xpx(b.ms)), y=chR(sy.px(v));
+    const joined=prev&&(b.ms-prev.ms)<=step*1.5;
+    if(!joined&&prev) gaps++;
+    d+=joined?`L${x} ${y}`:`M${x} ${y}`;
+    prev={ms:b.ms,x,y,v}; plotted.push({ms:b.ms,v,joined});
+  });
+  // Hour ticks from the session's own clock; the label is the tick's own value.
+  let xt="";
+  const ticks=[open];
+  for(let t=open+1800000;t<=close;t+=3600000) ticks.push(t);
+  let lastRight=-Infinity;
+  const cw=g.mini?5.2:6.2;
+  for(const t of ticks){
+    const x=chR(xpx(t));
+    xt+=`<line class="ch-grid" x1="${x}" x2="${x}" y1="${g.t}" y2="${g.h-g.b}" data-t="${t}"/>`;
+    // The open is the left edge. A label is drawn only if it clears the last
+    // one: in a small chart the open's label would sit on the first hour's,
+    // half an hour away.
+    const w=5*cw;
+    if(x-w/2>=lastRight+4){
+      lastRight=x+w/2;
+      xt+=`<text class="ch-xtick" x="${x}" y="${g.h-g.b+14}" text-anchor="middle" data-t="${t}">${esc(chHM(t))}</text>`;
+    }
+  }
+  // Marks: a price is only claimed where the series has one at BOTH ends of the
+  // bar the instant falls in (so the point sits on the drawn line).
+  let mk="", placed=0, outside=0;
+  for(const m of (o.marks||[])){
+    let v=null;
+    if(m.ms>=open&&m.ms<=close){
+      for(let i=0;i<plotted.length;i++){
+        const a=plotted[i];
+        if(a.ms===m.ms){ v=a.v; break; }
+        const b=plotted[i+1];
+        if(b&&b.joined&&a.ms<m.ms&&m.ms<b.ms){ v=a.v+(b.v-a.v)*(m.ms-a.ms)/(b.ms-a.ms); break; }
+      }
+    }
+    if(v==null){ outside++; continue; }
+    placed++;
+    const x=chR(xpx(m.ms)), y=chR(sy.px(v)), s=5;
+    const tri=m.role==="entry"
+      ? `M${x} ${chR(y-s-1)}L${chR(x-s)} ${chR(y+s-1)}L${chR(x+s)} ${chR(y+s-1)}Z`
+      : `M${x} ${chR(y+s+1)}L${chR(x-s)} ${chR(y-s+1)}L${chR(x+s)} ${chR(y-s+1)}Z`;
+    const cls=m.role==="entry"?"ch-entry":"ch-exit "+(m.net>0?"pos":m.net<0?"neg":"flat");
+    mk+=`<path class="${cls}" d="${tri}" data-role="${esc(m.role)}" data-t="${m.ms}" data-v="${chR(v,4)}" data-x="${x}" data-y="${y}">`
+      +`<title>${esc(m.tip)}</title></path>`;
+  }
+  const lastB=plotted[plotted.length-1];
+  const prevB=plotted.length>1?plotted[plotted.length-2]:null;
+  const svg=chSvg(g,chYAxis(g,sy,o.fmt)+xt+gapl
+    +`<path class="ch-line price" d="${d}" data-series="${esc(o.key)}" data-pts="${esc(plotted.map(p=>p.ms+":"+chR(p.v,2)).join(";"))}"/>`
+    +mk+(lastB?chLastLabel(g,sy,xpx(lastB.ms),lastB.v,o.fmt,prevB?prevB.v:null):""),o.aria);
+  return {svg,gaps,placed,outside,domain:dom};
+}
+function chHM(ms){
+  const g=ET_PARTS(ms,{hour:"2-digit",minute:"2-digit"});
+  return g?`${g("hour")}:${g("minute")}`:"—";
+}
+
+// Horizontal progress rows: {name, v (null = no figure), ...}. One scale for the
+// bars, the ticks and the floor/bar line.
+function chProgress(o){
+  const g=o.g, rows=o.rows, n=rows.length;
+  const dom=o.dom;                              // supplied: {lo,hi,ticks}
+  const rowH=(g.h-g.t-g.b)/Math.max(n,1);
+  const xp=v=>g.l+(v-dom.lo)/(dom.hi-dom.lo)*(g.w-g.l-g.r);
+  let out="";
+  for(const t of dom.ticks){
+    const x=chR(xp(t));
+    out+=`<line class="ch-grid" x1="${x}" x2="${x}" y1="${g.t}" y2="${g.h-g.b}" data-v="${t}"/>`
+      +`<text class="ch-xtick" x="${x}" y="${g.h-g.b+14}" text-anchor="middle" data-v="${t}">${esc(o.fmtTick(t))}</text>`;
+  }
+  rows.forEach((r,i)=>{
+    const y=chR(g.t+i*rowH+rowH*0.22), h=chR(rowH*0.56), mid=chR(g.t+i*rowH+rowH/2+3);
+    out+=`<text class="ch-ytick" x="${g.l-6}" y="${mid}" text-anchor="end">${esc(r.name)}</text>`
+      +`<rect class="ch-track" x="${g.l}" y="${y}" width="${chR(g.w-g.l-g.r)}" height="${h}"/>`;
+    const v=chN(r.v);
+    if(v==null){
+      out+=`<text class="ch-vlabel" x="${g.l+6}" y="${mid}" text-anchor="start">${esc(r.none||"no figure")}</text>`;
+    }else{
+      const w=chR(Math.max(0,xp(Math.min(v,dom.hi))-g.l));
+      out+=`<rect class="ch-bar ch-barfill" x="${g.l}" y="${y}" width="${w}" height="${h}" data-v="${chR(v,4)}" data-x="${esc(r.name)}"><title>${esc(r.name)}: ${esc(o.fmtVal(v))}</title></rect>`;
+    }
+  });
+  const fx=chR(xp(o.ref.v));
+  out+=`<line class="ch-floor" x1="${fx}" x2="${fx}" y1="${g.t-4}" y2="${g.h-g.b}" data-v="${o.ref.v}"><title>${esc(o.ref.label)}</title></line>`
+    +`<text class="ch-vlabel" x="${fx}" y="${g.t-6}" text-anchor="${fx>g.w-g.r-70?"end":"middle"}" data-v="${o.ref.v}">${esc(o.ref.label)}</text>`;
+  return {svg:chSvg(g,out,o.aria)};
+}
+
+// ---- the frame: title, as-of, stale marker. EVERY chart goes through here. ----
+// `readAt` is when this page last read the data (ms). `stale` is decided by the
+// caller from what it knows (a read that failed, a bar series past its bound, a
+// reading older than three checks) and is said in words, in the frame.
+function chStale(readAt,nowMs){
+  if(readAt==null) return true;
+  return (nowMs-readAt)/1000>REFRESH_STALE_S;
+}
+function chFrame(o){
+  const stale=!!o.stale;
+  const link=o.link?` <a class="chlink" data-tab="graphs" href="#graphs">full chart on Graphs</a>`:"";
+  return `<figure class="chart" id="${esc(o.id)}" data-chart="${esc(o.key)}" data-read-at="${o.readAt==null?"":Math.round(o.readAt)}">`
+    +`<figcaption><span class="chtitle">${esc(o.title)}</span>${link}</figcaption>`
+    +(o.svg||`<div class="chempty">${esc(o.why||"nothing to draw")}</div>`)
+    +`<div class="chasof">${esc(o.asof||"as of: unknown")}`
+    +(stale?` <span class="chstale">not current${o.staleWhy?" — "+esc(o.staleWhy):""}</span>`:"")
+    +`</div>`
+    +(o.legend?`<div class="chlegend">${o.legend}</div>`:"")
+    +(o.foot?`<div class="chnote">${o.foot}</div>`:"")
+    +`</figure>`;
+}
+// A page that stopped refreshing must not leave a chart looking fresh: the
+// one-second watchdog re-asks every chart on the page.
+function restaleCharts(nowMs){
+  if(typeof document==="undefined"||typeof document.querySelectorAll!=="function") return;
+  for(const fig of document.querySelectorAll("figure.chart[data-read-at]")){
+    const ra=chN(fig.getAttribute("data-read-at"));
+    const slot=fig.querySelector(".chasof");
+    if(!slot||fig.querySelector(".chstale")) continue;
+    if(ra!=null&&chStale(ra,nowMs))
+      slot.insertAdjacentHTML("beforeend",' <span class="chstale">not current — the page has stopped refreshing</span>');
+  }
+}
+
+// ============================================================================
+// The series the charts draw, and the Home figures. PURE functions of what the
+// endpoints served: a Home mini-chart and its Graphs-tab twin are drawn from
+// ONE call of the same builder, so they cannot disagree point for point.
+//
+// Only trades RECORDED at the real venue (Webull) are drawn or counted here.
+// A simulated trip is its own counterparty; it is excluded and COUNTED, and the
+// page says how many (CLAUDE.md section 5: tiers are never blended).
+// ============================================================================
+const isRecorded=t=>!!t&&!t.artifact&&t.venue==="webull";
+const dayLabel=iso=>String(iso||"").slice(5);
+function hhmm(iso){
+  const g=ET_PARTS(iso,{hour:"2-digit",minute:"2-digit"});
+  return g?`${g("hour")}:${g("minute")}`:"—";
+}
+const sgn=v=>chN(v)==null?"—":signed(v);
+const byClose=(a,b)=>Date.parse(a.closed_at)-Date.parse(b.closed_at);
+
+// (a) Equity: the float plus the cumulative realised net after fees, by trading day.
+function serEquity(pl,dd,acct){
+  if(!pl) return {ok:false,why:"/api/pnl did not answer — nothing here is current"};
+  if(!pl.available) return {ok:false,why:pl.note||"the trade ledger is unavailable"};
+  const f=(dd&&dd.available&&chN(dd.float)!=null)?chN(dd.float)
+    :(acct&&acct.available!==false&&chN(acct.float)!=null?chN(acct.float):null);
+  if(f==null) return {ok:false,why:"the float is not served, so the equity the days start from is unknown"};
+  const days=(pl.by_day||[]).slice().sort((a,b)=>a.day<b.day?-1:a.day>b.day?1:0);
+  const pts=[{x:"start",v:f}];
+  let run=f, broke=false, simOnly=0, unusable=0, counted=0;
+  for(const d of days){
+    if(d.tier==="simulated"){ simOnly++; continue; }
+    const net=chN(d.net);
+    if(d.tier==="recorded"&&net!=null&&!broke){
+      run=chCents(run+net); counted++;
+      pts.push({x:dayLabel(d.day),v:run});
+    }else{
+      // A mixed or unrecorded day, or a missing net: the running sum cannot be
+      // carried through it, so the line stops there rather than guess.
+      broke=true; unusable++;
+      pts.push({x:dayLabel(d.day),v:null});
+    }
+  }
+  if(pts.length<2) return {ok:false,why:"no closed trades yet — the equity is still the float, "+money(f)};
+  const last=pts[pts.length-1];
+  let recon="";
+  if(!broke&&acct&&chN(acct.equity)!=null){
+    const diff=chCents(last.v-chN(acct.equity));
+    recon=Math.abs(diff)<0.005
+      ? `The last point equals the account's equity, ${money(acct.equity)}.`
+      : Math.abs(diff)<=0.05
+        ? `The last point is ${money(last.v)}; the account reports ${money(acct.equity)} — ${money(Math.abs(diff))} apart, which is the cents rounding of the daily figures being summed, shown rather than hidden.`
+        : `The last point is ${money(last.v)}; the account reports ${money(acct.equity)} — a difference of ${money(Math.abs(diff))}, shown rather than hidden.`;
+  }
+  const made=`Made of: the ${money(f)} float plus the running total of each day's realised net after fees, `
+    +`${counted} trading day${counted===1?"":"s"} recorded at Webull. Open positions are not in it.`
+    +(simOnly?` ${simOnly} simulated-only day${simOnly===1?"":"s"} left out.`:"")
+    +(unusable?` ${unusable} day${unusable===1?"":"s"} mixing tiers cannot be added, so the line stops there.`:"")
+    +(recon?" "+recon:"");
+  return {ok:true,pts,made,asof:pl.asof||null,dataAsOf:pl.asof?`ledger date ${pl.asof}`:"ledger date not served"};
+}
+// (b) Daily net.
+function serDaily(pl){
+  if(!pl) return {ok:false,why:"/api/pnl did not answer — nothing here is current"};
+  if(!pl.available) return {ok:false,why:pl.note||"the trade ledger is unavailable"};
+  const days=(pl.by_day||[]).slice().sort((a,b)=>a.day<b.day?-1:a.day>b.day?1:0);
+  const pts=[]; let sim=0, unusable=0;
+  for(const d of days){
+    if(d.tier==="simulated"){ sim++; continue; }
+    const net=chN(d.net);
+    if(d.tier==="recorded"&&net!=null) pts.push({x:dayLabel(d.day),v:net});
+    else { unusable++; pts.push({x:dayLabel(d.day),v:null}); }
+  }
+  if(!pts.length) return {ok:false,why:"no closed trades yet"};
+  return {ok:true,pts,
+    made:`Realised net after fees per Eastern trading day, recorded at Webull.`
+      +(sim?` ${sim} simulated-only day${sim===1?"":"s"} left out.`:"")
+      +(unusable?` ${unusable} day${unusable===1?"":"s"} that mix tiers have no single figure and are left as a gap.`:""),
+    asof:pl.asof||null,dataAsOf:pl.asof?`ledger date ${pl.asof}`:"ledger date not served"};
+}
+// (c) Cumulative net by trade; `today` limits it to the market date's trades.
+function serTrades(tr,pl,today){
+  if(!tr) return {ok:false,why:"/api/trades did not answer — nothing here is current"};
+  if(tr.available===false) return {ok:false,why:tr.note||"the trade ledger is unavailable"};
+  const all=tr.trades||[];
+  const day=pl&&pl.asof;
+  if(today&&!day) return {ok:false,why:"/api/pnl served no date, so which trades are today's is unknown"};
+  const pool=today?all.filter(t=>t.closed_on===day):all;
+  const rec=pool.filter(isRecorded).slice().sort(byClose);
+  const sim=pool.length-rec.length;
+  if(!rec.length)
+    return {ok:false,why:today?"no trades yet today":"no recorded trades yet",simulated:sim};
+  const pts=[{x:today?"open":"start",v:0,tick:today?"open":"start"}];
+  let run=0, broke=false, prevDay=null;
+  for(const t of rec){
+    const net=chN(t.net);
+    const label=today?hhmm(t.closed_at):`${dayLabel(t.closed_on)} ${hhmm(t.closed_at)}`;
+    const tick=today?label:(t.closed_on!==prevDay?dayLabel(t.closed_on):"");
+    prevDay=t.closed_on;
+    if(net!=null&&!broke){ run=chCents(run+net); pts.push({x:label,v:run,tick}); }
+    else { broke=true; pts.push({x:label,v:null,tick}); }
+  }
+  const total=chN(tr.count);
+  const cut=!today&&total!=null&&total>all.length;
+  return {ok:true,pts,simulated:sim,
+    made:(today?`Each step is one trade closed on ${day}, after fees, from $0.00 at the open.`
+        :`Each step is one trade, after fees, running total from the first trade shown.`)
+      +(cut?` Only the newest ${all.length} of ${total} closed trips are served, so the total starts at the first of those, not at the first trade ever.`:"")
+      +(sim?` ${sim} simulated trade${sim===1?"":"s"} excluded.`:""),
+    asof:day||null,dataAsOf:day?`ledger date ${day}`:"ledger date not served"};
+}
+// (d) TSLA today with the day's trades.
+function serPrice(ib,tr,pl){
+  if(!ib){
+    const why=readFail["/api/intraday"];
+    return {ok:false,why:why&&why.indexOf("404")>=0
+      ?"not served: this bot process predates the intraday endpoint (a restart will serve it)"
+      :"not served: /api/intraday did not answer — no line is drawn rather than one that was not measured"};
+  }
+  if(ib.available===false) return {ok:false,why:"not served: "+(ib.note||"no five-minute series this cycle"),ib};
+  const bars=(ib.bars||[]).map(b=>({ms:Date.parse(b.t),c:chN(b.c)})).filter(b=>Number.isFinite(b.ms));
+  const openMs=Date.parse(ib.session_open), closeMs=Date.parse(ib.session_close);
+  if(!Number.isFinite(openMs)||!Number.isFinite(closeMs)||!(closeMs>openMs))
+    return {ok:false,why:"not served: no session hours for "+(ib.session_date||"today")+" (the market is not open that day)",ib};
+  if(!bars.length)
+    return {ok:false,why:`no five-minute bars yet for ${ib.session_date}`
+      +(ib.last_bar_at?` — the newest the bot holds is from ${etStamp(ib.last_bar_at)}`:""),ib};
+  const day=pl&&pl.asof;
+  const rows=((tr&&tr.trades)||[]).filter(isRecorded).filter(t=>day?(t.closed_on===day||t.opened_on===day):false);
+  const marks=[];
+  for(const t of rows){
+    const lbl=occLabel(t.occ_symbol);
+    if(t.opened_on===day)
+      marks.push({ms:Date.parse(t.opened_at),role:"entry",net:null,tip:`bought ${lbl} at ${hhmm(t.opened_at)} ET for ${money(t.entry_price)}`});
+    if(t.closed_on===day)
+      marks.push({ms:Date.parse(t.closed_at),role:"exit",net:chN(t.net),tip:`sold ${lbl} at ${hhmm(t.closed_at)} ET for ${money(t.exit_price)}, net ${sgn(t.net)}`});
+  }
+  return {ok:true,bars,openMs,closeMs,marks:marks.filter(m=>Number.isFinite(m.ms)),ib,
+    stepMs:(String(ib.interval||"5m")==="5m"?300000:300000),
+    asof:ib.last_bar_at||null};
+}
+// (e) Where the money went: post-mortem legs, COMPLETE trades only.
+const LEG_CLS={move:1,volatility:1,decay:1,spread:1,venue_fill:1,fees:1,unexplained:1};
+const LEG_MAX=24;
+function serLegs(tr){
+  if(!tr) return {ok:false,why:"/api/trades did not answer — nothing here is current"};
+  if(tr.available===false) return {ok:false,why:tr.note||"the trade ledger is unavailable"};
+  const rec=(tr.trades||[]).filter(isRecorded).slice().sort(byClose);
+  const sim=(tr.trades||[]).length-rec.length;
+  const done=[], not=[];
+  for(const t of rec){
+    const pm=t.postmortem;
+    if(pm&&pm.status==="complete"&&Array.isArray(pm.legs)) done.push(t);
+    else{
+      const why=pm===null?"the post-mortem could not be read"
+        :pm===undefined?"no post-mortem is served for this trade"
+        :(pm.state||pm.status||"no reason served")+(Array.isArray(pm.why)&&pm.why.length?" — "+pm.why[0]:"");
+      not.push({t,why});
+    }
+  }
+  const shown=done.slice(-LEG_MAX), hidden=done.length-shown.length;
+  const items=shown.map(t=>({
+    x:`${dayLabel(t.closed_on)} ${hhmm(t.closed_at)}`,
+    tick:`${dayLabel(t.closed_on)} ${hhmm(t.closed_at)}`,
+    net:chN(t.postmortem.net!=null?t.postmortem.net:t.net),
+    legs:t.postmortem.legs.map(l=>({key:l.key,label:l.label,usd:chN(l.usd),cls:LEG_CLS[l.key]?l.key:"other"}))}));
+  // Totals: sum of each leg over the trades drawn, and how many were unknown.
+  const totals=new Map(); let net=0, netKnown=0;
+  for(const it of items){
+    for(const l of it.legs){
+      const e=totals.get(l.key)||{key:l.key,label:l.label,cls:l.cls,usd:0,n:0,unknown:0};
+      if(l.usd==null) e.unknown++; else { e.usd=chCents(e.usd+l.usd); e.n++; }
+      totals.set(l.key,e);
+    }
+    if(it.net!=null){ net=chCents(net+it.net); netKnown++; }
+  }
+  return {ok:true,items,hidden,not,sim,totals:[...totals.values()],net,netKnown,
+    complete:done.length,all:rec.length,
+    summary:tr.postmortem_summary||null};
+}
+
+// ---------------------------------------------------------------- drawing
+function drawEquity(ser,g,o){
+  const fmt=chTickMoney;
+  const c=chLine({key:"equity",g,pts:ser.pts,fmt,zero:false,aria:"Equity by trading day",step:false});
+  return c;
+}
+function drawTodayCum(ser,g){
+  return chLine({key:"today",g,pts:ser.pts,fmt:chTickMoney,zero:true,step:true,aria:"Cumulative net by trade today"});
+}
+function drawCum(ser,g){
+  return chLine({key:"cum",g,pts:ser.pts,fmt:chTickMoney,zero:true,step:true,aria:"Cumulative net by trade"});
+}
+function drawDaily(ser,g){
+  return chBars({key:"daily",g,pts:ser.pts,fmt:chTickMoney,aria:"Net profit and loss by day"});
+}
+function drawPrice(ser,g){
+  return chPrice({key:"tsla",g,bars:ser.bars,marks:ser.marks,openMs:ser.openMs,closeMs:ser.closeMs,
+    stepMs:ser.stepMs,fmt:chTickMoney,aria:"TSLA five-minute closes today"});
+}
+// One frame builder per chart, shared by Home (g=CH_MINI, link) and Graphs.
+function frameEquity(D,g,link,id){
+  const ser=serEquity(D.pl,D.dd,D.acct), ra=D.pl?D.at:null;
+  const stale=!D.pl||chStale(ra,Date.now());
+  const common={id,key:"equity",title:"Equity, by trading day",link,readAt:ra,stale,
+    staleWhy:!D.pl?"/api/pnl did not answer":"",asof:`read ${etTime(D.at)}`};
+  if(!ser.ok) return chFrame({...common,why:ser.why});
+  const c=drawEquity(ser,g);
+  return chFrame({...common,svg:c.svg,asof:`read ${etTime(D.at)} · ${ser.dataAsOf}`,
+    foot:g.mini?"":esc(ser.made)+(c.gaps?` ${c.gaps} point${c.gaps===1?"":"s"} not drawn (a gap, not a zero).`:"")});
+}
+function frameDaily(D,g,link,id){
+  const ser=serDaily(D.pl), ra=D.pl?D.at:null;
+  const common={id,key:"daily",title:"Net profit and loss, by day",link,readAt:ra,
+    stale:!D.pl||chStale(ra,Date.now()),staleWhy:!D.pl?"/api/pnl did not answer":"",asof:`read ${etTime(D.at)}`};
+  if(!ser.ok) return chFrame({...common,why:ser.why});
+  const c=drawDaily(ser,g);
+  return chFrame({...common,svg:c.svg,asof:`read ${etTime(D.at)} · ${ser.dataAsOf}`,
+    foot:esc(ser.made)+(c.gaps?` ${c.gaps} day${c.gaps===1?"":"s"} drawn as a gap, not a zero.`:"")});
+}
+function frameTrades(D,g,link,id,today){
+  const ser=serTrades(D.tr,D.pl,today), ra=D.tr?D.at:null;
+  const key=today?"today":"cum";
+  const common={id,key,title:today?"Today, trade by trade":"Cumulative net, trade by trade",link,readAt:ra,
+    stale:!D.tr||chStale(ra,Date.now()),staleWhy:!D.tr?"/api/trades did not answer":"",asof:`read ${etTime(D.at)}`};
+  if(!ser.ok) return chFrame({...common,why:ser.why,
+    foot:ser.simulated?`${ser.simulated} simulated trade${ser.simulated===1?"":"s"} not counted.`:""});
+  const c=today?drawTodayCum(ser,g):drawCum(ser,g);
+  return chFrame({...common,svg:c.svg,asof:`read ${etTime(D.at)} · ${ser.dataAsOf}`,
+    foot:g.mini?"":esc(ser.made)+(c.gaps?` ${c.gaps} point${c.gaps===1?"":"s"} drawn as a gap.`:"")});
+}
+function framePrice(D,g,link,id){
+  const ser=serPrice(D.ib,D.tr,D.pl), ra=D.ib?D.at:null;
+  const common={id,key:"tsla",title:"TSLA today, with the day's trades",link,readAt:ra,
+    stale:true,staleWhy:"",asof:`read ${etTime(D.at)}`};
+  if(!ser.ok){
+    const ib=ser.ib||D.ib;
+    // A series the bot holds but that ends hours ago is stale even when it draws nothing.
+    const old=!!(ib&&ib.last_bar_at&&ib.stale!==false);
+    return chFrame({...common,stale:!D.ib||old||chStale(ra,Date.now()),
+      staleWhy:!D.ib?"/api/intraday did not answer":(old?`the newest bar is ${ago(ib.last_bar_age_s)} old`:""),why:ser.why,
+      asof:ib&&ib.last_bar_at?`newest bar ${etStamp(ib.last_bar_at)} (${ago(ib.last_bar_age_s)} old)`:`read ${etTime(D.at)}`});
+  }
+  const ib=ser.ib;
+  // The bar series' own age is decided server-side (`stale`); a page that has not
+  // refreshed is stale too.
+  const stale=ib.stale!==false||chStale(ra,Date.now());
+  const c=drawPrice(ser,g);
+  const gapNote=c.gaps?` ${c.gaps} gap${c.gaps===1?"":"s"} in the series, drawn as gaps.`:"";
+  const out=c.outside?` ${c.outside} mark${c.outside===1?"":"s"} fall where the series has no price and are not drawn.`:"";
+  return chFrame({...common,svg:c.svg,stale,
+    staleWhy:ib.stale===null||ib.stale===undefined?"the age of the newest bar is not served"
+      :ib.stale?`the newest bar is ${ago(ib.last_bar_age_s)} old`:"",
+    asof:`newest bar ${ib.last_bar_at?etStamp(ib.last_bar_at):"unknown"}${ib.last_bar_age_s!=null?` (${ago(ib.last_bar_age_s)} old)`:""} · read ${etTime(D.at)}`,
+    legend:g.mini?"":`<span>▲ bought</span><span>▼ sold (green won, red lost)</span><span>${ser.bars.length} five-minute closes, ${esc(ib.session_date||"")}</span>`,
+    foot:g.mini?"":("Closes of the five-minute bars the chart read is built on; the market's own session is the horizontal axis."+gapNote+out)});
+}
+function frameLegs(D){
+  const ser=serLegs(D.tr), ra=D.tr?D.at:null;
+  const common={id:"ch-legs",key:"legs",title:"Where the money went, trade by trade",readAt:ra,
+    stale:!D.tr||chStale(ra,Date.now()),staleWhy:!D.tr?"/api/trades did not answer":"",asof:`read ${etTime(D.at)}`};
+  if(!ser.ok) return {frame:chFrame({...common,why:ser.why}),totals:"",not:""};
+  if(!ser.items.length)
+    return {frame:chFrame({...common,why:`no recorded trade is explained yet (${ser.complete} of ${ser.all})`}),
+      totals:"",not:notExplainedHtml(ser)};
+  const g=chWide();
+  const c=chStack({g,items:ser.items,fmt:chTickMoney,aria:"What moved the money, trade by trade"});
+  const seen=new Map(); ser.items.forEach(it=>it.legs.forEach(l=>seen.set(l.key,l)));
+  const legend=[...seen.values()].map(l=>`<span><i class="chsw ch-leg-${esc(l.cls)}"></i>${esc(l.label)}</span>`).join("")
+    +`<span><i class="chsw" style="background:var(--fg)"></i>net (the line across each bar)</span>`;
+  const frame=chFrame({...common,svg:c.svg,legend,
+    asof:`read ${etTime(D.at)} · ${ser.complete} of ${ser.all} recorded trades explained`,
+    foot:esc("Above zero helped, below zero cost. Complete post-mortems only; a leg the record could not measure is left out, not drawn as zero.")
+      +(ser.hidden?` Only the newest ${ser.items.length} of ${ser.complete} explained trades are drawn.`:"")});
+  const rows=ser.totals.map(e=>`<tr><td><i class="chsw ch-leg-${esc(e.cls)}"></i>${esc(e.label)}</td>`
+    +`<td class="${e.usd>0?"pos":e.usd<0?"neg":"muted"}">${sgn(e.usd)}</td>`
+    +`<td class="muted">${e.n}${e.unknown?` · ${e.unknown} unknown`:""}</td></tr>`).join("");
+  const totals=`<table style="max-width:560px;margin-top:8px"><thead><tr><th>Leg, summed over the ${ser.items.length} trades drawn</th><th>Total</th><th>Trades</th></tr></thead>`
+    +`<tbody>${rows}<tr><td><b>net</b></td><td class="${ser.net>0?"pos":ser.net<0?"neg":"muted"}"><b>${sgn(ser.net)}</b></td>`
+    +`<td class="muted">${ser.netKnown}</td></tr></tbody></table>`;
+  return {frame,totals,not:notExplainedHtml(ser)};
+}
+function notExplainedHtml(ser){
+  const head=`<div class="muted" style="font-size:10.5px;margin:10px 0 4px">Not explained: ${ser.not.length} of ${ser.all} recorded trade${ser.all===1?"":"s"}`
+    +(ser.sim?` · ${ser.sim} simulated trade${ser.sim===1?"":"s"} not counted`:"")+`</div>`;
+  if(!ser.not.length) return head;
+  const rows=ser.not.slice().reverse().map(x=>`<tr><td>${esc(occLabel(x.t.occ_symbol))}</td>`
+    +`<td class="muted">${esc(etStamp(x.t.closed_at))}</td><td class="${x.t.net>0?"pos":x.t.net<0?"neg":"muted"}">${sgn(x.t.net)}</td>`
+    +`<td class="muted" style="text-align:left">not explained: ${esc(x.why)}</td></tr>`).join("");
+  return head+`<div class="scroll" style="max-height:200px"><table><thead><tr><th>Trade</th><th>Closed</th><th>Net</th><th style="text-align:left">Why</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+// (f) money-confidence progress: days against the floor, and the reading
+// against the bar. Imports nothing: the floor and the bar are served.
+function frameMC(D){
+  const d=D.mc, ra=d?D.at:null;
+  const common={id:"ch-mc",key:"mc",title:"Money confidence, days against the floor",readAt:ra,
+    stale:true,staleWhy:"",asof:d&&d.as_of?`as of ${etTime(d.as_of)}`:`read ${etTime(D.at)}`};
+  if(!d) return {days:chFrame({...common,stale:true,staleWhy:"/api/money_confidence did not answer",why:"/api/money_confidence did not answer — nothing here is current"}),p:""};
+  if(d.available===false) return {days:chFrame({...common,stale:true,staleWhy:"unavailable",why:(d.note||"unavailable")+" — not \"no days yet\""}),p:""};
+  const stale=mcIsStale(d,Date.now(),pageCycleS)||chStale(ra,Date.now());
+  const floor=Number(d.floor_days)||30, bar=chN(d.bar)==null?0.7:Number(d.bar);
+  const rows=[["all strategies",d.all]].concat(Object.entries(d.strategies||{}));
+  const maxN=Math.max(floor,...rows.map(r=>Number(r[1]&&r[1].n_days)||0));
+  const nar=chNarrow(), gd={w:nar?340:960,h:40+rows.length*34,l:nar?104:140,r:nar?16:30,t:26,b:26};
+  const ddom=chDomain(0,maxN,{});
+  const days=chProgress({g:gd,dom:ddom,fmtTick:t=>String(t),fmtVal:v=>v+" days",
+    rows:rows.map(r=>({name:r[0],v:r[1]?(Number(r[1].n_days)||0):null,none:"no counted days"})),
+    ref:{v:floor,label:`floor ${floor} days`},aria:"Counted days against the floor"});
+  const gp={...gd};
+  const pdom={lo:0,hi:1,ticks:[0,0.25,0.5,0.75,1]};
+  const prob=chProgress({g:gp,dom:pdom,fmtTick:t=>Math.round(t*100)+"%",fmtVal:v=>Math.round(v*100)+"%",
+    rows:rows.map(r=>({name:r[0],v:r[1]&&r[1].p!=null?Number(r[1].p):null,none:"no reading yet (too few days)"})),
+    ref:{v:bar,label:`bar ${Math.round(bar*100)}%`},aria:"Money confidence against the bar"});
+  const asof=`${d.as_of?`as of ${etTime(d.as_of)}`:"no time served"} · read ${etTime(D.at)}`;
+  const f1=chFrame({...common,svg:days.svg,stale,staleWhy:stale?"older than three checks, or the page has stopped refreshing":"",asof,
+    foot:esc(`Counted trading days (one Eastern day is one observation) against the floor of ${floor}. Below the floor nothing is a finding.`)});
+  const f2=chFrame({...common,id:"ch-mc-p",key:"mc-p",title:"Chance average profit per day is above zero",svg:prob.svg,stale,staleWhy:stale?"older than three checks, or the page has stopped refreshing":"",asof,
+    foot:esc(`The reading against the ${Math.round(bar*100)}% bar. A reading, not a promise; a strategy with too few days has none.`)});
+  return {days:f1,p:f2};
+}
+
+// ----------------------------------------------------------------- Home
+function figBlock(label,sub,w,haveReading){
+  const head=`<div class="hl">${esc(label)} <span class="muted">${esc(sub)}</span></div>`;
+  if(!haveReading) return `<div class="hfig">${head}<div class="hbig muted">no reading</div><div class="muted">/api/pnl did not answer — nothing here is current</div></div>`;
+  const none=!w||(!chN(w.trades)&&w.net==null&&!(w.tiers||[]).some(t=>t.trades>0));
+  if(none) return `<div class="hfig">${head}<div class="hbig muted">0 trades</div><div class="muted">none closed yet</div></div>`;
+  const n=chN(w.trades), wins=chN(w.wins), losses=chN(w.losses);
+  if(w.net==null){
+    const total=(w.tiers||[]).reduce((a,t)=>a+(Number(t.trades)||0),0);
+    return `<div class="hfig">${head}<div class="hbig muted">no single total</div>`
+      +`<div class="muted">${total} closed trade${total===1?"":"s"} across tiers that are never added into one number</div></div>`;
+  }
+  const tier=(!w.tier||w.tier==="recorded")?"":` <span class="muted">(${esc(w.tier)} tier)</span>`;
+  return `<div class="hfig">${head}`
+    +`<div class="hbig ${w.net>0?"pos":w.net<0?"neg":""}">${signed(w.net)}${tier}</div>`
+    +`<div class="hrow"><span>${n==null?"—":n} trade${n===1?"":"s"}</span><span class="pos">${wins==null?"—":wins} won</span><span class="neg">${losses==null?"—":losses} lost</span></div>`
+    +`<div class="hrow muted"><span>gross ${sgn(w.gross)}</span><span>fees ${chN(w.fees)==null?"—":"-"+money(w.fees)}</span><span>net ${signed(w.net)}</span></div></div>`;
+}
+function renderHomeFigures(D){
+  const el=$("home-today"); if(!el) return;
+  const pl=D.pl, ok=!!(pl&&pl.available);
+  const dayTxt=ok&&pl.asof?pl.asof:"today";
+  el.innerHTML=figBlock("Today",dayTxt,ok?pl.today:null,ok)
+    +figBlock("This week",ok&&pl.week_starts?`since ${pl.week_starts}`:"",ok?pl.week:null,ok);
+  const tag=$("t-home");
+  if(tag) tag.textContent=ok?`realised, after fees, Webull trades only · ${pl.asof||"date not served"}`:"no reading";
+  // What is stopping a trade right now, in the endpoint's own words.
+  const stop=$("home-stop"); if(!stop) return;
+  const bl=D.bl;
+  if(!bl){ stop.innerHTML='<span class="muted">What is stopping a trade: /api/blockers did not answer</span>'; return; }
+  const bf=bl.binding_factor, v=bl.verdict;
+  stop.innerHTML=`<span class="muted">What is stopping a trade right now:</span> `
+    +(bf||v?`<b>${esc(String(bf||"unmeasured"))}</b>${v?" — "+esc(v):""}`:'<span class="muted">nothing is reported as binding</span>');
+}
+function renderHomeTrades(D){
+  const tb=$("home-trades"), note=$("home-trades-note"), tag=$("t-home-trades"); if(!tb) return;
+  const row=(msg,style)=>`<tr><td colspan="6" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
+  note.textContent="";
+  const tr=D.tr, pl=D.pl;
+  if(!tr){ tb.innerHTML=row("/api/trades did not answer — nothing here is current","color:var(--warn)"); tag.textContent="no reading"; return; }
+  if(tr.available===false){ tb.innerHTML=row((tr.note||"trade ledger unavailable")+" — not \"no trades\"","color:var(--warn)"); tag.textContent="unreadable"; return; }
+  const day=pl&&pl.asof;
+  if(!day){ tb.innerHTML=row("/api/pnl served no date, so which trades are today's is unknown","color:var(--warn)"); tag.textContent="date unknown"; return; }
+  const today=(tr.trades||[]).filter(t=>t.closed_on===day);
+  const rec=today.filter(isRecorded), sim=today.length-rec.length;
+  tag.textContent=`${rec.length} closed ${day}`;
+  if(!rec.length) tb.innerHTML=row("No trades closed yet today.");
+  else tb.innerHTML=rec.map(t=>{
+    const net=chN(t.net), sold=t.why_sold||{};
+    return `<tr><td class="muted">${esc(hhmm(t.closed_at))}</td><td>${esc(occLabel(t.occ_symbol))}</td>`
+      +`<td>${money(t.entry_price)}</td><td>${money(t.exit_price)}</td>`
+      +`<td class="${net>0?"pos":net<0?"neg":"muted"}">${sgn(net)}</td>`
+      +`<td class="muted" style="text-align:left">${esc(sold.reason||"—")}</td></tr>`;
+  }).join("");
+  const w=pl.today, said=w&&chN(w.trades);
+  const bits=[];
+  if(sim) bits.push(`${sim} simulated trade${sim===1?"":"s"} today ${sim===1?"is":"are"} not counted here.`);
+  if(said!=null&&said!==rec.length) bits.push(`The ledger counts ${said} trade${said===1?"":"s"} today; this list shows ${rec.length} (the trades endpoint serves the newest ${(tr.trades||[]).length} of ${tr.count}).`);
+  note.textContent=bits.join(" ");
+}
+function renderHomePositions(pos,acct,st,mk,pt){
+  const tb=$("homepos"), tag=$("t-home-pos"), note=$("homepos-note"); if(!tb) return;
+  const row=(msg,style)=>`<tr><td colspan="6" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
+  note.textContent="";
+  if(pos==null){ tb.innerHTML=row("Open positions did not answer — nothing here is current","color:var(--warn)"); tag.textContent="no reading"; return; }
+  if(!pos.length){
+    tb.innerHTML = acct&&acct.available===false
+      ? row("nothing is published to this page yet — not 'nothing open'","color:var(--warn)")
+      : (acct==null
+          ? row("no positions listed, and the account read did not answer, so whether the book is published is unknown","color:var(--warn)")
+          : row("Nothing is open right now."));
+    tag.textContent = acct&&acct.available===false ? "not published yet" : "nothing open";
+    return;
+  }
+  let sum=0, known=true;
+  tb.innerHTML=pos.map(p=>{
+    const u=chN(p.unrealised), cost=chN(p.cost_basis);
+    if(u==null) known=false; else sum=chCents(sum+u);
+    const pc=u!=null&&cost>0?` <span class="muted" style="font-size:9.5px">${u>=0?"+":"−"}${Math.abs(u/cost*100).toFixed(0)}%</span>`:"";
+    return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${esc(occLabel(p.symbol))}</td><td>${esc(p.quantity)}</td>`
+      +`<td>${money(p.bought_at)}</td>`
+      +`<td>${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}</td>`
+      +`<td class="${u>0?"pos":u<0?"neg":""}">${u==null?"—":signed(u)}${pc}</td>`
+      +`<td class="muted">${p.hours_held==null?"—":p.hours_held.toFixed(1)+" h"}</td></tr>`;
+  }).join("");
+  tag.textContent=`${pos.length} open · unrealised ${known?signed(sum):"unknown (a price is missing)"}`;
+  note.textContent="Marked at the last chain price, not realised: it is not in any total above.";
+}
+function renderHomeCharts(D){
+  const a=$("home-ch-equity"), b=$("home-ch-today"), c=$("home-ch-tsla");
+  if(a) a.innerHTML=frameEquity(D,CH_MINI,true,"home-equity");
+  if(b) b.innerHTML=frameTrades(D,CH_MINI,true,"home-today-cum",true);
+  if(c) c.innerHTML=framePrice(D,CH_MINI,true,"home-tsla");
+}
+function renderGraphs(D){
+  const put=(id,html)=>{ const el=$(id); if(el) el.innerHTML=html; };
+  put("gr-equity",frameEquity(D,chFull(),false,"ch-equity"));
+  put("gr-daily",frameDaily(D,chFull(),false,"ch-daily"));
+  put("gr-cum",frameTrades(D,chFull(),false,"ch-cum",false));
+  put("gr-today",frameTrades(D,chFull(),false,"ch-today",true));
+  put("gr-tsla",framePrice(D,chWide(),false,"ch-tsla"));
+  const lg=frameLegs(D);
+  put("gr-legs",lg.frame); put("gr-legs-totals",lg.totals); put("gr-legs-unexplained",lg.not);
+  const mc=frameMC(D);
+  put("gr-mc",mc.days+mc.p);
+  const set=(id,t)=>{ const el=$(id); if(el) el.textContent=t; };
+  set("t-gr-equity",D.pl&&D.pl.available?"float + cumulative net":"no reading");
+  set("t-gr-daily",D.pl&&D.pl.available?"after fees":"no reading");
+  set("t-gr-cum",D.tr?"every recorded trade":"no reading");
+  set("t-gr-today",D.pl&&D.pl.asof?D.pl.asof:"");
+  set("t-gr-tsla",D.ib&&D.ib.session_date?D.ib.session_date:"");
+  set("t-gr-legs",D.tr&&D.tr.postmortem_summary?D.tr.postmortem_summary.complete+" explained":"");
+  set("t-gr-mc",D.mc&&D.mc.available!==false?"floor "+(Number(D.mc.floor_days)||30)+" days":"");
+}
+
+// ----------------------------------------------------------------- News feed
+// One list, newest first: every story the engine holds in the window, whether
+// it could be placed as scheduled or unscheduled, and how old it is. The same
+// stories the two columns below show, in the order a person reads news.
+const FEED_MAX=60;
+function renderNewsFeed(nw){
+  const el=$("news-feed"), fr=$("feed-fresh"), tag=$("t-feed"); if(!el) return;
+  if(!nw){
+    el.innerHTML='<div class="empty">/api/news did not answer — nothing here is current</div>';
+    fr.textContent="No reading: the feed cannot be aged."; fr.className="cap dead"; tag.textContent="no reading"; return;
+  }
+  const items=[].concat(nw.unscheduled||[],nw.scheduled||[],nw.unknown||[]);
+  items.sort((a,b)=>(a.age_s==null?Infinity:a.age_s)-(b.age_s==null?Infinity:b.age_s));
+  tag.textContent=`${items.length} in the last ${nw.window_hours} h · newest first`;
+  const newest=items.length?items[0].age_s:null;
+  fr.className="cap";
+  fr.textContent=items.length
+    ? `Newest story ${newest==null?"of unknown age":durText(newest)+" old"} · ${nw.fresh_clusters} stories in the window, ${nw.filtered_as_old} older hidden`
+      +(nw.social_count?` · ${nw.social_count} social (never trade alone)`:"")
+    : `No story in the last ${nw.window_hours} h — ${nw.filtered_as_old} older hidden.`;
+  if(!items.length){ el.innerHTML='<div class="empty">no news in the window</div>'; return; }
+  el.innerHTML=items.slice(0,FEED_MAX).map(r=>{
+    const placed=r.timing==="unscheduled"||r.timing==="scheduled";
+    const conf=r.confidence==null?"—":Math.round(r.confidence*100)+"%";
+    const more=(r.extra_headlines||[]).length;
+    return `<div class="fi ${placed?"placed":"unplaced"}"><div class="fh">${esc(r.headline)}</div><div class="fm">`
+      +`<span class="fage">${r.age_s==null?"age unknown":esc(durText(r.age_s))+" ago"}</span>`
+      +`<span>${esc((r.sources||[]).join(", ")||"source unknown")}</span>`
+      +`<span>${esc(r.event_class||"UNCLASSIFIED")}</span>`
+      +`<span>${placed?esc(r.timing):'<b style="color:var(--warn)">could not be placed</b>'}</span>`
+      +`<span>${esc(r.direction||"unclear")}</span>`
+      +`<span>${conf} · ${esc(r.action||"—")}</span>`
+      +(more?`<span>+${more} more headline${more===1?"":"s"}</span>`:"")
+      +`</div></div>`;
+  }).join("")+(items.length>FEED_MAX?`<div class="muted" style="font-size:10px">${items.length-FEED_MAX} older stories not shown here; the columns below list them.</div>`:"");
+}
+
 async function refresh(){
   // Three batches, and every input of the pair region (status, account,
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 33 GETs per refresh (the last is /api/money_confidence).
+  // times. 34 GETs per refresh (/api/money_confidence, then /api/intraday for
+  // the Graphs tab's TSLA chart).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -3945,44 +5120,71 @@ async function refresh(){
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
     get("/api/opening_drive"),get("/api/drawdown"),
     get("/api/protection"),get("/api/forecast"),get("/api/news_to_trade"),
-    get("/api/shadow"),get("/api/money_confidence")]);
+    get("/api/shadow"),get("/api/money_confidence"),get("/api/intraday")]);
+  // Everything this refresh read, held together with the instant it finished:
+  // opening a tab redraws from THIS, and the header's clock and the charts'
+  // "read at" are this instant, never the instant of the redraw.
+  const D={st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
+    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,at:Date.now()};
+  lastD=D;
+  paint(D);
+}
+// Draws the page from one set of reads. Home, the header and the global strip are
+// drawn every time; every other pane only while its tab is the one shown (see
+// `want`), and once more from these same reads when it is opened.
+function paint(D){
+  const {st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
+    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib}=D;
+  const dr=(tab,id,fn,kind)=>{ if(want(tab)) draw(id,fn,kind); };
+  draw("gstrip",()=>renderGlobalStrip(D));
   if(n2t&&n2t.cycle_seconds>0) pageCycleS=Number(n2t.cycle_seconds);
   const marketOpen = st ? st.market_open : null;
   moneyConf=mc;
-  draw("mcbanner",()=>renderMoneyConfidence(mc,Date.now(),pageCycleS));
+  dr("home","mcbanner",()=>renderMoneyConfidence(mc,Date.now(),pageCycleS));
 
   // Every renderer is drawn through `draw`: a panel that throws says so where
   // it failed and lets the rest of the page, and the header, be drawn.
-  draw("fcastnote",()=>renderForecast(fc));
+  dr("market","fcastnote",()=>renderForecast(fc));
   // The news -> trade box. Fetched here rather than in a panel of its own
   // so it lands in the same refresh as everything else on the page.
-  draw("n2t",()=>renderNewsToTrade(n2t));
-  draw("protection",()=>renderProtection(pv),"row");
-  draw("ddkv",()=>renderDrawdown(dd));
-  draw("blockers",()=>renderBlockers(bl)); draw("resilience",()=>renderResilience(rs));
-  draw("watchlist",()=>renderWatchlist(wl),"row"); draw("features",()=>renderFeatures(ft),"row");
-  draw("lab",()=>renderLab(lb),"row"); draw("days",()=>renderPnl(pl),"row");
-  draw("trades",()=>renderTrades(tr,pl),"row");
-  draw("positions",()=>renderPositions(pos,acct,mk,fr,st),"row");
-  draw("potential",()=>renderPotential(pt,pos!=null),"row");
+  dr("news","n2t",()=>renderNewsToTrade(n2t));
+  dr("system","protection",()=>renderProtection(pv),"row");
+  dr("home","ddkv",()=>renderDrawdown(dd));
+  dr("home","blockers",()=>renderBlockers(bl)); dr("system","resilience",()=>renderResilience(rs));
+  dr("market","watchlist",()=>renderWatchlist(wl),"row"); dr("system","features",()=>renderFeatures(ft),"row");
+  dr("learning","lab",()=>renderLab(lb),"row"); draw("days",()=>renderPnl(pl),"row");
+  dr("trades","trades",()=>renderTrades(tr,pl),"row");
+  dr("market","positions",()=>renderPositions(pos,acct,mk,fr,st),"row");
+  dr("market","potential",()=>renderPotential(pt,pos!=null),"row");
   draw("c-ext",()=>renderQuote(qt));
-  draw("signals",()=>renderSignals(sg,marketOpen,pageCycleS),"row");
-  draw("precedent",()=>renderPrecedent(pr),"row");
-  draw("refusals",()=>renderRefusals(rf),"row");
-  draw("shadow",()=>renderShadow(sh),"row");
-  draw("router",()=>renderRouter(rt)); draw("c-drive",()=>renderDrive(od));
-  draw("freshness",()=>renderFreshness(fr)); draw("webullpos",()=>renderWebull(wb),"row");
+  dr("learning","signals",()=>renderSignals(sg,marketOpen,pageCycleS),"row");
+  dr("learning","precedent",()=>renderPrecedent(pr),"row");
+  dr("system","refusals",()=>renderRefusals(rf),"row");
+  dr("learning","shadow",()=>renderShadow(sh),"row");
+  dr("system","router",()=>renderRouter(rt)); draw("c-drive",()=>renderDrive(od));
+  dr("system","freshness",()=>renderFreshness(fr)); dr("trades","webullpos",()=>renderWebull(wb),"row");
   // Header chips that do not depend on the status read.
   draw("c-open",()=>renderOpenChip(acct));
   draw("c-cal",()=>renderCalChip(nw));
   draw("pairasof",()=>{
-    const el=$("pairasof"), pc=pairCaption(st,mk,pt,Date.now(),pageCycleS);
-    el.textContent=pc.text; el.className="cap"+(pc.cls?" "+pc.cls:"");
+    const pc=pairCaption(st,mk,pt,Date.now(),pageCycleS);
+    // The same caption over both places the open positions are listed.
+    for(const id of ["pairasof","homeposasof"]){
+      const el=$(id); if(!el) continue;
+      el.textContent=pc.text; el.className="cap"+(pc.cls?" "+pc.cls:"");
+    }
   });
+  // Home: the figures, today's trades, the current trades and the three charts.
+  dr("home","home-today",()=>renderHomeFigures(D));
+  dr("home","home-trades",()=>renderHomeTrades(D),"row");
+  dr("home","homepos",()=>renderHomePositions(pos,acct,st,mk,pt),"row");
+  dr("home","home-ch-equity",()=>renderHomeCharts(D));
+  dr("graphs","gr-equity",()=>renderGraphs(D));
+  dr("news","news-feed",()=>renderNewsFeed(nw));
   if(!st){
     // Slow is not unreachable. A read that timed out reached an API that may
     // well be answering, and saying "unreachable" sends the operator to look
@@ -4036,8 +5238,8 @@ async function refresh(){
     else chip($("c-mode"),"orders → "+(String(wb.venue)==="webull"?"Webull paper":String(wb.venue)),"warn");
   });
   renderProfileChip(st);
-  chip($("c-updated"),etTime(Date.now()));
-  lastOk=Date.now();     // the header is current as of this line; see watchRefresh
+  chip($("c-updated"),etTime(D.at));
+  lastOk=D.at;           // the header is current as of the READ; see watchRefresh
   // The LIVE price, not the chain's fifteen-minute-old one. `mk.spot` is the
   // chain's underlying at an assumed 900s, so a header rendering it only moves
   // when the chain refreshes and reads as a frozen ticker -- which is what was
@@ -4114,6 +5316,7 @@ async function refresh(){
     chip($("c-chain"),cc.text,cc.cls); $("c-chain").title=cc.title;
   });
 
+  if(want("news")){
   // ---- breaking news
   if(!nw){
     // Cleared, not left showing the last refresh's stories under a clock
@@ -4174,6 +5377,7 @@ async function refresh(){
   }
   draw("calendar",()=>calendarBlock(nw));
 
+  }
   // ---- put/call balance, two boxes
   function renderPutCall(sm){
     const el=$("pcboxes"); if(!el) return;
@@ -4208,6 +5412,7 @@ async function refresh(){
   // ---- contracts this week
   // Four panels of MARKET CONTEXT, each captioned as such and aged by the chain
   // its own tables were built from.
+  if(want("market")){
   draw("cap-pc",()=>ctxCaption("cap-pc",ct,"By traded volume."));
   draw("cap-week",()=>ctxCaption("cap-week",ct,
     ct&&ct.available?`The ${(ct.week||[]).length} busiest contracts expiring within 7 days, `
@@ -4279,9 +5484,11 @@ async function refresh(){
     $("fwdcontracts").innerHTML=`<tr><td colspan="11" class="empty">${why}</td></tr>`;
   }
 
+  }
   // ---- account
-  draw("account",()=>renderAccount(acct));
+  dr("home","account",()=>renderAccount(acct));
 
+  if(want("market")){
   // ---- gamma
   if(mk&&mk.available){
     const g=$("gex");g.innerHTML="";
@@ -4317,8 +5524,10 @@ async function refresh(){
     $("gexprov").innerHTML="";
   }
 
+  }
   // ---- confidence bands
   if(cf){
+    if(want("market")){
     const b=$("bands");b.innerHTML="";
     for(const s of cf.bands){
       const d=document.createElement("div");d.className="band";
@@ -4330,6 +5539,7 @@ async function refresh(){
     $("formula").textContent=cf.formula;
     const anyLearned=cf.bands.some(x=>x.learned);
     $("t-learned").textContent=anyLearned?"adapted from outcomes":"at priors";
+    }
     const a=cf.data_accuracy;
     if(a){
       chip($("c-acc"),"data "+a.label,a.score>=.85?"live":a.score>=.6?"warn":"dead");
@@ -4373,21 +5583,28 @@ async function refresh(){
       // greeks came from a second source is not what `greeks_source` says.
       if(a.greeks_from_overlay>0)
         rows.splice(3,0,["Greeks filled",`${a.greeks_from_overlay} row(s) from another source`]);
-      kv($("accuracy"),rows);
-      $("accnotes").innerHTML=a.notes.map(x=>`<div class="muted" style="font-size:10.5px">· ${x}</div>`).join("");
+      if(want("system")){
+        kv($("accuracy"),rows);
+        $("accnotes").innerHTML=a.notes.map(x=>`<div class="muted" style="font-size:10.5px">· ${x}</div>`).join("");
+      }
     }else{
       // No chain, no grade -- not the last grade (survivor 17).
       chip($("c-acc"),"data — no reading","dead");
-      $("accuracy").innerHTML='<dt class="empty" style="grid-column:1/-1">no chain snapshot to grade</dt>';
-      $("accnotes").innerHTML="";
+      if(want("system")){
+        $("accuracy").innerHTML='<dt class="empty" style="grid-column:1/-1">no chain snapshot to grade</dt>';
+        $("accnotes").innerHTML="";
+      }
     }
   }else{
     chip($("c-acc"),"data — no reading","dead");
-    $("accuracy").innerHTML='<dt class="empty" style="grid-column:1/-1">'
-      +'/api/confidence did not answer — nothing here is current</dt>';
-    $("accnotes").innerHTML="";
+    if(want("system")){
+      $("accuracy").innerHTML='<dt class="empty" style="grid-column:1/-1">'
+        +'/api/confidence did not answer — nothing here is current</dt>';
+      $("accnotes").innerHTML="";
+    }
   }
 
+  if(want("market")){
   // ---- chart read
   if(rg&&rg.available){
     kv($("regime"),[
@@ -4410,9 +5627,12 @@ async function refresh(){
       +((rg&&rg.note)||"no chart read")+'</dt>';
   }
 
+  }
   // ---- learning
-  $("learning").innerHTML=learningPanelHtml(lr);
-  renderReadiness((lr&&lr.readiness)||null);
+  if(want("learning")){
+    $("learning").innerHTML=learningPanelHtml(lr);
+    renderReadiness((lr&&lr.readiness)||null);
+  }
 
   // ---- health, positions, rejections, cycles
   // A failed read is not an empty one. `(hp||[])`, `(cl||[])`,
@@ -4420,6 +5640,7 @@ async function refresh(){
   // "nothing there", and drew it as a positive claim -- an empty source table,
   // "nothing closed yet", "nothing was proposed" (BLIND-RUN-BCD-W5,
   // survivor 18).
+  if(want("system")){
   const hb=$("health");hb.innerHTML="";
   for(const h of (hp||[])){
     const tr=document.createElement("tr");
@@ -4430,6 +5651,8 @@ async function refresh(){
     +' — nothing here is current</td></tr>';
   else if(!hp.length)hb.innerHTML='<tr><td colspan="3" class="empty">no source registry is '
     +'attached to this dashboard, so no source health can be shown</td></tr>';
+  }
+  if(want("learning")){
   // Per-strategy grading. `insufficient`
   // with a `needs` count is the honest state for a path that has not yet
   // reached the sample floor -- it is not "nothing learned", it is "not enough
@@ -4569,6 +5792,8 @@ async function refresh(){
           +`ledger</div>`;
     }
   }
+  }
+  if(want("system")){
   const cb=$("cycles");cb.innerHTML="";
   $("t-cycles").textContent=(cy||[]).length?`${cy.length} shown`:"";
   for(const c of (cy||[])){
@@ -4584,6 +5809,7 @@ async function refresh(){
   if(cy==null)cb.innerHTML='<tr><td colspan="7" class="empty">/api/cycles did not answer'
     +' — nothing here is current</td></tr>';
   else if(!cy.length)cb.innerHTML='<tr><td colspan="7" class="empty">no cycles yet</td></tr>';
+  }
   // Last, once every panel above the region has settled its height.
   setPairTop();
 }
@@ -4625,8 +5851,13 @@ function watchRefresh(now){
   // past it must still see a stopped page where they are looking.
   const say=(text,cls)=>{
     chip($("c-live"),text,cls);
-    const el=$("pairasof");
-    if(el){ el.textContent="NOT current — "+text; el.className="cap "+(cls==="dead"?"dead":"warn"); }
+    for(const id of ["pairasof","homeposasof"]){
+      const el=$(id);
+      if(el){ el.textContent="NOT current — "+text; el.className="cap "+(cls==="dead"?"dead":"warn"); }
+    }
+    // On every tab, not only where the caption is: the page has stopped.
+    stripWatch={head:"PAGE NOT CURRENT",cls:cls==="dead"?"dead":"warn",text}; paintStrip();
+    restaleCharts(now);
   };
   if(refreshing&&(now-refreshStarted)/1000<=REFRESH_BUDGET_S)
     say(`waiting on the API — ${since}`,"warn");
@@ -4639,5 +5870,8 @@ function watchRefresh(now){
 // The bootstrap. It is the only thing that puts the in-flight guard and the
 // watchdog into service, so it is pinned by running the page's own scheduled
 // timers (tests/test_a_panel_that_stopped_refreshing_kept_its_last_render.py).
+applyTab();
+if(typeof window!=="undefined"&&typeof window.addEventListener==="function")
+  window.addEventListener("hashchange",onHashChange);
 tick();setInterval(()=>watchRefresh(Date.now()),1000);
 </script></body></html>

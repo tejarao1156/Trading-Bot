@@ -10,6 +10,22 @@ The check is a function over a page's text, `violations()`, so it can be run on
 the real page (which must have none) and on mutated copies of it (each of which
 must have one): a lock that has never been seen to fail is a lock nobody knows
 works.
+
+UI-3 (tabs) -- the lock was widened CONSCIOUSLY, by exactly one thing and nothing
+else: NAVIGATION. A tab is an `<a data-tab="x" href="#x">`: a link whose whole
+effect is the URL hash, which chooses which pane is visible. The widening is:
+
+* an element carrying a `data-tab` attribute is allowed, but only as an `<a>`
+  whose `href` is `#` plus the very same tab name (never a path, never a URL);
+  any other `<a>` is still a violation, and so is any other element carrying one;
+* ONE `addEventListener`, the browser's own `hashchange` on `window`, whose
+  handler (`onHashChange`) does nothing but re-choose the tab and repaint from
+  reads already in hand. No `click` listener, no second `.on<event>=`.
+
+Nothing else was relaxed: no button, form, input, select or textarea, no
+`method`/`body`/`headers`, exactly one `fetch` and it a plain GET. A new test
+(`test_the_page_gained_a_control_that_acts_on_the_bot`) shows that each way a
+control could be smuggled in under the cover of "navigation" is still caught.
 """
 import re
 
@@ -26,6 +42,31 @@ def _split(html: str) -> tuple[str, str]:
     return markup, strip_comments("\n".join(scripts))
 
 
+TAB_NAMES = ("home", "trades", "graphs", "news", "market", "learning", "system")
+
+
+def _nav_violations(tag: str, attrs: str, template: bool = False) -> list[str]:
+    """A navigation link is `<a data-tab="x" href="#x">` and nothing more."""
+    out: list[str] = []
+    a = " " + attrs
+    tab = re.search(r"\sdata-tab\s*=\s*\"([^\"]*)\"", a)
+    href = re.search(r"\shref\s*=\s*\"([^\"]*)\"", a)
+    if tag != "a":
+        return [f"<{tag}> carries data-tab (only <a> may)"]
+    if not tab:
+        return [f"an <a> without data-tab: {attrs.strip()[:50]!r}"]
+    if not href or not href.group(1).startswith("#"):
+        return [f"a tab link whose href is not a hash: {attrs.strip()[:60]!r}"]
+    name, target = tab.group(1), href.group(1)[1:]
+    if name != target:
+        out.append(f"data-tab {name!r} and href #{target} disagree")
+    if not template and name not in TAB_NAMES:
+        out.append(f"data-tab {name!r} is not a tab")
+    if re.search(r"\s(target|download|ping|rel)\s*=", a):
+        out.append("a tab link with target/download/ping/rel")
+    return out
+
+
 def violations(html: str) -> list[str]:
     markup, script = _split(html)
     whole = markup + "\n" + script
@@ -39,8 +80,40 @@ def violations(html: str) -> list[str]:
     # An `on*=` attribute, in markup or in a template literal.
     for m in re.finditer(r"<[a-zA-Z][^<>]*?\son[a-z]+\s*=", whole):
         found.append(f"an event-handler attribute: {m.group(0)[-40:]!r}")
-    if "addEventListener(" in script:
-        found.append("addEventListener( appears in the script")
+    # The ONE listener the page may have: the browser's `hashchange` on window,
+    # handled by `onHashChange`. Anything else (a click, a submit, a second one)
+    # is a second way to act on the page.
+    allowed_listener = re.compile(
+        r'window\.addEventListener\(\s*"hashchange"\s*,\s*onHashChange\s*\)')
+    n_listeners = script.count("addEventListener(")
+    n_allowed = len(allowed_listener.findall(script))
+    if n_listeners != n_allowed or n_allowed > 1:
+        found.append(f"addEventListener( appears {n_listeners} times in the script; "
+                     f"only window.addEventListener(\"hashchange\", onHashChange) is allowed")
+    hc = re.search(r"function onHashChange\(\)\{(.*?)\n\}", script, re.S)
+    if n_allowed and not (hc and re.fullmatch(
+            r"\s*applyTab\(\);\s*if\(lastD\)\s*paint\(lastD\);\s*", hc.group(1))):
+        found.append("onHashChange does more than applyTab() and a repaint from lastD")
+    # Navigation is links to a place on THIS page and nothing else.
+    for m in re.finditer(r"<([a-zA-Z][\w-]*)\b([^<>]*?)>", markup):
+        tag, attrs = m.group(1).lower(), m.group(2)
+        has_tab = re.search(r"\sdata-tab\s*=", " " + attrs)
+        if tag == "a" or has_tab:
+            found.extend(_nav_violations(tag, attrs))
+    # The same in markup the script builds (a template literal).
+    for m in re.finditer(r"<(a)\b([^<>]*?)>", script):
+        found.extend(_nav_violations("a", m.group(2), template=True))
+    for m in re.finditer(r"<([a-zA-Z][\w-]*)\b([^<>]*?\sdata-tab\s*=[^<>]*)>", script):
+        if m.group(1).lower() != "a":
+            found.append(f"<{m.group(1)}> carries data-tab (only <a> may)")
+    # No other way off the page, and no other transport.
+    for pat, what in ((r"location\.(href|pathname|search)\s*=(?!=)", "a location assignment"),
+                      (r"location\.(assign|replace)\(", "location.assign/replace"),
+                      (r"window\.open\(", "window.open"),
+                      (r"\.submit\(", ".submit("),
+                      (r"XMLHttpRequest|sendBeacon|WebSocket|EventSource", "a second transport")):
+        if re.search(pat, script):
+            found.append(f"{what} appears in the script")
     for m in re.finditer(r"createElement\(\s*[\"'](button|form|input|select|textarea)[\"']",
                          script):
         found.append(f"createElement({m.group(1)})")
@@ -135,3 +208,65 @@ def test_a_comment_naming_the_forbidden_tags_is_not_a_control():
     a lock that a comment can trip is a lock somebody deletes."""
     assert "<button" in PAGE.lower(), "premise: the comment is still there"
     assert violations(PAGE) == []
+
+
+# ---- UI-3: navigation is allowed, and ONLY navigation --------------------------
+def test_the_tabs_are_navigation_links_and_nothing_acts():
+    """The seven tab links are the whole of what the widened lock lets in."""
+    markup, _ = _split(PAGE)
+    nav = re.search(r'<nav class="tabs".*?</nav>', markup, re.S).group(0)
+    tabs = re.findall(r'<a class="tab" data-tab="(\w+)" href="#(\w+)">', nav)
+    assert [t for t, _h in tabs] == list(TAB_NAMES)
+    assert all(t == h for t, h in tabs)
+    assert violations(PAGE) == []
+
+
+def test_the_page_gained_a_control_that_acts_on_the_bot():
+    """Each way a control could be smuggled in under the cover of 'navigation'.
+
+    The tab links were allowed because following one only changes the URL hash.
+    A link that goes to a path (``/api/...``), a link with no ``data-tab`` that
+    looks like a normal anchor, a ``data-tab`` on a button or a div, a click
+    listener, a second ``hashchange`` handler that does a little more, a tab link
+    that opens a window -- each is exactly what the widening must not have let
+    through. Every one must produce a violation.
+    """
+    nav_link = '<a class="tab" data-tab="home" href="#home">Home</a>'
+    assert nav_link in PAGE, "premise: the markup the mutations replace is still there"
+    mutants = {
+        "a tab link to a path": nav_link.replace('href="#home"', 'href="/api/halt/clear"'),
+        "a tab link to another site": nav_link.replace('href="#home"', 'href="https://x.test/#home"'),
+        "an anchor with no data-tab": '<a class="tab" href="#home">Home</a>',
+        "an anchor to a path with no data-tab": '<a href="/api/halt/clear">halt</a>',
+        "data-tab on a div": '<div class="tab" data-tab="home">Home</div>',
+        "data-tab on a button": '<button class="tab" data-tab="home">Home</button>',
+        "data-tab and href that disagree": nav_link.replace('href="#home"', 'href="#trades"'),
+        "a tab that is not a tab": nav_link.replace('data-tab="home" href="#home"',
+                                                    'data-tab="halt" href="#halt"'),
+        "a tab link with a click handler": nav_link.replace("<a ", '<a onclick="go()" '),
+        "a tab link that opens a window": nav_link.replace("<a ", '<a target="_blank" '),
+    }
+    for what, tag in mutants.items():
+        mutated = PAGE.replace(nav_link, tag, 1)
+        assert mutated != PAGE, what
+        assert violations(mutated), f"the lock let this through: {what}"
+    # And in the script: a second listener, a hashchange handler that does more,
+    # a navigation by assignment, a second transport.
+    hook = "function renderOpenChip(acct){"
+    scripted = {
+        "a click listener": hook + ' window.addEventListener("click", ()=>1); ',
+        "a second hashchange listener": hook + ' window.addEventListener("hashchange", onHashChange); ',
+        "a location assignment": hook + ' window.location.href="/api/x"; ',
+        "a beacon": hook + ' navigator.sendBeacon("/api/x"); ',
+        "a window.open": hook + ' window.open("/api/x"); ',
+    }
+    for what, code in scripted.items():
+        mutated = PAGE.replace(hook, code, 1)
+        assert mutated != PAGE, what
+        assert violations(mutated), f"the lock let this through: {what}"
+    grows = PAGE.replace("  applyTab();\n  if(lastD) paint(lastD);",
+                         "  applyTab();\n  get(\"/api/x\");\n  if(lastD) paint(lastD);", 1)
+    assert grows != PAGE and any("onHashChange" in v for v in violations(grows))
+    template = PAGE.replace(' <a data-tab="${esc(i.link)}" href="#${esc(i.link)}">',
+                            ' <a data-tab="${esc(i.link)}" href="/api/${esc(i.link)}">', 1)
+    assert template != PAGE and violations(template), "a script-built tab link to a path"

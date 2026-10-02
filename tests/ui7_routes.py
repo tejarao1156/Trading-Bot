@@ -183,4 +183,10 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
          "held_at": ["webull"], "note": "n"}]}
     r["/api/blockers"] = {**r["/api/blockers"], "binding_factor": "news",
                           "verdict": "News is the binding factor."}
+    # UI-3: the Graphs tab's TSLA series. Not served in this fixture, which is
+    # exactly what a bot process older than the endpoint answers (the page draws
+    # "not served", never a line).
+    r["/api/intraday"] = {"available": False,
+                          "note": "no five-minute series this cycle",
+                          "last_bar_at": None, "last_bar_age_s": None, "stale": None}
     return r
