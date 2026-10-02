@@ -76,7 +76,7 @@ def _render(payload: dict, expr: str) -> str:
     if node is None:
         pytest.skip("node is not on PATH; the served helpers cannot be run here")
     prog = ("\n".join(_fn(n) for n in
-                      ("esc", "factorPct", "ago", "n2tWord", "n2tCard"))
+                      ("esc", "factorPct", "ago", "n2tWord", "n2tBody", "n2tCard"))
             + "\nconst x=" + json.dumps(payload) + ";"
             + f"\nconsole.log({expr});\n")
     proc = subprocess.run([node, "-e", prog], capture_output=True, text=True,
@@ -617,7 +617,7 @@ def test_the_endpoint_answers_with_nothing_published_at_all():
 
 # -------------------------------------- the page reads what the API serves
 def _page_reads(prefix: str) -> set[str]:
-    src = _fn("n2tCard") + "\n" + _fn("renderNewsToTrade")
+    src = _fn("n2tBody") + "\n" + _fn("n2tCard") + "\n" + _fn("renderNewsToTrade")
     return set(re.findall(rf"\b{prefix}\.([A-Za-z_][\w]*)", src))
 
 
@@ -670,7 +670,7 @@ def test_the_page_fetches_the_endpoint_and_renders_it(snapshot, now):
     assert ENDPOINT in src, "the page never fetches the endpoint"
     refresh = src.split("async function refresh(")[1]
     assert f'get("{ENDPOINT}")' in refresh
-    assert "renderNewsToTrade(n2t)" in refresh
+    assert "renderNewsToTrade(n2t" in refresh      # UI-2b adds the listed-stories argument
     html = INDEX.read_text(encoding="utf-8")
     for element in ('id="n2t"', 'id="t-n2t"', 'id="n2thead"', 'id="n2tnote"'):
         assert element in html, element

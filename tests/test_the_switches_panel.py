@@ -169,13 +169,13 @@ def test_an_unreadable_switch_showed_off(tmp_path, monkeypatch):
     assert row(body, "lab_enabled")["source"] == "unknown"
     assert row(body, "dry_run")["state"] == "ON"
 
-    import tbot.data.webull_quotes as wq
+    import tbot.app as app_mod
 
-    def boom(env=None):
+    def boom(env, key):
         raise RuntimeError("cannot read")
-    monkeypatch.setattr(wq, "armed_for", boom)
-    chain = row(served(tmp_path), "webull_chain")
-    assert chain["state"] == "UNKNOWN" and "could not be read" in chain["detail"]
+    monkeypatch.setattr(app_mod, "_standby_on", boom)
+    standby = row(served(tmp_path), "standby_pyth")
+    assert standby["state"] == "UNKNOWN" and "could not be read" in standby["detail"]
 
     nothing = api_mod._switches_payload(DashboardState(config={}), NOW)
     assert {r["state"] for r in nothing["rows"] if r["kind"] == "config"} == {"UNKNOWN"}
@@ -302,9 +302,31 @@ def test_the_switches_panel_read_a_host_switch_differently_from_its_consumer(
     assert (row(body, "allow_databento")["state"] == "ON") == allow_databento(env)
 
 
+@pytest.mark.parametrize("spelling", [*SPELLINGS, "shadow", "Off", "NO"])
+def test_the_switches_panel_read_a_webull_switch_differently_from_armed_for(spelling):
+    """The Webull data switches are read by ``armed_for``; the panel must agree with it
+    for every spelling, without importing the module (a test keeps that module's
+    readers to one place)."""
+    from tbot.data.webull_quotes import armed_for
+    for name, which in (("TBOT_WEBULL_QUOTES", "quotes"), ("TBOT_WEBULL_CHAIN", "chain"),
+                        ("TBOT_WEBULL_BARS", "bars")):
+        env = {name: spelling}
+        assert api_mod._webull_feature_armed(env, name) == (which in armed_for(env)), (name, spelling)
+
+
+def test_a_setting_nothing_reads_was_shown_as_a_working_switch(tmp_path):
+    """``source_alpaca_enabled`` is on the repository's own unread list: it shows its
+    state and says plainly that changing it does nothing."""
+    r = row(served(tmp_path), "source_alpaca_enabled")
+    assert "nothing reads this setting" in r["what"]
+    assert "nothing reads" not in row(served(tmp_path), "lab_enabled")["what"]
+
+
 def test_the_switches_reader_imported_a_module_nothing_on_the_trading_path_calls():
     """Importing ``broker.registry`` or ``data.databento`` from the dashboard made
     ``webull_true_leg_quantity_enabled`` and ``Reservation`` look wired."""
     tree = ast.parse(pathlib.Path(api_mod.__file__).read_text())
     imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
     assert "tbot.broker.registry" not in imported and "tbot.data.databento" not in imported
+    assert "tbot.data.webull_quotes" not in imported, \
+        "a second reader of the Webull quotes module (tests/test_webull_quotes.py keeps it to one)"

@@ -5405,10 +5405,6 @@ _SWITCH_WHAT: dict[str, str] = {
         "Trade post-mortem: explains each closed trade as move, volatility, decay, "
         "spread and fees."),
     "news_persistence_enabled": "Keeps the news stories it reads instead of discarding them.",
-    "source_alpaca_enabled": "News source: Alpaca.",
-    "source_x_syndication_enabled": "News source: X syndication.",
-    "source_google_news_enabled": (
-        "News source: Google News (off by default: its robots.txt disallows the feed)."),
     "llm_enabled": (
         "Model layer: lets a language model classify news. It never prices, sizes "
         "or decides."),
@@ -5479,6 +5475,16 @@ def _host_switch_on(env: Mapping[str, str], name: str) -> bool:
     return str(env.get(name, "") or "").strip().lower() in _HOST_SWITCH_ON
 
 
+_WEBULL_OFF_SPELLINGS = ("0", "false", "off", "no")
+
+
+def _webull_feature_armed(env: Mapping[str, str], name: str) -> bool:
+    """The Webull quotes module's ``armed_for`` for one switch: a non-empty value that is not an
+    explicit off spelling arms."""
+    value = str(env.get(name, "") or "").strip().lower()
+    return value not in ("", *_WEBULL_OFF_SPELLINGS)
+
+
 def _env_switch_value(name: str, env: Mapping[str, str]) -> tuple[bool | None, str | None]:
     """ON / OFF / ``None`` (unknown) for one environment-only switch, read by the
     function the consuming code itself uses. ``detail`` explains a surprise."""
@@ -5501,18 +5507,19 @@ def _env_switch_value(name: str, env: Mapping[str, str]) -> tuple[bool | None, s
             # pins this helper to both consumers for every spelling.
             return _host_switch_on(env, name), None
         if name in ("TBOT_WEBULL_QUOTES", "TBOT_WEBULL_CHAIN", "TBOT_WEBULL_BARS"):
-            from tbot.data.webull_quotes import armed_for
-
-            armed = armed_for(dict(env))
-            which = {"TBOT_WEBULL_QUOTES": "quotes", "TBOT_WEBULL_CHAIN": "chain",
-                     "TBOT_WEBULL_BARS": "bars"}[name]
-            if name == "TBOT_WEBULL_BARS" and which in armed:
+            # Not imported from the Webull quotes module: a test keeps its
+            # readers to one place, because a credential must not reach a second
+            # place that can build a client, and a dashboard that only asks "is it
+            # armed" has no need to. ``test_the_switches_panel_read_a_webull_switch_
+            # differently_from_armed_for`` pins this helper to ``armed_for``.
+            armed = _webull_feature_armed(env, name)
+            if name == "TBOT_WEBULL_BARS" and armed:
                 from tbot.app import bars_mode
 
                 mode = bars_mode(env)
                 detail = ("shadow: records and measures, decides nothing"
                           if mode == "shadow" else "on: decides on Webull's bars")
-            return which in armed, detail
+            return armed, detail
         if name == "TBOT_ALLOW_YAHOO":
             from tbot.data.sources import _yahoo_allowed
 
@@ -5549,6 +5556,7 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     except Exception:                              # pragma: no cover - defensive
         pinned = frozenset()
     rows_table, table_note = _read_settings_rows(cfg)
+    from tbot.storage.config_table import NOT_YET_READ as unread_keys
 
     rows: list[dict[str, Any]] = []
     for key, default in DEFAULTS.items():
@@ -5573,7 +5581,11 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
         rows.append({
             "name": key, "env": env_name, "kind": "config", "state": label,
             "source": source, "default": _switch_label(default),
-            "what": _SWITCH_WHAT.get(key, "no description has been written for this switch yet"),
+            # A key the repository lists as unread is said to be unread: showing it
+            # ON beside a description would claim it does something.
+            "what": ("nothing reads this setting yet, so changing it does nothing"
+                     if key in unread_keys else
+                     _SWITCH_WHAT.get(key, "no description has been written for this switch yet")),
             "change_line": (off_line if label == "ON" else on_line if label == "OFF"
                             else f"{on_line} or {off_line}"),
             "detail": None})
