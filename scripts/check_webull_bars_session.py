@@ -31,7 +31,13 @@ named by an explicit ``--out``.
                   chain's print until a distribution exists, so it reports one.
 
 **What a pass means.** The session passes only if it is complete, every
-``webull_bars:`` line says ``mode=on``, and G1 to G7, G9 and G10 all pass. A
+``webull_bars:`` line says ``mode=on``, and G1 to G7, G9 and G10 all pass. "Full"
+means the bot ran it: the log must hold at least ``MIN_CYCLE_COVERAGE_PCT`` of the
+session's minutes as cycle lines (G2 fails below it; G1, G6 and G10 are then
+INSUFFICIENT, because what the log does not show is unknown, not clean). G9 reads
+the drive's wording in the ledger; only a fire and an age refusal name their bar,
+so a reading that names none is attributed to Webull by the session (all stage
+lines ``mode=on``, no request to the old source), never by its own words. A
 session that ran with ``off`` or ``shadow`` (or whose mode the log cannot show) is
 not judged: the script says so and marks every item NOT MEASURED. Two
 consecutive such sessions are required. A pass proves the feed behaved on those
@@ -110,6 +116,12 @@ CHAIN_REQUESTS_BAND = (27, 30)
 day-one checklist (27-30). Outside it the chain's budget is not "unchanged"."""
 BUCKET_S = 300.0
 """G4: one 5-minute bucket, the grace after an outage for a withheld bucket."""
+MIN_CYCLE_COVERAGE_PCT = 97
+"""The log must hold at least this share of the session's minutes as cycle lines.
+The loop runs once a minute, so a session the bot really ran holds about one
+cycle per minute (measured 388 to 389 of 390 on 28 Sep to 1 Oct, 99.5%). The
+design never said how many cycles make a "full" session; 97% leaves room for
+about eleven slow cycles and cannot be met by a bot that was down for two hours."""
 DEGRADED_LEVEL_MAX = 3
 """G10: a cycle at L3 or lower while webull_bars was not healthy cannot be ruled
 out as attributable (the ladder's reason is not logged)."""
@@ -249,6 +261,24 @@ def _log_missing(ident: str, title: str, facts: LogFacts) -> dict[str, Any]:
     return _item(ident, title, NOT_MEASURED, facts.reason or "the log was not read")
 
 
+def cycle_coverage(facts: LogFacts, session: Session) -> tuple[int, int, bool]:
+    """``(logged, expected, covered)``: in-session cycle lines against the session's minutes.
+
+    A share taken of the cycle lines that exist says nothing about the cycles
+    that should have existed: a bot that ran 120 of 390 minutes would otherwise
+    pass every share test with a perfect 100% of 120. What the log does not
+    show is unknown, not clean (CLAUDE.md section 2).
+    """
+    logged = sum(1 for c in facts.cycles if _in_session(session, c[0]))
+    expected = session.minutes
+    return logged, expected, logged * 100 >= MIN_CYCLE_COVERAGE_PCT * expected
+
+
+def _short_note(logged: int, expected: int) -> str:
+    return (f"the log holds {logged} of the session's {expected} cycles "
+            f"(bar {MIN_CYCLE_COVERAGE_PCT}%): the rest of the session is not shown")
+
+
 # -------------------------------------------------------------------- items
 def gate_g1(facts: LogFacts, session: Session) -> dict[str, Any]:
     title = "The old source was not asked"
@@ -266,10 +296,12 @@ def gate_g1(facts: LogFacts, session: Session) -> dict[str, Any]:
         return _item("G1", title, NOT_MEASURED,
                      "no in-session cycle line in the log: zero requests cannot be "
                      "told from a log that did not record the session", fig)
-    if len(cycles) < SAMPLE_FLOOR:
+    logged, expected, covered = cycle_coverage(facts, session)
+    fig["session_minutes"] = expected
+    if not covered:
         return _item("G1", title, INSUFFICIENT,
-                     f"0 requests, but only {len(cycles)} in-session cycles "
-                     f"(floor {SAMPLE_FLOOR})", fig)
+                     f"0 requests in what the log shows, but {_short_note(logged, expected)}: "
+                     f"zero cannot be told from unlogged", fig)
     return _item("G1", title, PASS,
                  f"0 requests to stockanalysis.com/api/charts or Yahoo bars in "
                  f"{len(cycles)} in-session cycles", fig)
@@ -282,21 +314,22 @@ def gate_g2(facts: LogFacts, session: Session) -> dict[str, Any]:
     cycles = [c for c in facts.cycles if _in_session(session, c[0])]
     stage = [s for s in facts.stage if _in_session(session, s["at"])]
     answered = sum(1 for s in stage if s["answered"] == "1")
-    fig = {"in_session_cycles": len(cycles), "stage_lines": len(stage),
-           "answered": answered,
-           "coverage": _pct(len(stage), len(cycles)),
+    logged, expected, covered = cycle_coverage(facts, session)
+    fig = {"in_session_cycles": len(cycles), "session_minutes": expected,
+           "stage_lines": len(stage), "answered": answered,
+           "cycle_share_of_session": _pct(logged, expected),
            "answered_share": _pct(answered, len(cycles))}
     if not cycles:
         return _item("G2", title, NOT_MEASURED,
                      "no in-session cycle line in the log to count against", fig)
-    covered, ok_answer = _share_ok(len(stage), len(cycles)), _share_ok(answered, len(cycles))
-    detail = (f"webull_bars: line in {fig['coverage']} of {len(cycles)} in-session "
-              f"cycles, answered=1 in {fig['answered_share']} (bar {MIN_SHARE_PCT}%)")
-    if not (covered and ok_answer):
+    # `answered` cannot exceed the stage lines, so the answered share is also the
+    # stage-line coverage: a cycle with no webull_bars: line is a cycle not answered.
+    detail = (f"answered=1 in {fig['answered_share']} of {len(cycles)} logged in-session "
+              f"cycles (bar {MIN_SHARE_PCT}%), {len(stage)} with a webull_bars: line; "
+              f"{logged} of the session's {expected} cycles logged "
+              f"({fig['cycle_share_of_session']}, bar {MIN_CYCLE_COVERAGE_PCT}%)")
+    if not covered or not _share_ok(answered, len(cycles)):
         return _item("G2", title, FAIL, detail, fig)
-    if len(cycles) < SAMPLE_FLOOR:
-        return _item("G2", title, INSUFFICIENT,
-                     f"{detail}; only {len(cycles)} cycles (floor {SAMPLE_FLOOR})", fig)
     return _item("G2", title, PASS, detail, fig)
 
 
@@ -449,9 +482,13 @@ def gate_g6(report: dict[str, Any] | None, why: str, facts: LogFacts,
         chain = [n for t, n in facts.chain_requests if _in_session(session, t)]
         fig.update(option_snapshot_429=len(snap), bars_429_in_log=len(bars),
                    chain_cycles=len(chain))
+        logged, expected, covered = cycle_coverage(facts, session)
         if snap:
             parts.append((FAIL, f"{len(snap)} option-snapshot 429 in the session "
                                 f"(first {snap[0][0]:%H:%M:%S}); the baseline had 1 in 1,417"))
+        elif not covered:
+            parts.append((INSUFFICIENT, f"0 option-snapshot 429 in what the log shows, but "
+                                        f"{_short_note(logged, expected)}"))
         else:
             parts.append((PASS, "0 option-snapshot 429 in the session"))
         if bars:
@@ -625,7 +662,32 @@ def classify_drive_text(text: str) -> tuple[str, float | None]:
     return "unclassified", None
 
 
-def gate_g9(ledger: Path | None, session: Session) -> dict[str, Any]:
+def unnamed_readings_attributable(facts: LogFacts | None, session: Session
+                                  ) -> tuple[bool, str]:
+    """May a drive reading that names no bar be attributed to Webull's bar?
+
+    Only some of the drive's wording names its bar: a fire ("... on a webull 1m
+    bar 1.3 minutes old") and an age refusal do; the below-threshold, cooldown
+    and same-signal readings, which are most of a day's rows, never do (measured
+    on the ledger of 28 Sep to 1 Oct: 6, 5, 52 and 6 rows named a bar against 282,
+    285, 109 and 286 that did not). They are therefore attributed by the session,
+    not by their own words, and only when the session shows it: every in-session
+    stage line says ``mode=on`` and the log shows no request to the old source.
+    A session that cannot show both leaves them unattributed and uncounted.
+    """
+    if facts is None or not facts.readable:
+        return False, "the log was not read, so the session's source cannot be shown"
+    modes = {s["mode"] for s in facts.stage if _in_session(session, s["at"])}
+    if modes != {"on"}:
+        return False, f"the session's stage lines do not all say mode=on (saw {sorted(modes)})"
+    asked = [t for t, _ in facts.old_source if _in_session(session, t)]
+    if asked:
+        return False, f"the old source was asked {len(asked)} time(s) in the session"
+    return True, "the session ran mode=on with 0 requests to the old source"
+
+
+def gate_g9(ledger: Path | None, session: Session,
+            facts: LogFacts | None = None) -> dict[str, Any]:
     title = "The drive priced only on Webull's 1-minute bar"
     if ledger is None or not Path(ledger).expanduser().exists():
         return _item("G9", title, NOT_MEASURED, "no ledger to read the drive wording from")
@@ -642,23 +704,32 @@ def gate_g9(ledger: Path | None, session: Session) -> dict[str, Any]:
             bad.append(f"{at:%H:%M:%S} on a bar that is not Webull's 1-minute bar")
         elif kind == "webull-fire" and (age or 0.0) > DRIVE_BAR_MAX_AGE_MIN:
             bad.append(f"{at:%H:%M:%S} fired on a Webull bar {age:.1f} min old")
-    judged = sum(v for k, v in kinds.items() if k != "unclassified")
-    fig = {"readings": judged, "by_kind": dict(kinds),
-           "not_a_bar_reading": kinds.get("unclassified", 0),
-           "naive_rows_skipped": got["naive_rows_skipped"], "first_bad": bad[:10]}
+    direct = kinds.get("webull-fire", 0) + kinds.get("webull-refusal", 0)
+    unnamed = kinds.get("unclassified", 0)
+    attributable, how = unnamed_readings_attributable(facts, session)
+    judged = direct + (unnamed if attributable else 0)
+    fig = {"readings": judged, "by_kind": dict(kinds), "named_webull_bar": direct,
+           "name_no_bar": unnamed, "name_no_bar_attributed_to_the_session": attributable,
+           "attribution": how, "naive_rows_skipped": got["naive_rows_skipped"],
+           "first_bad": bad[:10]}
     if bad:
         return _item("G9", title, FAIL, f"{len(bad)} reading(s): {bad[0]}", fig)
-    if judged == 0:
+    if direct == 0:
         return _item("G9", title, NOT_MEASURED,
-                     "the ledger holds no drive reading that names its bar for the day "
-                     "(a quiet day proves nothing)", fig)
+                     f"no drive reading for the day names its bar ({unnamed} name none): the "
+                     f"source of a reading is shown by its own wording only on a fire or an "
+                     f"age refusal, and a quiet day proves nothing", fig)
+    held_back = "" if attributable or not unnamed else (
+        f"; {unnamed} reading(s) name no bar and are not counted: {how}")
     if judged < SAMPLE_FLOOR:
         return _item("G9", title, INSUFFICIENT,
-                     f"{judged} drive reading(s), all on Webull's bar (floor "
-                     f"{SAMPLE_FLOOR})", fig)
+                     f"{judged} attributable drive reading(s), none against Webull (floor "
+                     f"{SAMPLE_FLOOR}){held_back}", fig)
     return _item("G9", title, PASS,
-                 f"{judged} drive readings, all on a Webull 1m bar of at most "
-                 f"{DRIVE_BAR_MAX_AGE_MIN:g} min or a counted age refusal", fig)
+                 f"{judged} drive readings, none on another source: {direct} name a Webull "
+                 f"1m bar of at most {DRIVE_BAR_MAX_AGE_MIN:g} min or are a counted age "
+                 f"refusal, {judged - direct} name no bar (below-threshold, cooldown and "
+                 f"same-signal wording) and rest on the session alone ({how}){held_back}", fig)
 
 
 def gate_g10(facts: LogFacts, ledger: Path | None, session: Session) -> dict[str, Any]:
@@ -705,9 +776,10 @@ def gate_g10(facts: LogFacts, ledger: Path | None, session: Session) -> dict[str
               f"in-session cycles (bar {MIN_SHARE_PCT}%)")
     if not _share_ok(healthy, len(cycles)):
         return _item("G10", title, FAIL, detail, fig)
-    if len(cycles) < SAMPLE_FLOOR:
+    logged, expected, covered = cycle_coverage(facts, session)
+    if not covered:
         return _item("G10", title, INSUFFICIENT,
-                     f"{detail}; only {len(cycles)} cycles (floor {SAMPLE_FLOOR})", fig)
+                     f"{detail}; {_short_note(logged, expected)}", fig)
     if off:
         return _item("G10", title, NOT_MEASURED,
                      f"{detail}, but {len(off)} cycle(s) were not healthy "
@@ -819,7 +891,7 @@ def evaluate(day: dt.date, *, data_dir: str | Path, log_path: str | Path,
         gate_g1(facts, session), gate_g2(facts, session), gate_g3(report, why),
         gate_g4(report, why, lines, session), gate_g5(report, why),
         gate_g6(report, why, facts, session), gate_g7(report, why, session, data_dir),
-        gate_g8(facts, session), gate_g9(ledger, session),
+        gate_g8(facts, session), gate_g9(ledger, session, facts),
         gate_g10(facts, ledger, session),
     ]
     mode = session_mode(facts, session)
@@ -842,10 +914,20 @@ def evaluate(day: dt.date, *, data_dir: str | Path, log_path: str | Path,
         why_not = ([f"session mode {mode['status']}"] if mode["status"] != PASS else []) \
             + [f"{i['id']} {i['status']}" for i in gating if i["status"] != PASS]
         verdict = "THIS SESSION DOES NOT PASS: " + ", ".join(why_not)
+    logged, expected, covered = cycle_coverage(facts, session)
+    option_book = chain_snapshots(None if parquet_dir is None else Path(parquet_dir), session)
+    if option_book.get("status") == "read":
+        # A witness to the log, never a verdict: the chain's snapshots are written by
+        # the same loop, so a log that shows far fewer cycles than the book holds is a
+        # truncated or rotated log, and the operator should look there first.
+        seen = option_book["snapshots_in_session"]
+        option_book["log_cycles"] = logged
+        option_book["agrees_with_log"] = abs(seen - logged) * 100 <= 5 * expected
     return {
         "date": day.isoformat(), "symbol": symbol,
         "session": {"open": f"{session.open:%H:%M}", "close": f"{session.close:%H:%M}",
                     "minutes": session.minutes, "complete": complete,
+                    "cycles_logged": logged, "cycles_covered": covered,
                     "as_of": as_of.isoformat()},
         "mode": mode, "items": items,
         "overall": {"passes": passed, "verdict": verdict, "blockers": blockers,
@@ -861,8 +943,7 @@ def evaluate(day: dt.date, *, data_dir: str | Path, log_path: str | Path,
                      else report["unreadable_lines"], "reason": why},
             "ledger": {"path": None if ledger is None else str(ledger),
                        "opened": "mode=ro"},
-            "option_book": chain_snapshots(
-                None if parquet_dir is None else Path(parquet_dir), session),
+            "option_book": option_book,
         },
     }
 
@@ -871,7 +952,8 @@ def render(result: dict[str, Any]) -> str:
     s = result["session"]
     out = [f"WB-D live-bars gate  {result['date']}  {result['symbol']}  "
            f"session {s['open']}-{s['close']} ET "
-           f"({'complete' if s['complete'] else 'NOT complete'})",
+           f"({'complete' if s['complete'] else 'NOT complete'}, "
+           f"{s['cycles_logged']} of {s['minutes']} cycles logged)",
            f"session mode   {result['mode']['status']:<13} {result['mode']['detail']}", ""]
     for i in result["items"]:
         out.append(f"{i['id']:<4} {i['status']:<13} {i['title']}")

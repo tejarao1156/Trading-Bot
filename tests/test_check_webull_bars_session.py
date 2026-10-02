@@ -16,13 +16,17 @@ from __future__ import annotations
 import ast
 import dataclasses
 import datetime as dt
+import hashlib
 import importlib.util
+import io
 import json
+import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import types
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -108,6 +112,21 @@ def _record(root: Path, cycles: int, reader=None, *, close_out: bool = False) ->
 def good_bars(tmp_path_factory):
     """One whole clean session, recorded once (about 7 s) and copied per test."""
     return _record(tmp_path_factory.mktemp("good-bars"), 390, close_out=True)
+
+
+HOLE_AT = 20                                       # the 09:50 minute
+
+
+@pytest.fixture(scope="module")
+def holey_bars(tmp_path_factory):
+    """A whole session in which the feed never delivered one minute (09:50).
+
+    390 cycles, every one answered, so the tape is complete except for the one
+    hole: 389 of 390 minutes (99.74%), inside the 99% bar. What fails it, if
+    anything, is the book's own withheld 5-minute bucket, not the share.
+    """
+    return _record(tmp_path_factory.mktemp("holey-bars"), 390,
+                   _Reader(missing=(HOLE_AT,)), close_out=True)
 
 
 # --------------------------------------------------------------- synthetic log
@@ -205,7 +224,7 @@ def _ledger(path: Path, *, drive=None, health=None) -> Path:
 
 
 # ------------------------------------------------------------ option-book parquet
-def _book(root: Path, n: int = 40) -> Path:
+def _book(root: Path, n: int = 390) -> Path:
     rows = []
     for k in range(n):
         t = _cycle_t(k).astimezone(dt.UTC)
@@ -337,11 +356,21 @@ def test_a_clean_session_failed_the_drive_bar_age_gate(gate, day):
 
 
 # ================================================================== G4
-def test_a_session_with_a_hole_passed_the_completeness_gate(gate, tmp_path, day):
-    data = _short_bars(tmp_path, 60, _Reader(minutes=80, missing=(20,)))
-    g4 = dataclasses.replace(day, data_dir=data).items(gate)["G4"]
-    assert g4["status"] == "FAIL"
-    assert "09:50" in g4["figures"]["holes"]
+def test_a_session_with_a_hole_passed_the_completeness_gate(gate, holey_bars, day):
+    """One minute the feed never delivered, in a session otherwise whole.
+
+    Its share is 389 of 390 (99.74%), inside the 99% bar, so the share cannot be
+    what fails it: the book withheld the 5-minute bucket around the hole while
+    the feed was answering, inside the drive window, and that is the FAIL. The
+    hole is listed either way.
+    """
+    shutil.rmtree(day.data_dir / "bars")
+    shutil.copytree(holey_bars / "bars", day.data_dir / "bars")
+    g4 = day.items(gate)["G4"]
+    assert g4["figures"]["holes"] == ["09:50"], g4
+    assert g4["figures"]["share"] * 100 >= gate.MIN_SHARE_PCT        # not the share
+    assert g4["figures"]["withheld_5m_cycles_in_drive_window"] > 0
+    assert g4["status"] == "FAIL" and "withheld" in g4["detail"], g4
 
 
 def test_a_withheld_bucket_inside_the_drive_window_passed_the_completeness_gate(
@@ -422,6 +451,56 @@ def test_a_hole_the_book_never_flagged_passed_the_completeness_gate(gate, day):
     assert g4["status"] == "FAIL", g4
     assert g4["figures"]["holes"] == ["10:00", "10:01", "10:02", "10:03"]
     assert g4["figures"]["withheld_5m_cycles_in_drive_window"] == 0
+
+
+def _serve_row(at: dt.datetime, *, answered: bool = True, withheld: int = 1) -> dict:
+    return {"cycle_at": at.isoformat(), "request": {"answered": answered},
+            "intervals": {"5m": {"withheld": withheld}}}
+
+
+def test_a_withheld_bucket_before_the_drive_window_or_at_the_close_was_counted(gate):
+    """The drive window is [09:46:00, 16:00:00): its first second in, the closing bell out."""
+    session = gate.session_for(DAY)
+    start = OPEN + dt.timedelta(minutes=16)
+    rows = [_serve_row(start - dt.timedelta(seconds=1)), _serve_row(start),
+            _serve_row(CLOSE - dt.timedelta(seconds=1)), _serve_row(CLOSE)]
+    unexcused, excused = gate.withheld_in_window(rows, session)
+    assert unexcused == ["09:46:00", "15:59:59"] and excused == []
+    assert gate.drive_start(session) == start
+
+
+def test_an_outage_excused_a_bucket_before_it_or_beyond_one_bucket_length(gate):
+    """Excused: from the unanswered cycle itself to exactly 300 s after it; no later, never before."""
+    session = gate.session_for(DAY)
+    t = OPEN + dt.timedelta(hours=2)
+    outage = _serve_row(t, answered=False, withheld=1)         # its own bucket: excused
+    rows = [_serve_row(t - dt.timedelta(seconds=1)), outage,
+            _serve_row(t + dt.timedelta(seconds=300)), _serve_row(t + dt.timedelta(seconds=301))]
+    unexcused, excused = gate.withheld_in_window(rows, session)
+    assert excused == ["11:30:00", "11:35:00"], excused
+    assert unexcused == ["11:29:59", "11:35:01"], unexcused
+
+
+def test_a_request_at_the_bell_or_a_second_before_the_open_was_counted_in_the_session(
+        gate, day):
+    """In session is [09:30:00, 16:00:00): the open's first second counts, the close's does not."""
+    session = gate.session_for(DAY)
+    assert gate._in_session(session, OPEN)
+    assert not gate._in_session(session, OPEN - dt.timedelta(seconds=1))
+    assert gate._in_session(session, CLOSE - dt.timedelta(seconds=1))
+    assert not gate._in_session(session, CLOSE)
+    chart = ('HTTP Request: GET https://stockanalysis.com/api/charts/s/tsla/5D/c '
+             '"HTTP/1.1 200 OK"')
+    _log(day.log, extra=[(0, -CYCLE_S, "INFO", chart)])        # 09:30:00 exactly
+    assert day.items(gate)["G1"]["status"] == "FAIL"
+    _log(day.log, extra=[(0, -CYCLE_S - 1, "INFO", chart)])    # 09:29:59
+    assert day.items(gate)["G1"]["status"] == "PASS"
+    assert _cycle_t(389, 59 - CYCLE_S) == CLOSE - dt.timedelta(seconds=1)
+    _log(day.log, extra=[(389, 59 - CYCLE_S, "INFO", chart)])  # 15:59:59
+    assert day.items(gate)["G1"]["status"] == "FAIL"
+    assert _cycle_t(389, 60 - CYCLE_S) == CLOSE
+    _log(day.log, extra=[(389, 60 - CYCLE_S, "INFO", chart)])  # 16:00:00 exactly
+    assert day.items(gate)["G1"]["status"] == "PASS"
 
 
 # ================================================================== G5
@@ -540,6 +619,17 @@ def test_a_session_that_started_after_the_open_passed_the_provenance_gate(
     assert g7["status"] == "FAIL" and "not the open" in g7["detail"]
 
 
+def test_a_session_short_of_its_390_minutes_passed_the_provenance_gate(
+        gate, holey_bars, day):
+    """The first bar IS the open and every row is Webull's; only the minute count is wrong."""
+    shutil.rmtree(day.data_dir / "bars")
+    shutil.copytree(holey_bars / "bars", day.data_dir / "bars")
+    g7 = day.items(gate)["G7"]
+    assert g7["status"] == "FAIL", g7
+    assert "389 minutes of 390" in g7["detail"]
+    assert "not the open" not in g7["detail"] and "not (webull" not in g7["detail"]
+
+
 def test_a_delayed_feed_recorded_as_realtime_passed_the_provenance_gate(
         gate, tmp_path, day):
     """A feed that declares 15 minutes writes its rows under the delayed source."""
@@ -610,6 +700,71 @@ def test_a_quiet_drive_day_was_called_a_pass(gate, day):
     assert day.items(gate)["G9"]["status"] == "NOT MEASURED"
     _ledger(day.ledger, drive=[(16 + i, DRIVE_OK) for i in range(10)])
     assert day.items(gate)["G9"]["status"] == "INSUFFICIENT"
+
+
+QUIET = "opening drive +0.06% from the open: +0.06% is inside the +/-0.30% threshold"
+COOLDOWN = ("opening drive +0.41% from the open: fired 30m ago and a re-entry needs 120m, "
+            "so the previous position has not had its time")
+
+
+def _real_day_ledger(path, *, fires=3, quiet=200):
+    """A day shaped like the real ledger: a few fires, hundreds of rows naming no bar."""
+    rows = [(16 + i, DRIVE_OK) for i in range(fires)]
+    rows += [(20 + i, QUIET if i % 3 else COOLDOWN) for i in range(quiet)]
+    return _ledger(path, drive=rows)
+
+
+def test_the_drive_gate_could_never_leave_insufficient_on_a_real_day(gate, day):
+    """Measured 28 Sep to 1 Oct: 6, 5, 52 and 6 rows named a bar, 109 to 286 did not.
+
+    Counting only the rows that name their bar made G9 INSUFFICIENT every day, so
+    the verdict 'THIS SESSION PASSES' was unreachable. The rows that name none
+    count once the session shows its source (mode=on, no old-source request),
+    and a day with a few Webull fires and hundreds of quiet readings passes.
+    """
+    _real_day_ledger(day.ledger)
+    g9 = day.items(gate)["G9"]
+    assert g9["status"] == "PASS", g9
+    assert g9["figures"]["named_webull_bar"] == 3 and g9["figures"]["name_no_bar"] == 200
+    assert g9["figures"]["readings"] == 203
+    assert "rest on the session alone" in g9["detail"]
+    assert day.result(gate)["overall"]["passes"] is True
+
+
+def test_drive_rows_naming_no_bar_were_credited_to_a_session_that_asked_the_old_source(
+        gate, day):
+    """The same ledger on a session that asked stockanalysis: the quiet rows prove nothing."""
+    _real_day_ledger(day.ledger)
+    _log(day.log, old_source=(100,))
+    g9 = day.items(gate)["G9"]
+    assert g9["status"] == "INSUFFICIENT", g9
+    assert g9["figures"]["name_no_bar_attributed_to_the_session"] is False
+    assert g9["figures"]["readings"] == 3 and "not counted" in g9["detail"]
+    assert "old source was asked" in g9["figures"]["attribution"]
+
+
+def test_drive_rows_naming_no_bar_were_credited_to_a_session_that_was_not_all_on(gate, day):
+    _real_day_ledger(day.ledger)
+    _log(day.log, extra=[(200, 0, "INFO", "webull_bars: mode=shadow asked=1 count=3 "
+                                           "answered=1 problem=- new=1 final=1 delay=0.0 "
+                                           "endpoint=api.webull.com")])
+    g9 = day.items(gate)["G9"]
+    assert g9["status"] == "INSUFFICIENT", g9
+    assert "mode=on" in g9["figures"]["attribution"]
+    day.log.write_text("")
+    session = gate.session_for(DAY)
+    for facts in (None, gate.parse_log(day.root / "no-such.log", DAY)):
+        got = gate.gate_g9(day.ledger, session, facts)
+        assert got["status"] == "INSUFFICIENT", got
+        assert got["figures"]["name_no_bar_attributed_to_the_session"] is False
+
+
+def test_a_day_of_drive_rows_that_never_named_a_bar_was_called_a_pass(gate, day):
+    """No fire and no refusal: no reading shows its own source, so the day proves nothing."""
+    _real_day_ledger(day.ledger, fires=0, quiet=200)
+    g9 = day.items(gate)["G9"]
+    assert g9["status"] == "NOT MEASURED", g9
+    assert g9["figures"]["name_no_bar"] == 200
 
 
 def test_a_drive_row_from_another_day_or_a_naive_stamp_was_read_into_the_session(gate, day):
@@ -774,8 +929,42 @@ def test_a_short_clean_session_was_called_a_pass(gate, day):
     _log(day.log, cycles=range(12))
     items = day.items(gate)
     assert items["G1"]["status"] == "INSUFFICIENT"
-    assert items["G2"]["status"] == "INSUFFICIENT"
+    assert items["G2"]["status"] == "FAIL"                 # 12 of 390 cycles ran
     assert items["G10"]["status"] == "INSUFFICIENT"
+    assert day.result(gate)["overall"]["passes"] is False
+
+
+def test_a_session_the_bot_only_partly_ran_passed_as_a_full_session(gate, day):
+    """The bot ran 120 of 390 minutes; every share of what the log shows was 100%.
+
+    Cycles 200-259 and 330-389 only, over a whole recorded tape (the book's
+    backfill fills what the bot did not watch). Before the coverage floor this
+    returned 'THIS SESSION PASSES' with G1, G2, G6 and G10 all PASS.
+    """
+    _log(day.log, cycles=[*range(200, 260), *range(330, 390)])
+    result = day.result(gate)
+    got = {i["id"]: i["status"] for i in result["items"]}
+    assert got["G2"] == "FAIL", got
+    for ident in ("G1", "G6", "G10"):
+        assert got[ident] != "PASS", (ident, got)
+    assert result["overall"]["passes"] is False
+    assert result["overall"]["verdict"].startswith("THIS SESSION DOES NOT PASS")
+    assert "G2 FAIL" in result["overall"]["verdict"]
+    assert result["session"]["cycles_logged"] == 120 and result["session"]["cycles_covered"] is False
+    assert "120 of 390 cycles logged" in gate.render(result)
+
+
+def test_the_cycle_coverage_bar_moved(gate, day):
+    """97% of 390 minutes is 378.3: 379 cycles carry the session and 378 do not."""
+    _log(day.log, cycles=range(379))
+    result = day.result(gate)
+    assert result["session"]["cycles_covered"] is True
+    assert result["overall"]["passes"] is True, result["overall"]
+    _log(day.log, cycles=range(378))
+    result = day.result(gate)
+    assert result["session"]["cycles_covered"] is False
+    assert {i["id"]: i["status"] for i in result["items"]}["G2"] == "FAIL"
+    assert result["overall"]["passes"] is False
 
 
 def test_the_sample_floor_was_not_the_measure_scripts(gate, mwb):
@@ -902,32 +1091,86 @@ def test_a_day_with_no_session_or_a_bad_date_was_judged(gate, day, capsys):
     capsys.readouterr()
 
 
-def test_the_option_book_cross_check_changed_a_verdict(gate, day):
+def test_a_session_at_exactly_the_coverage_bar_was_turned_away(gate):
+    """97 cycles of a 100-minute session is exactly 97%: at the bar, not under it.
+
+    390 minutes never lands on the bar, so the whole-session test cannot tell
+    'at least' from 'more than'; a short session on the calendar can.
+    """
+    session = types.SimpleNamespace(open=OPEN, close=CLOSE, minutes=100)
+
+    def facts(n):
+        return gate.LogFacts(path="x", readable=True, cycles=[
+            (OPEN + dt.timedelta(minutes=i), 3) for i in range(n)])
+
+    assert gate.cycle_coverage(facts(97), session) == (97, 100, True)
+    assert gate.cycle_coverage(facts(96), session) == (96, 100, False)
+
+
+def test_the_option_book_cross_check_did_not_see_a_log_that_missed_the_session(gate, day):
+    """The chain's snapshots are a second witness to the log's cycle count.
+
+    The book holds 390 snapshots; a log that shows 120 cycles disagrees with it,
+    and the report says so. The verdict does not wait for the book (it may be
+    absent): the log's own coverage already fails the session, and a missing
+    book changes nothing about a session whose log covers it.
+    """
     cross = day.result(gate)["inputs"]["option_book"]
-    assert cross["status"] == "read" and cross["snapshots_in_session"] == 40
-    shutil.rmtree(day.parquet)
-    result = day.result(gate)
-    assert result["inputs"]["option_book"]["status"].startswith("not read")
-    assert result["overall"]["passes"] is True               # a cross-check, not a gate
+    assert cross["status"] == "read" and cross["snapshots_in_session"] == 390
+    assert cross["log_cycles"] == 390 and cross["agrees_with_log"] is True
+    _log(day.log, cycles=[*range(200, 260), *range(330, 390)])
+    short = day.result(gate)
+    assert short["inputs"]["option_book"]["agrees_with_log"] is False
+    assert short["inputs"]["option_book"]["log_cycles"] == 120
+    assert short["overall"]["passes"] is False
+    shutil.rmtree(day.parquet)                                # no witness at all
+    assert day.result(gate)["overall"]["passes"] is False     # still not a full session
+    _log(day.log)
+    whole = day.result(gate)
+    assert whole["inputs"]["option_book"]["status"].startswith("not read")
+    assert whole["overall"]["passes"] is True                 # a witness, not a gate
 
 
 # ============================================ writes nothing, reaches nothing
-def _tree(root: Path) -> dict[str, tuple[int, int]]:
-    return {str(p.relative_to(root)): (p.stat().st_size, p.stat().st_mtime_ns)
+def _tree(root: Path) -> dict[str, tuple[str, int]]:
+    """Every file's content hash and mtime: a size-and-time check alone misses a rewrite."""
+    return {str(p.relative_to(root)): (hashlib.sha256(p.read_bytes()).hexdigest(),
+                                       p.stat().st_mtime_ns)
             for p in sorted(root.rglob("*")) if p.is_file()}
 
 
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+
+
 def test_the_gate_wrote_a_file_it_was_not_asked_to(gate, day, tmp_path, monkeypatch, capsys):
+    """Three nets: every Python-level way of opening for write, the bytes, and sqlite.
+
+    ``Path.open`` goes through ``io.open`` and not ``builtins.open``, so both are
+    spied (the spy once saw neither ``Path.open`` nor an append-open that wrote
+    nothing); ``os.open`` is spied by its flags; the file tree is compared by
+    content hash and mtime; and the ledger is shown to be opened ``mode=ro`` by
+    ``test_the_ledger_was_opened_for_writing``, since sqlite opens its file in C.
+    """
     before = _tree(day.root)
     writes: list[str] = []
-    real_open = open
+    real_open, real_io_open, real_os_open = open, io.open, os.open
 
-    def spy_open(file, mode="r", *a, **k):
-        if any(c in str(mode) for c in "wax+"):
-            writes.append(f"open {file} {mode}")
-        return real_open(file, mode, *a, **k)
+    def spy(real):
+        def _spy(file, mode="r", *a, **k):
+            if any(c in str(mode) for c in "wax+"):
+                writes.append(f"open {file} {mode}")
+            return real(file, mode, *a, **k)
+        return _spy
 
-    monkeypatch.setattr("builtins.open", spy_open)
+    def spy_os_open(path, flags, *a, **k):
+        if flags & _WRITE_FLAGS:
+            writes.append(f"os.open {path} {flags}")
+        return real_os_open(path, flags, *a, **k)
+
+    monkeypatch.setattr("builtins.open", spy(real_open))
+    monkeypatch.setattr(io, "open", spy(real_io_open))
+    monkeypatch.setattr(os, "open", spy_os_open)
+    monkeypatch.setattr(Path, "touch", lambda self, *a, **k: writes.append(f"touch {self}"))
     monkeypatch.setattr(Path, "write_text",
                         lambda self, *a, **k: writes.append(f"write_text {self}"))
     monkeypatch.setattr(Path, "write_bytes",
@@ -1027,8 +1270,13 @@ def test_importing_the_gate_loaded_a_network_or_order_path():
 
 
 # ================================================== built, tested, and called
-def test_the_gate_script_is_actually_called_by_something():
-    """A component that is built, tested and never called is not a feature.
+def test_a_gate_function_was_defined_and_nothing_on_the_path_from_main_reached_it():
+    """Inside the script: every gate is reached from ``main``, and the report is imported.
+
+    This proves the INTERNAL call path only (a gate that ``evaluate`` forgot to
+    call, a copied ``build_report``). It says nothing about whether anyone runs the
+    script; ``test_the_gate_script_claimed_a_caller_it_does_not_have`` is the
+    honest half of that question.
 
     The call path is traced from ``main`` rather than assumed, and the measure
     script's report is imported rather than copied: a local ``build_report`` is
@@ -1077,3 +1325,46 @@ def test_the_gate_script_is_actually_called_by_something():
     # and nothing under src/ may depend on a script
     for path in (ROOT / "src").rglob("*.py"):
         assert "check_webull_bars_session" not in path.read_text(), path
+
+
+_CODE_SUFFIXES = (".py", ".sh", ".plist", ".toml", ".yml", ".yaml", ".cfg", ".json")
+_SKIP_DIRS = {".git", ".venv", ".claude", ".ruff_cache", ".pytest_cache", "node_modules",
+              "tests", "docs", "logs", "__pycache__", "htmlcov"}
+
+
+def _files_that_run_the_gate() -> list[str]:
+    """Code or config outside the script, its tests and the docs that names the script."""
+    hits = []
+    for base, dirs, names in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.endswith(".egg-info")]
+        for name in names:
+            path = Path(base) / name
+            if path == _SCRIPT or not name.endswith(_CODE_SUFFIXES):
+                continue
+            try:
+                if "check_webull_bars_session" in path.read_text(errors="replace"):
+                    hits.append(str(path.relative_to(ROOT)))
+            except OSError:
+                continue
+    return sorted(hits)
+
+
+def test_the_gate_script_claimed_a_caller_it_does_not_have():
+    """The honest half of 'built, tested and never called': say so, and say it truthfully.
+
+    Nothing calls this script, by design and by the module's own words. The
+    in-file call-path test cannot see that. This one keeps the claim true in both
+    directions: while no code or config outside the script runs it, the docstring
+    must say that no scheduler does; the day something does, the docstring must
+    stop saying so (and this test fails until it does), so the board never reads
+    'nobody runs the gate' about a gate that cron runs, nor the reverse.
+    """
+    doc = " ".join((ast.get_docstring(ast.parse(_SCRIPT.read_text())) or "").split()).lower()
+    callers = _files_that_run_the_gate()
+    if callers:
+        assert "there is no scheduler today" not in doc, (
+            f"{callers} run the gate but its docstring still says nothing does")
+    else:
+        assert "there is no scheduler today" in doc and "nothing calls it" in doc, (
+            "no code or config runs the gate and the docstring does not say so")
+        assert "until someone runs it, the gate has no reader" in doc
