@@ -242,6 +242,47 @@ def test_a_429_after_a_timeout_run_kept_the_full_cooldown_on_the_bars_breaker():
     assert q.bar_breaker_reason() is None
 
 
+def _persistent_outage_requests(kind: str, *, old: bool) -> list[float]:
+    """Request times over a PERSISTENT two-hour outage of ``kind``, one cycle a
+    minute, in the chain's real call order: the stock print, then up to three
+    option batches."""
+    clock = _Clock()
+    venue = _OutageVenue(clock, _FAILING[kind](1e9))
+    if old:
+        rule = _OldRule(clock, venue)
+        step = rule.bars_cycle if kind == "bars" else rule.chain_cycle
+    else:
+        q = _reader(venue, clock)
+        if kind == "bars":
+            def step() -> bool:
+                return q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is not None
+        else:
+            def step() -> bool:
+                q.stock_snapshot("TSLA")
+                return len(q.snapshot(_symbols(60))) == 3
+    for k in range(120):
+        clock.t = 60.0 * k
+        step()
+    return [t for _, t in venue.sent]
+
+
+def test_a_recovery_attempt_in_the_chains_call_order_exceeded_the_stated_budget():
+    """The figures round 1 wrote ("at most 2 per 60 s, 4 including the burst")
+    described ONE failing endpoint. In the chain's order a recovery attempt is 1
+    stock print plus up to 3 option batches, and the ladder restarts per endpoint.
+    Measured over a persistent two hour outage (60 s cycles): a whole host timing
+    out sends 15 requests (old rule 10), at most 3 in any 60 s; the option endpoint
+    alone sends 48 (old 32), at most 4 in any 60 s; the bars send 14 (old 10), at
+    most 1. Far inside the 48 per 60 s the builder's limiter enforces."""
+    for kind, ceiling_per_60s in (("host", 3), ("option", 4), ("bars", 1)):
+        new = _persistent_outage_requests(kind, old=False)
+        old = _persistent_outage_requests(kind, old=True)
+        window = max(sum(1 for t in new if t0 <= t < t0 + 60.0) for t0 in new)
+        assert window <= ceiling_per_60s, (kind, window)
+        assert window < 48 / 4, "nowhere near the 48 per 60 s request cap"
+        assert len(new) <= 2 * len(old) + 3, (kind, len(new), len(old))
+
+
 class _PartlyAnsweringVenue:
     """The stock print answers and so does the FIRST option batch of every
     snapshot; the later batches time out (review concern C2)."""

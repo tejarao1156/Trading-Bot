@@ -20,11 +20,17 @@ THE DESIGN (written before the code; the numbers are measured below).
   at once (a 6-batch snapshot sends 1 request, not 6).
 * A success resets everything. The state is in memory and starts closed.
 
-THE BUDGET. The probe is gated by the same ``_breaker_open`` check as every other
-request, so after the opening burst of ``BREAKER_THRESHOLD`` requests the reader
-sends at most one request per cooldown: with the 30 s floor, at most 2 in any
-60 s window, 4 including the opening burst, against ``SNAPSHOT_REQUESTS_PER_60S``
-= 48 (Webull's limit is 60). Measured below on a persistent two-hour outage.
+THE BUDGET, FOR ONE FAILING ENDPOINT. The probe is gated by the same
+``_breaker_open`` check as every other request, so after the opening burst of
+``BREAKER_THRESHOLD`` requests the reader sends at most one request per cooldown:
+with the 30 s floor, at most 2 in any 60 s window, 4 including the opening burst,
+against ``SNAPSHOT_REQUESTS_PER_60S`` = 48 (Webull's limit is 60). In the chain's
+real call order (1 stock print plus up to 3 option batches per recovery attempt,
+one ladder per endpoint) the measured figures are in
+``test_the_open_time_breaker_darkness.py``: at most 4 in any 60 s.
+
+Round 2 (``test_the_open_time_breaker_darkness.py``) adds the cut-off: a run of
+timeouts never keeps the breaker shut past its first opening + 900 s.
 
 No network, no sleeping: every client is a fake and the clock is a fake.
 """
@@ -363,7 +369,9 @@ def test_an_open_time_probe_cannot_exceed_the_rate_limit_budget():
     gaps = [b - a for a, b in zip(times[BREAKER_THRESHOLD - 1:],
                                   times[BREAKER_THRESHOLD:], strict=False)]
     assert all(g >= 29.0 for g in gaps), gaps
-    # The first 15 minutes cost 3 + 6 probes (30, 60, 120, 240, 480 s then 900).
+    # The first 15 minutes cost 3 + 5 probes (30, 60, 120, 240, 450 s, the last cut
+    # to the first opening + 900) for ONE failing endpoint hammered every second;
+    # the chain's call order is measured in test_the_open_time_breaker_darkness.
     assert len([t for t in times if t < 900.0]) <= BREAKER_THRESHOLD + 6
 
 

@@ -463,16 +463,27 @@ capped at :data:`BREAKER_COOLDOWN_S`: a persistent outage converges on the old
 behaviour instead of probing a struggling host forever. The cycle is 60 s, so
 30 s means the very next cycle asks again.
 
-**The budget, measured (``tests/test_the_open_time_breaker.py``).** After the
-opening burst of :data:`BREAKER_THRESHOLD` requests the breaker lets through ONE
-request per cooldown (it stays half open: the failure count is not reset when the
-cooldown ends, so a failed probe re-opens at once). The floor of 30 s means at most
-2 requests in any 60 s window once the burst is over and at most 4 including it,
-against 48 for the snapshot endpoint (``webull_chain.SNAPSHOT_REQUESTS_PER_60S``,
-vendor limit 60). Over a persistent two-hour outage, hammered every second: 3 + 6
-requests in the first 15 minutes (the old rule sent 3 + 1).
+**The budget, measured (``tests/test_the_open_time_breaker_darkness.py``).**
+After the opening burst the breaker lets a request through only when a cooldown
+ends (it stays half open: the failure count is not reset when the cooldown ends,
+so a failed probe re-opens at once). In the chain's real call order a recovery
+attempt is 1 stock print plus up to 3 option batches, and each endpoint climbs its
+own ladder. Over a persistent two-hour outage with 60 s cycles: a whole host
+timing out sends 15 requests (the old rule 10), at most 3 in any 60 s; the option
+endpoint alone sends 48 (old 32), at most 4 in any 60 s; the bars send 14 (old 10),
+at most 1 in any 60 s. A snapshot whose first batch answers and whose later
+batches time out sends 32 an hour, at most 4 in any 60 s. All far inside the 48
+per 60 s that the builder's limiter enforces
+(``webull_chain.SNAPSHOT_REQUESTS_PER_60S``, vendor limit 60).
 
 Every other failure, and any 429 at any moment, keeps :data:`BREAKER_COOLDOWN_S`.
+
+**The cut-off (round 2, :func:`breaker_deadline`).** The ladder sums to 930 s, and
+each endpoint starts its own climb, so on its own it can keep a breaker shut LONGER
+than the flat rule: a 13 minute outage kept the chain dark five minutes past the
+old 09:46 (``test_a_thirteen_minute_outage_kept_the_chain_dark_past_the_old_
+rule``). So a run made only of timeouts is cut at its first opening + 900 s, per
+breaker, and only a failure at or after that moment re-arms it to failure + 900 s.
 
 **The escalation is kept per endpoint, not per breaker.** The breaker is shared
 by ``snapshot``, ``list_contracts`` and ``stock_snapshot``, and the chain builder
@@ -480,7 +491,10 @@ calls ``stock_snapshot`` first every cycle, so after a cooldown that call is the
 probe. A success on one endpoint closes the breaker but forgets only THAT
 endpoint's escalation: an option snapshot that keeps timing out while the stock
 snapshot answers still climbs 30, 60, 120 ... 900 s and converges on the old
-rule, instead of sending three timed-out requests every cycle.
+rule, instead of sending three timed-out requests every cycle. And an endpoint
+forgets its climb only when it has FULLY answered: a snapshot whose first batch
+came back and whose later batches timed out closes the breaker but keeps the
+climb (round 2, concern C2: 240 option requests an hour became 32).
 """
 
 FAILURE_TIMEOUT = "timeout"
