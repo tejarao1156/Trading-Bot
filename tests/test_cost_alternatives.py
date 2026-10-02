@@ -209,6 +209,52 @@ def test_the_adapter_disagreed_with_the_open_clock_replays_adapter():
         assert repr(mine) == repr(theirs), r["occ_symbol"]
 
 
+def test_the_adapter_parity_check_compared_the_adapter_with_itself(monkeypatch):
+    """The runtime guard compares the adapter's output with the RAW recorded row.
+
+    Comparing ``option_quote(leg_from_book(q))`` with ``to_option_quote(q)`` is the same
+    function twice and is true whatever the adapter does. Against the raw row, an adapter
+    that turns an unknown into a zero, swaps a side or drops a field is caught.
+    """
+    rows = _cases()[MON].rows
+    for r in rows:
+        assert ca.adapter_mismatches(_book_quote(r), r) == [], r["occ_symbol"]
+    assert any(r["delta"] is not None for r in rows)
+    # a row with unknowns: they must arrive as unknown, which is a real adapter behaviour
+    holey = dict(rows[0], open_interest=None, iv=None, vega=None, theta=None, bid_size=None)
+    assert ca.adapter_mismatches(_book_quote(holey), holey) == []
+
+    real = ca.option_quote
+
+    def broken(**change):
+        return lambda leg: dataclasses.replace(real(leg), **change)
+
+    row = next(r for r in rows if r["bid"] and r["delta"] and r["open_interest"])
+    q = _book_quote(row)
+    for change, field in ((dict(bid=0.0), "bid"), (dict(ask=row["bid"]), "ask"),
+                          (dict(delta=-row["delta"]), "delta"),
+                          (dict(open_interest=float("nan")), "open_interest"),
+                          (dict(theta=0.0), "theta"), (dict(strike=1.0), "strike"),
+                          (dict(open_interest_known=False), "open_interest_known")):
+        monkeypatch.setattr(ca, "option_quote", broken(**change))
+        bad = ca.adapter_mismatches(q, row)
+        assert bad and any(m.startswith(field) for m in bad), (change, bad)
+    # a recorded unknown arriving as a number is also a mismatch, not only the reverse
+    monkeypatch.setattr(ca, "option_quote", broken(theta=-0.5))
+    assert any(m.startswith("theta") for m in ca.adapter_mismatches(_book_quote(holey), holey))
+
+
+def test_a_broken_adapter_did_not_stop_the_report(tmp_path, monkeypatch, capsys):
+    """If the quote the pick reads differs from the one recorded, the session is refused."""
+    real = ca.option_quote
+    monkeypatch.setattr(ca, "option_quote",
+                        lambda leg: dataclasses.replace(real(leg), bid=0.0))
+    code, out = _run(tmp_path, monkeypatch, [_trip()])
+    printed = capsys.readouterr().out
+    assert code == car.NOTHING_TO_RECORD_EXIT and not out.exists()
+    assert "adapter parity broken" in printed and "bid:" in printed
+
+
 # ------------------------------------------------------------- 2 a stale leg
 def test_a_short_leg_quoted_minutes_ago_was_priced_as_if_fresh():
     c = _cases()[MON]
@@ -237,6 +283,39 @@ def test_a_short_leg_quoted_minutes_ago_was_priced_as_if_fresh():
     assert good.fresh and good.stale_legs == ()
     assert ca.headline([{"exits": {"real": {"priced": True, "fresh": True,
                                             "pnl_usd": good.pnl_usd}}}])
+
+
+def _aged(entry_age: float | None, exit_age: float | None) -> ca.StructurePrice:
+    """One long leg bought and sold with the given venue-stamp ages at each end."""
+    occ = "TSLA261002P00335000"
+    t_out = T0 + dt.timedelta(minutes=60)
+    series = {occ: ca.LegSeries([_mk(occ, 1.30, 1.40, at=t_out - dt.timedelta(seconds=10),
+                                     age=exit_age)])}
+    return ca.price_structure(((_mk(occ, 1.00, 1.10, at=T0, age=entry_age), 1),), series,
+                              t_entry=T0 + dt.timedelta(seconds=5), t_exit=t_out)
+
+
+@pytest.mark.parametrize("entry_age, exit_age, fresh", [
+    (5.0, 5.0, True),
+    (30.0, 30.0, True),              # exactly the threshold is still within it
+    (30.5, 5.0, False),              # stale at the ENTRY only
+    (5.0, 30.5, False),              # stale at the EXIT only
+    (120.0, 5.0, False),             # two minutes old is not "fresh" however generous the limit
+    (5.0, 120.0, False),
+    (None, 5.0, False),              # unstamped at entry: unknown is not zero seconds
+    (5.0, None, False),              # unstamped at exit
+    (None, None, False),
+])
+def test_a_short_leg_quoted_minutes_ago_was_priced_as_if_fresh_each_end_each_rule(
+        entry_age, exit_age, fresh):
+    price = _aged(entry_age, exit_age)
+    assert price.priced                                       # staleness flags, it never unprices
+    assert price.fresh is fresh
+    assert price.stale_legs == (() if fresh else ("TSLA261002P00335000",))
+
+
+def test_the_freshness_threshold_is_the_measured_thirty_seconds():
+    assert ca.FRESH_QUOTE_S == 30.0
 
 
 # ------------------------------------------------- 3 one spread, not two
@@ -339,6 +418,30 @@ def test_a_hold_cut_short_by_the_flatten_was_counted_as_a_full_hold():
     assert hold["carry"]["n"] == 1
     assert hold["carry"]["mean"]["carry"] == pytest.approx(-12.0)   # not the average with -1
     assert hold["mean_pnl_usd"] == pytest.approx(-10.0)
+    # the cut hold is not an observation of the 120-minute window, so it is not an
+    # independent window either (the two do not overlap: counting it would make 2)
+    assert hold["independent_n"] == 1
+
+
+def test_a_hold_cut_short_by_the_flatten_entered_the_paired_difference():
+    day = dt.date(2026, 9, 29)
+    pairs = {  # fill (ET) -> (single cut, spread cut, single pnl, spread pnl)
+        dt.datetime(2026, 9, 29, 10, 0, tzinfo=ET): (False, False, -10.0, 5.0),    # a clean pair
+        dt.datetime(2026, 9, 29, 14, 30, tzinfo=ET): (True, True, 0.0, 50.0),      # both cut
+        dt.datetime(2026, 9, 29, 11, 0, tzinfo=ET): (True, False, 0.0, 70.0),      # single cut
+        dt.datetime(2026, 9, 29, 12, 0, tzinfo=ET): (False, True, 0.0, 90.0),      # spread cut
+    }
+    recs = []
+    for fill, (single_cut, spread_cut, single_pnl, spread_pnl) in pairs.items():
+        recs.append(_hold_rec(day, fill.astimezone(UTC), cut=single_cut, pnl=single_pnl,
+                              carry=-3.0, structure="single_191"))
+        recs.append(_hold_rec(day, fill.astimezone(UTC), cut=spread_cut, pnl=spread_pnl,
+                              carry=-3.0, structure="spread_on_191pick"))
+    paired = ca.summarise(recs)["paired_vs_single"]["spread_on_191pick"]
+    assert paired["120"]["n_pairs"] == 1
+    assert paired["120"]["mean_diff_usd"] == pytest.approx(15.0)      # 5 - (-10), nothing else
+    # the real exit has no flatten to cut: all four pairs count there
+    assert paired["real"]["n_pairs"] == 4
 
 
 # ----------------------------------------------------- 5 a gap in the book
@@ -435,6 +538,12 @@ def test_overlapping_entries_were_counted_as_independent_observations():
         r["exits"]["real"]["at"] = dt.datetime.fromisoformat(b + "+00:00").isoformat()
     real = ca.summarise(recs)["structures"]["single_191"]["real_exit"]
     assert real["n"] == 11 and real["independent_n"] == 5
+    # and the same sweep runs over every hold: 11 full 120-minute holds that overlap in
+    # time are 5 observations, not 11 (here each hold ends where the real trip did)
+    for r, (_, b) in zip(recs, LEDGER_TRIPS, strict=True):
+        r["exits"]["120"]["at"] = dt.datetime.fromisoformat(b + "+00:00").isoformat()
+    hold = ca.summarise(recs)["structures"]["single_191"]["holds"]["120"]
+    assert hold["n_full_hold"] == 11 and hold["independent_n"] == 5
 
 
 # ------------------------------------------------ 7 the direction term in the carry
@@ -515,6 +624,62 @@ def test_a_five_day_iv_level_was_built_from_a_second_source():
     assert ca.entry_atm_iv(pts, entry) == pytest.approx(0.4)
     assert ca.entry_atm_iv(pts, entry, source="nasdaq_chain") is None
     assert ca.entry_atm_iv(pts, base + dt.timedelta(hours=9)) is None
+
+
+def _iv_ledger(path: Path, rows: list[tuple[str, str, float]]) -> Path:
+    con = sqlite3.connect(path)
+    con.execute("create table chain_summary (snapshot_ts text, source text, atm_iv real)")
+    con.executemany("insert into chain_summary values (?, ?, ?)", rows)
+    con.commit()
+    con.close()
+    return path
+
+
+def _session_readings(day: dt.date, source: str, *, naive: bool = False, n: int = 200,
+                      value: float = 0.40) -> list[tuple[str, str, float]]:
+    start = dt.datetime.combine(day, dt.time(9, 35), tzinfo=ET)
+    out = []
+    for i in range(n):
+        t = (start + dt.timedelta(minutes=i)).astimezone(UTC)
+        out.append(((t.replace(tzinfo=None) if naive else t).isoformat(), source, value))
+    return out
+
+
+def test_a_five_day_iv_level_was_built_from_a_second_source_at_the_script(tmp_path):
+    """The script labels each recorded reading with ITS source and refuses a naive stamp;
+    the module's rule is only as good as what the script hands it."""
+    web = ["webull_chain"] * 2
+    rows = []
+    for day, src in zip(PRIOR, [*web, "cboe_delayed", "cboe_delayed", "cboe_delayed"],
+                        strict=True):
+        rows += _session_readings(day, src)
+    ledger = _iv_ledger(tmp_path / "a.sqlite3", rows)
+    points = car.read_atm_iv_points(ledger)
+    assert {src for _, src, _ in points} == {"webull_chain", "cboe_delayed"}
+    assert all(t.tzinfo is not None for t, _, _ in points)
+    assert sum(1 for _, src, _ in points if src == "webull_chain") == 400
+    r = ca.iv_ratio(0.44, MON5, ca.daily_atm_iv(points))
+    assert r.status == "insufficient" and r.ratio is None
+    assert r.sessions_found == 2 and "another source" in r.reason
+
+    # the very same five sessions, every one webull, are a level
+    rows = [x for day in PRIOR for x in _session_readings(day, "webull_chain")]
+    ok = ca.iv_ratio(0.44, MON5, ca.daily_atm_iv(
+        car.read_atm_iv_points(_iv_ledger(tmp_path / "b.sqlite3", rows))))
+    assert ok.status == "ok" and ok.sessions_found == 5 and ok.ratio == pytest.approx(1.1)
+
+    # a session whose stamps carry no zone is not guessed to be UTC: it is not a session
+    rows = [x for day in PRIOR if day != PRIOR[3] for x in _session_readings(day, "webull_chain")]
+    rows += _session_readings(PRIOR[3], "webull_chain", naive=True)
+    points = car.read_atm_iv_points(_iv_ledger(tmp_path / "c.sqlite3", rows))
+    assert len(points) == 800                                  # the 200 naive readings are gone
+    r = ca.iv_ratio(0.44, MON5, ca.daily_atm_iv(points))
+    assert r.status == "insufficient" and r.sessions_found == 4
+
+    # unparseable text is skipped, a missing table or file is an empty answer, not a crash
+    junk = _iv_ledger(tmp_path / "d.sqlite3", [("not a time", "webull_chain", 0.4)])
+    assert car.read_atm_iv_points(junk) == []
+    assert car.read_atm_iv_points(tmp_path / "missing.sqlite3") == []
 
 
 # -------------------------- 9 a modelled number must not be quoted as a recorded one
@@ -626,11 +791,70 @@ def test_the_recorder_loaded_a_trading_adapter_at_runtime():
     assert not sdk, f"a brokerage SDK is loaded by the recorder: {sdk}"
 
 
+def test_the_recorder_loaded_a_trading_adapter_while_it_ran(tmp_path):
+    """The whole report, run in a fresh interpreter, with the trading adapters walled off.
+
+    Importing the script is not the risky moment: ``summarise`` lazily loads the repository's
+    overlap sweep, which pulls the engine's module in, and ``main`` reads the ledger. The
+    brokerage SDKs, the Webull trade client and the app are refused at the import system
+    here, and what ended up loaded after a complete run is checked, not assumed.
+    """
+    root = _write_book(tmp_path / "pq")
+    ledger = _ledger(tmp_path / "ledger.sqlite3")
+    out = tmp_path / "ca.json"
+    code = f"""
+import datetime as dt, importlib.abc, importlib.util, json, sys
+sys.path.insert(0, {str(ROOT / 'src')!r})
+BLOCKED = ("webull", "alpaca", "ib_insync", "ibapi", "tbot.app", "tbot.broker.webull",
+           "tbot.broker.registry", "tbot.broker.simulator")
+
+
+class Wall(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in BLOCKED or name in BLOCKED:
+            raise ImportError("blocked by the test: " + name)
+        return None
+
+
+sys.meta_path.insert(0, Wall())
+spec = importlib.util.spec_from_file_location("ca_probe", {str(SCRIPT)!r})
+mod = importlib.util.module_from_spec(spec)
+sys.modules["ca_probe"] = mod
+spec.loader.exec_module(mod)
+from tbot.storage.roundtrips import RoundTrip
+fill = dt.datetime(2026, 9, 29, 13, 46, 30, tzinfo=dt.UTC)
+trip = RoundTrip(occ_symbol="TSLA261002P00335000", quantity=1, entry_price=1.02,
+                 exit_price=1.0, entry_fees=0.05, exit_fees=0.07, opened_at=fill,
+                 closed_at=fill + dt.timedelta(minutes=100),
+                 why_bought={{"strategy": "opening_drive"}}, why_sold={{"reason": "time"}},
+                 entry_venue="webull", exit_venue="webull")
+mod.load_ledger_round_trips = lambda p: ([trip], [])
+rc = mod.main(["--parquet", {str(root)!r}, "--sqlite", {str(ledger)!r}, "--out", {str(out)!r}],
+              now=dt.datetime(2026, 10, 1, 22, 0, tzinfo=dt.UTC))
+print(json.dumps({{"rc": rc, "modules": sorted(sys.modules)}}))
+"""
+    run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         timeout=300)
+    assert run.returncode == 0, run.stderr[-2000:]
+    result = json.loads(run.stdout.strip().splitlines()[-1])
+    assert result["rc"] == 0 and out.exists()
+    assert json.loads(out.read_text())["summary"]["verdict"].startswith("REFUSED")
+    loaded = set(result["modules"])
+    sdk = sorted(m for m in loaded if m.split(".")[0] in ("webull", "alpaca", "ib_insync", "ibapi"))
+    assert not sdk, f"a brokerage SDK was loaded while the report ran: {sdk}"
+    assert {"tbot.app", "tbot.broker.webull", "tbot.broker.registry",
+            "tbot.broker.simulator"}.isdisjoint(loaded)
+    assert {m for m in loaded if m.startswith("tbot.broker")} <= {
+        "tbot.broker", "tbot.broker.base", "tbot.broker.fees"}
+    # the lazy sweep really ran in this process, so the run above covered it
+    assert "tbot.learning.shadow" in loaded
+
+
 # ------------------------------------------------ called by something, off the bot
-def test_the_alternatives_recorder_is_actually_called_by_something():
+def test_the_alternatives_recorder_is_actually_called_by_something(tmp_path, monkeypatch):
     """A component that is built, tested and never called is not a feature.
 
-    The call path is traced from ``main`` rather than assumed; the drive's rule and the
+    The call path is traced by running ``main`` rather than assumed; the drive's rule and the
     repository's sweep are imported rather than defined here; and the docstring says who
     runs the script and that nothing schedules it.
     """
@@ -641,49 +865,50 @@ def test_the_alternatives_recorder_is_actually_called_by_something():
     imported = {a.name for n in ast.walk(mod_tree) if isinstance(n, ast.ImportFrom)
                 for a in n.names}
     assert {"select_contract", "passes_liquidity", "independent_rows"} <= imported
-
     tree = ast.parse(SCRIPT.read_text())
-    calls: dict[str, set[str]] = {}
-    for fn in (n for n in tree.body if isinstance(n, ast.FunctionDef)):
-        names = set()
-        for c in ast.walk(fn):
-            if isinstance(c, ast.Call):
-                if isinstance(c.func, ast.Name):
-                    names.add(c.func.id)
-                elif isinstance(c.func, ast.Attribute):
-                    names.add(c.func.attr)
-        calls[fn.name] = names
-    reachable: set[str] = set()
-    frontier = ["main"]
-    while frontier:
-        cur = frontier.pop()
-        if cur not in reachable:
-            reachable.add(cur)
-            frontier.extend(calls.get(cur, ()))
-    for name in ("in_session", "rule_config", "read_drive_entries", "read_atm_iv_points",
-                 "load_day", "day_has_source", "merge_records", "read_existing",
-                 "write_atomically", "render_report", "iter_book_snapshots", "load_option_book",
-                 "load_ledger_round_trips", "entry_records", "build_structures", "summarise",
-                 "iv_ratio", "daily_atm_iv", "entry_atm_iv", "chain_view", "leg_from_book",
-                 "to_option_quote", "option_quote"):
-        assert name in reachable, f"nothing on the path from main() reaches {name}"
-    # inside the module: the report reaches the pick, the pricing and the sweep
-    mcalls: dict[str, set[str]] = {}
-    for fn in (n for n in mod_tree.body if isinstance(n, ast.FunctionDef)):
-        mcalls[fn.name] = {c.func.id if isinstance(c.func, ast.Name) else c.func.attr
-                           for c in ast.walk(fn) if isinstance(c, ast.Call)
-                           and isinstance(c.func, (ast.Name, ast.Attribute))}
-    seen: set[str] = set()
-    todo = ["entry_records", "summarise"]
-    while todo:
-        cur = todo.pop()
-        if cur not in seen:
-            seen.add(cur)
-            todo.extend(mcalls.get(cur, ()))
-    for name in ("select_contract", "passes_liquidity", "price_structure", "hold_exit",
-                 "carry_decomposition", "independent_windows", "independent_rows",
-                 "half_delta_short", "budget_matched_spread", "pick_at_budget"):
-        assert name in seen or name in imported, f"the module never calls {name}"
+
+    # The call path is TRACED, not read off the source: every function below is wrapped,
+    # `main()` is run end to end on a synthetic recorded book, and a name that was never
+    # actually entered fails. A name-based walk of the syntax tree is satisfied by any
+    # attribute call of the same name; a run is not.
+    entered: set[str] = set()
+
+    def spy(owner, name):
+        original = getattr(owner, name)
+
+        @functools.wraps(original)
+        def wrapper(*a, **k):
+            entered.add(name)
+            return original(*a, **k)
+
+        monkeypatch.setattr(owner, name, wrapper)
+
+    root = _write_book(tmp_path / "pq")
+    ledger = _ledger(tmp_path / "ledger.sqlite3")
+    monkeypatch.setattr(car, "load_ledger_round_trips", lambda p: ([_trip()], []))
+    import tbot.learning.shadow as shadow
+    script_names = ("in_session", "rule_config", "read_drive_entries", "read_atm_iv_points",
+                    "load_day", "day_has_source", "merge_records", "read_existing",
+                    "write_atomically", "render_report", "iter_book_snapshots",
+                    "load_option_book", "load_ledger_round_trips")
+    module_names = ("entry_records", "build_structures", "summarise", "iv_ratio",
+                    "daily_atm_iv", "entry_atm_iv", "chain_view", "leg_from_book",
+                    "adapter_mismatches", "to_option_quote", "option_quote",
+                    "pick_at_budget", "half_delta_short", "budget_matched_spread",
+                    "price_structure", "hold_exit", "carry_decomposition",
+                    "independent_windows", "select_contract", "passes_liquidity")
+    for name in script_names:
+        spy(car, name)
+    for name in module_names:
+        spy(ca, name)
+    spy(shadow, "independent_rows")
+    out = tmp_path / "ca.json"
+    code = car.main(["--parquet", str(root), "--sqlite", str(ledger), "--out", str(out)],
+                    now=dt.datetime(2026, 10, 1, 22, 0, tzinfo=UTC))
+    assert code == 0 and out.exists()
+    missing = (set(script_names) | set(module_names) | {"independent_rows"}) - entered
+    assert not missing, f"main() ran to completion and never entered: {sorted(missing)}"
+
     doc = ast.get_docstring(tree) or ""
     flat = " ".join(doc.split())
     assert "Who runs it" in flat and "Nothing schedules it" in flat
@@ -820,14 +1045,17 @@ def _ledger(path: Path) -> Path:
     return path
 
 
-def _trip(venue: str = "webull", fill: dt.datetime | None = None,
-          strategy: str = "opening_drive") -> RoundTrip:
+_SAME = object()
+
+
+def _trip(venue: str | None = "webull", fill: dt.datetime | None = None,
+          strategy: str = "opening_drive", exit_venue: object = _SAME) -> RoundTrip:
     fill = fill or _at(9, 46, 30)
     return RoundTrip(occ_symbol="TSLA261002P00335000", quantity=1, entry_price=1.02,
                      exit_price=1.0, entry_fees=0.05, exit_fees=0.07, opened_at=fill,
                      closed_at=fill + dt.timedelta(minutes=100),
                      why_bought={"strategy": strategy}, why_sold={"reason": "time"},
-                     entry_venue=venue, exit_venue=venue)
+                     entry_venue=venue, exit_venue=venue if exit_venue is _SAME else exit_venue)
 
 
 def _run(tmp_path, monkeypatch, trips, *, book_extra=None, name="ca.json"):
@@ -889,6 +1117,40 @@ def test_a_simulated_trip_was_recorded_as_a_real_drive_entry(tmp_path, monkeypat
     got, notes = car.read_drive_entries(tmp_path / "ledger.sqlite3")
     assert len(got) == 1 and got[0].occ_symbol == "TSLA261002P00335000"
     assert any("not real webull trips" in n for n in notes)
+
+
+def test_a_trip_that_was_not_wholly_a_webull_trade_was_recorded_as_a_real_drive_entry(
+        tmp_path, monkeypatch):
+    """The venue clause and the tier clause each guard something the other cannot.
+
+    * tier alone lets through a real trade at another venue (``ibkr`` both ways is the
+      ``recorded`` tier), and this ledger is Webull's;
+    * venue alone (the entry's) lets through a trip whose two halves disagree
+      (bought at Webull, sold in the simulator), which is a mixed-tier artifact.
+    """
+    kept = _trip(venue="webull", fill=_at(9, 46, 30))
+    cases = {
+        "simulated both ways": _trip(venue="simulator", fill=_at(9, 50, 0)),
+        "bought at webull, sold in the simulator (mixed)": _trip(
+            venue="webull", exit_venue="simulator", fill=_at(10, 0, 0)),
+        "bought in the simulator, sold at webull (mixed)": _trip(
+            venue="simulator", exit_venue="webull", fill=_at(10, 10, 0)),
+        "a real trade at another venue (recorded tier, not webull)": _trip(
+            venue="ibkr", fill=_at(10, 20, 0)),
+        "venue never recorded (unknown tier)": _trip(
+            venue=None, exit_venue=None, fill=_at(10, 30, 0)),
+        "sold at webull, entry venue unknown": _trip(
+            venue=None, exit_venue="webull", fill=_at(10, 40, 0)),
+    }
+    monkeypatch.setattr(car, "load_ledger_round_trips",
+                        lambda p: ([kept, *cases.values()], []))
+    got, notes = car.read_drive_entries(tmp_path / "x")
+    assert [e.fill_at for e in got] == [kept.opened_at], \
+        "only the wholly-webull trip is a real drive entry"
+    assert any(f"{len(cases)} drive round trip(s) were not real webull trips" in n for n in notes)
+    for label, trip in cases.items():
+        monkeypatch.setattr(car, "load_ledger_round_trips", lambda p, t=trip: ([t], []))
+        assert car.read_drive_entries(tmp_path / "x")[0] == [], label
 
 
 # ------------------------------------------------------ unknown is not zero
@@ -996,6 +1258,30 @@ def test_a_total_was_published_without_its_independent_count():
     assert [s["sign"] for s in below["structures"]["single_191"]["real_exit"]["per_session"]] == \
         ["+"] * 5
     assert ca.GATE_WINDOWS == 30 and ca.GATE_SESSIONS == 10
+
+
+def test_a_session_that_lost_money_was_signed_as_a_win():
+    """A sign is the sign of that session's total: a loser is '-', a flat day '0', and a
+    day with a big loss and a small win nets negative."""
+    days = [(dt.date(2026, 10, 5), [4.0, 3.0]),        # +7  -> +
+            (dt.date(2026, 10, 6), [-5.0]),            # -5  -> -
+            (dt.date(2026, 10, 7), [2.0, -2.0]),       # 0   -> 0
+            (dt.date(2026, 10, 8), [9.0, -12.0])]      # -3  -> -  (a win and a bigger loss)
+    recs = []
+    for day, pnls in days:
+        for k, pnl in enumerate(pnls):
+            fill = dt.datetime(day.year, day.month, day.day, 14 + 2 * k, 0, tzinfo=UTC)
+            r = _hold_rec(day, fill, cut=False, pnl=pnl, carry=-3.0)
+            r["exits"]["real"]["at"] = (fill + dt.timedelta(minutes=60)).isoformat()
+            recs.append(r)
+    real = ca.summarise(recs)["structures"]["single_191"]["real_exit"]
+    assert [(s["market_date"], s["sign"], s["total_usd"], s["n"]) for s in real["per_session"]] == [
+        ("2026-10-05", "+", 7.0, 2), ("2026-10-06", "-", -5.0, 1),
+        ("2026-10-07", "0", 0.0, 2), ("2026-10-08", "-", -3.0, 2)]
+    assert real["total_usd"] == pytest.approx(-1.0) and real["independent_n"] == 7
+    hold = ca.summarise(recs)["structures"]["single_191"]["holds"]["120"]
+    assert [s["sign"] for s in hold["per_session"]] == ["+", "-", "0", "-"]
+    assert [s["sign"] for s in hold["carry"]["per_session"]] == ["-"] * 4     # carry is -3 a trade
 
 
 def test_the_stale_quote_exclusion_is_counted_not_hidden():

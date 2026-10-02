@@ -97,6 +97,7 @@ __all__ = [
     "LegPrice",
     "LegSeries",
     "StructurePrice",
+    "adapter_mismatches",
     "budget_matched_spread",
     "build_structures",
     "carry_decomposition",
@@ -321,6 +322,45 @@ def option_quote(leg: Leg) -> OptionQuote:
 def to_option_quote(q: BookQuote, extra: Mapping[str, object] | None = None) -> OptionQuote:
     """The adapter the design asks for: ``BookQuote`` to the ``OptionQuote`` the drive reads."""
     return option_quote(leg_from_book(q, extra))
+
+
+def adapter_mismatches(q: BookQuote, extra: Mapping[str, object] | None = None) -> list[str]:
+    """Every field the drive reads that :func:`to_option_quote` did not carry over faithfully.
+
+    The check design asks for ("check parity before trusting it"), made against the
+    **raw recorded row**, not against a second run of the same adapter: a comparison of
+    the adapter with itself is true whatever the adapter does. A recorded number must
+    arrive unchanged; a number the row did not record must arrive as unknown (NaN, or
+    ``None`` for theta and the book sizes), never as zero or as a figure. Empty means the
+    quote the pick reads is the quote that was recorded.
+    """
+    extra = extra or {}
+    got = to_option_quote(q, extra)
+    bad: list[str] = []
+    for name, want, unknown_is_none in (
+            ("bid", q.bid, False), ("ask", q.ask, False), ("delta", q.delta, False),
+            ("bid_size", q.bid_size, True), ("ask_size", q.ask_size, True),
+            ("theta", q.theta, True), ("iv", extra.get("iv"), False),
+            ("gamma", extra.get("gamma"), False), ("vega", extra.get("vega"), False),
+            ("open_interest", extra.get("open_interest"), False)):
+        have, recorded = getattr(got, name), _num(want)
+        if recorded is None:
+            ok = have is None if unknown_is_none else (
+                isinstance(have, float) and math.isnan(have))
+        else:
+            ok = isinstance(have, (int, float)) and have == recorded
+        if not ok:
+            bad.append(f"{name}: recorded {want!r}, adapter gave {have!r}")
+    for name, want in (("occ_symbol", q.occ_symbol), ("expiry", q.expiry),
+                       ("right", q.right), ("strike", float(q.strike))):
+        if getattr(got, name) != want:
+            bad.append(f"{name}: recorded {want!r}, adapter gave {getattr(got, name)!r}")
+    for name, known in (("iv_known", _num(extra.get("iv")) is not None),
+                        ("vega_known", _num(extra.get("vega")) is not None),
+                        ("open_interest_known", _num(extra.get("open_interest")) is not None)):
+        if getattr(got, name) != known:
+            bad.append(f"{name}: recorded {known!r}, adapter gave {getattr(got, name)!r}")
+    return bad
 
 
 # ---------------------------------------------------------------- one chain

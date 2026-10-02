@@ -272,10 +272,11 @@ def load_day(parquet: str | Path, day: dt.date, entries: Sequence[ca.DriveEntry]
         for occ, q in snap.quotes.items():
             extra = extras.get((snap.snapshot_key, occ))
             leg = ca.leg_from_book(q, extra)
-            # parity, checked on the real rows every run: the OptionQuote the pick reads
-            # must be the one the BookQuote adapter builds
-            if repr(ca.option_quote(leg)) != repr(ca.to_option_quote(q, extra)):
-                raise RuntimeError(f"adapter parity broken on {occ}")
+            # parity, checked on the real rows every run against the RAW recorded row:
+            # the quote the pick reads must be the quote that was recorded
+            bad = ca.adapter_mismatches(q, extra)
+            if bad:
+                raise RuntimeError(f"adapter parity broken on {occ}: {'; '.join(bad)}")
             legs.append(leg)
         chain = ca.chain_view(legs)
         out.chains[e.fill_at] = chain
