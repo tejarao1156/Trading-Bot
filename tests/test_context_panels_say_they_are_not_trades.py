@@ -29,7 +29,7 @@ def _contracts(**extra) -> dict:
 
 def test_context_panels_say_they_are_not_trades(tmp_path):
     html = re.sub(r"<!--.*?-->", "", INDEX.read_text(encoding="utf-8"), flags=re.S)
-    main = html.split("<main>", 1)[1]
+    main = html.split('<main class="content">', 1)[1]   # UI-3: <main> now holds the tab panes
     for cap in CAPTIONS:
         section = main.rsplit("<section", 1)[0]
         at = main.index(f'id="{cap}"')

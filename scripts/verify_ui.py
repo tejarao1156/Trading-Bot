@@ -2,18 +2,24 @@
 
 Endpoint tests returning 200 did not catch a duplicate `const` that left every
 panel blank for four days. Only a real browser executing the real script does.
-This drives Chromium against the live dashboard, asserts each panel actually
-rendered content, and reports any JavaScript error the page raised.
+This drives Chromium against the live dashboard, OPENS EACH TAB (UI-3), asserts
+every panel on it actually rendered content and is visible, that the Graphs and
+Home charts drew an SVG (or said why they did not), and reports any JavaScript
+error the page raised. It saves one screenshot per tab into a scratch folder
+(never committed) so a person can LOOK at what a reader would see.
 
-Run: .venv/bin/python scripts/verify_ui.py [url]
+Run: .venv/bin/python scripts/verify_ui.py [url] [screenshot_dir]
 """
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787/"
+SHOTS = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+TABS = ("home", "trades", "graphs", "news", "market", "learning", "system")
 
 # (heading shown to the operator, element id it fills, may be legitimately empty)
 PANELS = [
@@ -71,14 +77,38 @@ PANELS = [
     ("Float split",         "ddkv",         False),
     ("Drawdown note",       "ddnote",       False),
     ("Drawdown banner",     "ddhalt",       True),
+    # MC-1-FOLLOW: the money-confidence banner. A banner that goes blank is the
+    # one verdict on whether this bot may trade a funded account, gone.
+    ("Money confidence banner", "mcbanner", False),
+]
+
+# UI-3. Every figure the Home tab shows and every container a chart is drawn
+# into. `may be empty` is False for all of them: a chart that cannot draw says
+# why in words, and a figure that cannot be read says "no reading".
+HOME_AND_GRAPHS = [
+    ("Home figures",        "home-today",   False),
+    ("Home today's trades", "home-trades",  False),
+    ("Home current trades", "homepos",      False),
+    ("Home chart: equity",  "home-ch-equity", False),
+    ("Home chart: today",   "home-ch-today",  False),
+    ("Home chart: TSLA",    "home-ch-tsla",   False),
+    ("Graph: equity",       "gr-equity",    False),
+    ("Graph: daily net",    "gr-daily",     False),
+    ("Graph: cumulative",   "gr-cum",       False),
+    ("Graph: today",        "gr-today",     False),
+    ("Graph: TSLA",         "gr-tsla",      False),
+    ("Graph: money went",   "gr-legs",      False),
+    ("Graph: confidence",   "gr-mc",        False),
+    ("News feed",           "news-feed",    False),
 ]
 
 
 def main() -> int:
     errors: list[str] = []
+    filled = empty_ok = missing = 0
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        page = browser.new_page()
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
         page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}")
                 if m.type == "error" else None)
@@ -86,38 +116,86 @@ def main() -> int:
         # may never go idle (a probe timed out at 60s). Wait instead for the
         # header's own "updated" chip to show an Eastern time, which is drawn
         # only once a refresh has landed.
-        page.goto(URL, wait_until="domcontentloaded", timeout=45_000)
+        page.goto(URL.rstrip("#") + "#home", wait_until="domcontentloaded", timeout=45_000)
         page.wait_for_function(
             "() => /ET$/.test((document.getElementById('c-updated')"
             " || {}).textContent || '')", timeout=90_000)
         page.wait_for_timeout(2_000)          # let the rest of that refresh land
 
         print(f"{URL}\n")
-        print(f"{'panel':<22}{'id':<15}{'chars':>7}  state")
-        print("-" * 62)
-        filled = empty_ok = missing = 0
-        for label, eid, may_be_empty in PANELS:
-            el = page.query_selector(f"#{eid}")
-            if el is None:
-                print(f"{label:<22}{eid:<15}{'--':>7}  ** ELEMENT MISSING **")
-                missing += 1
+        where = page.evaluate("""() => {
+          const o = {};
+          for (const el of document.querySelectorAll('[id]')) {
+            const pane = el.closest('.pane');
+            o[el.id] = pane ? pane.dataset.pane : (el.closest('header') ? 'header' : 'outside');
+          }
+          return o; }""")
+        by_tab: dict[str, list] = {t: [] for t in TABS}
+        by_tab["header"] = []
+        seen = set()
+        for label, eid, may_be_empty in PANELS + HOME_AND_GRAPHS:
+            if eid in seen:
                 continue
-            text = (el.inner_text() or "").strip()
-            n = len(text)
-            if n > 0:
-                print(f"{label:<22}{eid:<15}{n:>7}  ok")
-                filled += 1
-            elif may_be_empty:
-                print(f"{label:<22}{eid:<15}{n:>7}  empty (allowed)")
-                empty_ok += 1
-            else:
-                print(f"{label:<22}{eid:<15}{n:>7}  ** BLANK **")
+            seen.add(eid)
+            by_tab.setdefault(where.get(eid, "missing"), []).append((label, eid, may_be_empty))
+        for label, eid, _e in by_tab.get("missing", []):
+            print(f"{label:<24}{eid:<16}{'--':>7}  ** ELEMENT MISSING **")
+            missing += 1
+
+        for tab in ("header", *TABS):
+            if tab != "header":
+                page.evaluate("(t) => { window.location.hash = t; }", tab)
+                page.wait_for_timeout(1_200)      # a tab draws when it is opened
+            shown = page.evaluate(
+                "(t) => { const p = document.querySelector('.pane[data-pane=' + JSON.stringify(t) + ']');"
+                " return p ? getComputedStyle(p).display : 'header'; }", tab)
+            print(f"\n== {tab} ==  pane display: {shown}")
+            print(f"{'panel':<24}{'id':<16}{'chars':>7}  state")
+            print("-" * 66)
+            if tab != "header" and shown == "none":
+                print("** THE TAB DID NOT OPEN **")
                 missing += 1
+            for label, eid, may_be_empty in by_tab.get(tab, []):
+                el = page.query_selector(f"#{eid}")
+                if el is None:
+                    print(f"{label:<24}{eid:<16}{'--':>7}  ** ELEMENT MISSING **")
+                    missing += 1
+                    continue
+                text = (el.inner_text() or "").strip()
+                n = len(text)
+                visible = el.is_visible()
+                if n > 0 and visible:
+                    print(f"{label:<24}{eid:<16}{n:>7}  ok")
+                    filled += 1
+                elif may_be_empty and n == 0:
+                    print(f"{label:<24}{eid:<16}{n:>7}  empty (allowed)")
+                    empty_ok += 1
+                else:
+                    print(f"{label:<24}{eid:<16}{n:>7}  ** {'BLANK' if visible else 'NOT VISIBLE'} **")
+                    missing += 1
+            if tab == "graphs":
+                figs = page.evaluate("""() => [...document.querySelectorAll('#pane-graphs figure.chart')]
+                  .map(f => ({key: f.dataset.chart, svg: !!f.querySelector('svg'),
+                              why: (f.querySelector('.chempty')||{}).textContent || '',
+                              asof: !!f.querySelector('.chasof'),
+                              stale: !!f.querySelector('.chstale')}))""")
+                for f in figs:
+                    state = "drawn" if f["svg"] else f"says why: {f['why'][:60]!r}"
+                    print(f"  chart {f['key']:<10} {state}; as-of {'yes' if f['asof'] else 'MISSING'}"
+                          f"{'; marked not current' if f['stale'] else ''}")
+                    if not f["asof"] or not (f["svg"] or f["why"]):
+                        missing += 1
+                if len(figs) < 8:
+                    print(f"** only {len(figs)} charts on the Graphs tab **")
+                    missing += 1
+            if SHOTS is not None and tab != "header":
+                SHOTS.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=str(SHOTS / f"{tab}.png"), full_page=True)
 
         title = page.title()
         browser.close()
 
-    print("-" * 62)
+    print("-" * 66)
     print(f"title: {title!r}")
     print(f"{filled} rendered, {empty_ok} legitimately empty, {missing} broken")
     if errors:
