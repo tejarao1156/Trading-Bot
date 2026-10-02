@@ -40,8 +40,16 @@ def _html() -> str:
 
 
 def _sections() -> list[str]:
-    main = _html().split("<main>", 1)[1].split("</main>", 1)[0]
-    return ["<section" + part for part in main.split("<section")[1:]]
+    """The sections of the MARKET pane (UI-3): the pair region lives there, first.
+
+    Open positions and what the bot is looking at stay in ONE region, side by
+    side, because the operator asked for exactly that (UI-7); the tabs moved the
+    region to the Market pane, they did not split it. Home carries its own
+    compact current-trades table from the same /api/positions read.
+    """
+    pane = _html().split('<div class="pane" id="pane-market"', 1)[1].split(
+        '<div class="pane" id="pane-learning"', 1)[0]
+    return ["<section" + part for part in pane.split("<section")[1:]]
 
 
 def test_open_positions_and_what_it_is_looking_at_sat_six_thousand_pixels_apart():
@@ -51,10 +59,14 @@ def test_open_positions_and_what_it_is_looking_at_sat_six_thousand_pixels_apart(
     region = pair[0]
     assert 'id="potential"' in region, (
         "open positions and what it is looking at are not in one region")
-    # The second section inside <main>, directly after the one holding the float.
-    assert 'id="ddkv"' in sections[0], "the float is no longer first"
-    assert sections[1] is region, (
-        "the pair region is not the second section, directly after the float")
+    # The first section of the Market pane (UI-3; it was the second section of
+    # the old single page, directly after the float, which now heads Home).
+    assert sections[0] is region, (
+        "the pair region is not the first section of the Market pane")
+    home = _html().split('<div class="pane" id="pane-home"', 1)[1].split(
+        '<div class="pane" id="pane-trades"', 1)[0]
+    assert 'id="ddkv"' in home and 'id="homepos"' in home, (
+        "the float and the current trades are no longer on Home")
     # Two distinct scroll containers, one per table.
     for scroll_id, tbody in (("positions-scroll", "positions"),
                              ("potential-scroll", "potential")):

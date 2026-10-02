@@ -203,7 +203,7 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
         "/api/news": {("calendarBlock", "renderCalChip"): [
             "calendar", "covered", "warning", "lapse",
             "refuses_new_positions_when_blind"],
-            ("refresh",): [("confirmed", r"\be\.confirmed\b"),
+            ("paint",): [("confirmed", r"\be\.confirmed\b"),
                            ("source", r"\be\.source\b")]},
         "/api/contracts": {("ctxCaption", "pairCaption"): [
             "snapshot_ts", "age_at_least_s", "age_is_measured", "stale"]},
@@ -236,7 +236,7 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
     assert not unread, f"served and read by nothing that draws it: {unread}"
 
 
-def test_the_page_makes_thirty_three_reads_per_refresh(tmp_path):
+def test_the_page_makes_thirty_four_reads_per_refresh(tmp_path):
     routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []}}
     fetches = run_page(f"""
 __responses={js(routes)};
@@ -245,8 +245,10 @@ await refresh();
 const made={{}};
 for(const k of Object.keys(__fetches)) made[k]=__fetches[k]-(before[k]||0);
 __out=made;""", tmp_path=tmp_path)
-    # 32 + /api/money_confidence (MC-1).
-    assert sum(fetches.values()) == 33, sorted(fetches.items())
+    # 32 + /api/money_confidence (MC-1) + /api/intraday (UI-3: the Graphs tab's
+    # TSLA chart). Navigation adds none: every tab draws from these same reads.
+    assert sum(fetches.values()) == 34, sorted(fetches.items())
+    assert fetches["/api/intraday"] == 1
     assert fetches["/api/money_confidence"] == 1
     assert "/api/closed" not in fetches and "/api/rejections" not in fetches
     assert fetches["/api/shadow"] == 1 and fetches["/api/potential"] == 1
