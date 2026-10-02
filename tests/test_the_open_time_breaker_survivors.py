@@ -56,6 +56,25 @@ def test_the_five_hundred_boundaries_of_a_server_error_were_off_by_one():
 
 
 # ------------------------------------------ the shared breaker's other endpoints
+def test_every_batch_of_a_snapshot_was_asked_from_the_first_symbol(caplog):
+    """The loop that chunks a snapshot starts at the first symbol, and the breaker
+    closing is logged once it answers again."""
+    caplog.set_level(logging.INFO, logger="tbot.data.webull_quotes")
+    clock = _Clock()
+    venue = _TwoEndpoints(clock, option=lambda n: _timeout() if n <= 3 else None,
+                          option_cost_s=0.0)
+    q = _two_endpoint_reader(venue, clock)
+    q.snapshot(_symbols(60))                         # three timeouts: it opens
+    clock.t = 31.0
+    assert len(q.snapshot(_symbols(20))) == 1         # the probe answers
+    assert caplog.text.count("answered again; breaker closed") == 1
+    symbols = _symbols(40)
+    got = q.snapshot(symbols)
+    assert sorted(got) == sorted([symbols[0], symbols[20]]), sorted(got)
+    assert caplog.text.count("answered again; breaker closed") == 1, (
+        "the breaker was reported closed again though it had not been open")
+
+
 def test_the_stock_endpoint_never_forgot_its_climb_after_an_answer():
     """An endpoint's own answer clears its escalation: the next burst starts at
     30 s again. (A default of ``forget=False`` on the stock path kept the climb for
