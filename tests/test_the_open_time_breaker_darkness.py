@@ -240,3 +240,45 @@ def test_a_429_after_a_timeout_run_kept_the_full_cooldown_on_the_bars_breaker():
     assert q.bar_breaker_reason() is not None, "the 429 cooldown was cut short"
     clock.t = hit + 900.0
     assert q.bar_breaker_reason() is None
+
+
+class _PartlyAnsweringVenue:
+    """The stock print answers and so does the FIRST option batch of every
+    snapshot; the later batches time out (review concern C2)."""
+
+    def __init__(self, clock: _Clock) -> None:
+        self.clock = clock
+        self.option_times: list[float] = []
+        self.first = _symbols(80)[0]
+
+    def get_option_snapshot(self, symbols, category):
+        self.option_times.append(self.clock.t)
+        if symbols[0] == self.first:
+            return [dict(LIVE_ROW, symbol=s) for s in symbols[:1]]
+        self.clock.t += 2.0
+        raise _timeout()
+
+    def get_snapshot(self, symbols, category, **kw):
+        return [{"symbol": "TSLA", "price": "350.00", "bid": "349.95",
+                 "ask": "350.05"}]
+
+
+def test_a_partly_answering_endpoint_restarted_its_climb_at_thirty_seconds_every_cycle():
+    """The first option batch answers, the rest time out: each batch answer closed
+    the breaker AND forgot the endpoint's escalation, so every cycle opened the
+    breaker at 30 s again. Measured on round 1: 240 option requests an hour
+    against the old rule's 16 (15x). Only an endpoint whose every batch answered
+    forgets its climb. Measured now: 32 an hour, at most 4 in any 60 s."""
+    clock = _Clock()
+    venue = _PartlyAnsweringVenue(clock)
+    q = _reader(venue, clock)
+    for k in range(60):                              # sixty one-minute cycles
+        clock.t = 60.0 * k
+        q.stock_snapshot("TSLA")
+        q.snapshot(_symbols(80))                     # four batches of 20
+    sent = len(venue.option_times)
+    assert sent <= 40, (f"{sent} option requests in an hour against a partly "
+                        "answering endpoint (the old rule sent about 16)")
+    window = max(sum(1 for t in venue.option_times if t0 <= t < t0 + 60.0)
+                 for t0 in venue.option_times)
+    assert window <= 5, f"{window} option requests inside one 60 s window"
