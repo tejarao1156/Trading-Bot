@@ -134,14 +134,49 @@ def test_a_stale_cost_alternatives_report_looked_current(tmp_path):
 
 
 # ------------------------------------------------------------ floors
-def test_cost_alternatives_below_the_floors_were_not_labelled_insufficient(tmp_path):
+def test_cost_alternatives_below_the_floors_were_not_labelled_insufficient(tmp_path, monkeypatch):
     write(tmp_path, doc())
+    # Clearing ONE floor is not clearing the floors, whichever one it is (the report has
+    # 5 independent windows over 2 sessions): this is what the label is made of.
+    for windows, sessions in ((5, 10), (30, 2)):
+        assert set(labels(tmp_path, monkeypatch, windows, sessions)) == {"INSUFFICIENT"}, \
+            f"{windows} windows over {sessions} sessions: one floor met was called enough"
+    monkeypatch.undo()
     body = served(tmp_path)
     assert body["label"] == "INSUFFICIENT"
     assert {s["label"] for s in body["structures"]} == {"INSUFFICIENT"}
     out = drawn(body, tmp_path)
     assert out["html"].count("INSUFFICIENT") >= 5
     assert "A description, not a finding" in out["html"]
+
+
+def labels(tmp_path, monkeypatch, windows, sessions):
+    """The overall, the control's and the control's 60-minute hold's labels when the
+    floors are ``windows`` independent windows and ``sessions`` sessions. The report
+    has 5 windows over 2 sessions overall and 4 windows over 1 session for the hold."""
+    monkeypatch.setattr(ca, "GATE_WINDOWS", windows)
+    monkeypatch.setattr(ca, "GATE_SESSIONS", sessions)
+    body = served(tmp_path)
+    single = next(s for s in body["structures"] if s["name"] == "single_191")
+    hold = next(h for h in single["holds"] if h["minutes"] == 60)
+    return body["label"], single["label"], hold["label"]
+
+
+@pytest.mark.parametrize("windows,sessions,expected", [
+    (5, 2, ("AT_FLOOR", "AT_FLOOR", "INSUFFICIENT")),
+    (5, 3, ("INSUFFICIENT",) * 3),         # the windows are enough, the sessions are not
+    (6, 2, ("INSUFFICIENT",) * 3),         # the sessions are enough, the windows are not
+    (4, 1, ("AT_FLOOR",) * 3),             # both met everywhere, to the unit
+    (4, 2, ("AT_FLOOR", "AT_FLOOR", "INSUFFICIENT")),   # the hold: windows met, 1 session of 2
+    (5, 1, ("AT_FLOOR", "AT_FLOOR", "INSUFFICIENT")),   # the hold: sessions met, 4 windows of 5
+])
+def test_a_cost_alternative_met_one_floor_and_was_called_at_the_floor(
+        tmp_path, monkeypatch, windows, sessions, expected):
+    """The label turns on BOTH floors, at the overall, structure and hold levels: an
+    arm with enough windows over too few sessions is still INSUFFICIENT, and the other
+    way round."""
+    write(tmp_path, doc())
+    assert labels(tmp_path, monkeypatch, windows, sessions) == expected
 
 
 def test_the_cost_alternatives_floors_were_retyped_instead_of_imported(tmp_path, monkeypatch):
@@ -152,6 +187,10 @@ def test_the_cost_alternatives_floors_were_retyped_instead_of_imported(tmp_path,
     assert body["floors"] == {"windows": 5, "sessions": 2}
     single = next(s for s in body["structures"] if s["name"] == "single_191")
     assert single["label"] == "AT_FLOOR", "5 windows over 2 sessions is the patched floor"
+    # Either floor patched one past what the report has leaves it below the floor: both
+    # constants are the ones read, and neither is dropped from the label.
+    assert labels(tmp_path, monkeypatch, 6, 2)[1] == "INSUFFICIENT", "the windows floor is not read"
+    assert labels(tmp_path, monkeypatch, 5, 3)[1] == "INSUFFICIENT", "the sessions floor is not read"
     tree = ast.parse(pathlib.Path(api_mod.__file__).read_text())
     typed = [n.value for fn in ast.walk(tree)
              if isinstance(fn, ast.FunctionDef) and fn.name == "_cost_alternatives_payload"

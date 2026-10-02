@@ -87,15 +87,24 @@ def test_the_reader_paired_each_lot_with_its_real_exit(ledger):
 
 # ------------------------------------------------------------ venue
 def test_a_simulator_lot_counted_in_the_webull_exit_arm_comparison(ledger):
-    """A simulator is its own counterparty: its lot is a different market."""
+    """A simulator is its own counterparty: its lot is a different market. Two ways a
+    simulator lot reaches the reader, and both must be set aside: one an arm wrote a
+    row on (the row names its venue), and one NO arm wrote a row on (only the ledger's
+    round trip names its venue)."""
     two_lots(ledger)
     sim = trip(ledger, 2, bought=et(13, 0), sold=et(13, 30), sell=0.10, venue="simulator")
     fire(ledger, sim, et(13, 0), "HOLD60", signal=et(13, 20), bid=0.90, nxt_at=et(13, 21),
          nxt_bid=0.90, sold=et(13, 30), venue="simulator")
-    h60 = by_arm(served(ledger))["HOLD60"]
-    assert h60["lots"] == 2, "the simulator lot was counted in the Webull comparison"
-    assert h60["excluded_other_venue"] == 1
+    # No exit_shadow row at all; opened after the arms' first write, so it is graded.
+    trip(ledger, 6, bought=et(14, 20), sold=et(14, 50), sell=0.10, venue="simulator")
+    body = served(ledger)
+    h60, h30 = by_arm(body)["HOLD60"], by_arm(body)["HOLD30"]
+    assert h60["lots"] == 2, "a simulator lot was counted in the Webull comparison"
+    assert h60["excluded_other_venue"] == 2
     assert h60["mean_diff_s1"] == pytest.approx(13.98 / 2), "its +$80 is in the Webull mean"
+    # HOLD30 wrote nothing on any simulator lot: only the round trip names the venue.
+    assert h30["lots"] == 2 and h30["excluded_other_venue"] == 2, \
+        "a simulator lot with no arm row was forced into the Webull comparison"
 
 
 # ------------------------------------------------------------ degraded windows
@@ -340,6 +349,18 @@ def test_every_exit_arm_the_engine_writes_has_a_reader_in_the_page(ledger, tmp_p
     """, tmp_path=tmp_path)
     missing = [name for name in ARMS if name not in html]
     assert not missing, f"served, written by the engine, never drawn: {missing}"
+    # An arm with ZERO lots is still an arm that is running. Put every lot inside an
+    # outage so every arm grades none: each must still be drawn, not vanish.
+    outage(ledger, et(10, 0), minutes=30)
+    empty = served(ledger)
+    assert {a["lots"] for a in empty["arms"]} == {0}, "the outage did not take the lots out"
+    html0 = run_page(f"""
+      renderExitArms({js(empty)});
+      __out=__els['exitarms'].innerHTML;
+    """, tmp_path=tmp_path)
+    hidden = [name for name in ARMS if name not in html0]
+    assert not hidden, f"an arm with no lots was hidden by the page: {hidden}"
+    assert html0.count("<tr>") == len(ARMS)
     src = script_source()
     fn = re.search(r"function renderExitArms\(.*?\n\}\n", src, re.S).group(0)
     fn += re.search(r"function eaMean\(.*?\n\}\n", src, re.S).group(0)

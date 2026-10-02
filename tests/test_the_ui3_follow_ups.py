@@ -105,7 +105,7 @@ def test_the_env_line_column_of_the_switches_sat_behind_a_scrollbar(browser, wid
 
 
 # ------------------------------------------------------------ (b) not explained
-def test_the_not_explained_list_was_cut_off_in_its_scroll_box(tmp_path):
+def test_the_not_explained_list_was_cut_off_in_its_scroll_box(browser, tmp_path):
     why = [{"t": {"occ_symbol": "TSLA261002P00335000", "closed_at": "2026-09-28T15:40:00-04:00",
                   "net": -i - 0.12}, "why": f"reason number {i}"} for i in range(1, 13)]
     out = run_page(f"""
@@ -115,6 +115,41 @@ def test_the_not_explained_list_was_cut_off_in_its_scroll_box(tmp_path):
     assert "max-height" not in out and 'class="scroll"' not in out, \
         "the list is inside a box that clips it"
     assert 'class="notexplained"' in out
+    # The markup above is only half of it: a style rule on the class, or on a parent
+    # box, can clip a list whose markup is clean. Draw 25 rows with the page's real
+    # stylesheet in a real browser and require the last row inside every box that clips
+    # (nothing to scroll to find the reason a trade was not explained).
+    page, errors, _ = open_page(browser, 1440, 900, tab="graphs")
+    m = page.evaluate("""() => {
+      const why = Array.from({length: 25}, (_, i) => ({t: {occ_symbol: 'TSLA261002P00335000',
+        closed_at: '2026-09-28T15:40:00-04:00', net: -(i + 1) - 0.12}, why: 'reason number ' + (i + 1)}));
+      const host = document.getElementById('gr-legs-unexplained');
+      host.innerHTML = notExplainedHtml({not: why, all: 30, sim: 0});
+      const list = host.querySelector('.notexplained');
+      const rows = [...list.querySelectorAll('tbody tr')];
+      const last = rows[rows.length - 1].getBoundingClientRect();
+      const clippers = [];
+      for (let el = list; el && el !== document.body && el !== document.documentElement;
+           el = el.parentElement) {
+        const cs = getComputedStyle(el);
+        const clips = cs.overflowY !== 'visible';
+        clippers.push({tag: el.tagName + (el.id ? '#' + el.id : '') + (el.className ? '.' + el.className : ''),
+          clips, maxHeight: cs.maxHeight, height: el.clientHeight, content: el.scrollHeight,
+          bottom: el.getBoundingClientRect().bottom});
+      }
+      return {rows: rows.length, lastBottom: last.bottom, clippers,
+              shown: getComputedStyle(list).display};
+    }""")
+    page.close()
+    assert not errors, errors
+    assert m["rows"] == 25 and m["shown"] != "none"
+    for c in m["clippers"]:
+        assert c["maxHeight"] == "none", f"{c['tag']} caps its height at {c['maxHeight']}"
+        if c["clips"]:
+            assert c["content"] <= c["height"] + 1, \
+                f"{c['tag']} holds {c['content']}px in {c['height']}px: the list is cut off"
+            assert m["lastBottom"] <= c["bottom"] + 1, \
+                f"the last row ends below the bottom of {c['tag']}"
 
 
 # ------------------------------------------------------------ (c) home said it twice
@@ -135,28 +170,43 @@ def test_home_repeated_the_blockers_text(tmp_path):
 
 # ------------------------------------------------------------ (d) news twice
 def test_the_news_tab_showed_the_same_story_twice(tmp_path):
+    """One listed story in EACH of the three columns (unscheduled, scheduled, and the
+    bucket the classifier could not place) plus one no column lists. Each listed story
+    carries its own reasoning under it and is not drawn again in the reasoning panel;
+    the unlisted one keeps its card there."""
     routes = in_session_routes()
     news, n2t = routes["/api/news"], routes["/api/news_to_trade"]
-    shown = (news["unscheduled"] or news["scheduled"] or news["unknown"])[0]
+    columns = ("unscheduled", "scheduled", "unknown")
+    shown = {}
+    for bucket in columns:
+        assert news[bucket], f"the fixture has no {bucket} story to check"
+        shown[bucket] = news[bucket][0]
+    assert len({s["headline"] for s in shown.values()}) == 3
     base = n2t["stories"][0]
     n2t["stories"] = [
-        {**base, "cluster_id": shown["cluster_id"], "headline": shown["headline"],
-         "verdict": "VERDICT-FOR-THE-LISTED-STORY"},
-        {**base, "cluster_id": "a-cluster-the-columns-do-not-list",
-         "headline": "A rated story the columns do not list", "verdict": "VERDICT-FOR-THE-OTHER"}]
+        {**base, "cluster_id": s["cluster_id"], "headline": s["headline"],
+         "verdict": f"VERDICT-FOR-THE-{bucket.upper()}-STORY"} for bucket, s in shown.items()
+    ] + [{**base, "cluster_id": "a-cluster-the-columns-do-not-list",
+          "headline": "A rated story the columns do not list", "verdict": "VERDICT-FOR-THE-OTHER"}]
     out = go(tmp_path, routes, """
-      __out={cols:__els['news-unsched'].innerHTML + __els['news-sched'].innerHTML
-                  + (__els['news-unknown']||{}).innerHTML, n2t:__els['n2t'].innerHTML};""")
-    both = out["cols"] + out["n2t"]
-    assert both.count(shown["headline"]) == 1, "the story is listed in both panels"
-    assert "VERDICT-FOR-THE-LISTED-STORY" in out["cols"], "its reasoning is not under it"
-    assert "VERDICT-FOR-THE-LISTED-STORY" not in out["n2t"]
+      __out={unscheduled:__els['news-unsched'].innerHTML, scheduled:__els['news-sched'].innerHTML,
+             unknown:(__els['news-unknown']||{}).innerHTML||"", n2t:__els['n2t'].innerHTML};""")
+    for bucket, story in shown.items():
+        mine = f"VERDICT-FOR-THE-{bucket.upper()}-STORY"
+        everything = out["unscheduled"] + out["scheduled"] + out["unknown"] + out["n2t"]
+        assert everything.count(story["headline"]) == 1, \
+            f"the {bucket} story is listed in both panels"
+        assert mine in out[bucket], f"the {bucket} story's reasoning is not under it"
+        assert mine not in out["n2t"], f"the {bucket} story's reasoning is drawn again below"
+        for other in columns:
+            if other != bucket:
+                assert mine not in out[other], f"the {bucket} reasoning sits under another column"
+        # The reasoning sits UNDER its story, inside the same card.
+        card = re.search(re.escape(story["headline"]) + r".*?" + mine, out[bucket], re.S)
+        assert card and "<h3>" not in card.group(0).split(story["headline"], 1)[1], \
+            "the reasoning was drawn as a second story card"
     assert out["n2t"].count("A rated story the columns do not list") == 1
     assert "VERDICT-FOR-THE-OTHER" in out["n2t"], "a story no column lists lost its reasoning"
-    # The reasoning sits UNDER its story, inside the same card.
-    card = re.search(re.escape(shown["headline"]) + r".*?VERDICT-FOR-THE-LISTED-STORY", out["cols"], re.S)
-    assert card and "<h3>" not in card.group(0).split(shown["headline"], 1)[1], \
-        "the reasoning was drawn as a second story card"
 
 
 def test_every_rated_story_was_listed_nowhere_when_the_columns_hold_it(tmp_path):

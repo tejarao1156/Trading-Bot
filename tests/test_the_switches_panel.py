@@ -193,7 +193,9 @@ def test_the_switches_endpoint_never_raises_on_a_hostile_config(tmp_path):
 
 
 # ------------------------------------------------------------ the line to put in .env
-def test_the_env_line_for_a_switch_changed_the_wrong_way(tmp_path):
+def test_the_env_line_for_a_switch_changed_the_wrong_way(tmp_path, monkeypatch):
+    """The line shown is the one that flips the switch, for the config switches and for
+    the environment-only ones, which carry their own pair of lines."""
     body = served(tmp_path)
     assert row(body, "dry_run")["change_line"] == "TBOT_DRY_RUN=false"
     assert row(body, "exit_arms_enabled")["state"] == "OFF"
@@ -204,6 +206,40 @@ def test_the_env_line_for_a_switch_changed_the_wrong_way(tmp_path):
     assert "TBOT_DRY_RUN=true" in line and "TBOT_DRY_RUN=false" in line
     for r in body["rows"]:
         assert re.fullmatch(r"TBOT_[A-Z0-9_]+=\S+", r["change_line"]) or " or " in r["change_line"], r
+    body = served(tmp_path)
+    by_name = {r["env"]: r for r in body["rows"] if r["kind"] == "environment"}
+    assert set(by_name) == {env for env, *_ in api_mod._ENV_SWITCHES}
+    seen = set()
+    for env_name, _what, on_line, off_line in api_mod._ENV_SWITCHES:
+        r = by_name[env_name]
+        seen.add(r["state"])
+        expected = {"ON": off_line, "OFF": on_line}[r["state"]]
+        assert r["change_line"] == expected, (env_name, r["state"], r["change_line"])
+    assert {"ON", "OFF"} <= seen, "the default environment has no switch of one state to check"
+    # By spelling, not by the registry the panel reads from: an ON switch tells the
+    # operator to write the OFF line.
+    assert by_name["TBOT_STANDBY_PYTH"]["state"] == "ON"
+    assert by_name["TBOT_STANDBY_PYTH"]["change_line"] == "TBOT_STANDBY_PYTH=0"
+    assert by_name["TBOT_ALLOW_YAHOO"]["state"] == "OFF"
+    assert by_name["TBOT_ALLOW_YAHOO"]["change_line"] == "TBOT_ALLOW_YAHOO=1"
+    assert by_name["TBOT_WEBULL_BARS"]["change_line"] == "TBOT_WEBULL_BARS=on"
+    # And the same switch once it is set: the line turns round with the state.
+    monkeypatch.setenv("TBOT_ALLOW_YAHOO", "1")
+    monkeypatch.setenv("TBOT_WEBULL_BARS", "on")
+    on = {r["env"]: r for r in served(tmp_path)["rows"] if r["kind"] == "environment"}
+    assert on["TBOT_ALLOW_YAHOO"]["state"] == "ON"
+    assert on["TBOT_ALLOW_YAHOO"]["change_line"] == "TBOT_ALLOW_YAHOO=0"
+    assert on["TBOT_WEBULL_BARS"]["state"] == "ON"
+    assert on["TBOT_WEBULL_BARS"]["change_line"] == "TBOT_WEBULL_BARS=off"
+    # A switch that could not be read is offered both lines, never one.
+    import tbot.app as app_mod
+
+    def boom(env, key):
+        raise RuntimeError("cannot read")
+    monkeypatch.setattr(app_mod, "_standby_on", boom)
+    unknown = row(served(tmp_path), "standby_pyth")
+    assert unknown["state"] == "UNKNOWN"
+    assert unknown["change_line"] == "TBOT_STANDBY_PYTH=1 or TBOT_STANDBY_PYTH=0"
 
 
 # ------------------------------------------------------------ drawn
