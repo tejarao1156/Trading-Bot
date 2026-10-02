@@ -58,6 +58,9 @@ def _book(tmp_path):
         _snap(7, 0.97, spot=372.0),
         _snap(8, 0.95, spot=373.0),
         _snap(9, 0.93, spot=374.0),
+        # snapshot 10:15, ingested 10:23: the first cycle AFTER the exit order's first
+        # event (10:20) and BEFORE the fill (10:30). The real exit was priced here.
+        _snap(10.25, 0.92, spot=374.5),
         _snap(11, 0.90, spot=375.0),
         _snap(12, 0.88, spot=376.0),
         # a late refetch of a past snapshot: ingested five minutes after its stamp
@@ -69,7 +72,10 @@ def _book(tmp_path):
     return tmp_path
 
 
-def _ledger(tmp_path):
+def _ledger(tmp_path, *, later_buy: bool = False):
+    """One Webull round trip (buy 1.00, sell 0.90), a simulator buy that must be left
+    out and, with ``later_buy``, a second Webull buy at 1.20 half a minute after the
+    first that the sell must NOT be paired with (FIFO)."""
     path = tmp_path / "ledger.sqlite3"
     conn = connect(path)
     migrate(conn)
@@ -81,17 +87,24 @@ def _ledger(tmp_path):
     for n, (order, qty, price, fees, at, venue) in enumerate([
             ("o-buy", 1, 1.00, 0.05, ENTRY, "webull"),
             ("o-sell", -1, 0.90, 0.07, REAL_EXIT, "webull"),
-            ("o-sim", 1, 5.00, 0.00, ENTRY, "simulator")]):
+            ("o-sim", 1, 5.00, 0.00, ENTRY, "simulator")]
+            + ([("o-buy2", 1, 1.20, 0.05, ENTRY + dt.timedelta(seconds=30), "webull")]
+               if later_buy else [])):
         conn.execute(
             "INSERT INTO fill (order_id, contract_id, qty, price, fees, filled_at, "
             "idempotency_key, venue) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (order, cid, qty, price, fees, at.isoformat(), f"k{n}", venue))
+    # the exit order's FIRST event is the decision (10:20); the fill it ends in is 10:30
     conn.execute(
         "INSERT INTO order_events (order_id, seq, event_type, payload_json, occurred_at, "
-        "recorded_at, idempotency_key, venue) VALUES ('o-sell', 1, 'filled', ?, ?, ?, 'ev1', "
+        "recorded_at, idempotency_key, venue) VALUES ('o-sell', 1, 'submitted', '{}', ?, ?, "
+        "'ev0', 'webull')", (REAL_DECIDED.isoformat(), REAL_DECIDED.isoformat()))
+    conn.execute(
+        "INSERT INTO order_events (order_id, seq, event_type, payload_json, occurred_at, "
+        "recorded_at, idempotency_key, venue) VALUES ('o-sell', 2, 'filled', ?, ?, ?, 'ev1', "
         "'webull')",
         (json.dumps({"meta": {"exit": True, "reason": "stop"}}),
-         REAL_DECIDED.isoformat(), REAL_EXIT.isoformat()))
+         REAL_EXIT.isoformat(), REAL_EXIT.isoformat()))
     for i in range(3):
         record_rejection(conn, as_of=OPEN + dt.timedelta(minutes=60 + i), rule_code="NO_CANDIDATE",
                          detail=f"EXIT NOT SENT: {OCC} held back #{i}")
@@ -113,7 +126,7 @@ def test_the_loader_put_the_cycle_clock_at_the_snapshot_ingest_time(loaded, scri
     lots, _ = loaded
     assert len(lots) == 1
     lot = lots[0]
-    ingest = [OPEN + dt.timedelta(minutes=m) + INGEST_LAG for m in (6, 7, 8, 9, 11, 12)]
+    ingest = [OPEN + dt.timedelta(minutes=m) + INGEST_LAG for m in (6, 7, 8, 9, 10.25, 11, 12)]
     assert script.CLOCK_LEAD_S == 6.0
     assert [at for at, *_ in lot.obs] == [t - dt.timedelta(seconds=6) for t in ingest]
 
@@ -123,7 +136,7 @@ def test_the_loader_kept_a_late_refetch_and_another_tier_in_the_book(loaded):
     minutes late and a cboe_delayed row are other books, never merged in."""
     lots, _ = loaded
     bids = [b for _at, b, _a, _age in lots[0].obs]
-    assert bids == [0.98, 0.97, 0.95, 0.93, 0.90, 0.88]
+    assert bids == [0.98, 0.97, 0.95, 0.93, 0.92, 0.90, 0.88]
     assert all(px < 900 for _at, px in lots[0].spot)
 
 
@@ -131,22 +144,38 @@ def test_the_loader_took_the_underlying_from_outside_the_fill_window(loaded):
     """The underlying history starts 600 s before the fill and not before."""
     lots, _ = loaded
     spots = [px for _at, px in lots[0].spot]
-    assert spots == [370.0, 371.0, 372.0, 373.0, 374.0, 375.0, 376.0]
+    assert spots == [370.0, 371.0, 372.0, 373.0, 374.0, 374.5, 375.0, 376.0]
 
 
 def test_the_loader_paired_a_buy_with_the_wrong_sell_or_venue(loaded):
-    """One Webull round trip: the simulator fill is left out, the sell is FIFO-paired to
-    the buy, the net is the ledger's (price difference less both fees), and the real
-    exit's DECISION is the first observation ingested after the exit order's event."""
+    """One Webull round trip: the simulator buy is left out (so exactly one lot), the
+    sell is paired to the Webull buy, the net is the ledger's (price difference less
+    both fees), and the real exit's DECISION is the first observation ingested after
+    the exit order's FIRST event (10:20), which is the 10:23 ingest of the 10:15
+    snapshot at 0.92, not the snapshot after the fill (10:30) at 0.90."""
     lots, degraded = loaded
+    assert len(lots) == 1                              # the simulator's 5.00 buy is no lot
     lot = lots[0]
     assert lot.venue == "webull" and lot.entry_price == 1.00 and lot.exit_price == 0.90
     assert lot.exit_reason == "stop"
     assert lot.ledger_net == pytest.approx(-10.12)
-    assert lot.obs[lot.actual_idx][1] == 0.90          # the 13:41 snapshot, not the 13:39 one
+    assert lot.obs[lot.actual_idx][1] == 0.92          # the 10:15 snapshot, not the 11:00 one
     assert lot.actual_idx == 4
     assert lot.entry_at.tzinfo is not None and lot.exit_at.tzinfo is not None
     assert len(degraded) == 1 and all(t.tzinfo for t in degraded[0])
+
+
+def test_the_loader_paired_a_sell_with_the_newest_buy_not_the_oldest(script, tmp_path):
+    """FIFO: with two Webull buys open the sell closes the OLDER one (entry 1.00) and the
+    newer (1.20) stays open. Pairing the newest first would price the round trip, and
+    the arm replay with it, on the wrong entry."""
+    book = _book(tmp_path / "pq")
+    ledger = _ledger(tmp_path, later_buy=True)
+    lots, _ = script.load_recorded_lots(book, ledger, since=SESSION.isoformat())
+    assert [lot.entry_price for lot in lots] == [1.00, 1.20]
+    closed, still_open = lots
+    assert closed.exit_price == 0.90 and closed.ledger_net == pytest.approx(-10.12)
+    assert still_open.exit_price is None and still_open.ledger_net is None
 
 
 def test_the_loaded_lots_replayed_through_the_arms_as_the_fixture_ones_do(loaded, script):

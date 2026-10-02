@@ -546,6 +546,24 @@ def test_an_arm_graded_a_lot_against_another_contracts_book():
     assert step.status == "unevaluable" and step.fired is None
 
 
+def test_a_naive_now_or_fill_time_was_accepted_by_the_momentum_window():
+    """The momentum window's own clock and fill time are guarded, not only the readings
+    inside its history. With an empty history, or an unusable underlying, nothing else
+    would touch the naive stamp, so the arm would quietly answer ``None`` for a clock
+    it had guessed at instead of refusing it."""
+    naive = dt.datetime(2026, 9, 28, 10, 0)
+    aware_history = [(T0 - dt.timedelta(seconds=180), 100.0)]
+    for history in ([], aware_history):
+        with pytest.raises(ValueError):
+            underlying_change(now=naive, underlying=101.0, history=history, opened_at=T0)
+        with pytest.raises(ValueError):
+            underlying_change(now=T0, underlying=101.0, history=history, opened_at=naive)
+    with pytest.raises(ValueError):          # even when the underlying is unusable
+        underlying_change(now=naive, underlying=None, history=[], opened_at=T0)
+    with pytest.raises(ValueError):
+        underlying_change(now=T0, underlying=None, history=[], opened_at=naive)
+
+
 def test_a_naive_clock_was_guessed_as_utc_by_an_arm():
     naive = dt.datetime(2026, 9, 28, 10, 0)
     with pytest.raises(ValueError):
