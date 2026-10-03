@@ -374,6 +374,42 @@ def test_the_webull_host_breaker_opening_went_uncounted(night, tmp_path, caplog)
     assert "webull quotes (api.webull.com)" in night.page()   # and the page says so
 
 
+def test_the_nightly_digest_stopped_counting_breaker_openings_caused_by_timeouts(
+        night, tmp_path, caplog):
+    """Group O-B words a run of timeouts "N consecutive timeouts", not "N consecutive
+    failures". The digest's pattern only knew the second, so it silently dropped
+    exactly the kind of opening that blinded the 1 Oct open (the suite stayed green
+    because the other test feeds only RuntimeError and a 429).
+
+    The lines come from the REAL reader, fed the SDK's own transport-failure shape
+    (``SDK.HttpError`` wrapping "Read timed out"), for the chain and the bars."""
+    import logging
+
+    from tbot.data.webull_quotes import WebullQuotes
+
+    class SdkTransportError(Exception):
+        error_code = "SDK.HttpError"
+        error_msg = ("HTTPSConnectionPool(host='api.webull.com', port=443): "
+                     "Read timed out. (read timeout=2.0)")
+
+    caplog.set_level(logging.INFO, logger="tbot.data.webull_quotes")
+    chain = WebullQuotes(app_key="k", app_secret="s", endpoint="api.webull.com")
+    for _ in range(3):
+        chain._record_failure(SdkTransportError(), 1)
+    bars = WebullQuotes(app_key="k", app_secret="s", endpoint="api.webull.com")
+    for _ in range(3):
+        bars._record_bar_failure(SdkTransportError())
+    lines = [f"{DAY} 09:30:{i:02d} ET {r.levelname:<7} {r.getMessage()}"
+             for i, r in enumerate(caplog.records)]
+    assert sum("consecutive timeouts" in ln for ln in lines) == 2, lines
+    fine = fake_tool(tmp_path, "fine", "")
+    night.run([fine], log=make_log(tmp_path, "\n".join(lines) + "\n"))
+    b = night.digest()["data_health"]["breaker_openings"]
+    assert b["by_breaker"] == {"webull quotes (api.webull.com)": 1,
+                               "webull bars (api.webull.com)": 1}, b
+    assert b["total"] == 2
+
+
 def test_the_digest_called_a_sample_below_the_floor_a_finding(night, tmp_path):
     """Thirty explained market dates, not 29. Below it: a description, never a finding."""
     fine = fake_tool(tmp_path, "fine", "")
