@@ -79,7 +79,9 @@ so, and when the rule's numbers pass on a sample containing any open that is not
 from ``--opens``, the verdict is ``withheld``, not ``rule satisfied``, and the run
 exits ``SELECTED_EXIT`` (5), not 0. A sample that fails the rule is still "no
 edge shown": selection cannot have hurt it. Exit codes: 0 only at the floor on an
-unselected sample; 4 below the floor; 5 at the floor on a selected one.
+unselected sample; 4 below the floor; 5 at the floor on a selected one; 6 when
+``--opens`` is given but lacks a replayed session (the dates are named and no
+result is printed: a partial file selects the sample by omission).
 
 **Not built, and why.** A durable writer of the official open (one number per
 session, written once the 09:30 bar is final) would remove the selection, but it
@@ -159,6 +161,12 @@ pipeline, not an edge, and a cron job reads an exit code and not a banner."""
 SELECTED_EXIT = 5
 """At the sample floor, but at least one session's open came from a source that
 exists only on days the drive later fired. Not 0 for the same reason."""
+
+PARTIAL_OPENS_EXIT = 6
+"""``--opens`` was given but does not cover every replayed session. Refused, not
+concluded: the sessions left out are dropped from the clocks, so the sample that
+remains is whichever the file happened to list, and every one of those would
+still be tagged as unselected."""
 
 OPEN_FROM_FILE = "opens file"
 """The operator's ``--opens`` map: supplied for a session whether or not the
@@ -666,6 +674,19 @@ def load_opens_file(path: str | Path | None) -> tuple[dict[dt.date, float], list
     return out, problems
 
 
+def missing_opens(replayed: Sequence[dt.date], opens_file: Mapping[dt.date, float]
+                  ) -> list[dt.date]:
+    """The replayed sessions the operator's ``--opens`` map gives no usable open for.
+
+    Only meaningful when ``--opens`` was supplied. The "opens file" provenance
+    is the one that does not select the sample, and it earns that only if it
+    covers EVERY session that was replayed: a file that lists some of them
+    leaves the rest with no official open, so they drop out of the clocks and
+    the sessions that remain were chosen by the file's author.
+    """
+    return sorted(d for d in set(replayed) if d not in opens_file)
+
+
 def _ro_connect(path: str | Path) -> sqlite3.Connection:
     """The ledger, read-only. A study must not be able to write what it measures."""
     uri = "file:" + urllib.parse.quote(str(Path(path).resolve())) + "?mode=ro"
@@ -1007,6 +1028,20 @@ def main(argv: list[str] | None = None) -> int:
     rp = replay_sessions(parquet, accounts=accounts, opens_file=opens_file,
                          logged_opens=logged, start=args.start, end=args.end)
     rp.notes.extend(problems)
+    if args.opens is not None:
+        absent = missing_opens(rp.days_replayed, opens_file)
+        if absent:
+            # Before the report, not after: the per-clock rule check is itself a
+            # verdict, and none may be printed on a sample the file selected.
+            print(f"REFUSED: --opens {args.opens} gives no usable official open for "
+                  f"{len(absent)} of {len(rp.days_replayed)} replayed session(s): "
+                  + ", ".join(d.isoformat() for d in absent)
+                  + ". A partial opens file leaves the sample chosen by the file, so "
+                    "no result is printed. Supply every replayed session's official "
+                    "open, or run without --opens.")
+            for problem in problems:
+                print(f"  {problem}")
+            return PARTIAL_OPENS_EXIT
     if not accounts:
         rp.notes.append(f"ledger {sqlite_path}: no account history could be read "
                         "(read-only); every session is excluded for want of a budget.")
