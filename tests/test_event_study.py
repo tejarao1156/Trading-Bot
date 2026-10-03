@@ -12,6 +12,7 @@ import datetime as dt
 import functools
 import json
 import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -406,6 +407,10 @@ def test_a_sample_below_the_floor_was_reported_as_a_finding():
 def test_the_floor_was_retyped(monkeypatch):
     """The floor is the repository's, imported: moving it moves every label."""
     assert es.MIN_SAMPLE is metrics.MIN_SAMPLE or es.MIN_SAMPLE == metrics.MIN_SAMPLE
+    # the same value typed again would pass every behavioural check; the source must import it
+    source = Path(es.__file__).read_text()
+    assert re.search(r"^from tbot\.research\.metrics import[^\n]*\bMIN_SAMPLE\b", source, re.M)
+    assert not re.search(r"^\s*MIN_SAMPLE\s*[:=]", source, re.M)
     assert es.label_for(es.MIN_SAMPLE - 1) == "INSUFFICIENT"
     assert es.label_for(es.MIN_SAMPLE) == "DESCRIPTION"
     monkeypatch.setattr(es, "MIN_SAMPLE", 10)
@@ -535,6 +540,8 @@ def test_the_result_carried_a_nan_into_the_json(strong):
     cell = flat["kinds"]["cpi"]["minute_level"]["horizons"]["15"]
     assert cell["premium"] is None and cell["interval90"] is None
     assert "NaN" not in text and "Infinity" not in text
+    assert es._num(float("nan")) is None and es._num(float("inf")) is None
+    assert es._num(float("-inf")) is None and es._num(None) is None
 
 
 def test_the_decay_curve_lost_its_last_slice(strong):

@@ -151,6 +151,9 @@ def test_a_missing_tape_was_treated_as_an_empty_one(world, tmp_path, capsys):
     assert cli.main(["--cache-dir", str(tmp_path / "nowhere"), "--out", str(out / "e.json")],
                     now=SATURDAY) == 5
     assert "INPUTS MISSING" in capsys.readouterr().out and not out.exists()
+    # no tape is "inputs missing" at any hour, never "refused in session" (which would hide it)
+    assert cli.main(["--cache-dir", str(empty), "--out", str(out / "e.json")],
+                    now=MONDAY_AT_11) == 5
 
 
 def test_a_recompute_started_in_session(world, tmp_path, capsys):
