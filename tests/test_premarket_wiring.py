@@ -517,8 +517,11 @@ def test_the_news_health_provider_forgot_the_feeds_that_never_answered(tmp_path,
 def test_the_events_provider_read_the_future_instead_of_the_window():
     """T14. The events of the morning are those INSIDE ``[previous close, open + 15 min]``.
     ``upcoming_events(now)`` returns only ``now <= when`` and would return nothing for a
-    morning whose jobs report was at 08:30. For Fri 2 Oct: the jobs report (confirmed) and
-    the deliveries (unconfirmed); for Mon 5 Oct: whatever lies since Friday 16:00 and none of
+    morning whose jobs report was at 08:30. For Fri 2 Oct: the jobs report and the
+    deliveries, whatever their confirmation state (CAL-52 confirmed the deliveries against
+    Tesla's 8-K; this test is about WHICH events fall in the window, not about whether the
+    calendar has confirmed them, and asserting the flag made it fail the day the entry was
+    confirmed); for Mon 5 Oct: whatever lies since Friday 16:00 and none of
     Friday's."""
     from tbot.compute.premarket import news_window_start
     fri = session_for(FRI)
@@ -527,7 +530,6 @@ def test_the_events_provider_read_the_future_instead_of_the_window():
     by_name = {e.name: e for e in got}
     assert set(by_name) == {"jobs report Oct", "Q3 2026 deliveries"}
     assert by_name["jobs report Oct"].confirmed is True
-    assert by_name["Q3 2026 deliveries"].confirmed is False
     mon = session_for(dt.date(2026, 10, 5))
     start = news_window_start(mon)
     assert start == fri.close

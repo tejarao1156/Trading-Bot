@@ -11,6 +11,7 @@ The severity differs by kind, and the page must say which: if the EARNINGS date
 passes unconfirmed the earnings rule (R17) refuses every new position until the
 calendar is refreshed; a deliveries or macro lapse refuses nothing.
 """
+import dataclasses
 import datetime as dt
 import logging
 
@@ -35,11 +36,26 @@ def _client() -> TestClient:
     return client
 
 
+def _calendar_as_it_stood_on_28_sep(monkeypatch) -> None:
+    """The real calendar with Q3 deliveries pencilled in, as it stood on PINNED.
+
+    These tests are about an UNCONFIRMED deliveries date inside the lead-time
+    window. On 2 Oct 2026 (CAL-52) that entry was confirmed against Tesla's
+    8-K, so the live calendar no longer is one; the tests read the entry as it
+    was on the pinned Monday rather than depending on a flag somebody later
+    flips.
+    """
+    monkeypatch.setattr(events_module, "TSLA_SCHEDULE", [
+        dataclasses.replace(e, confirmed=False) if e.name == "Q3 2026 deliveries" else e
+        for e in events_module.TSLA_SCHEDULE])
+
+
 def _cal(body: dict, kind: str) -> dict:
     return next(c for c in body["calendar"] if c["kind"] == kind)
 
 
-def test_the_calendar_lead_time_warning_has_a_reader_on_the_page(tmp_path):
+def test_the_calendar_lead_time_warning_has_a_reader_on_the_page(monkeypatch, tmp_path):
+    _calendar_as_it_stood_on_28_sep(monkeypatch)
     client = _client()
     with freeze_time(PINNED):
         body = client.get("/api/news").json()
@@ -63,7 +79,8 @@ def test_the_calendar_lead_time_warning_has_a_reader_on_the_page(tmp_path):
     assert "pencilled in" in out["title"]
 
 
-def test_an_unconfirmed_date_was_listed_as_if_it_were_known(tmp_path):
+def test_an_unconfirmed_date_was_listed_as_if_it_were_known(monkeypatch, tmp_path):
+    _calendar_as_it_stood_on_28_sep(monkeypatch)
     client = _client()
     with freeze_time(PINNED):
         body = client.get("/api/news").json()
@@ -202,9 +219,10 @@ def test_the_chip_named_the_milder_lapse_when_a_worse_one_was_present(tmp_path):
     assert out["c"].startswith("deliveries") and "warn" in out["k"], out
 
 
-def test_a_dashboard_poll_logged_the_calendar_warning(caplog):
+def test_a_dashboard_poll_logged_the_calendar_warning(monkeypatch, caplog):
     """A GET must not change state the loop reads. Unflagged, a page poll on the
     web thread logged the day's WARNING and took the loop's once-a-day slot."""
+    _calendar_as_it_stood_on_28_sep(monkeypatch)
     client = _client()
     said_before = set(events_module._LEAD_TIME_WARNING_SAID)
     with freeze_time(PINNED), caplog.at_level(logging.WARNING, logger="tbot.data.events"):
