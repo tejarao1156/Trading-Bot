@@ -5,9 +5,10 @@ production limit of 60 per 60 s per ``app_key`` per endpoint,
 ``docs/audit/webull-rate-limits-2026-09-27.md``), and ``BUDGET_S`` is
 re-derived so the chain and the news stage still fit the 15 s ingest budget.
 
-A 429 costs a 120 s cooldown (design D4), so the ceiling is never touched: the
-tests below prove the cap, the 60 s window in REAL time, and the budget
-arithmetic, and every one is named after the mistake it guards.
+A 429 opens the reader's breaker for 900 s (BREAKER_COOLDOWN_S), so the
+ceiling is never touched: the tests below prove the cap, the 60 s window in
+REAL time, and the budget arithmetic, and every one is named after the mistake
+it guards.
 
 Everything here runs against a fake reader satisfying
 :class:`~tbot.data.webull_chain.ChainReader` and a fake monotonic clock -- no

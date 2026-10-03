@@ -340,6 +340,16 @@ count. A request dispatched late in a cycle is stamped up to :data:`BUDGET_S`
 after the cycle's ``now``; anything past this is a clock that stepped, not a
 request, and is ignored rather than held against the window."""
 
+_LEDGER_RETENTION_S = 60.0 + _LEDGER_MAX_FUTURE_S
+"""How long an entry stays in the ledger file and in memory, by the pruning
+process's own clock. The COUNT still uses the 60 s window; this is only how
+long a send is kept so that a writer whose clock runs up to
+:data:`_LEDGER_MAX_FUTURE_S` ahead cannot prune it while a slower clock (and
+the vendor) still count it."""
+
+_LEDGER_FAR_FUTURE_S = 86400.0
+"""An entry stamped further ahead than this is junk and is never kept."""
+
 RATE_LEDGER_ENV = "TBOT_CHAIN_RATE_DIR"
 """Names the directory holding the shared request ledger. Read at builder
 construction; the default is ``~/.trading-bot/webull-rate``."""
@@ -404,9 +414,12 @@ class _RollingRequestLimiter:
     its writer, so our own sends read back from the file are skipped rather
     than counted twice, and a foreign entry, once seen, stays counted until it
     ages out whatever the file later says (another writer's clock may have
-    pruned it from the file; the vendor has not forgotten it). The file is
-    pruned only of entries older than the window, never of entries that merely
-    look like the future to the writer. The count is ``own + foreign``. The
+    pruned it from the file; the vendor has not forgotten it). Memory and file
+    are pruned by AGE, whoever wrote an entry, but only of entries older than
+    the window plus the clock-skew allowance (:data:`_LEDGER_RETENTION_S`), so
+    a writer whose clock runs ahead cannot remove a send the slower clock
+    still counts, and never of entries that merely look like the future to the
+    writer. The count is ``own + foreign``. The
     failure this replaced: the file REPLACED memory on every read, so a ledger
     that could be read but not written (a full disk, a read-only directory)
     made every send forgettable, and a second writer with an older clock
@@ -451,7 +464,7 @@ class _RollingRequestLimiter:
         self._warned = False
 
     def remaining(self, now: dt.datetime) -> int:
-        self._absorb_ledger()
+        self._absorb_ledger(now)
         used = len(self._live_own(now)) + len(self._live_foreign(now))
         return max(0, self._limit - used)
 
@@ -459,7 +472,7 @@ class _RollingRequestLimiter:
         # Counted first, in memory, before any file is touched: nothing below
         # may fail in a way that forgets this send.
         self._own.append(now)
-        self._own = self._live_own(now)
+        self._own = self._retained_own(now)
         if self._path is None:
             return
         try:
@@ -472,7 +485,7 @@ class _RollingRequestLimiter:
                               "counted from memory, write deferred")
                     return
                 try:
-                    self._absorb_ledger()
+                    self._absorb_ledger(now)
                     self._write_ledger(now)
                 finally:
                     fcntl.flock(lock, fcntl.LOCK_UN)
@@ -485,6 +498,14 @@ class _RollingRequestLimiter:
         t = now.timestamp()
         return (t - 60.0, t + _LEDGER_MAX_FUTURE_S)
 
+    def _retained_own(self, now: dt.datetime) -> list[dt.datetime]:
+        """Own sends kept in memory: the window plus the skew a slower clock
+        may still count them for, so the FILE can carry them that long. The
+        count itself (:meth:`_live_own`) still uses the 60 s window."""
+        t = now.timestamp()
+        return [s for s in self._own
+                if t - _LEDGER_RETENTION_S < s.timestamp() <= t + _LEDGER_MAX_FUTURE_S]
+
     def _live_own(self, now: dt.datetime) -> list[dt.datetime]:
         start, latest = self._window(now)
         return [t for t in self._own if start < t.timestamp() <= latest]
@@ -494,26 +515,34 @@ class _RollingRequestLimiter:
         return [key for key, n in self._foreign.items()
                 if start < key[0] <= latest for _ in range(n)]
 
-    def _absorb_ledger(self) -> None:
+    def _absorb_ledger(self, now: dt.datetime) -> None:
         """Add what other writers sent to ``_foreign``; never touch ``_own``.
 
         MERGES, never replaces. A missing file is a process nobody has sent
         from yet, not an error. An entry that is not a stamp is skipped, not
-        the whole file."""
+        the whole file. A file that cannot be read or parsed AT ALL (not
+        UTF-8, nested past the parser's depth, anything else) is unreadable:
+        warn once and count from memory; it never raises into a cycle."""
         if self._path is None:
             return
+        try:
+            self._merge_file()
+        except Exception as exc:  # a cycle never raises
+            self._warn(f"could not read {self._path} ({type(exc).__name__})")
+        self._prune_foreign(now)
+
+    def _merge_file(self) -> None:
+        assert self._path is not None
         try:
             raw = self._path.read_text()
         except FileNotFoundError:
             return
-        except OSError as exc:
-            self._warn(f"could not read {self._path} ({type(exc).__name__})")
-            return
         try:
             entries = json.loads(raw)
-            if not isinstance(entries, list):
-                raise TypeError("not a list")
-        except (ValueError, TypeError):
+        except (ValueError, RecursionError):
+            self._warn(f"{self._path} is not a list of timestamps")
+            return
+        if not isinstance(entries, list):
             self._warn(f"{self._path} is not a list of timestamps")
             return
         seen: dict[tuple[float, str], int] = {}
@@ -524,26 +553,60 @@ class _RollingRequestLimiter:
                 else:
                     stamp, writer = float(item), ""  # a bare stamp: older format
                 dt.datetime.fromtimestamp(stamp, dt.UTC)  # rejects nan/inf/huge
-            except (ValueError, TypeError, OverflowError, OSError):
+            except (ValueError, TypeError, OverflowError, OSError, RecursionError):
                 continue
             if writer != self._writer:
                 seen[(stamp, writer)] = seen.get((stamp, writer), 0) + 1
         for key, n in seen.items():
             self._foreign[key] = max(self._foreign.get(key, 0), n)
 
+    def _prune_foreign(self, now: dt.datetime) -> None:
+        """Forget other writers' entries by AGE, whoever wrote them.
+
+        Without this a second writer that never stops added a key per send for
+        ever (23,040 after eight hours). Kept: anything the window plus the
+        skew allowance could still count. Entries stamped past what one wall
+        clock can produce never count; they are bounded to one file's worth,
+        furthest ahead dropped first, so a clock a day ahead cannot grow
+        memory either."""
+        t = now.timestamp()
+        oldest, believable = t - _LEDGER_RETENTION_S, t + _LEDGER_MAX_FUTURE_S
+        kept = {k: n for k, n in self._foreign.items()
+                if oldest < k[0] <= t + _LEDGER_FAR_FUTURE_S}
+        budget = 10 * max(1, self._limit)
+        for key in sorted(k for k in kept if k[0] > believable):
+            if budget >= kept[key]:
+                budget -= kept[key]
+            else:
+                del kept[key]
+        self._foreign = kept
+
     def _write_ledger(self, now: dt.datetime) -> None:
-        """Rewrite the file as every live foreign entry plus every live own
-        send. Pruned only of what is older than the window BY THIS CLOCK; an
-        entry that looks like the future to this clock is kept, because it may
-        be the present to the clock that wrote it."""
+        """Rewrite the file as every retained foreign entry plus every retained
+        own send. Pruned only of what is older than the window PLUS the skew
+        allowance by this clock: a writer whose clock runs ahead must not
+        remove a send the slower clock still counts, and an entry that looks
+        like the future to this clock is kept, because it may be the present
+        to the clock that wrote it. The count cap never displaces this
+        process's own sends."""
         assert self._path is not None
-        start = now.timestamp() - 60.0
-        keep_until = now.timestamp() + 86400.0  # a day ahead: beyond it is junk
-        entries = [[stamp, writer] for (stamp, writer), n in self._foreign.items()
-                   if start < stamp <= keep_until for _ in range(n)]
-        entries += [[t.timestamp(), self._writer] for t in self._own
-                    if t.timestamp() > start]
-        entries = sorted(entries)[-10 * max(1, self._limit):]
+        t = now.timestamp()
+        keep_from = t - _LEDGER_RETENTION_S
+        keep_until = t + _LEDGER_FAR_FUTURE_S  # beyond it is junk
+        mine = [[s.timestamp(), self._writer] for s in self._own
+                if s.timestamp() > keep_from]
+        cap = 10 * max(1, self._limit)
+        others = [[stamp, writer] for (stamp, writer), n in self._foreign.items()
+                  if keep_from < stamp <= keep_until for _ in range(n)]
+        room = max(0, cap - len(mine))
+        if len(others) > room:
+            # What can still be counted outranks what cannot yet; within each,
+            # the newest present first and the nearest future first.
+            believable = t + _LEDGER_MAX_FUTURE_S
+            others.sort(key=lambda e: (e[0] > believable,
+                                       e[0] if e[0] > believable else -e[0], e[1]))
+            others = others[:room]
+        entries = sorted(mine + others)
         payload = json.dumps(entries)
         fd, tmp = tempfile.mkstemp(dir=str(self._path.parent),
                                    prefix=".webull_rate_", suffix=".tmp")
