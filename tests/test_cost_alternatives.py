@@ -968,8 +968,19 @@ def test_nothing_in_the_bot_imports_the_cost_alternatives_recorder():
     runner's (which starts it as a child process and never imports it) may.
     """
     users = []
+    # UI-2b built the reader this file's docstring said was a later group's: the
+    # dashboard's read-only panel. It is the ONLY importer allowed, and it imports
+    # the module lazily, inside the function that serves the panel, so importing the
+    # dashboard imports nothing from here; it constructs no order path, because
+    # this module imports no broker or engine (pinned by the test above).
+    readers = {ROOT / "src" / "tbot" / "web" / "api.py"}
     for path in (ROOT / "src" / "tbot").rglob("*.py"):
         if path == MODULE:
+            continue
+        if path in readers:
+            top_level = [ln for ln in path.read_text().splitlines()
+                         if ln.startswith(("import ", "from ")) and "cost_alternatives" in ln]
+            assert not top_level, f"the dashboard imports the recorder at import time: {top_level}"
             continue
         if "cost_alternatives" in path.read_text():
             users.append(str(path.relative_to(ROOT)))

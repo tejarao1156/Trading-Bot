@@ -18,7 +18,7 @@ import math
 import re
 import sqlite3
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -287,15 +287,15 @@ LAB_MISSED_CYCLES = 3
 # own date, which is Eastern.
 FEATURES: list[tuple[str, str, str | None, str]] = [
     ("news ingestion", "LIVE", "2026-09-04",
-     "164 items to 83 clusters, best cluster 27%"),
+     "stories are fetched, clustered and scored every check"),
     ("chain routing", "LIVE", "2026-09-04",
-     "cboe_delayed selected at 88% quality, measured every cycle rather than ranked"),
+     "Webull is the only option-chain source; its quality is measured every check"),
     ("gamma exposure", "LIVE", "2026-09-04",
-     "positive, spot 1.0% above the $348.26 flip, walls per expiry"),
+     "gamma by strike and the zero-gamma flip level, from the chain every check"),
     ("volatility", "LIVE", "2026-09-04",
-     "0DTE rich +9.8%, 5d cheap -15.8%, 7d cheap -11.5%"),
+     "each expiry bucket read rich or cheap against its own history"),
     ("watchlist", "LIVE", "2026-09-04",
-     "20 watches, each with its binding constraint, decay and odds"),
+     "each watch carries its binding constraint, decay and odds"),
     ("exits", "LIVE", "2026-09-04",
      "wired into Engine._run_exits and gated on may_close, time before price"),
     ("resilience", "LIVE", "2026-09-04",
@@ -4260,7 +4260,13 @@ def _ledger_cached(state: DashboardState, name: str, view: CycleView,
 # page is authored here, so the page decides nothing.
 
 POSTMORTEM_LATE_S = 15 * 60.0
-"""A closed trip with no row after this long means the stage is not running."""
+"""A closed trip with no row after this long is OVERDUE. Overdue is not dead: see
+:func:`_postmortem_stage`."""
+
+POSTMORTEM_ALIVE_S = 5 * 60.0
+"""The stage wrote at least one row this recently: it is alive, whatever the
+backlog. The stage settles two trips a cycle, so after a restart a backlog of 39
+takes twenty cycles to clear, and every cycle of that is a write."""
 
 _LEG_SHORT = {"move": "move", "volatility": "vol", "decay": "decay"}
 
@@ -4368,20 +4374,64 @@ def _entry_lines(cond: dict | None) -> list[dict[str, str]]:
             {"label": "held", "text": held}]
 
 
-def _served_postmortem(trip, stored: dict | None, now: dt.datetime) -> dict[str, Any]:
+def _postmortem_stage(trips: list, keys: list[str], stored: dict[str, dict],
+                      now: dt.datetime) -> dict[str, Any]:
+    """Is the post-mortem stage working through a backlog, or not running?
+
+    Both look the same from the trips alone: closed more than
+    :data:`POSTMORTEM_LATE_S` ago and no row. The difference is the stage's own
+    writes. ``catching_up``: it wrote a row within :data:`POSTMORTEM_ALIVE_S` and a
+    backlog remains. ``dead``: a backlog and no recent write (or no write ever).
+    ``ok``: no backlog. After a restart the stage settles two trips a cycle, and
+    the page used to call 39 waiting trips "late: the stage has not run for them"
+    while it was running.
+    """
+    settled = overdue = 0
+    for trip, key in zip(trips, keys, strict=True):
+        if stored.get(key) is not None:
+            settled += 1
+        elif (now - trip.closed_at).total_seconds() >= POSTMORTEM_LATE_S:
+            overdue += 1
+    last: dt.datetime | None = None
+    for row in stored.values():
+        when = _parse_instant(row.get("computed_at"))
+        if when is not None and (last is None or when > last):
+            last = when
+    age = (now - last).total_seconds() if last is not None else None
+    alive = age is not None and age <= POSTMORTEM_ALIVE_S
+    state = "ok" if overdue == 0 else ("catching_up" if alive else "dead")
+    return {"state": state, "settled": settled, "total": len(trips),
+            "overdue": overdue,
+            "last_write_at": last.isoformat() if last is not None else None,
+            "last_write_age_s": round(max(0.0, age), 1) if age is not None else None}
+
+
+def _served_postmortem(trip, stored: dict | None, now: dt.datetime,
+                       stage: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """One trade's post-mortem as served, or its waiting / late placeholder.
 
     A closed trip with no stored row is ``waiting`` -- and ``late`` once it has
-    been closed for :data:`POSTMORTEM_LATE_S`, so a stage that is not running
-    looks like one that is not running and not like a trade with nothing to say.
+    been closed for :data:`POSTMORTEM_LATE_S` AND the stage has not written
+    recently, so a stage that is not running looks like one that is not running
+    and not like a trade with nothing to say. While the stage is writing
+    (``stage['state'] == 'catching_up'``) an overdue trade is ``catching up``,
+    which is not an alarm.
     """
     if stored is None:
-        late = (now - trip.closed_at).total_seconds() >= POSTMORTEM_LATE_S
-        state = ("late: the post-mortem stage has not run for this trade" if late
-                 else "waiting for the book")
-        return {"status": "waiting", "late": late, "state": state,
-                "chip": "late" if late else "waiting", "chip_title": state,
-                "method": PM_METHOD, "why": []}
+        overdue = (now - trip.closed_at).total_seconds() >= POSTMORTEM_LATE_S
+        catching = overdue and stage is not None and stage.get("state") == "catching_up"
+        late = overdue and not catching
+        if catching:
+            state = ("catching up: the post-mortem stage is working through "
+                     "a backlog and has not reached this trade yet")
+        elif late:
+            state = "late: the post-mortem stage has not run for this trade"
+        else:
+            state = "waiting for the book"
+        return {"status": "waiting", "late": late, "catching_up": bool(catching),
+                "state": state,
+                "chip": "catching up" if catching else "late" if late else "waiting",
+                "chip_title": state, "method": PM_METHOD, "why": []}
     status = str(stored.get("status"))
     pm = _stored_postmortem(stored)
     why = [str(w) for w in (stored.get("why") or [])]
@@ -4455,14 +4505,15 @@ def _postmortem_summary(trips: list, keys: list[str], stored: dict[str, dict],
     one money confidence imports, not a number retyped here.
     """
     counts = {PM_COMPLETE: 0, PM_PARTIAL: 0, PM_UNAVAILABLE: 0}
-    waiting = late = 0
+    waiting = overdue = 0
     rows = []
+    stage = _postmortem_stage(trips, keys, stored, now)
     for trip, key in zip(trips, keys, strict=True):
         row = stored.get(key)
         if row is None:
             waiting += 1
             if (now - trip.closed_at).total_seconds() >= POSTMORTEM_LATE_S:
-                late += 1
+                overdue += 1
             continue
         status = str(row.get("status"))
         counts[status] = counts.get(status, 0) + 1
@@ -4478,11 +4529,20 @@ def _postmortem_summary(trips: list, keys: list[str], stored: dict[str, dict],
         if e.get("lesson"):
             sentences.append(e["lesson"])
     sentences.append("Description only, not a finding.")
+    # Overdue is not dead. A stage that wrote a row a moment ago is catching up on
+    # a backlog (two trips a cycle after a restart) and says how far along it is;
+    # only a stage that has written nothing recently is "late".
+    catching_up = overdue if stage["state"] == "catching_up" else 0
+    late = overdue if stage["state"] == "dead" else 0
+    if catching_up:
+        sentences.append(f"Post-mortem catching up: {stage['settled']} of "
+                         f"{stage['total']} settled.")
     if late:
         sentences.append(f"{late} closed trade{'s' if late != 1 else ''} late: the "
                          f"post-mortem stage has not run for {'them' if late != 1 else 'it'}.")
     return {"complete": counts[PM_COMPLETE], "partial": counts[PM_PARTIAL],
             "unavailable": counts[PM_UNAVAILABLE], "waiting": waiting, "late": late,
+            "catching_up": catching_up, "stage": stage,
             "strategies": strategies, "line": " ".join(sentences)}
 
 
@@ -4903,6 +4963,651 @@ def _shadow_payload(state: DashboardState, view: CycleView,
         "excluded_windows": len(record.windows),
         "searched_for": DETECTS,
         "by_signal": by_signal,
+    }
+
+
+# ---- exit arms: the shadow rows, read back and paired with the real exits ----
+#
+# UI-2b (EA-4 in docs/audit/research/exits-replay.md section 5). The writer is
+# ``Engine._exit_arms_step`` on the 60-second cycle, behind ``exit_arms_enabled``
+# (OFF by default); this is the reader. It only reads: the ``exit_shadow`` rows,
+# the ledger's round trips and the degraded windows, on the private read-only
+# connection, once per published view. Every number is computed by
+# ``tbot.risk.exit_arms`` (``arm_report``, ``price_verdict``) -- the page and this
+# function decide nothing and hold no copy of a rule.
+
+EXIT_ARMS_STALE_CYCLES = 3
+"""A panel older than this many checks is drawn as not current."""
+
+
+def _clustered_se(by_session: Mapping[Any, Sequence[float]]) -> float | None:
+    """Standard error of the pooled mean, clustered on the session.
+
+    Lots opened the same day share one market, so they are not independent
+    draws: the sum of each session's deviations is squared, not each lot's
+    (CR1, with the ``G / (G - 1)`` small-sample factor). ``None`` below two
+    sessions or two values -- an unknown, never a zero.
+    """
+    groups = [list(v) for v in by_session.values() if len(v)]
+    g = len(groups)
+    n = sum(len(v) for v in groups)
+    if g < 2 or n < 2:
+        return None
+    mean = sum(sum(v) for v in groups) / n
+    spread = sum(sum(x - mean for x in v) ** 2 for v in groups)
+    return math.sqrt(spread * g / (g - 1)) / n
+
+
+def _read_exit_arm_facts(ro: sqlite3.Connection) -> dict[str, Any]:
+    """Everything the exit-arms panel reads from the ledger, as plain values.
+
+    Three readers on the PRIVATE connection, none of which writes. A failed read
+    RAISES so ``_ro_read`` reports it: a panel that collapsed a failure into
+    "no rows" would tell the reader that nothing was graded.
+    """
+    from tbot.storage.exit_shadow import load_exit_shadow
+    from tbot.storage.shadow import degraded_windows
+
+    rows = load_exit_shadow(ro)
+    read = read_round_trips(ro)
+    if read is None:
+        raise sqlite3.OperationalError("the trade ledger could not be read")
+    windows = [(w.start, w.end) for w in degraded_windows(ro)]
+    return {"rows": rows, "trips": read[0], "degraded": windows}
+
+
+def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
+                     degraded: Sequence[tuple[dt.datetime, dt.datetime]], *,
+                     cycle_s: float, min_windows: int, min_days: int,
+                     venue: str = "webull") -> dict[str, Any]:
+    """Per arm, the paired comparison with the real exits, from stored rows.
+
+    ``rows`` are ``exit_shadow`` rows, ``trips`` the ledger's round trips. Pure.
+
+    *The unit is a lot.* A lot is every round trip that shares a contract and a
+    fill instant. Its real net is the ledger's, after fees. An arm is graded on
+    every lot opened from the arms' first write on (or that has a row): where it
+    wrote nothing the arm did not fire before the real exit and the paired
+    difference is exactly zero, as in ``pair_with_real``. The table records no
+    cycle in which the step ran, so a lot with no row cannot be told from a lot
+    the arms never saw if they were switched off in between; the panel says so.
+
+    *Fired before the real exit.* A row exists only while the lot was held.
+    Priced at a LATER observation, it fired in an earlier cycle than the real
+    decision. Never priced and written within half a cycle of the real sell, it
+    fired in the SAME cycle: the real exit wins (a tie, difference zero, as in
+    ``pair_with_real``, which compares ``outcome.at < real_decided_at``).
+    Otherwise it counts at S0 only and its S1 is unknown, not zero.
+
+    *Pricing.* S0 is the firing observation's bid (``bid_at_signal``), S1 the next
+    observation's (``would_exit_price``); a lot with no readable price at either
+    is left out of that mean and counted as unpriced.
+    """
+    from tbot.risk.exit_arms import (
+        ARMS,
+        INELIGIBLE_RESTART,
+        ReportRow,
+        _overlaps,
+        arm_report,
+        price_verdict,
+    )
+    from tbot.storage.exit_shadow import INELIGIBLE_RESTART_REASON
+
+    arm_names = list(ARMS)
+    by_lot: dict[tuple[str, dt.datetime], dict[str, Any]] = {}
+    for t in trips:
+        key = (t.occ_symbol, t.opened_at.astimezone(dt.UTC))
+        lot = by_lot.setdefault(key, {
+            "occ": t.occ_symbol, "opened_at": t.opened_at, "closed_at": t.closed_at,
+            "net": 0.0, "venue": (t.entry_venue or "").lower() or "unknown",
+            "day": t.opened_on, "rows": {}})
+        lot["net"] += t.net
+        lot["closed_at"] = max(lot["closed_at"], t.closed_at)
+
+    arm_rows = [r for r in rows if r.rule in ARMS]
+    since: dt.datetime | None = None
+    last_write: dt.datetime | None = None
+    unmatched = dict.fromkeys(arm_names, 0)
+    open_rows = dict.fromkeys(arm_names, 0)
+    for r in arm_rows:
+        for raw in (r.recorded_at, r.resolved_at, r.would_exit_at):
+            when = _parse_instant(raw)
+            if when is not None and (last_write is None or when > last_write):
+                last_write = when
+        made = _parse_instant(r.recorded_at)
+        if made is not None and (since is None or made < since):
+            since = made
+        opened = _parse_instant(r.opened_at)
+        lot = by_lot.get((r.occ_symbol, opened.astimezone(dt.UTC))) if opened else None
+        if lot is None:
+            if r.exit_reason == INELIGIBLE_RESTART_REASON or r.resolved:
+                unmatched[r.rule] += 1
+            else:
+                open_rows[r.rule] += 1        # the lot is still held: nothing to pair yet
+            continue
+        lot["rows"][r.rule] = r
+        lot["venue"] = (r.venue or lot["venue"]).lower()
+
+    report_rows: list[Any] = []
+    flags: dict[tuple[str, str], str] = {}
+    before_first_write = 0
+    half_cycle = cycle_s / 2.0
+    for key, lot in by_lot.items():
+        if since is not None and not lot["rows"] and lot["opened_at"] < since:
+            before_first_write += 1
+            continue
+        if since is None:
+            continue                          # nothing was ever written: nothing to grade
+        lot_key = f"{lot['occ']}@{key[1].isoformat()}"
+        for arm in arm_names:
+            row = lot["rows"].get(arm)
+            d0: float | None = 0.0
+            d1: float | None = 0.0
+            status = "compared"
+            flag = "silent"
+            if row is not None and row.exit_reason == INELIGIBLE_RESTART_REASON:
+                status, d0, d1, flag = INELIGIBLE_RESTART, None, None, "ineligible"
+            elif row is not None:
+                signalled = _parse_instant(row.signal_at)
+                tied = (row.would_exit_price is None and row.would_exit_at is None
+                        and signalled is not None
+                        and (lot["closed_at"] - signalled).total_seconds() < half_cycle)
+                if tied:
+                    flag = "tied"            # fired in the real exit's own cycle: it won
+                else:
+                    pv = price_verdict(lot_price=row.avg_cost,
+                                       bid_at_signal=row.bid_at_signal,
+                                       next_bid=row.would_exit_price, qty=row.qty)
+                    d0 = (None if pv.net_at_signal is None
+                          else round(pv.net_at_signal - lot["net"], 4) + 0.0)
+                    d1 = (None if pv.net_at_next is None
+                          else round(pv.net_at_next - lot["net"], 4) + 0.0)
+                    flag = "fired" if d1 is not None else "fired_unpriced"
+            flags[(lot_key, arm)] = flag
+            report_rows.append(ReportRow(
+                lot["venue"], lot_key, arm, lot["day"], lot["opened_at"],
+                lot["closed_at"], status, d0, d1, 0))
+
+    summary = arm_report(report_rows, list(degraded), min_windows=min_windows,
+                         min_days=min_days, venue=venue)
+    arms_out: list[dict[str, Any]] = []
+    for arm in arm_names:
+        mine = [r for r in report_rows if r.arm == arm]
+        live = [r for r in mine if r.venue == venue and not _overlaps(r, degraded)
+                and r.status == "compared"]
+        rep = summary.get(arm)
+        counted = [flags[(r.lot_key, arm)] for r in live]
+        s0_by_day: dict[Any, list[float]] = {}
+        s1_by_day: dict[Any, list[float]] = {}
+        for r in live:
+            if r.diff_s0 is not None:
+                s0_by_day.setdefault(r.market_date, []).append(r.diff_s0)
+            if r.diff_s1 is not None:
+                s1_by_day.setdefault(r.market_date, []).append(r.diff_s1)
+        spec = ARMS[arm]
+        arms_out.append({
+            "arm": arm, "primary": spec.primary, "note": spec.note,
+            "verdict": rep.verdict if rep else "INSUFFICIENT",
+            "lots": rep.lots if rep else 0,
+            "fired": sum(1 for f in counted if f in ("fired", "fired_unpriced")),
+            "fired_unpriced": sum(1 for f in counted if f == "fired_unpriced"),
+            "tied_with_real": sum(1 for f in counted if f == "tied"),
+            "mean_diff_s0": rep.mean_diff_s0 if rep else None,
+            "mean_diff_s1": rep.mean_diff_s1 if rep else None,
+            "se_s0": _clustered_se(s0_by_day), "se_s1": _clustered_se(s1_by_day),
+            "sessions_s1": len(s1_by_day),
+            "better_s1": rep.better_s1 if rep else 0,
+            "worse_s1": rep.worse_s1 if rep else 0,
+            "same_s1": rep.same_s1 if rep else 0,
+            "s1_unpriced": rep.s1_unpriced if rep else 0,
+            "independent_windows": rep.independent_windows if rep else 0,
+            "trading_days": rep.trading_days if rep else 0,
+            "min_windows": min_windows, "min_days": min_days,
+            "excluded_other_venue": rep.excluded_other_venue if rep else 0,
+            "excluded_degraded": rep.excluded_degraded if rep else 0,
+            "ineligible_restart": rep.ineligible_restart if rep else 0,
+            "rows_without_a_round_trip": unmatched[arm],
+            "rows_on_lots_still_open": open_rows[arm],
+        })
+    return {
+        "arms": arms_out, "since": since.isoformat() if since else None,
+        "last_write": last_write, "rows": len(arm_rows),
+        "lots_before_first_write": before_first_write,
+    }
+
+
+def _exit_arms_payload(state: DashboardState, view: CycleView,
+                       now: dt.datetime) -> dict[str, Any]:
+    """The body of ``GET /api/exit_arms``. Never raises."""
+    from tbot.research.metrics import MIN_SAMPLE as MIN_WINDOWS
+    from tbot.research.readiness import MIN_TRADING_DAYS as MIN_DAYS
+
+    cfg = state.config or {}
+    raw = cfg.get("exit_arms_enabled")
+    enabled = raw if isinstance(raw, bool) else None
+    cycle_s = _cycle_seconds(cfg)
+    base: dict[str, Any] = {
+        "available": False, "note": None, "enabled": enabled,
+        "switched_off": enabled is False, "venue": "webull",
+        "floors": {"windows": MIN_WINDOWS, "days": MIN_DAYS},
+        "pricing": ("S1 sells at the NEXT observation's bid and is the one a verdict "
+                    "is judged on; S0 sells at the bid of the observation that fired. "
+                    "Both after the $0.12 round-trip fee."),
+        "computed_at": view.at.isoformat() if view.at is not None else None,
+        "computed_age_s": (round(max(0.0, (now - view.at).total_seconds()), 1)
+                           if view.at is not None else None),
+        "cycle_seconds": cycle_s,
+        "arms": None, "since": None, "rows": None,
+        "last_write_at": None, "last_write_age_s": None,
+        "lots_before_first_write": None,
+    }
+    base["stale"] = bool(base["computed_age_s"] is None
+                         or base["computed_age_s"] > EXIT_ARMS_STALE_CYCLES * cycle_s)
+    ok, facts = _ledger_cached(
+        state, "exit_arms", view, market_date(now),
+        lambda: _ro_read(state, _read_exit_arm_facts))
+    if not ok:
+        base["note"] = facts
+        return base
+    report = exit_arms_report(facts["rows"], facts["trips"], facts["degraded"],
+                              cycle_s=cycle_s, min_windows=MIN_WINDOWS,
+                              min_days=MIN_DAYS)
+    last = report.pop("last_write")
+    base.update(report)
+    base["available"] = True
+    base["last_write_at"] = last.isoformat() if last is not None else None
+    base["last_write_age_s"] = (round(max(0.0, (now - last).total_seconds()), 1)
+                                if last is not None else None)
+    return base
+
+
+# ---- cost alternatives: the nightly shadow ledger, read back ----
+#
+# UI-2b (docs/audit/research/cost-side-alternatives.md section 5.2). The writer is
+# ``scripts/cost_alternatives_report.py``, run by hand once after the 16:05 ET
+# close (nothing schedules it); it leaves ``cost_alternatives.json`` in the data
+# directory. This is the reader. It reads that one file and nothing else, computes
+# nothing the file does not already hold, and recommends nothing: the research's
+# own verdict is to keep the single option as the control and gather the sample.
+
+COST_ALTERNATIVES_FILE = "cost_alternatives.json"
+
+_CA_HOLD_KEYS = ("30", "60", "90", "120")
+
+
+def _last_close_at(now: dt.datetime) -> dt.datetime | None:
+    """The most recent regular close at or before ``now``, from the exchange
+    calendar. ``None`` if none is found within ten days (unknown, not 'never')."""
+    day = market_date(now)
+    for _ in range(10):
+        session = session_for(day)
+        if session is not None and session.close <= now:
+            return session.close
+        day -= dt.timedelta(days=1)
+    return None
+
+
+def _ca_unproduced(note: str, status: str, path: Path) -> dict[str, Any]:
+    return {"available": False, "status": status, "note": note,
+            "path": path.name, "structures": None}
+
+
+def _cost_alternatives_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The body of ``GET /api/cost_alternatives``. Never raises.
+
+    Three honest states besides a good file: ``not_produced`` (no file),
+    ``unreadable`` (a file that is not the report's shape) and ``ok``. A missing or
+    broken file is never drawn as zeros.
+    """
+    import json
+
+    from tbot.research import cost_alternatives as ca
+
+    data_dir = (state.config or {}).get("data_dir") or str(Path.home() / ".trading-bot")
+    path = Path(str(data_dir)).expanduser() / COST_ALTERNATIVES_FILE
+    if not path.exists():
+        return _ca_unproduced(
+            "no report has been written: scripts/cost_alternatives_report.py writes this file "
+            "by hand once after the close, and nothing schedules it", "not_produced", path)
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return _ca_unproduced(f"the file could not be opened or parsed ({type(exc).__name__})",
+                              "unreadable", path)
+    summary = doc.get("summary") if isinstance(doc, dict) else None
+    structures = summary.get("structures") if isinstance(summary, dict) else None
+    if (not isinstance(structures, dict) or doc.get("schema") != ca.SCHEMA_VERSION
+            or not all(isinstance(v, dict) for v in structures.values())):
+        return _ca_unproduced(
+            "the file is not a version-"
+            f"{ca.SCHEMA_VERSION} cost-alternatives report", "unreadable", path)
+
+    floor_n, floor_days = ca.GATE_WINDOWS, ca.GATE_SESSIONS
+
+    def label(independent_n: Any, sessions: Any) -> str:
+        enough = (isinstance(independent_n, int) and independent_n >= floor_n
+                  and isinstance(sessions, int) and sessions >= floor_days)
+        return "AT_FLOOR" if enough else "INSUFFICIENT"
+
+    out_structs = []
+    for name, block in structures.items():
+        real = block.get("real_exit") or {}
+        sessions = len(real.get("per_session") or [])
+        holds = []
+        for key in _CA_HOLD_KEYS:
+            h = (block.get("holds") or {}).get(key)
+            if not isinstance(h, dict):
+                continue
+            hsessions = len(h.get("per_session") or [])
+            holds.append({
+                "minutes": int(key), "n_full_hold": h.get("n_full_hold"),
+                "excluded_cut_by_flatten": h.get("excluded_cut_by_flatten"),
+                "independent_n": h.get("independent_n"),
+                "sessions": hsessions,
+                "label": label(h.get("independent_n"), hsessions),
+                "mean_pnl_usd": h.get("mean_pnl_usd"),
+                "carry": h.get("carry")})
+        out_structs.append({
+            "name": name,
+            "execution": (ca.SINGLE_EXECUTION if name == ca.STRUCTURES[0]
+                          else ca.COMBO_EXECUTION),
+            "entries": block.get("entries"), "built": block.get("built"),
+            "excluded": block.get("excluded") or {},
+            "independent_n": real.get("independent_n"), "n": real.get("n"),
+            # The report sums an empty list to 0: with nothing priced that is no
+            # total at all, and zero would read as a measured break-even.
+            "total_usd": (real.get("total_usd") if (real.get("n") or 0) > 0 else None),
+            "per_session": real.get("per_session") or [],
+            "sessions": sessions,
+            "label": label(real.get("independent_n"), sessions),
+            "holds": holds})
+
+    generated = _parse_instant(doc.get("generated_at"))
+    last_close = _last_close_at(now)
+    stale = (generated is None or last_close is None or generated < last_close)
+    control = next((s for s in out_structs if s["name"] == ca.STRUCTURES[0]), None)
+    return {
+        "available": True, "status": "ok", "note": None, "path": path.name,
+        "generated_at": generated.isoformat() if generated else None,
+        "generated_age_s": (round(max(0.0, (now - generated).total_seconds()), 1)
+                            if generated else None),
+        "stale": stale,
+        "stale_reason": (
+            "no report has been produced since the last close (it is written by "
+            "hand once after 16:05 ET)" if stale and generated is not None
+            else "its time of writing is missing or unreadable" if stale else None),
+        "as_of_market_date": doc.get("as_of_market_date"),
+        "venue": doc.get("venue"), "source": doc.get("source"),
+        "price_basis": doc.get("price_basis"),
+        "combo_execution": doc.get("combo_execution") or ca.COMBO_EXECUTION,
+        "floors": {"windows": floor_n, "sessions": floor_days},
+        "independent_n": summary.get("independent_n"),
+        "sessions": control["sessions"] if control else None,
+        "label": label(summary.get("independent_n"),
+                       control["sessions"] if control else None),
+        "structures": out_structs,
+        "iv_ratio_statuses": summary.get("iv_ratio_statuses") or {},
+        "notes": [str(n) for n in (doc.get("notes") or [])][:12],
+    }
+
+
+# ---- switches: every on/off setting, read from the live configuration ----
+#
+# UI-2b. The Feature status table was typed in: it still named a chain source
+# removed on 27 Sep beside a count of what was LIVE. This is generated instead,
+# from ``config.DEFAULTS`` (every boolean key is a switch) and from the effective
+# configuration this process runs with, so a new switch has a row the moment it
+# exists. It only reads: the page changes nothing, it shows the line an operator
+# would put in ``.env``.
+
+_SWITCH_WHAT: dict[str, str] = {
+    "dry_run": "Dry run: orders are decided and recorded but never sent anywhere.",
+    "protective_orders_enabled": (
+        "Standing sell: a venue-held stop for each open position, so it still closes "
+        "if this machine stops."),
+    "webull_session_scoped_protective_coid": (
+        "Gives each session's standing sell its own client order id, so the venue "
+        "cannot refuse it as a repeat of yesterday's."),
+    "exit_trailing_enabled": (
+        "Live trailing stop: lets a winner run past the fixed target and sells it "
+        "when the price turns down."),
+    "exit_arms_enabled": (
+        "Exit arms (shadow): grades four pre-set exit rules against every real lot. "
+        "It sends no order and changes no exit."),
+    "learning_mode": (
+        "Learning mode: lifts the cap on the chart path so it can collect graded "
+        "outcomes; risks no extra money."),
+    "opening_drive_enabled": (
+        "Opening drive: the one live strategy, which buys on a move from the open."),
+    "deliveries_blackout_intraday": (
+        "Deliveries blackout: refuses new positions only for the 30 minutes after a "
+        "deliveries release, not for days around it."),
+    "signal_desk_enabled": (
+        "Signal desk: runs the news/chart signal generators live, every check."),
+    "signal_desk_conviction_enabled": "Signal desk: the conviction signal.",
+    "signal_desk_momentum_enabled": "Signal desk: the momentum signal.",
+    "signal_desk_mean_reversion_enabled": "Signal desk: the mean-reversion signal.",
+    "signal_desk_macd_cross_enabled": "Signal desk: the MACD-cross signal.",
+    "signal_desk_negative_gamma_enabled": "Signal desk: the negative-gamma signal.",
+    "lab_enabled": (
+        "Strategy lab: scores a board of paper strategies on every new chain, "
+        "off the trading path."),
+    "signal_grading_enabled": (
+        "Signal grading: records every signal reading and grades it later "
+        "against the underlying."),
+    "option_book_enabled": (
+        "Option book: records each contract quote of every chain to disk for "
+        "research and replay."),
+    "shadow_loop_enabled": (
+        "Shadow loop: records what the bot would have bought and grades it after "
+        "the hold."),
+    "trade_postmortem_enabled": (
+        "Trade post-mortem: explains each closed trade as move, volatility, decay, "
+        "spread and fees."),
+    "news_persistence_enabled": "Keeps the news stories it reads instead of discarding them.",
+    "llm_enabled": (
+        "Model layer: lets a language model classify news. It never prices, sizes "
+        "or decides."),
+}
+
+# (environment name, what it does, the line that turns it on, the line that turns
+# it off). These are read by the code that consumes them from the process
+# environment, not from ``config.DEFAULTS``, so they have no row in the table above.
+_ENV_SWITCHES: tuple[tuple[str, str, str, str], ...] = (
+    ("TBOT_ALLOW_WEBULL",
+     "Arms the Webull paper venue. Read from the process's own environment at "
+     "start (launchctl or the plist), never from .env.",
+     "TBOT_ALLOW_WEBULL=1", "TBOT_ALLOW_WEBULL=0"),
+    ("TBOT_ALLOW_REAL_MONEY",
+     "Second consent a funded venue needs on top of its own arming switch.",
+     "TBOT_ALLOW_REAL_MONEY=1", "TBOT_ALLOW_REAL_MONEY=0"),
+    ("TBOT_WEBULL_QUOTES",
+     "Webull option quotes overlay (sizes and a real quote time).",
+     "TBOT_WEBULL_QUOTES=1", "TBOT_WEBULL_QUOTES=0"),
+    ("TBOT_WEBULL_CHAIN",
+     "Webull as the option-chain source.",
+     "TBOT_WEBULL_CHAIN=1", "TBOT_WEBULL_CHAIN=0"),
+    ("TBOT_WEBULL_BARS",
+     "Webull one-minute stock bars: off, shadow (record and measure only) or on.",
+     "TBOT_WEBULL_BARS=on", "TBOT_WEBULL_BARS=off"),
+    ("TBOT_ALLOW_YAHOO",
+     "Yahoo sources, which publish a blanket robots.txt disallow: a terms decision "
+     "for the operator.",
+     "TBOT_ALLOW_YAHOO=1", "TBOT_ALLOW_YAHOO=0"),
+    ("TBOT_ALLOW_DATABENTO",
+     "Lets this host spend its Databento grant on historical data.",
+     "TBOT_ALLOW_DATABENTO=1", "TBOT_ALLOW_DATABENTO=0"),
+    ("TBOT_STANDBY_PYTH",
+     "Pyth as a standby vote on the underlying's price (default on).",
+     "TBOT_STANDBY_PYTH=1", "TBOT_STANDBY_PYTH=0"),
+    ("TBOT_STANDBY_STOCKANALYSIS",
+     "stockanalysis as a standby quote on the underlying's price (default on).",
+     "TBOT_STANDBY_STOCKANALYSIS=1", "TBOT_STANDBY_STOCKANALYSIS=0"),
+)
+
+
+def _read_settings_rows(config: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """The settings-table rows this host last loaded (its local copy), or
+    ``(None, why)``. A missing copy is not an empty table."""
+    import json
+
+    data_dir = config.get("data_dir")
+    if not data_dir:
+        return None, "no data directory is configured, so the settings copy cannot be found"
+    path = Path(str(data_dir)).expanduser() / "config_cache.json"
+    if not path.exists():
+        return None, "this host holds no copy of the settings table"
+    try:
+        rows = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return None, f"the settings copy could not be read ({type(exc).__name__})"
+    if not isinstance(rows, dict):
+        return None, "the settings copy is not a table of settings"
+    return rows, None
+
+
+_HOST_SWITCH_ON = ("1", "true", "yes")
+"""The one spelling of "on" a host arming switch has in this system (see
+``broker.registry._ON``): anything else, ``false`` and ``0`` included, is off."""
+
+
+def _host_switch_on(env: Mapping[str, str], name: str) -> bool:
+    return str(env.get(name, "") or "").strip().lower() in _HOST_SWITCH_ON
+
+
+_WEBULL_OFF_SPELLINGS = ("0", "false", "off", "no")
+
+
+def _webull_feature_armed(env: Mapping[str, str], name: str) -> bool:
+    """The Webull quotes module's ``armed_for`` for one switch: a non-empty value that is not an
+    explicit off spelling arms."""
+    value = str(env.get(name, "") or "").strip().lower()
+    return value not in ("", *_WEBULL_OFF_SPELLINGS)
+
+
+def _env_switch_value(name: str, env: Mapping[str, str]) -> tuple[bool | None, str | None]:
+    """ON / OFF / ``None`` (unknown) for one environment-only switch, read by the
+    function the consuming code itself uses. ``detail`` explains a surprise."""
+    detail: str | None = None
+    try:
+        if name == "TBOT_ALLOW_WEBULL":
+            from tbot import app as app_mod
+            from tbot.broker.webull import webull_armed
+
+            armed = bool(app_mod._WEBULL_ARMED_AT_START)
+            if not armed and webull_armed(env):
+                detail = ("set in .env but not in the process environment, so the "
+                          "venue stays disarmed")
+            return armed, detail
+        if name in ("TBOT_ALLOW_REAL_MONEY", "TBOT_ALLOW_DATABENTO"):
+            # Not imported from ``broker.registry`` / ``data.databento``: importing a
+            # module whose functions nothing on the trading path calls would make
+            # them look wired (the dead-symbol guard walks imports), hiding that
+            # they are not. ``test_the_switches_panel_read_a_host_switch_differently``
+            # pins this helper to both consumers for every spelling.
+            return _host_switch_on(env, name), None
+        if name in ("TBOT_WEBULL_QUOTES", "TBOT_WEBULL_CHAIN", "TBOT_WEBULL_BARS"):
+            # Not imported from the Webull quotes module: a test keeps its
+            # readers to one place, because a credential must not reach a second
+            # place that can build a client, and a dashboard that only asks "is it
+            # armed" has no need to. ``test_the_switches_panel_read_a_webull_switch_
+            # differently_from_armed_for`` pins this helper to ``armed_for``.
+            armed = _webull_feature_armed(env, name)
+            if name == "TBOT_WEBULL_BARS" and armed:
+                from tbot.app import bars_mode
+
+                mode = bars_mode(env)
+                detail = ("shadow: records and measures, decides nothing"
+                          if mode == "shadow" else "on: decides on Webull's bars")
+            return armed, detail
+        if name == "TBOT_ALLOW_YAHOO":
+            from tbot.data.sources import _yahoo_allowed
+
+            return _yahoo_allowed(), None
+        if name in ("TBOT_STANDBY_PYTH", "TBOT_STANDBY_STOCKANALYSIS"):
+            from tbot.app import _standby_on
+
+            return _standby_on(env, name), None
+    except Exception as exc:                       # unreadable is unknown, never off
+        log.info("switch %s could not be read: %s", name, type(exc).__name__)
+        return None, f"could not be read ({type(exc).__name__})"
+    return None, "no reader is known for this switch"
+
+
+def _switch_label(value: bool | None) -> str:
+    return "UNKNOWN" if value is None else ("ON" if value else "OFF")
+
+
+def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The body of ``GET /api/switches``. Never raises.
+
+    One row per boolean key of ``config.DEFAULTS`` plus the environment-only
+    switches. ``state`` is ON or OFF only when the value was read as a real
+    boolean; anything else is UNKNOWN, because unknown is not off.
+    """
+    import os
+
+    from tbot.config import env_set_keys
+
+    cfg = state.config or {}
+    env = os.environ
+    try:
+        pinned = env_set_keys(dict(env))
+    except Exception:                              # pragma: no cover - defensive
+        pinned = frozenset()
+    rows_table, table_note = _read_settings_rows(cfg)
+    from tbot.storage.config_table import NOT_YET_READ as unread_keys
+
+    rows: list[dict[str, Any]] = []
+    for key, default in DEFAULTS.items():
+        if not isinstance(default, bool):
+            continue
+        env_name = f"TBOT_{key.upper()}"
+        value = cfg.get(key) if key in cfg else None
+        known = isinstance(value, bool)
+        if key in pinned:
+            source = "environment"
+        elif known and rows_table is not None and key in rows_table \
+                and rows_table[key] == value:
+            source = "settings table"
+        elif known and value == default:
+            source = "default"
+        elif known:
+            source = "unknown origin (not the built-in default, not set in the environment)"
+        else:
+            source = "unknown"
+        label = _switch_label(value if known else None)
+        on_line, off_line = f"{env_name}=true", f"{env_name}=false"
+        rows.append({
+            "name": key, "env": env_name, "kind": "config", "state": label,
+            "source": source, "default": _switch_label(default),
+            # A key the repository lists as unread is said to be unread: showing it
+            # ON beside a description would claim it does something.
+            "what": ("nothing reads this setting yet, so changing it does nothing"
+                     if key in unread_keys else
+                     _SWITCH_WHAT.get(key, "no description has been written for this switch yet")),
+            "change_line": (off_line if label == "ON" else on_line if label == "OFF"
+                            else f"{on_line} or {off_line}"),
+            "detail": None})
+    for env_name, what, on_line, off_line in _ENV_SWITCHES:
+        value, detail = _env_switch_value(env_name, env)
+        label = _switch_label(value)
+        rows.append({
+            "name": env_name.removeprefix("TBOT_").lower(), "env": env_name,
+            "kind": "environment", "state": label,
+            "source": "environment" if str(env.get(env_name, "")).strip() else "default",
+            "default": None, "what": what,
+            "change_line": (off_line if label == "ON" else on_line if label == "OFF"
+                            else f"{on_line} or {off_line}"),
+            "detail": detail})
+    counts = {s: sum(1 for r in rows if r["state"] == s) for s in ("ON", "OFF", "UNKNOWN")}
+    return {
+        "available": True, "rows": rows, "counts": counts,
+        "settings_copy_note": table_note,
+        "computed_at": now.isoformat(),
+        "note": ("Read from the configuration this process is running with. This page "
+                 "changes nothing: to change a switch, put the line shown in .env and "
+                 "restart. A TBOT_ line outranks a settings-table row."),
     }
 
 
@@ -5774,9 +6479,11 @@ def create_app(state: DashboardState) -> FastAPI:
             state, "postmortem", state.view, market_date(now),
             lambda: _ro_read(state, _read_postmortems_or_fail))
         out_rows = []
+        stage = (_postmortem_stage(trips, list(keys.values()), stored, now)
+                 if pm_ok else None)
         for t in ordered[:limit]:
             row = t.as_row()
-            row["postmortem"] = (_served_postmortem(t, stored.get(keys[id(t)]), now)
+            row["postmortem"] = (_served_postmortem(t, stored.get(keys[id(t)]), now, stage)
                                  if pm_ok else None)
             out_rows.append(row)
         out: dict[str, Any] = {"available": True, "trades": out_rows,
@@ -7412,6 +8119,58 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False,
                     "note": f"the shadow record could not be read: "
                             f"{type(exc).__name__}"}
+
+    @app.get("/api/exit_arms")
+    def exit_arms() -> dict[str, Any]:
+        """The four exit arms graded against the real exits, per arm.
+
+        EA-4. The writer is ``Engine._exit_arms_step`` (behind
+        ``exit_arms_enabled``, OFF by default); this reads the ``exit_shadow`` rows
+        and the ledger's round trips on the private read-only connection, once per
+        published view, and pairs each lot with its real exit through
+        ``tbot.risk.exit_arms``. A failed read is ``available: false`` with a note,
+        never an empty table; below 30 independent windows over 15 trading days an
+        arm is INSUFFICIENT and the response says so. Read-only: no write path.
+        """
+        try:
+            return _exit_arms_payload(state, state.view, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("exit arms not readable")
+            return {"available": False, "arms": None, "enabled": None,
+                    "switched_off": False,
+                    "note": f"the exit arms could not be read: {type(exc).__name__}"}
+
+    @app.get("/api/cost_alternatives")
+    def cost_alternatives() -> dict[str, Any]:
+        """The nightly cost-alternatives shadow ledger, read from its JSON.
+
+        CA-1 writes ``cost_alternatives.json`` by hand once after the close; this
+        serves what it holds with its own "as of" and a stale marker. A missing
+        file is ``not_produced``, a broken one ``unreadable``: neither is zeros.
+        It reports and recommends nothing.
+        """
+        try:
+            return _cost_alternatives_payload(state, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("cost alternatives not readable")
+            return {"available": False, "status": "unreadable", "structures": None,
+                    "note": f"reading the report raised {type(exc).__name__}"}
+
+    @app.get("/api/switches")
+    def switches() -> dict[str, Any]:
+        """Every on/off switch, generated from the live effective configuration.
+
+        One row per boolean key of ``config.DEFAULTS`` plus the environment-only
+        switches: ON, OFF or UNKNOWN (never OFF for a value that could not be
+        read), where the value comes from, what it does, and the ``.env`` line
+        that would change it. Nothing here changes anything.
+        """
+        try:
+            return _switches_payload(state, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("switches not readable")
+            return {"available": False, "rows": None,
+                    "note": f"the switches could not be read: {type(exc).__name__}"}
 
     @app.get("/api/router")
     def router() -> dict[str, Any]:
