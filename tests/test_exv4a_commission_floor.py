@@ -16,9 +16,8 @@ import logging
 import pytest
 
 from tbot.broker import fees as fees_module
-from tbot.broker.base import OrderStatus, protective_client_order_id
+from tbot.broker.base import OrderStatus
 from tbot.broker.fees import schedule_for
-from tbot.broker.webull import VENUE, WebullBroker
 from tbot.risk.order import Side
 from tests.test_exv1_fill_epoch_and_fees import (
     SELL_ROW_EIGHT_CENTS,
@@ -29,14 +28,6 @@ from tests.test_exv1_fill_epoch_and_fees import (
 from tests.test_exv1_fill_epoch_and_fees import (
     broker as fill_broker,
 )
-from tests.test_exv1_generations_and_adoption import (
-    OCC,
-    OPENED_AT,
-    FakeVenue,
-    Resp,
-    _NotPresentError,
-)
-from tests.test_exv1_generations_and_adoption import broker as lot_broker
 from tests.test_exv4a_fail_closed_lot_and_commission import GOLDEN_BOOKINGS
 from tests.test_the_venue_nests_the_order_one_level_below_the_row import (
     LIVE_FILLED_BUY,
@@ -137,21 +128,20 @@ def test_a_commission_object_shape_let_the_booked_fee_fall(shape):
     assert fill.fee_basis == "modelled"
 
 
-@pytest.mark.parametrize("commission", [0.0, 0.65, 1.0])
-def test_the_schedule_fee_still_wins_when_it_is_the_larger(commission):
-    """The floor is a max, not a pin to the venue's figure: a commission that
-    pushes the schedule above the itemised fee still raises it."""
+@pytest.mark.parametrize("commission", [0.65, 1.0])
+def test_the_floor_pinned_the_booked_fee_to_the_venue_figure(commission):
+    """Over-correction guard (not a guard against the original defect, which
+    the tests above carry): the floor is a max, not a pin to the venue's
+    figure. When the commission pushes the schedule above the itemised $0.05,
+    the schedule's larger fee is what is booked."""
     b = fill_broker(commission_per_contract=commission)
     sched = schedule_for(FILLED_ON, commission=commission)
 
     [buy] = fills(b, LIVE_FILLED_BUY)
 
-    if commission == 0.0:
-        assert (buy.fees, buy.fee_basis) == (0.05, "venue_recorded")
-    else:
-        assert buy.fees == pytest.approx(sched.buy_fees(1))
-        assert buy.fees > 0.05
-        assert buy.fee_basis == "modelled"
+    assert buy.fees == pytest.approx(sched.buy_fees(1))
+    assert buy.fees > 0.05
+    assert buy.fee_basis == "modelled"
 
 
 def test_a_floored_fee_was_logged_without_the_venue_figure(caplog):
@@ -169,20 +159,28 @@ def test_a_floored_fee_was_logged_without_the_venue_figure(caplog):
         "the line does not name the venue figure that was kept")
 
 
-def test_the_venue_fee_note_said_its_modelled_branch_could_not_be_reached(caplog):
-    """_say_venue_fee's modelled branch IS reached once a commission is
-    configured (the booked basis is modelled while the venue itemised a fee);
-    its docstring said it could not be."""
+def test_the_venue_fee_note_misreported_the_booked_figure_when_modelled(caplog):
+    """With a commission configured the booked basis is modelled while the
+    venue itemised a fee ($0.05 on the live buy). The note must say the booked
+    figure is from the schedule, name both numbers, and give the signed
+    difference as booked minus venue -- not call it venue-recorded.
+
+    (The docstring that once called this branch unreachable is prose and has no
+    behavioural guard; this test pins the line the branch writes.)"""
     b = fill_broker(commission_per_contract=0.65)
     fs = fills(b, LIVE_FILLED_BUY)
     assert fs[0].fee_basis == "modelled"
+    booked = sum(f.fees for f in fs)
     with caplog.at_level(logging.INFO, logger="tbot.broker.webull"):
         b._say_venue_fee(LIVE_FILLED_BUY, COID, fs)
-    text = " ".join(r.getMessage() for r in caplog.records)
-    assert "from the fee schedule" in text
-    doc = WebullBroker._say_venue_fee.__doc__ or ""
-    assert "not a case this row can reach" not in doc
-    assert "always ``\"venue_recorded\"``" not in doc
+    [line] = [r.getMessage() for r in caplog.records
+              if "the venue reports fees" in r.getMessage()]
+    assert "from the fee schedule" in line
+    assert "venue-recorded" not in line
+    assert "$0.0500" in line
+    assert f"charges ${booked:.4f}" in line
+    assert f"${booked - 0.05:+.4f}" in line
+    assert booked > 0.05 and f"+{booked - 0.05:.4f}" in line
 
 
 @pytest.mark.parametrize("commission", [None, 0.0])
@@ -203,51 +201,3 @@ def test_the_bookings_with_no_commission_changed_byte_for_byte(commission):
         [f] = fills(b, copy.deepcopy(row), side=side)
         got[name] = (f.fees, f.fee_basis, f.quantity)
     assert got == GOLDEN_BOOKINGS
-
-
-# ------------------------------------------------- lot_is_clear convention
-def _burned_counter_venue():
-    gen0_id = protective_client_order_id(VENUE, OCC, OPENED_AT, 0)
-    gen1_id = protective_client_order_id(VENUE, OCC, OPENED_AT, 1)
-    return FakeVenue(
-        open_orders=Resp({"data": []}),
-        details={
-            gen0_id: Resp({"orders": [{"client_order_id": gen0_id,
-                                       "order_status": "CANCELLED"}]}),
-            gen1_id: _NotPresentError(),
-        })
-
-
-def may_sell(answer) -> bool:
-    """The intended calling convention: only ``True`` is permission. ``False``
-    (something rests) and ``None`` (could not tell, ask again) both wait."""
-    return answer is True
-
-
-def test_a_none_answer_from_lot_is_clear_was_read_as_permission_to_sell():
-    """With the accepted set omitted the answer is ``None`` -- neither True nor
-    False. A caller written ``if answer is False: wait`` treats None as
-    permission and sells into a lot that may still rest an order. The
-    convention is ``answer is True`` to sell; everything else waits."""
-    b = lot_broker(_burned_counter_venue(), protective_orders_enabled=True,
-                   protective_venue_budget_limit_60s=1000)
-
-    omitted = b.lot_is_clear(OCC, OPENED_AT, max_gen=1)
-
-    assert omitted is None
-    assert (omitted is False) is False, "None is not False"
-    assert may_sell(omitted) is False, "None must wait, never permit"
-
-    b2 = lot_broker(_burned_counter_venue(), protective_orders_enabled=True,
-                    protective_venue_budget_limit_60s=1000)
-    # The caller positively knows generation 0 was accepted and generation 1
-    # (the burned counter) never was: the 417 on 1 is proof of absence.
-    known = b2.lot_is_clear(OCC, OPENED_AT, max_gen=1,
-                            accepted_generations=frozenset({0}))
-    assert may_sell(known) is True
-
-
-def test_lot_is_clear_docstring_says_none_is_never_permission():
-    doc = WebullBroker.lot_is_clear.__doc__ or ""
-    assert "never permission" in doc
-    assert "is True" in doc

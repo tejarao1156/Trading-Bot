@@ -3956,8 +3956,8 @@ class WebullBroker(Broker):
         which would read ``None`` as a licence to sell. A lot that never had a stop answers
         ``None`` for ever when the set is omitted, so the caller passes the
         set from ``order_events`` and treats anything but ``True`` as wait
-        (``test_a_none_answer_from_lot_is_clear_was_read_as_permission_to_
-        sell``).
+        (``test_omitting_the_accepted_generations_cleared_a_lot`` pins the
+        ``None`` an omitted set returns).
 
         **Not gated by ``protective_orders_enabled`` (EX-B N5/N6), by
         decision rather than by oversight.** Every method that may *place* or
