@@ -885,3 +885,283 @@ def test_with_the_new_key_at_sixteen_the_two_book_guards_change_no_pick(
            [p.occ_symbol if p else None for _, p in without_guards]
     assert all(p is not None for _, p in with_guards), [
         n for n, p in with_guards if p is None]
+
+
+# ================================ a cached stamp is not a measurement of this book
+_MONDAY = dt.date(2026, 10, 5)
+
+
+class _VendorAnswer:
+    """The three attributes a ``VendorQuote`` has, and nothing else."""
+
+    def __init__(self, quote, quote_time, delay_minutes):
+        self.quote = quote
+        self.quote_time = quote_time
+        self.delay_minutes = delay_minutes
+
+
+class _WebullReaderFake:
+    """A ``ChainReader`` over a synthetic TSLA chain whose answers can lose the
+    vendor's ``quote_time`` from one cycle to the next. No network."""
+
+    EXPIRIES = (dt.date(2026, 10, 9), dt.date(2026, 11, 20))
+
+    def __init__(self):
+        import math
+        self.now: dt.datetime | None = None
+        self.stamping = True
+        self.spot = 400.0
+        self.rows: list[dict] = []
+        self.base: dict[str, OptionQuote] = {}
+
+        def norm(x):
+            return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+        for exp in self.EXPIRIES:
+            t = max((exp - _MONDAY).days, 1) / 365.0
+            k = 200.0
+            while k <= 700.0:
+                for right in ("C", "P"):
+                    sym = f"TSLA{exp:%y%m%d}{right}{int(k * 1000):08d}"
+                    d1 = (math.log(self.spot / k) + 0.5 * 0.55 ** 2 * t) / (
+                        0.55 * math.sqrt(t))
+                    d2 = d1 - 0.55 * math.sqrt(t)
+                    if right == "C":
+                        px, delta = self.spot * norm(d1) - k * norm(d2), norm(d1)
+                    else:
+                        px = k * norm(-d2) - self.spot * norm(-d1)
+                        delta = norm(d1) - 1.0
+                    mid = max(px, 0.03)
+                    self.rows.append({"symbol": sym, "root_symbol": "TSLA",
+                                      "def_type": "STANDARD", "multiplier": 100,
+                                      "status": "LISTING"})
+                    self.base[sym] = OptionQuote(
+                        occ_symbol=sym, root="TSLA", expiry=exp, right=right,
+                        strike=k, bid=max(round(mid - 0.01, 2), 0.01),
+                        ask=round(mid + 0.01, 2), bid_size=50, ask_size=50,
+                        last=mid, volume=8000.0, open_interest=5000.0, iv=0.55,
+                        delta=delta, gamma=0.01, theta=-0.02 * mid, vega=0.05,
+                        volume_known=True, open_interest_known=True,
+                        iv_known=True, vega_known=True)
+                k += 2.5
+
+    def snapshot(self, symbols):
+        stamp = (self.now - dt.timedelta(seconds=3)) if self.stamping else None
+        return {s: _VendorAnswer(self.base[s], stamp, 0.0) for s in symbols}
+
+    def list_contracts(self, underlying, key):
+        return (self.rows, None)
+
+    def stock_snapshot(self, symbol):
+        from tbot.data.webull_chain import StockPrint
+        return StockPrint(price=self.spot, bid=self.spot - 0.05,
+                          ask=self.spot + 0.05,
+                          quote_time=self.now - dt.timedelta(seconds=1))
+
+    def breaker_reason(self):
+        return None
+
+
+def _two_builder_cycles(tmp_path, *, second_cycle_stamped: bool):
+    """Cycle one at 09:30:49 is fully stamped and fills the warm cache; cycle
+    two at 09:31:50 is what the vendor sends next, with or without stamps."""
+    from tbot.data.webull_chain import WebullChainBuilder
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    reader = _WebullReaderFake()
+    clock = {"t": _et(9, 30, 49, _MONDAY)}
+    builder = WebullChainBuilder(
+        reader, tmp_path, rate_ledger_dir=tmp_path / "rate",
+        wall_clock=lambda: clock["t"].astimezone(dt.UTC))
+    reader.now = clock["t"]
+    first = builder.fetch(clock["t"])
+    assert first is not None, builder.last_refusal
+    clock["t"] = _et(9, 31, 50, _MONDAY)
+    reader.now = clock["t"]
+    reader.stamping = second_cycle_stamped
+    second = builder.fetch(clock["t"])
+    assert second is not None, builder.last_refusal
+    return first, second
+
+
+def test_a_cached_warm_row_stamp_made_an_unstamped_webull_book_look_measured(
+        tmp_path, config):
+    """The one gap the Opus money-path review of DRIVE-EARLY-FOLLOW left open (K1).
+
+    ``webull_chain`` builds ``quotes`` from this cycle's hot answers PLUS a warm
+    cache of rows stamped by EARLIER cycles (kept up to 900 s, refreshed 120 of
+    ~580 symbols a cycle). If the vendor stops stamping, the builder falls back
+    to ``snapshot_ts = ingest_ts`` with ``publisher_stamped=False`` and a declared
+    delay of 0, yet the old stamps on cached rows made ``_any_row_is_stamped``
+    true, the 15-minute floor was skipped, and the drive priced an unstamped
+    contract at 09:31:50. A book is measured only if the time the builder took as
+    its own is a stamp that a row actually carries.
+
+    Driven through the REAL builder, two cycles. The control is the same two
+    cycles with the second one stamped: it must still be priced, or the fix has
+    killed the feature.
+    """
+    _, book = _two_builder_cycles(tmp_path / "unstamped",
+                                  second_cycle_stamped=False)
+    # the premise: the fallback book, with cached old stamps still on some rows
+    assert book.publisher_stamped is False
+    assert book.age_basis == "declared_delay"
+    assert book.snapshot_ts == book.ingest_ts
+    assert book.assumed_delay_s == 0.0
+    cached = [q for q in book.quotes if q.quoted_at is not None]
+    assert cached, "the warm cache must still carry cycle one's stamps"
+    assert all(q.quoted_at < book.snapshot_ts for q in cached)
+    assert any(q.quoted_at is None for q in book.quotes)
+
+    at = book.ingest_ts.astimezone(ET)
+    captured = book_captured_at(book)
+    assert captured == book.ingest_ts - dt.timedelta(seconds=ASSUMED_DELAY_S)
+    assert "before the official open" in (book_refusal(book, _fire_reading(at)) or "")
+    cfg = config | {"opening_drive_end_min": 360.0}
+    for direction in ("up", "down"):
+        reading = dataclasses.replace(_fire_reading(at), direction=direction)
+        assert select_contract(book, reading, asof=_MONDAY, config=cfg) is None, (
+            f"priced a {direction} contract off a book of unknown age")
+
+    # control: the same two cycles with the vendor stamping is measured and priced
+    _, stamped = _two_builder_cycles(tmp_path / "control", second_cycle_stamped=True)
+    assert stamped.publisher_stamped is True
+    assert book_refusal(stamped, _fire_reading(at)) is None
+    assert select_contract(stamped, _fire_reading(at), asof=_MONDAY,
+                           config=cfg) is not None
+
+
+def test_a_cached_warm_row_stamp_let_the_proposer_make_an_order_on_an_unstamped_book(
+        app, tmp_path, caplog):
+    """The same book, through the whole proposer the live loop calls: no order.
+
+    The reviewer traced TSLA260909C00410000, one contract, limit 1.09, through
+    exactly this path. The control (second cycle stamped) makes an order from the
+    same builder, same chain, same bars, so the refusal is the guard's alone.
+    """
+    at = _et(9, 31, 50, _MONDAY)
+
+    def proposal(book):
+        session = session_for(_MONDAY)
+        bars = [Bar(ts=session.open, open=400.0, high=402.0, low=400.0,
+                    close=402.0, volume=500_000)]
+        app.dashboard.intraday = BarSeries("TSLA", "5m", bars)
+        app.dashboard.regime = None
+        propose = _make_proposer(app.config, app.dashboard,
+                                 app.dashboard.opening_drive_log)
+        result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
+        with caplog.at_level("INFO", logger="tbot.compute.opening_drive"):
+            intents = [i for i in propose(book, [], result)
+                       if (i.meta or {}).get("strategy") == "opening_drive"]
+        return intents, result
+
+    _, stamped = _two_builder_cycles(tmp_path / "control", second_cycle_stamped=True)
+    intents, result = proposal(stamped)
+    assert intents, f"the control book was not priced either: {result.errors}"
+    assert intents[0].quantity == 1
+
+    app.dashboard.opening_drive_log = OpeningDriveLog(path=tmp_path / "drive2.json")
+    caplog.clear()
+    _, unstamped = _two_builder_cycles(tmp_path / "unstamped",
+                                       second_cycle_stamped=False)
+    assert any(q.quoted_at is not None for q in unstamped.quotes)
+    intents, result = proposal(unstamped)
+    assert intents == [], (
+        f"an order was made off a book of unknown age: {intents[0].legs[0].quote}"
+        if intents else "")
+    assert "before the official open" in caplog.text
+
+
+def test_the_stamp_the_builder_took_as_the_books_time_is_one_a_row_carries(tmp_path):
+    """The claim the fix rests on, checked in the builder rather than trusted:
+    in every MEASURED branch ``snapshot_ts`` is one quotable hot row's own
+    ``quote_time`` (``_median_ts`` returns an element), and that row's
+    ``quoted_at`` is that stamp, so some row in ``quotes`` equals it; in the
+    fallback ``snapshot_ts`` is the ingest time, which no row carries."""
+    _, measured = _two_builder_cycles(tmp_path / "m", second_cycle_stamped=True)
+    assert any(q.quoted_at == measured.snapshot_ts for q in measured.quotes)
+    _, fallback = _two_builder_cycles(tmp_path / "f", second_cycle_stamped=False)
+    assert fallback.snapshot_ts == fallback.ingest_ts
+    assert not any(q.quoted_at == fallback.snapshot_ts for q in fallback.quotes)
+
+
+def test_a_cached_stamp_changes_the_capture_time_only_for_the_unmeasured_declared_shape():
+    """Differential against the rule as merged at deffc30 (any row stamped), over
+    every combination the book can be in, now including rows whose stamp is NOT
+    the book's own time. The capture time may move EARLIER (stricter) and only
+    for a book that is not publisher-stamped, states a basis, and whose rows
+    carry stamps that are none of them the book's time. Nothing becomes more
+    permissive, and a worse-of book whose rows carry its own stamp is untouched."""
+    expiry = DAY + dt.timedelta(days=3)
+    at = _et(9, 31, 54)
+
+    def rule_at_deffc30(snapshot):
+        age = float(snapshot.data_age_s)
+        any_stamped = any(q.quoted_at is not None for q in snapshot.quotes)
+        if not snapshot.publisher_stamped and (snapshot.age_basis is None
+                                               or not any_stamped):
+            age = max(age, ASSUMED_DELAY_S)
+        captured = snapshot.ingest_ts - dt.timedelta(seconds=age)
+        if snapshot.publisher_stamped:
+            captured = min(captured, snapshot.snapshot_ts)
+        return captured
+
+    diverged, seen = [], 0
+    for stamped in (True, False):
+        for basis in (None, "measured_stamps", "declared_delay"):
+            for rows_kind in ("none", "own", "cached"):
+                for claimed in (0.0, 5.0, 300.0, 895.0, 900.0, 1200.0):
+                    for lag in (0.0, 5.0, 60.0):
+                        snap_ts = at - dt.timedelta(seconds=lag)
+                        stamp = {"none": None, "own": snap_ts,
+                                 "cached": snap_ts - dt.timedelta(seconds=90)}[rows_kind]
+                        rows = [_quote(402.0, "C", expiry, bid=0.88, ask=0.90,
+                                       delta=0.30, quoted_at=stamp),
+                                _quote(404.0, "C", expiry, bid=0.60, ask=0.62,
+                                       delta=0.22)]
+                        book = _book(snapshot_ts=snap_ts, ingest_ts=at,
+                                     publisher_stamped=stamped,
+                                     assumed_delay_s=claimed, age_basis=basis,
+                                     quotes=rows)
+                        before, after = rule_at_deffc30(book), book_captured_at(book)
+                        seen += 1
+                        assert after <= before, "the change became more permissive"
+                        if after != before:
+                            diverged.append((stamped, basis, rows_kind, claimed, lag))
+    assert seen == 2 * 3 * 3 * 6 * 3
+    assert diverged, "the grid never reached the hole, so it proves nothing"
+    for stamped, basis, rows_kind, claimed, lag in diverged:
+        assert (not stamped and basis is not None and rows_kind == "cached"
+                and claimed + lag < ASSUMED_DELAY_S), (
+            stamped, basis, rows_kind, claimed, lag)
+    expected = sum(1 for basis in ("measured_stamps", "declared_delay")
+                   for claimed in (0.0, 5.0, 300.0, 895.0, 900.0, 1200.0)
+                   for lag in (0.0, 5.0, 60.0) if claimed + lag < ASSUMED_DELAY_S)
+    assert len(diverged) == expected
+
+
+def test_the_coupling_between_the_gate_start_and_the_bound_floor_is_pinned():
+    """``check_webull_bars_session.drive_start`` reads ``DEFAULTS``, not the live
+    settings row. That is safe only while the shipped default IS the bound floor
+    of ``opening_drive_first_entry_min`` (1.0, 09:31): then the gate is never
+    later than the drive, whatever row the bot runs under. If either side moves
+    alone, the gate could start after the drive and miss a withheld bucket the
+    drive rode on (Opus review of DRIVE-EARLY-FOLLOW, K7a)."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+    path = Path(__file__).resolve().parent.parent / "scripts" / "check_webull_bars_session.py"
+    name = "check_webull_bars_session_for_the_coupling_test"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    assert module.DRIVE_FIRST_ENTRY_KEY == NEW
+    floor = BOUNDS[NEW][0]
+    assert DEFAULTS[NEW] == floor == 1.0, (
+        "the gate reads DEFAULTS; the shipped default and the bound floor must "
+        "move together or the gate can start later than the drive")
+    session = session_for(_MONDAY)
+    assert module.drive_start(session) == session.open + dt.timedelta(minutes=floor)

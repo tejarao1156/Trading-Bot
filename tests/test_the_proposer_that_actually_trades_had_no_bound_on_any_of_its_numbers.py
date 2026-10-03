@@ -302,17 +302,24 @@ def test_the_start_of_the_window_is_one_bar_and_the_chain_delay_floor_moved_to_t
     day = dt.date(2026, 9, 8)
     opened = session_for(day).open
     delay_min = ASSUMED_DELAY_S / 60.0
-    for minutes_in, refused in ((delay_min - 1.0, True), (delay_min + 1.0, False)):
-        at = (opened + dt.timedelta(minutes=minutes_in)).astimezone(ET)
-        # a source whose age is only assumed: unstamped, the declared delay
-        book = ChainSnapshot(source="nasdaq_chain", snapshot_ts=at, ingest_ts=at,
-                             spot=400.0, publisher_stamped=False,
-                             assumed_delay_s=ASSUMED_DELAY_S)
-        reading = DriveReading(at=at, fires=True, in_window=True, direction="up",
-                               move=0.004, session_open=400.0, last=401.6, why="x")
-        assert (book_refusal(book, reading) is not None) is refused, (
-            f"at open+{minutes_in:g}m a book {ASSUMED_DELAY_S:g}s behind "
-            f"{'must' if refused else 'may'} be refused")
+    # The claim is what varies, as in the early-start test of the floor itself:
+    # a book that states exactly the delay is refused by its own arithmetic and
+    # never reaches the floor, so alone it leaves `age = max(age,
+    # ASSUMED_BOOK_DELAY_S)` deletable (an independent reviewer deleted it on
+    # 3 Oct 2026 and this test stayed green). A book that claims NO delay is the
+    # one only the floor holds back.
+    for claimed in (ASSUMED_DELAY_S, 0.0):
+        for minutes_in, refused in ((delay_min - 1.0, True), (delay_min + 1.0, False)):
+            at = (opened + dt.timedelta(minutes=minutes_in)).astimezone(ET)
+            # a source whose age is only assumed: unstamped, the declared delay
+            book = ChainSnapshot(source="nasdaq_chain", snapshot_ts=at, ingest_ts=at,
+                                 spot=400.0, publisher_stamped=False,
+                                 assumed_delay_s=claimed)
+            reading = DriveReading(at=at, fires=True, in_window=True, direction="up",
+                                   move=0.004, session_open=400.0, last=401.6, why="x")
+            assert (book_refusal(book, reading) is not None) is refused, (
+                f"at open+{minutes_in:g}m a book claiming {claimed:g}s, held to "
+                f"{ASSUMED_DELAY_S:g}s, {'must' if refused else 'may'} be refused")
 
 
 def test_a_settings_row_below_one_bar_is_refused_not_clamped():
