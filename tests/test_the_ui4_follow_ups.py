@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -310,6 +311,12 @@ def test_the_drive_window_was_typed_into_the_opening_drive_route():
     assert moved.get("/api/opening_drive").json()["window"]["label"] == "09:46-09:58 ET"
     assert TestClient(create_app(DashboardState(config={}))).get(
         "/api/opening_drive").json()["window"] is None, "an unreadable window was guessed"
+    # With a reading (the branch a live session serves almost all day) the window rides too.
+    reading = SimpleNamespace(at=None, fires=False, in_window=True, direction=None, move=0.0,
+                              session_open=None, last=None, bar_age_s=5.0, why="flat")
+    live = TestClient(create_app(DashboardState(config=load_config({}), opening_drive=reading)))
+    served = live.get("/api/opening_drive").json()
+    assert served["available"] is True and served["window"]["label"] == "09:31-15:30 ET", served
     route = next(r for r in create_app(DashboardState()).routes
                  if getattr(r, "path", "") == "/api/opening_drive")
     assert "09:46" not in (route.endpoint.__doc__ or "")
