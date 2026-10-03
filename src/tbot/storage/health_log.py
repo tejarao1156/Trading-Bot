@@ -51,6 +51,15 @@ hourly rate is a modelled number quoted as a measured one.
 This writer is display-only. Nothing it writes is read by the engine, the risk
 rules or the proposer, and ``test_nothing_in_the_trading_path_reads_the_
 observability_tables`` fails the build if that changes.
+
+**The capability ladder's level (IS-2).** ``capability_event`` is the third
+table in this file's family: in the schema since the first commit, 0 rows, no
+writer. ``record_capability_event`` appends one row each time the ladder's
+held level, its target or its live reason changes; ``capability_events`` reads
+them back. Measured on the four Webull sessions of 28 Sep - 1 Oct 2026, the
+ladder sat at L3 for 73.5% of in-session cycles and the reason was thrown away
+unless the held level moved. Same rules as above: display-only, idempotent on
+a natural key, aware timestamps only, and it never raises.
 """
 
 from __future__ import annotations
@@ -64,7 +73,8 @@ from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
 
-__all__ = ["RECORDED_STATUSES", "outages", "record_source_health"]
+__all__ = ["RECORDED_STATUSES", "capability_events", "outages",
+           "record_capability_event", "record_source_health"]
 
 RECORDED_STATUSES = (Status.HEALTHY, Status.DEGRADED, Status.DEAD)
 """The statuses that are evidence about a source.
@@ -290,4 +300,77 @@ def outages(conn: sqlite3.Connection, *, limit: int = 20) -> list[dict]:
             "staleness_s": None if r[7] is None else int(r[7]),
             "detail": None if r[8] is None else str(r[8]),
         })
+    return out
+
+
+_CAPABILITY_SQL = """INSERT INTO capability_event (at, level, reason)
+   SELECT ?, ?, ?
+   WHERE NOT EXISTS (SELECT 1 FROM capability_event WHERE at = ? AND level = ?)"""
+
+CAPABILITY_REASON_LIMIT = 400
+"""A reason can carry a broker's own exception text; bounded so a row cannot
+grow without limit. The text is already in the log; it holds no credential."""
+
+
+def record_capability_event(conn: sqlite3.Connection, at: dt.datetime,
+                            level, reason: str) -> bool:
+    """Append one ladder reading, once. True when the row is on file.
+
+    Idempotent on ``(at, level)`` with no unique index (so ``schema.sql`` is
+    untouched): one ``INSERT ... WHERE NOT EXISTS`` is atomic under SQLite's
+    write lock, and ``ix_capability_at`` serves the existence test. A retried
+    cycle and two overlapping processes (a blue-green restart) therefore cannot
+    duplicate a row.
+
+    Returns True when the statement ran without error, **whether it inserted or
+    found the row already there**, so a retried cycle does not leave the
+    caller believing the record is missing. False only on an error: a naive
+    ``at`` (a zone is never guessed), a level the table's CHECK refuses, a
+    closed or unmigrated store.
+
+    Never raises. A failure to record the level must not stop a cycle trading.
+    """
+    try:
+        stamp = _iso(at)
+        if stamp is None:
+            raise ValueError("at must be a timezone-aware datetime")
+        code = str(level)
+        text = str(reason)[:CAPABILITY_REASON_LIMIT]
+        with write_lock():
+            conn.execute(_CAPABILITY_SQL, (stamp, code, text, stamp, code))
+        return True
+    except Exception as exc:                          # never reaches the cycle
+        log.warning("capability level not recorded: %s: %s",
+                    type(exc).__name__, exc)
+        return False
+
+
+def capability_events(conn: sqlite3.Connection, *, limit: int = 20) -> list[dict]:
+    """The most recent ladder readings, newest first.
+
+    The reader half of ``record_capability_event``: ``tbot --status`` prints
+    them. Ordered by ``rowid`` (the order they were seen in), never by the
+    ISO text in ``at``. A row whose timestamp is not an aware ISO string is
+    left out rather than guessed at.
+
+    Never raises: an unmigrated or unreadable store answers ``[]``.
+    """
+    sql = ("SELECT at, level, reason FROM capability_event "
+           "ORDER BY rowid DESC LIMIT ?")
+    try:
+        with write_lock():
+            rows = conn.execute(sql, (int(limit),)).fetchall()
+    except Exception as exc:
+        log.debug("capability events unreadable: %s: %s",
+                  type(exc).__name__, exc)
+        return []
+    out = []
+    for r in rows:
+        try:
+            at = dt.datetime.fromisoformat(str(r[0]))
+        except ValueError:
+            continue
+        if at.tzinfo is None:
+            continue
+        out.append({"at": at, "level": str(r[1]), "reason": str(r[2])})
     return out

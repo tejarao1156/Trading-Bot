@@ -453,6 +453,11 @@ def test_the_observability_writers_are_reached_from_run_once():
               and isinstance(n.func, ast.Attribute | ast.Name)}
     assert "record_exchange_session" in called
     assert "record_source_health" in called
+    # IS-2. `capability_event` was the fourth table of this kind: declared since
+    # the first commit, 0 rows, and no writer. `_record_capability` is its caller.
+    assert "_record_capability" in called, (
+        "the capability ladder's level has lost its caller: a component that "
+        "is built, tested and never called is not a feature")
     # PRD T10. `record_account_snapshot` was written, tested, mirrored to
     # Postgres and called from NOWHERE: `grep -rn` over `src/` returned the
     # definition and the export and nothing else, and `account_snapshot` held
@@ -585,7 +590,7 @@ def test_nothing_in_the_trading_path_reads_the_observability_tables():
         if not str(rel).startswith(decision_path):
             continue
         text = path.read_text()
-        for table in ("market_session", "source_health"):
+        for table in ("market_session", "source_health", "capability_event"):
             if table in text:
                 offenders.append(f"{rel} reads {table}")
     assert offenders == [], offenders
