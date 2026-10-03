@@ -523,10 +523,56 @@ def test_the_request_budget_refuses_a_fifth():
         budget.take()
 
 
-def test_the_pause_between_requests_was_skipped_or_slept_for_real(tmp_path):
-    _, _, _, _, clock, _, _ = run(tmp_path)
-    assert clock.sleeps == [2.0, 2.0, 2.0]
+def test_the_pause_between_requests_was_skipped_or_slept_for_real(tmp_path, monkeypatch):
+    """Two seconds between requests, three times, never before the first and never
+    after the last (interleaved with the calls themselves), through the injected
+    sleeper; and with no sleeper injected the pause is ``time.sleep``, which a
+    test never lets run for real."""
+    events: list[str] = []
+    market = FakeMarket()
+    real_answer = market._answer
+
+    def logged(kind, category):
+        events.append(f"call:{kind}:{category}")
+        return real_answer(kind, category)
+
+    market._answer = logged
+    clock = Clock(MONDAY_0700)
+    real_sleep = clock.sleep
+
+    def logged_sleep(seconds):
+        events.append(f"sleep:{seconds}")
+        real_sleep(seconds)
+
+    def real_time_sleep(seconds):                  # must never be reached
+        raise AssertionError(f"slept for real for {seconds} s")
+
+    monkeypatch.setattr(probe.time, "sleep", real_time_sleep)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    code = probe.main(
+        ["--label", "0700", "--out", str(tmp_path / "p.json"),
+         "--env-file", str(tmp_path / "no.env")],
+        environ=ENV, clock=clock.now, sleeper=logged_sleep,
+        market_factory=lambda env: handle_for(market), stdout=stdout, stderr=stderr)
+    assert code == 0, stderr.getvalue()
+    assert events == [
+        "call:bars:US_STOCK", "sleep:2.0", "call:bars:US_ETF", "sleep:2.0",
+        "call:snapshot:US_STOCK", "sleep:2.0", "call:snapshot:US_ETF"]
     assert probe.PAUSE_S == 2.0
+
+    # no sleeper injected: the pause is the module's time.sleep, three times of 2 s
+    slept: list[float] = []
+    monkeypatch.setattr(probe.time, "sleep", slept.append)
+    clock2 = Clock(MONDAY_0700)
+    code = probe.main(
+        ["--label", "0700", "--out", str(tmp_path / "q.json"),
+         "--env-file", str(tmp_path / "no.env")],
+        environ=ENV, clock=clock2.now,
+        market_factory=lambda env: handle_for(FakeMarket()), stdout=io.StringIO(),
+        stderr=io.StringIO())
+    assert code == 0
+    assert slept == [2.0, 2.0, 2.0]
+    assert clock2.sleeps == []                      # the injected clock's sleeper was not used
 
 
 def test_a_hung_request_held_the_whole_probe(tmp_path):
@@ -815,6 +861,22 @@ def test_a_trade_time_from_the_future_passed_as_fresh(tmp_path):
     assert s["checks"]["age"]["status"] == "NOT MEASURED"
 
 
+# The snapshot is read back 4 s after the probe's clock started (two 2 s pauses), so
+# a trade stamped ``age_s`` before the start is ``age_s - 4`` s old when read.
+@pytest.mark.parametrize("age_s,read_age,expected", [
+    (-8, -4.0, "PASS"),            # 4 s ahead of the read-back: inside the 5 s skew
+    (-9, -5.0, "PASS"),            # exactly the bound is still allowed
+    (-10, -6.0, "NOT MEASURED"),   # 6 s ahead: a clock skew or a wrong unit
+])
+def test_the_future_skew_bound_was_not_five_seconds(tmp_path, age_s, read_age, expected):
+    snap = snapshot_body(["TSLA"], MONDAY_0700, age_s=age_s)
+    s = _snap_status(tmp_path, snap=snap)
+    age = s["checks"]["age"]
+    assert age["status"] == expected, age
+    assert age["age_s"] == read_age
+    assert probe.CRITERIA["future_skew_allowed_s"] == 5
+
+
 def test_a_trade_time_in_microseconds_passed_as_fresh(tmp_path):
     snap = snapshot_body(["TSLA"], MONDAY_0700)
     snap[0]["extend_hour_last_trade_time"] *= 1000
@@ -831,15 +893,50 @@ def test_the_agreement_tolerance_was_not_fifty_cents(tmp_path, price, expected):
     assert s["checks"]["agreement"]["status"] == expected, s["checks"]["agreement"]
 
 
-def test_the_price_was_compared_with_a_bar_of_another_minute(tmp_path):
+def _bars_at(symbol, rows):
+    """A bars answer with exactly these (time, close, session) rows."""
+    result = [{"time": utc_text(t), "open": "400.00", "close": f"{c:.2f}", "high": "400.50",
+               "low": "399.50", "volume": "1500", "trading_session": sess}
+              for t, c, sess in rows]
+    return {"result": [{"symbol": symbol, "result": result, "delay_minutes": 0}]}
+
+
+TRADE_AGE = 18 + 600
+TRADE_MINUTE = (MONDAY_0700 - dt.timedelta(seconds=TRADE_AGE)).replace(second=0)   # 06:50
+ONE = dt.timedelta(minutes=1)
+
+
+@pytest.mark.parametrize("newest_first", [True, False])
+def test_the_price_was_compared_with_a_bar_of_another_minute(tmp_path, newest_first):
     """No PRE bar in the minute of the last trade means the comparison cannot be
-    made; it is not made against the nearest bar and it is not a pass."""
-    now = MONDAY_0700
-    snap = snapshot_body(["TSLA"], now, age_s=18 + 600)       # traded at 06:50
-    bars = bars_body(["TSLA"], now, minutes=3)                # 07:00, 06:59, 06:58 only
-    s = _snap_status(tmp_path, snap=snap, bars=bars, now=now)
-    assert s["checks"]["agreement"]["status"] == "NOT MEASURED"
+    made: it is not made against the newest bar, nor the nearest earlier bar, nor
+    the nearest later one (each of which here would agree with the price), and it
+    is not a pass."""
+    rows = [(MONDAY_0700.replace(second=0), 400.20, "PRE"),      # 07:00 agrees
+            (TRADE_MINUTE + ONE, 400.20, "PRE"),                 # 06:51 agrees
+            (TRADE_MINUTE - ONE, 400.20, "PRE")]                 # 06:49 agrees
+    rows = rows if newest_first else rows[::-1]
+    snap = snapshot_body(["TSLA"], MONDAY_0700, price="400.20", age_s=TRADE_AGE)
+    s = _snap_status(tmp_path, snap=snap, bars=_bars_at("TSLA", rows))
+    assert s["checks"]["agreement"]["status"] == "NOT MEASURED", s["checks"]["agreement"]
     assert s["status"] != "PASS"
+
+
+@pytest.mark.parametrize("newest_first", [True, False])
+def test_the_price_was_judged_against_the_wrong_neighbour_bar(tmp_path, newest_first):
+    """The bar of the trade's own minute disagrees by a dollar while both of its
+    neighbours and the newest bar agree: the verdict is the own minute's, FAIL."""
+    rows = [(MONDAY_0700.replace(second=0), 400.20, "PRE"),
+            (TRADE_MINUTE + ONE, 400.20, "PRE"),
+            (TRADE_MINUTE, 401.20, "PRE"),
+            (TRADE_MINUTE - ONE, 400.20, "PRE")]
+    rows = rows if newest_first else rows[::-1]
+    snap = snapshot_body(["TSLA"], MONDAY_0700, price="400.20", age_s=TRADE_AGE)
+    s = _snap_status(tmp_path, snap=snap, bars=_bars_at("TSLA", rows))
+    agreement = s["checks"]["agreement"]
+    assert agreement["status"] == "FAIL", agreement
+    assert agreement["bar_close"] == "401.20"
+    assert agreement["bar_minute_et"] == TRADE_MINUTE.astimezone(ET).isoformat()
 
 
 def test_a_regular_session_bar_was_compared_with_the_extended_price(tmp_path):
@@ -861,10 +958,26 @@ def test_a_null_extended_field_was_counted_present(tmp_path):
     snap = snapshot_body(["TSLA"], MONDAY_0700)
     snap[0]["extend_hour_last_price"] = None
     snap[0]["pre_close"] = ""
+    snap[0]["extend_hour_last_trade_time"] = "   "
     s = _snap_status(tmp_path, snap=snap)
     assert s["checks"]["extend_hour_last_price"]["status"] == "FAIL"
-    assert s["checks"]["pre_close"]["status"] == "FAIL"
+    assert s["checks"]["pre_close"] == {"status": "FAIL", "reason": "absent"}
+    assert s["checks"]["extend_hour_last_trade_time"] == {"status": "FAIL", "reason": "absent"}
     assert s["fields"]["extend_hour_last_price"] == {"value": None, "state": "absent"}
+    assert s["fields"]["pre_close"] == {"value": None, "state": "absent"}
+    assert s["fields"]["extend_hour_last_trade_time"] == {"value": None, "state": "absent"}
+
+
+def test_a_blank_string_was_recorded_as_a_present_value():
+    """Absent means null, a missing key, or a blank string: recorded as null with
+    the state ``absent``. A real zero is a present value, never absent."""
+    for raw in (None, "", "   ", "\t"):
+        assert probe._field({"pre_close": raw}, "pre_close") == {"value": None, "state": "absent"}
+    assert probe._field({}, "pre_close") == {"value": None, "state": "absent"}
+    assert probe._field(None, "pre_close") == {"value": None, "state": "absent"}
+    assert probe._field({"pre_close": 0}, "pre_close") == {"value": 0, "state": "present"}
+    assert probe._field({"pre_close": "0"}, "pre_close") == {"value": "0", "state": "present"}
+    assert probe._field({"pre_close": "399.90"}, "pre_close")["state"] == "present"
 
 
 def test_another_symbols_snapshot_was_read_as_this_symbols(tmp_path):
@@ -1114,16 +1227,75 @@ def test_the_body_was_recorded_with_field_names_and_values(tmp_path):
     assert rec["endpoint_host"] == "api.webull.com"
 
 
+_CRITERION_LINE = re.compile(r"^([abc])  .* (PASS|FAIL|NOT MEASURED)$")
+
+
+def _criterion_lines(screen: str) -> dict[str, list[str]]:
+    found: dict[str, list[str]] = {}
+    for line in screen.splitlines():
+        m = _CRITERION_LINE.match(line)
+        if m:
+            found.setdefault(m.group(1), []).append(m.group(2))
+    return found
+
+
 def test_the_screen_prints_one_verdict_per_criterion(tmp_path):
-    code, out, _, _, _, _, _ = run(tmp_path)
-    assert code == 0
-    for crit in ("a ", "b ", "c "):
-        assert any(line.startswith(crit) or line.lstrip().startswith(crit)
-                   for line in out.splitlines()), crit
-    assert out.count("PASS") >= 3
-    assert len(out.splitlines()) <= 40, "more than one screen"
+    """Each of a, b and c has exactly one line at the left margin ending in its OWN
+    verdict. The three are made to differ (a PASS, b FAIL, c NOT MEASURED) so a
+    screen that printed one criterion's verdict on another's line fails."""
+    now = MONDAY_0700
+    market = FakeMarket({
+        ("snapshot", "US_STOCK"): Resp(snapshot_body(
+            ["TSLA"], now, with_extend=False, with_pre_close=False)),
+        ("snapshot", "US_ETF"): SdkServerError("X", "boom", 500),
+    })
+    code, out, _, _, _, path, _ = run(tmp_path, market=market)
+    assert code == 1                                      # one criterion is NOT MEASURED
+    verdict = verdict_of(path)
+    assert (verdict["a_bars"]["status"], verdict["b_snapshot"]["status"],
+            verdict["c_etf"]["status"]) == ("PASS", "FAIL", "NOT MEASURED")
+    assert _criterion_lines(out) == {"a": ["PASS"], "b": ["FAIL"], "c": ["NOT MEASURED"]}
+    lines = out.splitlines()
+    assert any(re.fullmatch(r"\s+TSLA FAIL\s+SPY NOT MEASURED\s+QQQ NOT MEASURED\s+"
+                            r"VIXY NOT MEASURED", ln) for ln in lines), out
+    assert any(re.fullmatch(r"\s+TSLA PASS\s+SPY PASS\s+QQQ PASS\s+VIXY PASS", ln)
+               for ln in lines), out
+    assert any(ln.lstrip().startswith("TSLA only") and ln.endswith("FAIL") for ln in lines)
+    assert lines[-1].startswith("judged: NO")
     assert probe.CRITERIA_VERSION in out
     assert "0700" in out
+
+
+def test_the_screen_of_a_clean_probe_says_judged(tmp_path):
+    code, out, _, _, _, _, _ = run(tmp_path)
+    assert code == 0
+    assert _criterion_lines(out) == {"a": ["PASS"], "b": ["PASS"], "c": ["PASS"]}
+    assert out.splitlines()[-1].startswith("judged: yes")
+
+
+def test_a_screen_of_failures_ran_past_one_screen(tmp_path):
+    """Every symbol failing every check produces dozens of notes; the screen shows
+    14 of them and says how many more are in the file, and stays 25 lines."""
+    now = MONDAY_0700
+    market = FakeMarket({
+        ("bars", "US_STOCK"): Resp(bars_body(["TSLA"], now, session="RTH", delay=15, volume="x")),
+        ("bars", "US_ETF"): Resp(bars_body(["SPY", "QQQ", "VIXY"], now, session="RTH",
+                                           delay=15, volume="x")),
+        ("snapshot", "US_STOCK"): Resp(snapshot_body(
+            ["TSLA"], now, with_extend=False, with_pre_close=False)),
+        ("snapshot", "US_ETF"): Resp(snapshot_body(
+            ["SPY", "QQQ", "VIXY"], now, with_extend=False, with_pre_close=False)),
+    })
+    code, out, _, _, _, _, _ = run(tmp_path, market=market)
+    assert code == 0
+    lines = out.splitlines()
+    notes = [ln for ln in lines if re.match(r"^      \S+ \S+.*: ", ln)
+             and not ln.lstrip().startswith("TSLA only")]
+    assert len(notes) == 14, notes
+    (more,) = [ln for ln in lines if re.search(r"\d+ more in the file", ln)]
+    assert int(re.search(r"(\d+) more", more).group(1)) > 0
+    assert len(lines) == 25, out
+    assert lines[-1].startswith("judged: yes")
 
 
 def test_a_sandbox_host_was_not_called_out(tmp_path):
