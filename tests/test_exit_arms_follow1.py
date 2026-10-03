@@ -18,12 +18,18 @@ Every test is named after the mistake it prevents.
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import sqlite3
+import subprocess
+import sys
+import tarfile
 import tempfile
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 import tbot.engine as _engine_module
 import tbot.storage.exit_shadow as shadow_module
@@ -39,10 +45,15 @@ from tests.test_exit_arms_engine import OCC, Rig, _at
 
 GOLDEN_PATH = Path(__file__).parent / "fixtures" / "exit_arms_golden_pre_ea2.json"
 
-# Generous against a loaded machine, tiny against the 2 s the review measured: a
-# cycle that waited on the lock would take at least the hold time.
-SLACK_S = 0.5
+# ABSOLUTE bounds, deliberately not written in terms of EXIT_ARMS_FLUSH_BUDGET_S:
+# a bound derived from the constant moves with the constant, so a flush that waited
+# the whole 2 s hold would pass a test that said "budget + slack". These are
+# generous against a loaded machine and tiny against the 2 s the review measured:
+# a cycle that waited on the lock takes at least the hold time.
 HOLD_S = 2.0
+CYCLE_BOUND_S = 0.6              # a selling cycle with the ledger locked elsewhere
+SLOW_CYCLE_BOUND_S = 0.8         # the same, with one 0.2 s write already in flight
+EMPTY_BOUND_S = 0.5              # a cycle with nothing to write
 
 
 class _Holder:
@@ -85,10 +96,28 @@ def _selling_rig(tmp_path, **kw) -> Rig:
 
 
 # ============================================================ the bounded wait
-def test_the_flush_bound_is_small_and_stated():
-    """The number the rest of this file proves. A cycle that sells and then keeps
-    the standing sells and the entries waiting may wait this long and no longer."""
-    assert 0 < EXIT_ARMS_FLUSH_BUDGET_S <= 0.25
+def test_the_flush_waited_on_a_held_lock_longer_than_the_stated_bound(tmp_path):
+    """The stated bound, MEASURED rather than read off the constant: the lock is held
+    for 2 s, the flush is the only thing that could wait on it, and the time the cycle
+    loses to it is compared with the constant AND with an absolute quarter second. A
+    constant raised to 3 s waits out the whole hold and fails the second bound."""
+    (tmp_path / "held").mkdir()
+    (tmp_path / "free").mkdir()
+    held = _selling_rig(tmp_path / "held")
+    free = _selling_rig(tmp_path / "free")
+    t0 = time.monotonic()
+    free.cycle(_at(30), 0.30)
+    baseline = time.monotonic() - t0
+    with _Holder() as holder:
+        t0 = time.monotonic()
+        held.cycle(_at(30), 0.30)
+        waited = time.monotonic() - t0
+        holder.release()
+    lost = waited - baseline
+    assert lost < 0.25 + 0.35, f"the flush made the cycle wait {lost:.2f}s on a held lock"
+    assert lost < EXIT_ARMS_FLUSH_BUDGET_S + 0.35, (
+        f"the cycle lost {lost:.2f}s, more than the stated {EXIT_ARMS_FLUSH_BUDGET_S}s")
+    assert held.eng.exit_arms_health()["flush_budget_s"] == EXIT_ARMS_FLUSH_BUDGET_S
 
 
 def test_a_locked_ledger_stretched_the_selling_cycle_with_the_exit_arms_on(tmp_path):
@@ -104,7 +133,7 @@ def test_a_locked_ledger_stretched_the_selling_cycle_with_the_exit_arms_on(tmp_p
         holder.release()
     assert out and "closed" in out[0], out
     assert not rig.pf.open_positions, "the real sell did not go out"
-    assert elapsed < EXIT_ARMS_FLUSH_BUDGET_S + SLACK_S, (
+    assert elapsed < CYCLE_BOUND_S, (
         f"the selling cycle took {elapsed:.2f}s with the ledger lock held elsewhere: "
         "the shadow's writes delayed everything after the sell")
 
@@ -151,7 +180,7 @@ def test_a_ledger_held_open_by_another_process_stretched_the_selling_cycle(tmp_p
         other.execute("ROLLBACK")
         other.close()
     assert out and "closed" in out[0], out
-    assert elapsed < EXIT_ARMS_FLUSH_BUDGET_S + SLACK_S, (
+    assert elapsed < CYCLE_BOUND_S, (
         f"the selling cycle took {elapsed:.2f}s while another process held the "
         "ledger's write lock")
     assert rig.eng.exit_arms_health()["cycles_skipped"] == 1
@@ -181,7 +210,7 @@ def test_a_slow_ledger_wrote_every_queued_shadow_row_in_one_cycle(tmp_path, monk
     t0 = time.monotonic()
     rig.cycle(_at(31), 0.92)           # all six HOLD30 are due
     elapsed = time.monotonic() - t0
-    assert elapsed < EXIT_ARMS_FLUSH_BUDGET_S + 0.2 + SLACK_S, (
+    assert elapsed < SLOW_CYCLE_BOUND_S, (
         f"one cycle spent {elapsed:.2f}s writing a backlog of shadow rows")
     first = rig.eng.exit_arms_health()
     assert 0 < len(rig.verdicts("HOLD30")) < 6, "the flush did not stop at its budget"
@@ -279,7 +308,7 @@ def test_an_empty_outbox_waited_on_a_locked_ledger(tmp_path):
         rig.cycle(_at(5), 0.92)
         elapsed = time.monotonic() - t0
         holder.release()
-    assert elapsed < SLACK_S
+    assert elapsed < EMPTY_BOUND_S
     assert rig.eng.exit_arms_health()["cycles_skipped"] == 0
 
 
@@ -308,14 +337,60 @@ def _first_difference(got: list[dict], want: list[dict]) -> str:
     return "no difference found"
 
 
-def test_the_golden_recording_was_made_on_the_tree_before_ea2():
+REPO = Path(__file__).resolve().parents[1]
+BEFORE_EA2 = "14f03d7"
+
+
+def _extract_tree_before_ea2(dest: Path) -> None:
+    """The source of the commit before EA-2, pulled out of version control -- skipped
+    (with the reason) only where there is no history to ask."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(REPO), "archive", "--format=tar", BEFORE_EA2, "src"],
+            capture_output=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.skip(f"git is not usable here: {exc!r}")
+    if done.returncode != 0:
+        pytest.skip(f"commit {BEFORE_EA2} is not in this clone: {done.stderr[-200:]!r}")
+    with tarfile.open(fileobj=io.BytesIO(done.stdout)) as tar:
+        tar.extractall(dest, filter="data")
+
+
+def test_the_golden_recording_was_made_on_the_tree_before_ea2(tmp_path):
     """The fixture is evidence only if it came from a tree that had never heard of the
-    feature. It names the commit and covers sessions that actually sold."""
+    feature, and a ``recorded_on_commit`` string anyone can type proves nothing -- a
+    fixture recorded on the EA-2 tree, or edited by hand, carries the same label. So
+    the recording is REPRODUCED here: the source of ``14f03d7`` is pulled out of
+    history, the same scripted sessions run on THAT tree's own engine in a fresh
+    process, and the result must equal the fixture. The tree is also checked to be what
+    it claims: no mention of the feature in it, and the engine that ran came from its
+    directory."""
     data = _golden()
-    assert data["recorded_on_commit"] == "14f03d7"
+    assert data["recorded_on_commit"] == BEFORE_EA2
     assert data["seeds"] == list(golden.SEEDS) and data["cycles"] == golden.CYCLES
     assert all(s["orders"] for s in data["sessions"]), "a session that never sold proves nothing"
     assert sum(len(s["orders"]) for s in data["sessions"]) >= 50
+
+    _extract_tree_before_ea2(tmp_path)
+    old_src = tmp_path / "src"
+    mentions = [str(p) for p in old_src.rglob("*.py") if "exit_arms" in p.read_text()]
+    assert not mentions, f"the 'pre-EA-2' tree already knows the feature: {mentions}"
+    program = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(REPO)!r})\n"
+        "from tests import exit_arms_golden as g\n"
+        f"s = g.sessions(tree={str(tmp_path)!r})\n"
+        "import tbot.engine as e\n"
+        "print(json.dumps({'engine_file': e.__file__, 'sessions': s}))\n")
+    ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True,
+                         timeout=300, cwd=str(REPO), check=False)
+    assert ran.returncode == 0, ran.stderr[-1500:]
+    out = json.loads(ran.stdout.strip().splitlines()[-1])
+    assert Path(out["engine_file"]).resolve().is_relative_to(old_src.resolve()), (
+        f"the recording ran on {out['engine_file']}, not on the old tree")
+    assert out["sessions"] == data["sessions"], (
+        "the fixture is not what the tree before EA-2 produces: "
+        + _first_difference(out["sessions"], data["sessions"]))
 
 
 def test_the_exit_arms_switched_off_changed_nothing_golden():
@@ -425,23 +500,61 @@ def test_the_one_line_rollback_turned_the_exit_arms_shadow_off():
         app.close()
 
 
+def _stale_row_dir(row: dict) -> str:
+    """A data dir whose last-known-good settings file holds ``row`` -- the same file
+    ``ConfigTable.load`` falls back to, read through the same loader and validator
+    ``build`` uses. This is how the live host's stale ``exit_arms_enabled = false``
+    row reaches the config (a row outranks a changed default)."""
+    data_dir = tempfile.mkdtemp()
+    (Path(data_dir) / "config_cache.json").write_text(json.dumps(row))
+    return data_dir
+
+
 def test_a_stale_false_row_for_the_old_key_switched_the_shadow_off():
-    """The shipped build has the shadow ON even when the old key is pinned false (the
-    stale seeded row), and says so to every reader of the old key."""
-    app = build({"TBOT_DATA_DIR": tempfile.mkdtemp(), "TBOT_EXIT_ARMS_ENABLED": "false"})
+    """The shipped build has the shadow ON even when the settings table holds the stale
+    ``exit_arms_enabled = false`` row, and says so to every reader of the old key."""
+    app = build({"TBOT_DATA_DIR": _stale_row_dir({"exit_arms_enabled": False})})
     try:
         assert app.engine.exit_arms_enabled is True
         assert app.dashboard.config["exit_arms_enabled"] is True, (
             "the dashboard still reads the old key and would say 'switched off' of a "
             "shadow that is running")
+        assert app.config["exit_arms_enabled"] is True
     finally:
         app.close()
 
 
-def test_every_exit_arms_hunk_in_app_py_names_the_new_key():
+def test_the_engine_was_wired_to_the_old_key_with_the_stale_row(monkeypatch):
+    """The engine must take the NEW key. The mirror line in ``build`` makes the old key
+    agree with it, which would hide an engine wired to the old key -- so the mirror is
+    taken out of play here (writes to the old key are ignored) and the stale row is
+    left to say ``false``. Only an engine reading the new key still runs the shadow."""
     import tbot.app as app_mod
 
-    src = Path(app_mod.__file__).read_text()
-    assert src.count(f'config["{SHIP_ON_KEY}"]') >= 1
-    assert "exit_arms_enabled=bool(config[\"exit_arms_enabled\"])" not in src, (
-        "the engine is still wired to the key with the stale row")
+    real = app_mod.apply_overlay
+
+    class NoMirror(dict):
+        def __setitem__(self, key, value):
+            if key != "exit_arms_enabled":
+                super().__setitem__(key, value)
+
+    monkeypatch.setattr(app_mod, "apply_overlay",
+                        lambda *a, **kw: NoMirror(real(*a, **kw)))
+    app = build({"TBOT_DATA_DIR": _stale_row_dir({"exit_arms_enabled": False})})
+    try:
+        assert app.config["exit_arms_enabled"] is False, "control: the stale row won"
+        assert app.config["exit_arms_shadow_enabled"] is True
+        assert app.engine.exit_arms_enabled is True, (
+            "the engine is wired to the key with the stale row")
+    finally:
+        app.close()
+
+
+def test_the_env_pin_on_the_old_key_does_not_switch_the_shadow_off():
+    """The same stale ``false``, arriving through the environment instead of a row."""
+    app = build({"TBOT_DATA_DIR": tempfile.mkdtemp(), "TBOT_EXIT_ARMS_ENABLED": "false"})
+    try:
+        assert app.engine.exit_arms_enabled is True
+        assert app.dashboard.config["exit_arms_enabled"] is True
+    finally:
+        app.close()
