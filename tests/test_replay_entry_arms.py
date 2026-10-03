@@ -617,3 +617,55 @@ def test_a_real_entry_with_no_recent_buying_power_reading_was_calibrated_at_a_gu
     assert info["calibration_pairs"] == []
     assert any("no recent buying-power reading" in n for n in info["notes"])
     assert env.payload()["summary"]["calibration"]["status"] == "unverified"
+
+
+# ------------------------------------------------------- the survivors of the ENTRY-ARMS review
+def test_a_snapshots_arrival_was_its_first_row_instead_of_its_last(tmp_path):
+    """A capture is written as a run of rows, and the machine has the snapshot only when the LAST has
+    landed. Stamped with the earliest row's ingest, a decision could use a book (and a print) that was
+    not yet whole: the clock ran early by the spread of the rows' arrival."""
+    snap = S(_at(9, 46, 5), OPEN_PX * 1.01)
+    write_book(tmp_path, [snap])
+    frame = ra._session_frame(tmp_path, DAY).reset_index(drop=True)
+    assert len(frame) == 2
+    late = dt.timedelta(seconds=7)
+    frame.loc[0, "ingest_ts"] = frame.loc[0, "ingest_ts"] + late      # the last row to land
+    frame.loc[1, "ingest_ts"] = frame.loc[1, "ingest_ts"] - late      # the first row to land
+    timeline, _ = ra.build_timeline(frame, DAY)
+    assert len(timeline) == 1
+    assert timeline.snaps[0].ingest_ts == snap.ingest + late, "the snapshot was dated by its earliest row"
+    assert timeline.snaps[0].taken_at == snap.taken, "the capture stamp is still the earliest"
+
+
+def _old_file():
+    """A file as an earlier night left it: a date to be kept, with two records on it."""
+    keep = "2026-09-28"
+    return {
+        "sessions": {keep: {"status": "computed"}},
+        "fires": [{"key": "f-b", "market_date": keep}, {"key": "f-a", "market_date": keep}],
+        "records": [{"key": "r-b", "market_date": keep, "v": 1},
+                    {"key": "r-a", "market_date": keep, "v": 1}],
+    }
+
+
+def test_the_merge_kept_records_by_position_instead_of_by_key():
+    """A record is identified by its key, not by where it sits in the list. A key that arrives twice
+    (an older file written before dates were replaced whole, a retry, two results naming the same
+    fire) is ONE record, the later one, and the file is ordered by key so a rerun writes the same
+    bytes. Merged by position, the duplicate is counted twice, as two independent observations."""
+    old = _old_file()
+    old["records"].append({"key": "r-b", "market_date": "2026-09-28", "v": 2})   # a duplicate, kept date
+    res = ra.SessionResult(
+        day=DAY, status="computed",
+        fires=[{"key": "f-c", "market_date": DAY.isoformat()},
+               {"key": "f-0", "market_date": DAY.isoformat()}],
+        records=[{"key": "r-z", "market_date": DAY.isoformat(), "v": 1},
+                 {"key": "r-0", "market_date": DAY.isoformat(), "v": 1},
+                 {"key": "r-z", "market_date": DAY.isoformat(), "v": 2}])
+    sessions, fires, records = ra.merge(old, [res])
+    assert [r["key"] for r in records] == ["r-0", "r-a", "r-b", "r-z"], "one record per key, in key order"
+    assert {r["key"]: r["v"] for r in records} == {"r-0": 1, "r-a": 1, "r-b": 2, "r-z": 2}, (
+        "the later record for a key replaces the earlier")
+    assert [f["key"] for f in fires] == ["f-0", "f-a", "f-b", "f-c"]
+    again = ra.merge({"sessions": sessions, "fires": fires, "records": records}, [res])
+    assert again == (sessions, fires, records), "merging the same night twice changed the file"
