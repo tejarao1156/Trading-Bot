@@ -56,6 +56,7 @@ import pandas as pd
 import pandas_market_calendars as mcal
 
 from tbot.compute.timeto import market_date
+from tbot.data.fetch import BOT_USER_AGENT
 
 log = logging.getLogger(__name__)
 
@@ -350,7 +351,7 @@ class StockAnalysisQuoteClient:
             import httpx
             self._client = httpx.Client(
                 timeout=self.timeout_s, follow_redirects=True,
-                headers={"User-Agent": "tbot/1.0 (contact aiteam@wybe.ai)"})
+                headers={"User-Agent": BOT_USER_AGENT})
         return self._client
 
     def fetch(self, symbol: str = "TSLA", *,

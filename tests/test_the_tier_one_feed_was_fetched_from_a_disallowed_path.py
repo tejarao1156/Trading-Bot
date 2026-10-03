@@ -74,11 +74,16 @@ def test_the_sec_feed_is_not_read_by_the_rss_parser():
     assert len(parse_sec_submissions(SUBMISSIONS, "sec_edgar")) == 2
 
 
-def test_the_sec_user_agent_is_declared_because_sec_gov_requires_one():
+def test_the_sec_user_agent_is_declared_but_carries_no_contact():
+    """sec.gov asks automated tools to declare a contact; CLAUDE.md forbids it.
+
+    The rule outranks the request: no personal identifier in any outbound
+    request. The header names the product, data.sec.gov answered it with 200 on
+    2026-10-03, and if it ever refuses the source degrades visibly.
+    """
     agent = SPECS["sec_edgar"].headers.get("User-Agent", "")
-    assert "@" in agent, (
-        "sec.gov blocks an undeclared automated tool; the header must carry a "
-        "name and a contact")
+    assert "TSLA-PaperBot" in agent, "an undeclared tool is blocked by sec.gov"
+    assert "@" not in agent, "a contact address is an identity (CLAUDE.md)"
 
 
 def test_the_filing_instant_is_acceptance_and_survives_the_port():

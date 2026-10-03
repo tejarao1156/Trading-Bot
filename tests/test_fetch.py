@@ -215,11 +215,36 @@ def test_a_declared_user_agent_is_sent(fetcher):
 
 @respx.mock
 def test_sec_gets_its_required_contact_header(fetcher):
-    """EC-94: sec.gov blocks an undeclared automated tool."""
-    spec = NEWS_SOURCES[0]
+    """EC-94 asked sec.gov for a declared agent; IDENT-1 made it name no one.
+
+    The agent is now the same string as the default, so reading the header off
+    the wire cannot tell "the spec's headers were sent" from "the client's
+    default was sent". Two reads can. The first is the shipped spec through the
+    real caller (`_poll_one`), which must put exactly what the spec declares on
+    the wire. The second gives that same request an agent no default can equal:
+    if the per-request headers are dropped anywhere between the spec and the
+    transport, the sentinel is not what arrives.
+    """
+    import dataclasses
+
+    from tbot.data.sources import _poll_one
+
+    spec = next(s for s in NEWS_SOURCES if s.name == "sec_edgar")
     route = respx.get(spec.url).mock(return_value=httpx.Response(200, content=ATOM))
-    fetcher.get(spec.url, source=spec.name, headers=spec.headers, now=T0)
-    assert route.calls[0].request.headers["User-Agent"] == SEC_USER_AGENT
+
+    _poll_one(fetcher, spec, T0)
+    declared = spec.headers["User-Agent"]
+    assert declared == SEC_USER_AGENT
+    assert route.calls[0].request.headers["User-Agent"] == declared
+
+    probe = dataclasses.replace(spec, headers={"User-Agent": "sentinel/sec_edgar"})
+    other = Fetcher(registry=SourceRegistry(), max_retries=0)
+    try:
+        _poll_one(other, probe, T0)
+    finally:
+        other.close()
+    assert route.calls[-1].request.headers["User-Agent"] == "sentinel/sec_edgar"
+    assert "@" not in declared, "a contact address is back in the sec.gov agent"
 
 
 # -------------------------------------------------------------- orchestration
