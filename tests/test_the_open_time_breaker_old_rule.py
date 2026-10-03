@@ -80,10 +80,11 @@ class _Venue:
 
     def __init__(self, clock: _Clock, segments, scope: str = "host",
                  timeout_s: float | tuple[float, float] | None = 3.0,
-                 answers=()) -> None:
+                 answers=(), err_cost: float = 0.3) -> None:
         self.clock, self.segments, self.scope = clock, segments, scope
         self.timeout_s = timeout_s
         self.answers = tuple(answers)    # (endpoint, start, end): answers regardless
+        self.err_cost = err_cost         # what a 5xx, reset or 429 costs the clock
         self.sent: list[tuple[str, float, str]] = []     # (endpoint, sent, kind)
 
     def kind_at(self, endpoint: str, t: float) -> str:
@@ -110,7 +111,7 @@ class _Venue:
                       else (self.timeout_s, self.timeout_s))
             self.clock.t += lo + (hi - lo) * random.Random(f"{endpoint}:{t:.3f}").random()
         elif kind != "ok":
-            self.clock.t += 0.3
+            self.clock.t += self.err_cost
         else:
             self.clock.t += 0.2
         return kind
@@ -447,6 +448,83 @@ def test_a_slow_bars_request_that_crossed_the_cutoff_without_opening_the_breaker
         "not have drawn")
     clock.t = 940.0
     assert q.bar_breaker_reason() is None
+
+
+@pytest.mark.parametrize(("name", "sends", "follow_up_goes"), [
+    ("opening recorded exactly at the cut-off", (900.0, 903.0, 906.0), False),
+    ("sub-threshold failure recorded exactly at the cut-off", (906.0,), False),
+    ("failure sent exactly at the cut-off", (909.0,), True),
+])
+def test_the_cutoff_boundary_was_off_by_one_in_a_straddle(name, sends, follow_up_goes):
+    """The boundaries, with exact fake times. The cut-off is 909.0 s (three 3 s
+    timeouts at 0, 3 and 6 s). A stock answer at 40 s closes the breaker and resets
+    the failure count; the cut-off survives it. Then: (1) three failures, the third
+    SENT at 906.0 and recorded at 909.0 EXACTLY, open the breaker; (2) one failure
+    sent at 906.0 and recorded at 909.0 opens nothing; (3) one failure SENT at 909.0,
+    the cut-off itself, is the old rule's own probe. A request sent before the
+    cut-off and recorded at it is a straddle (the follow-up is held); a request sent
+    at the cut-off is not (the follow-up goes)."""
+    clock, venue, q = _script_the_cutoff_at_909([("stock", 40.0, 41.0)])
+    for t, call in ((0.0, lambda: q.stock_snapshot("TSLA")),
+                    (3.0, lambda: q.snapshot(_symbols(1))),
+                    (6.0, lambda: q.snapshot(_symbols(1)))):
+        clock.t = t
+        call()
+    clock.t = 40.0
+    assert q.stock_snapshot("TSLA") is not None
+    for t in sends:
+        clock.t = t
+        q.snapshot(_symbols(1))
+    # the last failure was recorded exactly at 909 s, or 3 s after being sent at it
+    assert clock.t == sends[-1] + 3.0
+    sent_so_far = len(venue.sent)
+    q.snapshot(_symbols(1))
+    assert (len(venue.sent) == sent_so_far + 1) == follow_up_goes, name
+
+
+@pytest.mark.parametrize("answer_at", [910.0, 902.5])
+@pytest.mark.parametrize("scope", ["host", "bars"])
+def test_an_answer_that_ended_the_run_left_a_stale_cutoff_that_cut_the_next_opening_short(
+        scope, answer_at):
+    """Three 503s at 0, 1 and 2 s (0.5 s each) open the breaker: the cut-off is
+    902.5 s. A probe SENT at or after it is answered (at 910.0 s, and at exactly
+    902.5 s, the instant the old rule's breaker lets it through), which ends the run:
+    the cut-off is cleared. Then 503s at 1,000, 1,060 and 1,120 s open the breaker
+    afresh, and a fresh run holds the full 900 s from the third, exactly as the old
+    rule does. With the answer NOT clearing the cut-off, the first of those 503s
+    re-armed a stale one and the opening was cut 120 s short."""
+    endpoint = "bars" if scope == "bars" else "option"
+    clock = _Clock()
+    venue = _Venue(clock, [(1e9, "503")], scope, 3.0,
+                   answers=[(endpoint, answer_at, answer_at + 0.25)], err_cost=0.5)
+    q = _reader(venue, clock)
+
+    def ask():
+        if scope == "bars":
+            return q.stock_bars_fetch("TSLA", 10, now=_CLOSE)
+        return q.snapshot(_symbols(1))
+
+    def reason():
+        return q.bar_breaker_reason() if scope == "bars" else q.breaker_reason()
+
+    for t in (0.0, 1.0, 2.0):
+        clock.t = t
+        ask()
+    assert reason() is not None
+    clock.t = answer_at
+    assert ask(), "the probe was not answered"
+    assert reason() is None
+    for t in (1000.0, 1060.0, 1120.0):
+        clock.t = t
+        ask()
+    opened = clock.t
+    assert opened == 1120.5
+    assert reason() is not None
+    clock.t = opened + 899.0
+    assert reason() is not None, "the opening was cut short by a stale cut-off"
+    clock.t = opened + 900.0
+    assert reason() is None, "the opening was held past the old rule's 900 s"
+
 
 
 def test_a_request_sent_at_the_cutoff_that_failed_moved_it_to_a_fresh_nine_hundred_seconds():

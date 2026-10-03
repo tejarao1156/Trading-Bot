@@ -1680,19 +1680,19 @@ class WebullQuotes:
         straddle = straddled(now, now if sent is None else sent, self._cutoff)
         self._cutoff = cutoff_after_failure(
             now, now if sent is None else sent, self._cutoff)
-        if straddle and not (rate_limited or self._failures >= BREAKER_THRESHOLD):
-            # A slow request sent before the cut-off and recorded after it, that
-            # did not open the breaker (an answer in between reset the count):
-            # the follow-up requests of this cycle are not ones the old rule would
+        if straddle:
+            # A slow request sent before the cut-off and recorded after it: the
+            # follow-up requests of this cycle are not ones the old rule would
             # have sent, and a failure of one would re-arm the cut-off a cycle
-            # late. The hold keeps them out; the next cycle's probe is the
-            # old rule's own.
+            # late. The hold keeps them out; the next cycle's probe is the old
+            # rule's own. When this failure also opens the breaker, the opening
+            # below sets its own (capped) deadline over this one.
             self._open_until = now + STRADDLE_HOLD_S
         if rate_limited or self._failures >= BREAKER_THRESHOLD:
             self._open_until, self._cutoff = breaker_deadline(
                 now, now if sent is None else sent, rate_limited,
                 only_timeouts, openings, self._cutoff)
-            cooldown = max(0.0, self._open_until - now)
+            cooldown = self._open_until - now
             self._openings[source] = openings + 1
             log.warning(
                 "webull quotes: %s against %s; not asking again for %.0fs. "
@@ -1754,15 +1754,14 @@ class WebullQuotes:
         straddle = straddled(now, now if sent is None else sent, self._bar_cutoff)
         self._bar_cutoff = cutoff_after_failure(
             now, now if sent is None else sent, self._bar_cutoff)
-        if straddle and not (rate_limited
-                             or self._bar_failures >= BREAKER_THRESHOLD):
+        if straddle:
             self._bar_open_until = now + STRADDLE_HOLD_S
         if rate_limited or self._bar_failures >= BREAKER_THRESHOLD:
             self._bar_open_until, self._bar_cutoff = breaker_deadline(
                 now, now if sent is None else sent, rate_limited,
                 self._bar_run_timeouts_only, self._bar_openings,
                 self._bar_cutoff)
-            cooldown = max(0.0, self._bar_open_until - now)
+            cooldown = self._bar_open_until - now
             self._bar_openings += 1
             cause = _opening_cause(rate_limited, self._bar_run_timeouts_only,
                                    self._bar_failures)
