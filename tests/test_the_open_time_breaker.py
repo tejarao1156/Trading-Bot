@@ -30,7 +30,10 @@ one ladder per endpoint) the measured figures are in
 ``test_the_open_time_breaker_darkness.py``: at most 4 in any 60 s.
 
 Round 2 (``test_the_open_time_breaker_darkness.py``) adds the cut-off: a run of
-timeouts never keeps the breaker shut past its first opening + 900 s.
+timeouts never keeps the breaker shut past its first opening + 900 s. Round 3
+(``test_the_open_time_breaker_old_rule.py``) makes that cut-off the OLD rule's own
+deadline and proves it against an embedded model of the old rule for any shape of
+event, not only for a continuous outage.
 
 No network, no sleeping: every client is a fake and the clock is a fake.
 """

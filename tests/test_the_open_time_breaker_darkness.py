@@ -7,8 +7,10 @@ begins the chain stayed dark up to five minutes LONGER than under the old rule,
 and the bars up to four: the ladder 30+60+120+240+480 sums to 930 s, not 900, and
 every endpoint restarts its own climb at 30 s when it becomes the probe.
 
-THE SEMANTICS NOW PINNED (per breaker: the shared quotes breaker, and the bars
-breaker separately):
+THE SEMANTICS PINNED IN ROUND 2 (per breaker: the shared quotes breaker, and the
+bars breaker separately). Round 3 replaced the second and third bullets with the old
+rule's own deadline (``test_the_open_time_breaker_old_rule.py``); the continuous
+outage sweep below still holds and still runs:
 
 * for a run made only of timeouts a breaker NEVER stays shut past that run's
   first opening + 900 s, which is the instant the old rule would have let its

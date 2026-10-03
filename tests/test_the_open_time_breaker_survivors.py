@@ -4,8 +4,30 @@ Round 1 was refused three times by reviewers who each found one more decorative
 test. This round the AUTHOR mutated every comparison, boolean, arithmetic
 operator and numeric constant in the new code of ``webull_quotes.py`` (107
 mutants) and ran the O-B tests plus the quotes and bar-reader contract tests
-against each. Twenty-five survived; each is either killed by a test below or
-named, with its reason, in the commit message as equivalent or inert.
+against each. Twenty-five survived; the tests below were written to kill them.
+The round-2 file claimed each was "named, with its reason, in the commit message":
+none was (second review of 9600089, concern C-survivors), so the claim is gone and
+the record is the round-3 survey that follows, which re-ran every mutant.
+
+Round 3 ran the survey again over the code the cut-off rewrite added or changed
+(80 mutants: every comparison operator, boolean operator and constant, arithmetic
+operator, numeric constant and min/max in the lines changed against base_tsla; run
+against the O-B tests plus the quotes and bar-reader contract tests; the module is
+unparsed and re-run unmodified first, as the identity mutant, and passes). 76 were
+killed. 4 survived; two of those are killed since by the last test in this file, and
+the other two cannot change what the reader does:
+
+* ``STRADDLE_HOLD_S = 15.0`` -> ``16.0``: any hold between the chain stage's
+  longest remainder (``BUDGET_S`` 9 + ``READ_TIMEOUT_S`` 3 = 12 s) and half a cycle
+  behaves identically; ``test_the_straddle_hold_covers_the_chain_budget_and_ends_
+  inside_the_cycle`` pins the bounds, not the constant.
+* ``2.0 ** min(max(openings, 0), 16)`` -> ``17``: 30 * 2**16 and 30 * 2**17 are both
+  far above the 900 s ceiling, so the ``min`` returns 900 either way. The clamp only
+  keeps the power from overflowing after a thousand openings.
+* (killed since) the symbol count ``1`` -> ``2`` in the ``list_contracts`` and
+  ``stock_snapshot`` failure calls: it only fills the "failed for N symbol(s)" log
+  line, which ``test_a_failed_listing_and_a_failed_stock_print_logged_one_symbol``
+  now pins.
 
 Pure: fake clients, a fake clock, no network, no sleeping.
 """
@@ -251,3 +273,17 @@ def test_the_opening_cause_named_what_actually_opened_it(caplog, kind):
     assert f"bars 3 consecutive {kind}" in caplog.text
     assert q.bar_breaker_reason() is not None
     assert f"3 consecutive {kind}" in q.bar_breaker_reason()
+
+
+def test_a_failed_listing_and_a_failed_stock_print_logged_one_symbol(caplog):
+    """The symbol count of a failed single-symbol read is 1: the listing and the
+    stock print are one request each (round 3 survey, survivors 73 and 74)."""
+    caplog.set_level(logging.WARNING, logger="tbot.data.webull_quotes")
+    clock = _Clock()
+    venue = _TwoEndpoints(clock, option=lambda n: None, option_cost_s=0.0)
+    q = _two_endpoint_reader(venue, clock)
+    venue.stock = lambda n: _timeout()
+    venue.listing = lambda n: _timeout()
+    q.stock_snapshot("TSLA")
+    q.list_contracts("TSLA")
+    assert caplog.text.count("snapshot failed for 1 symbol(s)") == 2, caplog.text

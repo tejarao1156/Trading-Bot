@@ -748,3 +748,29 @@ def test_a_stream_with_no_timeouts_in_it_behaved_differently_from_the_old_rule()
             clock_old.t += jump
             steps += 1
     assert steps > 5000
+
+
+def test_a_restart_inherited_a_shut_breaker_or_a_cutoff_from_the_previous_process():
+    """Across a restart: the breaker state, the escalation and the cut-off live in
+    memory only. The process that is replaced (launchd restarts the bot at 07:00 ET)
+    leaves nothing behind: a fresh reader has both breakers closed, the first
+    failure after boot is the first of three, and the three-failure opening that
+    follows starts a fresh run with its own cut-off."""
+    clock = _Clock()
+    old = _reader(_Venue(clock, [(1e9, "timeout")], "host", 3.0), clock)
+    for t in (0.0, 3.0, 6.0):
+        clock.t = t
+        old.snapshot(_symbols(1))
+    assert old.breaker_reason() is not None
+
+    clock2 = _Clock(10.0)
+    venue = _Venue(clock2, [(1e9, "timeout")], "host", 3.0)
+    fresh = _reader(venue, clock2)
+    assert fresh.breaker_reason() is None
+    assert fresh.bar_breaker_reason() is None
+    fresh.snapshot(_symbols(1))
+    assert fresh.breaker_reason() is None, "one failure after boot opened the breaker"
+    fresh.snapshot(_symbols(1))
+    fresh.snapshot(_symbols(1))
+    assert fresh.breaker_reason() is not None
+    assert len(venue.sent) == 3
