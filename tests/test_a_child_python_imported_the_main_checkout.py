@@ -90,10 +90,17 @@ def test_the_shim_directory_path_has_no_colon():
 
 
 def test_a_shim_parent_holding_a_colon_is_refused(tmp_path):
+    """The only guard is the per-candidate check in the loop.
+
+    With it removed ``mkdtemp`` succeeds inside the colon parent and a shim whose
+    path ``PYTHONPATH`` would split is returned. So the refusal must raise AND
+    leave nothing behind in the colon parent.
+    """
     parent = tmp_path / "https:"
     parent.mkdir()
     with pytest.raises(ValueError, match="colon"):
         _child_python.build_shim(THIS_CHECKOUT / "src" / "tbot", parent=parent)
+    assert list(parent.iterdir()) == []
 
 
 LEAK_PROBE = r"""

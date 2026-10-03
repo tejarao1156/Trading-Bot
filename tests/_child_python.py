@@ -34,13 +34,12 @@ _previous = _UNSET
 
 def build_shim(src_tbot: Path, parent: Path | None = None) -> Path:
     """Make a fresh colon-free directory holding ``tbot`` -> ``src_tbot``."""
-    if parent is not None and ":" in str(parent):
-        raise ValueError(f"shim parent {parent} holds a colon; PYTHONPATH would split it")
     for base in ([parent] if parent is not None else [tempfile.gettempdir(), "/tmp"]):
-        if ":" in str(base):
-            continue
         shim = Path(tempfile.mkdtemp(prefix="tbot-child-shim-", dir=str(base))).resolve()
-        if ":" in str(shim):  # a resolved symlink can still introduce one
+        # The one check that matters is on the RESOLVED path, because that is the
+        # string PYTHONPATH carries (a colon-free symlink can resolve to a path
+        # holding one).
+        if ":" in str(shim):
             shim.rmdir()
             continue
         (shim / "tbot").symlink_to(Path(src_tbot).resolve(), target_is_directory=True)
