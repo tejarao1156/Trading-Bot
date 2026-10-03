@@ -107,18 +107,84 @@ def test_an_outbound_request_carried_the_operators_email(wire):
         assert request.headers["User-Agent"] == BOT_USER_AGENT, label
 
 
+def _poll(fetcher, spec):
+    """The call path the bot takes: ``fetch_news`` submits ``_poll_one``."""
+    import datetime as dt
+
+    from tbot.data.sources import _poll_one
+
+    now = dt.datetime(2026, 10, 5, 14, 0, tzinfo=dt.UTC)
+    # The fake body is not a feed; what is asserted is the request.
+    with contextlib.suppress(Exception):
+        _poll_one(fetcher, spec, now)
+
+
 def test_the_news_fetcher_sends_no_identity_to_any_source(wire):
     f = Fetcher(registry=SourceRegistry())
     try:
         for spec in NEWS_SOURCES:
             wire.clear()
-            f.get(spec.url, source=spec.name, headers=spec.headers)
+            _poll(f, spec)
             assert wire, f"{spec.name}: nothing reached the transport"
             _assert_anonymous(spec.name, wire[-1].headers)
+            # Anonymity alone is also true of a fetcher that ignores the
+            # spec's headers, so the agent actually sent is pinned too.
+            expected = (BROWSER_COMPATIBLE_USER_AGENT if spec.name == "bing_news"
+                        else BOT_USER_AGENT)
+            assert wire[-1].headers["User-Agent"] == expected, spec.name
     finally:
         f.close()
     assert SEC_USER_AGENT == BOT_USER_AGENT
     assert IR_TESLA_USER_AGENT == BOT_USER_AGENT
+
+
+def test_the_news_fetcher_puts_each_sources_own_agent_on_the_wire(wire):
+    """What reaches the transport, not what the spec says.
+
+    Every agent but one is the same string, so a fetcher that dropped the
+    per-request headers would still send an anonymous, correct-looking agent to
+    fifteen sources. The one source that differs, bing_news, is the witness:
+    it answers the project-name agent with an HTML page, so it must be sent the
+    browser-compatible one. A fetcher that ignores ``spec.headers``, or a spec
+    that loses its exception, sends bing the default and this fails.
+    """
+    f = Fetcher(registry=SourceRegistry())
+    on_the_wire = {}
+    try:
+        for spec in NEWS_SOURCES:
+            wire.clear()
+            _poll(f, spec)
+            assert wire, f"{spec.name}: nothing reached the transport"
+            on_the_wire[spec.name] = wire[-1].headers["User-Agent"]
+    finally:
+        f.close()
+    assert on_the_wire["bing_news"] == BROWSER_COMPATIBLE_USER_AGENT
+    others = {n: a for n, a in on_the_wire.items() if n != "bing_news"}
+    assert set(others.values()) == {BOT_USER_AGENT}, others
+
+
+def test_a_per_request_agent_overrides_the_clients_default_on_the_wire(wire):
+    """Every source's header path, with an agent no default can equal.
+
+    The shipped specs cannot tell "headers were sent" from "the default was
+    sent", because the two are the same string for all but one of them. Give
+    each spec a sentinel and the difference is visible: whatever the spec
+    carries must be what the transport sees, for sec_edgar and ir_tesla (which
+    state their agent explicitly) as for the rest.
+    """
+    import dataclasses
+
+    f = Fetcher(registry=SourceRegistry())
+    try:
+        for spec in NEWS_SOURCES:
+            wire.clear()
+            probe = dataclasses.replace(
+                spec, headers={**spec.headers, "User-Agent": f"sentinel/{spec.name}"})
+            _poll(f, probe)
+            assert wire, f"{spec.name}: nothing reached the transport"
+            assert wire[-1].headers["User-Agent"] == f"sentinel/{spec.name}", spec.name
+    finally:
+        f.close()
 
 
 def test_the_llm_client_sends_no_personal_referer_and_a_project_name_title(wire):

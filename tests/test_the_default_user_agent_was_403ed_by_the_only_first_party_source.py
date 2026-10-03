@@ -32,24 +32,74 @@ and deliveries release.
 
 Run the code against live data before believing it works.
 """
+import contextlib
+import dataclasses
+import datetime as dt
+
+import httpx
 import pytest
 
-from tbot.data.fetch import BOT_USER_AGENT, DEFAULT_USER_AGENT
-from tbot.data.sources import IR_TESLA_USER_AGENT, NEWS_SOURCES, parse_ir_tesla
+from tbot.data.fetch import (
+    BOT_USER_AGENT,
+    BROWSER_COMPATIBLE_USER_AGENT,
+    DEFAULT_USER_AGENT,
+    Fetcher,
+)
+from tbot.data.sources import (
+    IR_TESLA_USER_AGENT,
+    NEWS_SOURCES,
+    _poll_one,
+    parse_ir_tesla,
+)
+from tbot.ops.health import SourceRegistry
 
 SPEC = next(s for s in NEWS_SOURCES if s.name == "ir_tesla")
 
 # Every domain measured to trigger the block.
 BLOCKED_SUBSTRINGS = ("github.com", "gitlab.com")
 
+NOW = dt.datetime(2026, 10, 5, 14, 0, tzinfo=dt.UTC)
 
-def test_the_default_user_agent_was_403ed_by_the_only_first_party_source():
-    """The spec states its agent itself and does not lean on the default.
+
+@pytest.fixture()
+def wire(monkeypatch):
+    """Record every request a real ``httpx.Client`` would have put on the wire."""
+    sent: list[httpx.Request] = []
+
+    def handle(self, request):
+        sent.append(request)
+        return httpx.Response(200, content=b"<rss/>", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    return sent
+
+
+def _on_the_wire(wire, spec) -> httpx.Request:
+    """Poll one spec through the call path the bot uses and return the request."""
+    wire.clear()
+    f = Fetcher(registry=SourceRegistry())
+    try:
+        with contextlib.suppress(Exception):  # the body is not a feed
+            _poll_one(f, spec, NOW)
+    finally:
+        f.close()
+    assert wire, f"{spec.name}: nothing reached the transport"
+    return wire[-1]
+
+
+def test_the_default_user_agent_was_403ed_by_the_only_first_party_source(wire):
+    """The spec states its agent itself, and that agent is what is sent.
 
     The default was once the string ir.tesla.com answered with HTTP 403, and the
     only first-party tier-one source went quiet. Today the default is safe, and
     the spec still carries its own so a future edit to the default cannot
-    silence this source again without this test failing.
+    silence this source again.
+
+    Read off the wire, in two parts, because the spec and the default are the
+    same string today and a spec-only assertion cannot tell the difference. (1)
+    The request the bot makes for ir_tesla carries the spec's agent. (2) With a
+    spec agent no default can equal, that agent, and not the client's default,
+    is what arrives: a fetcher that dropped the spec's headers fails here.
     """
     sent = SPEC.headers.get("User-Agent")
     assert sent, (
@@ -57,6 +107,10 @@ def test_the_default_user_agent_was_403ed_by_the_only_first_party_source():
         "whatever DEFAULT_USER_AGENT is -- which once was a 403 here")
     assert sent == IR_TESLA_USER_AGENT
     assert sent == BOT_USER_AGENT
+    assert _on_the_wire(wire, SPEC).headers["User-Agent"] == IR_TESLA_USER_AGENT
+
+    sentinel = dataclasses.replace(SPEC, headers={"User-Agent": "sentinel/ir_tesla"})
+    assert _on_the_wire(wire, sentinel).headers["User-Agent"] == "sentinel/ir_tesla"
 
 
 def test_the_user_agent_names_no_code_host():
@@ -84,20 +138,26 @@ def test_the_user_agent_still_declares_what_this_is_and_no_one_else():
         "workaround")
 
 
-def test_the_override_is_this_spec_only():
+def test_the_override_is_this_spec_only(wire):
     """One host's edge rule must not change what sixteen publishers are told.
 
     The default is the identity-free project-name agent. A host that needs
     something else gets it on its own spec: the only agent that differs from
     the default is bing_news's browser-compatible one (it answers the default
     with an HTML page). ir_tesla and sec_edgar state the default explicitly.
+
+    Asserted on what is sent, for every source, not on what the specs declare:
+    a spec whose exception does not reach the transport is no exception, and a
+    default that leaked into the specs' neighbours would show here.
     """
     assert DEFAULT_USER_AGENT == BOT_USER_AGENT
     overriding = [s.name for s in NEWS_SOURCES if s.headers.get("User-Agent")]
     assert sorted(overriding) == ["bing_news", "ir_tesla", "sec_edgar"]
-    differing = [s.name for s in NEWS_SOURCES
-                 if s.headers.get("User-Agent") not in (None, DEFAULT_USER_AGENT)]
-    assert differing == ["bing_news"]
+
+    sent = {s.name: _on_the_wire(wire, s).headers["User-Agent"] for s in NEWS_SOURCES}
+    assert sent["bing_news"] == BROWSER_COMPATIBLE_USER_AGENT
+    differing = sorted(n for n, agent in sent.items() if agent != DEFAULT_USER_AGENT)
+    assert differing == ["bing_news"], differing
 
 
 @pytest.mark.network
