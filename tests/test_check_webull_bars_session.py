@@ -459,14 +459,48 @@ def _serve_row(at: dt.datetime, *, answered: bool = True, withheld: int = 1) -> 
 
 
 def test_a_withheld_bucket_before_the_drive_window_or_at_the_close_was_counted(gate):
-    """The drive window is [09:46:00, 16:00:00): its first second in, the closing bell out."""
+    """The drive window is [09:31:00, 16:00:00): its first second in, the closing bell out.
+
+    09:31 is the drive's configured start (``opening_drive_first_entry_min``, 1.0
+    from 3 Oct 2026); this used to read 09:46 and the test was rewritten with the
+    script, not loosened.
+    """
     session = gate.session_for(DAY)
-    start = OPEN + dt.timedelta(minutes=16)
+    start = OPEN + dt.timedelta(minutes=1)
     rows = [_serve_row(start - dt.timedelta(seconds=1)), _serve_row(start),
             _serve_row(CLOSE - dt.timedelta(seconds=1)), _serve_row(CLOSE)]
     unexcused, excused = gate.withheld_in_window(rows, session)
-    assert unexcused == ["09:46:00", "15:59:59"] and excused == []
+    assert unexcused == ["09:31:00", "15:59:59"] and excused == []
     assert gate.drive_start(session) == start
+
+
+def test_a_bucket_withheld_between_nine_thirty_one_and_nine_forty_five_went_unseen(gate):
+    """The gate hard-coded ``DRIVE_START_MIN = 16`` (09:46) while the drive began at
+    09:31, so a 5-minute bucket the book withheld while the feed answered, in the
+    drive's first fifteen minutes, was in nobody's count: the gate could PASS a
+    session whose first entries rode on a hole (Opus review of DRIVE-EARLY, C4)."""
+    session = gate.session_for(DAY)
+    rows = [_serve_row(OPEN + dt.timedelta(minutes=m)) for m in (0, 1, 15, 16)]
+    unexcused, excused = gate.withheld_in_window(rows, session)
+    assert unexcused == ["09:31:00", "09:45:00", "09:46:00"], unexcused
+    assert excused == []
+
+
+def test_the_gate_retyped_the_drive_start_instead_of_reading_the_config(gate, monkeypatch):
+    """The start is ``opening_drive_first_entry_min``, imported. Change the key and
+    the gate follows it, in both directions, so it cannot drift from the drive a
+    second time: 16.0 is the rollback and gives 09:46 again, 5.0 gives 09:35."""
+    from tbot.config import DEFAULTS
+    key = "opening_drive_first_entry_min"
+    session = gate.session_for(DAY)
+    assert gate.drive_start(session) == OPEN + dt.timedelta(minutes=DEFAULTS[key])
+    for minutes in (16.0, 5.0, 1.0):
+        monkeypatch.setitem(DEFAULTS, key, minutes)
+        assert gate.drive_start(session) == OPEN + dt.timedelta(minutes=minutes), minutes
+    monkeypatch.setitem(DEFAULTS, key, 16.0)
+    rows = [_serve_row(OPEN + dt.timedelta(minutes=m)) for m in (1, 15, 16)]
+    unexcused, _ = gate.withheld_in_window(rows, session)
+    assert unexcused == ["09:46:00"], unexcused
 
 
 def test_an_outage_excused_a_bucket_before_it_or_beyond_one_bucket_length(gate):
