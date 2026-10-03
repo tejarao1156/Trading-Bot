@@ -198,8 +198,12 @@ def test_the_env_line_for_a_switch_changed_the_wrong_way(tmp_path, monkeypatch):
     the environment-only ones, which carry their own pair of lines."""
     body = served(tmp_path)
     assert row(body, "dry_run")["change_line"] == "TBOT_DRY_RUN=false"
-    assert row(body, "exit_arms_enabled")["state"] == "OFF"
-    assert row(body, "exit_arms_enabled")["change_line"] == "TBOT_EXIT_ARMS_ENABLED=true"
+    # The audited key is a MIRROR of the shipped switch (EA-2-FOLLOW-1): its row follows the
+    # real key and offers the real key's line, because a line for the mirror does nothing.
+    assert row(body, "exit_arms_shadow_enabled")["state"] == "ON"
+    assert row(body, "exit_arms_shadow_enabled")["change_line"] == "TBOT_EXIT_ARMS_SHADOW_ENABLED=false"
+    assert row(body, "exit_arms_enabled")["mirror_of"] == "exit_arms_shadow_enabled"
+    assert row(body, "exit_arms_enabled")["change_line"] == "TBOT_EXIT_ARMS_SHADOW_ENABLED=false"
     assert row(body, "exit_arms_enabled")["default"] == "OFF"
     unknown = api_mod._switches_payload(DashboardState(config={}), NOW)
     line = row(unknown, "dry_run")["change_line"]

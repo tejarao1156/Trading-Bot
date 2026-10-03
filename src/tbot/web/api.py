@@ -311,9 +311,13 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
     # supported configurations. A hand-written "LIVE" here would be the same
     # claim that reported the strategy lab as PLANNED while it served books.
     ("venue halt", DERIVED, None, "read from the running process"),
+    # The window, the threshold and the budget share are READ from the configuration
+    # when the registry is served (``_fill_feature_text``), not typed: the text said
+    # 09:46-09:58 for two weeks after the window ran to 15:30, and again after the
+    # drive began at 09:31 (DRIVE-EARLY review, C3).
     ("opening drive", "LIVE", "2026-09-08",
-     "fires 09:46-09:58 ET on a +/-0.30% move from the official open, capped at "
-     "half the per-contract budget, graded on its own; measured evidence is "
+     "fires {drive_window} on a {drive_move} move from the official open, capped at "
+     "{drive_budget} of the desk's per-contract cap, graded on its own; measured evidence is "
      "n=57, 56.1%, t=1.58 -- not significant"),
     ("readiness gate", "LIVE", "2026-09-08",
      "seven conditions, Wilson bound widened for every configuration tried, "
@@ -330,10 +334,80 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
     # registry cited as the source of its unbuilt rows while listing none of
     # them. A roadmap that only lists what works leaves the operator inferring
     # the gap from silence, which is the failure this panel exists to prevent.
-    ("historical event study", "PLANNED", None,
-     "blocked on five years of 5-minute bars: Yahoo caps 5-minute history at "
-     "~85 days, so the sample the study needs is not obtainable free"),
+    # BUILDING, not PLANNED, and still typed: the old blocker (Yahoo's 85-day cap on
+    # 5-minute history) no longer applies because eight years of one-minute TSLA bars
+    # are cached (``tbot.research.opra_cache``), and the dated calendar and the study
+    # are being built (groups EV-1 and EV-2). It stays a typed row until the study's
+    # result has a reader: a derived LIVE for something no page reads would be the
+    # claim this registry exists to stop.
+    ("historical event study", "BUILDING", None,
+     "being built (EV-1 the dated event calendar, EV-2 the study): eight years of "
+     "one-minute TSLA bars are cached (tbot.research.opra_cache), so the old blocker, "
+     "Yahoo's cap on 5-minute history, no longer applies; nothing in the app calls the "
+     "study yet and no page reads its result"),
 ]
+
+
+def _drive_window(config: Mapping[str, Any] | None,
+                  now: dt.datetime | None = None) -> dict[str, str] | None:
+    """The opening drive's entry window, from the configuration the process runs with.
+
+    The start is ``opening_drive_first_entry_min`` minutes after the OFFICIAL open and
+    the end ``opening_drive_end_min`` after it (``compute.opening_drive``'s own
+    arithmetic), so a 13:00 half day and a changed key are both right. ``None`` when
+    either value is not a real number or no session is found: an unreadable window is
+    said to be unreadable, never replaced by a typed time.
+    """
+    cfg = config or {}
+    try:
+        first, end = cfg.get("opening_drive_first_entry_min"), cfg.get("opening_drive_end_min")
+    except AttributeError:
+        return None
+    for value in (first, end):
+        if isinstance(value, bool) or not isinstance(value, int | float) \
+                or not math.isfinite(value):
+            return None
+    if not 0 <= first < end:
+        return None
+    day = market_date(now or dt.datetime.now(dt.UTC))
+    session = None
+    for _ in range(10):
+        session = session_for(day)
+        if session is not None:
+            break
+        day -= dt.timedelta(days=1)
+    if session is None:
+        return None
+    start = (session.open + dt.timedelta(minutes=first)).astimezone(ET)
+    stop = (session.open + dt.timedelta(minutes=end)).astimezone(ET)
+    return {"start": f"{start:%H:%M}", "end": f"{stop:%H:%M}",
+            "label": f"{start:%H:%M}-{stop:%H:%M} ET"}
+
+
+def _fill_feature_text(why: str, config: Mapping[str, Any] | None) -> str:
+    """Put the configuration's own drive numbers into a registry sentence.
+
+    Each ``{drive_*}`` token becomes the value the process runs with, or a plain statement
+    that it could not be read -- never a typed number.
+    """
+    if "{drive_" not in why:
+        return why
+    cfg = config or {}
+
+    def number(key: str) -> float | None:
+        value = cfg.get(key)
+        return (float(value) if isinstance(value, int | float) and not isinstance(value, bool)
+                and math.isfinite(value) else None)
+
+    window = _drive_window(cfg)
+    move, share = number("opening_drive_move_threshold"), number("opening_drive_budget_share")
+    return (why
+            .replace("{drive_window}", window["label"] if window
+                     else "in a window this page could not read")
+            .replace("{drive_move}", f"+/-{move * 100:.2f}%" if move is not None
+                     else "threshold-sized (the threshold could not be read)")
+            .replace("{drive_budget}", f"{share * 100:.0f}%" if share is not None
+                     else "a share (not readable here)"))
 
 
 _EMPTY: Mapping[str, Any] = MappingProxyType({})
@@ -4969,8 +5043,8 @@ def _shadow_payload(state: DashboardState, view: CycleView,
 # ---- exit arms: the shadow rows, read back and paired with the real exits ----
 #
 # UI-2b (EA-4 in docs/audit/research/exits-replay.md section 5). The writer is
-# ``Engine._exit_arms_step`` on the 60-second cycle, behind ``exit_arms_enabled``
-# (OFF by default); this is the reader. It only reads: the ``exit_shadow`` rows,
+# ``Engine._exit_arms_step`` on the 60-second cycle, behind
+# ``exit_arms_shadow_enabled`` (ON by default); this is the reader. It only reads: the ``exit_shadow`` rows,
 # the ledger's round trips and the degraded windows, on the private read-only
 # connection, once per published view. Every number is computed by
 # ``tbot.risk.exit_arms`` (``arm_report``, ``price_verdict``) -- the page and this
@@ -5183,7 +5257,11 @@ def _exit_arms_payload(state: DashboardState, view: CycleView,
     from tbot.research.readiness import MIN_TRADING_DAYS as MIN_DAYS
 
     cfg = state.config or {}
-    raw = cfg.get("exit_arms_enabled")
+    # The switch the engine reads, then the application's copy of it (older
+    # configurations carry only that); neither readable is unknown, never off.
+    raw = cfg.get("exit_arms_shadow_enabled")
+    if not isinstance(raw, bool):
+        raw = cfg.get("exit_arms_enabled")
     enabled = raw if isinstance(raw, bool) else None
     cycle_s = _cycle_seconds(cfg)
     base: dict[str, Any] = {
@@ -5372,8 +5450,11 @@ _SWITCH_WHAT: dict[str, str] = {
         "Live trailing stop: lets a winner run past the fixed target and sells it "
         "when the price turns down."),
     "exit_arms_enabled": (
+        "Mirror of exit_arms_shadow_enabled, copied at start so older readers say what "
+        "is running. Changing this key does nothing: use TBOT_EXIT_ARMS_SHADOW_ENABLED."),
+    "exit_arms_shadow_enabled": (
         "Exit arms (shadow): grades four pre-set exit rules against every real lot. "
-        "It sends no order and changes no exit."),
+        "It sends no order and changes no exit. On unless this is switched off."),
     "learning_mode": (
         "Learning mode: lifts the cap on the chart path so it can collect graded "
         "outcomes; risks no extra money."),
@@ -5409,6 +5490,12 @@ _SWITCH_WHAT: dict[str, str] = {
         "Model layer: lets a language model classify news. It never prices, sizes "
         "or decides."),
 }
+
+# Keys that are COPIES of another key, written by the application at start so older readers
+# say what is running: {mirror: the key that really decides}. A TBOT_ line for the mirror
+# does nothing (the copy is overwritten), so its row follows the real key and offers the
+# real key's line (EA-2-FOLLOW-1 review, concern 2).
+_MIRRORED_SWITCHES: dict[str, str] = {"exit_arms_enabled": "exit_arms_shadow_enabled"}
 
 # (environment name, what it does, the line that turns it on, the line that turns
 # it off). These are read by the code that consumes them from the process
@@ -5563,9 +5650,18 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
         if not isinstance(default, bool):
             continue
         env_name = f"TBOT_{key.upper()}"
-        value = cfg.get(key) if key in cfg else None
+        # A mirrored key says what the REAL key says, and offers the real key's line.
+        real = _MIRRORED_SWITCHES.get(key)
+        if real is not None and isinstance(cfg.get(real), bool):
+            value = cfg[real]
+        else:
+            value = cfg.get(key) if key in cfg else None
         known = isinstance(value, bool)
-        if key in pinned:
+        # The line to put in .env names the REAL key; the row keeps its own name.
+        line_name = f"TBOT_{real.upper()}" if real is not None else env_name
+        if real is not None:
+            source = f"mirrored from {real}"
+        elif key in pinned:
             source = "environment"
         elif known and rows_table is not None and key in rows_table \
                 and rows_table[key] == value:
@@ -5577,7 +5673,7 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
         else:
             source = "unknown"
         label = _switch_label(value if known else None)
-        on_line, off_line = f"{env_name}=true", f"{env_name}=false"
+        on_line, off_line = f"{line_name}=true", f"{line_name}=false"
         rows.append({
             "name": key, "env": env_name, "kind": "config", "state": label,
             "source": source, "default": _switch_label(default),
@@ -5588,18 +5684,24 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
                      _SWITCH_WHAT.get(key, "no description has been written for this switch yet")),
             "change_line": (off_line if label == "ON" else on_line if label == "OFF"
                             else f"{on_line} or {off_line}"),
+            "mirror_of": real,
             "detail": None})
+    env_rows: list[dict[str, Any]] = []
     for env_name, what, on_line, off_line in _ENV_SWITCHES:
         value, detail = _env_switch_value(env_name, env)
         label = _switch_label(value)
-        rows.append({
+        env_rows.append({
             "name": env_name.removeprefix("TBOT_").lower(), "env": env_name,
             "kind": "environment", "state": label,
             "source": "environment" if str(env.get(env_name, "")).strip() else "default",
             "default": None, "what": what,
             "change_line": (off_line if label == "ON" else on_line if label == "OFF"
                             else f"{on_line} or {off_line}"),
+            "mirror_of": None,
             "detail": detail})
+    # The environment-only switches lead: they arm the venue and the data sources, and
+    # last in a 24-row table they sat below the fold of a scroll box (UI-2b follow-up).
+    rows = env_rows + rows
     counts = {s: sum(1 for r in rows if r["state"] == s) for s in ("ON", "OFF", "UNKNOWN")}
     return {
         "available": True, "rows": rows, "counts": counts,
@@ -6481,8 +6583,12 @@ def create_app(state: DashboardState) -> FastAPI:
         out_rows = []
         stage = (_postmortem_stage(trips, list(keys.values()), stored, now)
                  if pm_ok else None)
+        # LOT-CLOCK plan A4: the TIME limit is the one the engine runs (its published
+        # rules, `ExitRules()` only when none is published, as `/api/positions` does),
+        # so `clock_note` names the clock that really sold the lot.
+        hold_limit = (getattr(state, "exit_rules", None) or ExitRules()).max_hold_hours
         for t in ordered[:limit]:
-            row = t.as_row()
+            row = t.as_row(max_hold_hours=hold_limit)
             row["postmortem"] = (_served_postmortem(t, stored.get(keys[id(t)]), now, stage)
                                  if pm_ok else None)
             out_rows.append(row)
@@ -7939,17 +8045,21 @@ def create_app(state: DashboardState) -> FastAPI:
     def opening_drive() -> dict[str, Any]:
         """What the clock and the tape said about the drive this cycle.
 
-        Read-only, like every route here. The drive fires between 09:46 and
-        09:58 Eastern on a move from the official open, so for most of the
+        Read-only, like every route here. The drive fires inside the entry
+        window the configuration defines (``window``, read from
+        ``opening_drive_first_entry_min`` and ``opening_drive_end_min``, never a
+        typed time) on a move from the official open, so for most of the
         session the useful answer is *why it did not* -- which was computed
         every cycle and shown nowhere.
         """
         r = getattr(state, "opening_drive", None)
+        window = _drive_window(state.config)
         if r is None:
-            return {"available": False,
+            return {"available": False, "window": window,
                     "why": "no reading yet this session"}
         return {
             "available": True,
+            "window": window,
             "at": getattr(r, "at", None).isoformat() if getattr(r, "at", None) else None,
             "fires": getattr(r, "fires", None),
             "in_window": getattr(r, "in_window", None),
@@ -8125,7 +8235,7 @@ def create_app(state: DashboardState) -> FastAPI:
         """The four exit arms graded against the real exits, per arm.
 
         EA-4. The writer is ``Engine._exit_arms_step`` (behind
-        ``exit_arms_enabled``, OFF by default); this reads the ``exit_shadow`` rows
+        ``exit_arms_shadow_enabled``, ON by default); this reads the ``exit_shadow`` rows
         and the ledger's round trips on the private read-only connection, once per
         published view, and pairs each lot with its real exit through
         ``tbot.risk.exit_arms``. A failed read is ``available: false`` with a note,
@@ -8154,7 +8264,8 @@ def create_app(state: DashboardState) -> FastAPI:
         except Exception as exc:                    # a panel never raises
             log.exception("cost alternatives not readable")
             return {"available": False, "status": "unreadable", "structures": None,
-                    "note": f"reading the report raised {type(exc).__name__}"}
+                    "note": "the cost-alternatives report could not be read: "
+                            f"{type(exc).__name__}"}
 
     @app.get("/api/switches")
     def switches() -> dict[str, Any]:
@@ -8330,7 +8441,7 @@ def create_app(state: DashboardState) -> FastAPI:
             if status == DERIVED or name in derived:
                 status, since, why = derived[name]
             rows.append({"name": name, "state": status, "since": since,
-                         "evidence": why})
+                         "evidence": _fill_feature_text(why, state.config)})
         return {
             "features": rows,
             "states": ["LIVE", DOWN, "OFF", "BUILDING", "PLANNED"],

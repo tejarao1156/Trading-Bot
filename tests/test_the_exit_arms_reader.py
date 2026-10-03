@@ -283,7 +283,7 @@ def test_the_exit_arms_switched_off_showed_an_empty_table(tmp_path):
     """, tmp_path=tmp_path)
     assert "switched off" in out["rows"]
     assert "switched off" in out["tag"]
-    assert "off by default" in out["state"] and "exit_arms_enabled" in out["state"]
+    assert "switched off" in out["state"] and "exit_arms_shadow_enabled" in out["state"]
     for name in ARMS:
         assert name not in out["rows"], f"{name} row drawn while the arms are switched off"
     assert "<td>0</td>" not in out["rows"]

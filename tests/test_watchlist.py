@@ -476,7 +476,10 @@ def test_the_feature_registry_states_what_is_running(snapshot):
                         for r in rows)
     assert all(r["name"] and "since" in r for r in rows)
     assert {"watchlist", "exits", "news ingestion"} <= {r["name"] for r in rows}
-    assert any(r["state"] == "PLANNED" for r in rows)
+    # The roadmap still names what is not live. The one PLANNED row (the historical event
+    # study) is BUILDING now that the study is being built (UI-4), so "not live yet" is
+    # either state; a registry listing only what works would leave the gap to silence.
+    assert any(r["state"] in {"PLANNED", "BUILDING"} for r in rows)
 
 
 def test_a_feature_with_no_call_site_is_not_reported_live(snapshot):
