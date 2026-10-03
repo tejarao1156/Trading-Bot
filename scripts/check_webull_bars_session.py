@@ -27,6 +27,12 @@ named by an explicit ``--out``.
                   is not zero: no log is not "zero requests to the old source".
 ``INSUFFICIENT``  fewer than ``SAMPLE_FLOOR`` observations (30, imported from the
                   measure script). A clean result below the floor is not a finding.
+                  G4, G5 and G7 also need ``SAMPLE_FLOOR`` serve lines ANSWERED
+                  INSIDE the session: the bar files are final and unrevised for a
+                  session the feed never served live too, once a restart after the
+                  close backfills the whole day in one call (Fri 2 Oct 2026), so
+                  those three print how many live serve lines they read and never
+                  PASS on a backfill alone.
 ``REPORTED``      G8 only. The design sets no pass bar for the agreement with the
                   chain's print until a distribution exists, so it reports one.
 
@@ -136,7 +142,7 @@ DEGRADED_LEVEL_MAX = 3
 out as attributable (the ladder's reason is not logged)."""
 
 _PREFIX = re.compile(r"^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) ET (\w+)\s+(.*)$")
-_SUMMARY = re.compile(r"^\d\d:\d\d:\d\d (L(\d))\S*\s+news \d+/\d+")
+_SUMMARY = re.compile(r"^(\d\d):(\d\d):(\d\d) (L(\d))\S*\s+news \d+/\d+")
 _HTTP = re.compile(r'^HTTP Request: (\w+) (\S+) "HTTP/[\d.]+ (\d{3})')
 _CHAIN = re.compile(r"^webull_chain: hot .*?, (\d+) requests in ")
 _HEALTH = re.compile(r"^source health: webull_bars (.+?) -> (\w+)")
@@ -219,7 +225,7 @@ def _classify(facts: LogFacts, at: dt.datetime, msg: str) -> None:
             delta = None
         facts.agree.append((at, delta))
     elif (s := _SUMMARY.match(msg)) is not None:
-        facts.cycles.append((at, int(s.group(2))))
+        facts.cycles.append((_cycle_start(at, s), int(s.group(5))))
     elif (h := _HTTP.match(msg)) is not None:
         url, status = h.group(2), h.group(3)
         if "stockanalysis.com/api/charts" in url:
@@ -237,6 +243,29 @@ def _classify(facts: LogFacts, at: dt.datetime, msg: str) -> None:
         facts.chain_requests.append((at, int(c.group(1))))
     elif (hl := _HEALTH.match(msg)) is not None:
         facts.health.append((at, hl.group(2)))
+
+
+def _cycle_start(logged: dt.datetime, summary: re.Match[str]) -> dt.datetime:
+    """When the cycle began, from the start time its own summary line prints.
+
+    The line is written when the cycle ENDS: a machine that slept mid-cycle wrote
+    a 15:30:49 cycle at 16:31:10 and the log stamp alone put it outside the
+    session (WB-D-2 verifier, O-2). The summary carries no date, so the date is
+    the log line's, rolled back one day when the printed time is later than the
+    line that reports it by more than half a day (a cycle begun before midnight).
+    A start only slightly later than its own line is a clock disagreement, not
+    a night, and falls back on the logged time: a cycle is never lost for it.
+    """
+    h, m, sec = (int(summary.group(i)) for i in (1, 2, 3))
+    try:
+        start = logged.replace(hour=h, minute=m, second=sec)
+    except ValueError:
+        return logged
+    if start <= logged:
+        return start
+    if start - logged > dt.timedelta(hours=12):
+        return start - dt.timedelta(days=1)
+    return logged
 
 
 # ------------------------------------------------------------------ helpers
@@ -286,6 +315,70 @@ def cycle_coverage(facts: LogFacts, session: Session) -> tuple[int, int, bool]:
 def _short_note(logged: int, expected: int) -> str:
     return (f"the log holds {logged} of the session's {expected} cycles "
             f"(bar {MIN_CYCLE_COVERAGE_PCT}%): the rest of the session is not shown")
+
+
+def live_serve_lines(lines: list[dict[str, Any]], session: Session) -> int:
+    """How many serve lines were ANSWERED inside the session: the live observations.
+
+    A serve line is one cycle's record of what the book held and what was asked.
+    It is a live observation only if the cycle began inside ``[open, close)``, the
+    request was answered, and the answer came before the close. The restart that
+    served the whole day in one call at 23:24 is an answered serve line and is
+    not a live observation: every minute it returns is "final" and "unrevised"
+    because nobody saw it any other way. That backfill is what let G4, G5 and G7
+    pass a session on Fri 2 Oct in which the feed was never exercised live.
+    A line with no zone, no readable time or no request is not counted: unknown
+    is not live.
+    """
+    n = 0
+    for r in lines:
+        req = r.get("request")
+        if not isinstance(req, dict) or req.get("answered") is not True:
+            continue
+        at = _aware_stamp(r.get("cycle_at"))
+        if at is None or not _in_session(session, at):
+            continue
+        if req.get("requested_at") is not None:
+            asked = _aware_stamp(req.get("requested_at"))
+            if asked is None or asked >= session.close:
+                continue
+        n += 1
+    return n
+
+
+def _aware_stamp(raw: Any) -> dt.datetime | None:
+    """An ISO stamp with a zone as Eastern time, or None: a naive one is never guessed."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        stamp = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return stamp.astimezone(ET) if stamp.tzinfo is not None else None
+
+
+def _live_figures(lines: list[dict[str, Any]], session: Session) -> dict[str, int]:
+    return {"serve_lines_read": len(lines),
+            "serve_lines_answered_in_session": live_serve_lines(lines, session)}
+
+
+def _live_note(fig: dict[str, int]) -> str:
+    n, total = fig["serve_lines_answered_in_session"], fig["serve_lines_read"]
+    return f"{n} of {total} serve line{'' if total == 1 else 's'} answered inside the session"
+
+
+def _not_live(ident: str, title: str, fig: dict[str, Any]) -> dict[str, Any] | None:
+    """INSUFFICIENT when too few of the serve lines read were live observations.
+
+    Called only where the item would otherwise PASS, so a failure is never hidden
+    by it: a counter-example is evidence at any n.
+    """
+    if fig["serve_lines_answered_in_session"] >= SAMPLE_FLOOR:
+        return None
+    return _item(ident, title, INSUFFICIENT,
+                 f"only {_live_note(fig)} (floor {SAMPLE_FLOOR}): a backfill served "
+                 f"after the close is not a live observation, so nothing here shows "
+                 f"the feed serving this session live", fig)
 
 
 # -------------------------------------------------------------------- items
@@ -413,7 +506,8 @@ def gate_g4(report: dict[str, Any] | None, why: str,
            "holes_truncated": per.get("holes_truncated", 0),
            "expected_minutes": per.get("expected_minutes"),
            "withheld_5m_cycles_in_drive_window": len(unexcused),
-           "withheld_5m_cycles_excused_by_a_logged_outage": len(excused)}
+           "withheld_5m_cycles_excused_by_a_logged_outage": len(excused),
+           **_live_figures(lines, session)}
     problems = []
     if share * 100 < MIN_SHARE_PCT:
         problems.append(f"{share:.2%} of minutes final (bar {MIN_SHARE_PCT}%); "
@@ -427,15 +521,18 @@ def gate_g4(report: dict[str, Any] | None, why: str,
         return _item("G4", title, INSUFFICIENT,
                      f"{per.get('expected_minutes')} minutes judged (floor "
                      f"{SAMPLE_FLOOR})", fig)
+    if (not_live := _not_live("G4", title, fig)) is not None:
+        return not_live
     holes = fig["holes"]
     listed = f"holes listed: {', '.join(holes)}" if holes else "no hole"
     return _item("G4", title, PASS,
                  f"{share:.2%} of {per.get('expected_minutes')} minutes final "
                  f"(bar {MIN_SHARE_PCT}%), {listed}, no unexcused withheld bucket "
-                 f"({len(excused)} excused)", fig)
+                 f"({len(excused)} excused); {_live_note(fig)}", fig)
 
 
-def gate_g5(report: dict[str, Any] | None, why: str) -> dict[str, Any]:
+def gate_g5(report: dict[str, Any] | None, why: str, lines: list[dict[str, Any]],
+            session: Session) -> dict[str, Any]:
     title = "M-B3 revisions, excluding the closing minute (D7)"
     if report is None:
         return _item("G5", title, NOT_MEASURED, why)
@@ -448,7 +545,8 @@ def gate_g5(report: dict[str, Any] | None, why: str) -> dict[str, Any]:
     fig = {"minutes_served": served, "revised_excluding_closing": revised,
            "closing_minute_revised": closing,
            "held_copies_changed_before_confirmation":
-               b3["held_copies_changed_before_confirmation"]}
+               b3["held_copies_changed_before_confirmation"],
+           **_live_figures(lines, session)}
     note = (f"; the session's last minute was revised ({closing}), reported and "
             f"not excused from the record" if closing else "")
     if revised > 0:
@@ -457,9 +555,11 @@ def gate_g5(report: dict[str, Any] | None, why: str) -> dict[str, Any]:
     if served < SAMPLE_FLOOR:
         return _item("G5", title, INSUFFICIENT,
                      f"{served} served minutes (floor {SAMPLE_FLOOR}){note}", fig)
+    if (not_live := _not_live("G5", title, fig)) is not None:
+        return not_live
     return _item("G5", title, PASS,
-                 f"0 of {served} served minutes revised (last minute excluded){note}",
-                 fig)
+                 f"0 of {served} served minutes revised (last minute excluded); "
+                 f"{_live_note(fig)}{note}", fig)
 
 
 def gate_g6(report: dict[str, Any] | None, why: str, facts: LogFacts,
@@ -522,7 +622,7 @@ def gate_g6(report: dict[str, Any] | None, why: str, facts: LogFacts,
 
 
 def gate_g7(report: dict[str, Any] | None, why: str, session: Session,
-            data_dir: Path) -> dict[str, Any]:
+            data_dir: Path, lines: list[dict[str, Any]]) -> dict[str, Any]:
     title = "Provenance: first bar at the open, 390 minutes, delay 0, host"
     if report is None:
         return _item("G7", title, NOT_MEASURED, why)
@@ -556,15 +656,19 @@ def gate_g7(report: dict[str, Any] | None, why: str, session: Session,
         problems.append("a webull-delayed file exists for the day")
     fig = {"first_bar": per["first_bar"], "first_bar_utc": per["first_bar_utc"],
            "minutes": per["minutes"], "session_minutes": per["session_minutes"],
-           "rows": n_rows, "row_groups": rows, "delayed_file": delayed_file}
+           "rows": n_rows, "row_groups": rows, "delayed_file": delayed_file,
+           **_live_figures(lines, session)}
     if problems:
         return _item("G7", title, FAIL, "; ".join(problems), fig)
     if n_rows < SAMPLE_FLOOR:
         return _item("G7", title, INSUFFICIENT,
                      f"{n_rows} rows (floor {SAMPLE_FLOOR})", fig)
+    if (not_live := _not_live("G7", title, fig)) is not None:
+        return not_live
     return _item("G7", title, PASS,
                  f"first bar {per['first_bar_utc']} at the open, {per['minutes']} "
-                 f"minutes, every row delay 0.0 on {EXPECTED_ENDPOINT}", fig)
+                 f"minutes, every row delay 0.0 on {EXPECTED_ENDPOINT}; "
+                 f"{_live_note(fig)}", fig)
 
 
 def gate_g8(facts: LogFacts, session: Session) -> dict[str, Any]:
@@ -898,8 +1002,8 @@ def evaluate(day: dt.date, *, data_dir: str | Path, log_path: str | Path,
 
     items = [
         gate_g1(facts, session), gate_g2(facts, session), gate_g3(report, why),
-        gate_g4(report, why, lines, session), gate_g5(report, why),
-        gate_g6(report, why, facts, session), gate_g7(report, why, session, data_dir),
+        gate_g4(report, why, lines, session), gate_g5(report, why, lines, session),
+        gate_g6(report, why, facts, session), gate_g7(report, why, session, data_dir, lines),
         gate_g8(facts, session), gate_g9(ledger, session, facts),
         gate_g10(facts, ledger, session),
     ]

@@ -521,14 +521,16 @@ def test_the_closing_minute_revision_failed_the_gate_or_went_unreported(gate):
                          "served_then_revised": revised,
                          "of_which_the_closing_minute": closing,
                          "held_copies_changed_before_confirmation": 0}}
-    only_closing = gate.gate_g5(report(1, 1), "")
+    session = gate.session_for(DAY)
+    live = _live_rows(390)                           # a live session, so only D7 is in play
+    only_closing = gate.gate_g5(report(1, 1), "", live, session)
     assert only_closing["status"] == "PASS"
     assert only_closing["figures"]["closing_minute_revised"] == 1
     assert "last minute was revised" in only_closing["detail"]
-    one_more = gate.gate_g5(report(2, 1), "")
+    one_more = gate.gate_g5(report(2, 1), "", live, session)
     assert one_more["status"] == "FAIL" and one_more["figures"]["revised_excluding_closing"] == 1
-    assert gate.gate_g5(report(0, 0, served=0), "")["status"] == "NOT MEASURED"
-    assert gate.gate_g5(report(0, 0, served=12), "")["status"] == "INSUFFICIENT"
+    assert gate.gate_g5(report(0, 0, served=0), "", live, session)["status"] == "NOT MEASURED"
+    assert gate.gate_g5(report(0, 0, served=12), "", live, session)["status"] == "INSUFFICIENT"
 
 
 # ================================================================== G6
@@ -1466,3 +1468,206 @@ def test_the_gate_script_tripped_the_nightly_runners_own_caller_check():
     """
     assert re.search(r"nightly_learning", _SCRIPT.read_text()) is None
     assert "nightly\\\\_learning" in _SCRIPT.read_text(), "the escaped name is gone"
+
+
+# ====================================================== WB-D-2-FOLLOW (O-1, O-2)
+# The first real run of the gate, on Fri 2 Oct, printed PASS on G4, G5 and G7 for a
+# session in which the feed was never exercised live. All three read ONE post-close
+# backfill (the restart at 23:24:30 served the whole day in a single answered call),
+# so "every minute final" and "none revised" held vacuously.
+NIGHT = dt.datetime(2026, 9, 28, 23, 24, 30, tzinfo=ET)
+LATER = NIGHT + dt.timedelta(minutes=20)     # the gate was run after the restart's backfill
+
+
+class _DeadReader(_Reader):
+    """A feed that gives no answer at all (the network was down)."""
+
+    def stock_bars_fetch(self, symbol, count=200, *, now, end_time=None):
+        return None
+
+
+def _backfill_only(tmp_path: Path, *, in_session_unanswered: int = 0) -> Path:
+    """The Friday shape: nothing answered in the session, one answered call after the close.
+
+    ``in_session_unanswered`` adds that many cycles in which the feed gave no answer,
+    each a serve line inside the session that observed nothing.
+    """
+    data = tmp_path / "backfill-only"
+    dead = WebullBarBook(_DeadReader(), recorder=BarBook(data))
+    for k in range(in_session_unanswered):
+        dead.refresh(OPEN + dt.timedelta(seconds=CYCLE_S + 60 * k))
+    WebullBarBook(_Reader(), recorder=BarBook(data)).refresh(NIGHT)
+    return data
+
+
+def _live_rows(n: int) -> list[dict]:
+    """``n`` answered serve lines inside the session (one a minute from 09:31)."""
+    return [{"cycle_at": (OPEN + dt.timedelta(minutes=1 + k)).isoformat(),
+             "request": {"answered": True,
+                         "requested_at": (OPEN + dt.timedelta(minutes=1 + k,
+                                                              seconds=1)).isoformat()},
+             "intervals": {"5m": {"withheld": 0}}} for k in range(n)]
+
+
+def test_a_post_close_backfill_passed_the_minute_gates(gate, day, tmp_path):
+    """O-1: G4, G5 and G7 read one answered call served at 23:24 and printed PASS.
+
+    A backfill after the close is not a live observation: no minute was served in
+    the session, so none could have been revised and none could have been missing.
+    """
+    data = _backfill_only(tmp_path)
+    friday = dataclasses.replace(day, data_dir=data)
+    items = friday.items(gate, now=LATER)
+    for ident in ("G4", "G5", "G7"):
+        assert items[ident]["status"] == "INSUFFICIENT", (ident, items[ident])
+        figs = items[ident]["figures"]
+        assert figs["serve_lines_answered_in_session"] == 0, (ident, figs)
+        assert figs["serve_lines_read"] == 1, (ident, figs)
+        assert "0 of 1 serve line" in items[ident]["detail"], items[ident]["detail"]
+    result = friday.result(gate, now=LATER)
+    assert result["overall"]["passes"] is False
+    for ident in ("G4", "G5", "G7"):
+        assert ident in result["overall"]["blockers"]
+        assert f"{ident} INSUFFICIENT" in result["overall"]["verdict"]
+
+
+def test_unanswered_in_session_serve_lines_passed_the_minute_gates(gate, day, tmp_path):
+    """Friday had eight in-session serve lines, none answered: they observe nothing."""
+    data = _backfill_only(tmp_path, in_session_unanswered=8)
+    items = dataclasses.replace(day, data_dir=data).items(gate, now=LATER)
+    for ident in ("G4", "G5", "G7"):
+        assert items[ident]["status"] == "INSUFFICIENT", (ident, items[ident])
+        figs = items[ident]["figures"]
+        assert figs["serve_lines_read"] == 9 and figs["serve_lines_answered_in_session"] == 0
+
+
+def test_a_live_session_still_passed_the_minute_gates_and_said_how_many_it_read(gate, day):
+    """The control for O-1: a whole live session passes, and the counts are shown."""
+    items = day.items(gate)
+    for ident in ("G4", "G5", "G7"):
+        assert items[ident]["status"] == "PASS", (ident, items[ident])
+        figs = items[ident]["figures"]
+        # 390 in-session cycles plus the recording's one after-the-close call
+        assert figs["serve_lines_read"] == 391
+        assert figs["serve_lines_answered_in_session"] == 390
+        assert "390 of 391 serve lines" in items[ident]["detail"], items[ident]["detail"]
+
+
+def _gate_call(gate, ident, session, lines, report, data_dir):
+    if ident == "G4":
+        return gate.gate_g4(report, "", lines, session)
+    if ident == "G5":
+        return gate.gate_g5(report, "", lines, session)
+    return gate.gate_g7(report, "", session, data_dir, lines)
+
+
+@pytest.fixture(scope="module")
+def good_report(mwb, good_bars):
+    return mwb.build_report(good_bars, as_of=AFTER, sessions=1, symbol="TSLA")
+
+
+def _backfill_row() -> dict:
+    row = _live_rows(1)[0]
+    row["cycle_at"] = row["request"]["requested_at"] = NIGHT.isoformat()
+    return row
+
+
+@pytest.mark.parametrize("ident", ["G4", "G5", "G7"])
+def test_fewer_live_serve_lines_than_the_floor_passed_the_minute_gates(
+        gate, good_report, good_bars, ident):
+    """The floor is the one the script already imports (30): 29 live lines, INSUFFICIENT."""
+    session = gate.session_for(DAY)
+    assert gate.SAMPLE_FLOOR == 30
+    few = _gate_call(gate, ident, session, [*_live_rows(29), _backfill_row()],
+                     good_report, good_bars)
+    assert few["status"] == "INSUFFICIENT", few
+    assert few["figures"]["serve_lines_answered_in_session"] == 29
+    enough = _gate_call(gate, ident, session, [*_live_rows(30), _backfill_row()],
+                        good_report, good_bars)
+    assert enough["status"] == "PASS", enough
+    assert enough["figures"]["serve_lines_answered_in_session"] == 30
+
+
+@pytest.mark.parametrize("ident", ["G4", "G5", "G7"])
+def test_the_live_check_hid_a_failure_instead_of_only_withholding_a_pass(
+        gate, good_report, good_bars, ident):
+    """A bad reading is evidence at any n: INSUFFICIENT may replace PASS, never FAIL."""
+    session = gate.session_for(DAY)
+    report = json.loads(json.dumps(good_report))
+    if ident == "G4":
+        report["M-B4"]["worst_session_share"] = 0.5
+    elif ident == "G5":
+        report["M-B3"]["served_then_revised"] = 4
+    else:
+        report["M-B9"]["per_session"][DAY.isoformat()]["first_bar_is_the_open"] = False
+    got = _gate_call(gate, ident, session, [], report, good_bars)
+    assert got["status"] == "FAIL", got
+
+
+def test_a_serve_line_outside_the_session_or_unanswered_counted_as_live(gate):
+    """The edges: [09:30:00, 16:00:00) by the cycle, and the answer must come before the close."""
+    session = gate.session_for(DAY)
+    s = dt.timedelta(seconds=1)
+
+    def row(cycle_at, answered=True, requested_at="same"):
+        req = {"answered": answered}
+        if requested_at == "same":
+            requested_at = cycle_at
+        if requested_at is not None:
+            req["requested_at"] = requested_at
+        return {"cycle_at": cycle_at, "request": req}
+
+    counted = [row(OPEN.isoformat()), row((CLOSE - s).isoformat()),
+               row((OPEN + 5 * s).isoformat(), requested_at=None)]
+    ignored = [row((OPEN - s).isoformat()), row(CLOSE.isoformat()), row(NIGHT.isoformat()),
+               row((OPEN + 60 * s).isoformat(), answered=False),
+               row((CLOSE - s).isoformat(), requested_at=(CLOSE + s).isoformat()),
+               row("2026-09-28T10:00:00"),                      # naive: not guessed into a zone
+               row("not a time"), {"request": {"answered": True}},
+               {"cycle_at": (OPEN + 9 * s).isoformat(), "request": None}]
+    assert gate.live_serve_lines(counted + ignored, session) == len(counted) == 3
+
+
+def test_a_cycle_logged_after_the_close_was_dropped_from_the_session(gate, tmp_path):
+    """O-2: the 15:30:49 cycle was written at 16:31:10 (the machine slept mid-cycle).
+
+    The cycle is attributed by the start time it prints, not by when the log line
+    was written, so a slept cycle is still a cycle of the session it ran in.
+    """
+    log = tmp_path / "slept.err.log"
+    log.write_text(
+        "2026-09-28 16:31:10 ET INFO    15:30:49 L3  news 516/326  chain 1107  cand 0  errors 1\n"
+        "2026-09-28 10:00:12 ET INFO    10:00:11 L3  news 516/326  chain 1107  cand 0  errors 1\n")
+    facts = gate.parse_log(log, DAY)
+    stamps = sorted(f"{t:%H:%M:%S}" for t, _ in facts.cycles)
+    assert stamps == ["10:00:11", "15:30:49"], stamps
+    assert gate.cycle_coverage(facts, gate.session_for(DAY))[0] == 2
+
+
+def test_a_cycle_that_began_before_midnight_was_dated_by_its_log_line(gate, tmp_path):
+    """The start time carries no date: a line written just after midnight rolls back a day."""
+    log = tmp_path / "midnight.err.log"
+    log.write_text(
+        "2026-09-29 00:00:05 ET INFO    23:59:55 L3  news 516/326  chain 1107  cand 0  errors 1\n"
+        # a start later than the line that reports it is a clock disagreement, not
+        # a night's difference: fall back on the logged time, never lose the cycle
+        "2026-09-29 12:00:00 ET INFO    12:00:02 L3  news 516/326  chain 1107  cand 0  errors 1\n")
+    facts = gate.parse_log(log, dt.date(2026, 9, 29))
+    got = sorted((t.isoformat(), lv) for t, lv in facts.cycles)
+    assert got == [("2026-09-28T23:59:55-04:00", 3), ("2026-09-29T12:00:00-04:00", 3)], got
+
+
+def test_the_friday_shape_printed_pass_on_three_items_through_the_command_line(
+        gate, day, tmp_path):
+    """End to end through the real command: the three items read INSUFFICIENT, exit 1."""
+    data = _backfill_only(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, str(_SCRIPT), "2026-09-28", "--data-dir", str(data),
+         "--log", str(day.log), "--ledger", str(day.ledger), "--parquet-dir",
+         str(day.parquet), "--now", LATER.isoformat()],
+        capture_output=True, text=True, timeout=300, check=False)
+    lines = {ln[:2]: ln for ln in proc.stdout.splitlines() if ln[:3] in ("G4 ", "G5 ", "G7 ")}
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    for ident in ("G4", "G5", "G7"):
+        assert "INSUFFICIENT" in lines[ident] and "PASS" not in lines[ident], lines[ident]
+    assert "THIS SESSION DOES NOT PASS" in proc.stdout
