@@ -255,8 +255,21 @@ def test_every_bls_row_is_a_weekday_at_0830_eastern_with_a_source():
         assert e.source_kind == "bls_calendar_via_internet_archive"
 
 
+KNOWN_MINUTE_DIFFERENCES = {"Q3 2026 deliveries": dt.timedelta(minutes=1)}
+"""The one recorded disagreement. The bot keeps the nominal 09:01 (its own comment: the
+8-K was accepted 09:04:26 and a filing never precedes the release, so the minute is
+unverified); Tesla's IR page was stamped 09:00:02, class B (not tape-corroborated).
+Listed here so that any NEW difference fails the build, and this one is not hidden."""
+
+
 def test_the_calendar_disagreed_with_the_bots_own():
-    """Every 2026 entry the bot marks confirmed has the same date, and the same minute."""
+    """Every 2026 entry the bot marks confirmed has the same date, and the same minute.
+
+    The macro entries must match to the minute. The one Tesla entry the bot has
+    confirmed (Q3 2026 deliveries) matches on the date and differs by the recorded
+    minute; nothing else may differ."""
+    from tbot.data.events import TSLA_SCHEDULE
+
     confirmed = [e for e in MACRO_SCHEDULE if e.confirmed and e.when.year == 2026]
     assert len(confirmed) == 32
     by_key: dict[tuple[str, dt.date], CalendarEvent] = {}
@@ -269,6 +282,12 @@ def test_the_calendar_disagreed_with_the_bots_own():
         assert got is not None, f"{entry.name}: no {kind} row on {entry.when.date()}"
         if got.time_known:
             assert got.when == entry.when, entry.name
+    for entry in (e for e in TSLA_SCHEDULE if e.confirmed and e.when.year == 2026):
+        got = by_key.get((entry.kind, entry.when.date()))
+        assert got is not None, f"{entry.name}: no {entry.kind} row on {entry.when.date()}"
+        if got.time_known:
+            allowed = KNOWN_MINUTE_DIFFERENCES.get(entry.name, dt.timedelta(0))
+            assert abs(got.when - entry.when) <= allowed, entry.name
 
 
 def test_two_copies_of_the_2026_bls_dates_drifted_apart():
