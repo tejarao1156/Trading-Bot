@@ -180,6 +180,7 @@ __all__ = [
     "DEFAULT_DATA_ENDPOINT",
     "MAX_SYMBOLS_PER_REQUEST",
     "RATE_LIMIT_HTTP_STATUS",
+    "STRADDLE_HOLD_S",
     "TBOT_WEBULL_BARS",
     "TBOT_WEBULL_CHAIN",
     "TIMEOUT_COOLDOWN_BASE_S",
@@ -512,8 +513,8 @@ old_one_for_any_event_shape``.
 **What is not exactly the old rule's schedule.** A request sent before the cut-off
 and recorded after it (a slow one) leaves the old rule's follow-up requests of the
 same cycle behind the cut-off for no reason but that it was slow; the breaker is
-held one base step (30 s) after it, whether or not it opened the breaker, so the
-next cycle's probe is the old rule's own. And a 429 drawn by a ladder probe that the
+held :data:`STRADDLE_HOLD_S` (15 s) after it, whether or not it opened the breaker,
+so the next cycle's probe is the old rule's own. And a 429 drawn by a ladder probe that the
 old rule would never have sent holds the full 900 s from that moment (the operator's
 rule, "a 429 means STOP"), which can be later than the old rule's own probe.
 
@@ -529,6 +530,21 @@ partial answer closes the breaker but keeps the climb); the chain builder passes
 one batch per call, so for it every answered batch is complete (see the measured
 figures above).
 """
+
+STRADDLE_HOLD_S = 15.0
+"""How long a breaker is held after a request that was SENT before the old rule's
+deadline and RECORDED at or after it (the straddle, group O-B round 3).
+
+The old rule never sent that request, and the requests that follow it in the same
+cycle are drifting past the deadline only because it was slow, so they are not ones
+the old rule would have sent either. The hold must cover the rest of that cycle's
+chain stage and end before the next cycle asks: the chain builder spends at most
+``webull_chain.BUDGET_S`` = 9 s checking BEFORE each request, plus the request in
+flight (at most ``READ_TIMEOUT_S`` = 3 s), inside a 60 s cycle.
+15 s clears 9 + 3 and ends well inside the cycle. Round 3 first used the 30 s base
+step; a straddle at the end of a long chain stage then held the breaker into the
+next cycle's probe (found by the harsher sweep:
+``test_the_straddle_hold_was_longer_than_the_rest_of_the_cycle``)."""
 
 FAILURE_TIMEOUT = "timeout"
 FAILURE_RATE_LIMIT = "rate_limit"
@@ -652,7 +668,7 @@ def breaker_deadline(now: float, sent: float, rate_limited: bool,
       anyway: the operator's rule, "a 429 means STOP".
 
     When the cap is already in the past (the straddle, a request sent before the
-    cut-off and recorded after it) the breaker is held one base step: the
+    cut-off and recorded after it) the breaker is held :data:`STRADDLE_HOLD_S`: the
     follow-up requests of that cycle are not ones the old rule would have sent.
 
     Pure: the caller keeps the state and passes the clock in."""
@@ -666,9 +682,9 @@ def breaker_deadline(now: float, sent: float, rate_limited: bool,
         # The straddle: the request was sent before the cut-off and failed after
         # it, so the cap is already past. It is not a re-arm (the old rule could
         # not have sent it), and the follow-up requests of the same cycle are not
-        # ones the old rule would have sent either; one base step keeps them out
-        # and leaves the next cycle's probe, the old rule's own, to ask.
-        until = now + TIMEOUT_COOLDOWN_BASE_S
+        # ones the old rule would have sent either; the hold keeps them out and
+        # leaves the next cycle's probe, the old rule's own, to ask.
+        until = now + STRADDLE_HOLD_S
     return until, cutoff
 
 
@@ -1669,9 +1685,9 @@ class WebullQuotes:
             # did not open the breaker (an answer in between reset the count):
             # the follow-up requests of this cycle are not ones the old rule would
             # have sent, and a failure of one would re-arm the cut-off a cycle
-            # late. One base step keeps them out; the next cycle's probe is the
+            # late. The hold keeps them out; the next cycle's probe is the
             # old rule's own.
-            self._open_until = now + TIMEOUT_COOLDOWN_BASE_S
+            self._open_until = now + STRADDLE_HOLD_S
         if rate_limited or self._failures >= BREAKER_THRESHOLD:
             self._open_until, self._cutoff = breaker_deadline(
                 now, now if sent is None else sent, rate_limited,
@@ -1740,7 +1756,7 @@ class WebullQuotes:
             now, now if sent is None else sent, self._bar_cutoff)
         if straddle and not (rate_limited
                              or self._bar_failures >= BREAKER_THRESHOLD):
-            self._bar_open_until = now + TIMEOUT_COOLDOWN_BASE_S
+            self._bar_open_until = now + STRADDLE_HOLD_S
         if rate_limited or self._bar_failures >= BREAKER_THRESHOLD:
             self._bar_open_until, self._bar_cutoff = breaker_deadline(
                 now, now if sent is None else sent, rate_limited,
@@ -1822,11 +1838,11 @@ class WebullQuotes:
             # request, so a breaker that opens mid-call spares the rest of it.
             if self._breaker_open():
                 break
-            sent = self._clock()
+            sent_at = self._clock()
             try:
                 resp = self._client().get_option_snapshot(batch, _CATEGORY)
             except Exception as exc:
-                self._record_failure(exc, len(batch), "snapshot", sent=sent)
+                self._record_failure(exc, len(batch), "snapshot", sent=sent_at)
                 every_batch_answered = False
                 continue
             # The venue answered. What it answered is judged below, row by
@@ -1836,7 +1852,7 @@ class WebullQuotes:
             # only the last batch of a snapshot whose every batch answered does.
             self._record_success(
                 "snapshot", forget=every_batch_answered
-                and i + MAX_SYMBOLS_PER_REQUEST >= len(wanted), sent=sent)
+                and i + MAX_SYMBOLS_PER_REQUEST >= len(wanted), sent=sent_at)
             try:
                 body = resp.json() if hasattr(resp, "json") else resp
             except Exception:
@@ -1886,15 +1902,15 @@ class WebullQuotes:
         """
         if self._breaker_open():
             return None
-        sent = self._clock()
+        sent_at = self._clock()
         try:
             resp = self._instrument_client().list_option_contracts(
                 category=_CATEGORY, underlying_symbols=underlying,
                 status="LISTING", pagination_key=pagination_key)
         except Exception as exc:
-            self._record_failure(exc, 1, "list_contracts", sent=sent)
+            self._record_failure(exc, 1, "list_contracts", sent=sent_at)
             return None
-        self._record_success("list_contracts", sent=sent)
+        self._record_success("list_contracts", sent=sent_at)
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
@@ -1931,13 +1947,13 @@ class WebullQuotes:
         """
         if self._breaker_open():
             return None
-        sent = self._clock()
+        sent_at = self._clock()
         try:
             resp = self._market_client().get_snapshot([symbol], _STOCK_CATEGORY)
         except Exception as exc:
-            self._record_failure(exc, 1, "stock_snapshot", sent=sent)
+            self._record_failure(exc, 1, "stock_snapshot", sent=sent_at)
             return None
-        self._record_success("stock_snapshot", sent=sent)
+        self._record_success("stock_snapshot", sent=sent_at)
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
@@ -2092,14 +2108,14 @@ class WebullQuotes:
                                  "range") from exc
         # Read BEFORE the request, not after the response (design 4.1).
         requested_at = self._wall_clock().astimezone(dt.UTC)
-        sent = self._clock()
+        sent_at = self._clock()
         try:
             resp = self._market_client().get_batch_history_bar(
                 [symbol], _STOCK_CATEGORY, _BAR_TIMESPAN_1M, **kwargs)
         except Exception as exc:
-            self._record_bar_failure(exc, sent=sent)
+            self._record_bar_failure(exc, sent=sent_at)
             return None
-        self._record_bar_success(sent=sent)
+        self._record_bar_success(sent=sent_at)
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:

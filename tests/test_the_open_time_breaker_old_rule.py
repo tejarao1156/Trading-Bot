@@ -74,11 +74,13 @@ class _Venue:
     ``(end, kind)`` and the venue answers after the last one. ``scope`` is the
     endpoints that obey the timeline: ``host`` (stock, option, listing), ``option``
     alone, or ``bars`` alone. A timeout costs ``timeout_s`` of the fake clock, or a
-    2 to 5 s duration derived from the send time when ``timeout_s`` is None.
+    duration in ``(low, high)`` derived from the send time when ``timeout_s`` is a
+    pair, or 2 to 5 s when it is None.
     The same input gives the same output for the new reader and the old model."""
 
     def __init__(self, clock: _Clock, segments, scope: str = "host",
-                 timeout_s: float | None = 3.0, answers=()) -> None:
+                 timeout_s: float | tuple[float, float] | None = 3.0,
+                 answers=()) -> None:
         self.clock, self.segments, self.scope = clock, segments, scope
         self.timeout_s = timeout_s
         self.answers = tuple(answers)    # (endpoint, start, end): answers regardless
@@ -103,8 +105,10 @@ class _Venue:
         kind = self.kind_at(endpoint, t)
         self.sent.append((endpoint, t, kind))
         if kind == "timeout":
-            self.clock.t += (self.timeout_s if self.timeout_s is not None
-                             else 2.0 + 3.0 * random.Random(f"{endpoint}:{t:.3f}").random())
+            lo, hi = (self.timeout_s if isinstance(self.timeout_s, tuple)
+                      else (2.0, 5.0) if self.timeout_s is None
+                      else (self.timeout_s, self.timeout_s))
+            self.clock.t += lo + (hi - lo) * random.Random(f"{endpoint}:{t:.3f}").random()
         elif kind != "ok":
             self.clock.t += 0.3
         else:
@@ -170,7 +174,7 @@ class _Cycle:
     REAL reader or the old model, on the same fake venue."""
 
     def __init__(self, scope: str, segments, *, old: bool,
-                 timeout_s: float | None = 3.0) -> None:
+                 timeout_s: float | tuple[float, float] | None = 3.0) -> None:
         self.scope = scope
         self.clock = _Clock()
         self.venue = _Venue(self.clock, segments, scope, timeout_s)
@@ -517,6 +521,58 @@ def test_the_new_breaker_was_never_later_than_the_old_one_for_any_event_shape():
     assert not worse, (f"{len(worse)} of {cases} event shapes were dark LONGER than "
                        f"the old rule; first: {worse[:3]}")
     assert earlier > cases, "the sweep never showed the O-B gain: it proves nothing"
+
+
+def _harsh_shape(seed: int):
+    """A harsher cycle than the one above: the chain fetched 0 to 25 s into the
+    minute, a listing refresh in half the cycles, more and shorter stretches of
+    errors, answers between them. Meant to be run with 1 to 8 s timeouts."""
+    rng = random.Random(seed)
+    kinds = ["timeout"] * 3 + ["503", "reset", "ok", "ok", "ok"]
+    out, t = [], rng.uniform(5.0, 400.0)
+    out.append((t, rng.choice(["timeout", "503", "reset"])))
+    for _ in range(rng.randint(2, 10)):
+        t += rng.choice([rng.uniform(0.5, 4.0), rng.uniform(4.0, 60.0),
+                         rng.uniform(60.0, 600.0)])
+        out.append((t, rng.choice(kinds)))
+    offs = [rng.uniform(0.0, 25.0) for _ in range(500)]
+    lists = [rng.random() < 0.5 for _ in range(500)]
+    return out, (lambda k: offs[k]), (lambda k: lists[k])
+
+
+@pytest.mark.parametrize(("scope", "seed"), [("host", 3908), ("option", 14122)])
+def test_the_straddle_hold_was_longer_than_the_rest_of_the_cycle(scope, seed):
+    """Found by the harsher sweep (36,000 shapes, 3 failed) after the straddle hold
+    was the 30 s base step: a chain stage that ran 11 s long ended in a straddling
+    failure, and 30 s from there is past the next cycle's start, so the probe the old
+    rule makes was never sent and the chain was dark one cycle longer (host seed
+    3908: delivering for good from cycle 17 against the old rule's 16)."""
+    segments, offsets, listings = _harsh_shape(seed)
+    old, new = _compare(scope, segments, offsets=offsets, listings=listings,
+                        timeout_s=(1.0, 8.0))
+    _assert_never_later(scope, old, new, f"harsh seed {seed}: ")
+
+
+def test_the_new_breaker_was_never_later_than_the_old_one_under_a_harsher_cycle():
+    """The same property under the harsher generator (long chain stages, many
+    listing refreshes, 1 to 8 s timeouts): 200 shapes of the 36,000 swept offline
+    for each scope."""
+    for scope in ("host", "option", "bars"):
+        for seed in range(200):
+            segments, offsets, listings = _harsh_shape(seed)
+            old, new = _compare(scope, segments, offsets=offsets,
+                                listings=listings, timeout_s=(1.0, 8.0))
+            _assert_never_later(scope, old, new, f"harsh seed {seed}: ")
+
+
+def test_the_straddle_hold_covers_the_chain_budget_and_ends_inside_the_cycle():
+    """The hold has to outlast the rest of a chain stage -- the builder checks its
+    9 s budget BEFORE each request, and one request may still be in flight for the
+    read timeout -- and end before the next 60 s cycle asks."""
+    from tbot.data.webull_chain import BUDGET_S
+    from tbot.data.webull_quotes import READ_TIMEOUT_S, STRADDLE_HOLD_S
+    assert STRADDLE_HOLD_S >= BUDGET_S + READ_TIMEOUT_S
+    assert STRADDLE_HOLD_S < CYCLE_S / 2
 
 
 def test_a_429_in_any_event_shape_held_exactly_nine_hundred_seconds_on_both_breakers():
