@@ -1042,6 +1042,22 @@ def _venue_itemised_fee(row: Mapping[str, Any]) -> float | None:
     return total if stated else None
 
 
+def _venue_states_commission(row: Mapping[str, Any]) -> bool:
+    """Does any record of this row carry a **non-empty** ``commission`` object?
+
+    The live row sends ``"commission": {}`` beside ``fees`` (measured on
+    ``LIVE_FILLED_BUY``). Empty is the venue saying nothing, not a stated
+    $0.00. A non-empty object has never been observed, so its shape is not
+    parsed (unknown is not zero, and nothing here is invented from it): this
+    answers only whether the venue put *something* there, so the caller can say
+    which of the two it is booking around. Either way a configured commission
+    is not covered by ``_venue_itemised_fee``'s regulatory and clearing rows.
+    """
+    return any(isinstance(rec.get("commission"), Mapping)
+               and bool(rec.get("commission"))
+               for rec in order_records(row))
+
+
 # ------------------------------------------------------------------- arming
 def webull_armed(env: Mapping[str, str]) -> bool:
     """Is the operator asking for the live venue, in *this* environment?
@@ -2904,6 +2920,19 @@ class WebullBroker(Broker):
         figure are not rewritten: this only changes what a *new* fill is
         priced from.
 
+        **A configured commission is never dropped (EXV-4 N3).** The itemised
+        ``fees`` rows are regulatory and clearing charges; the row's
+        ``commission`` object is empty on every live row seen
+        (:func:`_venue_states_commission`) and has never been observed
+        non-empty, so it is not parsed. When a commission above zero is
+        configured -- on this adapter, or through the config key -- those rows
+        are not the whole fee, and booking them ``venue_recorded`` left the
+        commission out: ``test_a_configured_commission_was_dropped_by_the_
+        venue_fee``. The schedule, which carries the commission, is booked
+        instead, labelled ``modelled``, with the reason logged on the first
+        read. This only raises the booked fee, and with no commission
+        configured (the paper default) nothing changes.
+
         **A multi-leg row gets no fills.** The venue reports one average price
         per order, which on a spread is the net; applying it to every leg
         invented a cost basis and a realised P&L for each. ``_order_payload``
@@ -2965,6 +2994,18 @@ class WebullBroker(Broker):
         # pessimistic direction, and the one that never silently discards a
         # fee the venue actually charged.
         venue_fee = _venue_itemised_fee(row)
+        # EXV-4 N3. `_venue_itemised_fee` sums only the regulatory and clearing
+        # rows. When a commission is configured (here or through the config
+        # key, whichever stamped `sched`) those rows are not the whole fee: the
+        # commission lives in the row's `commission` object, which is empty on
+        # every live row seen and unparsed when not. Booking the rows as
+        # `venue_recorded` would drop the commission. So the schedule, which
+        # carries it, is booked and labelled modelled. This only ever raises the
+        # booked fee, and is inert at the paper default of no commission.
+        commission_unbooked = (venue_fee is not None
+                               and sched.commission_per_contract > 0)
+        if commission_unbooked:
+            venue_fee = None
         say = log.info
         if coid is not None:
             seen = (coid, contracts)
@@ -2988,10 +3029,22 @@ class WebullBroker(Broker):
                 fees = (sched.buy_fees(n) if leg.side is Side.BUY
                         else sched.sell_fees(n, notional))
                 fee_basis = "modelled"
-                say(
-                    "webull: fill for %s booked at $%.4f in fees, modelled "
-                    "from broker.fees -- the venue's own row itemised none",
-                    leg.quote.occ_symbol, fees)
+                if commission_unbooked:
+                    say(
+                        "webull: fill for %s booked at $%.4f in fees, "
+                        "modelled from broker.fees -- a commission of $%.4f "
+                        "a contract is configured and the venue's row %s, so "
+                        "its itemised fees alone are not the whole fee",
+                        leg.quote.occ_symbol, fees,
+                        sched.commission_per_contract,
+                        "carries a commission object of a shape never "
+                        "observed" if _venue_states_commission(row)
+                        else "states no commission")
+                else:
+                    say(
+                        "webull: fill for %s booked at $%.4f in fees, "
+                        "modelled from broker.fees -- the venue's own row "
+                        "itemised none", leg.quote.occ_symbol, fees)
             fills.append(Fill(
                 occ_symbol=leg.quote.occ_symbol,
                 quantity=n if leg.side is Side.BUY else -n,
@@ -3864,11 +3917,19 @@ class WebullBroker(Broker):
         would tell this method the lot is naked and license a second
         protective sell on top of an order that may still genuinely be
         resting under an id this code merely failed to read, the EX-B N3
-        two-live-sells hazard from the opposite direction. Defaulted
-        ``None`` (equivalent to the empty set: no generation is known
-        accepted) so a caller that does not yet track ``order_events`` -- G-C
-        wires the real caller -- keeps exactly the behaviour EX-B N2 always
-        had.
+        two-live-sells hazard from the opposite direction.
+
+        **Omitting the set fails closed (EXV-4 N1).** ``None`` -- the default
+        -- means the caller did not say which generations were accepted, which
+        is *unknown*, not "none": every generation then answers UNKNOWN on a
+        417, so a lot with a burned counter reads ``None`` (ask again) rather
+        than clear. Named after the mistake:
+        ``test_omitting_the_accepted_generations_cleared_a_lot``. A caller
+        that positively knows no generation was sent passes an explicit empty
+        set (``frozenset()``) and gets the burned-counter behaviour EX-B N2
+        wanted. This costs nothing today -- no caller in ``src/`` exists --
+        and a future caller that forgets the set waits (fail closed) instead
+        of selling twice.
 
         **Not gated by ``protective_orders_enabled`` (EX-B N5/N6), by
         decision rather than by oversight.** Every method that may *place* or
@@ -3896,8 +3957,8 @@ class WebullBroker(Broker):
         for gen in range(max(int(max_gen), 0) + 1):
             reading = self.protective_order_detail(
                 occ_symbol, opened_at, gen=gen, risk_reducing=risk_reducing,
-                generation_accepted=(accepted_generations is not None
-                                     and gen in accepted_generations))
+                generation_accepted=(accepted_generations is None
+                                     or gen in accepted_generations))
             if reading.state is ProtectionState.WORKING:
                 return False
             if reading.state is ProtectionState.UNKNOWN:
