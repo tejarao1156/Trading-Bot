@@ -506,13 +506,29 @@ def test_a_source_whose_age_is_only_assumed_keeps_the_fifteen_minute_floor(confi
     its freshest content is stamped one minute before the bell. The arithmetic
     that used to live in a settings bound (15.0 minutes) now lives where the book
     is in hand, and applies to exactly the sources that need it.
+
+    **What this pins, and what the first version did not.** It declared exactly
+    900 s on every book, so deleting ``age = max(age, ASSUMED_BOOK_DELAY_S)``
+    left it green (an independent reviewer reinstated that defect on 3 Oct 2026
+    and only a different test failed). The floor is a lower bound on the CLAIM,
+    so the claim is what varies here: a book that claims less than 900 s must be
+    judged as 900 s behind, and a book that claims more is judged on its claim.
+    A source that says "5 minutes behind" and is believed prices the previous
+    session's last book at open+9.
     """
-    for hh, mm, ok in ((9, 31, False), (9, 44, False), (9, 45, True), (9, 46, True)):
-        at = _et(hh, mm, 30)
-        book = _book(snapshot_ts=at, ingest_ts=at, publisher_stamped=False,
-                     assumed_delay_s=ASSUMED_DELAY_S, source="nasdaq_chain")
-        picked = select_contract(book, _fire_reading(at), asof=DAY, config=config)
-        assert (picked is not None) is ok, (hh, mm, book_refusal(book, _fire_reading(at)))
+    floor = ASSUMED_DELAY_S
+    for claimed in (0.0, 60.0, 300.0, floor - 1.0, floor, floor + 600.0):
+        for hh, mm, ss in ((9, 31, 30), (9, 40, 30), (9, 44, 30), (9, 45, 0),
+                           (9, 45, 31), (10, 10, 0), (10, 31, 0)):
+            at = _et(hh, mm, ss)
+            book = _book(snapshot_ts=at, ingest_ts=at, publisher_stamped=False,
+                         assumed_delay_s=claimed, source="nasdaq_chain")
+            behind = max(claimed, floor)
+            expect_ok = (at - _et(9, 30)).total_seconds() >= behind
+            picked = select_contract(book, _fire_reading(at), asof=DAY, config=config)
+            assert (picked is not None) is expect_ok, (
+                claimed, at.time(), book_refusal(book, _fire_reading(at)))
+            assert book_captured_at(book) == at - dt.timedelta(seconds=behind)
 
 
 def test_a_legacy_unstamped_source_claiming_no_delay_is_still_treated_as_delayed(
@@ -534,11 +550,123 @@ def test_a_webull_book_that_declares_a_delay_is_judged_on_the_worse_age(config):
     though its stamps look fresh: the measured age is small and the assumed
     excess carries the rest. The capture is ingest minus the WHOLE age."""
     at = _et(9, 31, 20)
+    expiry = DAY + dt.timedelta(days=3)
+    stamped = [_quote(402.0, "C", expiry, bid=0.88, ask=0.90, delta=0.30,
+                      quoted_at=_et(9, 31, 15))]
     delayed = _book(snapshot_ts=_et(9, 31, 15), ingest_ts=at, publisher_stamped=False,
-                    assumed_delay_s=895.0, age_basis="declared_delay")
+                    assumed_delay_s=895.0, age_basis="declared_delay", quotes=stamped)
+    assert delayed.stamped_quotes, "the fixture must carry the rows' own stamps"
     assert book_captured_at(delayed) == at - dt.timedelta(seconds=900)
     assert select_contract(delayed, _fire_reading(at), asof=DAY,
                            config=config) is None
+
+
+def _age_rule_before_the_hardening(snapshot):
+    """``book_captured_at`` exactly as merged on 3 Oct 2026 (36dfc9f), kept here
+    as the reference the differential below is measured against."""
+    stamped = bool(snapshot.publisher_stamped)
+    age = float(snapshot.data_age_s)
+    if not stamped and snapshot.age_basis is None:
+        age = max(age, ASSUMED_DELAY_S)
+    captured = snapshot.ingest_ts - dt.timedelta(seconds=age)
+    if stamped:
+        captured = min(captured, snapshot.snapshot_ts)
+    return captured
+
+
+def test_a_webull_book_with_no_stamps_declaring_no_delay_was_treated_as_measured(
+        config):
+    """The one shape that got past the 900 s floor.
+
+    ``webull_chain`` falls back to ``snapshot_ts = ingest_ts``,
+    ``publisher_stamped=False`` and ``age_basis="declared_delay"`` when no
+    quotable hot row carries a vendor ``quote_time``, with ``assumed_delay_s``
+    the vendor's DECLARED delay. The production feed declares 0 s. The guard read
+    ``age_basis`` as "this age was measured", so the book was "captured at
+    ingest", the floor did not apply, no row carried a stamp for the row filter
+    to refuse, and ``select_contract`` priced it at 09:31:54. Nothing was
+    measured: a declared zero is the unknown the floor exists for.
+
+    The vendor has never sent this (945,493 recorded rows, every one stamped);
+    the guard must not rely on that.
+    """
+    at = _et(9, 31, 54)
+    book = _book(snapshot_ts=at, ingest_ts=at, publisher_stamped=False,
+                 assumed_delay_s=0.0, age_basis="declared_delay")
+    assert not book.stamped_quotes
+    assert book_captured_at(book) == at - dt.timedelta(seconds=ASSUMED_DELAY_S)
+    assert "before the official open" in (book_refusal(book, _fire_reading(at)) or "")
+    assert select_contract(book, _fire_reading(at), asof=DAY, config=config) is None
+    # the same book once it really is 15 minutes into the session is priced
+    late = _et(9, 46, 0)
+    later = dataclasses.replace(book, snapshot_ts=late, ingest_ts=late)
+    assert select_contract(later, _fire_reading(late), asof=DAY,
+                           config=config) is not None
+
+
+def test_a_webull_book_whose_rows_carry_their_own_stamps_is_still_measured(config):
+    """The control for the hardening: stamps present, so the age is measured and
+    the capture is ingest minus the WHOLE age, as before. A fresh 4-second book
+    at 09:31 must still be priced, or the hardening has killed the feature."""
+    at = _et(9, 31, 54)
+    expiry = DAY + dt.timedelta(days=3)
+    rows = [_quote(402.0, "C", expiry, bid=0.88, ask=0.90, delta=0.30,
+                   quoted_at=at - dt.timedelta(seconds=4)),
+            _quote(404.0, "C", expiry, bid=0.60, ask=0.62, delta=0.22)]   # one unstamped
+    measured = _book(snapshot_ts=at - dt.timedelta(seconds=4), ingest_ts=at,
+                     age_basis="measured_stamps", quotes=rows)
+    assert book_captured_at(measured) == at - dt.timedelta(seconds=4)
+    assert select_contract(measured, _fire_reading(at), asof=DAY,
+                           config=config) is not None
+    # declared 15 minutes over fresh stamps is the worse-of case: still measured
+    worse = _book(snapshot_ts=at - dt.timedelta(seconds=4), ingest_ts=at,
+                  publisher_stamped=False, assumed_delay_s=896.0,
+                  age_basis="declared_delay", quotes=rows)
+    assert book_captured_at(worse) == at - dt.timedelta(seconds=900)
+
+
+def test_the_hardened_book_age_changes_only_the_unstamped_declared_shape():
+    """Differential over every combination the book can be in: the capture time
+    is identical to the merged rule everywhere EXCEPT a book that is not
+    publisher-stamped, states an ``age_basis`` and has no stamped row, whose
+    age is under the floor. There it can only move EARLIER (stricter), to
+    ``ingest - 900 s``. Nothing becomes more permissive."""
+    expiry = DAY + dt.timedelta(days=3)
+    at = _et(9, 31, 54)
+    diverged: list[tuple] = []
+    seen = 0
+    for stamped in (True, False):
+        for basis in (None, "measured_stamps", "declared_delay"):
+            for has_row_stamp in (True, False):
+                for claimed in (0.0, 5.0, 300.0, 895.0, 900.0, 1200.0):
+                    for lag in (0.0, 5.0, 60.0):
+                        rows = [_quote(402.0, "C", expiry, bid=0.88, ask=0.90,
+                                       delta=0.30,
+                                       quoted_at=(at - dt.timedelta(seconds=lag)
+                                                  if has_row_stamp else None))]
+                        book = _book(snapshot_ts=at - dt.timedelta(seconds=lag),
+                                     ingest_ts=at, publisher_stamped=stamped,
+                                     assumed_delay_s=claimed, age_basis=basis,
+                                     quotes=rows)
+                        before = _age_rule_before_the_hardening(book)
+                        after = book_captured_at(book)
+                        seen += 1
+                        if after != before:
+                            diverged.append((stamped, basis, has_row_stamp, claimed,
+                                             lag))
+                            assert after < before, "the hardening became more permissive"
+                            assert after == at - dt.timedelta(seconds=ASSUMED_DELAY_S)
+    assert seen == 2 * 3 * 2 * 6 * 3
+    assert diverged, "the grid never reached the hole, so it proves nothing"
+    for stamped, basis, has_row_stamp, claimed, lag in diverged:
+        assert (not stamped and basis is not None and not has_row_stamp
+                and claimed + lag < ASSUMED_DELAY_S), (
+            stamped, basis, has_row_stamp, claimed, lag)
+    # and the converse: every book of that shape under the floor DID move
+    expected = sum(1 for basis in ("measured_stamps", "declared_delay")
+                   for claimed in (0.0, 5.0, 300.0, 895.0, 900.0, 1200.0)
+                   for lag in (0.0, 5.0, 60.0) if claimed + lag < ASSUMED_DELAY_S)
+    assert len(diverged) == expected
 
 
 def test_a_row_stamped_before_the_bell_is_not_ranked_beside_todays(config):

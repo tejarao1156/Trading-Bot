@@ -66,7 +66,8 @@ as a caller. Read ``\\_`` as ``_``.)
 
 **Interpretations the design left open** (each is stated where it is applied):
 "in session" is the exchange calendar's regular session; the drive window is
-``open + 16 min`` to the close; the "first 2 minutes" excused in G8 are the first
+the open plus the drive's own ``opening_drive_first_entry_min`` (1.0, so 09:31;
+imported, never retyped) to the close; the "first 2 minutes" excused in G8 are the first
 two minutes of the session's ``webull_bars_agree`` lines; a withheld 5-minute
 bucket in G4 is excused only while a cycle is unanswered and for one bucket
 length afterwards; the chain's request count passes inside the design's own
@@ -102,6 +103,7 @@ from measure_webull_bars import (  # noqa: E402
     summarise,
 )
 
+from tbot.config import DEFAULTS  # noqa: E402
 from tbot.market_calendar import ET, Session, session_for  # noqa: E402
 from tbot.storage.bar_book import BarBook  # noqa: E402
 from tbot.storage.option_book import load_option_book  # noqa: E402
@@ -116,8 +118,12 @@ MIN_SHARE_PCT = 99
 """G2, G4 and G10: at least 99% (design section 10)."""
 EXPECTED_ENDPOINT = "api.webull.com"
 """G7: the production data host (design section 10)."""
-DRIVE_START_MIN = 16
-"""The drive window opens this many minutes after the open (09:46)."""
+DRIVE_FIRST_ENTRY_KEY = "opening_drive_first_entry_min"
+"""The config key the drive's first entry is measured by. The window used to open
+at a typed ``DRIVE_START_MIN = 16`` (09:46) here, which stayed 09:46 when the
+drive moved to 09:31 on 3 Oct 2026, so gate G4 never looked at the drive's first
+fifteen minutes. The number is now read from the drive's own default, never
+retyped."""
 DRIVE_BAR_MAX_AGE_MIN = 3.0
 """G9: a drive reading on Webull's bar must be at most this old."""
 DRIVE_BAR_NOUN = "webull 1m bar"
@@ -452,7 +458,15 @@ def gate_g3(report: dict[str, Any] | None, why: str) -> dict[str, Any]:
 
 
 def drive_start(session: Session) -> dt.datetime:
-    return session.open + dt.timedelta(minutes=DRIVE_START_MIN)
+    """When the drive may first enter on ``session``: the open plus the shipped
+    ``opening_drive_first_entry_min`` (1.0, so 09:31).
+
+    Read from :data:`tbot.config.DEFAULTS` on every call. A session that ran
+    under a rollback (the settings row or the environment set to 16.0) is judged
+    from 09:31 all the same, which is the stricter reading: it can only count a
+    withheld bucket the rolled-back drive did not need, never miss one.
+    """
+    return session.open + dt.timedelta(minutes=float(DEFAULTS[DRIVE_FIRST_ENTRY_KEY]))
 
 
 def withheld_in_window(lines: list[dict[str, Any]], session: Session
