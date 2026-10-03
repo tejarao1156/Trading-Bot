@@ -180,15 +180,22 @@ __all__ = [
     "DEFAULT_DATA_ENDPOINT",
     "MAX_SYMBOLS_PER_REQUEST",
     "RATE_LIMIT_HTTP_STATUS",
+    "STRADDLE_HOLD_S",
     "TBOT_WEBULL_BARS",
     "TBOT_WEBULL_CHAIN",
+    "TIMEOUT_COOLDOWN_BASE_S",
     "BarFetch",
     "StockPrint",
     "WebullQuotes",
     "armed_for",
+    "breaker_cooldown_s",
+    "breaker_deadline",
+    "classify_failure",
+    "cutoff_after_failure",
     "endpoint_problem",
     "overlay_from_snapshot",
     "quote_from_snapshot",
+    "straddled",
 ]
 
 log = logging.getLogger(__name__)
@@ -436,7 +443,258 @@ Fifteen minutes. A probe that fails re-opens it at once rather than granting
 another ``BREAKER_THRESHOLD`` attempts, and a probe that succeeds closes it
 fully. The state is in memory only, so a restart closes it: the first cycle
 after boot asks once, which is the same one request a fresh arming would make.
+
+Since group O-B this is the cooldown for a 429 and for every failure that is not
+purely a timeout, and the ceiling of the escalating timeout cooldown
+(:data:`TIMEOUT_COOLDOWN_BASE_S`): a 429 means STOP and keeps the full fifteen
+minutes exactly as before.
 """
+
+TIMEOUT_COOLDOWN_BASE_S = 30.0
+"""The first cooldown after a run made ONLY of timeouts (group O-B).
+
+**Named after what it cost.** On 2026-10-01 at 09:30:09, :11 and :13 ET three
+read timeouts (``read timeout=2.0``) in one cycle opened the breaker for the full
+900 s: hot coverage fell to 44 % and the chain returned nothing until 09:46:07,
+so the recorded book has no 1 Oct open. It happened on 1 of the 4 recorded
+Webull mornings. The 900 s exists because a 429 means STOP; a slow answer is
+not a refusal.
+
+So a run of timeouts, and ONLY timeouts, waits :data:`TIMEOUT_COOLDOWN_BASE_S`,
+then twice that on each further consecutive opening (30, 60, 120, 240, 480 s),
+capped at :data:`BREAKER_COOLDOWN_S`: a persistent outage converges on the old
+behaviour instead of probing a struggling host forever. The cycle is 60 s, so
+30 s means the very next cycle asks again.
+
+**The budget, measured (``tests/test_the_open_time_breaker_darkness.py``).**
+After the opening burst the breaker lets a request through only when a cooldown
+ends (it stays half open: the failure count is not reset when the cooldown ends,
+so a failed probe re-opens at once). In the chain's real call order a recovery
+attempt is 1 stock print plus up to 3 option batches, and each endpoint climbs its
+own ladder. Over a persistent two-hour outage with 60 s cycles: a whole host
+timing out sends 15 requests (the old rule 10), at most 3 in any 60 s; the option
+endpoint alone sends 48 (old 32), at most 4 in any 60 s; the bars send 14 (old 10),
+at most 1 in any 60 s. All far inside the 48 per 60 s that the builder's limiter
+enforces (``webull_chain.SNAPSHOT_REQUESTS_PER_60S``, vendor limit 60).
+
+**The partly answering endpoint, measured through the REAL builder (round 3, the
+second review's concern C2).** The stock print answers, the first option batch of
+each cycle answers and every later batch times out, for one hour of 60 s cycles.
+The builder hands the reader ONE 20-symbol batch per ``snapshot`` call
+(``webull_chain.py``, ``_ask``), so each answered batch is a complete answer to
+its call and the endpoint's climb is forgotten every cycle: **240 option requests
+an hour (301 requests in all), at most 4 option and 6 requests in any 60 s**,
+against the old rule's 16 an hour. That is 15 times the old rule and still far
+inside the 48 per 60 s cap, so it is bounded and not a ban risk, but it is the
+true figure; round 2 wrote "32 an hour", which production never reached (the
+``forget`` argument below only takes effect for a caller that passes several
+batches in ONE ``snapshot`` call, which is ``overlays()`` and nothing in the
+Webull-only chain). ``test_a_partly_answering_endpoint_through_the_real_builder_
+stayed_inside_the_stated_bound`` pins the figures through the builder.
+
+Every other failure, and any 429 at any moment, keeps :data:`BREAKER_COOLDOWN_S`.
+
+**The cut-off is the OLD rule's own deadline (rounds 2 and 3,
+:func:`breaker_deadline`).** The ladder sums to 930 s, and each endpoint starts its
+own climb, so on its own it can keep a breaker shut LONGER than the flat rule: a 13
+minute outage kept the chain dark five minutes past the old 09:46. Round 2 cut a
+run of timeouts at its first opening + 900 s, but followed what the NEW reader saw,
+and three other shapes (a flap, a request that straddled the cut-off, a 5xx on a
+ladder probe) were still dark longer, up to 900 s. Round 3 follows what the OLD
+rule saw, which is nothing between its opening and its deadline: the first opening
+of a run sets the cut-off at that opening + 900 s; no opening except a 429 keeps the
+breaker shut past it; only a request SENT at or after it moves it (a failure: to
+that failure + 900 s) or ends the run (an answer); a request sent before it changes
+nothing, however it ends and whenever it is recorded. Per breaker. A 429 at any
+moment holds exactly 900 s. Guarded against an embedded reference model of the old
+rule over random event sequences by ``test_the_new_breaker_was_never_later_than_the_
+old_one_for_any_event_shape``.
+
+**What is not exactly the old rule's schedule.** A request sent before the cut-off
+and recorded after it (a slow one) leaves the old rule's follow-up requests of the
+same cycle behind the cut-off for no reason but that it was slow; the breaker is
+held :data:`STRADDLE_HOLD_S` (15 s) after it, whether or not it opened the breaker,
+so the next cycle's probe is the old rule's own. And a 429 drawn by a ladder probe that the
+old rule would never have sent holds the full 900 s from that moment (the operator's
+rule, "a 429 means STOP"), which can be later than the old rule's own probe.
+
+**The escalation is kept per endpoint, not per breaker.** The breaker is shared
+by ``snapshot``, ``list_contracts`` and ``stock_snapshot``, and the chain builder
+calls ``stock_snapshot`` first every cycle, so after a cooldown that call is the
+probe. A success on one endpoint closes the breaker but forgets only THAT
+endpoint's escalation: an option snapshot that keeps timing out while the stock
+snapshot answers still climbs 30, 60, 120 ... 900 s and converges on the old
+rule, instead of sending three timed-out requests every cycle. And a call that
+passes several batches forgets its climb only when it has FULLY answered (a
+partial answer closes the breaker but keeps the climb); the chain builder passes
+one batch per call, so for it every answered batch is complete (see the measured
+figures above).
+"""
+
+STRADDLE_HOLD_S = 15.0
+"""How long a breaker is held after a request that was SENT before the old rule's
+deadline and RECORDED at or after it (the straddle, group O-B round 3).
+
+The old rule never sent that request, and the requests that follow it in the same
+cycle are drifting past the deadline only because it was slow, so they are not ones
+the old rule would have sent either. The hold must cover the rest of that cycle's
+chain stage and end before the next cycle asks: the chain builder spends at most
+``webull_chain.BUDGET_S`` = 9 s checking BEFORE each request, plus the request in
+flight (at most ``READ_TIMEOUT_S`` = 3 s), inside a 60 s cycle.
+15 s clears 9 + 3 and ends well inside the cycle. Round 3 first used the 30 s base
+step; a straddle at the end of a long chain stage then held the breaker into the
+next cycle's probe (found by the harsher sweep:
+``test_the_straddle_hold_was_longer_than_the_rest_of_the_cycle``)."""
+
+FAILURE_TIMEOUT = "timeout"
+FAILURE_RATE_LIMIT = "rate_limit"
+FAILURE_CONNECTION = "connection"
+FAILURE_SERVER = "server"
+FAILURE_UNCLASSIFIED = "unclassified"
+
+_TIMEOUT_TYPE_NAMES = frozenset({
+    "Timeout", "ReadTimeout", "ConnectTimeout", "ReadTimeoutError",
+    "ConnectTimeoutError", "TimeoutError"})
+_SDK_TRANSPORT_ERROR_CODE = "SDK.HttpError"
+
+
+def classify_failure(exc: BaseException) -> str:
+    """What kind of failure this was: ``timeout``, ``rate_limit``,
+    ``connection``, ``server`` or ``unclassified``. Never raises.
+
+    **Shapes read, measured against the SDK 3.0.0 source and the 1 Oct log.**
+    ``webull.core.client`` turns every transport ``IOError`` into
+    ``ClientException(code="SDK.HttpError", msg=str(error))`` - the
+    ``requests`` exception arrives as TEXT (``... Read timed out. (read
+    timeout=2.0)``) - and turns every non-2xx answer into ``ServerException``
+    carrying ``http_status``. So: an ``http_status`` of 429 is a rate limit
+    (exactly the test the breaker always used), 5xx is a server error, any other
+    status is unclassified; a timeout type, or an ``SDK.HttpError`` whose text
+    says "timed out", is a timeout; any other ``SDK.HttpError`` is a connection
+    failure (DNS, refused, reset).
+
+    **Unknown is the conservative case.** Anything else, including a plain
+    ``RuntimeError("read timed out")`` that is not shaped like a transport
+    failure, is ``unclassified`` and takes the long cooldown: the classifier
+    never guesses its way to a shorter wait.
+    """
+    try:
+        status = getattr(exc, "http_status", None)
+        if status == RATE_LIMIT_HTTP_STATUS:
+            return FAILURE_RATE_LIMIT
+        if isinstance(status, int) and not isinstance(status, bool):
+            return FAILURE_SERVER if 500 <= status <= 599 else FAILURE_UNCLASSIFIED
+        if isinstance(exc, TimeoutError) or any(
+                c.__name__ in _TIMEOUT_TYPE_NAMES for c in type(exc).__mro__):
+            return FAILURE_TIMEOUT
+        if getattr(exc, "error_code", None) == _SDK_TRANSPORT_ERROR_CODE:
+            text = str(getattr(exc, "error_msg", "") or "").lower()
+            return FAILURE_TIMEOUT if "timed out" in text else FAILURE_CONNECTION
+    except Exception:       # a classifier that raises would raise inside a cycle
+        pass
+    return FAILURE_UNCLASSIFIED
+
+
+def breaker_cooldown_s(only_timeouts: bool, openings: int) -> float:
+    """Seconds the breaker stays shut. ``openings`` is how many times it has
+    already opened since the last success. A run that was not made only of
+    timeouts (a 429 included) gets :data:`BREAKER_COOLDOWN_S`, as it always did."""
+    if not only_timeouts:
+        return BREAKER_COOLDOWN_S
+    return min(TIMEOUT_COOLDOWN_BASE_S * (2.0 ** min(max(openings, 0), 16)),
+               BREAKER_COOLDOWN_S)
+
+
+def straddled(now: float, sent: float, cutoff: float | None) -> bool:
+    """True when a request was sent BEFORE the cut-off and recorded at or after it.
+
+    The old rule could not have sent it (its breaker was shut until the cut-off),
+    and the requests that follow it in the same cycle are drifting past the cut-off
+    for the same reason: they are later only because this one was slow, so the old
+    rule would not have sent those either. See :func:`breaker_deadline`."""
+    return cutoff is not None and sent < cutoff <= now
+
+
+def cutoff_after_failure(now: float, sent: float,
+                         cutoff: float | None) -> float | None:
+    """The cut-off after ANY failure, whether or not it opened the breaker.
+
+    A pending cut-off is moved by a request SENT at or after it, to that failure +
+    :data:`BREAKER_COOLDOWN_S`: the old rule's own re-arm, which needs no
+    threshold (its failure count is still above it). A request sent before it
+    changes nothing. Applied to every failure, not only to the one that opens the
+    breaker: a new reader whose count an earlier answer reset takes three failures
+    to open, but the old rule re-armed on the first (second review of 9600089,
+    found by the property test: an answer at 908 s, then a failure at 964 s, left
+    the cut-off 6 s later than the old rule's and the chain dark one cycle longer).
+    With no cut-off pending there is nothing to move (the first OPENING sets it)."""
+    if cutoff is not None and sent >= cutoff:
+        return now + BREAKER_COOLDOWN_S
+    return cutoff
+
+
+def breaker_deadline(now: float, sent: float, rate_limited: bool,
+                     only_timeouts: bool, openings: int,
+                     cutoff: float | None) -> tuple[float, float | None]:
+    """When a breaker that is opening NOW may be asked again, and the (possibly
+    new) cut-off: ``(open_until, cutoff)``. ``sent`` is when the FAILED request was
+    sent; ``now`` is when its failure was recorded.
+
+    **The cut-off is the old rule's own deadline.** It follows what the pre-O-B
+    flat rule would have seen, which is nothing between its opening and its
+    deadline, so that no event shape can keep a breaker shut longer than that rule
+    did (second review of 9600089, finding B1; the property test is
+    ``test_the_new_breaker_was_never_later_than_the_old_one_for_any_event_shape``).
+    Per breaker (the shared quotes breaker, and the bars breaker separately; never
+    per endpoint):
+
+    * The FIRST opening of a run, whatever caused it, sets ``cutoff`` = that
+      opening + :data:`BREAKER_COOLDOWN_S`: the instant the old rule would have
+      let its probe through.
+    * No opening except a 429 keeps the breaker shut past ``cutoff``: the
+      escalating cooldown (30, 60, 120, 240, 480 s; the ladder alone sums to 930)
+      and the full cooldown of a 5xx, a connection error or an unclassifiable
+      error on a ladder probe are all cut to end there.
+    * Only a request SENT at or after ``cutoff`` moves it, to that failure +
+      :data:`BREAKER_COOLDOWN_S`, exactly the old rule's re-arm. A request sent
+      BEFORE it changes nothing, however it ends and whenever it is recorded: the
+      old rule never sent it. (A request sent at 09:45:07 that times out at
+      09:45:10, after a cut-off of 09:45:09, is therefore not a re-arm.)
+    * A 429 at any moment holds exactly ``now`` + :data:`BREAKER_COOLDOWN_S` and
+      is never shortened. It also ENDS the run (the cut-off is cleared): for 900 s
+      nothing is sent, and what follows is judged afresh, exactly as the old rule
+      judged it, so a stream with no timeouts in it behaves exactly as before. A
+      429 drawn by a probe the old rule would not have sent holds the full time
+      anyway: the operator's rule, "a 429 means STOP".
+
+    When the cap is already in the past (the straddle, a request sent before the
+    cut-off and recorded after it) the breaker is held :data:`STRADDLE_HOLD_S`: the
+    follow-up requests of that cycle are not ones the old rule would have sent.
+
+    Pure: the caller keeps the state and passes the clock in."""
+    if rate_limited:
+        return now + BREAKER_COOLDOWN_S, None
+    cutoff = cutoff_after_failure(now, sent, cutoff)
+    if cutoff is None:
+        cutoff = now + BREAKER_COOLDOWN_S
+    until = min(now + breaker_cooldown_s(only_timeouts, openings), cutoff)
+    if until <= now:
+        # The straddle: the request was sent before the cut-off and failed after
+        # it, so the cap is already past. It is not a re-arm (the old rule could
+        # not have sent it), and the follow-up requests of the same cycle are not
+        # ones the old rule would have sent either; the hold keeps them out and
+        # leaves the next cycle's probe, the old rule's own, to ask.
+        until = now + STRADDLE_HOLD_S
+    return until, cutoff
+
+
+def _opening_cause(rate_limited: bool, only_timeouts: bool, failures: int) -> str:
+    """The words the log and ``bar_breaker_reason`` use for why it opened."""
+    if rate_limited:
+        return "rate limited (HTTP 429)"
+    if only_timeouts:
+        return f"{failures} consecutive timeouts"
+    return f"{failures} consecutive failures"
 
 TOKEN_CHECK_DURATION_S = 1
 TOKEN_CHECK_INTERVAL_S = 1
@@ -1175,6 +1433,29 @@ class WebullQuotes:
         self._clock: Callable[[], float] = time.monotonic
         self._failures = 0
         self._open_until: float | None = None
+        # Group O-B: was every failure since the last success a timeout, and
+        # how many times has the breaker opened since. In memory only: a
+        # restart starts closed, with a clean slate. KEYED PER ENDPOINT
+        # (``snapshot``, ``list_contracts``, ``stock_snapshot``): the breaker
+        # itself is shared, but the escalation is not, because the chain
+        # builder asks ``stock_snapshot`` first every cycle and that call is
+        # the probe after a cooldown. A healthy stock answer must close the
+        # shared breaker, yet it must not make a still-timing-out option
+        # snapshot forget its escalation, or the option endpoint is hit with
+        # three timeouts every cycle for as long as the stock endpoint answers
+        # (measured: 180 requests in 60 one-minute cycles against about 12
+        # under the old rule). ``test_a_healthy_stock_endpoint_made_the_
+        # timing_out_option_endpoint_forget_its_escalation`` guards this.
+        # ``_non_timeout_sources`` holds the endpoints whose failures since
+        # their last success included something other than a timeout; while it
+        # is non-empty the run is not "only timeouts" for any endpoint.
+        self._non_timeout_sources: set[str] = set()
+        self._openings: dict[str, int] = {}
+        # The OLD rule's own deadline (see :func:`breaker_deadline`): the first
+        # opening of a run + 900 s, moved only by a request sent at or after it.
+        # No opening except a 429 keeps the breaker shut past it. One per
+        # breaker, not per endpoint; ``None`` while no run is outstanding.
+        self._cutoff: float | None = None
         # `stock_bars` (design §3, G-E) gets its OWN breaker state, kept
         # entirely separate from the pair above. Design §5's "one reader, one
         # per-host breaker" is about credentials and connection, not about
@@ -1185,6 +1466,9 @@ class WebullQuotes:
         self._bar_failures = 0
         self._bar_open_until: float | None = None
         self._bar_open_reason: str | None = None
+        self._bar_run_timeouts_only = True
+        self._bar_openings = 0
+        self._bar_cutoff: float | None = None
         # The wall clock, read for exactly one purpose: `BarFetch.requested_at`
         # (and the reopen time `bar_breaker_reason` prints). Never used to
         # decide whether the breaker is open -- that is `_clock`, monotonic.
@@ -1368,30 +1652,85 @@ class WebullQuotes:
         remaining = max(0.0, self._open_until - self._clock())
         return f"{self._endpoint}: breaker open ({remaining:.0f}s)"
 
-    def _record_failure(self, exc: BaseException, n: int) -> None:
+    def _record_failure(self, exc: BaseException, n: int,
+                        source: str = "snapshot", *,
+                        sent: float | None = None) -> None:
+        """A request to ``source`` failed. ``sent`` is when it was SENT (the
+        cut-off is judged on that, never on when the failure was recorded)."""
         self._failures += 1
+        kind = classify_failure(exc)
+        if kind != FAILURE_TIMEOUT:
+            # One failure of another kind, or a 429, ends the "only timeouts"
+            # run of THIS endpoint until its next success: failure types are
+            # never mixed.
+            self._non_timeout_sources.add(source)
+        # Failures are counted across endpoints, so the "only timeouts" test is
+        # too: a connection error on the listing followed by two option
+        # timeouts is a mixed run and takes the full cooldown. Unknown is the
+        # conservative case.
+        only_timeouts = not self._non_timeout_sources
+        openings = self._openings.get(source, 0)
         log.warning("webull quotes: snapshot failed for %d symbol(s) "
                     "(%s: %s)", n, type(exc).__name__, self._redacted(exc))
         # A 429 means the venue is actively telling us to stop, right now --
         # waiting for `BREAKER_THRESHOLD` more failures would mean asking
         # again inside the very cycle the venue just refused.
-        rate_limited = getattr(exc, "http_status", None) == RATE_LIMIT_HTTP_STATUS
+        rate_limited = kind == FAILURE_RATE_LIMIT
+        now = self._clock()
+        straddle = straddled(now, now if sent is None else sent, self._cutoff)
+        self._cutoff = cutoff_after_failure(
+            now, now if sent is None else sent, self._cutoff)
+        if straddle:
+            # A slow request sent before the cut-off and recorded after it: the
+            # follow-up requests of this cycle are not ones the old rule would
+            # have sent, and a failure of one would re-arm the cut-off a cycle
+            # late. The hold keeps them out; the next cycle's probe is the old
+            # rule's own. When this failure also opens the breaker, the opening
+            # below sets its own (capped) deadline over this one.
+            self._open_until = now + STRADDLE_HOLD_S
         if rate_limited or self._failures >= BREAKER_THRESHOLD:
-            self._open_until = self._clock() + BREAKER_COOLDOWN_S
+            self._open_until, self._cutoff = breaker_deadline(
+                now, now if sent is None else sent, rate_limited,
+                only_timeouts, openings, self._cutoff)
+            cooldown = self._open_until - now
+            self._openings[source] = openings + 1
             log.warning(
                 "webull quotes: %s against %s; not asking again for %.0fs. "
-                "The chain is unaffected -- the contracts under consideration "
-                "simply carry no measured quote meanwhile.",
-                ("rate limited (HTTP 429)" if rate_limited else
-                 f"{self._failures} consecutive failures"),
-                self._endpoint, BREAKER_COOLDOWN_S)
+                "The chain builder skips its snapshot cycles while this is "
+                "open, and the contracts under consideration carry no "
+                "measured quote meanwhile.",
+                _opening_cause(rate_limited, only_timeouts, self._failures),
+                self._endpoint, cooldown)
 
-    def _record_success(self) -> None:
+    def _record_success(self, source: str = "snapshot", *,
+                        forget: bool = True,
+                        sent: float | None = None) -> None:
+        """The host answered ``source``. Closes the shared breaker.
+
+        ``sent`` is when the answered request was SENT. Only an answer to a
+        request sent at or after the cut-off ends the run (the old rule would
+        have received that answer); an answer to one sent before it closes the
+        breaker, which is the gain, but the cut-off survives it, so a later
+        timeout cannot keep the breaker shut past the old rule's own deadline.
+
+        ``forget`` is True when the ENDPOINT has fully answered, and then (only
+        then) it forgets its own escalation; a partial answer (the first option
+        batch came back, the rest timed out) closes the breaker but leaves the
+        endpoint's climb where it was, or it would restart at 30 s every cycle
+        (review of 3fb52df, concern C2)."""
         if self._open_until is not None:
             log.info("webull quotes: %s answered again; breaker closed",
                      self._endpoint)
         self._failures = 0
         self._open_until = None
+        if forget:
+            # Only the endpoint that answered forgets its escalation; another
+            # endpoint that is still timing out keeps climbing toward the cap.
+            self._non_timeout_sources.discard(source)
+            self._openings.pop(source, None)
+        if self._cutoff is not None and (
+                sent is None or sent >= self._cutoff):
+            self._cutoff = None
 
     # -------------------------------------------------------- the bars breaker
     # A second, independent breaker for `stock_bars` alone (round 4, N5). Same
@@ -1402,31 +1741,49 @@ class WebullQuotes:
         return (self._bar_open_until is not None
                 and self._clock() < self._bar_open_until)
 
-    def _record_bar_failure(self, exc: BaseException) -> None:
+    def _record_bar_failure(self, exc: BaseException, *,
+                            sent: float | None = None) -> None:
         self._bar_failures += 1
+        kind = classify_failure(exc)
+        if kind != FAILURE_TIMEOUT:
+            self._bar_run_timeouts_only = False
         log.warning("webull quotes: bars fetch failed (%s: %s)",
                     type(exc).__name__, self._redacted(exc))
-        rate_limited = getattr(exc, "http_status", None) == RATE_LIMIT_HTTP_STATUS
+        rate_limited = kind == FAILURE_RATE_LIMIT
+        now = self._clock()
+        straddle = straddled(now, now if sent is None else sent, self._bar_cutoff)
+        self._bar_cutoff = cutoff_after_failure(
+            now, now if sent is None else sent, self._bar_cutoff)
+        if straddle:
+            self._bar_open_until = now + STRADDLE_HOLD_S
         if rate_limited or self._bar_failures >= BREAKER_THRESHOLD:
-            self._bar_open_until = self._clock() + BREAKER_COOLDOWN_S
-            self._bar_open_reason = (
-                "rate limited (HTTP 429)" if rate_limited else
-                f"{self._bar_failures} consecutive failures")
+            self._bar_open_until, self._bar_cutoff = breaker_deadline(
+                now, now if sent is None else sent, rate_limited,
+                self._bar_run_timeouts_only, self._bar_openings,
+                self._bar_cutoff)
+            cooldown = self._bar_open_until - now
+            self._bar_openings += 1
+            cause = _opening_cause(rate_limited, self._bar_run_timeouts_only,
+                                   self._bar_failures)
+            self._bar_open_reason = cause
             log.warning(
                 "webull quotes: bars %s against %s; not asking again for "
                 "%.0fs. The option-chain snapshot and listing calls on this "
                 "reader are unaffected -- they have their own breaker.",
-                ("rate limited (HTTP 429)" if rate_limited else
-                 f"{self._bar_failures} consecutive failures"),
-                self._endpoint, BREAKER_COOLDOWN_S)
+                cause, self._endpoint, cooldown)
 
-    def _record_bar_success(self) -> None:
+    def _record_bar_success(self, *, sent: float | None = None) -> None:
         if self._bar_open_until is not None:
             log.info("webull quotes: bars %s answered again; bars breaker "
                      "closed", self._endpoint)
         self._bar_failures = 0
         self._bar_open_until = None
         self._bar_open_reason = None
+        self._bar_run_timeouts_only = True
+        self._bar_openings = 0
+        if self._bar_cutoff is not None and (
+                sent is None or sent >= self._bar_cutoff):
+            self._bar_cutoff = None
 
     def bar_breaker_reason(self) -> str | None:
         """Why the bars breaker is open and until when, or ``None`` if closed.
@@ -1459,13 +1816,17 @@ class WebullQuotes:
         market with no bid.
 
         After ``BREAKER_THRESHOLD`` consecutive failed requests the host is not
-        asked at all for ``BREAKER_COOLDOWN_S``, and this returns ``{}`` at
-        once. The log says so when it opens and names each failure's cause.
+        asked at all for ``BREAKER_COOLDOWN_S`` (a run made only of timeouts:
+        ``TIMEOUT_COOLDOWN_BASE_S`` doubling up to it; a 429 always the full
+        time), and this returns ``{}`` at once. The log says so when it opens and names each failure's cause.
         """
         if not symbols:
             return {}
         wanted = list(symbols)
         out: dict[str, Snapshot] = {}
+        # True until a batch fails (or is skipped by an open breaker): only a
+        # snapshot whose EVERY batch answered clears the endpoint's escalation.
+        every_batch_answered = True
         # Chunked here rather than in the caller. The cap is the venue's and it
         # is enforced with a 417, so a caller that forgets does not get a short
         # answer -- it gets a source that stopped working, mid-session, with a
@@ -1476,14 +1837,21 @@ class WebullQuotes:
             # request, so a breaker that opens mid-call spares the rest of it.
             if self._breaker_open():
                 break
+            sent_at = self._clock()
             try:
                 resp = self._client().get_option_snapshot(batch, _CATEGORY)
             except Exception as exc:
-                self._record_failure(exc, len(batch))
+                self._record_failure(exc, len(batch), "snapshot", sent=sent_at)
+                every_batch_answered = False
                 continue
             # The venue answered. What it answered is judged below, row by
-            # row; a request that completes is a host that is reachable.
-            self._record_success()
+            # row; a request that completes is a host that is reachable. A
+            # PARTIAL answer (the first batch came back, a later one timed out)
+            # closes the breaker but does not clear the endpoint's escalation:
+            # only the last batch of a snapshot whose every batch answered does.
+            self._record_success(
+                "snapshot", forget=every_batch_answered
+                and i + MAX_SYMBOLS_PER_REQUEST >= len(wanted), sent=sent_at)
             try:
                 body = resp.json() if hasattr(resp, "json") else resp
             except Exception:
@@ -1533,14 +1901,15 @@ class WebullQuotes:
         """
         if self._breaker_open():
             return None
+        sent_at = self._clock()
         try:
             resp = self._instrument_client().list_option_contracts(
                 category=_CATEGORY, underlying_symbols=underlying,
                 status="LISTING", pagination_key=pagination_key)
         except Exception as exc:
-            self._record_failure(exc, 1)
+            self._record_failure(exc, 1, "list_contracts", sent=sent_at)
             return None
-        self._record_success()
+        self._record_success("list_contracts", sent=sent_at)
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
@@ -1577,12 +1946,13 @@ class WebullQuotes:
         """
         if self._breaker_open():
             return None
+        sent_at = self._clock()
         try:
             resp = self._market_client().get_snapshot([symbol], _STOCK_CATEGORY)
         except Exception as exc:
-            self._record_failure(exc, 1)
+            self._record_failure(exc, 1, "stock_snapshot", sent=sent_at)
             return None
-        self._record_success()
+        self._record_success("stock_snapshot", sent=sent_at)
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
@@ -1737,13 +2107,14 @@ class WebullQuotes:
                                  "range") from exc
         # Read BEFORE the request, not after the response (design 4.1).
         requested_at = self._wall_clock().astimezone(dt.UTC)
+        sent_at = self._clock()
         try:
             resp = self._market_client().get_batch_history_bar(
                 [symbol], _STOCK_CATEGORY, _BAR_TIMESPAN_1M, **kwargs)
         except Exception as exc:
-            self._record_bar_failure(exc)
+            self._record_bar_failure(exc, sent=sent_at)
             return None
-        self._record_bar_success()
+        self._record_bar_success(sent=sent_at)
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
