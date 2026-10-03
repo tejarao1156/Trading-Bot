@@ -949,7 +949,7 @@ def _prereg(kind: str, obs: Sequence[MinuteObs]) -> list[dict[str, Any]]:
     out = []
     for number, fn in ((1, lambda w: abs(w.r(15))), (2, lambda w: w.range_bp)):
         pr = _paired(obs, fn)
-        if pr.n and pr.n >= MIN_SAMPLE:
+        if pr.n:                    # the floor is enforced once, in _family_entry
             z, p, contrib = _rank_test(pr)
             out.append(_family_entry(kind, number, pr.n, z, p, pr.dates, contrib))
         else:

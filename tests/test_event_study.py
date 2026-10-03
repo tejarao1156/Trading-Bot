@@ -537,7 +537,7 @@ def test_the_result_carried_a_nan_into_the_json(strong):
     assert "NaN" not in text and "Infinity" not in text
 
 
-def test_the_decay_curve_mixed_two_samples(strong):
+def test_the_decay_curve_lost_its_last_slice(strong):
     dec = strong[2]["kinds"]["cpi"]["minute_level"]["decay"]
     assert dec["label"] == "DESCRIPTION" and len(dec["steps"]) == 24
     assert {s["n"] for s in dec["steps"]} == {dec["n"]}
