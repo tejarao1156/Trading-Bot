@@ -109,9 +109,10 @@ def test_the_window_opens_one_minute_after_the_official_open(config, log):
     (09:46). The operator asked for the drive to start at the open and approved
     09:31 on paper on 3 Oct 2026, so the shipped window opens one minute after
     the official open; ``tests/test_opening_drive_early_start.py`` holds the
-    rest of that change. The 09:46 start is the one-line rollback
-    (``opening_drive_first_entry_min`` = 16.0) and is still proved below, so the
-    old behaviour stays reachable and tested.
+    rest of that change. The 09:46 start is the rollback
+    (``opening_drive_first_entry_min`` = 16.0, set in the service environment or
+    the settings row -- a seeded row outranks the code default) and is still
+    proved below, so the old behaviour stays reachable and tested.
     """
     # One 09:30 bar whose close is +0.50% from its open: the print a cycle at
     # 09:31 sees. Five-minute shape, as this file's other tests use.

@@ -727,7 +727,19 @@ DEFAULTS: dict[str, Any] = {
     # not move -- which a hard-coded "09:31" would also get right today and
     # would stop getting right the moment an open ever shifts.
     #
-    # **The rollback is one line: set this to 16.0** (09:46, the old start).
+    # **The rollback is 16.0 (09:46, the old start), set where it is obeyed --
+    # and editing THIS default is not where.** ``ConfigTable.seed`` writes every
+    # default as a settings row on the first boot with Postgres reachable, a row
+    # outranks a default, so once seeded (as 1.0) an edit of this line alone
+    # changes nothing on the running bot; the only trace is a WARNING that the
+    # table overrules the built-in value. The two rollbacks that work, each
+    # proved through ``apply_overlay`` by
+    # ``test_editing_the_default_alone_did_not_roll_the_drive_back_once_the_row_was_seeded``:
+    #   1. ``TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN=16.0`` in the service
+    #      environment (an environment value outranks a row), then restart; or
+    #   2. set the settings row ``opening_drive_first_entry_min`` to 16.0, then
+    #      restart. (Editing this default to 16.0 AND clearing the 1.0 row with
+    #      ``python -m tbot.storage.config_sync --apply`` also works.)
     #
     # The operator asked for 09:31 five times between 28 Sep and 3 Oct 2026 and
     # said "Go" to it on paper (one contract, every risk and cost rule

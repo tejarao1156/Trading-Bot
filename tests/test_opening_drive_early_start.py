@@ -6,11 +6,13 @@ turned into research instead of being built. The research said, plainly, that
 eight years of the underlying show no measurable difference between start
 times and that the spread is wider at the open ($5.00 round trip at 09:31
 against $3.00 at 09:46). The operator's answer was "Go": a paper-only change,
-one contract, every risk and cost rule unchanged, and a one-line rollback.
+one contract, every risk and cost rule unchanged, and a rollback.
 
 What is under test is therefore not whether 09:31 pays. It is that the change
-reaches the running bot, can be undone in one line, and does not open a way to
-trade on a book or a bar that is not today's.
+reaches the running bot, can be undone where the undoing is obeyed (the service
+environment or the settings row; NOT the code default, which a seeded row
+outranks), and does not open a way to trade on a book or a bar that is not
+today's.
 
 Each test is named after the mistake it guards, and each was mutation-proven:
 the defect was reinstated, the named test failed, the defect was removed.
@@ -108,12 +110,13 @@ def _read(config, at, series, log, *, webull: bool = True):
 
 
 # ========================================================== the key and the row
-def _live_row_app(tmp_path, rows: dict):
+def _live_row_app(tmp_path, rows: dict, env: dict | None = None):
     """The app built the way the live service builds it: DEFAULTS, then the
     settings table (here the last-known-good cache the service falls back to,
     which mirrors the table), then the overlay."""
     (tmp_path / "config_cache.json").write_text(json.dumps(rows))
-    return build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    return build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+                  **(env or {})})
 
 
 def test_a_changed_default_did_not_reach_the_running_bot_because_a_settings_row_outranked_it(
@@ -176,16 +179,117 @@ def test_the_new_key_ships_at_nine_thirty_one_and_is_bounded_like_its_neighbours
         assert any(NEW in c for c in complaints), (bad, complaints)
 
 
-def test_the_rollback_is_one_line_and_restores_nine_forty_six(config, log):
-    """``opening_drive_first_entry_min = 16.0`` is the whole rollback."""
+class _RowStore:
+    """A settings table's mirror: rows keyed by name, ``ON CONFLICT DO NOTHING``.
+
+    The real ``ConfigTable.seed`` runs against it, so what the first boot with
+    Postgres reachable writes is what the test then reads back.
+    """
+    enabled = True
+
+    def __init__(self):
+        self.rows: dict[str, str] = {}
+
+    def apply_schema(self, sql):
+        return True
+
+    def connect(self):
+        return False            # nothing to purge from a stub
+
+    def write(self, table, row, conflict_key=None):
+        self.rows.setdefault(row["key"], row["value_json"])
+        return True
+
+
+def _seeded_overlay(*, extra: dict | None = None) -> dict:
+    """What ``build`` reads back after ``seed`` has run, through the real
+    validator: every default is a row, then the operator's own rows on top."""
+    from tbot.storage.config_table import ConfigTable
+    store = _RowStore()
+    ConfigTable(mirror=store).seed(DEFAULTS, now="2026-10-03T00:00:00Z")
+    rows = {k: json.loads(v) for k, v in store.rows.items()}
+    rows.update(extra or {})
+    accepted, _ = validate_overlay(rows, DEFAULTS)
+    return accepted
+
+
+def test_editing_the_default_alone_did_not_roll_the_drive_back_once_the_row_was_seeded():
+    """The documented rollback said "set this to 16.0" in ``config.py``.
+
+    ``ConfigTable.seed`` writes every default as a row on the first boot with
+    Postgres reachable, so the new key is a row of 1.0 from then on, and a row
+    outranks a default. Composed with the real functions: the default edited to
+    16.0 still reads 1.0, and the drive keeps entering from 09:31 with nothing
+    but a WARNING to say so. The same mistake the first test in this file is
+    about, on the way back.
+    """
+    from tbot.storage.config_sync import apply_overlay
+    rows = _seeded_overlay()
+    assert rows[NEW] == 1.0, "the seed did not write the new key as a row"
+    edited_default = load_config({}) | {NEW: 16.0}
+    got = apply_overlay(edited_default, rows, env={})
+    assert got[NEW] == 1.0, (
+        "the table no longer outranks the default; the rollback comment in "
+        "config.py (and the next test) are stale")
+
+
+def test_the_rollback_to_nine_forty_six_reaches_the_seeded_running_bot(
+        tmp_path, config, log):
+    """Both rollbacks that work, through the composition ``build`` runs, with the
+    seeded row of 1.0 present. The app is built, not hand-assembled."""
+    from tbot.storage.config_sync import apply_overlay
     series = _one_minute_bars(closes={"09:30": 401.6, "09:44": 401.7,
                                       "09:45": 401.7})
-    rolled_back = config | {NEW: 16.0}
-    assert _read(rolled_back, _et(9, 31, 30), series, log).fires is False
-    assert _read(rolled_back, _et(9, 45, 59), series, log).fires is False
-    assert _read(rolled_back, _et(9, 46, 0), series, log).fires is True
-    # shipped, the same minute fires
-    assert _read(config, _et(9, 31, 30), series, log).fires is True
+    seeded = _seeded_overlay()
+    assert seeded[NEW] == 1.0
+
+    # 1. the environment: outranks the row.
+    env = {"TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN": "16.0"}
+    by_env = apply_overlay(load_config(env), seeded, env=env)
+    assert by_env[NEW] == 16.0
+    # 2. the row itself, set to 16.0.
+    by_row = apply_overlay(load_config({}), _seeded_overlay(extra={NEW: 16.0}),
+                           env={})
+    assert by_row[NEW] == 16.0
+
+    for name, rolled in (("environment", by_env), ("row", by_row)):
+        rolled = rolled | {"opening_drive_max_fires_per_day": 1,
+                           "opening_drive_end_min": 28.0}
+        assert _read(rolled, _et(9, 31, 30), series, log).fires is False, name
+        assert _read(rolled, _et(9, 45, 59), series, log).fires is False, name
+        assert _read(rolled, _et(9, 46, 0), series, log).fires is True, name
+    # shipped, over the seeded 1.0 row, the same minute fires
+    shipped = apply_overlay(load_config({}), seeded, env={})
+    assert shipped[NEW] == 1.0
+    assert _read(shipped | {"opening_drive_max_fires_per_day": 1,
+                            "opening_drive_end_min": 28.0},
+                 _et(9, 31, 30), log=log, series=series).fires is True
+
+    # and through the app itself, the way the service builds it
+    for case, rows, app_env in (
+            ("environment over a seeded row", {NEW: 1.0}, env),
+            ("the row set to 16.0", {NEW: 16.0}, None)):
+        sub = tmp_path / case.replace(" ", "_")
+        sub.mkdir()
+        app = _live_row_app(sub, rows, app_env)
+        try:
+            assert app.config[NEW] == 16.0, case
+        finally:
+            app.close()
+
+
+def test_the_rollback_instructions_in_the_code_name_a_rollback_that_works():
+    """The comment on the key is what an operator reads under pressure. It must
+    name the environment variable and say that the default alone is not it."""
+    import inspect
+
+    from tbot import config as cfg_module
+    text = inspect.getsource(cfg_module)
+    at = text.index('"opening_drive_first_entry_min": 1.0')
+    comment = text[max(0, at - 3_500):at]
+    assert "TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN=16.0" in comment
+    assert "editing THIS default is not where" in comment
+    assert "The rollback is one line: set this to 16.0" not in comment
 
 
 def test_the_prod_profile_still_bars_the_drive_at_nine_thirty_one(log):
@@ -273,13 +377,24 @@ def test_the_earlier_start_never_trades_on_an_old_one_minute_bar(
 @pytest.mark.parametrize("minute", [31, 32])
 def test_nothing_is_read_at_the_very_start_unless_the_first_bar_has_closed(
         config, log, minute):
-    """09:31 and 09:32 have no stale scenario (the 09:30 bar is at most 130 s
-    old), so the only way to be wrong is to read a bar that has not closed."""
+    """09:31 and 09:32 have no stale scenario (the newest closed bar is at most
+    130 s old), so the only way to be wrong is to read a bar that has not closed.
+
+    The series carries the closed bars (+0.10% from the open, below the 0.30%
+    trigger) and the bar still forming at the decision minute, whose close would
+    be +1.25%. Before, the series held the forming bar alone, so the drive
+    refused on "no bar stamped at the official open" and ignoring ``final_only``
+    went unseen. Here the official open is present, so the forming bar's close is
+    the only thing that can make this fire.
+    """
     now = _et(9, minute, 10)
-    forming = BarSeries("TSLA", "1m", [Bar(ts=_et(9, minute), open=400.0, high=402.0,
-                                           low=400.0, close=402.0, volume=1)])
-    reading = _read(config, now, forming, log)
+    closed = {f"09:{m:02d}": 400.4 for m in range(30, minute)}
+    series = _one_minute_bars(closes={**closed, f"09:{minute:02d}": 405.0})
+    assert any(b.ts == _et(9, minute) for b in series.bars)      # it is there
+    reading = _read(config, now, series, log)
     assert reading.fires is False
+    assert reading.move == pytest.approx(0.001), reading.why     # the closed bar's
+    assert reading.bar_age_s == pytest.approx(70.0)
 
 
 def test_the_earlier_start_never_trades_on_a_five_minute_bar_past_its_bound(
@@ -461,17 +576,6 @@ def test_the_old_floor_arithmetic_and_the_assumed_delay_cannot_drift_apart():
     assert od.ASSUMED_BOOK_DELAY_S == ASSUMED_DELAY_S
 
 
-# ================================================== the book guard sits on the path
-def test_select_contract_is_the_only_door_and_the_book_guard_is_inside_it():
-    """Nothing in app.py can be edited from this group, so the guard must be on
-    the path ``app.py`` already calls. This fails if it moves out."""
-    import inspect
-
-    from tbot.compute.opening_drive import select_contract as sc
-    source = inspect.getsource(sc)
-    assert "book_refusal(" in source
-
-
 # ============================== pricing at 09:31: the recorded Webull ask alone
 AT = dt.datetime(2026, 9, 3, 9, 31, 49, tzinfo=ET)
 HALF = 0.5
@@ -528,23 +632,51 @@ def test_a_stamped_book_at_nine_thirty_one_is_priced_from_the_recorded_ask_alone
     assert book_refusal(book, _fire_reading(AT)) is None
 
 
-def test_the_same_morning_book_read_as_yesterdays_proposes_nothing(app, snapshot):
-    """The control: same clock, same bars, but the book's own stamp is the
-    previous close. The drive must propose nothing, and say nothing false."""
+def _morning_proposal(app, book, caplog):
     session = session_for(AT.date())
     bars = [Bar(ts=session.open, open=400.0, high=402.0, low=400.0, close=402.0,
                 volume=500_000)]
     app.dashboard.intraday = BarSeries("TSLA", "5m", bars)
     app.dashboard.regime = None
-    stale = dataclasses.replace(
-        _webull_stamped(snapshot),
-        snapshot_ts=dt.datetime(2026, 9, 2, 15, 59, 50, tzinfo=ET).astimezone(dt.UTC))
     propose = _make_proposer(app.config, app.dashboard,
                              app.dashboard.opening_drive_log)
     result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True)
-    intents = [i for i in propose(stale, [], result)
-               if (i.meta or {}).get("strategy") == "opening_drive"]
-    assert intents == []
+    with caplog.at_level("INFO", logger="tbot.compute.opening_drive"):
+        intents = [i for i in propose(book, [], result)
+                   if (i.meta or {}).get("strategy") == "opening_drive"]
+    return intents, result
+
+
+def test_the_same_morning_book_read_as_yesterdays_proposes_nothing(
+        app, snapshot, caplog):
+    """The control: same clock, same bars, same fresh ingest, but the book's own
+    stamp is 129 seconds before the decision, which is 09:29:40 -- before the
+    bell.
+
+    129 s is chosen to sit inside the 300 s entry-freshness limit, so the age
+    gates, the repricing and the budget all pass it and the book guard is the one
+    thing between this book and an order. (A stamp from the previous close was
+    refused by the age gate long before the guard was asked, which is why the
+    earlier version of this test survived the guard being removed.) The book a
+    minute later, stamped after the bell, is the positive control: same code,
+    same quotes, and it trades.
+    """
+    ingest = AT.astimezone(dt.UTC)
+    book = _webull_stamped(snapshot)
+    yesterdays = dataclasses.replace(
+        book, snapshot_ts=ingest - dt.timedelta(seconds=129))
+    assert yesterdays.data_age_s == pytest.approx(129.0)
+    assert yesterdays.data_age_s < app.config["max_chain_staleness_s"]
+    assert book_refusal(yesterdays, _fire_reading(AT)) is not None
+
+    intents, result = _morning_proposal(app, yesterdays, caplog)
+    assert intents == [], "the drive bought from a book struck before the bell"
+    assert "before the official open" in caplog.text
+
+    todays = dataclasses.replace(book, snapshot_ts=ingest - dt.timedelta(seconds=60))
+    caplog.clear()
+    intents, result = _morning_proposal(app, todays, caplog)
+    assert intents, f"the control book was refused too: {result.errors}"
 
 
 def test_the_budget_and_the_cap_are_what_they_were_at_nine_thirty_one(tmp_path):
@@ -568,3 +700,55 @@ def test_with_the_new_key_at_sixteen_the_whole_drive_is_as_it_was(config, log):
                                      last_close=402.0)
         got = _read(rolled, now, series, log)
         assert got.fires is fires, (hh, mm, got.why)
+
+
+def test_with_the_new_key_at_sixteen_the_two_book_guards_change_no_pick(
+        config, monkeypatch):
+    """The switch off is not only the window. ``book_refusal`` and
+    ``_row_predates_open`` stay on when the key is 16.0, so "the bot behaves as
+    before" needs them to be inert on every healthy book of 09:46 to 09:57.
+
+    Healthy means what the live sources ship: Webull stamped a few seconds ago,
+    rows stamped after the bell or not stamped at all; and a source whose age is
+    only assumed, at or after the old 15-minute floor. For each, the pick with
+    the guards must be the pick with both neutered -- the rule as it stood before
+    this change -- and it must exist, so an over-strict guard cannot pass by both
+    sides returning nothing.
+    """
+    from tbot.compute import opening_drive as od
+    rolled = config | {NEW: 16.0}
+    expiry = DAY + dt.timedelta(days=3)
+
+    def rows(at):
+        return [
+            _quote(402.0, "C", expiry, bid=0.88, ask=0.90, delta=0.30,
+                   quoted_at=at - dt.timedelta(seconds=20)),
+            _quote(404.0, "C", expiry, bid=0.60, ask=0.62, delta=0.22),   # unstamped
+            _quote(400.0, "C", expiry, bid=1.10, ask=1.12, delta=0.38,
+                   quoted_at=at - dt.timedelta(seconds=45)),
+        ]
+
+    cases = []
+    for hh, mm in ((9, 46), (9, 50), (9, 57)):
+        at = _et(hh, mm, 20)
+        cases.append(("webull", at, _book(
+            snapshot_ts=at - dt.timedelta(seconds=5), ingest_ts=at,
+            age_basis="measured_stamps", quotes=rows(at))))
+        cases.append(("nasdaq", at, _book(
+            snapshot_ts=at, ingest_ts=at, publisher_stamped=False,
+            assumed_delay_s=ASSUMED_DELAY_S, quotes=rows(at),
+            source="nasdaq_chain")))
+
+    def picks():
+        return [(name, select_contract(book, _fire_reading(at), asof=DAY,
+                                       config=rolled))
+                for name, at, book in cases]
+
+    with_guards = picks()
+    monkeypatch.setattr(od, "book_refusal", lambda snapshot, reading: None)
+    monkeypatch.setattr(od, "_row_predates_open", lambda quote, opened: False)
+    without_guards = picks()
+    assert [p.occ_symbol if p else None for _, p in with_guards] == \
+           [p.occ_symbol if p else None for _, p in without_guards]
+    assert all(p is not None for _, p in with_guards), [
+        n for n, p in with_guards if p is None]

@@ -9,7 +9,9 @@ out. That is the whole strategy. What follows is why it is in the lab.
 
 **The 09:31 start was asked for, not found.** The operator asked for it five
 times between 28 Sep and 3 Oct 2026 and approved it on paper (one contract, all
-risk and cost rules unchanged, a one-line rollback). The research behind it
+risk and cost rules unchanged, and a rollback to 16.0 that has to be set in the
+service environment or the settings row: a row outranks the code default, so
+editing the default alone does not roll back a seeded bot). The research behind it
 (``docs/audit/research/open-and-events.md``) is plain that the evidence does not
 support it: on eight years of the underlying the drive's rule shows no
 measurable difference between start times (09:31 -6.6 bp over a 45-minute hold,

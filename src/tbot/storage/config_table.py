@@ -370,7 +370,11 @@ BOUNDS: dict[str, tuple[float, float]] = {
     #
     # The ceiling is 60.0 because a "drive" that starts an hour after the open
     # is not the strategy this was measured as; the operator wanting a later
-    # entry wants a different proposer. 16.0 is the one-line rollback to 09:46.
+    # entry wants a different proposer. 16.0 restores 09:46, but it must be set
+    # where a row cannot outrank it: `TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN=16.0` in
+    # the service environment, or the settings row itself. Editing the default in
+    # `config.py` alone does nothing once `seed` has written the row (a row
+    # outranks a default); see the comment on the key there.
     "opening_drive_first_entry_min": (1.0, 60.0),
     # The end of the window, in minutes after the same official open. 390 is
     # 16:00 ET, the close itself, past which the window cannot mean anything.
