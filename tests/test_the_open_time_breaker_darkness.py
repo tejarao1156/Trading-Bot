@@ -24,6 +24,13 @@ no network, no sleeping.
 """
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
+import tempfile
+from pathlib import Path
+
+from tbot.data.chain_router import SourceNotDue
+from tbot.data.webull_chain import SNAPSHOT_REQUESTS_PER_60S, WebullChainBuilder
 from tbot.data.webull_quotes import BREAKER_THRESHOLD, WebullQuotes
 from tests.test_the_open_time_breaker import (
     _CLOSE,
@@ -31,11 +38,13 @@ from tests.test_the_open_time_breaker import (
     LIVE_ROW,
     _Api,
     _bar_reader,
+    _book_rows,
     _Clock,
     _fetch,
     _Market,
     _rate_limited,
     _reader,
+    _rolling_max,
     _symbols,
     _timeout,
 )
@@ -305,11 +314,12 @@ class _PartlyAnsweringVenue:
 
 
 def test_a_partly_answering_endpoint_restarted_its_climb_at_thirty_seconds_every_cycle():
-    """The first option batch answers, the rest time out: each batch answer closed
-    the breaker AND forgot the endpoint's escalation, so every cycle opened the
-    breaker at 30 s again. Measured on round 1: 240 option requests an hour
-    against the old rule's 16 (15x). Only an endpoint whose every batch answered
-    forgets its climb. Measured now: 32 an hour, at most 4 in any 60 s."""
+    """A caller that passes SEVERAL batches in one ``snapshot`` call (``overlays()``;
+    the chain builder does not, see the next test): the first option batch answers,
+    the rest time out. Each batch answer closed the breaker AND forgot the
+    endpoint's escalation, so every cycle opened the breaker at 30 s again. Only a
+    call whose every batch answered forgets its climb. This pins the multi-batch
+    path; it says nothing about production's figure, which is below."""
     clock = _Clock()
     venue = _PartlyAnsweringVenue(clock)
     q = _reader(venue, clock)
@@ -323,3 +333,80 @@ def test_a_partly_answering_endpoint_restarted_its_climb_at_thirty_seconds_every
     window = max(sum(1 for t in venue.option_times if t0 <= t < t0 + 60.0)
                  for t0 in venue.option_times)
     assert window <= 5, f"{window} option requests inside one 60 s window"
+
+
+class _PartlyAnsweringChainVenue:
+    """Fake SDK clients for the REAL chain builder: the stock print answers, the
+    first option batch of each cycle answers and every later batch times out."""
+
+    def __init__(self, clock: _Clock, wall0: dt.datetime) -> None:
+        self.clock, self.wall0 = clock, wall0
+        self.option_times: list[float] = []
+        self.all_times: list[float] = []
+        self._option_calls_this_cycle = 0
+
+    def now(self) -> dt.datetime:
+        return self.wall0 + dt.timedelta(seconds=self.clock.t)
+
+    def list_option_contracts(self, **kw):
+        self.all_times.append(self.clock.t)
+        return {"instruments": [
+            {"symbol": s, "root_symbol": "TSLA", "def_type": "STANDARD",
+             "multiplier": 100, "status": "LISTING"} for s in _book_rows()]}
+
+    def get_snapshot(self, symbols, category, **kw):
+        self.all_times.append(self.clock.t)
+        self._option_calls_this_cycle = 0
+        return [{"symbol": "TSLA", "price": "350.00", "bid": "349.95",
+                 "ask": "350.05",
+                 "quote_time": int((self.now() - dt.timedelta(seconds=1))
+                                   .timestamp() * 1000)}]
+
+    def get_option_snapshot(self, symbols, category):
+        self.option_times.append(self.clock.t)
+        self.all_times.append(self.clock.t)
+        self._option_calls_this_cycle += 1
+        if self._option_calls_this_cycle == 1:
+            stamp = int((self.now() - dt.timedelta(seconds=2)).timestamp() * 1000)
+            return [dict(LIVE_ROW, symbol=s, bid="10.00", ask="10.10",
+                         delta="0.5", imp_vol="0.76", quote_time=stamp,
+                         last_trade_time=stamp, delay_minutes=0) for s in symbols]
+        self.clock.t += 2.0
+        raise _timeout()
+
+
+def test_a_partly_answering_endpoint_through_the_real_builder_stayed_inside_the_stated_bound():
+    """The figure round 2 wrote ("32 an hour") was measured on a call shape the
+    chain builder never makes, while production kept the round-1 behaviour. This
+    drives the REAL ``WebullChainBuilder`` over the real reader for an hour of 60 s
+    cycles against an endpoint whose first option batch answers and whose later
+    batches time out, and pins the TRUE figures. Measured: 240 option requests an
+    hour (301 in all, with the stock prints and the listing), at most 4 option and
+    6 requests in any 60 s, against the old rule's 16 an hour (the reviewer's
+    measurement of the old tree, not reproduced here). 15 times the old rule's
+    requests, and far inside the 48 per 60 s the builder's limiter enforces: bounded,
+    not a ban risk."""
+    clock = _Clock(0.0)
+    venue = _PartlyAnsweringChainVenue(
+        clock, dt.datetime(2026, 10, 1, 14, 0, 0, tzinfo=dt.UTC))
+    q = WebullQuotes(app_key="k", app_secret="s")
+    q._api = venue
+    q._instrument_api = venue
+    q._market_api = venue
+    q._clock = clock
+    q._wall_clock = venue.now
+    with tempfile.TemporaryDirectory() as tmp:
+        builder = WebullChainBuilder(q, Path(tmp), wall_clock=venue.now,
+                                     budget_s=9.0, clock=clock,
+                                     rate_ledger_dir=Path(tmp) / "rate")
+        for k in range(60):
+            clock.t = max(clock.t, 60.0 * k)
+            with contextlib.suppress(SourceNotDue):
+                builder.fetch(venue.now())
+    assert len(venue.option_times) <= 240, len(venue.option_times)
+    assert len(venue.option_times) >= 200, (
+        "the scenario no longer reaches the endpoint: it proves nothing")
+    assert len(venue.all_times) <= 310, len(venue.all_times)
+    assert _rolling_max(venue.option_times) <= 5
+    assert _rolling_max(venue.all_times) <= 6
+    assert _rolling_max(venue.all_times) < SNAPSHOT_REQUESTS_PER_60S // 4

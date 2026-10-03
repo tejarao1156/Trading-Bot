@@ -189,11 +189,12 @@ __all__ = [
     "armed_for",
     "breaker_cooldown_s",
     "breaker_deadline",
-    "cutoff_after_failure",
     "classify_failure",
+    "cutoff_after_failure",
     "endpoint_problem",
     "overlay_from_snapshot",
     "quote_from_snapshot",
+    "straddled",
 ]
 
 log = logging.getLogger(__name__)
@@ -472,19 +473,49 @@ attempt is 1 stock print plus up to 3 option batches, and each endpoint climbs i
 own ladder. Over a persistent two-hour outage with 60 s cycles: a whole host
 timing out sends 15 requests (the old rule 10), at most 3 in any 60 s; the option
 endpoint alone sends 48 (old 32), at most 4 in any 60 s; the bars send 14 (old 10),
-at most 1 in any 60 s. A snapshot whose first batch answers and whose later
-batches time out sends 32 an hour, at most 4 in any 60 s. All far inside the 48
-per 60 s that the builder's limiter enforces
-(``webull_chain.SNAPSHOT_REQUESTS_PER_60S``, vendor limit 60).
+at most 1 in any 60 s. All far inside the 48 per 60 s that the builder's limiter
+enforces (``webull_chain.SNAPSHOT_REQUESTS_PER_60S``, vendor limit 60).
+
+**The partly answering endpoint, measured through the REAL builder (round 3, the
+second review's concern C2).** The stock print answers, the first option batch of
+each cycle answers and every later batch times out, for one hour of 60 s cycles.
+The builder hands the reader ONE 20-symbol batch per ``snapshot`` call
+(``webull_chain.py``, ``_ask``), so each answered batch is a complete answer to
+its call and the endpoint's climb is forgotten every cycle: **240 option requests
+an hour (301 requests in all), at most 4 option and 6 requests in any 60 s**,
+against the old rule's 16 an hour. That is 15 times the old rule and still far
+inside the 48 per 60 s cap, so it is bounded and not a ban risk, but it is the
+true figure; round 2 wrote "32 an hour", which production never reached (the
+``forget`` argument below only takes effect for a caller that passes several
+batches in ONE ``snapshot`` call, which is ``overlays()`` and nothing in the
+Webull-only chain). ``test_a_partly_answering_endpoint_through_the_real_builder_
+stayed_inside_the_stated_bound`` pins the figures through the builder.
 
 Every other failure, and any 429 at any moment, keeps :data:`BREAKER_COOLDOWN_S`.
 
-**The cut-off (round 2, :func:`breaker_deadline`).** The ladder sums to 930 s, and
-each endpoint starts its own climb, so on its own it can keep a breaker shut LONGER
-than the flat rule: a 13 minute outage kept the chain dark five minutes past the
-old 09:46 (``test_a_thirteen_minute_outage_kept_the_chain_dark_past_the_old_
-rule``). So a run made only of timeouts is cut at its first opening + 900 s, per
-breaker, and only a failure at or after that moment re-arms it to failure + 900 s.
+**The cut-off is the OLD rule's own deadline (rounds 2 and 3,
+:func:`breaker_deadline`).** The ladder sums to 930 s, and each endpoint starts its
+own climb, so on its own it can keep a breaker shut LONGER than the flat rule: a 13
+minute outage kept the chain dark five minutes past the old 09:46. Round 2 cut a
+run of timeouts at its first opening + 900 s, but followed what the NEW reader saw,
+and three other shapes (a flap, a request that straddled the cut-off, a 5xx on a
+ladder probe) were still dark longer, up to 900 s. Round 3 follows what the OLD
+rule saw, which is nothing between its opening and its deadline: the first opening
+of a run sets the cut-off at that opening + 900 s; no opening except a 429 keeps the
+breaker shut past it; only a request SENT at or after it moves it (a failure: to
+that failure + 900 s) or ends the run (an answer); a request sent before it changes
+nothing, however it ends and whenever it is recorded. Per breaker. A 429 at any
+moment holds exactly 900 s. Guarded against an embedded reference model of the old
+rule over random event sequences by ``test_the_new_breaker_was_never_later_than_the_
+old_one_for_any_event_shape``.
+
+**What is not exactly the old rule's schedule.** A request sent before the cut-off
+and recorded after it (a slow one) leaves the old rule's follow-up requests of the
+same cycle behind the cut-off for no reason but that it was slow; the breaker is
+held one base step (30 s) after it, whether or not it opened the breaker, so the
+next cycle's probe is the old rule's own. And a 429 drawn by a ladder probe that the
+old rule would never have sent holds the full 900 s from that moment (the operator's
+rule, "a 429 means STOP"), which can be later than the old rule's own probe.
 
 **The escalation is kept per endpoint, not per breaker.** The breaker is shared
 by ``snapshot``, ``list_contracts`` and ``stock_snapshot``, and the chain builder
@@ -492,10 +523,11 @@ calls ``stock_snapshot`` first every cycle, so after a cooldown that call is the
 probe. A success on one endpoint closes the breaker but forgets only THAT
 endpoint's escalation: an option snapshot that keeps timing out while the stock
 snapshot answers still climbs 30, 60, 120 ... 900 s and converges on the old
-rule, instead of sending three timed-out requests every cycle. And an endpoint
-forgets its climb only when it has FULLY answered: a snapshot whose first batch
-came back and whose later batches timed out closes the breaker but keeps the
-climb (round 2, concern C2: 240 option requests an hour became 32).
+rule, instead of sending three timed-out requests every cycle. And a call that
+passes several batches forgets its climb only when it has FULLY answered (a
+partial answer closes the breaker but keeps the climb); the chain builder passes
+one batch per call, so for it every answered batch is complete (see the measured
+figures above).
 """
 
 FAILURE_TIMEOUT = "timeout"
@@ -557,6 +589,16 @@ def breaker_cooldown_s(only_timeouts: bool, openings: int) -> float:
                BREAKER_COOLDOWN_S)
 
 
+def straddled(now: float, sent: float, cutoff: float | None) -> bool:
+    """True when a request was sent BEFORE the cut-off and recorded at or after it.
+
+    The old rule could not have sent it (its breaker was shut until the cut-off),
+    and the requests that follow it in the same cycle are drifting past the cut-off
+    for the same reason: they are later only because this one was slow, so the old
+    rule would not have sent those either. See :func:`breaker_deadline`."""
+    return cutoff is not None and sent < cutoff <= now
+
+
 def cutoff_after_failure(now: float, sent: float,
                          cutoff: float | None) -> float | None:
     """The cut-off after ANY failure, whether or not it opened the breaker.
@@ -603,17 +645,19 @@ def breaker_deadline(now: float, sent: float, rate_limited: bool,
       old rule never sent it. (A request sent at 09:45:07 that times out at
       09:45:10, after a cut-off of 09:45:09, is therefore not a re-arm.)
     * A 429 at any moment holds exactly ``now`` + :data:`BREAKER_COOLDOWN_S` and
-      moves the cut-off there. It is never shortened. A 429 drawn by a probe the
-      old rule would not have sent holds the full time anyway: the operator's rule,
-      "a 429 means STOP".
+      is never shortened. It also ENDS the run (the cut-off is cleared): for 900 s
+      nothing is sent, and what follows is judged afresh, exactly as the old rule
+      judged it, so a stream with no timeouts in it behaves exactly as before. A
+      429 drawn by a probe the old rule would not have sent holds the full time
+      anyway: the operator's rule, "a 429 means STOP".
 
-    A cut-off already in the past when it caps an opening (the straddle) leaves the
-    breaker open for requests at once. That allows at most one more request, and a
-    failure of that one is sent at or after the cut-off: the flat 900 s.
+    When the cap is already in the past (the straddle, a request sent before the
+    cut-off and recorded after it) the breaker is held one base step: the
+    follow-up requests of that cycle are not ones the old rule would have sent.
 
     Pure: the caller keeps the state and passes the clock in."""
     if rate_limited:
-        return now + BREAKER_COOLDOWN_S, now + BREAKER_COOLDOWN_S
+        return now + BREAKER_COOLDOWN_S, None
     cutoff = cutoff_after_failure(now, sent, cutoff)
     if cutoff is None:
         cutoff = now + BREAKER_COOLDOWN_S
@@ -1617,8 +1661,17 @@ class WebullQuotes:
         # again inside the very cycle the venue just refused.
         rate_limited = kind == FAILURE_RATE_LIMIT
         now = self._clock()
+        straddle = straddled(now, now if sent is None else sent, self._cutoff)
         self._cutoff = cutoff_after_failure(
             now, now if sent is None else sent, self._cutoff)
+        if straddle and not (rate_limited or self._failures >= BREAKER_THRESHOLD):
+            # A slow request sent before the cut-off and recorded after it, that
+            # did not open the breaker (an answer in between reset the count):
+            # the follow-up requests of this cycle are not ones the old rule would
+            # have sent, and a failure of one would re-arm the cut-off a cycle
+            # late. One base step keeps them out; the next cycle's probe is the
+            # old rule's own.
+            self._open_until = now + TIMEOUT_COOLDOWN_BASE_S
         if rate_limited or self._failures >= BREAKER_THRESHOLD:
             self._open_until, self._cutoff = breaker_deadline(
                 now, now if sent is None else sent, rate_limited,
@@ -1682,8 +1735,12 @@ class WebullQuotes:
                     type(exc).__name__, self._redacted(exc))
         rate_limited = kind == FAILURE_RATE_LIMIT
         now = self._clock()
+        straddle = straddled(now, now if sent is None else sent, self._bar_cutoff)
         self._bar_cutoff = cutoff_after_failure(
             now, now if sent is None else sent, self._bar_cutoff)
+        if straddle and not (rate_limited
+                             or self._bar_failures >= BREAKER_THRESHOLD):
+            self._bar_open_until = now + TIMEOUT_COOLDOWN_BASE_S
         if rate_limited or self._bar_failures >= BREAKER_THRESHOLD:
             self._bar_open_until, self._bar_cutoff = breaker_deadline(
                 now, now if sent is None else sent, rate_limited,

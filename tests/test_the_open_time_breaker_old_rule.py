@@ -39,6 +39,7 @@ from tests.test_the_open_time_breaker import (
     _CLOSE,
     _RECORDED,
     LIVE_ROW,
+    ServerException,
     _Clock,
     _dns,
     _rate_limited,
@@ -49,8 +50,14 @@ from tests.test_the_open_time_breaker import (
 )
 
 CYCLE_S = 60.0
+
+
+def _unauthorized() -> Exception:
+    return ServerException("UNAUTHORIZED", "", 401)
+
+
 _EXC = {"timeout": _timeout, "503": _server_error, "reset": _dns,
-        "429": _rate_limited}
+        "429": _rate_limited, "401": _unauthorized, "rt": RuntimeError}
 
 
 @pytest.fixture(autouse=True)
@@ -266,24 +273,43 @@ def _assert_never_later(scope, old: list[bool], new: list[bool], label="") -> No
 
 
 # ======================================================== the three shapes, named
-@pytest.mark.parametrize("scope", ["host", "option", "bars"])
-def test_a_flapping_outage_with_one_answering_second_was_dark_longer_than_the_old_rule(scope):
-    """The reviewer's most plausible shape: every request times out from 09:30:00
-    to 09:45:00 except for ONE second at 09:31:00; afterwards the venue answers.
-    The old rule never saw that answer (its breaker was shut) and shipped at
-    09:46:00. The new reader took the answer as the end of the run, started a new
-    run with a later deadline, and shipped for good at 09:48:00."""
-    segments = [(60.0, "timeout"), (61.0, "ok"), (900.0, "timeout")]
-    old, new = _compare(scope, segments)
+@pytest.mark.parametrize(("scope", "answer_at", "outage_ends"),
+                         [("host", 60.0, 900.0), ("option", 60.0, 900.0),
+                          ("bars", 180.0, 1050.0)])
+def test_a_flapping_outage_with_one_answering_second_was_dark_longer_than_the_old_rule(
+        scope, answer_at, outage_ends):
+    """The reviewer's most plausible shape: every request times out (2 s) from
+    09:30:00 to 09:45:00 except for ONE second at 09:31:00; afterwards the venue
+    answers. The old rule never saw that answer (its breaker was shut) and shipped
+    at 09:46:00. The new reader took the answer as the end of the run, started a new
+    run with a later deadline, and shipped for good at 09:48:00 (the bars reader,
+    with one request a cycle, needs its own input: an answer at 180 s and an outage
+    to 1,050 s, old 18 cycles, defect 22)."""
+    segments = [(answer_at, "timeout"), (answer_at + 1.0, "ok"),
+                (outage_ends, "timeout")]
+    old, new = _compare(scope, segments, timeout_s=2.0)
     _assert_never_later(scope, old, new)
 
 
-@pytest.mark.parametrize("answer_at", [31.0, 130.0, 400.0, 700.0, 880.0])
-def test_a_flap_at_any_moment_of_the_outage_was_dark_longer_than_the_old_rule(answer_at):
-    segments = [(answer_at, "timeout"), (answer_at + 1.0, "ok"), (940.0, "timeout")]
-    for scope in ("host", "option", "bars"):
-        old, new = _compare(scope, segments)
-        _assert_never_later(scope, old, new, f"answer at {answer_at}: ")
+@pytest.mark.parametrize("scope", ["host", "option", "bars"])
+def test_a_flap_anywhere_in_the_outage_was_dark_longer_than_the_old_rule(scope):
+    """Swept: one answering second at 30..780 s into the outage, the outage ending
+    at 900..1,650 s, 2 s and 3 s timeouts. With the defect reinstated 85 of the 870
+    chain inputs and 44 of the 870 bars inputs of the full sweep were later than the
+    old rule, by up to 780 s and 540 s."""
+    cases = 0
+    for answer_at in range(30, 900, 150):
+        for outage_ends in range(900, 1800, 150):
+            for timeout_s in (2.0, 3.0):
+                segments = [(float(answer_at), "timeout"), (answer_at + 1.0, "ok"),
+                            (float(outage_ends), "timeout")]
+                old, new = _compare(scope, segments, timeout_s=timeout_s)
+                _assert_never_later(
+                    scope, old, new,
+                    f"answer at {answer_at}, outage to {outage_ends}, "
+                    f"{timeout_s} s timeouts: ")
+                cases += 1
+    assert cases == 72
 
 
 @pytest.mark.parametrize("kind", ["503", "reset"])
@@ -350,24 +376,73 @@ def test_a_listing_request_sent_before_the_cutoff_that_failed_after_it_shut_the_
 
 
 def test_a_bars_request_sent_before_the_cutoff_that_failed_after_it_shut_the_bars_past_the_old_rules_probe():
-    """The same straddle on the bars breaker: its cut-off is 909 s; a bars request
-    sent at 907 s times out at 910 s and must not shut the breaker."""
-    clock, venue, q = _script_the_cutoff_at_909([("bars", 490.0, 491.0)], "bars")
-    for t in (0.0, 3.0, 6.0, 40.0, 110.0, 240.0):   # the opening and its ladder
+    """The same straddle on the bars breaker: its cut-off is 909 s. The ladder runs
+    30, 60, 120, 240 s (probes at 40, 110 and 240 s), and then a probe SENT at
+    906.5 s, 2.5 s before the cut-off, times out at 909.5 s, after it. Its wait is
+    480 s; judged on when it was recorded, that failure moved the cut-off to
+    1809.5 s and shut the bars until 1389.5 s, so the 960 s probe the old rule
+    makes was never sent."""
+    clock, venue, q = _script_the_cutoff_at_909([], "bars")
+    for t in (0.0, 3.0, 6.0, 40.0, 110.0, 240.0):
         clock.t = t
         assert q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is None
-    clock.t = 490.0
-    assert q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is not None
-    for t in (901.0, 904.0, 907.0):
-        clock.t = t
-        q.stock_bars_fetch("TSLA", 200, now=_CLOSE)
-    assert venue.sent[-1] == ("bars", 907.0, "timeout")
+    assert q.bar_breaker_reason() is not None
+    clock.t = 906.5                                  # the ladder expired at 483 s
+    assert q.bar_breaker_reason() is None
+    assert q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is None
+    assert venue.sent[-1] == ("bars", 906.5, "timeout")
+    assert clock.t == 909.5
+    sent_so_far = len(venue.sent)
+    assert q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is None
+    assert len(venue.sent) == sent_so_far, (
+        "the cycle went on asking after a failure the old rule could not have drawn")
     clock.t = 940.0
     assert q.bar_breaker_reason() is None, (
         "a bars request the old rule could not have sent kept the bars shut for "
         "more than one base step past the cut-off")
     clock.t = 960.0
     assert q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is not None
+
+
+@pytest.mark.parametrize(("scope", "seed"), [("option", 5593), ("option", 7217),
+                                             ("option", 3840)])
+def test_a_slow_request_that_crossed_the_cutoff_without_opening_the_breaker_let_the_cycle_rearm_late(
+        scope, seed):
+    """Found by the property test at 30,000 shapes, after the straddle rule was in:
+    the stock print answers every cycle and so resets the failure count, so a slow
+    option request sent before the cut-off and recorded after it is only the SECOND
+    failure and opens nothing. The cycle's third option request, sent just after the
+    cut-off, then failed and re-armed the cut-off a whole cycle later than the old
+    rule's own probe would have; the chain was dark 900 s longer (seed 5593: first
+    delivering for good in cycle 47 against the old rule's 32). A straddling
+    failure holds the breaker one base step whether or not it opened it."""
+    segments, offsets, listings = _random_shape(seed, allow_429=False)
+    old, new = _compare(scope, segments, offsets=offsets, listings=listings,
+                        timeout_s=None)
+    _assert_never_later(scope, old, new, f"seed {seed}: ")
+
+
+def test_a_slow_bars_request_that_crossed_the_cutoff_without_opening_the_breaker_let_the_next_one_go():
+    """The bars breaker, same shape: an answer at 490 s reset the count, so the
+    request sent at 906.5 s and recorded at 909.5 s (cut-off 909 s) is only the first
+    failure and opens nothing. The request that follows it at once is not one the old
+    rule would have sent."""
+    clock, venue, q = _script_the_cutoff_at_909([("bars", 490.0, 491.0)], "bars")
+    for t in (0.0, 3.0, 6.0, 40.0, 110.0, 240.0):
+        clock.t = t
+        assert q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is None
+    clock.t = 490.0
+    assert q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is not None
+    clock.t = 906.5
+    assert q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is None
+    assert clock.t == 909.5
+    sent_so_far = len(venue.sent)
+    assert q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is None
+    assert len(venue.sent) == sent_so_far, (
+        "the bars reader asked again at once after a failure the old rule could "
+        "not have drawn")
+    clock.t = 940.0
+    assert q.bar_breaker_reason() is None
 
 
 def test_a_request_sent_at_the_cutoff_that_failed_moved_it_to_a_fresh_nine_hundred_seconds():
@@ -474,3 +549,68 @@ def test_a_429_in_any_event_shape_held_exactly_nine_hundred_seconds_on_both_brea
                         f"breaker shut well past 900 s")
                 checked += 1
     assert checked > 60, "the sweep drew too few 429s to prove anything"
+
+
+class _StreamVenue(_Venue):
+    """A venue whose answer to the NEXT request is set by the test."""
+
+    next_kind = "ok"
+
+    def kind_at(self, endpoint: str, t: float) -> str:
+        return self.next_kind
+
+
+def test_a_stream_with_no_timeouts_in_it_behaved_differently_from_the_old_rule():
+    """A 429 must behave EXACTLY as before, and so must every failure that is not a
+    timeout. Random call streams of answers, 429s, 503s, resets, 401s and plain
+    exceptions (no timeouts), with clock jumps that land on both sides of every
+    cooldown, drive the new reader and the embedded old rule side by side. After
+    every step the two have sent the same requests and are shut for the same number
+    of seconds on the shared breaker and on the bars breaker.
+
+    Found by the reviewer's reader differential after the cut-off followed a 429:
+    a sub-threshold failure that came after the 429's hold re-armed a cut-off left
+    over from the 429, and the next 503 opened the breaker 62 s short of the old
+    rule's 900 s (3,534 of 20,000 streams). A 429 ends the run; it leaves no
+    cut-off behind."""
+    kinds = ["ok", "ok", "429", "503", "401", "reset", "rt"]
+    jumps = [0.0, 0.5, 2.0, 29.0, 31.0, 60.0, 61.0, 300.0, 899.0, 901.0, 1800.0]
+    steps = 0
+    for seed in range(300):
+        rng = random.Random(seed)
+        clock_new, clock_old = _Clock(), _Clock()
+        venue_new = _StreamVenue(clock_new, [], "host", 3.0)
+        venue_old = _StreamVenue(clock_old, [], "host", 3.0)
+        q = _reader(venue_new, clock_new)
+        rule = _OldRule(clock_old, venue_old)
+        for step in range(rng.randint(5, 60)):
+            endpoint = rng.choice(["option", "stock", "listing", "bars"])
+            venue_new.next_kind = venue_old.next_kind = rng.choice(kinds)
+            if endpoint == "option":
+                q.snapshot(_symbols(20))
+            elif endpoint == "stock":
+                q.stock_snapshot("TSLA")
+            elif endpoint == "listing":
+                q.list_contracts("TSLA")
+            else:
+                q.stock_bars_fetch("TSLA", 10, now=_CLOSE)
+            rule.call(endpoint)
+            assert venue_new.sent == venue_old.sent, (
+                f"seed {seed} step {step}: requests differ: {venue_new.sent[-2:]} "
+                f"against {venue_old.sent[-2:]}")
+            for which, reason in (("chain", q.breaker_reason()),
+                                  ("bars", q.bar_breaker_reason())):
+                until = rule.until[which]
+                old_shut = until is not None and clock_old.t < until
+                assert (reason is not None) == old_shut, (
+                    f"seed {seed} step {step} {which}: shut {reason!r} against "
+                    f"the old rule's {'shut' if old_shut else 'open'}")
+                if which == "chain" and old_shut:
+                    assert reason.endswith(f"({until - clock_old.t:.0f}s)"), (
+                        f"seed {seed} step {step}: {reason!r} against "
+                        f"{until - clock_old.t:.1f}s left")
+            jump = rng.choice(jumps)
+            clock_new.t += jump
+            clock_old.t += jump
+            steps += 1
+    assert steps > 5000
