@@ -525,9 +525,10 @@ _BREAKER_OPEN = re.compile(r"(\S+) breaker open for (\d+)s after (\d+) failures"
 #   "webull quotes: 3 consecutive failures against api.webull.com; not asking again for 900s."
 #   "webull quotes: rate limited (HTTP 429) against api.webull.com; not asking again for 900s."
 #   "webull quotes: bars 3 consecutive failures against api.webull.com; not asking again ..."
+#   "webull quotes: 3 consecutive timeouts against api.webull.com; not asking again for 30s."  (group O-B)
 # This is the breaker that blinded the 1 Oct open, so it is counted by name, not skipped.
 _WEBULL_BREAKER_OPEN = re.compile(
-    r"webull quotes: (bars )?(?:rate limited \(HTTP \d+\)|\d+ consecutive failures) "
+    r"webull quotes: (bars )?(?:rate limited \(HTTP \d+\)|\d+ consecutive (?:failures|timeouts)) "
     r"against (\S+?); not asking again for (\d+)s")
 _BARS_MODE = re.compile(r"webull bars: mode=(\w+)")
 

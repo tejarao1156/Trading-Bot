@@ -109,11 +109,24 @@ to carry the operator's email (stockanalysis, Pyth, Treasury, sec.gov, Tesla IR)
 or a repository URL naming the operator's GitHub account (about sixteen news
 publishers), and OpenRouter was sent the same URL as its referer.
 
-Measured on 2026-10-03, one GET per host, nothing identifying sent
-(``docs/audit/research/ident-1-probe.txt``): this string is answered 200 by all
-24 endpoints the bot uses, with one exception, ``bing_news``, which answers it
-with a 361-byte HTML page instead of RSS. That host carries
-:data:`BROWSER_COMPATIBLE_USER_AGENT` on its spec.
+Measured on 2026-10-03 (01:35-01:36 ET), one GET per host, nothing identifying
+sent. The research note that held the table is deleted once a task merges, so
+the table is here::
+
+    host(s)                                       project agent       neutral Mozilla agent
+    sec_edgar, cnbc, marketwatch, seeking_alpha,  200                 200
+      electrek, teslarati, investing_com,
+      benzinga, pr_newswire, inside_evs,
+      cleantechnica, not_a_tesla_app, motley_fool,
+      stocktwits, nasdaq_halts, nhtsa (3),
+      ir_tesla, stockanalysis_quote, pyth_hermes,
+      treasury_rates
+    globe_newswire                                200                 000 (reset)
+    bing_news                                     200, 361 B HTML     200, 1,666 B RSS
+
+So this string is answered 200 by all 24 endpoints the bot uses, with one
+exception, ``bing_news``, which answers it with a 361-byte HTML page instead of
+RSS. That host carries :data:`BROWSER_COMPATIBLE_USER_AGENT` on its spec.
 
 Do not put a code-hosting domain in here. ir.tesla.com's edge answers any agent
 naming github.com or gitlab.com with HTTP 403 (``sources.py`` holds the

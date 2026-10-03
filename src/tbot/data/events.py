@@ -405,9 +405,43 @@ MACRO_SCHEDULE: list[ScheduledEvent] = [
 _DELIVERIES_BEFORE = dt.timedelta(0)
 _DELIVERIES_AFTER = dt.timedelta(minutes=30)
 
+# CAL-52. Q3 2026 deliveries were released on Friday 2 Oct 2026 and the entry was
+# never marked confirmed, so from 09:01 ET the deliveries coverage reported
+# CALENDAR_STALE every cycle for an event that had happened. A date that has been
+# read off the company's own release is an observation, not a guess, and a
+# confirmed date in the past is stepped over (see `_schedule_coverage`).
+#
+# What was read, and what was not, stated plainly:
+#   * READ: the SEC submissions record for Tesla (data.sec.gov, fetched
+#     2026-10-02 with a neutral agent string; that host publishes no robots.txt):
+#     an 8-K, Item 2.02, accession 0001628280-26-064366, reportDate 2026-10-02,
+#     accepted 13:04:26 UTC, which is 09:04:26 EDT. Every earlier quarter's
+#     deliveries 8-K sits in the same record the same way.
+#   * NOT READ: the release page on ir.tesla.com (HTTP 403 to a neutral fetch, as
+#     on 2026-09-27; robots.txt does not disallow /press, so the 403 is the
+#     server's) and the 8-K document itself, so the exact minute Tesla published
+#     is unverified. The filing was accepted three minutes after the nominal
+#     09:01, and a filing never precedes its release, so `when` stays at the
+#     nominal minute rather than being moved on a stand-in. The R17 window is
+#     intraday, measured from that minute, and unchanged.
+#   * SECONDARY, for the headline figure only: the bot's own news feed carried
+#     "Tesla (TSLA) Q3 2026 deliveries slip 2% to 486,532, but beat estimates"
+#     (electrek.co and notateslaapp.com, first seen 09:11:13 ET) and a further
+#     report from teslarati.com (first seen 10:13:48 ET).
+_DELIVERIES_Q3_2026_SOURCE = (
+    "SEC filing record for Tesla (data.sec.gov submissions, read 2026-10-02): an "
+    "8-K, Item 2.02, accession 0001628280-26-064366, reportDate 2026-10-02, "
+    "accepted 09:04:26 ET -- the primary record that the release was out. The "
+    "ir.tesla.com release page returned HTTP 403 and was not read, and the 8-K "
+    "document itself was not opened, so the release minute is unverified: 09:01 "
+    "is the nominal pre-open minute, and the filing cannot have preceded the "
+    "release. Secondary, headline figure only: the bot's news feed carried "
+    "\"Q3 2026 deliveries slip 2% to 486,532\" from two outlets at 09:11 ET")
+
 TSLA_SCHEDULE: list[ScheduledEvent] = [
     ScheduledEvent("Q3 2026 deliveries", dt.datetime(2026, 10, 2, 9, 1, tzinfo=ET),
-                   "deliveries", source=_DELIVERIES_CADENCE,
+                   "deliveries", source=_DELIVERIES_Q3_2026_SOURCE,
+                   confirmed=True,
                    blackout_before=_DELIVERIES_BEFORE,
                    blackout_after=_DELIVERIES_AFTER,
                    note="pre-open release"),
