@@ -1077,6 +1077,20 @@ DEFAULTS: dict[str, Any] = {
     # rollback is this set to false plus a restart: rows stay, nothing is
     # written. Nothing that trades reads the table it writes.
     "trade_postmortem_enabled": True,
+    # --- the capability ladder's trace (tbot.storage.health_log, IS-2) ---
+    # Writes one `capability_event` row each time the ladder's held level, its
+    # target or its live reason changes (and one on the first cycle after a boot), and
+    # lets `tbot --status` print them. The ladder sat at L3 for 73.5% of in-session
+    # cycles on 28 Sep - 1 Oct and nobody could say why: the reason was thrown away
+    # unless the level moved and the table had no writer.
+    #
+    # On by default under the SHIP-ON policy of 3 Oct 2026: it only RECORDS and
+    # DISPLAYS. It runs after the tick, never raises, reads nothing the loop decides
+    # from, and `test_the_loop_is_identical_with_the_level_record_on_and_off` pins
+    # that levels and cycle summaries do not move. A NEW key on purpose (a settings
+    # row outranks a changed default), so no stale row can hold it off. Rollback: set
+    # it false (`TBOT_CAPABILITY_EVENTS_ENABLED=false`) and restart; rows stay.
+    "capability_events_enabled": True,
     # --- the watch-only pre-market call (tbot.learning.premarket, PM-A; wired by PM-C) ---
     # Records one morning call (UP / DOWN / NO CALL) in the five minutes before the open
     # and grades it against the first 15 minutes, from inputs the loop already holds:
