@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from tbot.data.fetch import BOT_USER_AGENT, BROWSER_COMPATIBLE_USER_AGENT
+from tbot.data.fetch import BOT_USER_AGENT
 from tbot.market_calendar import ET
 
 log = logging.getLogger(__name__)
@@ -417,7 +417,7 @@ class YahooBarClient:
     def __init__(self, *, timeout_s: float = 20.0, client: httpx.Client | None = None):
         self._client = client or httpx.Client(
             timeout=timeout_s, follow_redirects=True,
-            headers={"User-Agent": BROWSER_COMPATIBLE_USER_AGENT},
+            headers={"User-Agent": BOT_USER_AGENT},
         )
 
     def close(self) -> None:
