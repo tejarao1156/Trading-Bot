@@ -290,7 +290,7 @@ LEGACY = {
     "occ_symbol": OCC, "quantity": 1,
     "opened_at": "2026-09-28T09:47:00-04:00", "closed_at": "2026-09-28T11:47:38-04:00",
     "opened_on": "2026-09-28", "closed_on": "2026-09-28",
-    "entry_price": 1.0, "exit_price": 0.86, "gross": -14.0, "fees": 0.12, "net": -14.12,
+    "entry_price": 1.0004, "exit_price": 0.8657, "gross": -13.47, "fees": 0.1158, "net": -13.59,
     "won": False, "held_minutes": 120.6,
     "why_bought": {"headline": "x"}, "why_sold": {"reason": "time", "detail": "d"},
     "venue": "webull", "entry_venue": "webull", "exit_venue": "webull",
@@ -300,12 +300,15 @@ LEGACY = {
 
 
 def test_a_trade_row_changed_a_legacy_field():
-    """Requirement Zero: every field the row carried before is there, in the same order, with
+    """The fixture carries digits past each field's rounding (a 4th decimal on the prices and
+    fees, a 3rd on the net) so that a changed rounding shows, not just a changed field.
+
+    Requirement Zero: every field the row carried before is there, in the same order, with
     the same value, and the four new ones come after. A trip built the old way (no lot
     fields) serves the four as unknown (None) and the rest byte-identical."""
     trip = RoundTrip(
-        occ_symbol=OCC, quantity=1, entry_price=1.0, exit_price=0.86, entry_fees=0.05,
-        exit_fees=0.07, opened_at=et(28, 9, 47), closed_at=et(28, 11, 47, 38),
+        occ_symbol=OCC, quantity=1, entry_price=1.0004, exit_price=0.8657, entry_fees=0.04123,
+        exit_fees=0.07456, opened_at=et(28, 9, 47), closed_at=et(28, 11, 47, 38),
         why_bought={"headline": "x"}, why_sold={"reason": "time", "detail": "d"},
         entry_venue="webull", exit_venue="webull", entry_order_id="webull-b1",
         exit_order_id="webull-s1")
