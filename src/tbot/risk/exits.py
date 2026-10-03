@@ -993,6 +993,59 @@ class SpotTrail:
             return None
         return (last - first) / first
 
+    def earlier_reading(
+        self, now: dt.datetime, seconds: float = 180.0, tolerance: float = 40.0,
+    ) -> tuple[dt.datetime, float] | None:
+        """The print about ``seconds`` before ``now``: the reading nearest
+        ``now - seconds`` among those older than the newest one, if it sits within
+        ``tolerance`` seconds of that target; otherwise ``None``.
+
+        Geometry only. It does **not** vouch that the stretch between that print
+        and the newest one is trustworthy -- :meth:`change_over` does, and a
+        caller that wants a *measurement* asks that, not this.
+        """
+        if not self._points:
+            return None
+        newest_at = self._points[-1][0]
+        target = now - dt.timedelta(seconds=seconds)
+        best: tuple[float, int] | None = None
+        for i, (at, _px) in enumerate(self._points[:-1]):
+            if at >= newest_at:
+                continue
+            gap = abs((at - target).total_seconds())
+            if best is None or gap < best[0]:
+                best = (gap, i)
+        if best is None or best[0] > tolerance:
+            return None
+        return self._points[best[1]]
+
+    def change_over(
+        self, now: dt.datetime, seconds: float = 180.0, tolerance: float = 40.0,
+    ) -> float | None:
+        """The underlying's move over the last ``seconds``, in dollars, or ``None``.
+
+        The newest reading minus :meth:`earlier_reading`, and ``None`` -- never
+        ``0.0`` -- whenever the move cannot be vouched for: an empty trail (a
+        restart), a newest reading older than :attr:`STALE_AFTER_S` (a feed
+        outage), no print near ``now - seconds``, or readings between the two
+        that do not come from one book (a source flip, which :meth:`trend`
+        refuses the same way). A flat market and an unread one are different
+        claims; a consumer that cannot tell them apart would grade the first
+        three minutes of every lot as "momentum held".
+        """
+        earlier = self.earlier_reading(now, seconds, tolerance)
+        if earlier is None:
+            return None
+        newest_at, newest_px = self._points[-1]
+        if newest_at > now or (now - newest_at).total_seconds() > self.STALE_AFTER_S:
+            return None
+        sources = (self._sources if len(self._sources) == len(self._points)
+                  else [None] * len(self._points))
+        first = next(i for i, p in enumerate(self._points) if p == earlier)
+        if len({src for src in sources[first:] if src is not None}) > 1:
+            return None
+        return newest_px - earlier[1]
+
 
 def trend_favours(occ_symbol: str, trend: float | None, *,
                   min_move: float) -> bool:

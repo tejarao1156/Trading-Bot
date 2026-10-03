@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "Book",
+    "Lot",
     "MandateExclusion",
     "Portfolio",
     "Position",
@@ -260,6 +261,57 @@ class MandateExclusion:
 
 
 @dataclass(frozen=True, slots=True)
+class Lot:
+    """One purchase inside a position: its own size, price, fill time and venue.
+
+    A position used to remember only the first purchase's clock and the blended
+    cost, so a second lot of the same contract inherited the first lot's age and
+    the first lot's price (the replay found 4 of 11 real lots in that shape:
+    ``docs/audit/research/exits-replay.md`` section 2.8). A lot is what the
+    exit-arms shadow grades, one record at a time.
+
+    **Derived from fills and from nothing else.** ``Portfolio.apply_fill``
+    builds the tuple and reduces it first-in-first-out on a sell, so
+    ``rebuild_portfolio`` restores every lot after a restart by replaying the
+    ledger, and a duplicate fill (the idempotency key) adds nothing.
+
+    ``filled_at`` is ``None`` when the fill time is not known -- a position that
+    was constructed without lots and then added to, whose first lot has no
+    recorded purchase moment of its own. Unknown is not a time: nothing here
+    substitutes ``now`` or the position's clock for it, and a consumer that
+    needs a clock skips the lot. ``quantity`` carries the position's sign.
+    """
+
+    quantity: int
+    price: float
+    filled_at: dt.datetime | None
+    venue: str | None = None
+
+
+def _lots_reduced_fifo(lots: tuple[Lot, ...], closing: int) -> tuple[Lot, ...]:
+    """``lots`` after ``closing`` contracts are sold, oldest purchase first.
+
+    ``closing`` is positive. A lot that is only partly sold stays, smaller, with
+    its own price and clock: the contracts left are still the ones bought at that
+    moment. Nothing here re-times, re-prices or merges a lot.
+    """
+    remaining = closing
+    kept: list[Lot] = []
+    for lot in lots:
+        if remaining <= 0:
+            kept.append(lot)
+            continue
+        size = abs(lot.quantity)
+        if size <= remaining:
+            remaining -= size
+            continue
+        sign = 1 if lot.quantity > 0 else -1
+        kept.append(replace(lot, quantity=sign * (size - remaining)))
+        remaining = 0
+    return tuple(kept)
+
+
+@dataclass(frozen=True, slots=True)
 class Position:
     """One contract's holding. **Frozen, so a reader holding one is an instant.**
 
@@ -344,6 +396,17 @@ class Position:
     """Eastern date of the most recent fill that opened or added to this
     position -- the session whose budget its unpaid exit is reserved against,
     because that is the session that flattens it. ``None`` while flat."""
+    lots: tuple[Lot, ...] = ()
+    """The purchases this position is made of, oldest first (see :class:`Lot`).
+
+    Additive: ``opened_at``, ``avg_cost`` and every other field above keep the
+    meaning they always had for the position as a whole, and the exit ladder
+    still times and sizes a position by them. The sum of the lots' quantities is
+    the position's quantity. Empty on a ``Position`` constructed directly rather
+    than by :meth:`Portfolio.apply_fill` (a legacy caller); ``apply_fill``
+    accounts for such a position's quantity as one lot of unknown fill time the
+    first time it touches it.
+    """
 
     def unpaid_exit_friction(self) -> float:
         """Dollars of exit half not yet paid. Zero once flat."""
@@ -858,6 +921,7 @@ class Portfolio:
         realised, realised_at_open = pos.realised, pos._realised_at_open
         last_round_trip = pos.last_round_trip
         exit_half, entry_day = pos.exit_half_per_contract, pos.entry_day
+        lots = self._lots_before(pos)
         # What this fill's contracts will owe their exit: the same half-spread
         # the friction counter books for the fill below.
         fill_half = (abs(fill.spread_at_fill) * 100.0 / 2.0
@@ -881,6 +945,7 @@ class Portfolio:
             realised_at_open = realised
             exit_half = fill_half
             entry_day = market_date(fill.filled_at)
+            lots = (Lot(qty, price, fill.filled_at, fill.venue),)
         elif (pos.quantity > 0) == (qty > 0):
             # Adding to the same side: weighted-average the cost.
             avg_cost = (
@@ -890,6 +955,9 @@ class Portfolio:
             exit_half = ((exit_half * abs(pos.quantity) + fill_half * abs(qty))
                          / (abs(pos.quantity) + abs(qty)))
             entry_day = market_date(fill.filled_at)
+            # A second purchase is a second lot: its own size, price and clock.
+            # `opened_at` stays the first purchase's, exactly as before.
+            lots = (*lots, Lot(qty, price, fill.filled_at, fill.venue))
             # The venue is not re-derived here. A fill naming a different known
             # venue never reaches this branch -- the interlock above refused it
             # -- and one naming the same venue, or naming none, leaves the
@@ -925,6 +993,12 @@ class Portfolio:
                 realised_at_open = realised
                 exit_half = fill_half
                 entry_day = market_date(fill.filled_at)
+                lots = (Lot(qty + pos.quantity, price, fill.filled_at, fill.venue),)
+            else:
+                # Oldest purchase first. The whole position is still sold by
+                # one decision today, but which lot a partial sell consumed is
+                # a fact of the fills, not of the ladder.
+                lots = _lots_reduced_fifo(lots, closing)
 
         # The cash and the position used to move in two separate statements,
         # and the order of the two decided what a read landing between them saw.
@@ -987,6 +1061,7 @@ class Portfolio:
             opened_at=opened_at, closed_at=closed_at, venue=venue,
             last_round_trip=last_round_trip, _realised_at_open=realised_at_open,
             exit_half_per_contract=exit_half, entry_day=entry_day,
+            lots=lots,
         )
         # The whole fill, published at once. `swept` is applied to the finished
         # book before it is published, not to the account after -- sweeping a
@@ -1005,6 +1080,24 @@ class Portfolio:
         if not self.real_desk:
             self._track_venue_history(fill, realised_pnl - book.realised_pnl)
         return True
+
+    @staticmethod
+    def _lots_before(pos: Position) -> tuple[Lot, ...]:
+        """``pos``'s lots, made to account for every contract it holds.
+
+        A position built by ``apply_fill`` always does. One constructed directly
+        (a legacy caller, a test) has quantity and no lots; its contracts are
+        carried as one lot priced at the position's cost and timed at its
+        ``opened_at`` -- which is ``None`` when that is not known, and then the
+        lot says so rather than being given a time.
+        """
+        if pos.quantity == 0:
+            return ()
+        covered = sum(lot.quantity for lot in pos.lots)
+        if covered == pos.quantity:
+            return pos.lots
+        return (Lot(pos.quantity - covered, pos.avg_cost, pos.opened_at, pos.venue),
+                *pos.lots)
 
     def _track_venue_history(self, fill: Fill, realised_delta: float) -> None:
         """Remember what simulated fills this (not-real-desk) book has counted.
