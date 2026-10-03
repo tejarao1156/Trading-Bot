@@ -516,6 +516,27 @@ DEFAULTS: dict[str, Any] = {
     # constants (`tbot.risk.exit_arms.ARMS`), never settings: changing one later
     # is a new trial, not an edit. Read by `app.build` and handed to the Engine.
     "exit_arms_enabled": False,
+    # EA-2-FOLLOW-1, the SHIP-ON policy: the exit-arms shadow ships ON, through
+    # THIS key. `exit_arms_enabled` above keeps its definition for the audits and
+    # the dashboard's readers, but the engine is no longer wired to it: the first
+    # boot of EA-2 seeded `exit_arms_enabled=false` into the shared settings table
+    # (`settings.seed`, ON CONFLICT DO NOTHING), and a row outranks a changed
+    # default (the R17D-A lesson) -- so flipping that default would have changed
+    # nothing, silently. A key nobody has seen has no stale row.
+    #
+    # Why it may ship on: it only RECORDS. The shadow evaluates four pre-set rules on
+    # the very snapshot and quote `should_exit` used and writes what each would have
+    # done; it places, cancels, amends and previews nothing, and its ledger work is
+    # bounded (`tbot.engine.EXIT_ARMS_FLUSH_BUDGET_S`) so a locked or slow ledger
+    # skips its writes instead of delaying a sell, the standing-sell upkeep or an
+    # entry. Proven by `test_the_exit_arms_switched_on_changed_no_decision_golden`
+    # (decisions identical to a recording made before EA-2) and
+    # `test_a_locked_ledger_stretched_the_selling_cycle_with_the_exit_arms_on`.
+    #
+    # Rollback is one line plus a restart: `TBOT_EXIT_ARMS_SHADOW_ENABLED=false`.
+    # Rows already written stay. `app.build` mirrors the effective value into
+    # `exit_arms_enabled` so every reader of the old key says what is running.
+    "exit_arms_shadow_enabled": True,
     # Learning mode risks no money and exists to find out which evidence paths
     # work. The chart path has no measured standalone edge -- 1 of 42 indicator
     # rules survived over 4,626 five-minute bars, which is chance -- so outside
