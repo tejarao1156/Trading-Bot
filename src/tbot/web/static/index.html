@@ -207,6 +207,15 @@
   .buy{color:var(--good)}
   .news{border-left:2px solid var(--line);padding:3px 0 3px 8px;margin-bottom:5px}
   .scroll{max-height:230px;overflow-y:auto;padding-right:5px}
+  /* The "not explained" list on Graphs: every row visible, no box to clip it. */
+  .notexplained{overflow-x:auto}
+  /* Switches panel (UI-2b). */
+  .sw-on{color:var(--good)}.sw-off{color:var(--dim)}.sw-unknown{color:var(--warn);font-weight:700}
+  td.swline{text-align:left;white-space:nowrap}td.swline code{font-size:10.5px;color:var(--fg)}
+  td.swwhat{text-align:left;white-space:normal;min-width:220px}
+  .easet{font-size:10px;line-height:1.5}
+  .ca-struct{margin:10px 0 4px}
+  .ca-struct h4{margin:0 0 3px}
   /* Every scrolling table keeps its column names in view. The header cell
      paints its own background: a transparent sticky cell would let the rows
      scroll visibly through it. */
@@ -437,7 +446,6 @@
   <section class="s12" id="home-figs">
     <h2 class="big">Today <span class="tag" id="t-home">realised, after fees, Webull trades only</span></h2>
     <div class="homefigs" id="home-today"></div>
-    <div class="homestop" id="home-stop"></div>
   </section>
 
   <section class="s12" id="home-charts">
@@ -504,7 +512,7 @@
   <!-- The ONE list of closed round trips. "Closed trades" listed the same rows
        from the same call in the same order; its two visible columns (before
        fees, fees) and the quantity now live here. -->
-  <section class="s8">
+  <section class="s12">
     <h2>Every trade <span class="tag" id="t-trades">click a row for why</span></h2>
     <div class="muted" style="font-size:10.5px;margin-bottom:6px" id="pmsummary"></div>
     <div class="scroll" style="max-height:340px;overflow:auto">
@@ -517,7 +525,7 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="tradesnote"></div>
   </section>
 
-  <section class="s4">
+  <section class="s12">
     <h2>Trading days <span class="tag" id="t-days"></span></h2>
     <table><thead><tr><th>Day</th><th>Trades</th><th>Won</th><th>Gross</th>
       <th>Fees</th><th>Net</th></tr></thead>
@@ -823,9 +831,30 @@
     </div>
   </section>
 
-  <!-- Room for two panels a later group mounts here: the exit arms (UI-2) and the
-       cost alternatives (CA-1). Each is a section of its own; nothing else belongs
-       in this slot. -->
+  <!-- UI-2b. The exit arms (EA-4) and the cost alternatives (CA-1): the readers for
+       two shadow records. Each only draws what its endpoint serves; neither has a
+       control, and neither recommends anything. -->
+  <section class="s12" id="exitarms-sec">
+    <h2>Exit arms, graded against the real exits <span class="tag" id="t-exitarms"></span></h2>
+    <div class="cap" id="exitarms-asof">No reading yet</div>
+    <div id="exitarms-state"></div>
+    <div class="scroll" style="max-height:340px">
+      <table><thead><tr><th>Arm</th><th>Lots graded</th><th>Fired before the real exit</th>
+        <th>Mean against the real exit, next bid (S1)</th>
+        <th>Mean against the real exit, firing bid (S0)</th>
+        <th>Independent windows</th><th>Trading days</th><th>Verdict</th>
+        <th>Set aside</th></tr></thead>
+        <tbody id="exitarms"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="exitarms-note"></div>
+  </section>
+
+  <section class="s12" id="costalt-sec">
+    <h2>Cost alternatives, on paper <span class="tag" id="t-costalt"></span></h2>
+    <div class="cap" id="costalt-asof">No reading yet</div>
+    <div id="costalt"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="costalt-note"></div>
+  </section>
   </div>
   <div class="pane" id="pane-system" data-pane="system" role="region" aria-label="System">
   <!-- The standing sell. A WINDOW, NOT A CONSOLE: there is no control in this
@@ -880,8 +909,25 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="routernote"></div>
   </section>
 
+  <!-- UI-2b. Every on/off switch, generated from the configuration this process runs
+       with (GET /api/switches), so it cannot go stale the way a typed list did. It
+       shows the .env line that would change a switch; it changes nothing. -->
+  <section class="s12" id="switches-sec">
+    <h2>Switches <span class="tag" id="t-switches"></span></h2>
+    <div class="cap" id="switches-asof">No reading yet</div>
+    <div class="scroll" style="max-height:420px">
+      <table><thead><tr><th>Switch</th><th>State</th><th>Set by</th>
+        <th style="text-align:left">What it does</th>
+        <th style="text-align:left">To change it, put this line in .env</th></tr></thead>
+        <tbody id="switches"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="switches-note"></div>
+  </section>
+
   <section>
     <h2>Feature status <span class="tag" id="t-features"></span></h2>
+    <div class="muted" style="font-size:10px;margin-bottom:6px">Subsystems read from, or
+      asserted about, the running process. What is switched on or off is the Switches panel above.</div>
     <div class="scroll" style="max-height:200px">
       <table><thead><tr><th>Feature</th><th>State</th><th>Since</th></tr></thead>
         <tbody id="features"></tbody></table>
@@ -1374,7 +1420,11 @@ function n2tWord(v){
     : "the chart is neutral on this";
 }
 
-function n2tCard(s,x){
+// The reasoning under one story: the rating, the verdict, the product term by
+// term. Drawn under the story in the News columns (UI-2b: each story is shown
+// once, with its reasoning beneath it) and, for a story those columns do not
+// list, as a card of its own by `n2tCard`.
+function n2tBody(s,x,beneath){
   const conf=factorPct(s.news_confidence), comb=factorPct(s.combined);
   const bar=factorPct(x.threshold), gap=factorPct(s.gap);
   const cap=s.capping, ch=s.chart||{}, comp=s.components||{};
@@ -1435,13 +1485,14 @@ function n2tCard(s,x){
   const stops=(s.blockers||[]).map(b=>`<div class="fix">⚠ ${esc(b)}</div>`).join("");
   const miss=(s.missing||[]).map(m=>`<div class="miss">— ${esc(m)}</div>`).join("");
 
-  return `<div class="n2t${s.clears?" clears":""}" title="cluster ${esc(s.cluster_id)}">
-    <h3>${esc(s.headline)}</h3>
-    <div class="meta"><span class="conf ${esc(s.band)}">${conf==null?"—":conf+"%"}</span>
+  // Beneath a story card that already prints the rating, band, sources and age,
+  // the meta row would say them twice; the reasoning starts at the verdict.
+  const meta = beneath ? "" : `<div class="meta"><span class="conf ${esc(s.band)}">${conf==null?"—":conf+"%"}</span>
       <span>${esc(s.band)}</span> <span class="${dirCls}">${esc(s.direction)}</span>
       <span>${esc(s.event_class)}</span> <span>${esc(s.timing)}</span>
       <span>${Number(s.source_count)} src: ${esc((s.sources||[]).join(", "))}</span>
-      <span>${ago(s.age_s)}</span> <span>${esc(s.action)}</span></div>
+      <span>${ago(s.age_s)}</span> <span>${esc(s.action)}</span></div>`;
+  return `${meta}
     <div class="step"><b class="${s.clears?"buy":""}">${esc(s.verdict)}</b></div>
     <div class="miss">rating = ${esc(terms)}</div>
     ${capline}
@@ -1449,11 +1500,14 @@ function n2tCard(s,x){
     <div class="step">${chain}</div>
     ${gapbar}
     ${stops}
-    ${miss}
-  </div>`;
+    ${miss}`;
+}
+function n2tCard(s,x){
+  return `<div class="n2t${s.clears?" clears":""}" title="cluster ${esc(s.cluster_id)}">
+    <h3>${esc(s.headline)}</h3>${n2tBody(s,x)}</div>`;
 }
 
-function renderNewsToTrade(x){
+function renderNewsToTrade(x,shown){
   const el=$("n2t"); if(!el) return;
   const tag=$("t-n2t"), head=$("n2thead"), note=$("n2tnote");
   if(!x){
@@ -1476,9 +1530,17 @@ function renderNewsToTrade(x){
   // feed read at all, an archive with nothing recent in it, and a page of
   // message-board chatter are three different situations that a blank panel
   // renders identically. The server says which one this is.
-  el.innerHTML = stories.length
-    ? stories.map(s=>n2tCard(s,x)).join("")
-    : `<div class="empty">${esc(x.note||"no story above the floor this cycle")}</div>`;
+  // A story the News columns above already list carries its reasoning beneath it
+  // there (newsCard); listing it again here is the duplication UI-2b removed. Only
+  // a rated story the columns do not show is drawn as a card of its own, so every
+  // story appears exactly once.
+  const rest = stories.filter(s=>!(shown&&shown.has(String(s.cluster_id))));
+  el.innerHTML = rest.length
+    ? rest.map(s=>n2tCard(s,x)).join("")
+    : stories.length
+      ? '<div class="empty">Every rated story is listed under Breaking news above, '
+        +'with its reasoning beneath it.</div>'
+      : `<div class="empty">${esc(x.note||"no story above the floor this cycle")}</div>`;
 
   if(head){
     // The two cycle-wide terms, written out. The data one is the reason this
@@ -2210,10 +2272,14 @@ function pmChip(pm){
   if(pm===undefined) return "";      // an API that predates the post-mortem
   if(pm===null)                      // a read that failed: not "none computed"
     return ' <span class="mcchip mc-bad" title="the post-mortems could not be read">unreadable</span>';
-  return ` <span class="mcchip ${pm.late?"mc-bad":"mc-muted"}" title="${esc(pm.chip_title||"")}">${esc(pm.chip||pm.status||"")}</span>`;
+  // Three kinds of overdue: LATE (the stage has written nothing lately: red),
+  // CATCHING UP (it is working through a backlog: amber, not an alarm) and plain
+  // waiting (muted).
+  const tone = pm.late ? "mc-bad" : pm.catching_up ? "mc-warn" : "mc-muted";
+  return ` <span class="mcchip ${tone}" title="${esc(pm.chip_title||"")}">${esc(pm.chip||pm.status||"")}</span>`;
 }
 function pmLegs(pm){
-  const state=`<div class="${pm.late?"neg":"muted"}">${esc(pm.state||pm.status||"")}</div>`
+  const state=`<div class="${pm.late?"neg":"muted"}"${pm.catching_up?' style="color:var(--warn)"':""}>${esc(pm.state||pm.status||"")}</div>`
     +(Array.isArray(pm.why)?pm.why.map(w=>`<div class="muted">${esc(w)}</div>`).join(""):"");
   if(!Array.isArray(pm.legs)) return state;
   const legs=pm.legs.map(l=>{
@@ -3514,6 +3580,193 @@ function renderShadow(d){
     +`${plural(Number(d.excluded_windows)||0,"stretch","stretches")}. Only that failure is looked for.</div>`);
   st.innerHTML=lines.join("");
 }
+// ---- Exit arms (UI-2b, EA-4). Display only: every number and every verdict is
+// served by /api/exit_arms, which computes them through tbot.risk.exit_arms; this
+// draws them and decides nothing. An unknown is the word "unknown", never a
+// $0.00, and a failed read is said as a failed read -- not as "no lots graded".
+function eaUsd(v){ return chN(v)==null ? "unknown" : signed(chN(v)); }
+function eaMean(mean,se,sessions){
+  const m=chN(mean);
+  if(m==null) return '<span class="muted">unknown</span>';
+  const cls = m>0?"pos":m<0?"neg":"muted";
+  const n=Number(sessions)||0;
+  const spread = chN(se)==null
+    ? `standard error unknown (${n} session${n===1?"":"s"}; it needs 2)`
+    : `± ${money(se)} over ${n} sessions`;
+  return `<span class="${cls}">${signed(m)}</span> <span class="muted easet">${spread}</span>`;
+}
+function renderExitArms(d){
+  const tb=$("exitarms"); if(!tb) return;
+  const tag=$("t-exitarms"), asof=$("exitarms-asof"), st=$("exitarms-state"), note=$("exitarms-note");
+  const row=(msg,style)=>`<tr><td colspan="9" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
+  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
+  if(d==null){
+    tb.innerHTML=row("/api/exit_arms did not answer — nothing here is current","color:var(--warn)");
+    tag.textContent="no reading"; cap("No reading: /api/exit_arms did not answer.","dead");
+    st.innerHTML='<div class="cap warn"><b>Unknown.</b> Whether the exit arms are switched on is not known: '
+      +'the endpoint did not answer.</div>';
+    note.textContent=""; return;
+  }
+  const off=d.switched_off===true, unknownSwitch=d.enabled==null;
+  const fl=d.floors||{}, fw=Number(fl.windows), fd=Number(fl.days);
+  // When it was read, and when the arms last wrote: a panel that cannot say how old
+  // it is looks current, and a row is written only when an arm fires.
+  const bits=[d.computed_at?`Read at the ${etTime(d.computed_at)} check (${durText(d.computed_age_s)} ago).`
+                           :"Not read at any check yet."];
+  if(d.stale) bits.push(`Not current: older than three checks of ${Number(d.cycle_seconds)||60} seconds.`);
+  bits.push(d.last_write_at?`Last row written ${etStamp(d.last_write_at)} (${durText(d.last_write_age_s)} ago); `
+    +"a row is written only when an arm fires, so a long gap is not by itself a fault."
+    :"No row has been written.");
+  cap(bits.join(" "),d.stale?"warn":"");
+  if(off){
+    st.innerHTML='<div class="cap warn"><b>Switched off.</b> The exit arms are off by default '
+      +'(exit_arms_enabled is false), so nothing is being graded. They send no order and change no exit when on. '
+      +'This page changes nothing: the line is <code>TBOT_EXIT_ARMS_ENABLED=true</code> in .env, then a restart.'
+      +(Number(d.rows)>0?" The rows below were written while they were on.":"")+'</div>';
+  }else if(unknownSwitch){
+    st.innerHTML='<div class="cap warn"><b>Unknown.</b> Whether the exit arms are switched on could not be read.</div>';
+  }else{
+    st.innerHTML='<div class="cap">Switched on. They grade every real lot in shadow and send no order.</div>';
+  }
+  if(d.available===false||!Array.isArray(d.arms)){
+    tb.innerHTML=row((d.note||"the exit arms could not be read")+" — this is not \"no lots graded\"","color:var(--warn)");
+    tag.textContent=off?"switched off · unreadable":"unreadable"; note.textContent=""; return;
+  }
+  if(!(Number(d.rows)>0)){
+    tb.innerHTML=row(off?"switched off — no table, because nothing is graded":"switched on, but no row has been written yet");
+    tag.textContent=off?"switched off":"no row yet";
+  }else{
+    tag.textContent=`${d.rows} rows · Webull lots only`+(off?" · switched off now":"");
+    tb.innerHTML=d.arms.map(a=>{
+      const tied=a.tied_with_real?` <span class="muted easet">(+${a.tied_with_real} fired in the real exit's own check: the real exit won)</span>`:"";
+      const nobid=a.fired_unpriced?` <span class="muted easet">${a.fired_unpriced} with no next bid</span>`:"";
+      const aside=[a.excluded_other_venue?`${a.excluded_other_venue} not a Webull lot`:"",
+        a.excluded_degraded?`${a.excluded_degraded} in an outage`:"",
+        a.ineligible_restart?`${a.ineligible_restart} opened before a restart`:"",
+        a.s1_unpriced?`${a.s1_unpriced} with no next bid`:"",
+        a.rows_without_a_round_trip?`${a.rows_without_a_round_trip} rows with no round trip`:"",
+        a.rows_on_lots_still_open?`${a.rows_on_lots_still_open} on lots still open`:""].filter(Boolean).join(" · ");
+      const verdict = a.verdict==="INSUFFICIENT"
+        ? '<b style="color:var(--warn)">INSUFFICIENT</b>'
+        : '<b>AT THE FLOOR</b> <span class="muted easet">described, not decided</span>';
+      return `<tr><td title="${esc(a.note)}">${esc(a.arm)}${a.primary?' <span class="muted easet">primary</span>':""}</td>`
+        +`<td>${a.lots}</td><td>${a.fired} of ${a.lots}${tied}${nobid}</td>`
+        +`<td>${eaMean(a.mean_diff_s1,a.se_s1,a.sessions_s1)}`
+        +`<div class="muted easet">${a.better_s1} better · ${a.worse_s1} worse · ${a.same_s1} no difference</div></td>`
+        +`<td>${eaMean(a.mean_diff_s0,a.se_s0,a.sessions_s1)}</td>`
+        +`<td>${a.independent_windows} of ${a.min_windows}</td><td>${a.trading_days} of ${a.min_days}</td>`
+        +`<td>${verdict}</td><td class="muted easet" style="text-align:left">${esc(aside||"—")}</td></tr>`;
+    }).join("");
+  }
+  const parts=[String(d.pricing||"")];
+  parts.push(String(d.venue||"webull")+" lots only: a simulator lot is set aside and counted. A window when the bot could not exit is set aside and counted. "
+    +"Lots held at the same time are one independent window.");
+  parts.push(d.since?`Graded from ${etStamp(d.since)}, the first row the arms wrote; ${Number(d.lots_before_first_write)||0} earlier lot(s) are not graded.`
+                    :"No row has been written, so no lot is graded.");
+  parts.push("A lot where an arm wrote nothing counts as not having fired before the real exit (no difference); the record cannot tell that from the arms having been switched off at the time.");
+  parts.push(`Below ${fw||"?"} independent windows over ${fd||"?"} trading days an arm is INSUFFICIENT and nothing here is a finding.`);
+  note.textContent=parts.join(" ");
+}
+
+// ---- Cost alternatives (UI-2b, CA-1). A reading of the nightly report on disk
+// (/api/cost_alternatives), with its own "as of". Not a recommendation: the report's
+// own verdict is to keep the single option as the control and gather the sample.
+function caCarry(c){
+  if(!c||!c.mean) return '<span class="muted">—</span>';
+  const m=c.mean;
+  return `bid-ask ${eaUsd(m.bid_ask)} + fees ${eaUsd(m.fees)} + time and volatility ${eaUsd(m.time_and_vol)} `
+    +`= carry ${eaUsd(m.carry)}; the direction term ${eaUsd(m.direction)} is removed`
+    +(chN(c.move_to_pay_usd)!=null?`; move to pay ${money(c.move_to_pay_usd)} <span class="muted">(derived, not recorded)</span>`:"");
+}
+function caLabel(v){
+  return v==="AT_FLOOR" ? '<span class="muted">at the floor — described, not decided</span>'
+    : '<b style="color:var(--warn)">INSUFFICIENT</b>';
+}
+function renderCostAlt(d){
+  const el=$("costalt"); if(!el) return;
+  const tag=$("t-costalt"), asof=$("costalt-asof"), note=$("costalt-note");
+  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
+  if(d==null){
+    el.innerHTML='<div class="empty" style="color:var(--warn)">/api/cost_alternatives did not answer — nothing here is current</div>';
+    tag.textContent="no reading"; cap("No reading: /api/cost_alternatives did not answer.","dead"); note.textContent=""; return;
+  }
+  if(d.available===false||!Array.isArray(d.structures)){
+    const missing=d.status==="not_produced";
+    el.innerHTML=`<div class="empty">${missing?"Not produced yet":"Could not be read"} — ${esc(d.note||"no reason was given")}</div>`;
+    tag.textContent=missing?"not produced yet":"could not be read";
+    cap(missing?"No report is on disk, so there is nothing to show. That is not a table of zeros."
+                :"A report file is there but could not be used. That is not a table of zeros.",missing?"":"warn");
+    note.textContent=""; return;
+  }
+  const fl=d.floors||{};
+  cap(`Report written ${etStamp(d.generated_at)} (${durText(d.generated_age_s)} ago), covering entries up to ${d.as_of_market_date||"an unknown date"}.`
+      +(d.stale?` NOT CURRENT: ${d.stale_reason||"it is older than the last close"}.`:""),d.stale?"warn":"");
+  tag.textContent=`${d.independent_n==null?"?":d.independent_n} independent windows · floor ${fl.windows} over ${fl.sessions} sessions`;
+  const overall=caLabel(d.label);
+  const head=`<div class="muted" style="font-size:10.5px;margin-bottom:6px">Venue ${esc(d.venue)}, source ${esc(d.source)}; prices are `
+    +`${esc(d.price_basis)} (a recorded bid or ask, never modelled). Spreads are priced ${esc(d.combo_execution)}.</div>`
+    +`<div style="font-size:11.5px;margin-bottom:6px">${overall} ${d.independent_n==null?"?":d.independent_n} independent windows over `
+    +`${d.sessions==null?"?":d.sessions} sessions; the floor is ${fl.windows} over ${fl.sessions}. A description, not a finding.</div>`;
+  const signs=ps=>(ps||[]).map(x=>`${esc(String(x.market_date||"?").slice(5))} ${esc(x.sign)} (${Number(x.n)||0})`).join(" · ")||"none";
+  const blocks=d.structures.map(s=>{
+    const excl=Object.entries(s.excluded||{}).map(([k,v])=>`${esc(k.replace(/_/g," "))} ${Number(v)||0}`).join(", ");
+    const sLbl=caLabel(s.label);
+    const real=`<tr><td>at the real exit</td><td>${s.n==null?"—":s.n}</td><td>${s.independent_n==null?"—":s.independent_n}</td>`
+      +`<td>${s.sessions}</td><td>${eaUsd(s.total_usd)} <span class="muted easet">total, beside its ${s.independent_n==null?"?":s.independent_n} independent windows</span><div class="muted easet">per-session signs: ${signs(s.per_session)}</div></td>`
+      +`<td class="muted">—</td><td>${sLbl}</td></tr>`;
+    const holds=(s.holds||[]).map(h=>{
+      const hLbl=caLabel(h.label);
+      return `<tr><td>${h.minutes}-minute hold</td>`
+      +`<td>${h.n_full_hold==null?"—":h.n_full_hold}<div class="muted easet">${Number(h.excluded_cut_by_flatten)||0} cut by the close, left out</div></td>`
+      +`<td>${h.independent_n==null?"—":h.independent_n}</td><td>${h.sessions}</td>`
+      +`<td>${eaUsd(h.mean_pnl_usd)} <span class="muted easet">mean per entry</span></td>`
+      +`<td style="text-align:left;font-size:10.5px">${caCarry(h.carry)}</td><td>${hLbl}</td></tr>`;
+    }).join("");
+    return `<div class="ca-struct"><h4>${esc(s.name)} <span class="muted" style="text-transform:none;letter-spacing:0">${esc(s.execution)}</span></h4>`
+      +`<div class="muted easet">${s.entries==null?"?":s.entries} entries, ${s.built==null?"?":s.built} built; left out: ${excl||"nothing"}</div>`
+      +`<div class="scroll" style="max-height:260px"><table><thead><tr><th>Exit</th><th>Entries priced</th><th>Independent windows</th><th>Sessions</th>`
+      +`<th>Result</th><th style="text-align:left">Carry (derived)</th><th>Label</th></tr></thead><tbody>${real}${holds}</tbody></table></div></div>`;
+  }).join("");
+  el.innerHTML=head+blocks;
+  const iv=Object.entries(d.iv_ratio_statuses||{}).map(([k,v])=>`${k} ${v}`).join(", ");
+  note.textContent=(iv?`Implied-volatility ratio: ${iv}. `:"")+(Array.isArray(d.notes)&&d.notes.length?d.notes.join(" · "):"");
+}
+
+// ---- Switches (UI-2b). Every on/off setting, as /api/switches reads it off the live
+// configuration: ON, OFF or UNKNOWN (never OFF for a value that could not be read),
+// where it was set, what it does, and the .env line that would change it. The page
+// changes nothing; the line is text.
+function renderSwitches(d){
+  const tb=$("switches"); if(!tb) return;
+  const tag=$("t-switches"), asof=$("switches-asof"), note=$("switches-note");
+  const row=(msg,style)=>`<tr><td colspan="5" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
+  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
+  if(d==null){
+    tb.innerHTML=row("/api/switches did not answer — nothing here is current","color:var(--warn)");
+    tag.textContent="no reading"; cap("No reading: /api/switches did not answer.","dead"); note.textContent=""; return;
+  }
+  if(d.available===false||!Array.isArray(d.rows)){
+    tb.innerHTML=row(d.note||"the switches could not be read","color:var(--warn)");
+    tag.textContent="unreadable"; cap("The switches could not be read.","warn"); note.textContent=""; return;
+  }
+  const c=d.counts||{};
+  tag.textContent=`${c.ON||0} on · ${c.OFF||0} off · ${c.UNKNOWN||0} unknown`;
+  const offNames=d.rows.filter(r=>r.state==="OFF").map(r=>r.name);
+  const unk=d.rows.filter(r=>r.state==="UNKNOWN").map(r=>r.name);
+  cap(`Read at the ${etTime(d.computed_at)} request, from the configuration this process runs with. `
+      +(offNames.length?`Off: ${offNames.join(", ")}. `:"Nothing is off. ")
+      +(unk.length?`Could not be read: ${unk.join(", ")}.`:""),unk.length?"warn":"");
+  tb.innerHTML=d.rows.map(r=>{
+    const cls = r.state==="ON"?"sw-on":r.state==="OFF"?"sw-off":"sw-unknown";
+    const extra = r.detail ? ` <span style="color:var(--warn)">${esc(r.detail)}</span>` : "";
+    return `<tr><td title="${esc(r.env)}">${esc(r.name)}</td><td class="${cls}">${esc(r.state)}</td>`
+      +`<td class="muted">${esc(r.source)}</td>`
+      +`<td class="muted swwhat">${esc(r.what)}${extra}</td>`
+      +`<td class="swline"><code>${esc(r.change_line)}</code></td></tr>`;
+  }).join("");
+  note.textContent=String(d.note||"")+(d.settings_copy_note?` Settings table: ${d.settings_copy_note}.`:"");
+}
+
 // Open positions, as one chip beside the money. "Open now", not "opened today".
 // A failed account read is "no reading" -- never "0", which would be the page
 // telling the operator the book is flat.
@@ -3893,7 +4146,7 @@ function kv(el,rows){el.innerHTML="";for(const[a,b]of rows){const dt=document.cr
   if(a&&typeof a==="object"&&"html" in a)dt.innerHTML=a.html;else dt.textContent=a;
   const dd=document.createElement("dd");if(b instanceof Node)dd.appendChild(b);else dd.innerHTML=b;el.append(dt,dd)}}
 
-function newsCard(r){
+function newsCard(r,rated){
   const d=document.createElement("div");
   // What the ENGINE can act on at this capability level, beside the reading.
   // `confidence_after_ceiling` was served on every story and drawn nowhere, so
@@ -3925,8 +4178,25 @@ function newsCard(r){
     <div class="meta">${conf} <span>${esc(r.band)}</span> <span>${esc(r.event_class)}</span>
       <span>${r.source_count}src</span> <span>${ago(r.age_s)}</span> <span>${esc(r.action)}</span></div>
     ${hist}
-    ${r.blockers.length?`<div class="block">⚠ ${esc(r.blockers[0])}</div>`:""}`;
+    ${r.blockers.length?`<div class="block">⚠ ${esc(r.blockers[0])}</div>`:""}`
+    // The reasoning for THIS story (UI-2b): the same card "Will this news make it
+    // buy?" used to draw a second time further down the page.
+    + (rated?`<div class="n2t${rated.s.clears?" clears":""}">${n2tBody(rated.s,rated.x,true)}</div>`:"");
   return d;
+}
+// The rated stories by cluster, so a news card can carry its own reasoning.
+function reasonsById(x){
+  const m=new Map();
+  if(!x||!Array.isArray(x.stories)) return m;
+  for(const s of x.stories) if(s&&s.cluster_id!=null) m.set(String(s.cluster_id),{s,x});
+  return m;
+}
+// The clusters the News columns list, so the reasoning panel skips them.
+function shownClusters(nw){
+  const ids=new Set();
+  if(nw) for(const k of ["unscheduled","scheduled","unknown"])
+    for(const r of (nw[k]||[])) if(r&&r.cluster_id!=null) ids.add(String(r.cluster_id));
+  return ids;
 }
 
 // The float split and the cumulative drawdown halt.
@@ -4709,7 +4979,7 @@ function serDaily(pl){
     asof:pl.asof||null,dataAsOf:pl.asof?`ledger date ${pl.asof}`:"ledger date not served"};
 }
 // (c) Cumulative net by trade; `today` limits it to the market date's trades.
-function serTrades(tr,pl,today){
+function serTrades(tr,pl,today,acct){
   if(!tr) return {ok:false,why:"/api/trades did not answer — nothing here is current"};
   if(tr.available===false) return {ok:false,why:tr.note||"the trade ledger is unavailable"};
   const all=tr.trades||[];
@@ -4732,11 +5002,30 @@ function serTrades(tr,pl,today){
   }
   const total=chN(tr.count);
   const cut=!today&&total!=null&&total>all.length;
+  // The same reconciliation the equity chart carries (UI-2b): the last label is the
+  // running total of the trades drawn, and the Account panel shows the venue's
+  // realised figure. They agree to the cent, or they differ by the cents rounding
+  // of the sums, and either way it is said rather than left for the reader to find.
+  // Only for the whole record: a total that starts at the newest N trades, or one
+  // that stops at a trade the sum could not carry, is not that figure.
+  let recon="";
+  if(!today&&!cut&&!broke&&acct&&Array.isArray(acct.realised_by_venue)){
+    const wb=acct.realised_by_venue.find(v=>v&&v.venue==="webull"&&!v.simulated&&!v.cross_venue&&chN(v.net)!=null);
+    if(wb){
+      const diff=chCents(run-chN(wb.net));
+      recon=Math.abs(diff)<0.005
+        ? `The last point equals the Account panel's realised figure at Webull, ${money(wb.net)}.`
+        : Math.abs(diff)<=0.05
+          ? `The last point is ${money(run)}; the Account panel's realised figure at Webull is ${money(wb.net)} — ${money(Math.abs(diff))} apart, which is the cents rounding of the trades being summed, shown rather than hidden.`
+          : `The last point is ${money(run)}; the Account panel's realised figure at Webull is ${money(wb.net)} — a difference of ${money(Math.abs(diff))}, shown rather than hidden.`;
+    }
+  }
   return {ok:true,pts,simulated:sim,
     made:(today?`Each step is one trade closed on ${day}, after fees, from $0.00 at the open.`
         :`Each step is one trade, after fees, running total from the first trade shown.`)
       +(cut?` Only the newest ${all.length} of ${total} closed trips are served, so the total starts at the first of those, not at the first trade ever.`:"")
-      +(sim?` ${sim} simulated trade${sim===1?"":"s"} excluded.`:""),
+      +(sim?` ${sim} simulated trade${sim===1?"":"s"} excluded.`:"")
+      +(recon?" "+recon:""),
     asof:day||null,dataAsOf:day?`ledger date ${day}`:"ledger date not served"};
 }
 // (d) TSLA today with the day's trades.
@@ -4849,7 +5138,7 @@ function frameDaily(D,g,link,id){
     foot:esc(ser.made)+(c.gaps?` ${c.gaps} day${c.gaps===1?"":"s"} drawn as a gap, not a zero.`:"")});
 }
 function frameTrades(D,g,link,id,today){
-  const ser=serTrades(D.tr,D.pl,today), ra=D.tr?D.at:null;
+  const ser=serTrades(D.tr,D.pl,today,D.acct), ra=D.tr?D.at:null;
   const key=today?"today":"cum";
   const common={id,key,title:today?"Today, trade by trade":"Cumulative net, trade by trade",link,readAt:ra,
     stale:!D.tr||chStale(ra,Date.now()),staleWhy:!D.tr?"/api/trades did not answer":"",asof:`read ${etTime(D.at)}`};
@@ -4917,7 +5206,9 @@ function notExplainedHtml(ser){
   const rows=ser.not.slice().reverse().map(x=>`<tr><td>${esc(occLabel(x.t.occ_symbol))}</td>`
     +`<td class="muted">${esc(etStamp(x.t.closed_at))}</td><td class="${x.t.net>0?"pos":x.t.net<0?"neg":"muted"}">${sgn(x.t.net)}</td>`
     +`<td class="muted" style="text-align:left">not explained: ${esc(x.why)}</td></tr>`).join("");
-  return head+`<div class="scroll" style="max-height:200px"><table><thead><tr><th>Trade</th><th>Closed</th><th>Net</th><th style="text-align:left">Why</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  // Not inside a scroll box: the list was clipped at 200 px, so the reason a trade
+  // could not be explained was the very thing a reader had to scroll a box to find.
+  return head+`<div class="notexplained"><table><thead><tr><th>Trade</th><th>Closed</th><th>Net</th><th style="text-align:left">Why</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 // (f) money-confidence progress: days against the floor, and the reading
 // against the bar. Imports nothing: the floor and the bar are served.
@@ -4975,13 +5266,10 @@ function renderHomeFigures(D){
     +figBlock("This week",ok&&pl.week_starts?`since ${pl.week_starts}`:"",ok?pl.week:null,ok);
   const tag=$("t-home");
   if(tag) tag.textContent=ok?`realised, after fees, Webull trades only · ${pl.asof||"date not served"}`:"no reading";
-  // What is stopping a trade right now, in the endpoint's own words.
-  const stop=$("home-stop"); if(!stop) return;
-  const bl=D.bl;
-  if(!bl){ stop.innerHTML='<span class="muted">What is stopping a trade: /api/blockers did not answer</span>'; return; }
-  const bf=bl.binding_factor, v=bl.verdict;
-  stop.innerHTML=`<span class="muted">What is stopping a trade right now:</span> `
-    +(bf||v?`<b>${esc(String(bf||"unmeasured"))}</b>${v?" — "+esc(v):""}`:'<span class="muted">nothing is reported as binding</span>');
+  // What is stopping a trade is said ONCE on Home, by the panel under the trades
+  // ("What is stopping a trade right now", renderBlockers). A one-line copy of
+  // its binding factor and verdict used to sit here too, so the same sentence
+  // read twice on one screen.
 }
 function renderHomeTrades(D){
   const tb=$("home-trades"), note=$("home-trades-note"), tag=$("t-home-trades"); if(!tb) return;
@@ -5106,8 +5394,9 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 34 GETs per refresh (/api/money_confidence, then /api/intraday for
-  // the Graphs tab's TSLA chart).
+  // times. 37 GETs per refresh (/api/money_confidence, then /api/intraday for
+  // the Graphs tab's TSLA chart, then UI-2b's /api/exit_arms,
+  // /api/cost_alternatives and /api/switches).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -5120,16 +5409,17 @@ async function refresh(){
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
     get("/api/opening_drive"),get("/api/drawdown"),
     get("/api/protection"),get("/api/forecast"),get("/api/news_to_trade"),
-    get("/api/shadow"),get("/api/money_confidence"),get("/api/intraday")]);
+    get("/api/shadow"),get("/api/money_confidence"),get("/api/intraday"),
+    get("/api/exit_arms"),get("/api/cost_alternatives"),get("/api/switches")]);
   // Everything this refresh read, held together with the instant it finished:
   // opening a tab redraws from THIS, and the header's clock and the charts'
   // "read at" are this instant, never the instant of the redraw.
   const D={st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,at:Date.now()};
+    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,at:Date.now()};
   lastD=D;
   paint(D);
 }
@@ -5138,7 +5428,7 @@ async function refresh(){
 // `want`), and once more from these same reads when it is opened.
 function paint(D){
   const {st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib}=D;
+    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw}=D;
   const dr=(tab,id,fn,kind)=>{ if(want(tab)) draw(id,fn,kind); };
   draw("gstrip",()=>renderGlobalStrip(D));
   if(n2t&&n2t.cycle_seconds>0) pageCycleS=Number(n2t.cycle_seconds);
@@ -5151,7 +5441,7 @@ function paint(D){
   dr("market","fcastnote",()=>renderForecast(fc));
   // The news -> trade box. Fetched here rather than in a panel of its own
   // so it lands in the same refresh as everything else on the page.
-  dr("news","n2t",()=>renderNewsToTrade(n2t));
+  dr("news","n2t",()=>renderNewsToTrade(n2t,shownClusters(nw)));
   dr("system","protection",()=>renderProtection(pv),"row");
   dr("home","ddkv",()=>renderDrawdown(dd));
   dr("home","blockers",()=>renderBlockers(bl)); dr("system","resilience",()=>renderResilience(rs));
@@ -5165,6 +5455,9 @@ function paint(D){
   dr("learning","precedent",()=>renderPrecedent(pr),"row");
   dr("system","refusals",()=>renderRefusals(rf),"row");
   dr("learning","shadow",()=>renderShadow(sh),"row");
+  dr("learning","exitarms",()=>renderExitArms(ea),"row");
+  dr("learning","costalt",()=>renderCostAlt(ca));
+  dr("system","switches",()=>renderSwitches(sw),"row");
   dr("system","router",()=>renderRouter(rt)); draw("c-drive",()=>renderDrive(od));
   dr("system","freshness",()=>renderFreshness(fr)); dr("trades","webullpos",()=>renderWebull(wb),"row");
   // Header chips that do not depend on the status read.
@@ -5335,8 +5628,9 @@ function paint(D){
         ?` · capped at ${(nw.confidence_ceiling*100).toFixed(0)}% by the capability level`:"");
     const u=$("news-unsched"),s=$("news-sched"),k=$("news-unknown");
     u.innerHTML="";s.innerHTML="";if(k)k.innerHTML="";
-    for(const r of nw.unscheduled)u.appendChild(newsCard(r));
-    for(const r of nw.scheduled)s.appendChild(newsCard(r));
+    const reasons=reasonsById(n2t);
+    for(const r of nw.unscheduled)u.appendChild(newsCard(r,reasons.get(String(r.cluster_id))));
+    for(const r of nw.scheduled)s.appendChild(newsCard(r,reasons.get(String(r.cluster_id))));
     if(!nw.unscheduled.length)u.innerHTML='<div class="empty">no unscheduled news in the window</div>';
     if(!nw.scheduled.length)s.innerHTML='<div class="empty">no scheduled news in the window</div>';
     // The third bucket. `classify_timing` returns SCHEDULED, UNSCHEDULED or
@@ -5346,7 +5640,7 @@ function paint(D){
     // silently is worse than showing it with an honest label.
     const un=(nw.unknown)||[];
     if(k){
-      for(const r of un)k.appendChild(newsCard(r));
+      for(const r of un)k.appendChild(newsCard(r,reasons.get(String(r.cluster_id))));
       $("t-unknown").textContent = un.length
         ? `${un.length} ${un.length===1?"story":"stories"} the classifier could not place `
           +`as scheduled or unscheduled — shown rather than dropped`
