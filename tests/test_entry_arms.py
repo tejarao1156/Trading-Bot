@@ -108,9 +108,23 @@ def test_a_print_before_the_drive_window_opened_fired():
     assert [f.at for f in fires] == [at(9, 46, 5)]
 
 
+def test_the_shadow_window_followed_the_live_drive_start_instead_of_the_briefs_0946():
+    """DRIVE-EARLY moved the live drive to 09:31 and retired ``opening_drive_start_min``. The shadow
+    is pinned to the brief's 09:46: whatever the live drive's start keys say, a print at 09:40 is not
+    a fire, the first fire is 09:46, and the registry hash does not move (so files written under it
+    stay valid)."""
+    snaps = [S(at(9, 40, 5), OPEN_PX * 1.01), S(at(9, 46, 5), OPEN_PX * 1.01)]
+    early = dict(CFG, opening_drive_start_min=1.0, opening_drive_first_entry_min=1.0)
+    fires = ea.detect_fires(World(snaps).timeline, OPEN_PX, early, day=DAY)
+    assert [f.at for f in fires] == [at(9, 46, 5)]
+    assert ea.DRIVE_START_MIN == 16.0
+    assert ea.registry_hash(early) == ea.registry_hash(CFG)
+    assert ea.protocol(early)["fire"]["start_min"] == ea.DRIVE_START_MIN, "the trigger start is in the pre-registered protocol"
+
+
 def test_a_snapshot_held_at_the_close_of_the_drive_window_fired():
     """The window is half open, [start, end): 09:46:00 is in, 09:58:00 is out, 09:57:59 is in."""
-    start = dt.timedelta(minutes=float(CFG["opening_drive_start_min"]))
+    start = dt.timedelta(minutes=ea.DRIVE_START_MIN)
     end = dt.timedelta(minutes=float(CFG["opening_drive_end_min"]))
     open_at = at(9, 30)
 

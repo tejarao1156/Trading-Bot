@@ -163,6 +163,14 @@ recorded": out of the session count and out of every denominator, and printed. O
 lid-closed sleep removed the whole of Friday 2 Oct; a day the machine slept through is
 not a day on which the drive had no signal."""
 
+DRIVE_START_MIN = 16.0
+"""Minutes after the open at which the shadow's trigger opens: the brief's 09:46, pinned on purpose.
+The shadow used to read the live drive's ``opening_drive_start_min``; DRIVE-EARLY retired that key
+(the live drive now opens at 09:31 under ``opening_drive_first_entry_min``) and the read fell back to
+16.0 by accident. The shadow compares entry rules against the 09:46 trigger the brief pre-registered,
+so its window must not move when the live drive's does; 16.0 also keeps the registry hash, and every
+file written under it, valid."""
+
 CALIBRATION_BAND_USD = 0.02
 """The replayed control's ask must match the real order's limit to within this, on average."""
 
@@ -279,7 +287,7 @@ def protocol(config: Mapping[str, Any]) -> dict[str, Any]:
         "bootstrap": {"resamples": BOOTSTRAP_RESAMPLES, "seed": BOOTSTRAP_SEED},
         "fire": {
             "threshold": threshold,
-            "start_min": float(config.get("opening_drive_start_min", 16.0)),
+            "start_min": DRIVE_START_MIN,
             "end_min": float(config.get("opening_drive_end_min", 28.0)),
             "max_fires": int(config.get("opening_drive_max_fires_per_day", 1) or 1),
             "refire_gap_min": float(config.get("drive_refire_min_gap_min", 120.0)),
@@ -472,7 +480,7 @@ def detect_fires(timeline: Timeline, official_open: float | None,
     if session is None:
         return []
     threshold = float(config.get("opening_drive_move_threshold", 0.0030))
-    start = session.open + dt.timedelta(minutes=float(config.get("opening_drive_start_min", 16.0)))
+    start = session.open + dt.timedelta(minutes=DRIVE_START_MIN)
     end = session.open + dt.timedelta(minutes=float(config.get("opening_drive_end_min", 28.0)))
     limit = int(config.get("opening_drive_max_fires_per_day", 1) or 1)
     gap = float(config.get("drive_refire_min_gap_min", 120.0))
@@ -1192,7 +1200,7 @@ def control_table(timeline: Timeline, config: Mapping[str, Any], *,
     session = session_for(day)
     if session is None:
         return {}
-    start = session.open + dt.timedelta(minutes=float(config.get("opening_drive_start_min", 16.0)))
+    start = session.open + dt.timedelta(minutes=DRIVE_START_MIN)
     end = session.open + dt.timedelta(minutes=float(config.get("opening_drive_end_min", 28.0)))
     table: dict[str, dict[str, dict[str, float]]] = {}
     for snap in timeline.snaps:
