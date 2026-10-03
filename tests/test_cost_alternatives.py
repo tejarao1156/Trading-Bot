@@ -974,8 +974,13 @@ def test_nothing_in_the_bot_imports_the_cost_alternatives_recorder():
     # dashboard imports nothing from here; it constructs no order path, because
     # this module imports no broker or engine (pinned by the test above).
     readers = {ROOT / "src" / "tbot" / "web" / "api.py"}
+    # The entry-arms shadow (DRIVE-WAIT) is a second read-only research tool and reuses this
+    # module's chain view and pricing instead of copying them, which is the point of naming
+    # it. It is off the trading path by its own test (nothing under src imports it).
+    peers = {ROOT / "src" / "tbot" / "research" / "entry_arms.py",
+             ROOT / "scripts" / "replay_entry_arms.py"}
     for path in (ROOT / "src" / "tbot").rglob("*.py"):
-        if path == MODULE:
+        if path == MODULE or path in peers:
             continue
         if path in readers:
             top_level = [ln for ln in path.read_text().splitlines()
@@ -985,7 +990,7 @@ def test_nothing_in_the_bot_imports_the_cost_alternatives_recorder():
         if "cost_alternatives" in path.read_text():
             users.append(str(path.relative_to(ROOT)))
     for path in (ROOT / "scripts").glob("*.py"):
-        if path == SCRIPT:
+        if path == SCRIPT or path in peers:
             continue
         if path == RUNNER:
             if _loads_the_recorder(path):
