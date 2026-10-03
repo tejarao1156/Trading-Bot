@@ -721,11 +721,50 @@ DEFAULTS: dict[str, Any] = {
     # their own day window whatever this says, and so do macro releases. Read
     # by `risk/rules.py` (R17) and `app.py`'s event-window readers.
     "deliveries_blackout_intraday": True,
-    # Minutes after the OFFICIAL session open, not a wall clock. 09:46 to 09:58
-    # on a normal day, and unchanged on a 13:00 half day because the open does
-    # not move -- which a hard-coded "09:46" would also get right today and
+    # When the drive may first enter, in minutes after the OFFICIAL session
+    # open, not a wall clock: 09:31 on a normal day (the first final one-minute
+    # bar closes then), and unchanged on a 13:00 half day because the open does
+    # not move -- which a hard-coded "09:31" would also get right today and
     # would stop getting right the moment an open ever shifts.
-    "opening_drive_start_min": 16.0,
+    #
+    # **The rollback is 16.0 (09:46, the old start), set where it is obeyed --
+    # and editing THIS default is not where.** ``ConfigTable.seed`` writes every
+    # default as a settings row on the first boot with Postgres reachable, a row
+    # outranks a default, so once seeded (as 1.0) an edit of this line alone
+    # changes nothing on the running bot; the only trace is a WARNING that the
+    # table overrules the built-in value. The two rollbacks that work, each
+    # proved through ``apply_overlay`` by
+    # ``test_editing_the_default_alone_did_not_roll_the_drive_back_once_the_row_was_seeded``:
+    #   1. ``TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN=16.0`` in the service
+    #      environment (an environment value outranks a row), then restart; or
+    #   2. set the settings row ``opening_drive_first_entry_min`` to 16.0, then
+    #      restart. (Editing this default to 16.0 AND clearing the 1.0 row with
+    #      ``python -m tbot.storage.config_sync --apply`` also works.)
+    #
+    # The operator asked for 09:31 five times between 28 Sep and 3 Oct 2026 and
+    # said "Go" to it on paper (one contract, every risk and cost rule
+    # unchanged). The evidence does NOT say it pays: on eight years of the
+    # underlying the drive's rule shows no measurable difference between start
+    # times (09:31 -6.6 bp, n=1,038; 09:46 +2.2 bp, n=1,628, neither
+    # distinguishable from zero), and the round-trip spread is wider at the
+    # open ($5.00 at 09:31 against $3.00 at 09:46, three mornings). It is built
+    # because it was asked for, and it is recorded as an unproven choice.
+    #
+    # **A NEW key, deliberately.** It replaces ``opening_drive_start_min``
+    # (16.0). The settings table holds a row ``opening_drive_start_min = 16.0``
+    # and a row outranks a default (``storage/config_sync.py``), so changing the
+    # old key's default would have changed nothing on the running bot. The old
+    # key is retired -- not in DEFAULTS, so its row is refused with a complaint
+    # and read by nothing, and ``ConfigTable.purge_excluded`` deletes it -- and
+    # this one has no row, so its default arrives at the next start.
+    #
+    # What the old key's floor of 15 protected is not lost: the book the entry
+    # is priced from must have been captured after the official open. That is
+    # checked where the book is in hand (``opening_drive.book_refusal``, called
+    # by ``select_contract``) from the book's own capture time for a source that
+    # stamps it (Webull), and by the old arithmetic (``ASSUMED_DELAY_S``, 900 s)
+    # for any source whose age is only assumed.
+    "opening_drive_first_entry_min": 1.0,
     # 09:58 in prod -- twelve minutes, the strategy as designed and measured.
     # On paper it runs to 15:00, because a 12-minute window makes a second entry
     # arithmetically impossible however high the fire cap is set: the position

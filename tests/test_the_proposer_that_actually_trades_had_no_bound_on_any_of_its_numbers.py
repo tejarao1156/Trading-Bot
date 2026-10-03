@@ -3,7 +3,8 @@ numbers had a `BOUNDS` entry, so a settings row could set any of them to
 anything and `apply_overlay` would accept it in silence.
 
 The one that mattered most is coupled to a constant in a different package by
-arithmetic and by nothing else. ``opening_drive_start_min`` is 16.0 minutes
+arithmetic and by nothing else. ``opening_drive_start_min`` (now retired and
+replaced by ``opening_drive_first_entry_min``, 3 Oct 2026, see below) was 16.0 minutes
 after the official open; the chain the proposal is priced from is
 ``ASSUMED_DELAY_S`` = 900s behind. At open+16 the freshest chain content is
 stamped one minute *after* the bell. At open+14 it is stamped one minute
@@ -195,7 +196,7 @@ def test_the_money_path_ledger_is_not_empty_and_is_derived_from_readers():
     # Three spellings that must all be matched, from three different modules.
     for key, spelling in (
             ("target_friction_multiple", 'ctx.config["k"]'),
-            ("opening_drive_start_min", 'config.get("k", default)'),
+            ("opening_drive_first_entry_min", 'config.get("k", default)'),
             ("signal_grading_horizon_min", 'config.get("k", default)')):
         assert key in read, f"the walk missed {key}, read as {spelling}"
 
@@ -270,35 +271,71 @@ def test_an_exemption_for_a_key_nobody_reads_any_more_fails_the_build():
 
 
 # ------------------------------------------- the start of the drive window
-def test_the_start_of_the_window_is_floored_at_the_chain_delay():
-    """The floor is not a taste. Below it the drive prices last session's book.
+# Rewritten 3 Oct 2026 for the 09:31 start (operator: "Go"). The two tests below
+# used to pin a floor of 15 minutes on `opening_drive_start_min`, the arithmetic
+# coupling to ASSUMED_DELAY_S. That coupling is not gone; it moved to where the
+# book is in hand (`opening_drive.book_refusal`, called by `select_contract`),
+# where it can be the point-in-time fact it always stood for. What each test
+# protects now is stated in its own docstring.
+def test_the_start_of_the_window_is_one_bar_and_the_chain_delay_floor_moved_to_the_book():
+    """The settings floor is one bar; the 900 s protection did not disappear.
 
-    This asserts the *relationship*, so raising ``ASSUMED_DELAY_S`` without
-    raising the floor fails the build rather than silently spending the margin.
+    Formerly ``test_the_start_of_the_window_is_floored_at_the_chain_delay``,
+    which asserted ``lo >= ASSUMED_DELAY_S / 60``. That would refuse the 09:31
+    start the operator asked for, so it cannot stand. What it protected -- the
+    drive pricing last session's book at open+14 -- is held by the book check,
+    and this asserts the *relationship* exactly as the old test did: it reads
+    ``ASSUMED_DELAY_S``, so raising the delay without the check following it
+    fails the build rather than silently spending the margin.
     """
-    lo, hi = BOUNDS["opening_drive_start_min"]
-    assert lo >= ASSUMED_DELAY_S / 60.0, (
-        f"a row may start the drive at open+{lo:g}m while the chain is "
-        f"{ASSUMED_DELAY_S / 60.0:g}m behind, so the entry would be priced "
-        f"from a book stamped before the bell")
-    assert lo <= DEFAULTS["opening_drive_start_min"] <= hi, (
+    import datetime as dt
+
+    from tbot.compute.opening_drive import DriveReading, book_refusal
+    from tbot.data.chain import ChainSnapshot
+    from tbot.market_calendar import ET, session_for
+
+    lo, hi = BOUNDS["opening_drive_first_entry_min"]
+    assert lo == 1.0, "one bar: the first final one-minute bar closes at 09:31"
+    assert lo <= DEFAULTS["opening_drive_first_entry_min"] <= hi, (
         "the shipped default is outside its own bound")
 
+    day = dt.date(2026, 9, 8)
+    opened = session_for(day).open
+    delay_min = ASSUMED_DELAY_S / 60.0
+    for minutes_in, refused in ((delay_min - 1.0, True), (delay_min + 1.0, False)):
+        at = (opened + dt.timedelta(minutes=minutes_in)).astimezone(ET)
+        # a source whose age is only assumed: unstamped, the declared delay
+        book = ChainSnapshot(source="nasdaq_chain", snapshot_ts=at, ingest_ts=at,
+                             spot=400.0, publisher_stamped=False,
+                             assumed_delay_s=ASSUMED_DELAY_S)
+        reading = DriveReading(at=at, fires=True, in_window=True, direction="up",
+                               move=0.004, session_open=400.0, last=401.6, why="x")
+        assert (book_refusal(book, reading) is not None) is refused, (
+            f"at open+{minutes_in:g}m a book {ASSUMED_DELAY_S:g}s behind "
+            f"{'must' if refused else 'may'} be refused")
 
-def test_a_settings_row_below_the_chain_delay_is_refused_not_clamped():
+
+def test_a_settings_row_below_one_bar_is_refused_not_clamped():
     """`apply_overlay` obeys an unbounded row in silence; this proves it cannot.
+
+    Formerly ``test_a_settings_row_below_the_chain_delay_is_refused_not_clamped``
+    (a row of 5.0 was refused). 5.0 is now legal -- the book check is what
+    stands between a start and a stale book -- and the refusal moved to what is
+    still meaningless: a start before the first closed bar.
 
     Refused rather than clamped is the existing house rule: a clamp would let
     the table believe it had set something it had not.
     """
-    accepted, complaints = validate_overlay(
-        {"opening_drive_start_min": 5.0}, DEFAULTS)
-    assert "opening_drive_start_min" not in accepted
-    assert any("opening_drive_start_min" in c for c in complaints), complaints
+    for bad in (0.0, 0.5, -1.0):
+        accepted, complaints = validate_overlay(
+            {"opening_drive_first_entry_min": bad}, DEFAULTS)
+        assert "opening_drive_first_entry_min" not in accepted, bad
+        assert any("opening_drive_first_entry_min" in c for c in complaints), complaints
 
-    ok, _ = validate_overlay({"opening_drive_start_min": 20.0}, DEFAULTS)
-    assert ok["opening_drive_start_min"] == 20.0, \
-        "a value inside the range must still be settable"
+    for good in (1.0, 5.0, 20.0):
+        ok, _ = validate_overlay({"opening_drive_first_entry_min": good}, DEFAULTS)
+        assert ok["opening_drive_first_entry_min"] == good, \
+            "a value inside the range must still be settable"
 
 
 # ----------------------------------- a bound that admitted its own exception
@@ -346,14 +383,14 @@ def test_two_scalar_ranges_cannot_say_the_window_starts_before_it_ends():
     `config_sync.apply_overlay` merges, so a row refused here never reaches the
     running configuration.
     """
-    s_lo, s_hi = BOUNDS["opening_drive_start_min"]
+    s_lo, s_hi = BOUNDS["opening_drive_first_entry_min"]
     e_lo, e_hi = BOUNDS["opening_drive_end_min"]
     assert s_lo <= 60.0 <= s_hi and e_lo <= 17.0 <= e_hi, (
         "the ranges no longer admit the pair, which would make this test pass "
         "for a reason it is not testing")
 
     accepted, complaints = validate_overlay(
-        {"opening_drive_start_min": 60.0, "opening_drive_end_min": 17.0},
+        {"opening_drive_first_entry_min": 60.0, "opening_drive_end_min": 17.0},
         DEFAULTS)
     assert accepted == {}, (
         "an empty drive window was accepted; it never fires and logs nothing")
@@ -369,29 +406,29 @@ def test_a_row_moving_one_half_of_a_pair_is_judged_against_the_other():
     key that is refused is the one the row offered.
 
     The value is 60.0 and not something wilder on purpose. 60.0 is the top of
-    ``opening_drive_start_min``'s own range, so its scalar bound accepts it and
+    ``opening_drive_first_entry_min``'s own range, so its scalar bound accepts it and
     ONLY the relation can refuse it. A first draft of this test used 300.0,
     which the scalar bound rejects on its own -- so it passed with the relation
     deleted, which is the decoration this repository keeps finding.
     """
     standing = {**DEFAULTS, "opening_drive_end_min": 30.0}
-    s_lo, s_hi = BOUNDS["opening_drive_start_min"]
+    s_lo, s_hi = BOUNDS["opening_drive_first_entry_min"]
     assert s_lo <= 60.0 <= s_hi, (
         "60.0 must sit inside the start's own range or this test proves "
         "nothing about the relation")
 
     accepted, complaints = validate_overlay(
-        {"opening_drive_start_min": 60.0}, standing)
+        {"opening_drive_first_entry_min": 60.0}, standing)
     assert accepted == {}, (
         "a start after the standing end was accepted, leaving a window the "
         "drive can never be inside")
-    assert any("opening_drive_start_min" in c for c in complaints), complaints
+    assert any("opening_drive_first_entry_min" in c for c in complaints), complaints
     assert any("opening_drive_end_min" in c for c in complaints), (
         "the complaint must name the standing value it collided with, or the "
         "operator cannot tell why a perfectly legal number was refused")
 
-    ok, _ = validate_overlay({"opening_drive_start_min": 20.0}, standing)
-    assert ok == {"opening_drive_start_min": 20.0}, \
+    ok, _ = validate_overlay({"opening_drive_first_entry_min": 20.0}, standing)
+    assert ok == {"opening_drive_first_entry_min": 20.0}, \
         "a start still inside the standing window must be settable"
 
 
@@ -404,22 +441,22 @@ def test_the_complaint_names_whichever_half_was_standing_not_always_the_upper():
     offered, and sends the operator to edit a key that is already correct.
     """
     low_only, _ = validate_overlay(
-        {"opening_drive_start_min": 60.0},
+        {"opening_drive_first_entry_min": 60.0},
         {**DEFAULTS, "opening_drive_end_min": 30.0})
     high_only, high_says = validate_overlay(
         {"opening_drive_end_min": 20.0},
-        {**DEFAULTS, "opening_drive_start_min": 40.0})
+        {**DEFAULTS, "opening_drive_first_entry_min": 40.0})
     assert low_only == {} and high_only == {}
     said = " ".join(high_says)
-    assert "opening_drive_start_min=40.0 is the value already standing" in said, (
+    assert "opening_drive_first_entry_min=40.0 is the value already standing" in said, (
         f"the row offered opening_drive_end_min, so the standing half is "
-        f"opening_drive_start_min: {said}")
+        f"opening_drive_first_entry_min: {said}")
 
 
 def test_an_equal_start_and_end_is_an_empty_window_not_a_narrow_one():
     """`read_drive` tests `start <= local < end`, so equality fires never."""
     accepted, _ = validate_overlay(
-        {"opening_drive_start_min": 30.0, "opening_drive_end_min": 30.0},
+        {"opening_drive_first_entry_min": 30.0, "opening_drive_end_min": 30.0},
         DEFAULTS)
     assert accepted == {}
 

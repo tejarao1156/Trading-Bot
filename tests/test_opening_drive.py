@@ -102,13 +102,36 @@ def log(tmp_path):
 
 
 # ------------------------------------------------------------------- the clock
-def test_the_window_opens_sixteen_minutes_after_the_official_open(config, log):
-    """09:46, and it is derived from the calendar's open rather than typed in."""
-    series = _series(DAY, open_px=400.0, last_px=402.0)
-    assert read_drive(now=_et(DAY, 9, 45), series=series,
+def test_the_window_opens_one_minute_after_the_official_open(config, log):
+    """09:31, derived from the calendar's open rather than typed in.
+
+    Formerly ``test_the_window_opens_sixteen_minutes_after_the_official_open``
+    (09:46). The operator asked for the drive to start at the open and approved
+    09:31 on paper on 3 Oct 2026, so the shipped window opens one minute after
+    the official open; ``tests/test_opening_drive_early_start.py`` holds the
+    rest of that change. The 09:46 start is the rollback
+    (``opening_drive_first_entry_min`` = 16.0, set in the service environment or
+    the settings row -- a seeded row outranks the code default) and is still
+    proved below, so the old behaviour stays reachable and tested.
+    """
+    # One 09:30 bar whose close is +0.50% from its open: the print a cycle at
+    # 09:31 sees. Five-minute shape, as this file's other tests use.
+    series = _series(DAY, open_px=400.0, last_px=402.0, last_at=dt.time(9, 30),
+                     first_at=None)
+    assert read_drive(now=_et(DAY, 9, 30), series=series,
                       config=config, drive_log=log).fires is False
-    assert read_drive(now=_et(DAY, 9, 46), series=series,
+    assert read_drive(now=_et(DAY, 9, 31), series=series,
                       config=config, drive_log=log).fires is True
+
+
+def test_the_rollback_restores_the_sixteen_minute_window(config, log):
+    """``opening_drive_first_entry_min`` = 16.0 is 09:46 again, exactly."""
+    series = _series(DAY, open_px=400.0, last_px=402.0)
+    rolled = config | {"opening_drive_first_entry_min": 16.0}
+    assert read_drive(now=_et(DAY, 9, 45), series=series,
+                      config=rolled, drive_log=log).fires is False
+    assert read_drive(now=_et(DAY, 9, 46), series=series,
+                      config=rolled, drive_log=log).fires is True
 
 
 def test_the_window_is_half_open_and_closes_at_nine_fifty_eight(config, log):
