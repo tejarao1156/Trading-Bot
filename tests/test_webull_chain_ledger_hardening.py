@@ -59,7 +59,12 @@ def test_a_ledger_file_that_was_not_utf8_stopped_every_chain_fetch(tmp_path: Pat
 
 def test_a_deeply_nested_ledger_file_stopped_every_chain_fetch(tmp_path: Path):
     """``json.loads`` of an array nested 200,000 deep raises ``RecursionError``
-    (not a ``ValueError``): the same refusal on every cycle."""
+    (not a ``ValueError``): the same refusal on every cycle.
+
+    Two layers stop it on purpose (the ``RecursionError`` clause beside
+    ``json.loads`` and the catch-all around the whole merge), so reverting
+    either ONE alone leaves this passing; it fails when both are reverted.
+    The non-UTF-8 test above is what guards the catch-all by itself."""
     reader = _chain_fetch_with_ledger(tmp_path, b"[" * 200_000 + b"]" * 200_000)
 
     assert len(reader.snapshot_at) == SNAPSHOT_REQUESTS_PER_60S
@@ -128,13 +133,19 @@ def test_a_future_stamped_writer_that_never_stops_filled_the_ledger(tmp_path: Pa
 
 def test_a_pruned_foreign_entry_forgot_a_send_still_inside_the_window(tmp_path: Path):
     """Pruning must not trade the cap for memory: a foreign send 59 s old is
-    inside the vendor's window and stays counted."""
+    inside the vendor's window and stays counted.
+
+    This guards the NEW age prune (``_prune_foreign``) against the defect it
+    could introduce -- forgetting too soon -- so it passes on the code before
+    NR2 (which never pruned); its proof is the mutation, not a failure on the
+    old code: shorten the prune's retention below the 60 s window and the
+    count at 59 s reads 48 instead of 0."""
     path = tmp_path / "rate" / "option_snapshot.json"
     other = _RollingRequestLimiter(48, path)
     me = _RollingRequestLimiter(48, path)
     _burst(other, NOW)
     for second in (1, 30, 59):
-        assert me.remaining(NOW + dt.timedelta(seconds=second)) == 0
+        assert me.remaining(NOW + dt.timedelta(seconds=second)) == 0, second
     assert me.remaining(NOW + dt.timedelta(seconds=61)) == 48
 
 
@@ -181,10 +192,13 @@ def test_the_file_prune_dropped_this_processes_live_sends_for_a_foreign_flood(
     assert len(on_disk) <= 40
 
 
-def test_a_readable_ledger_gave_different_counts_after_the_hardening(tmp_path: Path):
-    """The cap, the file format and every count with a readable file are
-    unchanged: a mixed file of bare stamps, tagged stamps and junk counts
-    exactly what it counted before."""
+def test_keeping_entries_for_the_skew_allowance_leaked_into_the_count(tmp_path: Path):
+    """Entries are now RETAINED for 60 s + the skew allowance, but the COUNT
+    still uses the vendor's 60 s window. A mixed file of bare stamps, tagged
+    stamps and junk counts exactly three: the entries 10, 20 and 30 s old. The
+    one 90 s old (kept, not counted), the junk, the infinite stamp and the one
+    an hour ahead (never counted) are not in it. Counting with the retention
+    window instead would read 48 - 4."""
     path = tmp_path / "rate" / "option_snapshot.json"
     path.parent.mkdir()
     t = NOW.timestamp()
@@ -202,14 +216,68 @@ def test_a_readable_ledger_gave_different_counts_after_the_hardening(tmp_path: P
     assert sorted(on_disk) == on_disk
 
 
-# ------------------------------------------------------------------ NR2-4
-def test_the_production_cap_test_file_still_said_a_429_costs_120_seconds():
-    """NR2-4. The sibling test file's own docstring kept the 120 s cooldown
-    that design D4 promised and the code never had; the reader's breaker opens
-    for ``BREAKER_COOLDOWN_S``."""
-    from tbot.data import webull_quotes
-    from tests import test_webull_chain_production_cap as sibling
+def test_a_send_stamped_ahead_of_the_cycle_made_the_limiter_forget_an_older_one(
+    tmp_path: Path,
+):
+    """The one intended change to a count on a readable file. A request
+    dispatched late in a cycle is stamped ahead of the cycle's ``now``; the
+    limiter then pruned its own memory by THAT stamp, so a send 59 s old at the
+    cycle's own clock vanished and the next ``remaining`` asked at the cycle's
+    ``now`` under-counted. Own sends are now retained for the window plus the
+    skew allowance, so the count is never lower than the sends the vendor can
+    still see."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    limiter = _RollingRequestLimiter(48, path)
+    for _ in range(40):
+        limiter.record(NOW)
+    limiter.record(NOW + dt.timedelta(seconds=66))  # dispatched late, stamped ahead
 
-    doc = sibling.__doc__ or ""
-    assert "120 s cooldown" not in doc
-    assert f"{int(webull_quotes.BREAKER_COOLDOWN_S)} s" in doc
+    asked_at = NOW + dt.timedelta(seconds=59)       # that cycle's own `now`
+    assert limiter.remaining(asked_at) == 48 - 41
+
+
+def test_a_newer_stamp_pruned_this_processes_own_sends_out_of_the_file(tmp_path: Path):
+    """The 180 s retention of a process's OWN sends. This process records five
+    sends, then one more stamped 100 s later (its own clock moving on); a
+    second process whose clock reads only 1 s after the first sends still
+    counts all six. With own sends kept only for 60 s, the first five were
+    pruned from memory, then from the file, at the second stamp."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    me = _RollingRequestLimiter(48, path)
+    slower = _RollingRequestLimiter(48, path)
+    for _ in range(5):
+        me.record(NOW)
+    me.record(NOW + dt.timedelta(seconds=100))
+
+    on_disk = json.loads(path.read_text())
+    assert sum(1 for _stamp, writer in on_disk if writer == me._writer) == 6
+    assert slower.remaining(NOW + dt.timedelta(seconds=1)) == 48 - 6
+
+
+# ------------------------------------------------------------------ NR2-4
+def test_a_429_cost_a_120_second_cooldown_the_tests_described_and_the_code_never_had():
+    """NR2-4. The sibling test file's docstring promised 'a 429 costs a 120 s
+    cooldown'; the reader's breaker really stays open 900 s. This pins the
+    behaviour the corrected docstring now describes (the docstring itself is not
+    asserted -- rewording it must not break the build): one HTTP 429 on the
+    snapshot endpoint opens the breaker at once and it stays open past 120 s,
+    until 900 s have passed."""
+    from tbot.data.webull_quotes import WebullQuotes
+
+    class _TooMany(Exception):
+        http_status = 429
+
+    class _Api:
+        def get_option_snapshot(self, symbols, category):
+            raise _TooMany("too many requests")
+
+    clock = {"now": 1000.0}
+    reader = WebullQuotes(app_key="k", app_secret="s")
+    reader._api = _Api()
+    reader._clock = lambda: clock["now"]
+
+    assert reader.snapshot(["TSLA260101C00300000"]) == {}
+    assert reader._breaker_open() is True
+    for elapsed, expected in ((121.0, True), (899.0, True), (901.0, False)):
+        clock["now"] = 1000.0 + elapsed
+        assert reader._breaker_open() is expected, elapsed

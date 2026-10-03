@@ -501,7 +501,11 @@ class _RollingRequestLimiter:
     def _retained_own(self, now: dt.datetime) -> list[dt.datetime]:
         """Own sends kept in memory: the window plus the skew a slower clock
         may still count them for, so the FILE can carry them that long. The
-        count itself (:meth:`_live_own`) still uses the 60 s window."""
+        count itself (:meth:`_live_own`) still uses the 60 s window. One
+        consequence for a readable file: a send stamped ahead of the asking
+        instant (a late dispatch) no longer makes this process forget an older
+        send still inside the window, so a count can be higher than it used to
+        be in that case, never lower."""
         t = now.timestamp()
         return [s for s in self._own
                 if t - _LEDGER_RETENTION_S < s.timestamp() <= t + _LEDGER_MAX_FUTURE_S]
