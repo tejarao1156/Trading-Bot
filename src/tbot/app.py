@@ -5384,6 +5384,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
             "chain older than the capability ladder's own DEAD horizon for "
             "it (5 * webull_chain's expected gap)",
             _staleness_before_clamp, config["max_chain_staleness_s"])
+    # EA-2-FOLLOW-1 (ship-on): the exit-arms shadow is switched by
+    # `exit_arms_shadow_enabled`, a key with no stale settings row. The older
+    # `exit_arms_enabled` (which the dashboard's reader and switches panel still
+    # read) is made to say what is actually running, so a stale `false` row for
+    # it cannot make the page report "switched off" of a shadow that is on.
+    config["exit_arms_enabled"] = bool(config["exit_arms_shadow_enabled"])
     # The store's snapshot bucket, re-declared from the cadence the loop will
     # actually run. `ConfigTable.load` declares it from the rows it accepted,
     # and `apply_overlay` then drops any row the environment pins -- so with
@@ -6521,9 +6527,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         marks=get_marks,
         held_quotes=get_held_quotes,
         dry_run=bool(config["dry_run"]),
-        # EA-2: the exit-arms shadow. Off unless the key is set; the ledger
-        # connection is where the `exit_shadow` rows go and nothing else.
-        exit_arms_enabled=bool(config["exit_arms_enabled"]),
+        # EA-2: the exit-arms shadow. On unless `exit_arms_shadow_enabled` is
+        # false (EA-2-FOLLOW-1, ship-on); the ledger connection is where the
+        # `exit_shadow` rows go and nothing else.
+        exit_arms_enabled=bool(config["exit_arms_shadow_enabled"]),
         exit_shadow_conn=conn,
     )
     # What `get_marks` keys "the first write of a cycle" on. See there.

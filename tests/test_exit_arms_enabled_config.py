@@ -1,7 +1,11 @@
-"""The one switch (EA-2): ``exit_arms_enabled``, False by default, reaching the engine.
+"""The one switch: ``exit_arms_shadow_enabled``, True by default, reaching the engine.
 
-A NEW key on purpose: a settings-table row outranks a changed default, and a key
-nobody has seen has no stale row. It is read by ``app.build`` and handed to the
+EA-2 shipped ``exit_arms_enabled`` (False by default). Its first boot seeded a
+``false`` row into the shared settings table, and a row outranks a changed default,
+so EA-2-FOLLOW-1 (the ship-on policy) moved the engine to a NEW key nobody has seen,
+``exit_arms_shadow_enabled``. ``exit_arms_enabled`` stays defined (False) for the
+audits, and ``app.build`` mirrors the effective value into it so the dashboard's
+readers say what is running. The key is read by ``app.build`` and handed to the
 ``Engine`` in one hunk; flipping it starts and stops the shadow step.
 """
 from __future__ import annotations
@@ -23,9 +27,20 @@ from tests.test_risk_rules import quote as make_quote
 OCC = "TSLA261002P00335000"
 
 
-def test_the_exit_arms_switch_defaults_off():
+def test_the_audited_exit_arms_key_stays_defined_off_and_the_shipped_switch_defaults_on():
     assert DEFAULTS["exit_arms_enabled"] is False
     assert load_config(env={})["exit_arms_enabled"] is False
+    assert DEFAULTS["exit_arms_shadow_enabled"] is True
+    assert load_config(env={})["exit_arms_shadow_enabled"] is True
+
+
+def test_the_env_override_name_is_tbot_exit_arms_shadow_enabled():
+    assert ENV_OVERRIDES["TBOT_EXIT_ARMS_SHADOW_ENABLED"] == "exit_arms_shadow_enabled"
+    for off in ("false", "0", "off", "no"):
+        assert load_config(env={"TBOT_EXIT_ARMS_SHADOW_ENABLED": off}
+                           )["exit_arms_shadow_enabled"] is False
+    with pytest.raises(ConfigError):
+        load_config(env={"TBOT_EXIT_ARMS_SHADOW_ENABLED": "sort-of"})
 
 
 def test_the_env_override_name_is_tbot_exit_arms_enabled():
@@ -44,8 +59,9 @@ def test_the_engine_hunk_in_app_py_is_one_line_of_each_kind():
     import tbot.app as app_mod
 
     src = pathlib.Path(app_mod.__file__).read_text()
-    assert src.count('config["exit_arms_enabled"]') == 1
-    assert "exit_arms_enabled=bool(config[\"exit_arms_enabled\"])," in src
+    assert src.count('config["exit_arms_shadow_enabled"]') == 2    # the mirror, the engine
+    assert "exit_arms_enabled=bool(config[\"exit_arms_shadow_enabled\"])," in src
+    assert src.count('config["exit_arms_enabled"] = ') == 1        # the mirror only
     assert src.count("exit_shadow_conn=conn,") == 1
 
 
@@ -67,7 +83,8 @@ def _held_cycle(app, *, at: dt.datetime, bid: float, buy_at: dt.datetime | None)
 def test_flipping_the_exit_arms_switch_started_and_stopped_the_step(env_value, expect_rows):
     """Through a real ``app.build``: with the key True a held lot's HOLD30 is
     written to the ledger; with it False (and by default) nothing is."""
-    app = build({"TBOT_DATA_DIR": tempfile.mkdtemp(), "TBOT_EXIT_ARMS_ENABLED": env_value})
+    app = build({"TBOT_DATA_DIR": tempfile.mkdtemp(),
+                 "TBOT_EXIT_ARMS_SHADOW_ENABLED": env_value})
     try:
         eng = app.engine
         assert eng.exit_arms_enabled is expect_rows
@@ -84,10 +101,13 @@ def test_flipping_the_exit_arms_switch_started_and_stopped_the_step(env_value, e
         app.close()
 
 
-def test_the_shipped_default_build_left_the_shadow_off():
+def test_the_shipped_default_build_runs_the_shadow():
+    """The ship-on policy: a default build has the shadow ON, and the old key that
+    the dashboard reads says so too."""
     app = build({"TBOT_DATA_DIR": tempfile.mkdtemp()})
     try:
-        assert app.config["exit_arms_enabled"] is False
-        assert app.engine.exit_arms_enabled is False
+        assert app.config["exit_arms_shadow_enabled"] is True
+        assert app.config["exit_arms_enabled"] is True
+        assert app.engine.exit_arms_enabled is True
     finally:
         app.close()

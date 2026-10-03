@@ -94,6 +94,7 @@ from tbot.risk.portfolio import (
 )
 from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
 from tbot.storage import exit_shadow as shadow_store
+from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
 
@@ -278,9 +279,32 @@ re-placed) inside that. Older, or none, and the shadow row says ``unknown`` rath
 than quote a reason that belonged to an earlier decision."""
 
 EXIT_ARMS_OUTBOX_MAX = 400
-"""The most shadow writes held back while a cycle is over its budget. The shadow
+"""The most shadow writes held back while the ledger cannot be written. The shadow
 is evidence, never a reason to grow without bound; past this the oldest are
-dropped and said."""
+dropped, counted and said, and the arm that lost one decides again."""
+
+EXIT_ARMS_FLUSH_BUDGET_S = 0.10
+"""The most the exit-arms shadow's ledger work may add to ONE cycle, and it is spent
+before the standing-sell upkeep and the entries run (EA-2-FOLLOW-1).
+
+The shadow's flush waits for two locks and does a handful of statements. EA-2
+waited for the first without limit and checked the cycle's deadline once, before
+starting: another thread holding ``write_lock()`` for 2 s stretched a selling cycle
+from 0.027 s to 2.012 s (``docs/audit/fix-EA-2-opus-review.md``, concern 1). Now one
+budget covers all of it:
+
+* the in-process ``write_lock()`` is waited for at most this long;
+* SQLite's own write lock (``BEGIN IMMEDIATE``, taken once for the whole batch so
+  no later statement can be made to wait) is waited for with the connection's
+  ``busy_timeout`` lowered to what is left of the budget, and put back afterwards;
+* the budget is checked before every write, and what is left over waits for the
+  next cycle.
+
+A flush that cannot start or finish is a **skipped** flush: counted
+(:meth:`Engine.exit_arms_health`), said in the cycle's findings, and the held-back
+writes are kept. The one thing no budget can interrupt is a single SQLite statement
+already running once the batch's write lock is held; that is a local insert or update
+of a few bytes and is the same call the real path's own ledger writes make."""
 
 EXIT_BUDGET_FLOOR_S = 4.0
 """The least time a closing order is ever given, whatever the cycle has left.
@@ -1180,6 +1204,16 @@ class Engine:
     no real sell ever waits on a ledger write the shadow wanted."""
     _arm_swept: bool = field(default=False, repr=False)
     _arm_failure_said: set[str] = field(default_factory=set, repr=False)
+    _arm_skipped_cycles: int = field(default=0, repr=False)
+    _arm_skip_streak: int = field(default=0, repr=False)
+    _arm_ops_written: int = field(default=0, repr=False)
+    _arm_ops_dropped: int = field(default=0, repr=False)
+    _arm_last_skip: str | None = field(default=None, repr=False)
+    """The flush's own books (EA-2-FOLLOW-1): cycles whose ledger work was skipped
+    (in all, and in a row), writes carried out, writes dropped past the outbox cap,
+    and why the last skip happened. Memory only; read through
+    :meth:`exit_arms_health` and, each time a skip streak begins or a write is
+    dropped, in the cycle's findings -- which is what reaches the rejection log."""
 
     _exit_stage_findings: list[str] = field(default_factory=list)
     """Conditions the exit stage found this cycle, drained by :meth:`exit_findings`.
@@ -2926,28 +2960,181 @@ class Engine:
         if conn is None:
             self._arm_outbox.clear()
             return
-        if started is not None and (time.monotonic() - started) > self.deadline_s:
-            if len(self._arm_outbox) > EXIT_ARMS_OUTBOX_MAX:
-                dropped = len(self._arm_outbox) - EXIT_ARMS_OUTBOX_MAX
-                del self._arm_outbox[:dropped]
-                log.warning("exit arms: %d shadow write(s) dropped; the cycle was "
-                            "over its budget and the outbox was full", dropped)
+        sweep_due = not self._arm_swept and self.reconciled
+        if not self._arm_outbox and not sweep_due:
+            # Nothing to write: the ledger is not asked for anything, so a lock
+            # somebody else holds costs this cycle nothing and is not a skip.
+            self._arm_skip_streak = 0
             return
+        reason = self._exit_arms_flush(conn, now, held, started)
+        if reason is None:
+            self._arm_skip_streak = 0
+        else:
+            self._exit_arms_skipped(reason)
+
+    def _exit_arms_flush(self, conn: sqlite3.Connection, now: dt.datetime,
+                         held: set[tuple], started: float | None) -> str | None:
+        """Carry out the held-back shadow writes inside :data:`EXIT_ARMS_FLUSH_BUDGET_S`.
+
+        Returns ``None`` when everything due was written, else the reason some of it
+        was not (the writes that were not done stay in the outbox). Never raises.
+        The cycle's own deadline is honoured as before and is now one more reason to
+        wait, not the only check.
+        """
+        if started is not None and (time.monotonic() - started) > self.deadline_s:
+            return "the cycle was over its deadline"
+        began = time.monotonic()
+        lock = write_lock()
+        if not lock.acquire(timeout=EXIT_ARMS_FLUSH_BUDGET_S):
+            return (f"the ledger lock was held elsewhere for "
+                    f"{EXIT_ARMS_FLUSH_BUDGET_S:.2f}s")
+        try:
+            patience = None
+            try:
+                if conn.in_transaction:
+                    return "another statement had the ledger mid-transaction"
+                patience = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                left_ms = max(1, int((EXIT_ARMS_FLUSH_BUDGET_S
+                                      - (time.monotonic() - began)) * 1000))
+                conn.execute(f"PRAGMA busy_timeout = {left_ms}")
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if "lock" in str(exc).lower() or "busy" in str(exc).lower():
+                    return (f"the database write lock was held elsewhere for "
+                            f"{EXIT_ARMS_FLUSH_BUDGET_S:.2f}s")
+                self._exit_arms_unwritable("begin", exc)
+                return None
+            except Exception as exc:
+                self._exit_arms_unwritable("begin", exc)
+                return None
+            finally:
+                if patience is not None:
+                    try:
+                        conn.execute(f"PRAGMA busy_timeout = {patience}")
+                    except Exception:
+                        log.exception("exit arms: the ledger's busy timeout could "
+                                      "not be put back")
+            return self._exit_arms_write_batch(conn, now, held, began)
+        finally:
+            lock.release()
+
+    def _exit_arms_unwritable(self, where: str, exc: Exception) -> None:
+        """The ledger cannot be written at all (a closed connection, say): the
+        outbox is emptied as it always was on a failed write, but the arms that
+        lost a row decide again once there is a ledger to write to."""
+        log.exception("exit arms: the ledger could not be written; the real exits "
+                      "are unaffected")
+        self._exit_arms_failed(f"write {where}", exc)
         ops, self._arm_outbox = self._arm_outbox, []
         for op in ops:
+            self._exit_arms_forget(op)
+
+    def _exit_arms_write_batch(self, conn: sqlite3.Connection, now: dt.datetime,
+                               held: set[tuple], began: float) -> str | None:
+        """Inside the lock and the open transaction: write until the budget is spent."""
+        ops, self._arm_outbox = self._arm_outbox, []
+        reason: str | None = None
+        attempted = ok = 0
+        swept_here = False
+        for i, op in enumerate(ops):
+            if time.monotonic() - began > EXIT_ARMS_FLUSH_BUDGET_S:
+                reason = (f"the ledger was slow: {i} of {len(ops)} shadow write(s) "
+                          f"fitted in {EXIT_ARMS_FLUSH_BUDGET_S:.2f}s")
+                self._arm_outbox = ops[i:] + self._arm_outbox
+                break
+            attempted = i + 1
             try:
                 self._exit_arms_apply(conn, op)
+                ok += 1
             except Exception as exc:
                 log.exception("exit arms: a shadow write failed; the real exits "
                               "are unaffected")
                 self._exit_arms_failed(f"write {op[0]}", exc)
-        if not self._arm_swept and self.reconciled:
-            self._arm_swept = True
+        if reason is None and not self._arm_swept and self.reconciled:
+            if time.monotonic() - began > EXIT_ARMS_FLUSH_BUDGET_S:
+                reason = "the orphan sweep waited for the next cycle's budget"
+            else:
+                self._arm_swept = swept_here = True
+                try:
+                    self._exit_arms_sweep(conn, now, held)
+                except Exception as exc:
+                    log.exception("exit arms: the orphan sweep failed")
+                    self._exit_arms_failed("sweep", exc)
+        try:
+            conn.execute("COMMIT")
+        except Exception as exc:
+            # Nothing of this batch reached the ledger. Every write is idempotent on
+            # its natural key, so the whole batch is simply tried again next cycle.
+            log.exception("exit arms: the shadow batch could not be committed")
             try:
-                self._exit_arms_sweep(conn, now, held)
-            except Exception as exc:
-                log.exception("exit arms: the orphan sweep failed")
-                self._exit_arms_failed("sweep", exc)
+                conn.execute("ROLLBACK")
+            except Exception:
+                log.exception("exit arms: the shadow batch could not be rolled back")
+            self._arm_outbox = ops[:attempted] + self._arm_outbox
+            if swept_here:
+                self._arm_swept = False
+            return f"the shadow batch could not be committed ({type(exc).__name__})"
+        self._arm_ops_written += ok
+        return reason
+
+    def _exit_arms_forget(self, op: tuple) -> None:
+        """A write that will never be made: let its arm decide again rather than
+        believe it already did. (``price`` and ``resolve`` carry no decision state.)"""
+        if op[0] in ("fire", "ineligible"):
+            key = op[1]
+            self._arm_done.pop(key, None)
+            self._arm_pending.pop(key, None)
+
+    def _exit_arms_skipped(self, reason: str) -> None:
+        """Count a flush that did not finish, cap what is waiting, and say so.
+
+        The outbox is capped at :data:`EXIT_ARMS_OUTBOX_MAX`; the oldest writes past
+        it are dropped, counted, and their arms are made to decide again. A skip is
+        said in the cycle's findings when a streak begins and whenever a write is
+        dropped, so a long lock is one line and a loss is never silent.
+        """
+        self._arm_skipped_cycles += 1
+        self._arm_skip_streak += 1
+        self._arm_last_skip = reason
+        dropped = 0
+        if len(self._arm_outbox) > EXIT_ARMS_OUTBOX_MAX:
+            dropped = len(self._arm_outbox) - EXIT_ARMS_OUTBOX_MAX
+            for op in self._arm_outbox[:dropped]:
+                self._exit_arms_forget(op)
+            del self._arm_outbox[:dropped]
+            self._arm_ops_dropped += dropped
+            log.warning("exit arms: %d shadow write(s) dropped; the outbox was full",
+                        dropped)
+        if self._arm_skip_streak == 1 or dropped:
+            books = self.exit_arms_health()
+            tail = (f"; {dropped} oldest write(s) dropped, their arms will decide "
+                    f"again" if dropped else "")
+            self._exit_stage_findings.append(
+                f"EXIT ARMS SKIPPED its ledger writes this cycle ({reason}); "
+                f"{books['ops_pending']} held for the next cycle, "
+                f"{books['cycles_skipped']} cycle(s) skipped in all, "
+                f"{books['ops_dropped']} write(s) dropped in all{tail}. The shadow "
+                f"is evidence only and every real exit ran first.")
+
+    def exit_arms_health(self) -> dict[str, object]:
+        """The shadow's own books, for a reader that wants more than the findings.
+
+        ``cycles_skipped`` (in all) and ``skip_streak`` (in a row) count cycles whose
+        ledger work was not done; ``ops_pending`` is what is waiting; ``ops_written``
+        and ``ops_dropped`` are what was carried out and what the outbox cap cost.
+        Memory only: a restart starts them at zero, and the ledger rows themselves
+        are the durable record. Never raises.
+        """
+        return {
+            "enabled": bool(self.exit_arms_enabled),
+            "cycles_skipped": self._arm_skipped_cycles,
+            "skip_streak": self._arm_skip_streak,
+            "ops_pending": len(self._arm_outbox),
+            "ops_written": self._arm_ops_written,
+            "ops_dropped": self._arm_ops_dropped,
+            "last_skip": self._arm_last_skip,
+            "flush_budget_s": EXIT_ARMS_FLUSH_BUDGET_S,
+        }
 
     def _exit_arms_failed(self, where: str, exc: Exception) -> None:
         """Record a shadow failure once per kind, in the findings the operator reads."""
