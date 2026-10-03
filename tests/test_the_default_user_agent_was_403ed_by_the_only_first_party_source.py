@@ -5,26 +5,24 @@ tier-one member. Its spec, its parser and eight unit tests were all passing
 when the first real request to ``https://ir.tesla.com/rss.xml`` came back
 ``HTTP 403`` from ``AkamaiGHost``.
 
-The cause is `fetch.DEFAULT_USER_AGENT`::
-
-    TSLA-PaperBot/0.1 (research; +https://github.com/tejarao1156/Trading-Bot)
+The cause was `fetch.DEFAULT_USER_AGENT`, which then ended in a
+``+https://github.com/<owner>/<repo>`` URL naming the operator's repository.
 
 Narrowed by substitution over eight strings on 2026-09-20. The rule is the
 *domain* inside the string and nothing else about the format:
 
-    ...(research; +https://github.com/tejarao1156/Trading-Bot)   403
-    ...(research; +https://github.com/x/y)                       403
-    ...(research; +https://gitlab.com/tejarao1156/Trading-Bot)   403
-    ...(research; +https://example.com/tejarao1156/Trading-Bot)  200
-    "github.com"                                                 403
-    "TSLA-PaperBot/0.1"                                          200
-    "TSLA-PaperBot research aiteam@wybe.ai"                      200
+    ...(research; +https://github.com/<owner>/<repo>)   403
+    ...(research; +https://github.com/x/y)              403
+    ...(research; +https://gitlab.com/<owner>/<repo>)   403
+    ...(research; +https://example.com/<owner>/<repo>)  200
+    "github.com"                                        403
+    "TSLA-PaperBot/0.1"                                 200
 
 **The fix is not a disguise and this file exists to keep it from becoming
-one.** The bot still declares a product name and a contact address, exactly as
-it does for sec.gov. What was removed is a substring an edge rule rejects.
-robots.txt permits the path and the 403 body is Akamai's generic "Access
-Denied", with no mention of terms, crawling or permission.
+one.** The bot declares a product name. What was removed is a substring an
+edge rule rejects. IDENT-1 (2026-10-03) then removed the contact address too:
+CLAUDE.md says outbound requests carry no identity, and the lesson that stays
+is that no agent may name a code host, which is now also true of the default.
 
 What this would have cost if it had shipped unrun: the source is `sparse`, so
 health is judged on request success -- the failures would have shown. But the
@@ -36,7 +34,7 @@ Run the code against live data before believing it works.
 """
 import pytest
 
-from tbot.data.fetch import DEFAULT_USER_AGENT
+from tbot.data.fetch import BOT_USER_AGENT, DEFAULT_USER_AGENT
 from tbot.data.sources import IR_TESLA_USER_AGENT, NEWS_SOURCES, parse_ir_tesla
 
 SPEC = next(s for s in NEWS_SOURCES if s.name == "ir_tesla")
@@ -46,35 +44,41 @@ BLOCKED_SUBSTRINGS = ("github.com", "gitlab.com")
 
 
 def test_the_default_user_agent_was_403ed_by_the_only_first_party_source():
-    """The spec must not fall back to the default, because the default is 403."""
+    """The spec states its agent itself and does not lean on the default.
+
+    The default was once the string ir.tesla.com answered with HTTP 403, and the
+    only first-party tier-one source went quiet. Today the default is safe, and
+    the spec still carries its own so a future edit to the default cannot
+    silence this source again without this test failing.
+    """
     sent = SPEC.headers.get("User-Agent")
     assert sent, (
         "the ir_tesla spec declares no User-Agent, so the fetcher sends "
-        "DEFAULT_USER_AGENT -- which ir.tesla.com answers with HTTP 403, and "
-        "the only first-party tier-one source goes quiet")
-    assert sent != DEFAULT_USER_AGENT
+        "whatever DEFAULT_USER_AGENT is -- which once was a 403 here")
     assert sent == IR_TESLA_USER_AGENT
+    assert sent == BOT_USER_AGENT
 
 
 def test_the_user_agent_names_no_code_host():
     """The measured rule, stated as the thing that must stay true."""
-    lowered = IR_TESLA_USER_AGENT.lower()
-    for blocked in BLOCKED_SUBSTRINGS:
-        assert blocked not in lowered, (
-            f"the ir_tesla user agent contains {blocked!r}, which "
-            f"ir.tesla.com's edge answers with 403")
+    for agent in (IR_TESLA_USER_AGENT, DEFAULT_USER_AGENT):
+        lowered = agent.lower()
+        for blocked in BLOCKED_SUBSTRINGS:
+            assert blocked not in lowered, (
+                f"the user agent {agent!r} contains {blocked!r}, which "
+                f"ir.tesla.com's edge answers with 403")
 
 
-def test_the_user_agent_still_declares_who_this_is():
+def test_the_user_agent_still_declares_what_this_is_and_no_one_else():
     """A working request is not the only requirement; an honest one is.
 
-    Dropping the URL must not turn into dropping the identity. Removing the
-    contact address, or sending a browser string, would make this a disguise
-    rather than a workaround, and sec.gov's fair-access policy asks for the
-    same declaration in the other direction.
+    The product name stays, so the host can see what is asking. The contact
+    address does not: CLAUDE.md forbids a personal identifier in any outbound
+    request. And a browser string would make this a disguise rather than a
+    workaround.
     """
     assert "TSLA-PaperBot" in IR_TESLA_USER_AGENT, "the product name is gone"
-    assert "aiteam@wybe.ai" in IR_TESLA_USER_AGENT, "the contact is gone"
+    assert "@" not in IR_TESLA_USER_AGENT, "a contact address is back"
     assert "Mozilla" not in IR_TESLA_USER_AGENT, (
         "the user agent claims to be a browser, which is a disguise and not a "
         "workaround")
@@ -83,19 +87,21 @@ def test_the_user_agent_still_declares_who_this_is():
 def test_the_override_is_this_spec_only():
     """One host's edge rule must not change what sixteen publishers are told.
 
-    Editing `fetch.DEFAULT_USER_AGENT` would have fixed ir.tesla.com and
-    silently changed the identity this bot presents everywhere else, including
-    to sec.gov, which blocks *undeclared* tools.
+    The default is the identity-free project-name agent. A host that needs
+    something else gets it on its own spec: the only agent that differs from
+    the default is bing_news's browser-compatible one (it answers the default
+    with an HTML page). ir_tesla and sec_edgar state the default explicitly.
     """
-    assert "github.com" in DEFAULT_USER_AGENT, (
-        "DEFAULT_USER_AGENT was edited to work around one host. Put the "
-        "override on the spec that needs it.")
+    assert DEFAULT_USER_AGENT == BOT_USER_AGENT
     overriding = [s.name for s in NEWS_SOURCES if s.headers.get("User-Agent")]
-    assert sorted(overriding) == ["ir_tesla", "sec_edgar"]
+    assert sorted(overriding) == ["bing_news", "ir_tesla", "sec_edgar"]
+    differing = [s.name for s in NEWS_SOURCES
+                 if s.headers.get("User-Agent") not in (None, DEFAULT_USER_AGENT)]
+    assert differing == ["bing_news"]
 
 
 @pytest.mark.network
-def test_the_live_feed_answers_this_user_agent_and_not_the_default():
+def test_the_live_feed_answers_this_user_agent_and_refuses_one_naming_a_code_host():
     """The only proof that matters. Run with ``--network``."""
     import httpx
 
@@ -111,9 +117,11 @@ def test_the_live_feed_answers_this_user_agent_and_not_the_default():
         assert item.published_ts is not None and item.published_ts.tzinfo
         assert item.origin == "ir.tesla.com"
 
-    blocked = httpx.get(url, headers={"User-Agent": DEFAULT_USER_AGENT},
+    # A generic owner/repo, never a real one: no identity goes out, even here.
+    naming_a_code_host = f"{BOT_USER_AGENT[:-1]}; +https://github.com/x/y)"
+    blocked = httpx.get(url, headers={"User-Agent": naming_a_code_host},
                         timeout=20.0, follow_redirects=False)
     if blocked.status_code == 200:
-        pytest.skip("ir.tesla.com now accepts DEFAULT_USER_AGENT; the "
-                    "override is harmless but no longer load-bearing")
+        pytest.skip("ir.tesla.com now accepts an agent naming github.com; "
+                    "the rule is no longer load-bearing")
     assert blocked.status_code == 403

@@ -36,6 +36,8 @@ from tbot.data.fetch import (
     _MAX_BLOCKING_WAIT_S,
     _NOT_DUE,
     _OVER_CAP,
+    BOT_USER_AGENT,
+    BROWSER_COMPATIBLE_USER_AGENT,
     SEC_USER_AGENT,
     Fetcher,
     FetchResult,
@@ -240,7 +242,7 @@ def _ir_tesla_allowed() -> bool:
 
         curl/8.7.1                                       200
         python-requests/2.32.3                           200
-        TSLA-PaperBot/0.1 (research; aiteam@wybe.ai)     200
+        TSLA-PaperBot/0.1 (research; <a contact>)        200
         ...(research; +https://example.com/x/y)          200
         ...(research; +https://github.com/x/y)           403
         ...(research; +https://gitlab.com/x/y)           403
@@ -939,35 +941,39 @@ def parse_nasdaq_halts(body: bytes, source: str = "nasdaq_halts", *,
 
 
 # --------------------------------------------------- Tesla Investor Relations
-IR_TESLA_USER_AGENT = "TSLA-PaperBot/0.1 (research; aiteam@wybe.ai)"
-"""Declared name and contact, with no code-hosting domain in it.
+IR_TESLA_USER_AGENT = BOT_USER_AGENT
+"""The shared project-name agent, with no contact address and no code-hosting domain.
 
 **Found by running it, not by reading it.** The spec, the parser and eight
 tests were green and the first live call returned HTTP 403 from AkamaiGHost:
-``DEFAULT_USER_AGENT`` is ``TSLA-PaperBot/0.1 (research;
-+https://github.com/tejarao1156/Trading-Bot)`` and ir.tesla.com's edge refuses
-it. Narrowed by substitution over eight strings on 2026-09-20 -- the rule is
-the *domain*, nothing else about the format:
+the default agent then named the operator's repository on github.com and
+ir.tesla.com's edge refuses it. Narrowed by substitution over eight strings on
+2026-09-20 -- the rule is the *domain*, nothing else about the format:
 
-    ...(research; +https://github.com/tejarao1156/Trading-Bot)   403
-    ...(research; +https://github.com/x/y)                       403
-    ...(research; +https://gitlab.com/tejarao1156/Trading-Bot)   403
-    ...(research; +https://example.com/tejarao1156/Trading-Bot)  200
-    "github.com"                                                 403
-    "TSLA-PaperBot/0.1"                                          200
-    "TSLA-PaperBot research aiteam@wybe.ai"                      200
+    ...(research; +https://github.com/<owner>/<repo>)   403
+    ...(research; +https://github.com/x/y)              403
+    ...(research; +https://gitlab.com/<owner>/<repo>)   403
+    ...(research; +https://example.com/<owner>/<repo>)  200
+    "github.com"                                        403
+    "TSLA-PaperBot/0.1"                                 200
 
 So any user agent naming github.com or gitlab.com is blocked and everything
 else is served. **This is not a browser disguise and must never become one.**
-The bot still declares its name and a contact address, exactly as it does for
-sec.gov; what was removed is a substring an edge rule rejects. robots.txt
-permits this path, and a WAF heuristic on a URL inside a header is not a
-statement of policy -- the 403 body is Akamai's generic "Access Denied", with
-no reference to terms, crawling or permission.
+robots.txt permits this path, and a WAF heuristic on a URL inside a header is
+not a statement of policy -- the 403 body is Akamai's generic "Access Denied",
+with no reference to terms, crawling or permission.
 
-This lives on the spec rather than in `fetch.DEFAULT_USER_AGENT` because it is
-one host's rule: changing the default would quietly change the identity this
-bot presents to sixteen other publishers to work around one of them.
+**The contact address is gone, on purpose (IDENT-1, 2026-10-03).** The agent used
+to carry an email address, as it did for sec.gov. CLAUDE.md now forbids any
+personal identifier in an outbound request, and that rule outranks the
+courtesy. Measured the same day: ir.tesla.com answers this identity-free agent
+with 200 (12,436 bytes of RSS). If it ever refuses, this source degrades
+visibly in /api/health (it is `sparse`, so health is request success) and the
+cycle carries on; nothing here raises.
+
+This stays an explicit header on the spec, although it now equals the default,
+so that the spec cannot fall back to a default that someone later changes to
+something this host refuses.
 """
 
 IR_TESLA_HOST = "ir.tesla.com"
@@ -1477,9 +1483,14 @@ NEWS_SOURCES: list[SourceSpec] = [
                      "sec.gov/robots.txt line 85 is 'Disallow: /cgi-bin', so "
                      "the one source carrying tier-one status was a standing "
                      "terms-of-service violation. data.sec.gov serves no "
-                     "robots.txt (404, verified) and SEC asks for a declared "
-                     "user agent and at most 10 requests a second: the header "
-                     "below is the first and the 120s floor is far inside the "
+                     "robots.txt (404, verified) and SEC asks automated "
+                     "tools to declare a contact and make at most 10 requests "
+                     "a second. The header below declares a product name and "
+                     "NO contact: CLAUDE.md forbids a personal identifier in "
+                     "any outbound request, and data.sec.gov answered the "
+                     "identity-free agent with 200 on 2026-10-03; if it ever "
+                     "refuses, this source degrades visibly and never raises "
+                     "a cycle. The 120s floor is far inside the "
                      "second -- politer than the 1.0s the cgi-bin feed ran at, "
                      "and 120s of detection lag costs a fresh filing 1.5% of "
                      "its recency term against a 90-minute half-life. Sparse "
@@ -1582,6 +1593,11 @@ NEWS_SOURCES: list[SourceSpec] = [
     SourceSpec("bing_news",
                "https://www.bing.com/news/search?q=Tesla+TSLA&format=RSS",
                parse_rss, expected_gap_s=30600,
+               # The one per-host agent exception. Measured 2026-10-03, one GET
+               # (docs/audit/research/ident-1-probe.txt): this host answers the
+               # project-name agent with a 361-byte HTML page instead of RSS and
+               # the browser-compatible agent with the 1,666-byte feed.
+               headers={"User-Agent": BROWSER_COMPATIBLE_USER_AGENT},
                note=("aggregator, so it can only corroborate through the "
                      "originating domain, never on its own")),
 

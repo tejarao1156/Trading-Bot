@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from tbot.data.fetch import BOT_USER_AGENT, BROWSER_COMPATIBLE_USER_AGENT
 from tbot.market_calendar import ET
 
 log = logging.getLogger(__name__)
@@ -416,7 +417,7 @@ class YahooBarClient:
     def __init__(self, *, timeout_s: float = 20.0, client: httpx.Client | None = None):
         self._client = client or httpx.Client(
             timeout=timeout_s, follow_redirects=True,
-            headers={"User-Agent": "Mozilla/5.0 (Macintosh) TSLA-PaperBot/0.1"},
+            headers={"User-Agent": BROWSER_COMPATIBLE_USER_AGENT},
         )
 
     def close(self) -> None:
@@ -474,8 +475,7 @@ class StockAnalysisBarClient:
                  client: httpx.Client | None = None):
         self._client = client or httpx.Client(
             timeout=timeout_s, follow_redirects=True,
-            headers={"User-Agent": ("Mozilla/5.0 (Macintosh) TSLA-PaperBot/0.1 "
-                                    "(contact: aiteam@wybe.ai)")},
+            headers={"User-Agent": BOT_USER_AGENT},
         )
         self._breaker = _StockAnalysisBreaker()
 
@@ -766,8 +766,7 @@ class StockAnalysisIntradayClient:
                  client: httpx.Client | None = None):
         self._client = client or httpx.Client(
             timeout=timeout_s, follow_redirects=True,
-            headers={"User-Agent": ("Mozilla/5.0 (Macintosh) TSLA-PaperBot/0.1 "
-                                    "(contact: aiteam@wybe.ai)")},
+            headers={"User-Agent": BOT_USER_AGENT},
         )
         self._breaker = _StockAnalysisBreaker()
 
