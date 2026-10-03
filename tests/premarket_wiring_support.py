@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import sqlite3
+import time
 
 import tbot.app as app_mod
 from tbot.app import build
@@ -49,7 +50,8 @@ def et(hh: int, mm: int, ss: float = 0, day: dt.date = MON) -> dt.datetime:
 def extended_quote(*, fetched_at: dt.datetime, behind_s: float = 3.0,
                    price: float | None = GAP_PRICE, close: float = PRIOR_CLOSE,
                    session: str = "Pre-market") -> ExtendedQuote:
-    """What the vendor's client returns: ``extended_at`` is ``behind_s`` before the fetch."""
+    """What the vendor's client returns: ``extended_at`` is ``behind_s`` before the fetch
+    stamp, which is the request START (negative: stamped after it)."""
     return ExtendedQuote(
         symbol="TSLA", close=close, session=session, extended=price,
         extended_at=fetched_at - dt.timedelta(seconds=behind_s), fetched_at=fetched_at)
@@ -61,11 +63,19 @@ class QuoteDesk:
     ``cycle(at)`` is what the loop's clock says; the reader stamps its fetch
     ``lag_s`` AFTER it (the real client reads the wall clock when it is asked,
     which is after ``run_once`` took its own). ``calls`` counts the asks.
+
+    ``fetched_at`` is the REQUEST START, as ``StockAnalysisQuoteClient.fetch`` stamps
+    it (``at = now or datetime.now(UTC)`` before the GET), and the answer comes back
+    ``latency_s`` later: the reader really waits that long, so the loop measures it.
+    ``behind_s`` is how far before the request start the vendor stamped its last
+    print; NEGATIVE means the print was made while the request was in flight, which a
+    busy tape does.
     """
 
     def __init__(self, *, lag_s: float = 0.4, behind_s: float = 3.0,
                  price: float | None = GAP_PRICE, close: float = PRIOR_CLOSE,
-                 fail: bool = False) -> None:
+                 fail: bool = False, latency_s: float = 0.0) -> None:
+        self.latency_s = latency_s
         self.lag_s = lag_s
         self.behind_s = behind_s
         self.price = price
@@ -82,6 +92,8 @@ class QuoteDesk:
         self.last = extended_quote(
             fetched_at=self.cycle_at + dt.timedelta(seconds=self.lag_s),
             behind_s=self.behind_s, price=self.price, close=self.close)
+        if self.latency_s:
+            time.sleep(self.latency_s)       # the response arrives after the request began
         return self.last
 
 

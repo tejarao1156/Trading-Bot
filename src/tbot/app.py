@@ -1024,6 +1024,13 @@ class Application:
     """The recorder's five providers (:class:`_PremarketFeed`), bound to objects the
     loop already holds. ``run_once`` tells it the cycle's start before the recorder
     runs, which is what makes a quote older than this cycle not an input."""
+    _quote_read_s: float | None = None
+    """How long this cycle's ``quote_reader()`` took to answer, in seconds, or ``None``
+    when it raised or has not run. ``StockAnalysisQuoteClient.fetch`` stamps
+    ``fetched_at`` BEFORE the request, so the vendor's last print can be stamped after
+    ``fetched_at`` and before the response; the pre-market call clock is the request
+    start plus this (:func:`_premarket_clock`). Measured, never assumed, and monotonic:
+    a duration is the same in a replay's synthetic clock and the wall clock."""
     _stop: bool = False
     """Shut the process down. Set once and never cleared."""
     _restart_loop: bool = False
@@ -1252,8 +1259,11 @@ class Application:
         # trading at the close, so the parity spot is frozen from 16:00 until
         # the next open while the stock keeps moving.
         if self.dashboard is not None and self.quote_reader is not None:
+            self._quote_read_s = None
             try:
+                read_started = time.monotonic()
                 self.dashboard.quote = self.quote_reader()
+                self._quote_read_s = time.monotonic() - read_started
             except Exception:
                 log.exception("quote read failed; the cycle continues without it")
 
@@ -1719,8 +1729,10 @@ class Application:
         ``at`` is the cycle's start. The feed is told it first, so a quote fetched
         before this cycle began is not an input (B3). The recorder is then run at
         the time the inputs were READ (:func:`_premarket_clock`, D-4): the quote is
-        fetched after ``at``, and judged against ``at`` a print stamped less than
-        the fetch delay before the fetch would read as stamped in the future.
+        fetched after ``at`` and ``fetched_at`` is the REQUEST START, so judged
+        against either a print made while the request was in flight would read as
+        stamped in the future. The clock is the request start plus the measured
+        time the answer took.
 
         ``None`` recorder (switch off, or a ``read_only`` process) returns at once.
         The recorder itself never raises; whatever else does is caught by the
@@ -1733,12 +1745,13 @@ class Application:
         if feed is not None:
             feed.begin_cycle(at)
         quote = getattr(self.dashboard, "quote", None) if self.dashboard is not None else None
-        clock = _premarket_clock(quote, at)
+        clock = _premarket_clock(quote, at, self._quote_read_s)
         started = time.monotonic()
         actions = recorder.run(clock)
         if actions:
             _log_premarket(self.conn, recorder.symbol, actions, clock=clock, at=at,
-                           feed=feed, run_ms=(time.monotonic() - started) * 1000.0)
+                           feed=feed, run_ms=(time.monotonic() - started) * 1000.0,
+                           read_s=self._quote_read_s)
 
     def _settle_postmortems(self, at: dt.datetime, *,
                             cycle_started: float | None = None) -> None:
@@ -5364,21 +5377,37 @@ def _premarket_gap(quote: object, cycle_start: dt.datetime):
     return gap_quote_from_extended(quote)
 
 
-def _premarket_clock(quote: object, cycle_start: dt.datetime) -> dt.datetime:
-    """The call clock: the time the inputs were read (decision D-4).
+def _premarket_clock(quote: object, cycle_start: dt.datetime,
+                     read_s: float | None = None) -> dt.datetime:
+    """The call clock: the time the inputs were READ (decision D-4).
 
-    ``run_once`` takes its clock first and fetches the quote 0 to 2 s later, and the
-    rule refuses a print stamped after the call clock. With the cycle's own start as
-    the clock a print stamped less than the fetch delay before the fetch read as a
-    'future stamp', which selects against busy mornings (where the last print is the
-    freshest). So: the quote's ``fetched_at`` when it lies in ``[cycle start, cycle
-    start + 30 s]``, else the cycle's start.
+    Two things precede the response and both are earlier than the vendor's print can
+    be. ``run_once`` takes its clock first and fetches the quote 0 to 2 s later; and
+    ``StockAnalysisQuoteClient.fetch`` stamps ``fetched_at`` BEFORE the GET (the
+    request start, not the response). The rule refuses a print stamped after the call
+    clock, so on a busy tape, where the last print is younger than the request's
+    latency, a clock at either point reads the freshest print as a 'future stamp' and
+    selects against busy mornings.
+
+    So: the quote's ``fetched_at`` when it lies in ``[cycle start, cycle start +
+    30 s]``, plus ``read_s``, the time the loop measured around ``quote_reader()``.
+    ``read_s`` of ``None`` means no request was timed (a quote set by hand, a replay):
+    the fetch stamp alone, which nothing here can improve. A latency outside
+    ``[0, 30 s]``, negative or not a number is not a read this cycle made, like a
+    fetch stamp outside its window: the cycle's own start. The vendor's clock against
+    ours (skew) is not measured here; a print stamped after the response is still
+    refused as future, and the log line carries the margin.
     """
     fetched = getattr(quote, "fetched_at", None)
-    if (_aware_dt(fetched) and _aware_dt(cycle_start) and cycle_start <= fetched
+    if not (_aware_dt(fetched) and _aware_dt(cycle_start) and cycle_start <= fetched
             <= cycle_start + dt.timedelta(seconds=_PREMARKET_CLOCK_SLACK_S)):
+        return cycle_start
+    if read_s is None:
         return fetched
-    return cycle_start
+    if (isinstance(read_s, bool) or not isinstance(read_s, (int, float))
+            or not math.isfinite(read_s) or not 0.0 <= read_s <= _PREMARKET_CLOCK_SLACK_S):
+        return cycle_start
+    return fetched + dt.timedelta(seconds=float(read_s))
 
 
 def _premarket_clusters(engine: object) -> list:
@@ -5528,7 +5557,7 @@ def _build_premarket(*, config: dict, conn: object, dashboard: object, engine: o
 
 def _log_premarket(conn: object, symbol: str, actions: tuple[str, ...], *,
                    clock: dt.datetime, at: dt.datetime, feed: object | None,
-                   run_ms: float) -> None:
+                   run_ms: float, read_s: float | None = None) -> None:
     """The one line per cycle that did something (B11). Provisional evaluations are
     REPLACED by the next cycle, so this line is the only record of why a cycle refused --
     and the measurement the call-clock decision (D-4) needs. A morning that leaves the
@@ -5549,6 +5578,8 @@ def _log_premarket(conn: object, symbol: str, actions: tuple[str, ...], *,
                       f"gap_age_s={num(row['gap_age_s'], '.1f')}",
                       f"attempts={row['attempts']}", f"lead_s={num(row['lead_s'], '.0f')}",
                       f"price_at_minus_cycle_s={margin}"]
+    parts += [f"quote_read_s={'-' if read_s is None else format(float(read_s), '.2f')}",
+              f"clock_minus_cycle_s={(clock - at).total_seconds():+.2f}"]
     copy_ms = getattr(feed, "last_copy_ms", None)
     parts += [f"clusters_copy_ms={_premarket_ms(copy_ms)}", f"run_ms={run_ms:.1f}"]
     level = logging.WARNING if any(a.startswith("excluded:") for a in actions) \

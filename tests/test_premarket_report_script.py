@@ -14,7 +14,6 @@ import ast
 import hashlib
 import importlib.util
 import json
-import os
 import pathlib
 import re
 import sqlite3
@@ -229,9 +228,13 @@ def test_the_premarket_report_needed_the_environment(tmp_path):
 
 
 # ================================================================ more of the contract
-def test_the_required_right_calls_were_typed_not_computed():
-    """The table is computed with the repository's own Wilson bound: it matches the brief's
-    measured 20/23, 27/32 and 35/41, and a recomputation."""
+def test_the_required_right_calls_were_typed_not_computed(tmp_path, monkeypatch, capsys):
+    """The table is COMPUTED by the repository's own Wilson bound at this study's
+    multiple-comparison count, not typed from the brief. Two proofs. (1) It matches the
+    brief's measured 20/23, 27/32 and 35/41 and a recomputation. (2) The bound and the
+    z-score are replaced inside the script by stand-ins whose answers are known by hand: a
+    table typed into the script, or a z taken for a different k, cannot follow them -- and
+    the printed report reads the same function, not a copy of it."""
     module = _load_script()
     z = _z_for(HYPOTHESES_TESTED)
     for n, base in ((30, 0.40), (45, 0.40), (60, 0.40), (30, 0.50), (45, 0.50), (60, 0.50)):
@@ -239,6 +242,23 @@ def test_the_required_right_calls_were_typed_not_computed():
         assert _wilson_lower(got, n, z) > base >= _wilson_lower(got - 1, n, z)
     assert [module.needed_right_calls(n, 0.40) for n in pm.LOOKS] == [20, 27, 35]
     assert [module.needed_right_calls(n, 0.50) for n in pm.LOOKS] == [23, 32, 41]
+
+    # Stand-ins: z = k / 100 and bound = right / n - z. With k = HYPOTHESES_TESTED = 6 the
+    # bound clears a base b when right / n > b + 0.06, so at n = 30: base 0.40 -> 14 (13.8),
+    # base 0.50 -> 17 (16.8). Neither number is anywhere in the real table.
+    monkeypatch.setattr(module, "_z_for", lambda k: k / 100.0)
+    monkeypatch.setattr(module, "_wilson_lower", lambda right, n, zz: right / n - zz)
+    assert HYPOTHESES_TESTED == 6
+    assert module.needed_right_calls(30, 0.40) == 14
+    assert module.needed_right_calls(30, 0.50) == 17
+    assert module.needed_right_calls(45, 0.40) == 21      # 20.7
+    assert module.needed_right_calls(60, 0.50) == 34      # 33.6
+    # ... and the printed report is built from it.
+    assert module.main(["--sqlite", str(_ledger(tmp_path, calls=1))]) == 0
+    out = capsys.readouterr().out
+    assert "look at n=30: 14 to clear 40%; 17 to clear 50%" in out, out
+    assert "look at n=45: 21 to clear 40%; 26 to clear 50%" in out, out
+    assert "look at n=60: 28 to clear 40%; 34 to clear 50%" in out, out
 
 
 def test_the_premarket_report_listed_every_morning(tmp_path):
@@ -265,6 +285,11 @@ def test_the_premarket_report_usage_error_was_exit_zero(tmp_path):
 
 
 def test_the_premarket_report_default_ledger_is_the_live_one():
+    """The report must read the file the bot writes. The bot's own config derives the
+    ledger's path (``data_dir`` / ``tbot.sqlite3``); the report's default is compared with
+    THAT, so renaming either side, or pointing the report at another directory, fails."""
+    from tbot.config import load_config
     module = _load_script()
-    assert module.default_sqlite() == pathlib.Path.home() / ".trading-bot" / "tbot.sqlite3"
-    assert os.environ.get("HOME") is None or module.default_sqlite().name == "tbot.sqlite3"
+    live = pathlib.Path(load_config(env={})["sqlite_path"])
+    assert module.default_sqlite() == live
+    assert live.name == "tbot.sqlite3"

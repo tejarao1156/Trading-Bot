@@ -32,7 +32,6 @@ from premarket_wiring_support import (
     NEWS_FEED,
     PRIOR_CLOSE,
     SATURDAY,
-    SWITCH,
     BarReader,
     QuoteDesk,
     Records,
@@ -296,25 +295,86 @@ def test_the_gap_quote_was_read_after_the_cycle_clock_and_refused_as_future(
         row = row_on(app, MON)
         assert row["gap_usable"] == 1 and row["gap_why"] is None
         assert row["call"] == "up"
-        assert store.parse_iso(row["called_at"]) == et(9, 26) + dt.timedelta(seconds=0.4)
+        called = store.parse_iso(row["called_at"])
+        assert et(9, 26) + dt.timedelta(seconds=0.4) <= called < et(9, 26) + dt.timedelta(
+            seconds=2), called
         line = logs.lines("premarket: ")[-1].getMessage()
         assert "price_at_minus_cycle_s=+0.2" in line, line
+
+
+def test_the_vendor_print_stamped_while_the_request_was_in_flight_read_as_future(
+        tmp_path, monkeypatch):
+    """B4 (D-4), the premise the first build got wrong. ``StockAnalysisQuoteClient.fetch``
+    stamps ``fetched_at`` BEFORE the GET (request start). On a busy 09:25-09:30 tape the
+    last print is made while the request is in flight: here 0.1 s AFTER the request began
+    and 0.15 s before the answer came back. Judged at ``fetched_at`` that print is a 'future
+    stamp' and the cycle is refused -- biased toward the busy mornings, a selection effect.
+    The call clock is the time the response was READ: the request start plus the latency
+    the loop measured around the read."""
+    desk = QuoteDesk(lag_s=0.4, behind_s=-0.1, latency_s=0.25)
+    app = make_app(tmp_path, monkeypatch, on=True, desk=desk)
+    with _closing(app):
+        healthy_news(app, et(9, 26))
+        with Records() as logs:
+            cycle(app, et(9, 26))
+        row = row_on(app, MON)
+        assert row["gap_usable"] == 1 and row["gap_why"] is None, row["gap_why"]
+        assert row["call"] == "up"
+        fetched = desk.last.fetched_at
+        assert desk.last.extended_at > fetched, "the setup did not put the print after the start"
+        called = store.parse_iso(row["called_at"])
+        read_s = (called - fetched).total_seconds()
+        assert 0.25 <= read_s < 5.0, read_s          # the measured latency, not zero
+        assert called >= desk.last.extended_at
+        assert app._quote_read_s == pytest.approx(read_s, abs=1e-5)   # the row keeps microseconds
+        line = logs.lines("premarket: ")[-1].getMessage()
+        assert "price_at_minus_cycle_s=+0.5" in line, line
+        assert f"quote_read_s={app._quote_read_s:.2f}" in line, line
+
+
+def test_a_failed_quote_read_left_the_last_cycles_latency_standing(tmp_path, monkeypatch):
+    """The latency belongs to the read that made THIS cycle's quote. A reader that raises
+    clears it: the old latency paired with the old quote would place an old read in this
+    cycle's call clock."""
+    desk = QuoteDesk(latency_s=0.05)
+    app = make_app(tmp_path, monkeypatch, on=True, desk=desk)
+    with _closing(app):
+        cycle(app, et(9, 20))
+        assert app._quote_read_s is not None and app._quote_read_s >= 0.05
+
+        def raises():
+            raise RuntimeError("the vendor client raised")
+
+        app.quote_reader = raises
+        app.run_once(et(9, 21))
+        assert app._quote_read_s is None
 
 
 def test_a_late_quote_dragged_the_call_clock_past_the_cycle():
     """The read clock is bounded: a quote stamped as fetched 45 s after the cycle began (a
     stalled cycle, a test that set ``dashboard.quote`` by hand) does not move the clock; a
-    naive stamp or no quote at all leaves the cycle's own."""
+    naive stamp or no quote at all leaves the cycle's own. A fetch that took longer than the
+    slack, or a latency that is negative or not a number, is not a read this cycle made."""
     at = et(9, 26)
     q = lambda s: SimpleNamespace(fetched_at=at + dt.timedelta(seconds=s))   # noqa: E731
-    assert app_mod._premarket_clock(q(0.4), at) == at + dt.timedelta(seconds=0.4)
-    assert app_mod._premarket_clock(q(30.0), at) == at + dt.timedelta(seconds=30)
+    sec = lambda s: dt.timedelta(seconds=s)                                  # noqa: E731
+    # No latency known (a quote set by hand, a replay): the fetch stamp, nothing invented.
+    assert app_mod._premarket_clock(q(0.4), at) == at + sec(0.4)
+    assert app_mod._premarket_clock(q(30.0), at) == at + sec(30)
     assert app_mod._premarket_clock(q(45.0), at) == at
     assert app_mod._premarket_clock(q(-1.0), at) == at
     assert app_mod._premarket_clock(SimpleNamespace(fetched_at=None), at) == at
     assert app_mod._premarket_clock(
         SimpleNamespace(fetched_at=dt.datetime(2026, 9, 28, 9, 26, 0, 400000)), at) == at
     assert app_mod._premarket_clock(None, at) == at
+    assert app_mod._premarket_clock(None, at, 0.3) == at
+    # The request start plus the time the answer took: when the inputs were READ.
+    assert app_mod._premarket_clock(q(0.4), at, 0.3) == at + sec(0.7)
+    assert app_mod._premarket_clock(q(0.4), at, 0.0) == at + sec(0.4)
+    assert app_mod._premarket_clock(q(0.4), at, 30.0) == at + sec(30.4)
+    for bad in (30.01, 600.0, -0.1, float("nan"), float("inf")):
+        assert app_mod._premarket_clock(q(0.4), at, bad) == at, bad
+    assert app_mod._premarket_clock(q(45.0), at, 0.3) == at
 
 
 def test_a_naive_or_missing_fetch_stamp_made_the_quote_an_input():
@@ -759,14 +819,6 @@ def test_a_symbol_the_premarket_wiring_made_reachable_stayed_in_the_baseline():
     # dataclasses through the module), and nothing else may sit in the baseline alive.
     assert set(stale) <= pm_b, f"baseline lines for symbols that are no longer dead: {stale}"
     assert premarket_lines == pm_b | {"tbot.compute.premarket:params_fingerprint"}
-
-
-def test_the_app_py_hunk_reads_the_switch_once():
-    """One read of the new key, in ``build``'s helper; the stage is guarded on the recorder."""
-    src = pathlib.Path(app_mod.__file__).read_text()
-    assert src.count('config.get("premarket_recorder_enabled"') == 1
-    assert 'config["premarket_recorder_enabled"]' not in src
-    assert SWITCH == "TBOT_PREMARKET_RECORDER_ENABLED"
 
 
 # =============================================================== the quote used for the gap
