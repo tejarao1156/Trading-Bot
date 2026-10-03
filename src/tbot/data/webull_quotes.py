@@ -189,6 +189,7 @@ __all__ = [
     "armed_for",
     "breaker_cooldown_s",
     "breaker_deadline",
+    "cutoff_after_failure",
     "classify_failure",
     "endpoint_problem",
     "overlay_from_snapshot",
@@ -556,38 +557,75 @@ def breaker_cooldown_s(only_timeouts: bool, openings: int) -> float:
                BREAKER_COOLDOWN_S)
 
 
-def breaker_deadline(now: float, only_timeouts: bool, openings: int,
-                     run_opened_at: float | None) -> tuple[float, float | None]:
+def cutoff_after_failure(now: float, sent: float,
+                         cutoff: float | None) -> float | None:
+    """The cut-off after ANY failure, whether or not it opened the breaker.
+
+    A pending cut-off is moved by a request SENT at or after it, to that failure +
+    :data:`BREAKER_COOLDOWN_S`: the old rule's own re-arm, which needs no
+    threshold (its failure count is still above it). A request sent before it
+    changes nothing. Applied to every failure, not only to the one that opens the
+    breaker: a new reader whose count an earlier answer reset takes three failures
+    to open, but the old rule re-armed on the first (second review of 9600089,
+    found by the property test: an answer at 908 s, then a failure at 964 s, left
+    the cut-off 6 s later than the old rule's and the chain dark one cycle longer).
+    With no cut-off pending there is nothing to move (the first OPENING sets it)."""
+    if cutoff is not None and sent >= cutoff:
+        return now + BREAKER_COOLDOWN_S
+    return cutoff
+
+
+def breaker_deadline(now: float, sent: float, rate_limited: bool,
+                     only_timeouts: bool, openings: int,
+                     cutoff: float | None) -> tuple[float, float | None]:
     """When a breaker that is opening NOW may be asked again, and the (possibly
-    new) instant its timeout run first opened it: ``(open_until, run_opened_at)``.
+    new) cut-off: ``(open_until, cutoff)``. ``sent`` is when the FAILED request was
+    sent; ``now`` is when its failure was recorded.
 
-    **The semantics, per breaker (the shared quotes breaker, and the bars
-    breaker separately; never per endpoint).**
+    **The cut-off is the old rule's own deadline.** It follows what the pre-O-B
+    flat rule would have seen, which is nothing between its opening and its
+    deadline, so that no event shape can keep a breaker shut longer than that rule
+    did (second review of 9600089, finding B1; the property test is
+    ``test_the_new_breaker_was_never_later_than_the_old_one_for_any_event_shape``).
+    Per breaker (the shared quotes breaker, and the bars breaker separately; never
+    per endpoint):
 
-    * A run made only of timeouts NEVER keeps the breaker shut past that run's
-      first opening + :data:`BREAKER_COOLDOWN_S`: the escalating cooldown
-      (30, 60, 120, 240, 480 s) is cut to end there. That instant is exactly when
-      the pre-O-B flat rule would have let its probe through. The ladder alone
-      sums to 930 s, and each endpoint starts its own climb at 30 s, so without
-      the cut a 13 minute outage kept the chain dark five minutes longer than the
-      flat rule (review of 3fb52df, finding B1).
-    * Only a failure at or after that instant moves the deadline, to that
-      failure + :data:`BREAKER_COOLDOWN_S`, and starts a new run there: from that
-      point on the breaker keeps the flat rule's own schedule.
-    * A 429, a mixed run or an unclassifiable error (``only_timeouts`` is False)
-      keeps exactly ``now + BREAKER_COOLDOWN_S``. The cut never shortens it, and
-      it does not move ``run_opened_at``.
+    * The FIRST opening of a run, whatever caused it, sets ``cutoff`` = that
+      opening + :data:`BREAKER_COOLDOWN_S`: the instant the old rule would have
+      let its probe through.
+    * No opening except a 429 keeps the breaker shut past ``cutoff``: the
+      escalating cooldown (30, 60, 120, 240, 480 s; the ladder alone sums to 930)
+      and the full cooldown of a 5xx, a connection error or an unclassifiable
+      error on a ladder probe are all cut to end there.
+    * Only a request SENT at or after ``cutoff`` moves it, to that failure +
+      :data:`BREAKER_COOLDOWN_S`, exactly the old rule's re-arm. A request sent
+      BEFORE it changes nothing, however it ends and whenever it is recorded: the
+      old rule never sent it. (A request sent at 09:45:07 that times out at
+      09:45:10, after a cut-off of 09:45:09, is therefore not a re-arm.)
+    * A 429 at any moment holds exactly ``now`` + :data:`BREAKER_COOLDOWN_S` and
+      moves the cut-off there. It is never shortened. A 429 drawn by a probe the
+      old rule would not have sent holds the full time anyway: the operator's rule,
+      "a 429 means STOP".
 
-    Pure: the caller keeps the state and passes the clock in.
-    """
-    if not only_timeouts:
-        return now + BREAKER_COOLDOWN_S, run_opened_at
-    if run_opened_at is None:
-        return now + breaker_cooldown_s(True, openings), now
-    cut = run_opened_at + BREAKER_COOLDOWN_S
-    if now >= cut:
-        return now + BREAKER_COOLDOWN_S, now
-    return min(now + breaker_cooldown_s(True, openings), cut), run_opened_at
+    A cut-off already in the past when it caps an opening (the straddle) leaves the
+    breaker open for requests at once. That allows at most one more request, and a
+    failure of that one is sent at or after the cut-off: the flat 900 s.
+
+    Pure: the caller keeps the state and passes the clock in."""
+    if rate_limited:
+        return now + BREAKER_COOLDOWN_S, now + BREAKER_COOLDOWN_S
+    cutoff = cutoff_after_failure(now, sent, cutoff)
+    if cutoff is None:
+        cutoff = now + BREAKER_COOLDOWN_S
+    until = min(now + breaker_cooldown_s(only_timeouts, openings), cutoff)
+    if until <= now:
+        # The straddle: the request was sent before the cut-off and failed after
+        # it, so the cap is already past. It is not a re-arm (the old rule could
+        # not have sent it), and the follow-up requests of the same cycle are not
+        # ones the old rule would have sent either; one base step keeps them out
+        # and leaves the next cycle's probe, the old rule's own, to ask.
+        until = now + TIMEOUT_COOLDOWN_BASE_S
+    return until, cutoff
 
 
 def _opening_cause(rate_limited: bool, only_timeouts: bool, failures: int) -> str:
@@ -1353,11 +1391,11 @@ class WebullQuotes:
         # is non-empty the run is not "only timeouts" for any endpoint.
         self._non_timeout_sources: set[str] = set()
         self._openings: dict[str, int] = {}
-        # The instant the current run of timeouts first opened the SHARED
-        # breaker (see :func:`breaker_deadline`): the cut-off that keeps the
-        # escalation from out-waiting the flat 900 s rule. One per breaker, not
-        # per endpoint; ``None`` while no run is outstanding.
-        self._run_opened_at: float | None = None
+        # The OLD rule's own deadline (see :func:`breaker_deadline`): the first
+        # opening of a run + 900 s, moved only by a request sent at or after it.
+        # No opening except a 429 keeps the breaker shut past it. One per
+        # breaker, not per endpoint; ``None`` while no run is outstanding.
+        self._cutoff: float | None = None
         # `stock_bars` (design §3, G-E) gets its OWN breaker state, kept
         # entirely separate from the pair above. Design §5's "one reader, one
         # per-host breaker" is about credentials and connection, not about
@@ -1370,7 +1408,7 @@ class WebullQuotes:
         self._bar_open_reason: str | None = None
         self._bar_run_timeouts_only = True
         self._bar_openings = 0
-        self._bar_run_opened_at: float | None = None
+        self._bar_cutoff: float | None = None
         # The wall clock, read for exactly one purpose: `BarFetch.requested_at`
         # (and the reopen time `bar_breaker_reason` prints). Never used to
         # decide whether the breaker is open -- that is `_clock`, monotonic.
@@ -1555,7 +1593,10 @@ class WebullQuotes:
         return f"{self._endpoint}: breaker open ({remaining:.0f}s)"
 
     def _record_failure(self, exc: BaseException, n: int,
-                        source: str = "snapshot") -> None:
+                        source: str = "snapshot", *,
+                        sent: float | None = None) -> None:
+        """A request to ``source`` failed. ``sent`` is when it was SENT (the
+        cut-off is judged on that, never on when the failure was recorded)."""
         self._failures += 1
         kind = classify_failure(exc)
         if kind != FAILURE_TIMEOUT:
@@ -1575,11 +1616,14 @@ class WebullQuotes:
         # waiting for `BREAKER_THRESHOLD` more failures would mean asking
         # again inside the very cycle the venue just refused.
         rate_limited = kind == FAILURE_RATE_LIMIT
+        now = self._clock()
+        self._cutoff = cutoff_after_failure(
+            now, now if sent is None else sent, self._cutoff)
         if rate_limited or self._failures >= BREAKER_THRESHOLD:
-            now = self._clock()
-            self._open_until, self._run_opened_at = breaker_deadline(
-                now, only_timeouts, openings, self._run_opened_at)
-            cooldown = self._open_until - now
+            self._open_until, self._cutoff = breaker_deadline(
+                now, now if sent is None else sent, rate_limited,
+                only_timeouts, openings, self._cutoff)
+            cooldown = max(0.0, self._open_until - now)
             self._openings[source] = openings + 1
             log.warning(
                 "webull quotes: %s against %s; not asking again for %.0fs. "
@@ -1590,8 +1634,15 @@ class WebullQuotes:
                 self._endpoint, cooldown)
 
     def _record_success(self, source: str = "snapshot", *,
-                        forget: bool = True) -> None:
+                        forget: bool = True,
+                        sent: float | None = None) -> None:
         """The host answered ``source``. Closes the shared breaker.
+
+        ``sent`` is when the answered request was SENT. Only an answer to a
+        request sent at or after the cut-off ends the run (the old rule would
+        have received that answer); an answer to one sent before it closes the
+        breaker, which is the gain, but the cut-off survives it, so a later
+        timeout cannot keep the breaker shut past the old rule's own deadline.
 
         ``forget`` is True when the ENDPOINT has fully answered, and then (only
         then) it forgets its own escalation; a partial answer (the first option
@@ -1608,15 +1659,9 @@ class WebullQuotes:
             # endpoint that is still timing out keeps climbing toward the cap.
             self._non_timeout_sources.discard(source)
             self._openings.pop(source, None)
-        # The run that opened the breaker is over once nothing is escalating, or
-        # once the flat rule's own probe moment has passed: an answer then is
-        # what would have closed the old breaker. An answer BEFORE it (a healthy
-        # stock print while the option endpoint keeps timing out) must not move
-        # the cut-off, or the option endpoint's climb would outlast the flat rule.
-        if self._run_opened_at is not None and (
-                not self._openings
-                or self._clock() >= self._run_opened_at + BREAKER_COOLDOWN_S):
-            self._run_opened_at = None
+        if self._cutoff is not None and (
+                sent is None or sent >= self._cutoff):
+            self._cutoff = None
 
     # -------------------------------------------------------- the bars breaker
     # A second, independent breaker for `stock_bars` alone (round 4, N5). Same
@@ -1627,7 +1672,8 @@ class WebullQuotes:
         return (self._bar_open_until is not None
                 and self._clock() < self._bar_open_until)
 
-    def _record_bar_failure(self, exc: BaseException) -> None:
+    def _record_bar_failure(self, exc: BaseException, *,
+                            sent: float | None = None) -> None:
         self._bar_failures += 1
         kind = classify_failure(exc)
         if kind != FAILURE_TIMEOUT:
@@ -1635,12 +1681,15 @@ class WebullQuotes:
         log.warning("webull quotes: bars fetch failed (%s: %s)",
                     type(exc).__name__, self._redacted(exc))
         rate_limited = kind == FAILURE_RATE_LIMIT
+        now = self._clock()
+        self._bar_cutoff = cutoff_after_failure(
+            now, now if sent is None else sent, self._bar_cutoff)
         if rate_limited or self._bar_failures >= BREAKER_THRESHOLD:
-            now = self._clock()
-            self._bar_open_until, self._bar_run_opened_at = breaker_deadline(
-                now, self._bar_run_timeouts_only, self._bar_openings,
-                self._bar_run_opened_at)
-            cooldown = self._bar_open_until - now
+            self._bar_open_until, self._bar_cutoff = breaker_deadline(
+                now, now if sent is None else sent, rate_limited,
+                self._bar_run_timeouts_only, self._bar_openings,
+                self._bar_cutoff)
+            cooldown = max(0.0, self._bar_open_until - now)
             self._bar_openings += 1
             cause = _opening_cause(rate_limited, self._bar_run_timeouts_only,
                                    self._bar_failures)
@@ -1651,7 +1700,7 @@ class WebullQuotes:
                 "reader are unaffected -- they have their own breaker.",
                 cause, self._endpoint, cooldown)
 
-    def _record_bar_success(self) -> None:
+    def _record_bar_success(self, *, sent: float | None = None) -> None:
         if self._bar_open_until is not None:
             log.info("webull quotes: bars %s answered again; bars breaker "
                      "closed", self._endpoint)
@@ -1660,7 +1709,9 @@ class WebullQuotes:
         self._bar_open_reason = None
         self._bar_run_timeouts_only = True
         self._bar_openings = 0
-        self._bar_run_opened_at = None
+        if self._bar_cutoff is not None and (
+                sent is None or sent >= self._bar_cutoff):
+            self._bar_cutoff = None
 
     def bar_breaker_reason(self) -> str | None:
         """Why the bars breaker is open and until when, or ``None`` if closed.
@@ -1714,10 +1765,11 @@ class WebullQuotes:
             # request, so a breaker that opens mid-call spares the rest of it.
             if self._breaker_open():
                 break
+            sent = self._clock()
             try:
                 resp = self._client().get_option_snapshot(batch, _CATEGORY)
             except Exception as exc:
-                self._record_failure(exc, len(batch), "snapshot")
+                self._record_failure(exc, len(batch), "snapshot", sent=sent)
                 every_batch_answered = False
                 continue
             # The venue answered. What it answered is judged below, row by
@@ -1727,7 +1779,7 @@ class WebullQuotes:
             # only the last batch of a snapshot whose every batch answered does.
             self._record_success(
                 "snapshot", forget=every_batch_answered
-                and i + MAX_SYMBOLS_PER_REQUEST >= len(wanted))
+                and i + MAX_SYMBOLS_PER_REQUEST >= len(wanted), sent=sent)
             try:
                 body = resp.json() if hasattr(resp, "json") else resp
             except Exception:
@@ -1777,14 +1829,15 @@ class WebullQuotes:
         """
         if self._breaker_open():
             return None
+        sent = self._clock()
         try:
             resp = self._instrument_client().list_option_contracts(
                 category=_CATEGORY, underlying_symbols=underlying,
                 status="LISTING", pagination_key=pagination_key)
         except Exception as exc:
-            self._record_failure(exc, 1, "list_contracts")
+            self._record_failure(exc, 1, "list_contracts", sent=sent)
             return None
-        self._record_success("list_contracts")
+        self._record_success("list_contracts", sent=sent)
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
@@ -1821,12 +1874,13 @@ class WebullQuotes:
         """
         if self._breaker_open():
             return None
+        sent = self._clock()
         try:
             resp = self._market_client().get_snapshot([symbol], _STOCK_CATEGORY)
         except Exception as exc:
-            self._record_failure(exc, 1, "stock_snapshot")
+            self._record_failure(exc, 1, "stock_snapshot", sent=sent)
             return None
-        self._record_success("stock_snapshot")
+        self._record_success("stock_snapshot", sent=sent)
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
@@ -1981,13 +2035,14 @@ class WebullQuotes:
                                  "range") from exc
         # Read BEFORE the request, not after the response (design 4.1).
         requested_at = self._wall_clock().astimezone(dt.UTC)
+        sent = self._clock()
         try:
             resp = self._market_client().get_batch_history_bar(
                 [symbol], _STOCK_CATEGORY, _BAR_TIMESPAN_1M, **kwargs)
         except Exception as exc:
-            self._record_bar_failure(exc)
+            self._record_bar_failure(exc, sent=sent)
             return None
-        self._record_bar_success()
+        self._record_bar_success(sent=sent)
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
