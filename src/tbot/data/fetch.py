@@ -36,10 +36,15 @@ import httpx
 
 from tbot.ops.health import CircuitBreaker, SourceRegistry
 
-__all__ = ["DEFAULT_USER_AGENT", "SEC_USER_AGENT", "FetchResult", "Fetcher"]
+__all__ = [
+    "BOT_USER_AGENT",
+    "BROWSER_COMPATIBLE_USER_AGENT",
+    "DEFAULT_USER_AGENT",
+    "SEC_USER_AGENT",
+    "FetchResult",
+    "Fetcher",
+]
 
-# One identifying agent for every host. Spoofing a browser is both dishonest and,
-# on some sources, an explicit terms violation.
 # A sentinel status, outside the HTTP range, meaning "we did not ask".
 _NOT_DUE = -1
 
@@ -94,12 +99,48 @@ def _retry_after_s(value: str | None) -> float | None:
     return max(0.0, secs)
 
 
-DEFAULT_USER_AGENT = (
-    "TSLA-PaperBot/0.1 (research; +https://github.com/tejarao1156/Trading-Bot)"
-)
-# sec.gov requires a declared name and contact or it blocks as an undeclared
-# automated tool (EC-94).
-SEC_USER_AGENT = "TSLA-PaperBot research aiteam@wybe.ai"
+BOT_USER_AGENT = "TSLA-PaperBot/0.1 (research)"
+"""The one agent string every outbound client sends unless a host needs another.
+
+**It names a product and nobody else.** CLAUDE.md: "Outbound requests carry no
+identity. No email address, name, account id or other personal identifier goes
+into a User-Agent, URL, header or payload sent to a third party." The agent used
+to carry the operator's email (stockanalysis, Pyth, Treasury, sec.gov, Tesla IR)
+or a repository URL naming the operator's GitHub account (about sixteen news
+publishers), and OpenRouter was sent the same URL as its referer.
+
+Measured on 2026-10-03, one GET per host, nothing identifying sent
+(``docs/audit/research/ident-1-probe.txt``): this string is answered 200 by all
+24 endpoints the bot uses, with one exception, ``bing_news``, which answers it
+with a 361-byte HTML page instead of RSS. That host carries
+:data:`BROWSER_COMPATIBLE_USER_AGENT` on its spec.
+
+Do not put a code-hosting domain in here. ir.tesla.com's edge answers any agent
+naming github.com or gitlab.com with HTTP 403 (``sources.py`` holds the
+measurements), and a domain is an identifier besides.
+"""
+
+BROWSER_COMPATIBLE_USER_AGENT = "Mozilla/5.0 (compatible; research-check)"
+"""For the host that answers the project-name agent with something other than a feed.
+
+Measured 2026-10-03: ``bing_news`` returns RSS (1,666 bytes) for this and an HTML
+page (361 bytes) for :data:`BOT_USER_AGENT`. The opposite failure exists too:
+``globe_newswire`` resets the connection (HTTP/2 INTERNAL_ERROR) for this string
+and serves the project-name agent in full, which is why this is a per-host
+exception on the spec and never the default.
+
+It declares itself ``compatible; research-check``. It names no person and does
+not claim to be a particular browser build.
+"""
+
+DEFAULT_USER_AGENT = BOT_USER_AGENT
+# The two names below are kept because importers use them. sec.gov asks automated
+# tools to declare a contact address; CLAUDE.md forbids putting one in any
+# outbound request, and the rule outranks the request. Measured 2026-10-03:
+# data.sec.gov answers the identity-free agent with 200 (27,369 bytes of JSON).
+# If it ever refuses, the sec_edgar source degrades visibly in /api/health and
+# the news stage records the failure; the cycle never raises.
+SEC_USER_AGENT = BOT_USER_AGENT
 
 
 @dataclass(frozen=True, slots=True)

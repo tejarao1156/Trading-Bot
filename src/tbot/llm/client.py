@@ -294,8 +294,18 @@ class OpenRouterClient:
     max_tokens: int = 800
     """Enough for the thinking, not only the verdict. See the module docstring."""
 
-    referer: str = "https://github.com/tejarao1156/Trading-Bot"
+    referer: str | None = None
+    """Sent as ``HTTP-Referer`` only when set, and it is never set in production.
+
+    It used to default to the operator's GitHub repository URL, which told
+    OpenRouter whose account this is. CLAUDE.md: outbound requests carry no
+    identity. OpenRouter's referer and title are optional attribution headers
+    for its public rankings, not a requirement to call the API.
+    """
+
     title: str = "TSLA-PaperBot"
+    """The project name only, sent as ``X-Title``."""
+
     secrets: tuple[str, ...] = ()
     """Exact credential values to scrub from every prompt, whatever their shape."""
 
@@ -406,16 +416,22 @@ class OpenRouterClient:
             return NO_VERDICT, content, pt, ct
         return status, content, pt, ct
 
+    def _headers(self) -> dict[str, str]:
+        """The request headers: the credential, the project name, and nothing personal."""
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "X-Title": self.title,
+        }
+        if self.referer:
+            headers["HTTP-Referer"] = self.referer
+        return headers
+
     def _post(self, body: dict, budget: float) -> tuple[int, str, int, int]:
         """The blocking half. Never raises; the future's reader may be gone."""
         try:
             resp = self._client.post(
                 _ENDPOINT,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "HTTP-Referer": self.referer,
-                    "X-Title": self.title,
-                },
+                headers=self._headers(),
                 json=body,
                 timeout=budget,
             )

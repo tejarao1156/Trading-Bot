@@ -47,7 +47,7 @@ def test_connection_strings_are_redacted():
 
 
 def test_email_addresses_are_redacted():
-    assert "aiteam@wybe.ai" not in redact("contact aiteam@wybe.ai")
+    assert "someone@example.com" not in redact("contact someone@example.com")
 
 
 def test_ordinary_text_is_untouched():

@@ -63,6 +63,7 @@ import httpx
 
 from tbot.compute.greeks import DEFAULT_RATE
 from tbot.compute.timeto import market_date
+from tbot.data.fetch import BOT_USER_AGENT
 from tbot.market_calendar import ET
 
 log = logging.getLogger(__name__)
@@ -217,7 +218,7 @@ class TreasuryRates:
                  client: httpx.Client | None = None):
         self._client = client or httpx.Client(
             timeout=timeout_s, follow_redirects=True,
-            headers={"User-Agent": "TSLA-PaperBot/0.1 (contact: aiteam@wybe.ai)"})
+            headers={"User-Agent": BOT_USER_AGENT})
         self._curve: dict[float, float] = {}
         self._as_of: dt.date | None = None
         # The newest published rows, newest first -- at most two, so an instant

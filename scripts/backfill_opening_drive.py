@@ -48,11 +48,12 @@ import httpx
 
 from tbot.compute.opening_drive import OPENING_DRIVE_CONFIDENCE
 from tbot.config import DEFAULTS
+from tbot.data.fetch import BOT_USER_AGENT
 from tbot.learning import backfill as bf
 from tbot.learning.evidence import MIN_INDEPENDENT
 
 _SA_URL = "https://stockanalysis.com/api/symbol/s/{symbol}/history"
-_UA = "Mozilla/5.0 (Macintosh) TSLA-PaperBot/0.1 (contact: aiteam@wybe.ai)"
+_UA = BOT_USER_AGENT
 
 
 def _fetch_daily_bars(symbol: str, range_: str) -> list[bf.DailyBar]:
