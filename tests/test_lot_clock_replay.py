@@ -55,8 +55,8 @@ def frozen(script):
 
 @pytest.fixture(scope="module")
 def anchored(script, frozen):
-    fills, decisions, recorded, _ = frozen
-    return script.run(fills, decisions, recorded)
+    fills, decisions, recorded, degraded = frozen
+    return script.run(fills, decisions, recorded, degraded=degraded)
 
 
 # --------------------------------------------------------------------------- the anchors
@@ -274,8 +274,8 @@ def test_the_lot_clock_replay_replayed_a_simulator_lot_as_a_webull_one(script):
     decisions = {"s1": ExitDecision(et(28, 11, 47, 30), "time"),
                  "s2": ExitDecision(et(28, 11, 48, 30), "time")}
     obs = [(et(28, 12, 21, 30), 0.70, 0.72), (et(28, 12, 22, 30), 0.69, 0.71)]
-    web = script.run(fills, decisions, [recorded(script, obs)])
-    sim = script.run(fills, decisions, [recorded(script, obs, venue="simulator")])
+    web = script.run(fills, decisions, [recorded(script, obs)], degraded=[])
+    sim = script.run(fills, decisions, [recorded(script, obs, venue="simulator")], degraded=[])
     assert [c.replayed for c in web.cut] == [True]
     assert [c.replayed for c in sim.cut] == [False]
     assert "no recorded webull_chain book" in sim.cut[0].not_replayable
@@ -307,11 +307,11 @@ def test_the_lot_clock_replay_counted_overlapping_windows_as_independent(script)
     """Two cut lots on two contracts held at the same time (10:00 to 12:00 and 10:05 to 12:05) are
     ONE independent window, not two: the sweep keeps a window only when it starts at or after the
     last kept window's end. The floor is on windows, not on lots."""
-    res = script.run(*_two_overlapping_cut_lots(script))
+    res = script.run(*_two_overlapping_cut_lots(script), degraded=[])
     assert len(res.replayed) == 2
     assert res.replayed_windows == 1
     assert res.replayed_days == 1
-    apart = script.run(*_two_overlapping_cut_lots(script, days=(28, 29)))
+    apart = script.run(*_two_overlapping_cut_lots(script, days=(28, 29)), degraded=[])
     assert apart.replayed_windows == 2 and apart.replayed_days == 2
 
 
@@ -387,7 +387,7 @@ def test_the_lot_clock_replay_blended_a_delayed_book_into_a_webull_day(script, t
     fills, decisions = script.load_ledger_rows(ledger)
     lots, _degraded = script.exit_arms_replay.load_recorded_lots(
         book, ledger, since=SESSION.isoformat())
-    res = script.run(fills, decisions, lots)
+    res = script.run(fills, decisions, lots, degraded=_degraded)
     (cut,) = res.cut
     assert cut.replayed and cut.sale.reason == "time"
     assert (cut.sale.bid_s0, cut.sale.bid_s1) == (0.70, 0.65)
@@ -442,13 +442,13 @@ def test_the_lot_clock_fixture_lost_a_lot_on_the_way_to_disk(script, tmp_path):
     fills, decisions = script.load_ledger_rows(ledger)
     lots, degraded = script.exit_arms_replay.load_recorded_lots(
         book, ledger, since=SESSION.isoformat())
-    direct = script.run(fills, decisions, lots)
+    direct = script.run(fills, decisions, lots, degraded=degraded)
 
     doc = script.fixture_dict(fills, decisions, lots, degraded, {"what": "test"},
                               max_hold_hours=2.0, rules=script.replay_rules())
     text = script.fixture_text(doc)
     assert "secret" not in text and "sim-1" not in text
-    again = script.run(*script.from_fixture(json.loads(text))[:3])
+    again = script.run(*script.from_fixture(json.loads(text))[:3], degraded=degraded)
     assert [(c.diff_s0, c.diff_s1, c.lot.clock_cut_short_minutes) for c in again.cut] == [
         (c.diff_s0, c.diff_s1, c.lot.clock_cut_short_minutes) for c in direct.cut]
     assert again.census.summary() == direct.census.summary()
@@ -483,3 +483,203 @@ def test_the_lot_clock_replay_imported_a_trade_client():
                       "preview_order", "replace_order"):
         assert forbidden not in text, forbidden
     assert "mode=ro" in text
+
+
+# --------------------------------------------------------------------------- built record sets
+def _cut_lot_record(script, slots, *, hold=1.0, bids=(0.70, 0.69), obs_for=None):
+    """A ledger and a recorded book with one clock-cut lot per slot, each on its own contract.
+
+    ``slots`` are ``(first buy, second buy)`` pairs. The position's clock fires TIME on the FIRST lot's
+    limit and sells both, a minute apart, so the second is cut short by the gap between the buys
+    (less a minute) and the first served its time. The book holds two snapshots just after the
+    second lot's own deadline."""
+    from tbot.risk.lot_clock import ExitDecision, FillRow
+    fills, decisions, lots = [], {}, []
+    for n, (b1, b2) in enumerate(slots):
+        occ = f"TSLA261002P{(300 + n) * 1000:08d}"
+        decided = b1 + dt.timedelta(hours=hold)
+        deadline = b2 + dt.timedelta(hours=hold)
+        a = f"a{n}"
+        fills += [FillRow(a + "b1", occ, 1, 0.95, 0.05, b1, "webull"),
+                  FillRow(a + "b2", occ, 1, 0.83, 0.05, b2, "webull"),
+                  FillRow(a + "s1", occ, -1, 0.90, 0.07, decided + dt.timedelta(seconds=8),
+                          "webull"),
+                  FillRow(a + "s2", occ, -1, 0.86, 0.07, decided + dt.timedelta(seconds=68),
+                          "webull")]
+        decisions[a + "s1"] = ExitDecision(decided, "time")
+        decisions[a + "s2"] = ExitDecision(decided + dt.timedelta(seconds=60), "time")
+        obs = (obs_for(n, deadline) if obs_for else
+               [(deadline + dt.timedelta(seconds=30), bids[0], bids[0] + 0.02),
+                (deadline + dt.timedelta(seconds=90), bids[1], bids[1] + 0.02)])
+        lots.append(recorded(script, obs, entry_at=b2, occ=occ))
+    return fills, decisions, lots
+
+
+def _run_cut(script, slots, *, hold=1.0, degraded=(), **kw):
+    """``run`` over ``_cut_lot_record`` with the same limit on both sides."""
+    return script.run(*_cut_lot_record(script, slots, hold=hold, **kw),
+                      degraded=list(degraded), max_hold_hours=hold)
+
+
+def _weekdays(count):
+    day, out = dt.date(2026, 9, 14), []
+    while len(out) < count:
+        if day.weekday() < 5:
+            out.append(day)
+        day += dt.timedelta(days=1)
+    return out
+
+
+def _slots(days, per_day):
+    """``per_day`` one-hour-limit windows a day, 65 minutes apart, so no two overlap."""
+    out = []
+    for day in _weekdays(days):
+        for k in range(per_day):
+            b1 = dt.datetime(day.year, day.month, day.day, 9, 35, tzinfo=ET) + dt.timedelta(
+                minutes=65 * k)
+            out.append((b1, b1 + dt.timedelta(minutes=10)))
+    return out
+
+
+# --------------------------------------------------------------------------- degraded windows
+def test_the_lot_clock_replay_replayed_a_lot_inside_a_recorder_outage(script):
+    """CLAUDE.md section 5: periods when the system was degraded are excluded. A cut lot whose life
+    (buy to its own limit) overlaps a degraded window is listed, never replayed, and never counts
+    toward a window or a day of the floor: its sale would be priced on a book the desk could not
+    trade on."""
+    slot = [(et(28, 9, 35), et(28, 9, 45))]          # second lot: 09:45, limit 11:45, sold 11:36
+    clean = _run_cut(script, slot, hold=2.0)
+    assert (len(clean.replayed), clean.replayed_windows, clean.cut_in_degraded) == (1, 1, 0)
+
+    def run_with(window):
+        return _run_cut(script, slot, hold=2.0, degraded=[window])
+
+    inside = run_with((et(28, 10, 0), et(28, 10, 5)))          # before the real sale
+    # after the real sale (11:36) but before the lot's own limit (11:45): the counterfactual
+    # reads this stretch of the book
+    after_sale = run_with((et(28, 11, 38), et(28, 11, 40)))
+    for res in (inside, after_sale):
+        assert res.replayed == [] and res.replayed_windows == 0 and res.replayed_days == 0
+        assert (res.cut_in_degraded, res.windows_cut, res.degraded_windows) == (1, 0, 1)
+        (c,) = res.cut
+        assert c.degraded and not c.replayed and c.sale is None and c.diff_s0 is None
+        assert "degraded window" in c.not_replayable
+        assert res.sum_s0 is None and res.insufficient
+        out = script.render(res)
+        assert "clock-cut lots overlapping one: 1" in out and "NOTHING WAS REPLAYED" in out
+    # a window that only touches the life at an edge does not overlap it (the repository's rule
+    # is strict, as in exit_arms.arm_report)
+    assert run_with((et(28, 9, 0), et(28, 9, 35))).cut_in_degraded == 0
+    assert run_with((et(28, 11, 45), et(28, 12, 30))).cut_in_degraded == 0
+    # a zero-width span strictly inside the life excludes it, as in the recorded fixture
+    assert run_with((et(28, 10, 0), et(28, 10, 0))).cut_in_degraded == 1
+
+
+def test_the_lot_clock_replay_loaded_the_degraded_windows_and_never_read_them(script, tmp_path,
+                                                                             capsys, anchored):
+    """The entry point must hand the loaded windows to the run: a fixture whose degraded windows
+    cover the two replayable lots (28 and 29 Sep) replays none of them. The frozen record's own
+    four windows (21, 22, 24, 25 Sep) touch no cut lot, so the anchors stand."""
+    assert anchored.degraded_windows == 4 and anchored.cut_in_degraded == 0
+    assert len(anchored.replayed) == 2
+    doc = json.loads(FIXTURE.read_text())
+    doc["degraded_windows"] = [["2026-09-28T00:00:00+00:00", "2026-09-30T23:59:00+00:00"]]
+    path = tmp_path / "outage.json"
+    path.write_text(json.dumps(doc))
+    assert script.main(["--fixture", str(path)]) == 4
+    out = capsys.readouterr().out
+    assert "degraded windows loaded: 1" in out
+    assert "clock-cut lots overlapping one: 2" in out
+    assert "NOTHING WAS REPLAYED" in out
+    assert out.count("not replayable: the lot's life overlaps a degraded window") == 2
+
+
+# --------------------------------------------------------------------------- the two floors
+def test_the_lot_clock_replay_called_enough_days_enough_windows(script):
+    """15 trading days but 15 independent windows: the day floor is met and the WINDOW floor is
+    not. Dropping the window floor read 15 observations as a measurement."""
+    res = _run_cut(script, _slots(days=15, per_day=1))
+    assert (res.replayed_days, res.replayed_windows) == (15, 15)
+    assert res.replayed_days >= script.MIN_DAYS and res.replayed_windows < script.MIN_WINDOWS
+    assert res.insufficient
+
+
+def test_the_lot_clock_replay_called_enough_windows_enough_days(script):
+    """30 independent windows but 10 trading days: the window floor is met and the DAY floor is
+    not. Dropping the day floor read a two-week sample as a measurement."""
+    res = _run_cut(script, _slots(days=10, per_day=3))
+    assert (res.replayed_days, res.replayed_windows) == (10, 30)
+    assert res.replayed_windows >= script.MIN_WINDOWS and res.replayed_days < script.MIN_DAYS
+    assert res.insufficient
+
+
+def test_the_lot_clock_replay_failed_a_sample_that_reached_both_floors(script):
+    """Exactly 30 windows over exactly 15 days is AT THE FLOOR (the boundary is inclusive), with
+    the real, unpatched floors; one window fewer is not."""
+    fills, decisions, lots = _cut_lot_record(script, _slots(days=15, per_day=2))
+    res = script.run(fills, decisions, lots, degraded=[], max_hold_hours=1.0)
+    assert (res.replayed_days, res.replayed_windows) == (15, 30)
+    assert not res.insufficient
+    assert "AT THE FLOOR" in script.render(res)
+    one_short = script.run(fills, decisions, lots[:-1], degraded=[], max_hold_hours=1.0)
+    assert (one_short.replayed_windows, one_short.replayed_days) == (29, 15)
+    assert one_short.insufficient
+
+
+# --------------------------------------------------------------------------- the windows
+def test_the_lot_clock_replay_measured_a_window_to_the_sale_not_the_limit(script):
+    """A cut lot's window is its buy to its OWN limit (the span the counterfactual holds it), not
+    to the real, earlier sale. With a one-hour limit, lot A is bought 10:00 and cut at 10:36; lot B
+    is bought 10:40 and cut at 11:11. Buy to sale they are 10:00-10:36 and 10:40-11:11 (two windows);
+    buy to own limit they are 10:00-11:00 and 10:40-11:40, which overlap (one). The floor counts
+    the second."""
+    res = _run_cut(script, [(et(28, 9, 35), et(28, 10, 0)), (et(28, 10, 10), et(28, 10, 40))])
+    assert [c.lot.sold_at for c in res.cut] == [et(28, 10, 36, 8), et(28, 11, 10, 8) + dt.timedelta(
+        seconds=60)]
+    assert len(res.replayed) == 2
+    assert res.windows_cut == 1
+    assert res.replayed_windows == 1
+
+
+def test_the_lot_clock_replay_summed_an_unknown_second_snapshot_as_zero(script):
+    """S1 is unknown when no readable bid follows the sale snapshot. It is left out of the S1 sum
+    and its count (never added as 0.00), and a run with none known has no S1 sum at all."""
+    def book(n, deadline):
+        first = (deadline + dt.timedelta(seconds=30), 0.70, 0.72)
+        if n == 0:
+            return [first]                                   # nothing after: S1 unknown
+        return [first, (deadline + dt.timedelta(seconds=90), 0.65, 0.67)]
+
+    slots = [(et(28, 9, 35), et(28, 9, 45)), (et(29, 9, 35), et(29, 9, 45))]
+    res = _run_cut(script, slots, obs_for=book)
+    first, second = res.replayed
+    assert first.diff_s1 is None and second.diff_s1 is not None
+    assert res.n_s1 == 1
+    assert res.sum_s1 == pytest.approx(second.diff_s1)
+    assert res.sum_s0 == pytest.approx(first.diff_s0 + second.diff_s0)
+    assert "over 1 with a next snapshot" in script.render(res)
+
+    none_known = _run_cut(script, slots, obs_for=lambda n, d: [
+        (d + dt.timedelta(seconds=30), 0.70, 0.72)])
+    assert none_known.n_s1 == 0 and none_known.sum_s1 is None
+    assert none_known.sum_s0 is not None
+
+
+def test_the_lot_clock_report_hid_a_stop_or_target_that_was_reached(script):
+    """The other-rules line names a stop or target level the bid REACHED before the lot's own
+    limit (a stop is -50% of the premium, a target +50%), and says nothing was reached otherwise."""
+    slot = [(et(28, 9, 35), et(28, 9, 45))]
+
+    def with_path(low, high):
+        def book(_n, deadline):
+            return [(deadline - dt.timedelta(minutes=30), low, low + 0.02),
+                    (deadline - dt.timedelta(minutes=20), high, high + 0.02),
+                    (deadline + dt.timedelta(seconds=30), 0.70, 0.72),
+                    (deadline + dt.timedelta(seconds=90), 0.69, 0.71)]
+        return script.render(_run_cut(script, slot, hold=2.0, obs_for=book))
+
+    assert "a stop or target level WAS reached" in with_path(0.40, 0.75)      # -52%
+    assert "a stop or target level WAS reached" in with_path(0.60, 1.26)      # +52%
+    quiet = with_path(0.60, 0.90)
+    assert "no stop or target level reached" in quiet
+    assert "WAS reached" not in quiet

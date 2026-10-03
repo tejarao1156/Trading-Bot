@@ -292,6 +292,20 @@ def test_the_lot_census_changed_after_a_restart():
     assert [r.position_no for r in second.counted] == [1, 1]     # not 2, 2
 
 
+def test_the_lot_census_listed_another_venues_lot_without_a_fill_time_as_skipped():
+    """``skipped`` is the counted venue's buys with no fill time. A simulator buy with no fill time
+    belongs to a different counterparty: it is neither a lot (it has no clock) nor one of the
+    Webull lots we could not date, and listing it there would put a simulator row in a Webull
+    count."""
+    fills = [buy("sim", None, venue="simulator", occ=OCC2),
+             buy("unk", None, venue=None, occ=OCC2),
+             buy("web", None, venue="webull")]
+    census = census_of(fills)
+    assert [f.order_id for f in census.skipped] == ["web"]
+    assert census.counted == () and census.excluded == ()
+    assert census.summary().skipped_no_fill_time == 1
+
+
 def test_the_lot_census_guessed_the_zone_of_a_naive_time():
     """A naive timestamp is an error, not a default-to-UTC (CLAUDE.md section 1)."""
     naive = dt.datetime(2026, 9, 28, 10, 0)
@@ -347,6 +361,9 @@ def test_add_trading_hours_counted_the_night_and_the_weekend():
     assert lc.add_trading_hours(et(28, 10, 0), 0.0) == et(28, 10, 0)
     with pytest.raises(ValueError, match="timezone"):
         lc.add_trading_hours(dt.datetime(2026, 9, 28, 10, 0), 1.0)
+    # a negative limit has no deadline: it is refused, not walked backwards to a time before the fill
+    with pytest.raises(ValueError, match="negative"):
+        lc.add_trading_hours(et(28, 10, 0), -1.0)
 
 
 # --------------------------------------------------------------------------- the money path
@@ -356,16 +373,25 @@ def _imports(path: Path) -> set[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             out.update(a.name for a in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            base = "." * node.level + node.module
-            out.add(base)
-            out.update(f"{base}.{a.name}" for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            # ``from . import lot_clock`` has no module name: the dots alone are the base
+            base = "." * node.level + (node.module or "")
+            if node.module:
+                out.add(base)
+            out.update(f"{base}.{a.name}" if node.module else f"{base}{a.name}"
+                       for a in node.names)
     return out
 
 
 def _names_the_lot_clock(path: Path) -> bool:
-    return any(name.endswith("lot_clock") or ".lot_clock" in name or name == "lot_clock"
-               for name in _imports(path))
+    """True if the file imports the module by any spelling: ``import``, ``from ... import``
+    (absolute or relative) or a dotted name handed to ``importlib``/``__import__`` as a string."""
+    tree = ast.parse(path.read_text())
+    strings = {n.value for n in ast.walk(tree)
+               if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    return (any(name.endswith("lot_clock") or ".lot_clock" in name or name == "lot_clock"
+                for name in _imports(path))
+            or any("lot_clock" in text for text in strings))
 
 
 def test_the_money_path_imported_the_lot_clock_observation():
@@ -379,14 +405,21 @@ def test_the_money_path_imported_the_lot_clock_observation():
 
 
 def test_the_import_check_can_see_an_import_of_the_lot_clock(tmp_path):
-    """The check above must be able to fail: it sees the three spellings of the import."""
+    """The check above must be able to fail: it sees every spelling of the import, absolute,
+    relative and by string."""
     for text in ("import tbot.risk.lot_clock\n", "from tbot.risk import lot_clock\n",
-                 "from tbot.risk.lot_clock import build_lot_census\n"):
+                 "from tbot.risk.lot_clock import build_lot_census\n",
+                 "from . import lot_clock\n", "from .lot_clock import build_lot_census\n",
+                 "from .. import lot_clock\n", "import importlib\n"
+                 "importlib.import_module('tbot.risk.lot_clock')\n",
+                 "__import__('tbot.risk.lot_clock')\n"):
         f = tmp_path / "x.py"
         f.write_text(text)
         assert _names_the_lot_clock(f), text
-    f.write_text("from tbot.risk.exits import should_exit\n")
-    assert not _names_the_lot_clock(f)
+    for text in ("from tbot.risk.exits import should_exit\n", "from . import exits\n",
+                 "import importlib\nimportlib.import_module('tbot.risk.exits')\n"):
+        f.write_text(text)
+        assert not _names_the_lot_clock(f), text
 
 
 def test_the_lot_census_read_the_clock_or_the_disk():

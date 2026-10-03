@@ -25,6 +25,12 @@ code is 4, so a cron job or a ``&&`` cannot read an insufficient run as a measur
 and the independence rule are imported, not retyped. The census is the ledger's own record; the
 per-lot sale is MODELLED at a recorded bid and is never quoted as a recorded price.
 
+**Degraded periods.** A clock-cut lot whose life (its buy to the later of its own limit and its real
+sale) overlaps a degraded window of the ledger (a recorder or exits outage; the same strict rule as
+``exit_arms.arm_report``) is listed as not replayable and counts toward no window or day of the
+floor: an outage is not a market condition (CLAUDE.md section 5). The census rows stay the ledger's
+own record; the count of lots inside a degraded window is printed beside them.
+
 **Pricing.** The sale is decided on one snapshot and priced on the next as well: S0 is the bid
 of the first snapshot whose cycle clock (ingest time minus 6 s) reaches the lot's own deadline, S1
 the following snapshot's bid. An unreadable bid is skipped, never replaced by a mid or a zero. The
@@ -43,6 +49,7 @@ import datetime as dt
 import json
 import sqlite3
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -269,14 +276,38 @@ class CutLot:
     diff_s1: float | None
     not_replayable: str | None
     """Why there is no replay (no Webull book, an open lot, the market shut) or ``None``."""
+    degraded: bool = False
+    """The lot's life, buy to its own limit, overlaps a degraded window: listed, never replayed."""
 
     @property
     def replayed(self) -> bool:
         return self.not_replayable is None and self.diff_s0 is not None
 
 
+def overlaps_degraded(start: dt.datetime, end: dt.datetime,
+                      degraded: Sequence[tuple[dt.datetime, dt.datetime]]) -> bool:
+    """The rule ``exit_arms.arm_report`` applies to a lot: a holding window that overlaps a
+    degraded span (a recorder or exits outage) is excluded. An outage is not a market condition
+    (CLAUDE.md section 5). A zero-width span excludes every lot it falls strictly inside."""
+    return any(start < d_end and end > d_start for d_start, d_end in degraded)
+
+
+def lot_span(lot: LotRecord, max_hold_hours: float) -> tuple[dt.datetime, dt.datetime]:
+    """The time a lot's replay depends on: its buy to the later of its own deadline and its real
+    sale. The counterfactual reads the book up to the deadline, so a hole in the record anywhere
+    in it spoils the replay, not only a hole before the real sale."""
+    end = _own_deadline(lot.bought_at, max_hold_hours)
+    if lot.sold_at is not None and lot.sold_at > end:
+        end = lot.sold_at
+    return lot.bought_at, end
+
+
 def _grade(lot: LotRecord, recorded: RecordedLot | None, max_hold_hours: float,
-           rules: ExitRules) -> CutLot:
+           rules: ExitRules, degraded: Sequence[tuple[dt.datetime, dt.datetime]]) -> CutLot:
+    if overlaps_degraded(*lot_span(lot, max_hold_hours), degraded):
+        return CutLot(lot, recorded, None, None, None, None,
+                      "the lot's life overlaps a degraded window (an outage is not a market "
+                      "condition)", degraded=True)
     if recorded is None:
         return CutLot(lot, None, None, None, None, None,
                       f"no recorded {exit_arms_replay.WEBULL_BOOK_SOURCE} book for this lot")
@@ -307,6 +338,12 @@ class Results:
     windows_add_ons: int
     windows_cut: int
     lots_with_book: int
+    degraded_windows: int
+    """How many degraded windows the run was given."""
+    counted_in_degraded: int
+    """Counted lots whose life overlaps one: kept in the census, left out of the replay."""
+    cut_in_degraded: int
+    """Clock-cut lots inside one: listed, never replayed, never counted toward the floor."""
     replayed: list[CutLot]
     replayed_windows: int
     replayed_days: int
@@ -317,7 +354,10 @@ class Results:
 
 
 def run(fills: list[FillRow], decisions: dict[str, ExitDecision], recorded: list[RecordedLot], *,
+        degraded: Sequence[tuple[dt.datetime, dt.datetime]],
         max_hold_hours: float = DEFAULT_MAX_HOLD_HOURS, rules: ExitRules | None = None) -> Results:
+    """``degraded`` has no default on purpose: a caller that has not loaded the degraded windows
+    must say so with an empty list, not by leaving the argument out."""
     rules = rules or replay_rules()
     census = build_lot_census(fills, decisions, max_hold_hours=max_hold_hours)
     book = {(r.occ, r.entry_at): r for r in recorded if r.venue == WEBULL}
@@ -326,7 +366,7 @@ def run(fills: list[FillRow], decisions: dict[str, ExitDecision], recorded: list
         return (lot.occ_symbol, lot.bought_at) in book
 
     counted = census.counted
-    cut = [_grade(lot, book.get((lot.occ_symbol, lot.bought_at)), max_hold_hours, rules)
+    cut = [_grade(lot, book.get((lot.occ_symbol, lot.bought_at)), max_hold_hours, rules, degraded)
            for lot in counted if lot.clock_was_cut_short]
     replayed = [c for c in cut if c.replayed]
 
@@ -334,7 +374,8 @@ def run(fills: list[FillRow], decisions: dict[str, ExitDecision], recorded: list
         return independent_window_count([(r.bought_at, r.sold_at) for r in lots
                                          if r.sold_at is not None])
 
-    cut_windows = [(c.lot.bought_at, _own_deadline(c.lot.bought_at, max_hold_hours)) for c in cut]
+    cut_windows = [(c.lot.bought_at, _own_deadline(c.lot.bought_at, max_hold_hours))
+                   for c in cut if not c.degraded]
     replay_windows = [(c.lot.bought_at, c.sale.deadline) for c in replayed]
     known_s1 = [c.diff_s1 for c in replayed if c.diff_s1 is not None]
     windows_replayed = independent_window_count(replay_windows)
@@ -346,6 +387,10 @@ def run(fills: list[FillRow], decisions: dict[str, ExitDecision], recorded: list
         windows_add_ons=windows([r for r in counted if r.is_add_on]),
         windows_cut=independent_window_count(cut_windows),
         lots_with_book=sum(1 for r in counted if has_book(r)),
+        degraded_windows=len(degraded),
+        counted_in_degraded=sum(1 for r in counted
+                                if overlaps_degraded(*lot_span(r, max_hold_hours), degraded)),
+        cut_in_degraded=sum(1 for c in cut if c.degraded),
         replayed=replayed, replayed_windows=windows_replayed, replayed_days=days,
         sum_s0=sum(c.diff_s0 for c in replayed) if replayed else None,
         sum_s1=sum(known_s1) if known_s1 else None, n_s1=len(known_s1),
@@ -388,6 +433,9 @@ def render(res: Results, rules: ExitRules | None = None) -> str:
     w(f"  left out and not counted: {s.excluded_other_venue} lot(s) of another venue, "
       f"{s.skipped_no_fill_time} with no fill time, {s.unmatched_sells} sell(s) with nothing open")
     w(f"  lots with a recorded Webull book (replayable): {res.lots_with_book}")
+    w(f"  degraded windows loaded: {res.degraded_windows}; counted lots overlapping one: "
+      f"{res.counted_in_degraded} (kept in this census, left out of the replay); clock-cut lots "
+      f"overlapping one: {res.cut_in_degraded}")
     w("")
     if not res.cut:
         w("not measured: no add-on was sold by the position clock")
@@ -501,7 +549,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"wrote {len(doc['fills'])} fills, {len(doc['decisions'])} decisions and "
                       f"{len(doc['lots'])} lots to {args.write_fixture}")
                 return 0
-        res = run(fills, decisions, recorded, max_hold_hours=args.max_hold_hours)
+        res = run(fills, decisions, recorded, degraded=degraded,
+                  max_hold_hours=args.max_hold_hours)
     except (ValueError, OSError, sqlite3.Error, KeyError) as exc:
         print(f"LOT CLOCK REFUSED TO RUN: {type(exc).__name__}: {exc}. Nothing was measured.",
               file=sys.stderr)
