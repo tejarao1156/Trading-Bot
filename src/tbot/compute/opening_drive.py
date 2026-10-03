@@ -921,6 +921,16 @@ def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
     return getattr(reading, "richness", None) is Richness.RICH
 
 
+def _any_row_is_stamped(snapshot: ChainSnapshot) -> bool:
+    """Whether at least one row carries the vendor's own quote time.
+
+    ``False`` for a book with no rows or no attribute to read: absent evidence
+    is not evidence that an age was measured.
+    """
+    return any(getattr(q, "quoted_at", None) is not None
+               for q in (getattr(snapshot, "quotes", None) or ()))
+
+
 def book_captured_at(snapshot: ChainSnapshot) -> dt.datetime | None:
     """When the book in hand was captured, or ``None`` when it cannot be said.
 
@@ -949,6 +959,17 @@ def book_captured_at(snapshot: ChainSnapshot) -> dt.datetime | None:
       measured none is still treated as 15 minutes behind. The old arithmetic
       floor is kept for exactly these sources and is therefore not weakened.
 
+    **``age_basis`` alone is not a measurement.** ``webull_chain`` also sets
+    ``age_basis="declared_delay"`` in its no-stamp fallback: ``snapshot_ts`` is
+    the ingest time, ``publisher_stamped`` is false and ``assumed_delay_s`` is
+    the vendor's DECLARED delay, which the production feed states as 0 s. Read as
+    measured, that book was "captured at ingest" and the floor did not apply
+    (Opus review of DRIVE-EARLY, C1). The vendor has never sent one (every
+    recorded in-session Webull row is stamped), but the guard may not rely on
+    that, so a book counts as measured only if at least one of its rows carries
+    the vendor's own quote time. Without any, nothing was measured and the floor
+    applies exactly as it does to a source that states no basis.
+
     ``None`` when either timestamp is missing or naive: a book that cannot say
     when it was struck is not allowed to be today's. Unknown is not zero.
     """
@@ -964,7 +985,8 @@ def book_captured_at(snapshot: ChainSnapshot) -> dt.datetime | None:
     if not math.isfinite(age) or age < 0.0:
         return None
     stamped = bool(snapshot.publisher_stamped)
-    if not stamped and snapshot.age_basis is None:
+    if not stamped and (snapshot.age_basis is None
+                        or not _any_row_is_stamped(snapshot)):
         age = max(age, ASSUMED_BOOK_DELAY_S)
     captured = ingest - dt.timedelta(seconds=age)
     if stamped:
