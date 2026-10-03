@@ -131,7 +131,9 @@ ROBOTS = {
                               "restrictions); content public domain unless otherwise indicated",
     "www.bls.gov": "HTTP 403 to every bot, even /robots.txt; NOT fetched; facts read from "
                    "web.archive.org copies, which publish no robots rules",
-    "www.stocktitan.net": "secondary page, read once; not a primary source",
+    "www.stocktitan.net": "robots.txt HTTP 200 (3 Oct 2026, checked after the page was read once): "
+                          "User-agent * allows / and does not disallow /sec-filings/; a secondary "
+                          "page, not a primary source",
 }
 """Host to the robots verdict recorded when the row was researched."""
 

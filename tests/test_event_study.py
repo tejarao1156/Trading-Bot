@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import functools
 import json
+import math
 import re
 from pathlib import Path
 
@@ -676,3 +677,353 @@ def test_a_failed_write_left_half_a_file_or_a_temp_file(tmp_path, monkeypatch):
     monkeypatch.undo()
     es.write_text_atomically(target, "newer")
     assert target.read_text() == "newer"
+
+
+# =========================================================== the share inside the bot's window
+def _flat_paired(x_value: float, m_value: float, n: int = 40) -> es.Paired:
+    return es.Paired(np.full(n, x_value), np.full(n, m_value), np.full(n, 0.5),
+                     np.full(n, 40), [dt.date(2023, 1, 3)] * n, list(range(n)))
+
+
+def _steps(excess_by_minute: dict[int, float], default: float = 0.0) -> dict[int, es.Paired]:
+    """Per-slice samples whose median excess is the one named (control median fixed at 2)."""
+    return {k: _flat_paired(2.0 + excess_by_minute.get(k, default), 2.0)
+            for k in es.DECAY_STEPS}
+
+
+def _varying(first_slice_mean: float, seed: int = 5, n: int = 40) -> dict[int, es.Paired]:
+    """Every slice noise around the controls' 2 bp; the first slice around ``first_slice_mean``."""
+    rng = np.random.default_rng(seed)
+    out = {}
+    for k in es.DECAY_STEPS:
+        x = np.abs(rng.normal(first_slice_mean if k == 5 else 2.0, 1.0, n))
+        out[k] = es.Paired(x, np.full(n, 2.0), np.full(n, 0.5), np.full(n, 40),
+                           [dt.date(2023, 1, 3)] * n, list(range(n)))
+    return out
+
+
+def test_the_noise_after_the_window_was_counted_as_excess_after_it():
+    """Slices after the window alternate a little above and a little below the controls.
+    Truncating each slice at zero kept the 'above' and dropped the 'below', so noise became
+    half of the excess and a window that held ALL of it read as under half."""
+    noise = {k: (1.0 if i % 2 == 0 else -1.0)
+             for i, k in enumerate(k for k in es.DECAY_STEPS if k > 10)}
+    per_step = _steps({5: 8.0, 10: 2.0, **noise})
+    got = es._excess_inside(per_step, 10.0, "cpi")
+    assert got["total_bp"] == pytest.approx(10.0) and got["share_inside_window"] == 1.0
+    assert got["share_interval90"] == [1.0, 1.0] and got["total_interval90"] == [10.0, 10.0]
+    # a slice is inside only if it ENDS inside the window
+    assert es._excess_inside(per_step, 9.0, "cpi")["share_inside_window"] == pytest.approx(0.8)
+    assert es._excess_inside(per_step, 4.0, "cpi")["share_inside_window"] == 0.0
+    assert es._excess_inside(per_step, 120.0, "cpi")["share_inside_window"] == 1.0
+
+
+def test_a_replicate_with_no_excess_was_given_a_share(monkeypatch):
+    """Replicate totals 10, -5, 0 and 20: only the first and last have a share to quote."""
+    boot = np.zeros((len(es.DECAY_STEPS), 4))
+    boot[0] = [10.0, -5.0, 0.0, 20.0]
+    inside = np.array([True] + [False] * (len(es.DECAY_STEPS) - 1))
+    assert es._replicate_shares(boot, inside).tolist() == [1.0, 1.0]
+    boot[1] = [-5.0, 6.0, 1.0, -10.0]                  # totals 5, 1, 1, 10; inside 10, -5, 0, 20
+    assert es._replicate_shares(boot, inside).tolist() == [2.0, -5.0, 0.0, 2.0]
+    # a point estimate at or below zero is never apportioned, whatever the interval says
+    monkeypatch.setattr(es.np, "percentile", lambda a, q: (1.0, 2.0))
+    got = es._excess_inside(_steps({}, default=-1.0), 30.0, "cpi")
+    assert got["total_bp"] < 0 and got["share_inside_window"] is None
+    assert got["share_interval90"] is None
+
+
+def test_a_share_was_quoted_when_there_was_no_excess_to_share():
+    below = es._excess_inside(_steps({}, default=-1.0), 30.0, "cpi")
+    assert below["total_bp"] < 0 and below["share_inside_window"] is None
+    assert below["share_interval90"] is None
+    nothing = es._excess_inside(_steps({}), 30.0, "cpi")
+    assert nothing["total_bp"] == 0.0 and nothing["share_inside_window"] is None
+    no_window = es._excess_inside(_steps({5: 8.0}), None, "cpi")
+    assert no_window["total_bp"] is None and no_window["share_inside_window"] is None
+    assert no_window["total_interval90"] is None and no_window["share_interval90"] is None
+    uneven = _steps({5: 8.0})
+    uneven[10] = _flat_paired(10.0, 2.0, n=39)
+    assert es._excess_inside(uneven, 30.0, "cpi")["share_inside_window"] is None
+    one_event = {k: _flat_paired(9.0, 2.0, n=1) for k in es.DECAY_STEPS}
+    assert es._excess_inside(one_event, 30.0, "cpi")["share_inside_window"] is None
+
+
+def test_a_share_was_quoted_from_a_total_that_noise_could_have_made():
+    """Events that vary: a total whose 90% interval reaches zero has no share; with a real
+    excess in the first slice the share comes with an interval that brackets it."""
+    got = es._excess_inside(_varying(2.0), 30.0, "cpi")
+    assert got["total_interval90"][0] <= 0
+    assert got["share_inside_window"] is None and got["share_interval90"] is None
+    got = es._excess_inside(_varying(30.0), 30.0, "cpi")
+    lo, hi = got["share_interval90"]
+    assert got["total_interval90"][0] > 0 and got["total_bp"] > 20
+    assert 0.5 < got["share_inside_window"] <= 1.5 and lo < hi
+    assert lo <= got["share_inside_window"] <= hi
+
+
+def test_the_headline_share_had_no_interval(strong):
+    fw = strong[2]["kinds"]["cpi"]["facing_existing_window"]
+    lo, hi = fw["excess_share_interval90"]
+    assert lo <= fw["excess_share_inside_window"] <= hi and hi - lo > 0
+    assert fw["excess_total_interval90"][0] > 0 and fw["excess_total_bp"] > 20
+    assert fw["excess_share_inside_window"] > 0.9
+    assert strong[2]["kinds"]["cpi"]["minute_level"]["decay"]["excess"]["basis"].startswith(
+        "signed")
+
+
+def test_an_ordinary_day_was_given_a_share_of_nothing(null):
+    fw = null["kinds"]["cpi"]["facing_existing_window"]
+    assert fw["excess_share_inside_window"] is None and fw["excess_share_interval90"] is None
+    assert fw["excess_total_interval90"][0] <= 0
+    text = es._excess_sentence(fw)
+    assert "no share of the excess movement is quoted" in text and "does not stay above" in text
+
+
+def test_the_share_sentence_hid_its_interval_or_its_absence():
+    quoted = {"excess_share_inside_window": 0.88, "excess_share_interval90": [0.7, 1.05]}
+    assert es._excess_sentence(quoted) == (
+        "; share of the excess movement inside that window 0.88 (90% interval 0.70 to 1.05)")
+    assert es._excess_sentence({"excess_share_inside_window": None,
+                                "excess_total_interval90": None}) == ""
+    assert es._excess_sentence({"excess_share_inside_window": None,
+                                "excess_total_interval90": [-5.3, 1.8]}) == (
+        "; no share of the excess movement is quoted: the total excess over the controls, "
+        "90% interval -5.30 to 1.80 bp, does not stay above zero")
+
+
+# =========================================================== the arithmetic, recomputed apart
+# Everything below re-derives a reported number from the raw tape with its own few lines
+# (the formulas of the module docstring), so a slip in a horizon, a slice, a denominator or
+# a percentile moves the study and not the oracle. The null tape is used where the answer
+# must not be saturated: an event with a 40 bp jump outranks every control and tests nothing.
+@pytest.fixture(scope="module")
+def null_full():
+    events = [make_event("cpi", _day(i), "10:00") for i in range(60, 60 + 5 * 34, 5)]
+    tape = make_tape(YEAR, seed=11)
+    return tape, events, es.run_study(tape, events, (), (), as_of=NOW)
+
+
+def _close_at(tape, t: int, k: int) -> float:
+    """P(k): the close of the bar that STARTED at T+k-1 (prints up to T+k, none later)."""
+    i = tape.index_of(t + k - 1)
+    assert i >= 0
+    return float(tape.close[i])
+
+
+def _signed_r(tape, t: int, k: int) -> float:
+    return 1e4 * math.log(_close_at(tape, t, k) / _close_at(tape, t, 0))
+
+
+def _range30(tape, t: int) -> float:
+    lo, hi = tape.index_of(t), tape.index_of(t + 29)
+    return float((tape.high[lo:hi + 1].max() - tape.low[lo:hi + 1].min())
+                 / _close_at(tape, t, 0) * 1e4)
+
+
+def _volume5(tape, t: int) -> float:
+    lo = tape.index_of(t)
+    return float(tape.volume[lo:lo + 5].sum())
+
+
+def _continued(tape, t: int) -> float | None:
+    a = math.log(_close_at(tape, t, 5) / _close_at(tape, t, 0))
+    b = math.log(_close_at(tape, t, 35) / _close_at(tape, t, 5))
+    if a == 0 or b == 0:
+        return None
+    return 1.0 if (a > 0) == (b > 0) else 0.0
+
+
+def _oracle(tape, events, fn):
+    """``[(event value, [control values])]``: the 40 sessions before each event, less the
+    event sessions and the early closes, at the same Eastern clock minute."""
+    event_days = {e.release_date for e in events}
+    out = []
+    for e in events:
+        i = YEAR.index(e.release_date)
+        days = [d for d in YEAR[i - 40:i]
+                if d not in event_days and not es._session(d).is_early_close]
+        out.append((fn(tape, at(e.release_date, 10, 0)),
+                    [fn(tape, at(d, 10, 0)) for d in days]))
+    return out
+
+
+def _z_ranks(pairs) -> float:
+    num = sum((sum(c < x for c in cs) + 0.5 * sum(c == x for c in cs)) / len(cs) - 0.5
+              for x, cs in pairs)
+    return num / math.sqrt(sum((len(cs) + 2) / (12 * len(cs)) for _, cs in pairs))
+
+
+def _sf(z: float) -> float:
+    return 0.5 * math.erfc(z / math.sqrt(2))
+
+
+def test_the_premium_cells_do_not_match_the_tape(null_full):
+    tape, events, result = null_full
+    ml = result["kinds"]["cpi"]["minute_level"]
+    for k in es.HORIZONS:
+        cell = ml["horizons"][str(k)]
+        pairs = _oracle(tape, events, lambda tp, t, k=k: abs(_signed_r(tp, t, k)))
+        med_x = float(np.median([x for x, _ in pairs]))
+        med_m = float(np.median([np.median(cs) for _, cs in pairs]))
+        assert cell["median"] == pytest.approx(med_x, abs=6e-5), k
+        assert cell["controls_median"] == pytest.approx(med_m, abs=6e-5), k
+        assert cell["premium"] == pytest.approx(med_x / med_m, abs=6e-5), k
+        signed = [_signed_r(tape, at(e.release_date, 10, 0), k) for e in events]
+        assert cell["median_signed_bp"] == pytest.approx(float(np.median(signed)), abs=6e-5)
+        assert cell["mean_signed_bp"] == pytest.approx(float(np.mean(signed)), abs=6e-5)
+        assert cell["interval90"][0] < cell["premium"] < cell["interval90"][1], k
+    for name, fn in (("range_30_minutes", _range30), ("volume_first_5_minutes", _volume5)):
+        cell = ml[name]
+        pairs = _oracle(tape, events, fn)
+        med_x = float(np.median([x for x, _ in pairs]))
+        med_m = float(np.median([np.median(cs) for _, cs in pairs]))
+        assert cell["median"] == pytest.approx(med_x, abs=6e-5), name
+        assert cell["controls_median"] == pytest.approx(med_m, abs=6e-5), name
+        assert cell["premium"] == pytest.approx(med_x / med_m, abs=6e-5), name
+        assert cell["n"] == len(events) and cell["label"] == "DESCRIPTION"
+
+
+def test_the_pre_registered_statistics_do_not_match_the_tape(null_full):
+    tape, events, result = null_full
+    tests = {t["id"]: t for t in result["preregistered"]["tests"]}
+    for tid, fn in (("cpi.P1", lambda tp, t: abs(_signed_r(tp, t, 15))),
+                    ("cpi.P2", _range30)):
+        z = _z_ranks(_oracle(tape, events, fn))
+        assert abs(z) < 3 and tests[tid]["z"] == pytest.approx(z, abs=6e-5), tid
+        assert tests[tid]["raw_p"] == pytest.approx(_sf(z), rel=1e-4), tid
+        assert tests[tid]["n"] == len(events)
+    rows = [(1.0 if c == 1.0 else 0.0, sum(q) / len(q)) for c, q in
+            ((c, [f for f in qs if f is not None]) for c, qs in _oracle(tape, events, _continued)
+             if c is not None)]
+    z3 = sum(c - q for c, q in rows) / math.sqrt(sum(q * (1 - q) for _, q in rows))
+    assert tests["cpi.P3"]["z"] == pytest.approx(z3, abs=6e-5)
+    assert tests["cpi.P3"]["raw_p"] == pytest.approx(2 * _sf(abs(z3)), rel=1e-4)
+    cont = result["kinds"]["cpi"]["minute_level"]["continuation"]
+    assert cont["n"] == len(rows) == tests["cpi.P3"]["n"]
+    assert cont["share"] == pytest.approx(sum(c for c, _ in rows) / len(rows), abs=6e-5)
+    assert cont["controls_share"] == pytest.approx(sum(q for _, q in rows) / len(rows),
+                                                   abs=6e-5)
+
+
+def test_a_rank_statistic_was_scaled_by_the_wrong_variance():
+    pr = es.Paired(np.zeros(4), np.zeros(4), np.full(4, 0.9), np.full(4, 20),
+                   [dt.date(2023, 1, 3)] * 4, [0, 1, 2, 3])
+    z, p, contrib = es._rank_test(pr)
+    assert contrib.tolist() == pytest.approx([0.4] * 4)
+    assert z == pytest.approx(1.6 / math.sqrt(4 * 22 / 240))
+    assert p == pytest.approx(_sf(z))
+    more = es.Paired(np.zeros(2), np.zeros(2), np.array([1.0, 0.0]), np.array([20, 40]),
+                     [dt.date(2023, 1, 3)] * 2, [0, 1])
+    z2, p2, _ = es._rank_test(more)
+    assert z2 == pytest.approx(0.0) and p2 == pytest.approx(0.5)
+    heavy = es.Paired(np.zeros(2), np.zeros(2), np.array([1.0, 0.5]), np.array([20, 40]),
+                      [dt.date(2023, 1, 3)] * 2, [0, 1])
+    assert es._rank_test(heavy)[0] == pytest.approx(
+        0.5 / math.sqrt(22 / 240 + 42 / 480))
+
+
+def test_an_event_tied_with_its_controls_was_ranked_above_or_below_them():
+    class Obs:
+        def __init__(self, window, controls):
+            self.window, self.controls = window, controls
+            self.event = make_event("cpi", _day(5), "10:00")
+
+    obs = [Obs(3.0, [float(v) for v in range(1, 21)]),            # 2 below, 1 tie: u = 0.125
+           Obs(25.0, [float(v) for v in range(1, 21)]),           # all below: u = 1
+           Obs(0.5, [float(v) for v in range(1, 21)])]            # all above: u = 0
+    pr = es._paired(obs, lambda w: w)
+    assert pr.u.tolist() == pytest.approx([0.125, 1.0, 0.0])
+    assert pr.k.tolist() == [20, 20, 20] and pr.m.tolist() == [10.5] * 3
+    short = Obs(3.0, [float(v) for v in range(1, 20)])            # 19 controls: below the minimum
+    assert es._paired([short], lambda w: w).n == 0
+    nan = Obs(float("nan"), [float(v) for v in range(1, 21)])
+    assert es._paired([nan], lambda w: w).n == 0
+
+
+def test_the_premium_was_not_the_ratio_of_the_two_medians():
+    out = es._premium(np.array([2.0, 4.0, 6.0, 8.0]), np.array([1.0, 1.0, 2.0, 2.0]), "t")
+    assert out["median"] == 5.0 and out["controls_median"] == 1.5
+    assert out["premium"] == pytest.approx(3.3333, abs=1e-4)
+    assert out["multiple_of_controls_median"] == 3.5            # median of 2, 4, 3, 4
+    zero = es._premium(np.array([2.0, 4.0]), np.array([0.0, 0.0]), "t")
+    assert zero["premium"] is None and zero["interval90"] is None
+    assert es._premium(np.array([2.0]), np.array([1.0]), "t")["interval90"] is None
+
+
+def test_the_interval_was_not_the_ninety_percent_of_the_bootstrap():
+    """Events 1..40 over unit controls: the 5th to 95th percentile of the resampled median is
+    15.5 to 25.5, not the quartiles (18 to 22.5) or the whole range (11 to 30)."""
+    x = np.arange(1.0, 41.0)
+    out = es._premium(x, np.ones(40), "uniform")
+    lo, hi = out["interval90"]
+    assert 14.5 < lo < 17.0 and 24.0 < hi < 26.5          # [15.5, 25.5]; quartiles give [18, 22.5]
+    assert out["premium"] == 20.5 and lo < 20.5 < hi
+    same = es._premium(x, np.ones(40), "uniform")
+    assert same == out
+    assert es._premium(x, np.ones(40), "another name")["interval90"] != out["interval90"]
+    const = es._premium(2 * np.arange(1.0, 41.0), np.arange(1.0, 41.0), "constant ratio")
+    assert const["interval90"] == [2.0, 2.0] and const["premium"] == 2.0
+
+
+def _flat_window(a: float, b: float) -> es.Window:
+    logp = np.zeros(121)
+    logp[es.CONT_FIRST:] = a
+    logp[es.CONT_FIRST + es.CONT_NEXT:] = a + b
+    return es.Window(0, "OK", logp, True, 1.0, 1.0, 0)
+
+
+def _cont_obs(event_continues: bool, controls_continuing: int, day: int,
+              controls_total: int = 20):
+    window = _flat_window(1e-3, 1e-3 if event_continues else -1e-3)
+    controls = [_flat_window(1e-3, 1e-3 if i < controls_continuing else -1e-3)
+                for i in range(controls_total)]
+    return es.MinuteObs(make_event("cpi", _day(day), "10:00"), window, controls)
+
+
+def test_the_continuation_statistic_used_the_wrong_denominator():
+    obs = [_cont_obs(True, 15, d) for d in range(5)]
+    n, z, p, rows = es._cont_test(obs)
+    assert n == 5 and [c for _, c, _ in rows] == [1.0] * 5 and [q for _, _, q in rows] == [0.75] * 5
+    assert z == pytest.approx(5 * 0.25 / math.sqrt(5 * 0.75 * 0.25))
+    assert p == pytest.approx(2 * _sf(z))
+    fade = es._cont_test([_cont_obs(False, 15, d) for d in range(5)])
+    assert fade[1] == pytest.approx(-5 * 0.75 / math.sqrt(5 * 0.75 * 0.25))
+    assert fade[2] == pytest.approx(2 * _sf(abs(fade[1])))
+    pure = es._cont_test([_cont_obs(True, 20, d) for d in range(5)])
+    assert pure[1] is None and pure[2] is None and pure[0] == 5       # no variance: no test
+    thin = es._cont_test([_cont_obs(True, 15, 0, controls_total=19)])
+    assert thin[0] == 0 and thin[1] is None                           # 19 controls: skipped
+
+
+def test_the_continuation_cell_reported_the_wrong_share():
+    obs = [_cont_obs(i < 24, 10, i) for i in range(30)]
+    cell = es._continuation_cell(obs)
+    assert cell == {"n": 30, "label": "DESCRIPTION", "share": 0.8, "controls_share": 0.5}
+    below = es._continuation_cell(obs[:29])
+    assert below["label"] == "INSUFFICIENT" and below["n"] == 29 and "share" not in below
+
+
+def test_a_cell_below_the_floor_carried_a_number():
+    values = [1.0] * (es.MIN_SAMPLE - 1)
+    cell = es._signed_cell(values)
+    assert cell == {"n": es.MIN_SAMPLE - 1, "label": "INSUFFICIENT", "floor": es.MIN_SAMPLE}
+    at_floor = es._signed_cell([-4.0, 2.0, 6.0] * (es.MIN_SAMPLE // 3))
+    assert at_floor["label"] == "DESCRIPTION" and at_floor["median_bp"] == 2.0
+    assert at_floor["mean_bp"] == pytest.approx(4.0 / 3.0, abs=1e-4)
+    assert at_floor["median_abs_bp"] == 4.0
+
+
+def test_the_window_range_and_volume_were_measured_from_the_wrong_bars():
+    t = at(_day(5), 10, 0)
+    tape = make_tape(YEAR[:8], sigma_bp=0.0, jumps={t + 3: 40.0, t + 29: -40.0, t + 30: 90.0})
+    w = es.measure_window(tape, t)
+    up = math.exp(0.004)
+    expected = (1.00001 * up - 0.99999 * 1.0) * 1e4                  # bars T .. T+29 only
+    assert w.range_bp == pytest.approx(expected, rel=1e-6)           # the T+30 jump is outside
+    first = tape.index_of(t)
+    assert w.volume5 == pytest.approx(float(tape.volume[first:first + 5].sum()))
+    assert w.volume5 != pytest.approx(float(tape.volume[first - 1:first + 4].sum()))
+    before = make_tape(YEAR[:8], sigma_bp=0.0, jumps={t - 1: 90.0})
+    assert es.measure_window(before, t).range_bp == pytest.approx(
+        (1.00001 - 0.99999) * 1e4, rel=1e-6)                         # the T-1 jump is P0, not range

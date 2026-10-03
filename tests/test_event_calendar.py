@@ -9,6 +9,7 @@ rows, the flags, the hashes, and the agreement with the bot's own 2026 schedule.
 from __future__ import annotations
 
 import csv
+import dataclasses
 import datetime as dt
 import hashlib
 import re
@@ -315,7 +316,13 @@ def test_every_calendar_row_carries_a_url_and_a_robots_verdict():
         assert hosts, e.label
         for host in hosts:
             assert host in cal.ROBOTS, f"{e.label}: no robots verdict for {host}"
-    assert all(cal.ROBOTS.values())
+    # a verdict is the answer of the host's robots.txt (a status) and not another remark:
+    # "secondary page, read once" once passed for one
+    for host, verdict in cal.ROBOTS.items():
+        assert re.search(r"robots", verdict, re.I), f"{host}: not about robots.txt: {verdict}"
+        assert re.search(r"HTTP [1-5]\d\d", verdict), f"{host}: no status recorded: {verdict}"
+    assert set(cal.ROBOTS) == {h for e in EVENTS for h in cal.source_hosts(e)}, (
+        "a verdict for a host no row uses, or a host used with none")
 
 
 def test_the_csv_the_module_was_built_from_was_changed_without_the_hash():
@@ -345,13 +352,85 @@ def test_the_module_rows_differ_from_the_csv_they_were_built_from():
     assert mine == tesla | fed | bls
 
 
+def _changed(value, name: str):
+    """A different, valid value for the named ``CalendarEvent`` field."""
+    if name == "kind":
+        return "cpi" if value != "cpi" else "jobs"
+    if name == "when":
+        return value + dt.timedelta(days=1)
+    if name in ("time_known", "unscheduled", "date_verified"):
+        return not value
+    if name == "status":
+        return NOT_YET_HELD if value == HELD else HELD
+    if name == "delayed_from":
+        return dt.date(2020, 1, 2)
+    return value + " x"
+
+
 def test_a_changed_calendar_row_left_the_digest_unchanged(monkeypatch):
+    """Every field of a row is an input of the result: change each alone and the digest moves."""
     before = cal.calendar_digest()
     assert before == cal.calendar_digest()
-    changed = list(EVENTS)
-    changed[0] = _event(changed[0].kind, changed[0].label + " x", changed[0].when)
-    monkeypatch.setattr(cal, "EVENTS", tuple(changed))
-    assert cal.calendar_digest() != before
+    fields = [f.name for f in dataclasses.fields(CalendarEvent)]
+    # a row with no sourced minute, so that time_known can flip without breaking the invariant
+    index = next(i for i, e in enumerate(EVENTS) if not e.time_known)
+    for name in fields:
+        row = EVENTS[index]
+        value = _changed(getattr(row, name), name)
+        if name == "time_known":
+            value = True
+        changed = list(EVENTS)
+        changed[index] = dataclasses.replace(row, **{name: value})
+        monkeypatch.setattr(cal, "EVENTS", tuple(changed))
+        assert cal.calendar_digest() != before, f"the digest ignores {name}"
+        monkeypatch.setattr(cal, "EVENTS", EVENTS)
+    assert cal.calendar_digest() == before
+    # the date alone, and the minute alone, of a row with a sourced minute
+    timed = next(i for i, e in enumerate(EVENTS) if e.time_known)
+    for delta in (dt.timedelta(days=1), dt.timedelta(minutes=1)):
+        changed = list(EVENTS)
+        changed[timed] = dataclasses.replace(EVENTS[timed], when=EVENTS[timed].when + delta)
+        monkeypatch.setattr(cal, "EVENTS", tuple(changed))
+        assert cal.calendar_digest() != before, delta
+    monkeypatch.setattr(cal, "EVENTS", tuple(EVENTS[:-1]))
+    assert cal.calendar_digest() != before                        # a row dropped
+
+
+def test_a_changed_absent_release_or_announcement_left_the_digest_unchanged(monkeypatch):
+    """The expected-but-absent dates and the non-rate Fed announcements keep days out of
+    every control pool, so they are inputs of the result too."""
+    before = cal.calendar_digest()
+    dated = next(a for a in ABSENT_EXPECTED if a.actual_date is not None)
+    undated = next(a for a in ABSENT_EXPECTED if a.actual_date is None)
+    for name in [f.name for f in dataclasses.fields(cal.AbsentExpected)]:
+        for base in (dated, undated):
+            value = getattr(base, name)
+            if name == "kind":
+                new = "cpi" if value != "cpi" else "jobs"
+            elif name in ("expected_date", "actual_date"):
+                new = dt.date(2020, 1, 2) if value is None else value + dt.timedelta(days=1)
+            else:
+                new = value + " x"
+            rows = tuple(dataclasses.replace(a, **{name: new}) if a is base else a
+                         for a in ABSENT_EXPECTED)
+            monkeypatch.setattr(cal, "ABSENT_EXPECTED", rows)
+            assert cal.calendar_digest() != before, f"the digest ignores absent.{name}"
+    undated_filled = tuple(
+        dataclasses.replace(a, actual_date=dt.date(2020, 1, 2)) if a is undated else a
+        for a in ABSENT_EXPECTED)
+    monkeypatch.setattr(cal, "ABSENT_EXPECTED", undated_filled)
+    assert cal.calendar_digest() != before                        # a never-published date moved
+    monkeypatch.setattr(cal, "ABSENT_EXPECTED", tuple(ABSENT_EXPECTED[:-1]))
+    assert cal.calendar_digest() != before                        # a row dropped
+    monkeypatch.setattr(cal, "ABSENT_EXPECTED", ABSENT_EXPECTED)
+    assert cal.calendar_digest() == before
+    first = OTHER_ANNOUNCEMENTS[0]
+    for new in (dataclasses.replace(first, when=first.when + dt.timedelta(minutes=1)),
+                dataclasses.replace(first, label=first.label + " x")):
+        monkeypatch.setattr(cal, "OTHER_ANNOUNCEMENTS", (new, *OTHER_ANNOUNCEMENTS[1:]))
+        assert cal.calendar_digest() != before
+    monkeypatch.setattr(cal, "OTHER_ANNOUNCEMENTS", tuple(OTHER_ANNOUNCEMENTS[:-1]))
+    assert cal.calendar_digest() != before                        # a row dropped
 
 
 def test_the_windows_the_bot_has_today_were_retyped_not_imported(monkeypatch):

@@ -9,7 +9,10 @@ subprocess uses ``sys.executable``.
 
 from __future__ import annotations
 
+import ast
 import builtins
+import datetime as dt
+import importlib.metadata
 import importlib.util
 import io
 import json
@@ -18,6 +21,7 @@ import re
 import socket
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -106,6 +110,127 @@ def test_the_json_fingerprint_follows_the_study_code(world, tmp_path, monkeypatc
     monkeypatch.setattr(es, "study_code_digest", lambda: "a different version of the study")
     assert _run(world, tmp_path) == 0
     assert capsys.readouterr().out.startswith("wrote ")
+
+
+SLICES = [{"name": "a.bin", "size_bytes": 100, "first": "2023-01-03", "last": "2023-06-30"},
+          {"name": "b.bin", "size_bytes": 200, "first": "2023-07-03", "last": "2023-12-29"}]
+BASE = {"calendar_hash": "c", "code_hash": "k", "windows": {"fomc": {"after_minutes": 90.0}},
+        "floor": 30, "dependency_hash": "d"}
+
+
+def test_a_changed_bot_blackout_window_was_called_up_to_date(world, tmp_path, capsys,
+                                                             monkeypatch):
+    """Someone edits a blackout window in ``tbot.data.events``, the very thing this study is
+    compared with. The file must be recomputed, not reported UP TO DATE beside the old window."""
+    from tbot.data import events as bot_events
+
+    assert _run(world, tmp_path) == 0
+    capsys.readouterr()
+    before = json.loads((tmp_path / "event_study.json").read_text())
+    assert before["kinds"]["fomc"]["facing_existing_window"]["existing_window"][
+        "after_minutes"] == 90.0
+    patched = [replace(e, blackout_after=dt.timedelta(minutes=5))
+               if e.name.startswith("FOMC") else e for e in bot_events.MACRO_SCHEDULE]
+    monkeypatch.setattr(bot_events, "MACRO_SCHEDULE", patched)
+    assert _run(world, tmp_path) in (0, 4)
+    assert capsys.readouterr().out.startswith("wrote ")
+    after = json.loads((tmp_path / "event_study.json").read_text())
+    assert after["kinds"]["fomc"]["facing_existing_window"]["existing_window"][
+        "after_minutes"] == 5.0
+    assert after["inputs"]["fingerprint"] != before["inputs"]["fingerprint"]
+
+
+def test_a_changed_sample_floor_was_called_up_to_date(world, tmp_path, capsys, monkeypatch):
+    assert _run(world, tmp_path) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(es, "MIN_SAMPLE", 7)
+    assert _run(world, tmp_path) in (0, 4)
+    assert capsys.readouterr().out.startswith("wrote ")
+    assert json.loads((tmp_path / "event_study.json").read_text())["parameters"][
+        "sample_floor"] == 7
+
+
+def test_a_changed_dependency_was_called_up_to_date(world, tmp_path, capsys, monkeypatch):
+    assert _run(world, tmp_path) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(es, "dependency_digest", lambda: "the exchange calendar changed")
+    assert _run(world, tmp_path) == 0
+    assert capsys.readouterr().out.startswith("wrote ")
+
+
+def test_an_input_the_result_depends_on_was_left_out_of_the_fingerprint():
+    ref = es.fingerprint(SLICES, **BASE)
+    assert es.fingerprint(SLICES, **BASE) == ref
+    changes = {"calendar_hash": "c2", "code_hash": "k2", "floor": 31, "dependency_hash": "d2",
+               "windows": {"fomc": {"after_minutes": 5.0}}}
+    for key, value in changes.items():
+        assert es.fingerprint(SLICES, **{**BASE, key: value}) != ref, key
+    for i, key, value in ((0, "name", "z.bin"), (0, "size_bytes", 101),
+                          (0, "first", "2023-01-04"), (1, "last", "2023-12-28")):
+        other = [dict(x) for x in SLICES]
+        other[i][key] = value
+        assert es.fingerprint(other, **BASE) != ref, key
+    assert es.fingerprint(list(reversed(SLICES)), **BASE) == ref      # order is not an input
+    assert es.fingerprint(SLICES, **{**BASE, "calendar_hash": None}) != ref  # live calendar
+
+
+def test_the_live_defaults_of_the_fingerprint_follow_the_live_inputs(monkeypatch):
+    ref = es.fingerprint(SLICES)
+    monkeypatch.setattr(es, "existing_windows", lambda: {"fomc": {"after_minutes": 1.0}})
+    assert es.fingerprint(SLICES) != ref
+    monkeypatch.undo()
+    monkeypatch.setattr(es, "MIN_SAMPLE", 12)
+    assert es.fingerprint(SLICES) != ref
+    monkeypatch.undo()
+    monkeypatch.setattr(es, "dependency_digest", lambda: "other")
+    assert es.fingerprint(SLICES) != ref
+    monkeypatch.undo()
+    monkeypatch.setattr(es, "study_code_digest", lambda: "other")
+    assert es.fingerprint(SLICES) != ref
+    monkeypatch.undo()
+    assert es.fingerprint(SLICES) == ref
+
+
+def test_a_module_the_study_leans_on_was_left_out_of_the_dependency_digest():
+    """Every ``tbot`` module event_study imports at module level is named, so a new import
+    cannot slip past the fingerprint. ``tbot.data.events`` is covered by its values."""
+    tree = ast.parse((ROOT / "src/tbot/research/event_study.py").read_text())
+    imported = {n.module for n in tree.body if isinstance(n, ast.ImportFrom)
+                and n.module and n.module.startswith("tbot.")}
+    assert imported, "no import found: the check is not reading the module"
+    assert imported <= set(es.DEPENDENCY_MODULES) | {"tbot.research.event_study"}
+    assert set(es.DEPENDENCY_MODULES) >= {"tbot.market_calendar", "tbot.research.opra_cache",
+                                          "tbot.research.metrics", "tbot.compute.timeto",
+                                          "tbot.research.event_calendar"}
+    assert set(es.DEPENDENCY_PACKAGES) == {"pandas_market_calendars", "numpy"}
+
+
+def test_a_dependency_changed_and_its_digest_did_not(tmp_path, monkeypatch):
+    mod = tmp_path / "a_module_the_study_leans_on.py"
+    mod.write_text("X = 1\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(es, "DEPENDENCY_MODULES", ("a_module_the_study_leans_on",))
+    monkeypatch.setattr(es, "DEPENDENCY_PACKAGES", ())
+    first = es.dependency_digest()
+    assert es.dependency_digest() == first
+    mod.write_text("X = 2\n")
+    importlib.invalidate_caches()
+    assert es.dependency_digest() != first
+    monkeypatch.setattr(es, "DEPENDENCY_MODULES", ())
+    monkeypatch.setattr(es, "DEPENDENCY_PACKAGES", ("numpy",))
+    v1 = es.dependency_digest()
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "999.0")
+    assert es.dependency_digest() != v1
+
+
+def test_a_dependency_that_could_not_be_read_was_called_unchanged(monkeypatch):
+    """Unknown is never equal to a recorded value: the study recomputes."""
+    monkeypatch.setattr(es, "DEPENDENCY_MODULES", ("no_such_module_anywhere_xyz",))
+    monkeypatch.setattr(es, "DEPENDENCY_PACKAGES", ())
+    assert es.dependency_digest() != es.dependency_digest()
+    monkeypatch.setattr(es, "DEPENDENCY_MODULES", ())
+    monkeypatch.setattr(es, "DEPENDENCY_PACKAGES", ("no-such-package-anywhere-xyz",))
+    assert es.dependency_digest() != es.dependency_digest()
 
 
 def test_a_deleted_markdown_stayed_deleted_on_an_up_to_date_run(world, tmp_path, capsys):
@@ -330,7 +455,11 @@ def test_the_report_mixed_two_tiers(rendered):
             above = "\n".join(lines[max(0, i - 4):i])
             assert f"Provenance: {es.PROVENANCE}" in above, f"table at line {i + 1}"
     assert tables >= 10
-    body = re.sub(r"[^\n]*no option price anywhere[^\n]*", "", md)
+    # only the exact provenance statement is allowed to say "option"; anything appended to the
+    # provenance line, or any other line, is still scanned
+    assert es.PROVENANCE == ("recorded, Nasdaq prints only, underlying only; "
+                             "no option price anywhere")
+    body = md.replace(es.PROVENANCE, "")
     body += json.dumps({k: v for k, v in result.items() if k != "provenance"})
     for word in (r"\bbid\b", r"\bask\b", r"strike", r"implied", r"\bcalls?\b", r"\bputs?\b",
                  r"contract", r"\bdelta\b", r"\bgreeks?\b", r"\bpremium_usd\b"):

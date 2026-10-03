@@ -101,6 +101,8 @@ import contextlib
 import datetime as dt
 import functools
 import hashlib
+import importlib.metadata
+import importlib.util
 import json
 import math
 import os
@@ -145,6 +147,7 @@ __all__ = [
     "TapeLoad",
     "build_tape",
     "close_to_close_pct",
+    "dependency_digest",
     "describe_slices",
     "existing_windows",
     "find_collisions",
@@ -991,11 +994,14 @@ def _continuation_cell(obs: Sequence[MinuteObs]) -> dict[str, Any]:
             "controls_share": _num(sum(q for _, _, q in rows) / n)}
 
 
-def _decay(obs: Sequence[MinuteObs], kind: str) -> dict[str, Any]:
+def _decay(obs: Sequence[MinuteObs], kind: str,
+           after_minutes: float | None = None) -> dict[str, Any]:
     """The premium of the move inside each 5-minute slice, +5 to +120.
 
     One sample for the whole curve: only events measurable at every slice (and whose
     window is clean to +120) are used, so the curve is not 24 different samples.
+    ``after_minutes`` is the bot's window after the event; the excess inside it is
+    measured on the same sample (:func:`_excess_inside`).
     """
     usable = [o for o in obs if o.window.late_ok]
     per_step = {k: _paired(usable, lambda w, k=k: abs(w.step(k)) if w.late_ok or k <= 60
@@ -1024,6 +1030,7 @@ def _decay(obs: Sequence[MinuteObs], kind: str) -> dict[str, Any]:
     out["settled_at_minute"] = _settled_at(prem)
     out["first_at_or_below_minute"] = _first_at_or_below(prem)
     out["settled_interval90"] = _settled_interval(per_step, kind)
+    out["excess"] = _excess_inside(per_step, after_minutes, kind)
     return out
 
 
@@ -1074,24 +1081,72 @@ def _settled_interval(per_step: dict[int, Paired], kind: str) -> list[int | None
     return [lo, hi]
 
 
+def _replicate_shares(boot: np.ndarray, inside: np.ndarray) -> np.ndarray:
+    """The inside-the-window share of each bootstrap replicate whose total excess is
+    positive. A replicate with no excess has no share; dividing by its near-zero or
+    negative total would put a wild value in the interval's tail."""
+    totals = boot.sum(axis=0)
+    valid = totals > 0
+    return boot[inside].sum(axis=0)[valid] / totals[valid]
+
+
+def _excess_inside(per_step: dict[int, Paired], after_minutes: float | None,
+                   kind: str) -> dict[str, Any]:
+    """The share of the excess movement that lies inside the bot's window, with an interval.
+
+    The excess of a 5-minute slice is the events' median ``|move|`` less the median of
+    their controls', in basis points. It is SIGNED: a slice where the events moved
+    less than the controls counts negative. Truncating each slice at zero (what this
+    function once did) turned the noise of the quiet slices after the window into
+    positive excess and read 70 percent for a CPI share that is nearer 88: see
+    ``test_the_noise_after_the_window_was_counted_as_excess_after_it``.
+
+    The share is quoted only when the TOTAL excess is positive at the 5th percentile of
+    a bootstrap that resamples events (the same resample for every slice); otherwise
+    there is no excess to apportion and the share is ``None``, never a ratio of noise.
+    The share's own 90% interval comes from the same replicates.
+    """
+    out: dict[str, Any] = {
+        "basis": "signed: events' median |move| less controls' median, summed over the "
+                 "5-minute slices; share = inside the bot's window / all slices to +120",
+        "total_bp": None, "total_interval90": None,
+        "share_inside_window": None, "share_interval90": None}
+    sizes = {pr.n for pr in per_step.values()}
+    if after_minutes is None or len(sizes) != 1:
+        return out
+    n = sizes.pop()
+    if n < 2:
+        return out
+    inside = np.array([k <= after_minutes for k in DECAY_STEPS])
+    excess = np.array([float(np.median(per_step[k].x) - np.median(per_step[k].m))
+                       for k in DECAY_STEPS])
+    total = float(excess.sum())
+    idx = _rng(f"{kind}.excess").integers(0, n, size=(BOOTSTRAP_B, n))
+    boot = np.vstack([np.median(per_step[k].x[idx], axis=1)
+                      - np.median(per_step[k].m[idx], axis=1) for k in DECAY_STEPS])
+    boot_total = boot.sum(axis=0)                                # steps by replicates
+    lo, hi = np.percentile(boot_total, INTERVAL)
+    out["total_bp"] = _num(total, 2)
+    out["total_interval90"] = [_num(float(lo), 2), _num(float(hi), 2)]
+    if total <= 0 or lo <= 0:
+        return out
+    out["share_inside_window"] = _num(float(excess[inside].sum()) / total)
+    s_lo, s_hi = np.percentile(_replicate_shares(boot, inside), INTERVAL)
+    out["share_interval90"] = [_num(float(s_lo)), _num(float(s_hi))]
+    return out
+
+
 def _facing(decay: dict[str, Any], window: dict[str, Any]) -> dict[str, Any]:
     """The measured decay beside the window the bot has today. Fact beside fact."""
-    out: dict[str, Any] = {"existing_window": window, "settled_at_minute":
-                           decay.get("settled_at_minute"),
-                           "settled_interval90": decay.get("settled_interval90"),
-                           "first_at_or_below_minute": decay.get("first_at_or_below_minute"),
-                           "excess_share_inside_window": None,
-                           "sentence": NOT_A_RECOMMENDATION}
-    steps = decay.get("steps") or []
-    after = window.get("after_minutes")
-    if steps and after is not None:
-        excess = [max(0.0, (s["median_bp"] or 0.0) - (s["controls_median_bp"] or 0.0))
-                  for s in steps]
-        total = sum(excess)
-        if total > 0:
-            inside = sum(e for s, e in zip(steps, excess, strict=True) if s["minute"] <= after)
-            out["excess_share_inside_window"] = _num(inside / total)
-    return out
+    excess = decay.get("excess") or {}
+    return {"existing_window": window, "settled_at_minute": decay.get("settled_at_minute"),
+            "settled_interval90": decay.get("settled_interval90"),
+            "first_at_or_below_minute": decay.get("first_at_or_below_minute"),
+            "excess_share_inside_window": excess.get("share_inside_window"),
+            "excess_share_interval90": excess.get("share_interval90"),
+            "excess_total_bp": excess.get("total_bp"),
+            "excess_total_interval90": excess.get("total_interval90"),
+            "sentence": NOT_A_RECOMMENDATION}
 
 
 def _legs(kind_recs: Sequence[Rec]) -> dict[str, Any]:
@@ -1296,7 +1351,7 @@ def run_study(tape: Tape, events: Sequence[CalendarEvent] = EVENTS,
                              "range_30_minutes": _range_cell(mobs, kind),
                              "continuation": _continuation_cell(mobs),
                              "volume_first_5_minutes": _volume_cell(mobs, kind),
-                             "decay": _decay(mobs, kind),
+                             "decay": _decay(mobs, kind, windows[kind]["after_minutes"]),
                              "note": NOT_PREREGISTERED + " (the pre-registered cells are "
                                      "marked in 'preregistered')"},
             "day_level": _day_tables(dobs, kind),
@@ -1351,15 +1406,60 @@ def study_code_digest() -> str:
     return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
+DEPENDENCY_MODULES = ("tbot.market_calendar", "tbot.research.opra_cache",
+                      "tbot.research.metrics", "tbot.research.event_calendar",
+                      "tbot.compute.timeto")
+"""Modules whose source decides a result without being this file: the exchange
+sessions, the tape reader, the sample floor's home, the calendar's session helpers and
+the market date."""
+DEPENDENCY_PACKAGES = ("pandas_market_calendars", "numpy")
+"""Libraries whose version decides a result: the exchange holidays and early closes."""
+
+
+def _source_sha256(module: str) -> str:
+    """SHA-256 of a module's source, found without importing it. An unreadable module
+    gets a fresh random marker: an unknown input is never equal to a recorded one, so
+    the study recomputes rather than call itself up to date on a guess."""
+    try:
+        spec = importlib.util.find_spec(module)
+        if spec is not None and spec.origin:
+            return hashlib.sha256(Path(spec.origin).read_bytes()).hexdigest()
+    except (ImportError, ValueError, OSError):
+        pass
+    return "UNREADABLE-" + os.urandom(8).hex()
+
+
+def _package_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "UNKNOWN-" + os.urandom(8).hex()
+
+
+def dependency_digest() -> str:
+    """One hash over the source of every module in :data:`DEPENDENCY_MODULES` and the
+    version of every package in :data:`DEPENDENCY_PACKAGES`."""
+    payload = {"modules": {m: _source_sha256(m) for m in DEPENDENCY_MODULES},
+               "packages": {p: _package_version(p) for p in DEPENDENCY_PACKAGES}}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 def fingerprint(slices: Sequence[dict[str, Any]], calendar_hash: str | None = None,
-                code_hash: str | None = None) -> str:
-    """One hash over everything the result depends on: the tape files, the calendar
-    and this code. Equal fingerprint, same result, nothing to recompute."""
+                code_hash: str | None = None, *, windows: dict[str, Any] | None = None,
+                floor: int | None = None, dependency_hash: str | None = None) -> str:
+    """One hash over everything the result depends on: the tape files, the calendar,
+    this code, the windows the bot has today (:func:`existing_windows`), the sample
+    floor and the code and libraries this study leans on. Equal fingerprint, same
+    result, nothing to recompute. A window edited in ``tbot.data.events`` changes the
+    result's "beside the window the bot has today" comparison, so it changes this."""
     payload = {
         "schema": SCHEMA,
         "slices": sorted((s["name"], s["size_bytes"], s["first"], s["last"]) for s in slices),
         "calendar": calendar_hash or calendar_digest(),
         "code": code_hash or study_code_digest(),
+        "bot_windows": existing_windows() if windows is None else windows,
+        "sample_floor": MIN_SAMPLE if floor is None else floor,
+        "dependencies": dependency_hash or dependency_digest(),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -1442,6 +1542,20 @@ def _cell_row(name: str, cell: dict[str, Any]) -> list[Any]:
     return [name, cell.get("n"), cell.get("label"), _fmt(cell.get("median")),
             _fmt(cell.get("controls_median")),
             _fmt(cell.get("premium")), _interval(cell.get("interval90"))]
+
+
+def _excess_sentence(fw: dict[str, Any]) -> str:
+    """The share of the excess movement inside the bot's window, with its interval, or
+    the reason there is none to quote."""
+    share = fw.get("excess_share_inside_window")
+    if share is not None:
+        return (f"; share of the excess movement inside that window {_fmt(share, 2)} "
+                f"(90% interval {_interval(fw.get('excess_share_interval90'))})")
+    total = fw.get("excess_total_interval90")
+    if total is None:
+        return ""
+    return ("; no share of the excess movement is quoted: the total excess over the "
+            f"controls, 90% interval {_interval(total)} bp, does not stay above zero")
 
 
 def render_markdown(result: dict[str, Any]) -> str:
@@ -1541,9 +1655,7 @@ def render_markdown(result: dict[str, Any]) -> str:
                     + (f" (first at or below it at minute "
                        f"{_fmt(fw['first_at_or_below_minute'], 0)})"
                        if fw["first_at_or_below_minute"] is not None else "")
-                    + (f"; share of the excess movement inside that window "
-                       f"{_fmt(fw['excess_share_inside_window'], 2)}"
-                       if fw["excess_share_inside_window"] is not None else ""))
+                    + _excess_sentence(fw))
                  + f". {fw['sentence']}.")
         L.append("")
         if "earnings_legs" in b:

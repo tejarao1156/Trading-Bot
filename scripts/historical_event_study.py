@@ -17,11 +17,14 @@ atomically.
 recommendation**, and a cell below the sample floor is ``INSUFFICIENT`` with its n
 and no number.
 
-**Idempotent.** The inputs are fingerprinted (the cached slices' names, sizes and
-bounds, the calendar's digest and this study's code). If the file already holds the
-same fingerprint the script prints ``UP TO DATE``, exits 0, recomputes nothing and
-writes nothing. The inputs change only when the calendar module changes or a new
-tape slice is bought, so on most nights it does nothing, by design.
+**Idempotent.** The inputs are fingerprinted: the cached slices' names, sizes and
+bounds, the calendar's digest, this study's code, the no-new-position windows the bot
+has today (``tbot.data.events``), the sample floor, and the source of the modules and
+the versions of the libraries the study leans on (``es.dependency_digest``). If the
+file already holds the same fingerprint the script prints ``UP TO DATE``, exits 0,
+recomputes nothing and writes nothing. The inputs change only when the calendar or a
+bot window is edited or a new tape slice is bought, so on most nights it does nothing,
+by design.
 
 **Who runs it.** A person, or the nightly runner after the close (a later group,
 NIGHT-2, adds this tool's row there; nothing here names the runner). It **refuses to
@@ -105,6 +108,9 @@ def _inputs(slice_info: list[dict[str, Any]], fp: str, calendar_hash: str,
                      "source_csv_sha256": dict(cal.SOURCE_FILES),
                      "q3_2026_earnings_date_verified_at_source": False},
         "study_code_sha256": es.study_code_digest(),
+        "dependencies_sha256": es.dependency_digest(),
+        "bot_windows_in_the_fingerprint": es.existing_windows(),
+        "sample_floor_in_the_fingerprint": es.MIN_SAMPLE,
     }
 
 
