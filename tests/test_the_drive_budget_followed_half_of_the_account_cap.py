@@ -63,6 +63,10 @@ def test_a_changed_default_did_not_reach_the_running_bot_because_a_settings_row_
     live_rows = {
         "capital": 1000.0, "max_position_fraction": 0.25,
         "max_cost_per_contract": 250.0, "opening_drive_enabled": True,
+        # The live table also holds the start key's row. That key was retired on
+        # 3 Oct 2026 (replaced by `opening_drive_first_entry_min`), so this row is
+        # now refused, as OLD_KEY's is: kept here because the live table really
+        # carries it and this build must survive it.
         "opening_drive_start_min": 16.0, OLD_KEY: 0.5,
     }
     app = _live_row_app(tmp_path, live_rows)
