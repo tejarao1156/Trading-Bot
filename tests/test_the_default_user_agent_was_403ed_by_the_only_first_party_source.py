@@ -128,14 +128,34 @@ def test_the_user_agent_still_declares_what_this_is_and_no_one_else():
 
     The product name stays, so the host can see what is asking. The contact
     address does not: CLAUDE.md forbids a personal identifier in any outbound
-    request. And a browser string would make this a disguise rather than a
-    workaround.
+    request. And an agent that imitates a particular browser build would be a
+    disguise rather than a workaround.
+
+    The policy, stated once: the neutral agent
+    (``Mozilla/5.0 (compatible; research-check)``) names no person and no site
+    and claims no browser build, so it is not a disguise. A disguise is a
+    string that borrows a real browser's identity -- an engine, an operating
+    system, a version. The default agent here is the project's own and carries
+    no browser token at all; the neutral one is allowed only in the exact form
+    the shared constant defines.
     """
     assert "TSLA-PaperBot" in IR_TESLA_USER_AGENT, "the product name is gone"
     assert "@" not in IR_TESLA_USER_AGENT, "a contact address is back"
-    assert "Mozilla" not in IR_TESLA_USER_AGENT, (
-        "the user agent claims to be a browser, which is a disguise and not a "
-        "workaround")
+    browser_identity = ("mozilla", "applewebkit", "gecko", "chrome", "safari",
+                        "firefox", "edg/", "macintosh", "windows nt", "x11",
+                        "iphone", "android")
+    for agent in (IR_TESLA_USER_AGENT, DEFAULT_USER_AGENT):
+        lowered = agent.lower()
+        for token in browser_identity:
+            assert token not in lowered, (
+                f"{agent!r} imitates a browser ({token!r}), which is a disguise "
+                f"and not a workaround")
+    # The one Mozilla-shaped string allowed is the neutral one, unchanged: it
+    # names no one and imitates no build.
+    assert BROWSER_COMPATIBLE_USER_AGENT == "Mozilla/5.0 (compatible; research-check)"
+    neutral = BROWSER_COMPATIBLE_USER_AGENT.lower()
+    for token in browser_identity[1:]:
+        assert token not in neutral, f"the neutral agent imitates a browser ({token!r})"
 
 
 def test_the_override_is_this_spec_only(wire):
