@@ -185,7 +185,12 @@ from tbot.storage.db import (
     utcnow_iso,
     write_lock,
 )
-from tbot.storage.health_log import outages, record_source_health
+from tbot.storage.health_log import (
+    capability_events,
+    outages,
+    record_capability_event,
+    record_source_health,
+)
 from tbot.storage.history import record_snapshot
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
@@ -1112,6 +1117,14 @@ class Application:
     _postmortem_retry_at: object | None = None
     """When to ask again, set while a trip is waiting on the book, the book
     could not be read, or the two-a-cycle cap left more to do."""
+    _capability_key: object | None = None
+    """``(held level, target level, live reason)`` as last written to
+    ``capability_event`` by this process, or ``None`` before the first write.
+
+    ``None`` is what makes the first call after a boot always write: the ladder
+    restarts at L0 and re-earns each rung, and a restart that left no row looks
+    like a halt. Held in memory only; the rows themselves are in the ledger.
+    """
     _last_session_date: object | None = None
     """The Eastern trading date whose exchange session is already recorded.
 
@@ -1861,6 +1874,11 @@ class Application:
             record_source_health(self.conn, self.registry, now)
         except Exception:
             log.exception("source health not recorded; cycle unaffected")
+        # Why the ladder stands where it does, whenever that changes (IS-2).
+        try:
+            self._record_capability(now)
+        except Exception:
+            log.exception("capability level not recorded; cycle unaffected")
         # What the account was worth, this cycle. `account_snapshot` is the
         # third table with a schema, a writer, a Postgres mirror, a passing
         # test and **zero callers**: 0 rows on the live ledger beside 6,159
@@ -1872,6 +1890,49 @@ class Application:
             self._record_account(now)
         except Exception:
             log.exception("account snapshot not recorded; cycle unaffected")
+
+    def _record_capability(self, now: dt.datetime) -> None:
+        """One ``capability_event`` row per change of the ladder's reading.
+
+        **Writer** (this) <- ``_record_observability`` <- ``run_once``, after
+        ``engine.tick`` has evaluated the ladder on this same cycle. **Reader**
+        ``tbot --status``, and an INFO ``capability:`` line on each change.
+        **Restart:** the key below resets, so the first call after a boot writes
+        a ``process start;`` row; stored rows survive. The ladder is
+        system-wide and there is one venue, so no venue column.
+
+        Written only when ``(held level, target, live reason)`` differs from
+        what this process last wrote, and always on its first call. The reason
+        is ``CapabilityLadder.describe()``: the live one, not ``history[-1]``,
+        which names a cause that no longer holds on most non-L4 cycles.
+
+        Display-only. It reads the ladder and moves nothing. Skipped in a
+        reporting process (``read_only``), without a store, and with
+        ``capability_events_enabled`` false (one comparison, no read). A write
+        that fails leaves the key unset so the next cycle tries again. Never
+        raises.
+        """
+        if self.conn is None or self.read_only:
+            return
+        config = getattr(self, "config", None) or {}
+        if not bool(config.get("capability_events_enabled", False)):
+            return
+        try:
+            ladder = self.engine.ladder
+            key = (str(ladder.level), str(ladder.last_target),
+                   ladder.last_reason)
+            previous = getattr(self, "_capability_key", None)
+            if key == previous:
+                return
+            reason = ladder.describe()
+            if previous is None:
+                reason = f"process start; {reason}"
+            if record_capability_event(self.conn, now, key[0], reason):
+                self._capability_key = key
+                log.info("capability: %s %s", key[0], reason)
+        except Exception as exc:                      # display only
+            log.warning("capability level not derivable: %s: %s",
+                        type(exc).__name__, exc)
 
     def _record_account(self, now: dt.datetime) -> bool:
         """One durable reading of the account, per cycle, or none at all.
@@ -7731,6 +7792,30 @@ def _print_status(app: Application) -> None:
             print("\nSource health     no change recorded yet")
     except Exception as exc:                          # pragma: no cover - guard
         print(f"\nSource health     could not be read: {type(exc).__name__}")
+    # Why the ladder stands where it does, from the store (IS-2). Eastern, not
+    # the Z form above: this is read by a person deciding whether the desk was
+    # shut, and 14:00Z printed under no label reads as 14:00.
+    try:
+        on = bool(cfg.get("capability_events_enabled", False))
+        print(f"\ncapability events: {'ON' if on else 'OFF'}"
+              + ("" if on else "  (not being recorded; set "
+                 "TBOT_CAPABILITY_EVENTS_ENABLED=true and restart to arm)"))
+        levels = (capability_events(app.conn, limit=10)
+                  if app.conn is not None else [])
+        if levels:
+            print("Capability level, most recent change first")
+            for e in levels:
+                print(f"  {e['at'].astimezone(ET):%a %d %b %H:%M:%S} ET  "
+                      f"{e['level']}  {e['reason']}")
+            age = max(0, int((now - levels[0]["at"]).total_seconds())) // 60
+            how_old = (f"{age // 60} h {age % 60} min" if age >= 60
+                       else f"{age} min")
+            print(f"  newest row is {how_old} old. A level holds until the "
+                  f"next row; a stopped process writes nothing.")
+        else:
+            print("  no level change recorded yet")
+    except Exception as exc:                          # pragma: no cover - guard
+        print(f"capability events could not be read: {type(exc).__name__}")
 
 
 if __name__ == "__main__":  # pragma: no cover

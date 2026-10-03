@@ -779,10 +779,33 @@ class CapabilityLadder:
         self._pending_reason: str | None = None
         self._pending_count = 0
         self.history: list[tuple[dt.datetime, Level, str]] = []
+        # What the last evaluation asked for and why. `history` keeps a reason
+        # only when the HELD level moves, so it names a cause that no longer
+        # holds on most non-L4 cycles (IS-2). These two are read-only evidence
+        # for `describe()`; no decision reads them.
+        self.last_target: Level | None = None
+        self.last_reason: str = ""
 
     @property
     def level(self) -> Level:
         return self._level
+
+    def describe(self) -> str:
+        """Why the ladder stands where it does, as of the last evaluation.
+
+        Display only: it reads state and changes none, so calling it can never
+        move a level. When the last reading asked for a rung above the held one
+        (an upgrade waiting for its second reading) the text says the level is
+        held below its target and how much of the confirmation it has, because
+        "L0, all observed sources healthy" alone is a contradiction.
+        """
+        if self.last_target is None:
+            return "not evaluated yet"
+        if self.last_target is self._level:
+            return self.last_reason
+        return (f"{self.last_reason}; held at {self._level.value} until "
+                f"{self.last_target.value} is confirmed "
+                f"({self._pending_count} of {self.upgrade_confirmations})")
 
     def _target(self, now: dt.datetime, *, market_open: bool,
                 kill_switch: bool, has_unpriceable_position: bool,
@@ -902,6 +925,7 @@ class CapabilityLadder:
             has_unpriceable_position=has_unpriceable_position,
             venue_halt=venue_halt,
         )
+        self.last_target, self.last_reason = target, reason
         order = [Level.L0_HALTED, Level.L1_FROZEN, Level.L2_DEFENSIVE,
                  Level.L3_REDUCED, Level.L4_FULL]
         if order.index(target) <= order.index(self._level):
