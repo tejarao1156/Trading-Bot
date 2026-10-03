@@ -23,8 +23,8 @@ same fingerprint the script prints ``UP TO DATE``, exits 0, recomputes nothing a
 writes nothing. The inputs change only when the calendar module changes or a new
 tape slice is bought, so on most nights it does nothing, by design.
 
-**Who runs it.** A person, or the nightly runner after the close
-(``scripts/nightly_learning.py`` gets its row from a later group). It **refuses to
+**Who runs it.** A person, or the nightly runner after the close (a later group,
+NIGHT-2, adds this tool's row there; nothing here names the runner). It **refuses to
 recompute in session** (a trading day from 09:30 to 16:05 ET): loading 1.7 million
 bars is CPU the live bot must not share. An up-to-date file is reported in session
 too, because that reads only file sizes.

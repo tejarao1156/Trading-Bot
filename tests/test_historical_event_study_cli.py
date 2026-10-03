@@ -211,6 +211,13 @@ def test_the_study_opened_the_network_or_wrote_elsewhere_static():
             assert not re.search(pattern, code, flags=re.I), f"{path.name}: {pattern}"
 
 
+def test_a_docstring_named_the_nightly_runner_as_a_caller_it_does_not_have():
+    """The nightly runner's own guard counts any file that names it as its caller; the row
+    that wires this tool in belongs to a later group, so no file here may name the runner."""
+    for path in FILES:
+        assert "nightly_learning" not in path.read_text(), path.name
+
+
 def test_the_study_opened_the_network_or_wrote_elsewhere(world, tmp_path, monkeypatch):
     """A run with a guarded socket and a guarded filesystem: it writes its two outputs only."""
     out_dir = tmp_path / "out"
