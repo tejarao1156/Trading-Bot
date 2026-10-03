@@ -604,6 +604,7 @@ CREATE TABLE IF NOT EXISTS exit_shadow (
     signal_at         TEXT NOT NULL,           -- the cycle clock that took the verdict
     avg_cost          REAL NOT NULL,           -- the lot's entry, for the shadow P&L
     qty               INTEGER NOT NULL,
+    bid_at_signal     REAL,                    -- EA-2: the firing observation's own bid (S0); NULL = none
     would_exit_at     TEXT,                    -- the NEXT observation, never the firing bar
     would_exit_price  REAL,                    -- priced at that observation's bid
     resolved          INTEGER NOT NULL DEFAULT 0,

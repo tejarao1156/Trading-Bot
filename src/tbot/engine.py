@@ -25,6 +25,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
+import sqlite3
 import statistics
 import time
 from collections.abc import Callable
@@ -51,6 +52,17 @@ from tbot.ops.health import (
     venue_halt_reason,
 )
 from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt, float_state
+from tbot.risk.exit_arms import (
+    ARMS,
+    INELIGIBLE_RESTART,
+    ArmKey,
+    ArmLot,
+    ArmObservation,
+    ArmState,
+    evaluate_lots,
+    lot_net,
+    session_flatten_at,
+)
 from tbot.risk.exits import (
     MIN_TICK,
     ExitReason,
@@ -81,6 +93,7 @@ from tbot.risk.portfolio import (
     venues_disagree,
 )
 from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
+from tbot.storage import exit_shadow as shadow_store
 
 log = logging.getLogger(__name__)
 
@@ -257,6 +270,17 @@ between the snapshot and the submit -- and three minutes at the 60-second
 cadence is still well inside the 20-minute flatten window, so the finding
 arrives while an operator can still act on it.
 """
+
+EXIT_ARMS_REASON_MAX_AGE_S = 150.0
+"""How old the real exit decision may be and still be named as the reason a lot
+closed. Two cycles: a sell decided this cycle or last fills (or is cancelled and
+re-placed) inside that. Older, or none, and the shadow row says ``unknown`` rather
+than quote a reason that belonged to an earlier decision."""
+
+EXIT_ARMS_OUTBOX_MAX = 400
+"""The most shadow writes held back while a cycle is over its budget. The shadow
+is evidence, never a reason to grow without bound; past this the oldest are
+dropped and said."""
 
 EXIT_BUDGET_FLOOR_S = 4.0
 """The least time a closing order is ever given, whatever the cycle has left.
@@ -1110,6 +1134,52 @@ class Engine:
     ``reconcile`` as a discovered one; a still-working order after a restart is
     not covered here, and that is stated rather than implied.
     """
+
+    exit_arms_enabled: bool = False
+    """The exit-arms SHADOW switch (``config["exit_arms_enabled"]``, EA-2).
+
+    ``False`` -- the default, for every construction that does not name it --
+    skips :meth:`_exit_arms_step` and :meth:`_exit_arms_settle` before either
+    touches anything, so the engine decides and sends orders exactly as it did
+    before the feature existed (``test_the_exit_arms_switched_off_changed_nothing``).
+    ``True`` evaluates four pre-registered exit rules per held lot against the
+    snapshot and quote ``should_exit`` used and records the first would-fire; it
+    never places, cancels, amends or previews an order and changes no decision.
+
+    The four things CLAUDE.md asks be named. *Writer:* ``_exit_arms_step`` on
+    every 60-second cycle for every held lot, flushed after the exit loop by
+    ``_exit_arms_settle``. *Reader:* ``/api/exit_arms`` and its page panel
+    (EA-4; not built yet -- until then the rows are readable only in the ledger).
+    *Across a restart:* lots are rebuilt from fills (``Position.lots``); the time
+    arms stay valid, the high-water arms are ``ineligible_restart`` for any lot
+    opened before this process. *Venue:* every key carries the lot's venue and
+    only the report's ``webull`` rows are graded.
+    """
+    exit_shadow_conn: sqlite3.Connection | None = field(default=None, repr=False)
+    """Where shadow rows go (the ledger connection ``app.build`` already holds),
+    or ``None`` -- the lab, a replay and every test that does not ask for one --
+    where the arms are evaluated and nothing is written."""
+    _arm_states: dict[ArmKey, ArmState] = field(default_factory=dict, repr=False)
+    """Per-lot, per-arm memory, keyed ``(venue, occ, lot fill time, arm)``. Never
+    the position's: a second lot of a held contract starts with its own clock and
+    its own high-water mark. In memory only -- a restart empties it, and that is
+    why the high-water arms are ineligible for a lot opened before the process."""
+    _arm_lots: dict[tuple, ArmLot] = field(default_factory=dict, repr=False)
+    """Every lot the step has seen and not yet seen close, keyed ``(venue, occ,
+    fill time)``. A key that stops being held is a lot that closed."""
+    _arm_done: dict[ArmKey, str] = field(default_factory=dict, repr=False)
+    """Arms already decided for a lot (``fired`` or ``ineligible``), so only the
+    first would-fire is ever written and a still-true arm costs nothing."""
+    _arm_pending: dict[ArmKey, dt.datetime] = field(default_factory=dict, repr=False)
+    """Fired verdicts awaiting the NEXT observation's bid, with when they fired."""
+    _arm_real_exit: dict[str, tuple[str, dt.datetime]] = field(
+        default_factory=dict, repr=False)
+    """The last real decision to close each contract: ``(reason, when)``."""
+    _arm_outbox: list[tuple] = field(default_factory=list, repr=False)
+    """Shadow writes decided inside the exit loop and carried out after it, so
+    no real sell ever waits on a ledger write the shadow wanted."""
+    _arm_swept: bool = field(default=False, repr=False)
+    _arm_failure_said: set[str] = field(default_factory=set, repr=False)
 
     _exit_stage_findings: list[str] = field(default_factory=list)
     """Conditions the exit stage found this cycle, drained by :meth:`exit_findings`.
@@ -2706,6 +2776,261 @@ class Engine:
                           "flatten lead applies this cycle")
             return self.exit_rules
 
+    # ------------------------------------------------------------ exit arms
+    @staticmethod
+    def _arm_venue(pos, lot) -> str | None:
+        """The venue a lot is graded under: its own fill's, else its position's.
+
+        ``None`` when neither is a named venue. A fill that did not say where it
+        executed is a fill the position's interlock already accepted at the
+        position's venue (``venues_disagree`` treats unknown as no disagreement),
+        so the position's label is the evidence; with neither, the lot is not
+        graded -- unknown is not the simulator.
+        """
+        for label in (lot.venue, pos.venue):
+            if label and label != VENUE_UNKNOWN:
+                return label
+        return None
+
+    def _arm_lots_of(self, pos) -> list[ArmLot]:
+        """``pos``'s lots as the arms see them: one per distinct (venue, fill time).
+
+        A lot with no usable fill time is skipped, never given the position's
+        clock or ``now``. A repeated (venue, fill time) -- two partial fills in
+        one instant -- is one lot here, the first kept, because the table's key
+        cannot tell them apart.
+        """
+        right = pos.occ_symbol[-9:-8].upper() if len(pos.occ_symbol) >= 9 else ""
+        seen: dict[tuple, ArmLot] = {}
+        for lot in pos.lots:
+            venue = self._arm_venue(pos, lot)
+            if (venue is None or lot.filled_at is None or lot.quantity <= 0
+                    or not (lot.price > 0)):
+                continue
+            key = (venue, pos.occ_symbol, lot.filled_at)
+            if key not in seen:
+                seen[key] = ArmLot(venue=venue, occ=pos.occ_symbol, right=right,
+                                   opened_at=lot.filled_at, price=lot.price,
+                                   qty=lot.quantity)
+        return list(seen.values())
+
+    def _exit_arms_step(self, pos, *, now: dt.datetime, snapshot, sellable: float | None,
+                        quote_age_s: float | None, decision) -> None:
+        """Grade this position's lots against the four pre-registered exit arms.
+
+        **Shadow only.** Called after ``should_exit`` with the very ``sellable``
+        and ``quote_age_s`` it used. It decides nothing and sends nothing: it
+        updates in-memory per-lot state and queues ledger writes that
+        :meth:`_exit_arms_settle` carries out *after* the exit loop, so even a
+        slow ledger cannot delay a real sell. Pure computation here; the caller
+        wraps it in its own ``try`` (a failing stage is recorded, the real sell
+        still goes).
+
+        Per lot, never per position: state is keyed ``(venue, occ, the lot's own
+        fill time, arm)``. First would-fire only; the arm is then ``done``. A lot
+        opened before this process started is ``ineligible_restart`` for the
+        high-water arms (GB30C, MOM3) and written once as such; HOLD arms derive
+        from the fill time and stay valid. The session-end flatten wins: no arm
+        is evaluated at or after the flatten moment.
+        """
+        rules = self.exit_rules or ExitRules()
+        occ = pos.occ_symbol
+        if decision.should_close:
+            self._arm_real_exit[occ] = (str(decision.reason), now)
+        else:
+            self._arm_real_exit.pop(occ, None)
+        lots = self._arm_lots_of(pos)
+        if not lots:
+            return
+        for al in lots:
+            self._arm_lots.setdefault((al.venue, al.occ, al.opened_at), al)
+
+        bid_ok = (sellable is not None and math.isfinite(sellable) and sellable > 0
+                  and quote_age_s is not None and math.isfinite(quote_age_s)
+                  and 0 <= quote_age_s <= rules.trail_max_quote_age_s)
+        # A fired verdict is priced at the NEXT observation's bid: this cycle's
+        # for any arm that fired on an earlier cycle, never the firing cycle's.
+        if bid_ok:
+            for key, fired_at in list(self._arm_pending.items()):
+                if key.occ == occ and fired_at < now:
+                    self._arm_outbox.append(("price", key, now, float(sellable)))
+                    del self._arm_pending[key]
+
+        flat_at = session_flatten_at(now, rules)
+        if flat_at is not None and now >= flat_at:
+            return
+
+        # The underlying's earlier print, only when this process can vouch for
+        # the whole stretch (not after a restart, an outage or a source flip).
+        history: tuple = ()
+        if self.spot_trail.change_over(now) is not None:
+            earlier = self.spot_trail.earlier_reading(now)
+            history = (earlier,) if earlier is not None else ()
+        for venue in dict.fromkeys(al.venue for al in lots):
+            obs = ArmObservation(
+                venue=venue, occ=occ, at=now,
+                sellable=sellable,
+                quote_age_s=quote_age_s,
+                underlying=getattr(snapshot, "spot", None), spot_history=history)
+            self._arm_states, steps = evaluate_lots(
+                tuple(ARMS.values()), [al for al in lots if al.venue == venue], obs,
+                self._arm_states, process_started_at=self.process_started_at,
+                rules=rules)
+            for key, step in steps:
+                if key in self._arm_done:
+                    continue
+                al = self._arm_lots[(key.venue, key.occ, key.opened_at)]
+                if step.status == INELIGIBLE_RESTART:
+                    self._arm_done[key] = "ineligible"
+                    if self.exit_shadow_conn is not None:
+                        self._arm_outbox.append(("ineligible", key, al, now))
+                elif step.fired:
+                    self._arm_done[key] = "fired"
+                    self._arm_pending[key] = now
+                    if self.exit_shadow_conn is not None:
+                        self._arm_outbox.append(
+                            ("fire", key, al, now, step.bid_at_signal))
+                    else:
+                        self._arm_pending.pop(key, None)
+
+    def _exit_arms_settle(self, now: dt.datetime, started: float | None) -> None:
+        """After the exit loop: resolve lots that closed, then flush shadow writes.
+
+        A lot is closed when its key is no longer among the book's lots (a sell
+        consumed it first-in-first-out, or the position went flat); its rows are
+        resolved with the real exit's reason. Writes go out here and nowhere
+        earlier, and are held to the next cycle if this one is already over its
+        deadline: the shadow never costs the real path time.
+        """
+        held: set[tuple] = set()
+        for pos in self.portfolio.open_positions:
+            for al in self._arm_lots_of(pos):
+                held.add((al.venue, al.occ, al.opened_at))
+        for key in [k for k in self._arm_lots if k not in held]:
+            al = self._arm_lots.pop(key)
+            reason, at = self._arm_real_exit.get(al.occ, ("unknown", None))
+            if at is None or (now - at).total_seconds() > EXIT_ARMS_REASON_MAX_AGE_S:
+                reason = "unknown"
+            if self.exit_shadow_conn is not None:
+                self._arm_outbox.append(("resolve", al, reason, now))
+            for arm in ARMS:
+                k = ArmKey(al.venue, al.occ, al.opened_at, arm)
+                self._arm_states.pop(k, None)
+                self._arm_done.pop(k, None)
+                self._arm_pending.pop(k, None)
+        for occ in [o for o in self._arm_real_exit
+                    if o not in {p.occ_symbol for p in self.portfolio.open_positions}]:
+            if all(k[1] != occ for k in self._arm_lots):
+                self._arm_real_exit.pop(occ, None)
+        conn = self.exit_shadow_conn
+        if conn is None:
+            self._arm_outbox.clear()
+            return
+        if started is not None and (time.monotonic() - started) > self.deadline_s:
+            if len(self._arm_outbox) > EXIT_ARMS_OUTBOX_MAX:
+                dropped = len(self._arm_outbox) - EXIT_ARMS_OUTBOX_MAX
+                del self._arm_outbox[:dropped]
+                log.warning("exit arms: %d shadow write(s) dropped; the cycle was "
+                            "over its budget and the outbox was full", dropped)
+            return
+        ops, self._arm_outbox = self._arm_outbox, []
+        for op in ops:
+            try:
+                self._exit_arms_apply(conn, op)
+            except Exception as exc:
+                log.exception("exit arms: a shadow write failed; the real exits "
+                              "are unaffected")
+                self._exit_arms_failed(f"write {op[0]}", exc)
+        if not self._arm_swept and self.reconciled:
+            self._arm_swept = True
+            try:
+                self._exit_arms_sweep(conn, now, held)
+            except Exception as exc:
+                log.exception("exit arms: the orphan sweep failed")
+                self._exit_arms_failed("sweep", exc)
+
+    def _exit_arms_failed(self, where: str, exc: Exception) -> None:
+        """Record a shadow failure once per kind, in the findings the operator reads."""
+        tag = f"{where}:{type(exc).__name__}"
+        if tag in self._arm_failure_said:
+            return
+        self._arm_failure_said.add(tag)
+        self._exit_stage_findings.append(
+            f"EXIT ARMS FAILED ({where}: {type(exc).__name__}: {exc}); the shadow "
+            f"is evidence only and every real exit still ran this cycle.")
+
+    def _exit_arms_apply(self, conn: sqlite3.Connection, op: tuple) -> None:
+        kind = op[0]
+        if kind == "fire":
+            _, key, al, now, bid = op
+            iso = al.opened_at.isoformat()
+            if any(r.venue == al.venue and r.opened_at == iso and r.rule == key.arm
+                   for r in shadow_store.load_exit_shadow(conn, occ_symbol=al.occ)):
+                # A verdict from an earlier process stands (first would-fire
+                # only); its price, if it has one, is not ours to move.
+                self._arm_pending.pop(key, None)
+                return
+            ok = shadow_store.record_exit_shadow_verdict(
+                conn, venue=al.venue, occ_symbol=al.occ, opened_at=al.opened_at,
+                rule=key.arm, bar_ts=al.opened_at, signal_at=now,
+                avg_cost=al.price, qty=al.qty, bid_at_signal=bid)
+            if not ok:
+                # Not written: let the arm decide again rather than lose it.
+                self._arm_done.pop(key, None)
+                self._arm_pending.pop(key, None)
+        elif kind == "ineligible":
+            _, key, al, now = op
+            ok = shadow_store.record_exit_shadow_ineligible(
+                conn, venue=al.venue, occ_symbol=al.occ, opened_at=al.opened_at,
+                rule=key.arm, recorded_for=now, avg_cost=al.price, qty=al.qty)
+            if not ok:
+                self._arm_done.pop(key, None)
+        elif kind == "price":
+            _, key, now, bid = op
+            shadow_store.price_exit_shadow_verdict(
+                conn, venue=key.venue, occ_symbol=key.occ, opened_at=key.opened_at,
+                rule=key.arm, bar_ts=key.opened_at, would_exit_at=now,
+                would_exit_price=bid)
+        elif kind == "resolve":
+            _, al, reason, now = op
+            iso = al.opened_at.isoformat()
+            for row in shadow_store.load_exit_shadow(conn, occ_symbol=al.occ):
+                if (row.venue != al.venue or row.opened_at != iso or row.resolved
+                        or row.rule not in ARMS):
+                    continue
+                self._exit_arms_resolve_row(conn, row, reason, now)
+
+    @staticmethod
+    def _exit_arms_resolve_row(conn: sqlite3.Connection, row, reason: str,
+                               now: dt.datetime) -> None:
+        net = lot_net(row.avg_cost, row.would_exit_price, row.qty)
+        pct = (None if net is None
+               else net / (row.avg_cost * 100.0 * row.qty))
+        shadow_store.resolve_exit_shadow_verdict(
+            conn, venue=row.venue, occ_symbol=row.occ_symbol,
+            opened_at=dt.datetime.fromisoformat(row.opened_at), rule=row.rule,
+            bar_ts=dt.datetime.fromisoformat(row.bar_ts), resolved_at=now,
+            exit_reason=reason, pnl_dollars=net, pnl_pct=pct)
+
+    def _exit_arms_sweep(self, conn: sqlite3.Connection, now: dt.datetime,
+                         held: set[tuple]) -> None:
+        """Once per process, after the first reconcile: resolve shadow rows whose lot
+        is no longer in the book.
+
+        A lot that closed while this process was down never reaches
+        ``_exit_arms_settle`` as a key that disappeared, and its rows would stay
+        unresolved for ever. The book is authoritative about what is held (it is
+        rebuilt from the ledger and reconciled with the venue before the exit
+        stage), so a row whose lot is absent from it is closed, reason stated as
+        unwatched.
+        """
+        held_iso = {(v, o, at.isoformat()) for v, o, at in held}
+        for row in shadow_store.load_exit_shadow(conn):
+            if (row.resolved or row.rule not in ARMS
+                    or (row.venue, row.occ_symbol, row.opened_at) in held_iso):
+                continue
+            self._exit_arms_resolve_row(conn, row, "closed_while_unwatched", now)
+
     def _run_exits(self, now: dt.datetime, marks: dict[str, float],
                    snapshot: ChainSnapshot | None,
                    started: float | None = None) -> list[str]:
@@ -3008,6 +3333,21 @@ class Engine:
                 else:
                     self.last_exit_look[pos.occ_symbol] = (
                         str(decision.reason), decision.detail)
+                if self.exit_arms_enabled:
+                    # EA-2: the shadow, after the real decision and before the
+                    # sell, in its OWN try. It is pure computation (its ledger
+                    # writes wait until the loop is over), it reads the very
+                    # `sellable` and `quote_age_s` `should_exit` used, and a
+                    # failure here is recorded while the sell goes out anyway.
+                    # Skipped before touching anything when the switch is off.
+                    try:
+                        self._exit_arms_step(
+                            pos, now=now, snapshot=snapshot, sellable=sellable,
+                            quote_age_s=quote_age_s, decision=decision)
+                    except Exception as exc:
+                        log.exception("exit arms step failed for %s; the real "
+                                      "exit is unaffected", pos.occ_symbol)
+                        self._exit_arms_failed(f"step {pos.occ_symbol}", exc)
                 if not decision.should_close:
                     # The rules no longer want out of this one, so any run of
                     # unfilled exits behind it is over. Without this the
@@ -3294,6 +3634,15 @@ class Engine:
                 self._log_exit(closed, pos, None,
                                f"exit check raised: {type(exc).__name__}: {exc}",
                                book=book_by_symbol.get(pos.occ_symbol, book))
+        if self.exit_arms_enabled:
+            # After every sell of this cycle has gone out: resolve the lots that
+            # closed and carry out the shadow's writes. Never raises.
+            try:
+                self._exit_arms_settle(now, started)
+            except Exception as exc:
+                log.exception("exit arms settle failed; the real exits are "
+                              "unaffected")
+                self._exit_arms_failed("settle", exc)
         return closed
 
     def _unpriceable_notice(self, unpriceable: list[str]) -> str:

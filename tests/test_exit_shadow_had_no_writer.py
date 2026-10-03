@@ -185,3 +185,79 @@ def test_an_unreadable_ledger_counted_as_not_enough_not_zero(db):
     must not silently satisfy a floor check written as `count and count >= 30`."""
     db.close()   # the simplest unreadable connection: sqlite3.ProgrammingError
     assert count_resolved_exit_shadows(db) is None
+
+
+# ----------------------------------------------------------------- the wiring
+# EA-2 gives the owner its writer. The module's own docstring demanded exactly
+# this: a component with passing tests and zero callers is not a feature, so the
+# engine's call path is held by the build, not by memory.
+_ENGINE_REACHES = ("record_exit_shadow_verdict", "price_exit_shadow_verdict",
+                   "record_exit_shadow_ineligible", "resolve_exit_shadow_verdict",
+                   "load_exit_shadow")
+
+
+def test_the_engine_calls_record_exit_shadow_verdict(tmp_path, monkeypatch):
+    """The writer, the pricing, the marker, the resolution and the read each have a
+    caller that actually RUNS in the engine -- not merely a name somewhere in its
+    source (dead code would satisfy that).
+
+    One lot opened before the process started (a marker), one after (a verdict that
+    is priced at the next quote), then both are sold (resolved). Each function is
+    wrapped and must have been entered, for the lot's own contract, by a cycle.
+    """
+    import tbot.storage.exit_shadow as shadow_module
+    from tbot.broker.base import Fill
+    from tests.test_exit_arms_engine import OCC, Rig, _at
+
+    entered: dict[str, int] = {}
+
+    def wrap(name):
+        real = getattr(shadow_module, name)
+
+        def spy(*args, **kwargs):
+            entered[name] = entered.get(name, 0) + 1
+            return real(*args, **kwargs)
+        monkeypatch.setattr(shadow_module, name, spy)
+
+    for name in _ENGINE_REACHES:
+        wrap(name)
+
+    rig = Rig(tmp_path)
+    rig.buy(0.95, _at(-5), "before_the_restart")      # older than process_started_at
+    rig.buy(0.95, _at(0), "after")
+    for m in range(0, 33):
+        rig.cycle(_at(m), 0.92)
+    rig.pf.apply_fill(Fill(occ_symbol=OCC, quantity=-2, price=0.88, fees=0.10,
+                           filled_at=_at(33), spread_at_fill=0.04, venue="webull"),
+                      fill_key="out")
+    rig.cycle(_at(33), 0.88)
+
+    never = [n for n in _ENGINE_REACHES if not entered.get(n)]
+    assert not never, f"the engine never ran: {never} (ran: {entered})"
+    # and the calls did their work on the ledger the engine was handed
+    rows = load_exit_shadow(rig.conn)
+    assert rows and all(r.resolved for r in rows), [(r.rule, r.resolved) for r in rows]
+    assert any(r.would_exit_price is not None for r in rows)
+
+
+def test_app_build_hands_the_ledger_to_the_engine():
+    """The other half of the call path: ``app.build`` gives the Engine the ledger
+    connection the rows are written to (the switch itself is covered in
+    ``test_exit_arms_enabled_config.py``)."""
+    import pathlib
+
+    import tbot.app as app_module
+
+    assert "exit_shadow_conn=conn," in pathlib.Path(app_module.__file__).read_text()
+
+
+def test_a_held_lot_reached_the_exit_shadow_table_through_the_engine(tmp_path):
+    """End to end: a position held for 30 minutes with the switch on leaves a
+    ``HOLD30`` row in the ledger the engine was handed."""
+    from tests.test_exit_arms_engine import Rig, _at
+
+    rig = Rig(tmp_path)
+    rig.buy(0.95, _at(0), "lot1")
+    for m in range(0, 32):
+        rig.cycle(_at(m), 0.92)
+    assert [r.rule for r in load_exit_shadow(rig.conn)] == ["HOLD30"]
