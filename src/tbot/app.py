@@ -13,6 +13,7 @@ Safety defaults, all of which must be turned off explicitly:
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import logging
@@ -48,6 +49,7 @@ from tbot.broker.webull import (
     webull_session_scoped_protective_coid_enabled,
 )
 from tbot.broker.webull import VENUE as WEBULL_VENUE
+from tbot.compute import premarket as premarket_rule
 from tbot.compute.confidence import TradeableBand
 from tbot.compute.conviction import (
     CHART_CAP_WHEN_LIVE,
@@ -83,6 +85,7 @@ from tbot.compute.opening_drive import (
     select_contract,
 )
 from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
+from tbot.compute.premarket import BarsRead, NewsFeedState, gap_quote_from_extended
 from tbot.compute.regime import read_regime
 from tbot.compute.repricer import reprice
 from tbot.compute.shock import read_shock
@@ -97,9 +100,9 @@ from tbot.data.bars import (
 )
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.chain_router import ChainRouter
-from tbot.data.events import is_in_event_window
+from tbot.data.events import MACRO_SCHEDULE, TSLA_SCHEDULE, is_in_event_window
 from tbot.data.fetch import Fetcher
-from tbot.data.news import NewsCluster, NewsItem
+from tbot.data.news import SOCIAL_SOURCES, NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
 from tbot.data.quote_overlay import apply_overlay as apply_quote_overlay
 from tbot.data.rates import refresh_rates
@@ -131,6 +134,8 @@ from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
 from tbot.learning.precedent import PrecedentBook
+from tbot.learning.premarket import PremarketRecorder
+from tbot.learning.premarket import boot_line as premarket_boot_line
 from tbot.llm.catalog import ModelCatalog
 from tbot.llm.client import OpenRouterClient
 from tbot.llm.quota import QuotaLedger
@@ -168,6 +173,7 @@ from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import affordable_cap, venue_parts
 from tbot.risk.rules import passes_liquidity
 from tbot.storage import news_store, signal_reading
+from tbot.storage import premarket_call as premarket_store
 from tbot.storage.bar_book import BarBook
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import ConfigTable
@@ -991,6 +997,33 @@ class Application:
     still be able to record the book. ``None`` means no recorder was built,
     which is a supported configuration and not an error.
     """
+    premarket: object | None = None
+    """The watch-only pre-market call (:class:`PremarketRecorder`, PM-A; wired by PM-C).
+
+    ``None`` unless ``premarket_recorder_enabled`` is true AND this is not a
+    ``read_only`` process: a reporting build beside the live service writes
+    nothing it does not own. With ``None`` the stage is a single comparison and
+    the loop is the loop it was. It never places, sizes or blocks anything and
+    nothing that trades reads what it writes.
+
+    The four things CLAUDE.md asks of a feature. **Writer, and its cycle:**
+    :meth:`_record_premarket` from ``run_once`` every cycle, after the history
+    write; it writes only in the call window ``[09:25, 09:30)`` ET, on the first
+    cycle at or after the open (``missed``), and while grading. Its inputs come
+    from writers that already run every cycle (the quote the cycle fetched, the
+    engine's clusters, the feed registry, ``gex_levels``, the Webull bar book).
+    **Reader, and where visible:** the boot line at every start (including the
+    07:00 kickstart), the per-cycle ``premarket:`` log line,
+    ``scripts/premarket_report.py`` by hand; the panel and ``/api/premarket`` are
+    PM-B and not built, so until then a row has no page. **Across a restart:**
+    every row is on disk keyed by ``(market_date, symbol)``; only the last error
+    text of a ``missed`` morning is memory. **Which venue:** none -- it reads
+    market data, never an account.
+    """
+    _premarket_feed: object | None = None
+    """The recorder's five providers (:class:`_PremarketFeed`), bound to objects the
+    loop already holds. ``run_once`` tells it the cycle's start before the recorder
+    runs, which is what makes a quote older than this cycle not an input."""
     _stop: bool = False
     """Shut the process down. Set once and never cleared."""
     _restart_loop: bool = False
@@ -1283,6 +1316,17 @@ class Application:
             self._record_history(result)
         except Exception:
             log.exception("history write failed; cycle unaffected")
+
+        # The watch-only pre-market call (PM-C). After the tick (it reads the news
+        # clusters the tick produced) and after the history write (the GEX row it
+        # records is written there), and before the post-mortem settle. Record-only:
+        # nothing that trades reads what it writes and it adds no request -- the gap is
+        # the quote this cycle already fetched. In its own try so a failing stage is
+        # logged and the cycle continues; with the switch off it is one comparison.
+        try:
+            self._record_premarket(at)
+        except Exception:
+            log.exception("premarket recorder failed; cycle unaffected")
 
         # Why each closed trade won or lost. After the history write, because
         # the option book for this cycle is on disk by then, and before the
@@ -1668,6 +1712,33 @@ class Application:
         if self.conn is None:
             return
         self._mirror_ledger()
+
+    def _record_premarket(self, at: dt.datetime) -> None:
+        """One cycle of the watch-only pre-market call. Record-only; ``run_once`` guards it.
+
+        ``at`` is the cycle's start. The feed is told it first, so a quote fetched
+        before this cycle began is not an input (B3). The recorder is then run at
+        the time the inputs were READ (:func:`_premarket_clock`, D-4): the quote is
+        fetched after ``at``, and judged against ``at`` a print stamped less than
+        the fetch delay before the fetch would read as stamped in the future.
+
+        ``None`` recorder (switch off, or a ``read_only`` process) returns at once.
+        The recorder itself never raises; whatever else does is caught by the
+        caller and logged, and the cycle continues.
+        """
+        recorder = self.premarket
+        if recorder is None or self.read_only:
+            return
+        feed = self._premarket_feed
+        if feed is not None:
+            feed.begin_cycle(at)
+        quote = getattr(self.dashboard, "quote", None) if self.dashboard is not None else None
+        clock = _premarket_clock(quote, at)
+        started = time.monotonic()
+        actions = recorder.run(clock)
+        if actions:
+            _log_premarket(self.conn, recorder.symbol, actions, clock=clock, at=at,
+                           feed=feed, run_ms=(time.monotonic() - started) * 1000.0)
 
     def _settle_postmortems(self, at: dt.datetime, *,
                             cycle_started: float | None = None) -> None:
@@ -5255,6 +5326,240 @@ def _standby_on(env: Mapping[str, str], key: str) -> bool:
     return v not in ("0", "false", "no", "off")
 
 
+# ---------------------------------------------------------------------------
+# The watch-only pre-market call (PM-C, docs/audit/research/pm-c-premarket-predictor.md).
+#
+# Five providers built from objects the loop ALREADY holds: no new request, no new
+# source, no new credential, no schema change. Each is a module-level function so it
+# is testable alone; `_PremarketFeed` only binds them to the live objects.
+# ---------------------------------------------------------------------------
+_PREMARKET_BARS_SOURCE = "webull_bars_1m"
+"""The label the grader stores for the ONE series it grades on (CC16)."""
+
+_PREMARKET_CLOCK_SLACK_S = 30.0
+"""How far after the cycle's start a quote's fetch stamp may sit and still set the call
+clock. A fetch stamped later than this is a stalled cycle or a hand-set quote, not a
+read this cycle made."""
+
+
+def _aware_dt(value: object) -> bool:
+    return isinstance(value, dt.datetime) and value.tzinfo is not None
+
+
+def _premarket_gap(quote: object, cycle_start: dt.datetime):
+    """The recorder's :class:`GapQuote` from the quote THIS cycle fetched, or ``None``.
+
+    A quote whose ``fetched_at`` is earlier than the cycle's start is not an input
+    (B3): in production the client returns ``None`` on a failed fetch and ``run_once``
+    stores that, so a previous cycle's quote survives only if ``quote_reader()`` raised;
+    this guard also protects tests and replay paths that set ``dashboard.quote`` by hand.
+    A quote with no fetch stamp, or a naive one, cannot be placed after the cycle began:
+    unknown is not fresh. ``None`` is recorded by the rule as ``no provider``.
+    """
+    if quote is None or not _aware_dt(cycle_start):
+        return None
+    fetched = getattr(quote, "fetched_at", None)
+    if not _aware_dt(fetched) or fetched < cycle_start:
+        return None
+    return gap_quote_from_extended(quote)
+
+
+def _premarket_clock(quote: object, cycle_start: dt.datetime) -> dt.datetime:
+    """The call clock: the time the inputs were read (decision D-4).
+
+    ``run_once`` takes its clock first and fetches the quote 0 to 2 s later, and the
+    rule refuses a print stamped after the call clock. With the cycle's own start as
+    the clock a print stamped less than the fetch delay before the fetch read as a
+    'future stamp', which selects against busy mornings (where the last print is the
+    freshest). So: the quote's ``fetched_at`` when it lies in ``[cycle start, cycle
+    start + 30 s]``, else the cycle's start.
+    """
+    fetched = getattr(quote, "fetched_at", None)
+    if (_aware_dt(fetched) and _aware_dt(cycle_start) and cycle_start <= fetched
+            <= cycle_start + dt.timedelta(seconds=_PREMARKET_CLOCK_SLACK_S)):
+        return fetched
+    return cycle_start
+
+
+def _premarket_clusters(engine: object) -> list:
+    """A deep COPY of the engine's clusters (B5). ``NewsCluster`` is a mutable ``slots``
+    dataclass holding a mutable list, so a recorder that sorted or edited what it was
+    handed would edit the engine's own world; an import test cannot see that."""
+    return copy.deepcopy(list(getattr(engine, "last_clusters", None) or ()))
+
+
+def _premarket_news_health(registry: object) -> list[NewsFeedState]:
+    """The NEWS feeds' last answer, and only theirs (B6, CC10).
+
+    ``SourceRegistry.sources`` also holds ``webull_chain`` (and ``webull_bars`` in mode
+    ``on``): forwarding every row would let a healthy option chain make dead news feeds
+    read as healthy. A feed that has never answered is reported with ``last_success``
+    ``None`` -- unknown, which the rule skips -- not dropped and not stamped now.
+    """
+    sources = getattr(registry, "sources", None) or {}
+    states: list[NewsFeedState] = []
+    for name in sorted({s.name for s in NEWS_SOURCES}):
+        row = sources.get(name)
+        if row is None:
+            continue
+        states.append(NewsFeedState(source=name, social=name in SOCIAL_SOURCES,
+                                    last_success=row.last_success))
+    return states
+
+
+def _premarket_events(start: dt.datetime, end: dt.datetime) -> list:
+    """Scheduled events INSIDE ``[start, end]`` (B7): the window, not the future.
+    ``upcoming_events(now)`` returns only ``now <= when`` and would return nothing for a
+    morning whose jobs report was at 08:30."""
+    return [e for e in TSLA_SCHEDULE + MACRO_SCHEDULE if start <= e.when <= end]
+
+
+def _premarket_bars(bar_stage: object, session: object, at: dt.datetime):
+    """The grading bars: the Webull book's 1-minute series, labelled, or ``None`` (B8).
+
+    ``None`` when the stage has no book (mode ``off``), when ``trading_series`` refuses
+    (delayed or undeclared) and when the series is empty. It never falls back to
+    ``dashboard.intraday`` (the stockanalysis series): an entry and an exit from two
+    providers is the mistake CC16 names. With ``None`` the row stays ``pending`` and
+    expires ``missing_open_bar`` at the close, which the process statistics show.
+    """
+    if bar_stage is None:
+        return None
+    series = bar_stage.trading_series("1m", at)
+    if series is None or not getattr(series, "bars", None):
+        return None
+    return BarsRead(series=series, source=_PREMARKET_BARS_SOURCE)
+
+
+_PREMARKET_GAP_READERS = {"stockanalysis_extended": _premarket_gap}
+"""``GAP_SOURCE`` -> the function that reads it from the dashboard quote (B9). Looked up,
+never assumed: a rule that names a source with no reader here builds no recorder."""
+
+
+class _PremarketFeed:
+    """The recorder's providers, bound to the live objects.
+
+    ``cycle_start`` is set by :meth:`Application._record_premarket` before the recorder
+    runs. Every method returns what its recorder slot expects and none makes a request.
+    """
+
+    def __init__(self, *, dashboard, engine, registry, bar_stage, gap_reader) -> None:
+        self.dashboard = dashboard
+        self.engine = engine
+        self.registry = registry
+        self.bar_stage = bar_stage
+        self.gap_reader = gap_reader
+        self.cycle_start: dt.datetime | None = None
+        self.last_copy_ms: float | None = None
+
+    def begin_cycle(self, at: dt.datetime) -> None:
+        self.cycle_start = at
+        self.last_copy_ms = None
+
+    def gap(self, at: dt.datetime):
+        if self.cycle_start is None:
+            return None
+        return self.gap_reader(getattr(self.dashboard, "quote", None), self.cycle_start)
+
+    def clusters(self) -> list:
+        started = time.monotonic()
+        copied = _premarket_clusters(self.engine)
+        self.last_copy_ms = (time.monotonic() - started) * 1000.0
+        return copied
+
+    def news_health(self) -> list[NewsFeedState]:
+        return _premarket_news_health(self.registry)
+
+    def events(self, start: dt.datetime, end: dt.datetime) -> list:
+        return _premarket_events(start, end)
+
+    def bars(self, session: object, at: dt.datetime):
+        return _premarket_bars(self.bar_stage, session, at)
+
+
+def _build_premarket(*, config: dict, conn: object, dashboard: object, engine: object,
+                     registry: object, bar_stage: object, quote_reader: object,
+                     read_only: bool):
+    """``(recorder, feed)``, or ``(None, None)``; and the boot lines, always (B10).
+
+    Off, or ``read_only``: nothing is constructed. On, the gap source is LOOKED UP: a
+    rule naming a source with no reader, a missing quote reader or a symbol other than
+    the study's is an ERROR and no recorder, so WO-SPOT removing the vendor's client
+    fails openly instead of turning every morning into 'no usable gap' (CC41).
+    """
+    switch = bool(config.get("premarket_recorder_enabled", False))
+    mode = getattr(bar_stage, "mode", "off")
+    source = premarket_rule.GAP_SOURCE
+    recorder = feed = None
+    if switch and not read_only:
+        reader = _PREMARKET_GAP_READERS.get(source)
+        if quote_reader is None:
+            log.error("premarket: the recorder is switched on but there is no quote reader; "
+                      "no recorder was built (its gap source %s is read from the quote the "
+                      "cycle fetches)", source)
+        elif reader is None:
+            log.error("premarket: the rule's gap source %r has no reader in the loop; no "
+                      "recorder was built (readers exist for: %s)", source,
+                      ", ".join(sorted(_PREMARKET_GAP_READERS)))
+        elif conn is None:
+            log.error("premarket: there is no ledger connection; no recorder was built")
+        elif str(config.get("symbol", "")).upper() != "TSLA":
+            log.error("premarket: the study is registered for TSLA and this process trades "
+                      "%r; no recorder was built", config.get("symbol"))
+        else:
+            feed = _PremarketFeed(dashboard=dashboard, engine=engine, registry=registry,
+                                  bar_stage=bar_stage, gap_reader=reader)
+            recorder = PremarketRecorder(
+                conn, symbol="TSLA", gap=feed.gap, bars=feed.bars,
+                clusters=feed.clusters, news_health=feed.news_health, events=feed.events)
+    try:
+        log.info("%s", premarket_boot_line(conn, dt.datetime.now(dt.UTC)))
+    except Exception:
+        log.exception("premarket: the boot line failed")
+    log.info("premarket: recorder %s; gap=%s via the dashboard quote; grading=webull bar "
+             "book mode=%s; switch=%s%s",
+             "ON" if recorder is not None else "OFF", source, mode,
+             "on" if switch else "off", ", read-only process" if read_only else "")
+    if recorder is not None and mode == "off":
+        log.warning("premarket: the recorder is ON and the Webull bars are off (TBOT_WEBULL_BARS): "
+                    "there is no series to grade on, so every row will expire unscored")
+    return recorder, feed
+
+
+def _log_premarket(conn: object, symbol: str, actions: tuple[str, ...], *,
+                   clock: dt.datetime, at: dt.datetime, feed: object | None,
+                   run_ms: float) -> None:
+    """The one line per cycle that did something (B11). Provisional evaluations are
+    REPLACED by the next cycle, so this line is the only record of why a cycle refused --
+    and the measurement the call-clock decision (D-4) needs. A morning that leaves the
+    study (``excluded:*``) is a WARNING."""
+    parts = [f"actions={','.join(actions)}"]
+    if conn is not None and any(a.split(":", 1)[0] in ("called", "missed", "finalized")
+                                for a in actions):
+        row = premarket_store.get_row(conn, market_date(clock), symbol)
+        if row is not None:
+            def num(value: object, spec: str) -> str:
+                return "-" if value is None else format(float(value), spec)
+
+            price_at = premarket_store.parse_iso(row.get("gap_price_at"))
+            margin = ("-" if price_at is None
+                      else format((price_at - at).total_seconds(), "+.1f"))
+            parts += [f"call={row['call']}", f"reason={row['reason']}",
+                      f"gap_why={row['gap_why'] or '-'}", f"gap={num(row['gap'], '+.4f')}",
+                      f"gap_age_s={num(row['gap_age_s'], '.1f')}",
+                      f"attempts={row['attempts']}", f"lead_s={num(row['lead_s'], '.0f')}",
+                      f"price_at_minus_cycle_s={margin}"]
+    copy_ms = getattr(feed, "last_copy_ms", None)
+    parts += [f"clusters_copy_ms={_premarket_ms(copy_ms)}", f"run_ms={run_ms:.1f}"]
+    level = logging.WARNING if any(a.startswith("excluded:") for a in actions) \
+        else logging.INFO
+    log.log(level, "premarket: %s", " ".join(parts))
+
+
+def _premarket_ms(value: object) -> str:
+    return "-" if value is None else f"{float(value):.1f}"
+
+
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
           quotes_source: object | None = None,
           read_only: bool = False) -> Application:
@@ -6587,6 +6892,17 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     option_book = OptionBookRecorder.from_config(config)
     log.info("%s", option_book.describe())
 
+    # The watch-only pre-market call (PM-C). Built from objects held above; the quote
+    # reader is the very one the loop calls every cycle, so the recorder adds no request.
+    # Off by default and in a read-only build; the boot lines are logged either way.
+    def quote_reader() -> object:
+        return quote_client.fetch(config["symbol"])
+
+    premarket, premarket_feed = _build_premarket(
+        config=config, conn=conn, dashboard=dashboard, engine=engine,
+        registry=registry, bar_stage=bar_stage, quote_reader=quote_reader,
+        read_only=read_only)
+
     return Application(
         watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),
         read_only=read_only,
@@ -6596,7 +6912,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         bar_stage=bar_stage,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         option_book=option_book,
-        quote_reader=lambda: quote_client.fetch(config["symbol"]),
+        premarket=premarket, _premarket_feed=premarket_feed,
+        quote_reader=quote_reader,
                        spot_rotation=spot_rotation,
                        standby_stockanalysis_spot=standby_stockanalysis,
                        config=config, engine=engine, fetcher=fetcher,

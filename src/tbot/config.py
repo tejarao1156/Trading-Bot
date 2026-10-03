@@ -1017,6 +1017,27 @@ DEFAULTS: dict[str, Any] = {
     # rollback is this set to false plus a restart: rows stay, nothing is
     # written. Nothing that trades reads the table it writes.
     "trade_postmortem_enabled": True,
+    # --- the watch-only pre-market call (tbot.learning.premarket, PM-A; wired by PM-C) ---
+    # Records one morning call (UP / DOWN / NO CALL) in the five minutes before the open
+    # and grades it against the first 15 minutes, from inputs the loop already holds:
+    # the stockanalysis quote it fetches every cycle, the in-memory news clusters, the
+    # feed registry, `gex_levels`, the event calendar and the Webull bar book. It adds no
+    # request, no source, no credential and no schema change, and it never places, sizes
+    # or blocks anything: the bot decides byte for byte as it did with this off
+    # (`test_a_premarket_call_changed_a_trading_decision`).
+    #
+    # **False by default, and the reason is stated.** A capability that only records
+    # ships ON (the SHIP-ON POLICY of 3 Oct 2026), but this recorder's Part 1 gap source
+    # is the stockanalysis pre-market price, not live Webull data, and the operator's
+    # 29 Sep rule is that this price "needs a live source or goes unused". It stays OFF
+    # until Part 2 (the Webull extended-hours snapshot) is measured. Arming is one line,
+    # `TBOT_PREMARKET_RECORDER_ENABLED=true` in `.env`, then a restart while flat and
+    # before 09:15; rollback is the line removed plus a restart (rows stay).
+    #
+    # A NEW key on purpose. A settings-table row outranks a changed default (the R17D-A
+    # lesson), and a key nobody has seen has no stale row. Read once, by `app.build`;
+    # in a `read_only` build (`--status`, `--lab`) nothing is constructed whatever it says.
+    "premarket_recorder_enabled": False,
     # --- persisting the news that was being thrown away (tbot.storage.news_store) ---
     # On by default because it is free and because the evidence is perishable.
     # The loop already fetches, parses and clusters ~486 items and ~299
