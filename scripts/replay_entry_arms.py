@@ -502,8 +502,9 @@ def process_session(parquet: Path, day: dt.date, *, bars_records: Sequence[Mappi
             chain, right=e.right, asof=day, budget=budget, config=cfg)
         result.calibration.append(ea.CalibrationPair(
             market_date=day, real_symbol=e.symbol, real_limit=e.limit,
-            replay_ask=None if real_leg is None else real_leg.ask,
-            pick_symbol=None if leg is None else leg.occ_symbol))
+            real_contract_ask=None if real_leg is None else real_leg.ask,
+            pick_symbol=None if leg is None else leg.occ_symbol,
+            pick_ask=None if leg is None else leg.ask))
     return result
 
 
@@ -561,8 +562,9 @@ def merge(old: Mapping[str, Any] | None, results: Sequence[SessionResult]
                        "control_table": res.table,
                        "calibration_pairs": [
                            {"market_date": p.market_date.isoformat(), "real_symbol": p.real_symbol,
-                            "real_limit": p.real_limit, "replay_ask": p.replay_ask,
-                            "pick_symbol": p.pick_symbol} for p in res.calibration],
+                            "real_limit": p.real_limit, "real_contract_ask": p.real_contract_ask,
+                            "pick_symbol": p.pick_symbol, "pick_ask": p.pick_ask}
+                           for p in res.calibration],
                        "notes": res.notes}
         fires.extend(res.fires)
         records.extend(res.records)
@@ -578,8 +580,8 @@ def calibration_pairs(sessions: Mapping[str, Mapping[str, Any]]) -> list[ea.Cali
         for p in s.get("calibration_pairs") or []:
             out.append(ea.CalibrationPair(
                 market_date=dt.date.fromisoformat(p["market_date"]), real_symbol=p["real_symbol"],
-                real_limit=p["real_limit"], replay_ask=p["replay_ask"],
-                pick_symbol=p.get("pick_symbol")))
+                real_limit=p.get("real_limit"), real_contract_ask=p.get("real_contract_ask"),
+                pick_symbol=p.get("pick_symbol"), pick_ask=p.get("pick_ask")))
     return out
 
 

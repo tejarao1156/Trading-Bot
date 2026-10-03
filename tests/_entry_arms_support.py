@@ -58,6 +58,10 @@ class S:
     quotes: dict[str, tuple[float | None, float | None]] | None = None
     """Per-contract ``(bid, ask)`` overriding the snapshot's own ``bid`` and ``ask``."""
 
+    mixed_source: str | None = None
+    """Parquet only: one extra row of THIS source under the same ``snapshot_key``, so the
+    snapshot carries two sources (two providers disagreed about one day's volume by 3x)."""
+
     def quote(self, occ: str) -> tuple[float | None, float | None]:
         if self.quotes and occ in self.quotes:
             return self.quotes[occ]
@@ -168,7 +172,7 @@ def all_records(world: World, **kw) -> list[dict]:
 # ------------------------------------------------------------- the stats records
 def rec(day: dt.date, arm: str, hold: int, *, fire: str = "14:00:00", s0: float | None = 0.0,
         s1: float | None = 0.0, traded: bool = True, cut: bool = False, fresh: bool = True,
-        priced: bool = True, hold_span_min: int = 55) -> dict:
+        priced: bool = True, hold_span_min: int = 55, source: str = SOURCE) -> dict:
     """One arm record as the file holds it, without a book behind it."""
     start = dt.datetime.fromisoformat(f"{day.isoformat()}T{fire}+00:00")
     end = start + dt.timedelta(minutes=hold_span_min)
@@ -180,15 +184,17 @@ def rec(day: dt.date, arm: str, hold: int, *, fire: str = "14:00:00", s0: float 
 
     return {"key": f"{day}|{start.isoformat()}|{arm}|{hold}", "market_date": day.isoformat(),
             "fire_ts": start.isoformat(), "arm": arm, "hold_min": hold, "traded": traded,
-            "s0": price(s0), "s1": price(s1), "open_source": ea.OPEN_FROM_BARS}
+            "s0": price(s0), "s1": price(s1), "open_source": ea.OPEN_FROM_BARS,
+            "venue": "webull", "source": source}
 
 
 def pair_records(diffs: list[float], *, start: dt.date = dt.date(2026, 9, 1),
                  arm: str = "W10", hold: int = 45, base: float = -10.0,
-                 fires_per_day: int = 1) -> list[dict]:
+                 fires_per_day: int = 1, s1_shift: float = 0.0) -> list[dict]:
     """Control and arm records whose paired difference is each of ``diffs``, one fire a day.
 
     Fires are placed far enough apart that no two hold windows overlap (14:00 and 19:00 UTC).
+    ``s1_shift`` is added to the arm's S1 result only, so the S0 and S1 pairs can differ.
     """
     out: list[dict] = []
     fire_times = ["14:00:00", "19:00:00", "23:00:00"][:fires_per_day]
@@ -196,12 +202,33 @@ def pair_records(diffs: list[float], *, start: dt.date = dt.date(2026, 9, 1),
         day = start + dt.timedelta(days=i // fires_per_day)
         fire = fire_times[i % fires_per_day]
         out.append(rec(day, ea.CONTROL_ARM, hold, fire=fire, s0=base, s1=base))
-        out.append(rec(day, arm, hold, fire=fire, s0=base + d, s1=base + d))
+        out.append(rec(day, arm, hold, fire=fire, s0=base + d, s1=base + d + s1_shift))
+    return out
+
+
+OVERLAPPING = ("14:00:00", "14:20:00", "14:40:00")
+"""Fires twenty minutes apart: at a 45-minute hold (55-minute span) they are ONE window."""
+
+
+def overlapping_records(per_day: list[list[float]], *, start: dt.date = dt.date(2026, 9, 1),
+                        arm: str = "W10", hold: int = 45, base: float = -10.0,
+                        fire_times: tuple[str, ...] = OVERLAPPING) -> list[dict]:
+    """One session a day with several fires whose hold windows overlap.
+
+    ``per_day[i]`` is the list of paired differences of that session's fires, in time order.
+    Pairs outnumber independent windows, which is the point.
+    """
+    out: list[dict] = []
+    for i, diffs in enumerate(per_day):
+        day = start + dt.timedelta(days=i)
+        for fire, d in zip(fire_times, diffs, strict=False):
+            out.append(rec(day, ea.CONTROL_ARM, hold, fire=fire, s0=base, s1=base))
+            out.append(rec(day, arm, hold, fire=fire, s0=base + d, s1=base + d))
     return out
 
 
 # ------------------------------------------------------------------ parquet
-def _row(s: S, occ: str, *, day: dt.date) -> dict:
+def _row(s: S, occ: str, *, day: dt.date, source: str | None = None) -> dict:
     right = occ[-9:-8]
     bid, ask = s.quote(occ)
     mid = None if bid is None or ask is None else (bid + ask) / 2.0
@@ -213,7 +240,7 @@ def _row(s: S, occ: str, *, day: dt.date) -> dict:
         "volume_known": True, "open_interest": s.oi, "open_interest_known": s.oi is not None,
         "iv": 0.45, "iv_known": True, "delta": 0.30 if right == "C" else -0.30, "gamma": 0.01,
         "theta": s.theta, "vega": 0.10, "vega_known": True, "snapshot_ts": s.taken,
-        "ingest_ts": s.ingest, "market_date": day, "source": s.source, "spot": s.und,
+        "ingest_ts": s.ingest, "market_date": day, "source": source or s.source, "spot": s.und,
         "underlying_last": s.und, "underlying_realtime": True, "data_age_s": s.lag_s,
         "age_is_measured": True, "assumed_delay_s": None, "publisher_stamped": True,
         "greeks_source": "vendor", "greeks_solved_at": None, "solved_rate": None,
@@ -224,6 +251,10 @@ def _row(s: S, occ: str, *, day: dt.date) -> dict:
 
 def write_book(root: Path, snaps: list[S], *, day: dt.date = DAY) -> Path:
     rows = [_row(s, occ, day=day) for s in snaps for occ in s.occs]
+    # a different contract, so the book's own de-duplication on (snapshot, contract) cannot
+    # hide that this snapshot's rows came from two providers
+    rows += [_row(s, CALL2, day=day, source=s.mixed_source)
+             for s in snaps if s.mixed_source is not None]
     directory = root / DIR_NAME / f"date={day.isoformat()}"
     directory.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(

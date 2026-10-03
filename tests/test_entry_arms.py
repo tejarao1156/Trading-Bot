@@ -32,6 +32,7 @@ from tests._entry_arms_support import (
     CALL2,
     DAY,
     OPEN_PX,
+    PUT,
     S,
     World,
     all_records,
@@ -42,6 +43,7 @@ from tests._entry_arms_support import (
     fires_and_pricing,
     full_day,
     minutes,
+    overlapping_records,
     pair_records,
     rec,
 )
@@ -104,6 +106,21 @@ def test_a_print_before_the_drive_window_opened_fired():
              S(at(9, 46, 5), OPEN_PX * 1.01)]
     fires = ea.detect_fires(World(snaps).timeline, OPEN_PX, CFG, day=DAY)
     assert [f.at for f in fires] == [at(9, 46, 5)]
+
+
+def test_a_snapshot_held_at_the_close_of_the_drive_window_fired():
+    """The window is half open, [start, end): 09:46:00 is in, 09:58:00 is out, 09:57:59 is in."""
+    start = dt.timedelta(minutes=float(CFG["opening_drive_start_min"]))
+    end = dt.timedelta(minutes=float(CFG["opening_drive_end_min"]))
+    open_at = at(9, 30)
+
+    def fired(when):
+        return ea.detect_fires(World([S(when, OPEN_PX * 1.01)]).timeline, OPEN_PX, CFG, day=DAY)
+
+    assert [f.at for f in fired(open_at + start)] == [open_at + start], "the start is inside"
+    assert fired(open_at + start - dt.timedelta(seconds=1)) == [], "a second early is outside"
+    assert [f.at for f in fired(open_at + end - dt.timedelta(seconds=1))], "a second before the end"
+    assert fired(open_at + end) == [], "the window's end is exclusive, as in the drive"
 
 
 def test_the_threshold_boundary_move_did_not_fire():
@@ -268,18 +285,77 @@ def test_an_exit_across_a_recording_gap_was_valued_at_zero():
     assert pricing["W0"].s1[45].pnl_usd is None
     cell = ea.paired_cell(all_records(world), "W10", 45, "S0")
     assert cell.rows == () and cell.excluded["unpriced"] == 1
+    # a hole that opens only AFTER the S0 exit row: the sale at S0 is a held quote, the sale one
+    # snapshot later would be the first quote after the hole, which is the hole and not a delay
+    after = World([s for s in full_day(drive_up(), ask=ask_drop, bid=bid_drop)
+                   if not (at(10, 31, 30) < s.ingest < at(10, 45, 0))])
+    _f2, pricing2 = one_fire(after)
+    assert pricing2["W0"].s0[45].priced, "the S0 exit row at 10:31:05 is held"
+    s1 = pricing2["W0"].s1[45]
+    assert s1.priced is False and s1.pnl_usd is None, (
+        "S1 sold into the first quote after a 14-minute recording hole")
+    assert "delayed exit" in (s1.reason or "")
 
 
 def test_overlapping_fires_were_counted_as_independent_windows():
-    """Three fires 20 minutes apart are one window at a 55-minute span."""
-    recs = []
-    for i in range(4):
-        d = dt.date(2026, 9, 1) + dt.timedelta(days=i)
-        for fire in ("14:00:00", "14:20:00", "14:40:00"):
-            recs.append(rec(d, "W0", 45, fire=fire, s0=-10.0, s1=-10.0))
-            recs.append(rec(d, "W10", 45, fire=fire, s0=-4.0, s1=-4.0))
-    s = ea.summarise_cell(ea.paired_cell(recs, "W10", 45, "S1"), **FAST)
+    """Three fires 20 minutes apart are one window at a 55-minute span, in every statistic."""
+    per_day = [[10.0, 3.0, -4.0] for _ in range(4)]       # only the first fire of a day is kept
+    cell = ea.paired_cell(overlapping_records(per_day), "W10", 45, "S1")
+    s = ea.summarise_cell(cell, **FAST)
     assert s["pairs"] == 12 and s["windows"] == 4 and s["sessions"] == 4
+    assert s["better"] == 4 and s["worse"] == 0, "better and worse count windows, not pairs"
+    assert s["mean_usd"] == pytest.approx(10.0), "the mean was taken over overlapping pairs"
+    assert not s["insufficient"], "the lowered test floors are met by 4 windows"
+    assert [x["n"] for x in s["session_signs"]] == [1, 1, 1, 1]
+
+
+def test_the_floor_counted_overlapping_pairs_as_windows():
+    """29 sessions of two overlapping fires are 58 pairs and 29 windows: below the floor of 30."""
+    below = ea.summarise_cell(ea.paired_cell(
+        overlapping_records([[5.0, 5.0]] * (MIN_INDEPENDENT - 1)), "W10", 45, "S1"))
+    assert below["pairs"] == 2 * (MIN_INDEPENDENT - 1) >= MIN_INDEPENDENT
+    assert below["windows"] == MIN_INDEPENDENT - 1 and below["insufficient"]
+    assert below["mean_usd"] is None and below["interval_usd"] is None
+    assert below["shadow_confidence"] is None
+    enough = ea.summarise_cell(ea.paired_cell(
+        overlapping_records([[5.0, 5.0]] * MIN_INDEPENDENT), "W10", 45, "S1"))
+    assert enough["windows"] == MIN_INDEPENDENT and not enough["insufficient"]
+    assert enough["mean_usd"] == pytest.approx(5.0)
+
+
+def test_the_statistics_were_computed_over_overlapping_pairs_instead_of_windows():
+    """The first fire of each session pays +6..+8, the two overlapping ones after it lose $9.
+
+    Over the 30 independent windows the mean is positive, every session is positive and both
+    halves are positive; over all 90 pairs every one of those would be negative.
+    """
+    per_day = [[6.0 + (i % 3), -9.0, -9.0] for i in range(30)]
+    s = ea.summarise_cell(ea.paired_cell(overlapping_records(per_day), "W10", 45, "S1"))
+    assert s["pairs"] == 90 and s["windows"] == 30 and s["sessions"] == 30
+    assert not s["insufficient"]
+    assert s["mean_usd"] == pytest.approx(7.0), "the mean was taken over overlapping pairs"
+    assert s["interval_usd"][0] > 0, "the interval was drawn over overlapping pairs"
+    assert s["positive_session_share"] == 1.0, "the sign-share was taken over overlapping pairs"
+    assert all(h > 0 for h in s["halves_usd"]), "a half was averaged over overlapping pairs"
+    assert all(x["n"] == 1 and x["sign"] == "+" for x in s["session_signs"])
+    assert s["shadow_confidence"] > 0.99, "the confidence was computed from overlapping pairs"
+
+
+@pytest.mark.parametrize(("control_span", "arm_span"), [(45, 65), (65, 45)])
+def test_a_pair_ended_when_its_earlier_leg_exited_instead_of_its_later_one(control_span, arm_span):
+    """A fire at 14:00 holds until the LATER of its two exits; a second fire at 14:50 is inside it.
+
+    Ended at the earlier exit (14:45 in the first case) the second fire would be a separate
+    window and the same hours of market would be counted twice.
+    """
+    day = dt.date(2026, 9, 1)
+    recs = []
+    for fire in ("14:00:00", "14:50:00"):
+        recs.append(rec(day, "W0", 45, fire=fire, s0=-10.0, s1=-10.0, hold_span_min=control_span))
+        recs.append(rec(day, "W10", 45, fire=fire, s0=-4.0, s1=-4.0, hold_span_min=arm_span))
+    # the 14:50 pair is only a window of its own if the first pair ended before 14:50
+    s = ea.summarise_cell(ea.paired_cell(recs, "W10", 45, "S1"), **FAST)
+    assert s["pairs"] == 2 and s["windows"] == 1
 
 
 def test_a_stale_quote_pair_entered_the_headline():
@@ -291,17 +367,99 @@ def test_a_stale_quote_pair_entered_the_headline():
 
 # -------------------------------------------------------------- the pricing
 def test_the_pessimistic_arm_was_not_pessimistic():
-    """S1 is one snapshot of delay on each leg: the ask is one cent higher a minute later."""
+    """S1 is one snapshot of delay on EACH leg: a dearer ask a minute later, a lower bid a minute on.
+
+    The ask rises one cent after the fire and the bid steps down one snapshot after the S0 exit
+    row, so a judge that delayed only the buy, or only the sale, or neither, prices differently.
+    """
     def ask(t):
         return 1.00 if t <= at(9, 46, 5) else 1.01 if t <= at(9, 47, 5) else 1.02
 
-    world = World(full_day(drive_up(), ask=ask, bid=0.98))
+    def bid(t):
+        return 0.98 if t <= at(10, 31, 5) else 0.96 if t <= at(10, 32, 5) else 0.90
+
+    world = World(full_day(drive_up(), ask=ask, bid=bid))
     _f, pricing = one_fire(world)
     w0 = pricing["W0"]
-    assert w0.s0[45].pnl_usd == pytest.approx((0.98 - 1.00) * 100 - 0.12)
-    assert w0.s1[45].pnl_usd == pytest.approx((0.98 - 1.01) * 100 - 0.12)
-    assert w0.s1[45].pnl_usd < w0.s0[45].pnl_usd, "the judge arm was not worse than the base arm"
-    assert w0.s1[45].fill_at == at(9, 47, 5) and w0.s1[45].entry_ask == pytest.approx(1.01)
+    s0, s1 = w0.s0[45], w0.s1[45]
+    assert s0.entry_ask == pytest.approx(1.00) and s0.exit_bid == pytest.approx(0.98)
+    assert s0.pnl_usd == pytest.approx((0.98 - 1.00) * 100 - 0.12)
+    assert s1.entry_ask == pytest.approx(1.01), "the judge did not buy one snapshot later"
+    assert s1.exit_bid == pytest.approx(0.96), "the judge did not sell one snapshot later"
+    assert s1.fill_at == at(9, 47, 5) and s1.exit_at == at(10, 32, 5)
+    assert s1.pnl_usd == pytest.approx((0.96 - 1.01) * 100 - 0.12)
+    assert s1.pnl_usd < s0.pnl_usd, "the judge arm was not worse than the base arm"
+    # and the one-snapshot delay is the same for the candidate arm
+    w10 = pricing["W10"]
+    assert w10.s1[45].fill_at > w10.s0[45].fill_at and w10.s1[45].exit_at > w10.s0[45].exit_at
+
+
+def test_the_judge_bought_a_contract_the_delayed_entry_snapshot_did_not_quote():
+    """No quote of the contract one snapshot after the decision: unpriced, never the S0 quote."""
+    gone = at(9, 47, 5)
+    snaps = [dataclasses.replace(s, occs=(PUT,)) if s.ingest == gone else s
+             for s in full_day(drive_up(), ask=1.02, bid=1.00)]
+    world = World(snaps)
+    _f, pricing = one_fire(world)
+    assert pricing["W0"].s0[45].priced, "the S0 buy is the quote held at the fire"
+    s1 = pricing["W0"].s1[45]
+    assert s1.priced is False and s1.pnl_usd is None, "S1 fell back to the S0 quote"
+    assert "delayed entry snapshot" in (s1.reason or "")
+    cell = ea.paired_cell(all_records(world), "W0", 45, "S1")
+    assert cell.rows == ()
+
+
+def test_the_judge_sold_a_contract_the_delayed_exit_snapshot_did_not_quote():
+    gone = at(10, 32, 5)
+    snaps = [dataclasses.replace(s, occs=(PUT,)) if s.ingest == gone else s
+             for s in full_day(drive_up(), ask=1.02, bid=1.00)]
+    _f, pricing = one_fire(World(snaps))
+    assert pricing["W0"].s0[45].priced
+    s1 = pricing["W0"].s1[45]
+    assert s1.priced is False and s1.pnl_usd is None
+    assert "delayed exit snapshot" in (s1.reason or "")
+
+
+def test_a_delayed_entry_across_a_recording_hole_was_bought_at_the_first_quote_after_it():
+    """The fire's next snapshot is 13 minutes on. That is the hole, not one snapshot of delay.
+
+    The contract is quoted on both sides of the hole, so without the hop check S1 would buy the
+    09:59:05 ask and the pessimistic arm would be priced off a quote the market no longer made.
+    """
+    snaps = [s for s in full_day(drive_up(), ask=1.02, bid=1.00)
+             if not (at(9, 46, 30) < s.ingest < at(9, 59, 0))]
+    world = World(snaps)
+    hop = world.timeline.step(f"webull_chain@{at(9, 46, 5).isoformat()}")
+    assert hop is None, "the timeline stepped across a recording hole"
+    _f, pricing = one_fire(world)
+    assert pricing["W0"].s0[45].priced, "the S0 entry is the fire's own held snapshot"
+    s1 = pricing["W0"].s1[45]
+    assert s1.priced is False and s1.pnl_usd is None
+    assert "recording-gap-free" in (s1.reason or "")
+
+
+def test_a_delayed_exit_across_a_recording_hole_was_sold_at_the_first_quote_after_it():
+    snaps = [s for s in full_day(drive_up(), ask=1.02, bid=1.00)
+             if not (at(10, 31, 30) < s.ingest < at(10, 45, 0))]
+    world = World(snaps)
+    exit_key = f"webull_chain@{at(10, 31, 5).isoformat()}"
+    assert world.timeline.step(exit_key) is None
+    _f, pricing = one_fire(world)
+    assert pricing["W0"].s0[45].priced
+    s1 = pricing["W0"].s1[45]
+    assert s1.priced is False and "recording-gap-free" in (s1.reason or "")
+
+
+def test_a_step_inside_an_unbroken_recording_was_refused():
+    """The hole check must not refuse the ordinary minute-by-minute case."""
+    world = World(full_day(drive_up()))
+    key = f"webull_chain@{at(9, 46, 5).isoformat()}"
+    nxt = world.timeline.step(key)
+    assert nxt is not None and nxt.ingest_ts == at(9, 47, 5)
+    two = world.timeline.step(key, 2)
+    assert two is not None and two.ingest_ts == at(9, 48, 5)
+    assert world.timeline.step("no-such-key") is None
+    assert world.timeline.step(f"webull_chain@{at(15, 59, 5).isoformat()}") is None, "no next one"
 
 
 def test_the_hand_computed_book_prices_to_the_cent():
@@ -410,13 +568,36 @@ def test_the_official_open_was_taken_from_a_decision_rationale_and_selected_the_
 
 # -------------------------------------------------------- foreign sources
 def test_a_snapshot_of_another_source_was_merged_into_the_entry_arms_chain():
-    foreign = [dataclasses.replace(s, source="nasdaq_chain") for s in full_day(OPEN_PX)[:3]]
-    legs = [leg for s in foreign for leg in World(foreign).legs.get(s.key, [])]
-    assert legs == [], "the pure world drops every row that is not webull_chain"
-    mixed = [ea_leg for s in full_day(OPEN_PX)[:1] for ea_leg in World([s]).legs[s.key]]
-    other = dataclasses.replace(mixed[0], source="nasdaq_chain")
-    with pytest.raises(ca.ForeignSource):
-        ca.chain_view([mixed[1], other])
+    """A record of any other tier or venue is counted and left out of the pairs, never averaged in.
+
+    The webull_chain-only rule is enforced at the snapshot (the replay script's tests) and again
+    here, on the records the statistics read: a file that somehow held a Nasdaq-chain or a
+    simulator record must not move a paired mean.
+    """
+    clean = pair_records([10.0, 10.0, 10.0, 10.0])
+    d = dt.date(2026, 9, 5)
+    foreign = [rec(d, "W0", 45, fire="14:00:00", s0=-10.0, s1=-10.0, source="nasdaq_chain"),
+               rec(d, "W10", 45, fire="14:00:00", s0=500.0, s1=500.0, source="nasdaq_chain")]
+    cell = ea.paired_cell([*clean, *foreign], "W10", 45, "S1")
+    assert len(cell.rows) == 4 and cell.excluded["foreign_source"] == 1
+    assert [r.diff_usd for r in cell.rows] == [10.0] * 4, "a foreign record moved the pairs"
+    s = ea.summarise_cell(cell, **FAST)
+    assert s["mean_usd"] == pytest.approx(10.0)
+    # a foreign arm record cannot borrow a clean control either
+    lone = [rec(d, "W0", 45, fire="14:00:00", s0=-10.0, s1=-10.0),
+            rec(d, "W10", 45, fire="14:00:00", s0=500.0, s1=500.0, source="simulator")]
+    cell2 = ea.paired_cell(lone, "W10", 45, "S1")
+    assert cell2.rows == () and cell2.excluded["foreign_source"] == 1
+    # a clean arm record cannot borrow a foreign control either: that control is not a control
+    other = [rec(d, "W0", 45, fire="14:00:00", s0=-10.0, s1=-10.0, source="nasdaq_chain"),
+             rec(d, "W10", 45, fire="14:00:00", s0=-4.0, s1=-4.0)]
+    cell4 = ea.paired_cell(other, "W10", 45, "S1")
+    assert cell4.rows == () and cell4.excluded["control_no_trade"] == 1
+    # and a record that names no source at all is not evidence of webull_chain
+    nameless = rec(d, "W10", 45, fire="14:00:00", s0=500.0, s1=500.0)
+    del nameless["source"]
+    cell3 = ea.paired_cell([lone[0], nameless], "W10", 45, "S1")
+    assert cell3.rows == () and cell3.excluded["foreign_source"] == 1
 
 
 # ------------------------------------------------------------- the registry
@@ -458,6 +639,7 @@ def test_the_floors_were_retyped_instead_of_imported():
 
 
 def test_the_entry_arms_report_published_a_statistic_below_thirty_windows():
+    """29 independent windows print no mean, no interval, no sign-share, no confidence."""
     below = ea.summarise_cell(ea.paired_cell(pair_records([5.0] * 29), "W10", 45, "S1"))
     assert below["windows"] == 29 and below["insufficient"]
     assert below["mean_usd"] is None and below["interval_usd"] is None
@@ -466,6 +648,11 @@ def test_the_entry_arms_report_published_a_statistic_below_thirty_windows():
     at_floor = ea.summarise_cell(ea.paired_cell(pair_records([5.0] * 30), "W10", 45, "S1"))
     assert not at_floor["insufficient"] and at_floor["mean_usd"] == pytest.approx(5.0)
     assert at_floor["shadow_confidence"] is not None
+    # the same count reached with overlapping pairs (58 of them) is still 29 windows
+    padded = ea.summarise_cell(ea.paired_cell(
+        overlapping_records([[5.0, 5.0]] * 29), "W10", 45, "S1"))
+    assert padded["pairs"] == 58 and padded["windows"] == 29 and padded["insufficient"]
+    assert padded["mean_usd"] is None and padded["shadow_confidence"] is None
 
 
 def test_thirty_windows_in_ten_sessions_was_called_enough():
@@ -529,14 +716,113 @@ def test_the_promotion_rule_was_satisfied_below_three_dollars_or_on_too_few_sess
     assert ea.promotion_check(mixed, mixed)[0] == "no edge shown"
 
 
+def _fake_cell(mean=6.0, lo=1.0, share=0.9, halves=(5.0, 7.0), *, windows=40, sessions=20):
+    """The fields promotion_check reads, by hand, so S0 and S1 can differ in every one."""
+    return {"insufficient": False, "windows": windows, "sessions": sessions,
+            "floor_windows": 30, "floor_sessions": 15, "mean_usd": mean,
+            "interval_usd": [lo, mean + 5.0], "positive_session_share": share,
+            "halves_usd": list(halves)}
+
+
+STRONG = {"mean": 9.0, "lo": 4.0, "share": 1.0, "halves": (9.0, 9.0)}
+"""A cell that passes every part of the rule, for the side that must not decide."""
+
+
 def test_the_promotion_rule_was_judged_on_s0_alone():
-    """The judge is S1; a cell that pays only when the fill is instant is not satisfied."""
-    good = _sufficient([5.0] * 30)
-    bad_s0 = {**good, "mean_usd": -0.5}
-    assert ea.promotion_check(good, bad_s0)[0] == "no edge shown"
-    short = _sufficient([5.0] * 10)
-    assert ea.promotion_check(good, short)[0] == "INSUFFICIENT"
-    assert ea.promotion_check(short, good)[0] == "INSUFFICIENT"
+    """The judge is S1. Every field the rule reads on the judge comes from the S1 cell.
+
+    In each case below S0 is excellent on the field being tested and S1 fails it, so a rule
+    that read the S0 cell there would say "rule satisfied". The S0 cell contributes one thing
+    only: its mean must be above zero.
+    """
+    ok = _fake_cell()
+    # S0 poor on every field except a positive mean: only that mean is read from it
+    weak_s0 = _fake_cell(mean=0.4, lo=-30.0, share=0.0, halves=(-9.0, 9.0))
+    assert ea.promotion_check(ok, weak_s0)[0] == "rule satisfied"
+    cases = [
+        (_fake_cell(mean=2.0), "S1 paired mean"),
+        (_fake_cell(lo=-0.1), "lower bound"),
+        (_fake_cell(share=0.5), "sessions are positive"),
+        (_fake_cell(halves=(6.0, -1.0)), "half"),
+    ]
+    for weak_s1, word in cases:
+        status, why = ea.promotion_check(weak_s1, _fake_cell(**STRONG))
+        assert status == "no edge shown" and word in why, (word, status, why)
+    # and the other way round: a failing S0 mean stops an S1 that passes
+    bad = _fake_cell(mean=-9.0, lo=-12.0, share=0.0, halves=(-9.0, -9.0))
+    status, why = ea.promotion_check(ok, bad)
+    assert status == "no edge shown" and "S0 paired mean" in why
+    # sample sizes: each side's own count is the one reported
+    thin_s1 = {**ok, "insufficient": True, "windows": 7, "sessions": 3}
+    status, why = ea.promotion_check(thin_s1, _fake_cell(**STRONG))
+    assert status == "INSUFFICIENT" and "7 independent" in why and "3 session" in why
+    thin_s0 = {**ok, "insufficient": True, "windows": 5, "sessions": 2}
+    status, why = ea.promotion_check(_fake_cell(**STRONG), thin_s0)
+    assert status == "INSUFFICIENT" and "S0 pricing has 5 window" in why
+
+
+def _verdict_summary(s1, s0, *, calibration="ok", non_bars=0):
+    return {"primary": {"S1": s1, "S0": s0}, "calibration": {"status": calibration, "reason": "r"},
+            "non_bars_open_sessions": non_bars}
+
+
+def test_the_verdict_was_read_from_the_s0_cell_instead_of_the_judge():
+    """verdict() hands the rule (S1, S0) in that order; swapping them judges the wrong pricing."""
+    status, why = ea.verdict(_verdict_summary(_fake_cell(**STRONG), _fake_cell(mean=-1.0)))
+    assert status == "no edge shown" and "S0 paired mean" in why, (status, why)
+    status, why = ea.verdict(_verdict_summary(_fake_cell(mean=1.0), _fake_cell(**STRONG)))
+    assert status == "no edge shown" and "S1 paired mean" in why, (status, why)
+    status, _ = ea.verdict(_verdict_summary(_fake_cell(**STRONG), _fake_cell(**STRONG)))
+    assert status == "rule satisfied"
+    thin = {**_fake_cell(), "insufficient": True, "windows": 4, "sessions": 2}
+    status, why = ea.verdict(_verdict_summary(thin, _fake_cell(**STRONG)))
+    assert status == "INSUFFICIENT" and "4 independent" in why
+
+
+def test_the_summary_s1_cells_were_built_from_the_s0_records():
+    """Every cell of the summary reads its own pricing: S1 from the s1 result, S0 from the s0.
+
+    The four judged cells get different S0 and S1 differences, so a cell built from the other
+    pricing, or the primary slot filled from the wrong one, cannot print the right number.
+    """
+    plan = {("W10", 45): (8.0, -3.0), ("W15", 45): (7.0, -3.0),
+            ("W10", 60): (6.0, -5.0), ("W15", 60): (9.0, -11.0)}
+
+    def build(diffs_and_shifts):
+        recs = []
+        for (arm, hold), (d, shift) in diffs_and_shifts.items():
+            recs += pair_records([d] * 30, arm=arm, hold=hold, s1_shift=shift)
+        sessions = {r["market_date"]: {"status": ea.STATUS_COMPUTED,
+                                       "open_source": ea.OPEN_FROM_BARS} for r in recs}
+        return ea.build_summary(recs, calibration={"status": "ok", "reason": "r"},
+                                sessions=sessions, fires=[], tables=[])
+
+    summary = build(plan)
+    for (arm, hold), (d, shift) in plan.items():
+        assert summary["cells"][f"{arm}|{hold}|S0"]["mean_usd"] == pytest.approx(d), (arm, hold)
+        assert summary["cells"][f"{arm}|{hold}|S1"]["mean_usd"] == pytest.approx(d + shift), (
+            arm, hold)
+    assert summary["primary"]["S1"]["mean_usd"] == pytest.approx(5.0), "the judge slot is S1"
+    assert summary["primary"]["S0"]["mean_usd"] == pytest.approx(8.0)
+    assert summary["primary"]["S1"]["pricing"] == "S1"
+    assert summary["primary"]["S0"]["pricing"] == "S0"
+    assert summary["verdict"]["status"] == "rule satisfied", summary["verdict"]
+    # S1 under +$3 while S0 is far over it: the verdict follows S1 and names it
+    low = build({k: (d, -d + 1.0) for k, (d, _s) in plan.items()})
+    assert low["verdict"]["status"] == "no edge shown"
+    assert "S1 paired mean" in low["verdict"]["reason"]
+    # S0 negative while S1 is over +$3: stopped by the S0 check and named as S0
+    flipped = build({k: (-2.0, d + 2.0) for k, (d, _s) in plan.items()})
+    assert flipped["verdict"]["status"] == "no edge shown"
+    assert "S0 paired mean" in flipped["verdict"]["reason"]
+
+
+def test_a_pairing_read_the_other_pricing_than_the_one_it_was_asked_for():
+    recs = pair_records([4.0] * 3, s1_shift=-1.5)
+    assert [r.diff_usd for r in ea.paired_cell(recs, "W10", 45, "S0").rows] == [4.0] * 3
+    assert [r.diff_usd for r in ea.paired_cell(recs, "W10", 45, "S1").rows] == [2.5] * 3
+    with pytest.raises(ValueError, match="pricing"):
+        ea.paired_cell(recs, "W10", 45, "S2")
 
 
 def test_the_shadow_confidence_was_the_money_confidence_banner():
@@ -546,24 +832,71 @@ def test_the_shadow_confidence_was_the_money_confidence_banner():
 
 
 # ---------------------------------------------------------- the calibration
-def _pair(day, limit, symbol=CALL, ask=1.02, pick=CALL):
-    return ea.CalibrationPair(day, symbol, limit, ask, pick)
+def _pair(day, limit, *, symbol=CALL, book="same", pick_symbol=CALL, pick="same"):
+    """A real entry at ``limit``; ``book`` is the recorded ask of the real contract, ``pick`` the
+    ask of the contract the replayed control would have bought. Both default to the limit."""
+    book = limit if book == "same" else book
+    pick = limit if pick == "same" else pick
+    return ea.CalibrationPair(day, symbol, limit, book, pick_symbol, pick)
+
+
+OCT1 = dt.date(2026, 10, 1)
 
 
 def test_the_replayed_control_missed_the_real_fill_by_more_than_the_calibration_band():
-    day = dt.date(2026, 10, 1)
+    """The replayed control's ask against the real order's limit: a mean, in absolute dollars."""
+    day = OCT1
     assert ea.calibration_check([_pair(day, 1.02), _pair(day, 1.03)])["status"] == "ok"
-    miss = ea.calibration_check([_pair(day, 1.10), _pair(day, 1.10)])
+    miss = ea.calibration_check([_pair(day, 1.10, pick=1.02), _pair(day, 1.10, pick=1.02)])
     assert miss["status"] == "failed" and miss["mean_abs_gap_usd"] == pytest.approx(0.08)
-    assert ea.calibration_check([_pair(day, 1.02, ask=None)])["status"] == "failed"
-    # the band is a mean, not a worst case
-    assert ea.calibration_check([_pair(day, 1.00), _pair(day, 1.04)])["status"] == "ok"
+    # the band is a mean, not a worst case: gaps of 0.00 and 0.04 average exactly the band
+    mixed = ea.calibration_check([_pair(day, 1.02, pick=1.02), _pair(day, 1.00, pick=1.04)])
+    assert mixed["status"] == "ok" and mixed["mean_abs_gap_usd"] == pytest.approx(0.02)
+    # gaps of opposite sign must not cancel
+    cancel = ea.calibration_check([_pair(day, 0.90, pick=1.02), _pair(day, 1.14, pick=1.02)])
+    assert cancel["status"] == "failed" and cancel["mean_abs_gap_usd"] == pytest.approx(0.12)
+    # just over the band fails, on the band passes
+    assert ea.calibration_check([_pair(day, 1.00, pick=1.03)])["status"] == "failed"
+    assert ea.calibration_check([_pair(day, 1.00, pick=1.02)])["status"] == "ok"
+    # the band is the module's, and a stricter one is honoured
+    assert ea.CALIBRATION_BAND_USD == 0.02
+    assert ea.calibration_check([_pair(day, 1.00, pick=1.02)], band=0.01)["status"] == "failed"
+    # a contract the book did not quote, or a control that bought nothing, is a failure to
+    # reproduce and not a gap of zero
+    assert ea.calibration_check([_pair(day, 1.02, book=None)])["status"] == "failed"
+    nothing = ea.calibration_check([_pair(day, 1.02, pick_symbol=None, pick=None)])
+    assert nothing["status"] == "failed" and "bought nothing" in nothing["reason"]
+    # the book reproducing the price of the real contract is checked too
+    off_book = ea.calibration_check([_pair(day, 1.02, book=1.10)])
+    assert off_book["status"] == "failed" and off_book["book_mean_abs_gap_usd"] == pytest.approx(0.08)
 
 
-def test_a_different_pick_was_called_a_failed_calibration():
-    """The RICH-expiry skip is not replayed: the pick is reported, only the price is judged."""
-    day = dt.date(2026, 10, 1)
-    got = ea.calibration_check([_pair(day, 1.02, pick=CALL2), _pair(day, 1.02)])
+def test_the_calibration_compared_the_real_contracts_ask_instead_of_the_replayed_controls():
+    """The control is what is paired, so the control's ask is what must reproduce the order.
+
+    On the live book the control picked the drive's contract in 1 of 8 cases. The recorded ask
+    of the contract the drive bought matched its limit in all 8, and calibration read ``ok``.
+    """
+    day = OCT1
+    far = _pair(day, 0.89, pick_symbol=CALL2, pick=1.50)      # the 29 Sep 09:46 case
+    got = ea.calibration_check([far, _pair(day, 1.02)])
+    assert got["status"] == "failed", got
+    assert got["mean_abs_gap_usd"] == pytest.approx((0.61 + 0.0) / 2)
+    assert got["book_mean_abs_gap_usd"] == pytest.approx(0.0), "the real contract's ask was fine"
+    assert got["selection_matched"] == 1 and got["n"] == 2
+    assert "different contract" in got["reason"]
+    # fed through the summary, a failed calibration withholds a passing verdict
+    s = _satisfied_summary(got)
+    assert s["verdict"]["status"] == "withheld" and "does not reproduce" in s["verdict"]["reason"]
+
+
+def test_a_different_pick_at_the_same_price_was_called_a_failed_calibration():
+    """Only the price of what the control buys is judged: another contract at the limit passes.
+
+    The selection is reported (the RICH-expiry skip is not replayed), and a pick whose ask does
+    not reproduce the limit is the case above.
+    """
+    got = ea.calibration_check([_pair(OCT1, 1.02, pick_symbol=CALL2), _pair(OCT1, 1.02)])
     assert got["status"] == "ok" and got["selection_matched"] == 1 and got["n"] == 2
     assert "same contract for 1 of 2" in got["reason"]
 
@@ -571,8 +904,12 @@ def test_a_different_pick_was_called_a_failed_calibration():
 def test_a_real_entry_with_no_comparison_was_called_a_calibrated_replay():
     assert ea.calibration_check([])["status"] == "unverified"
     old = dt.date(2026, 9, 25)       # before the recorded Webull book began
-    assert ea.calibration_check([_pair(old, 1.02, ask=None)])["status"] == "unverified"
+    assert ea.calibration_check([_pair(old, 1.02, book=None)])["status"] == "unverified"
     assert ea.calibration_check([_pair(dt.date(2026, 10, 1), None)])["status"] == "unverified"
+    # the first recorded day is in, the day before it is out
+    first = ea.CALIBRATION_SINCE
+    assert ea.calibration_check([_pair(first, 1.02)])["n"] == 1
+    assert ea.calibration_check([_pair(first - dt.timedelta(days=1), 1.02)])["n"] == 0
 
 
 def _satisfied_summary(calibration, *, sessions=None):
@@ -664,12 +1001,27 @@ def test_a_missing_later_snapshot_was_read_as_no_change():
 
 
 def test_the_atm_volatility_took_an_expiry_that_is_today_or_a_zero():
-    exp_today, nxt, later = DAY, DAY + dt.timedelta(days=1), DAY + dt.timedelta(days=3)
-    rows = [(exp_today, 100.0, 0.90), (nxt, 99.0, 0.50), (nxt, 101.0, 0.60), (later, 100.0, 0.40)]
-    assert ea.atm_iv(rows, 100.0, DAY) == pytest.approx(0.5, abs=0.11), "0DTE or a far expiry was used"
-    assert ea.atm_iv(rows, None, DAY) is None
-    assert ea.atm_iv([(nxt, 100.0, None), (nxt, 100.0, 0.0)], 100.0, DAY) is None
-    assert ea.atm_iv([(exp_today, 100.0, 0.9)], 100.0, DAY) is None
+    """The nearest expiry AFTER today, the strike nearest the spot, the mean of what is there."""
+    today, nxt, later = DAY, DAY + dt.timedelta(days=1), DAY + dt.timedelta(days=3)
+    rows = [(today, 100.0, 0.90),                  # 0DTE: never the volatility read
+            (nxt, 99.0, 0.50), (nxt, 101.0, 0.60),  # the two strikes equally near the spot
+            (nxt, 110.0, 0.99),                     # a strike that is not near it
+            (later, 100.0, 0.40)]                   # a later expiry, at the money exactly
+    assert ea.atm_iv(rows, 100.0, DAY) == pytest.approx(0.55), (
+        "today's, a later expiry's, a far strike's or a single tie's volatility was used")
+    # the soonest expiry with a KNOWN volatility, not the soonest expiry
+    skip = [(nxt, 100.0, None), (nxt, 100.0, 0.0), (nxt, 100.0, float("nan")), (later, 100.0, 0.40)]
+    assert ea.atm_iv(skip, 100.0, DAY) == pytest.approx(0.40), "a zero or null volatility was used"
+    assert ea.atm_iv([(nxt, 100.0, 0.0)], 100.0, DAY) is None, "a recorded zero is not a volatility"
+    # unknown is None, never zero
+    assert ea.atm_iv(rows, None, DAY) is None and ea.atm_iv(rows, float("nan"), DAY) is None
+    assert ea.atm_iv([(today, 100.0, 0.9)], 100.0, DAY) is None
+    assert ea.atm_iv([], 100.0, DAY) is None
+    # a row with no usable strike is not near anything
+    assert ea.atm_iv([(nxt, None, 0.7), (nxt, 98.0, 0.45)], 100.0, DAY) == pytest.approx(0.45)
+    # one strike nearer than the others wins outright
+    assert ea.atm_iv([(nxt, 100.5, 0.31), (nxt, 99.0, 0.50), (nxt, 101.9, 0.60)], 100.0,
+                     DAY) == pytest.approx(0.31)
 
 
 # ---------------------------------------------------------------- naive times

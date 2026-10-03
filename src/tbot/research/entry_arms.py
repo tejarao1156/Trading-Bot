@@ -139,7 +139,7 @@ __all__ = [
     "verdict",
 ]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SOURCE = ca.SOURCE
 """The only source read. Another tier's row is rejected, not blended."""
@@ -194,7 +194,8 @@ STATUS_NO_OPEN = "no official open"
 STATUS_NO_SNAPSHOTS = "no usable snapshots"
 STATUS_UNLOADABLE = "unloadable"
 
-FOREIGN = "foreign source"
+FOREIGN_KEY = "foreign_source"
+"""The ``excluded`` count of records that are not this venue's, this source's. Never paired."""
 
 
 # ---------------------------------------------------------------- the arm set
@@ -780,13 +781,24 @@ def _parse(ts: str | None) -> dt.datetime | None:
     return dt.datetime.fromisoformat(ts)
 
 
+def _is_ours(record: Mapping[str, Any]) -> bool:
+    """Is this record a recorded ``webull_chain`` row at venue ``webull``?
+
+    A record that names another source, another venue, or neither is not evidence about
+    this book and is never paired with one that is: two providers once disagreed about the
+    same day's volume by a factor of three. Unknown is not a match.
+    """
+    return record.get("source") == SOURCE and record.get("venue") == VENUE
+
+
 def paired_cell(records: Iterable[Mapping[str, Any]], arm: str, hold_min: int,
                 pricing: str = "S1") -> PairedCell:
     """``arm`` less the control, per fire, at one hold and one pricing.
 
     **A pair needs both sides.** An arm that did not trade, or a control that did not,
     or a side that is unpriced, has no pair: it is counted in ``excluded`` and left out,
-    **never valued at zero**. The comparison is with the control's *same* hold, not the
+    **never valued at zero**. A record of another source or venue is counted under
+    ``foreign_source`` and left out, and a control of another source is not a control. The comparison is with the control's *same* hold, not the
     drive's real two-hour exit. A hold the flatten cut short on either side is
     excluded and counted, not passed off as a full hold, and so is a side whose quote
     was stale at either end.
@@ -796,15 +808,18 @@ def paired_cell(records: Iterable[Mapping[str, Any]], arm: str, hold_min: int,
     key = pricing.lower()
     pool = [r for r in records if r.get("hold_min") == hold_min]
     controls = {r["fire_ts"]: r for r in pool if r.get("arm") == CONTROL_ARM
-                and r.get("market_date") is not None}
+                and r.get("market_date") is not None and _is_ours(r)}
     excluded = {"control_no_trade": 0, "arm_no_trade": 0, "unpriced": 0,
-                "cut_by_flatten": 0, "stale_quote": 0}
+                "cut_by_flatten": 0, "stale_quote": 0, FOREIGN_KEY: 0}
     rows: list[PairRow] = []
     seen = 0
     for r in pool:
         if r.get("arm") != arm:
             continue
         seen += 1
+        if not _is_ours(r):
+            excluded[FOREIGN_KEY] += 1
+            continue
         c = controls.get(r["fire_ts"])
         if c is None or not c.get("traded"):
             excluded["control_no_trade"] += 1
@@ -965,65 +980,96 @@ def promotion_check(s1: Mapping[str, Any], s0: Mapping[str, Any]) -> tuple[str, 
 # ------------------------------------------------------------- calibration
 @dataclass(frozen=True, slots=True)
 class CalibrationPair:
-    """A real drive entry, the recorded ask of that contract, and what the control would pick."""
+    """A real drive entry, what the book recorded for it, and what the replayed control would buy."""
 
     market_date: dt.date
     real_symbol: str
     real_limit: float | None
-    replay_ask: float | None
-    """The recorded ask of the **real** contract on the snapshot held at the fill. ``None``
-    when the book did not quote it then."""
+    real_contract_ask: float | None
+    """The recorded ask of the **real** contract on the snapshot held at the fill: did the
+    book record the quote the drive saw? ``None`` when the book did not quote it then."""
 
     pick_symbol: str | None = None
-    """The contract the replayed control chooses on that snapshot, for the selection check."""
+    """The contract the replayed control chooses on that snapshot, at the budget the real
+    order had. ``None`` when the control would have bought nothing."""
+
+    pick_ask: float | None = None
+    """The recorded ask of **that** contract: the price the replayed ``W0`` would have paid."""
+
+
+def _mean_abs_gap(values: Iterable[float | None], limits: Iterable[float]) -> float | None:
+    gaps = [abs(v - lim) for v, lim in zip(values, limits, strict=True) if v is not None]
+    return statistics.fmean(gaps) if gaps else None
 
 
 def calibration_check(pairs: Iterable[CalibrationPair],
                       band: float = CALIBRATION_BAND_USD) -> dict[str, Any]:
-    """Does the recorded book reproduce the prices the drive really paid?
+    """Does the replayed control pay what the drive really paid?
 
-    Only real entries since :data:`CALIBRATION_SINCE` with a known limit are compared. The
-    figure is the mean absolute gap between the recorded ask of the contract the drive
-    bought and the limit it sent. A contract the book did not quote is a failure to
-    reproduce, not a gap of zero. ``unverified`` when there is nothing to compare (not a
-    pass); ``failed`` when the mean gap is over the band; the caller withholds the verdict
-    on ``failed``.
+    The design's rule: the replayed ``W0`` ask must equal the real order's limit on days the
+    drive really bought, to within ``band`` on average, otherwise the report says so and
+    **withholds**. Only real entries since :data:`CALIBRATION_SINCE` with a known limit count.
 
-    **Whether the control would have chosen the same contract is reported, not judged.**
-    The arms are paired with one another under one selection rule, so a different pick
-    (the volatility surface's RICH-expiry skip is not replayed) cannot bias a pair, while a
-    price the book does not reproduce can.
+    Two prices are compared with the limit, and both must reproduce:
+
+    * the **control's own ask** (``pick_ask``): the contract ``W0`` would have bought on the
+      snapshot held at the real fill, at the budget the real order had. This is the judged
+      figure, because the arms are paired with the control and not with the drive. A control
+      that would have bought a different, dearer or cheaper contract is not the drive, and
+      a verdict about waiting after *its* purchase is not a verdict about the drive;
+    * the recorded ask of the **real contract** (``real_contract_ask``): did the book record
+      the quote the drive saw? Without this a failed replay could not be told from a book
+      that is wrong.
+
+    A contract the book did not quote, or a control that would have bought nothing, is a
+    failure to reproduce and not a gap of zero. ``unverified`` when there is nothing to
+    compare (not a pass); ``failed`` when either mean gap is over the band; the caller
+    withholds the verdict on ``failed``. Whether the control chose the same contract is
+    reported beside it.
     """
     usable = [p for p in pairs if p.market_date >= CALIBRATION_SINCE
               and p.real_limit is not None]
     if not usable:
-        return {"status": "unverified", "n": 0, "priced": 0, "selection_matched": 0,
-                "mean_abs_gap_usd": None, "band_usd": band, "reason": (
+        return {"status": "unverified", "n": 0, "priced": 0, "book_priced": 0,
+                "selection_matched": 0, "mean_abs_gap_usd": None,
+                "book_mean_abs_gap_usd": None, "band_usd": band, "reason": (
                     f"no real Webull drive entry since {CALIBRATION_SINCE} with a recorded "
                     "limit to compare against")}
-    priced = [p for p in usable if p.replay_ask is not None]
-    gaps = [abs(p.replay_ask - p.real_limit) for p in priced]  # type: ignore[operator]
-    mean_gap = statistics.fmean(gaps) if gaps else None
+    limits = [p.real_limit for p in usable]            # type: ignore[misc]
+    priced = [p for p in usable if p.pick_ask is not None]
+    book_priced = [p for p in usable if p.real_contract_ask is not None]
+    mean_gap = _mean_abs_gap([p.pick_ask for p in usable], limits)
+    book_gap = _mean_abs_gap([p.real_contract_ask for p in usable], limits)
     same = sum(1 for p in usable if p.pick_symbol == p.real_symbol)
+    n = len(usable)
     out: dict[str, Any] = {
-        "n": len(usable), "priced": len(priced), "selection_matched": same,
-        "mean_abs_gap_usd": mean_gap, "band_usd": band,
+        "n": n, "priced": len(priced), "book_priced": len(book_priced),
+        "selection_matched": same, "mean_abs_gap_usd": mean_gap,
+        "book_mean_abs_gap_usd": book_gap, "band_usd": band,
         "pairs": [{"market_date": p.market_date.isoformat(), "real_symbol": p.real_symbol,
-                   "real_limit": p.real_limit, "replay_ask": p.replay_ask,
-                   "pick_symbol": p.pick_symbol} for p in usable]}
-    sel = (f"; the replayed control would have chosen the same contract for {same} of "
-           f"{len(usable)} (informational: the RICH-expiry skip is not replayed)")
-    if len(priced) < len(usable):
-        out.update(status="failed", reason=(
-            f"the book did not quote the real contract at the fill for "
-            f"{len(usable) - len(priced)} of {len(usable)} real entries{sel}"))
-    elif mean_gap is not None and mean_gap > band + 1e-9:
-        out.update(status="failed", reason=(
-            f"the recorded ask differs from the real limit by ${mean_gap:.4f} on average, "
-            f"over the ${band:.2f} band{sel}"))
+                   "real_limit": p.real_limit, "real_contract_ask": p.real_contract_ask,
+                   "pick_symbol": p.pick_symbol, "pick_ask": p.pick_ask} for p in usable]}
+    sel = (f"; the replayed control would have chosen the same contract for {same} of {n} "
+           f"({n - same} different contract(s); W0 is the drive's rule without its RICH-expiry "
+           "skip, not the drive)")
+    problems: list[str] = []
+    if len(priced) < n:
+        problems.append(f"the replayed control would have bought nothing for {n - len(priced)} "
+                        f"of {n} real entries")
+    if len(book_priced) < n:
+        problems.append(f"the book did not quote the real contract at the fill for "
+                        f"{n - len(book_priced)} of {n} real entries")
+    if mean_gap is not None and mean_gap > band + 1e-9:
+        problems.append(f"the replayed control's ask differs from the real limit by "
+                        f"${mean_gap:.4f} on average, over the ${band:.2f} band")
+    if book_gap is not None and book_gap > band + 1e-9:
+        problems.append(f"the book's ask for the real contract differs from the real limit by "
+                        f"${book_gap:.4f} on average, over the ${band:.2f} band")
+    if problems:
+        out.update(status="failed", reason="; ".join(problems) + sel)
     else:
-        out.update(status="ok", reason=f"{len(priced)} of {len(usable)} prices reproduced "
-                                       f"inside ${band:.2f}{sel}")
+        out.update(status="ok", reason=f"{n} of {n} replayed control prices reproduced the real "
+                                       f"limit inside ${band:.2f}{sel}")
     return out
 
 

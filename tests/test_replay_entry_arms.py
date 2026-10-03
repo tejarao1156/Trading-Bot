@@ -168,8 +168,24 @@ def test_the_entry_arms_report_ran_on_a_day_the_market_was_shut(env):
     assert env.run(now=sat) == ra.REFUSED_EXIT and not env.out.exists()
     assert env.run("--allow-non-trading-day", now=sat) != ra.REFUSED_EXIT
     assert env.out.exists()
-    with pytest.raises(ValueError, match="timezone"):
+    with pytest.raises(ValueError, match="now must be timezone-aware"):
         ra.refusal(dt.datetime(2026, 9, 29, 18, 0))
+
+
+def test_a_naive_clock_was_guessed_to_be_utc_by_the_refusal_guard():
+    """A naive ``now`` is an error from the guard itself, not a quiet default.
+
+    The guard's own message is asserted: ``market_date`` raises on a naive stamp too, and a guard
+    that leaned on it would still raise, with a message that names the wrong argument.
+    """
+    naive_in_session = dt.datetime(2026, 9, 29, 10, 0)
+    naive_after_close = dt.datetime(2026, 9, 29, 18, 0)
+    for naive in (naive_in_session, naive_after_close):
+        for allow in (False, True):
+            with pytest.raises(ValueError, match="now must be timezone-aware"):
+                ra.refusal(naive, allow_non_trading_day=allow)
+    with pytest.raises(ValueError, match="now must be timezone-aware"):
+        ra.main(["--out", "/nonexistent/never-written.json"], now=naive_after_close)
 
 
 def test_a_changed_arm_set_was_pooled_with_the_earlier_file(env, capsys, monkeypatch):
@@ -195,6 +211,27 @@ def test_an_unreadable_output_file_stopped_the_run_or_was_trusted(env):
     assert env.run() == ra.INSUFFICIENT_EXIT
     assert env.payload()["records"], "a damaged cache must be rebuilt from the book"
     assert any("unreadable" in n for n in env.payload()["notes"])
+
+
+def test_a_file_written_before_the_calibration_gained_the_controls_ask_was_pooled(env):
+    """A schema-1 file's calibration pairs have no pick_ask; trusting them would read as 'bought nothing'.
+
+    The schema was bumped with the field, so an old file is rebuilt from the book and said to be.
+    """
+    env.session(drop_snaps(DAY))
+    env.out.write_text(json.dumps({
+        "schema": 1, "registry_hash": "stale", "sessions": {DAY.isoformat(): {
+            "status": "computed", "calibration_pairs": [{"market_date": DAY.isoformat(),
+                                                          "real_symbol": CALL, "real_limit": 1.0,
+                                                          "replay_ask": 1.0}]}},
+        "fires": [], "records": []}))
+    assert ea.SCHEMA_VERSION == 2
+    env.run()
+    p = env.payload()
+    assert p["schema"] == ea.SCHEMA_VERSION
+    assert any("schema 1 is not 2" in n for n in p["notes"]), p["notes"]
+    assert p["records"], "the book was replayed afresh"
+    assert p["sessions"][DAY.isoformat()]["calibration_pairs"] == []
 
 
 def test_an_absent_book_was_replayed_as_an_empty_one(env, capsys):
@@ -252,6 +289,28 @@ def test_a_snapshot_of_another_source_was_merged_into_the_entry_arms(env):
     assert [f["fire_ts"] for f in p["fires"]] == [_at(9, 46, 5).isoformat()]
     assert p["sessions"][DAY.isoformat()]["foreign_snapshots"] == 1
     assert len(p["records"]) == 8
+
+
+def test_a_snapshot_whose_rows_came_from_two_providers_was_used_whole(env):
+    """One snapshot, two sources: refused entirely, not resolved by majority or by the webull rows.
+
+    The snapshot is stamped 09:46:01 and its webull rows print 5% over the open. If its webull
+    half were kept, the drive would fire four seconds early on a price one provider alone supplied.
+    """
+    mixed = dataclasses.replace(S(_at(9, 46, 1), OPEN_PX * 1.05), mixed_source="nasdaq_chain")
+    env.session([*drop_snaps(DAY), mixed])
+    env.run()
+    p = env.payload()
+    info = p["sessions"][DAY.isoformat()]
+    assert [f["fire_ts"] for f in p["fires"]] == [_at(9, 46, 5).isoformat()]
+    assert info["mixed_snapshots"] == 1 and info["foreign_snapshots"] == 0
+    assert len(p["records"]) == 8
+    # without it, the same book fires where the clean snapshot says
+    clean = Env(env.tmp / "clean")
+    clean.session(drop_snaps(DAY))
+    clean.run()
+    assert clean.payload()["sessions"][DAY.isoformat()]["mixed_snapshots"] == 0
+    assert clean.payload()["records"] == p["records"], "the mixed snapshot changed a record"
 
 
 def test_a_zero_day_was_written_for_a_session_with_no_data(env):
@@ -515,3 +574,46 @@ def test_a_real_entry_was_replayed_at_a_budget_the_account_never_had():
     assert ra.entry_budget(accounts, _at(9, 0, day=OCT1), cfg) is None, "no reading yet"
     assert ra.entry_budget(accounts, _at(15, 0, day=OCT1), cfg) is None, "the reading is hours old"
     assert ra.entry_budget([], _at(10, 0, day=OCT1), cfg) is None
+    # the reading is usable from its own instant and for exactly ACCOUNT_MAX_AGE_S after it
+    assert ra.entry_budget(accounts, _at(9, 50, day=OCT1), cfg) == pytest.approx(191.0)
+    assert ra.entry_budget(accounts, _at(10, 5, day=OCT1), cfg) == pytest.approx(191.0)
+    assert ra.entry_budget(accounts, _at(10, 5, 1, day=OCT1), cfg) is None
+    # the cap is on buying power, not on equity
+    assert ra.entry_budget([ra.AccountPoint(_at(9, 50, day=OCT1), 4000.0, 400.0)],
+                           _at(9, 51, day=OCT1), cfg) == pytest.approx(100.0)
+
+
+def _calibrated_run(env, monkeypatch, accounts, *, limit=1.02):
+    env.session(drop_snaps(OCT1, first_ask=1.02), day=OCT1)
+    entry = ra.RealEntry(OCT1, _at(9, 46, 10, day=OCT1), CALL, "C", limit=limit)
+    monkeypatch.setattr(ra, "read_real_entries", lambda path: ([entry], []))
+    monkeypatch.setattr(ra, "read_accounts", lambda path: (accounts, []))
+    env.run(now=_at(18, 0, day=OCT1))
+    return env.payload()["sessions"][OCT1.isoformat()]
+
+
+def test_the_calibration_pick_was_made_at_the_control_budget_not_the_accounts(env, monkeypatch):
+    """The real order was sized by buying power at that moment; the pick is replayed at that size.
+
+    $300 of buying power gives the drive $75 to spend and a $1.02 contract costs $102, so the
+    replayed pick is nothing; $764 gives it $191 and the pick is the call. A replay at the fixed
+    control budget would pick the call in both.
+    """
+    small = _calibrated_run(env, monkeypatch, [ra.AccountPoint(_at(9, 40, day=OCT1), 700.0, 300.0)])
+    (pair,) = small["calibration_pairs"]
+    assert pair["pick_symbol"] is None and pair["pick_ask"] is None, (
+        "the pick was replayed at a budget the account never had")
+    assert pair["real_contract_ask"] == pytest.approx(1.02)
+    big_env = Env(env.tmp / "big")
+    big = _calibrated_run(big_env, monkeypatch, [ra.AccountPoint(_at(9, 40, day=OCT1), 939.0, 764.0)])
+    (pair2,) = big["calibration_pairs"]
+    assert pair2["pick_symbol"] == CALL and pair2["pick_ask"] == pytest.approx(1.02)
+
+
+def test_a_real_entry_with_no_recent_buying_power_reading_was_calibrated_at_a_guessed_budget(
+        env, monkeypatch):
+    stale = [ra.AccountPoint(_at(8, 0, day=OCT1), 939.0, 764.0)]       # 1h46m old at the fill
+    info = _calibrated_run(env, monkeypatch, stale)
+    assert info["calibration_pairs"] == []
+    assert any("no recent buying-power reading" in n for n in info["notes"])
+    assert env.payload()["summary"]["calibration"]["status"] == "unverified"
