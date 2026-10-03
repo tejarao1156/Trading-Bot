@@ -640,6 +640,109 @@ def test_the_protocol_names_the_frozen_arms():
     assert w10s.same_contract and not w10s.persistence and w10s.role == "diagnostic"
 
 
+# ------------------------------------------------ the selection rule is part of the registry
+SELECTION_KEYS = (
+    "single_leg_delta_min", "single_leg_delta_max", "max_dte",        # the delta band, the tenor cap
+    "min_premium", "max_spread_fraction", "min_open_interest",        # the liquidity gate
+    "capital", "max_position_fraction", "max_cost_per_contract",      # the budget rule
+    "opening_drive_budget_share", "theta_budget", "max_hold_hours",   # budget share, decay ceiling
+)
+
+
+@pytest.mark.parametrize("key", SELECTION_KEYS)
+def test_a_changed_selection_rule_pooled_with_the_old_registry(key):
+    """The registry hashed the trigger, the arms, the fees and the floors, but not the numbers that
+    decide WHICH CONTRACT the control buys. Moving the delta band, the tenor cap, the liquidity gate
+    or the budget changes every W0, W10 and W15 pick while the hash stayed put, so the new output
+    pooled with the old and the paired difference compared two different strategies. One parameter
+    at a time: each must move the hash."""
+    base = ea.registry_hash(CFG)
+    value = CFG.get(key)
+    moved = (value if value is not None else 1.0) * 1.5 + 1
+    assert ea.registry_hash(dict(CFG, **{key: moved})) != base, (
+        f"{key} decides which contract is bought and is not in the registry hash")
+    assert key in ea.protocol(CFG)["selection"]["config"], f"{key} is not named in the protocol"
+
+
+def test_a_changed_selection_constant_pooled_with_the_old_registry(monkeypatch):
+    """The module-level numbers the pick reads (the expiry floor, the session length behind the decay
+    ceiling, the decay the exit ladder assumes, the budget the control is held to) are selection rule
+    too: a code change to one is a new registry."""
+    from tbot.compute import opening_drive as od
+    base = ea.registry_hash(CFG)
+    monkeypatch.setattr(od, "MIN_DTE", od.MIN_DTE + 1)
+    assert ea.registry_hash(CFG) != base, "the expiry floor moved and the hash did not"
+    monkeypatch.undo()
+    monkeypatch.setattr(od, "SESSION_HOURS", od.SESSION_HOURS + 1.0)
+    assert ea.registry_hash(CFG) != base, "the session length behind the decay ceiling moved"
+    monkeypatch.undo()
+    real = ea.ExitRules
+    monkeypatch.setattr(ea, "ExitRules", lambda: dataclasses.replace(real(), assumed_daily_decay=2.0))
+    assert ea.registry_hash(CFG) != base, "the decay the ladder assumes moved and the hash did not"
+    monkeypatch.undo()
+    monkeypatch.setattr(ea, "ExitRules",
+                        lambda: dataclasses.replace(real(), theta_budget=0.5, max_hold_hours=3.0))
+    assert ea.registry_hash(dict(CFG)) != base, "the ladder's own defaults for the decay ceiling moved"
+    monkeypatch.undo()
+    monkeypatch.setattr(ca, "CONTROL_BUDGET_USD", ca.CONTROL_BUDGET_USD + 1.0)
+    assert ea.registry_hash(CFG) != base
+    monkeypatch.undo()
+    assert ea.registry_hash(CFG) == base, "the hash is not a function of the protocol alone"
+
+
+def test_a_selection_key_the_drive_reads_was_left_out_of_the_registry():
+    """Every configuration key ``select_contract``, the budget rule and the liquidity gate read must be
+    named in the protocol. A parameter added to the drive later fails here instead of silently
+    pooling output made under a different pick."""
+    import inspect
+    import textwrap
+
+    from tbot.compute import opening_drive as od
+    from tbot.risk import rules
+
+    def keys_read(fn, module) -> set[str]:
+        def resolve(node) -> str:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return node.value
+            assert isinstance(node, ast.Name), ast.dump(node)
+            value = getattr(module, node.id)
+            assert isinstance(value, str), node.id
+            return value
+        found: set[str] = set()
+        for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fn)))):
+            if (isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name)
+                    and n.value.id == "config"):
+                found.add(resolve(n.slice))
+            elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                  and n.func.attr == "get" and isinstance(n.func.value, ast.Name)
+                  and n.func.value.id == "config" and n.args):
+                found.add(resolve(n.args[0]))
+        return found
+
+    read = (keys_read(od.select_contract, od) | keys_read(od.lab_budget, od)
+            | keys_read(od._budget_share, od) | keys_read(rules.passes_liquidity, rules))
+    assert {"single_leg_delta_min", "single_leg_delta_max", "max_dte", "min_premium"} <= read, (
+        "the key scan found nothing: it no longer reads the drive")
+    named = set(ea.protocol(CFG)["selection"]["config"])
+    assert read <= named, f"read by the pick, absent from the registry: {sorted(read - named)}"
+
+
+def test_an_absent_selection_key_was_recorded_as_a_value_instead_of_unknown():
+    """Unknown is not zero: a config without a key records ``None`` for it, and the protocol does not
+    raise (the drive would raise on it, which is the drive's business and not the registry's)."""
+    bare = ea.protocol({})["selection"]["config"]
+    assert bare["single_leg_delta_min"] is None and bare["min_open_interest"] is None
+    assert ea.registry_hash({}) != ea.registry_hash(CFG)
+    assert bare["max_dte"] == 45, "a key the drive reads with a default is recorded at that default"
+
+
+def test_the_rich_surface_filter_is_stated_as_not_replayed():
+    """``select_contract`` takes the volatility surface (``vols``) and skips a RICH expiry; the shadow
+    passes none. The registry says so in words, so a future change that starts replaying it has to
+    change that line (a new registry) and cannot pool with output made without it."""
+    assert ea.protocol(CFG)["selection"]["rich_surface_filter"] == "not replayed"
+
+
 # ------------------------------------------------------------- the floors
 def test_the_floors_were_retyped_instead_of_imported():
     assert ea.FLOOR_WINDOWS == MIN_INDEPENDENT and ea.FLOOR_SESSIONS == MIN_TRADING_DAYS
@@ -689,6 +792,24 @@ def test_the_bootstrap_resampled_pairs_instead_of_sessions():
     lo, hi = ea.session_bootstrap({"a": [0.0, 0.0, 0.0, 0.0], "b": [10.0]})
     assert lo == 0.0 and hi == 10.0, "pooled over pairs the interval would be far narrower"
     assert ea.session_bootstrap({"a": [1.0, 2.0]}) == (1.5, 1.5)
+
+
+def test_the_summary_interval_was_bootstrapped_over_windows_instead_of_sessions():
+    """``session_bootstrap`` is right on its own (tested above), so the mistake that survived was one
+    level up: ``summarise_cell`` handing it one singleton per window. Three fires in one session
+    share one market; every session here pays the same on all three, so resampling whole sessions
+    gives an interval about 1.7 times as wide as resampling the 45 windows as if independent."""
+    session_means = [12.0, -4.0, 9.0, -7.0, 15.0, -2.0, 6.0, -9.0, 11.0, -5.0, 8.0, -6.0, 13.0,
+                     -3.0, 10.0]
+    diffs = [m for m in session_means for _ in range(3)]
+    s = ea.summarise_cell(ea.paired_cell(pair_records(diffs, fires_per_day=3), "W10", 45, "S1"))
+    assert s["windows"] == 45 and s["sessions"] == 15 and not s["insufficient"]
+    clustered = ea.session_bootstrap({f"d{i:02d}": [m] * 3 for i, m in enumerate(session_means)})
+    per_window = ea.session_bootstrap({f"w{i:02d}": [d] for i, d in enumerate(diffs)})
+    assert (clustered[1] - clustered[0]) > 1.4 * (per_window[1] - per_window[0]), (
+        "the fixture no longer separates the two ways of resampling")
+    assert s["interval_usd"] == pytest.approx(list(clustered)), (
+        "the summary's interval was not drawn by resampling whole sessions")
 
 
 def test_the_same_book_printed_two_different_intervals():
@@ -1001,6 +1122,30 @@ def test_the_iv_path_line_omitted_its_control_population():
     lines = "\n".join(ea.mechanism_lines(summary))
     assert lines.count("matched unconditional") >= 2 * len(ea.HORIZONS_MIN)
     assert f"(n={five['control_n_iv']})" in lines and "(n=1)" in lines
+
+
+@pytest.mark.parametrize("stale_start", [5.0, 30.0, None])
+def test_the_control_table_window_followed_a_config_key_instead_of_the_pinned_start(
+        stale_start, monkeypatch):
+    """``control_table`` builds the matched unconditional population for the mechanism lines, over the
+    same clock window the trigger uses. It once read the live drive's start key (retired by
+    DRIVE-EARLY) and fell back to 16.0 by accident, so no test noticed: a stale settings row with
+    another start would have moved the control's window while the registry hash stood still. The
+    window starts at DRIVE_START_MIN whatever the config says: 09:45:05 is out, 09:46:05 is in."""
+    seen: list[dt.datetime] = []
+    real = ea.path_after
+
+    def spy(timeline, snap, direction, *a, **kw):
+        seen.append(snap.ingest_ts)
+        return real(timeline, snap, direction, *a, **kw)
+
+    monkeypatch.setattr(ea, "path_after", spy)
+    cfg = dict(CFG) if stale_start is None else dict(CFG, opening_drive_start_min=stale_start,
+                                                     opening_drive_first_entry_min=stale_start)
+    ea.control_table(_iv_timeline(), cfg, day=DAY)
+    assert seen, "the control population is empty"
+    assert min(seen) == at(9, 46, 5), "the control window did not start at the pinned 09:46"
+    assert at(9, 45, 5) not in seen
 
 
 def test_a_missing_later_snapshot_was_read_as_no_change():

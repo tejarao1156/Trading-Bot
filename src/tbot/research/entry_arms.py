@@ -76,6 +76,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from tbot.compute import opening_drive as od
 from tbot.compute.opening_drive import _MOVE_EPS, OpeningDriveLog
 from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.learning.money_confidence import probability_positive
@@ -100,7 +101,9 @@ __all__ = [
     "OPEN_FROM_FILE",
     "PRIMARY",
     "PROMOTION_RULE",
+    "RICH_SURFACE_FILTER",
     "SCHEMA_VERSION",
+    "SELECTION_CONFIG_KEYS",
     "Arm",
     "ArmDecision",
     "ArmPrice",
@@ -133,6 +136,7 @@ __all__ = [
     "promotion_check",
     "protocol",
     "registry_hash",
+    "selection_rule",
     "session_bootstrap",
     "session_continuity",
     "summarise_cell",
@@ -259,12 +263,67 @@ TRIAL_CELLS = len(CELLS) + 1
 conservative reading of the brief's "five non-trivial cells"."""
 
 
+RICH_SURFACE_FILTER = "not replayed"
+"""``select_contract`` skips an expiry its ``vols`` argument calls RICH. The shadow passes none
+(the recorded book carries no term-structure reading), so the control and every candidate pick
+as the drive would with the filter idle. Stated in the registry so that replaying it later is a
+new registry and never pools with output made without it."""
+
+SELECTION_CONFIG_KEYS = (
+    "single_leg_delta_min", "single_leg_delta_max", "max_dte",
+    "min_premium", "max_spread_fraction", "min_open_interest",
+    "capital", "max_position_fraction", "max_cost_per_contract", od.BUDGET_SHARE_KEY,
+    "theta_budget", "max_hold_hours",
+)
+"""Every configuration key the control's pick reads: the delta band, the tenor cap, the
+liquidity gate (``passes_liquidity``), the budget rule (``lab_budget``) and the decay ceiling
+(``theta_budget`` over ``max_hold_hours``). A test scans the drive's source for the keys it
+reads and fails if one is missing here."""
+
+
+def selection_rule(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Every number that decides WHICH CONTRACT the control (and each candidate) buys.
+
+    The trigger is hashed elsewhere; this is the other half of what a result depends on. A
+    changed delta band, tenor cap, liquidity gate or budget picks different contracts for
+    the same fire, so output made under it must never pool with output made before.
+
+    A key the drive reads with a default is recorded at that same default; a key it reads
+    without one is ``None`` when absent (unknown is not zero, and the registry does not
+    raise on a config the drive would refuse). The two derived budgets are the drive's own
+    functions, called, not a second copy of them.
+    """
+    rules = ExitRules()
+    defaults: dict[str, Any] = {
+        "max_dte": 45, "max_cost_per_contract": 1e9, od.BUDGET_SHARE_KEY: od.DEFAULT_BUDGET_SHARE,
+        "theta_budget": rules.theta_budget, "max_hold_hours": rules.max_hold_hours,
+    }
+    resolved = {k: _num(config.get(k, defaults.get(k))) for k in SELECTION_CONFIG_KEYS}
+
+    def derived(fn: Callable[[], float]) -> float | None:
+        try:
+            return _num(fn())
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    return {
+        "config": resolved,
+        "constants": {"min_dte": od.MIN_DTE, "session_hours": od.SESSION_HOURS,
+                      "assumed_daily_decay": rules.assumed_daily_decay},
+        "rich_surface_filter": RICH_SURFACE_FILTER,
+        "lab_budget_usd": derived(lambda: od.lab_budget(dict(config))),
+        "control_budget_effective_usd": derived(
+            lambda: ca.effective_budget(config, ca.CONTROL_BUDGET_USD)),
+    }
+
+
 def protocol(config: Mapping[str, Any]) -> dict[str, Any]:
     """Everything a result depends on, as one JSON-safe mapping.
 
     The drive's trigger parameters are read from ``config`` (the shipped defaults,
     not the environment): a changed default is a changed trigger and must not pool
-    with earlier output.
+    with earlier output. So are the numbers that choose the contract
+    (:func:`selection_rule`): a changed selection rule is a new registry.
     """
     threshold = float(config.get("opening_drive_move_threshold", 0.003))
     return {
@@ -277,6 +336,7 @@ def protocol(config: Mapping[str, Any]) -> dict[str, Any]:
         "fees_usd": [ca.FEE_BUY_USD, ca.FEE_SELL_USD],
         "max_gap_s": MAX_GAP_S,
         "control_budget_usd": ca.CONTROL_BUDGET_USD,
+        "selection": selection_rule(config),
         "flatten_before_close_min": ExitRules().close_before_end_min,
         "continuity_floor": CONTINUITY_FLOOR,
         "floors": {"windows": FLOOR_WINDOWS, "sessions": FLOOR_SESSIONS},
