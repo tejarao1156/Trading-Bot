@@ -4,9 +4,10 @@ never dropped by the venue's itemised fee (N3).
 Design: ``docs/audit/research/exits-v2-resting-stop.md`` sections 2.7 and 5.1
 (items B1 and B3). Neither item arms anything: B1 has no caller in ``src/`` and
 B3 is inert unless a commission is configured, so there is no switch -- the
-last two tests prove, on recorded rows, that every request payload and every
-booking made with no commission configured is byte-identical to what the
-adapter produced before this group.
+golden test proves, on recorded rows, that every booking made with no
+commission configured is byte-identical to what the adapter produced before
+this group. (A request-payload pin was dropped: neither item touches
+``_order_payload``, so no mutation of this group's code could fail it.)
 """
 import copy
 import datetime as dt
@@ -216,24 +217,25 @@ def test_the_bookings_with_no_commission_configured_changed():
     assert got == GOLDEN_BOOKINGS
 
 
-def test_the_request_payloads_changed():
-    """Differential: the order requests this adapter builds are byte-identical
-    to the ones it built before this group (neither item touches a payload)."""
-    b = fill_broker()
+def test_an_explicit_empty_accepted_set_was_read_as_unknown():
+    """The other half of the N1 contract. A caller that *positively knows* no
+    generation was ever sent passes ``frozenset()``, and then the venue's
+    "Order not present" on the burned counter is proof of absence: the lot is
+    clear. Treating an empty set like an omitted one (falsy -> unknown) would
+    make the lot unclearable for ever, the EX-B N2 mistake returning through
+    the N1 fix.
+    """
+    gen0_id = protective_client_order_id(VENUE, OCC, OPENED_AT, 0)
+    gen1_id = protective_client_order_id(VENUE, OCC, OPENED_AT, 1)
+    venue = FakeVenue(
+        open_orders=Resp({"data": []}),
+        details={gen0_id: _NotPresentError(), gen1_id: _NotPresentError()})
+    b = lot_broker(venue, protective_orders_enabled=True,
+                   protective_venue_budget_limit_60s=1000)
 
-    buy = b._order_payload(intent(), "e" + "0" * 31)
-    sell = b._order_payload(intent(side=Side.SELL), "p" + "0" * 31)
+    result = b.lot_is_clear(OCC, OPENED_AT, max_gen=1,
+                            accepted_generations=frozenset())
 
-    leg = {"instrument_type": "OPTION", "market": "US",
-           "option_expire_date": "2026-09-18", "option_type": "CALL",
-           "quantity": "1", "strike_price": "380", "symbol": "TSLA"}
-    common = {"combo_type": "NORMAL", "entrust_type": "QTY",
-              "limit_price": "1.42", "option_strategy": "SINGLE",
-              "order_type": "LIMIT", "quantity": "1", "time_in_force": "DAY"}
-    assert buy == {**common, "client_order_id": "e" + "0" * 31,
-                   "position_intent": "BUY_TO_OPEN", "side": "BUY",
-                   "legs": [{**leg, "side": "BUY"}]}
-    assert sell == {**common, "client_order_id": "p" + "0" * 31,
-                    "position_intent": "SELL_TO_CLOSE", "side": "SELL",
-                    "legs": [{**leg, "side": "SELL"}]}
-
+    assert result is True, (
+        "the caller said no generation was accepted, so 'Order not present' "
+        f"on every counter is proof the lot is clear (got {result!r})")
