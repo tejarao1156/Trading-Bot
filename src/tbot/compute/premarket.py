@@ -141,8 +141,9 @@ raise an alarm. Changes no call, no grade and no verdict, so it is not part of
 
 GRADE_RETRY_BACKOFF_S = 300.0
 """Between two grading attempts on one row. Operational, not part of the rule:
-the paper drive window is open from 09:46 and a failing endpoint must not add a
-timeout to every cycle of it."""
+the paper drive window is already open when grading starts (about 09:46; it
+opens at 09:31 by default, `opening_drive_first_entry_min`) and a failing
+endpoint must not add a timeout to every cycle of it."""
 
 FINAL_BAR_GRACE_S = 60.0
 """How long after a bar's close the vendor is still allowed to be revising it.
