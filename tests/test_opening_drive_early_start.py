@@ -554,9 +554,12 @@ def test_a_webull_book_that_declares_a_delay_is_judged_on_the_worse_age(config):
     stamped = [_quote(402.0, "C", expiry, bid=0.88, ask=0.90, delta=0.30,
                       quoted_at=_et(9, 31, 15))]
     delayed = _book(snapshot_ts=_et(9, 31, 15), ingest_ts=at, publisher_stamped=False,
-                    assumed_delay_s=895.0, age_basis="declared_delay", quotes=stamped)
+                    assumed_delay_s=400.0, age_basis="declared_delay", quotes=stamped)
     assert delayed.stamped_quotes, "the fixture must carry the rows' own stamps"
-    assert book_captured_at(delayed) == at - dt.timedelta(seconds=900)
+    # 400 declared + 5 measured = 405 s, deliberately NOT the 900 s floor: the
+    # whole age is subtracted, and a floor wrongly applied to a measured book
+    # would give 900 and fail here.
+    assert book_captured_at(delayed) == at - dt.timedelta(seconds=405)
     assert select_contract(delayed, _fire_reading(at), asof=DAY,
                            config=config) is None
 
@@ -620,9 +623,11 @@ def test_a_webull_book_whose_rows_carry_their_own_stamps_is_still_measured(confi
                            config=config) is not None
     # declared 15 minutes over fresh stamps is the worse-of case: still measured
     worse = _book(snapshot_ts=at - dt.timedelta(seconds=4), ingest_ts=at,
-                  publisher_stamped=False, assumed_delay_s=896.0,
+                  publisher_stamped=False, assumed_delay_s=300.0,
                   age_basis="declared_delay", quotes=rows)
-    assert book_captured_at(worse) == at - dt.timedelta(seconds=900)
+    # 300 declared + 4 measured = 304 s, below the 900 s floor on purpose: a
+    # measured book is judged on its own whole age, never lifted to the floor.
+    assert book_captured_at(worse) == at - dt.timedelta(seconds=304)
 
 
 def test_the_hardened_book_age_changes_only_the_unstamped_declared_shape():
