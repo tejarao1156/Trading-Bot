@@ -18,7 +18,7 @@ Either one can move one half of an accepted pair so the pair is out of order.
 Measured with the same composition `build` uses (``load_config(env)`` ->
 ``validate_overlay(rows, cfg)`` -> ``apply_overlay(cfg, accepted, env=env)``):
 
-* ``TBOT_OPENING_DRIVE_START_MIN=50`` with rows start=20, end=40: no complaint,
+* ``TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN=50`` with rows start=20, end=40: no complaint,
   effective window 50.0 to 40.0.
 * ``TBOT_OPENING_DRIVE_END_MIN=25`` with rows start=40, end=360: no complaint,
   effective window 40.0 to 25.0.
@@ -34,6 +34,12 @@ the table spoke stands again.
 Requirement zero is tested in the other direction too: a pair that is in order
 after the environment and the profile have spoken is kept exactly as the rows
 asked, in paper and in prod.
+
+*3 Oct 2026:* the start key is now ``opening_drive_first_entry_min`` (it replaced
+``opening_drive_start_min`` so that a stale settings row could not outrank the
+09:31 default). The mistake each test names is unchanged and the values are
+unchanged -- every one of them (20, 25, 30, 40, 50) sits inside the new key's
+1-to-60 range, so each still reaches the relation rather than a scalar bound.
 """
 from __future__ import annotations
 
@@ -43,7 +49,7 @@ from tbot.config import enforce_profile, load_config
 from tbot.storage import config_sync
 from tbot.storage.config_table import RELATIONS, validate_overlay
 
-START = "opening_drive_start_min"
+START = "opening_drive_first_entry_min"
 END = "opening_drive_end_min"
 
 
@@ -60,7 +66,7 @@ def _window_is_open(merged: dict) -> bool:
 
 # ------------------------------------------------------- the defect, three ways
 def test_an_env_pinned_drive_start_above_a_row_end_was_merged_into_an_empty_window(caplog):
-    env = {"TBOT_OPENING_DRIVE_START_MIN": "50"}
+    env = {"TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN": "50"}
     with caplog.at_level(logging.WARNING, logger="tbot.storage.config_sync"):
         config, complaints, merged = _as_build_does({START: 20.0, END: 40.0}, env)
 
@@ -122,7 +128,7 @@ def test_a_drive_window_still_in_order_after_the_env_and_profile_is_kept_as_aske
     rows = {START: 20.0, END: 40.0}
     with caplog.at_level(logging.WARNING, logger="tbot.storage.config_sync"):
         _, _, paper = _as_build_does(rows, {})
-        _, _, pinned = _as_build_does({END: 40.0}, {"TBOT_OPENING_DRIVE_START_MIN": "25"})
+        _, _, pinned = _as_build_does({END: 40.0}, {"TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN": "25"})
         _, _, prod = _as_build_does(rows, {"TBOT_PROFILE": "prod"})
 
     assert (paper[START], paper[END]) == (20.0, 40.0)

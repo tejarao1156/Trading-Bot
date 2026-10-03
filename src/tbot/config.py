@@ -516,6 +516,27 @@ DEFAULTS: dict[str, Any] = {
     # constants (`tbot.risk.exit_arms.ARMS`), never settings: changing one later
     # is a new trial, not an edit. Read by `app.build` and handed to the Engine.
     "exit_arms_enabled": False,
+    # EA-2-FOLLOW-1, the SHIP-ON policy: the exit-arms shadow ships ON, through
+    # THIS key. `exit_arms_enabled` above keeps its definition for the audits and
+    # the dashboard's readers, but the engine is no longer wired to it: the first
+    # boot of EA-2 seeded `exit_arms_enabled=false` into the shared settings table
+    # (`settings.seed`, ON CONFLICT DO NOTHING), and a row outranks a changed
+    # default (the R17D-A lesson) -- so flipping that default would have changed
+    # nothing, silently. A key nobody has seen has no stale row.
+    #
+    # Why it may ship on: it only RECORDS. The shadow evaluates four pre-set rules on
+    # the very snapshot and quote `should_exit` used and writes what each would have
+    # done; it places, cancels, amends and previews nothing, and its ledger work is
+    # bounded (`tbot.engine.EXIT_ARMS_FLUSH_BUDGET_S`) so a locked or slow ledger
+    # skips its writes instead of delaying a sell, the standing-sell upkeep or an
+    # entry. Proven by `test_the_exit_arms_switched_on_changed_no_decision_golden`
+    # (decisions identical to a recording made before EA-2) and
+    # `test_a_locked_ledger_stretched_the_selling_cycle_with_the_exit_arms_on`.
+    #
+    # Rollback is one line plus a restart: `TBOT_EXIT_ARMS_SHADOW_ENABLED=false`.
+    # Rows already written stay. `app.build` mirrors the effective value into
+    # `exit_arms_enabled` so every reader of the old key says what is running.
+    "exit_arms_shadow_enabled": True,
     # Learning mode risks no money and exists to find out which evidence paths
     # work. The chart path has no measured standalone edge -- 1 of 42 indicator
     # rules survived over 4,626 five-minute bars, which is chance -- so outside
@@ -721,11 +742,50 @@ DEFAULTS: dict[str, Any] = {
     # their own day window whatever this says, and so do macro releases. Read
     # by `risk/rules.py` (R17) and `app.py`'s event-window readers.
     "deliveries_blackout_intraday": True,
-    # Minutes after the OFFICIAL session open, not a wall clock. 09:46 to 09:58
-    # on a normal day, and unchanged on a 13:00 half day because the open does
-    # not move -- which a hard-coded "09:46" would also get right today and
+    # When the drive may first enter, in minutes after the OFFICIAL session
+    # open, not a wall clock: 09:31 on a normal day (the first final one-minute
+    # bar closes then), and unchanged on a 13:00 half day because the open does
+    # not move -- which a hard-coded "09:31" would also get right today and
     # would stop getting right the moment an open ever shifts.
-    "opening_drive_start_min": 16.0,
+    #
+    # **The rollback is 16.0 (09:46, the old start), set where it is obeyed --
+    # and editing THIS default is not where.** ``ConfigTable.seed`` writes every
+    # default as a settings row on the first boot with Postgres reachable, a row
+    # outranks a default, so once seeded (as 1.0) an edit of this line alone
+    # changes nothing on the running bot; the only trace is a WARNING that the
+    # table overrules the built-in value. The two rollbacks that work, each
+    # proved through ``apply_overlay`` by
+    # ``test_editing_the_default_alone_did_not_roll_the_drive_back_once_the_row_was_seeded``:
+    #   1. ``TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN=16.0`` in the service
+    #      environment (an environment value outranks a row), then restart; or
+    #   2. set the settings row ``opening_drive_first_entry_min`` to 16.0, then
+    #      restart. (Editing this default to 16.0 AND clearing the 1.0 row with
+    #      ``python -m tbot.storage.config_sync --apply`` also works.)
+    #
+    # The operator asked for 09:31 five times between 28 Sep and 3 Oct 2026 and
+    # said "Go" to it on paper (one contract, every risk and cost rule
+    # unchanged). The evidence does NOT say it pays: on eight years of the
+    # underlying the drive's rule shows no measurable difference between start
+    # times (09:31 -6.6 bp, n=1,038; 09:46 +2.2 bp, n=1,628, neither
+    # distinguishable from zero), and the round-trip spread is wider at the
+    # open ($5.00 at 09:31 against $3.00 at 09:46, three mornings). It is built
+    # because it was asked for, and it is recorded as an unproven choice.
+    #
+    # **A NEW key, deliberately.** It replaces ``opening_drive_start_min``
+    # (16.0). The settings table holds a row ``opening_drive_start_min = 16.0``
+    # and a row outranks a default (``storage/config_sync.py``), so changing the
+    # old key's default would have changed nothing on the running bot. The old
+    # key is retired -- not in DEFAULTS, so its row is refused with a complaint
+    # and read by nothing, and ``ConfigTable.purge_excluded`` deletes it -- and
+    # this one has no row, so its default arrives at the next start.
+    #
+    # What the old key's floor of 15 protected is not lost: the book the entry
+    # is priced from must have been captured after the official open. That is
+    # checked where the book is in hand (``opening_drive.book_refusal``, called
+    # by ``select_contract``) from the book's own capture time for a source that
+    # stamps it (Webull), and by the old arithmetic (``ASSUMED_DELAY_S``, 900 s)
+    # for any source whose age is only assumed.
+    "opening_drive_first_entry_min": 1.0,
     # 09:58 in prod -- twelve minutes, the strategy as designed and measured.
     # On paper it runs to 15:00, because a 12-minute window makes a second entry
     # arithmetically impossible however high the fire cap is set: the position
@@ -1017,6 +1077,27 @@ DEFAULTS: dict[str, Any] = {
     # rollback is this set to false plus a restart: rows stay, nothing is
     # written. Nothing that trades reads the table it writes.
     "trade_postmortem_enabled": True,
+    # --- the watch-only pre-market call (tbot.learning.premarket, PM-A; wired by PM-C) ---
+    # Records one morning call (UP / DOWN / NO CALL) in the five minutes before the open
+    # and grades it against the first 15 minutes, from inputs the loop already holds:
+    # the stockanalysis quote it fetches every cycle, the in-memory news clusters, the
+    # feed registry, `gex_levels`, the event calendar and the Webull bar book. It adds no
+    # request, no source, no credential and no schema change, and it never places, sizes
+    # or blocks anything: the bot decides byte for byte as it did with this off
+    # (`test_a_premarket_call_changed_a_trading_decision`).
+    #
+    # **False by default, and the reason is stated.** A capability that only records
+    # ships ON (the SHIP-ON POLICY of 3 Oct 2026), but this recorder's Part 1 gap source
+    # is the stockanalysis pre-market price, not live Webull data, and the operator's
+    # 29 Sep rule is that this price "needs a live source or goes unused". It stays OFF
+    # until Part 2 (the Webull extended-hours snapshot) is measured. Arming is one line,
+    # `TBOT_PREMARKET_RECORDER_ENABLED=true` in `.env`, then a restart while flat and
+    # before 09:15; rollback is the line removed plus a restart (rows stay).
+    #
+    # A NEW key on purpose. A settings-table row outranks a changed default (the R17D-A
+    # lesson), and a key nobody has seen has no stale row. Read once, by `app.build`;
+    # in a `read_only` build (`--status`, `--lab`) nothing is constructed whatever it says.
+    "premarket_recorder_enabled": False,
     # --- persisting the news that was being thrown away (tbot.storage.news_store) ---
     # On by default because it is free and because the evidence is perishable.
     # The loop already fetches, parses and clusters ~486 items and ~299

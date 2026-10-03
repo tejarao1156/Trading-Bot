@@ -82,6 +82,7 @@ import statistics
 from dataclasses import dataclass, field
 
 from tbot.compute.freshmark import MAX_SPOT_DISAGREEMENT
+from tbot.data.fetch import BOT_USER_AGENT
 
 log = logging.getLogger(__name__)
 
@@ -612,7 +613,7 @@ class PythSpotClient:
             import httpx
             self._client = httpx.Client(
                 timeout=self.timeout_s, follow_redirects=True,
-                headers={"User-Agent": "tbot/1.0 (contact aiteam@wybe.ai)"})
+                headers={"User-Agent": BOT_USER_AGENT})
         return self._client
 
     def _auth(self) -> dict:

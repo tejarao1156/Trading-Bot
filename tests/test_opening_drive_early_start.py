@@ -1,0 +1,754 @@
+"""The opening drive may enter from 09:31 ET, and the switch is one line.
+
+The operator asked for this five times between 28 Sep and 3 Oct 2026: "start
+trading from [09:31]", "why is that 946?". It was answered as a question and
+turned into research instead of being built. The research said, plainly, that
+eight years of the underlying show no measurable difference between start
+times and that the spread is wider at the open ($5.00 round trip at 09:31
+against $3.00 at 09:46). The operator's answer was "Go": a paper-only change,
+one contract, every risk and cost rule unchanged, and a rollback.
+
+What is under test is therefore not whether 09:31 pays. It is that the change
+reaches the running bot, can be undone where the undoing is obeyed (the service
+environment or the settings row; NOT the code default, which a seeded row
+outranks), and does not open a way to trade on a book or a bar that is not
+today's.
+
+Each test is named after the mistake it guards, and each was mutation-proven:
+the defect was reinstated, the named test failed, the defect was removed.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import json
+
+import pytest
+
+from tbot.app import _make_proposer, build
+from tbot.compute.opening_drive import (
+    OpeningDriveLog,
+    book_captured_at,
+    book_refusal,
+    drive_budget,
+    read_drive,
+    select_contract,
+)
+from tbot.config import DEFAULTS, load_config
+from tbot.data.bars import Bar, BarSeries
+from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.data.nasdaq_chain import ASSUMED_DELAY_S
+from tbot.engine import CycleResult
+from tbot.market_calendar import ET, session_for
+from tbot.ops.health import Level
+from tbot.risk.portfolio import Portfolio, affordable_cap
+from tbot.storage.config_table import BOUNDS, RELATIONS, validate_overlay
+
+NEW = "opening_drive_first_entry_min"
+OLD = "opening_drive_start_min"
+DAY = dt.date(2026, 9, 8)               # an ordinary Tuesday, open 09:30 ET
+
+
+def _et(hh: int, mm: int, ss: int = 0, day: dt.date = DAY) -> dt.datetime:
+    return dt.datetime(day.year, day.month, day.day, hh, mm, ss, tzinfo=ET)
+
+
+def _one_minute_bars(*, open_px: float = 400.0, closes: dict[str, float],
+                     day: dt.date = DAY) -> BarSeries:
+    """Webull-shaped final one-minute bars. ``closes`` maps "HH:MM" to a close.
+
+    Every bar opens at the price the previous one closed at, so the 09:30 bar's
+    open is the official open and its close is the first print.
+    """
+    bars: list[Bar] = []
+    prev = open_px
+    for hhmm, close in sorted(closes.items()):
+        hh, mm = (int(p) for p in hhmm.split(":"))
+        bars.append(Bar(ts=_et(hh, mm, day=day), open=prev, high=max(prev, close),
+                        low=min(prev, close), close=close, volume=100_000))
+        prev = close
+    return BarSeries("TSLA", "1m", bars)
+
+
+def _five_minute_bars(*, open_px: float, newest_at: dt.time, newest_close: float,
+                      day: dt.date = DAY) -> BarSeries:
+    only_first = (newest_at.hour, newest_at.minute) == (9, 30)
+    first_close = newest_close if only_first else open_px
+    bars = [Bar(ts=_et(9, 30, day=day), open=open_px, high=max(open_px, first_close),
+                low=min(open_px, first_close), close=first_close, volume=1_000_000)]
+    t = _et(9, 35, day=day)
+    end = _et(newest_at.hour, newest_at.minute, day=day)
+    while t < end:
+        bars.append(Bar(ts=t, open=open_px, high=open_px, low=open_px,
+                        close=open_px, volume=500_000))
+        t += dt.timedelta(minutes=5)
+    if end > _et(9, 30, day=day):
+        bars.append(Bar(ts=end, open=open_px, high=max(open_px, newest_close),
+                        low=min(open_px, newest_close), close=newest_close,
+                        volume=500_000))
+    return BarSeries("TSLA", "5m", bars)
+
+
+@pytest.fixture()
+def config():
+    """The shipped paper configuration, with only the fire cap and window end
+    stated, so a default that drifts is a default these tests see."""
+    return load_config({}) | {"opening_drive_max_fires_per_day": 1,
+                              "opening_drive_end_min": 28.0}
+
+
+@pytest.fixture()
+def log(tmp_path):
+    return OpeningDriveLog(path=tmp_path / "opening_drive.json")
+
+
+def _read(config, at, series, log, *, webull: bool = True):
+    kw = dict(final_only=True, source="webull") if webull else {}
+    return read_drive(now=at, series=series, config=config, drive_log=log,
+                      venue_is_remote=False, **kw)
+
+
+# ========================================================== the key and the row
+def _live_row_app(tmp_path, rows: dict, env: dict | None = None):
+    """The app built the way the live service builds it: DEFAULTS, then the
+    settings table (here the last-known-good cache the service falls back to,
+    which mirrors the table), then the overlay."""
+    (tmp_path / "config_cache.json").write_text(json.dumps(rows))
+    return build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+                  **(env or {})})
+
+
+def test_a_changed_default_did_not_reach_the_running_bot_because_a_settings_row_outranked_it(
+        tmp_path):
+    """The live settings table holds ``opening_drive_start_min = 16.0``.
+
+    A row outranks a default (``storage/config_sync.py``), so editing that
+    default alone would have changed nothing on the running bot and nothing
+    anywhere would have said so. The start now lives under a NEW key with no
+    row. Build the config as the service does, row included, and the drive
+    must read its first signal at 09:31, not 09:46.
+    """
+    live_rows = {
+        "capital": 1000.0, "max_position_fraction": 0.25,
+        "max_cost_per_contract": 250.0, "opening_drive_enabled": True,
+        OLD: 16.0,
+    }
+    app = _live_row_app(tmp_path, live_rows)
+    try:
+        assert app.config[NEW] == 1.0, (
+            f"the running bot's drive start is {app.config.get(NEW)!r}, not 1.0; "
+            f"a stale {OLD}=16.0 row is still deciding it")
+        series = _one_minute_bars(closes={"09:30": 401.6})
+        reading = read_drive(now=_et(9, 31, 30), series=series, config=app.config,
+                             drive_log=None, venue_is_remote=False,
+                             final_only=True, source="webull")
+        assert reading.in_window and reading.fires, (
+            f"the live-built config still waits: {reading.why}")
+        # and 09:46 was the old answer for the same reading
+        waits = read_drive(now=_et(9, 31, 30), series=series,
+                           config=app.config | {NEW: 16.0}, drive_log=None,
+                           venue_is_remote=False, final_only=True, source="webull")
+        assert waits.fires is False and "09:46" in waits.why
+    finally:
+        app.close()
+
+
+def test_the_old_keys_stale_row_is_refused_not_obeyed():
+    """Retired, the way ``opening_drive_max_cost_fraction`` was: not in DEFAULTS,
+    so its row is refused with a complaint and read by nothing."""
+    assert OLD not in DEFAULTS
+    accepted, complaints = validate_overlay({OLD: 16.0}, DEFAULTS)
+    assert OLD not in accepted
+    assert any(OLD in c for c in complaints), complaints
+    assert OLD not in BOUNDS, "a bound for a retired key is a stale entry"
+
+
+def test_the_new_key_ships_at_nine_thirty_one_and_is_bounded_like_its_neighbours():
+    assert DEFAULTS[NEW] == 1.0
+    lo, hi = BOUNDS[NEW]
+    assert lo == 1.0, "one bar: the first final one-minute bar closes at 09:31"
+    assert hi == 60.0
+    assert lo <= DEFAULTS[NEW] <= hi
+    for good in (1.0, 5.0, 16.0, 60.0):
+        ok, _ = validate_overlay({NEW: good}, DEFAULTS)
+        assert ok[NEW] == good, good
+    for bad in (0.0, 0.5, -3.0, 61.0):
+        accepted, complaints = validate_overlay({NEW: bad}, DEFAULTS)
+        assert NEW not in accepted, bad
+        assert any(NEW in c for c in complaints), (bad, complaints)
+
+
+class _RowStore:
+    """A settings table's mirror: rows keyed by name, ``ON CONFLICT DO NOTHING``.
+
+    The real ``ConfigTable.seed`` runs against it, so what the first boot with
+    Postgres reachable writes is what the test then reads back.
+    """
+    enabled = True
+
+    def __init__(self):
+        self.rows: dict[str, str] = {}
+
+    def apply_schema(self, sql):
+        return True
+
+    def connect(self):
+        return False            # nothing to purge from a stub
+
+    def write(self, table, row, conflict_key=None):
+        self.rows.setdefault(row["key"], row["value_json"])
+        return True
+
+
+def _seeded_overlay(*, extra: dict | None = None) -> dict:
+    """What ``build`` reads back after ``seed`` has run, through the real
+    validator: every default is a row, then the operator's own rows on top."""
+    from tbot.storage.config_table import ConfigTable
+    store = _RowStore()
+    ConfigTable(mirror=store).seed(DEFAULTS, now="2026-10-03T00:00:00Z")
+    rows = {k: json.loads(v) for k, v in store.rows.items()}
+    rows.update(extra or {})
+    accepted, _ = validate_overlay(rows, DEFAULTS)
+    return accepted
+
+
+def test_editing_the_default_alone_did_not_roll_the_drive_back_once_the_row_was_seeded():
+    """The documented rollback said "set this to 16.0" in ``config.py``.
+
+    ``ConfigTable.seed`` writes every default as a row on the first boot with
+    Postgres reachable, so the new key is a row of 1.0 from then on, and a row
+    outranks a default. Composed with the real functions: the default edited to
+    16.0 still reads 1.0, and the drive keeps entering from 09:31 with nothing
+    but a WARNING to say so. The same mistake the first test in this file is
+    about, on the way back.
+    """
+    from tbot.storage.config_sync import apply_overlay
+    rows = _seeded_overlay()
+    assert rows[NEW] == 1.0, "the seed did not write the new key as a row"
+    edited_default = load_config({}) | {NEW: 16.0}
+    got = apply_overlay(edited_default, rows, env={})
+    assert got[NEW] == 1.0, (
+        "the table no longer outranks the default; the rollback comment in "
+        "config.py (and the next test) are stale")
+
+
+def test_the_rollback_to_nine_forty_six_reaches_the_seeded_running_bot(
+        tmp_path, config, log):
+    """Both rollbacks that work, through the composition ``build`` runs, with the
+    seeded row of 1.0 present. The app is built, not hand-assembled."""
+    from tbot.storage.config_sync import apply_overlay
+    series = _one_minute_bars(closes={"09:30": 401.6, "09:44": 401.7,
+                                      "09:45": 401.7})
+    seeded = _seeded_overlay()
+    assert seeded[NEW] == 1.0
+
+    # 1. the environment: outranks the row.
+    env = {"TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN": "16.0"}
+    by_env = apply_overlay(load_config(env), seeded, env=env)
+    assert by_env[NEW] == 16.0
+    # 2. the row itself, set to 16.0.
+    by_row = apply_overlay(load_config({}), _seeded_overlay(extra={NEW: 16.0}),
+                           env={})
+    assert by_row[NEW] == 16.0
+
+    for name, rolled in (("environment", by_env), ("row", by_row)):
+        rolled = rolled | {"opening_drive_max_fires_per_day": 1,
+                           "opening_drive_end_min": 28.0}
+        assert _read(rolled, _et(9, 31, 30), series, log).fires is False, name
+        assert _read(rolled, _et(9, 45, 59), series, log).fires is False, name
+        assert _read(rolled, _et(9, 46, 0), series, log).fires is True, name
+    # shipped, over the seeded 1.0 row, the same minute fires
+    shipped = apply_overlay(load_config({}), seeded, env={})
+    assert shipped[NEW] == 1.0
+    assert _read(shipped | {"opening_drive_max_fires_per_day": 1,
+                            "opening_drive_end_min": 28.0},
+                 _et(9, 31, 30), log=log, series=series).fires is True
+
+    # and through the app itself, the way the service builds it
+    for case, rows, app_env in (
+            ("environment over a seeded row", {NEW: 1.0}, env),
+            ("the row set to 16.0", {NEW: 16.0}, None)):
+        sub = tmp_path / case.replace(" ", "_")
+        sub.mkdir()
+        app = _live_row_app(sub, rows, app_env)
+        try:
+            assert app.config[NEW] == 16.0, case
+        finally:
+            app.close()
+
+
+def test_the_rollback_instructions_in_the_code_name_a_rollback_that_works():
+    """The comment on the key is what an operator reads under pressure. It must
+    name the environment variable and say that the default alone is not it."""
+    import inspect
+
+    from tbot import config as cfg_module
+    text = inspect.getsource(cfg_module)
+    at = text.index('"opening_drive_first_entry_min": 1.0')
+    comment = text[max(0, at - 3_500):at]
+    assert "TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN=16.0" in comment
+    assert "editing THIS default is not where" in comment
+    assert "The rollback is one line: set this to 16.0" not in comment
+
+
+def test_the_prod_profile_still_bars_the_drive_at_nine_thirty_one(log):
+    prod = load_config({"TBOT_PROFILE": "prod"})
+    series = _one_minute_bars(closes={"09:30": 405.0})
+    reading = _read(prod, _et(9, 31, 30), series, log)
+    assert reading.fires is False
+    assert "prod" in reading.why
+
+
+def test_the_new_key_is_below_the_window_end_by_relation_not_by_range():
+    """RELATIONS names the new key. A start at or past the end is an empty
+    window that logs nothing anyone would read as a fault."""
+    assert any(lower == NEW and upper == "opening_drive_end_min"
+               for lower, upper, _, _ in RELATIONS)
+    assert not any(OLD in (lower, upper) for lower, upper, _, _ in RELATIONS)
+    accepted, complaints = validate_overlay(
+        {NEW: 40.0}, {**DEFAULTS, "opening_drive_end_min": 30.0})
+    assert accepted == {}
+    assert any(NEW in c and "opening_drive_end_min" in c for c in complaints)
+    ok, _ = validate_overlay({NEW: 1.0}, {**DEFAULTS, "opening_drive_end_min": 28.0})
+    assert ok == {NEW: 1.0}
+
+
+# ======================================================= the first signal, 09:31
+def test_the_first_signal_waited_sixteen_minutes_on_live_one_minute_bars(config, log):
+    """On Webull's final 1-minute bars the 09:30 bar is closed at 09:31:00 and
+    the drive may read it then. It may not read it a second before."""
+    series = _one_minute_bars(closes={"09:30": 401.6})        # +0.40% from 400
+    early = _read(config, _et(9, 30, 59), series, log)
+    assert early.fires is False and early.in_window is False
+    first = _read(config, _et(9, 31, 0), series, log)
+    assert first.fires and first.direction == "up"
+    assert first.session_open == pytest.approx(400.0)
+    assert first.move == pytest.approx(0.004)
+    assert "webull 1m bar" in first.why
+    assert first.bar_age_s == pytest.approx(60.0)
+
+
+def test_the_forming_minute_is_not_a_print_at_nine_thirty_one(config, log):
+    """At 09:31:30 the 09:31 bar is still forming. Its close is a price that has
+    not finished being made; the signal is the closed 09:30 bar's, and a forming
+    bar that would flip the answer must not."""
+    series = _one_minute_bars(closes={"09:30": 400.4, "09:31": 405.0})
+    reading = _read(config, _et(9, 31, 30), series, log)
+    assert reading.fires is False                 # +0.10%, not the forming +1.25%
+    assert reading.move == pytest.approx(0.001)
+
+
+def _flat_minutes_until(newest: dt.datetime, *, last_close: float) -> BarSeries:
+    """Final one-minute bars from 09:30 to ``newest`` inclusive, flat at 400.00
+    except the last, which closes at ``last_close``."""
+    bars: list[Bar] = []
+    t = _et(9, 30)
+    while t <= newest:
+        close = last_close if t == newest else 400.0
+        bars.append(Bar(ts=t, open=400.0, high=max(400.0, close),
+                        low=min(400.0, close), close=close, volume=1))
+        t += dt.timedelta(minutes=1)
+    return BarSeries("TSLA", "1m", bars)
+
+
+@pytest.mark.parametrize("minute", list(range(33, 58)))
+def test_the_earlier_start_never_trades_on_an_old_one_minute_bar(
+        config, log, minute):
+    """Every minute of the widened window, on the Webull path. The bound is
+    three bar widths (180 s): the same cycle, the same +0.50% move, differs only
+    in how old the newest final bar is. 190 s old is refused; 130 s old is read.
+
+    A bound that only binds late in the window would let the new 09:31-09:46
+    stretch trade on a feed that stopped, which is the defect the
+    ``opening_drive_max_bar_age_s`` setting exists to stop.
+    """
+    now = _et(9, minute, 10)
+    floor = now.replace(second=0)
+    stale = _flat_minutes_until(floor - dt.timedelta(minutes=3), last_close=402.0)
+    fresh = _flat_minutes_until(floor - dt.timedelta(minutes=2), last_close=402.0)
+    refused = _read(config, now, stale, log)
+    assert refused.fires is False and refused.bar_age_s == pytest.approx(190.0)
+    assert "old" in refused.why and "limit" in refused.why, refused.why
+    read = _read(config, now, fresh, log)
+    assert read.fires is True and read.bar_age_s == pytest.approx(130.0)
+
+
+@pytest.mark.parametrize("minute", [31, 32])
+def test_nothing_is_read_at_the_very_start_unless_the_first_bar_has_closed(
+        config, log, minute):
+    """09:31 and 09:32 have no stale scenario (the newest closed bar is at most
+    130 s old), so the only way to be wrong is to read a bar that has not closed.
+
+    The series carries the closed bars (+0.10% from the open, below the 0.30%
+    trigger) and the bar still forming at the decision minute, whose close would
+    be +1.25%. Before, the series held the forming bar alone, so the drive
+    refused on "no bar stamped at the official open" and ignoring ``final_only``
+    went unseen. Here the official open is present, so the forming bar's close is
+    the only thing that can make this fire.
+    """
+    now = _et(9, minute, 10)
+    closed = {f"09:{m:02d}": 400.4 for m in range(30, minute)}
+    series = _one_minute_bars(closes={**closed, f"09:{minute:02d}": 405.0})
+    assert any(b.ts == _et(9, minute) for b in series.bars)      # it is there
+    reading = _read(config, now, series, log)
+    assert reading.fires is False
+    assert reading.move == pytest.approx(0.001), reading.why     # the closed bar's
+    assert reading.bar_age_s == pytest.approx(70.0)
+
+
+def test_the_earlier_start_never_trades_on_a_five_minute_bar_past_its_bound(
+        config, log):
+    """Any other bar source: the staleness bound still binds at every minute the
+    window now covers. The 09:30 five-minute bar read at 09:44:30 is fourteen
+    minutes old, past the 13-minute limit, and the answer is "no print"."""
+    series = _five_minute_bars(open_px=400.0, newest_at=dt.time(9, 30),
+                               newest_close=402.0)
+    young = _read(config, _et(9, 41, 0), series, log, webull=False)
+    assert young.fires is True and young.bar_age_s == pytest.approx(660.0)
+    old = _read(config, _et(9, 44, 30), series, log, webull=False)
+    assert old.fires is False
+    assert "old" in old.why and "limit" in old.why
+    assert old.bar_age_s == pytest.approx(870.0)
+
+
+def test_yesterdays_bars_are_not_todays_at_nine_thirty_one(config, log):
+    """A cached series left over from the previous session still has bars.
+
+    Asked twice, because two gates stand between yesterday's bars and a move:
+    ``read_drive`` finds no bar at today's official open, and ``latest_print``
+    -- reached directly here, where the first gate cannot hide it -- finds no
+    bar from this session.
+    """
+    from tbot.compute.opening_drive import latest_print
+    yesterday = dt.date(2026, 9, 4)
+    series = _one_minute_bars(closes={"09:30": 405.0, "09:31": 405.0}, day=yesterday)
+    reading = _read(config, _et(9, 31, 30), series, log)
+    assert reading.fires is False
+    price, _, why = latest_print(series, session_for(DAY), _et(9, 31, 30),
+                                 max_age_s=180.0, final_only=True, source="webull")
+    assert price is None and "no bars from this session" in why
+
+
+def test_a_bar_stamped_after_the_decision_is_not_known_yet(config, log):
+    """On the path that does not drop unfinished bars (any non-Webull source),
+    a bar stamped 09:32 is the future at 09:31:20 and must not be the print."""
+    series = _one_minute_bars(closes={"09:30": 400.0, "09:32": 405.0})
+    reading = _read(config, _et(9, 31, 20), series, log, webull=False)
+    assert reading.fires is False and reading.move == pytest.approx(0.0)
+
+
+# ==================================================== the book is today's, or not
+def _quote(strike: float, right: str, expiry: dt.date, *, bid: float, ask: float,
+           delta: float, quoted_at: dt.datetime | None = None) -> OptionQuote:
+    return OptionQuote(
+        occ_symbol=f"TSLA{expiry:%y%m%d}{right}{int(strike * 1000):08d}",
+        root="TSLA", expiry=expiry, right=right, strike=strike, bid=bid, ask=ask,
+        bid_size=50, ask_size=50, last=(bid + ask) / 2, volume=8000.0,
+        open_interest=5000.0, iv=0.45, delta=delta, gamma=0.01, theta=-0.20,
+        vega=0.20, quoted_at=quoted_at)
+
+
+def _book(*, snapshot_ts, ingest_ts, publisher_stamped=True, assumed_delay_s=0.0,
+          age_basis=None, quotes=None, source="webull_chain") -> ChainSnapshot:
+    expiry = DAY + dt.timedelta(days=3)
+    quotes = quotes if quotes is not None else [
+        _quote(402.0, "C", expiry, bid=0.88, ask=0.90, delta=0.30)]
+    return ChainSnapshot(source=source, snapshot_ts=snapshot_ts,
+                         ingest_ts=ingest_ts, spot=401.0, quotes=quotes,
+                         publisher_stamped=publisher_stamped,
+                         assumed_delay_s=assumed_delay_s, age_basis=age_basis)
+
+
+def _fire_reading(at):
+    from tbot.compute.opening_drive import DriveReading
+    return DriveReading(at=at, fires=True, in_window=True, direction="up",
+                        move=0.004, session_open=400.0, last=401.6, why="fired")
+
+
+def test_a_book_captured_before_the_bell_was_priced_as_todays(config):
+    """The previous session's last book, wearing today's timestamp.
+
+    Measured: all nine opening-window Nasdaq books were 100.0% identical to the
+    previous session's last book. At 09:31 a Webull book whose own stamp is
+    09:29:50 is exactly that, and the drive must not buy from it however fresh
+    its ingest time looks.
+    """
+    at = _et(9, 31, 20)
+    before = _book(snapshot_ts=_et(9, 29, 50), ingest_ts=at, age_basis="measured_stamps")
+    after = _book(snapshot_ts=_et(9, 30, 40), ingest_ts=at, age_basis="measured_stamps")
+    assert select_contract(before, _fire_reading(at), asof=DAY, config=config) is None
+    assert select_contract(after, _fire_reading(at), asof=DAY, config=config) is not None
+    assert "before the official open" in (
+        book_refusal(before, _fire_reading(at)) or "")
+    assert book_refusal(after, _fire_reading(at)) is None
+
+
+def test_a_book_with_no_capture_time_is_refused_not_assumed(config):
+    """Unknown is not zero: a book that cannot say when it was struck is not
+    allowed to be today's."""
+    at = _et(9, 31, 20)
+    book = _book(snapshot_ts=_et(9, 31, 15), ingest_ts=at, age_basis="measured_stamps")
+    naive = dataclasses.replace(book, snapshot_ts=dt.datetime(2026, 9, 8, 9, 31, 15))
+    missing = dataclasses.replace(book, snapshot_ts=None)
+    no_ingest = dataclasses.replace(book, ingest_ts=None)
+    for broken in (naive, missing, no_ingest):
+        assert book_captured_at(broken) is None
+        assert select_contract(broken, _fire_reading(at), asof=DAY,
+                               config=config) is None
+        assert book_refusal(broken, _fire_reading(at))
+
+
+def test_a_source_whose_age_is_only_assumed_keeps_the_fifteen_minute_floor(config):
+    """The old floor, kept for every source that does not stamp its own capture.
+
+    The Nasdaq-era chain is ``ASSUMED_DELAY_S`` behind by assumption. At open+14
+    its freshest content is stamped one minute before the bell. The arithmetic
+    that used to live in a settings bound (15.0 minutes) now lives where the book
+    is in hand, and applies to exactly the sources that need it.
+    """
+    for hh, mm, ok in ((9, 31, False), (9, 44, False), (9, 45, True), (9, 46, True)):
+        at = _et(hh, mm, 30)
+        book = _book(snapshot_ts=at, ingest_ts=at, publisher_stamped=False,
+                     assumed_delay_s=ASSUMED_DELAY_S, source="nasdaq_chain")
+        picked = select_contract(book, _fire_reading(at), asof=DAY, config=config)
+        assert (picked is not None) is ok, (hh, mm, book_refusal(book, _fire_reading(at)))
+
+
+def test_a_legacy_unstamped_source_claiming_no_delay_is_still_treated_as_delayed(
+        config):
+    """``assumed_delay_s`` 0.0 on an unstamped book is a claim of zero age that
+    nobody measured. The floor is the declared delay, not the claim."""
+    at = _et(9, 31, 20)
+    book = _book(snapshot_ts=at, ingest_ts=at, publisher_stamped=False,
+                 assumed_delay_s=0.0, source="cboe_delayed")
+    assert select_contract(book, _fire_reading(at), asof=DAY, config=config) is None
+    late = _et(9, 46, 0)
+    assert select_contract(
+        dataclasses.replace(book, snapshot_ts=late, ingest_ts=late),
+        _fire_reading(late), asof=DAY, config=config) is not None
+
+
+def test_a_webull_book_that_declares_a_delay_is_judged_on_the_worse_age(config):
+    """``declared_delay`` wins when the vendor says the book is 15 minutes behind
+    though its stamps look fresh: the measured age is small and the assumed
+    excess carries the rest. The capture is ingest minus the WHOLE age."""
+    at = _et(9, 31, 20)
+    delayed = _book(snapshot_ts=_et(9, 31, 15), ingest_ts=at, publisher_stamped=False,
+                    assumed_delay_s=895.0, age_basis="declared_delay")
+    assert book_captured_at(delayed) == at - dt.timedelta(seconds=900)
+    assert select_contract(delayed, _fire_reading(at), asof=DAY,
+                           config=config) is None
+
+
+def test_a_row_stamped_before_the_bell_is_not_ranked_beside_todays(config):
+    """A book can be stamped after the bell as a whole while one row, not
+    updated since yesterday, still carries last session's quote time. Rank only
+    what is today's: the stale row is dropped before comparing, not after."""
+    at = _et(9, 31, 40)
+    expiry = DAY + dt.timedelta(days=3)
+    stale = _quote(400.0, "C", expiry, bid=0.95, ask=0.97, delta=0.45,
+                   quoted_at=_et(16, 0, day=DAY - dt.timedelta(days=1)))
+    today = _quote(402.0, "C", expiry, bid=0.88, ask=0.90, delta=0.30,
+                   quoted_at=_et(9, 31, 5))
+    book = _book(snapshot_ts=_et(9, 31, 5), ingest_ts=at, age_basis="measured_stamps",
+                 quotes=[stale, today])
+    picked = select_contract(book, _fire_reading(at), asof=DAY, config=config)
+    assert picked is not None and picked.occ_symbol == today.occ_symbol, (
+        "the higher-delta row stamped yesterday was chosen")
+    only_stale = dataclasses.replace(book, quotes=[stale])
+    assert select_contract(only_stale, _fire_reading(at), asof=DAY,
+                           config=config) is None
+
+
+def test_an_unstamped_row_in_a_stamped_book_is_judged_by_the_book(config):
+    """Rows that carry no quote time (``None``) are not refused for it: the
+    book's own capture time is the evidence, and absent row evidence is not
+    evidence against."""
+    at = _et(9, 31, 20)
+    book = _book(snapshot_ts=_et(9, 30, 40), ingest_ts=at, age_basis="measured_stamps")
+    assert select_contract(book, _fire_reading(at), asof=DAY, config=config) is not None
+
+
+def test_the_old_floor_arithmetic_and_the_assumed_delay_cannot_drift_apart():
+    """The legacy floor is the nasdaq chain's declared delay, imported."""
+    from tbot.compute import opening_drive as od
+    assert od.ASSUMED_BOOK_DELAY_S == ASSUMED_DELAY_S
+
+
+# ============================== pricing at 09:31: the recorded Webull ask alone
+AT = dt.datetime(2026, 9, 3, 9, 31, 49, tzinfo=ET)
+HALF = 0.5
+
+
+@pytest.fixture()
+def app(tmp_path):
+    a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    a.config["opening_drive_budget_share"] = HALF
+    yield a
+    a.close()
+
+
+def _webull_stamped(snapshot):
+    """The Cboe fixture's contracts, presented as a book Webull stamped five
+    seconds ago with a live underlying -- the shape the live chain has."""
+    ingest = AT.astimezone(dt.UTC)
+    return dataclasses.replace(
+        snapshot, source="webull_chain", ingest_ts=ingest,
+        snapshot_ts=ingest - dt.timedelta(seconds=5), publisher_stamped=True,
+        assumed_delay_s=0.0, age_basis="measured_stamps",
+        underlying_last=snapshot.spot, underlying_realtime=True,
+        underlying_last_ts=ingest - dt.timedelta(seconds=2))
+
+
+def test_a_stamped_book_at_nine_thirty_one_is_priced_from_the_recorded_ask_alone(
+        app, snapshot):
+    """The repricing correction refuses for 30 minutes after the bell
+    (``freshmark.WARMUP_MINUTES``). With a book Webull stamped five seconds ago
+    nothing needs correcting, so the entry must be priced from the recorded ask
+    and must not be refused for the whole warm-up. A correction invented to
+    fill the gap would be a modelled price quoted as a recorded one."""
+    session = session_for(AT.date())
+    assert session is not None
+    bars = [Bar(ts=session.open + dt.timedelta(minutes=m), open=400.0, high=402.0,
+                low=400.0, close=402.0 if m == 0 else 400.0, volume=500_000)
+            for m in (0,)]
+    app.dashboard.intraday = BarSeries("TSLA", "5m", bars)
+    app.dashboard.regime = None
+    book = _webull_stamped(snapshot)
+    propose = _make_proposer(app.config, app.dashboard,
+                             app.dashboard.opening_drive_log)
+    result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True)
+    intents = [i for i in propose(book, [], result)
+               if (i.meta or {}).get("strategy") == "opening_drive"]
+    assert intents, (
+        "the drive proposed nothing at 09:31:49 on a fresh Webull-stamped "
+        f"book: {result.errors}")
+    meta = intents[0].meta
+    assert meta["limit_basis"] == "recorded", meta["limit_basis"]
+    assert meta["limit_shift"] == 0.0
+    assert meta["limit_recorded"] == pytest.approx(intents[0].limit_price)
+    # and the book it was priced from is today's, which is why it was allowed
+    assert book_refusal(book, _fire_reading(AT)) is None
+
+
+def _morning_proposal(app, book, caplog):
+    session = session_for(AT.date())
+    bars = [Bar(ts=session.open, open=400.0, high=402.0, low=400.0, close=402.0,
+                volume=500_000)]
+    app.dashboard.intraday = BarSeries("TSLA", "5m", bars)
+    app.dashboard.regime = None
+    propose = _make_proposer(app.config, app.dashboard,
+                             app.dashboard.opening_drive_log)
+    result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True)
+    with caplog.at_level("INFO", logger="tbot.compute.opening_drive"):
+        intents = [i for i in propose(book, [], result)
+                   if (i.meta or {}).get("strategy") == "opening_drive"]
+    return intents, result
+
+
+def test_the_same_morning_book_read_as_yesterdays_proposes_nothing(
+        app, snapshot, caplog):
+    """The control: same clock, same bars, same fresh ingest, but the book's own
+    stamp is 129 seconds before the decision, which is 09:29:40 -- before the
+    bell.
+
+    129 s is chosen to sit inside the 300 s entry-freshness limit, so the age
+    gates, the repricing and the budget all pass it and the book guard is the one
+    thing between this book and an order. (A stamp from the previous close was
+    refused by the age gate long before the guard was asked, which is why the
+    earlier version of this test survived the guard being removed.) The book a
+    minute later, stamped after the bell, is the positive control: same code,
+    same quotes, and it trades.
+    """
+    ingest = AT.astimezone(dt.UTC)
+    book = _webull_stamped(snapshot)
+    yesterdays = dataclasses.replace(
+        book, snapshot_ts=ingest - dt.timedelta(seconds=129))
+    assert yesterdays.data_age_s == pytest.approx(129.0)
+    assert yesterdays.data_age_s < app.config["max_chain_staleness_s"]
+    assert book_refusal(yesterdays, _fire_reading(AT)) is not None
+
+    intents, result = _morning_proposal(app, yesterdays, caplog)
+    assert intents == [], "the drive bought from a book struck before the bell"
+    assert "before the official open" in caplog.text
+
+    todays = dataclasses.replace(book, snapshot_ts=ingest - dt.timedelta(seconds=60))
+    caplog.clear()
+    intents, result = _morning_proposal(app, todays, caplog)
+    assert intents, f"the control book was refused too: {result.errors}"
+
+
+def test_the_budget_and_the_cap_are_what_they_were_at_nine_thirty_one(tmp_path):
+    """One contract, the same budget, the same live cap: nothing but the clock
+    moved."""
+    cfg = load_config({})
+    assert cfg["opening_drive_budget_share"] == 1.0
+    assert cfg["opening_drive_max_fires_per_day"] >= 1
+    assert drive_budget(cfg) == pytest.approx(250.0)
+    assert affordable_cap(cfg, Portfolio(starting_cash=764.44)) == pytest.approx(
+        191.11, abs=0.005)
+
+
+def test_with_the_new_key_at_sixteen_the_whole_drive_is_as_it_was(config, log):
+    """The switch off: 09:46 to 09:58 on the same bars, nothing before it."""
+    rolled = config | {NEW: 16.0}
+    for hh, mm, fires in ((9, 31, False), (9, 45, False), (9, 46, True),
+                          (9, 57, True), (9, 58, False)):
+        now = _et(hh, mm, 10)
+        series = _flat_minutes_until(now.replace(second=0) - dt.timedelta(minutes=1),
+                                     last_close=402.0)
+        got = _read(rolled, now, series, log)
+        assert got.fires is fires, (hh, mm, got.why)
+
+
+def test_with_the_new_key_at_sixteen_the_two_book_guards_change_no_pick(
+        config, monkeypatch):
+    """The switch off is not only the window. ``book_refusal`` and
+    ``_row_predates_open`` stay on when the key is 16.0, so "the bot behaves as
+    before" needs them to be inert on every healthy book of 09:46 to 09:57.
+
+    Healthy means what the live sources ship: Webull stamped a few seconds ago,
+    rows stamped after the bell or not stamped at all; and a source whose age is
+    only assumed, at or after the old 15-minute floor. For each, the pick with
+    the guards must be the pick with both neutered -- the rule as it stood before
+    this change -- and it must exist, so an over-strict guard cannot pass by both
+    sides returning nothing.
+    """
+    from tbot.compute import opening_drive as od
+    rolled = config | {NEW: 16.0}
+    expiry = DAY + dt.timedelta(days=3)
+
+    def rows(at):
+        return [
+            _quote(402.0, "C", expiry, bid=0.88, ask=0.90, delta=0.30,
+                   quoted_at=at - dt.timedelta(seconds=20)),
+            _quote(404.0, "C", expiry, bid=0.60, ask=0.62, delta=0.22),   # unstamped
+            _quote(400.0, "C", expiry, bid=1.10, ask=1.12, delta=0.38,
+                   quoted_at=at - dt.timedelta(seconds=45)),
+        ]
+
+    cases = []
+    for hh, mm in ((9, 46), (9, 50), (9, 57)):
+        at = _et(hh, mm, 20)
+        cases.append(("webull", at, _book(
+            snapshot_ts=at - dt.timedelta(seconds=5), ingest_ts=at,
+            age_basis="measured_stamps", quotes=rows(at))))
+        cases.append(("nasdaq", at, _book(
+            snapshot_ts=at, ingest_ts=at, publisher_stamped=False,
+            assumed_delay_s=ASSUMED_DELAY_S, quotes=rows(at),
+            source="nasdaq_chain")))
+
+    def picks():
+        return [(name, select_contract(book, _fire_reading(at), asof=DAY,
+                                       config=rolled))
+                for name, at, book in cases]
+
+    with_guards = picks()
+    monkeypatch.setattr(od, "book_refusal", lambda snapshot, reading: None)
+    monkeypatch.setattr(od, "_row_predates_open", lambda quote, opened: False)
+    without_guards = picks()
+    assert [p.occ_symbol if p else None for _, p in with_guards] == \
+           [p.occ_symbol if p else None for _, p in without_guards]
+    assert all(p is not None for _, p in with_guards), [
+        n for n, p in with_guards if p is None]

@@ -25,7 +25,7 @@ Clamping would let a request for 100% of the account read, in the log, as
 though 25% had been asked for.
 
 **Orderings.** A range speaks about one key alone, and some rules need two keys
-to stand in an order. ``opening_drive_start_min`` at 60 with
+to stand in an order. ``opening_drive_first_entry_min`` at 60 with
 ``opening_drive_end_min`` at 17 satisfies both ranges and leaves a window the
 drive can never be inside, firing nothing and logging nothing. Those live in
 ``RELATIONS`` and are checked against the configuration the row is about to
@@ -342,30 +342,49 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # number for a key that is not listed here, and a settings row is obeyed
     # silently.
     #
-    # **`opening_drive_start_min` floors at 15.0 because it is coupled to
-    # `ASSUMED_DELAY_S` by arithmetic and by nothing else.** The chain the
-    # proposal is priced from is 900s behind, so at open+16 the freshest
-    # content is stamped one minute after the bell; at open+14 it is stamped
-    # one minute *before* it, which is the previous session's book wearing
-    # today's timestamp. Measured, not argued: all nine opening-window Nasdaq
-    # books in the recorded store are 100.0% identical -- mid for mid, on 20-34
-    # shared contracts -- to the previous session's last book, while the very
-    # next book after open+15m is 0.0% identical on 538-558. The default sits
-    # one minute above the floor, and that minute is the whole margin.
+    # **`opening_drive_first_entry_min` floors at 1.0 -- one bar -- and no
+    # longer at 15.0.** The 15.0 was `opening_drive_start_min`'s floor, there
+    # because that setting was coupled to `ASSUMED_DELAY_S` by arithmetic and
+    # by nothing else. The chain the proposal is priced from was 900s behind, so
+    # at open+16 the freshest content is stamped one minute after the bell and
+    # at open+14 one minute *before* it, which is the previous session's book
+    # wearing today's timestamp. Measured, not argued: all nine opening-window
+    # Nasdaq books in the recorded store were 100.0% identical -- mid for mid,
+    # on 20-34 shared contracts -- to the previous session's last book, while
+    # the very next book after open+15m was 0.0% identical on 538-558.
+    #
+    # The real protection was always the point-in-time fact that the book in
+    # hand was captured after the bell, and a bound on a settings row can only
+    # state it as a number of minutes. It is now checked where the book is in
+    # hand: `opening_drive.book_refusal`, called by `select_contract`, reads the
+    # book's own capture time for a source that stamps it (Webull) and refuses
+    # a book captured before the official open or with no capture time; for a
+    # source whose age is only assumed it applies the same 900 s arithmetic the
+    # floor of 15 stated, so the old protection is not weakened for those.
+    # `test_a_source_whose_age_is_only_assumed_keeps_the_fifteen_minute_floor`
+    # holds that line.
+    #
+    # 1.0 is the floor because the first final one-minute bar (09:30) closes at
+    # 09:31:00; a start earlier than that has no closed print to read, and the
+    # drive would refuse on "no bar stamped at the official open" anyway.
     #
     # The ceiling is 60.0 because a "drive" that starts an hour after the open
     # is not the strategy this was measured as; the operator wanting a later
-    # entry wants a different proposer.
-    "opening_drive_start_min": (15.0, 60.0),
+    # entry wants a different proposer. 16.0 restores 09:46, but it must be set
+    # where a row cannot outrank it: `TBOT_OPENING_DRIVE_FIRST_ENTRY_MIN=16.0` in
+    # the service environment, or the settings row itself. Editing the default in
+    # `config.py` alone does nothing once `seed` has written the row (a row
+    # outranks a default); see the comment on the key there.
+    "opening_drive_first_entry_min": (1.0, 60.0),
     # The end of the window, in minutes after the same official open. 390 is
     # 16:00 ET, the close itself, past which the window cannot mean anything.
-    # The floor is 16.0, one minute above `opening_drive_start_min`'s own
-    # floor, which is the narrowest non-empty window those two floors can form.
+    # The floor is 16.0, which is the old window's first minute (09:46): the
+    # end can never be placed inside the first fifteen minutes by a row.
     #
     # **That is the whole of what this scalar range says.** It was written here
     # as "so a row cannot put the end at or below the start", and it cannot do
     # that: two independent ranges have no way to express a relation between
-    # their keys. `{"opening_drive_start_min": 60.0, "opening_drive_end_min":
+    # their keys. `{"opening_drive_first_entry_min": 60.0, "opening_drive_end_min":
     # 17.0}` satisfies both bounds, and `read_drive` then tests
     # `start <= local < end` on an empty interval that never fires and logs
     # nothing anyone would read as a fault. :data:`RELATIONS` is the mechanism
@@ -420,12 +439,15 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # 1.0 is the floor because the drive is measured from a one-minute bar --
     # `opening_drive_max_bar_age_s` floors at 60.0 "because that is one bar" --
     # so below a minute two fires can come from the same bar. 375.0 is the
-    # ceiling: `opening_drive_end_min`'s own ceiling of 390 less
-    # `opening_drive_start_min`'s floor of 15 is the widest window these bounds
-    # permit, and above that a second fire is arithmetically impossible, so the
-    # key would silently mean `opening_drive_max_fires_per_day = 1` written
-    # where nobody would look for it. A longer gap is the safer direction, so
-    # that ceiling guards meaning rather than money.
+    # ceiling, set when the widest window these bounds permitted was 375
+    # (`opening_drive_end_min`'s ceiling of 390 less the old start's floor of
+    # 15); above the widest window a second fire is arithmetically impossible,
+    # so the key would silently mean `opening_drive_max_fires_per_day = 1`
+    # written where nobody would look for it. The widest window is now 389
+    # (390 less `opening_drive_first_entry_min`'s floor of 1) and the ceiling is
+    # deliberately left where it was: a longer gap is the safer direction, so it
+    # guards meaning rather than money, and a bound is not widened because a
+    # neighbour moved.
     "drive_refire_min_gap_min": (1.0, 375.0),
     # Freshness. Beyond these the data is not what the gates assume it is.
     "max_chain_staleness_s": (30, 7_200),
@@ -520,7 +542,7 @@ claiming otherwise has been wrong once already.
 
 RELATIONS: tuple[tuple[str, str, bool, str], ...] = (
     # (lower key, upper key, must the order be STRICT, what breaks if it is not)
-    ("opening_drive_start_min", "opening_drive_end_min", True,
+    ("opening_drive_first_entry_min", "opening_drive_end_min", True,
      "`read_drive` tests `start <= local < end`, so an end at or below the "
      "start is an empty window: the drive never fires and logs nothing anyone "
      "would read as a fault"),
@@ -540,7 +562,7 @@ RELATIONS: tuple[tuple[str, str, bool, str], ...] = (
 cannot express a relation between two of them. The comment on
 ``opening_drive_end_min`` claimed for a while that its floor of 16.0 stopped a
 row putting the end at or below the start; it did not, and could not.
-``{"opening_drive_start_min": 60.0, "opening_drive_end_min": 17.0}`` satisfies
+``{"opening_drive_first_entry_min": 60.0, "opening_drive_end_min": 17.0}`` satisfies
 both ranges, is accepted by every type and bound check, and yields a window
 ``read_drive`` can never be inside -- a strategy switched off by arithmetic,
 with nothing in any log to say so.

@@ -11,6 +11,7 @@ shape they serve it -- and the file says so, here and in the tests that use it.
 """
 from __future__ import annotations
 
+from tests.ui2b_support import cost_alt_missing, exit_arms_off, switches_payload
 from tests.ui7_support import (
     load_pre_ui7_fixture,
     market,
@@ -189,4 +190,10 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     r["/api/intraday"] = {"available": False,
                           "note": "no five-minute series this cycle",
                           "last_bar_at": None, "last_bar_age_s": None, "stale": None}
+    # UI-2b: the readers for the exit arms, the cost alternatives and the switches.
+    # The arms are off (their default), no cost-alternatives report has been
+    # written yet, and a few switches are on, off and unreadable.
+    r["/api/exit_arms"] = exit_arms_off()
+    r["/api/cost_alternatives"] = cost_alt_missing()
+    r["/api/switches"] = switches_payload()
     return r

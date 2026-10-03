@@ -288,12 +288,30 @@ class Lot:
     venue: str | None = None
 
 
+def _lots_oldest_first(lots: tuple[Lot, ...]) -> tuple[Lot, ...]:
+    """``lots`` ordered by when each was FILLED, not by when it was applied.
+
+    A fill can reach the book out of time order (a late discovery from the venue, a
+    replay of two sources), and the ledger replays by ``filled_at`` after a restart,
+    so a live process that consumed lots in applied order disagreed with a restarted
+    one about which lot a partial sell closed. A lot with no fill time is the
+    oldest: it stands for contracts held before anything here recorded a time, and
+    nothing is ever invented for it. The sort is stable, so equal times keep the
+    order they were applied in.
+    """
+    return tuple(sorted(lots, key=lambda lot: (lot.filled_at is not None,
+                                                lot.filled_at or dt.datetime.min.replace(
+                                                    tzinfo=dt.UTC))))
+
+
 def _lots_reduced_fifo(lots: tuple[Lot, ...], closing: int) -> tuple[Lot, ...]:
     """``lots`` after ``closing`` contracts are sold, oldest purchase first.
 
     ``closing`` is positive. A lot that is only partly sold stays, smaller, with
     its own price and clock: the contracts left are still the ones bought at that
-    moment. Nothing here re-times, re-prices or merges a lot.
+    moment. Nothing here re-times, re-prices or merges a lot. "Oldest" is the
+    tuple's own order, which ``apply_fill`` keeps by fill time
+    (:func:`_lots_oldest_first`) whatever order the fills were applied in.
     """
     remaining = closing
     kept: list[Lot] = []
@@ -945,7 +963,8 @@ class Portfolio:
             realised_at_open = realised
             exit_half = fill_half
             entry_day = market_date(fill.filled_at)
-            lots = (Lot(qty, price, fill.filled_at, fill.venue),)
+            # A zero-quantity fill opens nothing: no zero-size lot is recorded.
+            lots = (Lot(qty, price, fill.filled_at, fill.venue),) if qty else ()
         elif (pos.quantity > 0) == (qty > 0):
             # Adding to the same side: weighted-average the cost.
             avg_cost = (
@@ -957,7 +976,12 @@ class Portfolio:
             entry_day = market_date(fill.filled_at)
             # A second purchase is a second lot: its own size, price and clock.
             # `opened_at` stays the first purchase's, exactly as before.
-            lots = (*lots, Lot(qty, price, fill.filled_at, fill.venue))
+            # Kept oldest-first by FILL time, not applied order: a fill that
+            # arrives late must not be the first sold. (`qty` is never zero
+            # here: a zero-quantity fill on a held position takes the branch
+            # below, and on a flat one the opening branch above.)
+            lots = _lots_oldest_first(
+                (*lots, Lot(qty, price, fill.filled_at, fill.venue)))
             # The venue is not re-derived here. A fill naming a different known
             # venue never reaches this branch -- the interlock above refused it
             # -- and one naming the same venue, or naming none, leaves the
