@@ -865,6 +865,13 @@ def gate_g10(facts: LogFacts, ledger: Path | None, session: Session) -> dict[str
                      "state across the session is unknown, not healthy")
     if not cycles:
         return _item("G10", title, NOT_MEASURED, "no in-session cycle line in the log")
+    # A cycle is dated by the start its summary prints, to the second; the ledger
+    # stamps a transition with the cycle's own ``now``, to the microsecond. Compared
+    # raw, an event inside its own cycle's second sorts AFTER that cycle's start and
+    # is attributed to the next cycle (WB-D-2-FOLLOW verifier, O-2). Both sides are
+    # compared at whole-second resolution. The sort is stable, so two transitions
+    # in one second keep their recorded order.
+    events = [(t.replace(microsecond=0), s) for t, s in events]
     events.sort(key=lambda e: e[0])
     stamps = [e[0] for e in events]
     healthy = 0

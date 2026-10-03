@@ -854,6 +854,44 @@ def test_a_state_recorded_from_the_log_alone_failed_the_ladder_gate(gate, day):
     assert g10["status"] == "FAIL" and g10["figures"]["events_from_log"] == 2
 
 
+def _add_health_events(ledger: Path, events: list[tuple[dt.datetime, str]]) -> None:
+    """Append ``webull_bars`` transitions stamped to the microsecond, as the bot writes them."""
+    con = sqlite3.connect(ledger)
+    for at, status in events:
+        con.execute("INSERT INTO source_health_event VALUES ('webull_bars', ?, ?, NULL)",
+                    (at.astimezone(dt.UTC).isoformat(), status))
+    con.commit()
+    con.close()
+
+
+def test_a_health_event_stamped_inside_its_cycles_second_left_that_cycle_unobserved(gate, day):
+    """The cycle prints its start to the second; the ledger stamps the event to the microsecond.
+
+    A perfect session whose first healthy observation is recorded in the first
+    in-session cycle (stamped 09:30:11.545, the summary printing 09:30:11) was
+    judged on 09:30:11.000 and that cycle counted 'unobserved', so the session
+    could never print 'THIS SESSION PASSES' (WB-D-2-FOLLOW verifier).
+    """
+    _ledger(day.ledger, health=[])
+    _add_health_events(day.ledger, [(_cycle_t(0) + dt.timedelta(microseconds=545496),
+                                     "healthy")])
+    g10 = day.items(gate)["G10"]
+    assert g10["figures"]["state_unknown_cycles"] == 0, g10
+    assert g10["status"] == "PASS", g10
+
+
+def test_a_transition_stamped_inside_its_cycles_second_left_that_cycle_healthy(gate, day):
+    """The other direction: a healthy-to-dead event within the second of cycle k is cycle k's."""
+    _ledger(day.ledger, health=[(-60, "healthy")])
+    _add_health_events(day.ledger, [(_cycle_t(100) + dt.timedelta(microseconds=545496),
+                                     "dead"),
+                                    (_cycle_t(160) + dt.timedelta(microseconds=1), "healthy")])
+    g10 = day.items(gate)["G10"]
+    assert g10["status"] == "FAIL" and g10["figures"]["not_healthy_cycles"] == 60, g10
+    # the count alone is the same one cycle late; which cycle it starts at is the test
+    assert g10["figures"]["first_not_healthy"][0] == f"{_cycle_t(100):%H:%M:%S}", g10
+
+
 # =========================================================== unmeasured, floor
 def test_an_unmeasured_gate_item_was_reported_as_a_pass(gate, day, tmp_path):
     """Nothing measured, nothing passes -- at three depths, so no one layer hides another.
