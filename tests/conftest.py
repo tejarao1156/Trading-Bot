@@ -32,6 +32,44 @@ SNAP_ASOF = dt.date(2026, 9, 3)
 SNAP_INGEST = dt.datetime(2026, 9, 3, 13, 50, 0, tzinfo=dt.UTC)
 
 
+# ------------------------------------- children import the code under test
+def _child_python_module():
+    """``tests/_child_python.py``, or ``None`` in a COPY of this conftest.
+
+    ``test_money_suite_isolation`` and ``test_webull_chain_suite_isolation``
+    copy this file into a scratch tree to run a nested pytest; there is no
+    ``tests`` package and no checkout beside it, and their in-process imports
+    come from a ``pythonpath`` ini. Nothing in them starts a child that needs a
+    shim. In the real tree the import cannot fail without
+    ``test_a_child_python_imported_the_main_checkout`` failing first.
+    """
+    try:
+        from tests import _child_python
+    except ImportError:
+        return None
+    return _child_python
+
+
+def pytest_configure(config):
+    """Export a colon-free ``tbot`` shim on ``PYTHONPATH`` for the session.
+
+    The venv is an editable install of the MAIN checkout, so a test's child
+    interpreter in a worktree imported main's code and judged the wrong thing.
+    ``tests/_child_python.py`` explains the mechanism; the export is undone in
+    ``pytest_unconfigure`` and happens nowhere else.
+    """
+    module = _child_python_module()
+    if module is not None:
+        module.install()
+
+
+def pytest_unconfigure(config):
+    """Put ``PYTHONPATH`` back and delete the shim directory."""
+    module = _child_python_module()
+    if module is not None:
+        module.uninstall()
+
+
 # --------------------------------------------------- the network is opt-in
 def pytest_addoption(parser):
     """``--network`` runs the tests that call a live third party."""
