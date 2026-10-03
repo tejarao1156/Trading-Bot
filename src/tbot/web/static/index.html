@@ -915,7 +915,7 @@
   <section class="s12" id="switches-sec">
     <h2>Switches <span class="tag" id="t-switches"></span></h2>
     <div class="cap" id="switches-asof">No reading yet</div>
-    <div class="scroll" style="max-height:420px">
+    <div class="scroll" style="max-height:520px">
       <table><thead><tr><th>Switch</th><th>State</th><th>Set by</th>
         <th style="text-align:left">What it does</th>
         <th style="text-align:left">To change it, put this line in .env</th></tr></thead>
@@ -927,7 +927,7 @@
   <section>
     <h2>Feature status <span class="tag" id="t-features"></span></h2>
     <div class="muted" style="font-size:10px;margin-bottom:6px">Subsystems read from, or
-      asserted about, the running process. What is switched on or off is the Switches panel above.</div>
+      asserted about, the running process. What is switched on or off, and how many, is counted once: in the Switches panel above.</div>
     <div class="scroll" style="max-height:200px">
       <table><thead><tr><th>Feature</th><th>State</th><th>Since</th></tr></thead>
         <tbody id="features"></tbody></table>
@@ -2398,6 +2398,17 @@ function renderTrades(d, pl){
             `${k} ${v==null?"—":Number(v).toFixed(3)}`).join(" · ") : null],
       ["why sold", sold.reason||"—"],
       ["exit detail", sold.detail],
+      // LOT-CLOCK plan A4. The exit ladder times a whole position from its FIRST
+      // purchase, so an add-on can be sold by "held 2.0 hours" after far less of its
+      // own. Which lot this was, the position's clock and the lot's own age, in
+      // trading minutes; the sentence is the server's and is absent unless the
+      // position's clock sold the lot early. An API that predates the fields draws
+      // nothing here.
+      ["lot", t.lot_no==null?null
+        : `lot ${esc(t.lot_no)} of its position${t.lot_no>1?" (an add-on)":""}`
+          +(t.position_opened_at?` · the position opened ${esc(etStamp(t.position_opened_at))}`:" · the position's open time is not known")
+          +(t.own_age_trading_minutes==null?"":` · this lot's own age at the sale ${esc(Number(t.own_age_trading_minutes).toFixed(1))} trading min`)],
+      ["clock", t.clock_note?esc(t.clock_note):null],
       ["opened", etStamp(t.opened_at)], ["closed", etStamp(t.closed_at)],
       ["gross / fees", `${signed(t.gross)} / -$${Number(t.fees).toFixed(3)}`],
       // `null` is a read that failed; absent is an API that predates this.
@@ -2960,13 +2971,15 @@ function buyLegend(lim, stale){
 }
 
 function renderDrive(d){
-  // The Opening Drive fires 09:46-09:58 ET on a move from the official open.
+  // The Opening Drive fires inside the entry window the configuration defines (served as
+  // `window`, read from the config, never typed here) on a move from the official open.
   // For most of the session the useful answer is why it did NOT fire, which
   // was computed every cycle and shown nowhere: app.py wrote the reading, the
   // state never declared it, and nothing read it back.
   const el=$("c-drive"); if(!el) return;
+  const win=(d&&d.window&&d.window.label)?` · entry window ${esc(d.window.label)}`:"";
   if(!d||!d.available){el.textContent="drive —";el.className="chip";
-    el.title=(d&&d.why)||"no reading yet this session";return}
+    el.title=((d&&d.why)||"no reading yet this session")+win;return}
   const mv=d.move==null?"":` ${d.move>=0?"+":""}${(d.move*100).toFixed(2)}%`;
   el.textContent=d.fires?`drive ${d.direction}${mv}`
     :(d.in_window?`drive: no${mv}`:"drive: outside window");
@@ -2974,7 +2987,7 @@ function renderDrive(d){
   // Stale is always visibly stale: the move is measured off a five-minute bar,
   // and a bar too old to trust is the difference between a signal and a guess.
   const age=d.bar_age_s==null?"":` (bar ${Math.round(d.bar_age_s)}s old)`;
-  el.title=esc(d.why||"")+age;
+  el.title=esc(d.why||"")+age+win;
 }
 
 function freshSummary(f){
@@ -3619,9 +3632,11 @@ function renderExitArms(d){
     :"No row has been written.");
   cap(bits.join(" "),d.stale?"warn":"");
   if(off){
-    st.innerHTML='<div class="cap warn"><b>Switched off.</b> The exit arms are off by default '
-      +'(exit_arms_enabled is false), so nothing is being graded. They send no order and change no exit when on. '
-      +'This page changes nothing: the line is <code>TBOT_EXIT_ARMS_ENABLED=true</code> in .env, then a restart.'
+    // The switch the engine reads is exit_arms_shadow_enabled (on unless switched off). The
+    // older exit_arms_enabled is only a copy of it, so a line for THAT key changes nothing.
+    st.innerHTML='<div class="cap warn"><b>Switched off.</b> The exit arms are switched off '
+      +'(exit_arms_shadow_enabled is false), so nothing is being graded. They send no order and change no exit when on. '
+      +'This page changes nothing: the line is <code>TBOT_EXIT_ARMS_SHADOW_ENABLED=true</code> in .env, then a restart.'
       +(Number(d.rows)>0?" The rows below were written while they were on.":"")+'</div>';
   }else if(unknownSwitch){
     st.innerHTML='<div class="cap warn"><b>Unknown.</b> Whether the exit arms are switched on could not be read.</div>';
@@ -3759,7 +3774,10 @@ function renderSwitches(d){
   tb.innerHTML=d.rows.map(r=>{
     const cls = r.state==="ON"?"sw-on":r.state==="OFF"?"sw-off":"sw-unknown";
     const extra = r.detail ? ` <span style="color:var(--warn)">${esc(r.detail)}</span>` : "";
-    return `<tr><td title="${esc(r.env)}">${esc(r.name)}</td><td class="${cls}">${esc(r.state)}</td>`
+    // A mirrored key is a copy of another switch: say so in its own row, because a line
+    // for the copy would change nothing.
+    const mirror = r.mirror_of ? ` <span class="muted">(a copy of ${esc(r.mirror_of)})</span>` : "";
+    return `<tr><td title="${esc(r.env)}">${esc(r.name)}${mirror}</td><td class="${cls}">${esc(r.state)}</td>`
       +`<td class="muted">${esc(r.source)}</td>`
       +`<td class="muted swwhat">${esc(r.what)}${extra}</td>`
       +`<td class="swline"><code>${esc(r.change_line)}</code></td></tr>`;
@@ -3944,9 +3962,12 @@ function renderFeatures(f){
   // "not built" are different answers, and the row this panel got wrong for a
   // fortnight — the strategy lab, reported PLANNED while /api/lab served twelve
   // books — is exactly what collapsing states costs.
-  $("t-features").textContent=`${counts.LIVE||0} live · `
-    +(counts.DOWN?`${counts.DOWN} DOWN · `:"")+`${counts.OFF||0} off `
-    +`· ${counts.BUILDING||0} building · ${counts.PLANNED||0} planned`;
+  // No live / off count here. What is switched on or off, and how many, is counted once,
+  // by the Switches panel above; a second count of "off" beside it disagreed with it
+  // ("13 live, 3 off" beside "10 off"). What is DOWN and what is not yet built are
+  // facts only this table has, so they stay.
+  $("t-features").textContent=(counts.DOWN?`${counts.DOWN} DOWN · `:"")
+    +`${counts.BUILDING||0} building · ${counts.PLANNED||0} planned`;
   tb.innerHTML=rows.map(x=>{
     const state=(x.state||"PLANNED").toUpperCase();
     const c=FEATURE_COLOUR[state];

@@ -27,14 +27,17 @@ by construction rather than by coincidence.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
+import math
 import sqlite3
 from dataclasses import dataclass, field, replace
 
 from tbot.broker.base import SIMULATED_VENUES, VENUE_UNKNOWN
 from tbot.market_calendar import ET
+from tbot.risk.exits import trading_hours_between
 from tbot.risk.portfolio import (
     is_positively_simulated,
     real_venues_named,
@@ -216,7 +219,15 @@ def artifact_of(trip: RoundTrip) -> str | None:
     return CROSS_VENUE if is_cross_venue(trip) else None
 
 
+CLOCK_NOTE_MIN_SHORT_MINUTES = 1.0
+"""A lot is called cut short by its position's clock only when it was sold at least this
+many minutes before its own limit. The same floor as ``risk.lot_clock.CUT_SHORT_MIN_MINUTES``
+(a test pins the two equal); it is not imported, so a read model does not depend on the
+census. A lot sold at 119.5 minutes of its own served its time."""
+
+
 __all__ = [
+    "CLOCK_NOTE_MIN_SHORT_MINUTES",
     "CROSS_VENUE",
     "HELD_APART_REASONS",
     "RoundTrip",
@@ -303,6 +314,18 @@ class RoundTrip:
     book and still reconciles with ``/api/account`` to the cent.
     """
 
+    lot_no: int | None = None
+    """Which purchase of its position this lot was: 1 for the buy that opened the position (the
+    quantity of one contract at one venue between two flat moments), 2 for the next buy, and
+    so on. A buy of N contracts is N units of ONE purchase. ``None`` when the trip was built
+    without it. LOT-CLOCK plan A4: ``Portfolio.apply_fill`` keeps the FIRST purchase's clock
+    for the whole position, so a lot above 1 can be sold on an older lot's two hours."""
+
+    position_opened_at: dt.datetime | None = None
+    """When the position this lot belongs to was opened -- the opening purchase's fill time,
+    the clock the exit ladder times the whole position by. ``None`` when that time is not
+    known (the opening fill had no readable time): never replaced by this lot's own."""
+
     @property
     def venue(self) -> str | None:
         """The venue this round trip happened at, or a label naming both.
@@ -352,7 +375,45 @@ class RoundTrip:
         """
         return self.net > 0
 
-    def as_row(self) -> dict:
+    @property
+    def own_age_trading_minutes(self) -> float | None:
+        """This lot's own age at its sell fill, in TRADING minutes (the night and the weekend
+        are not charged), or ``None`` when a stamp has no timezone. Never raises."""
+        try:
+            return round(trading_hours_between(self.opened_at, self.closed_at) * 60.0, 1)
+        except (ValueError, TypeError):
+            return None
+
+    def clock_note(self, max_hold_hours: float | None) -> str | None:
+        """A sentence when the position's clock sold this lot early, else ``None``.
+
+        Only for an add-on (lot 2 or later) sold by the TIME rule at least
+        :data:`CLOCK_NOTE_MIN_SHORT_MINUTES` before its OWN limit, because the rule counts
+        the whole position from the first purchase while the trade table prints the lot's
+        own hold beside a "closed by: time" that describes a different clock. ``None`` for
+        every other sale, and ``None`` when the limit is not in hand: no limit is not a
+        limit of two hours. The wording is built here so the page only draws it.
+        """
+        if (max_hold_hours is None or not math.isfinite(max_hold_hours)
+                or not max_hold_hours > 0):
+            return None
+        if self.lot_no is None or self.lot_no < 2:
+            return None
+        if (self.why_sold or {}).get("reason") != "time":
+            return None
+        own = self.own_age_trading_minutes
+        if own is None:
+            return None
+        limit_min = max_hold_hours * 60.0
+        if limit_min - own < CLOCK_NOTE_MIN_SHORT_MINUTES:
+            return None
+        return (f"sold by its position's {max_hold_hours:.1f} h clock after {own:.0f} min "
+                f"of its own {limit_min:.0f}")
+
+    def as_row(self, *, max_hold_hours: float | None = None) -> dict:
+        """The served row. ``max_hold_hours`` is the exit ladder's TIME limit as the engine
+        runs it (the caller's to supply: this module reads no configuration); without it
+        ``clock_note`` is ``None``."""
         return {
             "occ_symbol": self.occ_symbol,
             "quantity": self.quantity,
@@ -380,6 +441,13 @@ class RoundTrip:
             # never a reassuring empty string.
             "artifact": artifact_of(self),
             "why_held_apart": cross_venue_note(self),
+            # LOT-CLOCK plan A4. After every field the row carried before, so the
+            # legacy fields are byte-identical and in their old order.
+            "lot_no": self.lot_no,
+            "position_opened_at": (self.position_opened_at.astimezone(ET).isoformat()
+                                   if self.position_opened_at is not None else None),
+            "own_age_trading_minutes": self.own_age_trading_minutes,
+            "clock_note": self.clock_note(max_hold_hours),
         }
 
 
@@ -635,12 +703,33 @@ def read_round_trips(
     # because the replayed book did not book it.
     real_desk = bool(real_venues_named(r[5] for r in rows if len(r) == 7))
     # A lot is (price, fees, opened_at, meta, venue, order_id, row index,
-    # serial). The row index is the ledger's own order, and it is how the
-    # cross-venue pass below asks "was this lot open when that sell happened".
-    # The serial names ONE contract of a fill, so the pass can say which lot a
-    # foreign sell was booked against after that lot has been closed.
+    # serial, lot number, position opened at). The row index is the ledger's
+    # own order, and it is how the cross-venue pass below asks "was this lot
+    # open when that sell happened". The serial names ONE contract of a fill,
+    # so the pass can say which lot a foreign sell was booked against after
+    # that lot has been closed. The last two are LOT-CLOCK plan A4: which
+    # purchase of its position the lot was, and the position's own open time.
     open_lots: dict[str, list[tuple]] = {}
     serial = 0
+    # A position is the quantity of one contract at one venue between two flat
+    # moments (the census's definition, and ``Portfolio.apply_fill``'s):
+    # [units held, opened_at or None, purchases so far]. Tracked apart from the
+    # pairing above, which is by contract and may hold a foreign sell back, so
+    # a lot's number never depends on which sell later closed it.
+    positions: dict[tuple, list] = {}
+
+    def _track(venue, occ, qty: int, at):
+        """Apply one fill to its position; a buy returns (lot number, position open)."""
+        state = positions.get((venue, occ))
+        if qty > 0:
+            if state is None or state[0] <= 0:
+                state = positions[(venue, occ)] = [0, at, 0]
+            state[0] += qty
+            state[2] += 1
+            return state[2], state[1]
+        if state is not None:
+            state[0] = max(0, state[0] - abs(qty))
+        return None, None
     # Filed under (row index, contract number) and sorted at the end, so a trip
     # paired in the cross-venue pass still comes out in the order its sell
     # happened -- oldest first, as before. The lot's serial rides along so a
@@ -652,7 +741,8 @@ def read_round_trips(
     foreign: list[tuple] = []
 
     def _trip(lot: tuple, occ, price, fees, at, venue, order_id) -> RoundTrip:
-        e_price, e_fees, e_at, e_meta, e_venue, e_order, _row, _serial = lot
+        (e_price, e_fees, e_at, e_meta, e_venue, e_order, _row, _serial,
+         e_lot, e_position) = lot
         return RoundTrip(
             occ_symbol=occ, quantity=1,
             entry_price=e_price, exit_price=price,
@@ -662,6 +752,7 @@ def read_round_trips(
             why_sold=_why_sold(meta.get(order_id, {})),
             entry_venue=e_venue, exit_venue=venue,
             entry_order_id=e_order, exit_order_id=order_id,
+            lot_no=e_lot, position_opened_at=e_position,
             counts_toward_mandate=not (
                 real_desk and (is_positively_simulated(e_venue)
                                or is_positively_simulated(venue))),
@@ -691,6 +782,11 @@ def read_round_trips(
             log.warning("fill on %s has an unusable filled_at (%r); recorded "
                         "as an orphan rather than dated by guesswork",
                         occ, filled_at)
+            # It still moved the position: a buy without a time opens one whose
+            # open time is UNKNOWN (never the next buy's), a sell without one
+            # still reduces it.
+            with contextlib.suppress(TypeError, ValueError):
+                _track(venue, occ, int(qty), None)
             orphans.append(((i, 0), {
                 "occ_symbol": occ, "order_id": order_id,
                 "quantity": int(qty) if qty is not None else 0,
@@ -699,6 +795,7 @@ def read_round_trips(
             }))
             continue
         qty = int(qty)
+        lot_no, position_at = _track(venue, occ, qty, at)
         if qty > 0:
             # One lot per contract, so a two-lot fill is two lots and each is
             # matched separately. The fees are split evenly across them: the
@@ -707,7 +804,7 @@ def read_round_trips(
             for _ in range(qty):
                 open_lots.setdefault(occ, []).append(
                     (price, fees / qty, at, meta.get(order_id, {}), venue,
-                     order_id, i, serial))
+                     order_id, i, serial, lot_no, position_at))
                 serial += 1
             continue
         for n in range(abs(qty)):
