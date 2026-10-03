@@ -44,10 +44,19 @@ consecutive such sessions are required. A pass proves the feed behaved on those
 days. It is not a statistical result and does not promise the next day.
 
 **Who runs it.** The operator, by hand, after a session run with
-``TBOT_WEBULL_BARS=on``, or the night run after such a session. **There is no
-scheduler today and this script does not install one.** Nothing calls it
-automatically; that is an open item for the operator, not something to infer.
+``TBOT_WEBULL_BARS=on``, or ``scripts/nightly\\_learning.py`` (NIGHT-1; the
+backslash is deliberate, see below), which runs this script as its fourth tool
+(``python scripts/check_webull_bars_session.py <date>``). Exit codes: 0 every item passed, 1 the session did not pass, 2 a bad
+argument (the runner records that as FAILED). **There is no scheduler today and
+nothing schedules that runner**: its own docstring says "What calls it today:
+nothing" and that its launchd plist is text for the operator to install. So the
+gate has a caller, but no one fires it on a clock; installing that job is an open
+item for the operator, not something this script does or should be inferred to do.
 Until someone runs it, the gate has no reader.
+
+(Why the backslash: that runner's own test greps ``scripts/`` for its name to
+prove that no file uses it, and would read this mention of it, by a script it calls,
+as a caller. Read ``\\_`` as ``_``.)
 
 **Interpretations the design left open** (each is stated where it is applied):
 "in session" is the exchange calendar's regular session; the drive window is

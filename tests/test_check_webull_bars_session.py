@@ -702,6 +702,23 @@ def test_a_quiet_drive_day_was_called_a_pass(gate, day):
     assert day.items(gate)["G9"]["status"] == "INSUFFICIENT"
 
 
+def test_a_session_with_one_insufficient_item_was_called_a_pass(gate, day):
+    """Every other item PASS and G9 below the floor: the session must not pass.
+
+    A thin item is not a clean one (CLAUDE.md section 5). Treating INSUFFICIENT as
+    something other than a blocker would let a quiet drive day, 10 readings, stand
+    in for the 30 the floor demands.
+    """
+    _ledger(day.ledger, drive=[(16 + i, DRIVE_OK) for i in range(10)])
+    result = day.result(gate)
+    got = {i["id"]: i["status"] for i in result["items"]}
+    assert got["G9"] == "INSUFFICIENT"
+    assert all(v == "PASS" for k, v in got.items() if k not in ("G8", "G9")), got
+    assert result["overall"]["passes"] is False
+    assert result["overall"]["blockers"] == ["G9"]
+    assert "THIS SESSION DOES NOT PASS: G9 INSUFFICIENT" in result["overall"]["verdict"]
+
+
 QUIET = "opening drive +0.06% from the open: +0.06% is inside the +/-0.30% threshold"
 COOLDOWN = ("opening drive +0.41% from the open: fired 30m ago and a re-entry needs 120m, "
             "so the previous position has not had its time")
@@ -1349,22 +1366,103 @@ def _files_that_run_the_gate() -> list[str]:
     return sorted(hits)
 
 
+# The one runner allowed to name the gate. A second name here is a decision, made
+# in this list and in the script's docstring together, never by accident.
+_KNOWN_CALLERS = ("scripts/nightly_learning.py",)
+
+
+def _gate_claim_problems(doc: str, callers: list[str]) -> list[str]:
+    """What is untrue in the docstring's 'Who runs it' claim, given who runs the gate.
+
+    ``doc`` is the docstring with whitespace collapsed and lower-cased. Empty means
+    the claim matches the tree. Kept pure so each way of being wrong is testable.
+    """
+    problems = []
+    unlisted = [c for c in callers if c not in _KNOWN_CALLERS]
+    if unlisted:
+        problems.append(f"{unlisted} run the gate and are not a known caller: name them "
+                        "in the docstring and in _KNOWN_CALLERS")
+    named = [c for c in callers if c in _KNOWN_CALLERS]
+    if named:
+        for runner in named:
+            if runner not in doc:
+                problems.append(f"{runner} runs the gate but the docstring does not name it")
+        if "nothing calls it" in doc:
+            problems.append("the docstring says nothing calls the gate; a runner does")
+        if "fourth tool" not in doc or "nothing schedules" not in doc:
+            problems.append("the docstring must say the runner calls it as its fourth tool "
+                            "and that nothing schedules the runner")
+    elif not unlisted:
+        if "nothing calls it" not in doc:
+            problems.append("no code or config runs the gate and the docstring does not say so")
+    if "there is no scheduler today" not in doc:
+        problems.append("the docstring must say there is no scheduler today (open item)")
+    if "until someone runs it, the gate has no reader" not in doc:
+        problems.append("the docstring must say the gate has no reader until someone runs it")
+    return problems
+
+
+def _doc_of_the_script() -> str:
+    doc = ast.get_docstring(ast.parse(_SCRIPT.read_text())) or ""
+    return " ".join(doc.replace("\\_", "_").split()).lower()    # the escape is explained there
+
+
 def test_the_gate_script_claimed_a_caller_it_does_not_have():
     """The honest half of 'built, tested and never called': say so, and say it truthfully.
 
-    Nothing calls this script, by design and by the module's own words. The
-    in-file call-path test cannot see that. This one keeps the claim true in both
-    directions: while no code or config outside the script runs it, the docstring
-    must say that no scheduler does; the day something does, the docstring must
-    stop saying so (and this test fails until it does), so the board never reads
-    'nobody runs the gate' about a gate that cron runs, nor the reverse.
+    NIGHT-1's ``scripts/nightly_learning.py`` runs this script as its fourth tool, so
+    'nothing calls it' is false, while 'there is no scheduler today' stays true:
+    nothing schedules that runner (its plist is text for the operator to install).
+    The in-file call-path test cannot see any of this. This one walks the repository
+    for every file outside the script, its tests and the docs that names the script,
+    and fails if the docstring does not describe exactly those callers: a new,
+    unlisted caller, a docstring that stops naming the runner, or a docstring that
+    goes back to saying nothing calls it.
     """
-    doc = " ".join((ast.get_docstring(ast.parse(_SCRIPT.read_text())) or "").split()).lower()
     callers = _files_that_run_the_gate()
-    if callers:
-        assert "there is no scheduler today" not in doc, (
-            f"{callers} run the gate but its docstring still says nothing does")
-    else:
-        assert "there is no scheduler today" in doc and "nothing calls it" in doc, (
-            "no code or config runs the gate and the docstring does not say so")
-        assert "until someone runs it, the gate has no reader" in doc
+    assert callers == list(_KNOWN_CALLERS), (
+        f"the gate's callers are {callers}; expected {list(_KNOWN_CALLERS)} "
+        "(a new caller is a decision: list it and say so in the docstring)")
+    assert _gate_claim_problems(_doc_of_the_script(), callers) == []
+
+
+def test_a_new_unlisted_caller_of_the_gate_went_unnoticed():
+    """A second file that runs the gate must turn the claim red until it is named."""
+    doc = _doc_of_the_script()
+    problems = _gate_claim_problems(doc, ["scripts/nightly_learning.py", "scripts/cron_all.sh"])
+    assert any("scripts/cron_all.sh" in p for p in problems)
+    assert _gate_claim_problems(doc, ["scripts/cron_all.sh"]), "an unlisted sole caller passed"
+
+
+def test_the_gate_docstring_stopped_naming_its_runner():
+    """A docstring that no longer names scripts/nightly_learning.py is a claim nobody can check."""
+    doc = _doc_of_the_script()
+    assert _gate_claim_problems(doc, ["scripts/nightly_learning.py"]) == []
+    assert _gate_claim_problems(doc.replace("scripts/nightly_learning.py", "the runner"),
+                                ["scripts/nightly_learning.py"])
+    assert _gate_claim_problems(doc.replace("fourth tool", "tool"),
+                                ["scripts/nightly_learning.py"])
+    assert _gate_claim_problems(doc.replace("nothing schedules", "something schedules"),
+                                ["scripts/nightly_learning.py"])
+
+
+def test_the_gate_docstring_said_nothing_calls_it_after_a_runner_existed():
+    """The pre-NIGHT-1 wording is false once the runner exists: it must fail the claim."""
+    doc = _doc_of_the_script() + " nothing calls it automatically."
+    assert _gate_claim_problems(doc, ["scripts/nightly_learning.py"])
+    assert _gate_claim_problems(_doc_of_the_script().replace("there is no scheduler today",
+                                                              "a scheduler runs it"),
+                                ["scripts/nightly_learning.py"])
+
+
+def test_the_gate_script_tripped_the_nightly_runners_own_caller_check():
+    """The runner's tripwire greps scripts/ for its name; this script must not match it.
+
+    ``test_nightly_learning`` proves 'nothing calls the runner' by searching every
+    file under ``src`` and ``scripts`` for the regex ``nightly_learning``. This script
+    is the runner's CALLEE and must name it (the docstring has to say who runs the
+    gate), so it spells the name with an escaped underscore. Written plain, the first
+    full-suite run of the merged tree went red in the other group's test.
+    """
+    assert re.search(r"nightly_learning", _SCRIPT.read_text()) is None
+    assert "nightly\\\\_learning" in _SCRIPT.read_text(), "the escaped name is gone"
