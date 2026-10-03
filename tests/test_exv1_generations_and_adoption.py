@@ -117,7 +117,11 @@ def test_a_burned_generation_left_the_lot_never_clear():
     b = broker(venue, protective_orders_enabled=True,
                protective_venue_budget_limit_60s=1000)
 
-    result = b.lot_is_clear(OCC, OPENED_AT, max_gen=1)
+    # Only generation 0 was ever sent. The caller must say so: omitting the
+    # set means "unknown" and fails closed (EXV-4 N1,
+    # test_omitting_the_accepted_generations_cleared_a_lot).
+    result = b.lot_is_clear(OCC, OPENED_AT, max_gen=1,
+                            accepted_generations=frozenset({0}))
 
     assert result is True, (
         "a generation that was never sent must not hold the lot 'not clear' "

@@ -1,9 +1,26 @@
 """The Opening Drive (F23). A lab strategy, and the evidence says so.
 
-Between 09:46 and 09:58 Eastern, if TSLA has moved at least +/-0.30% from the
-**official** session open, buy the nearest expiry inside the days-to-expiry cap
-in the direction of the move, once a day, and let the existing exit rules manage
-it out. That is the whole strategy. What follows is why it is in the lab.
+From 09:31 Eastern (``opening_drive_first_entry_min``, default 1.0 minutes after
+the **official** session open; 16.0 restores the old 09:46) to the window's end
+(09:58 in prod, 15:00 on paper), if TSLA has moved at least +/-0.30% from the
+official open, buy the nearest expiry inside the days-to-expiry cap in the
+direction of the move, once a day, and let the existing exit rules manage it
+out. That is the whole strategy. What follows is why it is in the lab.
+
+**The 09:31 start was asked for, not found.** The operator asked for it five
+times between 28 Sep and 3 Oct 2026 and approved it on paper (one contract, all
+risk and cost rules unchanged, and a rollback to 16.0 that has to be set in the
+service environment or the settings row: a row outranks the code default, so
+editing the default alone does not roll back a seeded bot). The research behind it
+(``docs/audit/research/open-and-events.md``) is plain that the evidence does not
+support it: on eight years of the underlying the drive's rule shows no
+measurable difference between start times (09:31 -6.6 bp over a 45-minute hold,
+n=1,038; 09:46 +2.2 bp, n=1,628; neither distinguishable from zero), and the
+round-trip spread is wider at the open ($5.00 at 09:31 against $3.00 at
+09:46 on three recorded mornings). Three recorded mornings favoured the early
+clock by $299 over 45 minutes and cannot be told from chance. Nothing below was
+re-measured for the earlier start; the paragraphs that say "09:46" describe the
+sessions they were measured on.
 
 **What the evidence actually says.** All of it, including the parts that
 disagree with building this at all.
@@ -136,6 +153,7 @@ from tbot.compute.volatility import Richness, VolReading
 from tbot.config import PROD
 from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.data.nasdaq_chain import ASSUMED_DELAY_S as ASSUMED_BOOK_DELAY_S
 from tbot.market_calendar import ET, Session, session_for
 from tbot.risk.exits import SESSION_HOURS, ExitRules
 from tbot.risk.rules import passes_liquidity
@@ -182,11 +200,14 @@ def _recorded_at(value: object) -> dt.datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 __all__ = [
+    "ASSUMED_BOOK_DELAY_S",
     "MIN_DTE",
     "OPENING_DRIVE_CONFIDENCE",
     "STRATEGY",
     "DriveReading",
     "OpeningDriveLog",
+    "book_captured_at",
+    "book_refusal",
     "drive_budget",
     "lab_budget",
     "latest_print",
@@ -820,8 +841,12 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     if session is None:
         return no("the market is closed today")
 
+    # From the NEW key. The old `opening_drive_start_min` is retired: the
+    # settings table holds a row of 16.0 for it, a row outranks a default, and
+    # reading it here would have kept the drive at 09:46 on the running bot
+    # whatever this file said. See the comment on the key in `config.py`.
     start = session.open + dt.timedelta(
-        minutes=float(config.get("opening_drive_start_min", 16.0)))
+        minutes=float(config.get("opening_drive_first_entry_min", 1.0)))
     end = session.open + dt.timedelta(
         minutes=float(config.get("opening_drive_end_min", 28.0)))
     # Half-open, matching Session.contains: a reading stamped exactly at the end
@@ -894,6 +919,99 @@ def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
     if reading is None:
         return False
     return getattr(reading, "richness", None) is Richness.RICH
+
+
+def book_captured_at(snapshot: ChainSnapshot) -> dt.datetime | None:
+    """When the book in hand was captured, or ``None`` when it cannot be said.
+
+    **Why this exists.** The drive used to start 16 minutes after the open, and
+    that number was coupled to the chain's declared 900-second delay by
+    arithmetic and by nothing else (the setting's floor was 15 for exactly
+    that): at open+14 the freshest content of a 15-minute-delayed book is
+    stamped one minute *before* the bell, which is the previous session's last
+    book wearing today's timestamp. Measured, all nine opening-window books of
+    that era were 100.0% identical, mid for mid, to the previous session's
+    last. The start is now 09:31, so the protection cannot be a number of
+    minutes in a settings row. It is the point-in-time fact it always stood
+    for: **was the book in hand captured after the official open?**
+
+    Two kinds of source, told apart by what they claim about their own age:
+
+    * A source that stamps its own capture (Webull: the median of its rows'
+      vendor quote times; ``publisher_stamped`` true, or ``age_basis`` set when
+      a declared delay was worse than the stamp). Its age is MEASURED, so the
+      capture is ``ingest_ts - data_age_s``, and never later than its own
+      ``snapshot_ts``.
+    * A source whose age is only ASSUMED (``publisher_stamped`` false, no
+      ``age_basis``: Nasdaq, Cboe, Yahoo). Its claimed ``assumed_delay_s`` is
+      not trusted below the delay the old floor was written against,
+      :data:`ASSUMED_BOOK_DELAY_S` (900 s), so a book that claims no delay but
+      measured none is still treated as 15 minutes behind. The old arithmetic
+      floor is kept for exactly these sources and is therefore not weakened.
+
+    ``None`` when either timestamp is missing or naive: a book that cannot say
+    when it was struck is not allowed to be today's. Unknown is not zero.
+    """
+    ingest = getattr(snapshot, "ingest_ts", None)
+    stamp = getattr(snapshot, "snapshot_ts", None)
+    for moment in (ingest, stamp):
+        if not isinstance(moment, dt.datetime) or moment.tzinfo is None:
+            return None
+    try:
+        age = float(snapshot.data_age_s)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(age) or age < 0.0:
+        return None
+    stamped = bool(snapshot.publisher_stamped)
+    if not stamped and snapshot.age_basis is None:
+        age = max(age, ASSUMED_BOOK_DELAY_S)
+    captured = ingest - dt.timedelta(seconds=age)
+    if stamped:
+        captured = min(captured, stamp)
+    return captured
+
+
+def book_refusal(snapshot: ChainSnapshot, reading: DriveReading) -> str | None:
+    """Why this book may not price an entry at ``reading.at``, or ``None``.
+
+    The drive may enter from 09:31, so the question the old 09:46 start answered
+    by arithmetic is asked of the book itself: captured at or after the official
+    open of the decision's own session, or refused. See :func:`book_captured_at`.
+    The words name both clocks, because "no contract in the band" is what the
+    caller would otherwise say about a book that was never eligible.
+    """
+    session = session_for(reading.at.astimezone(ET).date())
+    if session is None:
+        return ("there is no session on the decision's date, so there is no "
+                "official open to hold the book's capture time against")
+    captured = book_captured_at(snapshot)
+    if captured is None:
+        return ("the book carries no usable capture time (a missing or naive "
+                "timestamp), so it cannot be shown to be today's")
+    opened = session.open.astimezone(ET)
+    if captured < opened:
+        return (f"the book was captured at {captured.astimezone(ET):%H:%M:%S} ET, "
+                f"before the official open at {opened:%H:%M} ET: it is the "
+                f"previous session's book wearing today's timestamp")
+    return None
+
+
+def _row_predates_open(quote: OptionQuote, opened: dt.datetime) -> bool:
+    """Whether this ROW's own venue quote time is before the official open.
+
+    A book can be stamped after the bell as a whole (its median row is) while a
+    contract not updated since yesterday still carries last session's quote
+    time. ``None`` is not "before": an unstamped row is judged by the book,
+    which is what every source but Webull ships. A naive stamp cannot be shown
+    to be after the bell and counts as before it.
+    """
+    at = getattr(quote, "quoted_at", None)
+    if at is None:
+        return False
+    if not isinstance(at, dt.datetime) or at.tzinfo is None:
+        return True
+    return at < opened
 
 
 def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
@@ -1004,6 +1122,17 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     if not reading.fires or reading.direction not in ("up", "down"):
         return None
 
+    # **The book must be today's -- a hard constraint, before anything is
+    # ranked.** The drive may enter from 09:31, which is inside the window in
+    # which a delayed chain still holds the previous session's last book. A
+    # refusal is logged, because the caller can only say "no contract in the
+    # band" about a book that was never eligible.
+    stale = book_refusal(snapshot, reading)
+    if stale is not None:
+        log.info("opening drive: no contract selected, %s", stale)
+        return None
+    opened = session_for(reading.at.astimezone(ET).date()).open  # type: ignore[union-attr]
+
     right = "C" if reading.direction == "up" else "P"
     # `lab_budget` FIRST: `min` keeps its first argument unless a later one is
     # strictly less, so a NaN from a broken equity read falls back to the lab
@@ -1065,6 +1194,8 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         if _too_fast(q):
             continue
         if q.right != right or not q.is_standard:
+            continue
+        if _row_predates_open(q, opened):
             continue
         if not (delta_lo <= abs(q.delta) <= delta_hi):
             continue
