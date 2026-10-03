@@ -15,10 +15,33 @@ Every request below is made by a client built exactly as the code builds it,
 through a fake transport that records the request, so the headers asserted on
 are the ones that would have gone on the wire.
 
-The agent strings were re-probed live (one GET per host, no identity sent) and
-the table is in ``docs/audit/research/ident-1-probe.txt``. The lessons that
-stay: ir.tesla.com's edge refuses an agent that names github.com or gitlab.com,
-and bing_news answers the project-name agent with an HTML page instead of RSS.
+The agent strings were re-probed live on Sat 3 Oct 2026, 01:35-01:36 ET (one
+GET per host, no identity sent). The measurement lives here, because the notes
+it came from are deleted once a task merges. Result, by agent:
+
+    host(s)                                  neutral Mozilla agent   project agent
+    sec_edgar, cnbc, marketwatch,            200                     200
+      seeking_alpha, electrek, teslarati,
+      investing_com, benzinga, inside_evs,
+      cleantechnica, not_a_tesla_app,
+      stocktwits, nasdaq_halts, nhtsa (3),
+      ir_tesla, stockanalysis_quote,
+      pyth_hermes, treasury_rates,
+      pr_newswire, motley_fool
+    globe_newswire                           000 (connection reset)  200
+    bing_news                                200, 1,666 B RSS        200, 361 B HTML
+
+Agents: neutral Mozilla = ``Mozilla/5.0 (compatible; research-check)``; project
+= ``TSLA-PaperBot/0.1 (research)``. So the project agent is the default, and
+bing_news alone gets the neutral Mozilla one. ir.tesla.com's edge refuses an
+agent that names github.com or gitlab.com (measured separately, 2026-09-20).
+
+Two kinds of test live here. The first builds each client and sends through its
+raw ``httpx.Client``; the second drives the client's own public methods
+(``fetch``, ``closes``, ``refresh``, ``call``), because a header added inside a
+method never touches the raw client. An extra ``From:`` header assembled at
+run time inside ``StockAnalysisQuoteClient.fetch`` passed 109 tests before the
+second kind existed.
 """
 import contextlib
 import re
@@ -102,8 +125,10 @@ def test_an_outbound_request_carried_the_operators_email(wire):
     assert len(wire) == len(built), "a client did not reach the recording transport"
     for label, request in zip(built, wire, strict=True):
         _assert_anonymous(label, request.headers)
-    # The agent is the shared one, not a private copy that can drift.
-    for label, request in list(zip(built, wire, strict=True))[:5]:
+    # The agent is the shared one, not a private copy that can drift. All six,
+    # Yahoo's included: it is off by default, but the day it is switched on it
+    # must not be running an agent nobody measured against it.
+    for label, request in zip(built, wire, strict=True):
         assert request.headers["User-Agent"] == BOT_USER_AGENT, label
 
 
@@ -202,6 +227,121 @@ def test_the_llm_client_sends_no_personal_referer_and_a_project_name_title(wire)
     assert request.headers.get("x-title") == "TSLA-PaperBot"
     assert "github" not in request.headers.get("http-referer", "").lower()
     _assert_anonymous("openrouter body", {"body": request.content.decode()})
+
+
+def _assert_request_anonymous(label: str, request: httpx.Request) -> None:
+    """Header, URL and body of one recorded request."""
+    from urllib.parse import unquote_plus
+
+    _assert_anonymous(label, request.headers)
+    # A query string is percent-encoded on the wire: `@` is `%40`, so an address
+    # in a parameter does not match the pattern until it is decoded. Check both.
+    url = str(request.url)
+    _assert_anonymous(label + " url", {"url": url})
+    _assert_anonymous(label + " url (decoded)", {"url": unquote_plus(url)})
+    body = request.content.decode("utf-8", "replace")
+    _assert_anonymous(label + " body", {"body": body})
+    _assert_anonymous(label + " body (decoded)", {"body": unquote_plus(body)})
+
+
+def _drive_every_client_method(wire) -> dict[str, list[httpx.Request]]:
+    """Call each client's own public method, as the bot does, and sort what the
+    transport recorded by the client that made it.
+
+    The raw ``httpx.Client`` is never touched here: the point is the headers,
+    URL and body a method assembles on its own.
+    """
+    import datetime as dt
+
+    from tbot.data.bars import (
+        StockAnalysisBarClient,
+        StockAnalysisIntradayClient,
+        YahooBarClient,
+    )
+    from tbot.data.quote import StockAnalysisQuoteClient
+    from tbot.data.rates import TreasuryRates
+    from tbot.data.spot import PythSpotClient
+    from tbot.llm.catalog import fetch_free_models
+    from tbot.llm.client import OpenRouterClient
+    from tbot.llm.router import ModelSpec
+
+    now = dt.datetime(2026, 10, 5, 14, 0, tzinfo=dt.UTC)
+    seen: dict[str, list[httpx.Request]] = {}
+
+    def run(label, call, closer=None):
+        wire.clear()
+        # The fake body is `{}`, so parsing fails; what is asserted is the request.
+        with contextlib.suppress(Exception):
+            call()
+        if closer is not None:
+            with contextlib.suppress(Exception):
+                closer()
+        seen[label] = list(wire)
+
+    quote = StockAnalysisQuoteClient()
+    run("quote (stockanalysis) fetch", lambda: quote.fetch("TSLA", now=now), quote.close)
+    daily = StockAnalysisBarClient()
+    run("bars (stockanalysis daily) closes",
+        lambda: daily.closes("TSLA", now=now), daily.close)
+    intraday = StockAnalysisIntradayClient()
+    run("bars (stockanalysis intraday) fetch",
+        lambda: intraday.fetch("TSLA", now=now), intraday.close)
+    yahoo = YahooBarClient()
+    run("bars (yahoo) fetch", lambda: yahoo.fetch("TSLA"), yahoo.close)
+    # A fake key: with none, fetch() asks nothing, and this client also makes a
+    # directory lookup before the price call, so both requests are recorded.
+    pyth = PythSpotClient(key="fake-key-for-the-wire-test")
+    run("spot (pyth) fetch", lambda: pyth.fetch(now), pyth.close)
+    rates = TreasuryRates()
+    run("rates (treasury) refresh", lambda: rates.refresh(year=2026), rates.close)
+    llm = OpenRouterClient(api_key="fake-key-for-the-wire-test")
+    run("llm (openrouter) call",
+        lambda: llm.call(ModelSpec("m/x:free", "openrouter"), "hello"), llm.close)
+    run("llm (openrouter) catalogue", lambda: fetch_free_models(api_key="fake-key"))
+
+    fetcher = Fetcher(registry=SourceRegistry())
+    try:
+        for spec in NEWS_SOURCES:
+            run(f"news ({spec.name}) poll", lambda spec=spec: _poll(fetcher, spec))
+    finally:
+        fetcher.close()
+    return seen
+
+
+def test_a_header_built_inside_a_client_method_slipped_past_the_wire_test(wire):
+    """The real methods, not the raw client.
+
+    The per-client test above calls ``client.get`` on the underlying
+    ``httpx.Client``, so anything a method adds on its own never reaches it. A
+    ``From:`` header assembled at run time inside
+    ``StockAnalysisQuoteClient.fetch`` (no literal address to find in the
+    source) passed all 109 tests. This drives ``fetch``, ``closes``,
+    ``refresh``, ``call`` and the news ``_poll_one`` for every client the bot
+    builds and holds the header, URL and body of every request to the same rule.
+    """
+    seen = _drive_every_client_method(wire)
+    total = 0
+    for label, requests in seen.items():
+        assert requests, f"{label}: the method sent nothing, so nothing was checked"
+        for request in requests:
+            _assert_request_anonymous(label, request)
+            total += 1
+    # Pyth asks the directory and then the price; Treasury follows an empty year
+    # file with the previous year's. A client that quietly stopped making its
+    # second request would shrink this.
+    assert len(seen["spot (pyth) fetch"]) == 2, seen["spot (pyth) fetch"]
+    assert len(seen["rates (treasury) refresh"]) >= 2
+    assert total >= 8 + len(NEWS_SOURCES) + 2
+
+
+def test_a_client_method_sends_the_shared_agent_not_a_private_copy(wire):
+    """Anonymity is also true of a method that invents its own agent string."""
+    seen = _drive_every_client_method(wire)
+    for label, requests in seen.items():
+        if label.startswith(("llm", "news")):
+            continue  # OpenRouter sends the library default; news pins per source
+        for request in requests:
+            assert request.headers["User-Agent"] == BOT_USER_AGENT, label
 
 
 def test_the_backfill_script_sends_no_identity(wire):

@@ -958,7 +958,10 @@ ir.tesla.com's edge refuses it. Narrowed by substitution over eight strings on
     "TSLA-PaperBot/0.1"                                 200
 
 So any user agent naming github.com or gitlab.com is blocked and everything
-else is served. **This is not a browser disguise and must never become one.**
+else is served. **This must never become a disguise.** The neutral agent
+(``Mozilla/5.0 (compatible; research-check)``, used by ``bing_news``) names no
+person and no site; a disguise would imitate a particular browser build, e.g.
+a full Chrome or Safari string.
 robots.txt permits this path, and a WAF heuristic on a URL inside a header is
 not a statement of policy -- the 403 body is Akamai's generic "Access Denied",
 with no reference to terms, crawling or permission.
@@ -1593,10 +1596,12 @@ NEWS_SOURCES: list[SourceSpec] = [
     SourceSpec("bing_news",
                "https://www.bing.com/news/search?q=Tesla+TSLA&format=RSS",
                parse_rss, expected_gap_s=30600,
-               # The one per-host agent exception. Measured 2026-10-03, one GET
-               # (docs/audit/research/ident-1-probe.txt): this host answers the
-               # project-name agent with a 361-byte HTML page instead of RSS and
-               # the browser-compatible agent with the 1,666-byte feed.
+               # The one per-host agent exception. Measured 2026-10-03 01:35 ET,
+               # one GET per agent (full table: the BOT_USER_AGENT docstring in
+               # fetch.py): this host answers the project-name agent with a
+               # 361-byte HTML page instead of RSS and the neutral
+               # `Mozilla/5.0 (compatible; research-check)` agent with the
+               # 1,666-byte feed.
                headers={"User-Agent": BROWSER_COMPATIBLE_USER_AGENT},
                note=("aggregator, so it can only corroborate through the "
                      "originating domain, never on its own")),
