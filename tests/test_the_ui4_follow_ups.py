@@ -173,23 +173,23 @@ def test_the_feature_status_counts_disagreed_with_the_switches_count(tmp_path):
         "the panel no longer points at the Switches panel for what is switched"
 
 
-def test_the_event_study_row_said_planned_while_the_study_was_being_built():
+def test_the_event_study_row_said_planned_while_the_study_was_being_built(tmp_path):
     """The row said PLANNED, "blocked on five years of 5-minute bars: Yahoo caps 5-minute
-    history at ~85 days". Eight years of one-minute TSLA bars are cached and the study is
-    being built (EV-1 and EV-2). It is BUILDING, with the evidence, and it stays a typed
-    row: nothing in the app reads a study result yet, so nothing may derive LIVE for it."""
+    history at ~85 days". Eight years of one-minute TSLA bars are cached; it was typed
+    BUILDING while the study and its reader were built (EV-1, EV-2). Both have landed, so the
+    row is DERIVED from the study's file (``tests/test_event_study_reader.py`` pins that);
+    here it is only checked that, with no file in the data directory, the served row is
+    BUILDING with the evidence and never the old blocker."""
     typed = {name: (state, why) for name, state, _since, why in FEATURES}
     state, why = typed["historical event study"]
-    assert state == "BUILDING", f"the row reads {state}"
+    assert state == api_mod.DERIVED, f"the row is typed again: {state}"
     assert "85 days" not in why and "not obtainable" not in why, "the stale blocker is still claimed"
-    assert "being built" in why and "no page reads" in why, why
-    assert "opra_cache" in why, "the evidence does not name the tape"
-    import importlib.util
-    assert importlib.util.find_spec("tbot.research.opra_cache") is not None
-    served = {r["name"]: r for r in TestClient(create_app(DashboardState(config={})))
-              .get("/api/features").json()["features"]}
-    assert served["historical event study"]["state"] == "BUILDING"
-    assert state != api_mod.DERIVED,"the row was made derived before its reader exists"
+    served = {r["name"]: r for r in TestClient(
+        create_app(DashboardState(config={"data_dir": str(tmp_path)})))
+        .get("/api/features").json()["features"]}
+    row_ = served["historical event study"]
+    assert row_["state"] == "BUILDING", row_
+    assert "not produced yet" in row_["evidence"] and "85 days" not in row_["evidence"]
 
 
 # ===================================================================== (2) the exit-arms key

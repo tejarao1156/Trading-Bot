@@ -334,17 +334,12 @@ FEATURES: list[tuple[str, str, str | None, str]] = [
     # registry cited as the source of its unbuilt rows while listing none of
     # them. A roadmap that only lists what works leaves the operator inferring
     # the gap from silence, which is the failure this panel exists to prevent.
-    # BUILDING, not PLANNED, and still typed: the old blocker (Yahoo's 85-day cap on
-    # 5-minute history) no longer applies because eight years of one-minute TSLA bars
-    # are cached (``tbot.research.opra_cache``), and the dated calendar and the study
-    # are being built (groups EV-1 and EV-2). It stays a typed row until the study's
-    # result has a reader: a derived LIVE for something no page reads would be the
-    # claim this registry exists to stop.
-    ("historical event study", "BUILDING", None,
-     "being built (EV-1 the dated event calendar, EV-2 the study): eight years of "
-     "one-minute TSLA bars are cached (tbot.research.opra_cache), so the old blocker, "
-     "Yahoo's cap on 5-minute history, no longer applies; nothing in the app calls the "
-     "study yet and no page reads its result"),
+    # DERIVED, not typed (EV-2): this row said PLANNED with a blocker
+    # (Yahoo's cap on 5-minute history) that stopped applying once eight years
+    # of one-minute bars were cached, and then BUILDING while the study and its
+    # reader did not exist. Both were claims. It is now read off the file the study
+    # writes (``_event_study_feature_row``): present and how old, or not produced yet.
+    ("historical event study", DERIVED, None, "read from the file the study writes"),
 ]
 
 
@@ -378,8 +373,16 @@ def _drive_window(config: Mapping[str, Any] | None,
         day -= dt.timedelta(days=1)
     if session is None:
         return None
-    start = (session.open + dt.timedelta(minutes=first)).astimezone(ET)
-    stop = (session.open + dt.timedelta(minutes=end)).astimezone(ET)
+    # ``opening_drive_end_min`` is a ceiling key, kept AS WRITTEN even when absurd (a
+    # sign typo must refuse trades, not be replaced by a looser default), so 1e308 is
+    # reachable through the environment: ``timedelta`` and the date arithmetic after it
+    # raise OverflowError, which made /api/features and /api/opening_drive answer 500
+    # instead of "a window this page could not read".
+    try:
+        start = (session.open + dt.timedelta(minutes=first)).astimezone(ET)
+        stop = (session.open + dt.timedelta(minutes=end)).astimezone(ET)
+    except (OverflowError, ValueError):
+        return None
     return {"start": f"{start:%H:%M}", "end": f"{stop:%H:%M}",
             "label": f"{start:%H:%M}-{stop:%H:%M} ET"}
 
@@ -1344,6 +1347,9 @@ def _derived_feature_rows(
             f"cycles recorded across every restart; /api/lab serves the "
             f"leaderboard with a readiness verdict and a per-cycle heartbeat "
             f"per row{idle}")
+
+    # The historical event study, from the file the study writes (EV-2).
+    rows["historical event study"] = _event_study_feature_row(state, today)
 
     # The Postgres mirror, from its own published reading. The row used to be
     # a hand-written LIVE with "24 tables mirrored" while `/api/resilience`
@@ -5429,6 +5435,334 @@ def _cost_alternatives_payload(state: DashboardState, now: dt.datetime) -> dict[
     }
 
 
+# ---- the historical event study: the file the study writes, read back ----
+#
+# EV-2 (docs/audit/research/event-study-build.md sections 4.4, 4.5). The writer is
+# ``scripts/historical_event_study.py`` (once by hand, then nightly through the nightly
+# runner); it leaves ``event_study.json`` in the data directory. This is the reader.
+# It reads that one file and nothing else, computes nothing the file does not already
+# hold, and recommends nothing: "measured; not a recommendation" is the study's own
+# sentence and is passed on as written.
+#
+# What it adds is honesty about the file, never new results:
+#   * a missing file is ``not_produced`` and a file that is not the study's shape is
+#     ``unreadable``; neither is drawn as a table of zeros;
+#   * the file is rewritten ONLY when its inputs change (the nightly run prints
+#     "UP TO DATE" and writes nothing otherwise), so its age alone is not staleness.
+#     It is called stale when the calendar module has changed since it was written,
+#     when it carries no time of writing, or when it is older than the ceiling below;
+#   * a cell the study labelled INSUFFICIENT is served with its n and the floor and no
+#     number, and a FINDING is only passed on when the study's own pre-registered test
+#     says so (n at the floor, Holm-adjusted p under alpha); anything else is demoted,
+#     so a file edited or damaged into claiming a finding cannot become one here.
+
+EVENT_STUDY_FILE = "event_study.json"
+EVENT_STUDY_MAX_AGE_DAYS = 90
+"""The ceiling on a file's age. The study has no measured cadence to take a percentile
+of (one writer, and it rewrites only on a change of input), so this is the one thing
+that does recur: Tesla's deliveries and earnings are quarterly, and a study older than a
+quarter has missed at least one of them. A display ceiling, not a finding."""
+
+_ES_MAX_BYTES = 16 * 1024 * 1024
+_ES_LABELS = ("FINDING", "DESCRIPTION", "INSUFFICIENT")
+_ES_RESULT_KEYS = frozenset({
+    "median", "controls_median", "premium", "interval90", "multiple_of_controls_median",
+    "median_signed_bp", "mean_signed_bp", "share", "controls_share", "median_bp",
+    "mean_bp", "median_abs_bp", "steps", "settled_at_minute", "settled_interval90",
+    "first_at_or_below_minute", "excess"})
+"""Result numbers that an INSUFFICIENT cell must not carry: it shows its n and the floor."""
+_ES_TEST_NUMBERS = ("z", "raw_p", "adjusted_p", "halves")
+
+
+def _es_path(state: DashboardState) -> Path:
+    data_dir = (state.config or {}).get("data_dir") or str(Path.home() / ".trading-bot")
+    return Path(str(data_dir)).expanduser() / EVENT_STUDY_FILE
+
+
+def _es_unproduced(note: str, status: str, path: Path) -> dict[str, Any]:
+    return {"available": False, "status": status, "note": note,
+            "path": path.name, "kinds": None}
+
+
+def _es_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _es_num(value: object) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) \
+        and math.isfinite(value)
+
+
+def _es_finite(obj: Any) -> Any:
+    """The same structure with every non-finite float turned into ``None`` (unknown).
+
+    ``json.loads`` accepts ``NaN`` and ``Infinity``; a response that carried one would
+    fail to serialise and the endpoint would answer 500 for a file that merely held a
+    bad number. An unknown is not a zero, so it becomes ``None``, never ``0``.
+    """
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): _es_finite(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_es_finite(v) for v in obj]
+    return obj
+
+
+def _es_shape_problem(doc: object, es: Any) -> str | None:
+    """Why ``doc`` is not a version-``es.SCHEMA`` event study, or ``None`` if it is."""
+    if not isinstance(doc, dict):
+        return "the file is not a JSON object"
+    if doc.get("schema") != es.SCHEMA or isinstance(doc.get("schema"), bool):
+        return f"the file is not a version-{es.SCHEMA} event study"
+    if doc.get("provenance") != es.PROVENANCE:
+        return ("the file does not carry the provenance line "
+                f"'{es.PROVENANCE}', so it is not read as this study")
+    params = doc.get("parameters")
+    if not isinstance(params, dict) or not _es_int(params.get("sample_floor")) \
+            or params["sample_floor"] < 1 or not _es_num(params.get("alpha")):
+        return "the file carries no usable sample floor and alpha"
+    pre = doc.get("preregistered")
+    tests = pre.get("tests") if isinstance(pre, dict) else None
+    if not isinstance(tests, list) or not all(isinstance(t, dict) for t in tests):
+        return "the file carries no pre-registered family"
+    kinds = doc.get("kinds")
+    if not isinstance(kinds, dict):
+        return "the file carries no kinds"
+    for kind in es.KINDS:
+        block = kinds.get(kind)
+        if not isinstance(block, dict) or not isinstance(block.get("minute_level"), dict) \
+                or not isinstance(block.get("counts"), dict):
+            return f"the file has no usable block for '{kind}'"
+    return None
+
+
+def _es_demote(cell: dict[str, Any], floor: int) -> None:
+    """Take a label that is not earned down to the one the numbers support."""
+    n = cell.get("n")
+    cell["label"] = "INSUFFICIENT" if (_es_int(n) and n < floor) else "DESCRIPTION"
+
+
+def _es_strip_if_insufficient(cell: dict[str, Any], floor: int) -> None:
+    if cell.get("label") != "INSUFFICIENT":
+        return
+    for key in [k for k in cell if k in _ES_RESULT_KEYS]:
+        del cell[key]
+    for key in _ES_TEST_NUMBERS:
+        if key in cell:
+            cell[key] = None
+    cell.setdefault("floor", floor)
+
+
+def _es_halves_agree(halves: object, half_floor: object) -> bool:
+    """Both halves of the events, split at the median date, at their own floor and with
+    the same sign: the last condition of a finding, re-read from what the file holds."""
+    if not isinstance(halves, list) or len(halves) < 2 \
+            or not all(isinstance(h, dict) for h in halves):
+        return False
+    signs = {h.get("sign") for h in halves}
+    if len(signs) != 1 or not signs <= {1, -1}:
+        return False
+    return not _es_int(half_floor) or all(_es_int(h.get("n")) and h["n"] >= half_floor
+                                          for h in halves)
+
+
+def _es_guard_labels(doc: dict[str, Any]) -> None:
+    """Enforce, in place, that no label claims more than the study's own test earned.
+
+    A FINDING stands only for a pre-registered test whose entry says FINDING with n at
+    the floor and a Holm-adjusted p under alpha. Every other FINDING is demoted, an
+    unknown label is called UNLABELLED, and an INSUFFICIENT cell loses any number.
+    """
+    floor, alpha = doc["parameters"]["sample_floor"], doc["parameters"]["alpha"]
+    half_floor = doc["parameters"].get("half_floor")
+    earned: set[object] = set()
+    for test in doc["preregistered"]["tests"]:
+        if test.get("label") == "FINDING":
+            adjusted, n = test.get("adjusted_p"), test.get("n")
+            if _es_num(adjusted) and adjusted < alpha and _es_int(n) and n >= floor \
+                    and _es_halves_agree(test.get("halves"), half_floor):
+                earned.add(test.get("id"))
+                continue
+            _es_demote(test, floor)
+        elif test.get("label") not in _ES_LABELS:
+            test["label"] = "UNLABELLED"
+        _es_strip_if_insufficient(test, floor)
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if "label" in node and "n" in node:
+                label = node.get("label")
+                if label == "FINDING" and node.get("preregistered") not in earned:
+                    _es_demote(node, floor)
+                elif label not in _ES_LABELS:
+                    node["label"] = "UNLABELLED"
+                _es_strip_if_insufficient(node, floor)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(doc["kinds"])
+
+
+def _event_study_read(state: DashboardState) -> tuple[str, dict[str, Any] | None, str | None, Path]:
+    """``(status, document, note, path)``: the study's file as it stands. Never raises.
+
+    ``status`` is ``not_produced`` (no file), ``unreadable`` (a file that is not this
+    study's shape) or ``ok``, in which case the document has been scrubbed of
+    non-finite numbers and its labels checked against the tests that earned them.
+    """
+    import json
+
+    from tbot.research import event_study as es
+
+    path = _es_path(state)
+    try:
+        if not path.exists():
+            return ("not_produced", None,
+                    "no study has been written: scripts/historical_event_study.py writes this "
+                    "file (by hand once, then nightly through the nightly runner)", path)
+        if path.stat().st_size > _ES_MAX_BYTES:
+            return "unreadable", None, "the file is larger than any study the writer makes", path
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError) as exc:
+        return ("unreadable", None,
+                f"the file could not be opened or parsed ({type(exc).__name__})", path)
+    problem = _es_shape_problem(raw, es)
+    if problem is not None:
+        return "unreadable", None, problem, path
+    doc = _es_finite(raw)
+    _es_guard_labels(doc)
+    return "ok", doc, None, path
+
+
+def _es_age_text(seconds: float) -> str:
+    days, rest = divmod(max(0.0, seconds), 86400.0)
+    if days >= 1:
+        return f"{int(days)} day{'' if int(days) == 1 else 's'}"
+    hours = rest / 3600.0
+    return f"{hours:.0f} h" if hours >= 1 else f"{rest / 60.0:.0f} min"
+
+
+def _es_freshness(doc: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
+    """The file's age and whether it is current, with every reason it is not."""
+    from tbot.research import event_calendar as cal
+
+    reasons: list[str] = []
+    written = _parse_instant(doc.get("as_of"))
+    age_s = None
+    if written is None:
+        reasons.append("its time of writing is missing or unreadable")
+    else:
+        age_s = (now - written).total_seconds()
+        if age_s < -300:
+            reasons.append("its time of writing is in the future")
+        elif age_s > EVENT_STUDY_MAX_AGE_DAYS * 86400:
+            reasons.append(f"it is {_es_age_text(age_s)} old, past the "
+                           f"{EVENT_STUDY_MAX_AGE_DAYS}-day ceiling (a quarter: Tesla's "
+                           "deliveries and earnings are quarterly)")
+    recorded = ((doc.get("inputs") or {}).get("calendar") or {}).get("digest")
+    if not isinstance(recorded, str) or not recorded:
+        reasons.append("it records no calendar fingerprint, so whether the calendar has "
+                       "changed since cannot be checked")
+    else:
+        try:
+            current = cal.calendar_digest()
+        except Exception:                               # an unreadable calendar is unknown
+            current = None
+        if current is None:
+            reasons.append("the current calendar could not be fingerprinted to compare")
+        elif current != recorded:
+            reasons.append("the event calendar has changed since the study was written")
+    return {"as_of": written.astimezone(ET).isoformat() if written else None,
+            "as_of_age_s": round(max(0.0, age_s), 1) if age_s is not None else None,
+            "stale": bool(reasons), "stale_reasons": reasons}
+
+
+def _event_study_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The body of ``GET /api/event_study``. Never raises.
+
+    Three honest states besides a good file: ``not_produced``, ``unreadable`` and ``ok``.
+    """
+    status, doc, note, path = _event_study_read(state)
+    if doc is None:
+        return _es_unproduced(note or "the study could not be read", status, path)
+    inputs = doc.get("inputs") if isinstance(doc.get("inputs"), dict) else {}
+    # The inputs and the calendar block are passed on whole, not rebuilt key by key: a
+    # rebuilt block dropped ``q3_2026_earnings_date_verified_at_source`` (the file says
+    # False) and the page answered "unknown", a softer answer than the study gave. A field
+    # the writer adds under either then reaches the page without anyone remembering to copy
+    # it. The defaults below only fill what the file does not hold.
+    calendar = inputs.get("calendar") if isinstance(inputs.get("calendar"), dict) else {}
+    params = doc["parameters"]
+    return {
+        "available": True, "status": "ok", "note": None, "path": path.name,
+        **_es_freshness(doc, now),
+        "cadence": {
+            "rule": ("the study is rewritten only when its inputs change (the calendar, the "
+                     "tape slices, the study's code or the bot's own windows); on any other "
+                     "night the nightly run says UP TO DATE and writes nothing, so a file "
+                     "that is days old can be current"),
+            "max_age_days": EVENT_STUDY_MAX_AGE_DAYS},
+        "provenance": doc["provenance"],
+        "not_a_recommendation": doc.get("not_a_recommendation"),
+        "parameters": params,
+        "tape": doc.get("tape") if isinstance(doc.get("tape"), dict) else {},
+        "inputs": {
+            **inputs,
+            "tape_slices": inputs.get("tape_slices") or [],
+            "calendar": {
+                **calendar,
+                "source_hosts_and_robots_verdicts":
+                    calendar.get("source_hosts_and_robots_verdicts") or {}}},
+        "reconciliation_with_1_october_study":
+            doc.get("reconciliation_with_1_october_study") or [],
+        "preregistered": doc["preregistered"],
+        "kinds": doc["kinds"],
+    }
+
+
+def _event_study_feature_row(state: DashboardState, today: str) -> tuple[str, str | None, str]:
+    """The Feature-status row for the study, read off its file (never typed).
+
+    Present and how old, or not produced yet; unreadable is DOWN and a file that is not
+    current is DOWN too, with the reason first, so a stale study cannot read LIVE.
+    """
+    try:
+        status, doc, note, path = _event_study_read(state)
+        if doc is None:
+            if status == "not_produced":
+                return ("BUILDING", today,
+                        f"built and tested, not produced yet: {path.name} is not in the data "
+                        "directory. scripts/historical_event_study.py writes it (once by "
+                        "hand, then nightly); the Learning tab reads it. Nothing in this "
+                        "process runs the study")
+            return DOWN, today, f"{path.name} is on disk and could not be used: {note}"
+        fresh = _es_freshness(doc, dt.datetime.now(dt.UTC))
+        tests = doc["preregistered"]["tests"]
+        counts = {label: sum(1 for t in tests if t.get("label") == label)
+                  for label in _ES_LABELS}
+        age = fresh["as_of_age_s"]
+        when = _parse_instant(fresh["as_of"])
+        written = (f"{path.name} written "
+                   f"{f'{when:%Y-%m-%d %H:%M} ET' if when else 'at an unknown time'} ("
+                   f"{_es_age_text(age) if age is not None else 'age unknown'} ago)")
+        family = (f"pre-registered family of {len(tests)}: {counts['FINDING']} FINDING, "
+                  f"{counts['DESCRIPTION']} DESCRIPTION, {counts['INSUFFICIENT']} "
+                  "INSUFFICIENT; measured, not a recommendation")
+        if fresh["stale"]:
+            return (DOWN, today,
+                    f"NOT CURRENT: {'; '.join(fresh['stale_reasons'])}. {written}; {family}")
+        return ("LIVE", today,
+                f"{written}; {family}. Read by the Learning tab; rewritten only when its "
+                "inputs change")
+    except Exception as exc:                                    # a registry row never raises
+        log.exception("event study feature row not readable")
+        return DOWN, today, f"the study's file could not be read: {type(exc).__name__}"
+
+
 # ---- switches: every on/off setting, read from the live configuration ----
 #
 # UI-2b. The Feature status table was typed in: it still named a chain source
@@ -8265,6 +8599,25 @@ def create_app(state: DashboardState) -> FastAPI:
             log.exception("cost alternatives not readable")
             return {"available": False, "status": "unreadable", "structures": None,
                     "note": "the cost-alternatives report could not be read: "
+                            f"{type(exc).__name__}"}
+
+    @app.get("/api/event_study")
+    def event_study() -> dict[str, Any]:
+        """The historical event study, read from the JSON the study writes.
+
+        ``scripts/historical_event_study.py`` writes ``event_study.json``; this serves
+        what it holds with its own "as of", its age against the study's cadence and
+        every reason it is not current. A missing file is ``not_produced``, a broken
+        one ``unreadable``: neither is zeros. A cell the study called INSUFFICIENT
+        stays INSUFFICIENT and carries no number. It recommends nothing and one GET
+        is all there is.
+        """
+        try:
+            return _event_study_payload(state, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("event study not readable")
+            return {"available": False, "status": "unreadable", "kinds": None,
+                    "note": "the event study could not be read: "
                             f"{type(exc).__name__}"}
 
     @app.get("/api/switches")

@@ -465,9 +465,13 @@ def test_an_unmeasurable_flow_factor_is_none_rather_than_an_optimistic_number():
     assert body["binding_factor"] != "flow", "a factor with no value cannot bind"
 
 
-def test_the_feature_registry_states_what_is_running(snapshot):
+def test_the_feature_registry_states_what_is_running(snapshot, tmp_path):
     """Every row carries a state the panel can render, and nothing is implied."""
-    body = TestClient(create_app(dashboard(snapshot))).get("/api/features").json()
+    # The event-study row is read off ~/.trading-bot/event_study.json (EV-2): point it at an
+    # empty directory so this test does not depend on whether the host has run the study.
+    st = dashboard(snapshot)
+    st.config = {**st.config, "data_dir": str(tmp_path)}
+    body = TestClient(create_app(st)).get("/api/features").json()
     rows = body["features"]
     # OFF joined the vocabulary deliberately: the agent layer with no API key
     # is a supported configuration, and reporting that as BUILDING is the same
@@ -476,9 +480,9 @@ def test_the_feature_registry_states_what_is_running(snapshot):
                         for r in rows)
     assert all(r["name"] and "since" in r for r in rows)
     assert {"watchlist", "exits", "news ingestion"} <= {r["name"] for r in rows}
-    # The roadmap still names what is not live. The one PLANNED row (the historical event
-    # study) is BUILDING now that the study is being built (UI-4), so "not live yet" is
-    # either state; a registry listing only what works would leave the gap to silence.
+    # The roadmap still names what is not live. The historical event study is BUILDING until
+    # its file exists (derived, EV-2), so "not live yet" is either state; a registry listing
+    # only what works would leave the gap to silence.
     assert any(r["state"] in {"PLANNED", "BUILDING"} for r in rows)
 
 

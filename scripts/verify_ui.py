@@ -87,6 +87,10 @@ PANELS = [
     ("Exit arms",           "exitarms",     False),
     ("Exit arms state",     "exitarms-state", False),
     ("Cost alternatives",   "costalt",      False),
+    # EV-2: the reader for the historical event study. It says "not produced yet",
+    # "could not be read" or "did not answer" in words when it has no file to draw.
+    ("Event study",         "evstudy",      False),
+    ("Event study state",   "evstudy-asof", False),
     ("Switches",            "switches",     False),
 ]
 
