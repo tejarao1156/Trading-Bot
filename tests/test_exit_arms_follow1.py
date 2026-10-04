@@ -41,6 +41,7 @@ from tbot.engine import EXIT_ARMS_FLUSH_BUDGET_S
 from tbot.risk.portfolio import Portfolio
 from tbot.storage.db import write_lock
 from tests import exit_arms_golden as golden
+from tests.offline_support import load_tolerant_timeout
 from tests.test_exit_arms_engine import OCC, Rig, _at
 
 GOLDEN_PATH = Path(__file__).parent / "fixtures" / "exit_arms_golden_pre_ea2.json"
@@ -352,7 +353,7 @@ def _extract_tree_before_ea2(dest: Path) -> None:
     try:
         done = subprocess.run(
             ["git", "-C", str(REPO), "archive", "--format=tar", BEFORE_EA2, "src"],
-            capture_output=True, timeout=120, check=False)
+            capture_output=True, timeout=load_tolerant_timeout(120), check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         pytest.skip(f"git is not usable here: {exc!r}")
     if done.returncode != 0:
@@ -388,7 +389,7 @@ def test_the_golden_recording_was_made_on_the_tree_before_ea2(tmp_path):
         "import tbot.engine as e\n"
         "print(json.dumps({'engine_file': e.__file__, 'sessions': s}))\n")
     ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True,
-                         timeout=300, cwd=str(REPO), check=False)
+                         timeout=load_tolerant_timeout(300), cwd=str(REPO), check=False)
     assert ran.returncode == 0, ran.stderr[-1500:]
     out = json.loads(ran.stdout.strip().splitlines()[-1])
     assert Path(out["engine_file"]).resolve().is_relative_to(old_src.resolve()), (
