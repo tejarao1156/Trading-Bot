@@ -95,6 +95,30 @@ def _drive_lines(errors):
     return [e for e in errors if e.startswith("opening drive")]
 
 
+def _shifted_to(value):
+    """A `MarketView.mark` that carries every contract's mark to ``value``."""
+    real_mark = MarketView.mark
+
+    def shifted(self, occ_symbol):
+        m = real_mark(self, occ_symbol)
+        if m is None:
+            return None
+        return Mark(value=value, basis="shifted", effective_age_s=0.0,
+                    shift=value - m.recorded, recorded=m.recorded)
+    return shifted
+
+
+def _count_selections(monkeypatch):
+    """Wrap the app's `select_contract` and return the list its calls land in."""
+    calls: list[int] = []
+
+    def counting(*a, **k):
+        calls.append(1)
+        return select_contract(*a, **k)
+    monkeypatch.setattr(app_module, "select_contract", counting)
+    return calls
+
+
 @pytest.fixture()
 def fires(app, snapshot):
     """Guard against a vacuous file: the drive really fires on this clock."""
@@ -155,34 +179,38 @@ def test_a_budget_refusal_still_reads_as_a_budget_refusal(
     budget names the contract and the budget; a $400 float leaves nothing in
     the band under $100 and says so in the original words. Neither mentions a
     capture time -- the book here is today's.
-    """
-    real_mark = MarketView.mark
 
-    def shifted(self, occ_symbol):
-        m = real_mark(self, occ_symbol)
-        if m is None:
-            return None
-        return Mark(value=1.40, basis="shifted", effective_age_s=0.0,
-                    shift=1.40 - m.recorded, recorded=m.recorded)
+    Each shape is also reached by ONE selection. The wording alone is the same
+    before and after this change, so it cannot show the new path is the one
+    running; the selection count can: the old caller selected a second time to
+    learn which contract the budget refused.
+
+    Mutation: reinstate the second diagnostic `select_contract` call, and both
+    count assertions fail.
+    """
+    calls = _count_selections(monkeypatch)
     fresh = AT + dt.timedelta(minutes=15)     # captured 09:31:49: after the bell
 
     with monkeypatch.context() as mp:
-        mp.setattr(MarketView, "mark", shifted)
+        mp.setattr(MarketView, "mark", _shifted_to(1.40))
         intents, errors = _propose(app, snapshot, ingest=fresh)
     assert intents == []
     over = _drive_lines(errors)
     assert len(over) == 1, over
     assert CHOSEN in over[0] and "is over the drive's" in over[0], over
     assert "budget" in over[0] and "captured at" not in over[0], over
+    assert len(calls) == 1, f"over budget: {len(calls)} selections"
 
     app.dashboard.opening_drive_log.days.clear()
     app.dashboard.portfolio = Portfolio(starting_cash=400.0)
+    calls.clear()
     intents, errors = _propose(app, snapshot, ingest=fresh)
     assert intents == []
     band = _drive_lines(errors)
     assert len(band) == 1, band
     assert GENERIC in band[0] and "lab budget" in band[0], band
     assert "captured at" not in band[0], band
+    assert len(calls) == 1, f"nothing in the band: {len(calls)} selections"
 
 
 def test_the_drive_diagnosed_a_refusal_by_calling_select_contract_twice(
@@ -230,7 +258,16 @@ def test_a_refusal_diagnosis_changed_which_contract_it_named(
     ranked first had the offered price not refused it -- what the removed second
     call (no `offered`, no `budget`) returned. Compared for each of several
     shifted marks, so a drift in the ranking copied into the app shows up here
-    rather than as a different contract named on Monday."""
+    rather than as a different contract named on Monday.
+
+    This is the end-to-end half: it runs the real proposer, so what is under
+    test is that the contracts `select_contract` priced actually reach the
+    diagnosis (the `priced` list `_offered` fills). Mutations: stop recording
+    in `_offered` and no line names a contract, so the final assertion fails;
+    reinstate the second `select_contract` call and the selection count does.
+    The ranking itself is pinned, book by book, by the parametrized test below.
+    """
+    calls = _count_selections(monkeypatch)
     real_mark = MarketView.mark
     fresh = AT + dt.timedelta(minutes=15)
     book = dataclasses.replace(snapshot, ingest_ts=fresh.astimezone(dt.UTC))
@@ -243,9 +280,11 @@ def test_a_refusal_diagnosis_changed_which_contract_it_named(
             return Mark(value=value, basis="shifted", effective_age_s=0.0,
                         shift=value - m.recorded, recorded=m.recorded)
         app.dashboard.opening_drive_log.days.clear()
+        calls.clear()
         with monkeypatch.context() as mp:
             mp.setattr(MarketView, "mark", shifted)
             intents, errors = _propose(app, snapshot, ingest=fresh)
+        assert len(calls) == 1, f"mark {value}: {len(calls)} selections"
         if intents:
             continue
         named = [e for e in _drive_lines(errors)
@@ -304,22 +343,85 @@ def test_a_level_that_sizes_the_drive_to_nothing_returned_no_order_in_silence(
     assert CHOSEN in lines[0] and "size" in lines[0], lines
 
 
-def test_every_drive_refusal_after_the_fire_appends_exactly_one_reason(
-        app, snapshot, fires, monkeypatch):
-    """Whatever the cause, a fired drive that places nothing says why once."""
-    fresh = AT + dt.timedelta(minutes=15)
-    for ingest in (AT, fresh):
-        app.dashboard.opening_drive_log.days.clear()
+def _cause_stale_book(app, mp):
+    return AT                                   # captured 09:16:49
+
+
+def _cause_over_budget(app, mp):
+    mp.setattr(MarketView, "mark", _shifted_to(1.40))
+    return AT + dt.timedelta(minutes=15)
+
+
+def _cause_nothing_in_the_band(app, mp):
+    app.dashboard.portfolio = Portfolio(starting_cash=400.0)
+    return AT + dt.timedelta(minutes=15)
+
+
+def _cause_unknown_friction(app, mp):
+    mp.setattr(OptionQuote, "round_trip_friction",
+               lambda self, crossing=1.0: None)
+    return AT + dt.timedelta(minutes=15)
+
+
+def _cause_sized_to_nothing(app, mp):
+    mp.setattr(app_module, "_sized_for_level", lambda q, level: 0)
+    return AT + dt.timedelta(minutes=15)
+
+
+# cause -> (setup, what the one line must say, what it must NOT say)
+CAUSES = {
+    "a pre-bell book": (_cause_stale_book, "before the official open", GENERIC),
+    "an offered price over the budget": (
+        _cause_over_budget, "is over the drive's", GENERIC),
+    "nothing in the band": (_cause_nothing_in_the_band, GENERIC, "captured at"),
+    "an unknown friction": (_cause_unknown_friction, "friction", GENERIC),
+    "a level that sizes it to nothing": (
+        _cause_sized_to_nothing, "sizes", GENERIC),
+}
+
+
+@pytest.mark.parametrize("cause", list(CAUSES))
+def test_a_fired_drive_that_bought_nothing_said_the_wrong_cause_or_none(
+        app, snapshot, fires, monkeypatch, cause):
+    """Every way a fired drive can end without an order, each told apart: one
+    line, from one selection, saying THAT cause and not another's.
+
+    A count of lines alone would have passed before this change for the pre-bell
+    and the budget causes (the old caller also wrote one generic line); what it
+    could not tell was WHICH. So each row names the words its line must carry
+    and the words it must not. Mutations: restore the generic sentence for an
+    empty selection (the pre-bell row fails); delete the friction or the sizing
+    refusal's append (those rows find no line); select twice (every row's
+    selection count).
+    """
+    setup, must_say, must_not = CAUSES[cause]
+    calls = _count_selections(monkeypatch)
+    with monkeypatch.context() as mp:
+        ingest = setup(app, mp)
         intents, errors = _propose(app, snapshot, ingest=ingest)
-        if intents:
-            continue
-        assert len(_drive_lines(errors)) == 1, errors
+
+    assert intents == []
+    lines = _drive_lines(errors)
+    assert len(lines) == 1, (cause, errors)
+    assert must_say in lines[0], (cause, lines)
+    assert must_not not in lines[0], (cause, lines)
+    assert len(calls) == 1, f"{cause}: {len(calls)} selections"
 
 
 def test_the_traded_path_is_untouched_and_appends_no_refusal(
-        app, snapshot, fires):
+        app, snapshot, fires, monkeypatch):
     """Requirement zero. The order that was placed before is placed now, with
-    the same contract, quantity and limit, and no refusal line."""
+    the same contract, quantity and limit, and NO line on the refusals panel --
+    not one of the new refusals, and not a stale diagnosis left over from
+    building them.
+
+    It cannot fail on the old code (nothing changed for a trade), and is not
+    meant to; it fails on the mistake of reasoning about a refusal before
+    knowing there is one. Mutation: build the reason ahead of the
+    `quote is None` check, and a trade carries a refusal line -- this fails.
+    One selection, too: a trade never pays for a diagnostic one.
+    """
+    calls = _count_selections(monkeypatch)
     fresh = AT + dt.timedelta(minutes=15)
     intents, errors = _propose(app, snapshot, ingest=fresh)
 
@@ -328,8 +430,8 @@ def test_the_traded_path_is_untouched_and_appends_no_refusal(
     assert intent.legs[0].quote.occ_symbol == CHOSEN
     assert intent.quantity == 1
     assert intent.limit_price == pytest.approx(1.09)
-    assert not [e for e in _drive_lines(errors)
-                if "and" in e and "no contract" in e], errors
+    assert _drive_lines(errors) == [], errors
+    assert len(calls) == 1, f"a trade took {len(calls)} selections"
 
 
 # ------------------------------------------------------------ never raises ---
@@ -349,35 +451,6 @@ def test_the_refusal_diagnosis_raised_and_took_the_proposer_with_it(
     lines = _drive_lines(errors)
     assert len(lines) == 1, errors
     assert "could not be determined" in lines[0], lines
-
-
-def test_a_failing_price_during_the_budget_diagnosis_does_not_raise(
-        app, snapshot, fires, monkeypatch):
-    """`_offer` already swallows its own errors, so the diagnosis must too."""
-    real_mark = MarketView.mark
-
-    def shifted(self, occ_symbol):
-        m = real_mark(self, occ_symbol)
-        if m is None:
-            return None
-        return Mark(value=1.40, basis="shifted", effective_age_s=0.0,
-                    shift=1.40 - m.recorded, recorded=m.recorded)
-    monkeypatch.setattr(MarketView, "mark", shifted)
-    seen = {"n": 0}
-    real_entry = app_module.entry_limit
-
-    def flaky(*a, **k):
-        seen["n"] += 1
-        if seen["n"] > 40:
-            raise RuntimeError("pricing broke mid-diagnosis")
-        return real_entry(*a, **k)
-    monkeypatch.setattr(app_module, "entry_limit", flaky)
-    fresh = AT + dt.timedelta(minutes=15)
-
-    intents, errors = _propose(app, snapshot, ingest=fresh)
-
-    assert intents == []
-    assert len(_drive_lines(errors)) == 1, errors
 
 
 # ------------------------------------- the diagnosis, unit by unit ----------
@@ -447,7 +520,14 @@ def test_a_diagnosis_with_nothing_priced_says_nothing_was_in_the_band():
 
 
 def test_a_diagnosis_whose_pricing_raised_still_returns_a_reason():
-    """`_offer` swallows its own errors; the diagnosis does not rely on that."""
+    """`_offer` swallows its own errors; the diagnosis does not rely on that.
+
+    This is the only test of that guard, and has to be a unit test: through the
+    real proposer `_offer` catches every pricing error first, so an end-to-end
+    "pricing broke mid-diagnosis" test passed with the guard deleted and was
+    removed for it. Mutation: delete the `try/except` around the budget
+    sentence in `_no_contract_reason` and this raises.
+    """
     from tests.test_opening_drive import DAY, _quote, _reading, _snapshot
 
     q = _quote(404.0, "C", DAY + dt.timedelta(days=2), bid=1.08, ask=1.10,
