@@ -2930,8 +2930,13 @@ class WebullBroker(Broker):
         commission out: ``test_a_configured_commission_was_dropped_by_the_
         venue_fee``. The schedule, which carries the commission, is booked
         instead, labelled ``modelled``, with the reason logged on the first
-        read. This only raises the booked fee, and with no commission
-        configured (the paper default) nothing changes.
+        read. The booked fee is ``max(schedule fee, the venue's itemised
+        fee)``, so a configured commission can only raise the booked fee and
+        never lower a measured one: the first version replaced the venue's
+        figure outright, and the recorded $0.08 sell booked $0.0729 with a
+        commission of 0.01 (``test_a_configured_commission_lowered_the_
+        booked_fee``). With no commission configured (the paper default)
+        nothing changes.
 
         **A multi-leg row gets no fills.** The venue reports one average price
         per order, which on a spread is the net; applying it to every leg
@@ -3000,8 +3005,12 @@ class WebullBroker(Broker):
         # commission lives in the row's `commission` object, which is empty on
         # every live row seen and unparsed when not. Booking the rows as
         # `venue_recorded` would drop the commission. So the schedule, which
-        # carries it, is booked and labelled modelled. This only ever raises the
-        # booked fee, and is inert at the paper default of no commission.
+        # carries it, is booked and labelled modelled -- but never below the
+        # venue's own itemised figure (`itemised`, kept for the floor below):
+        # a schedule under a measured fee would LOWER the booking, and the
+        # direction of this branch is only ever up. Inert at the paper default
+        # of no commission.
+        itemised = venue_fee
         commission_unbooked = (venue_fee is not None
                                and sched.commission_per_contract > 0)
         if commission_unbooked:
@@ -3030,12 +3039,17 @@ class WebullBroker(Broker):
                         else sched.sell_fees(n, notional))
                 fee_basis = "modelled"
                 if commission_unbooked:
+                    # commission_unbooked implies a stated itemised fee; the
+                    # `or 0.0` only keeps the log call from ever raising.
+                    itemised = itemised or 0.0
+                    fees = max(fees, itemised)
                     say(
                         "webull: fill for %s booked at $%.4f in fees, "
-                        "modelled from broker.fees -- a commission of $%.4f "
+                        "modelled from broker.fees (never below the venue's "
+                        "itemised $%.4f) -- a commission of $%.4f "
                         "a contract is configured and the venue's row %s, so "
                         "its itemised fees alone are not the whole fee",
-                        leg.quote.occ_symbol, fees,
+                        leg.quote.occ_symbol, fees, itemised,
                         sched.commission_per_contract,
                         "carries a commission object of a shape never "
                         "observed" if _venue_states_commission(row)
@@ -3068,15 +3082,18 @@ class WebullBroker(Broker):
 
         The wording depends on what was actually booked (``fills[0].fee_basis``,
         the same for every leg of one row -- see :meth:`_fills_from_row`).
-        In practice it is always ``"venue_recorded"`` here: both readers walk
-        the same ``fees`` nesting with the same per-entry parser, so whenever
-        :func:`_venue_reported_fees` returns a figure (the guard just above),
-        :func:`_venue_itemised_fee` -- the more tolerant of the two -- found
-        the same one and it is what :meth:`_fills_from_row` booked. The
-        ``"modelled"`` branch is kept as a defensive check on that
-        equivalence rather than a case this row can reach: were the two
-        readers ever to diverge, this method would be quietly wrong instead
-        of loudly so.
+        With no commission configured it is ``"venue_recorded"`` here: both
+        readers walk the same ``fees`` nesting with the same per-entry parser,
+        so whenever :func:`_venue_reported_fees` returns a figure (the guard
+        just above), :func:`_venue_itemised_fee` -- the more tolerant of the
+        two -- found the same one and it is what :meth:`_fills_from_row`
+        booked. The ``"modelled"`` branch **is** reached once a commission is
+        configured (EXV-4 N3): the row itemises a fee, the schedule carries
+        the commission, and the booked figure is ``max(schedule, itemised)``
+        (EXV-4a-FOLLOW), labelled modelled; the line then states the
+        difference. It is also the defensive check that were the two readers
+        ever to diverge, this method would be quietly wrong instead of loudly
+        so.
         """
         if coid in self._venue_fee_said:
             return
@@ -3930,6 +3947,17 @@ class WebullBroker(Broker):
         wanted. This costs nothing today -- no caller in ``src/`` exists --
         and a future caller that forgets the set waits (fail closed) instead
         of selling twice.
+
+        **Calling convention: only ``True`` is permission to sell.** ``None``
+        is *never permission* -- it means "could not tell, ask again" (the set
+        omitted, a path unreadable, a 417 for an accepted generation) -- and
+        ``False`` means something rests. Write the check as
+        ``if answer is True: sell``, never ``if answer is False: wait``,
+        which would read ``None`` as a licence to sell. A lot that never had a stop answers
+        ``None`` for ever when the set is omitted, so the caller passes the
+        set from ``order_events`` and treats anything but ``True`` as wait
+        (``test_omitting_the_accepted_generations_cleared_a_lot`` pins the
+        ``None`` an omitted set returns).
 
         **Not gated by ``protective_orders_enabled`` (EX-B N5/N6), by
         decision rather than by oversight.** Every method that may *place* or
