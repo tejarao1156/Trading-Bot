@@ -83,6 +83,12 @@ def make_doc(written, **over) -> dict:
     return doc
 
 
+RECON_ROW = {"date": "2025-10-02", "close_to_close_pct": -5.1146,
+             "published_reference_pct": -5.11, "difference_bp": -0.46}
+"""A reconciliation row as the writer makes it on the real tape (the synthetic tape has
+none, so a test of that section adds one)."""
+
+
 def put(tmp_path, body) -> pathlib.Path:
     path = tmp_path / "event_study.json"
     path.write_text(body if isinstance(body, str) else json.dumps(body))
@@ -204,6 +210,47 @@ def test_an_unreadable_event_study_raised(tmp_path, written, name):
     assert out["tag"] == "could not be read"
     # The registry row, which reads the same file, also stays an answer.
     assert feature_row(tmp_path)["state"] == "DOWN"
+
+
+def test_an_event_study_larger_than_any_the_writer_makes_was_read_whole(tmp_path, written, monkeypatch):
+    """The size ceiling is a branch of its own: a file over it is unreadable and is not
+    parsed (a runaway file must not be loaded into the dashboard's memory)."""
+    put(tmp_path, make_doc(written))
+    size = (tmp_path / "event_study.json").stat().st_size
+    assert served(tmp_path)["status"] == "ok"                   # under the real ceiling
+    monkeypatch.setattr(api_mod, "_ES_MAX_BYTES", size - 1)
+    parsed = []
+    real_loads = json.loads
+    monkeypatch.setattr(json, "loads", lambda *a, **k: parsed.append(1) or real_loads(*a, **k))
+    body = served(tmp_path)
+    assert body["available"] is False and body["status"] == "unreadable"
+    assert "larger than any study" in body["note"]
+    assert not parsed, "the oversized file was parsed before it was refused"
+    assert feature_row(tmp_path)["state"] == "DOWN"
+    monkeypatch.setattr(api_mod, "_ES_MAX_BYTES", size)         # exactly at the ceiling is fine
+    assert served(tmp_path)["status"] == "ok"
+
+
+@pytest.mark.parametrize("error", [RuntimeError("boom"), TypeError("bad"), ValueError("v"),
+                                   AttributeError("a"), ZeroDivisionError("z")])
+def test_the_features_row_for_the_event_study_raised(tmp_path, written, monkeypatch, error):
+    """A registry row never raises, whatever the file or the freshness check does: it is
+    DOWN and says what failed. (The row's own net is the one under test, so it is called
+    directly: the endpoint above it has a net of its own that would hide a missing one.)"""
+    put(tmp_path, make_doc(written))
+
+    def boom(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(api_mod, "_es_freshness", boom)
+    state, since, why = api_mod._event_study_feature_row(state_for(tmp_path), "2026-10-03")
+    assert state == api_mod.DOWN and since == "2026-10-03"
+    assert type(error).__name__ in why and "could not be read" in why
+    # The reader itself failing, rather than the freshness check, is caught the same way.
+    monkeypatch.undo()
+    monkeypatch.setattr(api_mod, "_event_study_read", boom)
+    state, _since, why = api_mod._event_study_feature_row(state_for(tmp_path), "2026-10-03")
+    assert state == api_mod.DOWN and type(error).__name__ in why
 
 
 def test_an_unreadable_event_study_raised_when_the_path_was_a_directory(tmp_path):
@@ -367,6 +414,13 @@ def test_insufficient_was_rendered_as_a_finding(tmp_path, written):
     assert "n 7 is below the floor of 30" in text
     for number in ("9.99", "123.45", "5.50", "1.10", "2.20", "77.70", "66.60"):
         assert number not in text, f"an INSUFFICIENT cell showed {number}"
+    # The floor named is the one the cell or the file holds, not a typed 30.
+    other = {k: v for k, v in cell.items() if k != "floor"}
+    row = run_page(f"__out=esCellRow('|r(15)|',{js(other)},41,true);", tmp_path=tmp_path)
+    assert "n 7 is below the floor of 41" in " ".join(str(c) for c in row)
+    row = run_page(f"__out=esCellRow('|r(15)|',{js({**cell, 'floor': 52})},41,true);",
+                   tmp_path=tmp_path)
+    assert "n 7 is below the floor of 52" in " ".join(str(c) for c in row)
 
 
 def test_a_finding_that_was_not_earned_was_passed_on(tmp_path, written):
@@ -402,6 +456,16 @@ def test_a_finding_that_was_not_earned_was_passed_on(tmp_path, written):
     assert label_after(lambda t, d: t["halves"][0].update(n=1)) == ("DESCRIPTION", "DESCRIPTION")
     assert label_after(lambda t, d: t.update(halves=None)) == ("DESCRIPTION", "DESCRIPTION")
     assert label_after(lambda t, d: t.update(label="A GREAT FIND")) == ("UNLABELLED", "DESCRIPTION")
+    # An unknown label on a measured cell (not on a test) is called UNLABELLED, never
+    # passed on as it was written; and the page draws that word, not the invented one.
+    odd = copy.deepcopy(doc)
+    odd["kinds"]["cpi"]["minute_level"]["horizons"]["30"]["label"] = "A GREAT FIND"
+    odd["kinds"]["cpi"]["minute_level"]["horizons"]["10"]["label"] = None
+    put(tmp_path, odd)
+    cpi_h = served(tmp_path)["kinds"]["cpi"]["minute_level"]["horizons"]
+    assert cpi_h["30"]["label"] == "UNLABELLED" and cpi_h["10"]["label"] == "UNLABELLED"
+    shown = drawn(served(tmp_path), tmp_path)["html"]
+    assert "UNLABELLED" in shown and "A GREAT FIND" not in shown
     # A FINDING on a cell with no pre-registered test behind it is demoted.
     def loose(t, d):
         d["kinds"]["cpi"]["minute_level"]["horizons"]["30"].update(label="FINDING")
@@ -479,11 +543,23 @@ def test_the_event_study_panel_drew_a_number_the_file_does_not_hold(tmp_path, wr
     put(tmp_path, doc)
     html2 = drawn(served(tmp_path), tmp_path)["html"]
     assert "6.12" in html2 and "4.43" not in html2
-    # The headline figures the page quotes about its own inputs are the file's.
+    # The headline figures the page quotes about its own inputs are the file's. They are
+    # set to values no fixture and no default holds, so a floor typed into the page (30, and
+    # 15 for a half) cannot pass by being equal to the file's.
     p = doc["parameters"]
-    assert f"sample floor</td><td>{p['sample_floor']} (each half {p['half_floor']})" in html2
-    tape = doc["tape"]
-    assert f"{tape['first_date']} to {tape['last_date']}" in html2
+    p.update(sample_floor=41, half_floor=19, control_lookback_sessions=53, control_min=23,
+             bootstrap_resamples=1777, bootstrap_seed=424242, carry_limit=0.13,
+             decay_step=7, decay_max=133, settled_premium=1.37, alpha=0.03)
+    doc["tape"].update(first_date="2017-03-05", last_date="2027-02-06", bars=1234567)
+    put(tmp_path, doc)
+    html3 = drawn(served(tmp_path), tmp_path)["html"]
+    assert "sample floor</td><td>41 (each half 19)" in html3
+    assert "previous 53 clean sessions, at least 23" in html3
+    assert "1777 bootstrap resamples of events, seed 424242; alpha 0.03" in html3
+    assert "at most 0.13 of its minutes carried" in html3
+    assert "every 7 minutes to +133; settled at a premium of 1.37 or less" in html3
+    assert "2017-03-05 to 2027-02-06, 1234567 one-minute bars" in html3
+    assert "30 (each half 15)" not in html3
 
 
 def test_the_earnings_legs_and_the_day_level_were_left_off_the_panel(tmp_path, written):
@@ -550,6 +626,42 @@ def field_names(doc) -> set[str]:
     return names
 
 
+#: Top-level fields of the file that the endpoint deliberately does not pass on, each with
+#: the reason. ``as_of`` is served (re-expressed in Eastern, beside its age), so it is not
+#: here. An entry that is not in the file, or that the endpoint serves anyway, fails the
+#: build, so the table cannot rot.
+NOT_SERVED = {
+    "schema": "checked by the reader (a file of another version is unreadable), not data",
+}
+
+
+def unserved(doc, body, path=()) -> list[str]:
+    """Every key path the file holds that the served body does not (the writer-to-endpoint
+    hop). Walks the two in step, lists by index. A cell the reader holds INSUFFICIENT is
+    served without its result numbers, by design, so those keys are not owed."""
+    missing: list[str] = []
+    if isinstance(doc, dict):
+        if not isinstance(body, dict):
+            return [".".join(map(str, path)) or "<root>"]
+        owed_none = doc.get("label") == "INSUFFICIENT" and "n" in doc
+        for key, value in doc.items():
+            where = (*path, key)
+            if path == () and key in NOT_SERVED:
+                continue
+            if owed_none and key in api_mod._ES_RESULT_KEYS:
+                continue
+            if key not in body:
+                missing.append(".".join(map(str, where)))
+            else:
+                missing += unserved(value, body[key], where)
+    elif isinstance(doc, list):
+        if not isinstance(body, list) or len(body) < len(doc):
+            return [".".join(map(str, path))]
+        for i, value in enumerate(doc):
+            missing += unserved(value, body[i], (*path, i))
+    return missing
+
+
 def renderer_source() -> str:
     code = script_code()
     names = re.findall(r"(?m)^function\s+(es\w+|renderEventStudy)\(", code)
@@ -598,6 +710,30 @@ def test_every_field_the_study_writes_has_a_reader(tmp_path, written):
     assert not unread, f"served by /api/event_study and never read by the page: {unread}"
     for k in ("as_of", "as_of_age_s", "stale", "stale_reasons"):
         assert re.search(rf"\bd\.{k}\b", reads_in_page), f"the freshness field {k} is not read"
+    # (3b) the hop from the file to the endpoint: every key path the file holds, down to
+    # inputs.calendar.* and the reconciliation rows, is in the body. Reading a name in the
+    # page proves nothing if the endpoint never copies the field.
+    doc_served = make_doc(written)
+    doc_served["reconciliation_with_1_october_study"] = [dict(RECON_ROW)]
+    put(tmp_path, doc_served)
+    body = served(tmp_path)
+    assert not [k for k in NOT_SERVED if k not in doc_served], "NOT_SERVED lists a field the study lacks"
+    assert not [k for k in NOT_SERVED if k in body], "NOT_SERVED lists a field the endpoint serves"
+    gone = unserved(doc_served, body)
+    assert not gone, f"written by the study and never served by /api/event_study: {gone}"
+    # ... and the check itself sees each way the hop breaks.
+    for victim in (("reconciliation_with_1_october_study",), ("inputs", "calendar", "rows"),
+                   ("inputs", "calendar", "q3_2026_earnings_date_verified_at_source"),
+                   ("inputs", "tape_rows"), ("reconciliation_with_1_october_study", 0, "difference_bp"),
+                   ("parameters", "sample_floor"),
+                   ("tape", "first_date"), ("preregistered", "tests", 0, "adjusted_p"),
+                   ("kinds", "cpi", "minute_level", "decay")):
+        broken = copy.deepcopy(body)
+        holder = broken
+        for step in victim[:-1]:
+            holder = holder[step]
+        del holder[victim[-1]]
+        assert unserved(doc_served, broken), f"the hop check did not see {victim} dropped"
     # (4) a field the writer ADDS fails the test above: simulate one.
     grown = copy.deepcopy(written)
     grown["kinds"]["cpi"]["minute_level"]["a_field_nobody_reads"] = 1
@@ -606,18 +742,64 @@ def test_every_field_the_study_writes_has_a_reader(tmp_path, written):
 
 
 def test_the_study_added_a_field_the_reader_did_not_serve(tmp_path, written):
-    """The reader serves the document's own sections: anything the writer adds under a
-    section it already serves reaches the page, and a new top-level section is named."""
-    top = set(written)
-    served_sections = {"parameters", "tape", "inputs", "reconciliation_with_1_october_study",
-                       "preregistered", "kinds", "provenance", "not_a_recommendation", "as_of",
-                       "schema"}
-    assert top == served_sections, f"the study writes a section the reader does not know: {top - served_sections}"
-    put(tmp_path, make_doc(written))
+    """The endpoint serves the document's own sections: a field the writer adds under any
+    section it already serves reaches the page, and a new top-level section is named by the
+    diff of the served body against the file (not against a hand-typed list)."""
+    doc = make_doc(written)
+    doc["reconciliation_with_1_october_study"] = [dict(RECON_ROW)]
+    put(tmp_path, doc)
     body = served(tmp_path)
+    # Every key path in the file is in the body, and the sections that are plain data are
+    # the file's own, to the value.
+    assert unserved(doc, body) == []
+    for section in ("parameters", "tape", "inputs", "reconciliation_with_1_october_study",
+                    "provenance", "not_a_recommendation"):
+        assert body[section] == doc[section], f"{section} is not what the study wrote"
     assert set(body["kinds"]) == set(es.KINDS)
-    for kind, block in written["kinds"].items():
+    for kind, block in doc["kinds"].items():
         assert set(body["kinds"][kind]) == set(block), kind
+    # A field the writer adds, at every depth the endpoint hands on, reaches the body.
+    grown = copy.deepcopy(doc)
+    grown["inputs"]["a_new_input"] = {"x": 1}
+    grown["inputs"]["calendar"]["a_new_calendar_fact"] = "yes"
+    grown["parameters"]["a_new_parameter"] = 7
+    grown["tape"]["a_new_tape_fact"] = "t"
+    grown["reconciliation_with_1_october_study"][0]["a_new_column"] = 1
+    grown["kinds"]["cpi"]["a_new_block"] = {"n": 1, "label": "DESCRIPTION", "z": 2}
+    put(tmp_path, grown)
+    grown_body = served(tmp_path)
+    assert unserved(grown, grown_body) == []
+    assert grown_body["inputs"]["calendar"]["a_new_calendar_fact"] == "yes"
+    assert grown_body["inputs"]["a_new_input"] == {"x": 1}
+    assert grown_body["parameters"]["a_new_parameter"] == 7
+    assert grown_body["reconciliation_with_1_october_study"][0]["a_new_column"] == 1
+    # A whole new top-level section is the one thing the endpoint copies by name: the diff
+    # must name it, so the build fails until someone serves it.
+    new_section = copy.deepcopy(doc)
+    new_section["a_new_section"] = {"x": 1}
+    assert unserved(new_section, body) == ["a_new_section"]
+
+
+def test_a_calendar_check_the_study_recorded_as_no_was_drawn_as_unknown(tmp_path, written):
+    """The study records ``q3_2026_earnings_date_verified_at_source = false``. The endpoint
+    rebuilt the calendar block without that key, so the page said "unknown": a softer
+    answer than the file gave (and unknown is not a recorded no). The page now says no."""
+    key = "q3_2026_earnings_date_verified_at_source"
+    assert written["inputs"]["calendar"][key] is False, "the writer no longer records the check"
+    for recorded, word in ((False, "no"), (True, "yes")):
+        doc = make_doc(written)
+        doc["inputs"]["calendar"][key] = recorded
+        put(tmp_path, doc)
+        body = served(tmp_path)
+        assert body["inputs"]["calendar"][key] is recorded
+        html = drawn(body, tmp_path)["html"]
+        assert f"verified at its source: {word}" in html, (recorded, "the verdict was softened")
+        assert "verified at its source: unknown" not in html
+    # A file that does not hold the verdict at all is the one case that is "unknown".
+    doc = make_doc(written)
+    del doc["inputs"]["calendar"][key]
+    put(tmp_path, doc)
+    assert "verified at its source: unknown" in drawn(served(tmp_path), tmp_path)["html"]
 
 
 def test_the_event_study_state_survived_a_restart_in_memory(tmp_path, written):

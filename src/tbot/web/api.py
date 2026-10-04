@@ -5690,6 +5690,11 @@ def _event_study_payload(state: DashboardState, now: dt.datetime) -> dict[str, A
     if doc is None:
         return _es_unproduced(note or "the study could not be read", status, path)
     inputs = doc.get("inputs") if isinstance(doc.get("inputs"), dict) else {}
+    # The inputs and the calendar block are passed on whole, not rebuilt key by key: a
+    # rebuilt block dropped ``q3_2026_earnings_date_verified_at_source`` (the file says
+    # False) and the page answered "unknown", a softer answer than the study gave. A field
+    # the writer adds under either then reaches the page without anyone remembering to copy
+    # it. The defaults below only fill what the file does not hold.
     calendar = inputs.get("calendar") if isinstance(inputs.get("calendar"), dict) else {}
     params = doc["parameters"]
     return {
@@ -5706,12 +5711,12 @@ def _event_study_payload(state: DashboardState, now: dt.datetime) -> dict[str, A
         "parameters": params,
         "tape": doc.get("tape") if isinstance(doc.get("tape"), dict) else {},
         "inputs": {
-            "fingerprint": inputs.get("fingerprint"),
+            **inputs,
             "tape_slices": inputs.get("tape_slices") or [],
-            "tape_rows": inputs.get("tape_rows"),
-            "calendar": {"digest": calendar.get("digest"), "rows": calendar.get("rows"),
-                         "source_hosts_and_robots_verdicts":
-                             calendar.get("source_hosts_and_robots_verdicts") or {}}},
+            "calendar": {
+                **calendar,
+                "source_hosts_and_robots_verdicts":
+                    calendar.get("source_hosts_and_robots_verdicts") or {}}},
         "reconciliation_with_1_october_study":
             doc.get("reconciliation_with_1_october_study") or [],
         "preregistered": doc["preregistered"],
