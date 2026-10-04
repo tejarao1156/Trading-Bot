@@ -183,6 +183,26 @@ def test_up_to_date_was_recorded_as_a_failure(night, tmp_path):
     assert by_key(night.digest())["lot_clock"]["status"] == nl.OK
 
 
+def test_the_digest_reported_a_successful_study_as_insufficient(night, tmp_path):
+    """A study that FOUND things prints '6 INSUFFICIENT' in its summary line and exits 0. The
+    digest must say what the exit code says, not what a word in the output says."""
+    summary = 'print("pre-registered family of 15: 6 FINDING, 3 DESCRIPTION, 6 INSUFFICIENT")\n'
+    rows = [stage(tmp_path, key, summary) for key in NEW_ROWS]
+    assert night.run(rows) == 0
+    digest = night.digest()
+    for key, row in by_key(digest).items():
+        assert row["status"] == nl.OK and row["exit_code"] == 0, key
+        assert row["reported_insufficient"] is False, \
+            f"{key}: a count in the output was read as a verdict"
+    assert not [c for c in digest["conclusions"] if "INSUFFICIENT" in c], digest["conclusions"]
+    assert "> pre-registered family" not in night.page(), "the tail of a successful run was shown"
+    # the exit code still decides: the same words with the documented exit 4 are INSUFFICIENT
+    rows = [stage(tmp_path, key, summary + "sys.exit(4)\n") for key in NEW_ROWS]
+    assert night.run(rows) == 0
+    for key, row in by_key(night.digest()).items():
+        assert row["status"] == nl.RAN and row["reported_insufficient"] is True, key
+
+
 def test_insufficient_was_recorded_as_a_failure(night, tmp_path):
     """Exit 4 is a result on every new row, and INSUFFICIENT stays INSUFFICIENT in the digest."""
     for key in NEW_ROWS:
@@ -309,16 +329,17 @@ def test_a_nightly_row_inherited_a_credential(night, tmp_path, monkeypatch):
                  "ANTHROPIC_API_KEY", "DB_PASSWORD", "SOME_CREDENTIALS"):
         monkeypatch.setenv(name, "must-not-reach-a-row")
     monkeypatch.setenv("TBOT_DATA_DIR", "/keep/this")
-    seen = tmp_path / "env.json"
-    probe = stage(tmp_path, "lot_clock", f"""
-        import json
-        json.dump(dict(os.environ), open({str(seen)!r}, 'w'))
-        """)
-    assert night.run([probe]) == 0
-    env = json.loads(seen.read_text())
-    leaked = [k for k, v in env.items() if v == "must-not-reach-a-row"]
-    assert not leaked, f"a row inherited credentials: {leaked}"
-    assert env["TBOT_DATA_DIR"] == "/keep/this" and "PATH" in env
+    for key in NEW_ROWS:
+        seen = tmp_path / f"env-{key}.json"
+        probe = stage(tmp_path, key, f"""
+            import json
+            json.dump(dict(os.environ), open({str(seen)!r}, 'w'))
+            """)
+        assert night.run([probe]) == 0, key
+        env = json.loads(seen.read_text())
+        leaked = [k for k, v in env.items() if v == "must-not-reach-a-row"]
+        assert not leaked, f"{key} inherited credentials: {leaked}"
+        assert env["TBOT_DATA_DIR"] == "/keep/this" and "PATH" in env, key
 
 
 def test_a_nightly_row_reached_the_network_or_a_trade_client(tmp_path):

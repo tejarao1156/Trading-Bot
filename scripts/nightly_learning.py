@@ -384,10 +384,13 @@ def run_tool(tool: Tool, scripts_dir: Path, day: dt.date,
     out["seconds"] = round(time.monotonic() - started, 1)
     lines = [ln[:TAIL_WIDTH] for ln in (text or "").splitlines() if ln.strip()]
     out["tail"] = lines[-tool.tail_lines:]
-    out["reported_insufficient"] = bool(re.search(r"\bINSUFFICIENT\b", text or ""))
+    out["reported_insufficient"] = False
     if out["status"] is None:
         code = proc.returncode
         out["exit_code"] = code
+        # INSUFFICIENT is the tool's documented exit code, never a word found in its output: a
+        # successful study prints "6 FINDING, 3 DESCRIPTION, 6 INSUFFICIENT" and exits 0.
+        out["reported_insufficient"] = str(tool.outcomes.get(code, "")).startswith("INSUFFICIENT")
         if code == 0 and tool.reports_up_to_date and re.search(
                 r"^UP TO DATE\b", text or "", re.MULTILINE):
             out.update(status=UP_TO_DATE,
