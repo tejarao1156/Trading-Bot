@@ -59,6 +59,12 @@ PANELS = [
     ("Strategy lab",        "lab",          False),
     ("Trading days",        "days",         True),
     ("Every trade",         "trades",       True),
+    # CAPITAL-UI. The caption under the Trades list says what the Running balance column IS
+    # ("realised book (at cost)") or that it is unknown and why. It is never blank: a column of
+    # balances with no statement of what they are is the number the operator would misread as
+    # cash. Its header's label sits in the table head and is checked below.
+    ("Trades balance note", "tradesbalance", False),
+    ("Balance column label", "balhead",     True),
     # The Webull box. None of these may be empty even when nothing has traded
     # there: the mandate always has figures, the balance box always states what
     # it is and is not, and both tables carry an explicit "nothing has traded at
@@ -193,6 +199,24 @@ def main() -> int:
                 else:
                     print(f"{label:<24}{eid:<16}{n:>7}  ** {'BLANK' if visible else 'NOT VISIBLE'} **")
                     missing += 1
+            if tab == "trades":
+                # CAPITAL-UI. The Running balance column exists, and every capital row is drawn
+                # in its own colours: a deposit in the P&L classes (.pos/.neg) would read as a
+                # winning trade, which is the one thing money added must never be.
+                cols = page.evaluate("""() => [...document.querySelectorAll('#pane-trades table.stick thead th')]
+                  .map(t => t.innerText.trim())""")
+                if not any(c.lower().startswith("running balance") for c in cols):
+                    print("** NO 'Running balance' COLUMN IN THE TRADES LIST **")
+                    missing += 1
+                caprows = page.evaluate("""() => [...document.querySelectorAll('#trades tr.capital')]
+                  .map(r => ({cls: r.className, text: r.innerText.trim().replace(/\\s+/g, ' ').slice(0, 100),
+                              pnl: !!r.querySelector('.pos, .neg')}))""")
+                for c in caprows:
+                    print(f"  capital row [{c['cls']}] {c['text']}"
+                          f"{'  ** DRAWN AS A TRADE RESULT **' if c['pnl'] else ''}")
+                    if c["pnl"]:
+                        missing += 1
+                print(f"  {len(caprows)} capital row(s) in the Trades list")
             if tab == "graphs":
                 figs = page.evaluate("""() => [...document.querySelectorAll('#pane-graphs figure.chart')]
                   .map(f => ({key: f.dataset.chart, svg: !!f.querySelector('svg'),

@@ -182,6 +182,17 @@
   tbody tr:hover{background:#141821}
   .pos{color:var(--good)}.neg{color:var(--bad)}.muted{color:var(--dim)}
   tr.trade{cursor:pointer}
+  /* Money added, taken out or moved back into trading (the capital ledger). These rows are
+     NOT results: they never use .pos/.neg, which mean a winning or a losing trade. Green is
+     money in, red is money out, grey is money that moved inside the account, amber is a row
+     that was recorded and never applied. */
+  tr.capital td{border-top:1px solid var(--line);font-weight:600}
+  tr.capital td:first-child{border-left:3px solid currentColor}
+  tr.capital.added td{color:var(--good);background:rgba(56,208,122,.07)}
+  tr.capital.removed td{color:var(--bad);background:rgba(255,77,77,.07)}
+  tr.capital.neutral td{color:var(--dim)}
+  tr.capital.refused td{color:var(--warn);background:rgba(255,176,32,.07)}
+  td.balunk{color:var(--warn);font-weight:700}
   tr.trade:hover td{background:#161a20}
   tr.why td{background:#12151a;font-size:10.5px;color:var(--dim);padding:8px 10px}
   tr.why dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:0}
@@ -484,7 +495,7 @@
        the system, does not resolve itself. It waits for the operator, so the
        operator has to see it without going to look. -->
   <section class="s6" id="home-float">
-    <h2 class="big">The float <span class="tag" id="t-float">the only money that trades · reserve ratchets up · halt waits for you</span></h2>
+    <h2 class="big">The float <span class="tag" id="t-float">the only money that trades · reserve grows with profit and only a release moves it back · halt waits for you</span></h2>
     <div class="halt" id="ddhalt"></div>
     <dl class="kv" id="ddkv"></dl>
     <div class="bar" style="margin-top:8px"><i id="ddbar"></i></div>
@@ -518,10 +529,13 @@
     <div class="scroll" style="max-height:340px;overflow:auto">
       <table class="stick"><thead><tr><th>Contract</th><th>Closed</th><th>Qty</th>
         <th>Paid per share</th><th>Sold per share</th><th>Held</th>
-        <th>Before fees</th><th>Fees</th><th>After fees</th><th>Closed by</th>
+        <th>Before fees</th><th>Fees</th><th>After fees</th>
+        <th>Running balance <span class="muted" id="balhead" style="font-weight:400"></span></th>
+        <th>Closed by</th>
         <th>Venue</th></tr></thead>
         <tbody id="trades"></tbody></table>
     </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="tradesbalance"></div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="tradesnote"></div>
   </section>
 
@@ -2338,8 +2352,70 @@ function pmProof(pm){
     +`(snapshot ${at(p.exit_snapshot_at)})`;
 }
 
+// ---- The running balance and the capital rows (the capital ledger). ----
+//
+// EVERY figure and every sentence here is served: `balance_after` per trade, `running`
+// for what the balance is and whether it is known, `timeline` for the order and the words
+// of the capital rows. Nothing is added up on this page -- a second implementation of the
+// arithmetic is a second answer, and the point of the column is that it agrees with the
+// account to the cent. An unknown balance is drawn as unknown, never as $0.00.
+const CAP_TONES={added:1,removed:1,neutral:1,refused:1};
+const CAP_LABELS={deposit:"money added",withdrawal:"money taken out",reserve_release:"reserve released"};
+function balanceCell(t,run){
+  // An API that predates the column does not serve the field at all.
+  if(!("balance_after" in t)) return '<td class="muted">not served</td>';
+  const b=chN(t.balance_after);
+  if(b==null)
+    return `<td class="balunk" title="${esc((run&&run.why)||"the balance could not be worked out")}">unknown</td>`;
+  return `<td${t.counted===false?' class="muted"':""}>${money(b)}`
+    +(t.counted===false?' <span class="muted">(not counted)</span>':"")+`</td>`;
+}
+function capitalRowHtml(e,run){
+  const tone=CAP_TONES[e.tone]?e.tone:"neutral";
+  const label=tone==="refused"?"not applied":(CAP_LABELS[e.kind]||"capital");
+  const bal=chN(e.balance_after);
+  const balTxt=bal==null?'<span class="balunk">unknown</span>':money(bal);
+  return `<tr class="capital ${tone}" data-capital="${esc(e.event_key||"")}">`
+    +`<td>${esc(label)}</td>`
+    +`<td>${e.at?esc(etStamp(e.at)):"—"}</td>`
+    +`<td colspan="7" style="text-align:left">${esc(e.text||"")}`
+    +(e.note?` <span class="muted">— ${esc(e.note)}</span>`:"")+`</td>`
+    +`<td>${tone==="refused"?"":balTxt}</td>`
+    +`<td colspan="2"></td></tr>`;
+}
+function startRowHtml(e){
+  const bal=chN(e.balance_after);
+  return `<tr class="capital neutral"><td>start</td><td>${e.at?esc(etStamp(e.at)):"—"}</td>`
+    +`<td colspan="7" style="text-align:left">${esc(e.text||"")}</td>`
+    +`<td>${bal==null?'<span class="balunk">unknown</span>':money(bal)}</td><td colspan="2"></td></tr>`;
+}
+function renderBalanceNote(d){
+  const head=$("balhead"), note=$("tradesbalance");
+  const run=d&&d.running;
+  if(head) head.textContent=run&&run.label?`(${run.label})`:"";
+  if(!note) return;
+  note.style.color="";
+  if(!d){
+    note.textContent="No running balance: /api/trades did not answer."; return;
+  }
+  if(d.available===false){
+    note.textContent="No running balance: the trade ledger could not be read."; return;
+  }
+  if(!run){
+    note.textContent="The running balance is not served by this process yet."; return;
+  }
+  if(run.available===false){
+    note.textContent="The running balance is UNKNOWN: "+(run.why||"it could not be worked out")
+      +". Each row says unknown rather than a figure.";
+    note.style.color="var(--warn)"; return;
+  }
+  note.textContent=(run.basis||"")
+    +(run.enabled===false?" The capital ledger is SWITCHED OFF, so money added or taken out is listed but not counted.":"");
+}
+
 function renderTrades(d, pl){
   const tb=$("trades"); if(!tb) return;
+  renderBalanceNote(d);
   // Cleared first, so an answer that never arrives cannot leave the last
   // cycle's sentence standing as if it were current.
   const pms=$("pmsummary"); if(pms) pms.textContent="";
@@ -2348,7 +2424,7 @@ function renderTrades(d, pl){
   // account made from a read that never happened (BLIND-RUN-BCD-W5,
   // survivor 18).
   if(!d){
-    tb.innerHTML='<tr><td colspan="11" class="empty">/api/trades did not answer '
+    tb.innerHTML='<tr><td colspan="12" class="empty">/api/trades did not answer '
       +'— nothing here is current</td></tr>';
     $("tradesnote").textContent=""; $("t-trades").textContent="no reading"; return;
   }
@@ -2357,13 +2433,17 @@ function renderTrades(d, pl){
     // there is NO list, rather than a lossy one rebuilt from the book (which is
     // keyed by symbol and once drew 13 round trips as 8 rows). The realised
     // totals stay in the Account panel and the P&L chips, which read the book.
-    tb.innerHTML=`<tr><td colspan="11" class="empty">${esc(d.note||"trade ledger unavailable")}`
+    tb.innerHTML=`<tr><td colspan="12" class="empty">${esc(d.note||"trade ledger unavailable")}`
       +` — the trade ledger could not be read — not "no trades"</td></tr>`;
     $("tradesnote").textContent=""; $("t-trades").textContent="unreadable"; return;
   }
   const rows=d.trades||null;
   if(!rows||!rows.length){
-    tb.innerHTML='<tr><td colspan="11" class="empty">no closed trades yet</td></tr>';
+    // Money can be added before the first trade closes: those rows are still the record.
+    const capOnly=Array.isArray(d.timeline)
+      ? d.timeline.filter(e=>e&&e.kind!=="trade").map(e=>e.kind==="start"?startRowHtml(e):capitalRowHtml(e,d.running)).join("")
+      : "";
+    tb.innerHTML=capOnly+'<tr><td colspan="12" class="empty">no closed trades yet</td></tr>';
     $("tradesnote").textContent=""; $("t-trades").textContent="none closed yet"; return;
   }
   // The tag reconciles this list with the header. The header counts the real
@@ -2394,7 +2474,7 @@ function renderTrades(d, pl){
   // A failed read says so; an API that predates the post-mortem says nothing.
   if(pms) pms.textContent=d.postmortem_summary
     ? (d.postmortem_summary.line||"") : (d.postmortem_note||"");
-  tb.innerHTML=rows.map((t,i)=>{
+  const parts=rows.map((t,i)=>{
     // A cross-venue artifact is held apart from the record, and the row says
     // so where a human looks first -- `as_row` serves `artifact` and
     // `why_held_apart` for exactly that, and neither was drawn, so these read
@@ -2461,10 +2541,29 @@ function renderTrades(d, pl){
       +`<td class="muted">${signed(t.gross)}</td>`
       +`<td class="muted">${money(t.fees)}</td>`
       +`<td class="${c}">${signed(t.net)}</td>`
+      +balanceCell(t,d.running)
       +`<td class="muted">${esc(sold.reason||"—")}</td>`
       +`<td class="muted">${esc(t.venue||"unknown")}</td></tr>`
-      +`<tr class="why" id="why-${i}" hidden><td colspan="11">${why}</td></tr>`;
-  }).join("");
+      +`<tr class="why" id="why-${i}" hidden><td colspan="12">${why}</td></tr>`;
+  });
+  // The capital rows go where they happened, in the order the SERVER gave (it sorts by
+  // parsed instants, never by text). An API that predates the ledger serves no timeline:
+  // the trades are then listed as before. A trade the timeline did not place is still
+  // drawn, after the rest: this list never loses a trade.
+  const tl=Array.isArray(d.timeline)?d.timeline:null;
+  let html;
+  if(tl){
+    const placed=new Set();
+    html=tl.map(e=>{
+      if(e&&e.kind==="trade"){
+        if(!Number.isInteger(e.trade)||!parts[e.trade]||placed.has(e.trade)) return "";
+        placed.add(e.trade); return parts[e.trade];
+      }
+      if(e&&e.kind==="start") return startRowHtml(e);
+      return e?capitalRowHtml(e,d.running):"";
+    }).join("")+parts.map((h,i)=>placed.has(i)?"":h).join("");
+  }else html=parts.join("");
+  tb.innerHTML=html;
   // Delegated, so it survives every refresh without accumulating listeners.
   tb.onclick=(ev)=>{
     const row=ev.target.closest("tr.trade"); if(!row) return;
@@ -2765,7 +2864,7 @@ function renderWebull(w){
   const m=w.mandate||{};
   const over=m.capital!=null&&m.remaining!=null&&m.remaining<0;
   const rows=[
-    ["Float (ours) — the only money that trades", money(m.capital), m.capital==null?"warn":""],
+    ["Float (ours) — committed to trading (start + added − taken out + reserve released)", money(m.capital), m.capital==null?"warn":""],
     ["Bought — committed here", money(m.committed), ""],
     ["Remaining of float — at this venue; another venue's commitment is below, not subtracted",
      money(m.remaining), over?"bad":""],
@@ -2776,8 +2875,8 @@ function renderWebull(w){
     // with" it is the pre-float-model number, which is the misreading the
     // reserve exists to prevent.
     ["Equity (whole book, float + reserve)", money(m.equity), ""],
-    ["— of which reserve, swept out and untradeable", money(m.reserve),
-     m.reserve>0?"pos":""],
+    ["— of which reserve, set aside and untradeable until released", money(m.reserve),
+     m.reserve>=0.005?"pos":""],
     ["— float equity, what the risk rules size off", money(m.float_equity), ""],
     // WHOLE BOOK, every venue -- `pf.realised_pnl`. It used to be labelled
     // plain "Realised" inside the Webull box and disagreed with the Account
@@ -4480,6 +4579,36 @@ function renderViewChip(v){
 // blended". The venue row is the only one that can be checked against a
 // statement, so it leads. Labels are `{html}` with every venue name escaped
 // exactly once -- they printed their own markup as text before.
+// The two lines the capital ledger adds to the Account panel, and a warning line when a
+// capital row was recorded and not applied. Every figure and every word is served
+// (`acct.capital`, `acct.per_trade_cap`, `acct.per_trade_cap_basis`); nothing is added up here.
+function capitalAccountRows(acct){
+  const cb=acct.capital;
+  const warn=t=>`<span style="color:var(--warn)">${t}</span>`;
+  const rows=[];
+  if(cb===undefined){
+    rows.push(["Book (at cost)",'<span class="muted">not served by this process yet</span>']);
+  }else if(!cb||cb.available===false){
+    rows.push(["Book (at cost)",warn("unknown — "+esc((cb&&cb.why)||"the capital record is not available"))]);
+  }else{
+    rows.push(["Book (at cost)",
+      `${money(cb.book)} = started ${money(cb.starting)} + added ${money(cb.added)}`
+      +` − taken out ${money(cb.taken_out)} + trading ${sgn(cb.trading_net)}`
+      +(chN(cb.released)>0?` <span class="muted">(${money(cb.released)} of banked profit moved back into trading)</span>`:"")]);
+    if(cb.enabled===false)
+      rows.push(["Capital ledger",warn("SWITCHED OFF — money added or taken out is ignored")]);
+    else if(chN(cb.not_applied)>0)
+      rows.push(["Capital rows not applied",warn(`${esc(cb.not_applied)} recorded and not applied — see the Trades tab`)]);
+  }
+  if(acct.per_trade_cap!==undefined){
+    rows.push(["Trading base → per-trade cap",
+      chN(acct.per_trade_cap)==null
+        ? '<span class="muted">cap not available</span>'
+        : `${money(acct.float_equity)} → ${money(acct.per_trade_cap)}`
+          +(acct.per_trade_cap_basis?` <span class="muted">(${esc(acct.per_trade_cap_basis)})</span>`:"")]);
+  }
+  return rows;
+}
 function renderAccount(acct){
   const dl=$("account");
   if(!acct||!acct.available){
@@ -4532,7 +4661,8 @@ function renderAccount(acct){
     ...pnlRows,
     ["Fees paid, every venue",money(acct.fees_paid)+feeTag],
     ["Open positions",acct.open_positions],
-    ["Open with no price this check",unpriced?unpriced+" ⚠":"none"]]);
+    ["Open with no price this check",unpriced?unpriced+" ⚠":"none"],
+    ...capitalAccountRows(acct)]);
   const sh=acct.friction_budget?Math.min(1,acct.friction_today/acct.friction_budget):0;
   $("frictionbar").style.width=(sh*100).toFixed(0)+"%";
   $("frictionbar").style.background=sh>.9?"var(--bad)":sh>.6?"var(--warn)":"var(--accent)";
@@ -4654,8 +4784,8 @@ function renderDrawdown(d){
   const s=d.consecutive_losses||null;
   const sDays=s?(s.days||[]).length:0;
   const rows=[
-    ["Float — the only money that trades", money(d.float), ""],
-    ["Reserve — swept out, never comes back", money(d.reserve), d.reserve>0?"pos":""],
+    ["Float — committed to trading (start + added − taken out + reserve released)", money(d.float), ""],
+    ["Reserve — profit set aside; only a release moves it back", money(d.reserve), d.reserve>=0.005?"pos":""],
     ["Float equity (realised) — what the rules size off", money(fe),
      d.breached?"bad":near?"warn":""],
     ["Float equity (marked, open positions at last price)", money(mfe), ""],
@@ -5398,13 +5528,36 @@ const byClose=(a,b)=>Date.parse(a.closed_at)-Date.parse(b.closed_at);
 function serEquity(pl,dd,acct){
   if(!pl) return {ok:false,why:"/api/pnl did not answer — nothing here is current"};
   if(!pl.available) return {ok:false,why:pl.note||"the trade ledger is unavailable"};
-  const f=(dd&&dd.available&&chN(dd.float)!=null)?chN(dd.float)
+  // The line starts from the capital the book STARTED with and steps where money was added or
+  // taken out, both as the account serves them (`acct.capital`). It used to start from the
+  // float, which moves with every deposit and every release: after tonight's migration the
+  // float is $1,310.93 and the line ran 1310.93 -> 1175.12 against an account at $1,000.01.
+  // An API that predates the ledger serves no `capital` block, and the float is then the
+  // starting capital, as it always was.
+  const cb=(acct&&acct.available!==false)?acct.capital:undefined;
+  if(cb&&cb.available===false)
+    return {ok:false,why:"the capital record could not be read ("+(cb.why||"no reason served")
+      +"), so where the line starts is unknown"};
+  const ledger=!!(cb&&cb.available&&chN(cb.starting)!=null);
+  const f=ledger?chN(cb.starting)
+    :(dd&&dd.available&&chN(dd.float)!=null)?chN(dd.float)
     :(acct&&acct.available!==false&&chN(acct.float)!=null?chN(acct.float):null);
   if(f==null) return {ok:false,why:"the float is not served, so the equity the days start from is unknown"};
+  const steps=ledger?(Array.isArray(cb.steps)?cb.steps.slice().filter(x=>chN(x.cash)!=null&&x.effective_date)
+    .sort((a,b)=>a.effective_date<b.effective_date?-1:a.effective_date>b.effective_date?1:0):[]):[];
   const days=(pl.by_day||[]).slice().sort((a,b)=>a.day<b.day?-1:a.day>b.day?1:0);
   const pts=[{x:"start",v:f}];
-  let run=f, broke=false, simOnly=0, unusable=0, counted=0;
+  let run=f, broke=false, simOnly=0, unusable=0, counted=0, si=0, moved=0;
+  // Money that took effect on or before a day is in that day's point; the step is a real
+  // step in the line, not a trade.
+  const stepsThrough=(day)=>{
+    while(si<steps.length&&steps[si].effective_date<=day){
+      if(!broke){ run=chCents(run+chN(steps[si].cash)); moved=chCents(moved+chN(steps[si].cash)); }
+      si++;
+    }
+  };
   for(const d of days){
+    stepsThrough(d.day);
     if(d.tier==="simulated"){ simOnly++; continue; }
     const net=chN(d.net);
     if(d.tier==="recorded"&&net!=null&&!broke){
@@ -5417,7 +5570,15 @@ function serEquity(pl,dd,acct){
       pts.push({x:dayLabel(d.day),v:null});
     }
   }
-  if(pts.length<2) return {ok:false,why:"no closed trades yet — the equity is still the float, "+money(f)};
+  // Money that took effect after the last trading day: the line steps there, at the end.
+  if(si<steps.length){
+    const lastDay=steps[steps.length-1].effective_date;
+    stepsThrough(lastDay);
+    if(!broke) pts.push({x:dayLabel(lastDay),v:run});
+  }
+  // A step that fell on a simulated-only day was folded into `run` with no point to carry it.
+  if(!broke&&pts.length>1&&pts[pts.length-1].v!==run) pts.push({x:"now",v:run});
+  if(pts.length<2) return {ok:false,why:"no closed trades yet — the equity is still the starting capital, "+money(f)};
   const last=pts[pts.length-1];
   let recon="";
   if(!broke&&acct&&chN(acct.equity)!=null){
@@ -5428,7 +5589,9 @@ function serEquity(pl,dd,acct){
         ? `The last point is ${money(last.v)}; the account reports ${money(acct.equity)} — ${money(Math.abs(diff))} apart, which is the cents rounding of the daily figures being summed, shown rather than hidden.`
         : `The last point is ${money(last.v)}; the account reports ${money(acct.equity)} — a difference of ${money(Math.abs(diff))}, shown rather than hidden.`;
   }
-  const made=`Made of: the ${money(f)} float plus the running total of each day's realised net after fees, `
+  const made=`Made of: the ${money(f)} ${ledger?"starting capital":"float"}`
+    +(ledger&&steps.length?`, ${sgn(moved)} of money added or taken out,`:"")
+    +` plus the running total of each day's realised net after fees, `
     +`${counted} trading day${counted===1?"":"s"} recorded at Webull. Open positions are not in it.`
     +(simOnly?` ${simOnly} simulated-only day${simOnly===1?"":"s"} left out.`:"")
     +(unusable?` ${unusable} day${unusable===1?"":"s"} mixing tiers cannot be added, so the line stops there.`:"")

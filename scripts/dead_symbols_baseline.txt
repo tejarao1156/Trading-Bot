@@ -222,7 +222,6 @@ tbot.risk.portfolio:Portfolio.has_fill  # REST2-1 (e604503) replaced its 3 engin
 tbot.risk.portfolio:Position.unpaid_exit_friction
 tbot.storage.capital:AmountRefused  # operator CLI `python -m tbot.capital`: raised by parse_amount, caught by the command
 tbot.storage.capital:batch_key  # operator CLI `python -m tbot.capital`: the command derives the natural key
-tbot.storage.capital:capital_timeline  # pending G-CAPITALUI: the CAPITAL-UI group serves it from /api/trades (design 4.7); CORE ships the pure function and its tests first
 tbot.storage.capital:event_key  # operator CLI `python -m tbot.capital`: the command derives the natural key
 tbot.storage.capital:insert_capital_events  # operator CLI `python -m tbot.capital`: the only writer of the capital ledger, deliberately not reachable from tbot.app or tbot.web
 tbot.storage.capital:parse_amount  # operator CLI `python -m tbot.capital`: the exact-cents amount parser
