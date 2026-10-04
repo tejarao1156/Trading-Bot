@@ -921,13 +921,36 @@ def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
     return getattr(reading, "richness", None) is Richness.RICH
 
 
-def _any_row_is_stamped(snapshot: ChainSnapshot) -> bool:
-    """Whether at least one row carries the vendor's own quote time.
+def _a_row_carries_the_books_own_stamp(snapshot: ChainSnapshot) -> bool:
+    """Whether the time the book took as its own is a stamp some row carries.
 
-    ``False`` for a book with no rows or no attribute to read: absent evidence
-    is not evidence that an age was measured.
+    **Any stamped row is not enough.** ``webull_chain`` builds ``quotes`` from
+    this cycle's hot answers PLUS a warm cache of rows stamped by EARLIER cycles
+    (kept up to 900 s, with only a slice of the ~580 warm symbols refreshed each
+    cycle). If the vendor ever dropped the stamps on the hot rows, the builder
+    would fall back to ``snapshot_ts = ingest_ts``, and one old cached stamp
+    would still say "a row is stamped" about a book whose own age was never
+    measured (Opus review of DRIVE-EARLY-FOLLOW, K1: one contract, limit 1.09,
+    traced to an order at 09:31:50).
+
+    Every measured branch of the builder sets ``snapshot_ts`` to the median of
+    the quotable hot rows' vendor quote times, which is one of those times, and
+    ``_stamped`` copies that time onto the row's ``quoted_at``. The fallback
+    sets it to the ingest time, which no vendor stamp equals. So a book is
+    MEASURED when some row's ``quoted_at`` IS the book's time, and UNMEASURED
+    however many rows carry older stamps. (If the one row that supplied the
+    median was dropped from ``quotes`` as non-standard, another row seldom shares
+    its instant and the book reads as unmeasured: that costs a refusal, never an
+    order.)
+
+    ``False`` for a book with no rows, no time, or no attribute to read: absent
+    evidence is not evidence that an age was measured. A naive ``quoted_at``
+    never equals an aware time, so it cannot vouch for the book either.
     """
-    return any(getattr(q, "quoted_at", None) is not None
+    anchor = getattr(snapshot, "snapshot_ts", None)
+    if not isinstance(anchor, dt.datetime) or anchor.tzinfo is None:
+        return False
+    return any(getattr(q, "quoted_at", None) == anchor
                for q in (getattr(snapshot, "quotes", None) or ()))
 
 
@@ -966,9 +989,12 @@ def book_captured_at(snapshot: ChainSnapshot) -> dt.datetime | None:
     measured, that book was "captured at ingest" and the floor did not apply
     (Opus review of DRIVE-EARLY, C1). The vendor has never sent one (every
     recorded in-session Webull row is stamped), but the guard may not rely on
-    that, so a book counts as measured only if at least one of its rows carries
-    the vendor's own quote time. Without any, nothing was measured and the floor
-    applies exactly as it does to a source that states no basis.
+    that, so a book counts as measured only if the time it took as its own is a
+    vendor stamp that at least one row actually carries
+    (:func:`_a_row_carries_the_books_own_stamp`). A row stamped by an EARLIER
+    cycle and kept in the warm cache does not count: it measures that row, not
+    this book (Opus review of DRIVE-EARLY-FOLLOW, K1). A book that is not
+    measured has the floor applied exactly as a source that states no basis.
 
     ``None`` when either timestamp is missing or naive: a book that cannot say
     when it was struck is not allowed to be today's. Unknown is not zero.
@@ -986,7 +1012,7 @@ def book_captured_at(snapshot: ChainSnapshot) -> dt.datetime | None:
         return None
     stamped = bool(snapshot.publisher_stamped)
     if not stamped and (snapshot.age_basis is None
-                        or not _any_row_is_stamped(snapshot)):
+                        or not _a_row_carries_the_books_own_stamp(snapshot)):
         age = max(age, ASSUMED_BOOK_DELAY_S)
     captured = ingest - dt.timedelta(seconds=age)
     if stamped:
