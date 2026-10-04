@@ -483,8 +483,10 @@ mix, takes this ladder on both breakers. Nothing else moves: a 429 keeps exactly
 900 s, and a 5xx, a 401 and anything unclassified keep 900 s too, alone or inside
 a run of the transient kinds (unknown stays conservative). The cut-off below is
 untouched, and the ladder only ever shortens, so "never later than the old rule"
-still holds; ``tests/test_the_breaker_survives_sleep_and_dns.py`` re-sweeps it for
-DNS.
+still holds for requests made while the machine is awake;
+``tests/test_the_breaker_survives_sleep_and_dns.py`` re-sweeps it for DNS. Across
+a SLEEP that claim was proved only with the network up at the wake, and was wrong
+without it: see :data:`QUIET_RUN_GAP_S` for what bounds the wake.
 
 **The budget, measured (``tests/test_the_open_time_breaker_darkness.py``).**
 After the opening burst the breaker lets a request through only when a cooldown
@@ -565,6 +567,43 @@ flight (at most ``READ_TIMEOUT_S`` = 3 s), inside a 60 s cycle.
 step; a straddle at the end of a long chain stage then held the breaker into the
 next cycle's probe (found by the harsher sweep:
 ``test_the_straddle_hold_was_longer_than_the_rest_of_the_cycle``)."""
+
+QUIET_RUN_GAP_S = BREAKER_COOLDOWN_S + 120.0
+"""How long a breaker may go without a recorded failure before its run is over
+(group BRK-AWAKE, round 2): a full cooldown plus two 60 s cycles, 1020 s.
+
+**Named after what it cost.** The sleep-counting clock (:func:`_breaker_clock`)
+lets a breaker run out while the Mac sleeps, so every DarkWake cycle sends the one
+probe a half-open breaker sends. With the network still down it fails, and a
+failure climbs the per-endpoint ladder (30, 60, 120, 240, 480 s); only an ANSWER
+ever put the ladder back. Reproduced on f5a2e10 with a fake sleeping Mac, hourly
+DarkWakes and the network down for the first 5 s of the real wake: the chain and
+the bars were dark 120 s after one DarkWake probe and 900 s after four, where the
+base code (which never probed asleep) was dark 900 and 780. A failure at DarkWake
+cannot be evidence that the venue is struggling NOW; it only shows the radio was
+asleep.
+
+So a failure that arrives more than this long after the previous recorded failure
+of the same breaker starts a new run: the ladder position, the endpoints' failure
+kinds and the cut-off are forgotten (the failure count is not: a breaker that has
+run out is still half open, one probe, and a failed probe re-opens it at once).
+Per breaker, never shared between the chain's and the bars'.
+
+**Why this much and no less.** In a persistent outage the longest silence between
+two recorded failures is one flat cooldown plus the wait for the next 60 s cycle
+(the ladder's last rung is cut to the old rule's own deadline, 900 s, and a probe
+sent at it re-arms 900 s), so 960 s plus the slip of a slow chain stage, about
+975 s. A gap that long inside one run is a probe interval and must not look like a
+sleep, or an awake outage would restart its ladder at 30 s every quarter hour.
+The margin is two cycles, not the measured one, because a cycle that overruns
+its budget starts the next one late.
+
+**What it does not cover.** DarkWakes spaced closer than this (the 2 Oct log
+shows 1 h to 4 h 44 min) still climb the ladder between themselves; and a probe
+the base code would have waited for that fails with a 5xx, a 401 or a 429 holds a
+full 900 s from the wake, which is later than the base code's remaining seconds if
+the venue heals inside them. The remedy for both is to send nothing in a DarkWake
+cycle (``app.py``, not this module)."""
 
 FAILURE_TIMEOUT = "timeout"
 FAILURE_RATE_LIMIT = "rate_limit"
@@ -648,6 +687,18 @@ def straddled(now: float, sent: float, cutoff: float | None) -> bool:
     for the same reason: they are later only because this one was slow, so the old
     rule would not have sent those either. See :func:`breaker_deadline`."""
     return cutoff is not None and sent < cutoff <= now
+
+
+def run_went_quiet(now: float, last_failure: float | None) -> bool:
+    """True when a failure recorded at ``now`` arrives MORE than
+    :data:`QUIET_RUN_GAP_S` after the breaker's previous recorded failure, so the
+    earlier run is over and this failure starts a new one (the sleep gap, group
+    BRK-AWAKE round 2). ``None`` (no failure recorded yet) is not a quiet run.
+
+    Strictly greater: a silence of exactly the gap is still one probe interval of
+    one run. Pure: the caller keeps the state, forgets the run and passes the
+    clock in."""
+    return last_failure is not None and now - last_failure > QUIET_RUN_GAP_S
 
 
 def cutoff_after_failure(now: float, sent: float,
@@ -793,6 +844,15 @@ def _breaker_clock() -> float:
     is wall-time-since-it-opened as far as sleep goes, so a breaker opened before
     a long sleep is simply over when the machine wakes, and one opened before a
     short sleep has lost exactly that much of its cooldown.
+
+    **The price, and what pays it.** A breaker that runs out while the Mac sleeps
+    lets the next DarkWake cycle send one probe; with the network still down it
+    fails, and a failure climbs the per-endpoint ladder. The ladder is therefore
+    forgotten across any silence longer than :data:`QUIET_RUN_GAP_S`
+    (:func:`run_went_quiet`), so those probes never accumulate into the 900 s rung
+    the first probe of the real wake would then take (found by review of f5a2e10:
+    four DarkWakes and a first wake probe that failed left the chain and the bars
+    dark 900 s, where the base code was dark 780).
 
     It is **never the wall clock**: a step of ``time.time`` (NTP, the operator
     changing the time) must neither open nor close a breaker. Every use of the
@@ -1540,7 +1600,8 @@ class WebullQuotes:
         # sleep by 895 awake seconds. It is shared by every method on this
         # class -- `snapshot`, `list_contracts` and `stock_snapshot` alike --
         # which is the point of building one reader per host rather than one per
-        # feature (design §5).
+        # feature (design §5). A breaker that runs out asleep lets a DarkWake
+        # cycle probe; a failed probe must not climb the ladder (`_last_failure_at`).
         self._clock: Callable[[], float] = _breaker_clock
         self._failures = 0
         self._open_until: float | None = None
@@ -1573,6 +1634,10 @@ class WebullQuotes:
         # No opening except a 429 keeps the breaker shut past it. One per
         # breaker, not per endpoint; ``None`` while no run is outstanding.
         self._cutoff: float | None = None
+        # When this breaker last recorded a failure (``_clock`` reading), so that
+        # a silence longer than :data:`QUIET_RUN_GAP_S` (a sleep) ends the run
+        # instead of letting DarkWake probes climb the ladder (BRK-AWAKE round 2).
+        self._last_failure_at: float | None = None
         # `stock_bars` (design §3, G-E) gets its OWN breaker state, kept
         # entirely separate from the pair above. Design §5's "one reader, one
         # per-host breaker" is about credentials and connection, not about
@@ -1590,6 +1655,7 @@ class WebullQuotes:
         self._bar_run_connection_errors = False
         self._bar_openings = 0
         self._bar_cutoff: float | None = None
+        self._bar_last_failure_at: float | None = None      # as ``_last_failure_at``
         # The wall clock, read for exactly one purpose: `BarFetch.requested_at`
         # (and the reopen time `bar_breaker_reason` prints). Never used to
         # decide whether the breaker is open -- that is `_clock`, monotonic.
@@ -1778,6 +1844,19 @@ class WebullQuotes:
                         sent: float | None = None) -> None:
         """A request to ``source`` failed. ``sent`` is when it was SENT (the
         cut-off is judged on that, never on when the failure was recorded)."""
+        now = self._clock()
+        if run_went_quiet(now, self._last_failure_at):
+            # More than a full cooldown and two cycles since this breaker last
+            # failed: the machine slept (or the loop stood still), and the run
+            # before that is not evidence about now. A DarkWake probe that failed
+            # with the network down must not have climbed the ladder the first
+            # probe of the real wake is then judged on. The failure COUNT stays:
+            # the breaker is still half open (one probe, re-open at once).
+            self._openings.clear()
+            self._non_timeout_sources.clear()
+            self._connection_sources.clear()
+            self._cutoff = None
+        self._last_failure_at = now
         self._failures += 1
         kind = classify_failure(exc)
         if kind not in _TRANSIENT_KINDS:
@@ -1802,7 +1881,6 @@ class WebullQuotes:
         # waiting for `BREAKER_THRESHOLD` more failures would mean asking
         # again inside the very cycle the venue just refused.
         rate_limited = kind == FAILURE_RATE_LIMIT
-        now = self._clock()
         straddle = straddled(now, now if sent is None else sent, self._cutoff)
         self._cutoff = cutoff_after_failure(
             now, now if sent is None else sent, self._cutoff)
@@ -1872,6 +1950,14 @@ class WebullQuotes:
 
     def _record_bar_failure(self, exc: BaseException, *,
                             sent: float | None = None) -> None:
+        now = self._clock()
+        if run_went_quiet(now, self._bar_last_failure_at):
+            # The bars twin of the quiet-run rule in ``_record_failure``.
+            self._bar_openings = 0
+            self._bar_run_timeouts_only = True
+            self._bar_run_connection_errors = False
+            self._bar_cutoff = None
+        self._bar_last_failure_at = now
         self._bar_failures += 1
         kind = classify_failure(exc)
         if kind not in _TRANSIENT_KINDS:
@@ -1881,7 +1967,6 @@ class WebullQuotes:
         log.warning("webull quotes: bars fetch failed (%s: %s)",
                     type(exc).__name__, self._redacted(exc))
         rate_limited = kind == FAILURE_RATE_LIMIT
-        now = self._clock()
         straddle = straddled(now, now if sent is None else sent, self._bar_cutoff)
         self._bar_cutoff = cutoff_after_failure(
             now, now if sent is None else sent, self._bar_cutoff)

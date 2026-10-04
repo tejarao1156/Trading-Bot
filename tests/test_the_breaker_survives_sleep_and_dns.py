@@ -28,7 +28,13 @@ macOS and ``time.monotonic`` elsewhere. It is never ``time.time``: a wall-clock
 step must not open or close a breaker.
 
 The remedy "skip data fetches in a DarkWake cycle" lives in ``app.py``, which this
-group does not own; it is deliberately not built here.
+group does not own; it is deliberately not built here. Because it is not built,
+every DarkWake cycle still sends the one probe a half-open breaker sends, and the
+review of f5a2e10 found what that costs: failed probes climbed the per-endpoint
+ladder, so after about four DarkWakes the first probe of the real wake took the
+900 s rung, later than the base code. The last section ("round 2: the ladder")
+reproduces it with a fake sleeping Mac and guards the fix, a silence longer than
+``QUIET_RUN_GAP_S`` ending the run.
 
 Nothing here touches the network or sleeps: every venue is a fake and every clock
 is a fake. The two clocks that matter (the one that stops asleep and the one that
@@ -39,6 +45,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 import random
 import sys
 import time
@@ -800,3 +807,428 @@ def test_the_default_breaker_clock_is_monotonic_and_not_the_wall_clock():
     assert isinstance(q._clock(), float)
     reads = [q._clock() for _ in range(2000)]
     assert reads == sorted(reads)
+
+
+# ================================================ BRK-AWAKE, round 2: the ladder
+# The reviewer's finding on f5a2e10 (MAJOR), reproduced and fixed here. The
+# sleep-counting clock expires a breaker across a sleep, so every DarkWake cycle
+# is a half-open probe; a probe that fails with the network still down is an
+# ordinary failure and climbs the per-endpoint ladder, and nothing but an ANSWER
+# ever put the ladder back. After about four DarkWakes the first probe of the real
+# wake (Wi-Fi not up yet) took the 900 s rung: LATER than the base code, which
+# never probed asleep. Each test below is named after what it cost.
+_CYCLE_S = 60.0
+_DARKWAKE_S = 40.0
+
+
+def _on_the_grid(seconds: float) -> float:
+    """The first 60 s cycle start at or after ``seconds`` (a probe waits for it)."""
+    return math.ceil(max(seconds, 0.0) / _CYCLE_S) * _CYCLE_S
+
+
+def _old_rules_answer_after_the_wake(shut_for_s: float, network_down_s: float) -> float:
+    """Awake seconds after the wake at which the BASE code (f98a6f6: a flat 900 s
+    breaker on a clock that stops asleep, DNS included) first got an answer.
+
+    That breaker is shut for 900 AWAKE seconds from the evening burst, and a
+    DarkWake only spends its few awake seconds of them (it sends nothing: shut), so
+    ``shut_for_s`` is what is left at the wake. The first cycle at or after that
+    probes; a probe made while the network is still down fails and shuts it
+    for another 900 s."""
+    t = _on_the_grid(shut_for_s)
+    while t < network_down_s:
+        t = _on_the_grid(t + BREAKER_COOLDOWN_S)
+    return t
+
+
+def _a_night_and_a_wake(monkeypatch, scope: str, darkwakes: int, *,
+                        network_down_s: float, spacing_s: float = 3600.0,
+                        evening=_dns) -> tuple[float, float]:
+    """A lid-closed Mac. Three failures in the evening open the breaker; then
+    ``darkwakes`` maintenance wakes, ``spacing_s`` of sleep apart, each awake for
+    40 s and each sending the ONE request a cycle sends (the network is still
+    down); then the real wake, whose 60 s cycles find the network down for the
+    first ``network_down_s`` seconds. Returns ``(awake seconds after the wake until
+    the first answer, awake seconds the base code's breaker had left at the
+    wake)``."""
+    mac = _SleepingMac()
+    _on_a_mac(monkeypatch, mac)
+    venue = _DarkWakeVenue(evening)
+    q = _mac_reader(venue, mac)
+    if scope == "chain":
+        def attempt() -> bool:
+            return len(q.snapshot(_symbols(20))) == 1
+    else:
+        def attempt() -> bool:
+            return q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is not None
+    for _ in range(3):
+        assert attempt() is False
+    opened_awake = mac.awake
+    for _ in range(darkwakes):
+        mac.sleep(spacing_s)
+        attempt()                            # the DarkWake probe: network down
+        mac.run(_DARKWAKE_S)
+    mac.sleep(spacing_s)
+    shut_for_s = BREAKER_COOLDOWN_S - (mac.awake - opened_awake)
+    elapsed = 0.0
+    while elapsed <= 4 * BREAKER_COOLDOWN_S:
+        venue.down = elapsed < network_down_s
+        if attempt():
+            return elapsed, shut_for_s
+        mac.run(_CYCLE_S)
+        elapsed += _CYCLE_S
+    pytest.fail("the reader never answered, even with the network back")
+
+
+@pytest.mark.parametrize("network_down_s", [5.0, 100.0, 200.0],
+                         ids=lambda s: f"net-down-{s:.0f}s")
+@pytest.mark.parametrize("darkwakes", [0, 1, 2, 4, 6, 8, 12],
+                         ids=lambda n: f"{n}-darkwakes")
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_darkwake_probes_climbed_the_ladder_and_the_wake_was_later_than_the_old_rule(
+        monkeypatch, scope, darkwakes, network_down_s):
+    """The reviewer's finding, as a sweep. Hourly DarkWakes with the network still
+    down, then the real wake with the network down for its first 5, 100 or 200 s.
+    The sleep-counting clock expires the breaker across every sleep, so every
+    DarkWake probes and fails, and the failures climbed the ladder to its 900 s
+    rung: after four DarkWakes plus a first wake probe that failed, the chain and
+    the bars were dark 900 s, where the base code was dark 780 (4 DarkWakes) down
+    to 420 (12). The wake must never be later than the old rule's, on every row.
+
+    The range stops at 200 s on purpose: the fresh ladder's probes fall at 0, 60,
+    120, 240 and 480 s, and the old rule's single probe at the wake falls at 420 s
+    (12 DarkWakes) to 900 s (none), so a network that stays down until the 480 s
+    probe has failed is a different, longer outage, measured in the next test."""
+    answered, shut_for_s = _a_night_and_a_wake(
+        monkeypatch, scope, darkwakes, network_down_s=network_down_s)
+    old = _old_rules_answer_after_the_wake(shut_for_s, network_down_s)
+    assert shut_for_s > 240.0, "the sweep row left the range the claim covers"
+    assert answered <= old, (
+        f"{scope}: after {darkwakes} DarkWake probes the {scope} answered "
+        f"{answered:.0f} awake seconds after the wake, the old rule {old:.0f}")
+
+
+@pytest.mark.parametrize("darkwakes", [0, 4, 8], ids=lambda n: f"{n}-darkwakes")
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_a_wake_into_a_long_outage_climbed_a_fresh_ladder_and_waited_at_most_one_cooldown(
+        monkeypatch, scope, darkwakes):
+    """The other side of the sweep above, stated rather than hidden: a network that
+    stays down for 500 s after the wake is a NEW outage, and its probes follow the
+    ladder from the first rung: a request at 0, 30, 90, 210 and 450 s (each step
+    begins where the last cooldown, 30, 60, 120, 240 s, ends), then the cut-off at
+    900 s, anchored on the first failure of the wake like any awake outage. With
+    eight DarkWakes behind it the old rule could have answered at 600 s, so this
+    is not 'never later than the old rule'; it is never later than one flat
+    cooldown from the first failure after the wake. Before the fix the ladder
+    arrived at the wake already at its top rung and the probes were 0 and 900 s."""
+    mac = _SleepingMac()
+    _on_a_mac(monkeypatch, mac)
+    venue = _DarkWakeVenue(_dns)
+    q = _mac_reader(venue, mac)
+    if scope == "chain":
+        def attempt() -> bool:
+            return len(q.snapshot(_symbols(20))) == 1
+    else:
+        def attempt() -> bool:
+            return q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is not None
+    for _ in range(3):
+        attempt()
+    for _ in range(darkwakes):
+        mac.sleep(3600.0)
+        attempt()
+        mac.run(_DARKWAKE_S)
+    mac.sleep(3600.0)
+    probes: list[float] = []
+    answered = None
+    for elapsed in range(0, 2000, 10):               # a 10 s grid, to see the probes
+        venue.down = elapsed < 500
+        before = venue.asked
+        ok = attempt()
+        if venue.asked > before:
+            probes.append(float(elapsed))
+        if ok:
+            answered = float(elapsed)
+            break
+        mac.run(10.0)
+    assert probes == [0.0, 30.0, 90.0, 210.0, 450.0, 900.0], (
+        f"{scope}: the wake's probes were at {probes}: not the fresh 30, 60, 120, "
+        "240 s ladder (each step starts when the last one's cooldown ends)")
+    assert answered is not None and answered <= BREAKER_COOLDOWN_S, (
+        f"{scope}: answered at {answered}, past one flat cooldown")
+
+
+@pytest.mark.parametrize("darkwakes", [1, 4, 12], ids=lambda n: f"{n}-darkwakes")
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_a_wake_with_the_network_down_for_five_seconds_cost_one_cycle_not_fifteen_minutes(
+        monkeypatch, scope, darkwakes):
+    """The same night, pinned to the number the operator lives with: Wi-Fi is back
+    5 s after the lid opens, the first probe fails on DNS and the 30 s step has
+    run out by the second 60 s cycle. The reviewer measured 900 s here after 4
+    DarkWakes (120 after one)."""
+    answered, _ = _a_night_and_a_wake(
+        monkeypatch, scope, darkwakes, network_down_s=5.0)
+    assert answered == 60.0, (
+        f"{scope}: {answered:.0f} s of dark after {darkwakes} DarkWake probes; "
+        "a DNS miss on the first cycle after the wake must cost one cycle")
+
+
+@pytest.mark.parametrize("spacing_s", [1200.0, 3600.0, 4 * 3600.0],
+                         ids=["20min", "1h", "4h"])
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_darkwakes_at_any_realistic_spacing_left_the_wake_no_later_than_the_old_rule(
+        monkeypatch, scope, spacing_s):
+    """The 2 Oct log spaced its DarkWake cycles 2 h 34 min, 1 h 1 min and 4 h 44 min
+    apart; a Power Nap schedule can be closer. Every spacing beyond a full cooldown
+    and two cycles ends the run between probes."""
+    answered, shut_for_s = _a_night_and_a_wake(
+        monkeypatch, scope, 8, network_down_s=5.0, spacing_s=spacing_s)
+    assert answered <= _old_rules_answer_after_the_wake(shut_for_s, 5.0)
+    assert answered == 60.0
+
+
+# ------------------------------------------- the quiet-run rule, on a fake clock
+def _a_ladder_on_a_fake_clock(scope: str, failure=_dns, first=None):
+    """``(clock, ask, wait_out)`` for one breaker. ``ask()`` sends the one request
+    a cycle sends (``first`` is the failure the first three get, ``failure`` every
+    later one); ``wait_out()`` advances the clock a second at a time until the
+    breaker is closed and returns the seconds it took. Three requests have been
+    asked, so the breaker is open on its first rung."""
+    clock = _Clock()
+    def script(n, c):
+        return first() if first is not None and n <= 3 else failure()
+
+    if scope == "chain":
+        api = _Api(clock, script, cost_s=0.0)
+        q = _reader(api, clock)
+        ask, reason = (lambda: q.snapshot(_symbols(20))), q.breaker_reason
+    else:
+        market = _Market(clock, script, cost_s=0.0)
+        q = _bar_reader(market, clock)
+        ask, reason = (lambda: _fetch(q)), q.bar_breaker_reason
+
+    def wait_out() -> float:
+        waited = 0.0
+        while reason() is not None:
+            clock.t += 1.0
+            waited += 1.0
+        return waited
+
+    for _ in range(3):
+        ask()
+    assert reason() is not None, "three failures must open the breaker"
+    return clock, ask, wait_out
+
+
+def _climb(clock, ask, wait_out, rungs: int) -> list[float]:
+    """Wait out the cooldown and probe, ``rungs`` times: the awake ladder."""
+    waits = []
+    for _ in range(rungs):
+        waits.append(wait_out())
+        ask()
+    return waits
+
+
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_a_silence_longer_than_a_cooldown_and_two_cycles_did_not_end_the_run_one_second_early(scope):
+    """The boundary, both sides, on a ladder that has climbed 30, 60, 120 s (the
+    next rung is 240 s, the one after 480 s, cut to the old rule's own deadline).
+    A failure exactly :data:`QUIET_RUN_GAP_S` after the last one is still the same
+    run and takes the next rung from where the climb is; one second more is a new
+    run, which takes the FIRST rung (30 s) from ONE request, not three: the
+    breaker is still half open."""
+    gap = wq.QUIET_RUN_GAP_S
+    for idle, expected in ((gap, 480.0), (gap + 1.0, 30.0)):
+        clock, ask, wait_out = _a_ladder_on_a_fake_clock(scope)
+        assert _climb(clock, ask, wait_out, 3) == [30.0, 60.0, 120.0]
+        clock.t += idle
+        ask()                                # the probe after the silence
+        assert wait_out() == expected, (
+            f"{scope}: after a silence of {idle:.0f} s the next cooldown was not "
+            f"{expected:.0f} s")
+
+
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_one_failed_probe_after_a_sleep_reopened_the_breaker_at_once(scope):
+    """The failure COUNT outlives the quiet run: a breaker that ran out while the
+    Mac slept is half open, so ONE failed probe opens it again at once. A run that
+    forgot its count would grant three more requests into a network that is
+    still down, on every wake."""
+    clock, ask, wait_out = _a_ladder_on_a_fake_clock(scope)
+    _climb(clock, ask, wait_out, 2)
+    clock.t += 3 * 3600.0
+    ask()                                    # ONE request after the sleep
+    assert wait_out() > 0.0, "one failed probe after a sleep did not re-open it"
+
+
+@pytest.mark.parametrize("quiet", ["bars", "chain"])
+def test_a_silence_ended_the_chain_run_but_not_the_bars_run_of_the_same_reader(quiet):
+    """Per breaker. The reader keeps two breakers; the chain failing every minute
+    says nothing about a bars breaker that went quiet for 40 minutes, and the
+    reverse. One shared timestamp hid the silence of whichever breaker was
+    quieter behind the other's activity."""
+    clock = _Clock()
+    api = _Api(clock, lambda n, c: _dns(), cost_s=0.0)
+    market = _Market(clock, lambda n, c: _dns(), cost_s=0.0)
+    q = WebullQuotes(app_key="k", app_secret="s")
+    q._api, q._market_api = api, market
+    q._clock, q._wall_clock = clock, clock.wall
+    breakers = {"chain": (lambda: q.snapshot(_symbols(20)), q.breaker_reason),
+                "bars": (lambda: _fetch(q), q.bar_breaker_reason)}
+    for ask, _ in breakers.values():
+        for _ in range(3):
+            ask()
+    for step in (30.0, 60.0, 120.0):         # both ladders climb to the 240 s rung
+        clock.t += step
+        for ask, _ in breakers.values():
+            ask()
+    active = breakers["chain" if quiet == "bars" else "bars"]
+    ask_silent, reason_silent = breakers[quiet]
+    for _ in range(40):                      # 40 minutes: the other one keeps asking
+        clock.t += 60.0
+        active[0]()
+    assert reason_silent() is None, "the silent breaker should have run out"
+    ask_silent()                             # its first failure in 40 minutes
+    cooldown = 0.0
+    while reason_silent() is not None:
+        clock.t += 1.0
+        cooldown += 1.0
+    assert cooldown == 30.0, (
+        f"the {quiet} breaker was silent for 40 minutes and its next cooldown "
+        f"was {cooldown:.0f} s, not the first rung: the other breaker's "
+        "failures hid its silence")
+
+
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_a_request_in_flight_when_the_lid_closed_failed_into_a_fresh_run(scope):
+    """A request SENT before the sleep and failing after it (the socket dies when
+    the Mac wakes) is recorded long after the previous failure. Its send time is
+    before the old cut-off, which by itself reads as the O-B 'straddle' and holds
+    the breaker 15 s; the run it belongs to is over, so it is a first failure of a
+    new run and takes the first rung, 30 s, the same as any other first probe."""
+    clock = _Clock()
+    fall_asleep = {"on": False}
+
+    def script(n, c):
+        if fall_asleep["on"]:
+            fall_asleep["on"] = False
+            c.t += 5000.0                    # the lid shut mid-request
+        return _dns()
+
+    if scope == "chain":
+        q = _reader(_Api(clock, script, cost_s=0.0), clock)
+        ask, reason = (lambda: q.snapshot(_symbols(20))), q.breaker_reason
+    else:
+        q = _bar_reader(_Market(clock, script, cost_s=0.0), clock)
+        ask, reason = (lambda: _fetch(q)), q.bar_breaker_reason
+    for _ in range(3):
+        ask()                                # open at t=0: the cut-off is t=900
+    clock.t = 100.0                          # sent while the cut-off is still ahead
+    fall_asleep["on"] = True
+    ask()                                    # recorded at t=5100
+    assert reason() is not None
+    waited = 0.0
+    while reason() is not None:
+        clock.t += 1.0
+        waited += 1.0
+    assert waited == 30.0, (
+        f"{scope}: a request in flight across a sleep held the breaker "
+        f"{waited:.0f} s, not the first rung of a new run")
+
+
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_a_5xx_from_before_a_sleep_made_the_wake_probes_dns_miss_cost_fifteen_minutes(scope):
+    """The kinds belong to the run. A 5xx three hours ago (a flat 900 s breaker)
+    followed by a sleep and then a DNS miss on the first probe of the wake was
+    read as a MIXED run (unknown is conservative), so the wake cost 900 s; the
+    5xx says nothing about the network now. The DNS miss alone takes 30 s."""
+    clock, ask, wait_out = _a_ladder_on_a_fake_clock(scope, failure=_dns,
+                                                     first=_server_error)
+    assert wait_out() == BREAKER_COOLDOWN_S, "a 5xx run must still cost 900 s"
+    clock.t += 3 * 3600.0
+    ask()                                    # the first probe of the wake: DNS
+    assert wait_out() == 30.0, (
+        f"{scope}: a DNS miss after a sleep was judged against a 5xx from three "
+        "hours before it")
+
+
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_a_5xx_after_a_sleep_still_cost_the_full_cooldown(scope):
+    """The conservative side is untouched: a 5xx IN the new run is a 5xx. The
+    quiet-run rule forgets the old kinds, never the new failure's own."""
+    clock, ask, wait_out = _a_ladder_on_a_fake_clock(scope, failure=_server_error)
+    wait_out()
+    clock.t += 3 * 3600.0
+    ask()
+    assert wait_out() == BREAKER_COOLDOWN_S
+
+
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_a_429_after_a_long_silence_still_holds_900_s(scope):
+    """A 429 means STOP and keeps exactly 900 s, whatever came before."""
+    clock, ask, wait_out = _a_ladder_on_a_fake_clock(scope, failure=_rate_limited)
+    clock.t += 3 * 3600.0
+    ask()
+    assert wait_out() == BREAKER_COOLDOWN_S
+
+
+def test_run_went_quiet_is_strict_and_knows_nothing_before_the_first_failure():
+    quiet = wq.run_went_quiet
+    gap = wq.QUIET_RUN_GAP_S
+    assert quiet(10_000.0, None) is False, "no failure yet is not a quiet run"
+    assert quiet(1000.0 + gap, 1000.0) is False, "exactly the gap is one run"
+    assert quiet(1000.0 + gap + 0.001, 1000.0) is True
+    assert quiet(900.0, 1000.0) is False, "a clock that read earlier is not a gap"
+
+
+def test_the_quiet_gap_covers_the_longest_probe_interval_of_a_persistent_outage():
+    """In a persistent outage the longest silence between two recorded failures is
+    a flat cooldown, the wait for the next 60 s cycle and a slow chain stage
+    (``STRADDLE_HOLD_S`` stands for it). A gap shorter than that makes an awake
+    outage restart its ladder at 30 s every quarter hour."""
+    assert wq.QUIET_RUN_GAP_S > BREAKER_COOLDOWN_S + 60.0 + wq.STRADDLE_HOLD_S
+
+
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_a_persistent_outage_probing_every_quarter_hour_was_taken_for_a_sleep(scope):
+    """Three awake hours of DNS errors, 60 s cycles whose request lands anywhere
+    from 0 to 12 s into the cycle (a slow chain stage). After the ladder's climb
+    the probes are a flat cooldown plus the wait for the next cycle apart: 900 to
+    972 s. None of those silences may look like a sleep, or the ladder would restart
+    at 30 s and send a probe every cycle for the next five."""
+    clock = _Clock()
+    if scope == "chain":
+        api = _Api(clock, lambda n, c: _dns(), cost_s=0.0)
+        q = _reader(api, clock)
+        ask, sent = (lambda: q.snapshot(_symbols(20))), api
+    else:
+        market = _Market(clock, lambda n, c: _dns(), cost_s=0.0)
+        q = _bar_reader(market, clock)
+        ask, sent = (lambda: _fetch(q)), market
+    for minute in range(3 * 60):
+        clock.t = minute * 60.0 + (minute * 7) % 13
+        ask()
+    gaps = [b - a for a, b in zip(sent.times, sent.times[1:], strict=False)]
+    first_flat = next((i for i, g in enumerate(gaps) if g >= BREAKER_COOLDOWN_S),
+                      len(gaps))
+    flat = gaps[first_flat:]
+    assert first_flat <= 8 and len(flat) >= 8, (
+        f"{scope}: the outage never settled on flat probes: {gaps}")
+    assert min(flat) >= BREAKER_COOLDOWN_S, (
+        f"{scope}: a probe went out {min(flat):.0f} s after the last one in a "
+        "persistent outage: a quarter-hour silence was taken for a sleep and the "
+        f"ladder restarted (gaps {[round(g) for g in gaps]})")
+
+
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_a_probe_971_seconds_after_the_last_failure_was_still_the_same_run(scope):
+    """The longest silence an awake outage produces: the flat cooldown, the wait
+    for the next 60 s cycle (this probe lands at the start of the NEXT one) and a
+    slow chain stage (11 s). It is one probe interval of one run, so the next
+    cooldown is still the flat 900 s and the ladder is not back at 30 s."""
+    clock, ask, wait_out = _a_ladder_on_a_fake_clock(scope)
+    assert _climb(clock, ask, wait_out, 5) == [30.0, 60.0, 120.0, 240.0, 450.0]
+    assert wait_out() == BREAKER_COOLDOWN_S  # the flat rung
+    clock.t += 71.0                          # 900 + 71: the probe is late
+    ask()
+    assert wait_out() == BREAKER_COOLDOWN_S, (
+        f"{scope}: a probe 971 s after the last failure was taken for a sleep")
