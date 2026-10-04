@@ -1,10 +1,16 @@
 #!/usr/bin/env python
 """The watch-only pre-market call: what the recorder has written and what it can say.
 
-READ-ONLY. It opens the ledger ``mode=ro``, makes no network request, calls no model,
-writes no file, reads no environment variable and places, cancels, amends and previews
-nothing. It imports no broker, risk, engine or trading-adapter module. It needs no
-session guard: it is a handful of indexed reads.
+READ-ONLY. It opens the ledger ``mode=ro`` (SQLite refuses a write on the connection),
+makes no network request, calls no model, reads no environment variable and places,
+cancels, amends and previews nothing. It imports no broker, risk, engine or trading-adapter
+module. It needs no session guard: it is a handful of indexed reads.
+
+What "writes no file" means exactly: it creates, changes and deletes nothing beside the
+ledger. A ledger whose bot has stopped has no ``-wal`` or ``-shm`` file, and an ordinary
+read-only open would make SQLite create both; the script opens such a ledger
+``immutable=1`` instead (see :func:`open_ledger_readonly`). When either sidecar exists the
+bot may be running, and the ordinary read-only connection is used so its WAL is read.
 
     python scripts/premarket_report.py
     python scripts/premarket_report.py --sqlite FILE --rows 20
@@ -81,8 +87,25 @@ def default_sqlite() -> Path:
 
 
 def open_ledger_readonly(path: Path) -> sqlite3.Connection:
-    """``mode=ro``: SQLite itself refuses a write on this connection."""
-    uri = f"file:{path.resolve().as_posix()}?mode=ro"
+    """A connection SQLite itself refuses to write on, that creates no file.
+
+    The ledger is in WAL mode. A bot that is running keeps ``<ledger>-wal`` and
+    ``<ledger>-shm`` beside it, and a plain ``mode=ro`` connection reads through them, so
+    the rows it has not yet checkpointed are seen. A bot that stopped cleanly removes both,
+    and asked to read such a ledger ``mode=ro`` makes SQLite CREATE both. So:
+
+    * neither sidecar exists: ``mode=ro&immutable=1``. No sidecar is created and no lock is
+      taken. It is correct because nothing is running that could have rows in a WAL; the
+      main file is the whole ledger. (A bot that starts in the instant between this check and
+      the open can be read as it was before it began: an earlier view, never a write.)
+    * either exists: ``mode=ro``, as before, so a running bot's WAL is read correctly.
+
+    ``mode=ro`` is in both, so a missing ledger is an error and not a new empty database.
+    """
+    resolved = path.resolve()
+    has_sidecar = any(Path(f"{resolved}{suffix}").exists() for suffix in ("-wal", "-shm"))
+    flags = "mode=ro" if has_sidecar else "mode=ro&immutable=1"
+    uri = f"file:{resolved.as_posix()}?{flags}"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     return conn

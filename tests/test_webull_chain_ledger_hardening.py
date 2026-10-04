@@ -29,9 +29,11 @@ from tests.test_webull_chain_production_cap import (
 )
 
 
-def _chain_fetch_with_ledger(tmp_path: Path, ledger_bytes: bytes):
-    """One whole chain fetch against a builder whose snapshot ledger is the
-    given bytes. Returns the reader so the requests it received can be counted."""
+def _chain_fetch_with_ledger(tmp_path: Path, ledger_bytes: bytes, *,
+                             fetch_at: tuple[float, ...] = (0.0,)):
+    """Whole chain fetches against a builder whose snapshot ledger is the given bytes, one
+    at each timeline second in ``fetch_at``. Returns the reader so the requests it
+    received can be counted (``snapshot_at`` is the timeline second of each)."""
     rows, answers = _wide_hot_book()
     rate = tmp_path / "rate"
     rate.mkdir()
@@ -42,7 +44,9 @@ def _chain_fetch_with_ledger(tmp_path: Path, ledger_bytes: bytes):
     builder = WebullChainBuilder(
         reader, tmp_path / "data", budget_s=600.0, clock=timeline,
         wall_clock=timeline.wall, rate_ledger_dir=rate)
-    builder.fetch(timeline.wall())
+    for second in fetch_at:
+        timeline.t = max(timeline.t, second)
+        builder.fetch(timeline.wall())
     return reader
 
 
@@ -51,10 +55,19 @@ def test_a_ledger_file_that_was_not_utf8_stopped_every_chain_fetch(tmp_path: Pat
     """``read_text`` raised ``UnicodeDecodeError`` (a ``ValueError``, not an
     ``OSError``) out of ``remaining``; the fetch's catch-all turned it into
     'fetch failed unexpectedly', zero requests, no option book, on every cycle
-    until someone fixed the file. An unreadable ledger is counted from memory."""
-    reader = _chain_fetch_with_ledger(tmp_path, b"\xff\xfe\x00\x80 not utf-8 \xc3\x28")
+    until someone fixed the file. An unreadable ledger stops nothing for good.
 
-    assert len(reader.snapshot_at) == SNAPSHOT_REQUESTS_PER_60S
+    Changed by DATA-HOUSEKEEPING (WO-E-NR2-FOLLOW C2), by design: a process that
+    has never read the ledger cannot see what another writer sent, so it sits out
+    ONE 60 s window (the first fetch asks for nothing) and then counts its own
+    sends from memory, as before. The defect this test is named after is still the
+    one it guards: the SECOND fetch, 61 s later, is not stopped."""
+    reader = _chain_fetch_with_ledger(tmp_path, b"\xff\xfe\x00\x80 not utf-8 \xc3\x28",
+                                      fetch_at=(0.0, 61.0))
+
+    assert [t for t in reader.snapshot_at if t < 60.0] == [], (
+        "the first minute was not spent blind")
+    assert len([t for t in reader.snapshot_at if t >= 61.0]) == SNAPSHOT_REQUESTS_PER_60S
 
 
 def test_a_deeply_nested_ledger_file_stopped_every_chain_fetch(tmp_path: Path):
@@ -64,17 +77,26 @@ def test_a_deeply_nested_ledger_file_stopped_every_chain_fetch(tmp_path: Path):
     Two layers stop it on purpose (the ``RecursionError`` clause beside
     ``json.loads`` and the catch-all around the whole merge), so reverting
     either ONE alone leaves this passing; it fails when both are reverted.
-    The non-UTF-8 test above is what guards the catch-all by itself."""
-    reader = _chain_fetch_with_ledger(tmp_path, b"[" * 200_000 + b"]" * 200_000)
+    The non-UTF-8 test above is what guards the catch-all by itself.
 
-    assert len(reader.snapshot_at) == SNAPSHOT_REQUESTS_PER_60S
+    Changed by DATA-HOUSEKEEPING (WO-E-NR2-FOLLOW C2), by design: the first fetch
+    over an unreadable ledger waits out one blind window; the one 61 s later asks."""
+    reader = _chain_fetch_with_ledger(tmp_path, b"[" * 200_000 + b"]" * 200_000,
+                                      fetch_at=(0.0, 61.0))
+
+    assert [t for t in reader.snapshot_at if t < 60.0] == []
+    assert len([t for t in reader.snapshot_at if t >= 61.0]) == SNAPSHOT_REQUESTS_PER_60S
 
 
 def test_an_unreadable_ledger_raised_out_of_remaining_or_warned_every_cycle(
     tmp_path: Path, caplog,
 ):
     """The limiter itself: ``remaining`` never raises on an unreadable file,
-    keeps counting this process's own sends, and says so once, not per call."""
+    keeps counting this process's own sends, and says so once, not per call.
+
+    Changed by DATA-HOUSEKEEPING (WO-E-NR2-FOLLOW C2), by design: for a limiter that
+    has never read the ledger, 'keeps counting' begins after ONE blind 60 s window, in
+    which ``remaining`` answers 0. Still one warning for all of it."""
     for name, content in (("utf8", b"\xff\xfe\xfa"), ("deep", b"[" * 200_000)):
         path = tmp_path / name / "option_snapshot.json"
         path.parent.mkdir()
@@ -82,11 +104,13 @@ def test_an_unreadable_ledger_raised_out_of_remaining_or_warned_every_cycle(
         limiter = _RollingRequestLimiter(48, path)
         with caplog.at_level(logging.WARNING, logger=webull_chain.log.name):
             caplog.clear()
-            sent = _burst(limiter, NOW)
+            assert _burst(limiter, NOW) == [], name         # the blind window
             for step in range(5):
-                limiter.remaining(NOW + dt.timedelta(seconds=step))
+                assert limiter.remaining(NOW + dt.timedelta(seconds=step)) == 0, name
+            later = NOW + dt.timedelta(seconds=61)
+            sent = _burst(limiter, later)
         assert len(sent) == 48, name
-        assert limiter.remaining(NOW + dt.timedelta(seconds=1)) == 0, name
+        assert limiter.remaining(later + dt.timedelta(seconds=1)) == 0, name
         warnings = [r for r in caplog.records if "rate ledger" in r.getMessage()]
         assert len(warnings) == 1, (name, len(warnings))
 
