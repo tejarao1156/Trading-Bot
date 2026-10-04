@@ -555,9 +555,9 @@ def _scopes_naming_the_table(rel: str, text: str) -> dict[str, list[str]]:
     return visitor.scopes
 
 
-def _source_files() -> dict[str, str]:
-    return {path.relative_to(SRC).as_posix(): path.read_text()
-            for path in sorted(SRC.rglob("*.py"))}
+def _source_files(root: pathlib.Path = SRC) -> dict[str, str]:
+    return {path.relative_to(root).as_posix(): path.read_text()
+            for path in sorted(root.rglob("*.py"))}
 
 
 def capability_readers(files: dict[str, str]) -> list[str]:
@@ -632,32 +632,83 @@ def test_a_neutrally_named_helper_beside_the_writer_read_the_table_and_the_scan_
                for o in capability_readers(files))
 
 
-def test_a_name_built_from_string_pieces_read_the_table_and_the_scan_missed_it():
-    """Planted read 2: ``getattr(health_log, 'capability' '_events')``. The text
-    never contains the name, and the engine does not name ``capability_event``."""
-    files = _source_files()
-    files["engine.py"] += (
-        "\n\ndef _peek(engine):\n"
-        "    from tbot.storage import health_log\n"
-        "    return getattr(health_log, 'capability' '_events')(engine.conn)\n")
-
-    assert _the_old_scan(files) == []
-    found = capability_readers(files)
-    assert any(o.startswith("engine.py:_peek") for o in found), found
+def _fixture_tree(tmp_path: pathlib.Path, files: dict[str, str]) -> dict[str, str]:
+    """A small source tree written under ``tmp_path`` and read back the way the
+    real one is. Nothing here is ever written into ``src``."""
+    root = tmp_path / "src"
+    for rel, text in files.items():
+        target = root / rel
+        assert not target.exists(), rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    return _source_files(root)
 
 
-@pytest.mark.parametrize("build", [
-    "'capability' + '_events'",
-    "'capability_%s' % 'events'",
-    "''.join(('capability', '_events'))",
-])
-def test_a_name_assembled_by_the_other_string_forms_is_folded_too(build):
-    files = _source_files()
-    files["engine.py"] += (
-        f"\n\ndef _peek(engine, health_log):\n"
-        f"    return getattr(health_log, {build})(engine.conn)\n")
-    assert _the_old_scan(files) == []
-    assert any(o.startswith("engine.py:_peek") for o in capability_readers(files))
+def _evidence_without_folding(text: str) -> list[str]:
+    """Every name, attribute and import in ``text`` that the scan would flag
+    WITHOUT folding a single string. A fixture whose only evidence is folded has
+    none; one that leaks a ``health_log`` token has some, and would keep passing
+    with the folding switched off (the verifier's F1: the two tests below used
+    to name ``health_log`` and so did not test the folding at all)."""
+    found = []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Name) and node.id in _API_NAMES:
+            found.append(f"name {node.id}")
+        elif isinstance(node, ast.Attribute) and node.attr in _API_NAMES:
+            found.append(f"attribute .{node.attr}")
+        elif isinstance(node, ast.ImportFrom) and _REFERENCE.search(
+                " ".join([node.module or "", *(a.name for a in node.names)])):
+            found.append(f"import from {node.module}")
+        elif isinstance(node, ast.Import) and any(
+                _REFERENCE.search(a.name) for a in node.names):
+            found.append("import")
+    return found
+
+
+def _plant_a_folded_read(tmp_path, body: str) -> dict[str, str]:
+    """A fixture tree whose ONLY evidence of a read is a folded string, with the
+    same tree minus the read beside it as the control."""
+    source = ("\n\ndef _peek(engine, mod):\n"
+              f"    return {body}\n")
+    assert not _REFERENCE.search(source), "the plain text must not name the table"
+    assert _evidence_without_folding(source) == [], (
+        "the fixture leaks a name the scan sees without folding any string")
+    planted = _fixture_tree(tmp_path / "planted", {"engine.py": source})
+    control = _fixture_tree(tmp_path / "control", {
+        "engine.py": "\n\ndef _peek(engine, mod):\n"
+                     "    return getattr(mod, 'status')(engine.conn)\n"})
+    assert capability_readers(control) == [], "the control tree must be clean"
+    assert _the_old_scan(planted) == [], "the planted read is not hidden from it"
+    return planted
+
+
+def test_a_name_built_from_string_pieces_read_the_table_and_the_scan_missed_it(tmp_path):
+    """Planted read 2: ``getattr(mod, 'capability' '_events')``. The text never
+    contains the name, the engine does not name ``capability_event``, and the
+    module is handed in, so no ``health_log`` token carries the read either:
+    the folded string is the only evidence. Adjacent literals are one string in
+    the syntax tree, so a scan that ignores string content is blind to it."""
+    planted = _plant_a_folded_read(
+        tmp_path, "getattr(mod, 'capability' '_events')(engine.conn)")
+
+    found = capability_readers(planted)
+    assert any(o.startswith("engine.py:_peek") and "string" in o for o in found), found
+
+
+@pytest.mark.parametrize("body", [
+    "getattr(mod, 'capability' + '_events')(engine.conn)",
+    "getattr(mod, 'capability_%s' % 'events')(engine.conn)",
+    "getattr(mod, ''.join(('capability', '_events')))(engine.conn)",
+    "getattr(mod, f'capability' f'_events')(engine.conn)",
+    "engine.conn.execute('SELECT 1 FROM %s_%s' % ('capability', 'event'))",
+    "sys.modules['tbot.storage.' + 'hea' + 'lth_log']",
+], ids=["plus", "percent", "join", "fstring_pieces", "sql_percent_tuple",
+         "module_path_plus"])
+def test_a_name_assembled_by_the_other_string_forms_is_folded_too(tmp_path, body):
+    planted = _plant_a_folded_read(tmp_path, body)
+
+    found = capability_readers(planted)
+    assert any(o.startswith("engine.py:_peek") and "string" in o for o in found), found
 
 
 def test_a_read_in_app_py_outside_the_writer_and_the_printer_was_never_scanned():
