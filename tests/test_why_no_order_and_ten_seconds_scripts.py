@@ -86,11 +86,28 @@ def _routes(heartbeat=35.3) -> dict:
     }
 
 
+class _Hang:
+    """A route value: the dashboard accepts the request and then does not answer for ``seconds``."""
+
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+
+
+class _Reply:
+    """A route value: this status and this raw body (a 500 that still carries a well-formed JSON body)."""
+
+    def __init__(self, status: int, body: str):
+        self.status = status
+        self.body = body
+
+
 class _Dashboard:
-    """Serves ``routes`` (path -> JSON-able, or a str sent raw) and records every request it gets."""
+    """Serves ``routes`` (path -> JSON-able, a str sent raw, a ``_Reply`` or a ``_Hang``) and records every
+    request it gets."""
 
     def __init__(self, routes: dict, *, raw: bool = False):
         self.requests: list[tuple[str, str]] = []
+        self.release = threading.Event()
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -101,9 +118,17 @@ class _Dashboard:
                     self.send_response(404)
                     self.end_headers()
                     return
-                body = routes[path] if raw else json.dumps(routes[path])
+                value = routes[path]
+                if isinstance(value, _Hang):
+                    outer.release.wait(value.seconds)
+                    return
+                status = 200
+                if isinstance(value, _Reply):
+                    status, body = value.status, value.body
+                else:
+                    body = value if raw else json.dumps(value)
                 data = body.encode()
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -122,6 +147,7 @@ class _Dashboard:
         return self
 
     def __exit__(self, *exc):
+        self.release.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -198,6 +224,37 @@ def test_a_200_that_was_not_json_was_printed_as_nothing(name, tmp_path):
 
 @needs_tools
 @pytest.mark.parametrize("name", sorted(SCRIPTS))
+@pytest.mark.parametrize("status", [500, 503, 404])
+def test_an_error_status_with_a_json_body_was_printed_as_an_answer(name, status, tmp_path):
+    """curl without ``-f`` hands back the body of a 5xx. A proxy or the dashboard's own error handler can send
+    a well-formed JSON body (here, the real shape of every endpoint, heartbeat 5 s) with status 500: the view
+    must call it no answer, not print a cheerful 'heartbeat: OK' from a response that said the request failed."""
+    routes = {path: _Reply(status, json.dumps(body)) for path, body in _routes(5.0).items()}
+    with _Dashboard(routes) as dash:
+        proc, _ = run(SCRIPTS[name], dash.url, log=_log_file(tmp_path))
+    got = sections(name, proc.stdout)
+    for number, gets in GETS_PER_SECTION[name].items():
+        said = sum("NO ANSWER" in line for line in got[number])
+        assert said == gets, f"{name} section {number}: {said}/{gets}\n{proc.stdout}"
+    assert "heartbeat: OK" not in proc.stdout
+
+
+@needs_tools
+def test_an_empty_200_body_was_printed_as_an_answer(tmp_path):
+    """``jq .`` accepts an empty input, so an empty 200 body passed the 'is it JSON' check and every section
+    printed '(answered; nothing to list)' for a dashboard that answered nothing."""
+    routes = {path: _Reply(200, "") for path in _routes()}
+    with _Dashboard(routes) as dash:
+        proc, _ = run(WHY, dash.url, log=_log_file(tmp_path))
+    got = sections("why_no_order", proc.stdout)
+    for number, gets in GETS_PER_SECTION["why_no_order"].items():
+        said = sum("NO ANSWER" in line for line in got[number])
+        assert said == gets, f"section {number}: {said}/{gets}\n{proc.stdout}"
+    assert "answered; nothing to list" not in proc.stdout
+
+
+@needs_tools
+@pytest.mark.parametrize("name", sorted(SCRIPTS))
 def test_an_answer_of_the_wrong_shape_printed_a_traceback_or_a_blank(name, tmp_path):
     """JSON that is not the shape the section reads (an object where a list was expected) must say NO
     ANSWER for that section, not a Python traceback and not a blank."""
@@ -242,6 +299,51 @@ def test_a_quiet_log_or_a_missing_log_looked_the_same(name, tmp_path):
     assert not any("NO ANSWER" in x for x in quiet_lines)
     assert any("no matching" in x.lower() for x in quiet_lines), quiet_lines
     assert any("VENUE HALTED" in x for x in sections(name, loud.stdout)[section])
+
+
+# One sample line for every pattern each script's log section is documented to catch. The design (TEN-SEC)
+# asked for ``webull_bars:`` and ``capability:`` by name; each is tested ALONE, in a log of its own, so a
+# line another pattern would also catch cannot hide a pattern that was dropped from the grep.
+LOG_PATTERNS = {
+    "why_no_order": [
+        "webull_chain: hot coverage 40% below the 90% floor",
+        "webull_chain: no usable quotes",
+        "webull_chain: parity drift",
+        "webull_chain: measured delay 12 s",
+        "3 consecutive timeouts; breaker open for 30 s",
+        "bars fetch failed: timeout",
+        "webull_bars: answered=1 delay=0.0 newest_1m=09:30",
+        "capability: L2 limited by the chain",
+        "opening drive: no contract passed the cost gate",
+        "reconcile: venue holds one order the ledger does not",
+        "VENUE HALTED after 3 timeouts",
+        "webull is not answering",
+        "ERROR something broke",
+    ],
+    "ten_seconds": [
+        "webull_bars: answered=1 delay=0.0 newest_1m=09:30",
+        "webull quotes: 52 usable of 1005",
+        "webull_chain: hot coverage 40% below the 90% floor",
+        "webull_chain: no quotable contract",
+        "capability: L2 limited by the chain",
+        "VENUE HALTED after 3 timeouts",
+        "cycle truncated at the deadline",
+        "opening drive: no contract passed the cost gate",
+    ],
+}
+
+
+@needs_tools
+@pytest.mark.parametrize("name,sample", [(n, line) for n, lines in sorted(LOG_PATTERNS.items()) for line in lines])
+def test_a_log_pattern_the_design_asked_for_was_dropped_from_the_grep(name, sample, tmp_path):
+    """Each documented pattern, alone in a log beside an unrelated line: the matching line is printed and the
+    unrelated one is not. Removing ``capability:`` or ``webull_bars:`` from a script's grep fails here."""
+    log = _log_file(tmp_path, f"2026-10-02 09:31:49 ET INFO {sample}\n2026-10-02 09:31:50 ET INFO all is well\n")
+    with _Dashboard(_routes()) as dash:
+        proc, _ = run(SCRIPTS[name], dash.url, log=log)
+    lines = sections(name, proc.stdout)[LOG_SECTION[name]]
+    assert any(sample in x for x in lines), (sample, lines)
+    assert not any("all is well" in x for x in lines), lines
 
 
 # =========================================================================== the heartbeat verdict
@@ -412,15 +514,34 @@ def test_the_pmset_read_ran_on_a_host_that_has_no_pmset(tmp_path):
 
 # =========================================================================== speed and happy path
 @needs_tools
-def test_a_hung_dashboard_held_the_ten_second_view_for_longer_than_it_claims(tmp_path):
-    """'About 2 seconds' is a claim; with a responsive dashboard the run is bounded, and every curl caps
-    itself at 5 s so one hung endpoint cannot hold the view for long."""
+@pytest.mark.parametrize("name,cap", [("ten_seconds", 5), ("why_no_order", 4)])
+def test_a_hung_dashboard_held_the_ten_second_view_for_longer_than_it_claims(name, cap, tmp_path):
+    """One endpoint (/api/status) accepts the request and then says nothing for 45 s while every other
+    endpoint answers. The view must give up on that one section at its own curl cap, say NO ANSWER there, and
+    still answer the rest: a hung host is not allowed to hold the operator's screen for the length of the hang.
+    The bound is loose on purpose (the cap plus 15 s, for a machine under load) and still far under the hang."""
+    routes = _routes()
+    routes["/api/status"] = _Hang(45.0)
+    with _Dashboard(routes) as dash:
+        proc, took = run(SCRIPTS[name], dash.url, log=_log_file(tmp_path))
+    assert proc.returncode == 0, proc.stderr
+    assert took < cap + 15, f"{took:.1f} s: the hung endpoint held the view past its {cap} s cap"
+    assert took >= cap - 0.5, f"{took:.1f} s: the hang was not reached (the test proves nothing)"
+    got = sections(name, proc.stdout)
+    assert sum("NO ANSWER" in x for x in got[1]) == 1, proc.stdout
+    assert "heartbeat: OK" not in proc.stdout
+    other = 2 if name == "why_no_order" else 3
+    assert any(x.strip() and "NO ANSWER" not in x for x in got[other]), "the other sections still answered"
+
+
+@needs_tools
+def test_the_ten_second_view_took_longer_than_it_claims_against_a_responsive_dashboard(tmp_path):
+    """'About 2 seconds' is a claim; against an instant dashboard the run is bounded, and each script
+    names the cap it gives every curl (the hang itself is proved in the test above)."""
     with _Dashboard(_routes()) as dash:
         proc, took = run(TEN, dash.url, log=_log_file(tmp_path))
     assert proc.returncode == 0
     assert took < 4.0, f"{took:.1f} s against an instant dashboard"
-    for call in re.findall(r"\bcurl\b[^\n|]*", TEN.read_text()):
-        assert re.search(r"-m\s+\$?\{?(\d+|T)\}?", call)
     for script, cap in ((TEN, 5), (WHY, 4)):
         m = re.search(r"^T=(\d+)\s*$", script.read_text(), re.M)
         assert m and int(m.group(1)) == cap, f"{script.name} caps each curl at {cap} s"
@@ -450,3 +571,129 @@ def test_the_why_no_order_view_answers_every_section_when_the_dashboard_does(tmp
     assert any("webull_chain" in x for x in got[4])
     assert any("09:31:49" in x for x in got[2])
     assert any("NO_CANDIDATE" in x for x in got[6])
+
+
+# =========================================================================== what each section SAYS
+# The tests above prove a section answers; these prove WHAT it says. A day on which the bot is troubled, with
+# a value in every field that is distinct from every other, so a filter that drops or renames a field changes
+# the screen and fails here. The screen is what the operator reads at 09:35 to learn why there was no order.
+REFUSAL_1 = "L2 forbids opening: critical source down: webull_chain (confirmed 2x)"
+REFUSAL_2 = "opening drive: no contract passed the cost gate"
+REFUSAL_3 = "VENUE HALTED: sandbox read timeout"
+
+
+def _troubled() -> dict:
+    routes = _routes(142.5)
+    routes["/api/status"] = {"live": True, "run_state": "degraded", "heartbeat_age_s": 142.5, "level": "L2",
+                             "market_open": False, "dry_run": True, "profile": "paper", "extra_key": "x"}
+    routes["/api/cycles"] = [
+        {"at": "2026-10-02T09:32:49.500000-04:00", "level": "L2", "summary": "09:32:49 L2: cand 7",
+         "elapsed_s": 13.7, "orders": 2,
+         "errors": [REFUSAL_1, REFUSAL_2, REFUSAL_3, "unrelated noise"]},
+        {"at": "2026-10-02T09:31:49.500000-04:00", "level": "L2", "summary": "09:31:49 L2: cand 5",
+         "elapsed_s": None, "orders": 0, "errors": []}]
+    routes["/api/opening_drive"] = {"available": True, "at": "2026-10-02T09:32:49-04:00", "in_window": False,
+                                    "fires": False, "direction": "down", "move": -0.0031, "bar_age_s": 77.5,
+                                    "why": "-0.31% is inside the +/-0.30% threshold", "ignored": "z"}
+    routes["/api/health"] = [
+        {"source": "webull_chain", "status": "dead", "critical": True, "consecutive_failures": 3,
+         "effective_staleness_s": 412.5, "detail": "hot coverage 40% below the 90% floor"},
+        {"source": "webull_bars", "status": "degraded", "critical": False, "consecutive_failures": 1,
+         "effective_staleness_s": 95.0, "detail": "newest 1m bar is 3 minutes old"},
+        {"source": "pr_newswire", "status": "stale", "critical": False, "consecutive_failures": 0,
+         "effective_staleness_s": 2000, "detail": "no new release in 33 minutes"},
+        {"source": "decoy_feed_not_listed", "status": "dead", "critical": False, "consecutive_failures": 9,
+         "effective_staleness_s": 1, "detail": "decoy"}]
+    routes["/api/webull"] = {"connected": False, "checked_age_s": 400.0, "halted": True,
+                             "halt_reason": REFUSAL_3, "detail": "list_order_open timed out"}
+    routes["/api/drawdown"] = {"breached": True, "latched": True,
+                               "consecutive_losses": {"armed": True, "latched": True}}
+    routes["/api/account"] = {"cash": 123.45, "float_equity": 678.9, "reserve": 12.5, "friction_today": 3.25,
+                              "friction_budget": 34.4, "open_positions": 2, "unlisted": 1}
+    routes["/api/refusals"] = {
+        "today": {"by_rule": {"NO_CANDIDATE": 3, "R17_EVENT_BLACKOUT": 2}}, "writer": {"silent": True},
+        "recent": [{"as_of": "2026-10-02T13:32:49+00:00", "rule_code": "CALENDAR_STALE", "detail": "noise"},
+                   {"as_of": "2026-10-02T13:32:49+00:00", "rule_code": "NO_CANDIDATE", "detail": "sentence one"},
+                   {"as_of": "2026-10-02T13:31:49+00:00", "rule_code": "R17_EVENT_BLACKOUT", "detail": "sentence two"},
+                   {"as_of": "2026-10-02T13:30:49+00:00", "rule_code": "R5_CASH", "detail": "sentence three"},
+                   {"as_of": "2026-10-02T13:29:49+00:00", "rule_code": "R9_SPREAD", "detail": "sentence four"}]}
+    return routes
+
+
+def _view(name: str, tmp_path, routes: dict, log_text: str = "") -> dict[int, list[str]]:
+    with _Dashboard(routes) as dash:
+        proc, _ = run(SCRIPTS[name], dash.url, log=_log_file(tmp_path, log_text))
+    assert proc.returncode == 0, proc.stderr
+    got = sections(name, proc.stdout)
+    for number, lines in got.items():
+        if name == "why_no_order" and number == 8:        # pmset: host-specific, judged by its own test
+            continue
+        assert not any("NO ANSWER" in x for x in lines), (number, proc.stdout)
+    return got
+
+
+def _json_lines(lines: list[str]) -> list[dict]:
+    return [json.loads(x) for x in lines if x.strip().startswith("{")]
+
+
+@needs_tools
+def test_the_why_no_order_view_dropped_a_field_it_exists_to_show(tmp_path):
+    """Section by section, the exact fields the operator reads. Cutting a filter down (the refusal sentences
+    out of section 2, the drive's fields out of section 3, a source out of section 4, the halt out of section 5)
+    left every section answering and the suite green."""
+    got = _view("why_no_order", tmp_path, _troubled())
+    # 1: the process and the heartbeat verdict, with the number
+    assert _json_lines(got[1]) == [{"live": True, "run_state": "degraded", "heartbeat_age_s": 142.5,
+                                    "level": "L2", "market_open": False, "dry_run": True, "profile": "paper"}]
+    assert any("heartbeat: STALE (142.5 s" in x for x in got[1])
+    # 2: both cycles, with the level, elapsed time, order count and EVERY refusal sentence the engine wrote
+    cycle_lines = [x.strip() for x in got[2] if x.strip()]
+    assert cycle_lines == [
+        f"09:32:49 -04:00 09:32:49 L2: cand 7 | elapsed 13s | orders 2 | errors: "
+        f"{REFUSAL_1} || {REFUSAL_2} || {REFUSAL_3} || unrelated noise",
+        "09:31:49 -04:00 09:31:49 L2: cand 5 | elapsed unknown | orders 0 | errors:"]
+    # 3: the drive's reading and its reason
+    assert _json_lines(got[3]) == [{"available": True, "at": "09:32:49 -04:00", "in_window": False,
+                                    "fires": False, "direction": "down", "move": -0.0031, "bar_age_s": 77.5,
+                                    "why": "-0.31% is inside the +/-0.30% threshold"}]
+    # 4: the three sources that decide the ladder, with status, criticality, failures, staleness and detail
+    health = [x.strip() for x in got[4] if x.strip()]
+    assert health == [
+        "webull_chain: dead | critical true | failures 3 | staleness 412.5 s | hot coverage 40% below the 90% floor",
+        "webull_bars: degraded | critical false | failures 1 | staleness 95.0 s | newest 1m bar is 3 minutes old",
+        "pr_newswire: stale | critical false | failures 0 | staleness 2000 s | no new release in 33 minutes"]
+    # 5: venue and halt (with its reason), drawdown and streak latches, and the whole account line
+    venue, drawdown, account = _json_lines(got[5])
+    assert venue == {"connected": False, "checked_age_s": 400.0, "halted": True, "halt_reason": REFUSAL_3}
+    assert drawdown == {"drawdown_breached": True, "drawdown_latched": True,
+                        "streak_armed": True, "streak_latched": True}
+    assert account == {"cash": 123.45, "float_equity": 678.9, "reserve": 12.5, "friction_today": 3.25,
+                       "friction_budget": 34.4, "open_positions": 2}
+    # 6: today's count by rule, whether the writer is silent, and the newest three refusal sentences
+    refusals = [x.strip() for x in got[6] if x.strip()]
+    assert refusals == [
+        'today: {"NO_CANDIDATE":3,"R17_EVENT_BLACKOUT":2}  | writer silent: true',
+        "13:32:49 +00:00 CALENDAR_STALE: noise",
+        "13:32:49 +00:00 NO_CANDIDATE: sentence one",
+        "13:31:49 +00:00 R17_EVENT_BLACKOUT: sentence two"]
+
+
+@needs_tools
+def test_the_ten_second_view_dropped_a_field_it_exists_to_show(tmp_path):
+    got = _view("ten_seconds", tmp_path, _troubled())
+    assert next(x.strip() for x in got[1] if x.strip()) =="run_state: degraded | level: L2 | market_open: False"
+    assert any("heartbeat: STALE (142.5 s" in x for x in got[1])
+    assert [x.strip() for x in got[2] if x.strip()] == [
+        "at: 2026-10-02T09:32:49-04:00 | fires: False | move: -0.0031",
+        "why: -0.31% is inside the +/-0.30% threshold"]
+    # the cycles: level, orders, seconds taken, and only the drive-relevant reasons (not 'unrelated noise')
+    cycles = [x.strip() for x in got[3] if x.strip()]
+    assert cycles == [f"09:32:49 L2: cand 7 | orders 2 | 13.7 s | {REFUSAL_1}; {REFUSAL_2}; {REFUSAL_3}",
+                      "09:31:49 L2: cand 5 | orders 0 | unknown s | -"]
+    venue = [x.strip() for x in got[4] if x.strip()]
+    assert venue[0] == f"venue connected: False | halted: True | {REFUSAL_3}"
+    # the refusal log without the calendar noise: Eastern times, rule codes, sentences
+    assert venue[1:] == ["Fri 09:32:49 NO_CANDIDATE sentence one",
+                         "Fri 09:31:49 R17_EVENT_BLACKOUT sentence two",
+                         "Fri 09:30:49 R5_CASH sentence three",
+                         "Fri 09:29:49 R9_SPREAD sentence four"]

@@ -739,6 +739,13 @@ def main(argv=None) -> int:
     except MissingInput as exc:
         print(f"rehearse_open: {exc}", file=sys.stderr)
         return EXIT_MISSING
+    except sqlite3.Error as exc:
+        # The only SQLite file this tool opens is the ledger copy. A file at that name that is not the ledger
+        # (truncated, the wrong file, no `fill` table) is a missing input, not a crash: exit 1 means "compare
+        # found a difference" and must not also mean "the tool fell over".
+        print(f"rehearse_open: the ledger copy {inputs.ledger} could not be read ({exc.__class__.__name__}: {exc})",
+              file=sys.stderr)
+        return EXIT_MISSING
     except ValueError as exc:
         print(f"rehearse_open: {exc}", file=sys.stderr)
         return 2

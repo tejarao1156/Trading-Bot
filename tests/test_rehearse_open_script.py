@@ -24,6 +24,7 @@ import pathlib
 import sqlite3
 import subprocess
 import sys
+import types
 
 import pytest
 
@@ -96,10 +97,19 @@ def test_the_rehearsal_engine_was_built_to_submit():
                 assert node.attr not in {"submit", "place_order", "cancel", "cancel_order", "amend",
                                          "preview", "replace_order", "place", "TradeClient"}, (
                     f"{path.name} reaches {node.attr}")
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == "dry_run":
-                        assert isinstance(node.value, ast.Constant) and node.value.value is True
+            if isinstance(node, ast.Assign | ast.AugAssign | ast.AnnAssign):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    for leaf in ast.walk(target):              # tuple targets too: ``a, engine.dry_run = ...``
+                        named = (leaf.id if isinstance(leaf, ast.Name) else
+                                 leaf.attr if isinstance(leaf, ast.Attribute) else None)
+                        # ``engine.dry_run = False`` AFTER construction turns the keyword above into decoration
+                        assert named != "dry_run", f"{path.name}:{node.lineno} assigns dry_run"
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {
+                    "setattr", "delattr", "vars", "exec", "eval"}:
+                assert not (node.args and any(isinstance(a, ast.Constant) and a.value == "dry_run"
+                                              for a in node.args)), f"{path.name} rewrites dry_run by name"
+                assert node.func.id not in {"exec", "eval"}, f"{path.name} calls {node.func.id}"
     assert len(engines) == 1, "exactly one engine is built"
     keywords = {k.arg: k.value for k in engines[0].keywords}
     assert isinstance(keywords["dry_run"], ast.Constant) and keywords["dry_run"].value is True
@@ -166,6 +176,34 @@ def test_the_rehearsal_wrote_into_the_repository_or_the_live_data_dir(ro, tmp_pa
             ro.check_out_dir(bad, data_dir=data)
 
 
+@pytest.mark.parametrize("command", ["cycle", "grid"])
+def test_the_command_line_wrote_into_the_repository_or_the_live_data_dir(ro, tmp_path, command, capsys):
+    """The guard above is only worth something if the command line CALLS it. Through ``parse_args`` (and
+    through ``main``, which writes nothing before it), a ``--out`` inside the checkout or inside the data
+    directory is a usage error; so is the default ``<fixtures>/out`` when the fixtures sit in the checkout."""
+    data = tmp_path / "data"
+    (data / "rehearsal").mkdir(parents=True)
+    base = [command, "2026-10-01", "--data-dir", str(data), "--fixtures", str(tmp_path / "fx")]
+    for bad in (ROOT / "docs" / "scratch", ROOT, data, data / "parquet"):
+        with pytest.raises(SystemExit) as exc:
+            ro.parse_args([*base, "--out", str(bad)])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "results never go there" in err or "live data directory" in err, err
+    with pytest.raises(SystemExit) as exc:                                    # the default out, fixtures in the repo
+        ro.parse_args([command, "2026-10-01", "--data-dir", str(data), "--fixtures", str(ROOT / "docs" / "fx")])
+    assert exc.value.code == 2
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:                                    # and the real entry point
+        ro.main([*base, "--out", str(ROOT / "docs" / "scratch-never-written")])
+    assert exc.value.code == 2
+    assert not (ROOT / "docs" / "scratch-never-written").exists()
+    ok = ro.parse_args([*base, "--out", str(tmp_path / "elsewhere")])
+    assert ok.out == (tmp_path / "elsewhere").resolve()
+    ok = ro.parse_args([*base, "--out", str(data / "rehearsal" / "out")])    # the data dir's own rehearsal folder is allowed
+    assert ok.out == (data / "rehearsal" / "out").resolve()
+
+
 def test_the_default_fixtures_and_out_folders(ro):
     ns = ro.parse_args(["cycle", "2026-10-01"])
     assert ns.fixtures == pathlib.Path.home() / ".trading-bot" / "rehearsal"
@@ -186,11 +224,21 @@ def test_an_overridden_run_could_be_mistaken_for_the_baseline(ro, capsys):
     assert ns.overrides == {"opening_drive_budget_share": 0.5}
 
 
-@pytest.mark.parametrize("bad", ["k=not-json-at-all", "novalue", "=3"])
-def test_a_malformed_override_was_a_traceback(ro, bad):
+@pytest.mark.parametrize("bad,why", [
+    ("opening_drive_budget_share=not-json-at-all", "the value is not JSON"),     # a REAL key: reaches the JSON branch
+    ("opening_drive_budget_share={0.5", "the value is not JSON"),
+    ("novalue", "is not KEY=VALUE"),
+    ("=3", "is not KEY=VALUE"),
+    ("no_such_configuration_key=1", "not a configuration key"),
+])
+def test_a_malformed_override_was_a_traceback(ro, bad, why, capsys):
+    """Each malformed ``--set`` is a usage error (exit 2) that says which check refused it. The old case
+    ``k=not-json-at-all`` never reached the JSON parse: ``k`` is not a configuration key, so the unknown-key
+    check refused it first and the JSON branch had no test."""
     with pytest.raises(SystemExit) as exc:
         ro.parse_args(["cycle", "2026-09-29", "--tag", "t", "--set", bad])
     assert exc.value.code == 2
+    assert why in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("tag", ["../x", "a/b", "a\\b", "..", "x..y", "/abs", " ", "a b", ".hidden", "t\n"])
@@ -366,7 +414,79 @@ def test_the_ledger_was_opened_read_write(ro, tmp_path):
         ro_conn.execute("insert into t values (2)")
     ro_conn.close()
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
-    assert "mode=ro" in SCRIPT.read_text()
+
+
+class _Stop(Exception):
+    """Raised by a stand-in to end ``make_bundle`` once the step under test has run."""
+
+
+def _bundle_inputs(tmp_path):
+    """Inputs for ``make_bundle`` with a real (tiny) SQLite file as the ledger copy. Everything after the
+    step under test is replaced by a stand-in that stops the build, so no recorded book is needed."""
+    fx = tmp_path / "fx"
+    fx.mkdir()
+    db = fx / "ledger-copy.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.execute("create table t (a)")
+    conn.execute("insert into t values (1)")
+    conn.commit()
+    conn.close()
+    return db, types.SimpleNamespace(ledger=db, out=tmp_path / "out", config_cache=fx / "cfg.json")
+
+
+def test_the_ledger_make_bundle_opened_was_read_write(ro, tmp_path, monkeypatch):
+    """The connection ``make_bundle`` actually builds the portfolio from is read-only: the test above proves
+    ``open_ledger`` is, this proves ``make_bundle`` uses it. A plain ``sqlite3.connect`` there would let the
+    replay write to the ledger copy, and a mistaken path to the live ledger."""
+    db, inputs = _bundle_inputs(tmp_path)
+    seen = []
+    monkeypatch.setattr(ro, "capture", lambda: None)
+    monkeypatch.setattr(ro, "live_config", lambda path: ({"capital": 1000.0, "symbol": "TSLA"}, None, None, None))
+
+    def stop(conn, capital, before):
+        seen.append(conn)
+        raise _Stop
+
+    monkeypatch.setattr(ro, "portfolio_at", stop)
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+    with pytest.raises(_Stop):
+        ro.make_bundle(inputs, ro.dt.date(2026, 10, 1), mode="cycle", account="monday", tag="t1")
+    assert len(seen) == 1
+    with pytest.raises(sqlite3.OperationalError):
+        seen[0].execute("insert into t values (2)")
+    seen[0].close()
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+
+
+def test_the_scratch_wipe_make_bundle_ran_deleted_more_than_its_own_folder(ro, tmp_path, monkeypatch):
+    """Through ``make_bundle`` itself: the run's own scratch folder is emptied (stale halt files from the last
+    run would otherwise latch this one) while a sibling run's folder, the root of scratch_state and the outputs
+    beside it survive; a symlinked folder or a tag with a separator aborts before anything is deleted."""
+    _db, inputs = _bundle_inputs(tmp_path)
+    out, base = _scratch(tmp_path)
+    inputs.out = out
+    monkeypatch.setattr(ro, "capture", lambda: None)
+
+    def stop(path):
+        raise _Stop
+
+    monkeypatch.setattr(ro, "live_config", stop)
+    with pytest.raises(_Stop):
+        ro.make_bundle(inputs, ro.dt.date(2026, 10, 1), mode="cycle", account="monday", tag="mine")
+    assert list((base / "mine").iterdir()) == [], "the run's own stale files are gone"
+    assert (base / "other" / "keep.json").read_text() == "keep"
+    assert (base / "sentinel-at-the-root.txt").read_text() == "keep"
+    assert (out / "result.json").read_text() == "keep"
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "precious.txt").write_text("keep")
+    (base / "link").symlink_to(victim, target_is_directory=True)
+    for bad in ("link", "..", "a/b", "../other"):
+        with pytest.raises(ValueError):
+            ro.make_bundle(inputs, ro.dt.date(2026, 10, 1), mode="cycle", account="monday", tag=bad)
+    assert (victim / "precious.txt").read_text() == "keep"
+    assert (base / "other" / "keep.json").read_text() == "keep"
+    assert (base / "sentinel-at-the-root.txt").read_text() == "keep"
 
 
 def test_the_lessons_read_failed_silently(ro, tmp_path, capsys):
@@ -542,6 +662,173 @@ def test_an_untagged_run_overwrote_the_baseline_the_compare_reads(ro, tmp_path, 
     assert tagged.name == "2026-09-29-cycle-monday-final-x.json"
     nb = ro.output_path(out, ro.dt.date(2026, 9, 29), "grid", "morning", nobars=True, tag="t")
     assert nb.name == "2026-09-29-grid-morning-nobars-t.json"
+
+
+# =========================================================================== the whole thing, on a synthetic morning
+# The real-fixtures test at the bottom is skipped wherever the 180 MB recording is absent, which is every
+# checkout but one. This runs the same chain (command line -> ledger copy -> config -> recorded book and bars
+# -> the real Engine.tick -> the 18 rules -> JSON -> compare) on a morning built here, in about two seconds, so
+# the suite itself notices when a change to the decision path moves the first order.
+SYN_DAY = "2026-10-01"
+SYN_CLOCKS = [(9, 31, 49), (9, 32, 49), (9, 33, 49), (9, 34, 49)]
+SYN_FIRST_ORDER = {"at": "09:33:49", "occ": "TSLA261002C00400000", "quantity": 1, "limit_price": 1.55,
+                   "allowed": True}
+"""The one order the synthetic morning produces and when: 0.31% above the 400.00 open at 09:33:49, a call struck
+at the money, one contract at its $1.55 ask, every one of the 18 rules passing. If a change to the drive, the
+contract pick, the limit or a rule moves any of these, the test below names which."""
+
+
+def _synthetic_morning(root: pathlib.Path, *, bar_step: float = 0.5) -> tuple[pathlib.Path, pathlib.Path]:
+    """Fixtures for 1 Oct 2026 built from the project's own writers: a ledger copy migrated to the real schema
+    with no fills, an empty settings overlay, thirty daily closes (so realised volatility is known and the
+    expiry is not called rich), four cycles' option books (as the recorder writes them), and six minute bars
+    opening at 400.00 and rising ``bar_step`` a minute."""
+    import datetime as dt
+
+    import pyarrow.parquet as pq
+
+    from tbot.data.chain import ChainSnapshot, OptionQuote
+    from tbot.market_calendar import ET
+    from tbot.storage.db import connect, migrate
+    from tbot.storage.option_book import _table, band_rows
+
+    day = dt.date.fromisoformat(SYN_DAY)
+
+    def at(h, m, s=0):
+        return dt.datetime.combine(day, dt.time(h, m, s), tzinfo=ET).astimezone(dt.UTC)
+
+    fx, data = root / "fx", root / f"data-{bar_step}"
+    fx.mkdir(parents=True, exist_ok=True)
+    if not (fx / "ledger-copy.sqlite3").exists():
+        conn = connect(fx / "ledger-copy.sqlite3")
+        migrate(conn, parquet_dir=root / "unused-parquet")
+        conn.close()
+        (fx / "config_cache.copy.json").write_text("{}")
+        closes = [{"t": (day - dt.timedelta(days=30 - i)).isoformat(), "c": 400.0 * (1.0 + 0.02 * (-1) ** i)}
+                  for i in range(30)]
+        (fx / "stockanalysis_tsla_daily_10y.json").write_text(json.dumps({"data": closes}))
+        (fx / f"log-{SYN_DAY}-0925-0959.txt").write_text("".join(
+            f"{SYN_DAY} {h:02d}:{m:02d}:59 ET INFO  {h:02d}:{m:02d}:{s:02d} L3: cand 1\n" for h, m, s in SYN_CLOCKS))
+    (data / "bars").mkdir(parents=True)
+    bars = []
+    for i in range(6):
+        ts, px = at(9, 30 + i), 400.0 + bar_step * i
+        bars.append(json.dumps({"kind": "version", "interval": "1m", "bar_ts": ts.isoformat(),
+                                "first_seen": ts.isoformat(), "o": px, "h": px + 0.3, "l": px - 0.1,
+                                "c": px + 0.25, "v": 1000}))
+    (data / "bars" / f"webull-{SYN_DAY}.jsonl").write_text("\n".join(bars) + "\n")
+    book = data / "parquet" / "option_book" / f"date={SYN_DAY}"
+    book.mkdir(parents=True)
+    for k, (h, m, s) in enumerate(SYN_CLOCKS):
+        ingest = at(h, m, s + 8)
+        quotes = []
+        for strike, delta in ((400.0, 0.52), (402.5, 0.45), (405.0, 0.38)):
+            bid = round(1.5 - (strike - 400.0) * 0.1, 2)
+            quotes.append(OptionQuote(
+                occ_symbol=f"TSLA261002C{int(strike * 1000):08d}", root="TSLA", expiry=dt.date(2026, 10, 2),
+                right="C", strike=strike, bid=bid, ask=round(bid + 0.05, 2), bid_size=10.0, ask_size=10.0,
+                last=bid, volume=500.0, open_interest=900.0, iv=0.35, delta=delta, gamma=0.02, theta=-0.5,
+                vega=0.1, quoted_at=ingest - dt.timedelta(seconds=3)))
+        spot = 400.0 + bar_step * (k + 1)
+        snap = ChainSnapshot(source="webull_chain", snapshot_ts=ingest - dt.timedelta(seconds=4), ingest_ts=ingest,
+                             spot=spot, quotes=quotes, publisher_stamped=True, assumed_delay_s=0.0,
+                             underlying_last=spot, underlying_realtime=True, greeks_source="vendor")
+        pq.write_table(_table(band_rows(snap, day)), book / f"part-{k}.parquet")
+    return fx, data
+
+
+def _rehearse(fx, data, out, *extra, command="cycle"):
+    """The tool as the operator runs it: a fresh interpreter, the documented command line."""
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), command, SYN_DAY, "--account", "monday", "--fixtures", str(fx),
+         "--data-dir", str(data), "--out", str(out), *extra],
+        capture_output=True, text=True, timeout=300, check=False)
+
+
+def _first_order(doc: dict) -> dict | None:
+    for t in doc["ticks"]:
+        for i in t["intents"]:
+            return {"at": t["at"], "occ": i["occ"], "quantity": i["quantity"], "limit_price": i["limit_price"],
+                    "allowed": i["allowed"]}
+    return None
+
+
+def test_the_rehearsal_chain_was_never_run_end_to_end_in_the_suite(tmp_path):
+    """Command line to JSON on a morning with a known answer: the ladder holds the first cycle at L0, the drive
+    reads +0.19% and does not fire, then +0.31% and fires, and the one order it proposes is the golden one. The
+    ledger copy is not changed by the run, the data directory is only read, and nothing is written outside --out."""
+    import hashlib
+
+    fx, data = _synthetic_morning(tmp_path)
+    out = tmp_path / "out"
+    ledger = fx / "ledger-copy.sqlite3"
+    before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in [ledger, *data.rglob("*") ] if p.is_file()}
+    proc = _rehearse(fx, data, out)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    doc = json.loads((out / f"{SYN_DAY}-cycle-monday.json").read_text())
+    assert doc["clocks"] == ["09:31:49", "09:32:49", "09:33:49", "09:34:49"]
+    assert [t["level"] for t in doc["ticks"]] == ["L0", "L4", "L4", "L4"]
+    assert "L0 forbids opening" in doc["ticks"][0]["errors"][0]
+    assert doc["ticks"][0]["intents"] == [] and doc["ticks"][1]["intents"] == []
+    assert [round(t["reading"]["move"], 6) for t in doc["ticks"][1:]] == [0.001875, 0.003125, 0.004375]
+    assert [t["reading"]["fires"] for t in doc["ticks"][1:]] == [False, True, True]
+    assert _first_order(doc) == SYN_FIRST_ORDER, _first_order(doc)
+    assert doc["portfolio"]["positions_open"] == [] and doc["portfolio"]["cash"] == 1000.0
+    assert all(i["failed"] == [] for t in doc["ticks"] for i in t["intents"]), "all 18 rules pass"
+    after = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in before}
+    assert after == before, "an input file changed"
+    written = {p.relative_to(tmp_path).parts[0] for p in tmp_path.rglob("*") if p.is_file()}
+    assert written == {"fx", "data-0.5", "out"}, written
+
+
+def test_the_final_commit_reproduces_the_rehearsed_first_orders_on_a_synthetic_morning(ro, tmp_path, capsys):
+    """Appendix A in miniature: a baseline run, the same run again under a tag, and ``compare`` calls them
+    identical. Every run starts from nothing, so two runs agreeing is the tool being deterministic, not a file
+    being read twice."""
+    fx, data = _synthetic_morning(tmp_path)
+    out = tmp_path / "out"
+    assert _rehearse(fx, data, out).returncode == 0
+    assert _rehearse(fx, data, out, "--tag", "again").returncode == 0
+    pairs = [(SYN_DAY, "monday")]
+    assert ro.compare(out, "again", pairs=pairs) == 0
+    assert "identical to the baseline run: True" in capsys.readouterr().out
+
+
+def test_a_change_to_the_decision_path_was_called_identical(ro, tmp_path, capsys):
+    """The other half: a run whose configuration lets the drive fire a minute earlier (0.15% instead of 0.30%)
+    proposes its first order at 09:32:49 instead of 09:33:49, and ``compare`` says so, names the tick and exits
+    1. A bar series that rises faster moves the drive's reading and is caught the same way."""
+    fx, data = _synthetic_morning(tmp_path)
+    out = tmp_path / "out"
+    assert _rehearse(fx, data, out).returncode == 0
+    proc = _rehearse(fx, data, out, "--tag", "earlier", "--set", "opening_drive_move_threshold=0.0015")
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    moved = json.loads((out / f"{SYN_DAY}-cycle-monday-earlier.json").read_text())
+    assert _first_order(moved)["at"] == "09:32:49"
+    pairs = [(SYN_DAY, "monday")]
+    assert ro.compare(out, "earlier", pairs=pairs) == 1
+    text = capsys.readouterr().out
+    assert "identical to the baseline run: False" in text, text
+    assert "first differing tick #2 at 09:32:49" in text, text
+    data2 = _synthetic_morning(tmp_path / "faster", bar_step=0.6)[1]
+    assert _rehearse(fx, data2, out, "--tag", "faster").returncode == 0
+    assert ro.compare(out, "faster", pairs=pairs) == 1
+
+
+def test_a_ledger_copy_that_was_not_a_ledger_was_a_traceback_and_an_exit_that_means_different(tmp_path):
+    """A file at the ledger's name that is not this project's ledger (no ``fill`` table: a truncated copy, the
+    wrong file) raised ``sqlite3.OperationalError`` out of ``main`` as a traceback and exit 1, which is also
+    the code for 'compare found a difference'. It is a missing input: exit 3 and a sentence."""
+    fx, data = _synthetic_morning(tmp_path)
+    (fx / "ledger-copy.sqlite3").unlink()
+    conn = sqlite3.connect(fx / "ledger-copy.sqlite3")
+    conn.execute("create table unrelated (a)")
+    conn.commit()
+    conn.close()
+    proc = _rehearse(fx, data, tmp_path / "out")
+    assert proc.returncode == 3, proc.stderr[-1500:]
+    assert "Traceback" not in proc.stderr
+    assert "ledger" in proc.stderr.lower()
 
 
 # =========================================================================== the whole thing, on real fixtures
