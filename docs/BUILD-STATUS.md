@@ -1,6 +1,6 @@
 # Build status
 
-**Updated 16:04:43 ET, Sun 04 Oct 2026.** Status only. The history, lessons, finished and queued lists are kept in [docs/audit/archive/](audit/archive/README.md).
+**Updated 16:08:17 ET, Sun 04 Oct 2026.** Status only. The history, lessons, finished and queued lists are kept in [docs/audit/archive/](audit/archive/README.md).
 
 <!-- COUNTS:BEGIN -->
 | ✅ DONE | 🔄 RUNNING | 🟧 WAITING | ⬜ TO DO | **LEFT** | TOTAL |
@@ -27,7 +27,7 @@
 Everything verified but not yet merged, everything still being built, and everything planned that is waiting on something. Read from the run journals and git every minute, so a commit cannot sit unmerged unseen.
 
 <!-- MERGEQ:BEGIN -->
-**1 verified commit(s) waiting to merge · 5 group(s) being built or verified · 9 planned · 0 refused by a verifier.** Read from the run journals and git every minute; main is at `852e636`.
+**1 verified commit(s) waiting to merge · 5 group(s) being built or verified · 9 planned · 0 refused by a verifier.** Read from the run journals and git every minute; main is at `cbebf30`.
 
 | Verified, not merged | Commit | Run | Opus needed | Opus review | Where it is |
 |---|---|---|---|---|---|
@@ -35,11 +35,11 @@ Everything verified but not yet merged, everything still being built, and everyt
 
 | Being built or verified | Run | Stage |
 |---|---|---|
-| BREAKERS | acab854b-c8f | verify, last activity 16 min ago |
-| EXV-FOLLOW | 19a429dd-2c5 | verify, last activity 11 min ago |
-| DATA-HOUSEKEEPING | ec11603e-7ae | verify, last activity 8 min ago |
-| OVN-A | 69541e2e-5dd | review, last activity 8 min ago |
-| FLIP-A | 69541e2e-5dd | fix, last activity 12 min ago |
+| BREAKERS | acab854b-c8f | verify, last activity 20 min ago |
+| EXV-FOLLOW | 19a429dd-2c5 | verify, last activity 15 min ago |
+| DATA-HOUSEKEEPING | ec11603e-7ae | verify, last activity 11 min ago |
+| OVN-A | 69541e2e-5dd | review, last activity 12 min ago |
+| FLIP-A | 69541e2e-5dd | fix, last activity 16 min ago |
 
 | Planned, not launched | What | Trigger |
 |---|---|---|
@@ -65,10 +65,10 @@ _5 older unmerged attempt(s) belong to groups the gate has since merged under an
 |---|---|
 | Bot | live · loop live · level **L0** · market_open=False · profile paper · dry_run=False |
 | Account | cash **$864.19** · equity $864.19 · open positions **0** |
-| Agents and quota | **ONLINE** · 5-hour window 23% (resets Sun 17:00 ET) · week 77% (resets Thu 06:00 ET) · everything stops at 98% · at this week's pace 98% is crossed Mon 14:27 ET · work owed after a limit: 0 · pinged 8 s ago |
+| Agents and quota | **ONLINE** · 5-hour window 23% (resets Sun 17:00 ET) · week 77% (resets Thu 06:00 ET) · everything stops at 98% · at this week's pace 98% is crossed Mon 14:31 ET · work owed after a limit: 0 · pinged 42 s ago |
 | Trades | **today: 0 bought** (0 open now, 0 closed today) · all time: webull 44 round trips (net $-135.81) · simulator 1 round trips (net $-65.08) |
 | Option data | webull_chain **healthy** · book age 172944s (measured) |
-| Code | `main` 852e636 = `base_tsla` 852e636 · the running bot booted on `f98a6f6` (**newer code merged, restart pending**) |
+| Code | `main` 852e636 ≠ `base_tsla` cbebf30 · the running bot booted on `f98a6f6` (**newer code merged, restart pending**) |
 <!-- BOT:END -->
 
 ## What is left
@@ -78,18 +78,18 @@ _5 older unmerged attempt(s) belong to groups the gate has since merged under an
 
 | ETA (ET) | ID | What | State |
 |---|---|---|---|
-| est. Sun 16:44 | `WAVE-M-BREAKERS` | Wave M build A (money path): a DNS or connection-error burst at the open costs th... | running: verify |
-| est. Sun 16:44 | `WAVE-M-EXV` | Wave M build: EXV-FOLLOW (money path): the exits follow-ups (IS-2-FOLLOW, EXV-4a-... | running: verify |
-| est. Sun 16:44 | `WAVE-M-HK` | Wave M build: DATA-HOUSEKEEPING (money path): PM-C-FOLLOW, WO-E-NR2-FOLLOW (the l... | running: verify |
-| est. Sun 17:19 | `WAVE-FLIP-A` | FLIP-A reversal shadow replay (not money path), built in parallel with OVN-A and ... | running: fix |
-| est. Sun 18:04 | `WAVE-OVN-A` | OVN-A overnight shadow replay (not money path): at 15:45 the bot's own picker cho... | running: review |
-| est. Sun 20:04 | `MOVEMENT-GATE` | Movement/catalyst gate (operator: make sure it moves up or down; no news yet mean... | running: planning |
+| est. Sun 16:48 | `WAVE-M-BREAKERS` | Wave M build A (money path): a DNS or connection-error burst at the open costs th... | running: verify |
+| est. Sun 16:48 | `WAVE-M-EXV` | Wave M build: EXV-FOLLOW (money path): the exits follow-ups (IS-2-FOLLOW, EXV-4a-... | running: verify |
+| est. Sun 16:48 | `WAVE-M-HK` | Wave M build: DATA-HOUSEKEEPING (money path): PM-C-FOLLOW, WO-E-NR2-FOLLOW (the l... | running: verify |
+| est. Sun 17:23 | `WAVE-FLIP-A` | FLIP-A reversal shadow replay (not money path), built in parallel with OVN-A and ... | running: fix |
+| est. Sun 18:08 | `WAVE-OVN-A` | OVN-A overnight shadow replay (not money path): at 15:45 the bot's own picker cho... | running: review |
+| est. Sun 20:08 | `MOVEMENT-GATE` | Movement/catalyst gate (operator: make sure it moves up or down; no news yet mean... | running: planning |
 
 ### 🟧 Waiting to merge or another round: 2
 
 | ETA (ET) | ID | What | State |
 |---|---|---|---|
-| est. Sun 16:44 | `CAPITAL-UI` | The display half of the capital ledger: a running balance column in the Trades li... | verified safe, in the merge queue |
+| est. Sun 16:48 | `CAPITAL-UI` | The display half of the capital ledger: a running balance column in the Trades li... | verified safe, in the merge queue |
 | — | `RM-E` | Real-money wave 2: Webull adapter live-account reader, LIVE_ENDPOINTS, allowed_en... | merged 56b3770 |
 
 ### ⬜ Still to do, line by line: 70
