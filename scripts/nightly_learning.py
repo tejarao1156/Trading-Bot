@@ -8,7 +8,7 @@ writes ONE digest, so "any learning?" is answered by a file instead of by hand:
 
     python scripts/nightly_learning.py
     python scripts/nightly_learning.py --date 2026-10-02
-    python scripts/nightly_learning.py --date 2026-10-02 --out DIR
+    python scripts/nightly_learning.py --date 2026-10-02 --out DIR [--tools-out DIR]
 
 Writes ``~/.trading-bot/nightly/<market_date>.json`` and ``.md`` (atomically: a
 temp file in the same directory, then a rename) and nothing else. A second run
@@ -24,12 +24,33 @@ runs nothing and writes nothing.
 **The tools, in this order**, each a SUBPROCESS with its own timeout, isolated
 from the rest: ``scripts/replay_open_clocks.py`` (O-A), the cost-alternatives report script
 (CA-1), ``scripts/replay_exit_arms.py`` (EA-1), ``scripts/check_webull_bars_session.py``
-(WB-D-2). A tool that fails or times out is recorded (``FAILED`` with the last
-lines of its output, or ``TIMED OUT``) and the rest still run; a script that is
-not on this branch is ``NOT INSTALLED``; nothing is retried. An exit code a tool
+(WB-D-2), and the three research rows added by NIGHT-2: ``scripts/replay_lot_clock.py``
+(LOT-CLOCK-A), ``scripts/replay_entry_arms.py`` (ENTRY-ARMS) and
+``scripts/historical_event_study.py`` (EV-1). A tool that fails or times out is recorded
+(``FAILED`` with the last lines of its output, or ``TIMED OUT``) and the rest still run; a
+script that is not on this branch is ``NOT INSTALLED``; nothing is retried. An exit code a tool
 documents as a result (for example 4, "below the sample floor") is recorded as
 the result, not as a failure: ``INSUFFICIENT`` stays ``INSUFFICIENT``. The
 documented codes are listed in ``TOOLS`` below, and any other code is ``FAILED``.
+
+**The three research rows.** Each is read-only and offline: no network, no trade client, no
+credential (the row's environment has every credential-named variable removed), ledger
+``mode=ro``. A row writes only what it declares and the RUNNER names that file (``--out``, under
+``--tools-out``, default ``~/.trading-bot``): a row that carried a write flag of its own is refused
+before it starts. The study's Markdown rendering is never asked for.
+
+* ``lot_clock``: exit 0 ran, 4 INSUFFICIENT (results); 2 the record could not be read (failure).
+  It writes no file: the report is its output and the digest keeps up to 60 lines of it.
+* ``entry_arms``: 0 ran, 4 INSUFFICIENT, 5 verdict withheld (results); 3 refused and 6 the arm set
+  changed since the file was written (failures; 6 means move ``entry_arms.json`` aside, which is a
+  new trial). It is passed ``--allow-non-trading-day``, which lifts only the weekend refusal, so a
+  Saturday run for Friday's date works; the script still refuses in session. It writes
+  ``entry_arms.json`` (rows keyed by date, so a rerun replaces and never duplicates) and rewrites
+  that file each night even when no date is new: the script has no UP TO DATE line of its own.
+* ``event_study``: 0 ran, or ``UP TO DATE`` (its own line, with exit 0: inputs unchanged, nothing
+  recomputed, nothing written; recorded as the status ``UP TO DATE``, a result), 4 INSUFFICIENT
+  (result); 3 refused in session and 5 inputs missing (failures). It writes ``event_study.json``.
+  An UP TO DATE night after an INSUFFICIENT one still reads UP TO DATE: the file holds the cells.
 
 **The digest.** The day's closed Webull trades from the ledger, opened
 ``mode=ro``, with each trade's legs from ``trade_postmortem`` (TSLA's move,
@@ -41,7 +62,7 @@ bars mode line); and the money-confidence line. A figure that cannot be computed
 is written ``not measured`` with the reason, never 0; a sample below the floor
 is a description, never a finding; refusing to conclude is a valid line.
 
-**Exit code.** 0 only if every installed tool ran. 1: a tool failed or timed
+**Exit code.** 0 only if every installed tool ran (``UP TO DATE`` and ``INSUFFICIENT`` count as ran). 1: a tool failed or timed
 out (the digest is still written). 2: usage error. 3: refused, in session.
 4: refused, not a trading day. 5: refused, the session has not finished.
 6: an unexpected error (the runner never raises out of ``main``).
@@ -118,6 +139,12 @@ trading adapters. The ledger is opened ``mode=ro``. The tools it runs are
 themselves read-only analysis scripts; each writes its own output file (for
 example the cost-alternatives report writes its own JSON under ``~/.trading-bot``), which
 this runner does not.
+
+**NIGHT-2's four things.** Writer: the three scripts, run by this runner after the close.
+Reader: their output files (``entry_arms.json`` and the cost files by their existing readers,
+``event_study.json`` by EV-2 when it lands) and, for the lot-clock replay, the digest itself.
+Across a restart: each tool's output file is its state, and this runner holds none. Venue: none
+is touched by the study; the two replays read recorded Webull rows only.
 """
 
 from __future__ import annotations
@@ -183,10 +210,23 @@ RAN = "RAN"
 FAILED = "FAILED"
 TIMED_OUT = "TIMED OUT"
 NOT_INSTALLED = "NOT INSTALLED"
-RAN_STATUSES = (OK, RAN)
+UP_TO_DATE = "UP TO DATE"
+RAN_STATUSES = (OK, RAN, UP_TO_DATE)
 
 TAIL_LINES = 12
 TAIL_WIDTH = 300
+WRITE_FLAGS = ("--out", "--markdown", "--write-fixture")
+"""Every flag any row's script has that makes it write a file. The runner adds ``--out`` itself,
+from the row's declared ``output``; a row may carry no write flag of its own (see ``Tool.args``)."""
+
+CREDENTIAL_NAME = re.compile(r"KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE", re.IGNORECASE)
+"""An environment variable whose name says it holds a credential. The research rows get none."""
+
+
+
+def default_tools_out() -> Path:
+    """Where the rows' own output files live: the directory the scripts' own defaults use."""
+    return Path.home() / ".trading-bot"
 LEGS = (("move_usd", "TSLA's move"), ("volatility_usd", "volatility"),
         ("decay_usd", "time decay"), ("spread_usd", "spread"),
         ("venue_fill_usd", "venue fill"), ("unexplained_usd", "unexplained"))
@@ -207,6 +247,23 @@ class Tool:
     takes_date: bool = False
     """Does the tool take the market date as its one positional argument?"""
     notes: str = field(default="", compare=False)
+    args: tuple[str, ...] = ()
+    """Fixed read-only flags, after the date. Never a write flag (``WRITE_FLAGS``): the only file a
+    row writes is its declared ``output``, named by the runner, not by the row."""
+    output: str | None = None
+    """The one file the script writes, by name, inside the tools directory (``--tools-out``). The
+    runner passes it as ``--out``. ``None``: the script writes no file; its report is its output
+    and is kept in the digest."""
+    failures: Mapping[int, str] = field(default_factory=dict, compare=False)
+    """Exit codes the script documents that are NOT results (inputs missing, refused): recorded as
+    FAILED with this reason in the digest, where a bare 'undocumented code' would say less."""
+    reports_up_to_date: bool = False
+    """Does the script print a line starting ``UP TO DATE`` (and exit 0) when its inputs have not
+    changed and it has done nothing? Then that is a result of its own, not a plain ``OK``."""
+    tail_lines: int = TAIL_LINES
+    """How many trailing lines of output the digest keeps."""
+    no_credentials: bool = False
+    """Run with every credential-named variable removed from the environment (``child_env``)."""
 
 
 TOOLS: tuple[Tool, ...] = (
@@ -223,11 +280,67 @@ TOOLS: tuple[Tool, ...] = (
          {0: "PASS", 1: "did not pass (a result, not a failure to run)"}, 600.0,
          takes_date=True,
          notes="exit codes as the WB-D-2 branch documents them; unmerged when this was written"),
+    # NIGHT-2: the three research tools. Each reads recorded data and the ledger (mode=ro) or the
+    # cached tape, has no network and no trade client, and gets no credential in its environment.
+    Tool("lot_clock", "Lot-clock replay (LOT-CLOCK-A)", "replay_lot_clock.py",
+         {0: "ran", 4: "INSUFFICIENT: below the sample floor"}, 900.0,
+         failures={2: "refused: the record could not be read; nothing was measured"},
+         tail_lines=60, no_credentials=True,
+         notes="writes no file; the report is the output and the digest keeps it"),
+    Tool("entry_arms", "Entry-arms replay (ENTRY-ARMS)", "replay_entry_arms.py",
+         {0: "ran", 4: "INSUFFICIENT: below the sample floor, or nothing recorded to replay",
+          5: "verdict withheld: the control does not reproduce the real orders, or an open "
+             "that is not the bars book's was used"}, 900.0,
+         args=("--allow-non-trading-day",), output="entry_arms.json",
+         failures={3: "refused: in session, or not a trading day",
+                   6: "the arm set or trigger changed since the file was written; nothing was "
+                      "written; move entry_arms.json aside to start a new trial"},
+         no_credentials=True,
+         notes="--allow-non-trading-day only lifts the weekend refusal, so a Saturday run for "
+               "Friday's date works; the script still refuses in session"),
+    Tool("event_study", "Historical event study (EV-1)", "historical_event_study.py",
+         {0: "ran", 4: "INSUFFICIENT: no pre-registered test reached the sample floor"}, 1200.0,
+         output="event_study.json", reports_up_to_date=True,
+         failures={3: "refused: the study does not recompute in session",
+                   5: "inputs missing: no cached tape; nothing was measured"},
+         no_credentials=True,
+         notes="its Markdown rendering (--markdown) is never asked for here"),
 )
 """The fixed order. A tool absent from ``scripts/`` is recorded, not skipped silently."""
 
 
-def run_tool(tool: Tool, scripts_dir: Path, day: dt.date) -> dict[str, Any]:
+def child_env(tool: Tool, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment a row's script starts with: this process's, minus credentials if the row
+    says so. A research script has no use for a key, and one that cannot see it cannot send it."""
+    env = dict(os.environ if environ is None else environ)
+    if tool.no_credentials:
+        env = {k: v for k, v in env.items() if not CREDENTIAL_NAME.search(k)}
+    return env
+
+
+def undeclared_write(tool: Tool) -> str | None:
+    """The first argument of the row that would make its script write a file the row does not
+    declare, or ``None``. The declared output is added by ``tool_argv``, never carried in ``args``."""
+    for arg in tool.args:
+        if arg.split("=", 1)[0] in WRITE_FLAGS:
+            return arg
+    return None
+
+
+def tool_argv(tool: Tool, path: Path, day: dt.date, tools_out: Path | None = None) -> list[str]:
+    """The command line: the interpreter, the script, the date if it takes one, the row's fixed
+    read-only flags, and (only if the row declares an output) ``--out`` naming that file."""
+    argv = [sys.executable, str(path)]
+    if tool.takes_date:
+        argv.append(day.isoformat())
+    argv.extend(tool.args)
+    if tool.output:
+        argv.extend(["--out", str((tools_out or default_tools_out()) / tool.output)])
+    return argv
+
+
+def run_tool(tool: Tool, scripts_dir: Path, day: dt.date,
+             tools_out: Path | None = None) -> dict[str, Any]:
     """Run one tool as a subprocess with its own timeout. Never raises, never retries."""
     out: dict[str, Any] = {"key": tool.key, "title": tool.title, "script": tool.script,
                            "status": None, "exit_code": None, "meaning": None,
@@ -237,13 +350,20 @@ def run_tool(tool: Tool, scripts_dir: Path, day: dt.date) -> dict[str, Any]:
         out.update(status=NOT_INSTALLED,
                    meaning=f"{tool.script} is not on this branch; nothing was run")
         return out
-    argv = [sys.executable, str(path)] + ([day.isoformat()] if tool.takes_date else [])
+    stray = undeclared_write(tool)
+    if stray is not None:
+        out.update(status=FAILED,
+                   meaning=f"refused to start: {stray} would write outside the row's declared "
+                           "output; nothing was run")
+        return out
+    argv = tool_argv(tool, path, day, tools_out)
     started = time.monotonic()
     text = ""
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                                errors="replace", cwd=str(REPO), start_new_session=True)
+                                errors="replace", cwd=str(REPO), start_new_session=True,
+                                env=child_env(tool))
     except OSError as exc:
         out.update(status=FAILED, meaning=f"could not start: {type(exc).__name__}: {exc}")
         return out
@@ -263,15 +383,22 @@ def run_tool(tool: Tool, scripts_dir: Path, day: dt.date) -> dict[str, Any]:
         out.update(status=FAILED, meaning=f"{type(exc).__name__}: {exc}")
     out["seconds"] = round(time.monotonic() - started, 1)
     lines = [ln[:TAIL_WIDTH] for ln in (text or "").splitlines() if ln.strip()]
-    out["tail"] = lines[-TAIL_LINES:]
+    out["tail"] = lines[-tool.tail_lines:]
     out["reported_insufficient"] = bool(re.search(r"\bINSUFFICIENT\b", text or ""))
     if out["status"] is None:
         code = proc.returncode
         out["exit_code"] = code
-        if code == 0:
+        if code == 0 and tool.reports_up_to_date and re.search(
+                r"^UP TO DATE\b", text or "", re.MULTILINE):
+            out.update(status=UP_TO_DATE,
+                       meaning="UP TO DATE: the inputs have not changed since the file was "
+                               "written; nothing was recomputed and nothing was written")
+        elif code == 0:
             out.update(status=OK, meaning=tool.outcomes.get(0, "ran"))
         elif code in tool.outcomes:
             out.update(status=RAN, meaning=tool.outcomes[code])
+        elif code in tool.failures:
+            out.update(status=FAILED, meaning=f"exit code {code}, {tool.failures[code]}")
         else:
             out.update(status=FAILED, meaning=f"exit code {code}, which the tool does not "
                                               "document as a result")
@@ -763,6 +890,8 @@ def _run(argv: Sequence[str] | None, now: dt.datetime | None,
                     help="the Eastern market date to report (default: the last finished session)")
     ap.add_argument("--out", default=None, help="the directory for the digest "
                     "(default: ~/.trading-bot/nightly)")
+    ap.add_argument("--tools-out", default=None, help="the directory the research rows write their "
+                    "own output files in (default: ~/.trading-bot, where the scripts already write)")
     ap.add_argument("--sqlite", default=None, help="the ledger, opened read-only (default: config)")
     ap.add_argument("--log", default=None,
                     help="the bot's log (default: logs/tbot.err.log in the repository)")
@@ -782,11 +911,12 @@ def _run(argv: Sequence[str] | None, now: dt.datetime | None,
     sqlite_path = Path(args.sqlite) if args.sqlite else Path(load_config()["sqlite_path"])
     log_path = Path(args.log) if args.log else REPO / "logs" / "tbot.err.log"
     out_dir = Path(args.out) if args.out else Path.home() / ".trading-bot" / "nightly"
+    tools_out = Path(args.tools_out) if args.tools_out else default_tools_out()
     where = Path(scripts_dir) if scripts_dir is not None else Path(__file__).resolve().parent
 
     results = []
     for tool in (TOOLS if tools is None else tuple(tools)):
-        result = run_tool(tool, where, day)
+        result = run_tool(tool, where, day, tools_out)
         print(f"{tool.title}: {result['status']}"
               + ("" if result["exit_code"] is None else f" (exit {result['exit_code']})"))
         results.append(result)

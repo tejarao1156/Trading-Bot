@@ -141,13 +141,15 @@ class Night:
         self.tmp = tmp_path
         self.out = tmp_path / "out"
 
-    def run(self, tools, *, now=AFTER, date=DAY, ledger=None, log=None, extra=()):
-        argv = ["--out", str(self.out),
+    def run(self, tools, *, now=AFTER, date=DAY, ledger=None, log=None, extra=(),
+            scripts_dir=None):
+        argv = ["--out", str(self.out), "--tools-out", str(self.tmp / "tools_out"),
                 "--sqlite", str(ledger or self.tmp / "no-such-ledger.sqlite3"),
                 "--log", str(log or self.tmp / "no-such.log"), *extra]
         if date is not None:
             argv += ["--date", date.isoformat()]
-        return nl.main(argv, now=now, tools=tools, scripts_dir=self.tmp / "tools")
+        return nl.main(argv, now=now, tools=tools,
+                       scripts_dir=scripts_dir or self.tmp / "tools")
 
     def digest(self, day: dt.date = DAY) -> dict:
         return json.loads((self.out / f"{day}.json").read_text())
@@ -677,7 +679,8 @@ def test_a_nightly_helper_was_built_and_never_reached_from_main():
 
     # the tools it runs are the ones on this branch, in the fixed order
     assert [t.key for t in nl.TOOLS] == ["open_clocks", "cost_alternatives", "exit_arms",
-                                         "webull_bars_gate"]
+                                         "webull_bars_gate", "lot_clock", "entry_arms",
+                                         "event_study"]
     for t in nl.TOOLS:
         assert t.timeout_s > 0 and 0 in t.outcomes
     assert (_ROOT / "scripts" / "replay_open_clocks.py").is_file()
