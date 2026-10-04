@@ -5640,6 +5640,41 @@ def _finite_or_none(value: Any) -> Any:
     return value
 
 
+def _premarket_view_lock_free(ro: sqlite3.Connection, now: dt.datetime):
+    """``tbot.learning.premarket.build_view``, read on the dashboard's private connection
+    WITHOUT ``write_lock()``.
+
+    ``build_view`` goes through ``tbot.storage.premarket_call.get_row`` / ``rows_for``, and
+    those take ``write_lock()`` even when handed a read-only connection: a request would
+    wait on the trading loop's write while holding the dashboard's ``_ro_lock``, and every
+    other private-connection panel would queue behind it. The ledger is in WAL mode; a
+    reader on its own connection needs no such lock, so ONE ``SELECT`` runs here and the same
+    pure functions (``analyze``, ``_today_view``) turn the rows into the same view.
+    ``tests/test_premarket_panel.py`` pins this against ``build_view`` row for row.
+
+    A ``sqlite3.Error`` is not caught: ``_ro_read`` closes the private connection and
+    answers "could not be read", which is the only honest state. Never an empty report.
+    """
+    from tbot.compute import premarket as pm
+    from tbot.learning import premarket as lp
+
+    today = market_date(now)
+    rows = [dict(r) for r in ro.execute(
+        "SELECT * FROM premarket_call WHERE symbol = ? ORDER BY market_date ASC",
+        (lp.SYMBOL,)).fetchall()]
+    row = next((r for r in rows if r["market_date"] == today.isoformat()), None)
+    report = lp.analyze(rows, symbol=lp.SYMBOL, today=today)
+    banner = None
+    if report.looks:
+        latest = report.looks[-1]
+        banner = f"Look {latest.look} reached {latest.reached_on}: {latest.status}"
+    return lp.PremarketView(
+        watch_only=True, never_trades=lp.WATCH_ONLY_SENTENCE,
+        rule_version=pm.RULE_VERSION, rule=pm.rule_params(), as_of=now.isoformat(),
+        today=lp._today_view(row, now), report=report, read_error=None,
+        look_banner=banner)
+
+
 def _premarket_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     """The body of ``GET /api/premarket``. Never raises.
 
@@ -5650,7 +5685,7 @@ def _premarket_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any
     """
     from dataclasses import asdict
 
-    from tbot.learning.premarket import WATCH_ONLY_SENTENCE, build_view
+    from tbot.learning.premarket import WATCH_ONLY_SENTENCE
 
     raw = (state.config or {}).get("premarket_recorder_enabled")
     base: dict[str, Any] = {
@@ -5659,12 +5694,9 @@ def _premarket_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any
         "recorder_enabled": raw if isinstance(raw, bool) else None,
         "as_of": now.isoformat(),
     }
-    ok, built = _ro_read(state, lambda ro: build_view(ro, now))
+    ok, built = _ro_read(state, lambda ro: _premarket_view_lock_free(ro, now))
     if not ok:
         base["note"] = built
-        return base
-    if built.read_error is not None:
-        base["note"] = f"the pre-market record could not be read: {built.read_error}"
         return base
     body = _finite_or_none(asdict(built))
     body.update(available=True, note=None, recorder_enabled=base["recorder_enabled"])

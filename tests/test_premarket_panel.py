@@ -9,11 +9,11 @@ show a rate that has nothing behind it.
 Every test is named after the way it goes wrong. The page half runs the REAL ``renderPremarket``
 out of the served script in node, on the REAL payload the endpoint serves.
 
-NOT FIXED HERE, AND SAID: the store's readers (``tbot.storage.premarket_call``) take
-``write_lock()`` themselves, even when handed the dashboard's private read-only connection. So
-the route never touches the SHARED connection (the tests below prove it), but a request still
-waits for the lock for the few milliseconds of a loop write. A lock-free reader belongs in
-``learning/``, which this group does not own.
+The store's readers (``tbot.storage.premarket_call``) take ``write_lock()`` themselves, even
+when handed the dashboard's private read-only connection, so the route does NOT call them: it
+runs one SELECT on its own connection and hands the rows to the same pure functions
+(``_premarket_view_lock_free``). The parity of that copy with ``build_view`` is pinned row for
+row. The proper home for a rows-in reader is ``learning/``, which this group does not own.
 """
 from __future__ import annotations
 
@@ -136,6 +136,118 @@ def test_the_premarket_endpoint_was_not_read_only(tmp_path):
     methods = {m for r in create_app(state).routes if getattr(r, "path", "") == "/api/premarket"
                for m in getattr(r, "methods", set())}
     assert methods == {"GET"}
+
+
+def test_the_premarket_endpoint_waited_for_the_trading_loops_write_lock(tmp_path):
+    """The route answers while ANOTHER thread holds ``write_lock()``, and it holds nothing the
+    loop waits for.
+
+    The store's own readers take ``write_lock()`` even on the private read-only connection, so
+    a request that used them stalled behind a long loop write while holding the dashboard's
+    ``_ro_lock`` -- and every other private-connection panel queued behind it. The first
+    request of a process also reads the file's name from the shared connection (under the lock,
+    once), so the page is warmed first, as every real page load does."""
+    import threading
+
+    from tbot.storage.db import write_lock
+
+    conn = make_db(tmp_path)
+    put_row(conn, MON, call="up", move=0.01)
+    conn.commit()
+    state = _state(conn)
+    client = TestClient(create_app(state))
+    assert client.get("/api/premarket").json()["available"] is True      # finds the file
+
+    held, release = threading.Event(), threading.Event()
+
+    def loop_write():
+        with write_lock():
+            held.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=loop_write, daemon=True)
+    holder.start()
+    assert held.wait(5), "the stand-in for the loop never took the lock"
+    answered: dict = {}
+
+    def ask():
+        answered["body"] = client.get("/api/premarket").json()
+
+    asker = threading.Thread(target=ask, daemon=True)
+    try:
+        asker.start()
+        asker.join(3.0)
+        waited = asker.is_alive()
+    finally:
+        release.set()
+        holder.join(5)
+        asker.join(5)
+    assert not waited, "GET /api/premarket waited for the write lock the trading loop holds"
+    assert answered["body"]["available"] is True and answered["body"]["watch_only"] is True
+
+
+def _rows_world(tmp_path):
+    """Rows that put every branch of the view on the table: called and graded, missed, an
+    ungraded final row, a no-call, an excluded morning and another rule version's row."""
+    conn = make_db(tmp_path)
+    days = trading_days(36)
+    for i, day in enumerate(days[:30]):
+        put_row(conn, day, call="up" if i % 3 else "down", move=0.01 if i % 4 else -0.012)
+    put_row(conn, days[30], call="no_call", reason="small_gap", move=None, graded=False)
+    put_row(conn, days[31], call="up", move=None, graded=False)
+    put_row(conn, days[32], call="up", move=0.01, excluded="degraded")
+    put_row(conn, days[33], call="up", move=0.01, rule_version="an-older-rule")
+    session = pm_session()
+    store.write_missed(conn, market_date=days[34], symbol="TSLA", rule_version=pm.RULE_VERSION,
+                       params_json="{}", session_open=session.open,
+                       session_close=session.close, at=et(9, 31), last_error=None)
+    put_row(conn, MON, call="up", move=0.01, graded=False, final=True)
+    conn.commit()
+    return conn
+
+
+@pytest.mark.parametrize("when", [et(8, 0), et(9, 0), et(10, 0), et(17, 0),
+                                  et(10, 0, day=dt.date(2026, 10, 3))])
+@pytest.mark.parametrize("world", ["empty", "rows"])
+def test_the_lock_free_premarket_view_drifted_from_build_view(tmp_path, world, when):
+    """The route reads rows itself so that it holds no lock; ``build_view`` is the reference
+    for what those rows mean. They must agree on every field, at every hour, with no rows,
+    with a full history, on a weekend."""
+    import sqlite3
+    from dataclasses import asdict
+
+    from tbot.learning.premarket import build_view
+    from tbot.web.api import _premarket_view_lock_free
+
+    conn = make_db(tmp_path) if world == "empty" else _rows_world(tmp_path)
+    path = conn.execute("PRAGMA database_list").fetchall()[0][2]
+    ro = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    ro.row_factory = sqlite3.Row
+    try:
+        assert asdict(_premarket_view_lock_free(ro, when)) == asdict(build_view(conn, when))
+    finally:
+        ro.close()
+
+
+def test_the_lock_free_premarket_view_was_blind_to_the_history(tmp_path):
+    """The agreement above could hold vacuously if both saw nothing: the rows world reaches a
+    look, a missed morning and a counted other version."""
+    import sqlite3
+
+    from tbot.web.api import _premarket_view_lock_free
+
+    conn = _rows_world(tmp_path)
+    path = conn.execute("PRAGMA database_list").fetchall()[0][2]
+    ro = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    ro.row_factory = sqlite3.Row
+    try:
+        view = _premarket_view_lock_free(ro, et(10, 0))
+    finally:
+        ro.close()
+    assert view.report.graded_calls >= 30 and view.look_banner
+    assert view.report.process.missed == 1
+    assert view.report.process.other_version_rows == {"an-older-rule": 1}
+    assert view.today.state == "called" and view.today.call == "up"
 
 
 # ---------------------------------------------------------------- silence is visible
@@ -430,19 +542,38 @@ def test_the_premarket_endpoint_served_a_field_a_trading_path_could_act_on(tmp_p
 
 
 def test_the_premarket_endpoint_served_a_nan_the_page_could_not_parse(tmp_path):
-    """NaN is not JSON: it is served as null (unknown), and the response parses strictly."""
+    """The body is strict JSON on its own: no NaN or infinity anywhere in what the builder
+    returns, so a framework that happens to turn them into null is not what the page relies on.
+
+    SQLite stores a NaN as NULL, so it cannot arrive through the table, but it stores
+    +Infinity as a real, and an infinite gap is the value that does. Through HTTP the pydantic
+    serialiser nulls it silently, which is why this asserts on the payload function and not on
+    the response: a response test passes with the scrub removed."""
+    from tbot.web.api import _premarket_payload
+
     conn = make_db(tmp_path)
     put_row(conn, MON, call="up", move=0.01)
     conn.commit()
-    state = _state(conn)
-    conn.execute("UPDATE premarket_call SET gap = ?", (float("nan"),))
+    conn.execute("UPDATE premarket_call SET gap = ?", (float("inf"),))
     conn.commit()
-    client = TestClient(create_app(state))
-    with freeze_time(et(10, 0)):
-        text = client.get("/api/premarket").text
-    json.loads(text, parse_constant=lambda c: pytest.fail(f"{c} was served"))
-    gap = next(i for i in json.loads(text)["today"]["inputs"] if i["name"] == "gap")
-    assert gap["value"] is None
+    body = _premarket_payload(_state(conn), et(10, 0))
+    assert body["available"] is True, body
+    json.dumps(body, allow_nan=False)
+    gap = next(i for i in body["today"]["inputs"] if i["name"] == "gap")
+    assert gap["value"] is None, "an infinite gap was served as a number"
+
+
+def test_a_nan_nested_in_the_premarket_body_was_not_scrubbed():
+    """The scrub, directly: NaN and both infinities become None at any depth, in a dict, a list
+    or a tuple; a real zero, a string and an int are left alone."""
+    from tbot.web.api import _finite_or_none
+
+    nan, inf = float("nan"), float("inf")
+    scrubbed = _finite_or_none({"a": nan, "b": [1.5, -inf, {"c": inf}], "d": (nan, 0.0, "x", 3),
+                                "e": 0.0})
+    assert scrubbed == {"a": None, "b": [1.5, None, {"c": None}], "d": [None, 0.0, "x", 3],
+                        "e": 0.0}
+    json.dumps(scrubbed, allow_nan=False)
 
 
 def test_the_premarket_panel_is_drawn_from_the_page_refresh():

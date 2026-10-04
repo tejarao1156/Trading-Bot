@@ -815,7 +815,10 @@ def test_a_symbol_the_premarket_wiring_made_reachable_stayed_in_the_baseline():
     stale = sorted(premarket_lines - dead)
     # What stays in the baseline is the permanent fingerprint line, and it is genuinely dead.
     assert not stale, f"baseline lines for symbols that are no longer dead: {stale}"
-    assert premarket_lines == {"tbot.compute.premarket:params_fingerprint"}
+    # `build_view` is the second, deliberate one: GET /api/premarket reads the same rows
+    # without write_lock (web.api._premarket_view_lock_free) and a test pins the two equal.
+    assert premarket_lines == {"tbot.compute.premarket:params_fingerprint",
+                               "tbot.learning.premarket:build_view"}
 
 
 # =============================================================== the quote used for the gap

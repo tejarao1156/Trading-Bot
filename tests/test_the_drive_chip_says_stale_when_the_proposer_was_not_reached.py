@@ -110,6 +110,27 @@ def test_a_stale_drive_reading_was_judged_on_its_own_age_alone():
     assert "proposer was not reached" in body["stale_why"], body["stale_why"]
 
 
+def test_a_drive_reading_older_than_three_cycles_was_judged_by_the_view_alone():
+    """The reading-age rule on its own: 200 s of market time old, with the published view no
+    newer than the reading itself, so the "proposer not reached" rule has nothing to say (the
+    whole loop stopped, not just the proposer). Only "older than three cycles" can call this
+    one stale, and it must name that reason, not the other."""
+    at = NOON - dt.timedelta(seconds=200)
+    for view_at in (None, at + dt.timedelta(seconds=5)):
+        body = _served(_reading(at), view_at=view_at, when=NOON)
+        assert body["stale"] is True, (view_at, body)
+        assert "market time old" in body["stale_why"], body["stale_why"]
+        assert "proposer was not reached" not in body["stale_why"]
+        assert 195 <= body["age_s"] <= 205
+
+
+def test_a_drive_reading_just_inside_three_cycles_was_called_stale():
+    """The other side of that line: 170 s old with the view alongside it is fresh (limit 180)."""
+    at = NOON - dt.timedelta(seconds=170)
+    body = _served(_reading(at), view_at=at + dt.timedelta(seconds=5), when=NOON)
+    assert body["stale"] is False and body["stale_why"] == "", body
+
+
 def test_a_live_drive_reading_was_called_stale():
     """Written this cycle by the proposer: 5 seconds old, the view 3 seconds old."""
     body = _served(_reading(NOON - dt.timedelta(seconds=5)),
