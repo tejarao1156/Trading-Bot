@@ -163,6 +163,7 @@ import datetime as dt
 import logging
 import math
 import os
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -447,11 +448,14 @@ after boot asks once, which is the same one request a fresh arming would make.
 Since group O-B this is the cooldown for a 429 and for every failure that is not
 purely a timeout, and the ceiling of the escalating timeout cooldown
 (:data:`TIMEOUT_COOLDOWN_BASE_S`): a 429 means STOP and keeps the full fifteen
-minutes exactly as before.
+minutes exactly as before. Since group BRK-CONN "purely a timeout" reads "purely
+timeouts and connection errors": a 5xx, a 401 and anything unclassified, alone or
+inside a run of the transient kinds, still take the full fifteen minutes.
 """
 
 TIMEOUT_COOLDOWN_BASE_S = 30.0
-"""The first cooldown after a run made ONLY of timeouts (group O-B).
+"""The first cooldown after a run made ONLY of timeouts and connection errors
+(group O-B; connection errors added by group BRK-CONN).
 
 **Named after what it cost.** On 2026-10-01 at 09:30:09, :11 and :13 ET three
 read timeouts (``read timeout=2.0``) in one cycle opened the breaker for the full
@@ -460,11 +464,27 @@ so the recorded book has no 1 Oct open. It happened on 1 of the 4 recorded
 Webull mornings. The 900 s exists because a 429 means STOP; a slow answer is
 not a refusal.
 
-So a run of timeouts, and ONLY timeouts, waits :data:`TIMEOUT_COOLDOWN_BASE_S`,
+So a run of timeouts, and ONLY timeouts (and, since BRK-CONN, connection errors;
+see below), waits :data:`TIMEOUT_COOLDOWN_BASE_S`,
 then twice that on each further consecutive opening (30, 60, 120, 240, 480 s),
 capped at :data:`BREAKER_COOLDOWN_S`: a persistent outage converges on the old
 behaviour instead of probing a struggling host forever. The cycle is 60 s, so
 30 s means the very next cycle asks again.
+
+**Connection errors are included (group BRK-CONN).** ``classify_failure`` returns
+``FAILURE_CONNECTION`` for an ``SDK.HttpError`` whose text does not say "timed
+out": a DNS failure ("Failed to resolve"), a refused or reset connection. On 1 Oct
+09:30:09-:13 the chain was dark until 09:46:07 behind three of them; a DNS burst
+is the same class of transient as a slow read, and the rehearsal found that three
+DNS errors at 09:30 still took the full 900 s because the ladder knew only
+timeouts (``docs/audit/research/monday-rehearsal.md`` section 6, row BRK-CONN;
+WB-D follow-up Q7). So a run made only of timeouts and connection errors, in any
+mix, takes this ladder on both breakers. Nothing else moves: a 429 keeps exactly
+900 s, and a 5xx, a 401 and anything unclassified keep 900 s too, alone or inside
+a run of the transient kinds (unknown stays conservative). The cut-off below is
+untouched, and the ladder only ever shortens, so "never later than the old rule"
+still holds; ``tests/test_the_breaker_survives_sleep_and_dns.py`` re-sweeps it for
+DNS.
 
 **The budget, measured (``tests/test_the_open_time_breaker_darkness.py``).**
 After the opening burst the breaker lets a request through only when a cooldown
@@ -552,6 +572,19 @@ FAILURE_CONNECTION = "connection"
 FAILURE_SERVER = "server"
 FAILURE_UNCLASSIFIED = "unclassified"
 
+_TRANSIENT_KINDS = (FAILURE_TIMEOUT, FAILURE_CONNECTION)
+"""The failure kinds a run may be made of and still take the short ladder
+(:data:`TIMEOUT_COOLDOWN_BASE_S`), on both breakers (group BRK-CONN).
+
+A slow read and a DNS or connection failure are the same class of transient: the
+venue or the network is momentarily away, not telling us to stop. Everything
+else is deliberately NOT here: a 429 means STOP, a 5xx and a 401 say the venue
+answered and refused or broke, and an unclassified error is unknown, which is the
+conservative case. One of those anywhere in a run, on any endpoint, takes the
+full :data:`BREAKER_COOLDOWN_S`. The names ``only_timeouts``,
+``_non_timeout_sources`` and ``_bar_run_timeouts_only`` below keep their original
+spelling and now mean "only these kinds"."""
+
 _TIMEOUT_TYPE_NAMES = frozenset({
     "Timeout", "ReadTimeout", "ConnectTimeout", "ReadTimeoutError",
     "ConnectTimeoutError", "TimeoutError"})
@@ -598,7 +631,9 @@ def classify_failure(exc: BaseException) -> str:
 def breaker_cooldown_s(only_timeouts: bool, openings: int) -> float:
     """Seconds the breaker stays shut. ``openings`` is how many times it has
     already opened since the last success. A run that was not made only of
-    timeouts (a 429 included) gets :data:`BREAKER_COOLDOWN_S`, as it always did."""
+    timeouts and connection errors (:data:`_TRANSIENT_KINDS`; a 429 included)
+    gets :data:`BREAKER_COOLDOWN_S`, as it always did. ``only_timeouts`` keeps its
+    name: it is True for a run of the transient kinds."""
     if not only_timeouts:
         return BREAKER_COOLDOWN_S
     return min(TIMEOUT_COOLDOWN_BASE_S * (2.0 ** min(max(openings, 0), 16)),
@@ -653,8 +688,9 @@ def breaker_deadline(now: float, sent: float, rate_limited: bool,
       let its probe through.
     * No opening except a 429 keeps the breaker shut past ``cutoff``: the
       escalating cooldown (30, 60, 120, 240, 480 s; the ladder alone sums to 930)
-      and the full cooldown of a 5xx, a connection error or an unclassifiable
-      error on a ladder probe are all cut to end there.
+      and the full cooldown of a 5xx or an unclassifiable error on a ladder probe
+      are all cut to end there. (A connection error is on the ladder since
+      BRK-CONN, so it is cut the same way.)
     * Only a request SENT at or after ``cutoff`` moves it, to that failure +
       :data:`BREAKER_COOLDOWN_S`, exactly the old rule's re-arm. A request sent
       BEFORE it changes nothing, however it ends and whenever it is recorded: the
@@ -688,13 +724,85 @@ def breaker_deadline(now: float, sent: float, rate_limited: bool,
     return until, cutoff
 
 
-def _opening_cause(rate_limited: bool, only_timeouts: bool, failures: int) -> str:
-    """The words the log and ``bar_breaker_reason`` use for why it opened."""
+def _opening_cause(rate_limited: bool, only_timeouts: bool, failures: int,
+                   connection_errors: bool = False) -> str:
+    """The head of the words the log and ``bar_breaker_reason`` use for why it
+    opened. ``only_timeouts`` is True for a run of the transient kinds
+    (:data:`_TRANSIENT_KINDS`); ``connection_errors`` says it held at least one
+    connection error.
+
+    **The head keeps the two shapes the nightly digest script reads.** Its
+    pattern (``_WEBULL_BREAKER_OPEN`` in the digest runner under ``scripts/``;
+    that file is not named here because a guard test treats any mention of its
+    name in ``src/`` as a caller) knows ``N consecutive failures`` and
+    ``N consecutive timeouts`` immediately before ``against <host>``; any other
+    wording there is silently not counted as a breaker opening, which is how the
+    digest once stopped counting the openings that blinded the 1 Oct open. So a
+    run that held a connection error is headed ``N consecutive failures`` and
+    :func:`_opening_note` names its kinds after the cooldown, where the pattern
+    does not look. A pure run of timeouts keeps ``N consecutive timeouts``."""
     if rate_limited:
         return "rate limited (HTTP 429)"
-    if only_timeouts:
+    if only_timeouts and not connection_errors:
         return f"{failures} consecutive timeouts"
     return f"{failures} consecutive failures"
+
+
+def _opening_note(rate_limited: bool, only_timeouts: bool,
+                  connection_errors: bool) -> str:
+    """What the head cannot say: a run of ``consecutive failures`` that was made
+    only of timeouts and connection errors (so it took the short ladder, not the
+    full cooldown), named for what it was. Empty for every other run."""
+    if only_timeouts and connection_errors and not rate_limited:
+        return " (timeouts and connection errors only)"
+    return ""
+
+
+def _sleep_counting_clock_id(platform: str, clock_monotonic: int | None) -> int | None:
+    """The ``time.clock_gettime`` clock id that keeps counting while the machine
+    sleeps, or ``None`` when this platform has no such clock to offer here.
+
+    macOS only. There ``time.monotonic`` is ``mach_absolute_time``, which STOPS
+    while the Mac sleeps, but ``CLOCK_MONOTONIC`` is ``mach_continuous_time``,
+    which does not (``time.get_clock_info('monotonic')`` says mach_absolute_time;
+    measured on this host, ``CLOCK_MONOTONIC`` read 1,055,574 s against
+    ``CLOCK_UPTIME_RAW`` 779,985 s: the sleeping clock is 276,000 s behind). On
+    Linux ``CLOCK_MONOTONIC`` is the same clock as ``time.monotonic`` and also
+    stops in suspend (``CLOCK_BOOTTIME`` would not); this bot runs on the Mac, so
+    nothing is built for that case and ``time.monotonic`` is used."""
+    return clock_monotonic if platform == "darwin" else None
+
+
+_SLEEP_COUNTING_CLOCK_ID = _sleep_counting_clock_id(
+    sys.platform,
+    getattr(time, "CLOCK_MONOTONIC", None) if hasattr(time, "clock_gettime") else None)
+"""Chosen once, when the module is imported, and never per call: a clock that
+fell back to a different base in the middle of a run would compare a deadline
+from one clock with a reading of another."""
+
+
+def _breaker_clock() -> float:
+    """The clock both breakers age on (group BRK-AWAKE): monotonic, and counting
+    the time the machine spends asleep.
+
+    **Named after the 2 Oct trace.** The breakers aged on ``time.monotonic``, which
+    on macOS stops while the Mac sleeps. A DarkWake cycle with the network still
+    down (three DNS errors) opened them, the Mac went back to sleep for 2 h 40 min,
+    and on the real wake they were still shut for 895 AWAKE seconds: a cooldown
+    measured in seconds the machine did not live through. On this clock a cooldown
+    is wall-time-since-it-opened as far as sleep goes, so a breaker opened before
+    a long sleep is simply over when the machine wakes, and one opened before a
+    short sleep has lost exactly that much of its cooldown.
+
+    It is **never the wall clock**: a step of ``time.time`` (NTP, the operator
+    changing the time) must neither open nor close a breaker. Every use of the
+    reader's clock is a difference of two readings of this same clock, so the base
+    does not matter; the failure counts are untouched, and a breaker that has run
+    out stays half open (one probe, then re-open at once on a failure)."""
+    if _SLEEP_COUNTING_CLOCK_ID is not None:
+        return time.clock_gettime(_SLEEP_COUNTING_CLOCK_ID)
+    return time.monotonic()
+
 
 TOKEN_CHECK_DURATION_S = 1
 TOKEN_CHECK_INTERVAL_S = 1
@@ -1426,11 +1534,14 @@ class WebullQuotes:
         self._sdk_data: Any = None
         # The per-host breaker. One instance reads one endpoint, so per
         # instance is per host. `_clock` is monotonic: a wall-clock step must
-        # not open or close it. It is shared by every method on this class --
-        # `snapshot`, `list_contracts` and `stock_snapshot` alike -- which is
-        # the point of building one reader per host rather than one per
+        # not open or close it. It also counts the time the machine sleeps
+        # (`_breaker_clock`, group BRK-AWAKE): on macOS `time.monotonic` stops
+        # asleep, so a breaker opened by a DarkWake cycle outlived a 2 h 40 min
+        # sleep by 895 awake seconds. It is shared by every method on this
+        # class -- `snapshot`, `list_contracts` and `stock_snapshot` alike --
+        # which is the point of building one reader per host rather than one per
         # feature (design §5).
-        self._clock: Callable[[], float] = time.monotonic
+        self._clock: Callable[[], float] = _breaker_clock
         self._failures = 0
         self._open_until: float | None = None
         # Group O-B: was every failure since the last success a timeout, and
@@ -1447,9 +1558,15 @@ class WebullQuotes:
         # under the old rule). ``test_a_healthy_stock_endpoint_made_the_
         # timing_out_option_endpoint_forget_its_escalation`` guards this.
         # ``_non_timeout_sources`` holds the endpoints whose failures since
-        # their last success included something other than a timeout; while it
-        # is non-empty the run is not "only timeouts" for any endpoint.
+        # their last success included something other than a timeout or a
+        # connection error (:data:`_TRANSIENT_KINDS`, group BRK-CONN: the name is
+        # the original spelling); while it is non-empty the run is not "only
+        # timeouts" for any endpoint.
         self._non_timeout_sources: set[str] = set()
+        # ``_connection_sources``: the endpoints whose failures since their last
+        # success included a connection error. It changes no cooldown; it only
+        # lets the opening line say the run was not purely timeouts.
+        self._connection_sources: set[str] = set()
         self._openings: dict[str, int] = {}
         # The OLD rule's own deadline (see :func:`breaker_deadline`): the first
         # opening of a run + 900 s, moved only by a request sent at or after it.
@@ -1466,7 +1583,11 @@ class WebullQuotes:
         self._bar_failures = 0
         self._bar_open_until: float | None = None
         self._bar_open_reason: str | None = None
+        # True while every bars failure since the last answer was a timeout or a
+        # connection error (BRK-CONN; the original spelling), and whether one of
+        # them was a connection error (wording only).
         self._bar_run_timeouts_only = True
+        self._bar_run_connection_errors = False
         self._bar_openings = 0
         self._bar_cutoff: float | None = None
         # The wall clock, read for exactly one purpose: `BarFetch.requested_at`
@@ -1659,16 +1780,21 @@ class WebullQuotes:
         cut-off is judged on that, never on when the failure was recorded)."""
         self._failures += 1
         kind = classify_failure(exc)
-        if kind != FAILURE_TIMEOUT:
-            # One failure of another kind, or a 429, ends the "only timeouts"
-            # run of THIS endpoint until its next success: failure types are
-            # never mixed.
+        if kind not in _TRANSIENT_KINDS:
+            # One failure of another kind (a 5xx, a 401, something nobody can
+            # classify), or a 429, ends the "only timeouts and connection
+            # errors" run of THIS endpoint until its next success: the
+            # transient kinds are never mixed with anything else.
             self._non_timeout_sources.add(source)
+        if kind == FAILURE_CONNECTION:
+            self._connection_sources.add(source)
         # Failures are counted across endpoints, so the "only timeouts" test is
-        # too: a connection error on the listing followed by two option
-        # timeouts is a mixed run and takes the full cooldown. Unknown is the
-        # conservative case.
+        # too: a 5xx on the listing followed by two option timeouts is a mixed
+        # run and takes the full cooldown. (A connection error on the listing
+        # followed by two option timeouts is not: both are transient kinds, group
+        # BRK-CONN.) Unknown is the conservative case.
         only_timeouts = not self._non_timeout_sources
+        connection_errors = bool(self._connection_sources)
         openings = self._openings.get(source, 0)
         log.warning("webull quotes: snapshot failed for %d symbol(s) "
                     "(%s: %s)", n, type(exc).__name__, self._redacted(exc))
@@ -1695,12 +1821,14 @@ class WebullQuotes:
             cooldown = self._open_until - now
             self._openings[source] = openings + 1
             log.warning(
-                "webull quotes: %s against %s; not asking again for %.0fs. "
+                "webull quotes: %s against %s; not asking again for %.0fs%s. "
                 "The chain builder skips its snapshot cycles while this is "
                 "open, and the contracts under consideration carry no "
                 "measured quote meanwhile.",
-                _opening_cause(rate_limited, only_timeouts, self._failures),
-                self._endpoint, cooldown)
+                _opening_cause(rate_limited, only_timeouts, self._failures,
+                               connection_errors),
+                self._endpoint, cooldown,
+                _opening_note(rate_limited, only_timeouts, connection_errors))
 
     def _record_success(self, source: str = "snapshot", *,
                         forget: bool = True,
@@ -1727,6 +1855,7 @@ class WebullQuotes:
             # Only the endpoint that answered forgets its escalation; another
             # endpoint that is still timing out keeps climbing toward the cap.
             self._non_timeout_sources.discard(source)
+            self._connection_sources.discard(source)
             self._openings.pop(source, None)
         if self._cutoff is not None and (
                 sent is None or sent >= self._cutoff):
@@ -1745,8 +1874,10 @@ class WebullQuotes:
                             sent: float | None = None) -> None:
         self._bar_failures += 1
         kind = classify_failure(exc)
-        if kind != FAILURE_TIMEOUT:
+        if kind not in _TRANSIENT_KINDS:
             self._bar_run_timeouts_only = False
+        if kind == FAILURE_CONNECTION:
+            self._bar_run_connection_errors = True
         log.warning("webull quotes: bars fetch failed (%s: %s)",
                     type(exc).__name__, self._redacted(exc))
         rate_limited = kind == FAILURE_RATE_LIMIT
@@ -1764,13 +1895,16 @@ class WebullQuotes:
             cooldown = self._bar_open_until - now
             self._bar_openings += 1
             cause = _opening_cause(rate_limited, self._bar_run_timeouts_only,
-                                   self._bar_failures)
-            self._bar_open_reason = cause
+                                   self._bar_failures,
+                                   self._bar_run_connection_errors)
+            note = _opening_note(rate_limited, self._bar_run_timeouts_only,
+                                 self._bar_run_connection_errors)
+            self._bar_open_reason = cause + note
             log.warning(
                 "webull quotes: bars %s against %s; not asking again for "
-                "%.0fs. The option-chain snapshot and listing calls on this "
+                "%.0fs%s. The option-chain snapshot and listing calls on this "
                 "reader are unaffected -- they have their own breaker.",
-                cause, self._endpoint, cooldown)
+                cause, self._endpoint, cooldown, note)
 
     def _record_bar_success(self, *, sent: float | None = None) -> None:
         if self._bar_open_until is not None:
@@ -1780,6 +1914,7 @@ class WebullQuotes:
         self._bar_open_until = None
         self._bar_open_reason = None
         self._bar_run_timeouts_only = True
+        self._bar_run_connection_errors = False
         self._bar_openings = 0
         if self._bar_cutoff is not None and (
                 sent is None or sent >= self._bar_cutoff):
@@ -1816,9 +1951,9 @@ class WebullQuotes:
         market with no bid.
 
         After ``BREAKER_THRESHOLD`` consecutive failed requests the host is not
-        asked at all for ``BREAKER_COOLDOWN_S`` (a run made only of timeouts:
-        ``TIMEOUT_COOLDOWN_BASE_S`` doubling up to it; a 429 always the full
-        time), and this returns ``{}`` at once. The log says so when it opens and names each failure's cause.
+        asked at all for ``BREAKER_COOLDOWN_S`` (a run made only of timeouts and
+        connection errors: ``TIMEOUT_COOLDOWN_BASE_S`` doubling up to it; a 429
+        always the full time), and this returns ``{}`` at once. The log says so when it opens and names each failure's cause.
         """
         if not symbols:
             return {}
