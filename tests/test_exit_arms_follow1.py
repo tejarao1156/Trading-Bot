@@ -424,7 +424,15 @@ def test_the_exit_arms_switched_on_changed_no_decision_golden(monkeypatch):
     monkeypatch.setattr(_engine_module, "EXIT_ARMS_FLUSH_BUDGET_S", 30.0)
     want = _golden()["sessions"]
     conn = _ledger()
-    got = golden.sessions(exit_arms_enabled=True, exit_shadow_conn=conn)
+    # The contention a loaded machine supplies by accident is supplied here on purpose:
+    # another thread holds the ledger's write lock for a full second from the moment the
+    # sessions start, so the first flush meets a held lock on a quiet machine too. With
+    # the budget at its real 0.10 s that flush gives up, the cycle records ``EXIT ARMS
+    # SKIPPED`` and ``got != want`` -- so dropping the patch above fails THIS test, not
+    # only the control below. At 30 s the flush waits the second out and nothing differs.
+    with _Holder(hold_s=1.0) as holder:
+        got = golden.sessions(exit_arms_enabled=True, exit_shadow_conn=conn)
+        holder.release()
     assert got == want, _first_difference(got, want)
     assert shadow_module.load_exit_shadow(conn), "control: the shadow wrote nothing"
 

@@ -24,9 +24,11 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from tests import conftest as suite_conftest
 from tests import offline_support
 from tests.conftest import is_loopback_address
 from tests.offline_support import load_tolerant_timeout
@@ -106,7 +108,33 @@ def test_a_network_test_is_skipped_without_the_flag():
 '''
 
 
-def _run_inner(tmp_path):
+_INNER_WITH_THE_FLAG = '''
+import socket
+
+import pytest
+
+
+def _the_guard_is_installed() -> bool:
+    # The wrappers are closures made by install_the_third_party_host_guard; the
+    # originals are a C method and a function of the socket module.
+    return all("install_the_third_party_host_guard" in f.__qualname__
+               for f in (socket.socket.connect, socket.socket.connect_ex,
+                         socket.create_connection))
+
+
+def test_the_guard_is_installed_exactly_when_the_flag_is_absent(request):
+    asked = request.config.getoption("--network")
+    assert _the_guard_is_installed() is (not asked), (
+        f"--network={asked} but the guard installed={_the_guard_is_installed()}")
+
+
+@pytest.mark.network
+def test_a_network_test_runs_when_the_flag_is_given():
+    assert not _the_guard_is_installed()
+'''
+
+
+def _run_inner(tmp_path, source=_INNER, flags=()):
     root = tmp_path / "inner"
     tests = root / "tests"
     tests.mkdir(parents=True)
@@ -114,14 +142,14 @@ def _run_inner(tmp_path):
     # which PYTHONPATH would split.
     (root / "pytest.ini").write_text(f"[pytest]\npythonpath = {REPO / 'src'}\n")
     (tests / "conftest.py").write_text((REPO / "tests" / "conftest.py").read_text())
-    (tests / "test_inner.py").write_text(_INNER)
+    (tests / "test_inner.py").write_text(source)
     report = tmp_path / "inner.xml"
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path),
            "TBOT_DATA_DIR": str(tmp_path / "data")}
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:randomly",
          "-p", "no:cacheprovider", f"--junitxml={report}", "--rootdir", str(root),
-         str(tests)],
+         *flags, str(tests)],
         cwd=str(root), env=env, capture_output=True, text=True,
         timeout=load_tolerant_timeout(300))
     assert report.exists(), (run.stdout[-3000:], run.stderr[-3000:])
@@ -158,6 +186,83 @@ def test_a_test_reached_a_third_party_host(tmp_path):
     assert outcomes["test_the_next_test_starts_with_nothing_recorded"][0] == "passed", (
         "a previous test's dial was blamed on the next test")
     assert outcomes["test_a_network_test_is_skipped_without_the_flag"][0] == "skipped"
+
+
+def test_a_network_flag_left_the_guard_installed(tmp_path):
+    """``--network`` is the operator asking for a live third party; a guard that stayed
+    installed would refuse every connection of the tests that were just un-skipped.
+
+    Run twice, the same inner file both times: without the flag the guard is installed and
+    the marked test is skipped; with it the guard is not installed and the marked test runs
+    and passes. Inverting the condition in ``pytest_configure`` fails the first run, and
+    dropping it fails the second."""
+    without = _run_inner(tmp_path / "plain", _INNER_WITH_THE_FLAG)
+    assert without["test_the_guard_is_installed_exactly_when_the_flag_is_absent"][0] == \
+        "passed", without
+    assert without["test_a_network_test_runs_when_the_flag_is_given"][0] == "skipped", without
+
+    with_flag = _run_inner(tmp_path / "flagged", _INNER_WITH_THE_FLAG, flags=("--network",))
+    assert with_flag["test_the_guard_is_installed_exactly_when_the_flag_is_absent"][0] == \
+        "passed", with_flag
+    assert with_flag["test_a_network_test_runs_when_the_flag_is_given"][0] == "passed", with_flag
+
+
+def _drive_the_guard_fixture(marker, address):
+    """Run the real body of the autouse guard fixture for one pretend test and report what
+    it did: ``(allowed during the test, refused, attempts recorded, teardown outcome,
+    guard state afterwards)``.
+
+    The body is called, not copied, so the branch under test is conftest's own. The
+    process-wide guard state belongs to the REAL test now running, so it is saved and
+    put back."""
+    body = suite_conftest._no_test_reaches_a_third_party_host._get_wrapped_function()
+    node = SimpleNamespace(
+        nodeid="probe.py::the_pretend_test",
+        get_closest_marker=lambda name: marker if name == "network" else None)
+    saved_state = dict(suite_conftest._guard_state)
+    saved_attempts = list(suite_conftest._guard_attempts)
+    try:
+        gen = body(SimpleNamespace(node=node))
+        next(gen)
+        allowed = suite_conftest._guard_state["allowed"]
+        refused = suite_conftest._refuse(address)
+        recorded = [a for a in suite_conftest._guard_attempts
+                    if a[0] == "probe.py::the_pretend_test"]
+        try:
+            next(gen)
+            teardown = "passed"
+        except StopIteration:
+            teardown = "passed"
+        except pytest.fail.Exception as failure:
+            teardown = str(failure)
+        after = dict(suite_conftest._guard_state)
+        return allowed, refused, len(recorded), teardown, after
+    finally:
+        suite_conftest._guard_state.update(saved_state)
+        suite_conftest._guard_attempts[:] = saved_attempts
+
+
+def test_a_test_marked_network_is_not_blamed_for_dialling():
+    """The marker is the one exemption: a test that says it needs the network is let
+    through and is not failed at teardown. (A marked test is skipped without ``--network``
+    and runs unguarded with it, so no real run reaches this branch; the fixture body is
+    driven directly.) Treating the marker as absent fails here; treating every test as
+    marked fails the sibling test below."""
+    allowed, refused, recorded, teardown, after = _drive_the_guard_fixture(
+        object(), ("203.0.113.77", 443))
+    assert allowed is True
+    assert refused is False, "a test marked network was refused a connection"
+    assert recorded == 0 and teardown == "passed", (recorded, teardown)
+    assert after == {"test": None, "allowed": False}, "the exemption outlived its test"
+
+
+def test_a_test_without_the_network_marker_is_blamed_for_dialling():
+    allowed, refused, recorded, teardown, after = _drive_the_guard_fixture(
+        None, ("203.0.113.77", 443))
+    assert allowed is False
+    assert refused is True and recorded == 1
+    assert "203.0.113.77" in teardown and "dialled" in teardown, teardown
+    assert after == {"test": None, "allowed": False}
 
 
 @pytest.mark.parametrize("address", [
