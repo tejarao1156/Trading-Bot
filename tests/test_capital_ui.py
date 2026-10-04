@@ -266,7 +266,15 @@ def test_a_book_nobody_published_served_a_balance_with_events_unknown(tmp_path):
     assert body["running"]["available"] is False
     assert "no book is published" in body["running"]["why"]
     assert all(r["balance_after"] is None for r in body["trades"])
-    assert all("unknown" in e["text"] for e in body["timeline"] if e["kind"] == "deposit")
+    capital_rows = [e for e in body["timeline"] if e["kind"] not in ("trade", "start")]
+    assert len(capital_rows) == 2
+    for e in capital_rows:
+        # The sentence that says WHETHER the row was applied is itself unknown. The reason that
+        # follows also contains the word "unknown", so only the exact lead-in proves the override.
+        assert e["text"].startswith("recorded, whether it was applied is unknown: "), e["text"]
+        assert "no book is published" in e["text"]
+        assert not e["text"].startswith("recorded, not applied"), "it was never said to be refused"
+        assert e["balance_after"] is None and e["balance_before"] is None
 
     client, _conn, _pf, _state = served(tmp_path / "plain", events=(), portfolio=False)
     body = client.get("/api/trades").json()
@@ -397,24 +405,69 @@ class _Racy:
         return getattr(self._after, name)
 
 
-def test_a_dashboard_read_paired_new_cash_with_the_old_float(tmp_path):
-    """Red team, low-medium: ``/api/account`` read six fields as six separate attribute reads."""
+def _racy_books(*, before_trips, after_trips, deposit=True, after_open=False):
+    """The book as the request found it, and the same account a moment later.
+
+    ``trips`` are ``(paid, sold)`` pairs, each one contract opened and closed on its own day. The
+    later book has more trips, a deposit, and (optionally) a position that is still open, so it
+    differs from the earlier one in every figure the panel reads.
+    """
     from tbot.risk.portfolio import Portfolio
-    from tests._capital_support import applied
+    from tests._capital_support import OCC_A, OCC_B, applied, fill, round_trip
 
-    before = Portfolio(starting_cash=1000.0)
-    after = Portfolio(starting_cash=1000.0)
-    after.apply_capital_event(applied("deposit", 50000, recorded_at=SUNDAY_NOON))
-    assert before.cash == 1000.0 and after.cash == 1500.0
-    assert before.float_amount == 1000.0 and after.float_amount == 1500.0
+    def build(trips, *, extra: bool):
+        pf = Portfolio(starting_cash=1000.0)
+        for i, (paid, sold) in enumerate(trips):
+            round_trip(pf, OCC_A, paid=paid, sold=sold, day=dt.date(2026, 9, 14 + i), fees=0.65)
+        if extra:
+            if deposit:
+                pf.apply_capital_event(applied("deposit", 50000, recorded_at=SUNDAY_NOON))
+            if after_open:
+                pf.apply_fill(fill(OCC_B, 1, 3.0, dt.datetime(2026, 10, 5, 10, 0, tzinfo=ET)),
+                              fill_key="open-after")
+        return pf
 
-    state = DashboardState(config={**load_config({}), "capital": 1000.0},
-                           portfolio=_Racy(before, after))
+    return build(before_trips, extra=False), build(after_trips, extra=True)
+
+
+def test_a_dashboard_read_paired_new_cash_with_the_old_float(tmp_path):
+    """Red team, low-medium: ``/api/account`` read six fields as six separate attribute reads.
+
+    Every field the panel serves from the book must be the value in the book the request STARTED
+    with. The overtaking book differs from it in each of them (asserted first, so a field the two
+    agree on cannot make this test pass), and the answer is compared with the earlier book's own
+    figures, field by field.
+    """
+    cfg = {**load_config({}), "capital": 1000.0}
+
+    # Winning book: reserve and realised profit differ between the two instants.
+    before, after = _racy_books(before_trips=[(1.0, 2.0)], after_trips=[(1.0, 2.0), (1.0, 1.8)],
+                                after_open=True)
+    fields = {
+        "cash": lambda b: b.cash, "equity": lambda b: b.equity({}),
+        "reserve": lambda b: b.reserve, "float": lambda b: b.float_amount,
+        "float_cash": lambda b: b.float_cash, "float_equity": lambda b: b.float_equity({}),
+        "realised_pnl": lambda b: b.realised_pnl, "fees_paid": lambda b: b.fees_paid,
+        "open_positions": lambda b: len(b.open_positions),
+        "unpriceable": lambda b: b.unpriceable({}),
+    }
+    for name, read in fields.items():
+        assert read(before) != read(after), f"the premise: {name} must differ between the two books"
+    state = DashboardState(config=cfg, portfolio=_Racy(before, after))
     body = TestClient(create_app(state)).get("/api/account").json()
+    for name, read in fields.items():
+        assert body[name] == read(before.book), f"{name} came from a different instant of the book"
 
-    assert (body["cash"], body["float"], body["float_cash"], body["float_equity"],
-            body["equity"], body["reserve"]) == (1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 0.0), (
-        "the panel paired figures from two different instants of the book")
+    # Drawn-down book: the friction budget is a fraction of min(float equity, capital), and a
+    # deposit lifts the later book's float equity above the capital, so the two budgets differ.
+    before, after = _racy_books(before_trips=[(2.0, 1.0)], after_trips=[(2.0, 1.0)])
+    fraction = cfg["daily_friction_budget_fraction"]
+    assert before.float_equity({}) < 1000.0 <= after.float_equity({})
+    state = DashboardState(config=cfg, portfolio=_Racy(before, after))
+    body = TestClient(create_app(state)).get("/api/account").json()
+    assert body["friction_budget"] == pytest.approx(before.float_equity({}) * fraction)
+    assert body["friction_budget"] != pytest.approx(1000.0 * fraction), (
+        "the budget was worked out from the later book")
 
 
 def test_the_friction_budget_followed_the_float_and_not_the_mandate(tmp_path):
@@ -465,8 +518,6 @@ def test_the_capital_block_counted_a_deposit_as_trading(tmp_path):
     assert cap["trading_net"] == -135.81
     assert cap["book"] == 1000.01
     assert cap["events"] == 2 and cap["not_applied"] == 0
-    assert cap["last"]["kind"] in ("deposit", "reserve_release")
-    assert cap["last"]["at"].endswith("-04:00"), "Eastern, never UTC"
     assert cap["steps"] == [{"effective_date": "2026-10-05", "kind": "deposit", "cash": 135.82}]
 
     plain, _c, _p, _s = served(tmp_path / "plain")
@@ -474,6 +525,27 @@ def test_the_capital_block_counted_a_deposit_as_trading(tmp_path):
     assert (zero["added"], zero["taken_out"], zero["released"]) == (0.0, 0.0, 0.0)
     assert zero["contributed"] == zero["starting"] == 1000.0
     assert zero["last"] is None and zero["steps"] == []
+
+
+def test_the_last_capital_event_was_the_oldest_one_applied(tmp_path):
+    """``capital.last`` is the NEWEST applied event by when it was recorded, whatever the order
+    the rows were written or applied in. Both orders are tried, so neither "first" nor "oldest"
+    nor "last in the list" can pass for "newest"."""
+    saturday = dt.datetime(2026, 10, 3, 12, 0, tzinfo=ET)
+    older_release = stored_event(kind="reserve_release", cents=17511, recorded_at=saturday)
+    newer_deposit = stored_event(kind="deposit", cents=13582, recorded_at=SUNDAY_NOON)
+    client, _conn, _pf, _state = served(tmp_path / "deposit_last", events=[older_release, newer_deposit])
+    last = client.get("/api/account").json()["capital"]["last"]
+    assert (last["kind"], last["amount"]) == ("deposit", 135.82)
+    assert last["at"] == "2026-10-04T12:00:00-04:00", "Eastern, never UTC"
+    assert last["effective_date"] == "2026-10-05"
+
+    older_deposit = stored_event(kind="deposit", cents=13582, recorded_at=saturday)
+    newer_release = stored_event(kind="reserve_release", cents=17511, recorded_at=SUNDAY_NOON)
+    client, _conn, _pf, _state = served(tmp_path / "release_last", events=[newer_release, older_deposit])
+    last = client.get("/api/account").json()["capital"]["last"]
+    assert (last["kind"], last["amount"]) == ("reserve_release", 175.11)
+    assert last["at"] == "2026-10-04T12:00:00-04:00"
 
 
 def test_a_withdrawal_was_served_as_money_added(tmp_path):
@@ -534,13 +606,26 @@ def test_the_switches_table_hid_the_capital_switch():
     assert "Capital ledger" in row["what"]
 
 
-def test_the_book_total_docstring_still_said_equity_minus_float():
-    """Red team (6): the invariant is ``book_total.net == equity - contributed`` now the float moves."""
+def test_the_book_total_was_reconciled_to_the_float_and_not_to_what_was_contributed(tmp_path):
+    """Red team (6): once money moves, ``book_total.net == equity - contributed``, not ``equity - float``.
+
+    After tonight's migration the float is $1,310.93 and the account holds $1,000.01. Trading made
+    -$135.81 (the book total, which a deposit is not part of); measured against the float it would
+    read -$310.92. The Account panel's ``trading_net`` is the same number, so the two panels
+    reconcile to the cent, and neither is the float's difference.
+    """
     from tbot.storage.roundtrips import pnl_summary
 
-    doc = pnl_summary.__doc__
-    assert "book_total.net == equity - contributed" in doc
-    assert "equity - float" not in doc
+    client, _conn, _pf, _state = served(tmp_path, events=MIGRATION)
+    account = client.get("/api/account").json()
+    book_total = client.get("/api/pnl").json()["all_time"]["book_total"]
+    contributed = account["capital"]["contributed"]
+
+    assert account["float"] == 1310.93, "the premise: the float moved"
+    assert book_total["net"] == round(account["equity"] - contributed, 2) == -135.81
+    assert book_total["net"] == account["capital"]["trading_net"]
+    assert book_total["net"] != round(account["equity"] - account["float"], 2)
+    assert "book_total.net == equity - contributed" in pnl_summary.__doc__
 
 
 def test_a_failing_capital_block_took_the_account_panel_down(tmp_path, monkeypatch):

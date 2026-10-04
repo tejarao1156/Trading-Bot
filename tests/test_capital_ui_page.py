@@ -31,7 +31,7 @@ from tests.test_no_control_exists_anywhere_on_the_page import _split, violations
 def node_dir(tmp_path: Path) -> Path:
     """A folder of its own for the node program, so it never meets a ledger's files."""
     path = tmp_path / "node"
-    path.mkdir(exist_ok=True)
+    path.mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -55,6 +55,15 @@ def draw_trades(tmp_path: Path, payload, pl=None) -> dict:
 def capital_rows(html: str) -> list[str]:
     """Each ``tr.capital`` row of the drawn list, as markup."""
     return re.findall(r'<tr class="capital[^"]*".*?</tr>', html, re.S)
+
+
+def cells(row: str) -> list[tuple[int, str]]:
+    """The ``(colspan, text)`` of each cell of one drawn row, with the inner markup stripped."""
+    out = []
+    for attrs, inner in re.findall(r"<td([^>]*)>(.*?)</td>", row, re.S):
+        span = re.search(r'colspan="(\d+)"', attrs)
+        out.append((int(span.group(1)) if span else 1, re.sub(r"<[^>]+>", "", inner).strip()))
+    return out
 
 
 def uses_pnl_class(markup: str) -> bool:
@@ -125,16 +134,35 @@ def test_a_reserve_release_was_drawn_as_money_in_or_out(tmp_path):
 
 
 def test_a_row_that_was_never_applied_looked_like_money_that_moved(tmp_path):
-    """A row recorded and not applied is amber, says it was not applied, and prints no balance."""
-    bad = stored_event(kind="deposit", cents=5000, recorded_at=MONDAY_MIDDAY, effective="2026-10-05")
-    out = draw_trades(tmp_path, trades_payload(tmp_path / "ledger", [bad]))
-    row = next(r for r in capital_rows(out["rows"]) if "capital refused" in r)
+    """A row recorded and not applied is amber, is LABELLED not applied, and prints no balance.
 
-    assert "not applied" in row
+    The server's sentence also starts "recorded, not applied", so the words appearing somewhere in
+    the row prove nothing: the first cell is the row's own label, and the balance cell is the tenth.
+    The served entry carries a balance ($1,449.70, the book's figure at that point), which the page
+    must not print on a row the book never absorbed.
+    """
+    bad = stored_event(kind="deposit", cents=5000, recorded_at=MONDAY_MIDDAY, effective="2026-10-05")
+    payload = trades_payload(tmp_path / "ledger", [bad])
+    served_row = next(e for e in payload["timeline"] if e["kind"] == "deposit")
+    assert served_row["balance_after"] == 1449.7, "the premise: the server did serve a balance"
+    out = draw_trades(tmp_path, payload)
+    row = next(r for r in capital_rows(out["rows"]) if "capital refused" in r)
+    drawn = cells(row)
+
+    assert drawn[0] == (1, "not applied"), "the label of the row, not the label of a deposit"
+    assert drawn[2] == (7, served_row["text"])
+    assert drawn[2][1].startswith("recorded, not applied: ") and "inside a regular session" in drawn[2][1]
+    assert len(drawn) == 5 and drawn[3] == (1, ""), "no balance on a row the book never absorbed"
+    assert "$1,449.70" not in row and "unknown" not in row
+    assert "money added" not in row
     assert not uses_pnl_class(row)
-    assert "recorded, not applied: " in row and "inside a regular session" in row
     assert "var(--warn)" in css("tr.capital.refused td")
-    assert "$1,100" not in row and "$1,050" not in row
+
+    # The same entry drawn as APPLIED prints its balance in that cell: it is the tone that decides.
+    served_row.update({"applied": True, "tone": "added", "why_not_applied": None})
+    applied_row = next(r for r in capital_rows(draw_trades(tmp_path, payload)["rows"])
+                       if "capital added" in r)
+    assert cells(applied_row)[0] == (1, "money added") and cells(applied_row)[3] == (1, "$1,449.70")
 
 
 def test_the_page_added_up_the_running_amount_itself(tmp_path):
@@ -254,6 +282,105 @@ def test_a_capital_row_alone_was_hidden_behind_no_closed_trades_yet(tmp_path):
     assert "+ $100.00 added" in out["rows"] and "no closed trades yet" in out["rows"]
 
 
+def trade_rows(html: str) -> dict[int, str]:
+    """Each drawn trade row by its index in the served list."""
+    return {int(i): row for row, i in
+            re.findall(r'(<tr class="trade[^"]*" data-i="(\d+)".*?</tr>)', html, re.S)}
+
+
+def test_a_simulator_trip_was_added_into_the_balance_without_saying_so(tmp_path):
+    """A round trip the mandate book does not count is listed, and its balance cell says so.
+
+    On the recorded ledger one trip is simulator-only. The server serves ``counted: false`` and a
+    balance that did NOT move; the cell must carry "(not counted)" and the muted class, and no
+    counted trade may wear either.
+    """
+    client, _conn, _pf, _state = served(tmp_path / "ledger", events=MIGRATION)
+    payload = client.get("/api/trades").json()
+    uncounted = [i for i, r in enumerate(payload["trades"]) if r["counted"] is False]
+    assert len(uncounted) == 1, "the premise: the fixture has one simulator trip"
+    out = draw_trades(tmp_path, payload)
+    drawn = trade_rows(out["rows"])
+    assert len(drawn) == len(payload["trades"])
+
+    balance_cell = cells(drawn[uncounted[0]])[9][1]
+    assert balance_cell == f"${payload['trades'][uncounted[0]]['balance_after']:,.2f} (not counted)"
+    assert re.search(r'<td class="muted">\$[\d,.]+ <span class="muted">\(not counted\)</span></td>',
+                     drawn[uncounted[0]])
+    for i, row in drawn.items():
+        if i != uncounted[0]:
+            assert "(not counted)" not in row, f"trade {i} was counted and is not marked"
+
+
+def test_the_switched_off_ledger_was_not_said_under_the_trades_list(tmp_path):
+    """With the capital ledger off, the caption under the list says money added is listed, not counted.
+
+    The caption is the server's basis, then (only when switched off) one sentence of the page's own.
+    """
+    off, _c, _p, _s = served(tmp_path / "off", events=[DEPOSIT], config={"capital_events_enabled": False})
+    payload = off.get("/api/trades").json()
+    assert payload["running"]["enabled"] is False
+    note = draw_trades(tmp_path / "n_off", payload)["note"]
+    assert note == (payload["running"]["basis"] + " The capital ledger is SWITCHED OFF, so money added "
+                    "or taken out is listed but not counted.")
+
+    on, _c, _p, _s = served(tmp_path / "on", events=[DEPOSIT])
+    payload = on.get("/api/trades").json()
+    assert draw_trades(tmp_path / "n_on", payload)["note"] == payload["running"]["basis"]
+
+
+def test_a_trades_list_with_no_answer_kept_a_running_balance_caption(tmp_path):
+    """The caption under the list never goes on describing balances that are not on screen.
+
+    Two different silences, two different sentences: ``/api/trades`` did not answer at all, and it
+    answered that the trade ledger could not be read. Neither is "no balance because no trades".
+    """
+    silent = draw_trades(tmp_path / "silent", None)
+    assert silent["note"] == "No running balance: /api/trades did not answer."
+    assert silent["head"] == "" and silent["tag"] == "no reading"
+    assert "/api/trades did not answer" in silent["rows"] and 'colspan="12"' in silent["rows"]
+
+    broken = draw_trades(tmp_path / "broken", {"available": False, "note": "disk"})
+    assert broken["note"] == "No running balance: the trade ledger could not be read."
+    assert broken["head"] == "" and broken["tag"] == "unreadable"
+    assert "the trade ledger could not be read" in broken["rows"]
+    assert broken["noteColor"] in ("", None)
+
+
+def columns_of_the_trades_table() -> int:
+    markup, _script = _split(INDEX.read_text(encoding="utf-8"))
+    m = re.search(r'<table class="stick"><thead><tr>(.*?)</tr></thead>\s*<tbody id="trades">', markup, re.S)
+    assert m, "the Trades table is gone from the page"
+    return len(re.findall(r"<th[ >]", m.group(1)))
+
+
+def test_a_trades_row_was_wider_than_the_table(tmp_path):
+    """Every row of the Trades list adds up to the table's columns, in every state it can be drawn in.
+
+    The Running balance column made the table twelve wide. A detail row or a message row left at
+    eleven stops one column short of the edge and the table's border breaks.
+    """
+    columns = columns_of_the_trades_table()
+    assert columns == 12
+
+    def width(row: str) -> int:
+        return sum(span for span, _text in cells(row))
+
+    full = trades_payload(tmp_path / "full", [DEPOSIT])
+    empty = {"available": True, "trades": [], "count": 0, "unmatched_sells": [], "running": {},
+             "timeline": []}
+    for name, payload in (("full", full), ("empty", empty), ("silent", None),
+                          ("broken", {"available": False, "note": "n"})):
+        html = draw_trades(tmp_path / name, payload)["rows"]
+        rows = re.findall(r"<tr\b.*?</tr>", html, re.S)
+        assert rows, name
+        for row in rows:
+            assert width(row) == columns, f"{name}: a row is {width(row)} wide in a table of {columns}: {row[:90]}"
+    html = draw_trades(tmp_path / "kinds", full)["rows"]
+    assert len(re.findall(r'<tr class="why"', html)) == 3
+    assert len(capital_rows(html)) == 2
+
+
 # =====================================================================  the Account panel
 def draw_account(tmp_path: Path, account: dict) -> dict:
     return run_page(f"""
@@ -308,6 +435,51 @@ def test_the_account_panel_hid_a_row_that_never_reached_the_book(tmp_path):
     off, _c, _p, _s = served(tmp_path / "off", events=[DEPOSIT], config={"capital_events_enabled": False})
     html = draw_account(tmp_path, off.get("/api/account").json())["html"]
     assert "SWITCHED OFF" in html
+
+
+def test_a_cap_that_could_not_be_worked_out_was_drawn_as_a_figure(tmp_path):
+    """No per-trade cap is "cap not available", never a dollar figure and never $0.00."""
+    client, _conn, _pf, _state = served(tmp_path / "ledger", events=MIGRATION)
+    account = client.get("/api/account").json()
+    account["per_trade_cap"], account["per_trade_cap_basis"] = None, None
+    html = draw_account(tmp_path, account)["html"]
+
+    assert ('<dt class="">Trading base → per-trade cap</dt>'
+            '<dd class=""><span class="muted">cap not available</span></dd>') in html
+    assert "$0.00" not in html.split("Trading base")[1]
+    assert "$1,000.01 →" not in html
+
+
+def test_the_webull_and_drawdown_panels_still_called_the_float_the_only_money_that_trades(tmp_path):
+    """After a deposit or a release the float is no longer "the only money that trades" and a
+    reserve is not "swept out, never comes back": a release brings it back.
+
+    The labels are fed the figures the server really serves after the migration, and each label
+    sits beside its own value, so a label cannot drift to the wrong row unnoticed.
+    """
+    client, _conn, pf, _state = served(tmp_path / "ledger", events=[DEPOSIT])
+    webull = client.get("/api/webull").json()
+    assert pf.reserve > 100, "the premise: a reserve is held"
+    html = run_page(f"renderWebull({js(webull)}); __out=__els['webullmandate'].innerHTML;",
+                    tmp_path=node_dir(tmp_path / "w"))
+    assert ("<dt>Float (ours) — committed to trading (start + added \u2212 taken out + reserve released)</dt>"
+            f"<dd>${webull['mandate']['capital']:,.2f}</dd>") in html
+    assert ("<dt>— of which reserve, set aside and untradeable until released</dt>"
+            f'<dd class="pos">${webull["mandate"]["reserve"]:,.2f}</dd>') in html
+    assert "the only money that trades" not in html and "swept out" not in html
+
+    drawdown = client.get("/api/drawdown").json()
+    kv = run_page(f"renderDrawdown({js(drawdown)}); __out=__els['ddkv'].innerHTML;",
+                  tmp_path=node_dir(tmp_path / "d"))
+    assert ("<dt>Float — committed to trading (start + added \u2212 taken out + reserve released)</dt>"
+            f"<dd>${drawdown['float']:,.2f}</dd>") in kv
+    assert ("<dt>Reserve — profit set aside; only a release moves it back</dt>"
+            f'<dd class="pos">${drawdown["reserve"]:,.2f}</dd>') in kv
+    assert "swept out" not in kv and "never comes back" not in kv
+
+    markup = INDEX.read_text(encoding="utf-8")
+    assert "reserve grows with profit and only a release moves it back" in markup
+    assert "reserve ratchets up" not in markup
 
 
 # =====================================================================  the equity chart
@@ -383,6 +555,32 @@ def test_the_equity_chart_lost_a_withdrawal_dated_before_the_last_trade(tmp_path
         "a step inside the history is part of that day's point, not an extra point at the end")
     assert ser["pts"][1]["v"] == round(day1, 2)
     assert ser["pts"][2]["v"] == round(day1 - 25.0 + 10.0, 2), "the withdrawal stepped the line down"
+
+
+def test_money_that_took_effect_on_a_simulated_only_day_left_the_line_short_of_the_account(tmp_path):
+    """A withdrawal that comes into force on a day with only simulated fills has no point of its own.
+
+    The line is stepped by it all the same, and ends at a closing "now" point carrying the figure,
+    so it still finishes where the account reads. Without that point the line stops at the last
+    recorded day, $25 above the account.
+    """
+    conn = small_ledger(tmp_path / "ledger")
+    taken = stored_event(kind="withdrawal", cents=2500,
+                         recorded_at=dt.datetime(2026, 9, 19, 12, 0, tzinfo=ET))
+    insert_events(conn, [taken])
+    client, _pf, _state = small_client(conn)
+    pl = client.get("/api/pnl").json()
+    acct = client.get("/api/account").json()
+    pl["by_day"] = [*pl["by_day"], {"day": "2026-09-22", "tier": "simulated", "net": 99.0}]
+    dd = {"available": True, "float": acct["float"]}
+    ser = run_page(f"__out=serEquity({js(pl)},{js(dd)},{js(acct)});", tmp_path=node_dir(tmp_path))
+
+    day1 = 1000.0 + sum(d["net"] for d in pl["by_day"] if d["tier"] == "recorded")
+    assert ser["ok"] is True
+    assert [p["x"] for p in ser["pts"]] == ["start", "09-18", "now"], ser["pts"]
+    assert ser["pts"][1]["v"] == round(day1, 2)
+    assert ser["pts"][-1]["v"] == round(day1 - 25.0, 2), "the withdrawal stepped the line down"
+    assert "1 simulated-only day left out" in ser["made"]
 
 
 # =====================================================================  the guards
