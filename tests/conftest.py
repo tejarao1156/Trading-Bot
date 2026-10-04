@@ -314,6 +314,54 @@ def _agent_layer_off_unless_a_test_asks(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "")
 
 
+MODEL_KEY_PREFIXES = ("OPENROUTER_", "TYPESAFE_")
+MODEL_KEY_NAMES = ("OPENROUTER_API_KEY", "OPENROUTER_SHADOW_KEY", "TYPESAFE_API_KEY")
+
+
+def model_key_names(environ) -> list[str]:
+    """Every environment name that could hold a model provider's key.
+
+    Every ``OPENROUTER_*`` and ``TYPESAFE_*`` name present in ``environ``, plus the
+    names the code reads whether or not they are present.
+    """
+    present = [name for name in environ if name.startswith(MODEL_KEY_PREFIXES)]
+    return sorted({*present, *MODEL_KEY_NAMES})
+
+
+@pytest.fixture(autouse=True)
+def _no_test_could_see_an_openrouter_key(monkeypatch):
+    """No test sees ANY model key this machine's ``.env`` or shell holds.
+
+    The fixture above blanks the bot's own name only. The sidecar's key
+    (``OPENROUTER_SHADOW_KEY``) and the decision provider's are different names,
+    and ``build`` calls ``load_dotenv``, which fills in every name that is
+    *absent*: a test that reached it on this machine would have been handed a paid
+    key. So every ``OPENROUTER_*`` and ``TYPESAFE_*`` name already present in the
+    environment is set to the empty string, and the names the code reads are set
+    too whether present or not. Present-but-empty, not deleted, for the reason
+    given above.
+    """
+    for name in model_key_names(os.environ):
+        monkeypatch.setenv(name, "")
+
+
+@pytest.fixture(autouse=True)
+def _the_listing_breaker_starts_closed():
+    """The old roster fetch keeps a module-level breaker under the listing key.
+    Three failures in a row open it for five minutes of the real clock, so a test
+    that simulates an outage must not leave it open for the tests that follow."""
+    import sys
+
+    def close() -> None:
+        module = sys.modules.get("tbot.llm.catalog")
+        if module is not None:
+            module.LISTING_BREAKER.record_success(module.LISTING_KEY)
+
+    close()
+    yield
+    close()
+
+
 @pytest.fixture(autouse=True)
 def _the_suite_never_shares_a_request_window_with_the_live_bot(
     monkeypatch, tmp_path_factory,

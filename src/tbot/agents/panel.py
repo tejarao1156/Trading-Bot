@@ -30,8 +30,9 @@ from tbot.agents.schemas import (
     parse_news_view,
     parse_panel_view,
 )
+from tbot.compute.timeto import market_date
 from tbot.data.news import EventClass, NewsCluster, score_cluster
-from tbot.llm.client import extract_json, leaks_account_state
+from tbot.llm.client import extract_json, leak_report
 from tbot.llm.router import FreeFirstRouter, RouterError
 
 log = logging.getLogger(__name__)
@@ -179,7 +180,10 @@ class AgentPanel:
     _day: dt.date | None = None
 
     def _budget_ok(self, now: dt.datetime) -> bool:
-        day = now.date()
+        # The market's date, Eastern. `now.date()` on an aware UTC `now` is the
+        # UTC date, which rolled the daily pacer over at 20:00 Eastern: a
+        # different day for four hours every evening.
+        day = market_date(now)
         if self._day != day:
             self._day, self.calls_today = day, 0
         return self.calls_today < self.max_calls_per_day
@@ -197,9 +201,12 @@ class AgentPanel:
             return None, "", True
         if remaining_s <= 0:
             return None, "", True
-        leak = leaks_account_state(prompt)
-        if leak:
-            log.error("agent prompt refused before dispatch: account state (%r)", leak)
+        label = leak_report(prompt)
+        if label:
+            # The pattern's name and a hash of the match, never the figure: a log
+            # line that names the balance publishes what the refusal protects.
+            log.error("agent prompt refused before dispatch: account state (pattern %s)",
+                      label)
             self.refusals += 1
             return None, "", True
         try:
@@ -301,7 +308,10 @@ class AgentPanel:
         quotas = getattr(ledger, "quotas", None) if ledger is not None else None
         if not quotas:
             return None
-        return sum(ledger.usage(provider, now)[0] for provider in quotas)
+        usages = [ledger.usage(provider, now) for provider in quotas]
+        if any(u is None for u in usages):
+            return None     # an unreadable ledger is unknown, not zero
+        return sum(u[0] for u in usages)
 
     # ----------------------------------------------------------------- status
     def status(self, now: dt.datetime) -> dict:

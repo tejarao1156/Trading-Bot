@@ -221,7 +221,10 @@ def test_status_reports_what_is_usable(ledger):
         (403, "thinkingmachines/inkling:free is only available on agentic harnesses.",
          "forbidden"),
         (402, "Payment Required", "payment"),
-        (404, "No endpoints found matching your data policy", "model"),
+        # Read as "the model was removed" until E-053: it is the data-collection
+        # preference leaving no endpoint, its own class, and it is never relaxed.
+        (404, "No endpoints found matching your data policy", "policy"),
+        (404, "No endpoints found for some/model", "model"),
         (500, "internal error", "transient"),
         (0, "connection reset", "transient"),
     ],

@@ -37,11 +37,14 @@ import datetime as dt
 import inspect
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from tbot.llm.parse import mentions_data_policy, observed_reset
 from tbot.llm.quota import ProviderQuota, QuotaLedger
+from tbot.market_calendar import ET
 
 __all__ = [
     "DEFAULT_MODELS",
@@ -189,16 +192,32 @@ class RouteResult:
     latency_s: float = 0.0
 
 
+_ROUTE_MISSING = re.compile(
+    r"cannot (?:post|get)|no route|route not found|path not found|unknown (?:route|path)"
+    r"|endpoint not found", re.I)
+
+
 def classify_error(status: int, message: str) -> str:
     """What a failure means. The same status can mean opposite things.
 
     Returns one of ``auth``, ``daily``, ``minute``, ``model_rate``,
-    ``forbidden``, ``payment``, ``model``, ``transient``.
+    ``forbidden``, ``payment``, ``policy``, ``endpoint``, ``invalid``, ``model``,
+    ``transient``.
 
     ``auth`` is a 401: the key itself was rejected ("User not found.", "No auth
     credentials found"). It used to fall through to ``transient``, so a revoked
     key booked four failed requests a rotation until the daily cap and then
     looked on the dashboard like an ordinary busy day.
+
+    ``policy`` is a 404 or 400 whose body is about the data-collection preference
+    ("no endpoints found that match your data policy"). It was read as "the model
+    was removed" by the generic ``no endpoints`` branch, the model was benched for
+    twenty minutes, and the preference that caused it was never looked at. It is
+    checked BEFORE that branch and is never relaxed automatically.
+
+    ``endpoint`` is a 404 on the route path itself, not on a model, and
+    ``invalid`` is a 422: the request was malformed for this route, which no other
+    model will fix.
 
     The ``model_rate`` case is the one measured live. OpenRouter answers 429 for
     two unrelated conditions: the account's own free-tier allowance, whose body
@@ -225,41 +244,25 @@ def classify_error(status: int, message: str) -> str:
         if "per-day" in text or "per day" in text or "daily" in text:
             return "daily"
         return "minute"
-    if status in (404, 400) and ("model" in text or "not found" in text
-                                 or "no endpoints" in text):
-        return "model"
+    if status == 422:
+        return "invalid"
+    if status in (404, 400):
+        if mentions_data_policy(message):
+            return "policy"
+        if status == 404 and "model" not in text and _ROUTE_MISSING.search(text):
+            return "endpoint"
+        if "model" in text or "not found" in text or "no endpoints" in text:
+            return "model"
     return "transient"
 
 
-_RESET = re.compile(r"x-ratelimit-reset\W{0,4}(\d{9,14})\b", re.I)
-
-
-def observed_reset(message: str, now: dt.datetime) -> dt.datetime | None:
-    """The provider's own reset time, if the error carries a plausible one.
-
-    ``quota.py`` promised that an observed reset is trusted over the midnight
-    assumption, and no caller ever passed one. The client now appends
-    ``X-RateLimit-Reset`` to the error text when the response carries it.
-
-    OpenRouter's limits page names the header and does not state its unit, so
-    both epoch seconds and epoch milliseconds are read (a value above 1e11
-    cannot be seconds before the year 5000). Not verified against a live 429:
-    anything already past or more than two days ahead is ignored, and the
-    caller falls back to its default rather than unblocking the account now or
-    blocking it for a week on a garbled value.
-    """
-    found = _RESET.search(message or "")
-    if found is None:
-        return None
-    raw = int(found.group(1))
-    seconds = raw / 1000 if raw > 100_000_000_000 else raw
-    try:
-        at = dt.datetime.fromtimestamp(seconds, tz=dt.UTC)
-    except (OverflowError, OSError, ValueError):
-        return None
-    if at <= now or at > now + dt.timedelta(days=2):
-        return None
-    return at
+def _minutes_left_in_market_day(now: dt.datetime) -> int:
+    """Whole minutes from ``now`` to the next Eastern midnight, for a pause that
+    lasts the market date (it must not lift at 20:00 Eastern, UTC midnight)."""
+    local = now.astimezone(ET)
+    midnight = (local + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0,
+                                                      microsecond=0)
+    return max(1, int((midnight - local).total_seconds() // 60) + 1)
 
 
 @dataclass
@@ -281,6 +284,10 @@ class FreeFirstRouter:
 
     demoted: dict[str, dt.datetime] = field(default_factory=dict)
     observed: dict[str, ModelHealth] = field(default_factory=dict)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
+    """Guards ``demoted`` and ``observed``. The panel's status is read from the
+    dashboard's thread while the trading loop rotates, and ``status`` iterated a
+    dict the loop was changing."""
     key_rejected_at: dt.datetime | None = None
     """When the provider last answered 401. In memory: the key is read once at
     startup, so a restart with a new key is exactly when this should clear.
@@ -289,7 +296,8 @@ class FreeFirstRouter:
     rejected key costs one request an hour, not four a rotation."""
 
     def health(self, model_id: str) -> ModelHealth:
-        return self.observed.setdefault(model_id, ModelHealth())
+        with self._lock:
+            return self.observed.setdefault(model_id, ModelHealth())
 
     def _usable(self, model: ModelSpec, now: dt.datetime) -> bool:
         """Whether ``model`` may be called at ``now``.
@@ -300,7 +308,8 @@ class FreeFirstRouter:
         requests to the same account and booked each of them: 53 of a 50-a-day
         cap in the audit probe.
         """
-        until = self.demoted.get(model.model_id)
+        with self._lock:
+            until = self.demoted.get(model.model_id)
         if until is not None and now < until:
             return False
         ok, _ = self.ledger.available(model.provider, now)
@@ -309,7 +318,10 @@ class FreeFirstRouter:
         if not model.free:
             if not self.allow_paid:
                 return False
-            if self.ledger.spend_today(now) >= self.spend_ceiling_usd:
+            spent = self.ledger.spend_today(now)
+            # Unknown spend is not zero: a ledger that cannot be read cannot say
+            # the ceiling has not been reached.
+            if spent is None or spent >= self.spend_ceiling_usd:
                 return False
         return True
 
@@ -348,7 +360,8 @@ class FreeFirstRouter:
             catalogue has already arranged so that the models last measured
             working come first.
             """
-            health = self.observed.get(model.model_id)
+            with self._lock:
+                health = self.observed.get(model.model_id)
             index = float(order[model.model_id])
             if (health is not None and health.successes
                     and health.consecutive_failures < 2):
@@ -369,7 +382,8 @@ class FreeFirstRouter:
         each, so there is nothing to fail over to within the model, only across
         models.
         """
-        self.demoted[model_id] = now + dt.timedelta(minutes=minutes)
+        with self._lock:
+            self.demoted[model_id] = now + dt.timedelta(minutes=minutes)
 
     # ------------------------------------------------------------------ call
     def complete(
@@ -520,7 +534,12 @@ class FreeFirstRouter:
                 # including free ones. Stop and surface it.
                 self.ledger.mark_exhausted(model.provider, now)
                 self.allow_paid = False
-            elif kind == "model":
+            elif kind in ("policy", "endpoint"):
+                # The data-collection preference leaves no endpoint, or the route
+                # itself is gone: for the market date, not twenty minutes. The
+                # preference is never relaxed to make a call succeed.
+                self.demote(model.model_id, now, minutes=_minutes_left_in_market_day(now))
+            elif kind in ("model", "invalid"):
                 self.demote(model.model_id, now)
         if prose is not None:
             return prose
@@ -529,6 +548,13 @@ class FreeFirstRouter:
     # ----------------------------------------------------------------- status
     def status(self, now: dt.datetime) -> dict:
         usable = self.candidates(now)
+        with self._lock:
+            demoted = sorted(self.demoted)
+            measured = {
+                mid: {"ok": h.successes, "fail": h.failures,
+                      "latency_s": round(h.latency_s, 2) if h.latency_s else None}
+                for mid, h in sorted(dict(self.observed).items())
+            }
         return {
             "usable_models": [m.model_id for m in usable],
             "free_available": any(m.free for m in usable),
@@ -536,14 +562,11 @@ class FreeFirstRouter:
             "paid_enabled": self.allow_paid,
             # Named for its reader: renderRouter reads `r.spend_usd`, and this
             # key was `spend_today`, so the spend row rendered a dash forever.
+            # None when the ledger cannot be read: unknown is not zero.
             "spend_usd": self.ledger.spend_today(now),
             "key_rejected_at": (self.key_rejected_at.isoformat()
                                 if self.key_rejected_at else None),
             "spend_ceiling": self.spend_ceiling_usd,
-            "demoted": sorted(self.demoted),
-            "measured": {
-                mid: {"ok": h.successes, "fail": h.failures,
-                      "latency_s": round(h.latency_s, 2) if h.latency_s else None}
-                for mid, h in sorted(self.observed.items())
-            },
+            "demoted": demoted,
+            "measured": measured,
         }

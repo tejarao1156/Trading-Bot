@@ -111,6 +111,15 @@ NEVER_SHARED: frozenset[str] = frozenset({
     "symbol", "dry_run",
     # Exposure is a host decision, never a row in a shared table.
     "bind_host", "learning_mode",
+    # The gated model layer. A row that could arm paid model use, switch one of
+    # the two pinned models on, loosen a budget or move the window's end would be
+    # a second path to spend; every one of these is a host decision, set in the
+    # environment and read once at boot by `tbot.llm.budget.LlmSettings`.
+    "llm_shadow_enabled", "llm_mimo_enabled", "llm_jev_enabled", "llm_decision_path",
+    "llm_day_ceiling_usd", "llm_day_ceiling_tokens", "llm_day_ceiling_calls",
+    "llm_month_ceiling_usd", "llm_cap_news", "llm_cap_drive", "llm_cap_canary",
+    "llm_news_per_hour_cap", "llm_window_end_margin_min", "llm_call_timeout_s",
+    "llm_max_completion_tokens",
 })
 """Keys that never travel through the settings table, in either direction.
 

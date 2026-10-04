@@ -94,8 +94,12 @@ def test_no_schema_field_can_hold_a_number_at_all():
     different label. So no schema field may be numeric: the only types allowed
     are the closed enums, free text, and a boolean flag. ``bool`` is admitted
     explicitly -- it subclasses ``int`` in Python, and a flag is not a quantity.
+    ``Subject`` joined the list when the shadow views arrived: a closed enum
+    (tesla, third_party, unclear, review), and the widening is to closed enums
+    ONLY. ``tests/test_llm_parse_strict.py`` pins this set by equality, so it
+    cannot be loosened to a numeric type without failing there.
     """
-    allowed = {"str", "bool", "Direction", "Conviction"}
+    allowed = {"str", "bool", "Direction", "Conviction", "Subject"}
     for cls in _schema_dataclasses():
         for f in dataclasses.fields(cls):
             annotation = f.type if isinstance(f.type, str) else f.type.__name__
@@ -172,8 +176,10 @@ def test_panel_dissent_blocks_a_trade():
 
 
 def test_panel_requires_high_conviction():
-    assert not parse_panel_view({"direction": "up", "conviction": "medium"}).is_tradeable
-    assert parse_panel_view({"direction": "up", "conviction": "high"}).is_tradeable
+    medium = {"direction": "up", "conviction": "medium", "dissent": False}
+    high = {"direction": "up", "conviction": "high", "dissent": False}
+    assert not parse_panel_view(medium).is_tradeable
+    assert parse_panel_view(high).is_tradeable
 
 
 def test_free_text_fields_are_truncated_not_trusted():

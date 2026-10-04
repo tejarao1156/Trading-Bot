@@ -3641,8 +3641,14 @@ def _build_agents(config: dict, env: Mapping[str, str] | None = None
         # ceiling exists so that a switch flipped later still cannot run away.
         allow_paid=False,
     )
+    # The old layer is built with a gate that refuses everything. Every request
+    # now passes a gate, the gate is a required argument, and this construction
+    # site may only ever hold `DenyAll`: the live gate belongs to the sidecar.
+    from tbot.llm.gate import DenyAll
+
     client = OpenRouterClient(
         api_key=api_key,
+        gate=DenyAll(),
         timeout_s=float(config["llm_timeout_s"]),
         # Every configured credential is scrubbed from every prompt by exact
         # value as well as by pattern. An Alpaca secret, a Supabase service key

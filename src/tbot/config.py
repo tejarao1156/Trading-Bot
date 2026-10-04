@@ -1180,6 +1180,45 @@ DEFAULTS: dict[str, Any] = {
     # per-request timeout bounds one request; this bounds the stage, which is
     # the thing the trading loop actually has to fit inside.
     "llm_cycle_budget_s": 15.0,
+    # --- the gated shadow model layer ---
+    # Every key below is read by `tbot.llm.budget.LlmSettings.from_config` and by
+    # nothing else, is a HOST decision (all are in `NEVER_SHARED`: a settings row
+    # can never arm or raise model spend), and has a NEW name on purpose.
+    # `llm_enabled` above is True in the live cache and keeps its meaning for the
+    # old in-bot layer only; a feature gated on it would have switched on at merge.
+    #
+    # The layer RECORDS and GRADES a model's reading beside the bot. It never
+    # changes what the bot buys, sells or sizes, and a failure of it can never stop
+    # a cycle, so it ships ON. It is inert until the sidecar's own key exists and
+    # its job is installed. One-line rollback: TBOT_LLM_SHADOW_ENABLED=false, or
+    # `touch ~/.trading-bot/llm.off` (stops the next call with no restart).
+    #
+    # There is NO key for the hours rule: a switch that disables the operator's
+    # constraint is a hole. Relaxing it is a code change through the gate.
+    "llm_shadow_enabled": True,
+    "llm_mimo_enabled": True,
+    "llm_jev_enabled": True,
+    # Which OpenRouter path the decision model uses. The alpha path was never
+    # called and is never a fallback; it is selectable here and nowhere else.
+    "llm_decision_path": "v1_systemone",
+    # Ceilings. Calls and tokens apply PER MODEL; dollars are COMBINED across both,
+    # so asking both models the same subject never trips a ceiling sized for one.
+    # 0 means OFF ("budget 0"), never "no limit"; a negative refuses everything.
+    "llm_day_ceiling_usd": 0.10,
+    "llm_day_ceiling_tokens": 60000,
+    "llm_day_ceiling_calls": 40,
+    "llm_month_ceiling_usd": 2.50,
+    # Per-use caps per model, before scaling by the session's use window.
+    "llm_cap_news": 24,
+    "llm_cap_drive": 8,
+    "llm_cap_canary": 2,
+    "llm_news_per_hour_cap": 6,
+    # How long before the close the news and drive windows end. Must stay at or
+    # above the flatten (close_before_end_min + pre_release_extra_flatten_min).
+    "llm_window_end_margin_min": 30.0,
+    "llm_call_timeout_s": 30.0,
+    # An outer bound on a chat reply. Each use also carries its own, smaller cap.
+    "llm_max_completion_tokens": 64,
 }
 
 # Environment variable -> config key. Adding a row is the only step needed to
@@ -1386,6 +1425,15 @@ _CEILINGS = frozenset({
     "option_book_max_dte",
     "llm_spend_ceiling_usd",
     "llm_daily_call_cap",
+    "llm_day_ceiling_usd",
+    "llm_day_ceiling_tokens",
+    "llm_day_ceiling_calls",
+    "llm_month_ceiling_usd",
+    "llm_cap_news",
+    "llm_cap_drive",
+    "llm_cap_canary",
+    "llm_news_per_hour_cap",
+    "llm_max_completion_tokens",
     "databento_budget_usd",
 })
 """Limits where a larger number is looser, and a negative one refuses everything.
