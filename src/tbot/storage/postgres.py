@@ -273,6 +273,11 @@ _IDENTITY: dict[str, tuple[str, ...]] = {
     "strategy": ("code",),
     "strategy_version": ("strategy_id", "version_no"),
     "fill": ("idempotency_key",),
+    # The capital ledger's natural key (schema.sql's UNIQUE on capital_event). A row
+    # is never rewritten, so a fresh ledger reusing id 1 is told apart from our own
+    # row 1 -- otherwise its deposit 1 would be dropped by DO NOTHING while the
+    # mirror counted it copied.
+    "capital_event": ("event_key",),
     "rejection": ("as_of", "recorded_at"),
     # The table's own natural key (schema.sql's UNIQUE on exit_shadow), never
     # touched by `resolve_exit_shadow_verdict` -- only `resolved`,
@@ -397,6 +402,13 @@ LEDGER_TABLES: tuple[_Mirrored, ...] = (
     _Mirrored("order_events", "idempotency_key"),
     # `limit_*` by `backfill_fill_limits`, `touch_*` by `settle_fill_touch`.
     _Mirrored("fill", "fill_id", needs=("option_contract",), rewritten=True),
+    # `storage/capital.py` (CAPITAL-CORE): the operator's deposits, withdrawals and
+    # reserve releases. Money record, so it goes right behind the fills it sits
+    # beside in the replay. Append-only and never rewritten, so neither `refresh`
+    # nor `rewritten`. The bot never reads it back from here -- local disk is
+    # primary -- and `note` reaches the mirror, so the command's help says no names
+    # or account numbers.
+    _Mirrored("capital_event", "event_id"),
     _Mirrored("decision", "decision_id",
               needs=("option_contract", "strategy_version")),
     # `rule_code` relabelled in place by `db.migrate`.

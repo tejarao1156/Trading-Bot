@@ -316,12 +316,14 @@ def losing_streak(portfolio, config: dict) -> LossStreak:
     run is a cumulative drawdown and is the other halt's job.
 
     **Measured against the float, not against current equity.** The float is the
-    mandate and never grows, so the threshold is a constant and the streak is a
-    pure function of the ledger: a replay gives the identical answer, which
-    matters because the latch is durable and re-evaluated from a rebuilt book on
-    every restart. Measuring against *current* float equity would make the same
-    two days halt or not depending on when the question was asked, and would
-    shrink the threshold exactly as the account shrank.
+    mandate; fills never move it, and only a recorded capital event does, from
+    its effective date on. So each day's threshold is the float in force on that
+    day (``Portfolio.float_on``) and the streak is a pure function of the ledger:
+    a replay gives the identical answer, which matters because the latch is
+    durable and re-evaluated from a rebuilt book on every restart. Measuring
+    against *current* float equity would make the same two days halt or not
+    depending on when the question was asked, and would shrink the threshold
+    exactly as the account shrank.
     """
     try:
         required = int(config.get("consecutive_loss_days", 0) or 0)
@@ -333,6 +335,13 @@ def losing_streak(portfolio, config: dict) -> LossStreak:
         fraction = 0.0
     amount = float(getattr(portfolio, "float_amount", None)
                    or portfolio.starting_cash)
+    # **Each day against the float that was in force on THAT day.** A capital
+    # event moves the float from its effective date on; measuring a past day
+    # against today's float would let a deposit turn a 6% day into a 4.6% one
+    # that stops counting toward a streak (a deposit erasing a losing streak),
+    # and a withdrawal turn a 4% day into a 6% one that starts one. A stand-in
+    # without `float_on` has a float that never moved, which is `amount`.
+    float_on = getattr(portfolio, "float_on", None)
 
     traded = sorted(portfolio.realised_by_day)
     run: list[LossDay] = []
@@ -343,7 +352,7 @@ def losing_streak(portfolio, config: dict) -> LossStreak:
                 realised=portfolio.realised_on(day),
                 friction=portfolio.friction_spent(day),
                 fees=getattr(portfolio, "fees_on", lambda _d: 0.0)(day),
-                float_amount=amount,
+                float_amount=float(float_on(day)) if callable(float_on) else amount,
             )
             if candidate.fraction < fraction:
                 break

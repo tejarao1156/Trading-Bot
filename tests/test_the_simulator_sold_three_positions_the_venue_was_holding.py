@@ -470,6 +470,12 @@ def test_an_entry_adds_to_a_position_held_at_another_venue():
     broker = SimulatedBroker(clock=THE_MORNING)
     eng = _engine(pf, broker, _snapshot(_quotes()),
                   propose=lambda *_: [intent],
+                  # R2 caps a POSITION at min(25% of the float, max_cost_per_contract)
+                  # since the capital ledger; three held contracts plus this one are a
+                  # $262+ position on a $250 ceiling, which would refuse the candidate
+                  # before the venue gate this test is about. The ceiling is not its
+                  # subject, so it is lifted.
+                  config={**load_config(env={}), "max_cost_per_contract": 1000.0},
                   # Nothing to exit, so only the entry path can move the book.
                   exit_rules=None)
 

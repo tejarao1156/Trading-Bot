@@ -279,13 +279,19 @@ def test_r2_sizes_a_book_seeded_above_capital_on_its_own_float():
     q = quote(bid=1.38, ask=1.42, last=1.40)
     held = {"TSLA260918C00380000": 142.0}
     acct = _account(equity=2000.0, cash=2000.0 - 142.0, held=held)
-    assert r2_max_position(_production_intent(q), _ctx(acct)).passed
+    # The dollar ceiling is lifted: since the capital ledger R2 caps a position at
+    # min(25% of the base, max_cost_per_contract), and at $250 it would hide the
+    # property this test pins (the BASIS is the book's own $2,000, not a second
+    # float read from configuration). With the ceiling out of the way the cap is
+    # 25% of whichever basis was used, exactly as before.
+    assert r2_max_position(_production_intent(q),
+                           _ctx(acct, max_cost_per_contract=1000.0)).passed
 
 
 def test_r2_without_a_declared_float_or_a_book_reads_equity_as_before():
     """No book and no ``capital`` key: nothing to take the lesser of."""
     q = quote(bid=2.58, ask=2.62, last=2.60)
-    cfg = _cfg()
+    cfg = _cfg(max_cost_per_contract=1000.0)        # the ceiling is not this test's subject
     cfg.pop("capital")
     ctx = RuleContext(account=_account(equity=1250.0), config=cfg,
                       now=TRADING_TS, asof=ASOF)

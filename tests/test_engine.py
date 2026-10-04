@@ -68,6 +68,20 @@ def make_engine(ladder, snapshot, *, propose=None, dry_run=True, **kw):
     return Engine(**defaults)
 
 
+def a_config_without_the_position_ceiling() -> dict:
+    """The default configuration with R2's per-position dollar ceiling lifted.
+
+    R2 caps a POSITION at ``min(25% of the float, max_cost_per_contract)`` since
+    the capital ledger (design 4.8): money added to the float buys more
+    positions, never a bigger one. Two tests below stack $284 on a $2,000 book to
+    exercise the engine's duplicate-candidate and partial-fill paths. Their
+    subject is not the dollar ceiling, and under it R2 now refuses the $284
+    position before the path they are about is reached; lifting the ceiling
+    here keeps each test measuring its own defect.
+    """
+    return {**load_config(env={}), "max_cost_per_contract": 1000.0}
+
+
 def the_live_september_configuration() -> dict:
     """The settings the 2026-09-08 session these regressions describe really ran.
 
@@ -348,7 +362,8 @@ def test_two_candidates_in_one_cycle_describing_the_same_decision_do_not_double_
         return [_replace(intent, meta={"strategy": "news"}),
                _replace(intent, meta={"strategy": "conviction"})]
 
-    eng = make_engine(ladder, snapshot, propose=two_identical, dry_run=False)
+    eng = make_engine(ladder, snapshot, propose=two_identical, dry_run=False,
+                      config=a_config_without_the_position_ceiling())
     result = eng.tick(OPEN)
     entries = [o for o in result.orders if not (o.intent.meta or {}).get("exit")]
     assert len(entries) == 1, (
@@ -503,6 +518,7 @@ def test_a_partially_filled_order_does_not_leave_its_remainder_working(ladder, s
     account state from an instant that has passed.
     """
     eng = make_engine(ladder, snapshot, propose=two_lots, dry_run=False,
+                      config=a_config_without_the_position_ceiling(),
                       broker=SimulatedBroker(clock=OPEN, partial_fill_ratio=0.5))
     r = eng.tick(OPEN)
 
