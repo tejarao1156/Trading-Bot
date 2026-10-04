@@ -27,7 +27,7 @@ from postmortem_wiring_support import make_app
 from premarket_wiring_support import Records
 
 import tbot.app as tbot_app
-from tbot.engine import ROUTINE_CYCLE_NOTES
+from tbot.engine import ROUTINE_CYCLE_NOTES, _is_routine_cycle_note
 
 AT = tbot_app.dt.datetime(2026, 9, 29, 14, 0, tzinfo=tbot_app.dt.UTC)
 
@@ -84,6 +84,27 @@ def test_a_routine_cycle_note_was_logged_as_a_cycle_error(app):
 
     by_text = {r.getMessage().removeprefix("cycle error: "): r.levelno for r in lines}
     for note in ROUTINE:
+        assert by_text.get(note) == logging.DEBUG, (note, by_text.get(note))
+
+
+def test_a_routine_note_that_began_after_a_prefix_was_logged_as_a_cycle_error(app):
+    """The engine's own predicate (``engine._is_routine_cycle_note``, which decides whether
+    ``errors N`` lights in ``summary()``) is a SUBSTRING match, so a routine pattern that sits
+    after a stage's prefix is routine to the engine. The log must say the same, entry for entry:
+    matching only at the start of the entry would warn on a note the engine itself calls routine,
+    and the two classifications would drift apart."""
+    prefixed = [
+        "stage signals: signal desk: 5 signals read, no view this cycle",
+        "exits held: inside the session-end flatten window; no new positions",
+    ]
+    for note in prefixed:
+        assert not any(note.startswith(p) for p in ROUTINE_CYCLE_NOTES), note
+        assert _is_routine_cycle_note(note), note
+
+    lines = _cycle_with(app, prefixed)
+
+    by_text = {r.getMessage().removeprefix("cycle error: "): r.levelno for r in lines}
+    for note in prefixed:
         assert by_text.get(note) == logging.DEBUG, (note, by_text.get(note))
 
 

@@ -131,6 +131,36 @@ def test_the_report_read_a_running_bots_wal_as_if_the_bot_had_stopped(tmp_path):
         bot.close()
 
 
+def test_the_report_looked_for_a_running_bots_wal_beside_the_link_and_not_the_ledger(tmp_path):
+    """The sidecars sit beside the REAL ledger, not beside a symlink to it. A report pointed at
+    a link must find the running bot's ``-wal`` there (so it uses the ordinary read-only
+    connection and counts the rows the WAL holds); looking beside the link finds nothing and
+    would read the main file ``immutable``, a row short of what the bot has written."""
+    real_dir, link_dir = tmp_path / "real", tmp_path / "linked"
+    ledger = _stopped_ledger(real_dir, calls=3)
+    link_dir.mkdir()
+    link = link_dir / "t.sqlite3"
+    link.symlink_to(ledger)
+    bot = sqlite3.connect(ledger)
+    try:
+        bot.execute("PRAGMA wal_autocheckpoint=0")           # keep new rows in the WAL
+        bot.row_factory = sqlite3.Row
+        put_row(bot, trading_days(4)[-1], call="up", move=0.01)
+        bot.commit()
+        assert {p.name for p in real_dir.iterdir()} >= {"t.sqlite3-wal", "t.sqlite3-shm"}
+        assert _listing(link_dir) == ["t.sqlite3"], "the fixture put a sidecar beside the link"
+
+        conn = _load_script().open_ledger_readonly(link)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM premarket_call").fetchone()[0] == 4, (
+                "the report looked for the bot's WAL beside the link and read the main file only")
+        finally:
+            conn.close()
+    finally:
+        bot.close()
+    assert _listing(link_dir) == ["t.sqlite3"]
+
+
 def _uris_used(module, monkeypatch) -> list[str]:
     """Every target the script's ``sqlite3.connect`` is handed from now on."""
     uris: list[str] = []

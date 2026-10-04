@@ -82,6 +82,16 @@ def feed_over(clusters: list, at: dt.datetime = CYCLE) -> _PremarketFeed:
     return feed
 
 
+def unreadable(cid: str) -> CountedCluster:
+    """A REAL cluster whose ``first_seen`` cannot be read: one item stamped with a timezone and
+    one without, so ``min()`` cannot order them and the property raises ``TypeError``. (The
+    window filter reads ``first_seen``; this is the one input on which that read fails.)"""
+    return CountedCluster(cid, [
+        NewsItem(f"n-{cid}-aware", SOURCE, HEADLINE, et(8, 30)),
+        NewsItem(f"n-{cid}-naive", SOURCE, HEADLINE, dt.datetime(2026, 9, 28, 8, 30)),
+    ])
+
+
 def stale_and_live(stale: int = 400):
     """``stale`` clusters from before the previous close, three the morning's rule reads,
     two it never reads (stamped after the call time)."""
@@ -158,6 +168,65 @@ def test_the_premarket_filter_changed_the_news_the_rule_would_have_read():
     ids = {c.cluster_id for c in kept}
     assert {"b_at_the_close", "f_at_the_latest_clock"} <= ids      # inclusive at both ends
     assert not ids & {"a_before_close_by_a_microsecond", "g_after_every_clock", "naive"}
+
+
+def test_a_cluster_whose_first_seen_could_not_be_read_stopped_the_stage_or_was_copied():
+    """A cluster the filter cannot date is left out, the way ``votes_from_clusters`` leaves it
+    out: the provider does not raise, nothing is copied for it, and the news reading is the one
+    the unfiltered copy gives (the rule never counted it). The three readable clusters the rule
+    reads are still returned."""
+    broken = [unreadable("mixed_a"), unreadable("mixed_b")]
+    for each in broken:
+        with pytest.raises(TypeError):        # the precondition: the read really fails
+            _ = each.first_seen
+    engine_clusters, live_ids = stale_and_live(stale=20)
+    engine_clusters.insert(5, broken[0])
+    engine_clusters.append(broken[1])
+
+    got = feed_over(engine_clusters).clusters()
+
+    assert sorted(c.cluster_id for c in got) == sorted(live_ids)
+    assert CountedCluster.copies == len(live_ids), "a cluster nobody could date was copied"
+    feeds = healthy_feeds(CYCLE)
+    narrowed = pm.read_news(votes_from_clusters(got, CYCLE), feeds, SESSION, CYCLE)
+    full = pm.read_news(votes_from_clusters(copy.deepcopy(engine_clusters), CYCLE),
+                        feeds, SESSION, CYCLE)
+    assert narrowed == full
+
+
+def test_a_cluster_whose_first_seen_could_not_be_read_counted_toward_the_cap():
+    """The cap counts the clusters the rule would read. Ones the filter cannot date are not
+    among them: the cap's worth of readable clusters plus five undatable ones is at the cap,
+    not over it, and no undatable one is returned."""
+    readable = [made(f"c{i:05d}", et(8, 0) + dt.timedelta(seconds=i))
+                for i in range(PREMARKET_MAX_CLUSTERS)]
+    held = [*readable, *(unreadable(f"u{i}") for i in range(5))]
+
+    got = feed_over(held).clusters()
+
+    assert len(got) == PREMARKET_MAX_CLUSTERS
+    assert not any(c.cluster_id.startswith("u") for c in got)
+
+
+def test_the_premarket_window_took_its_session_from_the_utc_date():
+    """CLAUDE.md section 1: the market's date is Eastern. At 21:34 Eastern on Monday the UTC
+    date is already Tuesday, and Tuesday's session starts its news at Monday's close: a
+    window cut there drops what Monday's own session produced. The session is the
+    one the recorder reads with (``session_for(market_date(at))``), so the stage keeps what
+    that rule keeps."""
+    evening = dt.datetime(2026, 9, 28, 21, 34, tzinfo=ET)
+    assert evening.astimezone(dt.UTC).date() > evening.date()      # the precondition
+    held = [made("friday_night", FRIDAY_CLOSE + dt.timedelta(hours=1)),
+            made("monday_session", et(10, 0)),
+            made("monday_evening", et(20, 0))]
+
+    kept = feed_over(list(held), at=evening).clusters()
+
+    assert {c.cluster_id for c in kept} == {"friday_night", "monday_session", "monday_evening"}
+    feeds = healthy_feeds(evening)
+    assert (pm.read_news(votes_from_clusters(kept, evening), feeds, SESSION, evening)
+            == pm.read_news(votes_from_clusters(copy.deepcopy(held), evening), feeds, SESSION,
+                            evening))
 
 
 def test_a_window_with_no_previous_session_still_filtered_the_news(monkeypatch):

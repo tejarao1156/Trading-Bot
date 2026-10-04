@@ -243,6 +243,52 @@ def test_a_clock_stepped_back_during_the_blind_window_ended_it_for_ever_or_early
         "a clock stepped back an hour left the limiter blind for the hour")
 
 
+@pytest.mark.parametrize("step_back_s, blind", [(100, True), (120, True), (121, False),
+                                                (200, False)])
+def test_the_blind_window_kept_a_step_back_past_the_skew_allowance_or_dropped_one_inside_it(
+    tmp_path: Path, step_back_s: int, blind: bool,
+):
+    """The edge, not only the extremes: the allowance is the ledger's own 120 s
+    (``_LEDGER_MAX_FUTURE_S``), inclusive. A step back of 100 s or exactly 120 s is skew and
+    the limiter stays blind; 121 s or 200 s is a corrected clock, and a limiter blind for the
+    length of that step would send nothing for as long. An allowance wider or narrower than
+    the ledger's is a different rule from the one this limiter documents."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    path.parent.mkdir()
+    _unreadable(path, "not_utf8")
+    limiter = _RollingRequestLimiter(LIMIT, path)
+    assert limiter.remaining(_secs(0)) == 0
+
+    got = limiter.remaining(_secs(-step_back_s))
+
+    assert got == (0 if blind else LIMIT), (
+        f"a clock stepped back {step_back_s} s: remaining {got}, expected "
+        f"{'0 (skew, still blind)' if blind else f'{LIMIT} (a corrected clock, not blind)'}")
+
+
+def test_a_ledger_removed_between_the_stat_and_the_read_was_called_unreadable(
+    tmp_path: Path, monkeypatch,
+):
+    """The file exists for the ``os.stat`` and is gone for the read (another process removed
+    it in between). Nobody has a ledger there to have sent from, so this is a first run and
+    not an unreadable file: the limiter does not sit out a blind window it cannot account for."""
+    path = tmp_path / "rate" / "option_snapshot.json"
+    path.parent.mkdir()
+    path.write_text("[]")
+    real_read_text = Path.read_text
+
+    def vanished(self, *args, **kwargs):
+        if self == path:
+            raise FileNotFoundError(path)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", vanished)
+    limiter = _RollingRequestLimiter(LIMIT, path)
+
+    assert limiter.remaining(NOW) == LIMIT, "a file that vanished mid-read blinded the limiter"
+    assert limiter.remaining(_secs(1)) == LIMIT
+
+
 # ---------------------------------------------------------------- equivalence on a readable file
 def _decisions(limiter_class) -> list[int]:
     """Two to three writers on ONE readable ledger under ONE shared clock, with restarts and
