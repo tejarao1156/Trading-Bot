@@ -84,6 +84,8 @@ from tests.test_the_open_time_breaker_old_rule import (
     _compare,
     _cycles_for,
     _marks,
+    _OldRule,
+    _Venue,
 )
 from tests.test_the_open_time_breaker_survivors import _bars_waits
 
@@ -551,9 +553,10 @@ class _SleepingMac:
     """The three clocks of a Mac, and what a sleep does to each.
 
     ``uptime`` is ``mach_absolute_time``: ``time.monotonic`` on macOS. It STOPS
-    while the Mac sleeps. ``continuous`` is ``CLOCK_MONOTONIC`` on macOS
-    (``mach_continuous_time``): it counts the sleep. ``wall`` is the wall clock,
-    which also counts the sleep and can be STEPPED (NTP, the operator)."""
+    while the Mac sleeps. ``continuous`` is ``CLOCK_MONOTONIC`` on macOS (the
+    wall clock minus ``kern.boottime``, measured; NOT ``mach_continuous_time``,
+    which is ``CLOCK_MONOTONIC_RAW``): it counts the sleep. ``wall`` is the wall
+    clock, which also counts the sleep and can be STEPPED (NTP, the operator)."""
 
     EPOCH = dt.datetime(2026, 10, 1, 13, 30, 0, tzinfo=dt.UTC)   # 09:30:00 ET
 
@@ -788,7 +791,8 @@ def test_the_sleep_counting_clock_id_is_chosen_by_platform():
 def test_the_default_breaker_clock_counts_the_time_the_machine_slept():
     """The real default, no fakes. On macOS ``time.monotonic`` is
     ``mach_absolute_time`` and does not run while the Mac sleeps; ``CLOCK_MONOTONIC``
-    is ``mach_continuous_time`` and does. On this host the two differ by the total
+    is the wall clock minus ``kern.boottime`` (not ``mach_continuous_time``, which is
+    ``CLOCK_MONOTONIC_RAW``) and does run. On this host the two differ by the total
     sleep since boot (276,000 s when measured); on a Mac that never slept they are
     equal, so the identity of the clock is pinned as well as its reading."""
     q = WebullQuotes(app_key="k", app_secret="s")
@@ -1102,9 +1106,12 @@ def test_a_silence_ended_the_chain_run_but_not_the_bars_run_of_the_same_reader(q
 def test_a_request_in_flight_when_the_lid_closed_failed_into_a_fresh_run(scope):
     """A request SENT before the sleep and failing after it (the socket dies when
     the Mac wakes) is recorded long after the previous failure. Its send time is
-    before the old cut-off, which by itself reads as the O-B 'straddle' and holds
-    the breaker 15 s; the run it belongs to is over, so it is a first failure of a
-    new run and takes the first rung, 30 s, the same as any other first probe."""
+    before the old rule's cut-off, which is KEPT across a quiet run (Opus review of
+    9a15cc4, B1: it is the flat rule's own deadline, not evidence about the
+    network), so it reads as the O-B 'straddle' and holds the breaker
+    :data:`STRADDLE_HOLD_S` = 15 s. The ladder position and the failure kinds of the
+    run before it are forgotten, but the hold is the straddle's, shorter than a
+    first rung and over before the next 60 s cycle."""
     clock = _Clock()
     fall_asleep = {"on": False}
 
@@ -1130,9 +1137,9 @@ def test_a_request_in_flight_when_the_lid_closed_failed_into_a_fresh_run(scope):
     while reason() is not None:
         clock.t += 1.0
         waited += 1.0
-    assert waited == 30.0, (
+    assert waited == wq.STRADDLE_HOLD_S, (
         f"{scope}: a request in flight across a sleep held the breaker "
-        f"{waited:.0f} s, not the first rung of a new run")
+        f"{waited:.0f} s, not the {wq.STRADDLE_HOLD_S:.0f} s straddle hold")
 
 
 @pytest.mark.parametrize("scope", ["chain", "bars"])
@@ -1169,6 +1176,70 @@ def test_a_429_after_a_long_silence_still_holds_900_s(scope):
     clock.t += 3 * 3600.0
     ask()
     assert wait_out() == BREAKER_COOLDOWN_S
+
+
+def _first_delivery_after_a_silence(scope: str, kind: str, *, old: bool) -> float:
+    """The first time at or after t=3000 that a request is ANSWERED, for the new
+    reader (``old=False``) or for the pre-O-B flat rule (``old=True``), on one
+    venue timeline and one request grid.
+
+    The shape: timeouts at 0, 60 and 120 (the third opens the breaker; the new
+    reader's cut-off, the flat rule's deadline, is 900 s later); an answer at 180,
+    which only a ladder probe could receive, so the flat rule never sees it and
+    its count stays at three; then NO request for 2,820 s (the closed session, a
+    loop stall, a sleep: far more than ``QUIET_RUN_GAP_S``); then ``kind`` at
+    3000, 3060 and 3120; the venue is healthy again from 3500. One request a
+    cycle on a 60 s grid, no cost in fake seconds, so every number is exact."""
+    clock = _Clock()
+    venue = _Venue(clock, [(150.0, "timeout"), (2999.0, "ok"), (3500.0, kind)],
+                   scope="bars" if scope == "bars" else "host",
+                   timeout_s=0.0, err_cost=0.0)
+    if old:
+        rule = _OldRule(clock, venue)
+        endpoint = "bars" if scope == "bars" else "stock"
+        def ask() -> bool:
+            return bool(rule.call(endpoint))
+    else:
+        q = _reader(venue, clock)
+        if scope == "bars":
+            def ask() -> bool:
+                return q.stock_bars_fetch("TSLA", 200, now=_CLOSE) is not None
+        else:
+            def ask() -> bool:
+                return q.stock_snapshot("TSLA") is not None
+    grid = [0.0, 60.0, 120.0, 180.0] + [3000.0 + 60.0 * k for k in range(30)]
+    for t in grid:
+        clock.t = max(clock.t, t)
+        if ask() and t >= 3000.0:
+            return t
+    raise AssertionError(f"{scope}/{kind}: never answered again")
+
+
+@pytest.mark.parametrize("kind", ["503", "401", "rt"],
+                         ids=["5xx", "401", "unclassified"])
+@pytest.mark.parametrize("scope", ["chain", "bars"])
+def test_503s_after_a_silence_were_held_from_their_third_failure_not_rearmed_from_their_first(
+        scope, kind):
+    """Opus review of 9a15cc4, B1. The quiet-run rule forgot the old rule's
+    CUT-OFF along with the ladder. The cut-off is not evidence about the network
+    (that is what a quiet run forgets); it is the old flat rule's own deadline, the
+    thing that makes the build "never later than the old rule". An answer sent
+    BEFORE the cut-off (a ladder probe) leaves it standing, so after a silence the
+    first failure SENT at or after it re-arms it to that failure + 900 s, exactly
+    as the flat rule re-opens at once. Clearing it meant nothing re-armed: a 5xx, a
+    401 or an unclassified error held the breaker from its THIRD failure, 120 s
+    (two cycles) longer than the flat rule and than main, chain and bars alike.
+
+    Here the flat rule re-opens at 3000 for 900 s and its next probe, at 3900,
+    meets a healthy venue; the build must ask at the same cycle, not at 4020."""
+    flat = _first_delivery_after_a_silence(scope, kind, old=True)
+    assert flat == 3900.0, "the reference model of the flat rule moved"
+    built = _first_delivery_after_a_silence(scope, kind, old=False)
+    assert built <= flat, (
+        f"{scope}/{kind}: the first answer after the silence came at t={built:.0f}, "
+        f"the flat rule's at t={flat:.0f}: the quiet-run rule dropped the cut-off "
+        "and the breaker was held from the third failure instead of re-armed "
+        "from the first")
 
 
 def test_run_went_quiet_is_strict_and_knows_nothing_before_the_first_failure():

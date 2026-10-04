@@ -584,10 +584,16 @@ cannot be evidence that the venue is struggling NOW; it only shows the radio was
 asleep.
 
 So a failure that arrives more than this long after the previous recorded failure
-of the same breaker starts a new run: the ladder position, the endpoints' failure
-kinds and the cut-off are forgotten (the failure count is not: a breaker that has
-run out is still half open, one probe, and a failed probe re-opens it at once).
-Per breaker, never shared between the chain's and the bars'.
+of the same breaker starts a new run: the ladder position and the endpoints'
+failure kinds are forgotten. Two things are NOT: the failure count (a breaker that
+has run out is still half open, one probe, and a failed probe re-opens it at once)
+and the CUT-OFF. The cut-off is the old flat rule's own deadline (see
+:func:`breaker_deadline`), not evidence about the network, so a silence does not
+end it: the first failure SENT at or after it re-arms it to that failure + 900 s,
+as the flat rule re-opens at once. An earlier version cleared it, and a 5xx, a 401
+or an unclassified error after a silence was then held from its THIRD failure, two
+cycles longer than the flat rule and than the code before this group (Opus review
+of 9a15cc4, B1). Per breaker, never shared between the chain's and the bars'.
 
 **Why this much and no less.** In a persistent outage the longest silence between
 two recorded failures is one flat cooldown plus the wait for the next 60 s cycle
@@ -814,13 +820,27 @@ def _sleep_counting_clock_id(platform: str, clock_monotonic: int | None) -> int 
     sleeps, or ``None`` when this platform has no such clock to offer here.
 
     macOS only. There ``time.monotonic`` is ``mach_absolute_time``, which STOPS
-    while the Mac sleeps, but ``CLOCK_MONOTONIC`` is ``mach_continuous_time``,
-    which does not (``time.get_clock_info('monotonic')`` says mach_absolute_time;
-    measured on this host, ``CLOCK_MONOTONIC`` read 1,055,574 s against
-    ``CLOCK_UPTIME_RAW`` 779,985 s: the sleeping clock is 276,000 s behind). On
-    Linux ``CLOCK_MONOTONIC`` is the same clock as ``time.monotonic`` and also
-    stops in suspend (``CLOCK_BOOTTIME`` would not); this bot runs on the Mac, so
-    nothing is built for that case and ``time.monotonic`` is used."""
+    while the Mac sleeps, but ``CLOCK_MONOTONIC`` does not
+    (``time.get_clock_info('monotonic')`` says mach_absolute_time; measured on
+    this host, ``CLOCK_MONOTONIC`` read 1,055,574 s against ``CLOCK_UPTIME_RAW``
+    779,985 s: the sleeping clock is 276,000 s behind).
+
+    **What ``CLOCK_MONOTONIC`` is on macOS, measured (Opus review of 9a15cc4,
+    C1).** It is NOT ``mach_continuous_time``: it equals the wall clock minus
+    ``kern.boottime`` (within 5 microseconds in the review, 1 microsecond when
+    re-read on 4 Oct), so it counts the sleep, never went backwards in the
+    review's 300,000 reads, and follows NTP slewing (23.5 s away from
+    ``CLOCK_MONOTONIC_RAW``, which IS ``mach_continuous_time``, after 12.8 days of
+    uptime). The slew is negligible
+    against a 900 s cooldown (at most about 0.45 s at the 500 ppm ceiling). That
+    it ignores a STEP of the wall clock depends on the kernel moving
+    ``kern.boottime`` when the clock is stepped; that was not tested here (it needs
+    root, and the live bot shares this machine). Switching to
+    ``CLOCK_MONOTONIC_RAW``, which is unaffected by any adjustment, is a later
+    follow-up; this function does not change which clock is used. On Linux
+    ``CLOCK_MONOTONIC`` is the same clock as ``time.monotonic`` and also stops in
+    suspend (``CLOCK_BOOTTIME`` would not); this bot runs on the Mac, so nothing
+    is built for that case and ``time.monotonic`` is used."""
     return clock_monotonic if platform == "darwin" else None
 
 
@@ -1852,10 +1872,17 @@ class WebullQuotes:
             # with the network down must not have climbed the ladder the first
             # probe of the real wake is then judged on. The failure COUNT stays:
             # the breaker is still half open (one probe, re-open at once).
+            # The CUT-OFF stays too (``self._cutoff`` is deliberately NOT
+            # cleared): it is the old flat rule's own deadline, not evidence
+            # about the network. Clearing it meant a 5xx, a 401 or an
+            # unclassified error after a silence was held from its THIRD
+            # failure instead of re-arming the cut-off from its first, as the
+            # flat rule does (Opus review of 9a15cc4, B1;
+            # ``test_503s_after_a_silence_were_held_from_their_third_failure_
+            # not_rearmed_from_their_first``).
             self._openings.clear()
             self._non_timeout_sources.clear()
             self._connection_sources.clear()
-            self._cutoff = None
         self._last_failure_at = now
         self._failures += 1
         kind = classify_failure(exc)
@@ -1952,11 +1979,13 @@ class WebullQuotes:
                             sent: float | None = None) -> None:
         now = self._clock()
         if run_went_quiet(now, self._bar_last_failure_at):
-            # The bars twin of the quiet-run rule in ``_record_failure``.
+            # The bars twin of the quiet-run rule in ``_record_failure``,
+            # including why ``self._bar_cutoff`` is deliberately NOT cleared:
+            # it is the old flat rule's deadline, and a non-transient failure
+            # after the silence must re-arm it from its first failure.
             self._bar_openings = 0
             self._bar_run_timeouts_only = True
             self._bar_run_connection_errors = False
-            self._bar_cutoff = None
         self._bar_last_failure_at = now
         self._bar_failures += 1
         kind = classify_failure(exc)
