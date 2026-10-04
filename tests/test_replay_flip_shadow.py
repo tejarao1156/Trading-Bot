@@ -164,11 +164,20 @@ def test_the_flip_replay_agrees_with_the_pure_module_on_the_same_session(env):
     assert fs.comparable(stored) == fs.comparable({**pure, "audit": []})
 
 
-def test_a_rerun_duplicated_a_flip_session(env):
+def test_a_rerun_duplicated_a_flip_session(env, monkeypatch):
     env.session(DAY)
     assert env.run(now=after(DAY)) == ra.INSUFFICIENT_EXIT
     first = env.out.read_text()
+    seen = []
+    real = ra.process_session
+
+    def spy(parquet, day, **kw):
+        seen.append(day)
+        return real(parquet, day, **kw)
+
+    monkeypatch.setattr(ra, "process_session", spy)
     assert env.run(now=after(DAY) + dt.timedelta(hours=1)) == ra.INSUFFICIENT_EXIT
+    assert seen == [DAY], "tonight's stored session was not recomputed and compared on the rerun"
     one, two = json.loads(first), env.doc()
     assert len(two["sessions"]) == 1
     assert two["sessions"] == one["sessions"], "a rerun rewrote a stored session"
@@ -303,6 +312,55 @@ def test_a_session_whose_replay_raised_was_written_as_a_permanent_record(env, mo
     monkeypatch.setattr(ra, "process_session", real)
     env.run(now=after(DAY2))
     assert sorted(env.doc()["sessions"]) == [DAY.isoformat(), DAY2.isoformat()]
+
+
+def _pre_market_book(env, day=DAY):
+    """What the recorder holds at 08:00 ET: three snapshots stamped 07:00 and no bars yet."""
+    sup.write_book(env.parquet, sup.minutes((7, 0), (7, 2), day=day), day=day)
+
+
+def test_a_run_before_the_open_stored_the_unplayed_day_as_not_recorded(env, capsys):
+    """The option-book partition for today already exists at 08:00 (pre-market snapshots). Judging
+    today then stored it as an immutable ``not_recorded`` session, lost the registered observation,
+    and sent every later run to exit 7. A session that has not been played is not judged at all."""
+    _pre_market_book(env)
+    morning = at(8, 0, day=DAY)
+    assert ra.refusal(morning) is None, "the pre-open run is allowed; it must also be harmless"
+    ra.main(env.args(), now=morning)
+    stored = env.doc()["sessions"] if env.out.exists() else {}
+    assert DAY.isoformat() not in stored, "an unplayed session was stored as a permanent record"
+    assert "not complete" in capsys.readouterr().out, "the skipped day was not named in the report"
+    # the day is then played and recorded in full; the evening run must be able to score it
+    env.session(DAY)
+    code = env.run(now=after(DAY))
+    rec = env.doc()["sessions"][DAY.isoformat()]
+    assert rec["excluded_reason"] is None and rec["audit"] == []
+    assert code != ra.MISMATCH_EXIT, "the evening run disagreed with the morning's stored record"
+    assert env.doc()["summary"]["arms"]["F-FOLLOW"]["scored"] == 1
+
+
+def test_the_flip_session_was_called_complete_before_its_own_close_and_guard():
+    """Complete means 16:05 ET on its own date (13:05 on an early close), never earlier, never a
+    session that does not exist."""
+    def et(day, hh, mm):
+        return dt.datetime.combine(day, dt.time(hh, mm), tzinfo=sup.ET)
+
+    assert not ra.session_complete(DAY, et(DAY, 7, 0))
+    assert not ra.session_complete(DAY, et(DAY, 12, 0))
+    assert not ra.session_complete(DAY, et(DAY, 16, 4))
+    assert ra.session_complete(DAY, et(DAY, 16, 5))
+    assert ra.session_complete(DAY, et(DAY + dt.timedelta(days=1), 7, 0))
+    half = dt.date(2026, 11, 27)
+    assert not ra.session_complete(half, et(half, 13, 4)) and ra.session_complete(half, et(half, 13, 5))
+    assert not ra.session_complete(dt.date(2026, 10, 10), et(dt.date(2026, 10, 12), 18, 0))
+
+
+def test_an_explicit_range_stored_the_unplayed_day_as_not_recorded(env):
+    """The same guard on the ``--start`` path: a range that reaches today must not store it early."""
+    env.session(DAY)
+    _pre_market_book(env, DAY2)
+    env.run("--start", DAY.isoformat(), now=at(8, 0, day=DAY2))
+    assert sorted(env.doc()["sessions"]) == [DAY.isoformat()]
 
 
 def test_a_stored_night_was_reprocessed_every_run(env, monkeypatch):

@@ -25,6 +25,9 @@ Eastern one: at 21:34 ET the UTC date is already tomorrow.
 first registered session that is not in the file yet (so a night lost to a crash is filled in later and
 marked ``late_write``), plus today's. With either flag: every trading day in the range, recomputed and
 compared. A day before the first registered session is stored as ``pre_registration`` and never pooled.
+A session that is not complete (a run before 16:05 ET on its own date, which the in-session refusal
+allows before 09:30) is skipped and named in ``notes``: the book already holds pre-market snapshots
+then, and storing the day would write a permanent ``not_recorded`` record for a day not yet played.
 
 **The file is immutable where it counts.** A session's ``decision`` and ``grades`` blocks are never
 rewritten. A rerun recomputes and compares; a difference leaves the stored record exactly as it was,
@@ -98,6 +101,15 @@ def refusal(now: dt.datetime, *, allow_non_trading_day: bool = False) -> str | N
         return (f"{now.astimezone(ET):%a %d %b %H:%M} ET is inside the trading day (09:30 to "
                 "16:05)")
     return None
+
+
+def session_complete(day: dt.date, now: dt.datetime) -> bool:
+    """Whether ``day`` has been played out and its guard has passed: ``now`` is at or after 16:05 ET
+    (13:05 on an early close) of that day. A session that is not complete is not judged: the book
+    for today already holds pre-market snapshots at 08:00, and judging it then would store a
+    permanent ``not_recorded`` record for a day nobody has played yet."""
+    session = session_for(day)
+    return session is not None and now >= session.close + dt.timedelta(minutes=SESSION_GUARD_MIN)
 
 
 # ------------------------------------------------------------------ the book
@@ -381,6 +393,11 @@ def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> in
     doc = doc or fs.new_document(clock)
     notes: list[str] = []
     mismatches: list[str] = []
+    unplayed = [d for d in todo if not session_complete(d, clock)]
+    todo = [d for d in todo if d not in unplayed]
+    notes += [f"{d}: session not complete at {clock.astimezone(ET):%H:%M} ET (judged from 16:05); "
+              "not read and not written, it will be recorded by the first run after its close"
+              for d in unplayed]
     book = BarBook(data_dir)
     for day in todo:
         try:

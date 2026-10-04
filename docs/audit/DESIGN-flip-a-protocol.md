@@ -79,6 +79,10 @@ It refuses to run between 09:30 and 16:05 ET on a trading day (exit 3), and on a
 unless `--allow-non-trading-day` (never the first refusal). With no `--start` or `--end` it processes every
 trading day on the recorded book from 5 October that is not in `~/.trading-bot/flip_shadow.json` yet, plus
 today's; with either flag it recomputes and compares every day in the range. The date is the Eastern one.
+A session is judged only once it is complete (16:05 ET, 13:05 on an early close, of its own date). The in-session
+refusal allows a run before 09:30, when the book already holds the day's pre-market snapshots; a day not yet played
+is skipped, named in `notes`, and recorded by the first run after its close, never stored as an immutable
+`not_recorded` session (`test_a_run_before_the_open_stored_the_unplayed_day_as_not_recorded`).
 
 Exit codes: **0** ran with a verdict given, **3** refused, **4** INSUFFICIENT (below 30 observations per arm, or
 nothing recorded), **5** verdict withheld, **6** the file was written under another protocol hash or schema, or

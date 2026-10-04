@@ -184,12 +184,15 @@ def bar_records(closes: dict[dt.datetime, float], *, open_px: float = OPEN_PX,
                 served: str = "live", day: dt.date | None = None,
                 skip: set[tuple[int, int]] = frozenset(),
                 no_final: set[tuple[int, int]] = frozenset(),
+                late: set[tuple[int, int]] = frozenset(),
                 final: bool = True, source: str = "webull") -> list[dict]:
     """The bars book lines (a ``version`` and a ``final`` per minute) for a price path.
 
     ``served='live'``: the bar was final two seconds after its minute ended, so a snapshot held
     five seconds after the close already had it. ``served='after'``: it was only recorded at
-    20:00 that night (what the pre-registration week's files look like).
+    20:00 that night (what the pre-registration week's files look like). ``late`` serves only the
+    bars stamped at those ``(hour, minute)`` after the fact and the rest live, so a test can tell
+    which bar an arm leaned on.
     """
     out: list[dict] = []
     prev = open_px
@@ -201,7 +204,8 @@ def bar_records(closes: dict[dt.datetime, float], *, open_px: float = OPEN_PX,
             continue
         o = open_px if len(out) == 0 and (local.hour, local.minute) == (9, 30) else prev
         closed = ts + dt.timedelta(seconds=60)
-        seen = closed + dt.timedelta(seconds=2) if served == "live" else dt.datetime.combine(
+        is_live = served == "live" and (local.hour, local.minute) not in late
+        seen = closed + dt.timedelta(seconds=2) if is_live else dt.datetime.combine(
             local.date(), dt.time(20, 0), tzinfo=ET)
         content = hashlib.sha1(f"{ts.isoformat()}|{c}".encode()).hexdigest()[:12]
         common = {"symbol": "TSLA", "interval": "1m", "source": source,

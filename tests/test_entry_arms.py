@@ -1235,8 +1235,11 @@ def test_the_entry_arms_module_copied_the_drives_rules_instead_of_importing_them
 def test_nothing_in_the_bot_imports_the_entry_arms_report():
     """A shadow tool is off the trading path: only scripts and tests may import it."""
     offenders = []
+    # FLIP-A (a sibling research shadow) reuses this module's snapshot timeline and bootstrap;
+    # tests/test_flip_shadow.py pins that nothing under src imports FLIP-A in turn.
+    peer = ROOT / "src" / "tbot" / "research" / "flip_shadow.py"
     for path in (ROOT / "src").rglob("*.py"):
-        if path == MODULE:
+        if path in (MODULE, peer):
             continue
         text = path.read_text()
         if "entry_arms" in text:

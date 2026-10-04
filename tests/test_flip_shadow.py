@@ -660,6 +660,45 @@ def test_a_flip_bars_provenance_blended_two_tiers():
     assert {g["bars_provenance"] for g in after["grades"].values()} == {"as_served_after"}
 
 
+@pytest.mark.parametrize(("late_bar", "which"), [
+    ((9, 40), "the first-leg bar"),         # the 09:40 bar closes at 09:41: it fired the first leg
+    ((10, 5), "the give-back bar"),         # the 10:05 bar closes at 10:06: it fired the give-back
+])
+def test_a_flip_arm_labelled_live_leaned_on_a_bar_served_after_the_fill(late_bar, which):
+    """Provenance is per bar, per arm. F-FOLLOW buys on the first-leg bar and sells on the give-back
+    bar; F-OPP buys on the give-back bar and needs the first-leg bar to know which side. One bar
+    served after the fill it decided makes that arm ``as_served_after``, and the other bars being
+    live must not hide it. (A test that flipped every bar together could not tell the two apart.)"""
+    world = sup.World(sup.standard_snaps())
+    records = sup.bar_records(sup.standard_path(DAY), served="live", day=DAY, late={late_bar})
+    grades = sup.evaluate(fs, world, records)["grades"]
+    assert grades["F-FOLLOW"]["exit_kind"] == "give_back", "the fixture must exit on the give-back"
+    assert {a: g["bars_provenance"] for a, g in grades.items()} == {
+        "F-FOLLOW": "as_served_after", "F-OPP": "as_served_after"}, f"{which} was served late"
+    control = sup.evaluate(fs, world, sup.bar_records(
+        sup.standard_path(DAY), served="live", day=DAY))["grades"]
+    assert {g["bars_provenance"] for g in control.values()} == {"as_seen_live"}
+
+
+def test_a_flip_clock_exit_arm_was_labelled_by_a_give_back_bar_it_did_not_use():
+    """F-FOLLOW that sold on the clock never leaned on the give-back bar: a late one must not
+    relabel it. (F-OPP bought on that bar, so it is relabelled.)"""
+    pts = [(9, 30, 100.0), (9, 31, 100.2), (9, 40, 101.2), (9, 41, 101.5), (9, 50, 102.0),
+           (9, 51, 101.6), (11, 40, 100.9), (11, 41, 100.5)]
+    # the give-back fires on the 11:40 bar, signal 11:41; the 11:41:05 snapshot was never recorded,
+    # so its fill is the 11:42:05 one, after the 120-minute clock at 11:41:05: F-FOLLOW sells on the
+    # clock and never used that bar
+    snaps = [s for s in sup.standard_snaps() if s.ingest != sup.at(11, 41, 5)]
+    world = sup.World(snaps)
+    records = sup.bar_records(sup.path(DAY, pts, until=(13, 0)), served="live", day=DAY,
+                              late={(11, 40)})
+    out = sup.evaluate(fs, world, records)
+    follow = out["grades"]["F-FOLLOW"]
+    assert follow["exit_kind"] == "clock", "the fixture must reach the clock before the give-back"
+    assert follow["bars_provenance"] == "as_seen_live"
+    assert out["grades"]["F-OPP"]["bars_provenance"] == "as_served_after"
+
+
 # ================================================================= strata
 def _deliveries(when):
     return ev.ScheduledEvent("deliveries", when, "deliveries", source="test", confirmed=True,
@@ -807,13 +846,17 @@ def test_the_holm_family_left_out_a_registered_arm():
 
 def test_a_flip_gate_that_needed_the_other_arm_passed_on_one_arm_alone(primary_only):
     """One arm at its look, the other not: the family is still two, so the threshold is 0.05 / 2."""
-    # p near 0.04: significant alone at 0.05, not under Holm over two with the other at p = 1
-    nets = [4.0 + (3.0 if i % 2 else -3.0) for i in range(30)]
+    # mean 1.2, sd 3.05, 30 sessions: t about 2.15, p about 0.04. Significant alone at 0.05, not
+    # under Holm over two (the other arm counted at p = 1): 2p is about 0.08. A fixture whose p is
+    # near 1e-7 would read 0 == 0 here and could not tell p from 2p.
+    nets = [1.2 + (3.0 if i % 2 else -3.0) for i in range(30)]
     other = [None] * 30
     s = fs.build_summary(sup.synthetic_doc(fs, nets, other))
     look = s["arms"]["F-FOLLOW"]["primary"]["looks"][0]
-    assert look["p_two_sided"] < 0.05
-    assert look["holm_p"] == pytest.approx(min(1.0, 2 * look["p_two_sided"]))
+    assert 0.03 < look["p_two_sided"] < 0.05, "the fixture must sit between 0.025 and 0.05"
+    assert look["holm_p"] == pytest.approx(2 * look["p_two_sided"], abs=1e-5)
+    assert look["holm_p"] > 0.05, "a lone arm cleared the family-wise threshold of 0.05 / 2"
+    assert "Holm p < 0.05" in look["gate"]["failed"]
     assert s["arms"]["F-OPP"]["primary"]["n"] == 0
 
 
