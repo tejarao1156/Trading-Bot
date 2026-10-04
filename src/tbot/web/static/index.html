@@ -739,6 +739,16 @@
     <div id="regimeeffect" class="muted" style="font-size:10px;margin-top:6px"></div>
   </section>
 
+  <!-- WB-E. The Webull bars as the bot RECORDED them, one row per interval. The 3m and
+       10m series are recorded and traded on by nothing; this is their reader. Read only:
+       nothing here can be pressed. -->
+  <section>
+    <h2>Bars <span class="tag" id="t-bars">recorded, Webull</span></h2>
+    <div class="cap" id="bars-asof">No reading yet</div>
+    <dl class="kv" id="bars"></dl>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="bars-note"></div>
+  </section>
+
   <section class="s6">
     <h2>Potential buys <span class="tag" id="t-watch"></span></h2>
     <table><thead><tr><th>Contract</th><th>Dir</th><th>Cost</th><th>Needs</th>
@@ -863,6 +873,15 @@
     <div class="cap" id="evstudy-asof">No reading yet</div>
     <div id="evstudy"></div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="evstudy-note"></div>
+  </section>
+
+  <!-- The pre-market call (PM-B): a window onto the premarket_call rows. No control, no
+       recommendation, and nothing here can reach a trade: the call is watch only. -->
+  <section class="s12" id="premarket-sec">
+    <h2>Pre-market call (watch only) <span class="tag" id="t-premarket"></span></h2>
+    <div class="cap" id="premarket-asof">No reading yet</div>
+    <div id="premarket"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="premarket-note"></div>
   </section>
   </div>
   <div class="pane" id="pane-system" data-pane="system" role="region" aria-label="System">
@@ -2660,6 +2679,19 @@ function unpricedNote(m){
     + u.join(", ");
 }
 
+// When the VENUE BALANCE was fetched, as the page says it: the balance's own stamp
+// (`broker_balance_at`), never the time of the venue check -- that is fresh every
+// cycle while the balance behind it is reused for up to five minutes. No stamp is
+// "age unknown", said in words, not the check time standing in for it (A18-UI).
+function balanceAge(w){
+  if(w.broker_balance_at==null)
+    return ` · <span style="color:var(--warn)">age unknown: the venue did not say when this balance was fetched</span>`;
+  const t=`as of ${etStamp(w.broker_balance_at).slice(6)} (${durText(w.broker_balance_age_s)} old)`;
+  return w.broker_balance_stale===true
+    ? ` · <span class="warn" style="color:var(--warn)">${t} — stale, older than ${durText(w.broker_balance_stale_after_s)}</span>`
+    : ` · ${t}`;
+}
+
 function renderWebull(w){
   const pb=$("webullpos"); if(!pb) return;
   const tb=$("webulltrades"), chipEl=$("c-webull"), det=$("webulldetail"),
@@ -2774,9 +2806,7 @@ function renderWebull(w){
     : `<b>Webull account balance ${money(w.broker_balance)}</b> — the VENUE's `
       +`own paper money${w.broker_balance_account
           ? " · account "+esc(w.broker_balance_account) : ""}`
-      +`${w.broker_balance_as_of
-          ? " · as of "+esc(String(w.broker_balance_as_of).slice(0,16).replace("T"," "))+" UTC"
-          : ""}. `
+      +balanceAge(w)+`. `
       +`<b>This is NOT the mandate.</b> The mandate above is what this bot may `
       +`trade; this figure is never a risk cap and is never added to anything.`;
 
@@ -2990,9 +3020,21 @@ function renderDrive(d){
   if(!d||!d.available){el.textContent="drive —";el.className="chip";
     el.title=((d&&d.why)||"no reading yet this session")+win;return}
   const mv=d.move==null?"":` ${d.move>=0?"+":""}${(d.move*100).toFixed(2)}%`;
-  el.textContent=d.fires?`drive ${d.direction}${mv}`
-    :(d.in_window?`drive: no${mv}`:"drive: outside window");
-  el.className="chip "+(d.fires?"live":"");
+  // The reading is rewritten only when the proposer is reached, so `fires` can stay
+  // true through halted cycles. A reading the server calls stale is never drawn as
+  // "drive up/down" or as live, whatever `fires` says (TEN-SEC).
+  if(d.stale===true){
+    el.textContent=d.age_s==null?"drive: stale":`drive: stale ${Math.round(d.age_s)}s`;
+    el.className="chip warn";
+    const bar0=d.bar_age_s==null?"":` (bar ${Math.round(d.bar_age_s)}s old)`;
+    el.title=esc(d.stale_why||"the reading is stale")+bar0+win;
+    return;
+  }
+  // A closed market has no live drive, whatever the last reading said when it closed.
+  const fires=d.market_closed===true?false:d.fires, inWin=d.market_closed===true?false:d.in_window;
+  el.textContent=fires?`drive ${d.direction}${mv}`
+    :(inWin?`drive: no${mv}`:"drive: outside window");
+  el.className="chip "+(fires?"live":"");
   // Stale is always visibly stale: the move is measured off a five-minute bar,
   // and a bar too old to trust is the difference between a signal and a guess.
   const age=d.bar_age_s==null?"":` (bar ${Math.round(d.bar_age_s)}s old)`;
@@ -3956,6 +3998,158 @@ function renderEventStudy(d){
   note.textContent="Read from the file the study writes; nothing on this panel is computed here and there is nothing to press.";
 }
 
+// ---- Pre-market call (PM-B). Display only: every figure is served by /api/premarket,
+// which builds it through tbot.learning.premarket; this draws it and decides nothing.
+// The recorder is watch-only and OFF unless switched on, so the panel has to say which
+// of ON, OFF and UNKNOWN it is looking at, and a morning with no row must read as what
+// it is -- SILENT or MISSED, or nothing recorded because the switch is off -- never as
+// a morning the market was calm.
+const PM_STATE={
+  before_window:["Before the call window","today's call is made just before the open; it has not been made yet"],
+  in_window:["In the call window","the call is made in the minutes before the open"],
+  called:["Called",""],
+  missed:["MISSED","no cycle ran the rule before the open, so there is no call for today"],
+  silent:["SILENT","it is after the open on a trading day and no row was written: the recorder did not run, or it died"],
+  no_session:["No session today","weekend or holiday: nothing is expected"]};
+const pmPct=v=>v==null?"unknown":(Number(v)*100).toFixed(2)+"%";
+function pmValue(i){
+  const v=i.value;
+  if(v==null) return '<b class="pmv" style="color:var(--warn)">unknown</b>';
+  if(typeof v==="number"){
+    if(i.name==="gap") return `<span class="pmv">${(v*100).toFixed(2)}%</span>`;
+    return `<span class="pmv">${Number.isInteger(v)?String(v):String(Math.round(v*10000)/10000)}</span>`;
+  }
+  return `<span class="pmv">${esc(String(v).slice(0,120))}</span>`;
+}
+function pmRecorderHtml(pm){
+  if(pm.recorder_enabled===true)
+    return '<div class="cap">Recorder: <b>on</b>. It writes one row each morning before the open, and grades it after.</div>';
+  if(pm.recorder_enabled===false)
+    return '<div class="cap warn"><b>Recorder: switched off.</b> premarket_recorder_enabled is false, so no call is '
+      +'made and none is recorded: an empty morning below is the switch, not the market. This page changes nothing: '
+      +'the line is <code>TBOT_PREMARKET_RECORDER_ENABLED=true</code> in .env, then a restart.</div>';
+  return '<div class="cap warn"><b>Recorder: unknown.</b> Whether the recorder is switched on could not be read.</div>';
+}
+function pmTodayHtml(pm){
+  const t=pm.today;
+  if(t==null) return "";
+  const st=PM_STATE[t.state]||[String(t.state),""];
+  const off=pm.recorder_enabled===false && (t.state==="silent"||t.state==="missed"||t.state==="before_window"||t.state==="in_window");
+  const bad=t.warning===true||t.state==="missed"||t.state==="silent";
+  const lead=off
+    ? `<b>Nothing recorded: the recorder is switched off.</b> There is no call for today because nothing is making one.`
+    : `<b>${esc(st[0])}</b>${st[1]?" — "+esc(st[1]):""}.`;
+  const out=[`<div class="cap${bad?" warn":""}" id="pm-state">Today: ${lead}</div>`];
+  if(t.state==="called"||t.state==="missed"){
+    const call=t.call==null?"unknown":String(t.call).replace("_"," ").toUpperCase();
+    out.push(`<div class="cap">Call: <b>${esc(call)}</b>${t.reason_words?" — "+esc(t.reason_words):""}. `
+      +`${t.final===true?"Final":t.final===false?"Provisional":"Provisional or final: unknown"}`
+      +`${t.called_at?", made "+esc(etStamp(t.called_at)):""}.</div>`);
+  }
+  const ins=Array.isArray(t.inputs)?t.inputs:[];
+  if(ins.length){
+    out.push('<table><thead><tr><th>Input</th><th>Value</th><th>Source</th><th>Stamp</th><th>Age</th>'
+      +'<th>Usable</th><th>Why</th></tr></thead><tbody>'
+      +ins.map(i=>`<tr><td>${esc(i.name)}</td><td>${pmValue(i)}</td>`
+        +`<td class="muted">${i.source?esc(i.source):"source unknown"}</td>`
+        +`<td class="muted">${i.stamp?esc(etStamp(i.stamp)):"no stamp"}</td>`
+        +`<td class="muted">${i.age_s==null?"age unknown":esc(durText(i.age_s))}</td>`
+        +`<td>${i.usable===true?"yes":i.usable===false?'<b style="color:var(--warn)">no</b>':"—"}</td>`
+        +`<td class="muted">${i.why?esc(i.why):""}</td></tr>`).join("")
+      +'</tbody></table>');
+  }
+  if(t.grade_state){
+    let g;
+    if(t.grade_state==="graded"){
+      const moveTxt=pmPct(t.move), tradeTxt=pmPct(t.move_tradeable), costTxt=pmPct(t.band);
+      g=`graded: <b>${esc(t.result||"result unknown")}</b>. Move ${moveTxt}, tradeable move ${tradeTxt}, cost band ${costTxt}.`;
+    }
+    else if(t.grade_state==="excluded")
+      g=`excluded from the record: ${esc(t.excluded_reason||"no reason was given")}.`;
+    else if(t.grade_state==="pending")
+      g=`pending; next attempt ${t.next_grade_attempt_at?esc(etStamp(t.next_grade_attempt_at)):"not scheduled"}.`;
+    else
+      g=`not due until ${t.grade_due_at?esc(etStamp(t.grade_due_at)):"a time that was not served"}.`;
+    out.push(`<div class="cap">Grade: ${g}</div>`);
+  }
+  return out.join("");
+}
+function pmRecordHtml(pm){
+  const r=pm.report;
+  if(r==null) return '<div class="cap warn">The record could not be summarised: no report was served.</div>';
+  const n=Number(r.graded_calls)||0, floor=Number(r.floor)||30;
+  const out=[];
+  out.push(`<div class="cap">Graded calls: <b>${n}</b> of ${floor}. Status: ${esc(r.status)}.</div>`);
+  if(n<floor){
+    // Counts, never a percentage: below the floor a rate is a number with nothing behind it.
+    out.push(`<div class="cap">Performance: <b>not enough yet (${n} of ${floor})</b>. Counts only: `
+      +`${Number(r.right)||0} right, ${Number(r.wrong)||0} wrong, ${Number(r.flat)||0} flat.</div>`);
+  }else{
+    const looks=Array.isArray(r.looks)?r.looks:[];
+    out.push(`<div class="cap">Performance: ${Number(r.right)||0} right, ${Number(r.wrong)||0} wrong, `
+      +`${Number(r.flat)||0} flat of ${n} graded calls.</div>`);
+    for(const l of looks){
+      const cl=(Array.isArray(l.claims)?l.claims:[]).map(c=>
+        `${esc(c.name)}: ${Number(c.wins)} of ${Number(c.n)} right, base ${pmPct(c.base_rate)}, break-even ${pmPct(c.break_even)}, `
+        +`lower bound ${pmPct(c.lower_bound)}, ${c.admitted?"admitted":"not admitted"}`).join("; ");
+      out.push(`<div class="cap">Look ${Number(l.look)} (n=${Number(l.n)}${l.reached_on?", reached "+esc(l.reached_on):""}): `
+        +`<b>${esc(l.status)}</b>. ${cl}.</div>`);
+    }
+  }
+  const p=r.process;
+  if(p){
+    const sess=Number(p.sessions_observed)||0;
+    const o=[`<b>${esc(p.label||"process measurement, not a finding")}</b>`];
+    o.push(sess?`calls made: ${Number(p.calls)||0} of ${sess} sessions observed`:"no session has been observed yet");
+    // The derived rate and the date projected from it are shown only once the sessions
+    // behind them reach the same floor; before that the counts above say everything true.
+    if(sess>=floor){
+      o.push(`call rate ${pmPct(p.call_rate)}`);
+      o.push(`${esc(p.projection_label||"projection")}: next look about ${p.projected_next_look_date?esc(p.projected_next_look_date):"unknown"}`);
+    }else{
+      o.push(`call rate and projected look date: not enough sessions yet (${sess} of ${floor})`);
+    }
+    const nc=Object.entries(p.no_call_reasons||{}).map(([k,v])=>`${esc(k)} ${Number(v)}`).join(", ");
+    o.push(`no call: ${nc||"none"}; news vetoes ${Number(p.news_veto_count)||0}; missed ${Number(p.missed)||0}`);
+    o.push(`first attempt ${Number(p.calls_first_attempt)||0}, retried ${Number(p.calls_retried)||0}`);
+    o.push(`lead before the open (s): min ${p.lead_s_min==null?"unknown":Math.round(p.lead_s_min)}, `
+      +`median ${p.lead_s_median==null?"unknown":Math.round(p.lead_s_median)}, max ${p.lead_s_max==null?"unknown":Math.round(p.lead_s_max)}`);
+    out.push(`<div class="cap">${o.join(" · ")}</div>`);
+    const og=p.outage;
+    if(og&&og.warn===true){
+      out.push(`<div class="cap warn" id="pm-outage"><b>${esc(og.alarm)}</b>: ${Number(og.length)} trading sessions in a row ended with `
+        +`${esc(og.reason)}, since ${esc(og.first_date)}${og.last_why?" — "+esc(og.last_why):""}. `
+        +`An input source is down; these are not calm mornings.</div>`);
+    }
+  }
+  return out.join("");
+}
+function renderPremarket(pm){
+  const el=$("premarket"); if(!el) return;
+  const tag=$("t-premarket"), asof=$("premarket-asof"), note=$("premarket-note");
+  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
+  note.textContent="Watch only: this call is recorded and graded and is never used to place, size or block a trade. "
+    +"This page has no control; every figure on it is served by /api/premarket.";
+  if(pm==null){
+    el.innerHTML='<div class="empty" style="color:var(--warn)">/api/premarket did not answer — nothing here is current</div>';
+    tag.textContent="no reading"; cap("No reading: /api/premarket did not answer.","dead"); return;
+  }
+  const rec=pm.recorder_enabled===true?"recorder on":pm.recorder_enabled===false?"recorder switched off":"recorder unknown";
+  tag.textContent=`${rec}${pm.rule_version?" · rule "+pm.rule_version:""}`;
+  const never=pm.never_trades?`<div class="muted" id="pm-never">${esc(pm.never_trades)}</div>`:"";
+  if(pm.available===false){
+    cap("The pre-market call could not be read.","warn");
+    el.innerHTML=pmRecorderHtml(pm)
+      +`<div class="empty" style="color:var(--warn)">Could not be read — ${esc(pm.note||"no reason was given")}. `
+      +`This is not a morning with no call.</div>`+never;
+    return;
+  }
+  cap(`Read at ${etTime(pm.as_of)}, against the exchange calendar at that moment.`,"");
+  el.innerHTML=pmRecorderHtml(pm)+pmTodayHtml(pm)
+    +(pm.look_banner?`<div class="cap warn" id="pm-look"><b>${esc(pm.look_banner)}</b></div>`:"")
+    +pmRecordHtml(pm)+never;
+}
+
 // ---- Switches (UI-2b). Every on/off setting, as /api/switches reads it off the live
 // configuration: ON, OFF or UNKNOWN (never OFF for a value that could not be read),
 // where it was set, what it does, and the .env line that would change it. The page
@@ -4606,7 +4800,59 @@ function renderDrawdown(d){
 function barAge(x){
   if(!x||x.last_bar_at==null) return '<span class="muted">bar time not published</span>';
   const t=`as of ${esc(etStamp(x.last_bar_at).slice(6))} (${ago(x.last_bar_age_s)} old)`;
-  return x.stale?`<span style="color:var(--warn)">${t} — stale</span>`:t;
+  return x.stale?`<span style="color:var(--warn)">${t} — stale</span>`
+    :(x.market_closed===true?`${t} — market closed`:t);
+}
+
+// The Bars block (WB-E): the newest serve line the bar recorder wrote, as /api/regime
+// serves it in the `bars` block. Provenance travels with it ("recorded, Webull, as of
+// cycle HH:MM ET"), staleness is decided server-side in session time, and a recording that
+// does not exist is said to be missing -- never drawn as zero bars.
+function renderBars(rg){
+  const dl=$("bars"); if(!dl) return;
+  const asof=$("bars-asof"), tag=$("t-bars"), note=$("bars-note");
+  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
+  note.textContent="Recorded by the bar book on each cycle; the 3-minute and 10-minute series are recorded only "
+    +"and nothing trades on them. Provenance: Webull, never blended with the stockanalysis series.";
+  const row=(msg,color)=>`<dt class="empty" style="grid-column:1/-1${color?";color:var(--warn)":""}">${esc(msg)}</dt>`;
+  if(rg==null){
+    dl.innerHTML=row("/api/regime did not answer — nothing here is current",true);
+    tag.textContent="no reading"; cap("No reading: /api/regime did not answer.","dead"); return;
+  }
+  const b=rg.bars;
+  if(b==null||typeof b!=="object"){
+    dl.innerHTML=row("the server sent no bars block — not recorded, and not zero bars",true);
+    tag.textContent="no reading"; cap("No bars block was served.","warn"); return;
+  }
+  tag.textContent=`recorded, Webull · mode ${b.mode==null?"unknown":b.mode}`;
+  const rows=Array.isArray(b.intervals)?b.intervals:[];
+  if(b.recorded!==true){
+    cap(b.note||"not recorded","warn");
+    dl.innerHTML=(rows.length?rows:[{interval:"1m"},{interval:"3m"},{interval:"5m"},{interval:"10m"}])
+      .map(r=>`<dt>${esc(r.interval)}</dt><dd><span class="muted">not recorded</span></dd>`).join("");
+    return;
+  }
+  const bits=[String(b.label||"recorded, Webull")];
+  if(b.cycle_age_s!=null) bits.push(`(${durText(b.cycle_age_s)} ago)`);
+  if(b.cycle_stale===true) bits.push(`— NOT CURRENT: no serve line has been written for three cycles of market time, so the recorder is not running`);
+  if(b.market_closed===true) bits.push("— market closed");
+  if(b.unavailable) bits.push("— "+b.unavailable);
+  cap(bits.join(" "),(b.cycle_stale===true||b.unavailable)?"warn":"");
+  dl.innerHTML=rows.map(r=>{
+    const when=r.newest_final_ts?etStamp(r.newest_final_ts).slice(6):null;
+    const count=r.count==null?"count unknown":`${r.count} bar${r.count===1?"":"s"}`;
+    const held=r.withheld==null?"withheld unknown":`${r.withheld} withheld`;
+    let cellText;
+    if(when==null) cellText='<span class="muted">no closed bar yet</span>';
+    else if(r.stale===true)
+      cellText=`<span style="color:var(--warn)">newest bar ${esc(when)}, ${durText(r.age_s)} behind — stale`
+        +`${b.market_closed===true?" (nothing from the last session)":""}</span>`;
+    else if(b.market_closed===true)
+      cellText=`newest bar ${esc(when)} — market closed; as of the last close it was ${durText(r.age_s)} behind`;
+    else if(r.stale==null) cellText=`newest bar ${esc(when)} — age unknown`;
+    else cellText=`newest bar ${esc(when)}, ${durText(r.age_s)} behind`;
+    return `<dt>${esc(r.interval)}</dt><dd>${cellText} · ${count} · ${held}</dd>`;
+  }).join("");
 }
 
 function renderForecast(fc){
@@ -5624,9 +5870,10 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 38 GETs per refresh (/api/money_confidence, then /api/intraday for
+  // times. 39 GETs per refresh (/api/money_confidence, then /api/intraday for
   // the Graphs tab's TSLA chart, then UI-2b's /api/exit_arms,
-  // /api/cost_alternatives and /api/switches, then EV-2's /api/event_study).
+  // /api/cost_alternatives and /api/switches, then EV-2's /api/event_study,
+  // then PM-B's /api/premarket).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -5639,18 +5886,18 @@ async function refresh(){
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
     get("/api/opening_drive"),get("/api/drawdown"),
     get("/api/protection"),get("/api/forecast"),get("/api/news_to_trade"),
     get("/api/shadow"),get("/api/money_confidence"),get("/api/intraday"),
     get("/api/exit_arms"),get("/api/cost_alternatives"),get("/api/switches"),
-    get("/api/event_study")]);
+    get("/api/event_study"),get("/api/premarket")]);
   // Everything this refresh read, held together with the instant it finished:
   // opening a tab redraws from THIS, and the header's clock and the charts'
   // "read at" are this instant, never the instant of the redraw.
   const D={st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,at:Date.now()};
+    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,at:Date.now()};
   lastD=D;
   paint(D);
 }
@@ -5659,7 +5906,7 @@ async function refresh(){
 // `want`), and once more from these same reads when it is opened.
 function paint(D){
   const {st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs}=D;
+    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm}=D;
   const dr=(tab,id,fn,kind)=>{ if(want(tab)) draw(id,fn,kind); };
   draw("gstrip",()=>renderGlobalStrip(D));
   if(n2t&&n2t.cycle_seconds>0) pageCycleS=Number(n2t.cycle_seconds);
@@ -5689,6 +5936,8 @@ function paint(D){
   dr("learning","exitarms",()=>renderExitArms(ea),"row");
   dr("learning","costalt",()=>renderCostAlt(ca));
   dr("learning","evstudy",()=>renderEventStudy(evs));
+  dr("learning","premarket",()=>renderPremarket(pm));
+  dr("market","bars",()=>renderBars(rg));
   dr("system","switches",()=>renderSwitches(sw),"row");
   dr("system","router",()=>renderRouter(rt)); draw("c-drive",()=>renderDrive(od));
   dr("system","freshness",()=>renderFreshness(fr)); dr("trades","webullpos",()=>renderWebull(wb),"row");

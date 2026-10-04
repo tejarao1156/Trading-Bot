@@ -786,20 +786,19 @@ def test_the_replay_reached_the_network_through_the_premarket_recorder(
 def test_a_pending_pm_c_line_outlived_its_owner():
     """T19. PM-C is wired; every ``pending PM-C`` line is gone from the dead-symbol baseline
     (the existing regex reads only ``pending G-<x>``, so nothing else would notice). The
-    PM-B lines and the permanent ``params_fingerprint`` line stay."""
+    permanent ``params_fingerprint`` line stays; PM-B's four lines left with PM-B
+    (tests/test_a_pending_pm_b_line_outlived_its_owner.py keeps them gone)."""
     text = BASELINE.read_text()
     assert "pending PM-C" not in text
     assert "PM-C removes" not in text
-    pending_b = [ln for ln in text.splitlines()
-                 if ln.startswith("tbot.") and "pending PM-B" in ln]
-    assert len(pending_b) == 4
     assert any(ln.startswith("tbot.compute.premarket:params_fingerprint") for ln in
                text.splitlines())
 
 
 def test_a_symbol_the_premarket_wiring_made_reachable_stayed_in_the_baseline():
     """The other direction: every premarket symbol the validator can reach from the entry
-    points is out of the baseline, and the PM-B ones are the only premarket symbols left."""
+    points is out of the baseline, and only the permanent ``params_fingerprint`` line is left
+    (PM-B's four read-side symbols are reached from ``tbot.web.api`` now)."""
     import importlib.util
     import sys
     spec = importlib.util.spec_from_file_location(
@@ -814,13 +813,12 @@ def test_a_symbol_the_premarket_wiring_made_reachable_stayed_in_the_baseline():
     baseline = validator.load_dead_baseline()
     premarket_lines = {s for s in baseline if ".premarket:" in s or "premarket_call:" in s}
     stale = sorted(premarket_lines - dead)
-    pm_b = {"tbot.learning.premarket:InputView", "tbot.learning.premarket:PremarketView",
-            "tbot.learning.premarket:TodayView", "tbot.learning.premarket:build_view"}
-    # What stays in the baseline is the PM-B view and the permanent fingerprint line; of
-    # those only PM-B's may have become reachable (the validator reaches the view's
-    # dataclasses through the module), and nothing else may sit in the baseline alive.
-    assert set(stale) <= pm_b, f"baseline lines for symbols that are no longer dead: {stale}"
-    assert premarket_lines == pm_b | {"tbot.compute.premarket:params_fingerprint"}
+    # What stays in the baseline is the permanent fingerprint line, and it is genuinely dead.
+    assert not stale, f"baseline lines for symbols that are no longer dead: {stale}"
+    # `build_view` is the second, deliberate one: GET /api/premarket reads the same rows
+    # without write_lock (web.api._premarket_view_lock_free) and a test pins the two equal.
+    assert premarket_lines == {"tbot.compute.premarket:params_fingerprint",
+                               "tbot.learning.premarket:build_view"}
 
 
 # =============================================================== the quote used for the gap

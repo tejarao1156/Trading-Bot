@@ -92,6 +92,14 @@ PANELS = [
     ("Event study",         "evstudy",      False),
     ("Event study state",   "evstudy-asof", False),
     ("Switches",            "switches",     False),
+    # DASH-PANELS. Each says "switched off", "not recorded", "could not be read" or
+    # "did not answer" in words when it has nothing to draw, so none of them may be blank:
+    # the pre-market call (PM-B), the recorded Webull bars under the Chart read (WB-E),
+    # and the opening-drive chip, which says "stale Ns" when the proposer was not reached.
+    ("Premarket call",      "premarket",    False),
+    ("Premarket state",     "premarket-asof", False),
+    ("Bars block",          "bars",         False),
+    ("Drive chip",          "c-drive",      False),
 ]
 
 # UI-3. Every figure the Home tab shows and every container a chart is drawn
