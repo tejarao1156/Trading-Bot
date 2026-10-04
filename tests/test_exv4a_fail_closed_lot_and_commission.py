@@ -89,8 +89,11 @@ def test_a_configured_commission_was_dropped_by_the_venue_fee():
     commission altogether: the fee the book charged was a fraction of what
     the agreement says the trade costs.
 
-    The schedule's fee -- commission included -- is booked, labelled
-    ``modelled``, for a buy and for a sell.
+    The commission is booked, labelled ``modelled``, for a buy and for a sell:
+    the schedule's fee (commission included) or, where the venue's own figure
+    is the larger, the venue's itemised rows PLUS the commission (EXV-4a-
+    FOLLOW-2: the sell's itemised $0.08 + $0.65 = $0.73 is above the
+    schedule's $0.7129, and the commission must not be absorbed by it).
     """
     b = fill_broker(commission_per_contract=0.65)
     sched = schedule_for(FILLED_ON, commission=0.65)
@@ -106,7 +109,9 @@ def test_a_configured_commission_was_dropped_by_the_venue_fee():
     [sell] = fills(b, SELL_ROW_EIGHT_CENTS, side=Side.SELL)
     assert sell.fee_basis == "modelled"
     notional = sell.price * 100.0
-    assert sell.fees == pytest.approx(sched.sell_fees(1, notional))
+    assert sell.fees == pytest.approx(
+        max(sched.sell_fees(1, notional), 0.08 + 0.65))
+    assert sell.fees == pytest.approx(0.73)
     assert sell.fees > 0.65
 
 

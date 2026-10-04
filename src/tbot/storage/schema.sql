@@ -345,6 +345,15 @@ CREATE TABLE IF NOT EXISTS fill (
     -- rule's. Declared here as well as added by `_migrate_v8`, because the
     -- Postgres mirror builds its DDL from this file.
     touch_rule      TEXT,
+    -- v11: where `fees` came from -- 'venue_recorded' (the venue's own itemised
+    -- fee rows) or 'modelled' (the fee schedule). Written by `record_order` from
+    -- `Fill.fee_basis`, which `WebullBroker._fills_from_row` stamps on every live
+    -- fill. NULL on every row written before v11 and on every simulator fill,
+    -- and read back as None: a row that never said where its fee came from is
+    -- not a modelled one (unknown is not zero), and the label never changes a
+    -- number. Declared here as well as added by `_migrate_v11`, because the
+    -- Postgres mirror builds its DDL from this file.
+    fee_basis       TEXT,
     FOREIGN KEY (contract_id) REFERENCES option_contract(contract_id)
 );
 

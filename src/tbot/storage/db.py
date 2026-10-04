@@ -33,7 +33,7 @@ __all__ = [
     "write_lock",
 ]
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 
@@ -912,6 +912,28 @@ def _migrate_v10(conn: sqlite3.Connection) -> None:
     _add_column(conn, "exit_shadow", "bid_at_signal", "REAL")
 
 
+def _migrate_v11(conn: sqlite3.Connection) -> None:
+    """One nullable column: ``fill.fee_basis`` (G-VENUE-2b).
+
+    ``Fill.fee_basis`` -- ``"venue_recorded"`` (the venue's own itemised fee
+    rows) or ``"modelled"`` (the fee schedule) -- has been stamped on every live
+    fill by ``WebullBroker._fills_from_row`` since EXV-1.4 and stored nowhere:
+    ``trades.record_order`` wrote ``fees`` alone, so the provenance of every fee
+    in the ledger died with the cycle that read it. This is the column for it.
+
+    **Additive and defaultless**, like every migration here since v4. Rows written
+    before it read NULL and ``trades.load_fills`` hands that on as ``None``,
+    never as ``"modelled"``: a fee whose source nobody recorded is not a
+    modelled one (40 of the 88 live fills were in fact the venue's own figure),
+    and a default would answer for every historical row. The label is
+    record-only -- it moves no number -- and the historical $0.48 is not
+    rewritten. The mirror needs nothing:
+    ``declared_columns(schema.sql)`` makes it ALTER the column onto Postgres the
+    next time it connects.
+    """
+    _add_column(conn, "fill", "fee_basis", "TEXT")
+
+
 def _capital_event_is_append_only(conn: sqlite3.Connection) -> None:
     """Two triggers that make the capital ledger append-only (CAPITAL-CORE, red team).
 
@@ -960,6 +982,7 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v8(conn, parquet_dir=parquet_dir)
     _migrate_v9(conn)
     _migrate_v10(conn)
+    _migrate_v11(conn)
     _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying
