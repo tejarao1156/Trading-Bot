@@ -1973,10 +1973,14 @@ class Application:
                             f"{type(exc).__name__}: {exc}")
             return
         said.discard("read")
+        # Copy-on-write: the dashboard thread reads `capital_refusals`, and a dict
+        # mutated under a reader's iteration raises in the reader. The loop builds
+        # a new mapping and publishes it with one rebind at the end.
+        refusals = dict(portfolio.capital_refusals)
         try:
             judged = judge(events)
             for ev, why in judged.refused:
-                portfolio.capital_refusals[ev.event_key] = why
+                refusals[ev.event_key] = why
                 if ("invalid", ev.event_key) not in said:
                     said.add(("invalid", ev.event_key))
                     log.error("capital event %s is not applied: %s", ev.event_key, why)
@@ -1987,13 +1991,13 @@ class Application:
                     if not portfolio.apply_capital_event(applied_of(ev)):
                         continue
                 except CapitalEventRefused as exc:
-                    portfolio.capital_refusals[ev.event_key] = str(exc)
+                    refusals[ev.event_key] = str(exc)
                     if ("refused", ev.event_key) not in said:
                         said.add(("refused", ev.event_key))
                         log.error("capital event %s is not applied: %s",
                                   ev.event_key, exc)
                     continue
-                portfolio.capital_refusals.pop(ev.event_key, None)
+                refusals.pop(ev.event_key, None)
                 sign = {"deposit": "+", "withdrawal": "-", "reserve_release": "~"}[ev.kind]
                 log.warning(
                     "capital: %s %s%s applied (key %s); float %s, trading base %s, "
@@ -2006,8 +2010,10 @@ class Application:
             log.exception("capital pickup failed; the cycle continues on the book "
                           "it has and the next cycle tries again")
             return
-        # A read succeeded and every usable row is in: whatever a failed boot read
-        # left unknown is known now.
+        if refusals != portfolio.capital_refusals:
+            portfolio.capital_refusals = refusals
+        # A read succeeded and every usable row has been judged (applied, or named
+        # as refused): whatever a failed boot read left unknown is known now.
         if config.get("capital_record_unknown"):
             config.pop("capital_record_unknown", None)
             log.warning("the capital record is readable again and has been applied; "

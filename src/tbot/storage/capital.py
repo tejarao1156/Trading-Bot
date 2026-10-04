@@ -99,7 +99,9 @@ class AmountRefused(ValueError):
 
 
 def format_cents(cents: int) -> str:
-    """``13582`` -> ``$135.82``."""
+    """``13582`` -> ``$135.82``. A hand-edited non-integer is shown as written, never raised."""
+    if isinstance(cents, bool) or not isinstance(cents, int):
+        return f"<{cents!r}>"
     return f"${cents / 100:,.2f}"
 
 
@@ -223,7 +225,12 @@ class CapitalEvent:
         stamp are valid, and a stored date that differs is a warning.
         """
         instant = self.instant
-        return next_session_date(instant) if instant is not None else None
+        if instant is None:
+            return None
+        try:
+            return next_session_date(instant)
+        except Exception:                    # an absurd stamp the calendar cannot place
+            return None
 
 
 def why_invalid(ev: CapitalEvent) -> str | None:
@@ -246,9 +253,21 @@ def why_invalid(ev: CapitalEvent) -> str | None:
     if parsed.tzinfo is None:
         return (f"recorded_at {ev.recorded_at!r} has no timezone; a naive stamp "
                 f"belongs to no session and is not read as UTC")
-    if in_regular_session(parsed):
+    # A hand-edited stamp can be absurd (year 1, year 9999): the calendar and the
+    # zone conversion may raise on it, and this runs inside `build()`, which no
+    # `try` surrounds. An instant the calendar cannot place is an invalid row.
+    try:
+        inside = in_regular_session(parsed)
+        placed = ev.effective_day
+    except Exception as exc:
+        return (f"recorded_at {ev.recorded_at!r} cannot be placed on the exchange "
+                f"calendar ({type(exc).__name__})")
+    if inside:
         return (f"recorded_at {parsed.astimezone(ET).isoformat(timespec='minutes')} "
                 f"is inside a regular session; capital changes only between sessions")
+    if placed is None:
+        return (f"recorded_at {ev.recorded_at!r} has no trading session within "
+                f"{_SESSION_LOOKAHEAD_DAYS} days after it")
     return None
 
 
@@ -440,5 +459,174 @@ def capital_basis_mismatch(events: Iterable[CapitalEvent],
                    and e.config_capital_cents != now_cents})
 
 
-def capital_timeline(*args, **kwargs):                          # pragma: no cover
-    raise NotImplementedError
+def _cents_text(cents: int) -> str:
+    return f"${cents / 100:,.2f}"
+
+
+def _et_text(instant: dt.datetime | None) -> str | None:
+    """An instant as Eastern ISO text. One a hand-edit pushed outside what the zone
+    conversion can represent (year 1) is shown as it was written, never raised."""
+    if instant is None:
+        return None
+    from tbot.market_calendar import ET
+
+    try:
+        return instant.astimezone(ET).isoformat()
+    except (OverflowError, ValueError, OSError):
+        return instant.isoformat()
+
+
+def _round2(x: float) -> float:
+    return round(float(x), 2) + 0.0                       # never -0.0
+
+
+def capital_timeline(trips, events: Sequence[CapitalEvent], applied_keys: Iterable[str],
+                     starting: float, *, enabled: bool = True,
+                     refusals: dict[str, str] | None = None,
+                     complete: bool = False,
+                     trading_base_after: dict[str, float] | None = None) -> dict:
+    """The Trades list's running amount and capital rows, built on the server. Pure.
+
+    ``docs/audit/research/capital-ledger.md`` section 4.7. The page draws what this
+    returns and decides nothing; the CAPITAL-UI group serves it from ``/api/trades``.
+
+    ``trips`` are the round trips in the order they will be SERVED (``None`` when the
+    trade ledger could not be read: unknown is not zero, so every balance is ``None``
+    and ``running.available`` is false). ``events`` are the table's rows;
+    ``applied_keys`` the keys the book applied; ``refusals`` the reasons for those it
+    did not (``Portfolio.capital_refusals``); ``starting`` the configured capital.
+    ``complete`` says ``trips`` is the whole history, in which case every older event
+    and a ``start`` entry are included; otherwise the window is every event at or
+    after the oldest listed trade's close. ``trading_base_after`` optionally maps an
+    event key to the float equity right after it; absent means ``None`` (unknown),
+    never a guess.
+
+    **Ordering is by PARSED instants, never by text**: ``recorded_at`` is UTC with an
+    offset and a round trip's ``closed_at`` is Eastern, so a text sort files rows on
+    the wrong side of each other. Chronologically an event sorts BEFORE a trade at the
+    same instant (the replay's order), so the newest-first list puts the trade first.
+
+    **The balance is the book's running total after each row**: ``starting`` plus the
+    net of every COUNTED round trip plus the cash effect of every APPLIED deposit and
+    withdrawal, up to and including that row. A trip that does not count toward the
+    mandate (Rule M) leaves it unchanged; a release moves money inside the account and
+    leaves it unchanged; a row that was recorded and not applied leaves it unchanged.
+    It is realised equity at cost: on a flat book it equals ``/api/account.cash`` to
+    the cent, and while a position is open it is larger by what that position cost.
+
+    Returns ``{"running": {...}, "trips": [{"balance_after", "counted"} per input trip],
+    "timeline": [...newest first...]}``.
+    """
+    from tbot.market_calendar import ET
+
+    applied = set(applied_keys)
+    refusals = refusals or {}
+    known = trips is not None
+    start_cents = round(float(starting) * 100)
+    base_after = trading_base_after or {}
+
+    items: list[tuple[dt.datetime, int, int, str, object]] = []
+    for i, trip in enumerate(trips or ()):
+        items.append((trip.closed_at, 1, i, "trade", trip))
+    undated: list[CapitalEvent] = []
+    for j, ev in enumerate(events):
+        if ev.instant is None:
+            undated.append(ev)
+        else:
+            items.append((ev.instant, 0, j, "event", ev))
+    items.sort(key=lambda it: (it[0], it[1], it[2]))
+
+    balance = float(starting)
+    trip_rows: list[dict] = [{"balance_after": None, "counted": True}
+                             for _ in (trips or ())]
+    chrono: list[dict] = []
+    for instant, _order, index, kind, obj in items:
+        if kind == "trade":
+            counted = bool(getattr(obj, "counts_toward_mandate", True))
+            if counted:
+                balance += float(obj.net)
+            after = _round2(balance) if known else None
+            trip_rows[index] = {"balance_after": after, "counted": counted}
+            chrono.append({"kind": "trade", "trade": index,
+                           "at": instant.astimezone(ET).isoformat(),
+                           "balance_after": after, "counted": counted, "_t": instant})
+        else:
+            chrono.append(_event_entry(obj, instant, balance, obj.event_key in applied,
+                                       enabled, refusals, base_after, known))
+            if chrono[-1]["applied"] and obj.kind in ("deposit", "withdrawal"):
+                balance += (obj.amount_cents if obj.kind == "deposit" else -obj.amount_cents) / 100.0
+            chrono[-1]["_t"] = instant
+    book_now = _round2(balance) if known else None
+    for ev in undated:
+        entry = _event_entry(ev, None, balance, False, enabled,
+                             {**refusals, ev.event_key: refusals.get(ev.event_key)
+                              or why_invalid(ev) or "its timestamp is unreadable"},
+                             base_after, known)
+        entry["_t"] = None
+        chrono.append(entry)
+
+    # The window.
+    dated = [c for c in chrono if c["_t"] is not None]
+    if complete or not trips:
+        shown = dated
+    else:
+        oldest = min(t.closed_at for t in trips)
+        shown = [c for c in dated if c["kind"] == "trade" or c["_t"] >= oldest]
+    shown = list(reversed(shown))                          # newest first
+    out = [{k: v for k, v in c.items() if k != "_t"} for c in shown]
+    out += [{k: v for k, v in c.items() if k != "_t"} for c in chrono if c["_t"] is None]
+    if complete:
+        first_fill = min((t.opened_at for t in trips), default=None) if trips else None
+        out.append({"kind": "start",
+                    "at": first_fill.astimezone(ET).isoformat() if first_fill else None,
+                    "amount": _round2(starting), "balance_after": _round2(starting),
+                    "tone": "neutral", "text": f"Started with {_cents_text(start_cents)}"})
+    return {
+        "running": {"available": known,
+                    "why": None if known else "the trade ledger could not be read",
+                    "enabled": bool(enabled), "starting": _round2(starting),
+                    "book_now": book_now},
+        "trips": trip_rows,
+        "timeline": out,
+    }
+
+
+def _event_entry(ev: CapitalEvent, instant, balance: float, applied: bool, enabled: bool,
+                 refusals: dict, base_after: dict, known: bool) -> dict:
+    """One capital row as the page draws it. The text is built here, not on the page."""
+    why = None
+    if not applied:
+        why = ("capital events are switched off" if not enabled
+               else refusals.get(ev.event_key) or why_invalid(ev) or "not applied")
+    delta = 0.0
+    if applied and ev.kind == "deposit":
+        delta = ev.amount
+    elif applied and ev.kind == "withdrawal":
+        delta = -ev.amount
+    before = _round2(balance) if known else None
+    after = _round2(balance + delta) if known else None
+    readable = isinstance(ev.amount_cents, int) and not isinstance(ev.amount_cents, bool)
+    amount_text = _cents_text(ev.amount_cents) if readable else "an unreadable amount"
+    # A balance that is unknown is left out of the sentence rather than written as $0.
+    arrow = f" \u2192 {_cents_text(round((balance + delta) * 100))}" if known else ""
+    unchanged = f" (book unchanged at {_cents_text(round(balance * 100))})" if known else ""
+    if not applied:
+        tone, text = "refused", f"recorded, not applied: {why}"
+    elif ev.kind == "deposit":
+        tone, text = "added", f"+ {amount_text} added{arrow}"
+    elif ev.kind == "withdrawal":
+        tone, text = "removed", f"\u2212 {amount_text} taken out{arrow}"
+    else:
+        tone = "neutral"
+        text = f"{amount_text} of banked profit moved back into trading{unchanged}"
+    return {
+        "kind": ev.kind,
+        "at": _et_text(instant),
+        "event_key": ev.event_key, "batch_key": ev.batch_key,
+        "effective_date": ev.effective_date,
+        "amount": _round2(ev.amount) if readable else None,
+        "balance_before": before, "balance_after": after,
+        "trading_base_after": base_after.get(ev.event_key),
+        "applied": bool(applied), "why_not_applied": why, "note": ev.note,
+        "tone": tone, "text": text,
+    }

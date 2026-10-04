@@ -51,6 +51,12 @@ tbot.broker.webull:WebullBroker.unsettled_legs
 tbot.broker.webull:clear_absent_unsettled_armed
 tbot.broker.webull:webull_live_credentials  # pending RM-D: DESIGN-real-money-switch.md row I27, the live registry row calls it; nothing is armed (operator decision 2026-09-28)
 tbot.broker.webull:webull_true_leg_quantity_enabled  # pending G-F: exits v2 prerequisite EXV-1, wiring deferred to G-F (EXV-4 N5) -- see docs/audit/fix-REST3-25-round2-required.md
+tbot.capital:Figures  # operator CLI `python -m tbot.capital` (capital ledger design 4.6): a module entry point the operator runs, reached from no tbot.app path
+tbot.capital:Refused  # operator CLI `python -m tbot.capital`: raised and caught inside the command's own main
+tbot.capital:effective_config  # operator CLI `python -m tbot.capital`: composes the bot's configuration for the command
+tbot.capital:figures  # operator CLI `python -m tbot.capital`: the before/after figures it prints
+tbot.capital:main  # operator CLI `python -m tbot.capital` (design 4.6): the `__main__` entry, like tbot.data.databento_cli:main
+tbot.capital:render_table  # operator CLI `python -m tbot.capital`: the before/after table it prints
 tbot.compute.conviction:news_path
 tbot.compute.flow:FlowTable.unusual_rows
 tbot.compute.flow:interval_flow
@@ -209,10 +215,18 @@ tbot.risk.exits:donchian_trend_verdict  # pending G-C: exits v2 G-A rules (EX-A)
 tbot.risk.portfolio:Book.friction_committed
 tbot.risk.portfolio:Book.friction_reserved
 tbot.risk.portfolio:Portfolio.fees_on
+tbot.risk.portfolio:Portfolio.float_on  # called as `portfolio.float_on(day)` by risk.losing_streak through a duck-typed receiver (a test double has no float_on), so the receiver type is not proven
 tbot.risk.portfolio:Portfolio.friction_committed
 tbot.risk.portfolio:Portfolio.friction_reserved
 tbot.risk.portfolio:Portfolio.has_fill  # REST2-1 (e604503) replaced its 3 engine uses with booked_under/booked_delta; not deleted here -- portfolio.py is outside this fix group's file ownership
 tbot.risk.portfolio:Position.unpaid_exit_friction
+tbot.storage.capital:AmountRefused  # operator CLI `python -m tbot.capital`: raised by parse_amount, caught by the command
+tbot.storage.capital:batch_key  # operator CLI `python -m tbot.capital`: the command derives the natural key
+tbot.storage.capital:capital_timeline  # pending G-CAPITALUI: the CAPITAL-UI group serves it from /api/trades (design 4.7); CORE ships the pure function and its tests first
+tbot.storage.capital:event_key  # operator CLI `python -m tbot.capital`: the command derives the natural key
+tbot.storage.capital:insert_capital_events  # operator CLI `python -m tbot.capital`: the only writer of the capital ledger, deliberately not reachable from tbot.app or tbot.web
+tbot.storage.capital:parse_amount  # operator CLI `python -m tbot.capital`: the exact-cents amount parser
+tbot.storage.capital:record_capital_events  # its own transaction around insert_capital_events, for callers other than the command; used by tests
 tbot.storage.db:journal_mode
 tbot.storage.exit_shadow:count_resolved_exit_shadows  # pending G-C: EXV-2 storage owner; G-C calls it -- see docs/audit/fix-REST3-25-round2-required.md
 tbot.storage.option_book:book_files

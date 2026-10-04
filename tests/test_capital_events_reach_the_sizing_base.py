@@ -203,3 +203,28 @@ def test_the_book_was_reset_to_a_cap_that_refuses_a_250_order(tmp_path):
     assert not _r2(short, 2.50, cfg).passed, "a $250.00 order cleared a cap of $249.9998"
     assert _r2(ok, 2.50, cfg).passed
     assert round(affordable_cap(cfg, ok, None), 2) == 250.00
+
+
+def test_the_candidate_filter_removed_the_dollar_ceiling_r2_now_has():
+    """``app.py`` used to hand ``affordable_cap`` a config with the ceiling REMOVED.
+
+    That mirrored an R2 that had no ceiling. R2 has one now (design 4.8), so any
+    ``affordable_cap`` call in ``app.py`` that builds its own config dict with a
+    ``max_cost_per_contract`` key is the proposer ranking a contract R2 will
+    refuse every cycle. Structural, because the path is the ranking loop of a
+    live cycle and no unit fixture reaches it cheaply.
+    """
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "src" / "tbot" / "app.py").read_text())
+    offenders = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "affordable_cap" and node.args
+                and isinstance(node.args[0], ast.Dict)):
+            keys = [k.value for k in node.args[0].keys
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+            if "max_cost_per_contract" in keys:
+                offenders.append(node.lineno)
+    assert not offenders, f"app.py line(s) {offenders} override max_cost_per_contract"

@@ -6,8 +6,10 @@ builds, and none of it touches the network, the clock or the operator's real
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
+import logging
 import sqlite3
 from pathlib import Path
 
@@ -120,3 +122,30 @@ def engine_for(portfolio: Portfolio, *, config: dict | None = None, **kw):
 
 
 ACCOUNT_AT = dt.datetime(2026, 9, 3, 15, 0, tzinfo=UTC)
+
+
+@contextlib.contextmanager
+def tbot_logs(level: int = logging.INFO):
+    """Collect every ``tbot.*`` record, surviving ``app.build``'s ``configure_logging``.
+
+    ``build`` calls ``logging.basicConfig(force=True)``, which strips every ROOT
+    handler -- including the one ``caplog`` installs -- so a test that builds an
+    application cannot use ``caplog`` for what happens after. A handler on the
+    ``tbot`` logger itself survives it.
+    """
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    logger = logging.getLogger("tbot")
+    handler = _Collect(level)
+    previous = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(level)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous)

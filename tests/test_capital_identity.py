@@ -268,6 +268,109 @@ def test_the_recorded_ledger_no_longer_replays_to_the_cent(tmp_path):
     assert pf.real_desk is True
 
 
+def _quiet_app(sub: Path, **env):
+    import tbot.app as app_mod
+
+    app = app_mod.build({"TBOT_DATA_DIR": str(sub), "TBOT_DRY_RUN": "true", **env})
+    app.engine.fetch_chain = lambda now: None
+    app.engine.fetch_news = lambda now: []
+    app.engine.marks = lambda: {}
+    app.engine.reconciled = True
+    app.quote_reader = None
+    app.spot_rotation = None
+    if app.dashboard is not None:
+        app.dashboard.regime_reader = None
+    return app
+
+
+def test_capital_events_switched_off_still_moved_the_book(tmp_path):
+    """Off means off: the table is on disk, and the book is the event-free book.
+
+    The recorded fills plus a deposit, a release and a withdrawal sit in the
+    ledger; with ``capital_events_enabled`` false the booted book is exactly the
+    golden's (the code before any capital event existed), and neither the boot
+    replay nor the live pickup applies a thing.
+    """
+    from tbot.storage.capital import record_capital_events
+    from tests._capital_cli_support import seed_fixture_fills
+    from tests._capital_support import SUNDAY_NOON, stored_event
+
+    golden = json.loads(GOLDEN.read_text())["final"]["book"]
+    seed = _quiet_app(tmp_path)
+    seed_fixture_fills(seed.conn)
+    record_capital_events(seed.conn, [
+        stored_event(kind="deposit", cents=13582, recorded_at=SUNDAY_NOON),
+        stored_event(kind="reserve_release", cents=17511, recorded_at=SUNDAY_NOON),
+        stored_event(kind="withdrawal", cents=5000, recorded_at=SUNDAY_NOON)])
+    seed.close()
+
+    off = _quiet_app(tmp_path, TBOT_CAPITAL_EVENTS_ENABLED="false")
+    try:
+        assert off.config["capital_events_enabled"] is False
+        assert book_fingerprint(off.engine.portfolio) == golden, (
+            "the switch is off and the book still moved")
+        off._apply_capital_events(dt.datetime(2026, 10, 4, 17, 0, tzinfo=dt.UTC))
+        assert book_fingerprint(off.engine.portfolio) == golden, (
+            "the live pickup applied an event with the switch off")
+        assert off.engine.portfolio.book.capital == ()
+    finally:
+        off.close()
+
+    on = _quiet_app(tmp_path)
+    try:
+        assert on.config["capital_events_enabled"] is True
+        assert book_fingerprint(on.engine.portfolio) != golden, "the switch on applied nothing"
+        assert on.engine.portfolio.float_amount == pytest.approx(1000.0 + 135.82 + 175.11 - 50.0)
+    finally:
+        on.close()
+
+
+def test_the_loop_is_identical_with_the_capital_ledger_on_and_off(tmp_path):
+    """Requirement zero, run for real: with an empty table the switch changes nothing.
+
+    Several real ``run_once`` cycles on the recorded fills, switch on against
+    switch off: the same cycle summaries, the same levels, and the same book, field
+    for field. Only a row in the table can make the two differ.
+    """
+    from tests._capital_cli_support import seed_fixture_fills
+
+    runs = {}
+    for label, flag in (("on", "true"), ("off", "false")):
+        sub = tmp_path / label
+        sub.mkdir()
+        seeder = _quiet_app(sub)
+        seed_fixture_fills(seeder.conn)
+        seeder.close()
+        app = _quiet_app(sub, TBOT_CAPITAL_EVENTS_ENABLED=flag)
+        try:
+            summaries = []
+            for i in range(4):
+                at = dt.datetime(2026, 10, 4, 17, 0, tzinfo=dt.UTC) + i * dt.timedelta(minutes=1)
+                result = app.run_once(at)
+                summaries.append((str(app.engine.ladder.level), result.summary()))
+            runs[label] = (summaries, book_fingerprint(app.engine.portfolio),
+                           app.engine.portfolio.book.capital)
+        finally:
+            app.close()
+    assert runs["on"][0] == runs["off"][0]
+    assert runs["on"][1] == runs["off"][1]
+    assert runs["on"][2] == runs["off"][2] == ()
+
+
+def test_the_capital_events_switch_ships_on_as_a_new_key():
+    """ON by default, through a NEW key (a settings row seeded from an older default
+    outranks a changed default), with a one-line rollback."""
+    from tbot.config import DEFAULTS, load_config
+    from tbot.storage.config_table import validate_overlay
+
+    assert DEFAULTS["capital_events_enabled"] is True
+    assert load_config(env={})["capital_events_enabled"] is True
+    assert load_config(env={"TBOT_CAPITAL_EVENTS_ENABLED": "false"})[
+        "capital_events_enabled"] is False
+    accepted, complaints = validate_overlay({"capital_events_enabled": False}, DEFAULTS)
+    assert accepted == {"capital_events_enabled": False} and not complaints
+
+
 if __name__ == "__main__":                              # pragma: no cover
     # `python tests/test_capital_identity.py --write PATH`: how the golden is made.
     # Run with the checkout under test first on sys.path; the verifier runs it at

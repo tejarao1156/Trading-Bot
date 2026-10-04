@@ -1,0 +1,87 @@
+"""Ledger and command helpers for the capital-ledger tests (CAPITAL-CORE).
+
+Not a test module. Builds a migrated ledger holding the recorded fills, and runs
+``python -m tbot.capital`` in-process with an injected clock, so a test never
+depends on the day it runs and never touches the operator's real
+``~/.trading-bot``.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import io
+import sqlite3
+from pathlib import Path
+
+from tests._capital_support import load_fixture_json
+
+
+def seed_fixture_fills(conn: sqlite3.Connection) -> int:
+    """Write the 93 recorded fills into ``conn``'s ``fill`` table, as the bot wrote them."""
+    from tbot.storage.trades import _contract_id
+
+    n = 0
+    for i, r in enumerate(load_fixture_json()):
+        cid = _contract_id(conn, r["occ"], "TSLA", r["filled_at"])
+        conn.execute(
+            """INSERT INTO fill (order_id, contract_id, qty, price, fees, spread_at_fill,
+                                 repriced_estimate, filled_at, idempotency_key, venue,
+                                 spread_estimated)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (f"fixture-order-{i}", cid, r["qty"], r["price"], r["fees"], r["spread"],
+             None, r["filled_at"], r["idempotency_key"], r["venue"],
+             r["spread_estimated"]))
+        n += 1
+    return n
+
+
+def make_ledger(tmp_path: Path, *, fixture: bool = True) -> Path:
+    """``<tmp>/tbot.sqlite3``: migrated, and holding the recorded fills if asked."""
+    from tbot.storage.db import connect, migrate
+
+    path = tmp_path / "tbot.sqlite3"
+    conn = connect(path)
+    migrate(conn)
+    if fixture:
+        seed_fixture_fills(conn)
+    conn.close()
+    return path
+
+
+def run_cli(tmp_path: Path, *argv: str, now: dt.datetime,
+            env: dict[str, str] | None = None) -> tuple[int, str]:
+    """``python -m tbot.capital`` in-process: ``(exit code, everything it printed)``."""
+    from tbot import capital
+
+    buf = io.StringIO()
+    code = capital.main(list(argv), now=now, out=buf,
+                        environ={"TBOT_DATA_DIR": str(tmp_path), **(env or {})})
+    return code, buf.getvalue()
+
+
+def table_rows(path: Path) -> list[tuple]:
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return conn.execute(
+            "SELECT event_key, kind, amount_cents, effective_date FROM capital_event "
+            "ORDER BY event_id").fetchall()
+    finally:
+        conn.close()
+
+
+def add_open_position(path: Path, *, occ: str = "TSLA261009C00380000",
+                      price: float = 2.00) -> None:
+    """One more Webull buy that nothing has sold: a position held overnight."""
+    from tbot.storage.db import connect
+    from tbot.storage.trades import _contract_id
+
+    conn = connect(path)
+    try:
+        at = "2026-10-02T14:00:00.000000+00:00"
+        cid = _contract_id(conn, occ, "TSLA", at)
+        conn.execute(
+            """INSERT INTO fill (order_id, contract_id, qty, price, fees, spread_at_fill,
+                                 filled_at, idempotency_key, venue, spread_estimated)
+               VALUES ('open-order', ?, 1, ?, 0.05, 0.04, ?, ?, 'webull', 0)""",
+            (cid, price, at, f"entry|2026-10-02|{occ}:buy:1|1|{price:.2f}#0:0"))
+    finally:
+        conn.close()

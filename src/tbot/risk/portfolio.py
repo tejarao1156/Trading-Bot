@@ -599,7 +599,7 @@ class Book:
     asks with. A day is a session, not a slice of UTC.
     """
     reserve: float = 0.0
-    """Profit swept out of the float. Monotonic: it never decreases.
+    """Profit swept out of the float. No FILL ever lowers it.
 
     The ratchet is the whole point of the model. Once a dollar of realised
     profit has been swept it is no longer available to lose, so a losing trade
@@ -607,11 +607,16 @@ class Book:
     than being cushioned by money the operator has already banked. Reserve that
     could fall would fund the loss, and the float would quietly grow.
 
-    Maintained by :meth:`_sweep`, which runs on every fill, so this is a
-    **projection of the fill log** exactly as the positions are: replaying the
-    same ledger reproduces the same reserve, because a running maximum over an
-    ordered sequence is deterministic. Nothing has to persist it, and replay
-    stays pure.
+    **One thing lowers it: the operator's own ``reserve_release`` capital event**
+    (``python -m tbot.capital release-reserve``), a recorded act that moves banked
+    profit back into the float -- adding to it, never refilling it, so the dollars
+    already lost stay lost. Nothing the bot does can; ``swept`` only raises it.
+
+    Maintained by :meth:`swept`, which runs on every fill, so this is a
+    **projection of the fill log and the capital events** exactly as the
+    positions are: replaying the same ledger reproduces the same reserve, because
+    a running maximum over an ordered sequence is deterministic and an event
+    commutes with it. Nothing has to persist it, and replay stays pure.
     """
     float_amount: float | None = None
     """The float in force: the opening mandate plus the capital events applied.

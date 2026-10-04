@@ -206,6 +206,20 @@ def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     contract -- passed, the stacking this rule was fixed for. The basis is now
     :func:`_unmarked_basis`: marked equity, never more than the book at cost.
     With no winner open nothing changes, and a loss still tightens at once.
+
+    **The cap also has a dollar ceiling** (the capital ledger, design 4.8): it is
+    ``min(fraction x basis, max_cost_per_contract)``, so money added to the float
+    buys more positions, never a bigger one, and raising trade size is one explicit
+    setting rather than a side effect of a deposit. A ``max_cost_per_contract`` of
+    zero means no ceiling, exactly as R16 reads it. With the recorded ledger the
+    ceiling never binds (the basis is at most the $1,000 float, so a quarter of it
+    is at most $250), which is why this changed no verdict there.
+
+    **It refuses everything while the sizing base is unknown.** When the capital
+    record could not be read at boot (``capital_record_unknown`` in the config, set
+    by ``app.build`` and cleared by the first successful pickup), a withdrawal that
+    is on record and missing here would overstate every cap, so no entry is sized
+    -- on the armed desk as well as the unarmed one. Exits are not R2's business.
     """
     unknown = ctx.config.get("capital_record_unknown")
     if unknown:

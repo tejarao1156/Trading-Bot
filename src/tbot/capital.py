@@ -303,8 +303,11 @@ def _list(conn, cfg: dict, at: dt.datetime, emit) -> int:
         return 0
     for ev in events:
         instant = ev.instant
-        stamp = (instant.astimezone(ET).strftime("%a %d %b %Y %H:%M ET")
-                 if instant is not None else f"unreadable stamp {ev.recorded_at!r}")
+        try:
+            stamp = (instant.astimezone(ET).strftime("%a %d %b %Y %H:%M ET")
+                     if instant is not None else f"unreadable stamp {ev.recorded_at!r}")
+        except (OverflowError, ValueError, OSError):      # a hand-edited absurd stamp
+            stamp = f"unplaceable stamp {ev.recorded_at!r}"
         if ev.event_key in applied:
             state = "applied"
             if ev.kind == "deposit":
@@ -376,7 +379,10 @@ def _write(conn, cfg: dict, at: dt.datetime, emit, *, verb: str, amount_text: st
     by_batch = {e.batch_key: e for e in events}
     if base_key in by_batch and not again:
         first = by_batch[base_key]
-        when = first.instant.astimezone(ET).strftime("%a %d %b %H:%M ET") if first.instant else "?"
+        try:
+            when = first.instant.astimezone(ET).strftime("%a %d %b %H:%M ET") if first.instant else "?"
+        except (OverflowError, ValueError, OSError):
+            when = "an unplaceable time"
         emit(f"already recorded at {when} as event #{first.event_id} ({base_key}); "
              f"nothing written. Pass --again if this is a SECOND, separate one.")
         return 0
@@ -475,7 +481,10 @@ def _write(conn, cfg: dict, at: dt.datetime, emit, *, verb: str, amount_text: st
              f"float's share, deliberately.")
     if verb in ("remove", "remove-float") and before.held:
         cap_after = min(after.cap, after.base * float(cfg.get("max_position_fraction") or 0.0))
-        over = [f"{occ} holds {_usd(cost)}" for occ, cost in after.held if cost > cap_after]
+        # Only what THIS withdrawal pushed over: a position that was already over
+        # the old cap was not made so by the money going out.
+        over = [f"{occ} holds {_usd(cost)}" for occ, cost in after.held
+                if cap_after < cost <= before.cap]
         if over:
             emit(f"Open book: {'; '.join(over)}, over the new per-position cap "
                  f"({_usd(cap_after)}). Positions are not touched; new entries into them "
