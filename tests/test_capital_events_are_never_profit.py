@@ -14,15 +14,20 @@ that mistake reinstated.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 
 import pytest
 
 from tbot.risk.losing_streak import losing_streak
 from tbot.risk.portfolio import Portfolio
-from tbot.storage.capital import load_capital_events, record_capital_events
+from tbot.storage.capital import (
+    capital_timeline,
+    load_capital_events,
+    record_capital_events,
+)
 from tbot.storage.db import connect, migrate
 from tbot.storage.roundtrips import pnl_summary, read_round_trips
-from tbot.storage.trades import rebuild_portfolio
+from tbot.storage.trades import load_fills, rebuild_portfolio
 from tests._capital_support import (
     OCC_A,
     OCC_B,
@@ -32,6 +37,7 @@ from tests._capital_support import (
     fill,
     round_trip,
     stored_event,
+    tbot_logs,
 )
 from tests.test_readiness_reads_the_ledger import OCC, _fill
 
@@ -156,25 +162,75 @@ def _two_trips(conn) -> None:
           at=dt.datetime(2026, 9, 29, 15, 0, tzinfo=UTC))
 
 
+def _replay_lines(records) -> list[str]:
+    return [r.getMessage() for r in records
+            if r.getMessage().startswith("replayed") and "fills" in r.getMessage()]
+
+
 def test_a_capital_row_was_counted_as_a_trade(ledger):
-    """The trade reader, the headline and the win rate never see the table."""
+    """Every reader that COUNTS trades -- and the ones this build added -- ignores a capital row.
+
+    The trade reader never opens the capital table, so asserting only that it
+    ignores it proves nothing about this build. The readers that DO see both kinds
+    of row are the replay (``rebuild_portfolio`` merges events into the fill
+    stream and reports how many fills it replayed) and the Trades timeline
+    (``capital_timeline`` interleaves round trips and capital rows in one list): a
+    capital row counted as a fill, or drawn as a trade, shows up in the replay's
+    count, in the timeline's trade entries, or in the per-trip balances beside them.
+    """
     _two_trips(ledger)
     trips_before, orphans_before = read_round_trips(ledger)
     summary_before = pnl_summary(trips_before, now=NOW)
+    fills_before = load_fills(ledger)
+    with tbot_logs(logging.INFO) as records:
+        positions_before = rebuild_portfolio(ledger, 1000.0).book.positions
+    replayed_before = _replay_lines(records)
+    assert len(replayed_before) == 1 and "replayed 4 fills" in replayed_before[0], replayed_before
+    timeline_before = capital_timeline(trips_before, [], set(), 1000.0, complete=True)
 
     record_capital_events(ledger, [
         stored_event(kind="deposit", cents=13582, recorded_at=SUNDAY_NOON),
         stored_event(kind="withdrawal", cents=5000, recorded_at=SUNDAY_NOON),
         stored_event(kind="reserve_release", cents=1000, recorded_at=SUNDAY_NOON)])
-    assert len(load_capital_events(ledger)) == 3
+    events = load_capital_events(ledger)
+    assert len(events) == 3
 
+    # The readers that never open the table.
     trips, orphans = read_round_trips(ledger)
     assert (trips, orphans) == (trips_before, orphans_before)
+    assert load_fills(ledger) == fills_before, "a capital row came back as a fill"
     summary = pnl_summary(trips, now=NOW)
     assert summary == summary_before, (
         "a capital event reached today / week / all-time / by_day")
     assert summary["all_time"]["trades"] == 2
     assert [t.won for t in trips] == [True, False], "win rate input moved"
+
+    # The replay: three capital rows were applied, and not one of them was a fill.
+    with tbot_logs(logging.INFO) as records:
+        pf = rebuild_portfolio(ledger, 1000.0)
+    assert len(pf.book.capital) == 3
+    lines = _replay_lines(records)
+    assert len(lines) == 1 and "replayed 4 fills" in lines[0], (
+        f"the replay counted a capital row as a fill: {lines}")
+    assert any("replayed 3 capital event" in r.getMessage() for r in records)
+    assert pf.book.positions.keys() == positions_before.keys(), (
+        "a capital row opened or closed a position")
+    assert pf.realised_pnl == pytest.approx(rebuild_portfolio(
+        ledger, 1000.0, capital_events=[]).realised_pnl)
+
+    # The timeline: the trade entries are exactly the round trips, in order.
+    timeline = capital_timeline(trips, events, {c.event_key for c in pf.book.capital},
+                                1000.0, complete=True)
+    trade_entries = [e for e in timeline["timeline"] if e["kind"] == "trade"]
+    capital_entries = [e for e in timeline["timeline"] if e["kind"] != "trade"]
+    assert sorted(e["trade"] for e in trade_entries) == list(range(len(trips))) == [0, 1], (
+        "a capital row was drawn as a trade, or a trade went missing")
+    assert sorted(e["kind"] for e in capital_entries) == [
+        "deposit", "reserve_release", "start", "withdrawal"]
+    assert len(timeline["trips"]) == len(trips)
+    before_trade_entries = [e for e in timeline_before["timeline"] if e["kind"] == "trade"]
+    assert [(e["trade"], e["counted"]) for e in sorted(trade_entries, key=lambda e: e["trade"])] == [
+        (e["trade"], e["counted"]) for e in sorted(before_trade_entries, key=lambda e: e["trade"])]
 
 
 def test_book_total_stopped_reconciling_once_money_was_added(ledger):

@@ -149,3 +149,74 @@ def tbot_logs(level: int = logging.INFO):
     finally:
         logger.removeHandler(handler)
         logger.setLevel(previous)
+
+
+# ------------------------------------------------- a capital table that cannot be read
+class _LockableCapitalConnection(sqlite3.Connection):
+    """A REAL SQLite connection whose row reads of ``capital_event`` can be made to fail.
+
+    The failure is a genuine ``sqlite3.OperationalError('database is locked')`` raised
+    by ``execute`` the way a locked, corrupt or half-restored table raises one, and
+    it is raised only for the statement that reads the table's rows. The table is
+    still *there* (``table_present`` answers, ``migrate`` can add its triggers), so
+    the code under test reaches its own read and has to decide what a failed read
+    means.
+
+    Why a connection and not a stand-in for ``load_capital_events``: a test that
+    replaces the loader wholesale hands the caller an exception whatever it asked
+    for, so the loader's ``strict`` argument is never exercised and a lenient read
+    (``strict=False``, which swallows the error and answers ``[]``) passes every
+    assertion. Only a failure raised BELOW the loader tells the two reads apart.
+    """
+
+    locked = False
+
+    def execute(self, sql, *args, **kwargs):
+        if type(self).locked and "FROM capital_event" in str(sql):
+            raise sqlite3.OperationalError("database is locked")
+        return super().execute(sql, *args, **kwargs)
+
+
+class CapitalTableLock:
+    """The switch: ``on()`` makes capital rows unreadable, ``off()`` restores them."""
+
+    def on(self) -> None:
+        _LockableCapitalConnection.locked = True
+
+    def off(self) -> None:
+        _LockableCapitalConnection.locked = False
+
+
+def open_lockable_ledger(path) -> sqlite3.Connection:
+    """``storage.db.connect`` over a connection whose capital rows can be locked."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(p), isolation_level=None, check_same_thread=False,
+                           factory=_LockableCapitalConnection)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    return conn
+
+
+def quiet_app(tmp_path, **env):
+    """A built ``Application`` over ``tmp_path`` that fetches nothing and trades nothing.
+
+    Real ``build`` (real engine, real drawdown latch file under ``tmp_path``, real
+    ledger connection), with every network-facing seam replaced by an empty one, so
+    a test can call the live pickup (``_apply_capital_events``) and the engine's
+    own halt gate (``engine._drawdown_gate``) on the objects the bot really runs.
+    """
+    import tbot.app as app_mod
+
+    app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true", **env})
+    app.engine.fetch_chain = lambda now: None
+    app.engine.fetch_news = lambda now: []
+    app.engine.marks = lambda: {}
+    app.engine.reconciled = True
+    app.quote_reader = None
+    app.spot_rotation = None
+    if app.dashboard is not None:
+        app.dashboard.regime_reader = None
+    return app

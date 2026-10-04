@@ -325,14 +325,43 @@ def test_capital_events_switched_off_still_moved_the_book(tmp_path):
         on.close()
 
 
+def _r2_verdict(app):
+    """What R2 says about a one-contract order on a $1,000 account, off THIS app's config.
+
+    An idle ``run_once`` never proposes an order, so the loop alone cannot show that
+    an empty capital table leaves the sizing rules as they were. R2 is where the
+    "capital record unknown" hold is read: ask it directly, with the engine's own
+    configuration object (the hold travels in it).
+    """
+    from tbot.risk.order import AccountState
+    from tbot.risk.rules import RuleContext, r2_max_position
+    from tests.test_risk_rules import ASOF, TRADING_TS, quote, single_leg
+
+    account = AccountState(equity=1000.0, cash=1000.0, buying_power=1000.0,
+                           held_cost_by_occ={})
+    ctx = RuleContext(account=account, config=app.engine.config, now=TRADING_TS, asof=ASOF)
+    verdict = r2_max_position(single_leg(quote=quote(), limit_price=1.42, quantity=1), ctx)
+    return verdict.passed, verdict.detail
+
+
 def test_the_loop_is_identical_with_the_capital_ledger_on_and_off(tmp_path):
     """Requirement zero, run for real: with an empty table the switch changes nothing.
 
     Several real ``run_once`` cycles on the recorded fills, switch on against
     switch off: the same cycle summaries, the same levels, and the same book, field
-    for field. Only a row in the table can make the two differ.
+    for field. Only a row in the table can make the two differ -- and then it must:
+    the SAME running application is handed a deposit afterwards, and the switch on
+    picks it up on its next cycle (once) while the switch off does not move at all.
+
+    Two defects this used to let through, because four idle cycles never reach the
+    sizing rules and never see a row: an EMPTY capital table marking the sizing base
+    unknown (R2 then refuses every entry, and the identity claim is false), and the
+    live pickup being deleted from the loop (switch on and switch off look the same
+    until a row exists).
     """
+    from tbot.storage.capital import record_capital_events
     from tests._capital_cli_support import seed_fixture_fills
+    from tests._capital_support import SUNDAY_NOON, stored_event
 
     runs = {}
     for label, flag in (("on", "true"), ("off", "false")):
@@ -343,18 +372,46 @@ def test_the_loop_is_identical_with_the_capital_ledger_on_and_off(tmp_path):
         seeder.close()
         app = _quiet_app(sub, TBOT_CAPITAL_EVENTS_ENABLED=flag)
         try:
+            # An empty table is KNOWN to be empty: nothing is unknown, and R2 sizes as before.
+            assert "capital_record_unknown" not in app.config, (
+                "an empty capital table was booted as an unreadable one")
+            r2_empty = _r2_verdict(app)
+            assert r2_empty[0], r2_empty
             summaries = []
             for i in range(4):
                 at = dt.datetime(2026, 10, 4, 17, 0, tzinfo=dt.UTC) + i * dt.timedelta(minutes=1)
                 result = app.run_once(at)
                 summaries.append((str(app.engine.ladder.level), result.summary()))
-            runs[label] = (summaries, book_fingerprint(app.engine.portfolio),
-                           app.engine.portfolio.book.capital)
+            assert "capital_record_unknown" not in app.config
+            idle = book_fingerprint(app.engine.portfolio)
+            capital_idle = app.engine.portfolio.book.capital
+
+            # Now a row exists. Same process, two more cycles.
+            record_capital_events(app.conn, [stored_event(
+                kind="deposit", cents=13582, recorded_at=SUNDAY_NOON)])
+            for i in range(4, 6):
+                at = dt.datetime(2026, 10, 4, 17, 0, tzinfo=dt.UTC) + i * dt.timedelta(minutes=1)
+                app.run_once(at)
+            runs[label] = {
+                "summaries": summaries, "idle": idle, "capital_idle": capital_idle,
+                "r2": r2_empty, "after": book_fingerprint(app.engine.portfolio),
+                "keys": [c.event_key for c in app.engine.portfolio.book.capital],
+                "cash": app.engine.portfolio.cash, "float": app.engine.portfolio.float_amount,
+            }
         finally:
             app.close()
-    assert runs["on"][0] == runs["off"][0]
-    assert runs["on"][1] == runs["off"][1]
-    assert runs["on"][2] == runs["off"][2] == ()
+    assert runs["on"]["summaries"] == runs["off"]["summaries"]
+    assert runs["on"]["idle"] == runs["off"]["idle"]
+    assert runs["on"]["capital_idle"] == runs["off"]["capital_idle"] == ()
+    assert runs["on"]["r2"] == runs["off"]["r2"]
+
+    # Off means off: the row is in the table and the book did not move.
+    assert runs["off"]["after"] == runs["off"]["idle"] and runs["off"]["keys"] == []
+    # On means on: the running application took the deposit in, exactly once.
+    assert len(runs["on"]["keys"]) == 1, runs["on"]["keys"]
+    assert runs["on"]["cash"] == pytest.approx(runs["off"]["cash"] + 135.82), (
+        "the switch is on and the loop never picked the recorded deposit up")
+    assert runs["on"]["float"] == pytest.approx(runs["off"]["float"] + 135.82)
 
 
 def test_the_capital_events_switch_ships_on_as_a_new_key():

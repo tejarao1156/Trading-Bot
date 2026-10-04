@@ -10,6 +10,8 @@ from __future__ import annotations
 import datetime as dt
 import io
 import sqlite3
+import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 from tests._capital_support import load_fixture_json
@@ -85,3 +87,34 @@ def add_open_position(path: Path, *, occ: str = "TSLA261009C00380000",
             (cid, price, at, f"entry|2026-10-02|{occ}:buy:1|1|{price:.2f}#0:0"))
     finally:
         conn.close()
+
+
+def collect_children(procs: Sequence[subprocess.Popen], *, patience_s: float = 120.0,
+                     rounds: int = 5) -> list[str]:
+    """Every child's output, without mistaking a PAUSED parent for a hung child.
+
+    ``communicate(timeout=)`` is wall-clock. This suite's CPU governor stops the
+    pytest process (SIGSTOP) to protect the live bot; a stop longer than the
+    timeout, while the children ran on to completion, made ``communicate`` raise on
+    resume although nothing had hung -- a 142 s test that failed on a 2 s command
+    (``test_two_capital_commands_at_once_wrote_two_rows``, twice in a full run). A
+    child that has already exited is collected whatever the clock says; one that is
+    still running gets another window, up to ``rounds`` of them; only then is it
+    killed and the test failed. A real hang still fails, after ``patience_s *
+    rounds`` of an unresponsive child rather than of a paused test.
+    """
+    outputs: list[str] = []
+    for proc in procs:
+        for _ in range(rounds):
+            try:
+                outputs.append(proc.communicate(timeout=patience_s)[0].decode())
+                break
+            except subprocess.TimeoutExpired:
+                if proc.poll() is not None:              # it finished while this process was stopped
+                    outputs.append(proc.communicate()[0].decode())
+                    break
+        else:
+            proc.kill()
+            proc.communicate()
+            raise AssertionError(f"a child process was still running after {rounds} x {patience_s:.0f} s")
+    return outputs

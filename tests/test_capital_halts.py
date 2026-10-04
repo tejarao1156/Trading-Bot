@@ -17,6 +17,7 @@ that mistake reinstated.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 
 import pytest
 
@@ -34,8 +35,10 @@ from tests._capital_support import (
     et,
     fill,
     fixture_fill_rows,
+    quiet_app,
     round_trip,
     stored_event,
+    tbot_logs,
 )
 
 MON = dt.date(2026, 9, 28)
@@ -158,58 +161,152 @@ def test_a_withdrawal_armed_the_drawdown_halt_by_accident():
         "taking $500 out of an untouched $1,000 float read as a 50% drawdown")
 
 
-def test_a_deposit_lifted_a_standing_drawdown_halt(tmp_path):
-    """The latch is a file and stands until its own command clears it.
+PICKUP_AT = dt.datetime(2026, 10, 4, 17, 0, tzinfo=dt.UTC)     # a Sunday: the market is shut
 
-    A deposit that carries float equity back above the halt level does not clear
-    it; the desk stays shut and the operator is told how to open it.
+
+def _drawn_down_app(tmp_path):
+    """A built bot whose book has lost $850 of a $1,000 float, with the halt armed.
+
+    The real application, the real engine gate and the real latch file: the
+    objects a deposit meets in production. The loss is booked straight onto the
+    engine's portfolio and the gate arms the latch exactly as it does every cycle.
     """
-    pf = Portfolio(starting_cash=1000.0)
+    app = quiet_app(tmp_path)
+    pf = app.engine.portfolio
     pf.apply_fill(fill(OCC_A, 1, 8.50, et(2026, 9, 30, 10, 0)), fill_key="in")
     pf.apply_fill(fill(OCC_A, -1, 0.00, et(2026, 9, 30, 11, 0)), fill_key="out")
     assert pf.realised_pnl == pytest.approx(-850.0)
-    halt = DrawdownHalt(tmp_path / "drawdown_halt.json")
-    state = float_state(pf, CFG)
-    assert state.breached
-    assert halt.arm(state, dt.datetime(2026, 9, 30, 15, 0, tzinfo=dt.UTC))
+    assert float_state(pf, app.engine.config).breached
+    gate = app.engine._drawdown_gate({})
+    assert gate and gate.startswith("DRAWDOWN HALT"), gate
+    assert app.engine.drawdown_halt.record().halted
+    return app
 
-    pf.apply_capital_event(applied("deposit", 100000, recorded_at=SUN_AFTER))
-    after = float_state(pf, CFG)
-    assert not after.breached, "the premise: the book is now above the new halt level"
 
-    assert halt.record().halted, "a deposit cleared a halt that waits for a person"
-    assert halt.arm(after, dt.datetime(2026, 10, 5, 15, 0, tzinfo=dt.UTC)) is False
+def test_a_deposit_lifted_a_standing_drawdown_halt(tmp_path):
+    """The latch is a file and stands until its own command clears it.
+
+    A deposit the RUNNING BOT picks up, large enough to carry float equity back
+    above the new halt level, must neither clear the latch nor let the gate
+    reopen the desk. The path under test is the one a deposit really takes: the
+    command's row, ``Application._apply_capital_events`` and the engine's own
+    ``_drawdown_gate`` on the next cycle, over the latch file on disk.
+    """
+    app = _drawn_down_app(tmp_path)
+    try:
+        halt = app.engine.drawdown_halt
+        record_capital_events(app.conn, [stored_event(
+            kind="deposit", cents=100000, recorded_at=SUNDAY_NOON)])
+        app._apply_capital_events(PICKUP_AT)
+
+        pf = app.engine.portfolio
+        assert pf.float_amount == pytest.approx(2000.0)
+        after = float_state(pf, app.engine.config)
+        assert not after.breached, "the premise: the book is now above the new halt level"
+
+        assert halt.record().halted, "the pickup of a deposit cleared a halt that waits for a person"
+        assert DrawdownHalt(tmp_path / "drawdown_halt.json").record().halted, (
+            "the latch file on disk was cleared by the deposit")
+        gate = app.engine._drawdown_gate({})
+        assert gate and gate.startswith("DRAWDOWN HALT"), (
+            f"the next cycle's gate reopened the desk after a deposit: {gate!r}")
+        assert halt.arm(after, dt.datetime(2026, 10, 5, 15, 0, tzinfo=dt.UTC)) is False
+    finally:
+        app.close()
 
 
 def test_a_deposit_ended_an_acknowledged_episode_the_operator_had_not_seen_end(tmp_path):
-    """The existing rule, with a deposit as the cause: it expires an acknowledgement.
+    """The existing rule, with a deposit as the cause: only the GATE expires an acknowledgement.
 
     ``expire_acknowledgement`` drops a standing ``resume_below`` once the book is
-    back above the halt level. A deposit can do that; this pins that it does it
-    through the same, documented rule and not through a new path.
+    back above the halt level, and it is called by the engine's gate on a cycle. A
+    deposit can bring the book back above the level; this pins that it ends the
+    episode through that one documented rule -- said out loud at WARNING -- and
+    that picking the deposit up is not itself a second path to ending it.
     """
-    pf = Portfolio(starting_cash=1000.0)
-    pf.apply_fill(fill(OCC_A, 1, 8.50, et(2026, 9, 30, 10, 0)), fill_key="in")
-    pf.apply_fill(fill(OCC_A, -1, 0.00, et(2026, 9, 30, 11, 0)), fill_key="out")
-    halt = DrawdownHalt(tmp_path / "drawdown_halt.json")
-    halt.arm(float_state(pf, CFG), dt.datetime(2026, 9, 30, 15, 0, tzinfo=dt.UTC))
-    assert halt.clear(by="test", now=dt.datetime(2026, 10, 1, 13, 0, tzinfo=dt.UTC))
-    assert halt.record().resume_below is not None
-    assert halt.expire_acknowledgement(float_state(pf, CFG)) is False
+    app = _drawn_down_app(tmp_path)
+    try:
+        halt = app.engine.drawdown_halt
+        assert halt.clear(by="test", now=dt.datetime(2026, 10, 1, 13, 0, tzinfo=dt.UTC))
+        assert halt.record().resume_below is not None
+        assert app.engine._drawdown_gate({}) is None, "acknowledged: the desk trades on"
+        assert halt.record().resume_below is not None, "no deposit yet: the episode stands"
 
-    pf.apply_capital_event(applied("deposit", 100000, recorded_at=SUN_AFTER))
-    assert halt.expire_acknowledgement(float_state(pf, CFG)) is True
-    assert halt.record().resume_below is None
+        record_capital_events(app.conn, [stored_event(
+            kind="deposit", cents=100000, recorded_at=SUNDAY_NOON)])
+        app._apply_capital_events(PICKUP_AT)
+
+        assert not float_state(app.engine.portfolio, app.engine.config).breached, (
+            "the premise: the deposit brought the book back above the halt level")
+        assert halt.record().resume_below is not None, (
+            "picking a deposit up ended an acknowledged episode by itself, outside the gate's rule")
+
+        with tbot_logs(logging.WARNING) as records:
+            assert app.engine._drawdown_gate({}) is None
+        assert halt.record().resume_below is None
+        assert any("acknowledgement" in r.getMessage() and "has expired" in r.getMessage()
+                   for r in records), [r.getMessage() for r in records]
+    finally:
+        app.close()
+
+
+class _BookRacesTheReader:
+    """A portfolio whose published book changes between ANY two reads of it.
+
+    It is a deposit landing on the loop thread while the dashboard thread is part
+    way through a read. Every access hands out the next book: the first is the book
+    BEFORE the deposit, every later one the book AFTER it. A reader that takes
+    ``.book`` once is given one instant; a reader that asks the portfolio three
+    separate questions (float, reserve, equity) is given answers from both sides.
+    """
+
+    def __init__(self, before, after):
+        self._books = [before, after]
+        self.starting_cash = before.cash
+
+    def _next(self):
+        return self._books.pop(0) if len(self._books) > 1 else self._books[0]
+
+    @property
+    def book(self):
+        return self._next()
+
+    @property
+    def float_amount(self):
+        return self._next().float_amount
+
+    @property
+    def reserve(self):
+        return self._next().reserve
+
+    def equity(self, marks=None):
+        return self._next().equity(marks)
 
 
 def test_the_float_state_pairs_one_books_cash_with_one_books_float():
-    """``float_state`` reads float, reserve and equity off ONE published book."""
+    """``float_state`` reads float, reserve and equity off ONE published book.
+
+    On a flat, unswept book ``equity - reserve`` IS the float, before a deposit and
+    after it. A state whose float is the old book's and whose equity is the new
+    book's breaks that identity by exactly the deposit, which is the dashboard
+    showing a drawdown (or a recovery) that never happened for one render.
+    """
     pf = Portfolio(starting_cash=1000.0)
+    before = pf.book
     pf.apply_capital_event(applied("deposit", 13582, recorded_at=SUNDAY_NOON))
     state = float_state(pf, CFG)
     book = pf.book
     assert (state.float_amount, state.reserve, state.equity) == (
         book.float_amount, book.reserve, book.equity(None))
+
+    racing = _BookRacesTheReader(before, pf.book)
+    raced = float_state(racing, CFG)
+    assert raced.equity - raced.reserve == pytest.approx(raced.float_amount), (
+        f"float_state paired float {raced.float_amount} with equity {raced.equity} "
+        f"and reserve {raced.reserve}: they come from different books")
+    assert raced.float_amount == pytest.approx(before.float_amount), (
+        "one read of the portfolio should be one instant: the book it first handed out")
+    assert raced.drawdown_fraction == 0.0 and not raced.breached
 
 
 def test_a_stand_in_without_a_book_still_reads_the_float():

@@ -15,6 +15,7 @@ import contextlib
 import dataclasses
 import datetime as dt
 import logging
+import sqlite3
 import sys
 
 import pytest
@@ -37,8 +38,10 @@ from tbot.storage.trades import rebuild_portfolio
 from tests._capital_support import (
     MONDAY_MIDDAY,
     SUNDAY_NOON,
+    CapitalTableLock,
     applied,
     fixture_fill_rows,
+    open_lockable_ledger,
     raw_insert,
     stored_event,
     tbot_logs,
@@ -384,15 +387,60 @@ def test_a_dashboard_read_paired_new_cash_with_the_old_float():
 
 
 # ------------------------------------------------------------ unknown is not zero
+@pytest.fixture()
+def locked_table(monkeypatch):
+    """Every ledger connection ``build`` opens can have its capital rows made unreadable.
+
+    The failure is raised BELOW ``load_capital_events`` (a real
+    ``sqlite3.OperationalError`` from the connection), so the loader's ``strict``
+    argument decides what the caller sees. These tests used to replace the loader
+    itself with a function that raised, and then ``strict=False`` -- which swallows
+    the error and answers ``[]`` -- passed every one of them.
+    """
+    lock = CapitalTableLock()
+    monkeypatch.setattr(app_mod, "connect", open_lockable_ledger)
+    yield lock
+    lock.off()
+
+
+def test_a_locked_capital_table_read_as_no_events(tmp_path, locked_table):
+    """The two reads differ in exactly the way that matters, one level below the app.
+
+    ``[]`` from the lenient read means "I could not read it" to a reporter and must
+    never mean "no events" to a caller that sizes money; the boot read reports the
+    reason instead of an empty list that looks like a fresh ledger.
+    """
+    conn = open_lockable_ledger(tmp_path / "tbot.sqlite3")
+    migrate(conn)
+    record_capital_events(conn, [stored_event(kind="withdrawal", cents=20000,
+                                              recorded_at=SUNDAY_NOON)])
+    assert len(load_capital_events(conn, strict=True)) == 1
+
+    locked_table.on()
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        load_capital_events(conn, strict=True)
+    assert load_capital_events(conn) == [], "the lenient read is for reporters only"
+
+    events, why = app_mod._read_capital_at_boot(conn, {})
+    assert events == [] and why is not None and "database is locked" in why, (
+        "an unreadable capital table was handed to boot as 'no events'")
+
+    locked_table.off()
+    events, why = app_mod._read_capital_at_boot(conn, {})
+    assert why is None and [e.kind for e in events] == ["withdrawal"]
+    conn.close()
+
+
 def test_the_armed_desk_took_an_unreadable_capital_table_for_zero_events(
-        tmp_path, monkeypatch):
+        tmp_path, locked_table):
     """Red team correction 4: the PRODUCTION desk must not size on 'no events'.
 
     ``ledger_unreadable`` reaches only the unarmed desk's broker (the third link
     of ``build``'s ``or`` chain), so an armed desk with a capital table that fails
     to read used to size every cap on a base that may be missing a withdrawal.
     Now R2 refuses new entries (and says why) until a read succeeds; exits are
-    never gated. The first successful pickup applies the rows and lifts it.
+    never gated. The first successful pickup applies the rows and lifts it -- and
+    a pickup whose read FAILS lifts nothing.
     """
     from tbot.broker.simulator import SimulatedBroker
     from tbot.risk.order import AccountState
@@ -404,42 +452,80 @@ def test_the_armed_desk_took_an_unreadable_capital_table_for_zero_events(
         kind="withdrawal", cents=20000, recorded_at=SUNDAY_NOON)])
     seed.close()
 
-    real = app_mod.load_capital_events
+    def r2(app):
+        account = AccountState(equity=1000.0, cash=1000.0, buying_power=1000.0,
+                               held_cost_by_occ={})
+        ctx = RuleContext(account=account, config=app.engine.config, now=TRADING_TS,
+                          asof=ASOF)
+        return r2_max_position(single_leg(quote=quote(), limit_price=1.42, quantity=1), ctx)
 
-    def unreadable(conn, **_kw):
-        raise OSError("disk I/O error")
-
-    monkeypatch.setattr(app_mod, "load_capital_events", unreadable)
+    locked_table.on()
     with tbot_logs() as records:
         armed = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"},
                               broker=SimulatedBroker())        # an injected broker: 'armed'
     try:
-        assert any("CAPITAL RECORD UNREADABLE AT BOOT" in r.getMessage() for r in records)
-        assert armed.config["capital_record_unknown"]
+        assert any("CAPITAL RECORD UNREADABLE AT BOOT" in r.getMessage() for r in records), (
+            "a locked capital table was booted as an empty one")
+        assert "database is locked" in str(armed.config.get("capital_record_unknown"))
         assert armed.engine.config is armed.config, (
             "the engine holds a COPY of the configuration: the hold would never reach "
             "the rules")
-        account = AccountState(equity=1000.0, cash=1000.0, buying_power=1000.0,
-                               held_cost_by_occ={})
-        ctx = RuleContext(account=account, config=armed.engine.config, now=TRADING_TS,
-                          asof=ASOF)
-        verdict = r2_max_position(single_leg(quote=quote(), limit_price=1.42, quantity=1), ctx)
+        verdict = r2(armed)
         assert not verdict.passed and "capital record could not be read" in verdict.detail
 
+        # A cycle whose read FAILS too applies nothing and lifts nothing.
+        armed._apply_capital_events(PICKUP_AT)
+        assert armed.config.get("capital_record_unknown"), (
+            "a pickup that could not read the table lifted the hold")
+        assert armed.engine.portfolio.cash == pytest.approx(1000.0)
+        assert not r2(armed).passed
+
         # The record becomes readable: the pickup applies the withdrawal and lifts the hold.
-        monkeypatch.setattr(app_mod, "load_capital_events", real)
+        locked_table.off()
         armed._apply_capital_events(PICKUP_AT)
         assert "capital_record_unknown" not in armed.config
         assert armed.engine.portfolio.cash == pytest.approx(800.0)
-        assert r2_max_position(single_leg(quote=quote(), limit_price=1.42, quantity=1),
-                               RuleContext(account=account, config=armed.engine.config,
-                                           now=TRADING_TS, asof=ASOF)).passed
+        assert r2(armed).passed
     finally:
         armed.close()
 
 
-def test_an_unreadable_capital_table_discarded_the_recorded_fills(tmp_path, monkeypatch):
-    """A failing capital read must not take the fills down with it."""
+def test_a_pickup_that_could_not_read_the_table_lifted_the_hold(tmp_path, locked_table):
+    """The live pickup alone: a failed read is a WARNING once, the hold stands, and a
+    later successful read applies the rows and lifts it.
+
+    Independent of the boot path: the hold is set by hand, as a failed boot read
+    would have set it, so only the pickup's own read decides what happens next.
+    """
+    seed = _quiet_app(tmp_path)
+    record_capital_events(seed.conn, [stored_event(
+        kind="withdrawal", cents=20000, recorded_at=SUNDAY_NOON)])
+    seed.close()
+
+    app = _quiet_app(tmp_path)
+    try:
+        app.config["capital_record_unknown"] = "OperationalError: database is locked"
+        app.engine.portfolio = Portfolio(starting_cash=1000.0)    # a book without the row
+        locked_table.on()
+        with tbot_logs(logging.WARNING) as records:
+            for _ in range(3):
+                app._apply_capital_events(PICKUP_AT)
+        assert app.config.get("capital_record_unknown"), (
+            "the hold was lifted while the table was still unreadable")
+        assert app.engine.portfolio.cash == pytest.approx(1000.0)
+        said = [r.getMessage() for r in records if "could not be read this cycle" in r.getMessage()]
+        assert len(said) == 1 and "database is locked" in said[0], said
+
+        locked_table.off()
+        app._apply_capital_events(PICKUP_AT)
+        assert "capital_record_unknown" not in app.config
+        assert app.engine.portfolio.cash == pytest.approx(800.0)
+    finally:
+        app.close()
+
+
+def test_an_unreadable_capital_table_discarded_the_recorded_fills(tmp_path, locked_table):
+    """A failing capital read must not take the fills down with it -- and must be KNOWN."""
     seed = _quiet_app(tmp_path)
     from tests._capital_support import fill
 
@@ -463,14 +549,13 @@ def test_an_unreadable_capital_table_discarded_the_recorded_fills(tmp_path, monk
                     venue="webull")], venue="webull"))
     conn.close()
 
-    def unreadable(conn, **_kw):
-        raise OSError("disk I/O error")
-
-    monkeypatch.setattr(app_mod, "load_capital_events", unreadable)
+    locked_table.on()
     again = _quiet_app(tmp_path)
     try:
         assert [p.occ_symbol for p in again.engine.portfolio.open_positions] == [
             "TSLA260925C00400000"], "the fills were discarded with the capital read"
+        assert "database is locked" in str(again.config.get("capital_record_unknown")), (
+            "the fills survived but the unreadable capital table was not remembered as unknown")
     finally:
         again.close()
 
@@ -552,17 +637,15 @@ def test_a_float_assigned_after_construction_was_lost_by_the_next_event():
 
 
 def test_an_unarmed_desk_was_handed_a_simulator_over_an_unreadable_capital_table(
-        tmp_path, monkeypatch):
+        tmp_path, locked_table):
     """The unarmed desk takes the existing unreadable-ledger path: it is halted."""
     _quiet_app(tmp_path).close()
 
-    def unreadable(conn, **_kw):
-        raise OSError("disk I/O error")
-
-    monkeypatch.setattr(app_mod, "load_capital_events", unreadable)
+    locked_table.on()
     unarmed = _quiet_app(tmp_path)
     try:
-        assert type(unarmed.engine.broker).__name__ == "StrandedBookBroker"
+        assert type(unarmed.engine.broker).__name__ == "StrandedBookBroker", (
+            "a locked capital table left an unarmed desk with a live simulator")
     finally:
         unarmed.close()
 

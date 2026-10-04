@@ -16,8 +16,11 @@ import datetime as dt
 import hashlib
 import io
 import math
+import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -28,6 +31,7 @@ from tbot.storage.db import connect
 from tbot.storage.trades import rebuild_portfolio
 from tests._capital_cli_support import (
     add_open_position,
+    collect_children,
     make_ledger,
     run_cli,
     table_rows,
@@ -93,10 +97,40 @@ def test_a_retried_deposit_was_booked_twice(tmp_path):
     assert code == 0 and "recorded 1 row" in text, text
     again, text2 = run_cli(tmp_path, "add", "50", now=NIGHT + dt.timedelta(minutes=2))
     assert again == 0 and "already recorded" in text2 and "nothing written" in text2
+    # The retry is NAMED, and recognised before anything is priced or validated:
+    # the table of before/after figures is for a command that is about to write.
+    assert "as event #1" in text2 and "Pass --again" in text2 and "before" not in text2, text2
     assert [r[1:] for r in table_rows(path)] == [("deposit", 5000, "2026-10-05")]
     # Same through a restart-sized gap, still the same effective date.
     run_cli(tmp_path, "add", "50", now=et(2026, 10, 4, 20, 0))
     assert len(table_rows(path)) == 1
+
+
+def test_a_retried_release_was_refused_instead_of_reported_as_done(tmp_path):
+    """A retry is recognised BEFORE it is validated against the book that already holds it.
+
+    The natural key would dedupe the INSERT of a retried deposit on its own, so a
+    deposit cannot tell the two apart. A release or a withdrawal can: it is checked
+    against what the book has left, and the first run used that up. `release-reserve
+    175.11` empties the reserve; typed a second time (a flaky terminal, a re-run
+    after an ambiguous exit) it would be validated against a reserve of $0.00 and
+    REFUSED -- exit 1, "the most that can be released is $0.00" -- for a command
+    that had in fact succeeded, and the operator would be left to wonder whether
+    the money moved. Same for a withdrawal that took most of the cash.
+    """
+    path = make_ledger(tmp_path)
+    assert run_cli(tmp_path, "release-reserve", "175.11", now=NIGHT)[0] == 0
+    code, text = run_cli(tmp_path, "release-reserve", "175.11",
+                         now=NIGHT + dt.timedelta(minutes=2))
+    assert code == 0 and "already recorded" in text and "as event #1" in text, (code, text)
+    assert [r[1:3] for r in table_rows(path)] == [("reserve_release", 17511)]
+
+    other = make_dir(tmp_path, "other")
+    assert run_cli(other, "remove", "600", now=NIGHT)[0] == 0
+    code, text = run_cli(other, "remove", "600", now=NIGHT + dt.timedelta(minutes=2))
+    assert code == 0 and "already recorded" in text and "as event #" in text, (code, text)
+    assert [r[1] for r in table_rows(other / "tbot.sqlite3")] == [
+        "reserve_release", "withdrawal"]
 
 
 def test_a_second_deposit_of_the_same_amount_was_swallowed_as_a_retry(tmp_path):
@@ -135,8 +169,10 @@ def test_a_retry_that_crossed_a_session_boundary_booked_a_second_deposit(tmp_pat
 def test_two_capital_commands_at_once_wrote_two_rows(tmp_path):
     """Two PROCESSES racing for the write lock: both land, neither is lost or doubled.
 
-    `BEGIN IMMEDIATE` takes SQLite's write lock across processes. Different
-    amounts make two rows; the same command twice makes one.
+    A smoke test of the real thing -- four interpreters, one ledger. Different
+    amounts make rows; the same command twice makes one. It cannot show that the
+    transaction is what keeps them apart (these amounts do not depend on each
+    other); the test below does.
     """
     from tests._child_python import child_env
 
@@ -151,21 +187,142 @@ def test_two_capital_commands_at_once_wrote_two_rows(tmp_path):
     procs = [subprocess.Popen([sys.executable, "-c", code, "add", amount],
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
              for amount in ("10", "20", "20", "30")]
-    outputs = [p.communicate(timeout=120)[0].decode() for p in procs]
+    outputs = collect_children(procs)
     assert [p.returncode for p in procs] == [0, 0, 0, 0], outputs
     rows = table_rows(tmp_path / "tbot.sqlite3")
     assert sorted(r[2] for r in rows) == [1000, 2000, 3000], rows
 
 
+def test_two_commands_each_valid_alone_overdrew_the_reserve_together(tmp_path, monkeypatch):
+    """Two commands racing for the reserve: the second is checked against the book that holds the first.
+
+    Releasing $100.00 and releasing $90.00 are each fine against the $175.11
+    reserve ALONE; together they would take $190.00 out of it. The check and the
+    insert are one `BEGIN IMMEDIATE` transaction, so the second command cannot read
+    the ledger until the first has committed, and finds a reserve of $75.11. Without
+    the transaction the second reads the ledger while the first sits between its
+    check and its insert, passes the same check, and both rows land: a negative
+    reserve at the next restart (which the replay then refuses, so the book the bot
+    traded on and the book it rebuilds disagree).
+
+    Deterministic, not a lucky interleaving. The first command is held between its
+    check and its insert (the hook below) while the second is started. It is
+    released only when the second has FINISHED (nothing held it back: it raced
+    straight through) or has been stuck behind the first's write lock for half a
+    second (the lock is doing its job).
+    """
+    from tbot.storage import capital as storage_capital
+
+    path = make_ledger(tmp_path)
+    real_insert = storage_capital.insert_capital_events
+    began_at: list[float] = []
+    done: dict[str, tuple[int, str]] = {}
+
+    class _Spy(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if (threading.current_thread().name == "cc-second"
+                    and str(sql).strip().upper().startswith("BEGIN")):
+                began_at.append(time.monotonic())
+            return super().execute(sql, *args, **kwargs)
+
+    def open_spy(ledger):
+        conn = sqlite3.connect(str(ledger), isolation_level=None, check_same_thread=False,
+                               factory=_Spy)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return conn
+
+    def run(name: str, amount: str) -> None:
+        buf = io.StringIO()
+        code = capital.main(["release-reserve", amount], now=NIGHT, out=buf,
+                            environ={"TBOT_DATA_DIR": str(tmp_path)})
+        done[name] = (code, buf.getvalue())
+
+    second = threading.Thread(target=run, args=("second", "90"), name="cc-second")
+
+    def held_insert(conn, rows):
+        if threading.current_thread().name == "cc-first":
+            second.start()
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if not second.is_alive():
+                    break                                    # nothing held the second back
+                if began_at and time.monotonic() - began_at[0] > 0.5:
+                    break                                    # held behind the first's write lock
+                time.sleep(0.01)
+        return real_insert(conn, rows)
+
+    monkeypatch.setattr(capital, "_open_writable", open_spy)
+    monkeypatch.setattr(storage_capital, "insert_capital_events", held_insert)
+    first = threading.Thread(target=run, args=("first", "100"), name="cc-first")
+    first.start()
+    first.join()
+    if second.ident is not None:
+        second.join()
+
+    assert done["first"][0] == 0, done["first"]
+    rows = table_rows(path)
+    assert [r[1:3] for r in rows] == [("reserve_release", 10000)], (
+        f"two releases that together exceed the reserve were both recorded: {rows}")
+    code, text = done["second"]
+    assert code == 1 and ("$75.11" in text or "could not be read or written" in text), (
+        "the second command should have been checked against the first's result", done)
+    conn = connect(path)
+    try:
+        book = rebuild_portfolio(conn, 1000.0)
+    finally:
+        conn.close()
+    assert book.reserve > 0 and book.capital_refusals == {}, (
+        "the ledger holds a row the replay refuses")
+
+
 # ------------------------------------------------------ dry run, switch, safety
-def test_a_dry_run_wrote_a_row(tmp_path):
+def _watch_writability(monkeypatch) -> list[tuple[str, bool]]:
+    """Record, for each entry point, whether the connection it was handed CAN write.
+
+    A hash of the ledger file cannot tell: in WAL mode a write lands in the `-wal`
+    file and the main file's bytes and mtime stay put. So the connection is asked
+    directly, with a statement that only a writable connection survives.
+    """
+    seen: list[tuple[str, bool]] = []
+
+    def spy(name: str) -> None:
+        real = getattr(capital, name)
+
+        def wrapper(conn, *args, **kwargs):
+            try:
+                conn.execute("CREATE TABLE zz_writability_probe (x)")
+                conn.execute("DROP TABLE zz_writability_probe")
+                writable = True
+            except sqlite3.OperationalError:
+                writable = False
+            seen.append((name, writable))
+            return real(conn, *args, **kwargs)
+
+        monkeypatch.setattr(capital, name, wrapper)
+
+    for entry in ("_status", "_list", "_write"):
+        spy(entry)
+    return seen
+
+
+def test_a_dry_run_wrote_a_row(tmp_path, monkeypatch):
     path = make_ledger(tmp_path)
     before = (_sha(path), path.stat().st_mtime_ns)
+    seen = _watch_writability(monkeypatch)
     code, text = run_cli(tmp_path, "add", "135.82", "--dry-run", now=NIGHT)
     assert code == 0 and "dry run: nothing was written" in text, text
     assert "before" in text and "after" in text and "per-trade cap" in text
     assert table_rows(path) == []
     assert (_sha(path), path.stat().st_mtime_ns) == before, "a dry run touched the ledger file"
+    assert seen == [("_write", False)], (
+        "a dry run was handed a connection that can write (and so takes the write lock "
+        "the bot's own cycle waits on)")
+    # The probe is not vacuous: a real command's connection CAN write.
+    assert run_cli(tmp_path, "add", "135.82", now=NIGHT)[0] == 0
+    assert seen[-1] == ("_write", True), seen
 
 
 def test_the_capital_command_wrote_while_switched_off(tmp_path):
@@ -196,14 +353,18 @@ def test_the_command_created_a_ledger_or_a_table(tmp_path):
     conn.close()
 
 
-def test_status_and_list_wrote_to_the_ledger(tmp_path):
+def test_status_and_list_wrote_to_the_ledger(tmp_path, monkeypatch):
     path = make_ledger(tmp_path)
     run_cli(tmp_path, "add", "50", now=NIGHT)
     stamp = (_sha(path), path.stat().st_mtime_ns)
+    seen = _watch_writability(monkeypatch)
     for sub in ("status", "list"):
         code, text = run_cli(tmp_path, sub, now=NIGHT)
         assert code == 0 and text
     assert (_sha(path), path.stat().st_mtime_ns) == stamp
+    assert seen == [("_status", False), ("_list", False)], (
+        "status and list were handed a connection that can write: they create the "
+        "-wal and take locks on a ledger the running bot owns")
 
 
 # --------------------------------------------------------- what the money means
