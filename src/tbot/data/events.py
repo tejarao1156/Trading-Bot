@@ -341,7 +341,8 @@ _FOMC_AFTER = dt.timedelta(minutes=90)
 # It exists to colour the morning's news as scheduled rather than to refuse
 # anything: by 09:30 the number is an hour old and is already in the opening
 # print, which is the price the opening drive measures its move from. A window
-# that reached 09:46 would kill the drive on all 24 CPI and jobs days -- the
+# that reached the drive's first entry (09:31 by default, 09:46 when this was
+# written) would kill the drive on all 24 CPI and jobs days -- the
 # only strategy that has ever traded here -- for a risk that R10 already prices
 # directly off the volatility term structure rather than guessing from a date.
 _PREOPEN_BEFORE = dt.timedelta(minutes=30)
@@ -399,9 +400,10 @@ MACRO_SCHEDULE: list[ScheduledEvent] = [
 # so cannot be holding on the morning the number prints.
 #
 # Thirty minutes from a 09:01 release ends at 09:31: after the number is in the
-# opening print, before the opening drive can fire (09:46) and before the first
-# entry in practice. Earnings keep exactly their day window, and macro keeps its
-# own; see `MACRO_NOTE`.
+# opening print, and at the minute the opening drive can first fire (09:31 with
+# `opening_drive_first_entry_min` at its default of 1.0; this comment said 09:46
+# while that was the start). Earnings keep exactly their day window, and macro
+# keeps its own; see `MACRO_NOTE`.
 _DELIVERIES_BEFORE = dt.timedelta(0)
 _DELIVERIES_AFTER = dt.timedelta(minutes=30)
 

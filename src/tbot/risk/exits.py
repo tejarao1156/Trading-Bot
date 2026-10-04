@@ -308,12 +308,15 @@ class ExitRules:
     which is not a strategy but the absence of one.
 
     Four trading hours, not six, because a cap that never binds is not a limit.
-    At six the `SESSION_END` flatten always arrived first -- a position has to
-    open before 09:40 to reach six trading hours before 15:40, and this bot's
-    entry window starts at 09:46 -- so the ceiling could never be the rule that
-    fired and existed only to look like a limit. Four is reachable: a 09:46
-    entry meets it at 13:46, inside the session, with the flatten still behind
-    it as the backstop.
+    At six the `SESSION_END` flatten arrived first for all but the earliest
+    entries -- a position has to open before 09:40 to reach six trading hours
+    before 15:40. This was written when the bot's first entry was 09:46, so no
+    entry could; the opening drive may now enter from 09:31 (the key
+    `opening_drive_first_entry_min`, 1.0 minute by default), which makes six
+    reachable only for entries in the first nine minutes and leaves the ceiling
+    almost never the rule that fires. Four is reachable by every entry before
+    11:40: a 09:31 entry meets it at 13:31, inside the session, with the
+    flatten still behind it as the backstop.
 
     It is the outermost of three, and the loosest: the decay budget
     (`theta_budget`, 20% of premium) and the stop both bind earlier on any

@@ -80,6 +80,8 @@ from tbot.compute.marketview import (
 from tbot.compute.opening_drive import (
     OPENING_DRIVE_CONFIDENCE,
     OpeningDriveLog,
+    book_captured_at,
+    book_refusal,
     drive_budget,
     read_drive,
     select_contract,
@@ -3705,6 +3707,66 @@ def _median_move(hold_hours: float) -> float:
     return _MEDIAN_5M_MOVE * math.sqrt(max(bars, 1e-9))
 
 
+def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
+                        priced: list[OptionQuote], offer, budget: float) -> str:
+    """Why the drive fired and `select_contract` returned nothing -- the TRUE
+    cause, in the sentence the log carries. Never raises.
+
+    There are three, told apart by what the one selection left behind:
+
+    * **The book was refused** (captured before the official open). The caller
+      used to file the generic "no contract in the nearest expiries is inside
+      the lab budget, the delta band..." for this, so a pre-bell book read as a
+      budget problem that did not exist (Opus review of DRIVE-EARLY-FOLLOW, K2).
+      `book_refusal` is the very function `select_contract` asks first, so when
+      it answers, that was the cause, and its sentence is the one in the log.
+    * **The offered price refused every contract the band left**: `priced` holds
+      them, ranked here as `select_contract` ranks (nearest expiry, then highest
+      delta) to name the one it would have chosen. This is what the removed
+      second `select_contract` call computed.
+    * **Nothing was inside the band**, in the original words, because there the
+      generic sentence is true.
+    """
+    head = reading.describe()
+    try:
+        stale = book_refusal(snapshot, reading)
+    except Exception:
+        log.warning("drive: could not re-check why the book was refused",
+                    exc_info=True)
+        return (f"{head}, and no contract was selected; the reason could not "
+                f"be determined")
+    if stale is not None:
+        # The book's age as the guard judged it: ingest less capture, which is
+        # NOT `snapshot.data_age_s` -- a book that states no age of its own is
+        # held to the 900-second floor, so the declared age would read "5s"
+        # beside a capture a quarter of an hour old.
+        try:
+            captured = book_captured_at(snapshot)
+            age = (f" (ingested {snapshot.ingest_ts.astimezone(ET):%H:%M:%S} "
+                   f"ET, {(snapshot.ingest_ts - captured).total_seconds():.0f}"
+                   f"s after the capture)")
+        except Exception:
+            age = ""
+        return f"{head}, and no contract was selected, {stale}{age}"
+    try:
+        if priced:
+            nearest = min(q.expiry for q in priced)
+            blocked = max((q for q in priced if q.expiry == nearest),
+                          key=lambda q: (abs(q.delta), q.occ_symbol))
+            over = offer(blocked)
+            if over is not None:
+                return (f"{head}, and {blocked.occ_symbol}'s {over.basis} limit "
+                        f"${over.price * 100.0:.2f} is over the drive's "
+                        f"${budget:.2f} budget, with no other contract in the "
+                        f"band inside it at the price it would be offered")
+    except Exception:
+        log.warning("drive: could not name the contract the budget refused",
+                    exc_info=True)
+    return (f"{head}, and no contract in the nearest expiries "
+            f"is inside the lab budget, the delta band, the liquidity gate "
+            f"and a tenor the surface does not call rich")
+
+
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
@@ -3938,31 +4000,23 @@ def _opening_drive_intents(
                         exc_info=True)
             return None
 
+    # Every contract `select_contract` asks the price of is one that passed each
+    # other hard constraint, so this list is, when the selection comes back
+    # empty, exactly the set the offered price (and only it) refused. Recorded
+    # so the refusal can be explained from the ONE selection below, and not by
+    # a second one that re-ran it and logged its refusal twice.
+    priced: list[OptionQuote] = []
+
     def _offered(q: OptionQuote) -> float | None:
+        priced.append(q)
         el = _offer(q)
         return None if el is None else el.price
 
     quote = select_contract(snapshot, reading, asof=asof, config=config,
                             vols=vols, budget=budget, offered=_offered)
     if quote is None:
-        # Say WHICH constraint emptied the band. If the recorded asks alone
-        # leave a contract, the price offered is what refused it, and an
-        # operator reading "no contract is inside the budget" beside a $109
-        # ask would reasonably believe the budget was wrong.
-        blocked = select_contract(snapshot, reading, asof=asof, config=config,
-                                  vols=vols, budget=budget)
-        over = _offer(blocked) if blocked is not None else None
-        if blocked is not None and over is not None:
-            result.errors.append(
-                f"{reading.describe()}, and {blocked.occ_symbol}'s "
-                f"{over.basis} limit ${over.price * 100.0:.2f} is over the "
-                f"drive's ${budget:.2f} budget, with no other contract in the "
-                f"band inside it at the price it would be offered")
-        else:
-            result.errors.append(
-                f"{reading.describe()}, and no contract in the nearest expiries "
-                f"is inside the lab budget, the delta band, the liquidity gate "
-                f"and a tenor the surface does not call rich")
+        result.errors.append(_no_contract_reason(
+            reading, snapshot, priced=priced, offer=_offer, budget=budget))
         return []
 
     rp = reprice(quote, surface=surface, live_spot=snapshot.spot, asof=asof,
@@ -4001,9 +4055,20 @@ def _opening_drive_intents(
     limit = el.price
     friction = quote.round_trip_friction()
     if friction is None:
+        # Unknown is not zero, and a silent empty list is indistinguishable from
+        # a considered decision. The cost of the trade cannot be measured, so no
+        # order is placed -- and the operator is told that is why.
+        result.errors.append(
+            f"{reading.describe()}, and {quote.occ_symbol}'s round-trip "
+            f"friction is unknown (no usable bid/ask spread), so the cost of "
+            f"the trade cannot be measured and no order is placed")
         return []
     qty = _sized_for_level(1, result.level)
     if qty <= 0:
+        result.errors.append(
+            f"{reading.describe()}, and the capability ladder's level "
+            f"{result.level} sizes {quote.occ_symbol} to {qty} contracts, so no "
+            f"order is placed")
         return []
     # What the surface said about the expiry actually bought, recorded rather
     # than only acted on. The gate above answers "may this be bought"; the
