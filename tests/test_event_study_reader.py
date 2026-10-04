@@ -255,6 +255,12 @@ def test_the_features_row_for_the_event_study_raised(tmp_path, written, monkeypa
 
 def test_an_unreadable_event_study_raised_when_the_path_was_a_directory(tmp_path):
     (tmp_path / "event_study.json").mkdir()
+    # The reader itself must answer 'unreadable' and never raise: the endpoint has an outer net that
+    # would answer 'unreadable' anyway, so a test through the endpoint alone passed with the inner
+    # OSError handling removed (the EV-2 verifier's one decorative test). Call the inner reader.
+    status, doc, note, _path = api_mod._event_study_read(state_for(tmp_path))
+    assert status == "unreadable" and doc is None
+    assert "IsADirectoryError" in note
     client = TestClient(create_app(state_for(tmp_path)), raise_server_exceptions=False)
     r = client.get("/api/event_study")
     assert r.status_code == 200 and r.json()["status"] == "unreadable"
