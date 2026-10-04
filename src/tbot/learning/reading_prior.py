@@ -459,12 +459,24 @@ def _row_to_verdict(row) -> PriorVerdict:
 
 
 def _previous(conn: sqlite3.Connection, *, tag: str, horizon_min: float,
-             look_date: dt.date) -> PriorVerdict | None:
+             look_date: dt.date, study_start: dt.date) -> PriorVerdict | None:
+    """The look immediately before ``look_date`` WITHIN THIS STUDY, or
+    ``None`` for a study's first look.
+
+    Scoped by ``study_start`` as well as tag and horizon: hysteresis (a status
+    changes only after two consecutive looks agree) is a claim about one
+    bounded study. ``study_start`` is derived from the earliest countable
+    row, so it moves when those rows are later excluded, and a re-registration
+    opens a new study; the new study's first look must not see the old
+    study's last verdict as its 'previous look', or one agreeing look counts
+    as two (``test_a_new_study_inherited_the_old_studys_verdict``).
+    """
     row = conn.execute(
         "SELECT * FROM reading_prior_verdict WHERE tag = ?"
-        " AND horizon_min = ? AND look_date < ?"
+        " AND horizon_min = ? AND study_start = ? AND look_date < ?"
         " ORDER BY look_date DESC LIMIT 1",
-        (tag, float(horizon_min), look_date.isoformat())).fetchone()
+        (tag, float(horizon_min), study_start.isoformat(),
+         look_date.isoformat())).fetchone()
     return _row_to_verdict(row) if row is not None else None
 
 
@@ -572,7 +584,7 @@ def evaluate(conn: sqlite3.Connection, *, tag: str, horizon_min: float,
     loso = _loso_holds(independent, verdict, z, study.base_cache)
 
     prev = _previous(conn, tag=tag, horizon_min=horizon_min,
-                     look_date=market_date)
+                     look_date=market_date, study_start=start)
     if (prev is not None and prev.verdict == verdict and loso
             and prev.loso_holds):
         status = verdict
