@@ -311,6 +311,29 @@ CAPABILITY_REASON_LIMIT = 400
 """A reason can carry a broker's own exception text; bounded so a row cannot
 grow without limit. The text is already in the log; it holds no credential."""
 
+CAPABILITY_BUSY_TIMEOUT_MS = 100
+"""How long the level write may wait for a ledger another connection holds
+locked: 0.10 s, the exit-arm writes' budget (``engine.EXIT_ARMS_FLUSH_BUDGET_S``)."""
+
+_capability_failure_logged = False
+"""Has this run already said the level could not be recorded? Module state, so
+once per process; a later success resets it."""
+
+
+def _capability_failed(what: str, exc: Exception) -> None:
+    """Say a level write failed: WARNING the first time in a run, DEBUG after."""
+    global _capability_failure_logged
+    first = not _capability_failure_logged
+    _capability_failure_logged = True
+    (log.warning if first else log.debug)("%s: %s: %s", what,
+                                          type(exc).__name__, exc)
+
+
+def _capability_recovered() -> None:
+    """A write succeeded, so the next failure is news again."""
+    global _capability_failure_logged
+    _capability_failure_logged = False
+
 
 def record_capability_event(conn: sqlite3.Connection, at: dt.datetime,
                             level, reason: str) -> bool:
@@ -326,7 +349,18 @@ def record_capability_event(conn: sqlite3.Connection, at: dt.datetime,
     found the row already there**, so a retried cycle does not leave the
     caller believing the record is missing. False only on an error: a naive
     ``at`` (a zone is never guessed), a level the table's CHECK refuses, a
-    closed or unmigrated store.
+    closed or unmigrated store, a ledger another connection holds locked.
+
+    **The wait is bounded (IS-2-FOLLOW).** The connection carries a 5 s busy
+    timeout for the trading loop's own writes; while another connection held the
+    ledger's write lock this display write waited all of it, about 5.3 s, and
+    retried every cycle. Inside the lock the timeout is cut to
+    :data:`CAPABILITY_BUSY_TIMEOUT_MS` (0.10 s, the budget the exit-arm writes of
+    EA-2-FOLLOW-1 use) and put back in a ``finally``, so a locked ledger costs
+    this call at most about a tenth of a second and the connection leaves it
+    exactly as it found it. The first failure in a run is a WARNING and the
+    same failure again is DEBUG, until a success: about 1,440 identical lines a
+    day otherwise.
 
     Never raises. A failure to record the level must not stop a cycle trading.
     """
@@ -337,11 +371,22 @@ def record_capability_event(conn: sqlite3.Connection, at: dt.datetime,
         code = str(level)
         text = str(reason)[:CAPABILITY_REASON_LIMIT]
         with write_lock():
-            conn.execute(_CAPABILITY_SQL, (stamp, code, text, stamp, code))
+            patience = None
+            try:
+                patience = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                conn.execute(f"PRAGMA busy_timeout = {CAPABILITY_BUSY_TIMEOUT_MS}")
+                conn.execute(_CAPABILITY_SQL, (stamp, code, text, stamp, code))
+            finally:
+                if patience is not None:
+                    try:
+                        conn.execute(f"PRAGMA busy_timeout = {patience}")
+                    except Exception as exc:
+                        _capability_failed("the ledger's busy timeout could "
+                                           "not be put back", exc)
+        _capability_recovered()
         return True
     except Exception as exc:                          # never reaches the cycle
-        log.warning("capability level not recorded: %s: %s",
-                    type(exc).__name__, exc)
+        _capability_failed("capability level not recorded", exc)
         return False
 
 
