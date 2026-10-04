@@ -5,7 +5,9 @@ deliberately explicit and every component is stored for later back-testing.
 
     confidence(cluster) = R x C x D,  clipped to [0, 1]
 
-* **R** — source reliability, the maximum prior over the cluster's sources.
+* **R** — source reliability, the maximum prior over the cluster's sources. A
+  primary-wire release that is not Tesla's own is capped at
+  ``THIRD_PARTY_WIRE_RELIABILITY`` (see ``issued_by_tesla``).
 * **C** — corroboration, ``1 - prod(1 - 0.6 * R_i)`` over **independent
   originating** sources. A single tier-1 source sets ``C = 1``.
 * **D** — recency, ``2 ** (-age / half_life)`` with a half-life by event class.
@@ -40,7 +42,9 @@ __all__ = [
     "SOCIAL_SOURCES",
     "SOURCE_RELIABILITY",
     "SYMBOL_SPECIFIC_SOURCES",
+    "THIRD_PARTY_WIRE_RELIABILITY",
     "TIER1",
+    "WIRE_SOURCES",
     "EventClass",
     "NewsCluster",
     "NewsItem",
@@ -49,6 +53,7 @@ __all__ = [
     "classify",
     "cluster_items",
     "ir_tesla_allowed",
+    "issued_by_tesla",
     "normalise_title",
     "origin_from_url",
     "score_cluster",
@@ -151,7 +156,12 @@ SOURCE_RELIABILITY: dict[str, float] = {
     "seeking_alpha": 0.50,
     "google_news": 0.65,
     # Primary wires carry the company's own words, so they rank above outlets
-    # that rewrite them. Aggregators rank low because they add no independent
+    # that rewrite them -- WHEN THE COMPANY IS TESLA. A release by anyone else
+    # that names Tesla in passing is that other company's words, and
+    # `NewsItem.reliability` lowers it to `THIRD_PARTY_WIRE_RELIABILITY` unless
+    # `issued_by_tesla` says the headline leads with Tesla. The 0.85 stays here on
+    # purpose: `calibrate()` is seeded from this table, and Tesla's own releases
+    # have earned it. Aggregators rank low because they add no independent
     # confirmation, and corroboration already counts originating domains.
     "pr_newswire": 0.85,
     "globe_newswire": 0.85,
@@ -349,6 +359,52 @@ non-filing tier-one source -- an NHTSA recall -- already carries.
 # spec, no poller and no row in the store, so naming it here capped nothing.
 SOCIAL_SOURCES = frozenset({"stocktwits"})
 SOCIAL_CONFIDENCE_CAP = 0.30
+
+# The two primary wires. Their 0.85 prior says "the company's own words", and that
+# is true only when the company is Tesla: a press release is written and paid for
+# by its issuer, and the issuer is whoever the headline leads with. Measured on the
+# store on 4 Oct 2026 (read-only): 10,772 wire items in 17 days, FOUR of which pass
+# the Tesla-relevance filter, and all four were releases by somebody else that
+# named Tesla (or said "Robotaxi") in passing -- KIDZ AI's order for 500 Tesla
+# Robotaxis, a Bybit perpetual, a Sunrun grid event, a TOMI Environmental growth
+# plan. Each scored R x C x D = 0.85 x 0.51 x ~1.0 = 0.432 alone, over the 0.40 news
+# floor with no second outlet. `NewsItem.reliability` therefore lowers a wire item
+# that is not Tesla's own to `THIRD_PARTY_WIRE_RELIABILITY`.
+#
+# It only ever LOWERS a weight (`min`, never an assignment), and it never drops an
+# item, so a third-party release still adds a little corroboration to a real story
+# (0.6 x 0.20 = 0.12 beside an outlet's 0.6 x 0.75 = 0.45). 0.30 would let one
+# outlet plus one release reach the 0.40 floor, which is why the value is pinned by
+# `tests/test_a_third_party_wire_release_was_scored_as_tesla_speaking.py`. It is a
+# code constant on purpose: a settings row seeded from an older default outranks a
+# changed default, and nothing about this should be tuned by accident.
+#
+# Every item written before this change carries the old R in `news_cluster`; the
+# history has a regime boundary at the merge date.
+WIRE_SOURCES = frozenset({"pr_newswire", "globe_newswire"})
+THIRD_PARTY_WIRE_RELIABILITY = 0.20
+
+# Wire convention puts the issuer first, so "who is speaking" is "who the headline
+# leads with". Leading punctuation and quotes are skipped; the word must END at a
+# word boundary ("Teslarati" is not Tesla). This is deliberately NOT the relevance
+# test: `_RELEVANCE` asks whether Tesla is mentioned anywhere, which is what let a
+# Bybit perpetual and a robotaxi order pass as Tesla's own words in the first place.
+_ISSUER_IS_TESLA = re.compile(r"^[\W_]*tesla\b", re.I)
+
+
+def issued_by_tesla(title: str | None) -> bool:
+    """Whether a wire headline leads with Tesla, which is how a release names its issuer.
+
+    Unknown is not Tesla: a missing, blank or unreadable title is ``False``, so it
+    takes the low level (CLAUDE.md section 2). A miss therefore returns a lower
+    score than the headline deserved and never a higher one. The known limit runs
+    the other way: a third party that itself leads with the company name (a law
+    firm's "Tesla, Inc. (TSLA) Investors ..." notice, say) keeps today's 0.85;
+    none was stored in the 17 days measured, and the rule does not pretend to
+    catch it. Pure code, no model.
+    """
+    return bool(_ISSUER_IS_TESLA.match(title or ""))
+
 
 # Feeds that only ever re-publish other outlets' work. They add reach, never
 # confirmation, so they may corroborate through the domain they point at and
@@ -849,8 +905,19 @@ class NewsItem:
         it would move a source all the way to its recent evidence over enough
         cycles, and the standing rule is that learning moves *part way* -- one
         unusual month must not erase a prior built over years.
+
+        A primary-wire item (`WIRE_SOURCES`) takes the wire's weight only when
+        Tesla is the issuer, i.e. the headline leads with Tesla
+        (`issued_by_tesla`). Otherwise the weight is lowered to at most
+        `THIRD_PARTY_WIRE_RELIABILITY`: ``min``, so a learned weight already
+        below the cap keeps its lower number, and nothing here ever raises one.
+        This one property is where `score_cluster` reads R and every origin's
+        contribution to C, so no call site changes.
         """
-        return learned_reliability(self.source)
+        base = learned_reliability(self.source)
+        if self.source in WIRE_SOURCES and not issued_by_tesla(self.title):
+            return min(base, THIRD_PARTY_WIRE_RELIABILITY)
+        return base
 
     @property
     def is_tier1(self) -> bool:

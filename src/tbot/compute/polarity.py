@@ -48,9 +48,22 @@ __all__ = ["Polarity", "direction_for_cluster", "read_polarity"]
 # turned UP). Each term now needs the word that carries the direction: a verb
 # ("profit rises", "tops ... estimates") or the penalty sense ("fined",
 # "faces ... fine").
+#
+# A beat has to be readable in every inflection the wires use. On 4 Oct 2026 the
+# real Q3 headline "Tesla reports 486,532 vehicle deliveries for third quarter,
+# topping expectation" read unclear, because the topping pattern knew "tops" and
+# "topped" but not "topping", and only the plural "expectations"; both are read
+# now. The same research found "beating", "exceeding" and "surpassing" had no entry
+# at all, so "Tesla Announces Q3 2026 Vehicle Deliveries -- Beating Analyst
+# Estimates" read unclear too. Like "top", they need an estimate noun after them:
+# "beating the market" and "exceeding the speed limit" say nothing about an
+# estimate. Over the 23,623 distinct titles stored by 4 Oct 2026, these two changes
+# moved exactly five reads, all of them Q3 deliveries headlines: four unclear -> up,
+# and one that says deliveries fell and beat the estimate, down -> unclear.
 _BULLISH: dict[str, float] = {
     r"\bbeat(s|en)?\b": 1.0, r"\bexceed(s|ed)?\b": 1.0,
-    r"\btop(s|ped)?\b(?=[^.?!;]{0,40}\b(estimates?|expectations|forecasts?|consensus)\b)": 0.8,
+    r"\b(beating|exceeding|surpassing)\b(?=[^.?!;]{0,40}\b(estimates?|expectations?|forecasts?|consensus)\b)": 1.0,
+    r"\btop(s|ped|ping)?\b(?=[^.?!;]{0,40}\b(estimates?|expectations?|forecasts?|consensus)\b)": 0.8,
     r"\brecord\b": 0.9, r"\bsurge(s|d)?\b": 1.0, r"\bsoar(s|ed)?\b": 1.0,
     r"\brally(ing)?\b": 0.8, r"\bjump(s|ed)?\b": 0.8, r"\bclimb(s|ed)?\b": 0.6,
     r"\bupgrade(s|d)?\b": 1.0, r"\braise(s|d)? (its )?(price )?target\b": 1.0,
