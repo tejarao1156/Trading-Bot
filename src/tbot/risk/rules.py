@@ -22,6 +22,7 @@ from tbot.data.events import earnings_coverage, is_in_event_window
 from tbot.market_calendar import ET, can_submit_order, session_for
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
+from tbot.risk.portfolio import per_contract_ceiling
 
 __all__ = [
     "RULES",
@@ -205,16 +206,52 @@ def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     contract -- passed, the stacking this rule was fixed for. The basis is now
     :func:`_unmarked_basis`: marked equity, never more than the book at cost.
     With no winner open nothing changes, and a loss still tightens at once.
+
+    **The cap also has a dollar ceiling** (the capital ledger, design 4.8): it is
+    ``min(fraction x basis, max_cost_per_contract)``, so money added to the float
+    buys more positions, never a bigger one, and raising trade size is one explicit
+    setting rather than a side effect of a deposit. A ``max_cost_per_contract`` of
+    zero means no ceiling, exactly as R16 reads it. With the recorded ledger the
+    ceiling never binds (the basis is at most the $1,000 float, so a quarter of it
+    is at most $250), which is why this changed no verdict there.
+
+    **It refuses everything while the sizing base is unknown.** When the capital
+    record could not be read at boot (``capital_record_unknown`` in the config, set
+    by ``app.build`` and cleared by the first successful pickup), a withdrawal that
+    is on record and missing here would overstate every cap, so no entry is sized
+    -- on the armed desk as well as the unarmed one. Exits are not R2's business.
     """
+    unknown = ctx.config.get("capital_record_unknown")
+    if unknown:
+        # The capital record could not be read at boot, so the sizing base is
+        # UNKNOWN -- not zero events. A withdrawal that is on record and missing
+        # here would overstate every cap, so no entry is sized until a read
+        # succeeds (the live pickup clears this). Exits are never gated by R2.
+        return Verdict.fail(
+            "R2", f"the capital record could not be read ({unknown}), so the "
+                  f"sizing base is unknown; new entries wait for a successful "
+                  f"read (exits are not stopped)")
     frac = ctx.config["max_position_fraction"]
     basis = _unmarked_basis(ctx)
     cap = basis * frac
+    # **The dollar ceiling is per POSITION as well as per order** (capital
+    # ledger, design 4.8). R16 caps one contract's sticker price; this caps what
+    # the account ends up HOLDING in one contract, so a float that grows past
+    # $1,000 buys more positions, never a bigger one. Zero means no ceiling, as
+    # R16 reads it. The text below is unchanged unless the ceiling is what bound.
+    ceiling = per_contract_ceiling(ctx.config)
+    ceiling_bound = cap > ceiling
+    if ceiling_bound:
+        cap = ceiling
     # Which number the cap was taken of, when it was not the equity field --
     # the lesson R7 paid for: "over the $250 cap" against an equity reading of
     # $1,250 cannot be traced without it.
     of = ("" if basis == ctx.account.equity else
           f"; {frac:.0%} of ${basis:,.2f} at cost, not of the "
           f"${ctx.account.equity:,.2f} marked equity")
+    if ceiling_bound:
+        of += (f"; capped at the ${ceiling:,.0f} per-position limit "
+               f"(max_cost_per_contract), whatever the float")
     held = _already_held_by_this_order(intent, ctx.account)
     if held is None:
         if intent.net_debit > cap:

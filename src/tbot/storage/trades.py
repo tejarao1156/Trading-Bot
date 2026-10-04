@@ -44,6 +44,13 @@ from pathlib import Path
 
 from tbot.broker.base import VENUE_UNKNOWN, Fill, PlacedOrder, booked_delta
 from tbot.compute.timeto import market_date
+from tbot.storage.capital import (
+    CapitalEvent,
+    applied_of,
+    date_disagreement,
+    judge,
+    load_capital_events,
+)
 from tbot.storage.db import (
     NO_CANDIDATE,
     REJECTION_KEY,
@@ -991,13 +998,54 @@ def load_fills(conn: sqlite3.Connection, *,
     return out
 
 
-def _whole_book_replay(rows: list[tuple[str, str, Fill]], starting_cash: float):
+def _interleave(rows: list[tuple[str, str, Fill]],
+                events: list[CapitalEvent]):
+    """The fills in ledger order, each capital event placed before the first fill
+    stamped at or after its instant.
+
+    Yields ``("fill", row)`` and ``("event", event)``. ``events`` must already be
+    sorted by instant and every one must carry an aware stamp (the caller passes
+    only rows :func:`tbot.storage.capital.why_invalid` accepted). An event sorts
+    BEFORE a fill at the same instant; events after the last fill follow it.
+
+    Where an event falls among the fills cannot change the final cash, reserve or
+    float -- all three kinds commute with fills under the sweep -- so this order is
+    for determinism and for the per-day float, not for the book.
+    """
+    i = 0
+    for row in rows:
+        when = row[2].filled_at
+        if when.tzinfo is not None:
+            while i < len(events) and events[i].instant <= when:
+                yield "event", events[i]
+                i += 1
+        yield "fill", row
+    while i < len(events):
+        yield "event", events[i]
+        i += 1
+
+
+def _whole_book_replay(rows: list[tuple[str, str, Fill]], starting_cash: float,
+                       capital_events: list[CapitalEvent] | None = None):
     """The ledger replayed under the OLD rule: every fill counts, whatever its venue.
 
     A second pure replay of the same rows, used only to measure what Rule M
     excluded (the shift in cash, reserve and float equity; the simulated sells
     the old rule already refused as cross-venue). It writes nothing, calls
     nothing and is discarded.
+
+    **It receives the same capital events as the counted book, and applies them
+    unconditionally.** Without them the shifts would read as the deposit (a false
+    Rule M WARNING on every boot). And unconditionally, because this book is a
+    measuring instrument, not the mandate: its reserve is a different number from
+    the counted book's (on the live ledger 110.03 against 175.11, because the
+    14 Sep simulator loss sits before the 18 Sep peak), so a release the counted
+    book legitimately made can exceed it. Refusing it here made the migration's
+    own ``release-reserve 175.11`` read as a $175.11 shift in float equity, and
+    letting the refusal escape would have crashed ``build()``, which no ``try``
+    surrounds. The reserve may go negative here; the structural checks and the
+    reserve refusal belong to the counted book alone, and ``capital_events`` is
+    already the set that book accepted.
 
     Returns ``(portfolio, measures)``.
     """
@@ -1012,7 +1060,16 @@ def _whole_book_replay(rows: list[tuple[str, str, Fill]], starting_cash: float):
     net = 0.0
     touched: set[str] = set()
     cross_messages: list[str] = []
-    for _order_id, key, fill in rows:
+    for what, item in _interleave(rows, list(capital_events or ())):
+        if what == "event":
+            try:
+                whole.apply_capital_event(applied_of(item), enforce_reserve=False)
+            except Exception:                    # a measuring instrument never raises
+                log.exception("the Rule M measuring replay could not apply capital "
+                              "event %s; its shifts may read it as a difference",
+                              item.event_key)
+            continue
+        _order_id, key, fill = item
         simulated = is_positively_simulated(fill.venue)
         before = whole.positions.get(fill.occ_symbol)
         held_before = before.quantity if before is not None else 0
@@ -1040,11 +1097,27 @@ def _whole_book_replay(rows: list[tuple[str, str, Fill]], starting_cash: float):
 
 def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
                       fills: list[tuple[str, str, Fill]] | None = None,
-                      as_of: dt.datetime | None = None):
+                      as_of: dt.datetime | None = None,
+                      capital_events: list[CapitalEvent] | None = None):
     """Replay the ledger into a fresh Portfolio.
 
     Pure: it applies fills and does nothing else — no order is submitted, no
     model is called. That is what makes it safe to run unconditionally at boot.
+
+    **Capital events** (``capital_events``; docs/audit/research/capital-ledger.md)
+    are the operator's deposits, withdrawals and reserve releases. They are
+    merged into the fill stream by instant -- ``filled_at`` for a fill,
+    ``recorded_at`` for an event, the event first at a tie -- and applied to the
+    book beside the fills, so a restart rebuilds exactly the sizing base the
+    running bot held. ``None`` reads the table here, leniently (an archived ledger
+    with no such table replays as it always did); ``app.build`` passes the strict
+    boot read, or ``[]`` when ``capital_events_enabled`` is off. A row that is
+    structurally unacceptable (``storage.capital.why_invalid``) or a release larger
+    than the reserve is SKIPPED, recorded in ``Portfolio.capital_refusals`` and
+    named in one ERROR line -- never raised: ``build()`` is not inside any
+    ``try``, and one bad row must not become a process launchd relaunches forever.
+    The Rule M measuring replay is handed the events the counted book accepted
+    and applies them unconditionally (see :func:`_whole_book_replay`).
 
     **Rule M: the mandate counts real-venue fills only** (DESIGN-webull-only-
     trades-2026-09-28 sections 2-3). On a ledger that has ever recorded a fill
@@ -1072,6 +1145,7 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     order, not only for a venue-discovered one -- see the comment there.
     """
     from tbot.risk.portfolio import (
+        CapitalEventRefused,
         MandateExclusion,
         Portfolio,
         VenueMismatch,
@@ -1081,6 +1155,12 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     )
 
     rows = list(load_fills(conn) if fills is None else fills)
+    events_in = list(load_capital_events(conn) if (capital_events is None
+                                                   and conn is not None)
+                     else (capital_events or ()))
+    judged = judge(events_in)
+    capital_refused: dict[str, str] = {ev.event_key: why for ev, why in judged.refused}
+    capital_applied = 0
     # A fact about the WHOLE ledger, asked once, before anything is booked, and
     # never from open positions (a real desk that has gone flat is still one).
     real_desk = bool(real_venues_named(f.venue for _o, _k, f in rows))
@@ -1090,7 +1170,18 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     excluded = 0
     excluded_lots: set[str] = set()      # contracts a simulated buy was left out of
     without_counted_lot = 0
-    for _order_id, key, fill in rows:
+    for what, item in _interleave(rows, list(judged.usable)):
+        if what == "event":
+            # The operator's act, in its place among the fills. A release larger
+            # than the reserve is skipped and named, never raised (see the
+            # docstring): `build()` has no `try` around this.
+            try:
+                if pf.apply_capital_event(applied_of(item)):
+                    capital_applied += 1
+            except CapitalEventRefused as exc:
+                capital_refused[item.event_key] = str(exc)
+            continue
+        _order_id, key, fill = item
         if real_desk and is_positively_simulated(fill.venue):
             # Rule M: history, not the mandate. Recorded (the row stays in the
             # ledger, untouched), counted for the boot line, and never booked.
@@ -1139,7 +1230,10 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
             refused.append(str(exc))
     measured = None
     if real_desk:
-        whole, measured = _whole_book_replay(rows, starting_cash)
+        accepted = {c.event_key for c in pf.book.capital}
+        whole, measured = _whole_book_replay(
+            rows, starting_cash,
+            [ev for ev in judged.usable if ev.event_key in accepted])
         # The simulated sells the OLD rule already refused as cross-venue keep
         # the words "cross-venue" in the boot record, and the one ERROR below.
         refused = measured["cross_messages"] + refused
@@ -1163,9 +1257,25 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     else:
         pf.mandate_exclusion = MandateExclusion(
             real_desk=False, as_of=as_of or dt.datetime.now(dt.UTC))
+    pf.capital_refusals = capital_refused
     if applied:
         log.info("replayed %d fills from the ledger: cash $%.2f, %d open",
                  applied, pf.cash, len(pf.open_positions))
+    if capital_applied:
+        log.info("replayed %d capital event(s): float $%.2f, reserve $%.2f, "
+                 "cash $%.2f", capital_applied, pf.float_amount, pf.reserve, pf.cash)
+    drifted = [w for w in (date_disagreement(ev) for ev in judged.usable) if w]
+    if drifted:
+        log.warning("%d capital event(s) carry an effective_date the exchange "
+                    "calendar does not give; the calendar's date is used and the "
+                    "cash is applied either way: %s", len(drifted), " | ".join(drifted))
+    if capital_refused:
+        # One line, not one per row: this is history that prints on every boot.
+        log.error(
+            "replay skipped %d capital event(s) -- the book is the book without "
+            "them, so the sizing base may be wrong by their amount until the row "
+            "is repaired: %s", len(capital_refused),
+            " | ".join(f"{key}: {why}" for key, why in sorted(capital_refused.items())))
     if measured is not None:
         ex = pf.mandate_exclusion
         trips = ex.round_trips

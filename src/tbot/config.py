@@ -1091,6 +1091,35 @@ DEFAULTS: dict[str, Any] = {
     # row outranks a changed default), so no stale row can hold it off. Rollback: set
     # it false (`TBOT_CAPABILITY_EVENTS_ENABLED=false`) and restart; rows stay.
     "capability_events_enabled": True,
+    # --- the capital ledger (tbot.storage.capital, tbot.capital; CAPITAL-CORE) ---
+    # Money the operator adds, takes out, or moves from the reserve back into the
+    # float, recorded by `python -m tbot.capital` (outside a regular session only)
+    # and followed by the whole system: the replay at boot applies the rows beside
+    # the fills and the running bot picks a new row up on its next cycle, with no
+    # restart. Design: docs/audit/research/capital-ledger.md.
+    #
+    # ON by default because, with zero rows in the table, every figure and every
+    # decision is exactly what it was: a golden-file identity test
+    # (`test_zero_capital_events_changed_a_figure_or_a_decision`) replays the 93
+    # recorded fills with the code and demands the JSON the unchanged code produced.
+    # Tonight the table is empty. It is not the SHIP-ON policy's "record-only" case
+    # (it does change what the bot sizes), so this ships ON only because the
+    # operator asked for it by name (3 Oct 2026, "where i change or add more money
+    # it have to reflect").
+    #
+    # A NEW key on purpose. A settings-table row outranks a changed default (the
+    # R17D-A lesson), and a key nobody has seen has no stale row.
+    #
+    # **Rollback is one line plus a restart: `TBOT_CAPITAL_EVENTS_ENABLED=false`.
+    # It is NOT a free undo once a WITHDRAWAL is on record.** Off means replay and
+    # the live pickup ignore the table, so the withdrawn money comes back into the
+    # book and every cap is sized on it again. That is the loosening direction, so
+    # the boot logs a WARNING naming the amount whenever the switch is off with a
+    # withdrawal on record (the same holds for reverting the code). With only
+    # deposits and releases on record, off returns the book to what it was without
+    # them, which is the tighter direction. `python -m tbot.capital` refuses to
+    # write while the switch is off.
+    "capital_events_enabled": True,
     # --- the watch-only pre-market call (tbot.learning.premarket, PM-A; wired by PM-C) ---
     # Records one morning call (UP / DOWN / NO CALL) in the five minutes before the open
     # and grades it against the first 15 minutes, from inputs the loop already holds:

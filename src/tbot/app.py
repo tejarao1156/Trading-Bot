@@ -172,11 +172,19 @@ from tbot.risk.losing_streak import (
     losing_streak,
 )
 from tbot.risk.order import Leg, OrderIntent, Side
-from tbot.risk.portfolio import affordable_cap, venue_parts
+from tbot.risk.portfolio import CapitalEventRefused, affordable_cap, venue_parts
 from tbot.risk.rules import passes_liquidity
 from tbot.storage import news_store, signal_reading
 from tbot.storage import premarket_call as premarket_store
 from tbot.storage.bar_book import BarBook
+from tbot.storage.capital import (
+    CapitalEvent,
+    applied_of,
+    capital_basis_mismatch,
+    format_cents,
+    judge,
+    load_capital_events,
+)
 from tbot.storage.config_sync import apply_overlay
 from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import (
@@ -850,6 +858,82 @@ def _read_ledger_at_boot(conn: object) -> tuple[list, str | None]:
         return [], why
 
 
+CAPITAL_COMMAND = "python -m tbot.capital"
+"""The one place money is added or taken out. Named in every capital log line."""
+
+
+def _read_capital_at_boot(conn: object, config: dict) -> tuple[list[CapitalEvent], str | None]:
+    """``(events, why_unreadable)``: the capital table read strictly, never raising.
+
+    Same contract as :func:`_read_ledger_at_boot`, for the same reason. **Unknown
+    is not zero**: ``[]`` with ``why_unreadable`` set means "the table could not
+    be read", not "no events", because a withdrawal that is on record and missing
+    from the replay overstates the sizing base -- the loosening direction. The
+    caller (``build``) turns a reason into a refusal to size new entries on the
+    ARMED desk as well as the unarmed one (``config['capital_record_unknown']``,
+    read by R2), because ``ledger_unreadable`` is consumed only by the unarmed
+    desk's broker.
+
+    With ``capital_events_enabled`` off nothing is applied and the table is not
+    judged, but it IS looked at once, leniently, so that switching off over a
+    withdrawal on record says so out loud (see :func:`_warn_switched_off`).
+    """
+    if not bool(config.get("capital_events_enabled", True)):
+        _warn_switched_off(conn)
+        return [], None
+    try:
+        return load_capital_events(conn, strict=True), None
+    except Exception as exc:
+        why = f"{type(exc).__name__}: {exc}"
+        log.error("CAPITAL RECORD UNREADABLE AT BOOT (%s): money the operator added "
+                  "or took out is unknown -- not absent -- so no new position is "
+                  "sized until a read succeeds, and an unarmed desk is halted "
+                  "rather than handed a base that may be overstated", why)
+        return [], why
+
+
+def _warn_switched_off(conn: object) -> None:
+    """One WARNING when the capital ledger is OFF while a withdrawal is on record.
+
+    Switching ``capital_events_enabled`` off (or reverting the code) makes the
+    replay ignore the table, so withdrawn money comes back into the book and every
+    cap is sized on it again -- the loosening direction, and not the free undo the
+    rollback line suggests. Deposits and releases only tighten when ignored; a
+    withdrawal is the case worth saying. Never raises.
+    """
+    try:
+        withdrawn = sum(e.amount_cents for e in load_capital_events(conn)
+                        if e.kind == "withdrawal")
+    except Exception:
+        return
+    if withdrawn:
+        log.warning(
+            "capital_events_enabled is OFF and %s of withdrawals are on record: the "
+            "book now includes that money again, so cash, the float and every cap "
+            "are %s HIGHER than the money the operator actually left in. Switch it "
+            "back on (TBOT_CAPITAL_EVENTS_ENABLED=true) and restart to size on the "
+            "money that is really there", format_cents(withdrawn), format_cents(withdrawn))
+
+
+def _warn_capital_rebased(events: list[CapitalEvent], capital: float) -> None:
+    """One WARNING when `capital` is not the setting the events were recorded against.
+
+    Replay is `opening capital + fills + events`: change `capital` afterwards and
+    every figure shifts by the difference with nothing to say so. Never raises.
+    """
+    try:
+        stale = capital_basis_mismatch(events, capital)
+    except Exception:
+        return
+    if stale:
+        log.warning(
+            "the capital setting is now %s but capital events were recorded while "
+            "it was %s: the whole history, events included, is re-based by the "
+            "difference. Restore the setting, or use `%s` for money added or taken "
+            "out; do not change `capital` for it", format_cents(round(capital * 100)),
+            ", ".join(format_cents(c) for c in stale), CAPITAL_COMMAND)
+
+
 def _desk_broker(portfolio: object, *, corrected_marks,
                  traded_at: tuple[str, ...] = (),
                  ledger_unreadable: str | None = None,
@@ -1119,6 +1203,11 @@ class Application:
     _postmortem_retry_at: object | None = None
     """When to ask again, set while a trip is waiting on the book, the book
     could not be read, or the two-a-cycle cap left more to do."""
+    _capital_logged: set = field(default_factory=set, repr=False)
+    """Capital-pickup messages already said, so a row that STAYS refused (or a read
+    that keeps failing) is logged once per process, not every 60-second cycle --
+    the 56,669-warnings pattern CLAUDE.md records. In memory only: a restart says
+    it again once, which is the same cadence the boot replay uses."""
     _capability_key: object | None = None
     """``(held level, target level, live reason)`` as last written to
     ``capability_event`` by this process, or ``None`` before the first write.
@@ -1329,6 +1418,12 @@ class Application:
             status = None
         if self.dashboard is not None:
             self.dashboard.venue_status = status
+
+        # Money the operator added or took out since the last cycle, BEFORE the
+        # tick, on this same thread (the one that books fills): the tick that
+        # follows sizes every entry, the kill switch and the drawdown halt on the
+        # new base. Never raises; with no new row it is one indexed SELECT.
+        self._apply_capital_events(at)
 
         result = self.engine.tick(at)
         log.info(result.summary())
@@ -1833,6 +1928,96 @@ class Application:
         self._postmortem_retry_at = retry
         if done.inserted or done.errors:
             log.info("%s", done.describe())
+
+    def _apply_capital_events(self, at: dt.datetime) -> None:
+        """Pick up capital events recorded since the last cycle. Never raises.
+
+        ``python -m tbot.capital`` writes rows from another process, always
+        between sessions; the running bot applies each one here, once, on its next
+        cycle, with no restart. A restart replays the same rows
+        (``rebuild_portfolio``), so the two cannot disagree: the book's applied
+        record is keyed on ``event_key`` and a row already in it is a no-op, which
+        is what stops a restart between the write and this call from adding a
+        deposit twice.
+
+        * **Strict read.** ``[]`` means "no events", an unreadable table is not an
+          empty one, and a failed read applies nothing and says so ONCE. It also
+          leaves ``capital_record_unknown`` as it was: a boot that could not read
+          the table keeps refusing entries until a read succeeds here.
+        * **The same judgement as the replay** (``storage.capital.judge`` and the
+          reserve check in ``Portfolio``): a row recorded inside a session, or a
+          release larger than the reserve, is refused and named once, never
+          applied and never raised.
+        * **Off means off.** With ``capital_events_enabled`` false it returns
+          before reading anything.
+
+        Skipped in a reporting process (``read_only`` writes nothing the service
+        owns and holds no right to move its book).
+        """
+        if self.read_only or self.conn is None:
+            return
+        config = getattr(self, "config", None) or {}
+        if not bool(config.get("capital_events_enabled", True)):
+            return
+        portfolio = getattr(self.engine, "portfolio", None)
+        if portfolio is None or not hasattr(portfolio, "apply_capital_event"):
+            return
+        said = self._capital_logged
+        try:
+            events = load_capital_events(self.conn, strict=True)
+        except Exception as exc:
+            if "read" not in said:
+                said.add("read")
+                log.warning("capital events could not be read this cycle (%s); none "
+                            "applied, and the next cycle tries again",
+                            f"{type(exc).__name__}: {exc}")
+            return
+        said.discard("read")
+        # Copy-on-write: the dashboard thread reads `capital_refusals`, and a dict
+        # mutated under a reader's iteration raises in the reader. The loop builds
+        # a new mapping and publishes it with one rebind at the end.
+        refusals = dict(portfolio.capital_refusals)
+        try:
+            judged = judge(events)
+            for ev, why in judged.refused:
+                refusals[ev.event_key] = why
+                if ("invalid", ev.event_key) not in said:
+                    said.add(("invalid", ev.event_key))
+                    log.error("capital event %s is not applied: %s", ev.event_key, why)
+            for ev in judged.usable:
+                if portfolio.has_capital_event(ev.event_key):
+                    continue
+                try:
+                    if not portfolio.apply_capital_event(applied_of(ev)):
+                        continue
+                except CapitalEventRefused as exc:
+                    refusals[ev.event_key] = str(exc)
+                    if ("refused", ev.event_key) not in said:
+                        said.add(("refused", ev.event_key))
+                        log.error("capital event %s is not applied: %s",
+                                  ev.event_key, exc)
+                    continue
+                refusals.pop(ev.event_key, None)
+                sign = {"deposit": "+", "withdrawal": "-", "reserve_release": "~"}[ev.kind]
+                log.warning(
+                    "capital: %s %s%s applied (key %s); float %s, trading base %s, "
+                    "per-trade cap %s",
+                    ev.kind, sign, format_cents(ev.amount_cents), ev.event_key,
+                    f"${portfolio.float_amount:,.2f}",
+                    f"${portfolio.float_equity(None):,.2f}",
+                    f"${affordable_cap(config, portfolio, None):,.2f}")
+        except Exception:
+            log.exception("capital pickup failed; the cycle continues on the book "
+                          "it has and the next cycle tries again")
+            return
+        if refusals != portfolio.capital_refusals:
+            portfolio.capital_refusals = refusals
+        # A read succeeded and every usable row has been judged (applied, or named
+        # as refused): whatever a failed boot read left unknown is known now.
+        if config.get("capital_record_unknown"):
+            config.pop("capital_record_unknown", None)
+            log.warning("the capital record is readable again and has been applied; "
+                        "entries are sized on it from this cycle")
 
     def _record_observability(self, now: dt.datetime) -> None:
         """Write the two tables that had a schema and no writer.
@@ -4948,9 +5133,12 @@ def _make_proposer(config: dict, state: DashboardState,
                              for p in book.open_positions}
             except Exception:
                 held_cost = {}         # never raises: R2 still refuses
-        position_cap = affordable_cap(
-            {**config, "max_cost_per_contract": float("inf")}, book,
-            getattr(state, "marks", None))
+        # R2's own number, ceiling included: R2 caps a POSITION at
+        # `min(fraction x base, max_cost_per_contract)` (capital ledger, design
+        # 4.8), so this mirrors it by asking `affordable_cap` as it stands. It used
+        # to REMOVE the ceiling here because R2 had none; leaving that override in
+        # place would rank a contract R2 then refuses every cycle.
+        position_cap = affordable_cap(config, book, getattr(state, "marks", None))
         cu = _candidate_universe(view, config=config, cap=cap,
                                  exit_rules=exit_rules,
                                  session=market_date(result.at),
@@ -6906,8 +7094,20 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # -- `build` is not inside any `try` -- it reports, and `_desk_broker`
     # halts on the report.
     boot_fills, ledger_unreadable = _read_ledger_at_boot(conn)
+    # The operator's capital events, read strictly and separately: a failing
+    # capital table must not discard the 93 fills (and a failing fill read must
+    # not hide a withdrawal), and either one is UNKNOWN rather than empty.
+    boot_capital, capital_unreadable = _read_capital_at_boot(conn, config)
+    if capital_unreadable:
+        # Armed or not: R2 refuses to size an entry until a read succeeds (the live
+        # pickup clears it). `ledger_unreadable` below reaches only the UNARMED
+        # desk's broker -- the third link of the `or` chain -- so on its own it
+        # left the armed, production desk sizing on a base that may be overstated.
+        config["capital_record_unknown"] = capital_unreadable
+        ledger_unreadable = ledger_unreadable or f"capital_event: {capital_unreadable}"
     portfolio = rebuild_portfolio(conn, float(config["capital"]),
-                                  fills=boot_fills)
+                                  fills=boot_fills, capital_events=boot_capital)
+    _warn_capital_rebased(boot_capital, float(config["capital"]))
 
     # And the half the open book cannot answer: has this store's money ever
     # been at a real venue at all? Read once, here, because only `build` holds
@@ -7682,8 +7882,18 @@ def _print_status(app: Application) -> None:
     session = session_for(now.astimezone(ET).date())
     print("Trading-Bot status")
     print(f"  symbol            {cfg['symbol']}")
-    print(f"  float             ${cfg['capital']:,.0f} ({cfg['account_type']}) "
-          f"-- the only money that trades")
+    # The float IN FORCE: the configured capital plus the operator's recorded
+    # capital events. Printing the configured figure alone would say $1,000 on a
+    # book that has had money added or taken out.
+    try:
+        in_force = float(app.engine.portfolio.float_amount)
+    except Exception:                                # pragma: no cover - guard
+        in_force = float(cfg["capital"])
+    moved = ("" if abs(in_force - float(cfg["capital"])) < 0.005 else
+             f"; configured capital ${cfg['capital']:,.0f} plus capital events "
+             f"({CAPITAL_COMMAND} list)")
+    print(f"  float             ${in_force:,.0f} ({cfg['account_type']}) "
+          f"-- the only money that trades{moved}")
     print(f"  dry run           {cfg['dry_run']}")
     # The float split and the halt, near the top, because a halted desk whose
     # status reports its liquidity gate first is a status nobody reads to the

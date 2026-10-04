@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 
@@ -28,7 +29,10 @@ from tbot.compute.timeto import market_date
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "CAPITAL_KINDS",
     "Book",
+    "CapitalApplied",
+    "CapitalEventRefused",
     "Lot",
     "MandateExclusion",
     "Portfolio",
@@ -37,6 +41,7 @@ __all__ = [
     "VenueMismatch",
     "affordable_cap",
     "is_positively_simulated",
+    "per_contract_ceiling",
     "real_venues_named",
     "signed_usd",
     "venue_parts",
@@ -129,6 +134,92 @@ def venues_disagree(held: str | None, other: str | None) -> bool:
     if not left or not right:
         return False
     return left.isdisjoint(right)
+
+
+# ------------------------------------------------------------ capital events
+# The operator adds money, takes money out, or moves banked profit back into
+# trading, after the close. `docs/audit/research/capital-ledger.md` is the design;
+# `tbot.storage.capital` owns the table and the rules for which rows are
+# acceptable, and this module owns what an accepted row does to the book.
+
+CAPITAL_KINDS = ("deposit", "withdrawal", "reserve_release")
+"""The three kinds of capital event, and the only ones the book understands.
+
+===================  =====  =======  =====
+kind                 cash   reserve  float
+===================  =====  =======  =====
+``deposit``          +X     0        +X
+``withdrawal``       -X     0        -X
+``reserve_release``  0      -X       +X
+===================  =====  =======  =====
+
+None of them touches realised P&L, the per-day tables, the positions or the
+fill keys, so no profit-and-loss figure can see one: money added is never
+profit, by construction rather than by filtering.
+"""
+
+
+class CapitalEventRefused(RuntimeError):
+    """A capital event the book will not absorb: a release larger than the reserve.
+
+    Raised, never returned, for the reason :class:`VenueMismatch` is:
+    :meth:`Portfolio.apply_capital_event` answers "already applied" with
+    ``False``, and a refusal is a third thing that must not be mistaken for it.
+    A negative reserve would size every cap on money that does not exist, which
+    is the direction that loosens them.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class CapitalApplied:
+    """One capital event as the book holds it: exact cents, and the date it counts from.
+
+    Built by ``tbot.storage.capital`` from a row it has already judged
+    acceptable; this module trusts the shape but not the arithmetic, so the
+    constructor refuses an unknown kind and a non-positive amount.
+
+    ``effective_date`` is the Eastern market date of the first session the event
+    counts from. It never decides whether the cash moved -- the book applies an
+    event when it is recorded, which is always outside a session -- it
+    attributes the float to a day, for the losing-streak halt (``float_on``).
+    """
+
+    event_key: str
+    kind: str
+    amount_cents: int
+    effective_date: dt.date
+    recorded_at: dt.datetime
+
+    def __post_init__(self) -> None:
+        if self.kind not in CAPITAL_KINDS:
+            raise ValueError(f"unknown capital event kind {self.kind!r}")
+        if not isinstance(self.amount_cents, int) or self.amount_cents <= 0:
+            raise ValueError("a capital event amount is a positive whole number of cents")
+
+    @property
+    def amount(self) -> float:
+        return self.amount_cents / 100.0
+
+    @property
+    def cash_cents(self) -> int:
+        """What the event does to cash: a deposit adds it, a withdrawal removes it."""
+        return {"deposit": self.amount_cents, "withdrawal": -self.amount_cents}.get(
+            self.kind, 0)
+
+    @property
+    def reserve_cents(self) -> int:
+        """What the event does to the reserve: only a release moves it, downwards."""
+        return -self.amount_cents if self.kind == "reserve_release" else 0
+
+    @property
+    def float_cents(self) -> int:
+        """What the event does to the float. A release ADDS to it, never refills it."""
+        return -self.amount_cents if self.kind == "withdrawal" else self.amount_cents
+
+
+_RESERVE_TOLERANCE = 1e-9
+"""Float noise allowed when a release is compared with the reserve. A reserve of
+175.11000000000001 must not refuse a release of 175.11."""
 
 
 # ------------------------------------------------------------------ Rule M
@@ -508,7 +599,7 @@ class Book:
     asks with. A day is a session, not a slice of UTC.
     """
     reserve: float = 0.0
-    """Profit swept out of the float. Monotonic: it never decreases.
+    """Profit swept out of the float. No FILL ever lowers it.
 
     The ratchet is the whole point of the model. Once a dollar of realised
     profit has been swept it is no longer available to lose, so a losing trade
@@ -516,11 +607,35 @@ class Book:
     than being cushioned by money the operator has already banked. Reserve that
     could fall would fund the loss, and the float would quietly grow.
 
-    Maintained by :meth:`_sweep`, which runs on every fill, so this is a
-    **projection of the fill log** exactly as the positions are: replaying the
-    same ledger reproduces the same reserve, because a running maximum over an
-    ordered sequence is deterministic. Nothing has to persist it, and replay
-    stays pure.
+    **One thing lowers it: the operator's own ``reserve_release`` capital event**
+    (``python -m tbot.capital release-reserve``), a recorded act that moves banked
+    profit back into the float -- adding to it, never refilling it, so the dollars
+    already lost stay lost. Nothing the bot does can; ``swept`` only raises it.
+
+    Maintained by :meth:`swept`, which runs on every fill, so this is a
+    **projection of the fill log and the capital events** exactly as the
+    positions are: replaying the same ledger reproduces the same reserve, because
+    a running maximum over an ordered sequence is deterministic and an event
+    commutes with it. Nothing has to persist it, and replay stays pure.
+    """
+    float_amount: float | None = None
+    """The float in force: the opening mandate plus the capital events applied.
+
+    **On the book, not on the holder**, so that one read of ``Portfolio.book``
+    gives cash, reserve and float from the same instant. A deposit changes cash
+    and float together, and a float kept on the holder would let a reader pair
+    the new cash with the old float for the length of one statement. Published
+    by the same single rebind as the cash and the reserve, exactly like them.
+
+    ``None`` only on a book built bare (``Book(cash=...)``), which has no
+    mandate of its own: :meth:`swept` then takes the one it is handed. A book
+    that belongs to a :class:`Portfolio` always carries it.
+    """
+    capital: tuple[CapitalApplied, ...] = ()
+    """The capital events applied, in the order they were applied.
+
+    Empty on every book that has never been handed one, which is every book
+    today: with no events the book is the book it was, field for field.
     """
 
     # --------------------------------------------------------------- the reads
@@ -675,8 +790,15 @@ class Book:
         """Equity minus the reserve: the money the risk rules may size against."""
         return self.equity(marks) - self.reserve
 
-    def swept(self, float_amount: float) -> Book:
+    def swept(self, float_amount: float | None = None) -> Book:
         """This book with the reserve ratcheted. ``max(reserve, equity - float)``.
+
+        **The float is the book's own.** ``float_amount`` is only for a book
+        that carries none (built bare); a book that has one -- every book a
+        :class:`Portfolio` publishes -- ratchets against the float in force,
+        which moves with capital events. An argument that disagrees with the
+        book's own is ignored, because two floats in one expression is exactly
+        the pairing this field exists to prevent.
 
         **Realised equity, not marked equity, and that is the load-bearing
         choice.** :meth:`equity` with no marks prices every open position at
@@ -699,8 +821,52 @@ class Book:
         Returns ``self`` when the ratchet does not move, so the common case
         allocates nothing.
         """
-        reserve = max(self.reserve, self.equity() - float(float_amount))
+        mandate = self.float_amount if self.float_amount is not None else float_amount
+        if mandate is None:
+            raise ValueError("a book with no float of its own was swept without one")
+        reserve = max(self.reserve, self.equity() - float(mandate))
         return self if reserve == self.reserve else replace(self, reserve=reserve)
+
+
+class _FloatInForce:
+    """``Portfolio.float_amount``: written as the opening mandate, read as the float in force.
+
+    A data descriptor, and a dataclass default, so the constructor keeps its
+    signature -- ``Portfolio(starting_cash=..., float_amount=...)`` is used by
+    the lab, the research replays and a dozen tests -- while every READ goes
+    through the published :class:`Book`. That is what makes one read of
+    ``Portfolio.book`` give cash, reserve and float from one instant, and what
+    makes every existing reader of ``float_amount`` (the drawdown halt, the
+    losing-streak halt, ``/api/account``) see the float in force with no edit.
+
+    * Construction (and any assignment before a book exists) records the
+      **opening mandate**: where the replay began, before any capital event.
+    * Assigning later declares "the float in force is this": the opening
+      mandate is moved so that opening plus the applied events equals it, and a
+      new book is published with it.
+
+    ``None`` means ``starting_cash``, resolved in ``__post_init__``.
+    """
+
+    _SLOT = "_opening_float_amount"
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return None                           # the dataclass default
+        book = obj.__dict__.get("_book")
+        if book is not None and book.float_amount is not None:
+            return book.float_amount
+        return obj.__dict__.get(self._SLOT)
+
+    def __set__(self, obj, value) -> None:
+        value = None if value is None else float(value)
+        book = obj.__dict__.get("_book")
+        if book is None or value is None:
+            obj.__dict__[self._SLOT] = value
+            return
+        net = sum(c.float_cents for c in book.capital)
+        obj.__dict__[self._SLOT] = value - net / 100.0
+        obj.__dict__["_book"] = replace(book, float_amount=value)
 
 
 @dataclass
@@ -716,8 +882,14 @@ class Portfolio:
     """
 
     starting_cash: float
-    float_amount: float | None = None
+    float_amount: float | None = _FloatInForce()
     """The only money that ever trades. ``None`` means ``starting_cash``.
+
+    **Written as the opening mandate, read as the float in force** (see
+    :class:`_FloatInForce`): the constructor argument is where the replay began,
+    and the value read back is that plus every capital event applied since,
+    taken from the published book. Capital events are the only thing that moves
+    it; a fill never does.
 
     The operator's model has three quantities and this book previously held one.
 
@@ -732,9 +904,13 @@ class Portfolio:
     things: ``starting_cash`` is where the replay began, and the float is the
     mandate. A book seeded from a broker balance would have them differ.
 
-    Lives on the holder rather than on the book because it is a **mandate, not
-    an observation**: it comes from configuration, never from a fill, and no
-    replay can change it.
+    A **mandate, not an observation**: it comes from configuration and from the
+    operator's capital events, never from a fill, and no replay of fills can
+    change it. It used to live on this holder because it never moved. A capital
+    event moves it together with the cash, so it now lives on the book -- the
+    value the holder hands out is the book's -- and the old claim that "it never
+    grows" is replaced by the narrower one that only the operator's recorded act
+    can make it grow or shrink.
     """
     _book: Book | None = None
     _seen_fills: set[str] = field(default_factory=set)
@@ -769,17 +945,30 @@ class Portfolio:
     _simulated_fills_counted: int = field(default=0, repr=False, compare=False)
     _simulated_net_counted: float = field(default=0.0, repr=False, compare=False)
     _first_real_fill_reported: bool = field(default=False, repr=False, compare=False)
+    capital_refusals: dict[str, str] = field(
+        default_factory=dict, repr=False, compare=False)
+    """Capital events the replay or the live pickup read and did NOT apply, with the
+    reason, by event key. Written by ``rebuild_portfolio`` and by
+    ``Application._apply_capital_events`` and read by the timeline, so a recorded
+    row that never reached the book is listed as such (``applied: false`` with a
+    ``why``) instead of vanishing. Display only: nothing here is read by a rule."""
 
     def __post_init__(self) -> None:
-        if self.float_amount is None:
-            self.float_amount = float(self.starting_cash)
+        opening = self.__dict__.get(_FloatInForce._SLOT)
+        if opening is None:
+            opening = float(self.starting_cash)
+            self.__dict__[_FloatInForce._SLOT] = opening
         if self._book is None:
             self._book = Book(cash=self.starting_cash)
+        if self._book.float_amount is None:
+            # The mandate joins the book here, so that from now on one read of
+            # the book gives cash, reserve and float from the same instant.
+            self._book = replace(self._book, float_amount=opening)
         # A book handed a reserve at construction still has to satisfy the
         # ratchet against what it actually holds, and the first fill would do
         # it anyway; doing it here means a portfolio that never trades still
         # reports the right split.
-        self._book = self._book.swept(self.float_amount)
+        self._book = self._book.swept()
 
     # ------------------------------------------------------------------ views
     @property
@@ -1100,7 +1289,17 @@ class Portfolio:
             fees_by_day=fees_by_day,
             realised_by_day=realised_by_day,
             reserve=book.reserve,
-        ).swept(self.float_amount)
+            # **The two fields a capital event owns, carried across the fill.**
+            # This is a fresh `Book(...)` built by keyword (a test pins the text
+            # of the rebind, so `replace()` cannot be used), and a field left
+            # out here is silently reset to its default by the NEXT FILL: the float falls back to its
+            # opening value, the sweep then sees `equity - float` equal to the
+            # deposit, and a deposit becomes banked profit. A direct unit test
+            # (`test_a_fill_after_a_deposit_banked_the_deposit_as_profit`) fails
+            # the build if either line goes.
+            float_amount=book.float_amount,
+            capital=book.capital,
+        ).swept()
         if not self.real_desk:
             self._track_venue_history(fill, realised_pnl - book.realised_pnl)
         return True
@@ -1182,6 +1381,81 @@ class Portfolio:
         conservative direction and is the one that matters.
         """
         return self._book.float_equity(marks)
+
+    # ---------------------------------------------------------- capital events
+    def has_capital_event(self, event_key: str) -> bool:
+        """Has this exact event already been applied? A read; it marks nothing."""
+        return any(c.event_key == event_key for c in self._book.capital)
+
+    def apply_capital_event(self, ev: CapitalApplied, *,
+                            enforce_reserve: bool = True) -> bool:
+        """Apply one capital event. ``False`` if it was already applied.
+
+        Idempotent on ``ev.event_key``: a restart replays the table and the live
+        pickup reads it every cycle, and the two must not both add a deposit.
+
+        Publishes **one** new :class:`Book` (cash, reserve, float and the applied
+        record together), so no reader can pair the new cash with the old float.
+        Nothing the event touches is a profit-and-loss figure; the sweep is not
+        run, because every kind moves ``equity`` and ``float`` (or ``reserve``)
+        by the same amount and ``equity - float`` is unchanged -- which is also
+        why an event commutes with fills: the final cash, reserve and float do
+        not depend on where in the fill stream the event falls.
+
+        Raises :class:`CapitalEventRefused` when a release is larger than the
+        reserve, because a negative reserve sizes every cap on money that does
+        not exist. ``enforce_reserve=False`` is for the one caller that is a
+        measuring instrument rather than the mandate, the Rule M whole-book
+        replay: its reserve is a different number from the counted book's
+        (it has the simulated loss before the peak), and a release the counted
+        book legitimately made can exceed it. There the reserve is allowed to go
+        negative and nothing is refused.
+        """
+        book = self._book
+        if any(c.event_key == ev.event_key for c in book.capital):
+            return False
+        reserve = book.reserve + ev.reserve_cents / 100.0
+        if ev.kind == "reserve_release" and enforce_reserve:
+            if ev.amount > book.reserve + _RESERVE_TOLERANCE:
+                raise CapitalEventRefused(
+                    f"refused a reserve release of ${ev.amount:,.2f}: the reserve is "
+                    f"${book.reserve:,.2f}, and a negative reserve would size every "
+                    f"cap on money that does not exist")
+            reserve = max(reserve, 0.0)
+        capital = (*book.capital, ev)
+        # The float is recomputed from the opening mandate and exact cents, never
+        # accumulated, so it carries no rounding noise from the order of events.
+        float_amount = (self.__dict__[_FloatInForce._SLOT]
+                        + sum(c.float_cents for c in capital) / 100.0)
+        self._book = replace(
+            book, cash=book.cash + ev.cash_cents / 100.0, reserve=reserve,
+            float_amount=float_amount, capital=capital)
+        return True
+
+    def float_on(self, day: dt.date) -> float:
+        """The float that was in force on one Eastern trading day.
+
+        The opening mandate plus every applied event whose ``effective_date`` is
+        on or before ``day``. The losing-streak halt measures each past day's
+        loss against THIS, never against the current float: a day that lost $60
+        on a $1,000 float was a 6% day, and a deposit made since must not turn it
+        into a 4.6% one that stops counting toward a streak.
+        """
+        cents = sum(c.float_cents for c in self._book.capital
+                    if c.effective_date <= day)
+        return self.__dict__[_FloatInForce._SLOT] + cents / 100.0
+
+    @property
+    def contributed(self) -> float:
+        """What has been put in: ``starting_cash`` + deposits - withdrawals.
+
+        A release moves money inside the account and contributes nothing. This is
+        what the account's equity is measured against: on a flat book
+        ``equity - contributed`` is exactly the realised profit less fees, i.e.
+        the sum of the round trips' net -- the invariant ``book_total`` is built
+        to satisfy now that the float is no longer constant.
+        """
+        return self.starting_cash + sum(c.cash_cents for c in self._book.capital) / 100.0
 
     def apply_order(self, order: PlacedOrder) -> int:
         """Apply every fill on an order. All of them, or none of them.
@@ -1301,6 +1575,27 @@ class Portfolio:
     # and let restart tests prove a method no process ran.
 
 
+def per_contract_ceiling(config: dict) -> float:
+    """The operator's dollar ceiling on one contract AND on one position, or ``inf``.
+
+    ``max_cost_per_contract`` (the operator's "max $250"). **Zero, absent and
+    anything that is not a positive finite number mean NO ceiling**, exactly as
+    R16 reads it (``if max_contract:``) and as ``config.py`` documents for the key.
+    A bare ``min(cap, max_cost_per_contract)`` turned a ceiling of ``0`` into a cap
+    of $0 and refused every entry at R2 while R16 would have allowed them, and
+    made the proposer rank nothing -- the "rank only what you can buy" mistake
+    from the other side.
+
+    One definition for the three places that apply it: R2's per-position cap,
+    the proposer's ``affordable_cap`` and the candidate filter that mirrors R2.
+    """
+    try:
+        value = float(config.get("max_cost_per_contract"))
+    except (TypeError, ValueError):
+        return math.inf
+    return value if math.isfinite(value) and value > 0 else math.inf
+
+
 def affordable_cap(config: dict, portfolio: object | None = None,
                    marks: dict[str, float] | None = None) -> float:
     """What **this** account can pay for one contract, not what a fresh one could.
@@ -1337,9 +1632,17 @@ def affordable_cap(config: dict, portfolio: object | None = None,
     the two, so a drawn-down book is unaffected -- an unrealised *loss* already
     tightens both sides immediately, which is the case the function above this
     exists to fix.
+
+    **The dollar ceiling is the position cap's too** (capital ledger, design 4.8).
+    ``min(base * fraction, max_cost_per_contract)`` is what R2 allows one POSITION
+    to cost, and the candidate filter that mirrors R2 now takes it from here
+    instead of removing the ceiling. Money added to the float buys more
+    positions, never a bigger one: raising trade size is one explicit setting,
+    not a side effect of a deposit. A ceiling of zero means no ceiling
+    (:func:`per_contract_ceiling`).
     """
     frac = float(config["max_position_fraction"])
-    hard = float(config.get("max_cost_per_contract", 1e9))
+    hard = per_contract_ceiling(config)
     base = float(config["capital"])
     if portfolio is not None:
         try:

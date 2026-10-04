@@ -912,6 +912,32 @@ def _migrate_v10(conn: sqlite3.Connection) -> None:
     _add_column(conn, "exit_shadow", "bid_at_signal", "REAL")
 
 
+def _capital_event_is_append_only(conn: sqlite3.Connection) -> None:
+    """Two triggers that make the capital ledger append-only (CAPITAL-CORE, red team).
+
+    The table itself is created by ``schema.sql`` -- ``CREATE TABLE IF NOT EXISTS``
+    is the whole of its migration, so ``SCHEMA_VERSION`` is deliberately NOT bumped
+    (a test elsewhere pins it, and a fresh and an old ledger converge on the same
+    table either way). The triggers live here rather than in ``schema.sql`` because
+    that file is translated to Postgres DDL for the mirror, and a trigger body
+    carries a semicolon that file's statement splitter must never be asked to read.
+
+    **Why.** The live bot applies a row once, in memory, at pickup; a restart
+    replays the table. A hand edit of a row the bot has already applied would make
+    the running book (the old amount) and the next replay (the new amount)
+    disagree. A mistake is corrected with a compensating row, never an edit, so
+    ``UPDATE`` and ``DELETE`` abort. ``INSERT ... ON CONFLICT DO NOTHING`` is not an
+    update and is unaffected. Idempotent, like everything else ``migrate`` does;
+    an operator who really must edit the table drops the trigger by name.
+    """
+    for verb in ("UPDATE", "DELETE"):
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS capital_event_no_{verb.lower()} "
+            f"BEFORE {verb} ON capital_event "
+            "BEGIN SELECT RAISE(ABORT, 'capital_event is append-only: correct a "
+            "mistake with a compensating row (python -m tbot.capital), not an edit'); END")
+
+
 def migrate(conn: sqlite3.Connection, *,
             parquet_dir: str | Path | None = None) -> int:
     """Apply the schema. Idempotent: safe to call on every start.
@@ -934,6 +960,7 @@ def migrate(conn: sqlite3.Connection, *,
     _migrate_v8(conn, parquet_dir=parquet_dir)
     _migrate_v9(conn)
     _migrate_v10(conn)
+    _capital_event_is_append_only(conn)
     # Every version that has been applied is recorded, not just the first. The
     # previous form only ever inserted into an empty table, so a store carrying
     # version 1 would have gone on reporting 1 after this migration ran.

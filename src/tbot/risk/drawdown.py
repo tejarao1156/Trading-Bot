@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.config import DEFAULTS, PROD, PROD_CEILINGS
+from tbot.risk.portfolio import Book
 
 log = logging.getLogger(__name__)
 
@@ -195,15 +196,29 @@ def float_state(portfolio, config: dict,
     is not the default and a guard test fails if it ever becomes one.
     """
     fraction = _halt_fraction(config)
-    amount = float(getattr(portfolio, "float_amount", None)
-                   or portfolio.starting_cash)
-    reserve = float(getattr(portfolio, "reserve", 0.0))
+    # **One book, read once.** The float is on the published book beside the cash
+    # and the reserve, because a capital event changes cash and float together and
+    # three separate attribute reads could pair the new cash with the old float
+    # for the length of one statement (capital ledger, design 4.3). A stand-in
+    # without a real book (a test double, a hand-built object) is read the old way.
+    book = getattr(portfolio, "book", None)
+    if isinstance(book, Book) and book.float_amount is not None:
+        amount = float(book.float_amount or portfolio.starting_cash)
+        reserve = float(book.reserve)
+        marked = book.equity(marks)
+        at_cost = book.equity()
+    else:
+        amount = float(getattr(portfolio, "float_amount", None)
+                       or portfolio.starting_cash)
+        reserve = float(getattr(portfolio, "reserve", 0.0))
+        marked = portfolio.equity(marks)
+        at_cost = portfolio.equity()
     return FloatState(
         float_amount=amount,
         reserve=reserve,
-        equity=portfolio.equity(marks),
-        float_equity=portfolio.equity(marks) - reserve,
-        realised_float_equity=portfolio.equity() - reserve,
+        equity=marked,
+        float_equity=marked - reserve,
+        realised_float_equity=at_cost - reserve,
         halt_fraction=fraction,
         # A zero fraction puts the level below any equity a halt could mean, so
         # `breached` is false rather than "everything is at or below zero".
@@ -838,9 +853,11 @@ def main(argv: list[str] | None = None, *, halt: DrawdownHalt | None = None) -> 
             state = after.state or {}
             fl = state.get("float")
             if fl:
-                # **Both halves of the act, or neither.** This used to print
-                # "lower TBOT_CAPITAL" on its own, and that instruction on its
-                # own double-charges every loss the ledger holds.
+                # **Never "lower TBOT_CAPITAL".** This used to print it (and then
+                # "archive the ledger", as a two-step), and that instruction
+                # double-charges every loss the ledger holds. It now points at
+                # `python -m tbot.capital`, the one place money is added or taken
+                # out, which the whole system follows (capital ledger, design 4.6).
                 # `storage.trades.rebuild_portfolio` replays every fill ever
                 # recorded onto the new `starting_cash`, so the historical
                 # losses are taken a second time out of a smaller opening
@@ -860,19 +877,21 @@ def main(argv: list[str] | None = None, *, halt: DrawdownHalt | None = None) -> 
                 # this is the one moment in the system's life when an operator
                 # is most likely to follow the instruction: at maximum
                 # drawdown, under a standing halt.
-                print(f"\nThe float is still ${float(fl):,.2f}. If you mean to "
-                      f"go on trading at the size that is actually left, that "
-                      f"is TWO acts and not one:")
-                print(f"  1. archive or roll the trade ledger in "
-                      f"{Path(halt.path).parent}, because the book is rebuilt "
-                      f"by replaying every fill in it onto the new capital -- "
-                      f"so lowering capital alone charges this drawdown a "
-                      f"second time and can open the book with negative cash;")
-                print("  2. then lower TBOT_CAPITAL, or the capital row in the "
-                      "settings table.")
-                print("Doing (2) without (1) is not a smaller version of the "
-                      "same change. Check the rebuilt cash before the first "
-                      "session after it.")
+                print(f"\nThe float is still ${float(fl):,.2f}. Do NOT lower "
+                      f"TBOT_CAPITAL, or the capital row in the settings table, "
+                      f"to trade at the size that is left: the book is rebuilt by "
+                      f"replaying every fill in the trade ledger "
+                      f"({Path(halt.path).parent}) onto the new capital, so "
+                      f"lowering it charges this drawdown a second time and can "
+                      f"open the book with negative cash.")
+                print("Money you put in or take out is recorded as a capital "
+                      "event instead, which moves the float without touching "
+                      "the loss history:")
+                print("  python -m tbot.capital add|remove|release-reserve "
+                      "AMOUNT --dry-run")
+                print("It counts from the next session. It does not lift this "
+                      "halt, and it cannot shrink the float without moving "
+                      "the cash.")
         if cross_check:
             other = _streak_halt_standing()
             if other:

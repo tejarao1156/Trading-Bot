@@ -942,3 +942,34 @@ CREATE TABLE IF NOT EXISTS trade_postmortem (
 );
 CREATE INDEX IF NOT EXISTS ix_trade_postmortem_day
     ON trade_postmortem(market_date, strategy);
+
+-- ----------------------------------------------------------------------------
+-- The capital ledger (CAPITAL-CORE, docs/audit/research/capital-ledger.md).
+--
+-- Money the operator adds, takes out, or moves from the reserve back into the
+-- float, recorded by `python -m tbot.capital` and only outside a regular
+-- session. APPEND-ONLY: a mistake is corrected by another row, never by an
+-- edit, so the replay at boot and the live pickup read the same history.
+--
+--   deposit          cash +X, float +X
+--   withdrawal       cash -X, float -X
+--   reserve_release  reserve -X, float +X
+--
+-- None of the three touches a fill, a position or a profit-and-loss figure.
+-- Amounts are exact integer cents (the command refuses a fraction of a cent
+-- rather than rounding it). Created by `migrate` on every start, which is also
+-- why SCHEMA_VERSION is not bumped: CREATE TABLE IF NOT EXISTS is the whole
+-- migration and a fresh and an old ledger converge on the same table.
+CREATE TABLE IF NOT EXISTS capital_event (
+    event_id        INTEGER PRIMARY KEY AUTOINCREMENT,  -- local surrogate (the mirror's key)
+    event_key       TEXT NOT NULL UNIQUE,               -- natural key: <batch_key>:<index>
+    batch_key       TEXT NOT NULL,                      -- one operator command groups its rows
+    kind            TEXT NOT NULL CHECK (kind IN ('deposit', 'withdrawal', 'reserve_release')),
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0 AND amount_cents <= 100000000),
+    effective_date  TEXT NOT NULL,   -- ISO Eastern market date of the first session it counts from
+    recorded_at     TEXT NOT NULL,   -- ISO-8601 WITH offset (UTC); a naive stamp is refused at replay
+    note            TEXT,            -- free text, mirrored to Postgres: no names or account numbers
+    source          TEXT NOT NULL,   -- 'cli' | 'test'; never a user name (outbound identity rule)
+    config_capital_cents INTEGER     -- the `capital` setting when recorded; NULL on a hand-made row
+);
+CREATE INDEX IF NOT EXISTS idx_capital_event_recorded ON capital_event(recorded_at);
