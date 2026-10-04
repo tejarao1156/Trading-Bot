@@ -880,9 +880,10 @@ def main(argv: list[str] | None = None, *, halt: DrawdownHalt | None = None) -> 
                 print(f"\nThe float is still ${float(fl):,.2f}. Do NOT lower "
                       f"TBOT_CAPITAL, or the capital row in the settings table, "
                       f"to trade at the size that is left: the book is rebuilt by "
-                      f"replaying every fill in {Path(halt.path).parent} onto the "
-                      f"new capital, so lowering it charges this drawdown a "
-                      f"second time and can open the book with negative cash.")
+                      f"replaying every fill in the trade ledger "
+                      f"({Path(halt.path).parent}) onto the new capital, so "
+                      f"lowering it charges this drawdown a second time and can "
+                      f"open the book with negative cash.")
                 print("Money you put in or take out is recorded as a capital "
                       "event instead, which moves the float without touching "
                       "the loss history:")

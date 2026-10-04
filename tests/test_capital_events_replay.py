@@ -416,9 +416,13 @@ def test_the_armed_desk_took_an_unreadable_capital_table_for_zero_events(
     try:
         assert any("CAPITAL RECORD UNREADABLE AT BOOT" in r.getMessage() for r in records)
         assert armed.config["capital_record_unknown"]
+        assert armed.engine.config is armed.config, (
+            "the engine holds a COPY of the configuration: the hold would never reach "
+            "the rules")
         account = AccountState(equity=1000.0, cash=1000.0, buying_power=1000.0,
                                held_cost_by_occ={})
-        ctx = RuleContext(account=account, config=armed.config, now=TRADING_TS, asof=ASOF)
+        ctx = RuleContext(account=account, config=armed.engine.config, now=TRADING_TS,
+                          asof=ASOF)
         verdict = r2_max_position(single_leg(quote=quote(), limit_price=1.42, quantity=1), ctx)
         assert not verdict.passed and "capital record could not be read" in verdict.detail
 
@@ -428,7 +432,7 @@ def test_the_armed_desk_took_an_unreadable_capital_table_for_zero_events(
         assert "capital_record_unknown" not in armed.config
         assert armed.engine.portfolio.cash == pytest.approx(800.0)
         assert r2_max_position(single_leg(quote=quote(), limit_price=1.42, quantity=1),
-                               RuleContext(account=account, config=armed.config,
+                               RuleContext(account=account, config=armed.engine.config,
                                            now=TRADING_TS, asof=ASOF)).passed
     finally:
         armed.close()
@@ -604,3 +608,24 @@ def test_an_absurd_timestamp_stopped_the_bot_from_booting(ledger, tmp_path):
     conn.close()
     code, text = run_cli(path.parent, "list", now=PICKUP_AT)
     assert code == 0 and text.count("NOT applied") == len(rows), text
+
+
+def test_a_dashboard_iterating_the_refusals_met_a_dict_the_loop_was_mutating(tmp_path):
+    """The loop publishes `capital_refusals` copy-on-write.
+
+    The dashboard thread reads it; a dict mutated under a reader's iteration raises
+    in the reader. The pickup builds a new mapping and rebinds, so a mapping a
+    reader already holds is never touched.
+    """
+    app = _quiet_app(tmp_path)
+    try:
+        held_by_a_reader = app.engine.portfolio.capital_refusals
+        raw_insert(app.conn, event_key="x:mid:0", batch_key="x:mid", kind="deposit",
+                   amount_cents=6000, effective_date="2026-10-05",
+                   recorded_at=MONDAY_MIDDAY.astimezone(dt.UTC).isoformat())
+        app._apply_capital_events(PICKUP_AT)
+        assert held_by_a_reader == {}, "the pickup mutated a mapping a reader holds"
+        assert "x:mid:0" in app.engine.portfolio.capital_refusals
+        assert app.engine.portfolio.capital_refusals is not held_by_a_reader
+    finally:
+        app.close()

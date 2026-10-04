@@ -63,7 +63,7 @@ def test_the_real_schema_translates_without_leftovers():
     import pathlib
     src = pathlib.Path("src/tbot/storage/schema.sql")
     out = to_postgres_schema(src.read_text())
-    # Seventeen tables with an `INTEGER PRIMARY KEY AUTOINCREMENT` id: eleven,
+    # Eighteen tables with an `INTEGER PRIMARY KEY AUTOINCREMENT` id: eleven,
     # plus `signal_reading` (tbot.storage.signal_reading), which holds the
     # graded directional claims that let a bot making three round trips a day
     # still gather hundreds of independent observations from one session,
@@ -75,8 +75,10 @@ def test_the_real_schema_translates_without_leftovers():
     # (DESIGN-premarket-predictor-2026-09-28.md §6), the watch-only pre-market
     # call: one row per market date, graded in place, mirrored like `exit_shadow`,
     # and `trade_postmortem` (PM-1), why each closed Webull trade made or lost
-    # money: written once, final, append-only on the mirror.
-    assert out.count("BIGSERIAL") == 17
+    # money: written once, final, append-only on the mirror, and `capital_event`
+    # (CAPITAL-CORE), the operator's deposits, withdrawals and reserve releases:
+    # append-only, keyed on the mirror by `event_key`. Eighteen in all.
+    assert out.count("BIGSERIAL") == 18
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]
