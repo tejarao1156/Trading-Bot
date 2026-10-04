@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.offline_support import load_tolerant_timeout
+
 INDEX = Path(__file__).resolve().parents[1] / "src" / "tbot" / "web" / "static" / "index.html"
 SCRIPT_RE = re.compile(r"<script[^>]*>(.*?)</script>", re.S)
 
@@ -244,7 +246,7 @@ def test_the_dashboard_script_parses_so_a_syntax_error_cannot_ship_blank(tmp_pat
 
     js = tmp_path / "dashboard.js"
     js.write_text(script_source(), encoding="utf-8")
-    proc = subprocess.run([node, "--check", str(js)], capture_output=True, text=True, timeout=60)
+    proc = subprocess.run([node, "--check", str(js)], capture_output=True, text=True, timeout=load_tolerant_timeout(60))
     assert proc.returncode == 0, proc.stderr
 
 
@@ -641,7 +643,7 @@ def _node_eval(names, expr):
         parts.append(m.group(0))
     prog = "\n".join(parts) + f"\nconsole.log(JSON.stringify({expr}));\n"
     proc = subprocess.run([node, "-e", prog], capture_output=True, text=True,
-                          timeout=60)
+                          timeout=load_tolerant_timeout(60))
     assert proc.returncode == 0, proc.stderr
     import json
     return json.loads(proc.stdout)
@@ -801,7 +803,7 @@ def test_the_comment_stripper_leaves_the_page_still_parsing(tmp_path):
     js = tmp_path / "stripped.js"
     js.write_text(script_code(), encoding="utf-8")
     proc = subprocess.run([node, "--check", str(js)], capture_output=True,
-                          text=True, timeout=60)
+                          text=True, timeout=load_tolerant_timeout(60))
     assert proc.returncode == 0, proc.stderr
 
     # Line for line, so every line-oriented check in this file still lines up

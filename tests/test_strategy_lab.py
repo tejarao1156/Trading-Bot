@@ -644,6 +644,7 @@ def test_a_book_with_no_direction_opens_nothing(lab, chain):
 
 
 # -------------------------------------------------- wired from the entry point
+@pytest.mark.usefixtures("offline_world")
 def test_the_lab_runs_from_the_application_cycle(tmp_path, monkeypatch, chain):
     """A component that is built, tested and never called is not a feature. This
     starts at `run_once`, which is where the operator's process starts."""
@@ -667,6 +668,7 @@ def test_the_lab_runs_from_the_application_cycle(tmp_path, monkeypatch, chain):
         app.close()
 
 
+@pytest.mark.usefixtures("offline_world")
 def test_a_lab_failure_never_stops_a_trading_cycle(tmp_path, chain):
     from tbot.app import build
 

@@ -24,6 +24,8 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
+from tests.offline_support import load_tolerant_timeout
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
 
 
@@ -220,7 +222,7 @@ def test_collecting_the_suite_armed_a_production_webull_reader(tmp_path):
         [sys.executable, "-m", "pytest", "-q", "-p", "no:randomly",
          "-p", "no:cacheprovider", f"--junitxml={report}", "--rootdir",
          str(root), str(tests)],
-        cwd=str(root), env=env, capture_output=True, text=True, timeout=300)
+        cwd=str(root), env=env, capture_output=True, text=True, timeout=load_tolerant_timeout(300))
     assert report.exists(), (run.stdout[-3000:], run.stderr[-3000:])
 
     outcomes: dict[str, str] = {}

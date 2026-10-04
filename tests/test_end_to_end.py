@@ -63,9 +63,14 @@ def tradeable_chain():
 
 
 @pytest.fixture()
-def app(tmp_path, tradeable_chain, monkeypatch):
+def app(tmp_path, tradeable_chain, monkeypatch, offline_world):
     snapshot = tradeable_chain
-    """A whole application with the network replaced, and nothing else."""
+    """A whole application with the network replaced, and nothing else.
+
+    ``offline_world`` is what makes that true of the quote reader: the built
+    application's reader dials stockanalysis.com from inside ``run_once``, and
+    sixteen tests here did, passing because a failed request reads as an outage.
+    """
     a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false"})
     a.engine.fetch_chain = lambda now: snapshot
     a.engine.fetch_news = lambda now: []

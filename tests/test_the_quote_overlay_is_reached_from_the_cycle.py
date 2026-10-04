@@ -127,6 +127,7 @@ def test_the_overlay_is_asked_on_the_chain_fetch_the_engine_actually_calls():
     assert gap.has_vendor_stamp, "no contract carried a measured age"
 
 
+@pytest.mark.usefixtures("offline_world")
 def test_the_overlaid_book_is_what_the_rest_of_the_cycle_prices_from(wired):
     """The reader. Publishing the router's own snapshot instead would leave the
     mark fallback, the Parquet record and the view all reading a book whose

@@ -437,7 +437,7 @@ def test_the_simulator_desk_was_halted_by_the_venue_watch():
     assert "stop" in result.exits[0]
 
 
-def test_a_simulators_own_reading_could_halt_it_anyway():
+def test_a_simulators_own_reading_could_halt_it_anyway(tmp_path):
     """The in-process reading the loop publishes for the simulator is always
     connected and always current, so it can never produce a halt either.
 
@@ -447,7 +447,7 @@ def test_a_simulators_own_reading_could_halt_it_anyway():
     """
     from tbot.app import build
 
-    app = build({"TBOT_DATA_DIR": "/tmp/tbot-venue-halt-sim", "TBOT_DRY_RUN": "true"})
+    app = build({"TBOT_DATA_DIR": str(tmp_path / "halt-sim"), "TBOT_DRY_RUN": "true"})
     try:
         status = app._venue_status(UTC_OPEN)
         assert status.venue == "simulator"
@@ -530,7 +530,7 @@ def test_a_failed_reconcile_left_the_venue_reading_healthy():
     assert wb2.last_health.connected is True
 
 
-def test_the_webull_adapter_reported_itself_as_the_in_process_simulator():
+def test_the_webull_adapter_reported_itself_as_the_in_process_simulator(tmp_path):
     """The adapter shipped with no ``health`` at all.
 
     ``app._venue_status`` reads the *absence* of a health method as "this venue
@@ -543,7 +543,7 @@ def test_the_webull_adapter_reported_itself_as_the_in_process_simulator():
     from tbot.app import build
     from tbot.broker.webull import WebullBroker
 
-    app = build({"TBOT_DATA_DIR": "/tmp/tbot-venue-halt-wb",
+    app = build({"TBOT_DATA_DIR": str(tmp_path / "halt-wb"),
                  "TBOT_DRY_RUN": "true"})
     try:
         wb = WebullBroker(app_key="k", app_secret="s", account_id="ACC",
@@ -573,7 +573,7 @@ class _UnreachableVenue:
 
 
 # ===================================== one check per cycle, before the tick
-def test_the_venue_was_checked_after_the_decision_it_was_meant_to_gate():
+def test_the_venue_was_checked_after_the_decision_it_was_meant_to_gate(tmp_path):
     """A reading taken after the tick gates the *next* tick, a cadence late.
 
     It used to be taken inside the dashboard publish at the end of ``run_once``,
@@ -595,7 +595,7 @@ def test_the_venue_was_checked_after_the_decision_it_was_meant_to_gate():
             return reading
 
     with respx.mock:
-        app = build({"TBOT_DATA_DIR": "/tmp/tbot-venue-halt-order",
+        app = build({"TBOT_DATA_DIR": str(tmp_path / "halt-order"),
                      "TBOT_DRY_RUN": "true"}, broker=_Watched())
         try:
             original = app.engine.tick

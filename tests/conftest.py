@@ -14,11 +14,14 @@ of one. The measurement is in each docstring.
 """
 import ast
 import datetime as dt
+import errno
 import functools
 import gzip
+import ipaddress
 import json
 import os
 import re
+import socket
 from pathlib import Path
 
 import pytest
@@ -57,10 +60,17 @@ def pytest_configure(config):
     interpreter in a worktree imported main's code and judged the wrong thing.
     ``tests/_child_python.py`` explains the mechanism; the export is undone in
     ``pytest_unconfigure`` and happens nowhere else.
+
+    The third-party-host guard is installed beside it, for the same reason it is
+    removed beside it: both are process-wide and both belong to the session.
     """
     module = _child_python_module()
     if module is not None:
         module.install()
+    # ``config`` is ``None`` when ``test_a_child_python_imported_the_main_checkout``
+    # drives the hooks by hand in a probe process; no option was given there.
+    if config is None or not config.getoption("--network"):
+        install_the_third_party_host_guard()
 
 
 def pytest_unconfigure(config):
@@ -68,6 +78,135 @@ def pytest_unconfigure(config):
     module = _child_python_module()
     if module is not None:
         module.uninstall()
+    uninstall_the_third_party_host_guard()
+
+
+# ----------------------------------------- no test reaches a third-party host
+_LOOPBACK_NAMES = frozenset({"localhost", "ip6-localhost", "ip6-loopback"})
+
+_guard_original: dict[str, object] = {}
+"""The three socket entry points as they were before the guard, by name. Empty
+when the guard is not installed."""
+
+_guard_state = {"test": None, "allowed": False}
+"""``test`` is the id of the test now running (``None`` between tests);
+``allowed`` is True for a test marked ``network``."""
+
+_guard_attempts: list[tuple[str, str]] = []
+"""``(test id, "host:port")`` for every blocked connection to a non-loopback
+address, in the order they were attempted. The per-test fixture below drains it."""
+
+
+def is_loopback_address(address) -> bool:
+    """True when a ``socket`` address names this machine and only this machine.
+
+    ``connect`` and ``create_connection`` take different shapes: an
+    ``AF_INET`` tuple ``(host, port)``, an ``AF_INET6`` tuple
+    ``(host, port, flowinfo, scope)``, an ``AF_UNIX`` path (str or bytes), or
+    something this suite has no business with. A path is local by definition;
+    a name is local only if it is ``localhost``; the empty string and
+    ``0.0.0.0`` are how a socket addresses its own host. Anything that cannot
+    be read as local is treated as NOT local -- the guard errs towards
+    blocking, because a false block fails loudly in a test and a false allow is
+    the silent leak this exists to end.
+    """
+    if isinstance(address, (str, bytes, os.PathLike)):
+        return True
+    try:
+        host = address[0]
+    except (TypeError, IndexError, KeyError):
+        return False
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    if not isinstance(host, str):
+        return False
+    if host == "" or host.lower().rstrip(".") in _LOOPBACK_NAMES:
+        return True
+    host = host.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_loopback or str(ip) == "0.0.0.0"
+
+
+def _describe(address) -> str:
+    try:
+        return f"{address[0]}:{address[1]}"
+    except (TypeError, IndexError, KeyError):
+        return repr(address)
+
+
+def _refuse(address) -> bool:
+    """Record ``address`` and say whether the connection must be refused."""
+    if _guard_state["allowed"] or is_loopback_address(address):
+        return False
+    _guard_attempts.append((_guard_state["test"] or "<outside a test>", _describe(address)))
+    return True
+
+
+def install_the_third_party_host_guard() -> None:
+    """Make every non-loopback connection fail, and remember who tried.
+
+    ``getaddrinfo`` alone is not enough: a literal IP never resolves, and
+    ``asyncio`` resolves in an executor and then calls ``sock.connect``. So the
+    three places a Python program actually dials are patched --
+    ``socket.socket.connect``, ``socket.socket.connect_ex`` and
+    ``socket.create_connection`` (which ``httpcore``, and so ``httpx``, uses and
+    which carries the HOST NAME, where ``connect`` only carries the resolved
+    IP). Resolution itself is left alone, so a name is never looked up for a
+    connection that is about to be refused.
+
+    The refusal is an ``OSError`` because that is what a dead network looks
+    like, and every fetcher in this code treats it as an outage and carries
+    on. That is the measured problem -- 34 tests reached a vendor, every
+    connection failed, every one passed -- so a refusal alone changes nothing.
+    The record is what fails the test: ``_no_test_reaches_a_third_party_host``.
+
+    Idempotent: a second call while installed does nothing.
+    """
+    if _guard_original:
+        return
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+    real_create = socket.create_connection
+    _guard_original.update(connect=real_connect, connect_ex=real_connect_ex,
+                           create_connection=real_create)
+
+    def connect(self, address):
+        if _refuse(address):
+            raise OSError(errno.ENETUNREACH,
+                          f"the test suite is offline: {_describe(address)}")
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        if _refuse(address):
+            return errno.ENETUNREACH
+        return real_connect_ex(self, address)
+
+    def create_connection(address, *args, **kwargs):
+        if _refuse(address):
+            raise OSError(errno.ENETUNREACH,
+                          f"the test suite is offline: {_describe(address)}")
+        return real_create(address, *args, **kwargs)
+
+    socket.socket.connect = connect
+    socket.socket.connect_ex = connect_ex
+    socket.create_connection = create_connection
+
+
+def uninstall_the_third_party_host_guard() -> None:
+    """Put the three socket entry points back. Safe when not installed."""
+    if not _guard_original:
+        return
+    socket.socket.connect = _guard_original["connect"]
+    socket.socket.connect_ex = _guard_original["connect_ex"]
+    socket.create_connection = _guard_original["create_connection"]
+    _guard_original.clear()
+    _guard_attempts.clear()
 
 
 # --------------------------------------------------- the network is opt-in
@@ -101,6 +240,64 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.get_closest_marker("network"):
             item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def _no_test_reaches_a_third_party_host(request):
+    """A test that dials a host outside this machine fails, however it handles the error.
+
+    Measured on ``f98a6f6`` by patching ``socket.socket.connect`` and
+    ``getaddrinfo`` over the whole suite: 34 distinct tests in 8 files reached
+    stockanalysis.com or one of the 18 news hosts. Every connection failed, the
+    code treats a failed connection as an outage by design, and so every one of
+    those tests passed -- on a network that was not there. On a machine that
+    answered they would have been testing a vendor's afternoon, and they were
+    not testing what they claimed under either network.
+
+    The socket guard installed in ``pytest_configure`` refuses the connection;
+    that alone changes nothing, because the fetchers swallow the refusal. This
+    fixture is what makes it loud: whatever the guard recorded during the test
+    is listed in a failure at teardown. A test marked ``network`` is exempt (it
+    is skipped unless ``--network`` is given anyway), and under ``--network``
+    the guard is not installed at all.
+
+    Nothing is added to an exemption list to make a test pass. A test that
+    needs a server starts one on loopback; a test whose subject is the
+    application's cycle replaces the third-party seams with ``offline_world``.
+    """
+    _guard_attempts.clear()
+    _guard_state["test"] = request.node.nodeid
+    _guard_state["allowed"] = request.node.get_closest_marker("network") is not None
+    try:
+        yield
+    finally:
+        _guard_state["test"] = None
+        _guard_state["allowed"] = False
+        mine = [(t, h) for t, h in _guard_attempts if t == request.node.nodeid]
+        _guard_attempts.clear()
+    if mine:
+        hosts = sorted({h for _, h in mine})
+        pytest.fail(
+            f"this test dialled {len(mine)} time(s) a host outside this machine "
+            f"({', '.join(hosts)}). The connection was refused and the code under "
+            "test treated that as an outage, so every assertion may still have "
+            "passed -- on a network that does not exist. Use the offline_world "
+            "fixture, or a loopback server, or mark the test `network`.",
+            pytrace=False)
+
+
+@pytest.fixture
+def offline_world(monkeypatch):
+    """The third-party seams of the application, answering as an outage does.
+
+    The body is in ``tests/offline_support.py`` and is imported here, not at the
+    top of this file, because two tests copy this conftest into a scratch tree
+    where there is no ``tests`` package; nothing in that tree requests the
+    fixture, so the import never runs there.
+    """
+    from tests.offline_support import make_the_world_offline
+
+    make_the_world_offline(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

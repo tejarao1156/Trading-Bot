@@ -480,6 +480,7 @@ def _q(*, extended=None, extended_at=None, fetched_at) -> ExtendedQuote:
                          fetched_at=fetched_at)
 
 
+@pytest.mark.usefixtures("offline_world")
 def test_an_hour_old_extended_print_voted_as_a_fresh_spot_reading(app):
     """Stamped with the cycle time, a 55-minute-old after-hours print entered
     the consensus as a zero-age reading against a 300s freshness window.
@@ -501,6 +502,7 @@ def test_an_hour_old_extended_print_voted_as_a_fresh_spot_reading(app):
         "voted as fresh")
 
 
+@pytest.mark.usefixtures("offline_world")
 def test_a_closing_price_of_unknown_age_was_noted_as_a_fresh_reading(app):
     """Same wiring proof as above: run through `run_once`, so a regression at
     the call site -- not only inside the helper -- makes this fail."""
