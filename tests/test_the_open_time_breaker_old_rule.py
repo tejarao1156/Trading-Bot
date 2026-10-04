@@ -695,9 +695,13 @@ class _StreamVenue(_Venue):
 
 
 def test_a_stream_with_no_timeouts_in_it_behaved_differently_from_the_old_rule():
-    """A 429 must behave EXACTLY as before, and so must every failure that is not a
-    timeout. Random call streams of answers, 429s, 503s, resets, 401s and plain
-    exceptions (no timeouts), with clock jumps that land on both sides of every
+    """A 429 must behave EXACTLY as before, and so must every failure that is
+    neither a timeout nor a connection error (a connection reset, the DNS case,
+    left this list in group BRK-CONN: it takes the ladder now, and its property is
+    "never later than the old rule", swept by the event-shape tests above and by
+    ``test_the_breaker_survives_sleep_and_dns.py``, not "identical to it").
+    Random call streams of answers, 429s, 503s, 401s and plain
+    exceptions (no timeouts, no resets), with clock jumps that land on both sides of every
     cooldown, drive the new reader and the embedded old rule side by side. After
     every step the two have sent the same requests and are shut for the same number
     of seconds on the shared breaker and on the bars breaker.
@@ -707,7 +711,7 @@ def test_a_stream_with_no_timeouts_in_it_behaved_differently_from_the_old_rule()
     over from the 429, and the next 503 opened the breaker 62 s short of the old
     rule's 900 s (3,534 of 20,000 streams). A 429 ends the run; it leaves no
     cut-off behind."""
-    kinds = ["ok", "ok", "429", "503", "401", "reset", "rt"]
+    kinds = ["ok", "ok", "429", "503", "401", "rt"]
     jumps = [0.0, 0.5, 2.0, 29.0, 31.0, 60.0, 61.0, 300.0, 899.0, 901.0, 1800.0]
     steps = 0
     for seed in range(300):
