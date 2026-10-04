@@ -199,4 +199,17 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     r["/api/switches"] = switches_payload()
     # EV-2: the historical event study has not been produced on this fixture's host.
     r["/api/event_study"] = event_study_missing()
+    # PM-B: the pre-market call. The recorder is off (its default), so the panel says so;
+    # no row has been written, and the day is a weekend as far as this fixture's clock goes.
+    r["/api/premarket"] = {
+        "available": True, "note": None, "watch_only": True,
+        "never_trades": "Never places, sizes or blocks a trade.",
+        "recorder_enabled": False, "rule_version": "premarket-gap-news/v1",
+        "as_of": now_et(seconds=3), "look_banner": None,
+        "today": {"state": "no_session", "warning": False, "call": None, "reason": None,
+                  "reason_words": None, "final": None, "called_at": None, "inputs": [],
+                  "grade_state": None, "grade_due_at": None, "next_grade_attempt_at": None,
+                  "move": None, "move_tradeable": None, "band": None, "open_print": None,
+                  "end_print": None, "result": None, "excluded_reason": None},
+        "report": None, "read_error": None, "rule": {}}
     return r

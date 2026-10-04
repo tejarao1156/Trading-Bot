@@ -30,7 +30,7 @@ from fastapi.staticfiles import StaticFiles
 
 from tbot.agents.panel import DIRECTIONAL_PRIOR  # noqa: F401  (re-exported for tests)
 from tbot.broker.base import VENUE_UNKNOWN, Protection, ProtectionState
-from tbot.broker.webull import PROTECTIVE_ORDERS_KEY, protective_orders_armed
+from tbot.broker.webull import _BALANCE_REFRESH_S, PROTECTIVE_ORDERS_KEY, protective_orders_armed
 from tbot.compute.confidence import BANDS, TradeableBand, assess_data, explain
 from tbot.compute.contracts import _row as _contract_row
 from tbot.compute.contracts import forward_table, week_table
@@ -86,7 +86,7 @@ from tbot.learning.postmortem import (
 from tbot.learning.postmortem import (
     reading as pm_reading,
 )
-from tbot.market_calendar import ET, age_at_least_s, session_for
+from tbot.market_calendar import ET, age_at_least_s, market_seconds_between, session_for
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
 from tbot.research.lab_heartbeat import sentence as lab_sentence
@@ -750,6 +750,22 @@ class VenueStatus:
     so that nothing is ever declared haltable without evidence. It is safe in
     that direction because the halt itself is decided in the engine from the
     broker's own reading; this flag only decides whether the *panel* alarms.
+    """
+
+    balance_at: dt.datetime | None = None
+    """When :attr:`balance` was itself fetched from the venue. Timezone-aware.
+
+    **Not** :attr:`checked_at`. ``checked_at`` is stamped fresh on every check,
+    but the balance behind it is display-only and reused for up to
+    ``_BALANCE_REFRESH_S`` (300 s): serving the check time as the balance's age
+    made a figure five minutes old read as current
+    (``tbot.broker.base.VenueHealth.balance_at`` says the same). ``None`` means
+    the venue did not say when the balance was fetched: unknown, never "now".
+
+    Appended LAST on purpose: ``remote`` and the fields before it are read by
+    position in places, so this field cannot move any of them. Its writer is
+    ``Application._venue_status`` in ``app.py``, which does not set it yet; until
+    it does, the panel says the age is unknown rather than guessing.
     """
 
 
@@ -1436,6 +1452,76 @@ def _age(ts: dt.datetime | None) -> float | None:
     if ts is None:
         return None
     return (dt.datetime.now(dt.UTC) - ts).total_seconds()
+
+
+def _regular_session_open(now: dt.datetime) -> bool:
+    """Is a regular session open at ``now``? From the exchange calendar, never a
+    typed 09:30 and 16:00 (a half day closes at 13:00)."""
+    sess = session_for(market_date(now))
+    return sess is not None and sess.contains(now)
+
+
+def _aware(ts: object) -> dt.datetime | None:
+    """``ts`` if it is a timezone-aware datetime, else ``None``: a naive stamp is
+    not guessed at, it is unknown."""
+    return ts if isinstance(ts, dt.datetime) and ts.tzinfo is not None else None
+
+
+DRIVE_VIEW_AHEAD_CYCLES = 1.5
+"""The published view may be this many cycles newer than the drive reading before
+the proposer is called not reached. One cycle is the ordinary skew between the
+reading's stamp and the view's; a second is a cycle that published without it."""
+
+DRIVE_STALE_CYCLES = 3
+"""A drive reading older than this many cycles of SESSION time is stale."""
+
+
+def _drive_freshness(at: object, view_at: object, now: dt.datetime,
+                     cycle_s: float) -> tuple[bool | None, str, float | None]:
+    """``(stale, why, age_s)`` for the opening-drive reading. Display only.
+
+    The reading is rewritten only when the proposer is reached, so ``fires`` stayed
+    true through four halted cycles (docs/audit/research/monday-rehearsal.md, the
+    TEN-SEC row). Stale is decided in SESSION time, so the chip is not alarming all
+    night and all weekend: with the market closed it is ``None`` (not applicable) and
+    says so. In a session it is stale when the reading is older than three cycles of
+    market time, when it is from an earlier session, or when the published view is
+    newer than the reading by more than a cycle and a half (cycles kept publishing,
+    the proposer was not reached). A naive stamp is not guessed at: age ``None``.
+    """
+    stamp = _aware(at)
+    if stamp is None:
+        return None, ("the reading carries no timezone-aware time, so its age is "
+                      "unknown and is not guessed"), None
+    age_s = round(max(0.0, (now - stamp).total_seconds()), 1)
+    if not _regular_session_open(now):
+        return None, "market closed", age_s
+    if market_date(stamp) != market_date(now):
+        return True, ("the reading is from an earlier session; this session's "
+                      "proposer has not written one"), age_s
+    held = market_seconds_between(stamp, now)
+    if held > DRIVE_STALE_CYCLES * cycle_s:
+        return True, (f"the reading is {held:.0f} s of market time old, more than "
+                      f"{DRIVE_STALE_CYCLES} cycles of {cycle_s:.0f} s"), age_s
+    view = _aware(view_at)
+    if view is not None:
+        behind = market_seconds_between(stamp, view)
+        if behind > DRIVE_VIEW_AHEAD_CYCLES * cycle_s:
+            return True, (f"cycles kept publishing but the proposer was not reached: "
+                          f"the published view is {behind:.0f} s newer than this "
+                          f"reading"), age_s
+    return False, "", age_s
+
+
+BALANCE_STALE_S = 3 * _BALANCE_REFRESH_S
+"""A venue balance older than this is marked stale on the venue panel.
+
+Three refresh gates: the adapter deliberately reuses the figure for one gate
+(``tbot.broker.webull._BALANCE_REFRESH_S``, 300 s, so 900 s here), and a figure
+that has missed three of them has not been refreshed at all. Read by NAME from
+the broker module, which this module already imports for its switch names; no
+client is built to do it.
+"""
 
 
 def _precedent_json(state: DashboardState, event_class: str) -> dict | None:
@@ -4183,31 +4269,257 @@ def _age_at_least_s(snap, now: dt.datetime) -> float | None:
         return float(raw_claimed)
 
 
-LAST_BAR_STALE_S = 900.0
-"""How old the newest five-minute bar may be before a chart read is stale.
+BAR_STALE_INTERVALS = 3
+"""A bar series is stale when its newest closed bar is more than this many of ITS OWN
+intervals behind, counted in SESSION time (the exchange calendar), not wall-clock.
 
-Three bars. Inside the session a bar that has not been superseded for fifteen
-minutes means the series stopped; outside it, every read is of the close, and
-saying so is the point -- a "next 5 min" band drawn from a close hours old
-carried no age at all (BLIND-RUN-BCD-W5, survivor 38).
-"""
+It was a flat 900 s. Wall-clock called every series stale all evening and all weekend,
+and it was blind the other way: a one-minute series ten minutes behind in the session
+is three times too old, and 900 s called it fresh (WB-E; docs/audit/DESIGN-webull-bars-
+2026-09-27.md section 7.5)."""
 
 
-def _last_bar(view: CycleView) -> dict[str, Any]:
+def _interval_minutes(label: object, default: int | None = None) -> int | None:
+    """``'5m'`` -> 5. ``default`` for anything that is not a whole number of minutes."""
+    m = re.fullmatch(r"(\d{1,3})m", str(label or "").strip().lower())
+    return int(m.group(1)) if m and int(m.group(1)) > 0 else default
+
+
+def _last_session_open(now: dt.datetime) -> dt.datetime | None:
+    """The open of the most recent session that had opened by ``now`` (calendar)."""
+    day = market_date(now)
+    for _ in range(10):
+        sess = session_for(day)
+        if sess is not None and sess.open <= now:
+            return sess.open
+        day -= dt.timedelta(days=1)
+    return None
+
+
+def _series_staleness(newest_open: dt.datetime, span: dt.timedelta,
+                      now: dt.datetime) -> tuple[float, bool | None, bool]:
+    """``(age_s, stale, market_closed)`` for a bar series whose newest closed bar
+    OPENED at ``newest_open`` and lasts ``span``.
+
+    ``age_s`` is SESSION seconds since that bar closed, so with the market shut it is
+    the age as of the last close and does not grow overnight. In a session the series
+    is stale beyond three of its own intervals. With the market closed it is not called
+    stale for being old (the close is the last thing it could have held) -- unless it
+    holds nothing from the most recent session at all, which no close explains.
+    """
+    closes = newest_open + span
+    closed = not _regular_session_open(now)
+    age = market_seconds_between(closes, now)
+    if closed:
+        opened = _last_session_open(now)
+        stale: bool | None = None if opened is None else closes <= opened
+    else:
+        stale = age > BAR_STALE_INTERVALS * span.total_seconds()
+    return age, stale, closed
+
+
+def _last_bar(view: CycleView, now: dt.datetime | None = None) -> dict[str, Any]:
     """The age of the bar series a forecast or a chart read was drawn from.
 
     Read off the cycle's own intraday series -- the one both the forecast band
     (``forecast_from_bars``) and the chart read (``read_regime``) are built
     from. ``None`` throughout when there is no series or no bar: unknown, and
-    not fresh. A bar's ``ts`` is its OPEN, so the age is measured from there.
+    not fresh. A bar's ``ts`` is its OPEN. ``last_bar_age_s`` is the plain elapsed
+    time; ``stale`` is decided in session time against the series' own interval
+    (:func:`_series_staleness`), so a close read in the evening is not stale and
+    ``market_closed`` says so.
     """
-    bars = getattr(getattr(view, "intraday", None), "bars", None) or []
+    series = getattr(view, "intraday", None)
+    bars = getattr(series, "bars", None) or []
     ts = getattr(bars[-1], "ts", None) if bars else None
     if not isinstance(ts, dt.datetime) or ts.tzinfo is None:
         return {"last_bar_at": None, "last_bar_age_s": None, "stale": None}
-    age = max(0.0, (dt.datetime.now(dt.UTC) - ts).total_seconds())
+    now = now or dt.datetime.now(dt.UTC)
+    age = max(0.0, (now - ts).total_seconds())
+    # The chart is drawn from the five-minute series; an interval the series does not
+    # state is read as that, which is the only one the cycle builds it from.
+    minutes = _interval_minutes(getattr(series, "interval", None), 5)
+    _session_age, stale, closed = _series_staleness(
+        ts, dt.timedelta(minutes=minutes or 5), now)
     return {"last_bar_at": ts.isoformat(), "last_bar_age_s": round(age, 1),
-            "stale": age > LAST_BAR_STALE_S}
+            "stale": stale, "market_closed": closed}
+
+
+# ---- the Webull bars, as recorded (WB-E) ----
+#
+# Writer: ``BarBook.record_serve``, one line per cycle in
+# ``<data_dir>/bars/webull-<ET date>.jsonl`` (WB-D). This is the reader. It reads the
+# newest ``kind: "serve"`` line by a bounded tail and nothing else: it does not import or
+# build the BarBook (which holds append state), does not import the Webull quotes module
+# and holds no key. The tier is RECORDED, real-time Webull; it is never blended with the
+# stockanalysis series and the label says which it is.
+
+BARS_INTERVALS = ("1m", "3m", "5m", "10m")
+BARS_TAIL_BYTES = 64 * 1024
+BARS_FILES_TRIED = 3
+BARS_LABEL = "recorded, Webull"
+
+
+def _tail_serve_lines(path: Path) -> list[dict[str, Any]]:
+    """The ``serve`` records in the last 64 KiB of ``path``, NEWEST FIRST.
+
+    A torn line (a cut write, or the partial first line of the tail) is skipped, never
+    guessed at; so is a line that is not the shape the writer produces. ``[]`` for a file
+    that cannot be read.
+    """
+    import json
+
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            start = max(0, size - BARS_TAIL_BYTES)
+            fh.seek(start)
+            raw = fh.read()
+    except OSError:
+        return []
+    lines = raw.split(b"\n")
+    if start > 0:
+        lines = lines[1:]                      # the first line is cut mid-record
+    out: list[dict[str, Any]] = []
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if (isinstance(rec, dict) and rec.get("kind") == "serve"
+                and isinstance(rec.get("intervals"), dict)
+                and _parse_instant(rec.get("cycle_at")) is not None):
+            out.append(rec)
+    return out
+
+
+def _read_bars_serve(data_dir: str) -> dict[str, Any] | None:
+    """The newest serve line, and when the current run of unanswered requests began.
+
+    Looks in the newest ``webull-<date>.jsonl`` files (the real-time tier only; a
+    ``webull-delayed-`` file is a different tier and is not read), newest first, and
+    returns ``None`` when no serve line is found: not recorded, never zero bars.
+    """
+    root = Path(data_dir).expanduser() / "bars"
+    try:
+        files = sorted(root.glob("webull-????-??-??.jsonl"), reverse=True)
+    except OSError:
+        return None
+    lines: list[dict[str, Any]] = []
+    for path in files[:BARS_FILES_TRIED]:
+        lines.extend(_tail_serve_lines(path))
+        if lines:
+            break
+    if not lines:
+        return None
+    newest = lines[0]
+    since = _parse_instant(newest.get("cycle_at"))
+    # Walk back over the consecutive cycles whose request was not answered.
+    for rec in lines:
+        req = rec.get("request") if isinstance(rec.get("request"), dict) else {}
+        if req.get("answered") is True:
+            break
+        stamp = _parse_instant(rec.get("cycle_at"))
+        if stamp is not None:
+            since = stamp
+    return {"line": newest, "unanswered_since": since}
+
+
+def _bars_mode_now() -> str | None:
+    """``off`` | ``shadow`` | ``on`` exactly as the switches panel reads it, or ``None``
+    (unknown) when it cannot be read."""
+    import os
+
+    try:
+        from tbot.app import bars_mode
+
+        return bars_mode(os.environ)
+    except Exception:                               # unreadable is unknown, never off
+        log.info("the bars mode could not be read")
+        return None
+
+
+def _whole(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _bars_payload(state: DashboardState, view: CycleView, now: dt.datetime) -> dict[str, Any]:
+    """The ``bars`` block of ``GET /api/regime``. Never raises. Display only.
+
+    Four rows (1m, 3m, 5m, 10m), each ``newest_final_ts``, ``count``, ``withheld`` and a
+    ``stale`` flag decided in session time. Outside a session ``market_closed`` is true
+    and the age is as of the last close. ``recorded`` is False, with the reason in words
+    and every count ``None``, when there is no serve line: a missing file is not zero bars.
+    """
+    mode = _bars_mode_now()
+    cfg = state.config or {}
+    data_dir = str(cfg.get("data_dir") or (Path.home() / ".trading-bot"))
+    cycle_s = _cycle_seconds(cfg)
+    closed = not _regular_session_open(now)
+    base: dict[str, Any] = {
+        "recorded": False, "mode": mode, "tier": BARS_LABEL, "source": "webull",
+        "label": None, "market_closed": closed, "cycle_seconds": cycle_s,
+        "cycle_at": None, "cycle_age_s": None, "cycle_stale": None,
+        "request": None, "unavailable": None, "note": None,
+        "intervals": [{"interval": name, "newest_final_ts": None, "count": None,
+                       "withheld": None, "age_s": None, "stale": None}
+                      for name in BARS_INTERVALS],
+    }
+    try:
+        _ok, found = _ledger_cached(
+            state, "bars", view, market_date(now),
+            lambda: (True, _read_bars_serve(data_dir)))
+    except Exception as exc:                        # a panel never raises
+        log.exception("the recorded bars could not be read")
+        base["note"] = f"the recorded bars could not be read: {type(exc).__name__}"
+        return base
+    if found is None:
+        base["note"] = (
+            "not recorded: TBOT_WEBULL_BARS is off, so the bars are not recorded"
+            if mode == "off" else
+            "not recorded: no serve line was found in the Webull bar files, so nothing "
+            "is known about the bars (this is not zero bars)")
+        return base
+    rec = found["line"]
+    cycle_at = _parse_instant(rec.get("cycle_at"))
+    req = rec.get("request") if isinstance(rec.get("request"), dict) else {}
+    base["recorded"] = True
+    base["cycle_at"] = cycle_at.isoformat() if cycle_at else None
+    base["label"] = (f"{BARS_LABEL}, as of cycle "
+                     f"{cycle_at.astimezone(ET):%H:%M} ET" if cycle_at else BARS_LABEL)
+    if cycle_at is not None:
+        base["cycle_age_s"] = round(max(0.0, (now - cycle_at).total_seconds()), 1)
+        # A loop that stopped must show. In session the serve line is written every
+        # cycle, so one three cycles of market time old means the loop is not writing.
+        base["cycle_stale"] = (None if closed else
+                               market_seconds_between(cycle_at, now) > 3 * cycle_s)
+    base["request"] = {k: req.get(k) for k in ("asked", "answered", "problem", "count")}
+    if req.get("answered") is False:
+        since = found.get("unanswered_since")
+        problem = req.get("problem") or "no reason was recorded"
+        base["unavailable"] = (
+            f"unavailable since {since.astimezone(ET):%H:%M} ET: {problem}"
+            if isinstance(since, dt.datetime) else f"unavailable: {problem}")
+    rows = []
+    for name in BARS_INTERVALS:
+        info = rec["intervals"].get(name)
+        info = info if isinstance(info, dict) else {}
+        newest = _parse_instant(info.get("newest_final_ts"))
+        minutes = _interval_minutes(name)
+        age = stale = None
+        if newest is not None and minutes:
+            age, stale, _c = _series_staleness(newest, dt.timedelta(minutes=minutes), now)
+            age = round(age, 1)
+        rows.append({"interval": name,
+                     "newest_final_ts": newest.isoformat() if newest else None,
+                     "count": _whole(info.get("count")),
+                     "withheld": _whole(info.get("withheld")),
+                     "age_s": age, "stale": stale})
+    base["intervals"] = rows
+    return base
 
 
 def _fee_basis_now() -> dict[str, Any]:
@@ -5303,6 +5615,65 @@ def _exit_arms_payload(state: DashboardState, view: CycleView,
     base["last_write_age_s"] = (round(max(0.0, (now - last).total_seconds()), 1)
                                 if last is not None else None)
     return base
+
+
+# ---- the pre-market call, as the panel draws it (PM-B) ----
+#
+# docs/audit/DESIGN-premarket-predictor-2026-09-28.md section 9. The writer is
+# ``PremarketRecorder`` (PM-C, behind ``premarket_recorder_enabled``, off by default),
+# one row per morning in ``premarket_call``; this is the reader. It computes today's
+# state against the calendar at REQUEST time, so a recorder that has died shows as
+# SILENT instead of as the last thing it wrote. It carries no price, size, limit,
+# contract, armed or holds field, and it changes nothing.
+
+def _finite_or_none(value: Any) -> Any:
+    """``value`` with every NaN and infinity replaced by ``None``, recursively.
+
+    JSON has no NaN; a float that cannot be written must read as unknown, never as 0.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {k: _finite_or_none(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_or_none(v) for v in value]
+    return value
+
+
+def _premarket_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The body of ``GET /api/premarket``. Never raises.
+
+    ``available: false`` with the reason in words when the ledger cannot be read; never
+    an empty report, and never a state of ``silent`` that is really "could not look".
+    ``recorder_enabled`` is the key's own value: ``True``, ``False``, or ``None`` when it
+    cannot be read -- never defaulted, because an unread switch is not a switched-off one.
+    """
+    from dataclasses import asdict
+
+    from tbot.learning.premarket import WATCH_ONLY_SENTENCE, build_view
+
+    raw = (state.config or {}).get("premarket_recorder_enabled")
+    base: dict[str, Any] = {
+        "available": False, "note": None, "watch_only": True,
+        "never_trades": WATCH_ONLY_SENTENCE,
+        "recorder_enabled": raw if isinstance(raw, bool) else None,
+        "as_of": now.isoformat(),
+    }
+    ok, built = _ro_read(state, lambda ro: build_view(ro, now))
+    if not ok:
+        base["note"] = built
+        return base
+    if built.read_error is not None:
+        base["note"] = f"the pre-market record could not be read: {built.read_error}"
+        return base
+    body = _finite_or_none(asdict(built))
+    body.update(available=True, note=None, recorder_enabled=base["recorder_enabled"])
+    # `warn` is a property of the streak, so `asdict` does not carry it. It is served,
+    # not recomputed in the page: the page draws what it is told.
+    streak = built.report.process.outage if built.report is not None else None
+    if streak is not None:
+        body["report"]["process"]["outage"]["warn"] = streak.warn
+    return body
 
 
 # ---- cost alternatives: the nightly shadow ledger, read back ----
@@ -7027,6 +7398,14 @@ def create_app(state: DashboardState) -> FastAPI:
             detail = status.detail or ""
             checked_at = status.checked_at
 
+        # The balance's own stamp. A naive stamp is not guessed at: it is unknown.
+        balance_at = getattr(status, "balance_at", None) if status is not None else None
+        if not isinstance(balance_at, dt.datetime) or balance_at.tzinfo is None:
+            balance_at = None
+        has_balance = status is not None and status.balance is not None
+        balance_stale = (None if (balance_at is None or not has_balance)
+                         else _age(balance_at) > BALANCE_STALE_S)
+
         return {
             "venue": venue,
             "venue_basis": venue_basis,
@@ -7067,7 +7446,16 @@ def create_app(state: DashboardState) -> FastAPI:
             "broker_balance": (status.balance if status is not None else None),
             "broker_balance_account": (_masked_account(status.account)
                                        if status is not None else None),
-            "broker_balance_as_of": checked_at.isoformat() if checked_at else None,
+            # WHEN THE BALANCE ITSELF WAS FETCHED, never when the venue was last
+            # asked how it was: `checked_at` is fresh every cycle and the balance
+            # behind it is reused for up to 300 s. `None` is "the venue did not
+            # say", and the page says so instead of showing the check time.
+            "broker_balance_at": balance_at.isoformat() if balance_at else None,
+            "broker_balance_age_s": (round(max(0.0, _age(balance_at)), 1)
+                                     if balance_at else None),
+            "broker_balance_as_of": balance_at.isoformat() if balance_at else None,
+            "broker_balance_stale": balance_stale,
+            "broker_balance_stale_after_s": BALANCE_STALE_S,
             "broker_balance_note": (
                 "the venue's own reported account balance. The Webull paper "
                 "account is funded with about $1,000,000; the mandate above is "
@@ -8151,13 +8539,22 @@ def create_app(state: DashboardState) -> FastAPI:
         """
         view = state.view
         r = view.regime
+        # The recorded Webull bars are served in BOTH branches: with no chart read
+        # they are exactly what the reader needs to see (WB-E).
+        try:
+            bars = _bars_payload(state, view, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("the bars block could not be built")
+            bars = {"recorded": False, "mode": None, "intervals": [],
+                    "note": f"the recorded bars could not be read: {type(exc).__name__}"}
         if r is None:
-            return {"available": False,
+            return {"available": False, "bars": bars,
                     "note": "no chart read yet; needs 250 five-minute bars to converge"}
         up_factor, up_why = r.factor("up")
         down_factor, down_why = r.factor("down")
         return {
             "available": True,
+            "bars": bars,
             # Which bar this was read off, and how old it is.
             **_last_bar(view),
             "momentum": str(r.momentum),
@@ -8391,9 +8788,23 @@ def create_app(state: DashboardState) -> FastAPI:
         if r is None:
             return {"available": False, "window": window,
                     "why": "no reading yet this session"}
+        now = dt.datetime.now(dt.UTC)
+        cycle_s = _cycle_seconds(state.config)
+        view_at = state.view.at
+        stale, stale_why, age_s = _drive_freshness(
+            getattr(r, "at", None), view_at, now, cycle_s)
         return {
             "available": True,
             "window": window,
+            # How old the reading is, and whether the proposer is still writing
+            # it: `fires` is only rewritten when the proposer is reached, so it
+            # stayed true through four halted cycles (TEN-SEC). Display only.
+            "age_s": age_s,
+            "cycle_seconds": cycle_s,
+            "view_at": view_at.isoformat() if isinstance(view_at, dt.datetime) else None,
+            "stale": stale,
+            "stale_why": stale_why,
+            "market_closed": not _regular_session_open(now),
             "at": getattr(r, "at", None).isoformat() if getattr(r, "at", None) else None,
             "fires": getattr(r, "fires", None),
             "in_window": getattr(r, "in_window", None),
@@ -8583,6 +8994,25 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False, "arms": None, "enabled": None,
                     "switched_off": False,
                     "note": f"the exit arms could not be read: {type(exc).__name__}"}
+
+    @app.get("/api/premarket")
+    def premarket() -> dict[str, Any]:
+        """The pre-market call (watch only): today's state, the call, the inputs, the grade.
+
+        PM-B. The writer is ``PremarketRecorder`` (off by default); this reads the
+        ``premarket_call`` rows on the private read-only connection and computes today's
+        state against the calendar at request time, so a recorder that has died reads
+        SILENT and not as the last row it wrote. A failed read is ``available: false``
+        with the reason in words, never an empty report. Read-only: no write path, and
+        no field a trading path could act on.
+        """
+        try:
+            return _premarket_payload(state, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("the pre-market call is not readable")
+            return {"available": False, "watch_only": True, "recorder_enabled": None,
+                    "never_trades": "Never places, sizes or blocks a trade.",
+                    "note": f"the pre-market call could not be read: {type(exc).__name__}"}
 
     @app.get("/api/cost_alternatives")
     def cost_alternatives() -> dict[str, Any]:

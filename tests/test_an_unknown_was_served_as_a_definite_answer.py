@@ -172,7 +172,13 @@ class _Series:
 
 
 def test_a_forecast_and_a_chart_read_carried_no_age(monkeypatch):
-    last = dt.datetime.now(dt.UTC) - dt.timedelta(hours=10)
+    # Frozen at 14:00 ET on a session day: staleness is decided in SESSION time (WB-E), so
+    # a bar ten hours old is stale because it is an old session's, and a test on the wall
+    # clock would pass on a weekday afternoon and fail on a Sunday.
+    from freezegun import freeze_time
+
+    now = dt.datetime(2026, 10, 1, 14, 0, tzinfo=ET)
+    last = now - dt.timedelta(hours=10)
     st = DashboardState(config=dict(CFG))
     st.intraday = _Series(last)
     st.forecast = SimpleNamespace(spot=350.0, volatility=0.001)
@@ -182,7 +188,8 @@ def test_a_forecast_and_a_chart_read_carried_no_age(monkeypatch):
         describe=lambda: "d", factor=lambda d: (1.0, "neutral"))
     c = TestClient(create_app(st))
     for path in ("/api/forecast", "/api/regime"):
-        body = c.get(path).json()
+        with freeze_time(now):
+            body = c.get(path).json()
         assert body["last_bar_at"] == last.isoformat(), path
         assert body["last_bar_age_s"] >= 36000 - 5, path
         assert body["stale"] is True, path
