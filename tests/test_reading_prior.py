@@ -11,8 +11,10 @@ than in `storage/schema.sql`, which is a different build group's file.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import datetime as dt
 import pathlib
+import sqlite3
 
 import pytest
 
@@ -697,34 +699,91 @@ def test_a_look_re_run_confirmed_itself(conn):
     assert again.verdict == "refuted"
 
 
+# Column names a future change might plausibly add to `signal_reading_hold`
+# to carry a rule's stated strength. The guard below does not depend on any
+# of them being the one that is used: it adds all of them, with values that
+# differ between the two runs AND run against the outcome, so a reader that
+# filters, weights, orders or thresholds on ANY column changes the result.
+_STRENGTH_LIKE_COLUMNS = ("macd_strength", "strength", "confidence", "conf",
+                          "score", "weight", "magnitude", "rule_rev")
+
+
+def _prior_fingerprint(c, days, start):
+    return [dataclasses.asdict(_look(c, days, start, look_no))
+            for look_no in (1, 2)]
+
+
 def test_the_macd_strength_moved_the_prior(tmp_path):
     """CC-C2: identical verdicts whether the hold rows came from revision 1
     of the MACD strength (0.21) or revision 2 (0.50). The defect guarded is
-    a FUTURE hold column that carries a strength into the prior. Built by
-    giving the table such a column on both connections, with different
-    values."""
+    a FUTURE hold column that carries a strength into the prior, under ANY
+    name. Built by giving the table every plausible strength-like column on
+    both connections, with different values per run; in run 2 the value is
+    HIGH on a wrong reading and LOW on a right one, so a reader that
+    filters, weights or thresholds on any of them changes a count. The whole
+    verdict is compared, not a chosen subset of its fields."""
     days = _trading_days(dt.date(2026, 9, 14), 40)
     start = days[0]
     out = []
-    for name, strength in (("rev1", 0.21), ("rev2", 0.50)):
+    for name, high, low in (("rev1", 0.21, 0.21), ("rev2", 0.90, 0.10)):
         c = connect_with_hold_tables(tmp_path / f"{name}.sqlite3")
         try:
-            c.execute("ALTER TABLE signal_reading_hold"
-                      " ADD COLUMN macd_strength REAL")
+            for col in _STRENGTH_LIKE_COLUMNS:
+                c.execute(f"ALTER TABLE signal_reading_hold ADD COLUMN {col} REAL")
             _seed_refuting_sessions(c, TAG, days[:20])
-            c.execute("UPDATE signal_reading_hold SET macd_strength = ?",
-                      (strength,))
-            pv1 = _look(c, days, start, 1)
-            pv2 = _look(c, days, start, 2)
-            out.append([(p.verdict, p.status, p.loso_holds,
-                         p.underlying_direction_hold_n,
-                         p.underlying_direction_hold_wins,
-                         p.underlying_direction_hold_lower,
-                         p.underlying_direction_hold_upper,
-                         p.underlying_direction_hold_base)
-                        for p in (pv1, pv2)])
+            for col in _STRENGTH_LIKE_COLUMNS:
+                c.execute(f"UPDATE signal_reading_hold SET {col} ="
+                          " CASE WHEN correct = 1 THEN ? ELSE ? END"
+                          " WHERE tag = ?", (low, high, TAG))
+            out.append(_prior_fingerprint(c, days, start))
         finally:
             c.close()
     assert out[0] == out[1]
-    assert out[0][1][1] == "refuted"             # the comparison was not vacuous
-    assert "strength" not in pathlib.Path(rp.__file__).read_text().lower()
+    assert out[0][1]["verdict"] == "refuted"     # the comparison was not vacuous
+    assert out[0][1]["status"] == "refuted"
+    assert out[0][1]["underlying_direction_hold_n"] >= 30
+
+
+# The columns of `signal_reading_hold` the prior is allowed to read. A column
+# is added here only by a design that says what the prior may do with it.
+_PRIOR_MAY_READ = frozenset({
+    "tag", "horizon_min", "market_date", "entry_at", "resolve_after",
+    "resolved", "resolved_at", "correct", "direction", "spot_source",
+    "excluded_reason"})
+
+
+def test_a_reading_prior_read_a_hold_column_it_was_not_reviewed_for(tmp_path):
+    """CC-C2, the name-independent half. The invariance test above is only as
+    wide as the column names it tries; this one is not. It asks SQLite itself
+    (the authorizer sees every column a statement reads, in a SELECT list,
+    a WHERE, an ORDER BY or through ``SELECT *``) and fails on ANY read
+    outside the reviewed set, whatever the column is called and whatever the
+    data in it happens to be. Adding a column for a future rule's strength,
+    then reading it here, fails this build rather than relying on someone to
+    notice (F12: the prior must not be able to see strength)."""
+    days = _trading_days(dt.date(2026, 9, 14), 40)
+    start = days[0]
+    c = connect_with_hold_tables(tmp_path / "auth.sqlite3")
+    try:
+        c.execute("ALTER TABLE signal_reading_hold ADD COLUMN a_future_column REAL")
+        _seed_refuting_sessions(c, TAG, days[:20])
+        day = _look_date(days, start, look_no=1)
+        read: set[tuple[str, str]] = set()
+
+        def authorizer(action, arg1, arg2, dbname, source):
+            if action == sqlite3.SQLITE_READ:
+                read.add((arg1, arg2))
+            return sqlite3.SQLITE_OK
+
+        c.set_authorizer(authorizer)
+        try:
+            pv = rp.evaluate(c, tag=TAG, horizon_min=H, market_date=day,
+                             as_of=_as_of(day), armed=True)
+        finally:
+            c.set_authorizer(None)
+        assert pv is not None and pv.underlying_direction_hold_n >= 30
+    finally:
+        c.close()
+    hold_read = {col for table, col in read if table == "signal_reading_hold"}
+    assert hold_read, "the authorizer saw no read: the guard is vacuous"
+    assert hold_read <= _PRIOR_MAY_READ, sorted(hold_read - _PRIOR_MAY_READ)
