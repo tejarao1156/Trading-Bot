@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.offline_support import load_tolerant_timeout
 from tests.test_dashboard_render import script_source
 
 _PRELUDE = r"""
@@ -89,7 +90,7 @@ let __loaded=false;
 """
 
 
-def run_page(body: str, *, tmp_path: Path, timeout: float = 60.0,
+def run_page(body: str, *, tmp_path: Path, timeout: float | None = None,
              tz: str = "Asia/Tokyo", boot: dict | None = None):
     """Load the served script, then run ``body`` (an async JS block).
 
@@ -123,7 +124,8 @@ def run_page(body: str, *, tmp_path: Path, timeout: float = 60.0,
     path = tmp_path / "page_harness.js"
     path.write_text(prog, encoding="utf-8")
     proc = subprocess.run([node, str(path)], capture_output=True, text=True,
-                          timeout=timeout, env={**os.environ, "TZ": tz})
+                          timeout=load_tolerant_timeout(60.0 if timeout is None else timeout),
+                          env={**os.environ, "TZ": tz})
     assert proc.returncode == 0, proc.stderr[-4000:]
     lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
     assert lines, f"the page printed nothing; stderr: {proc.stderr[-2000:]}"

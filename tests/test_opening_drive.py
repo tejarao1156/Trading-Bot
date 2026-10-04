@@ -655,6 +655,12 @@ def _application(tmp_path, chain, series, *, ticks=(9, 43), env=None):
     app.engine.fetch_news = lambda now: []
     app.engine.marks = lambda: {q.occ_symbol: q.mid for q in chain.quotable()}
     app.engine.reconciled = True
+    # No quote reader: the one in a built application dials stockanalysis.com
+    # from inside `run_once`, and nine tests here did, on a machine with a
+    # network, and passed because the failed request reads as an outage. An
+    # application with no reader and one whose reader returned `None` leave
+    # `dashboard.quote` in the same state.
+    app.quote_reader = None
     app.dashboard.regime_reader = None
     app.dashboard.regime = None
     app.dashboard.daily_closes = []

@@ -111,6 +111,7 @@ def test_stockanalysis_standby_default_kept_todays_behaviour(tmp_path):
         app.close()
 
 
+@pytest.mark.usefixtures("offline_world")
 @pytest.mark.parametrize("switch,called", [("0", False), (None, True)])
 def test_stockanalysis_standby_gate_reached_record_quote_spot(
         tmp_path, monkeypatch, switch, called):

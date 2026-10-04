@@ -406,15 +406,65 @@ def test_the_exit_arms_switched_off_changed_nothing_golden():
     assert explicit == want, _first_difference(explicit, want)
 
 
-def test_the_exit_arms_switched_on_changed_no_decision_golden():
+def test_the_exit_arms_switched_on_changed_no_decision_golden(monkeypatch):
     """The ship-on proof: with the shadow ON and a real ledger, the bot's decisions are
     identical to the pre-EA-2 recording -- the same sells at the same prices for the
-    same reasons -- and the shadow wrote its evidence beside them."""
+    same reasons -- and the shadow wrote its evidence beside them.
+
+    The flush waits 0.10 s for the ledger lock, and on a machine running several suites
+    that wait expires before the lock holder is scheduled, the cycle records ``EXIT ARMS
+    SKIPPED`` among its findings, and ``got`` no longer equals ``want``: a failure about
+    the machine's load, not about a decision. The budget is raised for THIS test only, so
+    a lock that is merely slow is waited out and the comparison is about decisions.
+    Every assertion stands, and the bound itself is still held to its real value by
+    ``test_the_flush_waited_on_a_held_lock_longer_than_the_stated_bound``, which this
+    does not touch. ``tbot.engine`` reads the module global at each call, so the patch
+    takes effect without a rebuild; ``test_a_lock_held_past_the_real_budget_...`` below
+    is the control that shows the patch is what makes the difference."""
+    monkeypatch.setattr(_engine_module, "EXIT_ARMS_FLUSH_BUDGET_S", 30.0)
     want = _golden()["sessions"]
     conn = _ledger()
-    got = golden.sessions(exit_arms_enabled=True, exit_shadow_conn=conn)
+    # The contention a loaded machine supplies by accident is supplied here on purpose:
+    # another thread holds the ledger's write lock for a full second from the moment the
+    # sessions start, so the first flush meets a held lock on a quiet machine too. With
+    # the budget at its real 0.10 s that flush gives up, the cycle records ``EXIT ARMS
+    # SKIPPED`` and ``got != want`` -- so dropping the patch above fails THIS test, not
+    # only the control below. At 30 s the flush waits the second out and nothing differs.
+    with _Holder(hold_s=1.0) as holder:
+        got = golden.sessions(exit_arms_enabled=True, exit_shadow_conn=conn)
+        holder.release()
     assert got == want, _first_difference(got, want)
     assert shadow_module.load_exit_shadow(conn), "control: the shadow wrote nothing"
+
+
+def test_a_lock_held_past_the_real_budget_is_waited_out_by_the_load_tolerant_budget(
+        tmp_path, monkeypatch):
+    """The control for the golden test above: the finding it asserts absent IS reachable
+    on a busy machine, and raising the budget is what removes it.
+
+    The same lock, held for 0.5 s (five times the real budget, as a loaded machine
+    makes a 0.1 s stall), is met by two cycles. At the shipped 0.10 s the shadow gives
+    up and says so; at 30 s -- what the golden test patches in -- it waits the 0.5 s and
+    writes. Without this, the golden test's tolerance could be a patch of a name nothing
+    reads, and nothing would show it."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "patient").mkdir()
+    real = _selling_rig(tmp_path / "real")
+    with _Holder(hold_s=0.5) as holder:
+        real.cycle(_at(30), 0.30)
+        said = real.eng.exit_findings()
+        holder.release()
+    assert any("EXIT ARMS SKIPPED" in f for f in said), (
+        f"a lock held for 0.5 s was met at the real budget without a skip: {said}")
+
+    monkeypatch.setattr(_engine_module, "EXIT_ARMS_FLUSH_BUDGET_S", 30.0)
+    patient = _selling_rig(tmp_path / "patient")
+    with _Holder(hold_s=0.5) as holder:
+        patient.cycle(_at(30), 0.30)
+        said = patient.eng.exit_findings()
+        holder.release()
+    assert not any("EXIT ARMS SKIPPED" in f for f in said), said
+    assert patient.rows(), "the shadow waited for the lock and then wrote nothing"
 
 
 # ===================================================================== the lots

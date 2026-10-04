@@ -521,6 +521,7 @@ def test_the_freshness_panel_lists_only_what_the_book_holds():
         f"a flat account rendered {len(body['marks'])} rows; it must render 0")
 
 
+@pytest.mark.usefixtures("offline_world")
 def test_the_cycle_is_published_in_one_act_by_a_real_run():
     """`publish_cycle` had no caller, which is the whole defect.
 

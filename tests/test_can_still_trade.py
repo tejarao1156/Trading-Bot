@@ -9,6 +9,8 @@ one that checks any particular cause.
 """
 import datetime as dt
 
+import pytest
+
 from tbot.data.chain import ChainSnapshot
 from tbot.ops.health import CapabilityLadder, Level, SourceRegistry
 
@@ -312,6 +314,7 @@ def test_the_no_candidates_message_names_the_filter_that_actually_bit():
 # chain source left.
 
 
+@pytest.mark.usefixtures("offline_world")
 def test_the_reasons_for_not_trading_are_written_down():
     """`record_decision` and `record_rejection` existed from the first version
     with **no caller**, so the `decision` and `rejection` tables stayed empty
