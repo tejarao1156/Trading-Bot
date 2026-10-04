@@ -11,8 +11,10 @@ than in `storage/schema.sql`, which is a different build group's file.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import datetime as dt
 import pathlib
+import sqlite3
 
 import pytest
 
@@ -540,3 +542,248 @@ def test_a_reading_prior_carried_a_number_a_caller_could_trade_on():
     contract -- the same structural rule `TagEligibility` documents for the
     five-minute gate."""
     assert rp.tradeable_field_names() == ()
+
+
+# =========================================================================
+# SIG5-C: hysteresis is judged within ONE study, never across studies
+# (design DESIGN-SIG5-macd-strength-2026-09-28.md section 6.3, F18)
+# =========================================================================
+READINGS_PER_SESSION = 4
+
+
+def _seed_refuting_sessions(conn, tag: str, days: list[dt.date]) -> None:
+    """``READINGS_PER_SESSION`` flat-based readings per session, one in ten
+    correct: clearly `refuted`, and no single session carries enough of the
+    evidence for leave-one-session-out to fail."""
+    for i, d in enumerate(days):
+        _seed_flat_base(conn, d)
+        for j in range(READINGS_PER_SESSION):
+            _seed_reading(conn, tag, d,
+                          correct=((i * READINGS_PER_SESSION + j) % 10 == 0),
+                          offset_min=1000.0 + j * (H + 10))
+
+
+def _look(conn, days, study_start, look_no):
+    day = _look_date(days, study_start, look_no=look_no)
+    pv = rp.evaluate(conn, tag=TAG, horizon_min=H, market_date=day,
+                     as_of=_as_of(day), armed=True)
+    assert pv is not None
+    return pv
+
+
+def test_two_agreeing_looks_in_one_study_still_confirm_a_status(conn):
+    """The same-study counter-case to F18: scoping `_previous` to one study
+    must not stop a study confirming itself. Two consecutive looks of the
+    SAME study that agree, with leave-one-session-out holding, are exactly
+    what moves a status; the first look alone never does."""
+    days = _trading_days(dt.date(2026, 9, 14), 40)
+    start = days[0]
+    _seed_refuting_sessions(conn, TAG, days[:20])
+
+    pv1 = _look(conn, days, start, 1)
+    assert pv1.study_start == start
+    assert pv1.verdict == "refuted" and pv1.loso_holds is True
+    assert pv1.status == "insufficient"          # one look is not two
+
+    pv2 = _look(conn, days, start, 2)
+    assert pv2.study_start == start
+    assert pv2.verdict == "refuted" and pv2.loso_holds is True
+    assert pv2.status == "refuted"                # the second agreeing look
+
+
+def test_a_new_study_inherited_the_old_studys_verdict(conn):
+    """F18 / CC-C1. ``reading_prior._previous`` found the last verdict by tag
+    and horizon only. ``study_start`` is derived from the earliest countable
+    row, so it moves when those rows are later excluded (a degraded period
+    found after the fact) -- and the first look of the NEW study then saw
+    the OLD study's last verdict as its 'previous look', and confirmed or
+    inherited a status the new study never earned. One agreeing look became
+    two, the repeated-looks error the bounded study exists to prevent."""
+    days = _trading_days(dt.date(2026, 9, 14), 80)
+
+    # Study 1: two agreeing looks -> a confirmed `refuted` status.
+    _seed_refuting_sessions(conn, TAG, days[:20])
+    start_before = rp.study_start(conn, tag=TAG, horizon_min=H)
+    assert start_before == days[0]
+    _look(conn, days, start_before, 1)
+    old = _look(conn, days, start_before, 2)
+    assert old.status == "refuted" and old.study_start == start_before
+
+    # Every study-1 reading is later found to be from a degraded period.
+    conn.execute(
+        "UPDATE signal_reading_hold SET excluded_reason = 'degraded'"
+        " WHERE tag = ? AND market_date < ?",
+        (TAG, days[20].isoformat()))
+
+    # Study 2 begins after study 1's last look, on the same tag and horizon.
+    s2_days = days[22:36]
+    _seed_refuting_sessions(conn, TAG, s2_days)
+    start_after = rp.study_start(conn, tag=TAG, horizon_min=H)
+    assert start_after == s2_days[0]
+    assert start_before != start_after          # the fixture really moved it
+    first_look_day = _look_date(days, start_after, look_no=1)
+    assert first_look_day > old.look_date       # so the old row IS "earlier"
+
+    first = _look(conn, days, start_after, 1)
+    assert first.study_start == start_after
+    assert first.look_no == 1
+    assert first.verdict == "refuted" and first.loso_holds is True
+    # One look of a new study is one look: the old study's status is not
+    # this study's to inherit, and the old verdict is not its first vote.
+    assert first.status == "insufficient"
+
+
+def test_a_new_study_inherited_the_old_studys_status_when_the_verdicts_differ(conn):
+    """The `prev.status` carry-forward half of F18: even where the new
+    study's first look does NOT agree with the old verdict, the old status
+    must not be carried forward into it."""
+    days = _trading_days(dt.date(2026, 9, 14), 80)
+    _seed_refuting_sessions(conn, TAG, days[:20])
+    start_before = rp.study_start(conn, tag=TAG, horizon_min=H)
+    _look(conn, days, start_before, 1)
+    old = _look(conn, days, start_before, 2)
+    assert old.status == "refuted"
+
+    conn.execute(
+        "UPDATE signal_reading_hold SET excluded_reason = 'degraded'"
+        " WHERE tag = ? AND market_date < ?",
+        (TAG, days[20].isoformat()))
+    # Study 2 is below the sample floor: its own verdict is `insufficient`.
+    _seed_tag_over_sessions(conn, TAG, days[22:32], wins=5)
+    start_after = rp.study_start(conn, tag=TAG, horizon_min=H)
+    assert start_before != start_after
+
+    first = _look(conn, days, start_after, 1)
+    assert first.study_start == start_after
+    assert first.verdict == "insufficient"
+    assert first.status == "insufficient"       # not the old study's "refuted"
+
+
+def test_the_oldest_look_of_a_study_was_taken_as_its_previous_look(conn):
+    """Ordering guard on `_previous`: with three looks in one study the
+    'previous look' of look 3 is look 2 (the latest), never look 1. Look 1
+    here is below the floor (`insufficient`); looks 2 and 3 both refute. If
+    the OLDEST earlier look were taken, look 3 would compare against look 1's
+    `insufficient` and fail to confirm the status that looks 2 and 3 agree
+    on."""
+    days = _trading_days(dt.date(2026, 9, 14), 60)
+    start = days[0]
+    for i, d in enumerate(days[:30]):
+        _seed_flat_base(conn, d)
+        per_session = 2 if i < 10 else READINGS_PER_SESSION
+        for j in range(per_session):
+            _seed_reading(conn, TAG, d, correct=((i * 4 + j) % 10 == 0),
+                          offset_min=1000.0 + j * (H + 10))
+
+    pv1 = _look(conn, days, start, 1)
+    assert pv1.verdict == "insufficient"
+    pv2 = _look(conn, days, start, 2)
+    assert pv2.verdict == "refuted" and pv2.loso_holds is True
+    assert pv2.status == "insufficient"          # look 1 did not agree
+    pv3 = _look(conn, days, start, 3)
+    assert pv3.verdict == "refuted" and pv3.loso_holds is True
+    assert pv3.status == "refuted"               # looks 2 and 3 agree
+
+
+def test_a_look_re_run_confirmed_itself(conn):
+    """Ordering guard on `_previous`: a retried cycle re-evaluates the same
+    look date, and that look must never be its own 'previous look'. If the
+    `look_date < ?` bound is lost, look 1 re-run sees its own `refuted` row
+    and promotes itself to a status on one look."""
+    days = _trading_days(dt.date(2026, 9, 14), 40)
+    start = days[0]
+    _seed_refuting_sessions(conn, TAG, days[:20])
+    first = _look(conn, days, start, 1)
+    again = _look(conn, days, start, 1)
+    assert first.status == again.status == "insufficient"
+    assert again.verdict == "refuted"
+
+
+# Column names a future change might plausibly add to `signal_reading_hold`
+# to carry a rule's stated strength. The guard below does not depend on any
+# of them being the one that is used: it adds all of them, with values that
+# differ between the two runs AND run against the outcome, so a reader that
+# filters, weights, orders or thresholds on ANY column changes the result.
+_STRENGTH_LIKE_COLUMNS = ("macd_strength", "strength", "confidence", "conf",
+                          "score", "weight", "magnitude", "rule_rev")
+
+
+def _prior_fingerprint(c, days, start):
+    return [dataclasses.asdict(_look(c, days, start, look_no))
+            for look_no in (1, 2)]
+
+
+def test_the_macd_strength_moved_the_prior(tmp_path):
+    """CC-C2: identical verdicts whether the hold rows came from revision 1
+    of the MACD strength (0.21) or revision 2 (0.50). The defect guarded is
+    a FUTURE hold column that carries a strength into the prior, under ANY
+    name. Built by giving the table every plausible strength-like column on
+    both connections, with different values per run; in run 2 the value is
+    HIGH on a wrong reading and LOW on a right one, so a reader that
+    filters, weights or thresholds on any of them changes a count. The whole
+    verdict is compared, not a chosen subset of its fields."""
+    days = _trading_days(dt.date(2026, 9, 14), 40)
+    start = days[0]
+    out = []
+    for name, high, low in (("rev1", 0.21, 0.21), ("rev2", 0.90, 0.10)):
+        c = connect_with_hold_tables(tmp_path / f"{name}.sqlite3")
+        try:
+            for col in _STRENGTH_LIKE_COLUMNS:
+                c.execute(f"ALTER TABLE signal_reading_hold ADD COLUMN {col} REAL")
+            _seed_refuting_sessions(c, TAG, days[:20])
+            for col in _STRENGTH_LIKE_COLUMNS:
+                c.execute(f"UPDATE signal_reading_hold SET {col} ="
+                          " CASE WHEN correct = 1 THEN ? ELSE ? END"
+                          " WHERE tag = ?", (low, high, TAG))
+            out.append(_prior_fingerprint(c, days, start))
+        finally:
+            c.close()
+    assert out[0] == out[1]
+    assert out[0][1]["verdict"] == "refuted"     # the comparison was not vacuous
+    assert out[0][1]["status"] == "refuted"
+    assert out[0][1]["underlying_direction_hold_n"] >= 30
+
+
+# The columns of `signal_reading_hold` the prior is allowed to read. A column
+# is added here only by a design that says what the prior may do with it.
+_PRIOR_MAY_READ = frozenset({
+    "tag", "horizon_min", "market_date", "entry_at", "resolve_after",
+    "resolved", "resolved_at", "correct", "direction", "spot_source",
+    "excluded_reason"})
+
+
+def test_a_reading_prior_read_a_hold_column_it_was_not_reviewed_for(tmp_path):
+    """CC-C2, the name-independent half. The invariance test above is only as
+    wide as the column names it tries; this one is not. It asks SQLite itself
+    (the authorizer sees every column a statement reads, in a SELECT list,
+    a WHERE, an ORDER BY or through ``SELECT *``) and fails on ANY read
+    outside the reviewed set, whatever the column is called and whatever the
+    data in it happens to be. Adding a column for a future rule's strength,
+    then reading it here, fails this build rather than relying on someone to
+    notice (F12: the prior must not be able to see strength)."""
+    days = _trading_days(dt.date(2026, 9, 14), 40)
+    start = days[0]
+    c = connect_with_hold_tables(tmp_path / "auth.sqlite3")
+    try:
+        c.execute("ALTER TABLE signal_reading_hold ADD COLUMN a_future_column REAL")
+        _seed_refuting_sessions(c, TAG, days[:20])
+        day = _look_date(days, start, look_no=1)
+        read: set[tuple[str, str]] = set()
+
+        def authorizer(action, arg1, arg2, dbname, source):
+            if action == sqlite3.SQLITE_READ:
+                read.add((arg1, arg2))
+            return sqlite3.SQLITE_OK
+
+        c.set_authorizer(authorizer)
+        try:
+            pv = rp.evaluate(c, tag=TAG, horizon_min=H, market_date=day,
+                             as_of=_as_of(day), armed=True)
+        finally:
+            c.set_authorizer(None)
+        assert pv is not None and pv.underlying_direction_hold_n >= 30
+    finally:
+        c.close()
+    hold_read = {col for table, col in read if table == "signal_reading_hold"}
+    assert hold_read, "the authorizer saw no read: the guard is vacuous"
+    assert hold_read <= _PRIOR_MAY_READ, sorted(hold_read - _PRIOR_MAY_READ)
