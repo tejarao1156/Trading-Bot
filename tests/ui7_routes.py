@@ -11,6 +11,7 @@ shape they serve it -- and the file says so, here and in the tests that use it.
 """
 from __future__ import annotations
 
+from tests.ev2_support import event_study_missing
 from tests.ui2b_support import cost_alt_missing, exit_arms_off, switches_payload
 from tests.ui7_support import (
     load_pre_ui7_fixture,
@@ -196,4 +197,6 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     r["/api/exit_arms"] = exit_arms_off()
     r["/api/cost_alternatives"] = cost_alt_missing()
     r["/api/switches"] = switches_payload()
+    # EV-2: the historical event study has not been produced on this fixture's host.
+    r["/api/event_study"] = event_study_missing()
     return r

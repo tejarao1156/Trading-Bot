@@ -855,6 +855,15 @@
     <div id="costalt"></div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="costalt-note"></div>
   </section>
+
+  <!-- The historical event study (EV-2): a window onto the file the study writes. No
+       control, no recommendation; every number is one the file holds. -->
+  <section class="s12" id="evstudy-sec">
+    <h2>Historical event study, on the underlying <span class="tag" id="t-evstudy"></span></h2>
+    <div class="cap" id="evstudy-asof">No reading yet</div>
+    <div id="evstudy"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="evstudy-note"></div>
+  </section>
   </div>
   <div class="pane" id="pane-system" data-pane="system" role="region" aria-label="System">
   <!-- The standing sell. A WINDOW, NOT A CONSOLE: there is no control in this
@@ -3747,6 +3756,206 @@ function renderCostAlt(d){
   note.textContent=(iv?`Implied-volatility ratio: ${iv}. `:"")+(Array.isArray(d.notes)&&d.notes.length?d.notes.join(" · "):"");
 }
 
+// ---- Historical event study (EV-2). A reading of the file the study writes
+// (/api/event_study), with its own "as of" and every reason it is not current. Every
+// number drawn here is a number that file holds: nothing is computed, and the only
+// typed text is a fixed heading or a connective. Not a recommendation (the study's own
+// sentence is "measured; not a recommendation"), and there is no control on it.
+// A cell the study called INSUFFICIENT shows its n and the floor and no number.
+function esNum(v,dg){ const x=chN(v); return x==null?"—":x.toFixed(dg==null?2:dg); }
+function esInt(v){ const x=chN(v); return x==null?"—":String(x); }
+// A p-value in the exponent form the JSON holds (1.52562e-7), never rounded to 0.0000.
+function esP(v){ const x=chN(v); if(x==null) return "—"; return x<0.001&&x!==0?x.toExponential():String(x); }
+function esIv(v){
+  if(!Array.isArray(v)||v.length!==2) return "—";
+  return `${esNum(v[0])} to ${esNum(v[1])}`;
+}
+// An interval of minutes: a null end means "had not settled by +120 in that share of resamples".
+function esIvMin(v){
+  if(!Array.isArray(v)||v.length!==2) return "—";
+  const f=x=>chN(x)==null?"not by +120":esInt(x);
+  return `${f(v[0])} to ${f(v[1])}`;
+}
+function esLabel(l){
+  if(l==="FINDING") return "<b>FINDING</b>";
+  if(l==="INSUFFICIENT") return '<b style="color:var(--warn)">INSUFFICIENT</b>';
+  if(l==="DESCRIPTION") return '<span class="muted">DESCRIPTION</span>';
+  return '<b style="color:var(--warn)">UNLABELLED</b>';
+}
+// Every table carries the provenance line, and the table's own note after it.
+function esTable(d,head,rows,note){
+  const body=rows.map(r=>"<tr>"+r.map(c=>`<td>${c}</td>`).join("")+"</tr>").join("");
+  return `<div class="muted easet">Provenance: ${esc(d.provenance)}.${note?" "+esc(note):""}</div>`
+    +`<div class="scroll" style="max-height:300px"><table><thead><tr>${head.map(h=>`<th>${esc(h)}</th>`).join("")}</tr></thead>`
+    +`<tbody>${body||'<tr><td class="empty" colspan="'+head.length+'">nothing in the file</td></tr>'}</tbody></table></div>`;
+}
+// One measured cell as a row: INSUFFICIENT is its n and the floor, with no number.
+function esCellRow(name,c,floor,extra){
+  if(!c||typeof c!=="object") return [esc(name),"—","not in the file","","","","","",""];
+  const mark=c.preregistered?` [${esc(c.preregistered)}]`:"";
+  if(c.label==="INSUFFICIENT"){
+    const f=chN(c.floor)!=null?chN(c.floor):floor, n=chN(c.n);
+    const why=n!=null&&f!=null&&n<f?`n ${n} is below the floor of ${f}`:"the test could not be run (no variation)";
+    return [esc(name)+mark,esInt(c.n),esLabel(c.label),esc(why),"","","","",""];
+  }
+  const sx=extra?[esNum(c.median_signed_bp),esNum(c.mean_signed_bp)]:["—","—"];
+  return [esc(name)+mark,esInt(c.n),esLabel(c.label),esNum(c.median),esNum(c.controls_median),
+    esNum(c.premium),esIv(c.interval90),esNum(c.multiple_of_controls_median),sx.join(" / ")];
+}
+const ES_CELL_HEAD=["measure","n","label","events' median","controls' median","premium","90% interval",
+  "events' median as a multiple of the controls'","signed median / mean, bp"];
+function esExcluded(c){
+  return Object.entries((c&&c.excluded)||{}).map(([k,v])=>{
+    const by=Object.entries(((c.excluded_by_year||{})[k])||{}).map(([y,n])=>`${esc(y)} ${esInt(n)}`).join(", ");
+    return `${esc(k)} ${esInt(v)}`+(by?` (${by})`:"");
+  }).join(", ")||"none";
+}
+function esFacing(b,fl){
+  const fw=b.facing_existing_window; if(!fw) return "";
+  const w=fw.existing_window||{}, dec=(b.minute_level||{}).decay||{};
+  let s=`Beside the window the bot has today (${esNum(w.before_minutes,0)} minutes before to ${esNum(w.after_minutes,0)} after; ${esc(w.source)}): `;
+  if(dec.label==="INSUFFICIENT"){ s+="the premium is not measured (INSUFFICIENT)."; }
+  else{
+    s+=chN(fw.settled_at_minute)!=null
+      ?`the premium stays at or below ${esNum(fl.settled_premium)} from minute ${esInt(fw.settled_at_minute)}`
+        +` (90% interval of that minute ${esIvMin(fw.settled_interval90)})`
+      :`the premium does not stay at or below ${esNum(fl.settled_premium)} through +${esInt(fl.decay_max)}`
+        +` (90% interval of the settling minute ${esIvMin(fw.settled_interval90)})`;
+    if(chN(fw.first_at_or_below_minute)!=null) s+=`, first at or below it at minute ${esInt(fw.first_at_or_below_minute)}`;
+    if(chN(fw.excess_share_inside_window)!=null)
+      s+=`; the signed share of the excess movement inside that window is ${esNum(fw.excess_share_inside_window)}`
+        +` (90% interval ${esIv(fw.excess_share_interval90)}) of a total excess of ${esNum(fw.excess_total_bp)} bp`
+        +` (90% interval ${esIv(fw.excess_total_interval90)})`;
+    else if(fw.excess_total_interval90)
+      s+=`; no share is quoted: the total excess over the controls, 90% interval ${esIv(fw.excess_total_interval90)} bp, does not stay above zero`;
+    if(dec.excess&&dec.excess.basis) s+=`. Basis: ${esc(dec.excess.basis)}`;
+  }
+  return `<div class="muted easet" style="margin:4px 0">${s}. ${esc(fw.sentence)}.</div>`;
+}
+function esKind(d,kind,b,title){
+  const fl=d.parameters||{}, floor=chN(fl.sample_floor), ml=b.minute_level||{}, hz=ml.horizons||{};
+  const cnt=b.counts||{};
+  const headTag=esLabel(ml.label);
+  let h=`<div class="ca-struct"><h4>${esc(title)} <span class="muted" style="text-transform:none;letter-spacing:0">`
+    +`${headTag} · minute-level n ${esInt(ml.n)} of ${esInt(b.calendar_rows)} calendar rows</span></h4>`;
+  h+=esTable(d,["level","calendar rows","eligible","left out, by reason"],
+    ["minute_level","day_level"].map(k=>[esc(k.replace("_"," ")),esInt((cnt[k]||{}).calendar_rows),
+      esInt((cnt[k]||{}).eligible),esExcluded(cnt[k])]));
+  const keys=Object.keys(hz).sort((a,b2)=>Number(a)-Number(b2));
+  const rows=keys.map(k=>esCellRow(`|r(${k})|`,hz[k],floor,true));
+  rows.push(esCellRow("30-minute range",ml.range_30_minutes,floor,false));
+  rows.push(esCellRow("volume, first 5 minutes (shares)",ml.volume_first_5_minutes,floor,false));
+  h+=`<div class="muted easet" style="margin-top:6px">Minute level, basis points of the underlying; the premium is the events' median absolute move over the controls'.</div>`;
+  h+=esTable(d,ES_CELL_HEAD,rows,ml.note);
+  const ct=ml.continuation, ctTag=ct?esLabel(ct.label):"";
+  if(ct) h+=`<div class="muted easet" style="margin:4px 0">Continuation of the first 5 minutes over the next 30`
+    +(ct.preregistered?` [${esc(ct.preregistered)}]`:"")+`: ${ctTag}, `
+    +(ct.label==="INSUFFICIENT"?`n ${esInt(ct.n)} is below the floor of ${esInt(ct.floor)}.`
+      :`share ${esNum(ct.share,3)} against the controls' ${esNum(ct.controls_share,3)} (n ${esInt(ct.n)}).`)+`</div>`;
+  const dec=ml.decay, decTag=dec?esLabel(dec.label):"";
+  if(dec&&dec.label==="INSUFFICIENT")
+    h+=`<div class="muted easet" style="margin:4px 0">Decay curve: ${decTag}, n ${esInt(dec.n)} is below the floor of ${esInt(dec.floor)}.</div>`;
+  else if(dec)
+    h+=esTable(d,["minute","n","premium","90% interval","events' median, bp","controls' median, bp"],
+      (dec.steps||[]).map(s=>[esInt(s.minute),esInt(s.n),esNum(s.premium),esIv(s.interval90),
+        esNum(s.median_bp),esNum(s.controls_median_bp)]),dec.basis);
+  h+=esFacing(b,fl);
+  if(b.earnings_legs){
+    const lg=b.earnings_legs;
+    const lrows=Object.entries(lg).filter(([,c])=>c&&typeof c==="object"&&"label" in c).map(([name,c])=>{
+      if(c.label==="INSUFFICIENT")
+        return [esc(name.replace(/_/g," ")),esInt(c.n),esLabel(c.label),`n ${esInt(c.n)} is below the floor of ${esInt(c.floor)}`,"",""];
+      const last=c.share!=null?`share ${esNum(c.share,3)} (Wilson 95% ${esIv(c.wilson95)})`:esNum(c.median_abs_bp);
+      return [esc(name.replace(/_/g," "))+(c.definition?` <span class="muted">(${esc(c.definition)})</span>`:""),
+        esInt(c.n),esLabel(c.label),esNum(c.median_bp),esNum(c.mean_bp),last];
+    });
+    h+=`<div class="muted easet" style="margin-top:6px">After-close legs.</div>`;
+    h+=esTable(d,["leg","n","label","median bp","mean bp","median abs bp / share"],lrows,lg.note);
+  }
+  const dl=b.day_level||{}, drows=[];
+  for(const [g,grp] of Object.entries(dl))
+    for(const [m,c] of Object.entries((grp&&grp.cells)||{})){
+      const r=esCellRow(m.replace(/_/g," "),c,floor,false);
+      drows.push([esc(g.replace(/_/g," ")),esInt(grp.n_events),...r.slice(0,8)]);
+    }
+  h+=`<div class="muted easet" style="margin-top:6px">Day level.</div>`;
+  h+=esTable(d,["group","events",...ES_CELL_HEAD.slice(0,8)],drows,
+    Object.values(dl).map(g=>g&&g.note).find(x=>x));
+  const col=b.collisions||[];
+  if(col.length)
+    h+=`<div class="muted easet" style="margin:4px 0">Collisions, left out of this kind's statistics (${col.length}): `
+      +col.map(c=>`${esc(c.event)} with ${esc((c.with||[]).join("; "))}`).join(" · ")+`</div>`;
+  return h+"</div>";
+}
+function esPre(d){
+  const pre=d.preregistered||{}, fl=d.parameters||{};
+  const rows=(pre.tests||[]).map(t=>[esc(t.id),esc(t.description),esInt(t.n),esInt(t.floor),
+    esNum(t.z),t.direction>0?"+":t.direction<0?"-":"—",esP(t.raw_p),esP(t.adjusted_p),
+    Array.isArray(t.halves)&&t.halves.length
+      ?t.halves.map(x=>`${esInt(x.n)} (${x.sign>0?"+":x.sign<0?"-":"0"}) ${esc(x.first)} to ${esc(x.last)}`).join(" / "):"—",
+    t.halves_ok===true?"yes":t.halves_ok===false?"no":"—",
+    esLabel(t.label)]);
+  return `<h4>The pre-registered family</h4><div class="muted easet" style="margin:2px 0 4px">${esInt(pre.family_size)} tests, `
+    +`${esc(pre.method)} at ${esNum(pre.alpha,2)}. A test below the floor of ${esInt(fl.sample_floor)} stays in the family and is INSUFFICIENT.</div>`
+    +esTable(d,["id","test","n","floor","z","direction","raw p","adjusted p","halves (n, sign, dates)","halves agree","label"],rows);
+}
+function esInputs(d){
+  const t=d.tape||{}, p=d.parameters||{}, ip=d.inputs||{}, cal=ip.calendar||{}, tr=ip.tape_rows||{};
+  const split=Array.isArray(t.split_nights)&&t.split_nights.length?t.split_nights.map(esc).join(", "):"none";
+  const rows=[
+    ["tape",`${esc(t.first_date)} to ${esc(t.last_date)}, ${esInt(t.bars)} one-minute bars`],
+    ["regular-session minutes without a print",`${esInt(t.regular_minutes_missing)} of ${esInt(t.regular_minutes_expected)} (share ${esNum(t.missing_share,6)}), carried and counted`],
+    ["split nights left out",split],
+    ["tape rows read",`${esInt(tr.rows_read)}; undecodable skipped ${esInt(tr.undecodable_skipped)}; duplicate minutes dropped ${esInt(tr.duplicate_minutes_dropped)}; conflicting duplicates ${esInt(tr.conflicting_duplicates)}`],
+    ["tape slices",(ip.tape_slices||[]).map(s=>`${esc(s.name)} (${esInt(s.size_bytes)} bytes, ${esc(s.first)} to ${esc(s.last)})`).join("; ")||"none listed"],
+    ["horizons, minutes",(p.horizons||[]).map(esInt).join(", ")],
+    ["decay",`every ${esInt(p.decay_step)} minutes to +${esInt(p.decay_max)}; settled at a premium of ${esNum(p.settled_premium)} or less`],
+    ["controls",`previous ${esInt(p.control_lookback_sessions)} clean sessions, at least ${esInt(p.control_min)}; a window is measurable with at most ${esNum(p.carry_limit)} of its minutes carried`],
+    ["sample floor",`${esInt(p.sample_floor)} (each half ${esInt(p.half_floor)})`],
+    ["intervals",`${esc(p.interval)} from ${esInt(p.bootstrap_resamples)} bootstrap resamples of events, seed ${esInt(p.bootstrap_seed)}; alpha ${esNum(p.alpha,2)}`],
+    ["calendar",`${esInt(cal.rows)} rows, fingerprint ${esc(String(cal.digest||"unknown").slice(0,16))}; Q3 2026 earnings date verified at its source: ${cal.q3_2026_earnings_date_verified_at_source===true?"yes":cal.q3_2026_earnings_date_verified_at_source===false?"no":"unknown"}`],
+    ["input fingerprint",esc(String(ip.fingerprint||"unknown").slice(0,16))],
+    ["source hosts and what was checked",Object.entries(cal.source_hosts_and_robots_verdicts||{}).map(([h,v])=>`${esc(h)}: ${esc(v)}`).join("<br>")||"none listed"],
+  ].map(r=>[esc(r[0]),r[1]]);
+  return `<h4>Inputs</h4>`+esTable(d,["what","value"],rows);
+}
+function esRecon(d){
+  const rows=(d.reconciliation_with_1_october_study||[]).map(r=>[esc(r.date),esNum(r.close_to_close_pct,4),esNum(r.published_reference_pct,2),esNum(r.difference_bp,2)]);
+  return `<h4>Reconciliation with the 1 October study</h4>`+esTable(d,["date","close to close, %","reference, %","difference, bp"],rows);
+}
+const ES_TITLE={deliveries:"Tesla deliveries",earnings:"Tesla earnings",fomc:"FOMC decisions",cpi:"CPI (BLS)",jobs:"Jobs report (BLS)"};
+function renderEventStudy(d){
+  const el=$("evstudy"); if(!el) return;
+  const tag=$("t-evstudy"), asof=$("evstudy-asof"), note=$("evstudy-note");
+  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
+  if(d==null){
+    el.innerHTML='<div class="empty" style="color:var(--warn)">/api/event_study did not answer — nothing here is current</div>';
+    tag.textContent="no reading"; cap("No reading: /api/event_study did not answer.","dead"); note.textContent=""; return;
+  }
+  if(d.available===false||d.kinds==null||typeof d.kinds!=="object"){
+    const missing=d.status==="not_produced";
+    el.innerHTML=`<div class="empty">${missing?"Not produced yet":"Could not be read"} — ${esc(d.note||"no reason was given")}</div>`;
+    tag.textContent=missing?"not produced yet":"could not be read";
+    cap(missing?"No study is on disk, so there is nothing to show. That is not a table of zeros."
+                :"A study file is there but could not be used. That is not a table of zeros.",missing?"":"warn");
+    note.textContent=""; return;
+  }
+  const cd=d.cadence||{}, reasons=Array.isArray(d.stale_reasons)?d.stale_reasons:[];
+  const lateText=reasons.join("; ")||"none was given";
+  cap(`Study written ${etStamp(d.as_of)} (${durText(d.as_of_age_s)} ago). How often it changes: ${cd.rule||"not stated"}; age ceiling ${esInt(cd.max_age_days)} days.`
+      +(d.stale?` NOT CURRENT: ${lateText}.`:""),d.stale?"warn":"");
+  const tests=(d.preregistered||{}).tests||[];
+  const n=l=>tests.filter(t=>t.label===l).length;
+  tag.textContent=`pre-registered family: ${n("FINDING")} finding · ${n("DESCRIPTION")} description · ${n("INSUFFICIENT")} insufficient`;
+  const p=d.parameters||{};
+  const head=`<div style="font-size:11.5px;margin-bottom:6px">Provenance: ${esc(d.provenance)}. Result: ${esc(d.not_a_recommendation)}. `
+    +`<b>Descriptions are not findings.</b> A finding needs a pre-registered test, a sample at the floor of ${esInt(p.sample_floor)}, a `
+    +`Holm-adjusted p below ${esNum(p.alpha,2)} and the same sign in both halves. A cell below the floor shows its n and no number.</div>`;
+  const kinds=Object.entries(d.kinds).map(([k,b])=>esKind(d,k,b||{},ES_TITLE[k]||k)).join("");
+  el.innerHTML=head+esPre(d)+kinds+esInputs(d)+esRecon(d);
+  note.textContent="Read from the file the study writes; nothing on this panel is computed here and there is nothing to press.";
+}
+
 // ---- Switches (UI-2b). Every on/off setting, as /api/switches reads it off the live
 // configuration: ON, OFF or UNKNOWN (never OFF for a value that could not be read),
 // where it was set, what it does, and the .env line that would change it. The page
@@ -5415,9 +5624,9 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 37 GETs per refresh (/api/money_confidence, then /api/intraday for
+  // times. 38 GETs per refresh (/api/money_confidence, then /api/intraday for
   // the Graphs tab's TSLA chart, then UI-2b's /api/exit_arms,
-  // /api/cost_alternatives and /api/switches).
+  // /api/cost_alternatives and /api/switches, then EV-2's /api/event_study).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -5430,17 +5639,18 @@ async function refresh(){
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
     get("/api/opening_drive"),get("/api/drawdown"),
     get("/api/protection"),get("/api/forecast"),get("/api/news_to_trade"),
     get("/api/shadow"),get("/api/money_confidence"),get("/api/intraday"),
-    get("/api/exit_arms"),get("/api/cost_alternatives"),get("/api/switches")]);
+    get("/api/exit_arms"),get("/api/cost_alternatives"),get("/api/switches"),
+    get("/api/event_study")]);
   // Everything this refresh read, held together with the instant it finished:
   // opening a tab redraws from THIS, and the header's clock and the charts'
   // "read at" are this instant, never the instant of the redraw.
   const D={st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,at:Date.now()};
+    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,at:Date.now()};
   lastD=D;
   paint(D);
 }
@@ -5449,7 +5659,7 @@ async function refresh(){
 // `want`), and once more from these same reads when it is opened.
 function paint(D){
   const {st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw}=D;
+    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs}=D;
   const dr=(tab,id,fn,kind)=>{ if(want(tab)) draw(id,fn,kind); };
   draw("gstrip",()=>renderGlobalStrip(D));
   if(n2t&&n2t.cycle_seconds>0) pageCycleS=Number(n2t.cycle_seconds);
@@ -5478,6 +5688,7 @@ function paint(D){
   dr("learning","shadow",()=>renderShadow(sh),"row");
   dr("learning","exitarms",()=>renderExitArms(ea),"row");
   dr("learning","costalt",()=>renderCostAlt(ca));
+  dr("learning","evstudy",()=>renderEventStudy(evs));
   dr("system","switches",()=>renderSwitches(sw),"row");
   dr("system","router",()=>renderRouter(rt)); draw("c-drive",()=>renderDrive(od));
   dr("system","freshness",()=>renderFreshness(fr)); dr("trades","webullpos",()=>renderWebull(wb),"row");
