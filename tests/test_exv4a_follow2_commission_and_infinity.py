@@ -94,14 +94,24 @@ def expected(commission: float, itemised: float, side: Side, n: int, price: floa
 
 
 # --------------------------------------------------------------- the defect
+COMMISSIONS = [0.001, 0.005, 0.0079, 0.01, 0.65, 1.0]
+
+# Every case here is one where the venue's itemised sum is ABOVE the schedule's
+# own non-commission fee ($0.0575 a buy, about $0.062-0.064 a live sell), so
+# the schedule alone cannot cover ``itemised + commission`` and the old
+# ``max(schedule, itemised)`` rule booked less than the new one at EVERY
+# commission. The test asserts that premise, so a case added here that the old
+# rule would also pass fails loudly instead of sitting green and decorative.
+# The captured live buy ($0.05, below the schedule's $0.0575) cannot be one of
+# them, at any commission: it is the over-correction guard further down.
 CASES = {
-    "buy_live_5c": (LIVE_FILLED_BUY, Side.BUY, 0.05),
+    "buy_8c": (contracts_row(1, "0.08"), Side.BUY, 0.08),
     "sell_7c": (sell_row("0.07"), Side.SELL, 0.07),
     "sell_8c": (SELL_ROW_EIGHT_CENTS, Side.SELL, 0.08),
 }
 
 
-@pytest.mark.parametrize("commission", [0.001, 0.005, 0.0079, 0.01, 0.65, 1.0])
+@pytest.mark.parametrize("commission", COMMISSIONS)
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_a_configured_commission_was_dropped_when_the_venue_figure_was_larger(
         name, commission):
@@ -116,6 +126,11 @@ def test_a_configured_commission_was_dropped_when_the_venue_figure_was_larger(
     [fill] = fills(b, row, side=side)
 
     want, schedule_fee = expected(commission, itemised, side, 1, fill.price)
+    old_rule = max(schedule_fee, itemised)       # what the commission-less floor booked
+    assert old_rule < itemised + commission - 1e-12, (
+        f"{name} at a commission of {commission}: the schedule's "
+        f"${schedule_fee:.4f} already covers the itemised figure plus the "
+        "commission, so this case cannot tell the old rule from the new one")
     assert fill.fees >= itemised + commission - 1e-12, (
         f"{name} at a commission of {commission}: booked {fill.fees!r}, below "
         f"the venue's itemised {itemised} plus the commission -- the "
@@ -178,18 +193,29 @@ def test_a_commission_object_shape_let_the_commission_vanish_from_a_larger_fee(s
     assert fill.fees == pytest.approx(0.075)
 
 
-def test_the_schedule_won_where_the_venue_figure_plus_commission_is_smaller():
-    """Over-correction guard (the defect is carried by the tests above): the
-    booking is a max, not a sum of the two models. A $0.05 itemised buy with a
-    commission of 0.65 is $0.70 plus the commission rule, and the schedule's
-    $0.7075 is larger, so the schedule stands."""
-    b = fill_broker(commission_per_contract=0.65)
+@pytest.mark.parametrize("commission", COMMISSIONS)
+def test_the_schedule_won_where_the_venue_figure_plus_commission_is_smaller(
+        commission):
+    """Over-correction guard (the defect itself is carried by the tests above,
+    which the old rule fails): the booking is a max, not a sum of the two models
+    and not the venue's figure plus the commission alone. The captured live buy
+    itemises $0.05, below the schedule's own $0.0575, so at every commission the
+    schedule's fee (which carries the commission too) is the larger of the two
+    and is booked. Both over-corrections fail here: summing the two models books
+    the itemised fee and the commission on top of the schedule's own, and
+    dropping the schedule as a floor books $0.0075 less than it."""
+    b = fill_broker(commission_per_contract=commission)
 
     [fill] = fills(b, LIVE_FILLED_BUY)
 
-    assert fill.fees == pytest.approx(schedule_for(FILLED_ON, commission=0.65)
-                                      .buy_fees(1))
-    assert fill.fees < 0.05 + 0.65 + 0.0575, "schedule and itemised were summed"
+    schedule_fee = schedule_for(FILLED_ON, commission=commission).buy_fees(1)
+    assert 0.05 + commission < schedule_fee - 1e-12, (
+        "the premise of this case: itemised plus commission is below the schedule")
+    assert fill.fees == pytest.approx(schedule_fee), (
+        f"booked {fill.fees!r}, the schedule's fee is {schedule_fee!r}")
+    assert fill.fees < 0.05 + commission + schedule_fee, (
+        "schedule and itemised were summed")
+    assert fill.fee_basis == "modelled"
 
 
 def test_the_commission_floor_swept_every_shape_and_booked_below_itemised_plus_commission():

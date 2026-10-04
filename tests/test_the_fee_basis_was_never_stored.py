@@ -213,10 +213,57 @@ def test_migrating_an_old_ledger_invented_a_label_for_the_rows_it_already_held(l
     assert info["fee_basis"][4] is None and info["fee_basis"][3] == 0
 
 
-def test_a_fresh_ledger_is_already_at_the_current_version(ledger):
-    assert has_column(ledger, "fill", "fee_basis")
+def _fill_table(conn):
+    """The ``fill`` table as SQLite declares it: ``(name, type, notnull, default,
+    pk)`` per column, in order. ``cid`` is left out, it is only a position."""
+    return [tuple(r)[1:] for r in conn.execute("PRAGMA table_info(fill)")]
+
+
+def test_a_fresh_ledger_is_already_at_the_current_version(ledger, tmp_path):
+    """A new install and an upgraded one must end on the same ``fill`` table, at
+    the version that has the column.
+
+    A new install builds the table from ``schema.sql``; an upgraded ledger gets
+    the column from ``_migrate_v11``. The two paths are written twice, and the
+    other tests here look at the upgraded one only (a default added to
+    ``schema.sql`` alone was caught by none of them). Ways to get it wrong:
+
+    * ``schema.sql`` declaring a default (``DEFAULT 'modelled'``): a producer
+      that leaves the label out, an older script or a hand ``INSERT``, then reads
+      back as ``modelled`` on every fresh ledger and as NULL on every upgraded
+      one -- a claim about where a fee came from, made on no evidence;
+    * ``schema.sql`` declaring a different type or ``NOT NULL``, so the two
+      ledgers diverge and a pre-label writer is refused;
+    * ``_migrate_v11`` adding the column differently, or not at all;
+    * the version recorded for a fresh ledger lagging ``SCHEMA_VERSION``, or
+      ``SCHEMA_VERSION`` itself not moving with the column.
+    """
+    # The version: fresh ledgers carry the one that includes the column.
+    assert dbmod.SCHEMA_VERSION >= 11, "the column has no version that adds it"
     assert ledger.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] \
         == dbmod.SCHEMA_VERSION
+    assert migrate(ledger) == dbmod.SCHEMA_VERSION            # and re-running is a no-op
+    assert ledger.execute("SELECT COUNT(*) FROM schema_version WHERE version = ?",
+                          (dbmod.SCHEMA_VERSION,)).fetchone()[0] == 1
+
+    # The column, as a new install declares it: nullable TEXT, no default.
+    assert has_column(ledger, "fill", "fee_basis")
+    [column] = [c for c in _fill_table(ledger) if c[0] == "fee_basis"]
+    assert column == ("fee_basis", "TEXT", 0, None, 0), (
+        f"schema.sql declares {column!r}; a default or NOT NULL here answers for "
+        "rows whose producer never said where the fee came from")
+
+    # The same table as an upgrade from v10 arrives at.
+    upgraded = connect(tmp_path / "upgraded.sqlite3")
+    try:
+        migrate(upgraded)
+        _drop_the_column(upgraded)
+        upgraded.execute("DELETE FROM schema_version WHERE version >= 11")
+        assert migrate(upgraded) == dbmod.SCHEMA_VERSION
+        assert _fill_table(upgraded) == _fill_table(ledger), (
+            "a fresh ledger and an upgraded one disagree about the fill table")
+    finally:
+        upgraded.close()
 
 
 def test_the_postgres_mirror_never_heard_of_the_fee_basis_column():
