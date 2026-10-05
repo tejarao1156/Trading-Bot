@@ -83,8 +83,8 @@ def _pin_http_loggers() -> None:
     so no log configuration anywhere else can put the key in a log line."""
     for name in ("httpx", "httpcore"):
         logger = logging.getLogger(name)
-        if logger.level == logging.NOTSET or logger.level < logging.WARNING:
-            logger.setLevel(logging.WARNING)
+        if logger.level == logging.NOTSET or logger.level < logging.INFO:
+            logger.setLevel(logging.INFO)
 
 
 _pin_http_loggers()

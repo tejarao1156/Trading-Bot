@@ -126,8 +126,24 @@ def test_httpx_and_httpcore_loggers_were_left_at_debug():
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                           timeout=180, check=False)
     first, second = done.stdout.strip().splitlines()
-    assert first == "[30, 30]", (done.stdout, done.stderr)
-    assert second == "[40, 30]", "a stricter level is left alone"
+    assert first == "[20, 20]", (done.stdout, done.stderr)
+    assert second == "[40, 20]", "a stricter level is left alone"
+
+
+def test_the_model_gate_silenced_the_bots_request_log():
+    code = (
+        "import logging, sys\n"
+        "import httpx\n"
+        "import tbot.app\n"
+        "from tbot.app import configure_logging\n"
+        "configure_logging()\n"
+        "transport = httpx.MockTransport(lambda req: httpx.Response(200, text='ok'))\n"
+        "with httpx.Client(transport=transport) as client:\n"
+        "    client.get('http://test/api')\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          timeout=180, check=False)
+    assert "HTTP Request:" in done.stderr or "HTTP Request:" in done.stdout, (done.stdout, done.stderr)
 
 
 # --------------------------------------------------------------- the refusal log
