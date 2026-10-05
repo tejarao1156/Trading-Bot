@@ -158,6 +158,7 @@ class PinnedModel:
     reasoning: str
     listing_required: bool
     price_verified: bool
+    request_model: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_id, str) or not self.model_id:
@@ -178,6 +179,10 @@ class PinnedModel:
             raise ValueError(f"{self.model_id}: served_ids must name at least one id")
         if not isinstance(self.route, Route):
             raise ValueError(f"{self.model_id}: route must be a Route")
+
+    @property
+    def request_model_id(self) -> str:
+        return self.request_model or self.model_id
 
     def cost_micro(self, prompt_tokens: int, completion_tokens: int) -> int:
         """Whole micro-dollars, rounded UP: a call is never booked cheaper than it was."""
@@ -204,13 +209,15 @@ _MIMO_FLASH = PinnedModel(
 )
 _JEV = PinnedModel(
     # Output is free, so the dollar lever for this model is the INPUT: keep the
-    # state compact and the question instructions short. The dated id, never
-    # `jev-latest`, which is an alias that moves behind the name.
+    # state compact and the question instructions short. The request sends the
+    # undated id typesafe/jev-1.13; the reply's model field is verified to be
+    # the dated id typesafe/jev-1.13-20260917 (J1).
     model_id="typesafe/jev-1.13-20260917", route=Route.DECISION,
     rate_in_micro_per_mtok=42_000, rate_out_micro_per_mtok=0,
     context=32_000, max_out=256, live=True,
-    served_ids=frozenset({"typesafe/jev-1.13-20260917", "jev-1.13-20260917"}),
+    served_ids=frozenset({"typesafe/jev-1.13-20260917"}),
     reasoning="none", listing_required=False, price_verified=False,
+    request_model="typesafe/jev-1.13",
 )
 
 PINNED: Mapping[str, PinnedModel] = MappingProxyType({

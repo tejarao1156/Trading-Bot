@@ -138,7 +138,8 @@ def chat_body(model_id: str = MIMO, out: int = 24, **over) -> dict:
 
 
 def decision_body(model_id: str = JEV, **over) -> dict:
-    body = {"model": model_id, "state": "TSLA: deliveries beat",
+    req_model = PINNED[model_id].request_model_id if model_id in PINNED else model_id
+    body = {"model": req_model, "state": "TSLA: deliveries beat",
             "questions": {"direction": {"type": "choice", "instructions": "which way",
                                         "criteria": {"up": "rises", "down": "falls"}}}}
     body.update(over)

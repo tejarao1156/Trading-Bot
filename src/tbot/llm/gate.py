@@ -462,7 +462,7 @@ class LiveGate:
         if (req.route is not pin.route or req.free
                 or req.rate_in_micro != pin.rate_in_micro_per_mtok
                 or req.rate_out_micro != pin.rate_out_micro_per_mtok
-                or req.body.get("model") != pin.model_id):
+                or req.body.get("model") != pin.request_model_id):
             raise _Closed(Refusal.MODEL_PIN_MISMATCH,
                           f"route/price/free flag/body model differ from the pin of "
                           f"{pin.model_id}", day)

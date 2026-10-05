@@ -103,7 +103,7 @@ def test_a_probe_shaped_reply_is_read_as_typed_answers():
     request = route.calls[0].request
     body = json.loads(request.content)
     assert set(body) == {"model", "state", "questions"}, "exactly the decision body keys"
-    assert body["model"] == JEV and body["state"] == "TSLA deliveries beat"
+    assert body["model"] == "typesafe/jev-1.13" and body["state"] == "TSLA deliveries beat"
     assert body["questions"]["direction"] == {
         "type": "choice", "instructions": DIRECTION.instructions,
         "criteria": {"up": "rises", "down": "falls", "unclear": "no clear effect"}}
@@ -289,12 +289,17 @@ def test_a_served_model_that_was_not_the_pin_became_the_answer(tmp_path, monkeyp
     assert reply.served_model == "typesafe/jev-1.13-20990101" and reply.model_id == JEV
     assert rig.states()[f"model/{JEV}/SERVED_MISMATCH"]
     assert rig.gate.admit(_gate_request("after")).refusal is Refusal.MODEL_PAUSED
-    # An undated alias in the reply is not the pin either.
-    for served in ("typesafe/jev-1.13", "typesafe/jev-latest", "jev-latest"):
+    # An undated alias or bare id in the reply is not the pin either.
+    for served in ("typesafe/jev-1.13", "typesafe/jev-latest", "jev-latest", "jev-1.13-20260917"):
         assert _ask(_respond(decision_reply_body(served=served)))[0].review is \
             ReviewReason.SERVED_MODEL_MISMATCH
-    # The bare dated id is one the pin names.
-    assert _ask(_respond(decision_reply_body(served="jev-1.13-20260917")))[0].is_answer
+    # Only the dated id typesafe/jev-1.13-20260917 is accepted.
+    assert _ask(_respond(decision_reply_body(served="typesafe/jev-1.13-20260917")))[0].is_answer
+
+
+def test_the_decision_endpoint_literal_url_matches_the_probe():
+    from tbot.llm.pinned import ENDPOINTS, Route
+    assert ENDPOINTS[Route.DECISION] == "https://openrouter.ai/api/v1/systemone"
 
 
 def _gate_request(key: str):

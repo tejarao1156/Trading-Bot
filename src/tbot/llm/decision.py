@@ -385,7 +385,8 @@ class DecisionClient:
             label = leak_report(text)
             if label:
                 return None, label
-        return {"model": request.model.model_id, "state": state, "questions": questions}, ""
+        model_name = request.model.request_model or request.model.model_id
+        return {"model": model_name, "state": state, "questions": questions}, ""
 
     # ------------------------------------------------------------------- send
     def send(self, request: DecisionRequest) -> DecisionReply:
