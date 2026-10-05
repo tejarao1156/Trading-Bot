@@ -18,6 +18,7 @@ import statistics
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
 
+from tbot.config import DEFAULTS
 from tbot.data.events import earnings_coverage, is_in_event_window
 from tbot.market_calendar import ET, can_submit_order, session_for
 from tbot.risk.exits import ExitRules
@@ -410,7 +411,13 @@ other way, so this is the fraction the engine exits on.
 
 
 def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
-    """The target must exceed ten times measured round-trip friction.
+    """The target must exceed ``target_friction_multiple`` times measured round-trip friction.
+
+    The multiple was ten until 2026-10-05. The operator, on paper money, lowered it to
+    four and added a $12 quick-profit exit tier (CLAUDE.md section 4 records the
+    override and the way back); the single-leg target tested here is then the SMALLEST of
+    the stated target, the ladder's +50% of the premium and ``quick_profit_dollars``, and
+    the failure message names whichever one it used.
 
     Measured: friction runs $15-$46 per round trip, so a $100 target loses 15% to
     46% of itself before the trade can be right. The honest floor is about $150
@@ -471,10 +478,28 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
         if ladder < target:
             target, whose = ladder, (f"the exit ladder's +{_LADDER_TARGET_FRACTION:.0%} "
                                      f"of a ${intent.limit_price:.2f} premium")
-    if target < required:
+        # QUICK-PROFIT (operator override, 2026-10-05; CLAUDE.md section 4). When the
+        # quick-profit exit is on, the ladder sells this lot at `quick_profit_dollars`
+        # a contract, so that is what the position really aims at and it is the third
+        # term of the minimum. It is the term that keeps this a gate at the lower
+        # multiple: every producer states the target as friction x the multiple, so
+        # without it R6 compares a number with itself and refuses nothing. A lower
+        # stated or ladder target still wins and is still named; the message says
+        # which target was used. Read with the shipped default when a hand-built config
+        # lacks the key, never as "off" -- the tier can only make this rule stricter.
+        if ctx.config.get("quick_profit_enabled", DEFAULTS["quick_profit_enabled"]):
+            tier = float(ctx.config.get("quick_profit_dollars",
+                                        DEFAULTS["quick_profit_dollars"]))
+            if tier < target:
+                target, whose = tier, f"the quick-profit tier of ${tier:.0f}"
+    # Compared to a hundredth of a cent. A three-cent spread is the commonest there is, its
+    # friction is "$3.00" in dollars and 3.0000000000000027 in floats (ask - bid), and at
+    # multiple 4 against the $12 tier the line sits exactly on it: a raw `<` refused or
+    # admitted the same contract on the last bit of a subtraction.
+    if round(target, 4) < round(required, 4):
         return Verdict.fail(
             "R6",
-            f"target ${target:.0f} a contract ({whose}) below {mult:.0f}x "
+            f"target ${target:.0f} a contract ({whose}) below {mult:g}x "
             f"friction (${required:.0f})",
         )
     return Verdict.ok("R6")

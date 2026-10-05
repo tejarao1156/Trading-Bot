@@ -323,8 +323,20 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # **The cost gate, which gates everything.** `required = per_contract *
     # mult` at `risk/rules.py:242`, and the house rule is "a trade whose
     # friction exceeds a tenth of its target is rejected before any other
-    # consideration". A tenth is the rule, so 10.0 is the floor and a row may
+    # consideration". A tenth was the rule, so 10.0 was the floor and a row could
     # only ask for more.
+    #
+    # **QUICK-PROFIT, 2026-10-05: the floor is 3.0.** The operator overrode the
+    # rule on paper money (multiple 4, a $12 quick-profit tier; CLAUDE.md section 4
+    # records it), and the bound has to admit the operator's own value and the way
+    # back: 10.0 is still inside, so the rollback is a row and not a deploy. 3.0 and
+    # not lower because R6 now takes the SMALLEST of the stated target, the
+    # ladder's +50% and the quick-profit tier: at 3.0 the line is $4.00 of friction,
+    # and below 3.0 the gate admits a trade that pays more than a third of its aim to
+    # the spread. The reasoning below about producers still holds and is why a row
+    # may not go lower: all three producers set the target from this same key, so
+    # lowering the multiple lowers the target and the threshold it is checked
+    # against together, and only the tier keeps R6 a gate.
     #
     # The floor is load-bearing in a way R6 itself cannot see. All three
     # producers of a profit target set it from this same key -- `app.py:2124`,
@@ -343,7 +355,23 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # what is reachable -- thirteen recorded round trips is no sample for one --
     # it is the point at which the target exceeds the contract's own price and
     # the position can only ever exit on the clock or the stop.
-    "target_friction_multiple": (10.0, 30.0),
+    "target_friction_multiple": (3.0, 30.0),
+    # QUICK-PROFIT (2026-10-05). Dollars per contract, bid minus the price paid, at
+    # which a long lot is sold. The floor is the part that matters: the measured round
+    # trip is $2.57 of spread plus $0.12 of fees, and a tier below it SELLS AT A LOSS
+    # after cost and calls it a profit. $5 clears both with room and is the lowest value
+    # the research evidence covers (a +$5 take-profit touched 8 of 11 recorded paths).
+    # $40 is the ceiling because above it the tier is a slower +50% target on every
+    # contract this account can afford (median entry cost $98), and the switch for
+    # that is `quick_profit_enabled`, not a larger number.
+    "quick_profit_dollars": (5.0, 40.0),
+    # The ladder's TIME rung, in trading hours. 2.0 was the shipped value until
+    # 2026-10-05 and must stay inside the range, because writing 2.0 into a row is the
+    # rollback. 4.0 is `ExitRules.max_hold_hours_ceiling`: a TIME limit above the
+    # ceiling would be a limit the hold extension can never pass. 0.5 is the floor
+    # because below half an hour the round trip is paid for a hold shorter than the
+    # evidence ever looked at (the exits replay's shortest cap was 30 minutes).
+    "max_hold_hours": (0.5, 4.0),
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on

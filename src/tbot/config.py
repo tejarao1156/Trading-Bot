@@ -322,7 +322,36 @@ DEFAULTS: dict[str, Any] = {
     # word, which left 45 as a ceiling no operator could move.
     "max_dte": 45,
     # --- profit target and cost budget (PRD 7.2 R6/R7) ---
-    "target_friction_multiple": 10.0,
+    #
+    # QUICK-PROFIT: the operator's override of the cost gate and the exit ladder,
+    # 2026-10-05, on this PAPER account (CLAUDE.md section 4 records it and the way
+    # back). Four values, one decision:
+    #
+    #   target_friction_multiple  10.0 -> 4.0. R6 refuses a trade whose friction is
+    #       more than 1/4 of its target instead of 1/10. Lowering it ALONE guts the
+    #       gate (every producer states the target as friction x this multiple, so R6
+    #       compares a number with itself); what keeps it a gate is the quick-profit
+    #       tier below, which R6 takes as a term: friction above $3.00 is refused.
+    #   quick_profit_enabled      the new exit tier, ON. A long lot whose BID is
+    #       `quick_profit_dollars` above the price paid is sold instead of waiting for
+    #       +50% or the clock. False restores the old ladder exactly.
+    #   quick_profit_dollars      12.0, dollars PER CONTRACT (bid minus price paid).
+    #   max_hold_hours            2.0 -> 1.0, trading hours; the ladder's TIME rung. A
+    #       trend-favoured hold may still run past it to `ExitRules.max_hold_hours_ceiling`
+    #       (4.0), as before.
+    #
+    # Chosen on paper money after the 49-trade record in
+    # docs/audit/research/entry-timing.md (5 of 49 reached +50%; 22 two-hour time exits
+    # lost $16.43 each). A hypothesis acted on by decision, not a finding: the in-sample
+    # evidence is five independent windows. Rollback, no deploy needed: settings rows
+    # `quick_profit_enabled` false, `target_friction_multiple` 10, `max_hold_hours` 2
+    # (or the TBOT_* variables), then a restart. NB a row ALREADY IN the settings table
+    # for `target_friction_multiple` (seeded at 10.0) outranks this default and must be
+    # cleared (`python -m tbot.storage.config_sync --apply`) for 4.0 to reach the bot.
+    "target_friction_multiple": 4.0,
+    "quick_profit_enabled": True,
+    "quick_profit_dollars": 12.0,
+    "max_hold_hours": 1.0,
     # 5.0%, which is the ceiling `tests/test_config.py` calls churn, and at a
     # $500 float it is also the floor -- the two have met, and that is stated
     # rather than left to be discovered. It was 1%, then 2.5% against a
@@ -1383,8 +1412,12 @@ def _coerce(env_name: str, raw: str, reference: Any, key: str = "") -> Any:
 
 _ACCOUNT_TYPES = frozenset({"margin", "cash"})
 _CLOCK = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$")
-_POSITIVE_ONLY = frozenset({"cycle_seconds"})
+_POSITIVE_ONLY = frozenset({"cycle_seconds", "max_hold_hours", "quick_profit_dollars"})
 """Keys where zero has no reading at all. ``cycle_seconds=0`` is a spin loop.
+
+``max_hold_hours=0`` is a TIME rung that fires on every position's first cycle, and
+``quick_profit_dollars=0`` is a profit tier that sells at any gain, including one smaller
+than the round trip cost; neither is a setting anyone meant, so both take the default.
 
 Deliberately short. Zero has a reading for most keys --
 ``drawdown_halt_fraction`` and ``kill_switch_daily_loss_fraction`` 0 switch a

@@ -64,6 +64,15 @@ request conflicts with one, say so before building.
 - **Cost gates everything.** A trade whose friction exceeds a tenth of its target
   is rejected before any other consideration. Measured: bid-ask runs $15-46 per
   round trip, and options under $0.25 have a median spread of 100% of mid.
+  *Operator override, 2026-10-05, paper account only:* the gate's multiple is 4,
+  not 10 (a trade is refused when friction exceeds a quarter of its target), with
+  a $12 quick-profit tier and a one-hour hold. R6 tests the smallest of the stated
+  target, the ladder's +50% and the $12 tier, so friction above $3.00 is still
+  refused. Chosen on paper money after the 49-trade record in
+  `docs/audit/research/entry-timing.md`; a hypothesis acted on by decision, not a
+  finding. Rollback needs no deploy: `quick_profit_enabled` false,
+  `target_friction_multiple` 10 and `max_hold_hours` 2 (settings rows or `TBOT_*`
+  variables), then a restart. Every other rule in this section stands.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.

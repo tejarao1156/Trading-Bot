@@ -198,6 +198,7 @@ def _default_trend_exit_fee(trade_date: dt.date) -> float:
 
 class ExitReason(StrEnum):
     TARGET = "target"                 # the profit target was reached
+    QUICK_PROFIT = "quick_profit"     # a long lot is up the operator's small take-profit
     STOP = "stop"                     # the loss limit was reached
     TRAIL = "trail"                   # the volatility-scaled trailing stop was reached
     TREND = "trend"                   # a profitable position's trend turned adverse
@@ -672,6 +673,33 @@ class ExitRules:
     independently of whatever bar-closing logic produced the verdict, as a
     defence in depth -- see
     ``test_a_trend_exit_fired_on_a_bar_that_had_not_closed``.
+    """
+
+    # ------------------------------------------------------------ quick profit
+    # QUICK-PROFIT (operator override of CLAUDE.md section 4, 5 Oct 2026). Same
+    # Requirement Zero as exits v2: the switch's own dataclass default is OFF, so
+    # every bare ``ExitRules()`` -- every existing test, the research replays, the
+    # Strategy Lab -- decides exactly as before. The operator's "ships ON" lives in
+    # ``config.DEFAULTS["quick_profit_enabled"]`` and reaches the live engine through
+    # exactly one place, ``app.build``'s ``ExitRules(...)`` construction.
+
+    quick_profit_enabled: bool = False
+    """Master switch for the small take-profit (``ExitReason.QUICK_PROFIT``).
+
+    Off here by construction; on in the live engine by config. While off,
+    ``should_exit`` never returns ``QUICK_PROFIT`` however the dollar figure is set.
+    """
+
+    quick_profit_dollars: float = 12.0
+    """Sell a long lot once the BID is this many dollars a contract above the price paid.
+
+    Dollars per contract (one contract is 100 shares), measured on the sellable price --
+    the bid, the price the position can actually be sold at -- never on the mid, which is
+    a price nobody is offering (:func:`sellable_mark`). Evidence and its limits:
+    ``docs/audit/research/entry-timing.md`` ("RESULT of the third look"): of 49 counted
+    Webull trades only 5 reached the +50% target, and on the 11 lots with a recorded bid
+    path a take-profit of +$8 to +$15 turned -$56 into +$10 to +$24. In sample, five
+    independent windows, puts only; a hypothesis and an operator decision, not a finding.
     """
 
 
@@ -1583,7 +1611,7 @@ def should_exit(
       ``test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees``.
 
     Precedence (section 3.4): expired, UNPRICEABLE, DTE floor, SESSION_END,
-    TARGET, STOP, **TRAIL**, **TREND**, THETA, TIME/hold-extension.
+    TARGET, **QUICK_PROFIT**, STOP, **TRAIL**, **TREND**, THETA, TIME/hold-extension.
     """
     r = rules or ExitRules()
 
@@ -1722,6 +1750,34 @@ def should_exit(
     if change >= r.target_fraction and not trail_is_holding_this_position_open:
         return ExitDecision(ExitReason.TARGET, f"{change:+.0%} against a "
                                                f"{r.target_fraction:+.0%} target")
+    # QUICK_PROFIT: where TARGET sits in the precedence list, and checked after it, so
+    # a position the old ladder would have sold is sold, and named, exactly as before.
+    #
+    # Three things about the number it fires on. (1) The BID (`sellable`), not the mark:
+    # the sale happens at the bid, so a trigger on the mid books a profit smaller than the
+    # one the rule quotes by half a spread plus the fees. (2) No bid, no fire -- an
+    # unreadable spread falls back to the mark for the STOP, because a stop that does not
+    # fire loses money; an optional profit tier that fires on a mid nobody bid is the
+    # TREND mistake again (unknown is not zero), so it is withheld. (3) A long, bought lot
+    # only: `qty` must be positive. A short is a leg this bot never closes by selling, and
+    # the engine refuses to evaluate one at all (BOOK SHORT); this is the function's own
+    # second gate.
+    #
+    # Deliberately NOT suppressed by an active trail, unlike the +50% target (S4). The
+    # target is the rung the trail exists to run past; this tier is the opposite instruction
+    # -- a position that is up a little is SOLD -- and an active trail needs the bid to have
+    # risen by its own distance first, which is exactly the position this tier is for.
+    if (r.quick_profit_enabled and qty > 0 and sellable is not None
+            and math.isfinite(sellable) and sellable > 0.0
+            and math.isfinite(r.quick_profit_dollars) and r.quick_profit_dollars > 0.0):
+        # Whole hundredths of a cent, not raw floats: 1.07 - 0.95 is not exactly 0.12.
+        gain = round((sellable - entry_price) * 100.0, 4)
+        if gain >= r.quick_profit_dollars:
+            return ExitDecision(
+                ExitReason.QUICK_PROFIT,
+                f"the bid ${sellable:.2f} is ${gain:.2f} a contract above the "
+                f"${entry_price:.2f} paid, against a ${r.quick_profit_dollars:.2f} "
+                f"quick profit")
     # Unknown is not zero: with no readable spread the stop falls back to the
     # mark, which is exactly the behaviour that stood before. What must never
     # happen is a stop that does not fire because a quote could not be read.

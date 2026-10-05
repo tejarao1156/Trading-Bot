@@ -559,6 +559,27 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
     return price
 
 
+def _quick_profit_cent(entry: float, dollars: float) -> float | None:
+    """The first whole cent of BID at which the quick-profit exit actually fires.
+
+    The same discipline as :func:`_trigger_cent`, for the same reason: a price printed a
+    cent short of the trigger is a number the operator watches the bid reach while the
+    exit cannot come. Stepped with the engine's own comparison (``should_exit`` tests
+    ``round((sellable - entry) * 100, 4) >= dollars``) rather than a reimplementation of
+    the arithmetic. ``None`` for an entry or a figure that is not a positive number.
+    """
+    if not (math.isfinite(entry) and entry > 0 and math.isfinite(dollars) and dollars > 0):
+        return None
+    cents = math.ceil(round((entry + dollars / 100.0) * 100.0, 6))
+    price = cents / 100.0
+    for _ in range(3):
+        price = cents / 100.0
+        if round((price - entry) * 100.0, 4) >= dollars:
+            return price
+        cents += 1
+    return price
+
+
 def _view_disagreement(cycle, snapshot, clusters) -> tuple[str | None, bool]:
     """Whether parts read off the state belong to the same cycle.
 
@@ -7159,6 +7180,15 @@ def create_app(state: DashboardState) -> FastAPI:
             # `None` where there is no quote to measure a spread from -- an
             # unmeasured friction is not a friction of zero, and a zero here
             # would render as "the target clears the cost" on no evidence.
+            # QUICK-PROFIT: the other price limit that fires, on the BID, in dollars a
+            # contract. Served beside the +50% target because it is the one that fires
+            # first on nearly every contract this account can afford; the page used to
+            # show only the +50% line, a trigger the position would not reach.
+            quick_on = bool(getattr(rules, "quick_profit_enabled", False))
+            quick_dollars = float(getattr(rules, "quick_profit_dollars", 0.0) or 0.0)
+            quick_price = (_quick_profit_cent(entry, quick_dollars)
+                           if quick_on and pos.quantity > 0 else None)
+
             floor_gain = friction * multiple if friction else None
             floor_price = (entry + floor_gain / 100.0 / size
                            if floor_gain is not None else None)
@@ -7205,6 +7235,15 @@ def create_app(state: DashboardState) -> FastAPI:
                 "target_basis": (f"+{rules.target_fraction:.0%} from the "
                                  f"${entry:.2f} entry -- the exit rule that "
                                  f"fires, from {rules_from}"),
+                # QUICK-PROFIT, served as what it is: a BID, not a mark. `None` when the
+                # tier is off, so the page draws nothing rather than a stale promise.
+                "quick_profit_price": (round(quick_price, 2)
+                                       if quick_price is not None else None),
+                "quick_profit_dollars": quick_dollars if quick_price is not None else None,
+                "quick_profit_basis": (
+                    f"sold when the BID is ${quick_dollars:.0f} a contract above the "
+                    f"${entry:.2f} paid -- the exit rule that fires first, from {rules_from}"
+                    if quick_price is not None else None),
                 "stop_price": round(stop_price, 2) if stop_price else None,
                 "stop_fraction": rules.stop_fraction,
                 "progress": round(progress, 3) if progress is not None else None,

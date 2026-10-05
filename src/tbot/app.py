@@ -7231,7 +7231,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # dataclass default stays `False`, so every other construction --
         # every existing test, the research replay, the Strategy Lab -- is
         # unaffected by this key existing at all.
-        trailing_enabled=bool(config["exit_trailing_enabled"]))
+        trailing_enabled=bool(config["exit_trailing_enabled"]),
+        # QUICK-PROFIT (operator override, 2026-10-05): the small take-profit and the
+        # one-hour hold, the other two of the four keys (the fourth,
+        # `target_friction_multiple`, is R6's). Same post-`apply_overlay` `config`, so a
+        # settings row changes what the engine exits on and not only what a page says.
+        # Each field's dataclass default stays OFF / 2.0, so every other construction of
+        # `ExitRules` -- tests, the research replays, the Strategy Lab -- is unaffected.
+        quick_profit_enabled=bool(config["quick_profit_enabled"]),
+        quick_profit_dollars=float(config["quick_profit_dollars"]),
+        max_hold_hours=float(config["max_hold_hours"]))
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,

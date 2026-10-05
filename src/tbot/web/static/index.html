@@ -2298,6 +2298,30 @@ function orphanBlock(d){
 // have reached the DOM helper with an array, thrown, and left this panel blank
 // with nothing in the log. That is the same silent-blank failure as the
 // duplicate `const rs`, minus the parse error that made it findable.
+// ---- Exit reasons in plain English (QUICK-PROFIT, 2026-10-05). The engine writes the reason
+// as a code (tbot.risk.exits.ExitReason) and /api/trades serves it as written; this is the
+// ONE place the page turns a code into words, so a reason the operator has never seen is
+// not shown as a bare machine word. A code with no entry here is shown AS WRITTEN, never
+// hidden and never guessed at; tests/test_quick_profit_config.py fails the build if an
+// ExitReason has no entry, which is how `quick_profit` would otherwise have shipped bare.
+const EXIT_REASON_LABELS={
+  target:"profit target (+50%)",
+  quick_profit:"quick profit (sold for a small gain)",
+  stop:"stop loss (-50%)",
+  trail:"trailing stop",
+  trend:"trend turned against it",
+  theta:"time decay",
+  time:"hold-time limit",
+  session_end:"session-end flatten",
+  expiry:"contract about to expire",
+  unpriceable:"no price to value it",
+  hold:"still held"
+};
+function exitReasonLabel(code){
+  if(code==null||code==="") return "—";
+  const k=String(code);
+  return Object.prototype.hasOwnProperty.call(EXIT_REASON_LABELS,k)?EXIT_REASON_LABELS[k]:k;
+}
 function whyList(pairs){
   return "<dl>"+pairs.filter(p=>p[1]!=null&&p[1]!==""&&p[1]!=="—")
     .map(p=>`<dt>${p[0]}</dt><dd>${p[1]}</dd>`).join("")+"</dl>";
@@ -2504,7 +2528,7 @@ function renderTrades(d, pl){
       ["greeks at entry", Object.keys(b.greeks||{}).length
         ? Object.entries(b.greeks).map(([k,v])=>
             `${k} ${v==null?"—":Number(v).toFixed(3)}`).join(" · ") : null],
-      ["why sold", sold.reason||"—"],
+      ["why sold", esc(exitReasonLabel(sold.reason))],
       ["exit detail", sold.detail],
       // LOT-CLOCK plan A4. The exit ladder times a whole position from its FIRST
       // purchase, so an add-on can be sold by "held 2.0 hours" after far less of its
@@ -2542,7 +2566,7 @@ function renderTrades(d, pl){
       +`<td class="muted">${money(t.fees)}</td>`
       +`<td class="${c}">${signed(t.net)}</td>`
       +balanceCell(t,d.running)
-      +`<td class="muted">${esc(sold.reason||"—")}</td>`
+      +`<td class="muted" title="${esc(sold.reason||"")}">${esc(exitReasonLabel(sold.reason))}</td>`
       +`<td class="muted">${esc(t.venue||"unknown")}</td></tr>`
       +`<tr class="why" id="why-${i}" hidden><td colspan="12">${why}</td></tr>`;
   });
@@ -2963,7 +2987,7 @@ function renderWebull(w){
       const net=t.net;
       return `<tr><td>${esc(String(t.symbol||"").slice(-9))}</td>${leg(t.entry||{})}`
         +`<td class="muted">—</td></tr>`
-        +`<tr><td class="muted">↳ ${esc(t.closed_by||"unknown")}</td>${leg(t.exit||{})}`
+        +`<tr><td class="muted" title="${esc(t.closed_by||"")}">↳ ${esc(exitReasonLabel(t.closed_by||"unknown"))}</td>${leg(t.exit||{})}`
         +`<td class="${net>0?'pos':net<0?'neg':''}">${signed(net)}</td></tr>`
         +(t.wholly_at_venue===false
           ? `<tr><td colspan="9" style="color:var(--warn);font-size:10px">`
@@ -3615,6 +3639,11 @@ function renderPositions(pos, acct, mk, fr, st){
       ? `<div class="muted" style="font-size:9.5px">${money(p.target_price-p.mark)} to go</div>`:"";
     const bar=p.progress!=null?`<div class="bar" style="height:5px;margin-top:2px">
       <i style="width:${(p.progress*100).toFixed(0)}%"></i></div>`:"";
+    // QUICK-PROFIT: the first exit to fire on a winner, on the BID. Absent (null) when the
+    // tier is off, in which case nothing is drawn -- never a stale price.
+    const quick=p.quick_profit_price!=null
+      ? `<div style="font-size:9.5px" title="${esc(p.quick_profit_basis||"")}">`
+        +`quick profit: sells at a bid of ${money(p.quick_profit_price)}</div>`:"";
     // The clock is an exit too, and it has closed as many of this bot's
     // positions as the target has. Unknown stays a dash: a hold that could not
     // be measured is not a hold of zero hours.
@@ -3649,7 +3678,7 @@ function renderPositions(pos, acct, mk, fr, st){
       +`<td title="${esc(markTitle)}">${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}</td>`
       +`<td class="${p.unrealised>0?'pos':p.unrealised<0?'neg':''}">${p.unrealised==null?"—":money(p.unrealised)}</td>`
       +`<td style="color:var(--accent)">${p.target_price==null?"—":money(p.target_price)}`
-        +`${frac(p.target_fraction)}${bar}${togo}</td>`
+        +`${frac(p.target_fraction)}${bar}${togo}${quick}</td>`
       +`<td class="neg">${p.stop_price==null?"—":money(p.stop_price)}${frac(p.stop_fraction)}</td>`
       +`<td class="muted">${held}</td>`
       +`<td class="muted">${esc(p.venue||"unknown")}</td></tr>`;
@@ -3668,6 +3697,7 @@ function renderPositions(pos, acct, mk, fr, st){
         +(p.cost_floor_clears==null?"not comparable"
           :p.cost_floor_clears?"the target clears it":"the target does NOT clear it");
     return `<div style="margin-top:3px">${esc(occLabel(p.symbol))} — Exit trigger: `
+      +(p.quick_profit_basis?`${esc(p.quick_profit_basis)}; failing that, `:"")
       +`${esc(p.target_basis)} · ${floor}</div>`;
   }).join("");
 }
@@ -5928,7 +5958,7 @@ function renderHomeTrades(D){
     return `<tr><td class="muted">${esc(hhmm(t.closed_at))}</td><td>${esc(occLabel(t.occ_symbol))}</td>`
       +`<td>${money(t.entry_price)}</td><td>${money(t.exit_price)}</td>`
       +`<td class="${net>0?"pos":net<0?"neg":"muted"}">${sgn(net)}</td>`
-      +`<td class="muted" style="text-align:left">${esc(sold.reason||"—")}</td></tr>`;
+      +`<td class="muted" style="text-align:left" title="${esc(sold.reason||"")}">${esc(exitReasonLabel(sold.reason))}</td></tr>`;
   }).join("");
   const w=pl.today, said=w&&chN(w.trades);
   const bits=[];
