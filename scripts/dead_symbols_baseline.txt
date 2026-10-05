@@ -321,3 +321,4 @@ tbot.storage.bar_book:BarBook.record_versions  # called by name through WebullBa
 # test_a_pending_wiring_entry_outlived_its_owner only reads the G-<x> kind).
 tbot.compute.premarket:params_fingerprint  # PM-A: pinned by tests/test_premarket_report.py (a constant changed without a new RULE_VERSION); a test is its only caller by design, so this is permanent, not pending
 tbot.learning.premarket:build_view  # DASH-PANELS: the locked reference reader; GET /api/premarket reads the same rows on the dashboard's private connection without write_lock (web.api._premarket_view_lock_free) and tests/test_premarket_panel.py pins the two equal field for field; a rows-in reader inside learning/ would make this live again, permanent until then
+tbot.llm.hours:Phase
