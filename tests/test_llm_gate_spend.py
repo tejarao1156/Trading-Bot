@@ -133,7 +133,7 @@ def test_a_restart_refilled_the_days_model_budget(tmp_path, monkeypatch):
     rig = build_rig(tmp_path, monkeypatch)
     # The day's row is write-once: a higher configuration cannot replace it.
     higher = compute_plan(session_for(MON), settings(llm_cap_drive=50), 0, market_date=MON)
-    assert rig.ledger.write_plan(higher, now=et(8, 50)) is False
+    assert rig.ledger.write_plan(higher, now=et(8, 50), clock=lambda: et(8, 50)) is False
     assert rig.ledger.read_plan(MON).caps["DRIVE"] == 8
     for i in range(8):
         assert rig.gate.admit(egress_request(use=Use.DRIVE, call_key=f"d{i}")).ok

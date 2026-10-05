@@ -23,6 +23,7 @@ import pytest
 from _llm_gate_support import JEV, MIMO, MON, build_rig, egress_request, et, settings
 
 from tbot.config import DEFAULTS, load_config
+from tbot.llm import hours
 from tbot.llm.budget import LlmSettings, compute_plan, plan_line, read_plan, write_plan
 from tbot.llm.gate import Refusal
 from tbot.llm.hours import Use
@@ -84,7 +85,7 @@ def test_a_model_budget_was_planned_for_a_day_the_exchange_was_shut(tmp_path, da
     assert plan.armed is False
     # And the row is written, so a reader can tell "shut" from "never planned".
     conn = open_llm_db(tmp_path / "llm.sqlite3")
-    assert write_plan(conn, plan, now=et(8, 45, day=day)) is True
+    assert write_plan(conn, plan, now=et(8, 45, day=day), clock=lambda: et(8, 45, day=day)) is True
     assert read_plan(conn, day).state == "NO_SESSION"
     conn.close()
 
@@ -293,8 +294,8 @@ def test_the_plan_row_is_written_once_and_a_higher_configuration_never_raises_it
     conn = open_llm_db(tmp_path / "llm.sqlite3")
     low = compute_plan(session_for(MON), settings(llm_cap_news=10), 0)
     high = compute_plan(session_for(MON), settings(llm_cap_news=24), 0)
-    assert write_plan(conn, low, now=et(8, 45)) is True
-    assert write_plan(conn, high, now=et(8, 50)) is False
+    assert write_plan(conn, low, now=et(8, 45), clock=lambda: et(8, 45)) is True
+    assert write_plan(conn, high, now=et(8, 50), clock=lambda: et(8, 50)) is False
     row = read_plan(conn, MON)
     assert row.caps["NEWS"] == 10 and row.written_at_utc == et(8, 45).astimezone(dt.UTC)
     conn.close()
@@ -361,3 +362,26 @@ def test_plan_dataclass_is_frozen():
     plan = compute_plan(session_for(MON), settings(), 0)
     with pytest.raises(dataclasses.FrozenInstanceError):
         plan.state = "ARMED"            # type: ignore[misc]
+
+
+def test_write_plan_rejects_a_stamp_differing_from_the_clock(tmp_path):
+    from tbot.llm.spend import open_llm_db
+    conn = open_llm_db(tmp_path / "llm.sqlite3")
+    plan = compute_plan(session_for(MON), settings(), 0, market_date=MON)
+    future_now = hours.wall_now() + dt.timedelta(seconds=5)
+    with pytest.raises(ValueError, match="differ"):
+        write_plan(conn, plan, now=future_now)
+
+
+def test_no_src_call_passes_now_to_write_plan():
+    import ast
+    for path in sorted(SRC.rglob("*.py")):
+        if path.name in ("budget.py", "spend.py"):
+            continue
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                name = getattr(node.func, "id", "") or getattr(node.func, "attr", "")
+                if name == "write_plan":
+                    now_kw = [kw for kw in node.keywords if kw.arg == "now"]
+                    assert not now_kw, f"{path.name}:{node.lineno} passed now= to write_plan"

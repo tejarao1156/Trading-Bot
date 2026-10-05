@@ -38,7 +38,7 @@ import json
 import logging
 import math
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -443,7 +443,8 @@ def _parse_ts(text: str | None) -> dt.datetime | None:
     return dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=dt.UTC)
 
 
-def write_plan(conn: sqlite3.Connection, plan: Plan, *, now: dt.datetime | None = None) -> bool:
+def write_plan(conn: sqlite3.Connection, plan: Plan, *, now: dt.datetime | None = None,
+               clock: Callable[[], dt.datetime] | None = None) -> bool:
     """Write the day's row once. ``False`` if a row for that date already exists.
 
     ``INSERT OR IGNORE``: a restart, a second pass or a higher configuration
@@ -452,7 +453,16 @@ def write_plan(conn: sqlite3.Connection, plan: Plan, *, now: dt.datetime | None 
     """
     if plan.market_date is None:
         raise ValueError("a plan row needs its market date")
-    stamp = now or plan.written_at_utc or hours.wall_now()
+    wall = clock() if clock is not None else hours.wall_now()
+    if now is not None:
+        if abs((now - wall).total_seconds()) > 1.0:
+            raise ValueError(
+                f"write_plan: stamp {now.isoformat()} differs from the clock ({wall.isoformat()}) "
+                f"by more than 1 second"
+            )
+        stamp = now
+    else:
+        stamp = wall
     caps_json = json.dumps({
         "caps": dict(plan.caps), "news_per_hour_cap": plan.news_per_hour_cap,
         "factor": list(plan.factor), "minutes": plan.minutes,

@@ -46,7 +46,7 @@ import logging
 import os
 import sqlite3
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -462,10 +462,11 @@ class SpendLedger:
                 self._fail(f"{type(exc).__name__}: {exc}")
                 raise LlmDbError(str(exc)) from exc
 
-    def write_plan(self, plan: Plan, *, now: dt.datetime | None = None) -> bool:
+    def write_plan(self, plan: Plan, *, now: dt.datetime | None = None,
+                   clock: Callable[[], dt.datetime] | None = None) -> bool:
         """Write ``plan`` once. ``False`` if a row already exists for its date."""
         with self.locked() as conn:
-            return write_plan(conn, plan, now=now)
+            return write_plan(conn, plan, now=now, clock=clock)
 
     # ------------------------------------------------------------- reserve
     def reserve(self, r: Reservation, limits: Limits) -> ReserveResult:

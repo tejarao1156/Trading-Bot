@@ -120,7 +120,8 @@ def write_day_plan(rig: Rig, *, written: dt.datetime | None = None,
                    sessions_used: int = 0) -> bool:
     session = session_for(rig.day)
     plan = compute_plan(session, rig.box[0], sessions_used, market_date=rig.day)
-    return rig.ledger.write_plan(plan, now=written or et(8, 45, day=rig.day))
+    stamp = written or et(8, 45, day=rig.day)
+    return rig.ledger.write_plan(plan, now=stamp, clock=lambda: stamp)
 
 
 def chat_body(model_id: str = MIMO, out: int = 24, **over) -> dict:
