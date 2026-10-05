@@ -15,6 +15,10 @@ THE DESIGN (written before the code; the numbers are measured below).
 * Only a run made entirely of timeouts gets the short, escalating cooldown:
   30 s, 60, 120, 240, 480, then capped at the full 900. Any other failure in the
   run, and any 429 at any time, takes the full 900 s exactly as before.
+  (Group BRK-CONN widened "timeouts" to "timeouts and connection errors": a DNS
+  burst is the same class of transient, 1 Oct 09:30:09-:13. A 429, a 5xx, a 401
+  and anything unclassified still take the full 900 s. The tests for that are in
+  ``test_the_breaker_survives_sleep_and_dns.py``.)
 * After the cooldown the state stays "half open": ``_failures`` is still at the
   threshold, so the next request is a single probe and one more failure re-opens
   at once (a 6-batch snapshot sends 1 request, not 6).
@@ -261,14 +265,20 @@ def test_a_probe_that_hit_a_429_after_a_timeout_burst_took_the_full_cooldown():
     assert q.breaker_reason() is None
 
 
-@pytest.mark.parametrize("third", [_dns, _server_error,
+@pytest.mark.parametrize("third", [_server_error,
                                    lambda: RuntimeError("boom")],
-                         ids=["connection", "5xx", "unclassifiable"])
+                         ids=["5xx", "unclassifiable"])
 def test_a_run_mixing_a_timeout_with_any_other_failure_took_the_short_cooldown(
         third):
-    """Failure types are never mixed. Two timeouts and then a connection error,
-    a 5xx or something nobody can classify is not 'transient slowness': it takes
-    the full cooldown, as every failure did before. Unknown is not zero."""
+    """Failure types are never mixed. Two timeouts and then a 5xx or something
+    nobody can classify is not 'transient slowness': it takes the full cooldown,
+    as every failure did before. Unknown is not zero.
+
+    (A connection error, the DNS case, was on this list until group BRK-CONN: it
+    is now one of the two transient kinds and a run of timeouts and connection
+    errors takes the short ladder; ``test_the_breaker_survives_sleep_and_dns.py``
+    pins that, and that a 5xx or an unclassified error among them still takes
+    the full cooldown.)"""
     clock = _Clock()
     seq = [_timeout(), _timeout(), third()]
     api = _Api(clock, lambda n, c: seq[n - 1] if n <= 3 else None, cost_s=2.0)
@@ -282,11 +292,14 @@ def test_a_run_mixing_a_timeout_with_any_other_failure_took_the_short_cooldown(
     assert q.breaker_reason() is None
 
 
-@pytest.mark.parametrize("make", [_dns, _server_error,
+@pytest.mark.parametrize("make", [_server_error,
                                   lambda: RuntimeError("boom"),
                                   lambda: ServerException("UNAUTHORIZED", "", 401)],
-                         ids=["connection", "5xx", "unclassifiable", "4xx"])
+                         ids=["5xx", "unclassifiable", "4xx"])
 def test_three_failures_of_any_other_kind_kept_the_full_cooldown(make):
+    """Three 5xx, three unclassified errors or three 401s keep the full 900 s.
+    (Three connection errors left this list in group BRK-CONN: see
+    ``test_the_breaker_survives_sleep_and_dns.py``.)"""
     clock = _Clock()
     api = _Api(clock, lambda n, c: make() if n <= 3 else None, cost_s=0.1)
     q = _reader(api, clock)
@@ -566,14 +579,16 @@ def test_the_listing_cooldown_doubled_while_the_stock_endpoint_answered():
     assert waits == [30.0, 60.0, 120.0, 240.0, 450.0], waits
 
 
-def test_a_connection_error_on_the_listing_then_option_timeouts_took_the_short_cooldown():
+def test_a_server_error_on_the_listing_then_option_timeouts_took_the_full_cooldown():
     """Failures are counted across endpoints, so a mixed run is judged across
-    endpoints: a DNS failure on the listing and two option timeouts reach the
-    threshold together and must take the FULL cooldown (named after the mistake
-    of judging each endpoint on its own, which calls this 'only timeouts')."""
+    endpoints: a 503 on the listing and two option timeouts reach the threshold
+    together and must take the FULL cooldown (named after the mistake of judging
+    each endpoint on its own, which calls this 'only timeouts'). It was a DNS
+    failure on the listing until group BRK-CONN made a connection error one of
+    the transient kinds; the 503 keeps the cross-endpoint accounting pinned."""
     clock = _Clock()
     venue = _TwoEndpoints(clock, option=lambda n: _timeout(),
-                          listing=lambda n: _dns(), option_cost_s=0.0)
+                          listing=lambda n: _server_error(), option_cost_s=0.0)
     q = _two_endpoint_reader(venue, clock)
     assert q.list_contracts("TSLA") is None
     q.snapshot(_symbols(60))                 # two timeouts reach the threshold
@@ -631,23 +646,25 @@ def test_a_success_did_not_reset_the_failure_count_so_two_old_failures_counted_a
 
 
 def test_a_success_did_not_forget_a_non_timeout_so_the_next_timeouts_took_the_long_cooldown():
-    """Two connection errors, an answer, then three timeouts: a fresh run made
-    only of timeouts, so the SHORT cooldown. The old run is forgotten."""
+    """Two 5xx, an answer, then three timeouts: a fresh run made only of
+    timeouts, so the SHORT cooldown. The old run is forgotten. (Two 5xx, not two
+    connection errors: a connection error is a transient kind since BRK-CONN, so
+    forgetting it would show nothing.)"""
     clock = _Clock()
     calls = {"n": 0}
 
     def script(n, c):
         calls["n"] += 1
         if calls["n"] <= 2:
-            return _dns()
+            return _server_error()
         if calls["n"] == 3:
             return None
         return _timeout()
 
     api = _Api(clock, script, cost_s=0.0)
     q = _reader(api, clock)
-    q.snapshot(_symbols(20))                 # dns (1 failure, closed)
-    q.snapshot(_symbols(20))                 # dns (2 failures, closed)
+    q.snapshot(_symbols(20))                 # 5xx (1 failure, closed)
+    q.snapshot(_symbols(20))                 # 5xx (2 failures, closed)
     assert q.breaker_reason() is None
     q.snapshot(_symbols(20))                 # answers: the run is forgotten
     for _ in range(3):
@@ -656,8 +673,8 @@ def test_a_success_did_not_forget_a_non_timeout_so_the_next_timeouts_took_the_lo
     t = clock.t
     clock.t = t + 31.0
     assert q.breaker_reason() is None, (
-        "a connection error from before an answer lengthened the next, purely "
-        "transient, cooldown")
+        "a 5xx from before an answer lengthened the next, purely transient, "
+        "cooldown")
 
 
 # ================================================================= the bars breaker

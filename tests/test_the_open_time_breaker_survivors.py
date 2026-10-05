@@ -39,11 +39,11 @@ import pytest
 
 from tbot.data.webull_quotes import classify_failure
 from tests.test_the_open_time_breaker import (
-    ClientException,
     _bar_reader,
     _Clock,
     _fetch,
     _Market,
+    _server_error,
     _symbols,
     _timeout,
     _two_endpoint_reader,
@@ -265,8 +265,10 @@ def test_a_bars_answer_forgot_the_climb_and_the_failure_count(caplog):
 def test_the_opening_cause_named_what_actually_opened_it(caplog, kind):
     caplog.set_level(logging.INFO, logger="tbot.data.webull_quotes")
     clock = _Clock()
-    exc = (_timeout() if kind == "timeouts"
-           else ClientException("SDK.HttpError", "Name or service not known"))
+    # "failures" is a 503: a connection error ("Name or service not known") is a
+    # transient kind since BRK-CONN and is named separately, in
+    # test_the_breaker_survives_sleep_and_dns.py.
+    exc = _timeout() if kind == "timeouts" else _server_error()
     q = _bar_reader(_Market(clock, lambda n, c: exc), clock)
     for _ in range(3):
         _fetch(q)
