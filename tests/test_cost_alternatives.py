@@ -977,8 +977,12 @@ def test_nothing_in_the_bot_imports_the_cost_alternatives_recorder():
     # The entry-arms shadow (DRIVE-WAIT) is a second read-only research tool and reuses this
     # module's chain view and pricing instead of copying them, which is the point of naming
     # it. It is off the trading path by its own test (nothing under src imports it).
+    # The FLIP-A reversal shadow is a third such tool; it prices through this module's chain view
+    # and pricing, and tests/test_flip_shadow.py pins that nothing under src imports it.
     peers = {ROOT / "src" / "tbot" / "research" / "entry_arms.py",
-             ROOT / "scripts" / "replay_entry_arms.py"}
+             ROOT / "scripts" / "replay_entry_arms.py",
+             ROOT / "src" / "tbot" / "research" / "flip_shadow.py",
+             ROOT / "scripts" / "replay_flip_shadow.py"}
     for path in (ROOT / "src" / "tbot").rglob("*.py"):
         if path == MODULE or path in peers:
             continue
