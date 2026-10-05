@@ -22,7 +22,7 @@ import tbot.engine as _engine_module
 import tbot.storage.exit_shadow as shadow_module
 from tbot.broker.base import Fill
 from tbot.engine import Engine
-from tbot.risk.exit_arms import lot_net
+from tbot.risk.exit_arms import ARMS, lot_net
 from tbot.risk.exits import ExitRules
 from tbot.risk.portfolio import Lot, Portfolio, Position
 from tbot.storage.exit_shadow import (
@@ -476,7 +476,10 @@ def test_a_refused_marker_was_never_retried(tmp_path, monkeypatch):
         _hold(rig, m, 0.92)
     assert len(refused) == 1
     markers = {r.rule for r in rig.rows() if r.exit_reason == INELIGIBLE_RESTART_REASON}
-    assert markers == {"GB30C", "MOM3"}, "a refused marker was lost for the whole lot"
+    # every arm that needs a high this process measured (GB30C, MOM3 and, since 2026-10-05, LK12_6)
+    needs_high = {n for n, a in ARMS.items() if a.needs_high_water}
+    assert needs_high == {"GB30C", "MOM3", "LK12_6"}
+    assert markers == needs_high, "a refused marker was lost for the whole lot"
 
 
 def test_a_failing_orphan_sweep_raised_out_of_the_cycle(tmp_path, monkeypatch):

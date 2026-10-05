@@ -522,9 +522,16 @@ def test_the_multiple_that_gates_every_trade_was_the_one_left_unbounded():
     """
     assert "target_friction_multiple" in BOUNDS
     lo, hi = BOUNDS["target_friction_multiple"]
-    assert lo >= 10.0, (
-        f"the house rule is that friction above a TENTH of the target is "
-        f"rejected; a floor of {lo} lets a row buy trades aiming at less")
+    # Updated 2026-10-05 (QUICK-PROFIT): the floor was 10.0, "a tenth of the target". The
+    # operator overrode the rule on paper money (multiple 4, a $12 quick-profit tier; CLAUDE.md
+    # section 4), so the floor admits 3 -- the line the tier draws is $4.00 of friction there --
+    # and no lower. 10.0 stays inside the range: it is the rollback.
+    assert lo == 3.0, (
+        f"the operator's multiple is 4 and the floor admits 3; a floor of {lo} either refuses "
+        f"the shipped value or lets a row buy trades aiming at less than a third of the cost")
+    for ok_value in (3.0, 4.0, 10.0):
+        taken, none = validate_overlay({"target_friction_multiple": ok_value}, DEFAULTS)
+        assert taken == {"target_friction_multiple": ok_value} and not none, ok_value
 
     accepted, complaints = validate_overlay(
         {"target_friction_multiple": 1.0}, DEFAULTS)

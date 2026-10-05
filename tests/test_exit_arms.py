@@ -94,8 +94,13 @@ def test_an_arm_parameter_changed_without_a_new_trial():
         "HOLD30": ("cap", 30.0, False, False),
         "GB30C": ("giveback", 0.30, True, False),
         "MOM3": ("momentum", 0.25, True, False),
+        # Added 2026-10-05 (QUICK-PROFIT, shadow only): see tests/test_exit_arms_profit_arms.py.
+        "TP8": ("take_profit", 8.0, False, False),
+        "TP15": ("take_profit", 15.0, False, False),
+        "TP25": ("take_profit", 25.0, False, False),
+        "LK12_6": ("lock", 12.0, True, False),
     }
-    assert list(ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3"]
+    assert list(ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8", "TP15", "TP25", "LK12_6"]
     assert arms.MOM_LOOKBACK_S == 180.0
     assert arms.MOM_LOOKBACK_TOLERANCE_S == 40.0
     assert arms.ROUND_TRIP_FEES == 0.12

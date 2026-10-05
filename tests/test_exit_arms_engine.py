@@ -705,7 +705,7 @@ def test_the_live_arm_and_the_replay_arm_agree_on_identical_inputs(tmp_path, nam
     """One implementation: the live engine step and ``replay_arm`` fed the same
     observations decide each arm at the same observation, with the same firing bid
     -- including a path that never fires GB30C or MOM3 (``None == None`` proves
-    nothing, so the four paths between them make every arm fire)."""
+    nothing, so the four paths between them make every arm fire; eight arms since 2026-10-05)."""
     path = _paths()[name]
     rig = Rig(tmp_path)
     rig.buy(0.95, _at(0), "lot1")
@@ -737,6 +737,11 @@ def test_the_live_arm_and_the_replay_arm_agree_on_identical_inputs(tmp_path, nam
             assert live == [], (name, arm.name, [r.signal_at for r in live])
     expected = {"steady": {"HOLD30", "HOLD60"},
                 "collapse": {"HOLD30", "HOLD60", "GB30C", "MOM3"},
-                "flash": {"HOLD30", "HOLD60", "GB30C", "MOM3"},
+                # The one-cycle spike is a bid the lot could have been sold into, so the
+                # raw-bid arms added on 2026-10-05 (the three take-profits, and the lock once
+                # the spike has gone back down) fire on it by design; the confirmed-high
+                # GB30C is what the spike must NOT raise.
+                "flash": {"HOLD30", "HOLD60", "GB30C", "MOM3", "TP8", "TP15", "TP25",
+                          "LK12_6"},
                 "rising_spot": {"HOLD30", "HOLD60", "MOM3"}}[name]
     assert set(fired_live) == expected, (name, fired_live)

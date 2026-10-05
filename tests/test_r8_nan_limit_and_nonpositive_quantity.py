@@ -45,7 +45,7 @@ ASOF = dt.date(2026, 9, 3)
 def quote(**kw) -> OptionQuote:
     base = dict(
         occ_symbol="TSLA260918C00380000", root="TSLA", expiry=dt.date(2026, 9, 18),
-        right="C", strike=380.0, bid=1.38, ask=1.42, bid_size=50, ask_size=50,
+        right="C", strike=380.0, bid=1.39, ask=1.41, bid_size=50, ask_size=50,
         last=1.40, volume=1000, open_interest=3000, iv=0.45, delta=0.12,
         gamma=0.01, theta=-0.6, vega=0.3,
     )

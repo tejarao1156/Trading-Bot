@@ -72,7 +72,9 @@ def test_trading_rules_present_and_sane():
     assert cfg["min_premium"] >= 0.25
     assert 0 < cfg["max_spread_fraction"] <= 0.05
     assert cfg["min_open_interest"] >= 200
-    assert cfg["target_friction_multiple"] >= 10
+    # Updated 2026-10-05 (QUICK-PROFIT): was ">= 10", a tenth of the target. The operator's paper
+    # override ships 4 (CLAUDE.md section 4), bounded below by 3 in the settings table.
+    assert cfg["target_friction_multiple"] >= 3
     assert 0 < cfg["daily_friction_budget_fraction"] <= 0.05
 
 

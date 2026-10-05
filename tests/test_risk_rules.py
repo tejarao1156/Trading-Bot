@@ -20,9 +20,13 @@ ASOF = dt.date(2026, 9, 3)
 def quote(**kw) -> OptionQuote:
     base = dict(
         occ_symbol="TSLA260918C00380000", root="TSLA", expiry=dt.date(2026, 9, 18),
-        # ~$140 per contract with a 3% spread: what the operator's $150
-        # per-contract cap actually reaches on the live chain.
-        right="C", strike=405.0, bid=1.38, ask=1.42, bid_size=50, ask_size=50,
+        # ~$140 per contract: what the operator's $150 per-contract cap actually reaches on
+        # the live chain. The spread is $0.02 (1.39 / 1.41, $2.00 of round-trip friction), not
+        # the $0.04 it was until 2026-10-05: since the operator's override (multiple 4, a $12
+        # quick-profit tier) R6 refuses a contract with more than $3.00 of friction, and the
+        # fixture every "clean" order is built on has to clear the rules that ship. The mid
+        # (1.40) is unchanged. A test about a WIDE spread says so with its own bid and ask.
+        right="C", strike=405.0, bid=1.39, ask=1.41, bid_size=50, ask_size=50,
         last=1.40, volume=1000, open_interest=3000, iv=0.45, delta=0.12,
         gamma=0.01, theta=-0.6, vega=0.3,
     )
@@ -203,16 +207,20 @@ def test_r5_rejects_an_overly_wide_spread():
     assert "R5" in d.reason_codes
 
 
-def test_r6_rejects_a_target_below_ten_times_friction():
-    """Friction on the fixture contract is $4, so a $20 target is only 5x it."""
-    d = evaluate(single_leg(profit_target=20.0), ctx())
+def test_r6_rejects_a_target_below_the_multiple_of_friction():
+    """Updated 2026-10-05 (QUICK-PROFIT; was "ten times friction"). Friction on the clean
+    fixture contract is $2, the multiple is 4, so a $5 target is only 2.5x it."""
+    d = evaluate(single_leg(profit_target=5.0), ctx())
     assert "R6" in d.reason_codes
 
 
-def test_r6_accepts_a_target_that_clears_ten_times_friction():
+def test_r6_accepts_a_target_that_clears_the_multiple_of_friction():
+    """Updated 2026-10-05 (was a $50 target against $4 friction at ten times). The target R6
+    tests is the smallest of the stated one, the ladder's +50% and the $12 quick-profit tier,
+    so a $50 stated target is judged as $12: 6x the clean contract's $2 of friction."""
     v = next(v for v in evaluate(single_leg(profit_target=50.0), ctx()).verdicts
              if v.rule == "R6")
-    assert v.passed, "a $50 target against $4 friction is 12.5x, comfortably clear"
+    assert v.passed, "a $12 effective target against $2 friction is 6x, comfortably clear"
 
 
 def test_r6_rejects_a_missing_target():
@@ -1060,8 +1068,11 @@ def test_r6_rejected_every_order_of_more_than_one_contract():
     demanded $80 against the same $40 and rejected. Sizing above one contract
     was structurally impossible, and app.py already sizes from ``sig.quantity``.
     """
-    # Built exactly as app.py builds it: the *quote's* round trip, per contract.
-    target = quote().round_trip_friction() * load_config(env={})["target_friction_multiple"]
+    # Built exactly as app.py builds it: the *quote's* round trip, per contract. The quote is
+    # the clean fixture's own (QUICK-PROFIT, 2026-10-05: the plain `quote()`'s $4 of friction is
+    # over the $3.00 line the shipped multiple and tier draw).
+    target = (single_leg().legs[0].quote.round_trip_friction()
+              * load_config(env={})["target_friction_multiple"])
     assert "R6" not in evaluate(single_leg(quantity=1, profit_target=target),
                                 ctx()).reason_codes
     assert "R6" not in evaluate(single_leg(quantity=2, profit_target=target),
@@ -1071,7 +1082,8 @@ def test_r6_rejected_every_order_of_more_than_one_contract():
 
 def test_r6_still_rejects_a_thin_target_at_size():
     """The fix must not turn R6 into a rule that passes whatever it is given."""
-    thin = single_leg(quantity=4, profit_target=quote().round_trip_friction() * 5.0)
+    thin = single_leg(quantity=4,
+                      profit_target=single_leg().legs[0].quote.round_trip_friction() * 3.0)
     assert "R6" in evaluate(thin, ctx()).reason_codes
 
 

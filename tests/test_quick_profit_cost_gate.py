@@ -90,10 +90,10 @@ def test_a_three_cent_spread_was_refused_by_float_noise_at_the_cost_gate(bid, as
 
 def test_quick_profit_off_changed_the_cost_gate_to_something_other_than_the_old_rule():
     """With the switch off the gate is the old one at whatever multiple is set: at 10 the
-    fixture's $20 target is refused and a $50 one admitted; at 4 the $4-friction contract
-    clears on its stated target (that is why the tier exists)."""
+    clean fixture's ($2 friction) $15 target is refused and a $50 one admitted; at 4 the
+    $4-friction contract clears on its stated target (that is why the tier exists)."""
     old = _cfg(quick_profit_enabled=False, target_friction_multiple=10.0)
-    assert not r6_profit_target(single_leg(profit_target=20.0), ctx(config=old)).passed
+    assert not r6_profit_target(single_leg(profit_target=15.0), ctx(config=old)).passed
     assert r6_profit_target(single_leg(profit_target=50.0), ctx(config=old)).passed
 
     lower_only = _cfg(quick_profit_enabled=False)
@@ -128,7 +128,7 @@ def test_the_cost_gate_named_the_quick_profit_when_the_switch_was_off():
     """With the switch off the tier is not a target anyone sells at, so a refusal must never
     name it."""
     cfg = _cfg(quick_profit_enabled=False, target_friction_multiple=10.0)
-    d = r6_profit_target(single_leg(profit_target=20.0), ctx(config=cfg))
+    d = r6_profit_target(single_leg(profit_target=15.0), ctx(config=cfg))
     assert not d.passed
     assert "quick-profit" not in d.detail, d.detail
 
@@ -143,3 +143,28 @@ def test_the_quick_profit_tier_was_applied_to_a_spread_the_ladder_cannot_exit_as
     v = r6_profit_target(replace(spread, profit_target=fr * cfg["target_friction_multiple"]),
                          ctx(config=cfg))
     assert v.passed, v
+
+
+def test_the_lab_was_judged_against_a_quick_profit_it_never_takes(tmp_path):
+    """The mistake: the lab builds its rule config from the live one, so the live $12 tier became
+    the target every lab book was held to. The lab's contracts are $300-$900 premiums with
+    one-tick ($5) spreads, so every one is over the $3.00 line and the whole lab stopped opening
+    (19 tests of ``test_strategy_lab`` went red). A book exits on its own ``exit_rules()``, which
+    carry no tier; its R6 must not read one. The multiple still tracks the desk's."""
+    from tbot.research.lab import StrategyLab
+    from tbot.research.trials import TrialRegistry
+    from tests.test_strategy_lab import NOW
+
+    live = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    assert live["quick_profit_enabled"] is True
+    lab = StrategyLab.build(live, journal_path=tmp_path / "lab.jsonl",
+                            registry=TrialRegistry(path=tmp_path / "trials.json"), now=NOW)
+    assert lab.books, "the lab built no books"
+    for book in lab.books:
+        cfg = book.spec.config(live)
+        assert cfg["quick_profit_enabled"] is False, book.spec.book_id
+        assert book.spec.exit_rules().quick_profit_enabled is False, book.spec.book_id
+        assert cfg["target_friction_multiple"] == live["target_friction_multiple"], (
+            "the lab tracks the desk's multiple, as test_the_live_desk_thresholds_are_untouched_"
+            "by_the_lab requires")
+    assert live["quick_profit_enabled"] is True, "the live configuration was edited in place"

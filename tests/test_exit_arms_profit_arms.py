@@ -35,6 +35,7 @@ from tbot.risk.exit_arms import (
     replay_arm,
 )
 from tbot.risk.exits import ExitRules
+from tests.test_exit_arms_replay_fixture import recorded, script  # noqa: F401 -- the fixtures
 
 RULES = ExitRules(expiry_close_before_end_min=30.0, cycle_seconds=60.0)
 OCC = "TSLA261002P00335000"
@@ -300,3 +301,27 @@ def test_a_profit_arm_row_was_never_written_by_the_engine(tmp_path):
     assert got["LK12_6"].bid_at_signal == 1.10 and got["LK12_6"].would_exit_price == 1.27
     # first would-fire only: one row per (lot, arm), however many cycles the condition stayed true
     assert len([r for r in rig.verdicts() if r.rule == "TP8"]) == 1
+
+
+# -------------------------------------------------- the eleven real paths, as a regression anchor
+def test_the_profit_arms_replay_no_longer_reproduces_the_eleven_real_lots(script, recorded):  # noqa: F811
+    """Each arm on its own against the 11 recorded Webull round trips (917 bid rows), as
+    ``scripts/replay_exit_arms.py`` renders them. The COUNTS are checked against an independent
+    source: the research table of 5 Oct 2026 (docs/audit/research/entry-timing.md, "RESULT of the
+    third look") found a +$8 take-profit touched on 8 of the 11 lots, +$15 on 4 and +$25 on 1, from
+    its own scan of the bid paths. The dollar totals are anchors for THIS code, not findings:
+    11 lots, 5 independent windows, 2 days, puts only; every verdict is INSUFFICIENT."""
+    lots, degraded = recorded
+    res = script.run(lots, degraded)
+    s = res.standalone
+    assert {k: s[k]["by_arm"] for k in ("TP8", "TP15", "TP25")} == {"TP8": 8, "TP15": 4, "TP25": 1}
+    assert s["TP8"]["total_s0"] == pytest.approx(39.68)
+    assert s["TP15"]["total_s0"] == pytest.approx(15.68)
+    assert s["TP25"]["total_s0"] == pytest.approx(-4.32)
+    assert s["LK12_6"]["total_s0"] == pytest.approx(8.68)
+    assert s["LK12_6"]["total_s1"] == pytest.approx(-0.32)
+    assert all(v["unresolved"] == 0 and v["ineligible"] == 0 for v in s.values())
+    paired = arm_report(res.rows, list(degraded), min_windows=30, min_days=15)
+    assert {a: paired[a].verdict for a in ("TP8", "TP15", "TP25", "LK12_6")} == {
+        a: "INSUFFICIENT" for a in ("TP8", "TP15", "TP25", "LK12_6")}
+    assert all(paired[a].independent_windows == 5 for a in ("TP8", "TP15", "TP25", "LK12_6"))
