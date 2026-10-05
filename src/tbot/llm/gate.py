@@ -649,6 +649,8 @@ class LiveGate:
             settings = self.settings()
             if not settings.shadow_enabled:
                 return Admission(False, Refusal.SHADOW_OFF, "llm_shadow_enabled is off")
+            if settings.problems:
+                return Admission(False, Refusal.SHADOW_OFF, f"OFF: {settings.off_reason}")
             if not self._owns():
                 return Admission(False, Refusal.NOT_OWNER, "this process does not hold llm.lock")
             if self._kill_present():

@@ -35,6 +35,7 @@ from _llm_gate_support import (
     settings,
 )
 
+from tbot.llm import hours
 from tbot.llm.budget import compute_plan
 from tbot.llm.client import OpenRouterClient, ReplyStatus
 from tbot.llm.gate import Disposition, LiveGate, Refusal, SettleInfo
@@ -848,3 +849,91 @@ def test_model_ledger_reads_use_a_uri_that_survives_a_hash_in_the_path(tmp_path)
     open_llm_db(path).close()
     totals = read_day_totals(path, MON)
     assert totals is not None and totals.by_model == {}
+
+
+def test_day_tokens_is_per_model_and_does_not_block_the_other_model(tmp_path, monkeypatch):
+    """DAY_TOKENS is summed per (market_date, model_id): MiMo reaching its ceiling does
+    not stop Jev, which is admitted until its own tokens reach the same ceiling."""
+    rig = build_rig(tmp_path, monkeypatch, now=et(9, 40))
+    # Tightening config after the plan row was written applies at the next call.
+    rig.box[0] = settings(llm_day_ceiling_tokens=1500)
+    # MiMo news reserves 600 + 24 = 624 tokens; Jev news reserves 1000 + 256 = 1256.
+    assert rig.gate.admit(egress_request(model_id=MIMO, call_key="m1")).ok
+    assert rig.gate.admit(egress_request(model_id=MIMO, call_key="m2")).ok
+    third = rig.gate.admit(egress_request(model_id=MIMO, call_key="m3"))
+    assert third.refusal is Refusal.DAY_TOKENS, third
+    assert rig.gate.admit(egress_request(model_id=JEV, call_key="j1")).ok, \
+        "Jev was refused for MiMo's tokens"
+    second_jev = rig.gate.admit(egress_request(model_id=JEV, call_key="j2"))
+    assert second_jev.refusal is Refusal.DAY_TOKENS, second_jev
+
+
+def test_month_usd_and_twenty_one_session_window(tmp_path, monkeypatch):
+    """MONTH_USD sums the last 21 sessions (today and 20 back), stepped by the exchange
+    calendar: a row 20 sessions back counts, one 21 back does not, Labor Day is no session."""
+    rig = build_rig(tmp_path, monkeypatch, llm_month_ceiling_usd=1.0, now=et(9, 40))
+    sessions = hours.last_sessions(rig.day, 22)
+    assert dt.date(2026, 9, 7) not in sessions, "a holiday is not a session"
+    twenty_back, twenty_one_back = sessions[20], sessions[21]
+
+    def book(key: str, day: dt.date, micro: int) -> None:
+        with rig.ledger.locked() as conn:
+            conn.execute(
+                "INSERT INTO llm_call (call_key, market_date, model_id, route, use, "
+                "prompt_version, attempt, requested_at_utc, state, reserved_micro_usd, "
+                "reserved_tokens, settled_micro_usd) "
+                "VALUES (?,?,?,'chat','NEWS','v1',1,?,'SETTLED',?,100,?)",
+                (key, day.isoformat(), MIMO, f"{day.isoformat()}T14:00:00.000000Z", micro, micro))
+
+    book("outside", twenty_one_back, 999_900)
+    assert rig.gate.admit(egress_request(call_key="m-a")).ok, \
+        "a row 21 sessions back was counted in the month"
+    book("inside", twenty_back, 999_900)
+    refused = rig.gate.admit(egress_request(call_key="m-b"))
+    assert refused.refusal is Refusal.MONTH_USD, refused
+
+
+def test_min_plan_row_and_config_for_ceilings_and_first30_cap(tmp_path, monkeypatch):
+    """Gate enforces min(plan row, config now) for ceilings, and enforces first-30-minute cap."""
+    rig = build_rig(tmp_path, monkeypatch, now=et(9, 31))
+    rig.box[0] = settings(llm_day_ceiling_calls=2)
+
+    assert rig.gate.admit(egress_request(call_key="c1")).ok is True
+    assert rig.gate.admit(egress_request(call_key="c2")).ok is True
+    c3 = rig.gate.admit(egress_request(call_key="c3"))
+    assert c3.ok is False and c3.refusal is Refusal.DAY_CALLS
+
+    rig2 = build_rig(tmp_path / "r2", monkeypatch, llm_news_per_hour_cap=12, now=et(9, 31))
+    for i in range(6):
+        assert rig2.gate.admit(egress_request(use=Use.NEWS, call_key=f"news-30-{i}")).ok is True
+    news_7 = rig2.gate.admit(egress_request(use=Use.NEWS, call_key="news-30-6"))
+    assert news_7.ok is False and news_7.refusal is Refusal.HOURLY_CAP
+    assert "first 30 minutes" in news_7.detail
+
+
+def test_news_rolling_window_is_strictly_sixty_minutes(tmp_path, monkeypatch):
+    """The rolling window for news_per_hour_cap is strictly 60 minutes: a call 61m ago
+    has rolled off, but a call 59m ago still counts."""
+    rig = build_rig(tmp_path, monkeypatch, llm_news_per_hour_cap=2, now=et(11, 0))
+
+    t_61m = et(9, 59)
+    t_55m = et(10, 5)
+    with rig.ledger.locked() as conn:
+        conn.execute(
+            "INSERT INTO llm_call (call_key, market_date, model_id, route, use, requested_at_utc, state, "
+            "reserved_micro_usd, reported_micro_usd, reserved_tokens, prompt_version, attempt) "
+            "VALUES ('n-old', ?, ?, 'chat', 'NEWS', ?, 'SETTLED', 200, 200, 100, 'v1', 1)",
+            (rig.day.isoformat(), MIMO, hours.iso_utc(t_61m))
+        )
+        conn.execute(
+            "INSERT INTO llm_call (call_key, market_date, model_id, route, use, requested_at_utc, state, "
+            "reserved_micro_usd, reported_micro_usd, reserved_tokens, prompt_version, attempt) "
+            "VALUES ('n-mid', ?, ?, 'chat', 'NEWS', ?, 'SETTLED', 200, 200, 100, 'v1', 1)",
+            (rig.day.isoformat(), MIMO, hours.iso_utc(t_55m))
+        )
+
+    assert rig.gate.admit(egress_request(use=Use.NEWS, call_key="n-now-1")).ok is True
+    res = rig.gate.admit(egress_request(use=Use.NEWS, call_key="n-now-2"))
+    assert res.ok is False and res.refusal is Refusal.HOURLY_CAP
+    assert "last 60 minutes" in res.detail
+

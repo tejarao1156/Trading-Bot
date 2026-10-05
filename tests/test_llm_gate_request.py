@@ -476,3 +476,77 @@ def test_a_prompt_larger_than_its_token_reservation_was_admitted(tmp_path, monke
     req = egress_request(call_key="k-huge", body=huge_body, est=10)
     res = rig.gate.admit(req)
     assert not res.ok and res.refusal is Refusal.PROMPT_OVER_BUDGET
+
+
+def test_the_rollback_switch_did_not_stop_the_next_call(tmp_path, monkeypatch):
+    """The rollback switch llm_shadow_enabled=False and LlmSettings.problems must
+    refuse on admit, admit_listing, and recheck with SHADOW_OFF."""
+    from _llm_gate_support import settings
+    rig = build_rig(tmp_path, monkeypatch, now=et(9, 40))
+    req = egress_request(call_key="k-admitted")
+    admit = rig.gate.admit(req)
+    assert admit.ok is True
+    ticket = admit.ticket
+
+    # Roll back via config: llm_shadow_enabled=False
+    rig.box[0] = settings(llm_shadow_enabled=False)
+    assert rig.gate.admit(egress_request(call_key="k-off")).refusal is Refusal.SHADOW_OFF
+    assert rig.gate.admit_listing().refusal is Refusal.SHADOW_OFF
+    assert rig.gate.recheck(ticket).refusal is Refusal.SHADOW_OFF
+
+    # LlmSettings.problems (NaN, zero, negative ceiling)
+    for bad_settings in (
+        settings(llm_day_ceiling_usd=0.0),
+        settings(llm_day_ceiling_usd=-5.0),
+        settings(llm_day_ceiling_tokens=0),
+        settings(llm_day_ceiling_calls=-1),
+        settings(llm_day_ceiling_usd=float("nan")),
+    ):
+        assert bad_settings.problems
+        rig.box[0] = bad_settings
+        assert rig.gate.admit(egress_request(call_key="k-prob")).refusal is Refusal.SHADOW_OFF
+        assert rig.gate.admit_listing().refusal is Refusal.SHADOW_OFF
+        assert rig.gate.recheck(ticket).refusal is Refusal.SHADOW_OFF
+
+
+def test_recheck_repeated_pauses_and_the_breaker_and_admit_listing_guards(tmp_path, monkeypatch):
+    """Recheck repeats pauses and breaker checks; admit_listing enforces owner and kill-file."""
+    rig = build_rig(tmp_path, monkeypatch, now=et(9, 40))
+    ticket1 = rig.gate.admit(egress_request(call_key="k-pause")).ticket
+    # Pause the account
+    rig.ledger.set_state("account", "openrouter", rig.day.isoformat(), "CREDIT_EXHAUSTED", "credit exhausted")
+    assert rig.gate.recheck(ticket1).refusal is Refusal.ACCOUNT_PAUSED
+
+    # Breaker: clear pause row, admit ticket2
+    with rig.ledger.locked() as conn:
+        conn.execute("DELETE FROM llm_gate_state")
+    ticket2 = rig.gate.admit(egress_request(call_key="k-break")).ticket
+    for _ in range(3):
+        rig.breaker.record_failure(("openrouter.ai", "chat"), now=et(9, 40))
+    assert rig.gate.recheck(ticket2).refusal is Refusal.BREAKER_OPEN
+
+    # admit_listing owner and kill-file guards
+    monkeypatch.setattr(rig.gate, "_owner", lambda: False)
+    assert rig.gate.admit_listing().refusal is Refusal.NOT_OWNER
+
+    monkeypatch.setattr(rig.gate, "_owner", lambda: True)
+    kill_path = tmp_path / "llm.off"
+    kill_path.write_text("kill")
+    monkeypatch.setattr(rig.gate, "_kill_file", kill_path)
+    assert rig.gate.admit_listing().refusal is Refusal.KILL_FILE
+
+
+def test_news_and_drive_max_attempts_exhausted(tmp_path, monkeypatch):
+    """NEWS attempt 3 and DRIVE attempt 2 give ATTEMPTS_EXHAUSTED."""
+    rig = build_rig(tmp_path, monkeypatch, now=et(9, 40))
+    # NEWS: max_attempts is 2
+    assert rig.gate.admit(egress_request(use=Use.NEWS, call_key="n1", attempt=1)).ok is True
+    assert rig.gate.admit(egress_request(use=Use.NEWS, call_key="n2", attempt=2)).ok is True
+    n3 = rig.gate.admit(egress_request(use=Use.NEWS, call_key="n3", attempt=3))
+    assert n3.ok is False and n3.refusal is Refusal.ATTEMPTS_EXHAUSTED
+
+    # DRIVE: max_attempts is 1
+    assert rig.gate.admit(egress_request(use=Use.DRIVE, call_key="d1", attempt=1)).ok is True
+    d2 = rig.gate.admit(egress_request(use=Use.DRIVE, call_key="d2", attempt=2))
+    assert d2.ok is False and d2.refusal is Refusal.ATTEMPTS_EXHAUSTED
+
