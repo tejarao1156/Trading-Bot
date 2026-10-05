@@ -992,6 +992,33 @@ _ERROR_FIELDS = ("error_code", "code", "msg", "message")
 """Where a 200 that is really a refusal says so. ``_read_response`` reads the
 same four on the submit path."""
 
+
+def _venue_itemised_total(row: Mapping[str, Any]) -> float | None:
+    """The sum of every itemised entry the row states, **unchecked**, or ``None``.
+
+    The raw half of :func:`_venue_itemised_fee`, kept apart only so the booking's
+    log line can tell "the row itemised nothing" from "the row itemised entries
+    that do not add up to a number". Each entry is finite (:func:`_number`
+    refuses the rest), but a *sum* of finite entries is not necessarily finite:
+    two entries of ``"1e308"`` add to ``inf``. Nothing books this figure
+    directly -- go through :func:`_venue_itemised_fee`.
+    """
+    total = 0.0
+    stated = False
+    for rec in order_records(row):
+        fees = rec.get("fees")
+        if not isinstance(fees, list):
+            continue
+        for entry in fees:
+            if not isinstance(entry, Mapping):
+                continue
+            value = _number(entry, ("actual_value",))
+            if value is not None:
+                total += value
+                stated = True
+    return total if stated else None
+
+
 def _venue_itemised_fee(row: Mapping[str, Any]) -> float | None:
     """The venue's own per-order fee, summed from the shape it actually sends.
 
@@ -1025,21 +1052,18 @@ def _venue_itemised_fee(row: Mapping[str, Any]) -> float | None:
     unless at least one entry was read. A stated entry of literal ``"0"`` is
     still a measurement and is kept, exactly as :func:`_deep_number` keeps a
     literal ``filled_quantity`` of ``"0"``.
+
+    **A total that is not finite is not a fee (EXV-4a-FOLLOW-2).** Each entry is
+    refused when it is not finite, but two entries of ``"1e308"`` are each
+    finite and sum to ``inf``, which was booked as the order's fee,
+    ``venue_recorded``. The sum is checked too: a figure that is not a number
+    is unknown, and unknown falls back to the model, labelled -- never to a
+    number made from it.
     """
-    total = 0.0
-    stated = False
-    for rec in order_records(row):
-        fees = rec.get("fees")
-        if not isinstance(fees, list):
-            continue
-        for entry in fees:
-            if not isinstance(entry, Mapping):
-                continue
-            value = _number(entry, ("actual_value",))
-            if value is not None:
-                total += value
-                stated = True
-    return total if stated else None
+    total = _venue_itemised_total(row)
+    if total is None or not math.isfinite(total):
+        return None
+    return total
 
 
 def _venue_states_commission(row: Mapping[str, Any]) -> bool:
@@ -1056,6 +1080,38 @@ def _venue_states_commission(row: Mapping[str, Any]) -> bool:
     return any(isinstance(rec.get("commission"), Mapping)
                and bool(rec.get("commission"))
                for rec in order_records(row))
+
+
+_FEE_SET_BY_SCHEDULE = "schedule"
+_FEE_SET_BY_ITEMISED_PLUS_COMMISSION = "itemised_plus_commission"
+
+
+def _commission_floored_fee(schedule_fee: float, itemised: float,
+                            commission_per_contract: float,
+                            contracts: float) -> tuple[float, str]:
+    """The fee to book once a commission is configured, and which figure set it.
+
+    ``max(schedule fee, itemised + commission x contracts)`` (EXV-4a-FOLLOW-2).
+    The itemised rows are regulatory and clearing charges and the commission is
+    not among them (:func:`_venue_states_commission`), so the venue's own
+    figure and the configured commission are **added**, never alternatives:
+    ``max(schedule, itemised)`` booked the venue's sum again with the commission
+    missing whenever the venue's figure was the larger. Measured on the 88 live
+    fills: all 20 venue-recorded sells booked below ``itemised + commission``,
+    at a commission of 0.001 or 0.005 exactly the venue's $0.07.
+
+    The schedule stays a floor under that sum because it carries every other
+    modelled term too (a schedule above the sum is booked as it always was).
+    Both figures are finite here: the schedule is built from validated costs,
+    the commission is refused when not finite, and :func:`_venue_itemised_fee`
+    refuses a non-finite total. On a tie the schedule is reported as the setter.
+    One function for the booking and for the note that explains it
+    (:meth:`WebullBroker._say_venue_fee`), so the two cannot disagree.
+    """
+    with_commission = itemised + commission_per_contract * contracts
+    if with_commission > schedule_fee:
+        return with_commission, _FEE_SET_BY_ITEMISED_PLUS_COMMISSION
+    return schedule_fee, _FEE_SET_BY_SCHEDULE
 
 
 # ------------------------------------------------------------------- arming
@@ -1448,6 +1504,11 @@ def _venue_reported_fees(row: Mapping[str, Any]) -> float | None:
     entry in it cannot be read as a non-negative number. Unknown is not zero,
     and a sum that silently skipped an unreadable entry would report a smaller
     fee than the venue did.
+
+    ``None`` as well when the **sum** is not finite (two entries of ``"1e308"``
+    are each finite and add to ``inf``), exactly as :func:`_venue_itemised_fee`
+    refuses it: the two readers must agree that there is no usable figure, or
+    the log reports a venue fee of ``$inf`` beside a booking that never used it.
     """
     total: float | None = None
     for rec in order_records(row):
@@ -1460,6 +1521,8 @@ def _venue_reported_fees(row: Mapping[str, Any]) -> float | None:
             if value is None or value < 0:
                 return None
             total = (total or 0.0) + value
+    if total is not None and not math.isfinite(total):
+        return None
     return total
 
 
@@ -2920,23 +2983,41 @@ class WebullBroker(Broker):
         figure are not rewritten: this only changes what a *new* fill is
         priced from.
 
-        **A configured commission is never dropped (EXV-4 N3).** The itemised
-        ``fees`` rows are regulatory and clearing charges; the row's
+        **A configured commission is added to the venue's itemised fee, not
+        offered as an alternative to it (EXV-4 N3, EXV-4a-FOLLOW-2).** The
+        itemised ``fees`` rows are regulatory and clearing charges; the row's
         ``commission`` object is empty on every live row seen
         (:func:`_venue_states_commission`) and has never been observed
         non-empty, so it is not parsed. When a commission above zero is
         configured -- on this adapter, or through the config key -- those rows
         are not the whole fee, and booking them ``venue_recorded`` left the
         commission out: ``test_a_configured_commission_was_dropped_by_the_
-        venue_fee``. The schedule, which carries the commission, is booked
-        instead, labelled ``modelled``, with the reason logged on the first
-        read. The booked fee is ``max(schedule fee, the venue's itemised
-        fee)``, so a configured commission can only raise the booked fee and
-        never lower a measured one: the first version replaced the venue's
-        figure outright, and the recorded $0.08 sell booked $0.0729 with a
-        commission of 0.01 (``test_a_configured_commission_lowered_the_
-        booked_fee``). With no commission configured (the paper default)
-        nothing changes.
+        venue_fee``. So the booking is ``modelled`` and its fee is
+        ``max(schedule fee, the venue's itemised fee + commission x
+        contracts)`` per leg (:func:`_commission_floored_fee`), with the reason
+        and the figure that set it logged on the first read. History of the
+        rule, because each step was wrong in a way the previous one could not
+        see: the first version replaced the venue's figure with the schedule's
+        outright, and the recorded $0.08 sell booked $0.0729 at a commission
+        of 0.01 (``test_a_configured_commission_lowered_the_booked_fee``); the
+        second booked ``max(schedule, itemised)``, which stopped that but
+        still left the commission OUT whenever the venue's figure was the
+        larger one -- all 20 venue-recorded live sells booked below itemised +
+        commission when replayed with one, and at 0.001 or 0.005 exactly the
+        venue's $0.07 (``test_a_configured_commission_was_dropped_when_the_
+        venue_figure_was_larger``). The schedule remains a floor because it
+        carries every other modelled term. With no commission configured (the
+        paper default) none of this runs and the booking is unchanged to the
+        byte.
+
+        **A venue figure that is not a finite number is not used.** Two
+        itemised entries of ``"1e308"`` sum to ``inf``; :func:`_venue_itemised_
+        fee` refuses the total, and the fill falls back to the schedule,
+        labelled ``modelled`` (``test_two_huge_venue_fee_entries_summed_to_
+        infinity_and_were_booked``).
+
+        ``fee_basis`` is persisted by the ledger (``fill.fee_basis``, schema
+        v11), so what priced a fill is readable after a restart.
 
         **A multi-leg row gets no fills.** The venue reports one average price
         per order, which on a spread is the net; applying it to every leg
@@ -3004,12 +3085,13 @@ class WebullBroker(Broker):
         # key, whichever stamped `sched`) those rows are not the whole fee: the
         # commission lives in the row's `commission` object, which is empty on
         # every live row seen and unparsed when not. Booking the rows as
-        # `venue_recorded` would drop the commission. So the schedule, which
-        # carries it, is booked and labelled modelled -- but never below the
-        # venue's own itemised figure (`itemised`, kept for the floor below):
-        # a schedule under a measured fee would LOWER the booking, and the
-        # direction of this branch is only ever up. Inert at the paper default
-        # of no commission.
+        # `venue_recorded` would drop the commission. So the booking is modelled
+        # and labelled so: the larger of the schedule, which carries the
+        # commission, and the venue's itemised figure PLUS the commission
+        # (`_commission_floored_fee`). Never the itemised figure alone: the
+        # commission is not in it, and `max(schedule, itemised)` booked the
+        # venue's sum with the commission missing whenever that was the larger
+        # (EXV-4a-FOLLOW-2). Inert at the paper default of no commission.
         itemised = venue_fee
         commission_unbooked = (venue_fee is not None
                                and sched.commission_per_contract > 0)
@@ -3039,26 +3121,58 @@ class WebullBroker(Broker):
                         else sched.sell_fees(n, notional))
                 fee_basis = "modelled"
                 if commission_unbooked:
-                    # commission_unbooked implies a stated itemised fee; the
-                    # `or 0.0` only keeps the log call from ever raising.
+                    # commission_unbooked implies a stated, finite itemised fee;
+                    # the `or 0.0` only keeps the arithmetic and the log call
+                    # from ever raising.
                     itemised = itemised or 0.0
-                    fees = max(fees, itemised)
-                    say(
-                        "webull: fill for %s booked at $%.4f in fees, "
-                        "modelled from broker.fees (never below the venue's "
-                        "itemised $%.4f) -- a commission of $%.4f "
-                        "a contract is configured and the venue's row %s, so "
-                        "its itemised fees alone are not the whole fee",
-                        leg.quote.occ_symbol, fees, itemised,
-                        sched.commission_per_contract,
+                    schedule_fee = fees
+                    fees, set_by = _commission_floored_fee(
+                        schedule_fee, itemised, sched.commission_per_contract, n)
+                    commission_says = (
                         "carries a commission object of a shape never "
                         "observed" if _venue_states_commission(row)
                         else "states no commission")
+                    if set_by == _FEE_SET_BY_ITEMISED_PLUS_COMMISSION:
+                        say(
+                            "webull: fill for %s booked at $%.4f in fees, "
+                            "modelled: the venue's itemised $%.4f plus the "
+                            "configured commission of $%.4f a contract on "
+                            "%g contract(s), which is above the fee "
+                            "schedule's $%.4f -- the venue's row %s, so its "
+                            "itemised fees alone are not the whole fee",
+                            leg.quote.occ_symbol, fees, itemised,
+                            sched.commission_per_contract, n, schedule_fee,
+                            commission_says)
+                    else:
+                        say(
+                            "webull: fill for %s booked at $%.4f in fees, "
+                            "modelled from broker.fees: the fee schedule's "
+                            "own figure, which is above the venue's itemised "
+                            "$%.4f with the configured commission of $%.4f a "
+                            "contract on %g contract(s) added ($%.4f) -- the "
+                            "venue's row %s, so its itemised fees alone are "
+                            "not the whole fee",
+                            leg.quote.occ_symbol, fees, itemised,
+                            sched.commission_per_contract, n,
+                            itemised + sched.commission_per_contract * n,
+                            commission_says)
                 else:
-                    say(
-                        "webull: fill for %s booked at $%.4f in fees, "
-                        "modelled from broker.fees -- the venue's own row "
-                        "itemised none", leg.quote.occ_symbol, fees)
+                    unusable = _venue_itemised_total(row)
+                    if unusable is not None:
+                        # Entries were stated and do not add up to a number
+                        # (`_venue_itemised_fee`): not the same fact as the
+                        # row itemising nothing.
+                        say(
+                            "webull: fill for %s booked at $%.4f in fees, "
+                            "modelled from broker.fees -- the venue's "
+                            "itemised fees sum to %r, which is not finite, "
+                            "so no venue figure is booked",
+                            leg.quote.occ_symbol, fees, unusable)
+                    else:
+                        say(
+                            "webull: fill for %s booked at $%.4f in fees, "
+                            "modelled from broker.fees -- the venue's own row "
+                            "itemised none", leg.quote.occ_symbol, fees)
             fills.append(Fill(
                 occ_symbol=leg.quote.occ_symbol,
                 quantity=n if leg.side is Side.BUY else -n,
@@ -3088,12 +3202,17 @@ class WebullBroker(Broker):
         just above), :func:`_venue_itemised_fee` -- the more tolerant of the
         two -- found the same one and it is what :meth:`_fills_from_row`
         booked. The ``"modelled"`` branch **is** reached once a commission is
-        configured (EXV-4 N3): the row itemises a fee, the schedule carries
-        the commission, and the booked figure is ``max(schedule, itemised)``
-        (EXV-4a-FOLLOW), labelled modelled; the line then states the
-        difference. It is also the defensive check that were the two readers
-        ever to diverge, this method would be quietly wrong instead of loudly
-        so.
+        configured (EXV-4 N3): the row itemises a fee, and the booked figure is
+        ``max(schedule fee, itemised + commission x contracts)``
+        (EXV-4a-FOLLOW-2), labelled modelled. The line then names the figure
+        that actually set it -- the fee schedule's own, or the venue's itemised
+        sum plus the configured commission -- re-derived by
+        :meth:`_fee_set_by` from the same rule, and states the difference. It
+        used to say "from the fee schedule" whichever won, which was false
+        whenever the venue's own sum (plus the commission) was the larger.
+        Where the booked figure cannot be reproduced it claims no source. It is
+        also the defensive check that were the two readers ever to diverge,
+        this method would be quietly wrong instead of loudly so.
         """
         if coid in self._venue_fee_said:
             return
@@ -3109,12 +3228,64 @@ class WebullBroker(Broker):
                      "from this same row (venue-recorded, not modelled).",
                      coid, reported, contracts)
             return
-        log.info("webull order %s: the venue reports fees of $%.4f on %d "
-                 "contract(s); the book charges $%.4f from the fee schedule, "
-                 "whose venue charge is inferred. The booked figure stands "
-                 "and the difference of $%+.4f is recorded here, not "
-                 "reconciled.", coid, reported, contracts, booked,
-                 booked - reported)
+        set_by = self._fee_set_by(fills, reported, booked)
+        if set_by == _FEE_SET_BY_ITEMISED_PLUS_COMMISSION:
+            log.info("webull order %s: the venue reports fees of $%.4f on %d "
+                     "contract(s); the book charges $%.4f: that figure plus "
+                     "the configured commission, which is above the fee "
+                     "schedule's own (modelled, because the commission is "
+                     "configured and not read from the venue). The booked "
+                     "figure stands and the difference of $%+.4f is the "
+                     "commission, recorded here, not reconciled.",
+                     coid, reported, contracts, booked, booked - reported)
+        elif set_by == _FEE_SET_BY_SCHEDULE:
+            log.info("webull order %s: the venue reports fees of $%.4f on %d "
+                     "contract(s); the book charges $%.4f from the fee "
+                     "schedule, whose venue charge is inferred. The booked "
+                     "figure stands and the difference of $%+.4f is recorded "
+                     "here, not reconciled.", coid, reported, contracts,
+                     booked, booked - reported)
+        else:
+            # The booked figure cannot be reproduced from the schedule and the
+            # row, so no source is claimed for it: the line says so loudly
+            # rather than guessing in either direction.
+            log.info("webull order %s: the venue reports fees of $%.4f on %d "
+                     "contract(s); the book charges $%.4f (modelled), a "
+                     "figure this note could not reproduce from the "
+                     "schedule and the row, so it does not say what set it. "
+                     "The difference of $%+.4f is recorded here, not "
+                     "reconciled.", coid, reported, contracts, booked,
+                     booked - reported)
+
+    def _fee_set_by(self, fills: list[Fill], reported: float,
+                    booked: float) -> str | None:
+        """Which figure set a modelled booking, re-derived, or ``None``.
+
+        Re-derived from the same schedule and the same
+        :func:`_commission_floored_fee` the booking used, so the note cannot
+        drift from the rule. ``None`` -- claim nothing -- unless the re-derived
+        fee reproduces what was booked, and on any error: this runs on the order
+        read path and a log line must never be the thing that raises.
+        """
+        try:
+            if len(fills) != 1:
+                return None
+            fill = fills[0]
+            n = abs(fill.quantity)
+            sched = schedule_for(market_date(fill.filled_at),
+                                 commission=self.commission_per_contract,
+                                 venue_fee=self.venue_fee_per_contract)
+            if sched.commission_per_contract <= 0:
+                return None
+            schedule_fee = (sched.buy_fees(n) if fill.quantity > 0
+                            else sched.sell_fees(n, fill.price * 100.0 * n))
+            fee, set_by = _commission_floored_fee(
+                schedule_fee, reported, sched.commission_per_contract, n)
+            return set_by if abs(fee - booked) <= 1e-9 else None
+        except Exception:
+            log.debug("webull: could not re-derive what set the booked fee",
+                      exc_info=True)
+            return None
 
     @staticmethod
     def _filled_at(row: Mapping[str, Any], fallback: dt.datetime) -> dt.datetime:

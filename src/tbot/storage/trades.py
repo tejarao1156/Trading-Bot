@@ -397,8 +397,9 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                     """INSERT INTO fill
                          (order_id, contract_id, qty, price, fees, spread_at_fill,
                           repriced_estimate, filled_at, idempotency_key, venue,
-                          spread_estimated, limit_price, limit_residual)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                          spread_estimated, limit_price, limit_residual,
+                          fee_basis)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(idempotency_key) DO NOTHING""",
                     (order.order_id, cid, write_qty, fill.price, fill.fees,
                      fill.spread_at_fill, fill.repriced_estimate,
@@ -419,7 +420,13 @@ def record_order(conn: sqlite3.Connection, order: PlacedOrder, *,
                      # returns), so it is settled afterwards by
                      # `settle_fill_touch`.
                      limit_price, residual_of(write_qty, limit_price,
-                                              fill.price)),
+                                              fill.price),
+                     # Where `fees` came from (G-VENUE-2b, schema v11):
+                     # 'venue_recorded', 'modelled', or None when the producer
+                     # said nothing -- the simulator never does, and its fills
+                     # store NULL. Record-only: no number reads it. First write
+                     # wins, like the row it sits on (ON CONFLICT above).
+                     fill.fee_basis),
                 )
         return True
     except sqlite3.Error as exc:
@@ -953,6 +960,11 @@ def load_fills(conn: sqlite3.Connection, *,
     A row whose venue is NULL, written before the column existed, reads as
     `VENUE_UNKNOWN`. Unknown provenance is not the simulator either.
 
+    **The fee's provenance is read back the same way** (`fill.fee_basis`, v11):
+    the label `WebullBroker._fills_from_row` stamped survives a restart and a
+    replay, and a NULL -- a row written before the column, or a fill whose
+    producer never said -- reads as `None`, never as "modelled".
+
     The column is *asked for* rather than assumed. An archived ledger opened by
     a script that never migrated would otherwise raise `sqlite3.Error` here, be
     caught below, and report a book of thousands of fills as a flat account --
@@ -961,12 +973,14 @@ def load_fills(conn: sqlite3.Connection, *,
     venue_col = "f.venue" if has_column(conn, "fill", "venue") else "NULL AS venue"
     est_col = ("f.spread_estimated" if has_column(conn, "fill", "spread_estimated")
                else "NULL AS spread_estimated")
+    basis_col = ("f.fee_basis" if has_column(conn, "fill", "fee_basis")
+                 else "NULL AS fee_basis")
     try:
         with write_lock():
             rows = conn.execute(
                 f"""SELECT f.order_id, f.qty, f.price, f.fees, f.spread_at_fill,
                           f.repriced_estimate, f.filled_at, f.idempotency_key,
-                          {venue_col}, {est_col}, c.occ_symbol
+                          {venue_col}, {est_col}, {basis_col}, c.occ_symbol
                      FROM fill f
                      JOIN option_contract c ON c.contract_id = f.contract_id
                  ORDER BY f.filled_at, f.fill_id"""
@@ -993,6 +1007,11 @@ def load_fills(conn: sqlite3.Connection, *,
                 # default: nothing could write an estimated spread before the
                 # column existed. See `db._migrate_v5`.
                 spread_estimated=bool(r["spread_estimated"]),
+                # NULL stays None. A row written before v11 does not know where
+                # its fee came from, and "modelled" would be a claim about it
+                # made on no evidence (40 of the 88 live fills were the venue's
+                # own figure). The column is asked for, like the two above.
+                fee_basis=r["fee_basis"],
             ),
         ))
     return out
@@ -1746,6 +1765,8 @@ def fill_residuals(conn: sqlite3.Connection) -> list[dict]:
     # not produced.
     rule_col = ("f.touch_rule" if has_column(conn, "fill", "touch_rule")
                 else "NULL AS touch_rule")
+    basis_col = ("f.fee_basis" if has_column(conn, "fill", "fee_basis")
+                 else "NULL AS fee_basis")
     try:
         with write_lock():
             rows = conn.execute(
@@ -1754,7 +1775,7 @@ def fill_residuals(conn: sqlite3.Connection) -> list[dict]:
                           f.limit_price, f.limit_residual, f.touch_price,
                           f.touch_residual, f.touch_asof, f.touch_source,
                           f.touch_gap_s, f.touch_lookup_at, {rule_col},
-                          c.occ_symbol
+                          {basis_col}, c.occ_symbol
                      FROM fill f
                      JOIN option_contract c ON c.contract_id = f.contract_id
                  ORDER BY f.filled_at, f.fill_id"""
@@ -1779,6 +1800,10 @@ def fill_residuals(conn: sqlite3.Connection) -> list[dict]:
             "quantity": qty,
             "fill": float(r["price"]),
             "fees": float(r["fees"]),
+            # Where `fees` came from ('venue_recorded' or 'modelled'), as the
+            # adapter stamped it; `None` for a row that never said (v11). The
+            # dashboard's fills list reads it from here.
+            "fee_basis": r["fee_basis"],
             "filled_at": r["filled_at"],
             "venue": r["venue"] or VENUE_UNKNOWN,
             # `None` throughout, never 0.0. A discovered fill has no limit of

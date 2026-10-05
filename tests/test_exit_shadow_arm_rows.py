@@ -81,9 +81,15 @@ def test_the_migration_gave_an_old_ledger_the_column_and_kept_its_rows(tmp_path)
 
 
 def test_the_schema_version_was_bumped_for_an_added_column(db):
-    """An added column on an existing table is a version (v10); a new table is not."""
-    assert dbmod.SCHEMA_VERSION == 10
-    assert db.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 10
+    """An added column on an existing table is a version (v10); a new table is not.
+
+    Pinned as "at least v10, and the ledger records the version in force": a
+    later added column (v11, ``fill.fee_basis``) moves the number on, and this
+    test is about EA-2's column having bumped it, not about nothing following.
+    """
+    assert dbmod.SCHEMA_VERSION >= 10
+    assert db.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] \
+        == dbmod.SCHEMA_VERSION
 
 
 # ------------------------------------------------------------------- writes

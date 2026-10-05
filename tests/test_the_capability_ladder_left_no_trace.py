@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import functools
 import inspect
 import pathlib
 import random
+import re
 import sqlite3
 from types import SimpleNamespace
 
@@ -422,16 +424,397 @@ def test_a_bare_application_with_no_ladder_cannot_stop_a_cycle(db):
     assert _rows(db) == []
 
 
-def test_nothing_in_the_trading_path_reads_capability_event():
-    """A display table must never become an input to a decision."""
+# ------------------------------------------------ nothing decides from it
+# IS-2-FOLLOW. The guard below used to be one substring scan: "capability_event"
+# in the text of a file under engine.py, risk, compute, agents, broker, data,
+# learning or ops. The Opus review of IS-2 planted reads and found three that
+# scan could not see:
+#
+#   1. a neutrally named storage helper (``last_level``) that reads the table,
+#      called from ``Engine.tick`` -- the table name lives in ``storage/``,
+#      which the scan did not look in, and the engine's text never contains it;
+#   2. a name built from string pieces, ``getattr(health_log, 'capability'
+#      '_events')`` -- the text of the source never contains the whole name;
+#   3. anything in ``app.py`` (the proposer, the candidate universe and
+#      ``decision_levels`` live there) -- ``app.py`` was not in the list.
+#
+# So the question is turned round. Rather than listing where the table must not
+# be named, the scan lists the ONLY scopes where it may be (the writer, the
+# reader and the status printer), reads the syntax tree rather than the text
+# (an implicit concatenation is one string there), folds the string-building
+# forms it can, and fails on any other reference anywhere in ``src``. A
+# reference it cannot fold (a name assembled at run time) is caught by the
+# second half, a trap on the real connection during real cycles.
+ALLOWED_SCOPES = {
+    "storage/health_log.py": {"<module>", "record_capability_event",
+                              "capability_events"},
+    "app.py": {"<module>", "_record_capability", "_print_status"},
+}
+"""The writer and the reader, and nothing else. ``<module>`` is the import and
+the SQL constant; a read planted at module level cannot run without a store."""
+
+_REFERENCE = re.compile(
+    r"\b(capability_event|capability_events|record_capability_event|health_log)\b")
+_API_NAMES = {"capability_events", "record_capability_event", "health_log"}
+
+
+def _fold(node: ast.AST) -> str | None:
+    """The string a constant expression builds, or ``None`` if it is not constant.
+
+    Handles what a person reaching for a name that does not appear in the text
+    would write: adjacent literals (the parser has already joined them),
+    ``"a" + "b"``, ``"a%s" % "b"``, ``"".join(("a", "b"))`` and an f-string with
+    no replacement field. Anything else is left to the runtime trap.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _fold(node.left), _fold(node.right)
+        return None if left is None or right is None else left + right
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        left = _fold(node.left)
+        args = (node.right.elts if isinstance(node.right, ast.Tuple)
+                else [node.right])
+        folded = [_fold(a) for a in args]
+        if left is None or any(f is None for f in folded):
+            return None
+        try:
+            return left % tuple(folded)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(node, ast.JoinedStr):
+        if all(isinstance(v, ast.Constant) for v in node.values):
+            return "".join(str(v.value) for v in node.values)
+        return None
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "join" and len(node.args) == 1
+            and isinstance(node.args[0], (ast.Tuple, ast.List))):
+        sep = _fold(node.func.value)
+        parts = [_fold(e) for e in node.args[0].elts]
+        if sep is None or any(p is None for p in parts):
+            return None
+        return sep.join(parts)
+    return None
+
+
+class _Mentions(ast.NodeVisitor):
+    """Every scope that names the table or its API, by the syntax tree."""
+
+    def __init__(self):
+        self.scopes: dict[str, list[str]] = {}
+        self._stack: list[str] = []
+
+    def _note(self, what: str) -> None:
+        scope = self._stack[-1] if self._stack else "<module>"
+        self.scopes.setdefault(scope, []).append(what)
+
+    def _function(self, node):
+        self._stack.append(node.name)
+        self.generic_visit(node)
+        self._stack.pop()
+
+    visit_FunctionDef = visit_AsyncFunctionDef = _function
+
+    def visit_Expr(self, node):
+        # A bare string is a docstring or a note: prose, which cannot run.
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            return
+        self.generic_visit(node)
+
+    def visit_Name(self, node):
+        if node.id in _API_NAMES:
+            self._note(f"name {node.id}")
+
+    def visit_Attribute(self, node):
+        if node.attr in _API_NAMES:
+            self._note(f"attribute .{node.attr}")
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node):
+        text = " ".join([node.module or "", *(a.name for a in node.names)])
+        if _REFERENCE.search(text):
+            self._note(f"import from {node.module}")
+
+    def visit_Import(self, node):
+        if any(_REFERENCE.search(a.name) for a in node.names):
+            self._note("import " + ", ".join(a.name for a in node.names))
+
+    def generic_visit(self, node):
+        if isinstance(node, (ast.Constant, ast.BinOp, ast.JoinedStr, ast.Call)):
+            folded = _fold(node)
+            if folded is not None and _REFERENCE.search(folded):
+                self._note(f"string {folded[:60]!r}")
+                return
+        super().generic_visit(node)
+
+
+@functools.lru_cache(maxsize=512)
+def _scopes_naming_the_table(rel: str, text: str) -> dict[str, list[str]]:
+    visitor = _Mentions()
+    visitor.visit(ast.parse(text, filename=rel))
+    return visitor.scopes
+
+
+def _source_files(root: pathlib.Path = SRC) -> dict[str, str]:
+    return {path.relative_to(root).as_posix(): path.read_text()
+            for path in sorted(root.rglob("*.py"))}
+
+
+def capability_readers(files: dict[str, str]) -> list[str]:
+    """``file:scope`` for every reference to the table or its API outside the
+    writer, the reader and the status printer."""
+    out = []
+    for rel, text in files.items():
+        allowed = ALLOWED_SCOPES.get(rel, set())
+        for scope, what in _scopes_naming_the_table(rel, text).items():
+            if scope not in allowed:
+                out.append(f"{rel}:{scope} ({what[0]})")
+    return sorted(out)
+
+
+def _the_old_scan(files: dict[str, str]) -> list[str]:
+    """The guard as it stood: a substring in files under eight prefixes."""
     decision_path = ("engine.py", "risk", "compute", "agents", "broker",
                      "data", "learning", "ops")
-    offenders = []
-    for path in SRC.rglob("*.py"):
-        rel = path.relative_to(SRC)
-        if str(rel).startswith(decision_path) and "capability_event" in path.read_text():
-            offenders.append(str(rel))
-    assert offenders == [], offenders
+    return [rel for rel, text in files.items()
+            if rel.startswith(decision_path) and "capability_event" in text]
+
+
+def test_nothing_in_the_trading_path_reads_capability_event():
+    """A display table must never become an input to a decision.
+
+    Every file under ``src``, by syntax tree, with an allow-list of the three
+    scopes that may name the table. Passing on the real tree is the claim; the
+    planted-read tests below show the scan can fail.
+    """
+    assert capability_readers(_source_files()) == []
+
+
+def test_the_scan_found_the_writer_and_the_reader_it_allows():
+    """A scan that finds nothing anywhere proves nothing. It must see the scopes
+    that legitimately name the table (the SQL, the reader, the app's writer and
+    status printer), or an unrelated refactor could blind it and still pass."""
+    files = _source_files()
+    seen = {rel: set(_scopes_naming_the_table(rel, files[rel]))
+            for rel in ALLOWED_SCOPES}
+    assert "<module>" in seen["storage/health_log.py"]          # the INSERT's SQL
+    assert "capability_events" in seen["storage/health_log.py"]  # the reader
+    assert "_record_capability" in seen["app.py"]
+    assert "_print_status" in seen["app.py"]
+
+
+def test_a_neutrally_named_storage_helper_read_the_table_and_the_scan_missed_it():
+    """Planted read 1. ``last_level`` lives in ``storage/trades.py``, reads the
+    table, and ``Engine.tick`` calls it by a name that says nothing."""
+    files = _source_files()
+    files["storage/trades.py"] += (
+        "\n\ndef last_level(conn):\n"
+        "    return conn.execute('SELECT level FROM capability_event "
+        "ORDER BY rowid DESC LIMIT 1').fetchone()\n")
+    files["engine.py"] += (
+        "\n\ndef _peek(engine):\n    return last_level(engine.conn)\n")
+
+    assert _the_old_scan(files) == [], "the planted read is not hidden from it"
+    assert any(o.startswith("storage/trades.py:last_level")
+               for o in capability_readers(files))
+
+
+def test_a_neutrally_named_helper_beside_the_writer_read_the_table_and_the_scan_missed_it():
+    """The same read, planted in ``health_log.py`` itself: the file is allowed to
+    name the table, but only in its two functions."""
+    files = _source_files()
+    files["storage/health_log.py"] += (
+        "\n\ndef last_level(conn):\n"
+        "    return capability_events(conn, limit=1)\n")
+
+    assert _the_old_scan(files) == []
+    assert any(o.startswith("storage/health_log.py:last_level")
+               for o in capability_readers(files))
+
+
+def _fixture_tree(tmp_path: pathlib.Path, files: dict[str, str]) -> dict[str, str]:
+    """A small source tree written under ``tmp_path`` and read back the way the
+    real one is. Nothing here is ever written into ``src``."""
+    root = tmp_path / "src"
+    for rel, text in files.items():
+        target = root / rel
+        assert not target.exists(), rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    return _source_files(root)
+
+
+def _evidence_without_folding(text: str) -> list[str]:
+    """Every name, attribute and import in ``text`` that the scan would flag
+    WITHOUT folding a single string. A fixture whose only evidence is folded has
+    none; one that leaks a ``health_log`` token has some, and would keep passing
+    with the folding switched off (the verifier's F1: the two tests below used
+    to name ``health_log`` and so did not test the folding at all)."""
+    found = []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Name) and node.id in _API_NAMES:
+            found.append(f"name {node.id}")
+        elif isinstance(node, ast.Attribute) and node.attr in _API_NAMES:
+            found.append(f"attribute .{node.attr}")
+        elif isinstance(node, ast.ImportFrom) and _REFERENCE.search(
+                " ".join([node.module or "", *(a.name for a in node.names)])):
+            found.append(f"import from {node.module}")
+        elif isinstance(node, ast.Import) and any(
+                _REFERENCE.search(a.name) for a in node.names):
+            found.append("import")
+    return found
+
+
+def _plant_a_folded_read(tmp_path, body: str) -> dict[str, str]:
+    """A fixture tree whose ONLY evidence of a read is a folded string, with the
+    same tree minus the read beside it as the control."""
+    source = ("\n\ndef _peek(engine, mod):\n"
+              f"    return {body}\n")
+    assert not _REFERENCE.search(source), "the plain text must not name the table"
+    assert _evidence_without_folding(source) == [], (
+        "the fixture leaks a name the scan sees without folding any string")
+    planted = _fixture_tree(tmp_path / "planted", {"engine.py": source})
+    control = _fixture_tree(tmp_path / "control", {
+        "engine.py": "\n\ndef _peek(engine, mod):\n"
+                     "    return getattr(mod, 'status')(engine.conn)\n"})
+    assert capability_readers(control) == [], "the control tree must be clean"
+    assert _the_old_scan(planted) == [], "the planted read is not hidden from it"
+    return planted
+
+
+def test_a_name_built_from_string_pieces_read_the_table_and_the_scan_missed_it(tmp_path):
+    """Planted read 2: ``getattr(mod, 'capability' '_events')``. The text never
+    contains the name, the engine does not name ``capability_event``, and the
+    module is handed in, so no ``health_log`` token carries the read either:
+    the folded string is the only evidence. Adjacent literals are one string in
+    the syntax tree, so a scan that ignores string content is blind to it."""
+    planted = _plant_a_folded_read(
+        tmp_path, "getattr(mod, 'capability' '_events')(engine.conn)")
+
+    found = capability_readers(planted)
+    assert any(o.startswith("engine.py:_peek") and "string" in o for o in found), found
+
+
+@pytest.mark.parametrize("body", [
+    "getattr(mod, 'capability' + '_events')(engine.conn)",
+    "getattr(mod, 'capability_%s' % 'events')(engine.conn)",
+    "getattr(mod, ''.join(('capability', '_events')))(engine.conn)",
+    "getattr(mod, f'capability' f'_events')(engine.conn)",
+    "engine.conn.execute('SELECT 1 FROM %s_%s' % ('capability', 'event'))",
+    "sys.modules['tbot.storage.' + 'hea' + 'lth_log']",
+], ids=["plus", "percent", "join", "fstring_pieces", "sql_percent_tuple",
+         "module_path_plus"])
+def test_a_name_assembled_by_the_other_string_forms_is_folded_too(tmp_path, body):
+    planted = _plant_a_folded_read(tmp_path, body)
+
+    found = capability_readers(planted)
+    assert any(o.startswith("engine.py:_peek") and "string" in o for o in found), found
+
+
+def test_a_read_in_app_py_outside_the_writer_and_the_printer_was_never_scanned():
+    """Planted read 3: ``app.py`` holds the proposer, the candidate universe and
+    ``decision_levels``, and it was not in the list the old scan looked in."""
+    files = _source_files()
+    files["app.py"] += (
+        "\n\ndef _last_level(app):\n"
+        "    return capability_events(app.conn, limit=1)[0]['level']\n")
+
+    assert _the_old_scan(files) == []
+    assert any(o.startswith("app.py:_last_level")
+               for o in capability_readers(files))
+
+
+def test_a_read_planted_inside_a_method_of_application_is_attributed_to_the_method():
+    files = _source_files()
+    files["app.py"] = files["app.py"].replace(
+        "    def _record_account(self, now: dt.datetime) -> bool:",
+        "    def _decision_levels_from_the_record(self):\n"
+        "        return capability_events(self.conn, limit=1)\n\n"
+        "    def _record_account(self, now: dt.datetime) -> bool:", 1)
+    assert "_decision_levels_from_the_record" in files["app.py"]
+    assert any(o.startswith("app.py:_decision_levels_from_the_record")
+               for o in capability_readers(files))
+
+
+def test_a_docstring_that_names_the_table_is_prose_and_is_not_a_read():
+    """Over-correction guard: the scan reads code. Every file here explains the
+    table in its docstrings, and the guard must not fail on an explanation."""
+    files = {"risk/example.py": '"""Mentions capability_event and health_log."""\n'
+                                'def f():\n    """capability_events is display-only."""\n'
+                                '    return 1\n'}
+    assert capability_readers(files) == []
+
+
+def test_the_config_key_that_switches_the_record_is_not_a_read_of_it():
+    """``capability_events_enabled`` is a settings key, not the table or its
+    reader, and the engine and the proposer may read their own config."""
+    files = {"engine.py": "def f(cfg):\n    return cfg.get('capability_events_enabled')\n"}
+    assert capability_readers(files) == []
+
+
+def _trap_on_the_real_connection(app):
+    """A SQLite authorizer on the real connection that records every read of
+    ``capability_event`` made anywhere but inside the writer."""
+    reads: list[tuple[str, str | None]] = []
+    state = {"inside_writer": False}
+
+    def authorizer(action, table, column, _db, _source):
+        if (action == sqlite3.SQLITE_READ and table == "capability_event"
+                and not state["inside_writer"]):
+            reads.append((table, column))
+        return sqlite3.SQLITE_OK
+
+    app.conn.set_authorizer(authorizer)
+    real = app._record_capability
+
+    def writer(now):
+        state["inside_writer"] = True
+        try:
+            return real(now)
+        finally:
+            state["inside_writer"] = False
+
+    app._record_capability = writer
+    return reads
+
+
+def test_a_real_cycle_reads_capability_event_only_inside_the_writer(tmp_path):
+    """The half the text cannot see. Real cycles on the real connection, with a
+    trap that records any read of the table outside ``_record_capability``:
+    whatever a name was assembled from, SQLite is told the table it reads."""
+    app = _quiet_app(tmp_path)
+    try:
+        reads = _trap_on_the_real_connection(app)
+        for i in range(4):
+            at = NOW + i * MINUTE
+            app.registry.get("webull_chain").record_success(at, content_ts=at)
+            app.run_once(at)
+        assert reads == [], f"read outside the writer: {reads}"
+        assert len(_rows(app.conn)) >= 1, (
+            "the trap blinded the writer, so this proves nothing")
+    finally:
+        app.close()
+
+
+def test_the_runtime_trap_sees_a_read_assembled_at_run_time(tmp_path):
+    """Control for the test above: a read of a name no syntax tree can fold,
+    made inside the tick, is recorded."""
+    app = _quiet_app(tmp_path)
+    try:
+        reads = _trap_on_the_real_connection(app)
+        real_tick = app.engine.tick
+
+        def tick_that_peeks(*args, **kwargs):
+            result = real_tick(*args, **kwargs)
+            table = "_".join(reversed(["event", "capability"]))
+            app.conn.execute(f"SELECT level FROM {table} LIMIT 1").fetchall()
+            return result
+
+        app.engine.tick = tick_that_peeks
+        app.run_once(NOW)
+        assert reads, "a read of the table inside the tick went unseen"
+    finally:
+        app.close()
 
 
 def test_this_change_added_no_schema_and_the_writer_uses_the_original_table():
