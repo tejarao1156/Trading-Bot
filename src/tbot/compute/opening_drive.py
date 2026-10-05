@@ -155,7 +155,7 @@ from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.nasdaq_chain import ASSUMED_DELAY_S as ASSUMED_BOOK_DELAY_S
 from tbot.market_calendar import ET, Session, session_for
-from tbot.risk.exits import SESSION_HOURS, ExitRules
+from tbot.risk.exits import ENTRY_DECAY_HORIZON_HOURS, SESSION_HOURS, ExitRules
 from tbot.risk.rules import passes_liquidity
 
 log = logging.getLogger(__name__)
@@ -1213,11 +1213,16 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     # It is not an edge and must not be described as one. It stops the account
     # bleeding out before it reaches the thirty observations that would show
     # whether an edge exists.
+    #
+    # QUICK-PROFIT (2026-10-05): `max_hold_hours` became a config key, set to one hour for
+    # the LADDER. The ceiling is NOT derived from it any more: that would have doubled
+    # this filter to 130% a day and re-admitted the contracts it was written to refuse,
+    # a change to what is bought that nobody asked for. It is held at the horizon it was
+    # measured on; see `tbot.risk.exits.ENTRY_DECAY_HORIZON_HOURS`.
     rules = ExitRules()
     decay_ceiling = (float(config.get("theta_budget", rules.theta_budget))
                      * SESSION_HOURS
-                     / max(float(config.get("max_hold_hours",
-                                            rules.max_hold_hours)), 1e-9))
+                     / max(float(ENTRY_DECAY_HORIZON_HOURS), 1e-9))
 
     def _too_fast(q: OptionQuote) -> bool:
         """Is this contract's decay over the ceiling? Unknown counts as yes.

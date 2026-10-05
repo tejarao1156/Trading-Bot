@@ -88,7 +88,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 
 from tbot.compute.timeto import market_date
@@ -96,6 +96,7 @@ from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
 
 __all__ = [
+    "ENTRY_DECAY_HORIZON_HOURS",
     "EXIT_CONCESSION_CAP",
     "EXIT_CONCESSION_PER_UNFILLED",
     "MIN_TICK",
@@ -701,6 +702,26 @@ class ExitRules:
     path a take-profit of +$8 to +$15 turned -$56 into +$10 to +$24. In sample, five
     independent windows, puts only; a hypothesis and an operator decision, not a finding.
     """
+
+
+ENTRY_DECAY_HORIZON_HOURS: float = next(
+    f.default for f in fields(ExitRules) if f.name == "max_hold_hours")
+"""The hold, in trading hours, the ENTRY-side decay filters were derived for: 2.0.
+
+Two entry filters refuse a contract that decays faster than ``theta_budget *
+SESSION_HOURS / hold`` of its premium a day -- the opening drive's
+``select_contract`` and the desk's ``_candidate_universe`` -- and both used to take ``hold``
+from the exit ladder. On 2026-10-05 the operator shortened the LADDER's hold to one hour
+(QUICK-PROFIT, ``config["max_hold_hours"]``); following it would have doubled both
+ceilings from 65% to 130% of premium a day, which re-admits exactly the contracts the
+drive was measured to lose on (seven of nine real entries were struck at 95-97% a day;
+1-DTE expectancy -$7.75 a trade against -$0.56 at 6-8 DTE, on a two-hour hold). That is a
+change to which contracts are BOUGHT, nobody asked for it, and nothing measured it, so the
+filters are held at the horizon they were derived and measured for. Read from the
+declaration (not from ``ExitRules()``, whose other fields load the config), exactly as
+``rules._LADDER_TARGET_FRACTION`` is. Moving it is a decision for the operator and a
+measurement, not a side effect of an exit setting.
+"""
 
 
 @dataclass(frozen=True, slots=True)

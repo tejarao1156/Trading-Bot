@@ -5118,7 +5118,7 @@ def _make_proposer(config: dict, state: DashboardState,
         # today.
         cap = affordable_cap(config, getattr(state, "portfolio", None),
                              getattr(state, "marks", None))
-        from tbot.risk.exits import SESSION_HOURS, ExitRules
+        from tbot.risk.exits import ENTRY_DECAY_HORIZON_HOURS, SESSION_HOURS, ExitRules
         # The rules the engine is actually exiting on when it has published
         # them, and its own defaults otherwise -- the same fallback
         # `/api/positions` uses, so the entry gate and the exit ladder cannot
@@ -5149,8 +5149,14 @@ def _make_proposer(config: dict, state: DashboardState,
         # to REMOVE the ceiling here because R2 had none; leaving that override in
         # place would rank a contract R2 then refuses every cycle.
         position_cap = affordable_cap(config, book, getattr(state, "marks", None))
+        # The decay ceiling is held at the horizon it was derived and measured for, not at
+        # the ladder's one-hour hold (QUICK-PROFIT, 2026-10-05): see
+        # `tbot.risk.exits.ENTRY_DECAY_HORIZON_HOURS`. Only `_candidate_universe` is given
+        # the pinned rules; the cost estimates below keep the real hold.
         cu = _candidate_universe(view, config=config, cap=cap,
-                                 exit_rules=exit_rules,
+                                 exit_rules=replace(
+                                     exit_rules,
+                                     max_hold_hours=ENTRY_DECAY_HORIZON_HOURS),
                                  session=market_date(result.at),
                                  held_cost=held_cost,
                                  position_cap=position_cap)

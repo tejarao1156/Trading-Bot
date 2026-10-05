@@ -7241,7 +7241,7 @@ def create_app(state: DashboardState) -> FastAPI:
                                        if quick_price is not None else None),
                 "quick_profit_dollars": quick_dollars if quick_price is not None else None,
                 "quick_profit_basis": (
-                    f"sold when the BID is ${quick_dollars:.0f} a contract above the "
+                    f"sold when the BID is ${quick_dollars:.2f} a contract above the "
                     f"${entry:.2f} paid -- the exit rule that fires first, from {rules_from}"
                     if quick_price is not None else None),
                 "stop_price": round(stop_price, 2) if stop_price else None,

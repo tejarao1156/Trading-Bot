@@ -653,6 +653,13 @@ class BookSpec:
         # on every tick.
         cfg["single_leg_delta_min"] = self.effective_delta_min
         cfg["single_leg_delta_max"] = self.effective_delta_max
+        # QUICK-PROFIT (2026-10-05). R6's third term is the live ladder's quick-profit tier, and
+        # only the live ladder takes it: a book exits on its own `exit_rules()`, which carry no
+        # tier. Judging a book against a $12 aim it will never have would refuse every contract
+        # with more than $3.00 of friction -- and the lab's contracts are $300-$900 premiums with
+        # one-tick ($5) spreads -- so the whole lab would stop opening. Off here; the multiple
+        # still tracks the desk's (see `lab_gates`).
+        cfg["quick_profit_enabled"] = False
         return cfg
 
     # The parameters that define the experiment. Anything not here -- the name,
