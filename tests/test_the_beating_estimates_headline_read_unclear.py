@@ -95,13 +95,80 @@ def test_the_ing_forms_are_read_whatever_the_case_and_whatever_surrounds_them(ti
     # the estimate noun is too far away to belong to the verb (> 40 characters)
     "Tesla stock beating the broader market all year while analysts quietly "
     "trim their estimates",
-    # a sentence ends before the noun arrives
+    # a sentence ends before the noun arrives: one title per stop, because the
+    # ``[^.?!;]`` class loses one character per mutation
     "Tesla beating the market. Analysts update estimates",
+    "Is Tesla beating the market? Analysts update estimates",
+    "Tesla beating the market! Analysts update estimates",
     "Tesla exceeding capacity; consensus forms slowly",
 ])
 def test_beating_exceeding_or_surpassing_something_else_stays_unclear(title):
     """The pattern is about an estimate, not about the verb."""
     assert read_polarity(title).direction == "unclear", read_polarity(title)
+
+
+@pytest.mark.parametrize("title", [
+    # a longer word that ENDS in the verb: the leading boundary is what keeps it out
+    "Tesla heartbeating again as analysts check the estimates",
+    "Tesla unexceeding forecasts stay flat",
+    "Tesla unsurpassing expectations stay flat",
+])
+def test_a_longer_word_ending_in_beating_was_read_as_beating(title):
+    """Mistake guarded: matching the verb inside a longer word. With the leading
+    ``\\b`` removed, "heartbeating ... estimates" reads UP. The estimate noun is
+    present on purpose, so the noun requirement cannot be what keeps these unclear."""
+    p = read_polarity(title)
+    assert p.direction == "unclear", p
+    assert not p.bullish_hits, p
+
+
+@pytest.mark.parametrize("title", [
+    # a longer word that BEGINS with the verb: "exceedingly" is an everyday adverb
+    "Tesla exceedingly cautious on delivery estimates",
+    "Tesla beatings of rivals follow the consensus",
+    "Tesla surpassingly rare consensus call",
+])
+def test_a_longer_word_starting_with_beating_was_read_as_beating(title):
+    """Mistake guarded: no boundary after the verb. "exceedingly" is not
+    "exceeding"; with the trailing ``\\b`` removed this reads UP."""
+    p = read_polarity(title)
+    assert p.direction == "unclear", p
+    assert not p.bullish_hits, p
+
+
+@pytest.mark.parametrize("title", [
+    # the noun must be a word of its own: found inside under/over-estimate
+    "Tesla beating the market while analysts underestimate demand",
+    "Tesla exceeding capacity while Wall Street overestimates demand",
+    # ... and the word must end there: estimated, forecaster, forecasting
+    "Tesla exceeding the estimated delivery range",
+    "Tesla surpassing forecasters at their own game",
+    "Tesla beating the market in forecasting models",
+])
+def test_an_estimate_noun_inside_another_word_was_read_as_an_estimate_beaten(title):
+    """Mistake guarded: no word boundary round the estimate noun. "underestimate"
+    contains "estimate" and "estimated" begins with it; neither is an estimate
+    that was beaten."""
+    p = read_polarity(title)
+    assert p.direction == "unclear", p
+    assert not p.bullish_hits, p
+
+
+def _gap(n: int) -> str:
+    """Exactly ``n`` characters of neutral filler: a space, one long word, a space."""
+    assert n >= 2
+    return " " + "w" * (n - 2) + " "
+
+
+@pytest.mark.parametrize("verb", ["beating", "exceeding", "surpassing"])
+@pytest.mark.parametrize("gap, expected", [
+    (2, "up"), (25, "up"), (39, "up"), (40, "up"),       # inside the window
+    (41, "unclear"), (60, "unclear"), (80, "unclear"),   # outside it
+])
+def test_the_beating_window_is_exactly_forty_characters(verb, gap, expected):
+    """Same window as ``top`` and the same two edges: 40 reads, 41 does not."""
+    title = f"Tesla {verb}{_gap(gap)}estimates"
+    assert read_polarity(title).direction == expected, (gap, read_polarity(title))
 
 
 @pytest.mark.parametrize("title", [
@@ -125,9 +192,12 @@ def test_a_beat_that_fell_year_on_year_reads_unclear_not_down():
     assert p.bullish_hits and p.bearish_hits, p
 
 
-@pytest.mark.parametrize("ing, finite", [("beating", "beats"), ("exceeding", "exceeds")])
+@pytest.mark.parametrize("ing, finite", [("beating", "beats"), ("exceeding", "exceeds"),
+                                         ("surpassing", "beats")])
 def test_the_ing_form_reads_like_the_finite_form_in_a_mixed_headline(ing, finite):
-    """Parity, so the repair cannot make "-ing" stronger than its sibling."""
+    """Parity, so the repair cannot make "-ing" stronger (or weaker) than its
+    sibling. "surpass" has no finite entry, so it is held to ``beats``, the weight
+    the brief gave it (1.0)."""
     a = read_polarity(f"Tesla {ing} estimates but shares fall")
     b = read_polarity(f"Tesla {finite} estimates but shares fall")
     assert a.direction == b.direction == "unclear", (a, b)

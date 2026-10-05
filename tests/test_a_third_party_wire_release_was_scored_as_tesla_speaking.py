@@ -83,6 +83,7 @@ def test_a_third_party_wire_release_was_scored_as_tesla_speaking(source, title):
     "“Tesla” Announces a New Supercharger Program",
     "  Tesla’s Q3 report",  # noqa: RUF001 - a curly apostrophe is the case
     "- Tesla Reports Third Quarter 2026 Financial Results",
+    "_Tesla Reports Third Quarter 2026 Financial Results",  # "_" is skipped like other punctuation
 ])
 @pytest.mark.parametrize("source", ["pr_newswire", "globe_newswire"])
 def test_a_release_issued_by_tesla_keeps_the_wire_reliability(source, title):
