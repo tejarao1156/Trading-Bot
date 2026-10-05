@@ -49,15 +49,39 @@ def _relative(path: pathlib.Path) -> str:
             else f"../../scripts/{path.name}")
 
 
+def _constructions_in_file(path: pathlib.Path, name: str) -> list[ast.Call]:
+    tree = ast.parse(path.read_text())
+    aliases = {name}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == name:
+                    aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    aliases.add(f"{alias.asname}.{name}")
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            called = ""
+            if isinstance(node.func, ast.Name):
+                called = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name):
+                    called = f"{node.func.value.id}.{node.func.attr}"
+                else:
+                    called = getattr(node.func, "attr", "")
+            if called in aliases or getattr(node.func, "attr", "") == name:
+                found.append(node)
+    return found
+
+
 def _constructions(name: str) -> list[tuple[str, ast.Call]]:
     found = []
     for path in _python_files():
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.Call):
-                called = (node.func.id if isinstance(node.func, ast.Name)
-                          else getattr(node.func, "attr", ""))
-                if called == name:
-                    found.append((_relative(path), node))
+        for call in _constructions_in_file(path, name):
+            found.append((_relative(path), call))
     return found
 
 
@@ -80,10 +104,21 @@ def test_a_client_was_built_without_a_gate():
         assert sites <= allowed, f"{name} is constructed outside {allowed}: {sorted(sites)}"
     assert {p for p, _ in _constructions("OpenRouterClient")} == {"app.py"}, \
         "today the only production construction is the bot's own"
-    for path, call in _constructions("OpenRouterClient"):
-        gate = next((kw.value for kw in call.keywords if kw.arg == "gate"), None)
-        assert isinstance(gate, ast.Call) and getattr(gate.func, "id", "") == "DenyAll", \
-            f"{path}:{call.lineno} must pass gate=DenyAll()"
+    for name in ("OpenRouterClient", "DecisionClient"):
+        for path, call in _constructions(name):
+            gate = next((kw.value for kw in call.keywords if kw.arg == "gate"), None)
+            if gate is None and len(call.args) > 1:
+                gate = call.args[1]
+            assert gate is not None, f"{path}:{call.lineno} must pass a gate"
+            gate_name = ""
+            if isinstance(gate, ast.Call):
+                gate_name = gate.func.id if isinstance(gate.func, ast.Name) else getattr(gate.func, "attr", "")
+            elif isinstance(gate, ast.Name):
+                gate_name = gate.id
+            if path == "app.py":
+                assert gate_name == "DenyAll", f"{path}:{call.lineno} must pass gate=DenyAll()"
+            else:
+                assert gate_name in ("LiveGate", "gate"), f"{path}:{call.lineno} sidecar site must pass LiveGate"
     assert _constructions("DecisionClient") == []
 
 
@@ -198,3 +233,24 @@ def test_deny_all_refuses_everything():
     assert gate.admit_listing().refusal is Refusal.DENY_ALL
     assert gate.settle(None, None) is None and gate.release(None, None) is None  # type: ignore[arg-type]
     assert gate.status()["gate"] == "DenyAll"
+
+
+def test_egress_was_constructed_outside_client_or_decision():
+    sites = {path for path, _ in _constructions("Egress")}
+    assert sites == {"llm/client.py", "llm/decision.py"}, \
+        f"Egress may only be constructed inside client.py and decision.py: {sorted(sites)}"
+
+
+def test_an_aliased_client_or_egress_construction_was_hidden_from_the_guard(tmp_path):
+    code = (
+        "from tbot.llm.client import OpenRouterClient as AliasClient\n"
+        "from tbot.llm.egress import Egress as AliasEgress\n"
+        "c = AliasClient('k', None)\n"
+        "e = AliasEgress(None, 'k')\n"
+    )
+    fake_file = tmp_path / "fake.py"
+    fake_file.write_text(code)
+    client_calls = _constructions_in_file(fake_file, "OpenRouterClient")
+    assert len(client_calls) == 1, "aliased OpenRouterClient must be detected"
+    egress_calls = _constructions_in_file(fake_file, "Egress")
+    assert len(egress_calls) == 1, "aliased Egress must be detected"
