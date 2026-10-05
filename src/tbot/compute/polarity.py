@@ -25,14 +25,30 @@ to avoid a blank is exactly the failure mode that produces confident nonsense.
 
 **Negation flips.** "Tesla misses delivery estimates" and "Tesla does not miss
 delivery estimates" differ by one word and by the entire trade.
+
+**A newer reading is recorded before it is trusted.** The 4 Oct 2026 widening
+("topping expectation", "beating / exceeding / surpassing estimates") decides
+nothing unless ``news_widened_direction_enabled`` is true, which it is not by
+default. While it is off the old rules decide, and the widened reading is
+computed beside them and recorded (see :class:`WidenedRecord`). Why: it would
+let a four-outlet headline of that kind carry the news path on a reader whose
+accuracy has never been measured.
 """
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import re
+import threading
+from collections import Counter
 from dataclasses import dataclass, field
 
-__all__ = ["Polarity", "direction_for_cluster", "read_polarity"]
+from tbot.config import load_config
+
+log = logging.getLogger(__name__)
+
+__all__ = ["Polarity", "direction_for_cluster", "read_polarity", "widened_direction_enabled"]
 
 # Weights are deliberately coarse. A finer scale would imply a precision that
 # keyword matching does not have, and nothing downstream needs one: this feeds a
@@ -48,9 +64,37 @@ __all__ = ["Polarity", "direction_for_cluster", "read_polarity"]
 # turned UP). Each term now needs the word that carries the direction: a verb
 # ("profit rises", "tops ... estimates") or the penalty sense ("fined",
 # "faces ... fine").
+#
+# A beat has to be readable in every inflection the wires use. On 4 Oct 2026 the
+# real Q3 headline "Tesla reports 486,532 vehicle deliveries for third quarter,
+# topping expectation" read unclear, because the topping pattern knew "tops" and
+# "topped" but not "topping", and only the plural "expectations"; both are read
+# now. The same research found "beating", "exceeding" and "surpassing" had no entry
+# at all, so "Tesla Announces Q3 2026 Vehicle Deliveries -- Beating Analyst
+# Estimates" read unclear too. Like "top", they need an estimate noun after them:
+# "beating the market" and "exceeding the speed limit" say nothing about an
+# estimate. Over the 23,623 distinct titles stored by 4 Oct 2026, these two changes
+# moved exactly five reads, all of them Q3 deliveries headlines: four unclear -> up,
+# and one that says deliveries fell and beat the estimate, down -> unclear.
+#
+# Those two changes are the WIDENED reading, and the operator chose to record it
+# before trusting it (``news_widened_direction_enabled``, False by default). Only
+# two keys are in question, so they are named here and the table the old rules
+# use is DERIVED from the live one: every other key, weight and position is the
+# same object in both, and they cannot drift apart. ``_BULLISH`` is the table the
+# widened reading uses and is, key for key, the table of commit 1a937f8;
+# ``_BULLISH_UNWIDENED`` is the table before 4 Oct (``_OLD_TOPPING_KEY`` in place of
+# ``_TOPPING_KEY``, no ``_BEATING_KEY``).
+_BEATING_KEY = (r"\b(beating|exceeding|surpassing)\b"
+                r"(?=[^.?!;]{0,40}\b(estimates?|expectations?|forecasts?|consensus)\b)")
+_TOPPING_KEY = (r"\btop(s|ped|ping)?\b"
+                r"(?=[^.?!;]{0,40}\b(estimates?|expectations?|forecasts?|consensus)\b)")
+_OLD_TOPPING_KEY = (r"\btop(s|ped)?\b"
+                    r"(?=[^.?!;]{0,40}\b(estimates?|expectations|forecasts?|consensus)\b)")
 _BULLISH: dict[str, float] = {
     r"\bbeat(s|en)?\b": 1.0, r"\bexceed(s|ed)?\b": 1.0,
-    r"\btop(s|ped)?\b(?=[^.?!;]{0,40}\b(estimates?|expectations|forecasts?|consensus)\b)": 0.8,
+    _BEATING_KEY: 1.0,
+    _TOPPING_KEY: 0.8,
     r"\brecord\b": 0.9, r"\bsurge(s|d)?\b": 1.0, r"\bsoar(s|ed)?\b": 1.0,
     r"\brally(ing)?\b": 0.8, r"\bjump(s|ed)?\b": 0.8, r"\bclimb(s|ed)?\b": 0.6,
     r"\bupgrade(s|d)?\b": 1.0, r"\braise(s|d)? (its )?(price )?target\b": 1.0,
@@ -62,6 +106,12 @@ _BULLISH: dict[str, float] = {
     r"\b(swings?|swung|returns?|returned|turns?|turned) to (a )?profit\b": 0.6,
     r"\bdeal\b": 0.4, r"\bpartnership\b": 0.5, r"\bbreakthrough\b": 0.8,
 }
+
+_BULLISH_UNWIDENED: dict[str, float] = {
+    (_OLD_TOPPING_KEY if pattern == _TOPPING_KEY else pattern): weight
+    for pattern, weight in _BULLISH.items() if pattern != _BEATING_KEY
+}
+"""The bullish table as it was before 4 Oct 2026: what decides while the switch is off."""
 
 _BEARISH: dict[str, float] = {
     r"\bmiss(es|ed)?\b": 1.0, r"\bfall(s|en)?\b": 0.8, r"\bdrop(s|ped)?\b": 0.8,
@@ -157,15 +207,46 @@ def _scan(text: str, table: dict[str, float]) -> tuple[float, list[str], float, 
     return w, hits, fw, flipped
 
 
-def read_polarity(title: str, *, threshold: float = 0.15) -> Polarity:
-    """Score a headline's direction.
+# ------------------------------------------------------------------ the switch
+#
+# ``news_widened_direction_enabled`` decides which bullish table reads a headline.
+# It is read HERE, from ``load_config()``, because ``direction_for_cluster`` is
+# called by the engine's view, the dashboard and the premarket recorder with no
+# configuration in hand, and the only way a flag reaches all three is for the one
+# function they share to ask. That makes it a host-only key
+# (``storage.config_table.HOST_ONLY``): a settings-table row cannot reach this
+# reader, so it is refused rather than logged as winning.
+_widened_switch: bool | None = None
+"""The switch as read by this process, or ``None`` before the first read.
 
-    ``threshold`` is the minimum normalised lead one side needs. Below it the
-    read is UNCLEAR, because a near-tie is a contradictory headline rather than
-    a weak signal, and trading it would be trading noise.
+Process-lifetime on purpose, like the fee schedule's commission: the setting
+changes at a restart, and ``load_config()`` costs about 180 microseconds, which is
+too much to pay for every cluster of every cycle."""
+
+
+def widened_direction_enabled() -> bool:
+    """Whether the widened headline reading decides a cluster's direction.
+
+    ``False`` unless the host's ``TBOT_NEWS_WIDENED_DIRECTION_ENABLED`` is a true
+    boolean. Anything that cannot be read -- an unparsable value, a configuration
+    that raises -- is ``False`` too: the OLD rules stand, because a switch whose
+    state is unknown must not be read as the one that changes what is traded. It
+    never raises (a cycle never raises) and says so once, at ERROR.
     """
-    text = title or ""
-    bull, bull_hits, bull_flipped, bull_flip_hits = _scan(text, _BULLISH)
+    global _widened_switch
+    if _widened_switch is None:
+        try:
+            _widened_switch = load_config().get("news_widened_direction_enabled") is True
+        except Exception as exc:
+            log.error("news widened-direction switch could not be read (%s); the "
+                      "old direction rules stay in force", type(exc).__name__)
+            _widened_switch = False
+    return _widened_switch
+
+
+def _read_bullish_table(text: str, table: dict[str, float], threshold: float) -> Polarity:
+    """Score ``text`` against ``table`` (the bullish side) and the bearish table."""
+    bull, bull_hits, bull_flipped, bull_flip_hits = _scan(text, table)
     bear, bear_hits, bear_flipped, bear_flip_hits = _scan(text, _BEARISH)
 
     # A negated bullish word counts toward bearish, and the reverse.
@@ -183,6 +264,142 @@ def read_polarity(title: str, *, threshold: float = 0.15) -> Polarity:
         "up" if score > 0 else "down", score,
         bull_hits + bear_flip_hits, bear_hits + bull_flip_hits,
     )
+
+
+def read_polarity(title: str, *, threshold: float = 0.15,
+                  widened: bool | None = None) -> Polarity:
+    """Score a headline's direction.
+
+    ``threshold`` is the minimum normalised lead one side needs. Below it the
+    read is UNCLEAR, because a near-tie is a contradictory headline rather than
+    a weak signal, and trading it would be trading noise.
+
+    ``widened`` picks the bullish table. ``None``, the default, asks the switch
+    (:func:`widened_direction_enabled`), so no caller can read the widened words
+    while the switch is off by forgetting to ask. ``True`` and ``False`` are for
+    the one caller that needs both readings beside each other.
+    """
+    use_widened = widened_direction_enabled() if widened is None else widened
+    return _read_bullish_table(
+        title or "", _BULLISH if use_widened else _BULLISH_UNWIDENED, threshold)
+
+
+# ---------------------------------------------------------- the record beside it
+#
+# While the switch is off the widened reading is computed for every cluster the
+# words decide and recorded next to the one that decided. Who writes it:
+# ``direction_for_cluster``, on every cycle the engine builds its view and every
+# time the dashboard or the premarket recorder resolves a cluster. Who reads it:
+# the log, where a cluster whose direction the widening WOULD change is said once
+# per process at INFO with both readings, and the in-process record below. What a
+# restart does to it: the in-process record is lost and rebuilt, because the
+# widened reading is a pure function of a cluster's titles and those are stored
+# (``news_item``, keyed by ``cluster_id``), so nothing that cannot be recomputed is
+# lost; the log line is written again once per process per cluster, which is a
+# repeat of the same fact, never a different one. What it is not yet: a column in
+# ``news_cluster``. That needs the schema and ``storage/news_store.py``, which this
+# change does not own.
+
+_RECORD_CAP = 4096
+"""Most clusters held. The oldest goes first; a cluster is re-recorded the next
+cycle it is read, so an evicted one costs one recomputation and nothing else."""
+
+_RECORD_LOCK = threading.Lock()
+"""The dashboard thread and the trading loop both resolve clusters."""
+
+
+@dataclass(frozen=True, slots=True)
+class WidenedRecord:
+    """What the widened reading said about one cluster beside what decided it.
+
+    Keyed by ``cluster_id``, the cluster's own natural key (the hash of its
+    earliest title and the epoch of its first sighting), so recording the same
+    cluster again is the same row, never a second one.
+
+    ``None`` is *unknown*, never zero and never "unclear": ``widened_direction``
+    and ``widened_score`` are ``None`` when the widened reading could not be
+    computed. ``"unclear"`` is a real answer and ``0.0`` is a real score.
+    """
+
+    cluster_id: str
+    live_direction: str
+    live_score: float
+    widened_direction: str | None
+    widened_score: float | None
+    widened_words: tuple[str, ...] = ()
+    """The words only the widened reading found, once each (``topping``,
+    ``not beating``); empty when the two read the same words, or when unknown."""
+
+    @property
+    def changes_direction(self) -> bool | None:
+        """Whether the widening would have decided differently; ``None`` if unknown."""
+        if self.widened_direction is None:
+            return None
+        return self.widened_direction != self.live_direction
+
+
+def _only_widened(wide: Polarity, live: Polarity) -> tuple[str, ...]:
+    """The words the widened reading found that the live one did not, once each."""
+    seen = Counter(live.bullish_hits + live.bearish_hits)
+    extra = Counter(wide.bullish_hits + wide.bearish_hits) - seen
+    return tuple(dict.fromkeys(w for w in wide.bullish_hits + wide.bearish_hits if extra[w] > 0))
+
+
+_RECORDS: dict[str, tuple[str, WidenedRecord]] = {}
+"""``cluster_id`` -> (fingerprint of the titles it was computed from, the record)."""
+
+
+def _recorded() -> list[WidenedRecord]:
+    """A snapshot of the records held by this process, oldest first."""
+    with _RECORD_LOCK:
+        return [record for _, record in _RECORDS.values()]
+
+
+def _record_widened(cluster, titles: str, live: Polarity) -> None:
+    """Compute the widened reading beside ``live`` and keep it. Never raises.
+
+    The live reading has already been decided and is returned by the caller
+    whatever happens here: a failure is logged at DEBUG and drops the record, and
+    never alters a direction. A cluster with no readable ``cluster_id`` is not
+    recorded, because without its natural key a second sighting could not be told
+    from a first, and an invented key would duplicate on every cycle.
+    """
+    try:
+        cluster_id = getattr(cluster, "cluster_id", None)
+        if not isinstance(cluster_id, str) or not cluster_id:
+            return
+        fingerprint = hashlib.sha1(titles.encode("utf-8", "replace")).hexdigest()
+        with _RECORD_LOCK:
+            held = _RECORDS.get(cluster_id)
+        if held is not None and held[0] == fingerprint:
+            return                       # the same titles: the same answer, already kept
+        try:
+            wide = _read_bullish_table(titles, _BULLISH, 0.15)
+        except Exception as exc:
+            log.warning("news widened-direction reading of cluster %s could not be "
+                        "computed (%s); recorded as unknown", cluster_id,
+                        type(exc).__name__)
+            wide = None
+        record = WidenedRecord(
+            cluster_id=cluster_id,
+            live_direction=live.direction, live_score=live.score,
+            widened_direction=None if wide is None else wide.direction,
+            widened_score=None if wide is None else wide.score,
+            widened_words=() if wide is None else _only_widened(wide, live),
+        )
+        with _RECORD_LOCK:
+            _RECORDS[cluster_id] = (fingerprint, record)
+            while len(_RECORDS) > _RECORD_CAP:
+                del _RECORDS[next(iter(_RECORDS))]
+        if record.changes_direction:
+            log.info("news widened-direction record (switch off, not used): cluster %s "
+                     "reads %s (%+.3f) on the old rules and would read %s (%+.3f) on "
+                     "the widened words %s; headlines: %.100s",
+                     cluster_id, record.live_direction, record.live_score,
+                     record.widened_direction, record.widened_score,
+                     "/".join(record.widened_words), titles)
+    except Exception as exc:                          # a record is never worth a cycle
+        log.debug("news widened-direction record skipped: %s", type(exc).__name__)
 
 
 def direction_for_cluster(cluster) -> str:
@@ -217,4 +434,8 @@ def direction_for_cluster(cluster) -> str:
     if prior is not None and str(prior) in ("up", "down"):
         return str(prior)
     titles = " . ".join(i.title for i in cluster.items[:5])
-    return read_polarity(titles).direction
+    if widened_direction_enabled():
+        return read_polarity(titles, widened=True).direction
+    live = read_polarity(titles, widened=False)
+    _record_widened(cluster, titles, live)
+    return live.direction

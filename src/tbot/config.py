@@ -1160,6 +1160,38 @@ DEFAULTS: dict[str, Any] = {
     # It writes nothing any decision reads, and turning it off changes no
     # decision -- only what can be studied afterwards.
     "news_persistence_enabled": True,
+    # --- which words a headline's direction is read from (tbot.compute.polarity) ---
+    # On 4 Oct 2026 two readings were added: "topping expectation" (the -ping
+    # inflection and the singular noun) and "beating / exceeding / surpassing" an
+    # estimate, so the real Q3 deliveries headlines read UP instead of unclear. The
+    # effect measured on the stored news was small -- 3 of 6,397 clusters, none near
+    # the 0.40 floor -- but a future four-outlet headline of that kind clears the
+    # floor and would carry the news path, the first news trade this bot has ever
+    # made, on a reader whose accuracy has never been measured. The operator chose
+    # to record it first (BUILD-STATUS A7), which is this switch.
+    #
+    # **False by default, and the reason is stated.** False: the OLD rules decide a
+    # cluster's direction and score exactly as before 4 Oct, and the widened reading
+    # is computed beside it and recorded -- an in-process record for every cluster
+    # the words decide, and a log line for each one whose direction the widening
+    # would change -- so it can be measured before it is trusted. True: the widened
+    # reading decides, byte for byte as commit 1a937f8 did. It touches no price,
+    # size, limit or contract. The third-party wire cap
+    # (`THIRD_PARTY_WIRE_RELIABILITY`) is a different change in `data/news.py` and
+    # stays live whichever way this is set.
+    #
+    # Arming is one line, `TBOT_NEWS_WIDENED_DIRECTION_ENABLED=true` in `.env`, then
+    # a restart while flat; rollback is the line removed and a restart. Read ONCE
+    # per process by `compute/polarity.py`, which calls `load_config()` itself --
+    # `direction_for_cluster` is called from the engine, the dashboard and the
+    # premarket recorder with no configuration in hand -- so it is a HOST-ONLY key
+    # (`config_table.HOST_ONLY`): a settings-table row would be merged, logged as
+    # winning, and change nothing, so it is refused. Put the line in `.env` so the
+    # dashboard process reads the same value as the bot.
+    #
+    # A NEW key on purpose: a settings-table row outranks a changed default (the
+    # R17D-A lesson), and a key nobody has seen has no stale row.
+    "news_widened_direction_enabled": False,
     # --- sources (each independently switchable; PRD 4.2) ---
     "source_alpaca_enabled": True,
     "source_x_syndication_enabled": True,
