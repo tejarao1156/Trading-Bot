@@ -72,6 +72,11 @@ log = logging.getLogger(__name__)
 
 __all__ = ["LearningLoop"]
 
+_SPLIT_VENUE_ANNOUNCED: set[tuple[str, str]] = set()
+"""``(decision_id, why)`` of every split-venue lesson `withhold_cross_venue` has already
+announced in this process. A log line, not state: it is never read for a decision and never
+saved, so a restart announces each lesson once more, which is what "once per process" means."""
+
 # How long a decision must season before it is judged. Short enough that a day
 # trade is settled the same session, long enough that a one-minute wiggle is not
 # mistaken for the outcome.
@@ -1705,11 +1710,20 @@ class LearningLoop:
             if why is None or getattr(r, "venue", None) is None:
                 out.append(r)
                 continue
-            log.warning(
-                "lesson %s is filed at venue %r, which is where it was "
-                "ENTERED; the ledger says %s, so the venue is withheld and "
-                "the lesson is set aside as split-venue rather than graded",
-                r.decision_id, r.venue, why)
+            # Said once per (lesson, reason) per process. This runs on every
+            # calibration read, summary and restatement, and the same six lessons
+            # were announced 9,198 times; the rows returned (and the
+            # `set_aside_split_venue` count made from them) are the same on every
+            # call, only the log line is not repeated. A changed reason is a new
+            # fact and is announced again.
+            key = (str(r.decision_id), str(why))
+            if key not in _SPLIT_VENUE_ANNOUNCED:
+                _SPLIT_VENUE_ANNOUNCED.add(key)
+                log.warning(
+                    "lesson %s is filed at venue %r, which is where it was "
+                    "ENTERED; the ledger says %s, so the venue is withheld and "
+                    "the lesson is set aside as split-venue rather than graded",
+                    r.decision_id, r.venue, why)
             out.append(replace(r, venue=None))
         return out
 

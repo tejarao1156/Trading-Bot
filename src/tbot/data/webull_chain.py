@@ -99,6 +99,7 @@ import fcntl
 import json
 import logging
 import os
+import stat
 import statistics
 import tempfile
 import time
@@ -356,6 +357,12 @@ the vendor) still count it."""
 _LEDGER_FAR_FUTURE_S = 86400.0
 """An entry stamped further ahead than this is junk and is never kept."""
 
+_LEDGER_BLIND_WINDOW_S = 60.0
+"""How long a limiter that has NEVER read the ledger and finds it unreadable treats the
+window as full. It is the vendor's own window: another writer's sends, which this process
+cannot see, can all have been made inside the last 60 s. Spent once per process, until
+one read succeeds (see :class:`_RollingRequestLimiter`)."""
+
 RATE_LEDGER_ENV = "TBOT_CHAIN_RATE_DIR"
 """Names the directory holding the shared request ledger. Read at builder
 construction; the default is ``~/.trading-bot/webull-rate``."""
@@ -454,9 +461,33 @@ class _RollingRequestLimiter:
     processes deciding in the same few milliseconds can each pass by one
     request; the 12 requests of margin under the vendor's 60 are what cover
     that.
+
+    **One exception to "counts from memory", and it is a blind window.** A
+    limiter that has NEVER read the ledger successfully and finds it
+    unreadable (not UTF-8, not parseable, not a list, a directory, permission
+    denied, or not a regular file -- a FIFO would hang the read, so anything
+    that is not a regular file is unreadable without being opened) cannot see
+    what the other writers on the key have sent, and an empty window is not
+    "nothing was sent" but "not known" (probe P5 of the WO-E-NR2 review:
+    another process had sent 40, this one started over an unreadable file and
+    sent 48 more in seven seconds, 88 in one true window against the vendor's
+    60). So :meth:`remaining` answers 0 until :data:`_LEDGER_BLIND_WINDOW_S`
+    after the first such failure, judged on the ``now`` the caller passes and
+    not on a clock of its own; after that it counts its own sends from memory
+    as above, and its first :meth:`record` repairs the file. A MISSING file is
+    a first run (nobody has sent yet), not an unreadable one, and so is a path
+    under something that is not a directory: no one can have written there.
+    Once ANY read has succeeded, a later unreadable file keeps the behaviour
+    above, with no blind window. The window is spent once per process until a
+    successful read and never re-armed: a limiter blind for ever would never
+    send, never write and never repair the file. A ``now`` that steps back
+    inside the skew allowance (:data:`_LEDGER_MAX_FUTURE_S`) stays blind; one
+    that steps back further is not "inside" the window, so a clock corrected
+    by an hour cannot leave the process blind for the hour.
     """
 
-    __slots__ = ("_foreign", "_limit", "_own", "_path", "_warned", "_writer")
+    __slots__ = ("_blind_from", "_ever_read", "_foreign", "_limit", "_own", "_path",
+                 "_warned", "_writer")
 
     def __init__(self, limit: int, ledger_path: Path | None = None) -> None:
         self._limit = int(limit)
@@ -468,11 +499,29 @@ class _RollingRequestLimiter:
         self._foreign: dict[tuple[float, str], int] = {}
         self._writer = uuid.uuid4().hex
         self._warned = False
+        # Has any read of the ledger succeeded (a missing file is a successful
+        # read of an empty ledger)? Until one has, an unreadable file means the
+        # other writers are unknown.
+        self._ever_read = False
+        # The instant (unix, the caller's `now`) of the first unreadable ledger
+        # this limiter met. Set once and never re-armed; it blinds the limiter
+        # only while `_ever_read` is False (see `_blind`).
+        self._blind_from: float | None = None
 
     def remaining(self, now: dt.datetime) -> int:
         self._absorb_ledger(now)
+        if self._blind(now):
+            return 0
         used = len(self._live_own(now)) + len(self._live_foreign(now))
         return max(0, self._limit - used)
+
+    def _blind(self, now: dt.datetime) -> bool:
+        """Is this the one blind window of a limiter that has never read the ledger?"""
+        if self._ever_read or self._blind_from is None:
+            return False
+        t = now.timestamp()
+        return (self._blind_from - _LEDGER_MAX_FUTURE_S <= t
+                < self._blind_from + _LEDGER_BLIND_WINDOW_S)
 
     def record(self, now: dt.datetime) -> None:
         # Counted first, in memory, before any file is touched: nothing below
@@ -531,30 +580,51 @@ class _RollingRequestLimiter:
         MERGES, never replaces. A missing file is a process nobody has sent
         from yet, not an error. An entry that is not a stamp is skipped, not
         the whole file. A file that cannot be read or parsed AT ALL (not
-        UTF-8, nested past the parser's depth, anything else) is unreadable:
-        warn once and count from memory; it never raises into a cycle."""
+        UTF-8, nested past the parser's depth, not a regular file, anything
+        else) is unreadable: warn once and count from memory; it never raises
+        into a cycle. The first time it is unreadable for a limiter that has
+        never read the ledger, the one blind window opens (see the class)."""
         if self._path is None:
             return
         try:
-            self._merge_file()
+            readable = self._merge_file()
         except Exception as exc:  # a cycle never raises
             self._warn(f"could not read {self._path} ({type(exc).__name__})")
+            readable = False
+        if readable:
+            self._ever_read = True
+        elif self._blind_from is None:
+            # The first failure, once. Whether it makes the limiter blind is
+            # decided in `_blind`, which a successful read (before or after)
+            # switches off.
+            self._blind_from = now.timestamp()
         self._prune_foreign(now)
 
-    def _merge_file(self) -> None:
+    def _merge_file(self) -> bool:
+        """``True`` when the ledger was read (a missing one is read as empty),
+        ``False`` when it exists and could not be."""
         assert self._path is not None
         try:
+            mode = os.stat(self._path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        if not stat.S_ISREG(mode):
+            # Not opened: a FIFO with no writer blocks `open` for ever, and a
+            # character device never ends.
+            self._warn(f"{self._path} is not a regular file")
+            return False
+        try:
             raw = self._path.read_text()
-        except FileNotFoundError:
-            return
+        except FileNotFoundError:  # removed between the stat and the read
+            return True
         try:
             entries = json.loads(raw)
         except (ValueError, RecursionError):
             self._warn(f"{self._path} is not a list of timestamps")
-            return
+            return False
         if not isinstance(entries, list):
             self._warn(f"{self._path} is not a list of timestamps")
-            return
+            return False
         seen: dict[tuple[float, str], int] = {}
         for item in entries:
             try:
@@ -569,6 +639,7 @@ class _RollingRequestLimiter:
                 seen[(stamp, writer)] = seen.get((stamp, writer), 0) + 1
         for key, n in seen.items():
             self._foreign[key] = max(self._foreign.get(key, 0), n)
+        return True
 
     def _prune_foreign(self, now: dt.datetime) -> None:
         """Forget other writers' entries by AGE, whoever wrote them.

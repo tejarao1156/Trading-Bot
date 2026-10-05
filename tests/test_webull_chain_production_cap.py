@@ -547,7 +547,14 @@ def test_an_unusable_ledger_stopped_the_cycle_or_lifted_the_cap(tmp_path: Path):
     file) or read (its content is not a list of timestamps) must neither
     raise -- a cycle never raises, and the builder is constructed on the boot
     path -- nor lift the per-process cap: it falls back to counting this
-    process's own requests."""
+    process's own requests.
+
+    Changed by DATA-HOUSEKEEPING (WO-E-NR2-FOLLOW C2), by design, for the CORRUPT
+    ledger only: a process that has never read the ledger cannot see another
+    writer's sends, so it sits out one 60 s window (its first fetch asks for
+    nothing) and counts its own requests after it. A ledger that cannot exist at
+    all (its directory is a file) has no other writer to be blind to, and still
+    asks at once."""
     rows, answers = _wide_hot_book()
     blocked = tmp_path / "blocked"
     blocked.write_text("a file where the directory should be")
@@ -563,6 +570,10 @@ def test_an_unusable_ledger_stopped_the_cycle_or_lifted_the_cap(tmp_path: Path):
             clock=timeline, wall_clock=timeline.wall, rate_ledger_dir=rate)
 
         builder.fetch(timeline.wall())
+        if rate is corrupt:
+            assert reader.snapshot_at == [], "the blind window was not spent"
+            timeline.t = 61.0
+            builder.fetch(timeline.wall())
 
         assert len(reader.snapshot_at) == SNAPSHOT_REQUESTS_PER_60S, rate.name
 

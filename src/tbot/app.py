@@ -131,7 +131,7 @@ from tbot.data.webull_quotes import (
 from tbot.data.webull_quotes import (
     armed_for as webull_armed_for,
 )
-from tbot.engine import CycleResult, DiscoveredBooking, Engine
+from tbot.engine import ROUTINE_CYCLE_NOTES, CycleResult, DiscoveredBooking, Engine
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
@@ -172,7 +172,12 @@ from tbot.risk.losing_streak import (
     losing_streak,
 )
 from tbot.risk.order import Leg, OrderIntent, Side
-from tbot.risk.portfolio import CapitalEventRefused, affordable_cap, venue_parts
+from tbot.risk.portfolio import (
+    CapitalEventRefused,
+    affordable_cap,
+    real_venues_named,
+    venue_parts,
+)
 from tbot.risk.rules import passes_liquidity
 from tbot.storage import news_store, signal_reading
 from tbot.storage import premarket_call as premarket_store
@@ -726,14 +731,13 @@ def ledger_venues(conn: object, *, fills: list | None = None) -> tuple[str, ...]
 
 
 def _venues_of(rows) -> tuple[str, ...]:
-    """Real venues named by ``load_fills`` rows, in first-seen order."""
-    seen: list[str] = []
-    for _order_id, _key, fill in rows:
-        for name in venue_parts(getattr(fill, "venue", None)):
-            if (name not in SIMULATED_VENUES and name != VENUE_UNKNOWN
-                    and name not in seen):
-                seen.append(name)
-    return tuple(seen)
+    """Real venues named by ``load_fills`` rows, in first-seen order.
+
+    The rule is :func:`tbot.risk.portfolio.real_venues_named`, called and not spelled again
+    here: ``risk.portfolio`` says the two are one rule, and a second copy is how a sixth
+    simulated-venue name gets added to one of them."""
+    return real_venues_named(
+        getattr(fill, "venue", None) for _order_id, _key, fill in rows)
 
 
 class StrandedBookBroker(Broker):
@@ -1428,7 +1432,13 @@ class Application:
         result = self.engine.tick(at)
         log.info(result.summary())
         for err in result.errors:
-            log.warning("cycle error: %s", err)
+            # `errors` also carries the engine's routine every-cycle notes (its own
+            # `ROUTINE_CYCLE_NOTES`: the signal desk's "no view", the flatten window),
+            # which are not failures: 2,630 of 19,342 live "cycle error" lines were one
+            # of them. Those go to DEBUG; anything else stays a WARNING.
+            routine = any(note in str(err) for note in ROUTINE_CYCLE_NOTES)
+            log.log(logging.DEBUG if routine else logging.WARNING,
+                    "cycle error: %s", err)
 
         # Market-structure history. Without this there is nothing to ever ask
         # whether gamma or flow predicted anything, because there is no record.
@@ -5668,6 +5678,26 @@ _PREMARKET_CLOCK_SLACK_S = 30.0
 clock. A fetch stamped later than this is a stalled cycle or a hand-set quote, not a
 read this cycle made."""
 
+_PREMARKET_CLOCK_MAX_AHEAD_S = 2 * _PREMARKET_CLOCK_SLACK_S
+"""The latest the call clock can be after the cycle's start: a fetch stamp at most
+``_PREMARKET_CLOCK_SLACK_S`` after it (see :func:`_premarket_clock`) plus a measured read
+time of at most that again. A cluster first seen after this can never be read."""
+
+PREMARKET_MAX_CLUSTERS = 1_000
+"""The most clusters the recorder is ever handed. Counted AFTER the window filter, so it
+is the clusters the morning's rule would read (a night's news is some hundreds; 1,000 is
+well above any real overnight set). Past it the provider raises and the news reading is
+unknown. It never truncates or samples: a vote count over a subset is invented data."""
+
+
+class PremarketClustersOverCap(RuntimeError):
+    """More clusters fell inside the news window than :data:`PREMARKET_MAX_CLUSTERS`.
+
+    Raised by the clusters provider on purpose. The recorder catches it, records a
+    ``clusters`` error on the morning's row, and the news is read as UNKNOWN (NO CALL
+    ``news_unknown``): the alternative, a tally over part of the set, would be a
+    measurement nobody made."""
+
 
 def _aware_dt(value: object) -> bool:
     return isinstance(value, dt.datetime) and value.tzinfo is not None
@@ -5724,11 +5754,58 @@ def _premarket_clock(quote: object, cycle_start: dt.datetime,
     return fetched + dt.timedelta(seconds=float(read_s))
 
 
-def _premarket_clusters(engine: object) -> list:
-    """A deep COPY of the engine's clusters (B5). ``NewsCluster`` is a mutable ``slots``
-    dataclass holding a mutable list, so a recorder that sorted or edited what it was
-    handed would edit the engine's own world; an import test cannot see that."""
-    return copy.deepcopy(list(getattr(engine, "last_clusters", None) or ()))
+def _premarket_news_window(cycle_start: object):
+    """``(start, latest)``: the clusters ``read_news`` can keep, or ``None`` for no filter.
+
+    ``read_news`` discards a cluster first seen before the previous session's close
+    (``news_window_start``) or after the call time. The call time is the loop's call
+    clock, which is the cycle's start plus at most :data:`_PREMARKET_CLOCK_MAX_AHEAD_S`;
+    using that as the upper end keeps this a SUPERSET of what the rule keeps, so the rule
+    still makes the exact cut and the reading is the one an unfiltered copy would give.
+    No cycle start, no session that day or no previous session: no window, no filter (the
+    rule then reports the news unknown on its own).
+    """
+    if not _aware_dt(cycle_start):
+        return None
+    session = session_for(market_date(cycle_start))
+    start = premarket_rule.news_window_start(session) if session is not None else None
+    if start is None:
+        return None
+    return start, cycle_start + dt.timedelta(seconds=_PREMARKET_CLOCK_MAX_AHEAD_S)
+
+
+def _premarket_in_window(cluster: object, window: tuple) -> bool:
+    """Would ``read_news`` consider this cluster? Reads ``first_seen`` only: no copy."""
+    try:
+        seen = cluster.first_seen          # type: ignore[attr-defined]
+    except Exception:
+        return False                       # ``votes_from_clusters`` skips an unreadable one
+    start, latest = window
+    return _aware_dt(seen) and start <= seen <= latest
+
+
+def _premarket_clusters(engine: object, cycle_start: object = None) -> list:
+    """A deep COPY of the engine's clusters the morning's rule can read (B5).
+
+    ``NewsCluster`` is a mutable ``slots`` dataclass holding a mutable list, so a recorder
+    that sorted or edited what it was handed would edit the engine's own world; an import
+    test cannot see that. Only the clusters inside the news window are copied: ``read_news``
+    discards the rest, and copying them cost about 70 ms at 320 clusters and 2.3 s at 10,000
+    (PM-C-FOLLOW). They are selected by reading ``first_seen``, which copies nothing.
+
+    More than :data:`PREMARKET_MAX_CLUSTERS` survivors RAISES :class:`PremarketClustersOverCap`
+    rather than returning a subset: the recorder records the error and the news is unknown.
+    """
+    held = list(getattr(engine, "last_clusters", None) or ())
+    window = _premarket_news_window(cycle_start)
+    if window is not None:
+        held = [c for c in held if _premarket_in_window(c, window)]
+    if len(held) > PREMARKET_MAX_CLUSTERS:
+        raise PremarketClustersOverCap(
+            f"{len(held)} clusters fall inside the news window, past the cap of "
+            f"{PREMARKET_MAX_CLUSTERS}; none is read, because a vote over part of them "
+            f"is not a measurement")
+    return copy.deepcopy(held)
 
 
 def _premarket_news_health(registry: object) -> list[NewsFeedState]:
@@ -5806,9 +5883,12 @@ class _PremarketFeed:
 
     def clusters(self) -> list:
         started = time.monotonic()
-        copied = _premarket_clusters(self.engine)
-        self.last_copy_ms = (time.monotonic() - started) * 1000.0
-        return copied
+        try:
+            return _premarket_clusters(self.engine, self.cycle_start)
+        finally:
+            # Measured whether it returned or raised, so the cycle's log line says how
+            # long a refusal took too.
+            self.last_copy_ms = (time.monotonic() - started) * 1000.0
 
     def news_health(self) -> list[NewsFeedState]:
         return _premarket_news_health(self.registry)
