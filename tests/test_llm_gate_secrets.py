@@ -44,6 +44,10 @@ from tbot.llm.pinned import PINNED
 from tbot.llm.quota import ProviderQuota, QuotaLedger
 from tbot.llm.router import FreeFirstRouter, ModelSpec
 
+# Ambient model keys before collection that src does NOT read, to prove the belt blanks them (D1)
+os.environ["OPENROUTER_STUDY_KEY"] = "dummy-study-key"
+os.environ["TYPESAFE_DUMMY"] = "dummy-typesafe-key"
+
 KEY = "sk-or-v1-0123456789abcdef-TOPSECRET-VALUE"
 
 
@@ -206,6 +210,8 @@ def test_no_test_could_see_an_openrouter_key(tmp_path):
     assert "PATH" not in names
 
     # And in the running test the belt really is on: every such name is present and empty.
+    assert os.environ.get("OPENROUTER_STUDY_KEY") == "", "belt must blank unread OPENROUTER_* keys"
+    assert os.environ.get("TYPESAFE_DUMMY") == "", "belt must blank unread TYPESAFE_* keys"
     for name in conftest.model_key_names(os.environ):
         assert os.environ.get(name, "") == "", name
     from dotenv import load_dotenv
