@@ -26,7 +26,18 @@ from tbot.risk.rules import RiskDecision, Verdict
 from tbot.storage import shadow as shadow_db
 from tbot.storage.db import connect, migrate
 from tbot.storage.option_book import OptionBookRecorder
-from tests.test_risk_rules import quote
+from tests.test_risk_rules import quote as _clean_quote
+
+
+def quote(**kw):
+    """The contract these tests were written against: bid 1.38, ask 1.42 (a $0.04 spread).
+
+    The shared ``quote()`` was narrowed to 1.39 / 1.41 on 2026-10-05 so that a "clean" order
+    clears the operator's cost gate (multiple 4, a $12 quick-profit tier: friction over $3.00 is
+    refused). This file is about fill pricing and the shadow row's recorded quote, not about the
+    gate, and its numbers are the wider spread's, so it states them.
+    """
+    return _clean_quote(**{"bid": 1.38, "ask": 1.42, **kw})
 
 AT = dt.datetime(2026, 9, 8, 13, 50, tzinfo=dt.UTC)
 
