@@ -130,6 +130,15 @@ HOST_ONLY: frozenset[str] = frozenset({
     # Read by `data/databento_cli.py` off its own `load_config()`, in a separate
     # process that never opens the settings table.
     "databento_budget_usd",
+    # Read by `compute/polarity.py`, which calls `load_config()` itself the first
+    # time a cluster's direction is asked for. `direction_for_cluster` is called by
+    # the engine, the dashboard and the premarket recorder with no configuration in
+    # hand, so nothing can hand it the overlaid one. A row of True would be merged,
+    # logged as the table winning, and change no direction. It is a boolean, so its
+    # bound is its type: the default is False, a row must be a bool, and the host's
+    # `TBOT_NEWS_WIDENED_DIRECTION_ENABLED` must parse as one or `load_config` raises
+    # at boot (the reader itself then keeps the old rules, never the widened ones).
+    "news_widened_direction_enabled",
 })
 """Keys whose only reader takes this host's configuration and never the table's.
 

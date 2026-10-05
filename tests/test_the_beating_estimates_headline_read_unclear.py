@@ -27,8 +27,20 @@ import datetime as dt
 
 import pytest
 
+from tbot.compute import polarity
 from tbot.compute.polarity import direction_for_cluster, read_polarity
 from tbot.data.news import EventClass, NewsCluster, NewsItem
+
+
+@pytest.fixture(autouse=True)
+def _the_widened_reading_is_switched_on(monkeypatch):
+    """This file pins the WIDENED reading, which decides only while
+    ``news_widened_direction_enabled`` is true. It ships False (NEWS-SWITCH), so
+    these tests run with it on; ``tests/test_a_widened_direction_reading_reached_
+    a_score_while_the_switch_was_off.py`` pins the other side. No assertion in
+    this file changed."""
+    monkeypatch.setattr(polarity, "_widened_switch", True)
+
 
 # Verbatim from the ledger (news_item.title), including the line breaks.
 STORED_BEATING = [
