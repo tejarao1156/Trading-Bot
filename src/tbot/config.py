@@ -1196,6 +1196,8 @@ DEFAULTS: dict[str, Any] = {
     # There is NO key for the hours rule: a switch that disables the operator's
     # constraint is a hole. Relaxing it is a code change through the gate.
     "llm_shadow_enabled": True,
+    "llm_window_start_et": "04:00",
+    "llm_preopen_enabled": True,
     "llm_mimo_enabled": True,
     "llm_jev_enabled": True,
     # Which OpenRouter path the decision model uses. The alpha path was never

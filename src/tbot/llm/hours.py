@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from tbot.compute.timeto import market_date
-from tbot.market_calendar import Session, session_for
+from tbot.market_calendar import ET, Session, session_for
 
 __all__ = [
     "CANARY_WINDOW_MIN",
@@ -88,6 +88,11 @@ class Use(StrEnum):
     :class:`~tbot.llm.gate.LiveGate` refuses it outright."""
 
 
+class Phase(StrEnum):
+    PREOPEN = "preopen"
+    SESSION = "session"
+
+
 class HoursReason(StrEnum):
     OPEN = "OPEN"
     NAIVE_TIMESTAMP = "NAIVE_TIMESTAMP"
@@ -95,6 +100,7 @@ class HoursReason(StrEnum):
     NO_SESSION = "NO_SESSION"
     NOT_RTH = "NOT_RTH"
     OUTSIDE_USE_WINDOW = "OUTSIDE_USE_WINDOW"
+
 
 
 def wall_now() -> dt.datetime:
@@ -128,6 +134,7 @@ class HoursCheck:
     session: Session | None = None
     window_end: dt.datetime | None = None
     detail: str = ""
+    phase: Phase | None = None
 
 
 def _closed(reason: HoursReason, detail: str = "", *, day: dt.date | None = None,
@@ -137,18 +144,30 @@ def _closed(reason: HoursReason, detail: str = "", *, day: dt.date | None = None
 
 
 def use_window(use: Use, session: Session,
-               margin_min: float) -> tuple[dt.datetime, dt.datetime] | None:
+               margin_min: float, window_start_et: str = "04:00", preopen_enabled: bool = True) -> tuple[dt.datetime, dt.datetime] | None:
     """``(start, end)`` of the window ``use`` may be called in, or ``None``.
 
     ``LEGACY`` has no window: it is not a use the gate admits. News and drive
-    end ``margin_min`` before the close; the canary is the first half hour.
+    end ``margin_min`` before the close; the canary is the first half hour of the allowed window.
     """
     if use is Use.LEGACY:
         return None
+    try:
+        h, m = map(int, window_start_et.split(":"))
+        start_time = dt.time(h, m)
+    except ValueError:
+        start_time = dt.time(4, 0)
+    
+    start_et = session.open.astimezone(ET).replace(hour=start_time.hour, minute=start_time.minute, second=0, microsecond=0)
+    start = start_et.astimezone(dt.UTC)
+    
+    if not preopen_enabled or start >= session.open:
+        start = session.open
+        
     if use is Use.CANARY:
         end = session.open + dt.timedelta(minutes=CANARY_WINDOW_MIN)
         return session.open, min(end, session.close)
-    return session.open, session.close - dt.timedelta(minutes=margin_min)
+    return start, session.close - dt.timedelta(minutes=margin_min)
 
 
 def _locate(now: dt.datetime) -> tuple[dt.date, Session] | HoursCheck:
@@ -170,8 +189,8 @@ def _locate(now: dt.datetime) -> tuple[dt.date, Session] | HoursCheck:
     return day, session
 
 
-def rth_open(now: dt.datetime) -> bool:
-    """Whether ``now`` is inside the regular session, half-open ``[open, close)``.
+def rth_open(now: dt.datetime, window_start_et: str = "04:00", preopen_enabled: bool = True) -> bool:
+    """Whether ``now`` is inside the allowed window, half-open ``[start, close)``.
 
     The outer wall. False for a naive timestamp, an unreadable calendar and a
     day with no session; never raises.
@@ -180,32 +199,48 @@ def rth_open(now: dt.datetime) -> bool:
     if isinstance(located, HoursCheck):
         return False
     try:
-        return located[1].contains(now)
+        day, session = located
+        if not preopen_enabled:
+            return session.contains(now)
+        try:
+            h, m = map(int, window_start_et.split(":"))
+            start_time = dt.time(h, m)
+        except ValueError:
+            start_time = dt.time(4, 0)
+        
+        start_et = session.open.astimezone(ET).replace(hour=start_time.hour, minute=start_time.minute, second=0, microsecond=0)
+        start = start_et.astimezone(dt.UTC)
+        if start >= session.open:
+            start = session.open
+        return start <= now < session.close
     except Exception:
         return False
 
 
-def check(now: dt.datetime, use: Use, margin_min: float) -> HoursCheck:
+def check(now: dt.datetime, use: Use, margin_min: float,
+          window_start_et: str = "04:00", preopen_enabled: bool = True) -> HoursCheck:
     """May a model be called for ``use`` at ``now``? Fails CLOSED, never raises."""
     located = _locate(now)
     if isinstance(located, HoursCheck):
         return located
     day, session = located
     try:
-        if not session.contains(now):
-            return _closed(HoursReason.NOT_RTH,
-                           f"{now.isoformat()} is outside {session.open.isoformat()} "
-                           f"to {session.close.isoformat()}", day=day, session=session)
-        window = use_window(use, session, margin_min)
+        window = use_window(use, session, margin_min, window_start_et, preopen_enabled)
         if window is None:
             return _closed(HoursReason.OUTSIDE_USE_WINDOW, f"{use} has no window",
                            day=day, session=session)
         start, end = window
         if not (start <= now < end):
+            # Also catch if it's completely outside the session's overall bounds, to preserve NOT_RTH
+            if now < start or now >= session.close:
+                return _closed(HoursReason.NOT_RTH,
+                               f"{now.isoformat()} is outside {start.isoformat()} "
+                               f"to {session.close.isoformat()}", day=day, session=session)
             return _closed(HoursReason.OUTSIDE_USE_WINDOW,
                            f"{use} window is {start.isoformat()} to {end.isoformat()}",
                            day=day, session=session, window_end=end)
-        return HoursCheck(True, HoursReason.OPEN, day, session, end)
+        phase = Phase.PREOPEN if now < session.open else Phase.SESSION
+        return HoursCheck(True, HoursReason.OPEN, day, session, end, phase=phase)
     except Exception as exc:
         log.error("model gate hours check failed (%s); staying closed",
                   type(exc).__name__)

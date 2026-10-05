@@ -376,7 +376,8 @@ class LiveGate:
             raise _Closed(Refusal.NOT_OWNER, "this process does not hold llm.lock")
         if self._kill_present():
             raise _Closed(Refusal.KILL_FILE, str(self._kill_file))
-        check = hours.check(now, use, settings.window_end_margin_min)
+        check = hours.check(now, use, settings.window_end_margin_min,
+                            settings.window_start_et, settings.preopen_enabled)
         if not check.ok:
             raise _Closed(_HOURS_TO_REFUSAL[check.reason], check.detail, check.market_date)
         return check
@@ -532,11 +533,20 @@ class LiveGate:
         if use is Use.NEWS:
             hour_cap = min(plan.news_per_hour_cap, settings.news_per_hour_cap)
             first30 = use_cap // 4
+        day_calls = min(ceilings["day_calls"], settings.day_calls)
+        day_tokens = min(ceilings["day_tokens"], settings.day_tokens)
+        day_usd_micro = min(ceilings["day_usd_micro"], settings.day_usd_micro)
+
+        if check.phase is hours.Phase.PREOPEN:
+            day_calls = int(day_calls * 0.4)
+            day_tokens = int(day_tokens * 0.4)
+            day_usd_micro = int(day_usd_micro * 0.4)
+
         return Limits(
             use_cap=use_cap, max_attempts=max_attempts,
-            day_calls=min(ceilings["day_calls"], settings.day_calls),
-            day_tokens=min(ceilings["day_tokens"], settings.day_tokens),
-            day_usd_micro=min(ceilings["day_usd_micro"], settings.day_usd_micro),
+            day_calls=day_calls,
+            day_tokens=day_tokens,
+            day_usd_micro=day_usd_micro,
             month_usd_micro=min(ceilings["month_usd_micro"], settings.month_usd_micro),
             month_dates=tuple(d.isoformat() for d in hours.last_sessions(check.market_date, 21)),
             hour_cap=hour_cap, first30_cap=first30,

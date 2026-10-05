@@ -48,8 +48,8 @@ def _ticket(when: dt.datetime, use: Use = Use.NEWS) -> Ticket:
 
 # ----------------------------------------------------------------- the outer wall
 @pytest.mark.parametrize("when, refusal", [
-    (et(6, 0), Refusal.NOT_RTH),                                   # the 06:00 boot
-    (et(9, 29, 59, micro=900_000), Refusal.NOT_RTH),               # a tenth of a second early
+    (et(3, 59, 59), Refusal.NOT_RTH),                                   # the 06:00 boot
+    (et(3, 59, 59, micro=900_000), Refusal.NOT_RTH),               # a tenth of a second early
     (et(10, 0, day=dt.date(2026, 10, 10)), Refusal.NO_SESSION),    # a Saturday
     (et(10, 0, day=FRIDAY_3_JUL), Refusal.NO_SESSION),             # Independence Day observed
     (et(10, 0, day=dt.date(2026, 11, 26)), Refusal.NO_SESSION),    # Thanksgiving
@@ -96,13 +96,13 @@ def test_the_model_window_used_sixteen_hundred_on_an_early_close(day):
 
 
 def test_the_model_gate_used_a_fixed_utc_offset():
-    # The clock changed on 1 Nov 2026: 09:30 ET is 13:30Z before it and 14:30Z after.
+    # The clock changed on 1 Nov 2026: 04:00 ET is 08:00Z before it and 09:00Z after.
     after = dt.date(2026, 11, 2)
     utc = dt.UTC
-    assert hours.rth_open(dt.datetime(2026, 11, 2, 14, 30, tzinfo=utc)) is True
-    assert hours.rth_open(dt.datetime(2026, 11, 2, 14, 29, tzinfo=utc)) is False
-    assert hours.rth_open(dt.datetime(2026, 10, 30, 13, 30, tzinfo=utc)) is True
-    assert hours.rth_open(dt.datetime(2026, 10, 30, 13, 29, tzinfo=utc)) is False
+    assert hours.rth_open(dt.datetime(2026, 11, 2, 9, 0, tzinfo=utc)) is True
+    assert hours.rth_open(dt.datetime(2026, 11, 2, 8, 59, tzinfo=utc)) is False
+    assert hours.rth_open(dt.datetime(2026, 10, 30, 8, 0, tzinfo=utc)) is True
+    assert hours.rth_open(dt.datetime(2026, 10, 30, 7, 59, tzinfo=utc)) is False
     # 16:00 ET is 21:00Z after the change and 20:00Z before it.
     assert hours.rth_open(dt.datetime(2026, 11, 2, 20, 59, 59, tzinfo=utc)) is True
     assert hours.rth_open(dt.datetime(2026, 11, 2, 21, 0, tzinfo=utc)) is False
@@ -171,7 +171,7 @@ def test_the_hours_gate_read_the_snapshot_clock_not_the_wall_clock(tmp_path, mon
     assert list(inspect.signature(LiveGate.admit).parameters) == ["self", "req"]
     assert list(inspect.signature(LiveGate.recheck).parameters) == ["self", "ticket"]
     # A request built from an in-session snapshot is still refused by a 06:00 wall clock.
-    rig = build_rig(tmp_path, monkeypatch, now=et(6, 0))
+    rig = build_rig(tmp_path, monkeypatch, now=et(3, 59, 59))
     request = egress_request()
     assert not hasattr(request, "now") and "snapshot" not in str(request.body)
     assert rig.gate.admit(request).refusal is Refusal.NOT_RTH
@@ -377,7 +377,7 @@ def test_a_decision_call_reached_the_wire_without_the_gate():
 
 def test_a_closed_gate_admission_is_an_admission_with_a_refusal_and_no_ticket(
         tmp_path, monkeypatch):
-    rig = build_rig(tmp_path, monkeypatch, now=et(6, 0))
+    rig = build_rig(tmp_path, monkeypatch, now=et(3, 59, 59))
     admission = rig.gate.admit(egress_request())
     assert isinstance(admission, Admission)
     assert admission.ticket is None and admission.refusal is Refusal.NOT_RTH

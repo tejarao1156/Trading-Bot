@@ -115,7 +115,7 @@ NEVER_SHARED: frozenset[str] = frozenset({
     # the two pinned models on, loosen a budget or move the window's end would be
     # a second path to spend; every one of these is a host decision, set in the
     # environment and read once at boot by `tbot.llm.budget.LlmSettings`.
-    "llm_shadow_enabled", "llm_mimo_enabled", "llm_jev_enabled", "llm_decision_path",
+    "llm_shadow_enabled", "llm_window_start_et", "llm_preopen_enabled", "llm_mimo_enabled", "llm_jev_enabled", "llm_decision_path",
     "llm_day_ceiling_usd", "llm_day_ceiling_tokens", "llm_day_ceiling_calls",
     "llm_month_ceiling_usd", "llm_cap_news", "llm_cap_drive", "llm_cap_canary",
     "llm_news_per_hour_cap", "llm_window_end_margin_min", "llm_call_timeout_s",

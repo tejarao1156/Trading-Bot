@@ -34,7 +34,8 @@ from tbot.storage.config_table import BOUNDS, NEVER_SHARED, validate_overlay
 SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "tbot"
 
 NEW_KEYS = (
-    "llm_shadow_enabled", "llm_mimo_enabled", "llm_jev_enabled", "llm_decision_path",
+    "llm_shadow_enabled", "llm_window_start_et", "llm_preopen_enabled",
+    "llm_mimo_enabled", "llm_jev_enabled", "llm_decision_path",
     "llm_day_ceiling_usd", "llm_day_ceiling_tokens", "llm_day_ceiling_calls",
     "llm_month_ceiling_usd", "llm_cap_news", "llm_cap_drive", "llm_cap_canary",
     "llm_news_per_hour_cap", "llm_window_end_margin_min", "llm_call_timeout_s",

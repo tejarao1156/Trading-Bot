@@ -68,10 +68,10 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 PLAN_VERSION = 1
-PLAN_EARLIEST_ET = dt.time(8, 30)
+PLAN_EARLIEST_ET = dt.time(3, 55)
 """The sidecar writes the day's row on its first pass at or after this time (after
-the 06:00 boot and the calendar read) and strictly before the open. 08:30, not
-09:00, so a check at 08:50 can see today's row."""
+the 06:00 boot and the calendar read) and strictly before the open. 03:55, not
+09:00, so a check at 03:55 can see today's row."""
 
 INSUFFICIENT_FLOOR = 30
 """Sessions of model use before a recorded rate is a finding."""
@@ -175,6 +175,8 @@ class LlmSettings:
     """
 
     shadow_enabled: bool
+    window_start_et: str
+    preopen_enabled: bool
     mimo_enabled: bool
     jev_enabled: bool
     decision_path: str
@@ -215,6 +217,17 @@ class LlmSettings:
         """The validator. Never raises; every problem is named in ``problems``."""
         problems: list[str] = []
         shadow = _boolean(cfg, "llm_shadow_enabled", problems)
+        preopen = _boolean(cfg, "llm_preopen_enabled", problems)
+        start_et = cfg.get("llm_window_start_et")
+        if not isinstance(start_et, str):
+            problems.append(_problem("llm_window_start_et", start_et, "unknown input, not a string"))
+            start_et = "04:00"
+        else:
+            try:
+                dt.datetime.strptime(start_et, "%H:%M")
+            except ValueError:
+                problems.append(_problem("llm_window_start_et", start_et, "must be HH:MM"))
+                start_et = "04:00"
         mimo = _boolean(cfg, "llm_mimo_enabled", problems)
         jev = _boolean(cfg, "llm_jev_enabled", problems)
         path = cfg.get("llm_decision_path")
@@ -273,7 +286,8 @@ class LlmSettings:
                                      "out of range 16..300"))
 
         return cls(
-            shadow_enabled=shadow, mimo_enabled=mimo, jev_enabled=jev,
+            shadow_enabled=shadow, window_start_et=start_et, preopen_enabled=preopen,
+            mimo_enabled=mimo, jev_enabled=jev,
             decision_path=path, day_usd_micro=_micro(day_usd), day_tokens=day_tokens,
             day_calls=day_calls, month_usd_micro=_micro(month_usd),
             cap_news=cap_news, cap_drive=cap_drive, cap_canary=cap_canary,
