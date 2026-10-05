@@ -403,8 +403,9 @@ class LiveGate:
                     refusal = None
             raise _Closed(refusal or default, f"{state}: {reason}", day)
 
-    def _check_breaker(self, now: dt.datetime, day: dt.date, route: Route) -> None:
-        if not self.breaker.allow((HOST, route.value), now):
+    def _check_breaker(self, now: dt.datetime, day: dt.date, route: Route,
+                       probe_id: str | None = None) -> None:
+        if not self.breaker.allow((HOST, route.value), now, probe_id=probe_id):
             until = self.breaker.until((HOST, route.value), now)
             raise _Closed(Refusal.BREAKER_OPEN,
                           f"open until {until.isoformat() if until else '?'}", day)
@@ -477,7 +478,7 @@ class LiveGate:
             raise _Closed(Refusal.SHADOW_OFF, f"{pin.model_id} is switched off", day)
 
         self._pauses(now, day, pin.model_id, req.route)
-        self._check_breaker(now, day, req.route)
+        self._check_breaker(now, day, req.route, probe_id=req.call_key)
 
         spec = USE_SPECS[req.use]
         in_cap = spec.in_cap(req.route)
@@ -628,7 +629,7 @@ class LiveGate:
                 raise _Closed(Refusal.OUTSIDE_USE_WINDOW, "the plan's window has ended",
                               check.market_date)
             self._pauses(now, check.market_date, ticket.model_id, ticket.route)
-            self._check_breaker(now, check.market_date, ticket.route)
+            self._check_breaker(now, check.market_date, ticket.route, probe_id=ticket.call_key)
             return Admission(True, ticket=ticket)
         except _Closed as closed:
             with self._lock:

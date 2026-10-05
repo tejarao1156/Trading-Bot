@@ -62,6 +62,8 @@ class _State:
     consecutive: int = 0
     level: int = 0
     open_until: dt.datetime | None = None
+    probing: bool = False
+    probe_id: str | None = None
 
 
 class HostBreaker:
@@ -84,12 +86,21 @@ class HostBreaker:
     def _now(self, now: dt.datetime | None) -> dt.datetime:
         return hours.wall_now() if now is None else now
 
-    def allow(self, key: tuple[str, str], now: dt.datetime | None = None) -> bool:
+    def allow(self, key: tuple[str, str], now: dt.datetime | None = None,
+              *, probe_id: str | None = None) -> bool:
         """Whether a request may be made to ``key`` now."""
         at = self._now(now)
         with self._lock:
             state = self._states.get(key)
-            return state is None or state.open_until is None or at >= state.open_until
+            if state is None or state.open_until is None:
+                return True
+            if at < state.open_until:
+                return False
+            if state.probing:
+                return probe_id is not None and state.probe_id == probe_id
+            state.probing = True
+            state.probe_id = probe_id
+            return True
 
     def until(self, key: tuple[str, str], now: dt.datetime | None = None
               ) -> dt.datetime | None:
@@ -97,9 +108,11 @@ class HostBreaker:
         at = self._now(now)
         with self._lock:
             state = self._states.get(key)
-            if state is None or state.open_until is None or at >= state.open_until:
+            if state is None or state.open_until is None:
                 return None
-            return state.open_until
+            if at < state.open_until or state.probing:
+                return state.open_until
+            return None
 
     def record_success(self, key: tuple[str, str]) -> None:
         with self._lock:
@@ -116,6 +129,8 @@ class HostBreaker:
         with self._lock:
             state = self._states.setdefault(key, _State())
             state.consecutive += 1
+            state.probing = False
+            state.probe_id = None
             already_open = state.open_until is not None and at < state.open_until
             if until is not None:
                 ceiling = at + dt.timedelta(seconds=MAX_PROVIDER_RESET_S)
