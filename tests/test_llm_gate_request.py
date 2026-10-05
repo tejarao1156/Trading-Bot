@@ -435,3 +435,44 @@ def test_the_openrouter_request_carried_a_project_name(tmp_path, monkeypatch):
     assert set(body) <= {"model", "messages", "max_tokens", "stream", "temperature",
                          "response_format", "reasoning", "provider"}
     assert "user" not in body
+
+
+def test_the_gate_trusted_an_egress_body_that_differed_from_the_reservation(tmp_path, monkeypatch):
+    from _llm_gate_support import chat_body
+    rig = build_rig(tmp_path, monkeypatch, now=et(9, 40))
+
+    # 1. max_tokens mismatch
+    bad_max = egress_request(call_key="k-bad-max", body=chat_body(max_tokens=100000))
+    res = rig.gate.admit(bad_max)
+    assert not res.ok and res.refusal in (Refusal.MODEL_PIN_MISMATCH, Refusal.BODY_KEY_NOT_ALLOWED, Refusal.PROMPT_OVER_BUDGET)
+
+    # 2. missing max_tokens
+    no_max = chat_body()
+    del no_max["max_tokens"]
+    res = rig.gate.admit(egress_request(call_key="k-no-max", body=no_max))
+    assert not res.ok
+
+    # 3. stream is True
+    stream_true = egress_request(call_key="k-stream", body=chat_body(stream=True))
+    res = rig.gate.admit(stream_true)
+    assert not res.ok and res.refusal in (Refusal.BODY_KEY_NOT_ALLOWED, Refusal.MODEL_PIN_MISMATCH)
+
+    # 4. reasoning not disabled
+    reasoning_on = egress_request(call_key="k-reasoning", body=chat_body(reasoning={"enabled": True}))
+    res = rig.gate.admit(reasoning_on)
+    assert not res.ok and res.refusal in (Refusal.REASONING_NOT_OFF, Refusal.BODY_KEY_NOT_ALLOWED)
+
+    # 5. temperature not 0
+    temp_nonzero = egress_request(call_key="k-temp", body=chat_body(temperature=0.7))
+    res = rig.gate.admit(temp_nonzero)
+    assert not res.ok and res.refusal in (Refusal.BODY_KEY_NOT_ALLOWED, Refusal.MODEL_PIN_MISMATCH)
+
+
+def test_a_prompt_larger_than_its_token_reservation_was_admitted(tmp_path, monkeypatch):
+    from _llm_gate_support import chat_body
+    rig = build_rig(tmp_path, monkeypatch, now=et(9, 40))
+    huge_messages = [{"role": "user", "content": "x " * 2000}]  # ~2000 tokens
+    huge_body = chat_body(messages=huge_messages)
+    req = egress_request(call_key="k-huge", body=huge_body, est=10)
+    res = rig.gate.admit(req)
+    assert not res.ok and res.refusal is Refusal.PROMPT_OVER_BUDGET

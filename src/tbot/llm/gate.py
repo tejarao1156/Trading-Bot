@@ -472,6 +472,7 @@ class LiveGate:
         problem = body_problem(req.route, req.body, legacy=False)
         if problem:
             raise _Closed(Refusal.BODY_KEY_NOT_ALLOWED, problem, day)
+        self._cross_check_body(req, day)
         if not model_enabled(settings, pin.model_id):
             raise _Closed(Refusal.SHADOW_OFF, f"{pin.model_id} is switched off", day)
 
@@ -539,6 +540,46 @@ class LiveGate:
             month_dates=tuple(d.isoformat() for d in hours.last_sessions(check.market_date, 21)),
             hour_cap=hour_cap, first30_cap=first30,
             session_open=check.session.open.astimezone(dt.UTC))
+
+    @staticmethod
+    def _cross_check_body(req: EgressRequest, day: dt.date) -> None:
+        """Cross-check request body against egress reservation fields (H1a)."""
+        if req.route is Route.CHAT and not req.legacy:
+            body_max = req.body.get("max_tokens")
+            if not isinstance(body_max, int) or isinstance(body_max, bool) or body_max != req.max_out_tokens:
+                raise _Closed(Refusal.MODEL_PIN_MISMATCH,
+                              f"body max_tokens ({body_max!r}) does not equal reserved cap ({req.max_out_tokens})", day)
+            if req.body.get("stream") is not False:
+                raise _Closed(Refusal.BODY_KEY_NOT_ALLOWED, "body stream must be False", day)
+            if req.body.get("temperature") != 0.0 and req.body.get("temperature") != 0:
+                raise _Closed(Refusal.BODY_KEY_NOT_ALLOWED, "body temperature must be 0", day)
+            if req.body.get("reasoning") != {"enabled": False}:
+                raise _Closed(Refusal.REASONING_NOT_OFF, "body reasoning must be disabled", day)
+
+        from tbot.llm.prompt_shape import estimate_tokens
+        if req.route is Route.CHAT:
+            messages = req.body.get("messages")
+            if isinstance(messages, list):
+                prompt_tokens = sum(
+                    estimate_tokens(str(m.get("content", "")))
+                    for m in messages if isinstance(m, Mapping)
+                )
+                if prompt_tokens > req.est_prompt_tokens + 16:
+                    raise _Closed(Refusal.PROMPT_OVER_BUDGET,
+                                  f"body prompt tokens ({prompt_tokens}) exceed reservation ({req.est_prompt_tokens})", day)
+        elif req.route is Route.DECISION:
+            import json
+            state = req.body.get("state", "")
+            questions = req.body.get("questions", {})
+            try:
+                state_str = json.dumps(state, ensure_ascii=True)
+                q_str = json.dumps(questions, ensure_ascii=True)
+                prompt_tokens = estimate_tokens(state_str) + estimate_tokens(q_str)
+                if prompt_tokens > req.est_prompt_tokens + 16:
+                    raise _Closed(Refusal.PROMPT_OVER_BUDGET,
+                                  f"body prompt tokens ({prompt_tokens}) exceed reservation ({req.est_prompt_tokens})", day)
+            except (TypeError, ValueError):
+                pass
 
     def _exhaust(self, refusal: Refusal, model_id: str, day: dt.date, detail: str) -> None:
         """A ceiling reached is sticky for the market date: it does not re-arm at
