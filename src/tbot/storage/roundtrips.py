@@ -940,8 +940,11 @@ def pnl_summary(trips: list[RoundTrip], *, now: dt.datetime) -> dict:
     the total and listed in ``book_total["not_counted"]`` as ``{trades, net,
     tiers, why}`` -- beside it, never added. The replayed book books neither leg
     of a trip that straddles a simulated and a real venue, so ``book_total``
-    counts neither, and ``book_total.net == equity - float`` still holds to the
-    cent on a flat book. On a ledger with no real venue every trip counts and
+    counts neither, and ``book_total.net == equity - contributed`` still holds to
+    the cent on a flat book. ``contributed`` is the starting capital plus money
+    added minus money taken out (``Portfolio.contributed``); it was ``float``
+    only while the float never moved. A deposit or a withdrawal is not trading
+    profit, so it is in ``contributed`` and in no round trip. On a ledger with no real venue every trip counts and
     the ``not_counted`` key is absent, exactly as before.
     """
     today = now.astimezone(ET).date()

@@ -327,7 +327,8 @@ def test_a_trade_row_changed_a_legacy_field():
 
 def test_the_trades_endpoint_changed_a_legacy_field(ledger):
     """The served row, key for key, equals the row ``as_row`` builds for the same trip, apart
-    from the fields the endpoint always added (the post-mortem)."""
+    from the fields the endpoint always added (the post-mortem, and the capital ledger's running
+    balance and whether the trip counted toward it)."""
     two_lots_sold_by_time(ledger)
     body = served(ledger)
     trips, _ = read_round_trips(ledger)
@@ -337,7 +338,8 @@ def test_the_trades_endpoint_changed_a_legacy_field(ledger):
         mine = trip.as_row(max_hold_hours=2.0)
         for k, v in mine.items():
             assert served_row[k] == v, k
-        assert set(served_row) - set(mine) == {"postmortem"}
+        # CAPITAL-UI appended the running balance to every row, after these fields.
+        assert set(served_row) - set(mine) == {"postmortem", "balance_after", "counted"}
 
 
 # ------------------------------------------------------------ the page

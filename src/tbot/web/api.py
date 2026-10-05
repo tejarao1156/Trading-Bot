@@ -98,8 +98,9 @@ from tbot.risk.losing_streak import (
 from tbot.risk.losing_streak import (
     losing_streak,
 )
-from tbot.risk.portfolio import Portfolio, affordable_cap
+from tbot.risk.portfolio import Portfolio, affordable_cap, per_contract_ceiling
 from tbot.risk.rules import passes_liquidity
+from tbot.storage.capital import capital_timeline, load_capital_events
 from tbot.storage.db import write_lock
 from tbot.storage.ledger_join import (
     RECORDED,
@@ -3134,8 +3135,12 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
     # could show equity - reserve != float_equity with nothing flagging the
     # tear (BLIND-RUN-BCD-W5, survivor 11).
     book = (getattr(pf, "book", None) or pf) if pf is not None else None
+    # The EFFECTIVE float: the configured `capital` until a capital event has been
+    # applied, the book's own float after. This panel read the setting alone, so after
+    # a deposit it still said "Float (ours) $1,000.00" beside a book sized on more.
+    capital = _effective_float(state)
     raw_capital = state.config.get("capital")
-    capital = float(raw_capital) if raw_capital is not None else None
+    configured = float(raw_capital) if raw_capital is not None else None
     committed = sum(p["cost_basis"] for p in positions
                     if p["cost_basis"] is not None)
     elsewhere = 0.0
@@ -3149,6 +3154,9 @@ def _webull_mandate(state: DashboardState, positions: list[dict]) -> dict[str, A
     basis_of = _mandate_basis(pf)
     return {
         "capital": capital,
+        # What the settings table says, kept beside the figure above so a difference
+        # between the two is visible rather than silent.
+        "capital_configured": configured,
         "committed": round(committed, 2),
         # NOT FIXED (BLIND-RUN-BCD-W5, survivor 8): this still ignores
         # `elsewhere`, so it overstates what is free by the cost of every
@@ -6222,6 +6230,10 @@ _SWITCH_WHAT: dict[str, str] = {
     "trade_postmortem_enabled": (
         "Trade post-mortem: explains each closed trade as move, volatility, decay, "
         "spread and fees."),
+    "capital_events_enabled": (
+        "Capital ledger: applies the deposits, withdrawals and reserve releases the "
+        "operator has recorded, so the book, the caps and the Trades list follow them. "
+        "Off ignores the table; with a withdrawal on record that overstates the money."),
     "news_persistence_enabled": "Keeps the news stories it reads instead of discarding them.",
     "llm_enabled": (
         "Model layer: lets a language model classify news. It never prices, sizes "
@@ -6550,6 +6562,254 @@ def _calendar_payload(now: dt.datetime) -> list[dict[str, Any]]:
     return out
 
 
+# ---- the capital ledger: money added, taken out or moved back into trading ----
+#
+# CAPITAL-UI (docs/audit/research/capital-ledger.md section 4.7 and its red team).
+# Display only. Every figure below is computed here from the ledger's capital table, the
+# round trips and ONE read of the live book; the page adds up nothing of its own and has
+# no control. The table is READ (never written: the operator's command is the only
+# writer, and this module does not import it).
+
+RUNNING_BALANCE_LABEL = "realised book (at cost)"
+"""What the Trades list's per-row balance IS. It is the starting capital, plus every
+counted round trip's net after fees, plus the cash of every applied deposit and
+withdrawal. It is neither cash nor marked equity: while another position is open it is
+larger than ``/api/account.cash`` by what that position cost (the red team measured it
+on 29 of 44 closes of the recorded ledger). It equals the cash only on a flat book."""
+
+_BALANCE_BASIS = (
+    "Realised book at cost: the starting capital, plus the net after fees of every "
+    "round trip the mandate counts, plus money added, minus money taken out. It is "
+    "not marked to market, so while another position is open it is higher than the "
+    "account's cash by that position's cost; on a flat book the two are equal. A "
+    "release of banked profit moves money inside the account and leaves it unchanged.")
+
+
+def _book_of(pf):
+    """ONE read of the live book (a ``Book``), or ``pf`` itself when it carries none.
+
+    ``Portfolio.book`` is the account at a single instant; its docstring says a reader
+    that needs more than one number takes it once. ``/api/account`` used to ask the
+    portfolio seven questions in a row, and the loop thread rebinds the book on every
+    fill and every capital event, so a read could pair the new cash with the old float.
+    """
+    return (getattr(pf, "book", None) or pf) if pf is not None else None
+
+
+def _book_float(pf, book) -> float | None:
+    """The float in force on this book, or ``None`` when it carries none."""
+    value = getattr(book, "float_amount", None)
+    if value is None and pf is not None:
+        value = getattr(pf, "float_amount", None)
+    return None if value is None else float(value)
+
+
+def _effective_float(state: DashboardState) -> float | None:
+    """The mandate the engine is sizing against, not the number in the settings table.
+
+    With no capital event applied this IS the configured ``capital`` (so the figure is
+    byte-identical to what every panel served before the ledger existed). Once money has
+    been added, taken out or released, the book's float has moved and the configured
+    figure is stale; ``/api/webull`` served it as "Float (ours)" regardless.
+    """
+    raw = state.config.get("capital")
+    configured = float(raw) if raw is not None else None
+    pf = state.portfolio
+    book = _book_of(pf)
+    if book is not None and tuple(getattr(book, "capital", ()) or ()):
+        live = _book_float(pf, book)
+        if live is not None:
+            return live
+    return configured
+
+
+def _applied_cents(book, kinds: tuple[str, ...]) -> int:
+    return sum(int(c.amount_cents) for c in (getattr(book, "capital", ()) or ())
+               if c.kind in kinds)
+
+
+def _capital_unknown_why(state: DashboardState) -> str | None:
+    """Why the capital record cannot be trusted right now, or ``None`` when it can.
+
+    ``capital_record_unknown`` is set at boot when the capital table could not be read:
+    the book was then built WITHOUT the events, so a missing withdrawal would overstate
+    every figure. It clears when the loop's next strict read succeeds.
+    """
+    if state.config.get("capital_record_unknown"):
+        return ("the capital record could not be read when the bot started, so a deposit "
+                "or a withdrawal may be missing from every figure here")
+    return None
+
+
+def _capital_block(state: DashboardState, pf, book, marks) -> dict[str, Any]:
+    """``/api/account.capital``: where the book's money came from. One book, one instant."""
+    enabled = bool(state.config.get("capital_events_enabled", True))
+    unknown = _capital_unknown_why(state)
+    if book is None or not hasattr(book, "capital"):
+        return {"available": False, "enabled": enabled,
+                "why": "this book carries no capital record"}
+    if unknown is not None:
+        return {"available": False, "enabled": enabled, "why": unknown}
+    applied = tuple(book.capital or ())
+    raw_starting = getattr(pf, "starting_cash", None)
+    starting = float(raw_starting if raw_starting is not None
+                     else state.config.get("capital") or 0.0)
+    added = _applied_cents(book, ("deposit",)) / 100.0
+    taken_out = _applied_cents(book, ("withdrawal",)) / 100.0
+    released = _applied_cents(book, ("reserve_release",)) / 100.0
+    contributed = starting + added - taken_out
+    open_cost = sum(p.cost_basis() for p in book.open_positions)
+    at_cost = float(book.cash) + open_cost
+    refusals = dict(getattr(pf, "capital_refusals", None) or {})
+    last = None
+    if applied:
+        newest = max(applied, key=lambda c: c.recorded_at)
+        last = {"kind": newest.kind, "amount": round(newest.amount, 2),
+                "at": newest.recorded_at.astimezone(ET).isoformat(),
+                "effective_date": newest.effective_date.isoformat()}
+    steps = [{"effective_date": c.effective_date.isoformat(), "kind": c.kind,
+              "cash": round(c.cash_cents / 100.0, 2)}
+             for c in sorted(applied, key=lambda c: c.recorded_at)
+             if c.kind in ("deposit", "withdrawal")]
+    return {
+        "available": True,
+        "enabled": enabled,
+        "starting": round(starting, 2),
+        "added": round(added, 2),
+        "taken_out": round(taken_out, 2),
+        "released": round(released, 2),
+        "contributed": round(contributed, 2),
+        "events": len(applied),
+        # Rows the loop read and did NOT apply. With the switch off nothing is read, so the
+        # count is unknown and said so (None), never a reassuring zero.
+        "not_applied": len(refusals) if enabled else None,
+        "last": last,
+        # The book, at cost, as the Trades list's last row reads it, and what trading alone
+        # made of it. Served so the Account panel prints them instead of adding them up.
+        "book": round(at_cost, 2),
+        "trading_net": round(at_cost - contributed, 2),
+        "label": RUNNING_BALANCE_LABEL,
+        # Each applied deposit and withdrawal with the Eastern date it counts from, so the
+        # equity chart can step its line where the money moved.
+        "steps": steps,
+    }
+
+
+def _per_trade_cap(state: DashboardState, book, marks) -> tuple[float | None, str | None]:
+    """The dollar cap the proposer ranks under, and a sentence that says what it rests on.
+
+    ``affordable_cap`` itself, handed the one book this request already took. ``(None,
+    None)`` when it cannot be computed (a configuration without the sizing keys): a cap is
+    not a figure to invent.
+    """
+    try:
+        cap = float(affordable_cap(state.config, book, marks))
+        frac = float(state.config["max_position_fraction"])
+        base = max(0.0, min(float(book.float_equity(marks)), float(book.float_equity(None))))
+        hard = per_contract_ceiling(state.config)
+    except Exception:                                  # a panel never raises
+        return None, None
+    if not math.isfinite(cap):
+        return None, None
+    ceiling = f", at most ${hard:,.2f}" if math.isfinite(hard) else ""
+    return round(cap, 2), f"{frac:.0%} of the ${base:,.2f} trading base{ceiling}"
+
+
+def _trades_capital(state: DashboardState, ordered: Sequence, limit: int) -> dict[str, Any]:
+    """The running balance, the capital rows and the order they sit in, for ``/api/trades``.
+
+    ``ordered`` is EVERY closed round trip, newest first. The balances are cumulative, so
+    they are computed over all of them and only then cut to the ``limit`` rows the page
+    shows: a balance computed over the newest hundred would start from the wrong place.
+    Chronology is by PARSED instants (``capital_timeline``), never by text.
+
+    Never raises, and never serves an unknown as zero: a capital table that could not be
+    read, a book nobody has published, or a record the boot could not read each make the
+    running amount ``available: false`` with the reason, every balance ``None``, and the
+    page says so.
+    """
+    cfg = state.config
+    enabled = bool(cfg.get("capital_events_enabled", True))
+    pf = state.portfolio
+    book = _book_of(pf)
+    n = len(ordered)
+    chrono = list(reversed(ordered))
+    raw = getattr(pf, "starting_cash", None) if pf is not None else None
+    if raw is None:
+        raw = cfg.get("capital")
+    starting = float(raw) if raw is not None else None
+
+    why = _capital_unknown_why(state)
+    events = None
+    if why is None:
+        try:
+            events = load_capital_events(state.conn, strict=True)
+        except Exception as exc:                    # unreadable is not empty
+            why = (f"the capital table could not be read ({type(exc).__name__}), so a "
+                   "deposit or a withdrawal may be missing from every balance")
+    if why is None and starting is None:
+        why = "no starting capital is known to this page"
+    if why is None and book is None and events:
+        why = ("no book is published to this page yet, so which capital events were "
+               "applied is unknown")
+    unavailable = why is not None
+    applied_keys = ({c.event_key for c in (getattr(book, "capital", ()) or ())}
+                    if book is not None else set())
+    refusals = dict(getattr(pf, "capital_refusals", None) or {}) if pf is not None else {}
+    if unavailable:
+        refusals = {e.event_key: why for e in (events or [])}
+        applied_keys = set()
+    try:
+        tl = capital_timeline(chrono, events or [], applied_keys,
+                              starting if starting is not None else 0.0,
+                              enabled=enabled, refusals=refusals, complete=True)
+    except Exception:                               # a panel never raises
+        log.exception("the capital timeline could not be built")
+        tl = capital_timeline(chrono, [], set(), starting or 0.0, enabled=enabled,
+                              complete=True)
+        why, unavailable = "the capital timeline could not be built", True
+
+    trips = [dict(tl["trips"][n - 1 - i]) for i in range(n)]            # newest first again
+    entries = []
+    for e in tl["timeline"]:
+        e = dict(e)
+        if e["kind"] == "trade":
+            e["trade"] = n - 1 - e["trade"]
+        entries.append(e)
+    if limit < n:                                   # the window the page shows
+        cutoff = ordered[limit - 1].closed_at
+        kept = []
+        for e in entries:
+            if e["kind"] == "trade":
+                if e["trade"] < limit:
+                    kept.append(e)
+            elif e["kind"] == "start":
+                continue
+            else:
+                at = _parse_instant(e.get("at"))
+                if at is None or at >= cutoff:
+                    kept.append(e)
+        entries = kept
+    running = dict(tl["running"])
+    if unavailable:
+        running.update({"available": False, "why": why, "book_now": None})
+        if starting is None:
+            running["starting"] = None
+        for row in trips:
+            row["balance_after"] = None
+        for e in entries:
+            if "balance_after" in e:
+                e["balance_after"] = None
+            if "balance_before" in e:
+                e["balance_before"] = None
+            if e["kind"] not in ("trade", "start"):
+                e["text"] = f"recorded, whether it was applied is unknown: {why}"
+        entries = [e for e in entries if e["kind"] != "start"]
+    running["label"] = RUNNING_BALANCE_LABEL
+    running["basis"] = _BALANCE_BASIS
+    return {"rows": trips, "running": running, "timeline": entries}
+
+
 def _mandate_basis(pf) -> dict[str, Any] | None:
     """What the mandate counts, served from the Portfolio's exclusion record.
 
@@ -6610,6 +6870,9 @@ def create_app(state: DashboardState) -> FastAPI:
             ),
             "dry_run": state.config.get("dry_run", True),
             "capital": state.config.get("capital"),
+            # The float the engine is sizing against right now, beside the configured
+            # figure: they differ once money has been added, taken out or released.
+            "float": _effective_float(state),
             "symbol": state.config.get("symbol"),
             "cycles": len(view.cycles),
             # Which objective function is in force. An operator must be able to
@@ -6693,19 +6956,37 @@ def create_app(state: DashboardState) -> FastAPI:
         # budget now depends on the same mapping, so it had to join them rather
         # than take a read of its own.
         marks = state.view.marks
-        # The budget R7 actually applies, which is the fraction of **float
-        # equity**, not of the configured float. The two are equal only while
-        # the book is exactly whole; after any loss the panel's figure was the
-        # larger of the two, so the page showed room the gate would refuse.
-        # This repository has already fixed the same class of thing on the
-        # profit target: show the number that fires.
-        budget = pf.float_equity(marks) * float(
-            state.config.get("daily_friction_budget_fraction", 0)
-        )
+        # ONE read of the book, and every figure below comes from it. This used to
+        # ask the portfolio seven questions in a row (`pf.float_equity`, `pf.cash`,
+        # `pf.equity`, `pf.reserve`, `pf.float_amount`, ...), and the loop thread
+        # rebinds the book on every fill and every capital event: a read that
+        # straddled one paired the NEW cash with the OLD float, so the panel could
+        # show a book and a float that never existed together. `Portfolio.book` is
+        # the account at a single instant (capital ledger red team, concern 4).
+        book = _book_of(pf)
+        # The budget R7 actually applies: a fraction of the LESSER of float equity
+        # (marked) and the configured `capital` -- money above the mandate never
+        # loosens a gate. After a deposit lifts float equity above `capital` the
+        # page must keep showing the smaller figure the gate fires on; the larger
+        # one is room the gate would refuse. This repository has already fixed the
+        # same class of thing on the profit target: show the number that fires.
+        basis = book.float_equity(marks)
+        mandate = state.config.get("capital")
+        if mandate:
+            basis = min(basis, float(mandate))
+        budget = basis * float(state.config.get("daily_friction_budget_fraction", 0))
+        cap, cap_basis = _per_trade_cap(state, book, marks)
+        try:
+            capital_block = _capital_block(state, pf, book, marks)
+        except Exception:                    # an extra block never takes the account panel down
+            log.exception("the capital block of /api/account could not be built")
+            capital_block = {"available": False,
+                             "enabled": bool(state.config.get("capital_events_enabled", True)),
+                             "why": "the capital block could not be built"}
         return {
             "available": True,
-            "cash": pf.cash,
-            "equity": pf.equity(marks),
+            "cash": book.cash,
+            "equity": book.equity(marks),
             # The split, beside the totals rather than instead of them. `cash`
             # and `equity` stay the whole book, because that is what the account
             # holds and a panel that quietly renamed them would be answering a
@@ -6714,12 +6995,12 @@ def create_app(state: DashboardState) -> FastAPI:
             # risk engine actually sizes off is `float_equity`, and it is here
             # so the page can never show a gate against a figure it does not
             # display.
-            "reserve": pf.reserve,
-            "float": pf.float_amount,
-            "float_cash": pf.float_cash,
-            "float_equity": pf.float_equity(marks),
-            "realised_pnl": pf.realised_pnl,
-            "fees_paid": pf.fees_paid,
+            "reserve": book.reserve,
+            "float": _book_float(pf, book),
+            "float_cash": book.float_cash,
+            "float_equity": book.float_equity(marks),
+            "realised_pnl": book.realised_pnl,
+            "fees_paid": book.fees_paid,
             # Where the fee number came from, carried to the page.
             #
             # `FeeBasis` was stamped on every `FeeSchedule` and read by NOTHING
@@ -6749,10 +7030,15 @@ def create_app(state: DashboardState) -> FastAPI:
             # record (Rule M): on a real desk a simulated fill is history and
             # is not booked. `None` when the book carries no record.
             "mandate_basis": _mandate_basis(pf),
-            "friction_today": pf.friction_spent(today),
+            "friction_today": book.friction_spent(today),
             "friction_budget": budget,
-            "open_positions": len(pf.open_positions),
-            "unpriceable": pf.unpriceable(marks),
+            "open_positions": len(book.open_positions),
+            "unpriceable": book.unpriceable(marks),
+            # CAPITAL-UI. Where the book's money came from, and what one trade may
+            # cost under it. Appended after every key the page already read.
+            "capital": capital_block,
+            "per_trade_cap": cap,
+            "per_trade_cap_basis": cap_basis,
         }
 
     @app.get("/api/forecast")
@@ -7324,13 +7610,21 @@ def create_app(state: DashboardState) -> FastAPI:
         # rules, `ExitRules()` only when none is published, as `/api/positions` does),
         # so `clock_note` names the clock that really sold the lot.
         hold_limit = (getattr(state, "exit_rules", None) or ExitRules()).max_hold_hours
-        for t in ordered[:limit]:
+        # CAPITAL-UI. The running balance and the capital rows, computed once, over every
+        # trip, before the limit cuts the list. Every key a row already carried is
+        # untouched; `balance_after` and `counted` are appended after them.
+        capital = _trades_capital(state, ordered, limit)
+        for i, t in enumerate(ordered[:limit]):
             row = t.as_row(max_hold_hours=hold_limit)
             row["postmortem"] = (_served_postmortem(t, stored.get(keys[id(t)]), now, stage)
                                  if pm_ok else None)
+            row["balance_after"] = capital["rows"][i]["balance_after"]
+            row["counted"] = capital["rows"][i]["counted"]
             out_rows.append(row)
         out: dict[str, Any] = {"available": True, "trades": out_rows,
-                               "count": len(trips), "unmatched_sells": orphans}
+                               "count": len(trips), "unmatched_sells": orphans,
+                               "running": capital["running"],
+                               "timeline": capital["timeline"]}
         if pm_ok:
             out["postmortem_summary"] = _postmortem_summary(
                 trips, list(keys.values()), stored, now)
