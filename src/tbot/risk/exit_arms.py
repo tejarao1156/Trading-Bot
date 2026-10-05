@@ -21,6 +21,18 @@ MOM3        sell when the underlying's 3-minute change is against the lot, or
             the sellable is at or below 0.75 x the RAW high (information arm)
 ==========  ====================================================================
 
+Four more, added 5 Oct 2026 for the QUICK-PROFIT decision (shadow rows only, no live
+effect; the live tier is the single fixed ``ExitRules.quick_profit_dollars``):
+
+==========  ====================================================================
+TP8 TP15    sell when the sellable BID is at least the lot's price paid + $8,
+TP25        $15 or $25 a contract (a fixed take-profit, sold at the bid)
+LK12_6      a profit lock that drags with the price: nothing until the bid
+            reaches paid + $12; then the larger of paid + $6 and (the highest bid
+            since the fill - $6), only ever moving up; sells when the bid falls
+            to it
+==========  ====================================================================
+
 **What this module will not do.** It performs no I/O, reads no clock, and reads
 no configuration at import or at construction: nothing here builds an
 ``ExitRules``, because ``ExitRules()`` resolves two defaults from ``load_config``
@@ -91,12 +103,14 @@ __all__ = [
     "evaluate_lots",
     "giveback_trigger",
     "independent_window_count",
+    "lock_trigger",
     "lot_net",
     "momentum_trigger",
     "pair_with_real",
     "price_verdict",
     "replay_arm",
     "session_flatten_at",
+    "take_profit_trigger",
     "underlying_change",
 ]
 
@@ -128,6 +142,8 @@ UNEVALUABLE = "unevaluable"
 KIND_CAP = "cap"
 KIND_GIVEBACK = "giveback"
 KIND_MOMENTUM = "momentum"
+KIND_TAKE_PROFIT = "take_profit"
+KIND_LOCK = "lock"
 
 
 # --------------------------------------------------------------------------- registry
@@ -138,13 +154,18 @@ class ArmSpec:
     name: str
     kind: str
     param: float
-    """Minutes (cap), the give-back fraction (GB30C) or the bid give-back
-    fraction of the raw high (MOM3)."""
+    """Minutes (cap), the give-back fraction (GB30C), the bid give-back fraction of the
+    raw high (MOM3), dollars a contract above the price paid (take-profit) or the same
+    dollars at which a lock ARMS (lock)."""
     needs_high_water: bool
     """True when the arm leans on a high-water mark this process must have
     measured itself, so a restart makes the lot ineligible for it."""
     primary: bool = False
     note: str = ""
+    floor: float = 0.0
+    """Lock only: dollars a contract above the price paid that the lock never sits below."""
+    drag: float = 0.0
+    """Lock only: dollars a contract the lock trails the highest bid by."""
 
 
 ARMS: Mapping[str, ArmSpec] = MappingProxyType({
@@ -158,8 +179,25 @@ ARMS: Mapping[str, ArmSpec] = MappingProxyType({
     "MOM3": ArmSpec("MOM3", KIND_MOMENTUM, 0.25, True,
                     note="underlying 3-minute change against the lot, or bid at "
                          "or below 0.75 x the raw high; information arm"),
+    # QUICK-PROFIT shadow arms (5 Oct 2026). Fixed take-profits at paid + N dollars a
+    # contract, sold at the bid, and a lock that drags with the price. They derive from the
+    # recorded bid path alone, so (like the HOLD arms) the three take-profits stay valid for
+    # a lot opened before a restart; the lock leans on a high this process must have
+    # measured, so it does not. The LIVE tier is the single fixed value in
+    # `ExitRules.quick_profit_dollars`; these rows are how the record decides whether a
+    # different fixed value, or a dragging lock, ever replaces it.
+    "TP8": ArmSpec("TP8", KIND_TAKE_PROFIT, 8.0, False,
+                   note="bid at or above the price paid + $8 a contract, sold at the bid"),
+    "TP15": ArmSpec("TP15", KIND_TAKE_PROFIT, 15.0, False,
+                    note="bid at or above the price paid + $15 a contract, sold at the bid"),
+    "TP25": ArmSpec("TP25", KIND_TAKE_PROFIT, 25.0, False,
+                    note="bid at or above the price paid + $25 a contract, sold at the bid"),
+    "LK12_6": ArmSpec("LK12_6", KIND_LOCK, 12.0, True, floor=6.0, drag=6.0,
+                      note="nothing until the bid reaches paid + $12; then a lock at the "
+                           "larger of paid + $6 and the highest bid since the fill - $6, "
+                           "only ever moving up; sells when the bid falls to it"),
 })
-"""The four arms, in the order they are reported. Read-only."""
+"""The eight arms, in the order they are reported. Read-only."""
 
 
 # --------------------------------------------------------------------------- inputs
@@ -300,6 +338,60 @@ def giveback_trigger(
     return new, sellable <= (1.0 - giveback) * high + _BID_EPSILON
 
 
+def take_profit_trigger(
+    *, price_paid: float, sellable: float | None, quote_age_s: float | None,
+    dollars: float, rules: ExitRules,
+) -> bool | None:
+    """TPn: whether the sellable BID is at least ``dollars`` a contract above the price paid.
+
+    Judged on the bid and nothing else -- never the mid, never an ask, never a modelled
+    price -- because the lot would be sold at the bid. ``None`` when that bid is unreadable
+    or older than the trail's freshness gate (unknown age is stale, not fresh): "it did not
+    reach" and "nobody could tell" are different claims. Compared in whole hundredths of a
+    cent, so 1.07 - 0.95 is $12 and not $11.9999999.
+    """
+    if not _readable(sellable, quote_age_s, rules):
+        return None
+    assert sellable is not None  # narrowed by _readable
+    return round((sellable - price_paid) * SHARES_PER_CONTRACT, 4) >= dollars
+
+
+def lock_trigger(
+    state: ArmState | None, *, price_paid: float, now: dt.datetime,
+    sellable: float | None, quote_age_s: float | None, arm_gain: float,
+    floor_gain: float, drag: float, rules: ExitRules,
+) -> tuple[ArmState, bool | None]:
+    """LK12_6: a profit lock that drags with the price.
+
+    Nothing happens until the bid has reached ``price_paid + arm_gain`` dollars a contract.
+    From then on the lock is the larger of ``price_paid + floor_gain`` and (the highest
+    readable bid since the fill - ``drag``), and the arm fires when the bid is at or below
+    it. The highest bid is the state, kept raw and monotone (the max of every readable
+    sellable seen, seeded at the lot's first), so the lock only ever moves up and is
+    re-derived from it every cycle: it is never computed from the CURRENT bid, which is how a
+    lock falls with the price it was meant to protect. "Armed" is likewise derived from that
+    high and never stored, so it cannot survive a restart the high did not.
+
+    ``None`` -- state untouched -- when the bid is unreadable or older than the trail's
+    freshness gate. With the pre-registered numbers (arm 12, drag 6, floor 6) the floor never
+    binds once armed, since the high is then at least +$12 and the lock at least +$6; it is
+    kept because the registration states it.
+    """
+    _require_aware(now)
+    prior = state or ArmState()
+    if not _readable(sellable, quote_age_s, rules):
+        return prior, None
+    assert sellable is not None  # narrowed by _readable
+    high = sellable if prior.high is None else max(prior.high, sellable)
+    new = ArmState(high=high, prev=(now, sellable), prev_age_s=quote_age_s,
+                   unevaluable_cycles=prior.unevaluable_cycles)
+    if round((high - price_paid) * SHARES_PER_CONTRACT, 4) < arm_gain:
+        return new, False
+    lock = max(price_paid + floor_gain / SHARES_PER_CONTRACT,
+               high - drag / SHARES_PER_CONTRACT)
+    return new, sellable <= lock + _BID_EPSILON
+
+
 def underlying_change(
     *, now: dt.datetime, underlying: float | None,
     history: Sequence[tuple[dt.datetime, float]], opened_at: dt.datetime,
@@ -429,6 +521,16 @@ def evaluate_arm(
             sellable=obs.sellable, quote_age_s=obs.quote_age_s,
             underlying=obs.underlying, spot_history=obs.spot_history,
             bid_giveback=arm.param, rules=rules)
+    elif arm.kind == KIND_TAKE_PROFIT:
+        fired = take_profit_trigger(
+            price_paid=lot.price, sellable=obs.sellable, quote_age_s=obs.quote_age_s,
+            dollars=arm.param, rules=rules)
+        new = prior
+    elif arm.kind == KIND_LOCK:
+        new, fired = lock_trigger(
+            prior, price_paid=lot.price, now=obs.at, sellable=obs.sellable,
+            quote_age_s=obs.quote_age_s, arm_gain=arm.param, floor_gain=arm.floor,
+            drag=arm.drag, rules=rules)
     else:  # pragma: no cover - the registry is frozen
         raise ValueError(f"unknown arm kind {arm.kind!r}")
 
