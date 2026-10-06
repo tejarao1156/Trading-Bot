@@ -1200,6 +1200,8 @@ DEFAULTS: dict[str, Any] = {
     "llm_preopen_enabled": True,
     "llm_mimo_enabled": True,
     "llm_jev_enabled": True,
+    "llm_jev_lower_enabled": False,
+    "llm_jev_raise_enabled": False,
     # Which OpenRouter path the decision model uses. The alpha path was never
     # called and is never a fallback; it is selectable here and nowhere else.
     "llm_decision_path": "v1_systemone",
