@@ -1244,13 +1244,37 @@ def test_nothing_in_the_bot_imports_the_entry_arms_report():
     # FLIP-A (a sibling research shadow) reuses this module's snapshot timeline and bootstrap;
     # tests/test_flip_shadow.py pins that nothing under src imports FLIP-A in turn.
     peer = ROOT / "src" / "tbot" / "research" / "flip_shadow.py"
+    # The daily research runner (RESEARCH-RUNNER) is an offline tool that SPAWNS
+    # scripts/replay_entry_arms.py by name and reads entry_arms.json: its step name, cache file
+    # and script name contain the substring, and it imports nothing from this module. It is
+    # exempt from the substring check only, and held to the stricter test below: no import of
+    # this module, by name or dotted string, in any form. A path allow-list alone would let a
+    # real import in later without a failure.
+    runner = ROOT / "src" / "tbot" / "research" / "research_daily.py"
     for path in (ROOT / "src").rglob("*.py"):
         if path in (MODULE, peer):
             continue
         text = path.read_text()
+        if path == runner:
+            if _imports_the_entry_arms_module(text):
+                offenders.append(f"{path.relative_to(ROOT)} (an import, not a name)")
+            continue
         if "entry_arms" in text:
             offenders.append(str(path.relative_to(ROOT)))
     assert not offenders, f"the trading path reaches the shadow: {offenders}"
+
+
+def _imports_the_entry_arms_module(source: str) -> bool:
+    """Whether ``source`` imports ``tbot.research.entry_arms`` in any form: ``import``,
+    ``from ... import``, a relative import, or ``importlib`` given the dotted name."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import) and any("entry_arms" in a.name for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and (
+                "entry_arms" in (node.module or "")
+                or any("entry_arms" in a.name for a in node.names)):
+            return True
+    return "research.entry_arms" in source
 
 
 def test_the_entry_arms_module_loaded_a_trading_adapter_at_runtime():

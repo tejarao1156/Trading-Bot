@@ -9680,6 +9680,27 @@ def create_app(state: DashboardState) -> FastAPI:
                     "never_trades": "Never places, sizes or blocks a trade.",
                     "note": f"the pre-market call could not be read: {type(exc).__name__}"}
 
+    @app.get("/api/research_daily")
+    def research_daily() -> dict[str, Any]:
+        """The daily research run's report, read from the file the runner writes.
+
+        ``scripts/research_daily.py`` writes ``research_daily/YYYY-MM-DD.json`` and a
+        ``latest.json`` pointer into the data directory once after the close; this serves
+        the report that pointer names with its age and the date it covers, and says it is
+        NOT CURRENT when no run has been written since the last close. A missing file is
+        ``{"available": false, "why": ...}``, never an empty table. Read-only: one GET, no
+        write path, and no field a trading path could act on.
+        """
+        try:
+            from tbot.research import research_daily_report as rdr
+
+            return rdr.served_view((state.config or {}).get("data_dir"),
+                                   dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("research daily not readable")
+            return {"available": False, "status": "unreadable", "steps": None,
+                    "why": f"the daily research report could not be read: {type(exc).__name__}"}
+
     @app.get("/api/cost_alternatives")
     def cost_alternatives() -> dict[str, Any]:
         """The nightly cost-alternatives shadow ledger, read from its JSON.
