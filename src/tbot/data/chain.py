@@ -345,6 +345,13 @@ class OptionQuote:
         vendor clock 26 seconds ahead of this machine's produced a negative age
         once already, and nothing downstream expects data that is fresher than
         now.
+
+        The clamp is for SKEW, not for a wrong stamp: a stamp hours ahead
+        would read as age zero here. The one producer of per-row stamps on a
+        primary book, ``webull_chain``, never attaches a stamp more than
+        ``quote.MAX_CLOCK_AHEAD_S`` ahead of its ingest clock (it ships the row
+        unstamped, and :meth:`ChainSnapshot.quote_age_for` ages that at the
+        book's oldest stamp). DATA-AGE F2.
         """
         if self.quoted_at is None:
             return None
