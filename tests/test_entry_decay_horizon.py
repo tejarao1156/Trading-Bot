@@ -214,6 +214,23 @@ def test_a_nan_mid_under_a_finite_theta_passed_the_decay_ceiling():
     for bid, ask in ((NAN, NAN), (INF, INF)):
         q = dataclasses.replace(_decaying(0.5), bid=bid, ask=ask)
         assert _pick([q], load_config(env={})) is None
+    # and at the DECAY stage itself, which is where the guard lives in the drive: the stage
+    # the selection and the funnel both ask (``DriveFilter.slow_enough``), at every horizon
+    from tbot.compute.opening_drive import DriveFilter
+
+    for horizon in (0.5, 1.0, 2.0):
+        flt = DriveFilter.build(_read(), asof=DAY, vols=None, budget=250.0, offered=None,
+                                config={**load_config(env={}), KEY: horizon})
+        readable = _decaying(0.20)
+        assert flt.slow_enough(readable) and not flt.decay_is_unreadable(readable)
+        for bad in (dataclasses.replace(readable, theta=NAN),
+                    dataclasses.replace(readable, theta=INF),
+                    dataclasses.replace(readable, theta=-INF),
+                    dataclasses.replace(readable, theta=None),
+                    dataclasses.replace(readable, bid=NAN, ask=NAN),
+                    dataclasses.replace(readable, bid=0.0, ask=0.0)):
+            assert not flt.slow_enough(bad), (horizon, bad.theta, bad.bid)
+            assert flt.decay_is_unreadable(bad)
 
 
 @pytest.mark.parametrize("horizon", [0.5, 1.0, 2.0])
@@ -547,11 +564,14 @@ def test_the_signal_desk_kept_the_pinned_horizon(desk_app, snapshot, monkeypatch
 
 
 def test_the_two_entry_filters_read_the_horizon_through_one_function():
-    """Structural: ``select_contract`` and the proposer name :func:`entry_decay_horizon_hours`
-    and neither names the pinned constant or reads the key (or the ladder's hold) itself."""
-    def calls(path: Path, fn_name: str) -> tuple[set[str], set[str], set[str]]:
+    """Structural: the drive's stage object (``DriveFilter.build``, which ``select_contract`` and
+    the funnel both build) and the proposer name :func:`entry_decay_horizon_hours`, and neither
+    names the pinned constant or reads the key (or the ladder's hold) itself."""
+    def calls(path: Path, owner: str | None, fn_name: str) -> tuple[set[str], set[str], set[str]]:
         tree = ast.parse(path.read_text())
-        fn = next(n for n in ast.walk(tree)
+        scope = tree if owner is None else next(
+            n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == owner)
+        fn = next(n for n in ast.walk(scope)
                   if isinstance(n, ast.FunctionDef) and n.name == fn_name)
         called = {n.func.id for n in ast.walk(fn)
                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
@@ -560,12 +580,15 @@ def test_the_two_entry_filters_read_the_horizon_through_one_function():
                 if isinstance(n, ast.Constant) and isinstance(n.value, str)}
         return called, names, keys
 
-    for path, fn in ((SRC / "compute" / "opening_drive.py", "select_contract"),
-                     (SRC / "app.py", "_make_proposer")):
-        called, names, keys = calls(path, fn)
+    for path, owner, fn in ((SRC / "compute" / "opening_drive.py", "DriveFilter", "build"),
+                            (SRC / "app.py", None, "_make_proposer")):
+        called, names, keys = calls(path, owner, fn)
         assert "entry_decay_horizon_hours" in called, f"{fn} does not call the one reader"
         assert "ENTRY_DECAY_HORIZON_HOURS" not in names, f"{fn} still names the pinned constant"
         assert KEY not in keys, f"{fn} reads the key itself instead of through the function"
+    # and the selection really goes through that stage object (not a second copy of the ceiling)
+    _, select_names, _ = calls(SRC / "compute" / "opening_drive.py", None, "select_contract")
+    assert "DriveFilter" in select_names
 
 
 # ===================================================================== the reading

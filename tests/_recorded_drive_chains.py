@@ -27,6 +27,7 @@ from tbot.compute.volatility import VolReading
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote, parse_cboe
 from tbot.market_calendar import ET
+from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CBOE = FIXTURES / "tsla_chain_20260903.json.gz"
@@ -191,8 +192,14 @@ VARIANTS: dict[str, Variant] = {
 }
 BUDGETS: dict[str, float | None] = {"none": None, "cap138": 137.95}
 
-BASE = load_config({})
-"""The drive's configuration as shipped, no environment overlaid."""
+BASE = {**load_config({}), **LEGACY_ENTRY_HORIZON}
+"""The drive's configuration as shipped, no environment overlaid -- at the two-hour entry decay
+horizon the frozen picks were taken under (43f05cf, a 65% a day ceiling).
+
+The shipped horizon became the ladder's one hour on 13 Oct 2026 (a 130% ceiling,
+``tests/legacy_entry_horizon.py``), which moves most of these picks BY DESIGN and is covered by
+``tests/test_entry_decay_horizon.py``; the funnel's agreement with the selection is the subject
+here and is judged at the horizon the golden file records."""
 
 
 def scenarios():

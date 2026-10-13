@@ -46,6 +46,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.web.api import create_app
 from tests._recorded_drive_chains import BASE, VARIANTS, recorded_chains, vols_for
+from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 LIVE_CAP = 137.95
 """The drive's budget on 13 Oct 2026: 40% of the $344.88 trading base."""
@@ -269,6 +270,11 @@ def app(tmp_path):
     # The half-share geometry the recorded Cboe chain's refusals were measured on (a $125
     # budget on the $1,000 float); the cost gate is the SHIPPED one (multiple 4, $12 tier).
     a.config["opening_drive_budget_share"] = 0.5
+    # And at the two-hour entry decay horizon the recorded Cboe chain's refusals were measured
+    # under (43f05cf; the shipped one is the ladder's one hour since 13 Oct 2026, a 130%
+    # ceiling, which lets the capture's faster contracts through the decay stage and moves the
+    # stage that binds). tests/legacy_entry_horizon.py.
+    a.config.update(LEGACY_ENTRY_HORIZON)
     yield a
     a.close()
 
