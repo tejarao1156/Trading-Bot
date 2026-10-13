@@ -371,9 +371,24 @@ def r4_single_leg_delta(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     The band is ``single_leg_delta_min``/``max``. This docstring said "0.40 and
     0.65" until 2026-09-09, months after config was widened to 0.08, so a reader
     checking whether a delta-0.12 acceptance was correct was told it was a bug.
+
+    **A leg-less intent refuses here rather than raising.** ``is_spread`` is
+    ``len(legs) > 1``, so an empty ``legs`` is "not a spread" and fell through to
+    ``legs[0]``: an ``IndexError`` inside the risk gate, which ``evaluate`` does
+    not catch and which took every other rule's verdict with it (R10 had been
+    taught the same lesson and said so in its own docstring). The delta of a
+    contract the order does not name cannot be read, so the answer is the same
+    one R10 gives -- a refusal that carries its rule code and its reason. No
+    producer builds one (every one makes a single ``Leg``); this is the
+    regression net, guarded by
+    ``test_a_legless_intent_raised_out_of_the_risk_gate``.
     """
     if intent.is_spread:
         return Verdict.ok("R4", "not a single leg")
+    if not intent.legs:
+        return Verdict.fail(
+            "R4", "no legs: the delta band cannot be read from an order that "
+                  "names no contract")
     lo = ctx.config["single_leg_delta_min"]
     hi = ctx.config["single_leg_delta_max"]
     d = abs(intent.legs[0].quote.delta)
