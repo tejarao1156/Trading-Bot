@@ -47,6 +47,7 @@ from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
