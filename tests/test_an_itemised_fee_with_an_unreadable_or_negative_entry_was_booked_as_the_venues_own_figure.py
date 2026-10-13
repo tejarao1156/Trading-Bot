@@ -392,13 +392,17 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
 
 
 def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_venues_own_figure_counter_case_the_sum_is_the_same_float_as_before():
-    """The accumulation order is unchanged: entries are added one by one from
-    ``0.0``, in the order the venue states them (not a compensated ``sum``)."""
-    values = ["0.1", "0.2", "0.3", "0.0000001"]
+    """The accumulation is unchanged: entries are added one by one from
+    ``0.0``, in the order the venue states them, not through a compensated
+    ``sum``/``fsum``. Ten entries of ``0.1`` add to ``0.9999999999999999`` that
+    way and to ``1.0`` compensated, so a change of summation shows here, and the
+    booked figure is the same float the book has always charged."""
+    values = ["0.1"] * 10
     row = row_of([entry(v) for v in values])
     old_style = 0.0
     for v in values:
         old_style += float(v)
+    assert old_style != 1.0, "premise: sequential and compensated sums must differ"
     assert _venue_itemised_total(row) == old_style
 
 
