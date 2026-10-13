@@ -28,13 +28,20 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from typing import Any
 
-from tbot.config import DEFAULTS, PREVIOUS_CAPS, PROD, PROD_CEILINGS
-from tbot.risk.exits import ExitRules
+from tbot.config import DEFAULTS, ENTRY_DECAY_PROD_HOURS, PREVIOUS_CAPS, PROD, PROD_CEILINGS
+from tbot.risk.exits import (
+    SESSION_HOURS,
+    THETA_BUDGET_DEFAULT,
+    ExitRules,
+    entry_decay_ceiling,
+    entry_decay_horizon_hours,
+)
 
 __all__ = [
     "BOOT_ERROR_CEILING_DOLLARS",
     "CAP_KEYS",
     "COST_GATE_KEYS",
+    "ENTRY_DECAY_KEYS",
     "LADDER_TARGET_FRACTION",
     "CostGate",
     "FrictionCeiling",
@@ -317,6 +324,87 @@ _CAP_WHAT: dict[str, str] = {
 """One line on each cap, for the panel."""
 
 
+ENTRY_DECAY_KEYS: tuple[str, ...] = ("entry_decay_horizon_hours",)
+"""The configuration key that sets the entry decay ceiling (DECAY-HORIZON, 13 Oct 2026).
+
+Not in :data:`COST_GATE_KEYS` (a test pins that set) and not a cap: it is the third thing this
+module's reading says once, at boot and on the Switches page. The source of its value is asked
+for alongside the other keys', so a stale row or a prod clamp is named in the same place.
+"""
+
+_ENTRY_DECAY_WHAT = (
+    "The hold, in trading hours, the opening drive and the signal desk price a contract's "
+    "time decay against: they refuse a contract that decays faster than theta_budget x 6.5 "
+    "session hours / this, of its premium a day. 1 hour (a 130% a day ceiling) on paper, "
+    "2 hours (65%) on a prod profile and for any configuration that names none. It is not "
+    "the exit ladder's hold limit, which has its own key.")
+
+
+def _entry_decay_reading(config: Mapping[str, Any],
+                         sources: Mapping[str, str] | None) -> dict[str, Any]:
+    """The effective entry decay ceiling, in percent of premium a day, and where it came from.
+
+    The sentence the boot logs and ``/api/switches`` serves, from the SAME arithmetic the drive
+    and the desk apply (:func:`tbot.risk.exits.entry_decay_ceiling`), so a page and a log cannot
+    state a ceiling the filters do not enforce. ``sources`` names ``default``, ``settings row``,
+    ``environment`` (with a clamp note appended when a profile replaced the value); a key it
+    does not name reads ``unknown``, never ``default``.
+
+    ``problem`` is a sentence only when the configuration holds a horizon the filters REFUSE
+    (outside the bounds, not a number) and are running at the two-hour fallback instead. The
+    doors keep the shipped default for such a value, so this is a hand-built configuration; it
+    is said anyway because an unread setting is exactly how this key would go wrong in silence.
+    """
+    key = ENTRY_DECAY_KEYS[0]
+    src = {k: (sources or {}).get(k, "unknown") for k in ENTRY_DECAY_KEYS}
+    if config.get("profile") == PROD:
+        # The profile pins it AFTER the environment and the settings table, so a source that
+        # says "settings row" or "default" for a number the profile replaced would be the lie
+        # this reading exists to end. Said here, once, for the boot line and the page alike.
+        src = {k: f"{v}; pinned at {ENTRY_DECAY_PROD_HOURS:g} h by the prod profile"
+               for k, v in src.items()}
+    configured = config.get(key)
+    horizon = entry_decay_horizon_hours(config)
+    ceiling = entry_decay_ceiling(config)
+    theta_budget = (float(config["theta_budget"]) if config.get("theta_budget") is not None
+                    else THETA_BUDGET_DEFAULT)
+    ladder_hold = config.get("max_hold_hours")
+    paper = config.get("profile") != PROD
+    problem = None
+    if configured is not None and not _same_number(configured, horizon):
+        problem = (
+            f"ENTRY DECAY HORIZON NOT OBEYED: {key}={configured!r} ({src[key]}) is not a "
+            f"number from the allowed range, so the entry filters run at {horizon:g} hours, "
+            f"the horizon they were derived on ({ceiling:.0%} of premium a day). Fix the value "
+            f"where it is set ({src[key]}).")
+    text = (
+        f"the opening drive and the signal desk refuse a contract that decays faster than "
+        f"{ceiling:.0%} of its premium a day (theta budget {theta_budget:g} x "
+        f"{SESSION_HOURS:g} session hours / an entry decay horizon of {horizon:g} h"
+        f"{'' if paper else ', the prod value'})")
+    return {
+        "keys": list(ENTRY_DECAY_KEYS),
+        "values": {key: configured},
+        "defaults": {key: DEFAULTS[key]},
+        "prod_value": ENTRY_DECAY_PROD_HOURS,
+        "sources": src,
+        "horizon_hours": horizon,
+        "theta_budget": theta_budget,
+        "session_hours": SESSION_HOURS,
+        "ceiling_fraction_per_day": ceiling,
+        "ceiling_percent_per_day": round(ceiling * 100.0, 4),
+        "ladder_hold_hours": ladder_hold,
+        "text": text,
+        "problem": problem,
+        "what": {key: _ENTRY_DECAY_WHAT},
+    }
+
+
+def _same_number(a: Any, b: float) -> bool:
+    return (not isinstance(a, bool) and isinstance(a, (int, float))
+            and math.isfinite(a) and abs(float(a) - b) < 1e-12)
+
+
 def _caps_reading(config: Mapping[str, Any], sources: Mapping[str, str] | None,
                   remedy: Callable[..., str] | None) -> dict[str, Any]:
     """The three caps: their values, where each came from, and which a row or a line has kept.
@@ -402,6 +490,9 @@ def cost_gate_reading(config: Mapping[str, Any],
 
     ``caps`` is the same reading for the operator's three caps of 13 Oct 2026
     (:func:`_caps_reading`): its own ``problem``, ``severity`` and the stale keys.
+
+    ``entry_decay`` is the entry decay ceiling (:func:`_entry_decay_reading`): the horizon, the
+    ceiling in percent of premium a day, and the source of the horizon's value.
     """
     ceiling = friction_ceiling(config)
     src = {k: (sources or {}).get(k, "unknown") for k in COST_GATE_KEYS}
@@ -443,4 +534,5 @@ def cost_gate_reading(config: Mapping[str, Any],
         "error_below_dollars": BOOT_ERROR_CEILING_DOLLARS,
         "what": dict(_WHAT),
         "caps": _caps_reading(config, sources, remedy),
+        "entry_decay": _entry_decay_reading(config, sources),
     }

@@ -156,7 +156,7 @@ from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.nasdaq_chain import ASSUMED_DELAY_S as ASSUMED_BOOK_DELAY_S
 from tbot.market_calendar import ET, Session, session_for
 from tbot.risk.cost_gate import cost_gate, passes_cost_gate
-from tbot.risk.exits import ENTRY_DECAY_HORIZON_HOURS, SESSION_HOURS, ExitRules
+from tbot.risk.exits import SESSION_HOURS, ExitRules, entry_decay_horizon_hours
 from tbot.risk.rules import passes_liquidity
 
 log = logging.getLogger(__name__)
@@ -1176,15 +1176,17 @@ class DriveFilter:
         # bleeding out before it reaches the thirty observations that would show
         # whether an edge exists.
         #
-        # QUICK-PROFIT (2026-10-05): `max_hold_hours` became a config key, set to one hour for
-        # the LADDER. The ceiling is NOT derived from it any more: that would have doubled
-        # this filter to 130% a day and re-admitted the contracts it was written to refuse,
-        # a change to what is bought that nobody asked for. It is held at the horizon it was
-        # measured on; see `tbot.risk.exits.ENTRY_DECAY_HORIZON_HOURS`.
+        # The horizon is the `entry_decay_horizon_hours` setting, NOT the ladder's
+        # `max_hold_hours` (QUICK-PROFIT, 2026-10-05: an exit setting must not move entries as
+        # a side effect). One hour by default since 13 Oct 2026 (a 130% a day ceiling; the
+        # operator: "Even short trades with profits are good"), two on a prod profile and for
+        # a configuration that names none (65%); see `tbot.risk.exits.entry_decay_horizon_
+        # hours`. The signal desk reads the same function (`app._candidate_universe`'s call
+        # site).
         rules = ExitRules()
         decay_ceiling = (float(config.get("theta_budget", rules.theta_budget))
                          * SESSION_HOURS
-                         / max(float(ENTRY_DECAY_HORIZON_HOURS), 1e-9))
+                         / max(entry_decay_horizon_hours(config), 1e-9))
         return cls(
             right=right, asof=asof, max_dte=int(config.get("max_dte", 45)),
             vols=vols, decay_ceiling=decay_ceiling,
@@ -1213,8 +1215,22 @@ class DriveFilter:
             return self.assumed_decay
         return abs(q.theta) / mid
 
+    def decay_is_unreadable(self, q: OptionQuote) -> bool:
+        """True when ``q`` has no usable theta or mid: refused at ANY ceiling.
+
+        **At any horizon, not by arithmetic.** "Over the ceiling" was true because 118.8% a
+        day (`assumed_daily_decay`) sits over 65%. A one-hour horizon makes the ceiling 130%,
+        which that same comparison would NOT refuse -- every contract with no theta would have
+        been admitted by a change that only meant to move the horizon (four tests named it:
+        `test_an_unreadable_theta_is_refused_rather_than_read_as_free`). The rule is the
+        refusal, so it is the refusal; at two hours the answer is the one the comparison gave.
+        """
+        mid = q.mid
+        return q.theta is None or q.theta >= 0.0 or mid is None or mid <= 0
+
     def slow_enough(self, q: OptionQuote) -> bool:
-        return not self.decay_per_day(q) > self.decay_ceiling
+        return (not self.decay_is_unreadable(q)
+                and not self.decay_per_day(q) > self.decay_ceiling)
 
     def right_side(self, q: OptionQuote) -> bool:
         return not (q.right != self.right or not q.is_standard)
@@ -1639,8 +1655,12 @@ def _nearest_miss(flt: DriveFilter, stage: str, group: list[OptionQuote]) -> str
         if not rated:
             return None
         rate, best = min(rated, key=lambda t: t[0])
-        measured = not (best.theta is None or best.theta >= 0.0
-                        or best.mid is None or best.mid <= 0)
+        measured = not flt.decay_is_unreadable(best)
+        if not measured and not rate > flt.decay_ceiling:
+            # An unreadable theta is refused at any ceiling (DriveFilter.slow_enough), so a
+            # charge under the ceiling must not read as though it had been compared and lost.
+            return (f"theta unreadable, refused whatever the ceiling "
+                    f"({flt.decay_ceiling:.0%} here)")
         return (f"{'slowest' if measured else 'theta unknown, charged'} {rate:.0%}/day "
                 f"vs {flt.decay_ceiling:.0%}")
     if stage == "open":

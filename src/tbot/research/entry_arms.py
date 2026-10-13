@@ -117,7 +117,7 @@ from tbot.learning.money_confidence import probability_positive
 from tbot.market_calendar import ET, session_for
 from tbot.research import cost_alternatives as ca
 from tbot.research.readiness import MIN_TRADING_DAYS
-from tbot.risk.exits import ExitRules
+from tbot.risk.exits import ExitRules, entry_decay_horizon_hours
 
 __all__ = [
     "ARMS",
@@ -346,14 +346,22 @@ SELECTION_CONFIG_KEYS = (
     "min_premium", "max_spread_fraction", "min_open_interest",
     "capital", "max_position_fraction", "max_cost_per_contract", od.BUDGET_SHARE_KEY,
     "theta_budget", "max_hold_hours",
+    # The hold the drive's decay ceiling is priced against (DECAY-HORIZON, 13 Oct 2026): a
+    # key of its own since the ladder's `max_hold_hours` stopped being what the filter reads.
+    # Adding it moves every registry hash, which is the point -- a ceiling of 130% a day picks
+    # contracts a 65% one never could, so output made under the new key never pools with the
+    # old.
+    "entry_decay_horizon_hours",
     # R6's friction line is a hard constraint of the pick since QUICK-PROFIT-2 (F3): the multiple,
     # the quick-profit tier on/off and its dollars decide which contracts the drive may take.
     "target_friction_multiple", "quick_profit_enabled", "quick_profit_dollars",
 )
 """Every configuration key the control's pick reads: the delta band, the tenor cap, the
 liquidity gate (``passes_liquidity``), the budget rule (``lab_budget``) and the decay ceiling
-(``theta_budget`` over ``max_hold_hours``). A test scans the drive's source for the keys it
-reads and fails if one is missing here."""
+(``theta_budget`` over ``entry_decay_horizon_hours``; ``max_hold_hours`` is the ladder's clock
+and stays listed so that a change to it is still a new registry). A test scans the drive's
+source for the keys it reads and fails if one is missing here, and another that the horizon
+(read through ``entry_decay_horizon_hours``, which a literal-key scan cannot see) is."""
 
 
 def selection_rule(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -374,6 +382,10 @@ def selection_rule(config: Mapping[str, Any]) -> dict[str, Any]:
         "theta_budget": rules.theta_budget, "max_hold_hours": rules.max_hold_hours,
     }
     resolved = {k: _num(config.get(k, defaults.get(k))) for k in SELECTION_CONFIG_KEYS}
+    # What the pick actually reads, by the drive's own function: a configuration that names no
+    # horizon is recorded at the two hours the drive falls back to, and one the drive would
+    # refuse is recorded as the value it would use, never as the unusable number.
+    resolved["entry_decay_horizon_hours"] = _num(entry_decay_horizon_hours(config))
 
     def derived(fn: Callable[[], float]) -> float | None:
         try:

@@ -155,6 +155,7 @@ from tbot.research.trials import TrialRegistry
 from tbot.risk.cost_gate import (
     CAP_KEYS,
     COST_GATE_KEYS,
+    ENTRY_DECAY_KEYS,
     cost_gate,
     cost_gate_reading,
     passes_cost_gate,
@@ -5051,11 +5052,17 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
     kink_threshold = config.get("event_iv_kink_threshold", 0.15)
 
     def _daily_decay(row) -> float:
-        """This contract's decay as a share of its premium, per day."""
+        """This contract's decay as a share of its premium, per day.
+
+        An unmeasured theta is not a rate: it is unbounded, and refused at ANY ceiling. It used
+        to return ``exit_rules.assumed_daily_decay`` (118.8%), which a 65% ceiling refused by
+        arithmetic and a one-hour horizon's 130% would have admitted -- the same rule as
+        ``select_contract._too_fast``, which says why (DECAY-HORIZON, 13 Oct 2026).
+        """
         q = view.quote(row.occ_symbol)
         theta = None if q is None else q.theta
         if theta is None or theta >= 0.0 or row.premium <= 0:
-            return exit_rules.assumed_daily_decay
+            return math.inf
         return abs(theta) / row.premium
 
     # (c) ROOM LEFT IN A CONTRACT THE BOOK ALREADY HOLDS. R2 caps the
@@ -5327,7 +5334,7 @@ def _make_proposer(config: dict, state: DashboardState,
         # today.
         cap = affordable_cap(config, getattr(state, "portfolio", None),
                              getattr(state, "marks", None))
-        from tbot.risk.exits import ENTRY_DECAY_HORIZON_HOURS, SESSION_HOURS, ExitRules
+        from tbot.risk.exits import SESSION_HOURS, ExitRules, entry_decay_horizon_hours
         # The rules the engine is actually exiting on when it has published
         # them, and its own defaults otherwise -- the same fallback
         # `/api/positions` uses, so the entry gate and the exit ladder cannot
@@ -5358,14 +5365,15 @@ def _make_proposer(config: dict, state: DashboardState,
         # to REMOVE the ceiling here because R2 had none; leaving that override in
         # place would rank a contract R2 then refuses every cycle.
         position_cap = affordable_cap(config, book, getattr(state, "marks", None))
-        # The decay ceiling is held at the horizon it was derived and measured for, not at
-        # the ladder's one-hour hold (QUICK-PROFIT, 2026-10-05): see
-        # `tbot.risk.exits.ENTRY_DECAY_HORIZON_HOURS`. Only `_candidate_universe` is given
-        # the pinned rules; the cost estimates below keep the real hold.
+        # The decay ceiling runs on the entry decay horizon, a setting of its own and NOT the
+        # ladder's hold (QUICK-PROFIT, 2026-10-05; DECAY-HORIZON, 13 Oct 2026): the one reader,
+        # `tbot.risk.exits.entry_decay_horizon_hours`, is the one the opening drive's
+        # `select_contract` calls. Only `_candidate_universe` is given the replaced rules; the
+        # cost estimates below keep the real hold.
         cu = _candidate_universe(view, config=config, cap=cap,
                                  exit_rules=replace(
                                      exit_rules,
-                                     max_hold_hours=ENTRY_DECAY_HORIZON_HOURS),
+                                     max_hold_hours=entry_decay_horizon_hours(config)),
                                  session=market_date(result.at),
                                  held_cost=held_cost,
                                  position_cap=position_cap)
@@ -6225,10 +6233,16 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     each is shown with its source, and a row or a line that still holds a different value is said
     at ERROR (it is the old default: seeded, certainly unintended) or WARNING (some other number),
     naming every such key and the one command that clears them by name.
+    DECAY-HORIZON (13 Oct 2026): the same report states the ENTRY decay ceiling in percent of
+    premium a day and the source of ``entry_decay_horizon_hours``, from the one reading the
+    Switches page serves (``cost_gate_reading``'s ``entry_decay``). That reading names a prod
+    profile's pin itself, so a row that asked for one hour on a real-money host is never read
+    as obeyed.
     Never raises: this runs in ``build``, and a reporting fault must not stop the bot.
     """
     try:
-        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS), built_in, rows, env=env)
+        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS), built_in, rows,
+                                env=env)
         for key in (*COST_GATE_KEYS, *CAP_KEYS):
             # The value the source asked for, against the one the bot will run with: the prod
             # profile's floor and pin are applied after both, and a source that says
@@ -6250,6 +6264,13 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
             f"{k}={caps['values'][k]!r} [{sources[k]}]" for k in CAP_KEYS))
         if caps["problem"]:
             (log.error if caps["severity"] == "error" else log.warning)("%s", caps["problem"])
+        decay = reading["entry_decay"]
+        log.info("entry decay ceiling: %.0f%% of premium a day: %s. Values and where they came "
+                 "from: %s", decay["ceiling_percent_per_day"], decay["text"],
+                 "; ".join(f"{k}={decay['values'][k]!r} [{decay['sources'][k]}]"
+                           for k in ENTRY_DECAY_KEYS))
+        if decay["problem"]:
+            log.error("%s", decay["problem"])
         return reading
     except Exception:
         log.exception("could not report the effective cost gate; trading is unaffected")

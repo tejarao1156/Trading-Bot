@@ -6603,14 +6603,21 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
     """
     try:
         from tbot.config import env_set_keys
-        from tbot.risk.cost_gate import CAP_KEYS, COST_GATE_KEYS, cost_gate_reading
+        from tbot.risk.cost_gate import (
+            CAP_KEYS,
+            COST_GATE_KEYS,
+            ENTRY_DECAY_KEYS,
+            cost_gate_reading,
+        )
         from tbot.storage.config_sync import remedy_for
 
         pinned = env_set_keys(dict(env))
         sources: dict[str, str] = {}
         # The cost gate's four and, beside them, the operator's three caps of 13 Oct 2026
         # (STACK-1): one reading, one panel, so a stale row for any of the seven is said once.
-        for key in (*COST_GATE_KEYS, *CAP_KEYS):
+        # And the entry decay horizon (DECAY-HORIZON, 13 Oct 2026), whose ceiling in percent of
+        # premium a day is part of the same reading the boot logs.
+        for key in (*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS):
             built_in = DEFAULTS.get(key)
             if key in pinned:
                 sources[key] = "environment"
