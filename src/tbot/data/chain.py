@@ -855,13 +855,39 @@ class ChainSnapshot:
         though it were -- then it is 17.5 hours old, and saying 900 seconds is
         the silent optimistic assumption. Keeping one and rejecting the other
         would leave the snapshot arguing with itself.
+
+        **A row nobody stamped is not fresher than a row somebody did.** On a
+        primary book that stamps its own rows (``age_basis`` is set, as
+        ``webull_chain`` does) ``data_age_s`` is the MEDIAN stamp, so an
+        unstamped row used to read the typical row's age -- fresher than a row
+        stamped three hours ago sitting beside it -- and ``r9_quote_freshness``
+        passed an entry on an age nobody had measured (DATA-AGE F1, the blind
+        audit of 2026-10-13, confirmed by an independent refuter and reachable
+        only on a quotable row the vendor answered without a ``quote_time``,
+        which no capture on record shows). An unknown is aged at the oldest
+        stamp the book holds, :attr:`measured_age_s`: the one conservative,
+        finite reading (a sentinel such as ``inf`` is not JSON, and the trail
+        gate turns it into ``None``). The condition is the shape of the book,
+        not the row: with no stamp anywhere (a declared-delay fallback) there is
+        no oldest known to read, and a book that never stamps its rows
+        (``age_basis`` is ``None`` -- Nasdaq, Cboe, Yahoo, and an overlay that
+        stamps a few contracts) keeps the worse-of above exactly as it was.
         """
         age = self.data_age_s
         priced = self.priced_age_s
         if priced is not None and priced > age:
             age = priced
+        # The oldest stamp, computed at most once and only for a row that
+        # needs it. `None` on a book with no stamped row at all.
+        oldest_known: float | None = None
+        oldest_read = False
         for q in quotes:
             measured = q.measured_age_s(self.ingest_ts)
+            if measured is None and self.age_basis is not None:
+                if not oldest_read:
+                    oldest_known = self.measured_age_s
+                    oldest_read = True
+                measured = oldest_known
             if measured is not None and measured > age:
                 age = measured
         return age
