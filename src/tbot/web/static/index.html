@@ -3644,7 +3644,8 @@ function renderPositions(pos, acct, mk, fr, st){
     // tier is off, in which case nothing is drawn -- never a stale price.
     const quick=p.quick_profit_price!=null
       ? `<div style="font-size:9.5px" title="${esc(p.quick_profit_basis||"")}">`
-        +`quick profit: sells at a bid of ${money(p.quick_profit_price)}</div>`:"";
+        +`quick profit: sells at a bid of ${money(p.quick_profit_price)}`
+        +`${p.quick_profit_dollars!=null?` (+$${Number(p.quick_profit_dollars).toFixed(2)} a contract)`:""}</div>`:"";
     // The clock is an exit too, and it has closed as many of this bot's
     // positions as the target has. Unknown stays a dash: a hold that could not
     // be measured is not a hold of zero hours.
@@ -3696,7 +3697,10 @@ function renderPositions(pos, acct, mk, fr, st){
       ? `cost floor: ${esc(p.cost_floor_basis)}`
       : `cost floor ${money(p.cost_floor_price)} (${esc(p.cost_floor_basis)}) — `
         +(p.cost_floor_clears==null?"not comparable"
-          :p.cost_floor_clears?"the target clears it":"the target does NOT clear it");
+          :(p.cost_floor_target!=null
+              ?`the target it is held to, $${Number(p.cost_floor_target).toFixed(2)} (${esc(p.cost_floor_target_basis||"")}), `
+              :"the target ")
+            +(p.cost_floor_clears?"clears it":"does NOT clear it"));
     return `<div style="margin-top:3px">${esc(occLabel(p.symbol))} — Exit trigger: `
       +(p.quick_profit_basis?`${esc(p.quick_profit_basis)}; failing that, `:"")
       +`${esc(p.target_basis)} · ${floor}</div>`;

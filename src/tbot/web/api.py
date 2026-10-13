@@ -90,6 +90,7 @@ from tbot.market_calendar import ET, age_at_least_s, market_seconds_between, ses
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
 from tbot.research.lab_heartbeat import sentence as lab_sentence
+from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import ExitRules, trading_hours_between
 from tbot.risk.losing_streak import (
@@ -7268,8 +7269,15 @@ def create_app(state: DashboardState) -> FastAPI:
             floor_gain = friction * multiple if friction else None
             floor_price = (entry + floor_gain / 100.0 / size
                            if floor_gain is not None else None)
-            clears_floor = (None if floor_gain is None or target_gain is None
-                            else target_gain >= floor_gain)
+            # R6's own answer for this position, from the one function R6 calls
+            # (`tbot.risk.cost_gate.cost_gate`): the target it is held to is the SMALLEST of the
+            # +50% ladder, the quick-profit tier and any stated target, not the +50% alone. The
+            # panel used to compare the +50% against the cost floor, so with the $12 tier on it
+            # said "the target clears it" for a position R6 would refuse (QUICK-PROFIT-2, F11).
+            # `None` where there is no spread to measure: unknown is not a pass.
+            floor_gate = (cost_gate(friction, entry, state.config)
+                          if friction is not None and entry > 0 else None)
+            clears_floor = None if floor_gate is None else floor_gate.ok
 
             # The clock is shown beside the price limits because it fires too:
             # of the five exits in this bot's ledger, two were TARGET, two were
@@ -7331,8 +7339,15 @@ def create_app(state: DashboardState) -> FastAPI:
                 "cost_floor_gain": (round(floor_gain, 2)
                                     if floor_gain is not None else None),
                 "cost_floor_clears": clears_floor,
+                # The target R6 holds the position to, and which term it is (the quick-profit
+                # tier, the ladder's +50%, or the stated one): so the page can say what "clears"
+                # was judged against.
+                "cost_floor_target": (round(floor_gate.target, 2)
+                                      if floor_gate is not None else None),
+                "cost_floor_target_basis": (floor_gate.whose
+                                            if floor_gate is not None else None),
                 "cost_floor_basis": (
-                    f"{multiple:.0f}x measured round-trip friction -- the cost "
+                    f"{multiple:g}x measured round-trip friction -- the cost "
                     f"gate on opening (R6), not an exit trigger"
                     if floor_gain is not None else
                     "no quote in this cycle's book to measure the spread from"),

@@ -66,13 +66,32 @@ request conflicts with one, say so before building.
   round trip, and options under $0.25 have a median spread of 100% of mid.
   *Operator override, 2026-10-05, paper account only:* the gate's multiple is 4,
   not 10 (a trade is refused when friction exceeds a quarter of its target), with
-  a $12 quick-profit tier and a one-hour hold. R6 tests the smallest of the stated
-  target, the ladder's +50% and the $12 tier, so friction above $3.00 is still
-  refused. Chosen on paper money after the 49-trade record in
+  a $12 quick-profit tier and a one-hour hold limit. R6 tests the smallest of the
+  stated target, the ladder's +50% and the $12 tier, so the effective friction
+  ceiling is **$3.00 a contract** (tier over multiple; lower for a premium under
+  $0.24, where +50% is smaller). It is logged at every boot with the source of
+  each of the four values, shown on the Switches page, and an ERROR below $2.00:
+  a stale `target_friction_multiple` row of 10 under the tier gives $1.20 and
+  refuses most entries. That line is one function (`tbot.risk.cost_gate`) and is
+  applied before any ranking, by R6 and by the opening drive, the signal desk,
+  the candidate funnel and the page alike. "One hour" is a hold *limit*, not a
+  hard cap: a position the underlying is trending with is still carried to the
+  4-hour ceiling, as before. The tier sells only off a fresh, printed bid (never a
+  stale or a modelled one), and a contract sold for a quick profit is not bought
+  back for 15 trading minutes. **Paper only, and enforced:** a prod profile, or
+  any real-money venue's credentials, runs the multiple at 10 or more, the tier
+  off and a two-hour hold, whatever the environment or a settings row says. Chosen
+  on paper money after the 49-trade record in
   `docs/audit/research/entry-timing.md`; a hypothesis acted on by decision, not a
-  finding. Rollback needs no deploy: `quick_profit_enabled` false,
-  `target_friction_multiple` 10 and `max_hold_hours` 2 (settings rows or `TBOT_*`
-  variables), then a restart. Every other rule in this section stands.
+  finding. Rollback needs no deploy and is three rows to **set**, not rows to
+  clear: `quick_profit_enabled` false, `target_friction_multiple` 10 and
+  `max_hold_hours` 2 (settings rows or `TBOT_*` variables), then a restart. The
+  built-in defaults ARE the override, so deleting a rollback row (a bare
+  `config_sync --apply`) re-seeds it: the tool leaves them and names every key it
+  would clear. **Deployment order:** merge, then clear the old
+  `target_friction_multiple` row by name (`python -m tbot.storage.config_sync
+  --apply target_friction_multiple`), then start the new process. Every other
+  rule in this section stands.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.

@@ -167,3 +167,32 @@ def test_the_rollback_values_are_inside_the_bounds_of_both_doors():
         if key in QUICK_PROFIT_ROLLBACK:
             low, high = value
             assert low <= QUICK_PROFIT_ROLLBACK[key] <= high, key
+
+
+# --------------------------------------------------------------- the rulebook
+def test_the_rulebook_promised_a_hard_hour_and_did_not_say_paper_only_is_enforced():
+    """CLAUDE.md section 4's first bullet is read by the next person to touch the gate. It said
+    "one-hour hold", which the trend extension carries to four hours; it said "paper account
+    only" with nothing enforcing it; it gave the rollback as values and not as rows to SET; and
+    it did not say in what order to deploy. Each is a sentence a reader acts on."""
+    import pathlib
+
+    text = (pathlib.Path(__file__).resolve().parents[1] / "CLAUDE.md").read_text()
+    section = text[text.index("## 4. Risk and money"):text.index("## 5. Learning integrity")]
+    bullet = section[section.index("- **Cost gates everything.**"):
+                     section.index("- **Account state is recomputed")]
+    flat = " ".join(bullet.split())
+    for needle in (
+        "hold *limit*, not a hard cap",          # (the hour is carried to the ceiling)
+        "4-hour ceiling",
+        "$3.00 a contract",                      # (the effective ceiling, stated)
+        "ERROR below $2.00",
+        "Paper only, and enforced",              # (and what that means)
+        "two-hour hold",
+        "rows to **set**, not rows to clear",    # (the rollback)
+        "bare `config_sync --apply`",
+        "Deployment order",
+        "clear the old `target_friction_multiple` row by name",
+        "then start the new process",
+    ):
+        assert needle in flat, f"{needle!r} is missing from the cost-gate bullet"
