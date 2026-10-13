@@ -1,4 +1,4 @@
-"""PROFIT-TURN (13 Oct 2026): a gain that turns is sold, the stop is a quarter, the cut is on.
+"""PROFIT-TURN (13 Oct 2026): a gain that turns is sold, the stop is a quarter, the cut stays off.
 
 The operator, 13 Oct 2026: "no hard +50% target and no hard clock, everything dynamic ... if you
 see some money ... hold, otherwise just sell; doesn't matter if it's 10% or 5% profit; we don't
@@ -10,9 +10,10 @@ What is built: a live ``ExitReason.GIVEBACK`` rung -- once a fresh printed bid h
 the price paid, sold when the bid is at least ``max(two ticks, 0.25 x the peak gain)`` below the
 highest one since the fill (:func:`tbot.risk.exit_arms.giveback_fraction_trigger`; independent of
 how often the book is read, and NOT the D7P5 shadow arm, which stays as defined) -- the paper
-defaults ``stop_fraction`` 0.25 and ``loser_cut_enabled`` True, a chart-reading exit with a producer
-(``exit_trend_mode`` "act" on paper, fed by the closed 1-minute bars the drive reads), and prod
-pinned to the old values at every door. What is NOT claimed: no design in the replay made money
+default ``stop_fraction`` 0.25, the 10-minute loser cut left OFF (the replay of the live code
+lost on it: -$22 / -$18), a chart-reading exit with a producer (``exit_trend_mode`` "act" on
+paper, fed by the closed 1-minute bars the drive reads), and prod pinned to the old values at
+every door. What is NOT claimed: no design in the replay made money
 (the best was -$24 / -$18 / -$92 against about -$100 for the old ladder, in-sample, each set below
 the 30-window floor); a give-back sells on noise and cuts some winners that would have run, and
 the repository's own 2,014-session study found reversal exits worse than a plain hold.
@@ -89,8 +90,9 @@ OLD = ExitRules(expiry_close_before_end_min=30.0, cycle_seconds=60.0, quick_prof
 at the rollback values)."""
 GB = replace(OLD, giveback_enabled=True)
 """The old ladder plus the give-back rung and nothing else: the rung under test, isolated."""
-LIVE = replace(OLD, giveback_enabled=True, stop_fraction=0.25, loser_cut_enabled=True)
-"""What the paper bot runs after this build."""
+LIVE = replace(OLD, giveback_enabled=True, stop_fraction=0.25)
+"""What the paper bot runs after this build: the give-back rung and the 25% stop. The loser cut is
+OFF (the lead's decision of 13 Oct 2026, after the replay of the live code), as at 9e5245d."""
 
 
 @pytest.fixture(autouse=True)
@@ -180,17 +182,27 @@ def test_a_gain_that_turned_was_held_to_the_clock():
 def test_a_stop_at_half_the_premium_was_the_only_floor_under_a_losing_lot(tmp_path):
     """The other half of the operator's words: "not 50%, but 20% or 25%". Through the rules the
     paper build ACTUALLY constructs from the shipped configuration (not a hand-built object): a
-    lot down 26% on its bid is stopped; the old ladder held the same lot. A lot that slides under
-    its price and never gets into profit is cut at ten minutes; the old ladder held it to the
-    clock."""
+    lot down 26% on its bid is stopped; the old ladder held the same lot.
+
+    And the lead's decision of 13 Oct, in the same build: the 10-minute LOSER CUT ships OFF. A
+    lot that slides under its price and never gets into profit is held by the shipped ladder
+    exactly as the old ladder held it (to the clock); one row, or one environment line, turns the
+    cut on, and then the same lot is cut at ten minutes."""
     from tbot import app as app_mod
 
-    app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
-    try:
-        built = app.engine.exit_rules
-    finally:
-        app.close()
-    assert built.stop_fraction == 0.25 and built.loser_cut_enabled is True
+    def built_rules(rows=None, env=None):
+        data = tmp_path / f"d{len(list(tmp_path.iterdir()))}"
+        data.mkdir()
+        if rows is not None:
+            (data / "config_cache.json").write_text(json.dumps(rows))
+        app = app_mod.build({"TBOT_DATA_DIR": str(data), "TBOT_DRY_RUN": "true", **(env or {})})
+        try:
+            return app.engine.exit_rules
+        finally:
+            app.close()
+
+    built = built_rules()
+    assert built.stop_fraction == 0.25 and built.loser_cut_enabled is False
     assert built.giveback_enabled is True and built.giveback_gate_dollars == 5.0
 
     crash = [0.90, 0.80, 0.74] + [0.74] * 5
@@ -201,10 +213,15 @@ def test_a_stop_at_half_the_premium_was_the_only_floor_under_a_losing_lot(tmp_pa
     assert "-25% stop" in new[1].detail
 
     drift = [0.99, 0.98, 0.97, 0.96, 0.96, 0.95, 0.95, 0.94, 0.94, 0.93, 0.93, 0.93, 0.93]
-    old = first_close(OLD, drift)
-    assert old is None, "the old ladder sold a lot sliding one percent a minute before its clock"
-    new = first_close(built, drift)
-    assert new is not None and new[1].reason is ExitReason.LOSER_CUT and new[0] == 10, new
+    assert first_close(OLD, drift) is None, "the old ladder sold a lot sliding before its clock"
+    assert first_close(built, drift) is None, "the shipped ladder cut a lot: the cut is not OFF"
+
+    for how, rules in (("a settings row", built_rules(rows={"loser_cut_enabled": True})),
+                       ("an environment line",
+                        built_rules(env={"TBOT_LOSER_CUT_ENABLED": "true"}))):
+        assert rules.loser_cut_enabled is True, how
+        cut = first_close(rules, drift)
+        assert cut is not None and cut[1].reason is ExitReason.LOSER_CUT and cut[0] == 10, (how, cut)
 
 
 def test_the_live_giveback_and_its_shadow_arm_were_two_copies_of_one_rule(monkeypatch):
@@ -887,7 +904,9 @@ def test_the_paper_defaults_were_not_the_operators_ladder():
     assert cfg["giveback_enabled"] is True and cfg["giveback_gate_dollars"] == 5.0
     assert cfg["giveback_fraction"] == 0.25 and cfg["exit_trend_mode"] == "act"
     assert cfg["stop_fraction"] == 0.25
-    assert cfg["loser_cut_enabled"] is True
+    # The lead's decision, 13 Oct: the 10-minute loser cut ships OFF, exactly as at 9e5245d (the
+    # replay of the live code lost $22 / $18 on it). Its dial, bounds and numbers all stay.
+    assert cfg["loser_cut_enabled"] is False
     assert cfg["loser_cut_minutes"] == 10.0 and cfg["loser_cut_reach_dollars"] == 5.0
     assert cfg["quick_profit_enabled"] is True and cfg["max_hold_hours"] == 1.0
     # the dataclass defaults stay the ladder's own: only the configuration changed
@@ -1010,19 +1029,33 @@ def test_the_ladder_rollback_rows_were_deleted_by_the_remedy_the_sync_tool_print
 
 
 def test_a_stale_ladder_row_outranked_the_new_default_without_a_word(caplog):
-    """The 13 Oct caps' lesson: rows seeded from the OLD defaults (stop 0.5, cut off) outrank the
-    new ones, so a merge alone changes nothing on the live bot. With the give-back rung ON (the
-    master of the rollback) those rows are NOT the rollback, and the boot names each one with the
-    command that clears it by name."""
+    """The 13 Oct caps' lesson: a row seeded from the OLD default (``stop_fraction`` 0.5, which
+    STACK-1's first boot wrote) outranks the new one, so a merge alone changes nothing on the live
+    bot. With the give-back rung ON (the master of the rollback) that row is NOT the rollback, and
+    the boot names it with the command that clears it by name. ``loser_cut_enabled``'s seeded
+    false is the default again (the cut ships OFF), so it is not drift and is not named."""
     config = load_config(env={})
     stale = {"stop_fraction": 0.5, "loser_cut_enabled": False}
-    assert standing_rollback_rows(config, stale) == frozenset()
+    assert standing_rollback_rows(config, {"stop_fraction": 0.5}) == frozenset()
     with caplog.at_level(logging.INFO, logger="tbot.storage.config_sync"):
         merged = apply_overlay(config, stale, env={})
     assert merged["stop_fraction"] == 0.5 and merged["loser_cut_enabled"] is False
     text = "\n".join(r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
-    for key in stale:
-        assert f"--apply {key}" in text, (key, text)
+    assert "--apply stop_fraction" in text, text
+    assert "--apply loser_cut_enabled" not in text, text
+    # the same, through the boot line: it names the row and the one command
+    from tests.test_quick_profit_fix_ceiling import _boot
+
+    boot = _boot(rows={"stop_fraction": 0.5})
+    said = [r.getMessage() for r in boot if r.levelno == logging.WARNING
+            and "settings row holds a value other than the built-in default" in r.getMessage()]
+    assert len(said) == 1 and "stop_fraction" in said[0], said
+    assert "--apply stop_fraction" in said[0] and "loser_cut_enabled" not in said[0], said
+    # a row somebody CHOSE (0.20) is not the old default seeded: the boot does not say it is
+    chosen = _boot(rows={"stop_fraction": 0.20})
+    assert not [r for r in chosen if r.levelno == logging.WARNING
+                and "settings row holds a value other than the built-in default"
+                in r.getMessage()], "a chosen row was named as a stale seeded one"
 
 
 @pytest.mark.parametrize("key", NEW_KEYS)
@@ -1045,7 +1078,8 @@ def test_the_switches_page_had_no_words_for_the_new_switch():
     text = api_mod._SWITCH_WHAT.get("giveback_enabled", "")
     assert "give" in text.lower() and "paper" in text.lower(), text
     cut = api_mod._SWITCH_WHAT["loser_cut_enabled"]
-    assert "Off by default" not in cut, "the loser cut is on by default on paper now"
+    assert "Off by default" in cut and "one row" in cut, (
+        "the Switches page must say the loser cut ships OFF and that one row turns it on")
 
 
 def test_the_shadow_arm_and_the_live_rung_are_declared_with_one_gate():
@@ -1225,19 +1259,28 @@ def test_the_replay_table_in_the_doc_was_not_the_one_the_code_printed():
     full, every = rp.load_lots(full_paths_only=True), rp.load_lots()
     assert (len(full), len(every)) == (11, 14)
     a = {n: rp.summary(o) for n, o in rp.table(full).items()}
-    b = {n: rp.summary(o) for n, o in rp.table(every, [n for n in rp.LADDERS
-                                                       if "TREND" not in n]).items()}
+    b = {n: rp.summary(o) for n, o in rp.table(every).items()}
     assert {n: s["total_s1"] for n, s in a.items()} == {
         "OLD": -29.32, "STOP25": -25.32, "CUT10": -51.32, "GB-D7P5": -44.32, "GB-LIVE": -25.32,
-        "NEW": -47.32, "NEW+TREND": -47.32, "OLD+TREND": -29.32}
+        "GB-LIVE+STOP25": -21.32, "SHIPS": -21.32, "SHIPS+CUT": -47.32, "OLD+TREND": -29.32}
     assert {n: s["total_s1"] for n, s in b.items()} == {
         "OLD": -63.68, "STOP25": -68.68, "CUT10": -81.68, "GB-D7P5": -64.68, "GB-LIVE": -48.68,
-        "NEW": -66.68}
+        "GB-LIVE+STOP25": -53.68, "SHIPS": -53.68, "SHIPS+CUT": -66.68, "OLD+TREND": -63.68}
+    # priced on the firing row's own bid (S0) the shipped ladder is WORSE than the old one on A
+    assert (a["OLD"]["total_s0"], a["SHIPS"]["total_s0"]) == (-22.32, -24.32)
+    assert (b["OLD"]["total_s0"], b["SHIPS"]["total_s0"]) == (-58.68, -55.68)
     assert (a["OLD"]["wins"], a["OLD"]["losses"]) == (4, 7)
-    assert (a["GB-LIVE"]["wins"], a["GB-LIVE"]["losses"]) == (5, 6)
-    assert (a["NEW"]["wins"], a["NEW"]["losses"]) == (2, 9)
-    # the chart-reading exit changed no decision on these lots, on or off the new ladder
-    assert [o.reason for o in rp.table(full, ["OLD+TREND"])["OLD+TREND"]] == [
-        o.reason for o in rp.table(full, ["OLD"])["OLD"]]
-    assert [o.net_s1 for o in rp.table(full, ["NEW+TREND"])["NEW+TREND"]] == [
-        o.net_s1 for o in rp.table(full, ["NEW"])["NEW"]]
+    assert (a["SHIPS"]["wins"], a["SHIPS"]["losses"]) == (5, 6)
+    assert (a["SHIPS+CUT"]["wins"], a["SHIPS+CUT"]["losses"]) == (2, 9)
+    # the cut is off in what ships and on only in the variant row
+    assert rp.LADDERS["SHIPS"][0].loser_cut_enabled is False
+    assert rp.LADDERS["SHIPS+CUT"][0].loser_cut_enabled is True
+    assert rp.LADDERS["SHIPS"][0].trend_mode == "act" and rp.LADDERS["SHIPS"][0].stop_fraction == 0.25
+    # the chart-reading exit changed no decision on these lots, on or off the shipped ladder
+    for x, y in (("OLD+TREND", "OLD"), ("SHIPS", "GB-LIVE+STOP25")):
+        assert [(o.reason, o.net_s1) for o in rp.table(full, [x])[x]] == [
+            (o.reason, o.net_s1) for o in rp.table(full, [y])[y]], (x, y)
+    # what the shipped ladder changes against the old one, lot by lot, is small and signed both ways
+    res = rp.table(full, ["OLD", "SHIPS"])
+    deltas = sorted(r[5] for r in rp.delta_vs_old(full, res["OLD"], res["SHIPS"]))
+    assert deltas == [-4.0, 0.0, 4.0, 8.0], deltas

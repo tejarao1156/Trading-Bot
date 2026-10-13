@@ -6,12 +6,12 @@ path. Proven here on the eleven REAL recorded Webull round trips (917 bid rows, 
 ``tests/fixtures/exit_arms_eleven_paths.json``), through the rules ``app.build`` actually
 constructs from the configuration, not through a hand-built ``ExitRules``.
 
-**CHANGED 13 Oct 2026 (PROFIT-TURN).** The paper defaults moved (stop 0.25, the cut on, the
-give-back rung on, the chart-reading exit "act"). "The shipped defaults are the old ladder" is no
-longer a true sentence, so the equivalence is stated where it still is: with the documented
-rollback -- ``giveback_enabled`` false, ``stop_fraction`` 0.5, ``loser_cut_enabled`` false,
-``exit_trend_mode`` off, set as environment lines -- the rules the build constructs decide
-byte for byte as the QUICK-PROFIT-2 build's did.
+**CHANGED 13 Oct 2026 (PROFIT-TURN).** The paper defaults moved (stop 0.25, the give-back rung
+on, the chart-reading exit "act"; the loser cut stays OFF, as here). "The shipped defaults are the
+old ladder" is no longer a true sentence, so the equivalence is stated where it still is: with
+the documented rollback -- ``giveback_enabled`` false, ``stop_fraction`` 0.5, ``loser_cut_enabled``
+false, ``exit_trend_mode`` off, set as environment lines -- the rules the build constructs
+decide byte for byte as the QUICK-PROFIT-2 build's did.
 
 Every test is named after the mistake it prevents.
 """

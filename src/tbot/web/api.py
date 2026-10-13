@@ -6401,9 +6401,10 @@ _SWITCH_WHAT: dict[str, str] = {
     "loser_cut_enabled": (
         "Loser cut: sells a long lot that is under its price paid, a few trading minutes "
         "(loser_cut_minutes) after its own fill, and has never printed a readable bid at or "
-        "above paid + loser_cut_reach_dollars. On for paper since 13 Oct 2026 and paper only: a "
-        "prod profile runs with it off whatever a row says. An early exit built to be "
-        "measured (arms CUT5 and CUT10), not a finding; the 25% stop belongs with it."),
+        "above paid + loser_cut_reach_dollars. Off by default and paper only: a prod profile "
+        "runs with it off whatever a row says. Left off on 13 Oct 2026: on the recorded real "
+        "lots the 10-minute cut cost more than it saved (below the sample floor, so not a "
+        "finding). Turning it on is one row; arms CUT5 and CUT10 keep measuring it."),
     "giveback_enabled": (
         "Give-back: once a lot's fresh printed bid has been giveback_gate_dollars above the "
         "price paid, sells it when the bid has fallen giveback_fraction of its peak gain (at "

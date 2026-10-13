@@ -153,36 +153,45 @@ request conflicts with one, say so before building.
   above the price paid -- defined on the PEAK, not on the previous reading, so a
   book read every second does not sell every gain on a one-cent flicker; the
   D7P5 shadow arm stays as it was defined and now measures the more sensitive
-  alternative; (2) `stop_fraction` 0.50 to 0.25; (3) `loser_cut_enabled` on (10
-  trading minutes, reach $5); (4) the chart-reading exit (`exit_trend_mode`
-  "act": a lot IN PROFIT is sold when the closed 1-minute bars break their own
-  10-bar channel against it, never a loss) now has a producer -- until today
-  "act" was a silent no-op, because nothing set the mode and nothing built the
-  verdict; (5) the decay rung charges an unreadable theta (0.0, NaN) at the
-  assumed worst case as it always did a missing one; (6) a TARGET, GIVEBACK or
-  TREND sale in profit joins the 15-trading-minute re-buy cool-off, a sale at a
-  loss does not (the loss cooling-off holds it). **Not claimed.** On 11 real
-  lots (14 with three trimmed 1 Oct calls), 8 to 10 independent windows against a
-  floor of 30, in-sample, the ladder's total went from -$29 to -$47 (-$64 to
-  -$67): the give-back alone +$4 / +$15, the 10-minute cut alone -$22 / -$18 (it
-  sold three lots at a loss that the old ladder later sold at +$12 to +$15), the
-  chart-reading exit changed no decision. No design in
-  `docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md` made money (the best
-  -$24 / -$18 / -$92 against about -$100); the repository's 2,014-session study
-  found reversal exits worse than a plain hold and the replay found no MACD or
-  RSI exit robust; a give-back sells on noise and cuts some winners, and each
-  round trip pays the spread plus about $0.12. No replay exists at a 2 to 3
-  second cadence (the book stores one row per cycle). A decision acted on by the
-  operator, a hypothesis, not a finding. Rollback needs no deploy and is four
-  rows to **set**, not clear: `giveback_enabled` false, `stop_fraction` 0.5,
-  `loser_cut_enabled` false, `exit_trend_mode` off (or the `TBOT_*` lines), then
-  a restart; a bare `config_sync --apply` leaves them
-  (`standing_rollback_rows`). **Deployment order:** rows seeded from the old
-  defaults outrank the new ones -- merge, clear `stop_fraction` and
-  `loser_cut_enabled` by name (`python -m tbot.storage.config_sync --apply
-  stop_fraction loser_cut_enabled`), then start; the boot names each such row.
-  Detail, writers, readers and restart behaviour: `docs/profit-turn.md`. Every
-  other rule in this section stands.
+  alternative; (2) `stop_fraction` 0.50 to 0.25; (3) the chart-reading exit
+  (`exit_trend_mode` "act": a lot IN PROFIT is sold when the closed 1-minute
+  bars break their own 10-bar channel against it, never a loss) now has a
+  producer -- until today "act" was a silent no-op, because nothing set the mode
+  and nothing built the verdict; (4) the decay rung charges an unreadable theta
+  (0.0, NaN) at the assumed worst case as it always did a missing one; (5) a
+  TARGET, GIVEBACK or TREND sale in profit joins the 15-trading-minute re-buy
+  cool-off, a sale at a loss does not (the loss cooling-off holds it; the TARGET
+  part reaches prod too, as an entry-side re-buy suppression only). **The
+  10-minute loser cut stays OFF**, exactly as at 9e5245d (its dial, bounds, boot
+  line, prod pin and rollback row stay; one row, `loser_cut_enabled` true, turns
+  it on): it was not in the operator's words, and the replay of the live code
+  found it the costly part -- -$22 / -$18 against the old ladder on 11 / 14
+  real lots, three lots under their price at minute 11 having gone on to +$12 to
+  +$15 -- while the research sets found the opposite sign on their own lots;
+  both are below the floor, so neither is a finding. **Not claimed.** On those
+  11 real lots (14 with three trimmed 1 Oct calls), 8 to 10 independent windows
+  against a floor of 30, in-sample, the ladder as it ships (give-back + stop
+  0.25 + chart-reading exit, cut off) totals -$21.32 against the old ladder's
+  -$29.32 (-$53.68 against -$63.68) priced on the next recorded bid, and
+  -$24.32 against -$22.32 (WORSE by $2.00 on the first set; -$55.68 against
+  -$58.68 on the second) priced on the firing row's own bid; the stop moves two
+  of the four lots that differ (+$8 and -$4) and the give-back the other two;
+  the chart-reading exit changed no decision. Every total is negative. No design
+  in `docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md` made money (the
+  best -$24 / -$18 / -$92 against about -$100); the repository's 2,014-session
+  study found reversal exits worse than a plain hold and the replay found no
+  MACD or RSI exit robust; a give-back sells on noise and cuts some winners, and
+  each round trip pays the spread plus about $0.12. No replay exists at a 2 to
+  3 second cadence (the book stores one row per cycle). A decision acted on by
+  the operator, a hypothesis, not a finding. Rollback needs no deploy and is
+  three rows to **set**, not clear: `giveback_enabled` false, `stop_fraction`
+  0.5 and `exit_trend_mode` off (or the `TBOT_*` lines), then a restart; a bare
+  `config_sync --apply` leaves them (`standing_rollback_rows`).
+  **Deployment order:** a row seeded from the old default outranks the new one
+  -- merge, clear `stop_fraction` by name (`python -m tbot.storage.config_sync
+  --apply stop_fraction`), then start; the boot names the row. Detail, writers,
+  readers and restart behaviour: `docs/profit-turn.md`. Every other rule in
+  this section stands.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.

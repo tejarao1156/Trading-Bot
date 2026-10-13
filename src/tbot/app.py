@@ -6316,16 +6316,26 @@ def _report_exit_dials(config: dict, built_in: dict, rows: dict, env,
                  sources["loser_cut_minutes"], config["loser_cut_reach_dollars"],
                  sources["loser_cut_reach_dollars"])
         gb_on = bool(config["giveback_enabled"])
+        # The cut ships OFF (13 Oct 2026, the lead's decision after the replay of the LIVE code:
+        # the 10-minute cut was the costly part of the new ladder). Said plainly where the
+        # operator reads it, with what the replay showed and the one row that turns it on.
+        cut_note = ("" if cut_on else
+                    "; shipped OFF on 13 Oct 2026: on the 11 / 14 recorded real lots the "
+                    "10-minute cut cost -$22 / -$18 against the old ladder (three lots under "
+                    "their price at minute 11 went on to +$12 to +$15 and were sold at a loss), "
+                    "below the 30-window floor so not a finding either way; "
+                    "loser_cut_enabled true (or TBOT_LOSER_CUT_ENABLED=true) turns it on, then "
+                    "a restart")
         log.info("exit ladder (PROFIT-TURN): give-back %s (giveback_enabled=%r [%s]; once a "
                  "fresh printed bid has been +$%r a contract above the price paid [%s], a "
                  "fresh printed bid %.0f%% of that peak gain (at least two ticks) below the "
                  "highest one since the fill is a sale [%s]); stop %.0f%% "
-                 "[%s]; loser cut %s [%s]. Paper only: a prod profile runs the old ladder",
+                 "[%s]; loser cut %s [%s]%s. Paper only: a prod profile runs the old ladder",
                  "ON" if gb_on else "OFF", gb_on, sources["giveback_enabled"],
                  config["giveback_gate_dollars"], sources["giveback_gate_dollars"],
                  float(config["giveback_fraction"]) * 100.0, sources["giveback_fraction"],
                  stop * 100.0, sources["stop_fraction"], "ON" if cut_on else "OFF",
-                 sources["loser_cut_enabled"])
+                 sources["loser_cut_enabled"], cut_note)
         trend_mode = str(config["exit_trend_mode"])
         bars_on = bar_stage_mode == "on"
         log.info("exit ladder (PROFIT-TURN): chart-reading exit %s (exit_trend_mode=%r [%s]; "
@@ -6343,14 +6353,17 @@ def _report_exit_dials(config: dict, built_in: dict, rows: dict, env,
                       "chart-reading exit will fire NOTHING. A rung that is switched on and "
                       "cannot fire is a false promise; turn the bars on or the mode off",
                       bar_stage_mode)
-        # A row seeded from the OLD default (STACK-1's first boot wrote stop_fraction 0.5 and
-        # loser_cut_enabled false) outranks the new one, so the merge alone changes nothing:
-        # said here, with the one command that clears exactly those rows by name. Only while the
-        # give-back master is ON -- with it OFF the three rows are the documented rollback.
-        stale = [k for k in ("stop_fraction", "loser_cut_enabled", "loser_cut_minutes",
-                             "loser_cut_reach_dollars")
+        # A row seeded from the OLD default (STACK-1's first boot wrote stop_fraction 0.5)
+        # outranks the new one, so the merge alone changes nothing: said here, with the one
+        # command that clears exactly that row by name. Only while the give-back master is ON --
+        # with it OFF the rows are the documented rollback. `loser_cut_enabled` is not in the
+        # list: its seeded false IS the default again (the cut ships OFF), and a row of true
+        # was chosen by somebody, not seeded.
+        # Only a row that holds the OLD default itself: a row of 0.20 was chosen by somebody.
+        old_defaults = {"stop_fraction": 0.50}
+        stale = [k for k, old in old_defaults.items()
                  if str(sources[k]).startswith("settings row (the built-in default is")
-                 and config.get("profile") != "prod"]
+                 and config.get(k) == old and config.get("profile") != "prod"]
         if stale and gb_on:
             log.warning("a settings row holds a value other than the built-in default for %s, "
                         "and the row wins: if it was seeded from the old default rather than "
@@ -6359,11 +6372,15 @@ def _report_exit_dials(config: dict, built_in: dict, rows: dict, env,
         if stop < 0.50 and not cut_on:
             log.warning(
                 "the stop is %.0f%%, tighter than the ladder's own 50%%, and the loser cut is "
-                "OFF. The replay priced a tighter stop WITHOUT the early cut at -$171 / -$104 "
-                "against no stop on two sets of real lots (the whipsawed ones: "
-                "docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md section 4.8); with the "
-                "cut it was never worse. Tighten the stop together with "
-                "TBOT_LOSER_CUT_ENABLED=true, or put stop_fraction back to 0.5", stop * 100.0)
+                "OFF. The research replay priced a tighter stop WITHOUT the early cut at "
+                "-$171 / -$104 against no stop on two sets of real lots (the whipsawed ones: "
+                "docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md section 4.8), and "
+                "with the cut it was never worse; the replay of the LIVE code "
+                "(docs/profit-turn.md) found the 10-minute cut the costly part (-$22 / -$18) and "
+                "the stop alone level (+$4 / -$5), all below the 30-window floor. The cut ships "
+                "OFF and the stop at this value: a decision, not a finding. TBOT_LOSER_CUT_"
+                "ENABLED=true turns the cut on; stop_fraction 0.5 puts the stop back",
+                stop * 100.0)
     except Exception:
         log.exception("could not report the exit dials; trading is unaffected")
 

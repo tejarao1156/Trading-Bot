@@ -69,15 +69,21 @@ LADDERS: dict[str, tuple[ExitRules, str]] = {
     "CUT10": (replace(OLD, loser_cut_enabled=True), "none"),
     "GB-D7P5": (replace(OLD, giveback_enabled=True), "d7p5"),
     "GB-LIVE": (replace(OLD, giveback_enabled=True), "live"),
-    "NEW": (replace(OLD, giveback_enabled=True, stop_fraction=0.25, loser_cut_enabled=True),
-            "live"),
-    "NEW+TREND": (replace(OLD, giveback_enabled=True, stop_fraction=0.25, loser_cut_enabled=True,
+    "GB-LIVE+STOP25": (replace(OLD, giveback_enabled=True, stop_fraction=0.25), "live"),
+    "SHIPS": (replace(OLD, giveback_enabled=True, stop_fraction=0.25, trend_mode="act"), "live"),
+    "SHIPS+CUT": (replace(OLD, giveback_enabled=True, stop_fraction=0.25, loser_cut_enabled=True,
                           trend_mode="act"), "live"),
     "OLD+TREND": (replace(OLD, trend_mode="act"), "none"),
 }
-"""Name -> (rules, which give-back rule feeds the rung). ``GB-D7P5`` is the rung fed the shadow
-arm's own rule (the first reading below the previous one) so the table can show what the live rule
-changed; every other give-back row is the live rule."""
+"""Name -> (rules, which give-back rung feeds it). ``GB-D7P5`` is the rung fed the shadow arm's
+own rule (the first reading below the previous one) so the table can show what the live rule
+changed; every other give-back row is the live rule.
+
+**``SHIPS`` is the paper ladder as it ships** (13 Oct 2026, after the lead's decision to leave the
+10-minute loser cut OFF): the live give-back rule, stop 0.25, the loser cut OFF, the chart-reading
+exit "act". ``GB-LIVE+STOP25`` is the same without the chart-reading exit, so the chart's part is
+visible on its own. ``SHIPS+CUT`` is what the ladder would be with the cut turned on (one row), kept
+so the cost the replay measured stays visible."""
 
 STARTED = dt.datetime(2026, 9, 1, 9, 0, tzinfo=ET)
 """A moment before every lot: this process was already running at each fill."""
@@ -284,25 +290,42 @@ def per_lot(lots: list[Lot], names: list[str]) -> str:
     return "\n".join(rows)
 
 
+def delta_vs_old(lots: list[Lot], old: list[Outcome], new: list[Outcome]) -> list[tuple]:
+    """Per lot where the two ladders differ at all: ``(lot, old reason, old S1, new reason, new S1,
+    new - old)``. The honest per-lot reading of what a ladder changes."""
+    rows = []
+    for lot, o, n in zip(lots, old, new, strict=True):
+        if ((o.reason, o.net_s1) != (n.reason, n.net_s1)
+                and o.net_s1 is not None and n.net_s1 is not None):
+            rows.append((lot.lot_id, o.reason, o.net_s1, n.reason, n.net_s1,
+                         round(n.net_s1 - o.net_s1, 2)))
+    return rows
+
+
 def main() -> None:
     all_lots = load_lots()
     full = load_lots(full_paths_only=True)
-    no_trend = [n for n in LADDERS if "TREND" not in n]
     print(report(full, title="A. the eleven full-session lots (28-29 Sep, puts) -- every ladder"))
-    print(report(all_lots, names=no_trend,
-                 title="B. fourteen lots (A plus three 1 Oct calls trimmed to ~2 h; no trend)"))
-    print("### per lot, set A\n")
-    print(per_lot(full, ["OLD", "GB-D7P5", "GB-LIVE", "NEW", "NEW+TREND"]))
-    res = table(full, ["OLD", "GB-D7P5", "GB-LIVE"])
+    print(report(all_lots, title="B. fourteen lots (A plus three 1 Oct calls trimmed to ~2 h; the "
+                                 "three have no chart, so the chart-reading exit cannot fire "
+                                 "there)"))
+    print("### per lot, set A (S1 net; reason@minutes held)\n")
+    print(per_lot(full, ["OLD", "GB-D7P5", "GB-LIVE", "SHIPS", "SHIPS+CUT"]))
+    res = table(full, ["OLD", "GB-D7P5", "GB-LIVE", "SHIPS", "SHIPS+CUT"])
     for nm in ("GB-D7P5", "GB-LIVE"):
         g = giveback_vs_old(full, res["OLD"], res[nm])
         print(f"\n{nm}: sold by the rung {g['sold_by_giveback']}; against the old ladder's own "
               f"exit on the same lot: better {g['better']} ({_money(g['sum_better'])}), worse "
               f"{g['worse']} ({_money(g['sum_worse'])}), same {g['same']}")
-    res_b = table(all_lots, ["OLD", "GB-LIVE"])
+    res_b = table(all_lots, ["OLD", "GB-LIVE", "SHIPS", "SHIPS+CUT"])
     g = giveback_vs_old(all_lots, res_b["OLD"], res_b["GB-LIVE"])
     print(f"\nset B GB-LIVE: sold by the rung {g['sold_by_giveback']}; better {g['better']} "
           f"({_money(g['sum_better'])}), worse {g['worse']} ({_money(g['sum_worse'])})")
+    print("\n### what SHIPS changes against OLD, lot by lot (set A, then set B)\n")
+    for title, lots, tab in (("A", full, res), ("B", all_lots, res_b)):
+        for row in delta_vs_old(lots, tab["OLD"], tab["SHIPS"]):
+            print(f"{title} {row[0]}: OLD {row[1]} {_money(row[2])} -> SHIPS {row[3]} "
+                  f"{_money(row[4])} ({_money(row[5])})")
 
 
 if __name__ == "__main__":

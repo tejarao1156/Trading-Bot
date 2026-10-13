@@ -494,16 +494,28 @@ DEFAULTS: dict[str, Any] = {
     # of this build seeds the defaults as rows; arming is `TBOT_LOSER_CUT_ENABLED=true` or an
     # edit of the row, never a flip of the default in this file.
     #
-    # --- PROFIT-TURN (operator, 13 Oct 2026, PAPER ONLY) -- the two defaults above that moved:
+    # --- PROFIT-TURN (operator, 13 Oct 2026, PAPER ONLY) -- the defaults above that moved:
     # "no hard +50% target and no hard clock, everything dynamic ... if you see some money ...
     # hold, otherwise just sell; doesn't matter if it's 10% or 5% profit; we don't have to lose
     # money", "you can put stop loss for minus 20%. So not 50%, but 20% or 25%. Do it
     # intelligently.", and "Whenever you see profits and whenever you think it goes down, you
     # have to exit it. Whatever gains you got." Four decisions, one paragraph:
     #
-    #   stop_fraction          0.50 -> 0.25, WITH the loser cut (the replay priced a tighter stop
-    #       without it at -$171 / -$104 against no stop; with it never worse). Prod: 0.50 pinned.
-    #   loser_cut_enabled      False -> True, paper only (PROD_PINNED holds prod off).
+    #   stop_fraction          0.50 -> 0.25. Prod: 0.50 pinned. **It ships WITHOUT the loser cut**
+    #       (below), which the research's replay paired it with: a 20% stop alone was worth
+    #       -$171 / -$104 against no stop on its two sets of real lots (the whipsawed ones). On
+    #       the 11 / 14 lots of tests/profit_turn_replay.py the stop at 0.25 alone is +$4.00 (A)
+    #       and -$5.00 (B) against the old ladder (next-bid pricing): a wash, below the 30-window
+    #       floor. The boot says the stop is tighter than the ladder's own and the cut is off.
+    #   loser_cut_enabled      **stays False**, as at 9e5245d (the lead's decision, 13 Oct, after
+    #       the replay of the LIVE code). The 10-minute cut was the costly part: -$22.00 (A) and
+    #       -$18.00 (B) against the old ladder, because three lots under their price at minute 11
+    #       went on to +$12 to +$15 and were sold at a loss instead. The research's sets found the
+    #       opposite sign on THEIR lots; both are below the floor, so neither is a finding. It was
+    #       the lead's addition, not the operator's words. The dial, its bounds, the boot line,
+    #       the prod pin and the rollback row all stay; turning it on is one row
+    #       (`loser_cut_enabled` true) or `TBOT_LOSER_CUT_ENABLED=true`, then a restart; the
+    #       shadow arms CUT5 and CUT10 keep collecting the evidence.
     #   giveback_enabled       NEW, True on paper: the GIVEBACK rung (see ExitRules). Prod: off,
     #       pinned. NOT the D7P5 shadow arm's "first reading below the previous one": that rule
     #       sells every gain at the first one-cent flicker once the book is read every second or
@@ -516,23 +528,29 @@ DEFAULTS: dict[str, Any] = {
     #
     # **What this does NOT claim.** No design in the replay made money: the best was -$24 / -$18 /
     # -$92 against about -$100 for the old ladder on three sets of 20 to 26 real lots, in-sample,
-    # each below the 30-independent-window floor (11 to 17). The early cut was the only component
-    # with a consistent sign. A give-back at +$5 sells on noise and cuts some winners that would
-    # have run; each round trip pays the spread plus about $0.12. A hypothesis acted on by the
-    # operator's decision, built to be measured (the shadow arms CUT5, CUT10 and D7P5 keep
+    # each below the 30-independent-window floor (11 to 17). A give-back sells on noise and cuts
+    # some winners that would have run; each round trip pays the spread plus about $0.12. On the
+    # 11 / 14 recorded lots of tests/profit_turn_replay.py the ladder as it ships (give-back +
+    # stop 0.25 + the chart-reading exit, cut OFF) is -$21.32 against the old -$29.32 (set A,
+    # priced on the next bid) and -$53.68 against -$63.68 (set B); priced on the firing row's own
+    # bid it is -$24.32 against -$22.32 on A (WORSE by $2.00) and -$55.68 against -$58.68 on B.
+    # Every total is negative, the sets are 8 and 10 independent windows against a floor of 30,
+    # and four lots (A) / six (B) differ from the old ladder at all. A hypothesis acted on by
+    # the operator's decision, built to be measured (the shadow arms CUT5, CUT10 and D7P5 keep
     # collecting the evidence; D7P5 stays as defined and now measures the more sensitive
     # first-down-tick alternative), not a finding.
     #
     # **Rollback needs no deploy, and is rows to SET, not rows to clear:** `giveback_enabled`
-    # false, `stop_fraction` 0.5 and `loser_cut_enabled` false (or the TBOT_* lines), then a
-    # restart. They are in `PROFIT_TURN_ROLLBACK` / `standing_rollback_rows`, so a bare
-    # `config_sync --apply` leaves them. **Deployment order:** a settings row seeded from an OLD
-    # default (`stop_fraction` 0.5, `loser_cut_enabled` false -- the STACK-1 first boot wrote
-    # them) outranks the new default, so: merge, clear `stop_fraction` and `loser_cut_enabled` by
-    # name (`python -m tbot.storage.config_sync --apply stop_fraction loser_cut_enabled`), then
-    # start. The boot names each such row and that command.
+    # false, `stop_fraction` 0.5 and `exit_trend_mode` off (`loser_cut_enabled` false is the
+    # default already; its row is kept in the set so a stale `true` is one place to put back), or
+    # the TBOT_* lines, then a restart. They are in `PROFIT_TURN_ROLLBACK` / `TREND_ROLLBACK` /
+    # `standing_rollback_rows`, so a bare `config_sync --apply` leaves them. **Deployment
+    # order:** a settings row seeded from an OLD default (`stop_fraction` 0.5 -- the STACK-1
+    # first boot wrote it) outranks the new default, so: merge, clear `stop_fraction` by name
+    # (`python -m tbot.storage.config_sync --apply stop_fraction`), then start. The boot names
+    # the row and that command. (`loser_cut_enabled`'s seeded false IS the default now.)
     "stop_fraction": 0.25,
-    "loser_cut_enabled": True,
+    "loser_cut_enabled": False,
     "loser_cut_minutes": 10.0,
     "loser_cut_reach_dollars": 5.0,
     "giveback_enabled": True,
@@ -1673,17 +1691,23 @@ PROFIT_TURN_ROLLBACK: dict[str, Any] = {
 }
 """The three values that put the exit ladder back as it was on 12 Oct 2026 (PROFIT-TURN).
 
-The operator's paper-money decision of 13 Oct 2026 (give-back on, stop 0.25, the loser cut on) is
-undone by SETTING these three keys -- as settings rows or ``TBOT_*`` variables -- and restarting.
-**Rows to keep, not rows to clear:** the built-in defaults ARE the decision, so a row equal to one
-of these is a deliberate rollback and :mod:`tbot.storage.config_sync` must not tell the operator
-to delete it (a delete re-seeds the new defaults and silently undoes the rollback). It is also
-what a PROD profile runs (:data:`PROD_PINNED`).
+The operator's paper-money decision of 13 Oct 2026 (give-back on, stop 0.25; the loser cut is
+OFF, as at 9e5245d) is undone by SETTING these keys -- as settings rows or ``TBOT_*`` variables --
+and restarting. **Rows to keep, not rows to clear:** the built-in defaults ARE the decision, so a
+row equal to one of these is a deliberate rollback and :mod:`tbot.storage.config_sync` must not
+tell the operator to delete it (a delete re-seeds the new defaults and silently undoes the
+rollback). It is also what a PROD profile runs (:data:`PROD_PINNED`).
+
+``loser_cut_enabled`` False is in the set although it is the default again (13 Oct, the lead's
+decision after the replay of the live code: the 10-minute cut cost -$22 / -$18 against the old
+ladder): the key, its bounds, its boot line and its prod pin stay, so a row of false is the one
+place the cut is held OFF if a future default turns it on, and a stale ``true`` has a documented
+way back.
 
 The master is ``giveback_enabled``: these rows are the rollback only while it is False (the
-rollback is a set of three, and a lone ``stop_fraction`` 0.5 under a live give-back is far more
-likely the first boot of STACK-1's seeded copy of the old default, which must be named for
-clearing). See :func:`standing_rollback_rows`.
+rollback is a set, and a lone ``stop_fraction`` 0.5 under a live give-back is far more likely the
+first boot of STACK-1's seeded copy of the old default, which must be named for clearing). See
+:func:`standing_rollback_rows`.
 """
 
 TREND_MODES: tuple[str, ...] = ("off", "shadow", "act")
@@ -1787,9 +1811,9 @@ hours (65% a day) whatever a row or a line says, through ``load_config``, the se
 path and the environment alike (``test_a_prod_host_ran_the_papers_decay_horizon``).
 
 ``giveback_enabled`` and ``stop_fraction`` joined on 13 Oct 2026 (PROFIT-TURN): paper runs the
-give-back rung and a 25% stop (with the loser cut on), prod keeps the ladder it was measured on
--- no give-back and the ladder's own 0.50 stop, and the cut off above -- whatever a row or a line
-says, at every door (``test_a_prod_host_ran_the_papers_ladder_through_the_environment``,
+give-back rung and a 25% stop (the loser cut stays off, as it was), prod keeps the ladder it was
+measured on -- no give-back and the ladder's own 0.50 stop, and the cut off above -- whatever a
+row or a line says, at every door (``test_a_prod_host_ran_the_papers_ladder_through_the_environment``,
 ``..._through_a_settings_row`` and ``test_a_prod_host_booted_with_the_papers_ladder``).
 """
 

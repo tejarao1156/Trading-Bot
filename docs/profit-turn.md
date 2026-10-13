@@ -3,6 +3,14 @@
 Paper account only. A decision the operator took, a hypothesis, not a finding. Read the limits
 (section 8) before the numbers.
 
+**One decision on top of the build (the lead, 13 Oct 2026, after the replay below): the 10-minute
+loser cut ships OFF**, exactly as at 9e5245d. It was the lead's addition and not in the operator's
+words; the replay of the live code found it the costly part of the ladder (-$22.00 on set A,
+-$18.00 on set B against the old ladder). The key, its bounds, its boot line, its prod pin and its
+rollback row all stay; turning it on is one row (`loser_cut_enabled` true) or
+`TBOT_LOSER_CUT_ENABLED=true`, then a restart. Everything else ships as built. The ladder that ships is
+the row **SHIPS** in section 6.
+
 ## 1. What the operator said
 
 > "no hard +50% target and no hard clock, everything dynamic ... if you see some money ... hold,
@@ -25,7 +33,7 @@ fresh printed bid), STOP, **GIVEBACK (new)**, TRAIL, **TREND (now fed)**, LOSER_
 |---|---|---|---|
 | GIVEBACK rung | did not exist | on: gate +$5, fraction 0.25 | off, pinned |
 | `stop_fraction` | 0.50 | 0.25 (bounds 0.10 to 0.50 unchanged) | 0.50, pinned |
-| `loser_cut_enabled` | off | on (10 trading minutes, reach $5) | off, pinned (as before) |
+| `loser_cut_enabled` | off | **off** (unchanged; 10 trading minutes, reach $5 when turned on) | off, pinned (as before) |
 | `exit_trend_mode` | no key; `trend_mode` never set; no verdict producer: a silent no-op | "act" | "off", pinned |
 | THETA, unreadable theta | only `None` was charged at the assumed worst case; 0.0 and NaN read as "no decay" | 0.0, NaN, inf, positive: charged as `None` is | same code (it is a bug fix) |
 | re-buy cool-off (15 trading minutes) | QUICK_PROFIT only | + TARGET, GIVEBACK, TREND, when the round trip did not realise a loss | same code |
@@ -132,23 +140,38 @@ not pass; `test_a_trend_mode_switch_with_no_verdict_producer_was_a_noop` drives 
 | `giveback_gate_dollars` | 5.0 | n/a (rung off) | 3 to 12 | |
 | `giveback_fraction` | 0.25 | n/a | 0.10 to 0.50 | |
 | `stop_fraction` | 0.25 | 0.50 (pinned) | 0.10 to 0.50 | 0.5 |
-| `loser_cut_enabled` | true | false (pinned) | bool | false |
+| `loser_cut_enabled` | **false** (unchanged; turning it on is one row) | false (pinned) | bool | false (already the default) |
 | `exit_trend_mode` | act | off (pinned) | off / shadow / act | off |
 
-Rollback needs no deploy: SET the four rows (or `TBOT_GIVEBACK_ENABLED=false`,
-`TBOT_STOP_FRACTION=0.5`, `TBOT_LOSER_CUT_ENABLED=false`, `TBOT_EXIT_TREND_MODE=off`) and restart. They
-are in `PROFIT_TURN_ROLLBACK` / `TREND_ROLLBACK`, so a bare `config_sync --apply` leaves them (the
-first three are the rollback only while `giveback_enabled` is false: a lone `stop_fraction` 0.5 under
-a live give-back is far more likely STACK-1's seeded copy of the OLD default).
+Rollback needs no deploy: SET the three rows that differ from the default -- `giveback_enabled`
+false, `stop_fraction` 0.5, `exit_trend_mode` off (or `TBOT_GIVEBACK_ENABLED=false`,
+`TBOT_STOP_FRACTION=0.5`, `TBOT_EXIT_TREND_MODE=off`) -- and restart. They are in
+`PROFIT_TURN_ROLLBACK` / `TREND_ROLLBACK`, so a bare `config_sync --apply` leaves them (the first
+group are the rollback only while `giveback_enabled` is false: a lone `stop_fraction` 0.5 under a
+live give-back is far more likely STACK-1's seeded copy of the OLD default). `loser_cut_enabled`
+false stays in the rollback set although it is the default again, so a stale `true` has a
+documented way back.
+
+**Turning the loser cut on** is one row: `loser_cut_enabled` true (or
+`TBOT_LOSER_CUT_ENABLED=true`), then a restart. The boot then drops the "cut OFF" paragraph and says
+`loser cut ON`. Its numbers (10 trading minutes, reach $5) are unchanged and bounded 3 to 60 and 1 to
+20.
 
 **Deployment order.** A row seeded from an old default outranks the new default. STACK-1's first
-boot wrote `stop_fraction` 0.5 and `loser_cut_enabled` false, so: merge, clear them by name
-(`python -m tbot.storage.config_sync --apply stop_fraction loser_cut_enabled`), then start. The boot
-names every such row and that command. `giveback_*` and `exit_trend_mode` are NEW keys: no stale row.
+boot wrote `stop_fraction` 0.5, so: merge, clear it by name
+(`python -m tbot.storage.config_sync --apply stop_fraction`), then start. The boot names the row and
+that command (only a row that HOLDS the old 0.5: a row of 0.20 was chosen by somebody).
+`loser_cut_enabled`'s seeded false is the default again, so there is nothing to clear for it.
+`giveback_*` and `exit_trend_mode` are NEW keys: no stale row.
 
 Boot lines (at INFO, with the source of each value): `exit dials: ...`, `exit ladder (PROFIT-TURN):
-give-back ON ...`, `exit ladder (PROFIT-TURN): chart-reading exit ON ... Bars: the Webull bar book,
-mode on`. At ERROR: `exit_trend_mode is 'act' but the Webull bar book is ..., not 'on': the
+give-back ON ... loser cut OFF [default]; shipped OFF on 13 Oct 2026: on the 11 / 14 recorded real lots
+the 10-minute cut cost -$22 / -$18 against the old ladder ... loser_cut_enabled true (or
+TBOT_LOSER_CUT_ENABLED=true) turns it on, then a restart`, and `exit ladder (PROFIT-TURN):
+chart-reading exit ON ... Bars: the Webull bar book, mode on`. At WARNING, because the stop is
+tighter than the ladder's own and the cut is off (the pair the research flagged): `the stop is 25%,
+tighter than the ladder's own 50%, and the loser cut is OFF ...`, with both sets of numbers and the
+way out. At ERROR: `exit_trend_mode is 'act' but the Webull bar book is ..., not 'on': the
 chart-reading exit will fire NOTHING`.
 
 ## 5. Tests (each named after the mistake; each shown red with the defect reinstated)
@@ -174,13 +197,14 @@ repository's pessimistic convention), S0 on the firing row's bid.
 | stop 0.25 only | 4 | 7 | -$25.32 | -$26.32 | quick_profit 3, session_end 2, stop 2, time 4 |
 | loser cut only | 1 | 10 | -$51.32 | -$54.32 | loser_cut 9, session_end 1, time 1 |
 | give-back, D7P5 as defined (previous reading) | 4 | 7 | -$44.32 | -$40.32 | giveback 3, quick_profit 1, session_end 1, time 6 |
-| **give-back, the live rule** | 5 | 6 | -$25.32 | -$20.32 | giveback 2, quick_profit 3, session_end 1, time 5 |
-| **NEW** (give-back + stop 0.25 + cut) | 2 | 9 | -$47.32 | -$52.32 | giveback 2, loser_cut 9 |
-| OLD + chart-reading exit | 4 | 7 | -$29.32 | -$22.32 | same as OLD |
-| NEW + chart-reading exit | 2 | 9 | -$47.32 | -$52.32 | same as NEW |
+| give-back, the live rule | 5 | 6 | -$25.32 | -$20.32 | giveback 2, quick_profit 3, session_end 1, time 5 |
+| give-back (live rule) + stop 0.25, chart-reading exit off | 5 | 6 | -$21.32 | -$24.32 | giveback 2, quick_profit 3, session_end 1, stop 2, time 3 |
+| **SHIPS: give-back (live rule) + stop 0.25, cut OFF, chart-reading exit "act"** | **5** | **6** | **-$21.32** | **-$24.32** | giveback 2, quick_profit 3, session_end 1, stop 2, time 3 |
+| the same with the cut turned ON (one row) | 2 | 9 | -$47.32 | -$52.32 | giveback 2, loser_cut 9 |
+| OLD + chart-reading exit "act" | 4 | 7 | -$29.32 | -$22.32 | same as OLD |
 
-**Set B**, fourteen lots (A plus three 1 Oct calls trimmed to about 2 h; no spot history so no
-chart-reading row; 3 session dates, 10 windows):
+**Set B**, fourteen lots (A plus three 1 Oct calls trimmed to about 2 h; the three have no spot
+history so the chart-reading exit cannot fire on them; 3 session dates, 10 windows):
 
 | ladder | wins | losses | total S1 | total S0 | exits by reason |
 |---|---|---|---|---|---|
@@ -188,24 +212,43 @@ chart-reading row; 3 session dates, 10 windows):
 | stop 0.25 only | 5 | 9 | -$68.68 | -$72.68 | quick_profit 4, session_end 2, stop 3, time 5 |
 | loser cut only | 2 | 12 | -$81.68 | -$88.68 | loser_cut 10, quick_profit 1, session_end 1, time 2 |
 | give-back, D7P5 as defined | 6 | 8 | -$64.68 | -$59.68 | giveback 4, quick_profit 2, session_end 1, time 7 |
-| **give-back, the live rule** | 6 | 8 | -$48.68 | -$41.68 | giveback 3, quick_profit 4, session_end 1, time 6 |
-| **NEW** | 3 | 11 | -$66.68 | -$71.68 | giveback 3, loser_cut 10, quick_profit 1 |
+| give-back, the live rule | 6 | 8 | -$48.68 | -$41.68 | giveback 3, quick_profit 4, session_end 1, time 6 |
+| give-back (live rule) + stop 0.25, chart-reading exit off | 6 | 8 | -$53.68 | -$55.68 | giveback 3, quick_profit 4, session_end 1, stop 3, time 3 |
+| **SHIPS: give-back (live rule) + stop 0.25, cut OFF, chart-reading exit "act"** | **6** | **8** | **-$53.68** | **-$55.68** | giveback 3, quick_profit 4, session_end 1, stop 3, time 3 |
+| the same with the cut turned ON (one row) | 3 | 11 | -$66.68 | -$71.68 | giveback 3, loser_cut 10, quick_profit 1 |
+| OLD + chart-reading exit "act" | 5 | 9 | -$63.68 | -$58.68 | same as OLD |
+
+**SHIPS against OLD, said in words.** Priced on the next recorded bid (S1, the repository's
+convention) the ladder that ships is better than the old one on both sets: -$21.32 against -$29.32
+(+$8.00) on A and -$53.68 against -$63.68 (+$10.00) on B. **Priced on the firing row's own bid (S0)
+it is WORSE than the old ladder on set A**: -$24.32 against -$22.32 (-$2.00); on B it is better,
+-$55.68 against -$58.68 (+$3.00). Every total is negative. Four of eleven lots (six of fourteen)
+differ from the old ladder at all:
+
+| set | lot | OLD | SHIPS | difference |
+|---|---|---|---|---|
+| A, B | 28 Sep 09:47 P335 | time -$2.12 | giveback +$1.88 | +$4.00 |
+| A, B | 28 Sep 10:53 P347.5 | time -$20.12 | stop -$24.12 | -$4.00 (stopped at the low, the bid was back to -$20 at the hour) |
+| A, B | 29 Sep 09:47 P332.5 | time -$29.12 | stop -$21.12 | +$8.00 |
+| A, B | 29 Sep 15:21 P335 | session_end +$2.88 | giveback +$2.88 | $0.00 |
+| B | 1 Oct 12:08 C370 | time -$38.12 | stop -$47.12 | -$9.00 (the stop sold a lot that came back) |
+| B | 1 Oct 12:48 P330 | time -$12.12 | giveback -$1.12 | +$11.00 |
 
 Per lot, set A (S1 net; `reason@minutes held`):
 
-| lot (paid) | real ledger | OLD | give-back D7P5 | give-back live | NEW |
-|---|---|---|---|---|---|
-| 28 Sep 09:47 P335 (0.95) | time -$8.12 | time@61 -$2.12 | time@61 -$2.12 | **giveback@58 +$1.88** | giveback@58 +$1.88 |
-| 28 Sep 10:21 P335 (0.83) | time +$2.88 | quick_profit@24 +$13.88 | same | same | **loser_cut@11 -$7.12** |
-| 28 Sep 10:53 P347.5 (1.01) | time -$23.12 | time@60 -$20.12 | same | same | loser_cut@11 -$16.12 |
-| 28 Sep 12:23 P337.5 (0.94) | trail +$9.88 | quick_profit@23 +$14.88 | giveback@17 +$5.88 | same as OLD | **loser_cut@11 -$2.12** |
-| 28 Sep 13:48 P335 (0.92) | session_end -$9.12 | time@61 -$4.12 | same | same | loser_cut@14 -$2.12 |
-| 28 Sep 15:05 P335 (0.86) | session_end -$4.12 | session_end@35 -$4.12 | same | same | loser_cut@11 -$3.12 |
-| 29 Sep 09:47 P332.5 (0.89) | time -$29.12 | time@64 -$29.12 | same | same | loser_cut@11 -$6.12 |
-| 29 Sep 10:17 P335 (0.92) | time -$4.12 | time@60 -$7.12 | same | same | loser_cut@11 -$2.12 |
-| 29 Sep 11:25 P335 (0.96) | time -$5.12 | time@60 -$6.12 | same | same | loser_cut@11 -$10.12 |
-| 29 Sep 14:44 P335 (0.79) | session_end +$10.88 | quick_profit@46 +$11.88 | giveback@38 +$4.88 | same as OLD | **loser_cut@11 -$3.12** |
-| 29 Sep 15:21 P335 (0.86) | session_end +$2.88 | session_end@19 +$2.88 | giveback@10 +$3.88 | giveback@11 +$2.88 | giveback@11 +$2.88 |
+| lot (paid) | real ledger | OLD | give-back D7P5 | give-back live | SHIPS | SHIPS + cut |
+|---|---|---|---|---|---|---|
+| 28 Sep 09:47 P335 (0.95) | time -$8.12 | time@61 -$2.12 | time@61 -$2.12 | giveback@58 +$1.88 | **giveback@58 +$1.88** | giveback@58 +$1.88 |
+| 28 Sep 10:21 P335 (0.83) | time +$2.88 | quick_profit@24 +$13.88 | same | same | same as OLD | **loser_cut@11 -$7.12** |
+| 28 Sep 10:53 P347.5 (1.01) | time -$23.12 | time@60 -$20.12 | same | same | **stop@34 -$24.12** | loser_cut@11 -$16.12 |
+| 28 Sep 12:23 P337.5 (0.94) | trail +$9.88 | quick_profit@23 +$14.88 | giveback@17 +$5.88 | same as OLD | same as OLD | **loser_cut@11 -$2.12** |
+| 28 Sep 13:48 P335 (0.92) | session_end -$9.12 | time@61 -$4.12 | same | same | same as OLD | loser_cut@14 -$2.12 |
+| 28 Sep 15:05 P335 (0.86) | session_end -$4.12 | session_end@35 -$4.12 | same | same | same as OLD | loser_cut@11 -$3.12 |
+| 29 Sep 09:47 P332.5 (0.89) | time -$29.12 | time@64 -$29.12 | same | same | **stop@33 -$21.12** | loser_cut@11 -$6.12 |
+| 29 Sep 10:17 P335 (0.92) | time -$4.12 | time@60 -$7.12 | same | same | same as OLD | loser_cut@11 -$2.12 |
+| 29 Sep 11:25 P335 (0.96) | time -$5.12 | time@60 -$6.12 | same | same | same as OLD | loser_cut@11 -$10.12 |
+| 29 Sep 14:44 P335 (0.79) | session_end +$10.88 | quick_profit@46 +$11.88 | giveback@38 +$4.88 | same as OLD | same as OLD | **loser_cut@11 -$3.12** |
+| 29 Sep 15:21 P335 (0.86) | session_end +$2.88 | session_end@19 +$2.88 | giveback@10 +$3.88 | giveback@11 +$2.88 | giveback@11 +$2.88 | giveback@11 +$2.88 |
 
 **What this says, and does not.**
 
@@ -219,13 +262,23 @@ Per lot, set A (S1 net; `reason@minutes held`):
   09:47 put at -$18 (the bid had printed +$5, gapped to -$18 within two minutes and was back to -$2
   at the hour). The floor is argued from what the rung is for; one lot is the evidence that it
   matters here, and the table above is in-sample for it.
-* **The 10-minute loser cut is the costly part on these lots**: -$22 (A) and -$18 (B) against the
-  old ladder, because three lots under their price at minute 11 went on to +$12 to +$15 and were
-  sold at a loss instead (rows marked bold). The research's replay (`wk-dynamic-exit-replay-
-  2026-10-13.md`) found the cut the only component with a consistent sign on ITS lots (+$35 to +$55
-  on the lots that by hindsight never reached +$5); that is not reproduced on these 11, and neither
-  is a finding. The cut is on because the operator asked for it; it is one row to turn off.
-* **The chart-reading exit changed no decision** on these lots, on or off the new ladder. The
+* **The 10-minute loser cut is the costly part on these lots, and it ships OFF.** -$22 (A) and -$18
+  (B) against the old ladder, because three lots under their price at minute 11 went on to +$12 to
+  +$15 and were sold at a loss instead (the last column, bold). The research's replay
+  (`wk-dynamic-exit-replay-2026-10-13.md`) found the cut the only component with a consistent
+  sign on ITS lots (+$35 to +$55 on the lots that by hindsight never reached +$5); that is not
+  reproduced on these 11, and neither is a finding (both below the 30-window floor). It was the
+  lead's addition and not the operator's words, so it is left off, as at 9e5245d. **The stop at
+  0.25 is shipped without the cut it was paired with in the research**: there a 20% stop alone was
+  worth -$171 / -$104 against no stop on the whipsawed lots; here the stop alone is +$4.00 (A) and
+  -$5.00 (B) against the old ladder, and inside SHIPS it moves three lots, by +$8.00, -$4.00 and
+  (set B) -$9.00. The boot says the pair is the research's flagged one.
+* **The give-back rule's evidence is thin and mixed in sign**: the two lots it sold on A
+  were +$4.00 and $0.00; on B a third was +$11.00. Together with the stop it is the whole of what
+  differs. Of the four lots that differ on A, two are the stop's (+$8.00 and -$4.00).
+* **The chart-reading exit changed no decision** on these lots, on or off the shipped ladder
+  (SHIPS equals "give-back + stop 0.25, chart-reading exit off" lot for lot, and OLD + the exit
+  equals OLD). The
   adverse 10-bar edge was "still holding" on many rows and the lot was in profit on some (7 of 11
   lots), but never before another rung had already sold it; the 11 lots are mostly under water. It could
   therefore not be shown to help, hurt or do anything here. Its closes in this replay are the last
@@ -260,8 +313,10 @@ Per lot, set A (S1 net; `reason@minutes held`):
 The repository's 2,014-session study found reversal exits WORSE than a plain hold (-4.77 bp,
 t -1.68), and the exit replay found no MACD or RSI exit robust (the sign differed between sets in 4
 of 7 contrasts). The operator has decided anyway, and this is built to be measured: the shadow arms
-CUT5, CUT10 and D7P5 keep collecting evidence, every rung names itself in the ledger's `why_sold`,
-and rollback is four rows to set. Thirty independent windows are about 24 more session dates away.
+CUT5, CUT10 and D7P5 keep collecting evidence (the loser cut's own arms are the way to learn
+whether turning it on would pay, without turning it on), every rung names itself in the ledger's
+`why_sold`, and rollback is three rows to set. Thirty independent windows are about 24 more session
+dates away.
 
 **Not verified:** significance (none is claimed); behaviour at a 2 to 3 second cadence; the chart-
 reading exit on the Webull bar book's own bars (the table used spot-derived closes); the engine's
