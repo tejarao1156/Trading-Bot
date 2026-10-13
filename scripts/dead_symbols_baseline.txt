@@ -209,36 +209,6 @@ tbot.research.option_book_replay:paired_difference
 tbot.research.option_book_replay:replay_recorded_exits
 tbot.research.option_book_replay:replay_round_trip
 tbot.research.option_book_replay:store_census
-# TRAIN-FF (docs/audit/handoff/tasks/TRAIN-FF.md): the replay tier is a module entry point the operator
-# runs (`python -m tbot.research.replay_tier --register` then a grading run). Nothing under src/tbot may
-# import it -- test_nothing_in_the_trading_path_imports_the_replay_tier fails the build if anything does --
-# so every public symbol is unreachable from tbot.app by construction, like tbot.capital's CLI above.
-tbot.research.replay_tier:BarFileError  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:BarLoad  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:Hypothesis  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:NaiveTimestampError  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:NotRegisteredError  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:Registry  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:RegistryError  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:RegistryLog  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:RegistryLogError  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:ReplayTierError  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:SessionBars  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:Window  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:bootstrap_interval  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:fade_move  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:follow_after_quiet  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:follow_move  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:grade  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:load_bars_dir  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:load_registry  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:main  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:read_registry_log  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:register  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:render_table  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:student_t_abs_bar  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:student_t_two_sided_p  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
-tbot.research.replay_tier:windows_for_session  # TRAIN-FF operator CLI `python -m tbot.research.replay_tier`: an offline research tool run by hand, reached from no tbot.app path and imported by nothing by design (tests/research/test_replay_tier.py)
 tbot.research.strategy:StrategySpec.is_testable
 tbot.research.strategy:StrategySpec.params_hash
 tbot.risk.exits:donchian_trend_verdict  # pending G-C: exits v2 G-A rules (EX-A); the engine wires this in G-C -- see docs/audit/fix-REST3-25-round2-required.md
