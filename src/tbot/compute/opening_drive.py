@@ -149,13 +149,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from tbot.compute.volatility import Richness, VolReading
+from tbot.compute.volatility import FAIR_BAND, Richness, VolReading
 from tbot.config import PROD
 from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.nasdaq_chain import ASSUMED_DELAY_S as ASSUMED_BOOK_DELAY_S
 from tbot.market_calendar import ET, Session, session_for
-from tbot.risk.cost_gate import passes_cost_gate
+from tbot.risk.cost_gate import cost_gate, passes_cost_gate
 from tbot.risk.exits import ENTRY_DECAY_HORIZON_HOURS, SESSION_HOURS, ExitRules
 from tbot.risk.rules import passes_liquidity
 
@@ -204,14 +204,21 @@ __all__ = [
     "ASSUMED_BOOK_DELAY_S",
     "MIN_DTE",
     "OPENING_DRIVE_CONFIDENCE",
+    "RULE_OF",
+    "STAGES",
     "STRATEGY",
+    "DriveFilter",
+    "DriveFunnel",
     "DriveReading",
+    "FunnelStage",
     "OpeningDriveLog",
     "book_captured_at",
     "book_refusal",
     "drive_budget",
+    "drive_funnel",
     "lab_budget",
     "latest_print",
+    "liquidity_shortfall",
     "official_open_price",
     "read_drive",
     "select_contract",
@@ -1063,6 +1070,242 @@ def _row_predates_open(quote: OptionQuote, opened: dt.datetime) -> bool:
     return at < opened
 
 
+STAGES: tuple[str, ...] = ("window", "rich", "decay", "side", "open", "delta",
+                           "liquidity", "budget", "offered", "cost")
+"""The hard constraints ``select_contract`` applies to every contract, **in the order it
+applies them**, by name.
+
+Nearest expiry first is how a contract is *chosen*; these are how a contract is
+*admitted*, and the order is part of the contract: the funnel in :func:`drive_funnel`
+counts survivors in this order, and ``offered`` (the caller's pricing function) is
+asked only of a contract that survived every stage before ``offered``."""
+
+RULE_OF: dict[str, str] = {"offered": "budget"}
+"""Stages that are one RULE applied twice. The lab budget is tested against the recorded ask
+(``budget``) and again against the price the contract would actually be offered at
+(``offered``); a contract over budget at its ask is nearly always over it at its offer too, and
+lifting "the budget" lifts both. Counting them as two refusals would make the budget unable to
+ever be the only rule that refused a contract."""
+
+
+def liquidity_shortfall(q: OptionQuote, config: dict) -> str | None:
+    """The first part of R3's test this quote fails, or ``None`` when it passes.
+
+    Written for the sentence that explains a refusal, so that "the liquidity gate" can say
+    WHICH of its four terms refused. It follows :func:`tbot.risk.rules.passes_liquidity`
+    term for term and in its order; ``test_the_liquidity_reason_drifted_from_the_gate``
+    holds the two together over a grid, because a reason that disagrees with the gate it
+    explains is worse than none.
+    """
+    mid = q.mid
+    if mid is None or mid <= 0:
+        return "no two-sided quote"
+    if mid < config["min_premium"]:
+        return "premium under the floor"
+    frac = q.spread_fraction
+    if frac is None or frac > config["max_spread_fraction"]:
+        return "spread over the limit"
+    if not q.open_interest >= config["min_open_interest"]:
+        return "open interest under the floor"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class DriveFilter:
+    """Every hard constraint of :func:`select_contract` as a named pure test, built once.
+
+    **One definition of "a contract the drive may buy".** The selection loop and the
+    funnel that explains an empty selection (:func:`drive_funnel`) both ask this object, so
+    the sentence the operator reads cannot drift from the decision: the refusal was once
+    explained by a hand-written sentence naming four rules and omitting the fifth that
+    bound (13 Oct 2026, 44 books, the decay ceiling).
+
+    Each ``*_ok`` method is ``True`` when the contract PASSES that stage and none has a
+    side effect. :meth:`refusals` applies them in :data:`STAGES` order and stops after
+    ``limit`` failures, so ``limit=1`` is exactly the short-circuit the loop always was:
+    ``offered`` is asked once per contract, and only of a contract that passed every
+    stage before it.
+    """
+
+    right: str
+    asof: dt.date
+    max_dte: int
+    vols: dict[dt.date, VolReading] | None
+    decay_ceiling: float
+    assumed_decay: float
+    opened: dt.datetime
+    delta_lo: float
+    delta_hi: float
+    config: dict
+    budget: float
+    offered: Callable[[OptionQuote], float | None] | None
+
+    @classmethod
+    def build(cls, reading: DriveReading, *, asof: dt.date, config: dict,
+              vols: dict[dt.date, VolReading] | None, budget: float | None,
+              offered: Callable[[OptionQuote], float | None] | None) -> DriveFilter:
+        """The constants of one selection. ``reading`` must be a firing reading."""
+        opened = session_for(reading.at.astimezone(ET).date()).open  # type: ignore[union-attr]
+        right = "C" if reading.direction == "up" else "P"
+        # `lab_budget` FIRST: `min` keeps its first argument unless a later one is
+        # strictly less, so a NaN from a broken equity read falls back to the lab
+        # budget rather than admitting every ask (`ask * 100 > nan` is False).
+        budget = (lab_budget(config) if budget is None
+                  else min(lab_budget(config), float(budget)))
+
+        # The decay ceiling the desk path already enforces, derived from the exit
+        # ladder rather than chosen: a position held the full `max_hold_hours`
+        # spends at most `max_hold_hours / SESSION_HOURS` of one day's theta, so a
+        # contract decaying faster than `theta_budget * SESSION_HOURS /
+        # max_hold_hours` has spent its whole budget before the clock runs out.
+        #
+        # **This path had no theta test at all, and it is the path that has placed
+        # every real order this bot has ever sent.** `app.py` computes exactly this
+        # ceiling and drops candidates above it before ranking, but `drive_intents`
+        # is built and returned before that loop, and this function ended on
+        # `min(affordable)` -- it takes the nearest expiry on purpose.
+        #
+        # Measured on the live ledger, where all nine entry decisions carry
+        # `"strategy": "opening_drive"`: seven were struck at 95-97% of premium a
+        # day against a 65% ceiling twenty lines away in another file. The
+        # 2026-09-15 fill that lost $39 carried theta -0.938 on a $0.97 premium --
+        # 96.7% a day. Replayed over this repository's own five-session tape,
+        # 1-DTE expectancy is -$7.75 a trade against -$0.56 at 6-8 DTE.
+        #
+        # It is not an edge and must not be described as one. It stops the account
+        # bleeding out before it reaches the thirty observations that would show
+        # whether an edge exists.
+        #
+        # QUICK-PROFIT (2026-10-05): `max_hold_hours` became a config key, set to one hour for
+        # the LADDER. The ceiling is NOT derived from it any more: that would have doubled
+        # this filter to 130% a day and re-admitted the contracts it was written to refuse,
+        # a change to what is bought that nobody asked for. It is held at the horizon it was
+        # measured on; see `tbot.risk.exits.ENTRY_DECAY_HORIZON_HOURS`.
+        rules = ExitRules()
+        decay_ceiling = (float(config.get("theta_budget", rules.theta_budget))
+                         * SESSION_HOURS
+                         / max(float(ENTRY_DECAY_HORIZON_HOURS), 1e-9))
+        return cls(
+            right=right, asof=asof, max_dte=int(config.get("max_dte", 45)),
+            vols=vols, decay_ceiling=decay_ceiling,
+            assumed_decay=rules.assumed_daily_decay, opened=opened,
+            delta_lo=float(config["single_leg_delta_min"]),
+            delta_hi=float(config["single_leg_delta_max"]),
+            config=config, budget=budget, offered=offered)
+
+    # ------------------------------------------------------------- the stages
+    def in_window(self, q: OptionQuote) -> bool:
+        return MIN_DTE <= (q.expiry - self.asof).days <= self.max_dte
+
+    def not_rich(self, q: OptionQuote) -> bool:
+        return not _is_rich(self.vols, q.expiry)
+
+    def decay_per_day(self, q: OptionQuote) -> float:
+        """Fraction of its premium this contract loses to time in a day.
+
+        Unknown is not zero, and zero is the permissive answer here: a missing or
+        non-negative theta is charged at the rate the exit ladder will manage the
+        position under, which is over the ceiling and therefore refused. The desk
+        path reasons identically.
+        """
+        mid = q.mid
+        if q.theta is None or q.theta >= 0.0 or mid is None or mid <= 0:
+            return self.assumed_decay
+        return abs(q.theta) / mid
+
+    def slow_enough(self, q: OptionQuote) -> bool:
+        return not self.decay_per_day(q) > self.decay_ceiling
+
+    def right_side(self, q: OptionQuote) -> bool:
+        return not (q.right != self.right or not q.is_standard)
+
+    def quoted_since_open(self, q: OptionQuote) -> bool:
+        return not _row_predates_open(q, self.opened)
+
+    def in_delta_band(self, q: OptionQuote) -> bool:
+        return self.delta_lo <= abs(q.delta) <= self.delta_hi
+
+    def liquid(self, q: OptionQuote) -> bool:
+        return passes_liquidity(q, self.config)
+
+    def fits_at_ask(self, q: OptionQuote) -> bool:
+        # The ask, not the mid. The mid is what the contract is worth and the
+        # ask is what it costs, and a budget checked against the cheaper of the
+        # two is a budget that is exceeded on every fill.
+        return not q.ask * 100.0 > self.budget
+
+    def price_of(self, q: OptionQuote) -> float | None:
+        """The per-share limit ``q`` would be offered at, or ``None`` when the caller
+        has no price for it (then it is judged on its recorded ask, as before)."""
+        return None if self.offered is None else self.offered(q)
+
+    def fits_at_offer(self, price: float | None) -> bool:
+        # And the price actually offered, which is what the account pays. A
+        # non-finite price is refused: `nan * 100 > budget` is False and would
+        # admit it.
+        return price is None or (math.isfinite(price)
+                                 and not price * 100.0 > self.budget)
+
+    def clears_cost_gate(self, q: OptionQuote, price: float | None) -> bool:
+        # R6's friction line, a HARD constraint like every one above, applied before
+        # anything is ranked (QUICK-PROFIT-2, F3; CLAUDE.md "rank only what you can buy").
+        # The cost gate refuses a contract whose round-trip friction is over the smaller of
+        # the quick-profit tier and the ladder's +50% of its premium, over the multiple, and
+        # on the opening drive it removed 14 to 53 percent of the contracts R3 admits. The
+        # ranking takes the HIGHEST DELTA, which is the widest dollar spread in the
+        # band: it picked a contract R6 then refused, and proposed the same refusal every
+        # cycle while one that passes sat unexamined -- 21 percent of drive cycles at a
+        # $130 budget and 61 percent at $250. The very arithmetic R6 runs
+        # (`tbot.risk.cost_gate`), on the limit the contract would be offered at when the
+        # caller priced it (`offered`) and on its ask otherwise (a lower bound, so never
+        # looser than R6). Last, after `offered`, so the caller's `priced` list still holds
+        # every contract that reached the price test and the refusal can be explained.
+        return passes_cost_gate(q.round_trip_friction(), q.ask, self.config,
+                                limit_price=price)
+
+    # ----------------------------------------------------------- the sequence
+    def refusals(self, q: OptionQuote, *, limit: int = 1) -> list[str]:
+        """The stages ``q`` fails, in :data:`STAGES` order, stopping once ``limit``
+        distinct RULES have refused it (:data:`RULE_OF`: the budget is one rule applied to
+        the ask and again to the offered price).
+
+        ``[]`` means the contract is admitted. With ``limit=1`` a stage after the first
+        failure is never evaluated -- which is what keeps ``offered`` from being asked
+        about a contract that was already refused, and the caller's ``priced`` list
+        exactly what it was.
+        """
+        out: list[str] = []
+        rules: set[str] = set()
+
+        def failed(stage: str, passed: bool) -> bool:
+            if not passed:
+                out.append(stage)
+                rules.add(RULE_OF.get(stage, stage))
+            return len(rules) >= limit
+
+        if failed("window", self.in_window(q)):
+            return out
+        if failed("rich", self.not_rich(q)):
+            return out
+        if failed("decay", self.slow_enough(q)):
+            return out
+        if failed("side", self.right_side(q)):
+            return out
+        if failed("open", self.quoted_since_open(q)):
+            return out
+        if failed("delta", self.in_delta_band(q)):
+            return out
+        if failed("liquidity", self.liquid(q)):
+            return out
+        if failed("budget", self.fits_at_ask(q)):
+            return out
+        price = self.price_of(q)
+        if failed("offered", self.fits_at_offer(price)):
+            return out
+        failed("cost", self.clears_cost_gate(q, price))
+        return out
+
+
 def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
                     asof: dt.date, config: dict,
                     vols: dict[dt.date, VolReading] | None = None,
@@ -1184,110 +1427,16 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     if stale is not None:
         log.info("opening drive: no contract selected, %s", stale)
         return None
-    opened = session_for(reading.at.astimezone(ET).date()).open  # type: ignore[union-attr]
-
-    right = "C" if reading.direction == "up" else "P"
-    # `lab_budget` FIRST: `min` keeps its first argument unless a later one is
-    # strictly less, so a NaN from a broken equity read falls back to the lab
-    # budget rather than admitting every ask (`ask * 100 > nan` is False).
-    budget = (lab_budget(config) if budget is None
-              else min(lab_budget(config), float(budget)))
-    delta_lo = float(config["single_leg_delta_min"])
-    delta_hi = float(config["single_leg_delta_max"])
-    max_dte = int(config.get("max_dte", 45))
-
-    # The decay ceiling the desk path already enforces, derived from the exit
-    # ladder rather than chosen: a position held the full `max_hold_hours`
-    # spends at most `max_hold_hours / SESSION_HOURS` of one day's theta, so a
-    # contract decaying faster than `theta_budget * SESSION_HOURS /
-    # max_hold_hours` has spent its whole budget before the clock runs out.
-    #
-    # **This path had no theta test at all, and it is the path that has placed
-    # every real order this bot has ever sent.** `app.py` computes exactly this
-    # ceiling and drops candidates above it before ranking, but `drive_intents`
-    # is built and returned before that loop, and this function ended on
-    # `min(affordable)` -- it takes the nearest expiry on purpose.
-    #
-    # Measured on the live ledger, where all nine entry decisions carry
-    # `"strategy": "opening_drive"`: seven were struck at 95-97% of premium a
-    # day against a 65% ceiling twenty lines away in another file. The
-    # 2026-09-15 fill that lost $39 carried theta -0.938 on a $0.97 premium --
-    # 96.7% a day. Replayed over this repository's own five-session tape,
-    # 1-DTE expectancy is -$7.75 a trade against -$0.56 at 6-8 DTE.
-    #
-    # It is not an edge and must not be described as one. It stops the account
-    # bleeding out before it reaches the thirty observations that would show
-    # whether an edge exists.
-    #
-    # QUICK-PROFIT (2026-10-05): `max_hold_hours` became a config key, set to one hour for
-    # the LADDER. The ceiling is NOT derived from it any more: that would have doubled
-    # this filter to 130% a day and re-admitted the contracts it was written to refuse,
-    # a change to what is bought that nobody asked for. It is held at the horizon it was
-    # measured on; see `tbot.risk.exits.ENTRY_DECAY_HORIZON_HOURS`.
-    rules = ExitRules()
-    decay_ceiling = (float(config.get("theta_budget", rules.theta_budget))
-                     * SESSION_HOURS
-                     / max(float(ENTRY_DECAY_HORIZON_HOURS), 1e-9))
-
-    def _too_fast(q: OptionQuote) -> bool:
-        """Is this contract's decay over the ceiling? Unknown counts as yes.
-
-        Unknown is not zero, and zero is the permissive answer here: a missing
-        or non-negative theta is charged at the rate the exit ladder will
-        manage the position under, which is over the ceiling and therefore
-        refused. The desk path reasons identically.
-        """
-        mid = q.mid
-        if q.theta is None or q.theta >= 0.0 or mid is None or mid <= 0:
-            return rules.assumed_daily_decay > decay_ceiling
-        return abs(q.theta) / mid > decay_ceiling
+    flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
+                            budget=budget, offered=offered)
 
     affordable: dict[dt.date, list[OptionQuote]] = {}
     for q in snapshot.quotes:
-        dte = (q.expiry - asof).days
-        if not (MIN_DTE <= dte <= max_dte):
-            continue
-        if _is_rich(vols, q.expiry):
-            continue
-        if _too_fast(q):
-            continue
-        if q.right != right or not q.is_standard:
-            continue
-        if _row_predates_open(q, opened):
-            continue
-        if not (delta_lo <= abs(q.delta) <= delta_hi):
-            continue
-        if not passes_liquidity(q, config):
-            continue
-        # The ask, not the mid. The mid is what the contract is worth and the
-        # ask is what it costs, and a budget checked against the cheaper of the
-        # two is a budget that is exceeded on every fill.
-        if q.ask * 100.0 > budget:
-            continue
-        # And the price actually offered, which is what the account pays. A
-        # non-finite price is refused: `nan * 100 > budget` is False and would
-        # admit it.
-        price = None
-        if offered is not None:
-            price = offered(q)
-            if price is not None and (not math.isfinite(price)
-                                      or price * 100.0 > budget):
-                continue
-        # R6's friction line, a HARD constraint like every one above, applied before
-        # anything is ranked (QUICK-PROFIT-2, F3; CLAUDE.md "rank only what you can buy").
-        # The cost gate refuses a contract whose round-trip friction is over the smaller of
-        # the quick-profit tier and the ladder's +50% of its premium, over the multiple, and
-        # on the opening drive it removed 14 to 53 percent of the contracts R3 admits. The
-        # ranking below takes the HIGHEST DELTA, which is the widest dollar spread in the
-        # band: it picked a contract R6 then refused, and proposed the same refusal every
-        # cycle while one that passes sat unexamined -- 21 percent of drive cycles at a
-        # $130 budget and 61 percent at $250. The very arithmetic R6 runs
-        # (`tbot.risk.cost_gate`), on the limit the contract would be offered at when the
-        # caller priced it (`offered`) and on its ask otherwise (a lower bound, so never
-        # looser than R6). Last, after `offered`, so the caller's `priced` list still holds
-        # every contract that reached the price test and the refusal can be explained.
-        if not passes_cost_gate(q.round_trip_friction(), q.ask, config,
-                                limit_price=price):
+        # The named stages, in STAGES order, short-circuited at the first refusal. This is
+        # the very object `drive_funnel` asks to explain an empty selection, so the
+        # sentence the operator reads is this decision's own arithmetic and not a second
+        # copy of it.
+        if flt.refusals(q):
             continue
         affordable.setdefault(q.expiry, []).append(q)
 
@@ -1298,3 +1447,363 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     # against what it did live.
     nearest = min(affordable)
     return max(affordable[nearest], key=lambda q: (abs(q.delta), q.occ_symbol))
+
+
+# ------------------------------------------------------------------ the funnel
+_STAGE_LABEL = {
+    "window": "the expiry window",
+    "rich": "the rich-expiry skip",
+    "decay": "the decay ceiling",
+    "open": "the quote-after-open check",
+    "delta": "the delta band",
+    "liquidity": "the liquidity gate",
+    "budget": "the lab budget",
+    "offered": "the offered-price budget",
+    "cost": "the cost gate",
+}
+"""How the stage that EMPTIED the funnel is named. A stage is named here only when it is the
+one that took the count to zero, so "the delta band" or "the liquidity gate" in a refusal
+means that stage was the binding one, never that it is merely on a list."""
+
+_STAGE_SHORT = {
+    "window": "window", "rich": "not rich", "decay": "decay", "open": "fresh",
+    "delta": "delta", "liquidity": "liquid", "budget": "budget",
+    "offered": "offer", "cost": "cost",
+}
+"""The survivor list's terse names, each followed by how many were LEFT after that stage. None
+of them reads as an accusation: a stage with survivors is named by what passed it, and the
+words "delta band" and "liquidity gate" are spent only on the stage that emptied the funnel."""
+
+_ALONE_NAME = {
+    "window": "expiry window", "rich": "rich-expiry skip", "decay": "decay ceiling",
+    "open": "quote-after-open check", "delta": "delta limits", "budget": "lab budget",
+    "offered": "offered price", "cost": "cost gate",
+}
+_SHORTFALL_NAME = {
+    "no two-sided quote": "missing two-sided quote",
+    "premium under the floor": "premium floor",
+    "spread over the limit": "spread limit",
+    "open interest under the floor": "open-interest floor",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class FunnelStage:
+    """One stage of the selection, as counted over one book."""
+
+    stage: str
+    reached: int
+    """Contracts that survived every earlier stage."""
+    removed: int
+    """Contracts this stage was the FIRST to refuse."""
+    left: int
+    """Contracts that survived this stage and every one before it."""
+    alone: int
+    """Contracts of the drive's side that fail this stage's rule and **no other**: lifting
+    that one rule would have left them as candidates. Always 0 for ``side``, which is the
+    direction and not a rule, and for ``offered``, which shares the lab budget's rule and
+    reports under ``budget`` (:data:`RULE_OF`)."""
+    detail: str | None
+    """The nearest miss among the contracts this stage removed, in words."""
+
+
+@dataclass(frozen=True, slots=True)
+class DriveFunnel:
+    """What :func:`select_contract`'s stages left, stage by stage, for one book.
+
+    Built by :func:`drive_funnel` from the SAME :class:`DriveFilter` the selection runs,
+    so ``survivors`` is the candidate set the selection ranked and :attr:`first_zero` names
+    the stage that emptied it. It is a record, not a decision: nothing here is read back by a
+    trading path.
+    """
+
+    right: str
+    rows: int
+    unreadable: int
+    max_dte: int
+    budget: float
+    stages: tuple[FunnelStage, ...]
+    survivors: tuple[OptionQuote, ...]
+    alone_items: tuple[tuple[str, int, str | None], ...]
+    """``(rule, contracts, nearest miss)``, most contracts first: each is a rule whose
+    removal ALONE would have left that many candidates."""
+
+    @property
+    def first_zero(self) -> str | None:
+        """The first stage, in :data:`STAGES` order, after which nothing survives.
+
+        ``None`` when something survives (the selection then has a candidate), and ``None``
+        for a book with no contracts at all, which :meth:`lead` says in its own words."""
+        if self.survivors or self.rows - self.unreadable <= 0:
+            return None
+        return next((s.stage for s in self.stages if s.left == 0), None)
+
+    def lead(self) -> str:
+        """The binding stage, first, in one clause: what the sentence leads with."""
+        if self.rows - self.unreadable <= 0:
+            return ("no contract: the chain held no contracts" if self.rows == 0
+                    else f"no contract: all {self.rows} could not be read")
+        zero = self.first_zero
+        if zero is None:
+            return "no contract passes the drive's filters"
+        st = next(s for s in self.stages if s.stage == zero)
+        if zero == "window":
+            return (f"no contract: 0 of {st.reached} are inside "
+                    f"{MIN_DTE}-{self.max_dte} DTE")
+        if zero == "side":
+            return (f"no contract: {st.reached} in the window and none is a "
+                    f"standard {'call' if self.right == 'C' else 'put'}")
+        inner = f"{st.reached} reached it"
+        if st.detail:
+            inner += f"; {st.detail}"
+        return f"no contract: 0 left after {_STAGE_LABEL[zero]} ({inner})"
+
+    def _alone(self, *, detail: bool, items: int = 3) -> str:
+        if not self.alone_items:
+            return "no contract fails just one rule"
+        parts = [f"{name} {n}" + (f" ({d})" if detail and d and i < 2 else "")
+                 for i, (name, n, d) in enumerate(self.alone_items[:items])]
+        return "candidates if lifted alone: " + ", ".join(parts)
+
+    def _counts(self, *, skip_noops: bool) -> str:
+        parts = []
+        for s in self.stages:
+            if skip_noops and s.removed == 0 and s.stage != "window":
+                continue
+            short = (("calls" if self.right == "C" else "puts") if s.stage == "side"
+                     else _STAGE_SHORT[s.stage])
+            label = f"{short} {s.left}"
+            if s.stage == "window" and self.unreadable:
+                label += f" ({self.unreadable} unreadable)"
+            parts.append(label)
+            if s.left == 0:
+                break
+        return "left: " + ", ".join(parts)
+
+    def compose(self, lead: str, max_chars: int) -> str:
+        """``lead``, then what the funnel adds, never longer than ``max_chars``.
+
+        The binding stage goes FIRST and is never dropped to make room: the refusal table
+        clips a detail at 400 characters, and a clip that took the stage off the end of a
+        sentence that opened with a list of counts is how the reader would be told a rule
+        bound without being told which. What gives way, in order, is the count of stages
+        that removed nothing, the third rule's figures, the second's, and last of all the
+        counts. ``lead`` itself is returned whole when nothing fits beside it: a caller's
+        own sentence is never cut here, the ledger's clip is the only thing that may take
+        its tail.
+        """
+        full, lean = self._counts(skip_noops=False), self._counts(skip_noops=True)
+        ladder = (
+            (self._alone(detail=True), full),
+            (self._alone(detail=True), lean),
+            (self._alone(detail=True, items=2), lean),
+            (self._alone(detail=False), lean),
+            (self._alone(detail=False, items=1), lean),
+            (self._alone(detail=False, items=1),),
+        )
+        for extra in ladder:
+            text = "; ".join((lead, *extra))
+            if len(text) <= max_chars:
+                return text
+        return lead
+
+    def sentence(self, max_chars: int = 400) -> str:
+        """The funnel's own sentence, binding stage first."""
+        return self.compose(self.lead(), max_chars)
+
+
+def _finite(x: object) -> bool:
+    return isinstance(x, (int, float)) and math.isfinite(x)
+
+
+def _nearest_miss(flt: DriveFilter, stage: str, group: list[OptionQuote]) -> str | None:
+    """The contract in ``group`` that came closest to passing ``stage``, in words.
+
+    ``group`` holds contracts that fail ``stage``. ``None`` where there is nothing honest to
+    say; a figure that cannot be computed is never replaced by a guess.
+    """
+    if not group:
+        return None
+    cfg = flt.config
+    if stage == "window":
+        return f"{len(group)} outside {MIN_DTE}-{flt.max_dte} DTE"
+    if stage == "rich":
+        premiums = [p for q in group if flt.vols and q.expiry in flt.vols
+                    for p in (flt.vols[q.expiry].premium,) if _finite(p)]
+        if not premiums:
+            return None
+        return f"least rich +{min(premiums) * 100:.1f} pts vs +{FAIR_BAND * 100:.0f}"
+    if stage == "decay":
+        rated = [(flt.decay_per_day(q), q) for q in group
+                 if _finite(flt.decay_per_day(q))]
+        if not rated:
+            return None
+        rate, best = min(rated, key=lambda t: t[0])
+        measured = not (best.theta is None or best.theta >= 0.0
+                        or best.mid is None or best.mid <= 0)
+        return (f"{'slowest' if measured else 'theta unknown, charged'} {rate:.0%}/day "
+                f"vs {flt.decay_ceiling:.0%}")
+    if stage == "open":
+        return f"{len(group)} quoted before the open"
+    if stage == "delta":
+        gaps = [(max(flt.delta_lo - abs(q.delta), abs(q.delta) - flt.delta_hi), q)
+                for q in group if _finite(q.delta)]
+        if not gaps:
+            return None
+        _, best = min(gaps, key=lambda t: t[0])
+        return f"nearest {abs(best.delta):.2f} vs {flt.delta_lo:.2f}-{flt.delta_hi:.2f}"
+    if stage == "liquidity":
+        tally: dict[str, int] = {}
+        for q in group:
+            kind = liquidity_shortfall(q, cfg) or "liquidity"
+            tally[kind] = tally.get(kind, 0) + 1
+        words = {
+            "no two-sided quote": "no two-sided quote",
+            "premium under the floor": f"premium under ${float(cfg['min_premium']):.2f}",
+            "spread over the limit":
+                f"spread over {float(cfg['max_spread_fraction']):.0%}",
+            "open interest under the floor":
+                f"open interest under {float(cfg['min_open_interest']):.0f}",
+        }
+        return ", ".join(f"{words.get(k, k)} on {n}"
+                         for k, n in sorted(tally.items(), key=lambda kv: -kv[1]))
+    if stage in ("budget", "offered"):
+        # One rule applied to the ask and to the offered price: what the contract costs
+        # is the worse of the two, which is what the account would pay.
+        costs: list[float] = []
+        unusable = False
+        for q in group:
+            price = flt.price_of(q)
+            if price is not None and not math.isfinite(price):
+                unusable = True
+                continue
+            cost = max(q.ask, price) if price is not None and _finite(q.ask) else q.ask
+            if _finite(cost):
+                costs.append(cost)
+        if not costs:
+            return "an unusable offered price" if unusable else None
+        return f"cheapest ${min(costs) * 100:,.0f} vs ${flt.budget:,.2f}"
+    if stage == "cost":
+        from tbot.compute.repricer import round_to_tick
+
+        best_gate = None
+        for q in group:
+            friction = q.round_trip_friction()
+            if friction is None or not math.isfinite(friction):
+                continue
+            price = flt.price_of(q)
+            if price is None or not math.isfinite(price) or price <= 0.0:
+                if not _finite(q.ask) or q.ask <= 0.0:
+                    continue
+                price = round_to_tick(float(q.ask), "up")
+            gate = cost_gate(friction, price, cfg)
+            if best_gate is None or friction < best_gate.friction:
+                best_gate = gate
+        if best_gate is None:
+            return "friction unknown"
+        return (f"lowest friction ${best_gate.friction:.2f} vs the "
+                f"${best_gate.friction_ceiling:.2f} the gate admits")
+    return None
+
+
+def _alone_detail(flt: DriveFilter, stage: str, group: list[OptionQuote]) -> str | None:
+    """The nearest miss among contracts ONLY ``stage`` refused: where the group is one
+    kind of liquidity shortfall, its figure rather than a tally."""
+    if stage != "liquidity":
+        return _nearest_miss(flt, stage, group)
+    cfg = flt.config
+    kind = liquidity_shortfall(group[0], cfg)
+    if kind == "spread over the limit":
+        spreads = [q.spread_fraction for q in group if _finite(q.spread_fraction)]
+        if spreads:
+            return (f"tightest {min(spreads):.1%} vs "
+                    f"{float(cfg['max_spread_fraction']):.0%}")
+    if kind == "open interest under the floor":
+        oi = [q.open_interest for q in group if _finite(q.open_interest)]
+        if oi:
+            return f"most {max(oi):,.0f} vs {float(cfg['min_open_interest']):.0f}"
+    if kind == "premium under the floor":
+        mids = [q.mid for q in group if q.mid is not None]
+        if mids:
+            return f"highest ${max(mids):.2f} vs ${float(cfg['min_premium']):.2f}"
+    return None
+
+
+def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
+                 asof: dt.date, config: dict,
+                 vols: dict[dt.date, VolReading] | None = None,
+                 budget: float | None = None,
+                 offered: Callable[[OptionQuote], float | None] | None = None,
+                 ) -> DriveFunnel | None:
+    """Why :func:`select_contract` found nothing on this book: its own stages, counted.
+
+    The arguments are ``select_contract``'s, and the stages are the same
+    :class:`DriveFilter`'s, so ``survivors`` is the candidate set the selection would rank
+    and an empty one is the selection's ``None``. ``None`` here when the drive does not fire
+    or the book was refused whole (:func:`book_refusal`): those are not funnel questions, and
+    the caller has its own sentence for each.
+
+    **Every contract is judged on every stage until it has failed two**, which is what finds
+    the rule that refused a contract alone. ``offered`` is therefore asked of contracts the
+    selection never priced, so pass a pricing function with no side effects: the selection's
+    own ``offered`` records what it was asked, and the refusal sentence reads that record.
+
+    Read-only and bounded: one pass over the book, no network, no model, no order. A contract
+    whose stages raise is counted as unreadable and the rest are still judged.
+    """
+    if not reading.fires or reading.direction not in ("up", "down"):
+        return None
+    if book_refusal(snapshot, reading) is not None:
+        return None
+    flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
+                            budget=budget, offered=offered)
+
+    removed: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
+    alone: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
+    survivors: list[OptionQuote] = []
+    unreadable = 0
+    for q in snapshot.quotes:
+        try:
+            failed = flt.refusals(q, limit=2)
+        except Exception:
+            unreadable += 1
+            continue
+        if not failed:
+            survivors.append(q)
+            continue
+        removed[failed[0]].append(q)
+        rules = {RULE_OF.get(s, s) for s in failed}
+        if len(rules) == 1 and "side" not in rules:
+            alone[next(iter(rules))].append(q)
+
+    stages: list[FunnelStage] = []
+    alive = len(snapshot.quotes) - unreadable
+    for s in STAGES:
+        group = removed[s]
+        near = group if s == "side" else [q for q in group if flt.right_side(q)]
+        stages.append(FunnelStage(
+            stage=s, reached=alive, removed=len(group), left=alive - len(group),
+            alone=len(alone[s]), detail=_nearest_miss(flt, s, near)))
+        alive -= len(group)
+
+    items: list[tuple[str, int, str | None]] = []
+    for s in STAGES:
+        group = alone[s]
+        if not group:
+            continue
+        if s == "liquidity":
+            kinds: dict[str, list[OptionQuote]] = {}
+            for q in group:
+                kinds.setdefault(liquidity_shortfall(q, flt.config) or "liquidity",
+                                 []).append(q)
+            for kind, qs in kinds.items():
+                items.append((_SHORTFALL_NAME.get(kind, kind), len(qs),
+                              _alone_detail(flt, s, qs)))
+        else:
+            items.append((_ALONE_NAME[s], len(group), _alone_detail(flt, s, group)))
+    items.sort(key=lambda it: -it[1])          # stable: ties stay in stage order
+
+    return DriveFunnel(
+        right=flt.right, rows=len(snapshot.quotes), unreadable=unreadable,
+        max_dte=flt.max_dte, budget=flt.budget, stages=tuple(stages),
+        survivors=tuple(survivors), alone_items=tuple(items))
