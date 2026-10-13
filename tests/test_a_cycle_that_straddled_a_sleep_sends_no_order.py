@@ -31,6 +31,7 @@ from tests._host_sleep_support import (
     SpyVenue,
     an_entry,
     build_engine,
+    candidate_quote,
     held_quote,
     snapshot_at,
 )
@@ -140,7 +141,67 @@ def test_a_sleep_after_the_last_stage_boundary_still_opens_nothing():
     assert result.orders == []
     assert len(engine.portfolio.open_positions) == 1, "only the one already held"
     assert any(e.startswith("host_sleep_gap:") for e in result.errors)
+    assert len([e for e in result.errors if "host_sleep_gap" in e]) == 1, (
+        f"the one refusal was recorded more than once: {result.errors}")
     assert engine.reconciled is False
+
+
+def _asleep_inside_the_exit_stage(host, venue):
+    """A held-quote fallback the machine falls asleep inside: it is called from
+    the exit stage, after the reconcile and after every stage boundary, and
+    before the interlock that cancels a standing sell and the send."""
+    def held_quotes(missing):
+        if "reconcile" in venue.log:
+            host.sleep(SLEPT_S, awake_s=AWAKE_S)
+        return {occ: held_quote() for occ in missing}
+    return held_quotes
+
+
+def test_a_sleep_before_the_standing_sell_interlock_cancels_and_sends_nothing():
+    """The exit has been decided and the machine sleeps before the interlock
+    that would take a standing sell off the lot. Nothing is cancelled and
+    nothing is sent, and the line says it was the clock, not a standing sell."""
+    host = FakeHost(INCIDENT_START)
+    venue = SpyVenue(clock=INCIDENT_START)
+    engine = build_engine(
+        host, venue, at=INCIDENT_START,
+        held_quotes=_asleep_inside_the_exit_stage(host, venue),
+        fetch_chain=lambda now: snapshot_at(now, candidate_quote()))
+    engine.reconciled = True
+
+    result = engine.tick(INCIDENT_START)
+
+    assert venue.sent == [] and venue.cancelled == []
+    assert "budget" not in venue.log[venue.log.index("reconcile"):], (
+        "the exit went on to be offered a budget for a send after the sleep: "
+        f"{venue.log}")
+    assert any("host_sleep_gap" in line and "submit failed" not in line
+               for line in result.exits), result.exits
+    assert HELD not in engine._deferred_exit_cycles
+
+
+def test_repeated_refusals_by_the_guard_never_read_as_a_standing_sell_that_stuck():
+    """``EXIT NOT SENT: ... could not be confirmed withdrawn`` is a finding
+    about a protective order the venue would not cancel. A run of cycles the
+    machine slept through is not that, however long the run."""
+    host = FakeHost(INCIDENT_START)
+    venue = SpyVenue(clock=INCIDENT_START)
+    engine = build_engine(
+        host, venue, at=INCIDENT_START,
+        held_quotes=_asleep_inside_the_exit_stage(host, venue),
+        fetch_chain=lambda now: snapshot_at(now, candidate_quote()))
+    engine.reconciled = True
+
+    for n in range(6):
+        at = INCIDENT_START + dt.timedelta(minutes=n)
+        engine.begin_cycle(at)
+        result = engine.tick(at)
+        assert not any("EXIT NOT SENT" in e for e in result.errors), (
+            n, result.errors)
+
+    assert venue.sent == []
+    assert HELD not in engine._deferred_exit_cycles
+    assert HELD not in engine._unsent_exit_cycles
 
 
 def test_an_exit_the_guard_refused_does_not_count_as_an_exit_of_unknown_outcome():

@@ -1309,6 +1309,11 @@ class Engine:
     _wake_note: str | None = field(default=None, repr=False)
     """A sleep found between cycles, waiting to be written into the next
     tick's record. Consumed by :meth:`_open_watch`."""
+    _guard_refused: set[str] = field(default_factory=set, repr=False)
+    """Contracts whose exit the clock guard held back before the interlock, this
+    cycle. Read and cleared by :meth:`_forgive_refused_exits`, so a refusal that
+    sent nothing is not later reported as a standing sell that would not come
+    off (``EXIT NOT SENT: ... could not be confirmed withdrawn``)."""
     host_slept_this_cycle: bool = False
     """Did the host sleep through some part of the cycle that just ran?
 
@@ -2058,7 +2063,13 @@ class Engine:
                 # The outcome is unknown, so the key is not retired: the next
                 # cycle's identical proposal reuses it and the venue returns the
                 # order it already has instead of opening a second position.
-                result.errors.append(f"submit: {type(exc).__name__}: {exc}")
+                #
+                # Not for the clock guard's own refusal (OPS-D1): nothing was
+                # sent, and the cycle's record already carries it once, under
+                # its stage name and with the seconds.
+                if not isinstance(exc, HostSleptError):
+                    result.errors.append(
+                        f"submit: {type(exc).__name__}: {exc}")
 
         result.elapsed_s = time.monotonic() - started
         return result
@@ -2258,7 +2269,16 @@ class Engine:
         that does not exist. The guard's own exception names itself in the
         record the stage left, so the mark is lifted for exactly those
         contracts and no others. A real submit that raised stays marked.
+
+        The same goes for an exit the guard held back *before* the interlock,
+        which the stage counts as one held by a standing sell that would not
+        come off: that count is dropped for the contracts the guard named.
         """
+        refused = getattr(self, "_guard_refused", None)
+        if refused:
+            for occ in list(refused):
+                self._deferred_exit_cycles.pop(occ, None)
+            refused.clear()
         for occ, (_, why) in list(self._unsent_exit_cycles.items()):
             if HostSleptError.__name__ in why:
                 self._unsent_exit_cycles.pop(occ, None)
@@ -5163,6 +5183,7 @@ class Engine:
         # alone: nothing was sent, so no outcome is unknown.
         stale = self._clear_to_send(now)
         if stale is not None:
+            getattr(self, "_guard_refused", set()).add(pos.occ_symbol)
             return stale
         broker = self._protective_venue()
         if broker is None:
