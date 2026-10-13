@@ -560,23 +560,29 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
 
 
 def _quick_profit_cent(entry: float, dollars: float) -> float | None:
-    """The first whole cent of BID at which the quick-profit exit actually fires.
+    """The first BID, on a price an order can be struck at, at which the quick-profit exit fires.
 
     The same discipline as :func:`_trigger_cent`, for the same reason: a price printed a
     cent short of the trigger is a number the operator watches the bid reach while the
     exit cannot come. Stepped with the engine's own comparison (``should_exit`` tests
-    ``round((sellable - entry) * 100, 4) >= dollars``) rather than a reimplementation of
-    the arithmetic. ``None`` for an entry or a figure that is not a positive number.
+    ``round((bid - entry) * 100, 4) >= dollars``) rather than a reimplementation of
+    the arithmetic.
+
+    **On the tick grid.** The tier measures the gain on the bid rounded DOWN to the tick the
+    sell limit is struck at (:func:`tbot.risk.exits.quick_profit_bid`), so above $3.00, where
+    the tick is a nickel, a bid is never 3.19 and the first price that fires is 3.20. The
+    price is therefore searched on the grid and not cent by cent. ``None`` for an entry or a
+    figure that is not a positive number.
     """
+    from tbot.compute.repricer import round_to_tick, tick_size
+
     if not (math.isfinite(entry) and entry > 0 and math.isfinite(dollars) and dollars > 0):
         return None
-    cents = math.ceil(round((entry + dollars / 100.0) * 100.0, 6))
-    price = cents / 100.0
-    for _ in range(3):
-        price = cents / 100.0
-        if round((price - entry) * 100.0, 4) >= dollars:
+    price = round_to_tick(round(entry + dollars / 100.0, 6), "up")
+    for _ in range(4):
+        if round((round_to_tick(price, "down") - entry) * 100.0, 4) >= dollars:
             return price
-        cents += 1
+        price = round(price + tick_size(price), 2)
     return price
 
 

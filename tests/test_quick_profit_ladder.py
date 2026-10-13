@@ -36,9 +36,11 @@ FIXTURE = (Path(__file__).resolve().parent / "fixtures" / "exit_arms_eleven_path
 
 
 def decide(**kw):
+    # `quote_age_s`: the tier is withheld on a quote of unknown age (QUICK-PROFIT-2), so a test
+    # that is about the dollar arithmetic says its quote is five seconds old.
     base = dict(now=NOW, entry_price=0.95, mark=0.95, sellable=0.95,
                 opened_at=NOW - dt.timedelta(minutes=20), expiry=EXPIRY,
-                theta=-0.01, rules=ON)
+                theta=-0.01, rules=ON, quote_age_s=5.0)
     base.update(kw)
     return should_exit(**base)
 
@@ -60,7 +62,7 @@ def test_a_position_up_twelve_dollars_waited_for_the_fifty_percent_target():
     assert short.reason is ExitReason.HOLD, short
 
 
-@pytest.mark.parametrize("paid", [0.95, 1.01, 0.57, 2.28, 0.29, 1.10, 3.07])
+@pytest.mark.parametrize("paid", [0.95, 1.01, 0.57, 2.28, 0.29, 1.10, 3.08])
 def test_a_position_up_exactly_twelve_dollars_missed_the_target_to_float_noise(paid):
     """The boundary is in whole cents. 1.07 - 0.95 is not exactly 0.12 in binary, and a raw
     ``>=`` on the float difference misses a position that is exactly $12 up on some prices.
@@ -189,10 +191,13 @@ def _first_exit(lot, rules):
     opened = dt.datetime.fromisoformat(lot["entry_at"])
     occ = lot["occ"]
     expiry = dt.date(2000 + int(occ[4:6]), int(occ[6:8]), int(occ[8:10]))
-    for i, (ts, bid, ask, _age) in enumerate(lot["obs"]):
+    for i, (ts, bid, ask, age) in enumerate(lot["obs"]):
+        # The recorded age of each quote (3 to 14 s on all 2,469 observations) and the printed
+        # bid, which on a recorded path is the sellable price itself.
         d = should_exit(now=dt.datetime.fromisoformat(ts), entry_price=entry,
                         mark=(bid + ask) / 2, sellable=bid, opened_at=opened,
-                        expiry=expiry, theta=-0.05, rules=rules)
+                        expiry=expiry, theta=-0.05, rules=rules,
+                        quote_age_s=age, printed_bid=bid)
         if d.should_close:
             return i, str(d.reason)
     return None

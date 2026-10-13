@@ -42,6 +42,7 @@ def _fires(bid: float, entry: float) -> bool:
     return should_exit(
         now=NOW, entry_price=entry, mark=bid, sellable=bid, opened_at=OPENED, expiry=EXPIRY,
         theta=-0.05, rules=ExitRules(quick_profit_enabled=True, quick_profit_dollars=12.0),
+        quote_age_s=5.0, printed_bid=bid,
     ).reason is ExitReason.QUICK_PROFIT
 
 

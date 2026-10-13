@@ -3484,6 +3484,17 @@ class Engine:
                            else (quote.theta if quote else None)),
                     trail_stop=trail_stop,
                     trail_sized_this_cycle=trail_sized,
+                    # What the quick-profit tier needs to know about the price it is
+                    # asked to sell into, and nothing else reads: how OLD the quote
+                    # behind `sellable` is (the same `quote_age_s` the trail's raise
+                    # gate and the exit arms read: unknown counts as stale), and the
+                    # bid the BOOK PRINTED, which is what `exit_limit` strikes the
+                    # order at -- `sellable` can be a freshmark-shifted mark the book
+                    # never printed. QUICK-PROFIT-2: this was computed above and never
+                    # passed, so a +$12 "profit" sold off a bid nobody had seen in
+                    # forty minutes, and off a modelled bid the order could not book.
+                    quote_age_s=quote_age_s,
+                    printed_bid=(None if quote is None else getattr(quote, "bid", None)),
                     rules=self._rules_at(now),
                 )
                 if decision.reason is ExitReason.TRAIL:

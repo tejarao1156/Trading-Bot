@@ -1525,6 +1525,45 @@ def donchian_trend_verdict(
                f"on {edge_ts}, still holding")
 
 
+def quick_profit_bid(sellable: float | None, printed_bid: float | None,
+                     quote_age_s: float | None, rules: ExitRules) -> float | None:
+    """The bid the quick-profit tier may be measured on, or ``None`` when it is withheld.
+
+    Three conditions, each the mistake a reviewer found in the first build:
+
+    * **A readable bid.** ``sellable`` must be a finite positive number. No bid, no fire: an
+      optional profit tier that fires on a mid nobody bid is the TREND mistake again.
+    * **A fresh quote.** ``quote_age_s`` must be finite, non-negative and at most
+      :attr:`ExitRules.trail_max_quote_age_s`; ``None`` is unknown and unknown counts as
+      stale. The live build computed the age and never passed it, so a $12 "profit" was
+      sold off a bid nobody had seen in forty minutes.
+    * **A printed bid.** ``sellable`` is the corrected mark less the half spread, which after a
+      freshmark shift is a modelled price the book never printed, while the order is struck at
+      the worse of that and the PRINTED bid. Reviewer reproduction: recorded 1.14/1.18, paid
+      1.20, shifted mid 1.36 -> sellable 1.34 fired "+$14", the order went out at 1.14 and
+      booked -$6.00 labelled ``quick_profit``. The price returned is the lower of the two,
+      rounded DOWN to the tick the way :func:`exit_limit` rounds the limit, so the trigger
+      can never exceed what the order can book. ``printed_bid=None`` is "none supplied" and
+      leaves ``sellable``; a non-finite or non-positive one is a bid the order cannot be
+      struck at, and withholds the tier.
+    """
+    if sellable is None or not math.isfinite(sellable) or sellable <= 0.0:
+        return None
+    age = quote_age_s
+    if (age is None or not math.isfinite(age) or age < 0.0
+            or age > rules.trail_max_quote_age_s):
+        return None
+    bid = float(sellable)
+    if printed_bid is not None:
+        if not math.isfinite(printed_bid) or printed_bid <= 0.0:
+            return None
+        bid = min(bid, float(printed_bid))
+    from tbot.compute.repricer import round_to_tick
+
+    bid = round_to_tick(bid, "down")
+    return bid if bid > 0.0 else None
+
+
 def should_exit(
     *,
     now: dt.datetime,
@@ -1542,6 +1581,8 @@ def should_exit(
     trend_verdict: TrendVerdict | None = None,
     qty: int = 1,
     exit_fees: float | None = None,
+    quote_age_s: float | None = None,
+    printed_bid: float | None = None,
 ) -> ExitDecision:
     """Decide whether to close one position.
 
@@ -1630,6 +1671,27 @@ def should_exit(
       ``"off"`` mode this parameter changes nothing about the returned
       decision. See
       ``test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees``.
+
+    ``quote_age_s`` and ``printed_bid`` are read by ``QUICK_PROFIT`` and by nothing else, and
+    each answers a different way the tier could fire on a price the position cannot sell at
+    (QUICK-PROFIT-2, 2026-10-13; see :func:`quick_profit_bid`):
+
+    * ``quote_age_s`` is how old the quote behind ``sellable`` is. The tier is an OPTIONAL
+      profit-taking rung, so unlike STOP it is withheld on a quote that is stale or of
+      unknown age -- ``None`` is unknown, and unknown counts as stale, exactly as
+      ``exit_arms._readable`` and the trail's raise gate read it. A caller that does not
+      pass it gets no quick profit, which is the safe direction for a rung that can only
+      sell a winner early. See
+      ``test_a_quick_profit_was_sold_off_a_bid_nobody_had_seen_in_forty_minutes``.
+    * ``printed_bid`` is the bid the book printed for this contract, the price the sell
+      order is struck at (:func:`exit_limit` takes the worse of it and ``sellable``, and the
+      fill is priced at the worse of the recorded and corrected views). ``sellable`` can be
+      a freshmark-SHIFTED modelled mark the book never printed; the gain is therefore
+      measured on the lower of the two, so the trigger can never exceed what the order can
+      book. ``None`` means "no printed bid supplied" (a replay, a test) and leaves
+      ``sellable`` alone; a NON-FINITE or non-positive one withholds the tier, because the
+      order would then be struck at the minimum tick. See
+      ``test_a_quick_profit_fired_on_a_modelled_bid_the_book_never_printed``.
 
     Precedence (section 3.4): expired, UNPRICEABLE, DTE floor, SESSION_END,
     TARGET, **QUICK_PROFIT**, STOP, **TRAIL**, **TREND**, THETA, TIME/hold-extension.
@@ -1782,23 +1844,26 @@ def should_exit(
     # TREND mistake again (unknown is not zero), so it is withheld. (3) A long, bought lot
     # only: `qty` must be positive. A short is a leg this bot never closes by selling, and
     # the engine refuses to evaluate one at all (BOOK SHORT); this is the function's own
-    # second gate.
+    # second gate. (4) A quote that is FRESH and a bid that was PRINTED: see
+    # `quick_profit_bid`. The stop is never gated on either, because a stop that does not
+    # fire loses money; this rung can only sell a winner early, so doubt withholds it.
     #
     # Deliberately NOT suppressed by an active trail, unlike the +50% target (S4). The
     # target is the rung the trail exists to run past; this tier is the opposite instruction
     # -- a position that is up a little is SOLD -- and an active trail needs the bid to have
     # risen by its own distance first, which is exactly the position this tier is for.
-    if (r.quick_profit_enabled and qty > 0 and sellable is not None
-            and math.isfinite(sellable) and sellable > 0.0
+    if (r.quick_profit_enabled and qty > 0
             and math.isfinite(r.quick_profit_dollars) and r.quick_profit_dollars > 0.0):
-        # Whole hundredths of a cent, not raw floats: 1.07 - 0.95 is not exactly 0.12.
-        gain = round((sellable - entry_price) * 100.0, 4)
-        if gain >= r.quick_profit_dollars:
-            return ExitDecision(
-                ExitReason.QUICK_PROFIT,
-                f"the bid ${sellable:.2f} is ${gain:.2f} a contract above the "
-                f"${entry_price:.2f} paid, against a ${r.quick_profit_dollars:.2f} "
-                f"quick profit")
+        qp_bid = quick_profit_bid(sellable, printed_bid, quote_age_s, r)
+        if qp_bid is not None:
+            # Whole hundredths of a cent, not raw floats: 1.07 - 0.95 is not exactly 0.12.
+            gain = round((qp_bid - entry_price) * 100.0, 4)
+            if gain >= r.quick_profit_dollars:
+                return ExitDecision(
+                    ExitReason.QUICK_PROFIT,
+                    f"the bid ${qp_bid:.2f} is ${gain:.2f} a contract above the "
+                    f"${entry_price:.2f} paid, against a ${r.quick_profit_dollars:.2f} "
+                    f"quick profit")
     # Unknown is not zero: with no readable spread the stop falls back to the
     # mark, which is exactly the behaviour that stood before. What must never
     # happen is a stop that does not fire because a quote could not be read.
