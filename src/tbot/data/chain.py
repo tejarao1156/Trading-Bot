@@ -454,10 +454,24 @@ class ChainSnapshot:
     producer has not said -- every source in this tree predating this field
     leaves it at that default, and nothing about their behaviour changes.
 
-    **Purely informational.** :attr:`publisher_stamped` and
+    **What it does and does not decide.** :attr:`publisher_stamped` and
     :attr:`assumed_delay_s` alone still decide :attr:`data_age_s` and
-    :attr:`age_is_measured`, exactly as before this field existed; nothing
-    downstream branches on this one.
+    :attr:`age_is_measured`, exactly as before this field existed; neither
+    reads this one. It is **not** purely informational any more, though: one
+    thing downstream branches on whether it is set, and that is
+    :meth:`quote_age_for`. ``age_basis is not None`` is how a book says its rows
+    carry their own vendor stamps, wherever the vendor sent one
+    (``webull_chain`` is the one producer in this tree that sets it), and on
+    such a book a row with no ``quoted_at`` is not read at the book's age -- the
+    MEDIAN stamp, fresher than a row stamped hours ago -- but at the book's
+    oldest stamp
+    (:attr:`measured_age_s`), still worse-of with :attr:`data_age_s`, so a
+    declared delay that beat the stamps is never read below. With no stamped row
+    at all (the declared-delay fallback) there is no oldest stamp to read and
+    the row keeps :attr:`data_age_s`; a book that leaves this ``None`` is read
+    exactly as before (DATA-AGE F1). Which of the two bases won
+    (``"measured_stamps"`` or ``"declared_delay"``) changes nothing: only
+    whether the field is set does.
 
     It exists because :attr:`publisher_stamped` alone can understate what a
     "worse of measured and declared" book actually knows

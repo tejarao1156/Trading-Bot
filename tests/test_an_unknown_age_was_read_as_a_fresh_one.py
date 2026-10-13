@@ -172,6 +172,44 @@ def test_an_unstamped_row_keeps_the_books_age_when_nothing_on_the_book_is_stampe
     assert overlaid.quote_age_for(overlaid.quotes[0]) == pytest.approx(10_800.0)
 
 
+def test_an_unstamped_row_read_the_fresh_stamp_and_not_the_declared_delay():
+    """The gap in F1's own counter-cases, found by the independent verifier
+    (section 4.4): the unknown row reads the book's oldest stamp -- but a stamp
+    is only one of two evidences about a Webull book, and the other is the
+    vendor's DECLARED delay (N1: the book's age is the worse of the two).
+
+    Five rows stamped 5 s old, one nobody stamped, and a declared delay worth
+    900 s: the book is ``age_basis="declared_delay"``, ``publisher_stamped``
+    False, ``assumed_delay_s`` 895 (the excess over the 5 s stamp), so
+    ``data_age_s`` is 900. The oldest STAMP is 5 s. An implementation that read
+    the unknown row as "the oldest stamp" instead of "no younger than the oldest
+    stamp, and no younger than the book" gave this row 5 s -- fresher than the
+    900 s the same book declares for every row it did stamp -- and R9 passed it.
+
+    The unknown is never fresher than the oldest known, and the oldest known
+    reading on this book is the declared 900, not the 5 s stamp.
+    """
+    stamped = [_row(100.0 + i, stamped_age_s=5.0) for i in range(5)]
+    unstamped = _row(111.0, stamped_age_s=None)
+    snap = _book([*stamped, unstamped], publisher_stamped=False,
+                 assumed_delay_s=895.0, age_basis="declared_delay",
+                 snapshot_age_s=5.0)
+
+    assert snap.data_age_s == pytest.approx(900.0), "the fixture's own premise"
+    assert snap.measured_age_s == pytest.approx(5.0), "the fixture's own premise"
+
+    unknown = snap.quote_age_for(unstamped)
+    assert math.isfinite(unknown)
+    assert unknown >= snap.data_age_s, (
+        f"an unstamped row read {unknown}s on a book that declares "
+        f"{snap.data_age_s}s: the unknown was read lower than the book's own "
+        f"declared age")
+    # And it is no younger than a row that WAS stamped, which already reads the
+    # worse-of (the control: stamping a row cannot make it look older than
+    # leaving it unstamped).
+    assert unknown >= snap.quote_age_for(stamped[0]) == pytest.approx(900.0)
+
+
 def test_an_answer_without_a_quote_time_shipped_fresher_than_the_oldest_stamped_row(
         tmp_path):
     """F1 through the real builder rather than a hand-built snapshot: one

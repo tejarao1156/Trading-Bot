@@ -622,11 +622,21 @@ def r9_quote_freshness(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     `ChainSnapshot.quote_age_for(quote)` -- the worse of the book's declared age
     and any second venue's stamp on *that contract* -- and not from
     `data_age_s`, which is the assumed 900 on every Nasdaq row of the live store
-    and so could never trip the absolute check. `quote_age_for` returns
-    `data_age_s` unchanged for an unstamped row, which today is every row: the
-    stamping venue ships disarmed and no file in the option-book store carries a
-    `quoted_at` at all. So this rule's behaviour is unchanged until a stamp
-    exists, and then it tightens.
+    and so could never trip the absolute check. What `quote_age_for` returns
+    depends on the book. On the Webull primary book, whose rows the vendor
+    stamps individually (`ChainSnapshot.age_basis` is set), a stamped row reads
+    the worse of the book's age and its own stamp, and a row with NO stamp reads
+    the worse of the book's age and the book's OLDEST stamp -- never the median
+    that `data_age_s` is, which is fresher than a row stamped hours ago
+    (DATA-AGE F1; `test_an_unknown_age_was_read_as_a_fresh_one.py`). A Webull
+    book that carries no stamp at all (its declared-delay fallback) and every
+    book whose producer leaves `age_basis` unset (Nasdaq, Cboe, Yahoo, an
+    overlay that stamps a few contracts) still return `data_age_s` for an
+    unstamped row, as they always did: there is no oldest stamp to read, or the
+    book never said its rows are stamped. On the live feed this tightens the
+    rule only for a quotable row the vendor answered without a `quote_time`,
+    which no capture on record contains. `quote_age_for` can raise the age and
+    never lower it.
     `test_every_order_intent_in_the_tree_reads_the_per_contract_age` fails the
     build if a construction site goes back to the constant.
 
