@@ -6401,9 +6401,16 @@ _SWITCH_WHAT: dict[str, str] = {
     "loser_cut_enabled": (
         "Loser cut: sells a long lot that is under its price paid, a few trading minutes "
         "(loser_cut_minutes) after its own fill, and has never printed a readable bid at or "
-        "above paid + loser_cut_reach_dollars. Off by default and paper only: a prod profile "
-        "runs with it off whatever a row says. An early exit built to collect evidence "
-        "(arms CUT5 and CUT10), not a finding; a tighter stop_fraction belongs with it."),
+        "above paid + loser_cut_reach_dollars. On for paper since 13 Oct 2026 and paper only: a "
+        "prod profile runs with it off whatever a row says. An early exit built to be "
+        "measured (arms CUT5 and CUT10), not a finding; the 25% stop belongs with it."),
+    "giveback_enabled": (
+        "Give-back: once a lot's fresh printed bid has been giveback_gate_dollars above the "
+        "price paid, sells it when the bid has fallen giveback_fraction of its peak gain (at "
+        "least two ticks) from the highest one, so a gain that turns is taken as it stands. "
+        "On for paper since 13 Oct 2026 and paper only: a prod profile runs with it off "
+        "whatever a row says. The operator's decision, not a finding; it sells on noise and "
+        "cuts some winners."),
     "quick_profit_enabled": (
         "Quick profit: sells a long lot as soon as its BID is quick_profit_dollars above the "
         "price paid (a fresh, printed bid only), instead of waiting for +50% or the clock. "
