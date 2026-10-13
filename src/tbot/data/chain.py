@@ -18,15 +18,29 @@ import logging
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tbot.compute.timeto import market_date
 from tbot.market_calendar import ET
 
+if TYPE_CHECKING:
+    # Annotation only: `tbot.compute.confidence` imports this module, so the
+    # runtime read of the band is deferred (see `_UnstampedAge`).
+    from tbot.compute.confidence import TradeableBand
+
 log = logging.getLogger(__name__)
 
-__all__ = ["ChainSnapshot", "OptionQuote", "occ_symbol", "parse_cboe",
-           "parse_occ_symbol"]
+__all__ = ["UNSTAMPED_BAND", "UNSTAMPED_WHOLE_BOOK", "ChainSnapshot",
+           "OptionQuote", "occ_symbol", "parse_cboe", "parse_occ_symbol"]
+
+UNSTAMPED_BAND = "band"
+"""``ChainSnapshot.quote_age_for(unstamped_scope=...)``: an unstamped row is aged
+over its own tradeable band. The default, and the ENTRY-side reading."""
+
+UNSTAMPED_WHOLE_BOOK = "whole_book"
+"""``ChainSnapshot.quote_age_for(unstamped_scope=...)``: an unstamped row is aged
+at the whole book's oldest stamp (DATA-AGE F1). The reading every call that feeds
+a SELL decision passes, as a string literal so a call site reads as intent."""
 
 # OCC 21-character symbol: root(6, space-padded) + YYMMDD + C/P + strike(8, x1000)
 #
@@ -351,7 +365,9 @@ class OptionQuote:
         primary book, ``webull_chain``, never attaches a stamp more than
         ``quote.MAX_CLOCK_AHEAD_S`` ahead of its ingest clock (it ships the row
         unstamped, and :meth:`ChainSnapshot.quote_age_for` ages that at the
-        book's oldest stamp). DATA-AGE F2.
+        oldest stamp among the rows in its own tradeable band on an entry, or
+        the whole book's when it has none or on an exit). DATA-AGE F2,
+        DATA-AGE-BAND.
         """
         if self.quoted_at is None:
             return None
@@ -463,15 +479,18 @@ class ChainSnapshot:
     carry their own vendor stamps, wherever the vendor sent one
     (``webull_chain`` is the one producer in this tree that sets it), and on
     such a book a row with no ``quoted_at`` is not read at the book's age -- the
-    MEDIAN stamp, fresher than a row stamped hours ago -- but at the book's
-    oldest stamp
-    (:attr:`measured_age_s`), still worse-of with :attr:`data_age_s`, so a
-    declared delay that beat the stamps is never read below. With no stamped row
-    at all (the declared-delay fallback) there is no oldest stamp to read and
-    the row keeps :attr:`data_age_s`; a book that leaves this ``None`` is read
-    exactly as before (DATA-AGE F1). Which of the two bases won
-    (``"measured_stamps"`` or ``"declared_delay"``) changes nothing: only
-    whether the field is set does.
+    MEDIAN stamp, fresher than a row stamped hours ago -- but at the oldest
+    stamp among the stamped rows in its OWN tradeable band
+    (:class:`~tbot.compute.confidence.TradeableBand`; DATA-AGE-BAND) when the
+    age feeds an ENTRY, and at the whole book's oldest stamp
+    (:attr:`measured_age_s`) when it has no band to be judged in or when the age
+    feeds a SELL (``quote_age_for(unstamped_scope="whole_book")``), still
+    worse-of with :attr:`data_age_s`, so a declared delay that beat the stamps is
+    never read below. With no stamped row at all (the
+    declared-delay fallback) there is no oldest stamp to read and the row keeps
+    :attr:`data_age_s`; a book that leaves this ``None`` is read exactly as
+    before (DATA-AGE F1). Which of the two bases won (``"measured_stamps"`` or
+    ``"declared_delay"``) changes nothing: only whether the field is set does.
 
     It exists because :attr:`publisher_stamped` alone can understate what a
     "worse of measured and declared" book actually knows
@@ -826,7 +845,9 @@ class ChainSnapshot:
                 if q.quoted_at is not None]
         return max(ages) if ages else None
 
-    def quote_age_for(self, *quotes: OptionQuote) -> float:
+    def quote_age_for(self, *quotes: OptionQuote,
+                      band: TradeableBand | None = None,
+                      unstamped_scope: str = UNSTAMPED_BAND) -> float:
         """The age a **per-order** risk gate should read for these contracts.
 
         ``data_age_s`` is what the source declares about the *book*: on the
@@ -886,29 +907,94 @@ class ChainSnapshot:
         audit of 2026-10-13, confirmed by an independent refuter and reachable
         only on a quotable row the vendor answered without a ``quote_time``,
         which no capture on record shows). An unknown is aged at the oldest
-        stamp the book holds, :attr:`measured_age_s`: the one conservative,
-        finite reading (a sentinel such as ``inf`` is not JSON, and the trail
-        gate turns it into ``None``). The condition is the shape of the book,
-        not the row: with no stamp anywhere (a declared-delay fallback) there is
-        no oldest known to read, and a book that never stamps its rows
-        (``age_basis`` is ``None`` -- Nasdaq, Cboe, Yahoo, and an overlay that
-        stamps a few contracts) keeps the worse-of above exactly as it was.
+        stamp among the rows beside it: the one conservative, finite reading
+        (a sentinel such as ``inf`` is not JSON, and the trail gate turns it
+        into ``None``). The condition is the shape of the book, not the row:
+        with no stamp anywhere (a declared-delay fallback) there is no oldest
+        known to read, and a book that never stamps its rows (``age_basis`` is
+        ``None`` -- Nasdaq, Cboe, Yahoo, and an overlay that stamps a few
+        contracts) keeps the worse-of above exactly as it was.
+
+        **"Beside it" is the row's own tradeable band, not the whole book**
+        (DATA-AGE-BAND, the follow-up to F1 that the independent verifier
+        asked for as its decision 4.1). The first reading took the oldest
+        stamp over every row, warm-sweep wings included, which are retained up
+        to ``WARM_MAX_AGE_S`` (900 s) beside hot rows a few seconds old. Against
+        R9's 300 s entry limit that WOULD refuse an unstamped row on **92.0 %**
+        of in-session cycles -- against **0.15 %** when aged at the oldest HOT
+        stamp -- because of a far-out-of-the-money row nobody can buy (the
+        verifier's measurement over 2,688 recorded snapshots of 11 sessions,
+        read-only, with "hot" approximated as |delta| 0.06-0.70, dte <= 45; not
+        re-measured on this exact band). It is unreachable on the record today
+        (0 unstamped rows in 1.6 million) and harsh when it fires. That is the
+        mistake :func:`tbot.compute.confidence.assess_data` already fixed for
+        the data score ("a warm-sweep wing row nobody can buy must not age the
+        whole book", G3), and the same predicate answers it here:
+        :class:`~tbot.compute.confidence.TradeableBand`, the delta window
+        ``single_leg_delta_min``/``max`` and the tenor window ``TENOR_FLOOR_DTE``
+        to ``max_dte`` that the funnel, the drive and R4 read -- never a second
+        copy of it. ``band`` is that object when a caller holds the operator's
+        tuned one; ``None`` is the shipped configuration, read when needed
+        (``confidence`` imports this module, so not at import), exactly as
+        ``assess_data(band=None)`` reads it.
+
+        So an unstamped row is aged at the **oldest stamp among the stamped
+        rows inside its own band**, never fresher than it, still worse-of with
+        the book's age. It falls back to the WHOLE book's oldest stamp -- the
+        reading it had before this change, and never younger than the band's,
+        because the band is a subset -- when it has no band to be judged in: a
+        delta nobody solved (NaN, or the zero a failed solve writes), a
+        contract outside the delta or tenor window, a market date that cannot
+        be established, or a band holding no stamped row at all. An unknown
+        is never fresher than the oldest known. A book with no unstamped row
+        never reaches this branch, and reads what it always read.
+
+        **``unstamped_scope`` says which decision the age feeds, and it is
+        keyword-only so a call site reads as intent.** ``"band"`` (the default)
+        is the reading above, for an ENTRY: the drive's and the desk's
+        order intents (R9), the funnel. ``"whole_book"`` is what DATA-AGE F1
+        shipped -- the oldest stamp over the whole book, wings included -- for
+        anything that feeds a SELL: the trail's ``quote_age_s``, the
+        quick-profit tier's "fresh, printed bid" gate, the stop and target
+        marks, a research replay that mirrors the live exit ladder. An exit may
+        not act on an age INFERRED from neighbours: CLAUDE.md section 4 has the
+        quick-profit tier selling only off a fresh, printed bid, and section 2
+        has an unknown take the conservative reading. The two scopes agree on
+        every book with no unstamped row (and on a stamped row always).
+
+        A value that is neither is read as ``"whole_book"``, never as the
+        band, and never raises: this gate sits inside the exit stage, where a
+        raise skips the position's STOP for the cycle, and a mistyped scope
+        must fail on the side that refuses.
+        ``test_every_exit_in_the_tree_reads_the_whole_book_age_of_an_unstamped_row``
+        fails the build when an exit-side call site does not say so.
         """
         age = self.data_age_s
         priced = self.priced_age_s
         if priced is not None and priced > age:
             age = priced
-        # The oldest stamp, computed at most once and only for a row that
-        # needs it. `None` on a book with no stamped row at all.
-        oldest_known: float | None = None
-        oldest_read = False
+        # Anything but the band is the whole book: the conservative side.
+        read_band = unstamped_scope == UNSTAMPED_BAND
+        if not read_band and unstamped_scope != UNSTAMPED_WHOLE_BOOK:
+            _log_unknown_scope_once(unstamped_scope)
+        # The unknown-row reader, built at most once and only for a row that
+        # needs it: a book with no unstamped row never constructs it, which is
+        # what keeps every recorded book byte-identical.
+        unknown: _UnstampedAge | None = None
+        whole_book_oldest: float | None = None
+        whole_book_read = False
         for q in quotes:
             measured = q.measured_age_s(self.ingest_ts)
             if measured is None and self.age_basis is not None:
-                if not oldest_read:
-                    oldest_known = self.measured_age_s
-                    oldest_read = True
-                measured = oldest_known
+                if read_band:
+                    if unknown is None:
+                        unknown = _UnstampedAge(self, band)
+                    measured = unknown.age_of(q)
+                else:
+                    if not whole_book_read:
+                        whole_book_oldest = self.measured_age_s
+                        whole_book_read = True
+                    measured = whole_book_oldest
             if measured is not None and measured > age:
                 age = measured
         return age
@@ -941,6 +1027,125 @@ class ChainSnapshot:
 
     def expiries(self) -> list[dt.date]:
         return sorted({q.expiry for q in self.quotes})
+
+
+_BAND_UNREADABLE_LOGGED = False
+"""Whether the "the tradeable band could not be applied" warning has been written
+once this process. The path is reached only by an unstamped row, which no
+recorded capture contains, so one line is evidence and a line per row per cycle
+would be noise."""
+
+_UNKNOWN_SCOPES_LOGGED: set[str] = set()
+"""Scope values already warned about, so a mistyped one on an exit path that runs
+every cycle for every held position is one line, not one per call."""
+
+
+def _log_unknown_scope_once(scope: object) -> None:
+    key = repr(scope)
+    if key in _UNKNOWN_SCOPES_LOGGED or len(_UNKNOWN_SCOPES_LOGGED) >= 8:
+        return
+    _UNKNOWN_SCOPES_LOGGED.add(key)
+    log.warning("quote_age_for was given unstamped_scope=%s, which is neither "
+                "%r nor %r; it is read as the whole book, the conservative side",
+                key, UNSTAMPED_BAND, UNSTAMPED_WHOLE_BOOK)
+
+
+class _UnstampedAge:
+    """The age of the rows a self-stamping book did not stamp, read over each
+    row's own tradeable band. DATA-AGE-BAND.
+
+    Built by :meth:`ChainSnapshot.quote_age_for` at most once per call and only
+    when that call holds an unstamped row, so a book with none never pays for it
+    and never changes. It memoises the two answers a call can need -- the oldest
+    stamp inside the band and the oldest stamp in the whole book -- so a call
+    that asks about several unstamped rows walks the book once.
+
+    **Conservative at every step, and finite.** An unknown row reads:
+
+    * the oldest stamp among the STAMPED rows inside its own band, when the row
+      is inside the band and the band holds one;
+    * otherwise the whole book's oldest stamp (``None`` when nothing is stamped,
+      which the caller leaves at the book's own age).
+
+    The band is :class:`tbot.compute.confidence.TradeableBand` and nothing
+    here restates it; the market date is the one ``assess_data`` applies it on
+    (``market_date(snapshot_ts)``, Eastern, never UTC). Anything that stops the
+    band being applied -- an import that fails, a snapshot with no usable time,
+    a row whose delta or expiry will not compare -- is answered by the whole
+    book, never by a fresher figure and never by an exception: a cycle never
+    raises, and "I could not place this row" is not "this row is fresh".
+    """
+
+    __slots__ = ("_asof", "_band", "_band_oldest", "_band_read", "_book_oldest",
+                 "_book_read", "_ready", "_snap")
+
+    def __init__(self, snap: ChainSnapshot, band: TradeableBand | None) -> None:
+        self._snap = snap
+        self._band = band
+        self._asof: dt.date | None = None
+        self._ready = False
+        self._band_oldest: float | None = None
+        self._band_read = False
+        self._book_oldest: float | None = None
+        self._book_read = False
+
+    def _resolve(self) -> bool:
+        """Whether the band can be applied; settles ``band`` and ``asof`` once."""
+        global _BAND_UNREADABLE_LOGGED
+        if self._ready:
+            return self._band is not None
+        self._ready = True
+        try:
+            if self._band is None:
+                # Here and not at the top of the module: `confidence` imports
+                # this module for `ChainSnapshot`. Read at call time, so a band
+                # the operator tuned into the module is the one used.
+                from tbot.compute import confidence
+                self._band = confidence.DEFAULT_BAND
+            self._asof = market_date(self._snap.snapshot_ts)
+        except Exception as exc:           # a calendar failure is not a band
+            self._band = None
+            if not _BAND_UNREADABLE_LOGGED:
+                _BAND_UNREADABLE_LOGGED = True
+                log.warning(
+                    "an unstamped option row is being aged over the whole book "
+                    "because the tradeable band could not be applied: %s: %s",
+                    type(exc).__name__, exc)
+        return self._band is not None
+
+    def _holds(self, row: OptionQuote) -> bool:
+        """Whether ``row`` is inside the band. ``False`` for anything unknown:
+        a NaN delta compares false on both ends, and a value that will not
+        compare at all is not a row that can be placed."""
+        if not self._resolve():
+            return False
+        try:
+            return bool(self._band.holds(row, self._asof))   # type: ignore[union-attr,arg-type]
+        except Exception:
+            return False
+
+    def _oldest_in_band(self) -> float | None:
+        if not self._band_read:
+            self._band_read = True
+            ages = [q.measured_age_s(self._snap.ingest_ts)
+                    for q in self._snap.quotes
+                    if q.quoted_at is not None and self._holds(q)]
+            self._band_oldest = max(ages) if ages else None
+        return self._band_oldest
+
+    def _oldest_in_book(self) -> float | None:
+        if not self._book_read:
+            self._book_read = True
+            self._book_oldest = self._snap.measured_age_s
+        return self._book_oldest
+
+    def age_of(self, row: OptionQuote) -> float | None:
+        """The age an unstamped ``row`` reads, or ``None`` with no stamp anywhere."""
+        if self._holds(row):
+            in_band = self._oldest_in_band()
+            if in_band is not None:
+                return in_band
+        return self._oldest_in_book()
 
 
 def _f(d: dict[str, Any], key: str) -> float:
