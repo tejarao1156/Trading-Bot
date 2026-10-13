@@ -1240,6 +1240,20 @@ def test_a_baseline_entry_for_a_table_that_no_longer_exists_rots_silently(tmp_pa
     assert len(problems) == 1 and problems[0].startswith("UNKNOWN TABLE `long_gone`")
 
 
+def test_a_baselined_table_a_writer_now_reaches_is_named_stale(tmp_path):
+    """The logic of (b) on a synthetic tree: the baseline still says ``no-writer``
+    after somebody wired ``record_thing`` from ``main``. Remove the line and the
+    table is quiet; leave it and the build says which line to delete."""
+    analysis = _demo(tmp_path, {"store.py": """
+        def record_thing():
+            conn.execute("INSERT INTO thing (note) VALUES (?)", ("x",))
+        """}, schema=THING)
+    problems = _verdict(analysis, {"thing": _entry("thing", "no-writer")})
+    assert len(problems) == 1 and problems[0].startswith("STALE BASELINE `thing`")
+    assert "Delete the line" in problems[0]
+    assert _verdict(analysis) == []
+
+
 def test_a_tag_that_no_longer_matches_the_code_is_named(tmp_path):
     """The baseline says ``no-writer``; somebody then builds ``record_thing`` and
     wires nothing to it. The table is still empty, so (a) and (b) are both quiet --
