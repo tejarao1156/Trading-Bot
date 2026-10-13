@@ -89,6 +89,9 @@ are read through the repository's one pairing
 serves from) on a read-only connection. ``--book-dir`` is the Parquet directory
 that holds ``option_book/`` (the config's ``parquet_dir``). The output is one
 JSONL file and one plain-text table per run.
+
+``scripts/entry_track.py`` is the same entry point for an operator at a shell;
+it is also the caller the repository's dead-symbol guard needs to see.
 """
 
 from __future__ import annotations
@@ -496,8 +499,8 @@ def _partition_paths(root: Path, day: dt.date) -> list[Path]:
 def _read_stamps(paths: Sequence[Path]) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Per snapshot key, the sources, ingest, ages and spots its rows carry.
 
-    Aggregated inside each file by Arrow so a day of 330,000 to 680,000 rows
-    costs five column chunks and a few dozen groups per file, not a dict per row.
+    Aggregated inside each file by Arrow, so a day costs five column chunks and a
+    few dozen groups per file, not a Python dict per row.
     """
     acc: dict[str, dict[str, Any]] = {}
     skipped: list[str] = []
@@ -863,6 +866,7 @@ def _summarise(rows: Sequence[MinuteRow], *, minutes: int, last_offset: int,
         "peak_bid_move": _point(peak),
         "worst_bid_move": _point(worst),
         "touch": touch,
+        "could_have_sold_at_12": touch.get("12", {}).get("could_have_sold"),
         "bid_move_at": at,
         "max_staleness_s": max((r.staleness_s for r in shown if r.staleness_s is not None),
                                default=None),

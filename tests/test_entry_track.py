@@ -543,6 +543,9 @@ def test_a_first_touch_across_a_gap_was_called_a_fact(tmp_path):
                                       "could_have_sold": False}
     unknown = got[13]["touch"]["12"]
     assert unknown["first_minute"] is None and unknown["could_have_sold"] is None
+    # The flat field a reader of the JSONL looks for carries the same answer.
+    assert [got[n]["could_have_sold_at_12"] for n in (10, 11, 12, 13)] == [
+        True, None, False, None]
 
 
 def test_a_quote_with_no_age_was_placed_at_capture_time(tmp_path):
@@ -820,3 +823,36 @@ def test_a_missing_book_was_reported_as_a_book_with_no_gaps(tmp_path, capsys):
     assert track.source is None
     assert {r.reason for r in track.rows} == {"no snapshot"}
     assert result.books[0].files == 0
+
+
+def test_the_entry_track_was_built_tested_and_never_called():
+    """A research tool with tests and no caller is not a feature.
+
+    ``python -m tbot.research.entry_track`` is its entry point and
+    ``scripts/entry_track.py`` is the operator's, and it is the second one the
+    repository's dead-symbol guard counts: a ``__main__`` block inside the module
+    is not a caller it can see. This fails the build if the wrapper stops
+    importing and calling ``main``.
+    """
+    script = Path(__file__).resolve().parent.parent / "scripts" / "entry_track.py"
+    tree = ast.parse(script.read_text(encoding="utf-8"))
+    imported = any(isinstance(n, ast.ImportFrom) and n.module == "tbot.research.entry_track"
+                   and any(a.name == "main" for a in n.names) for n in ast.walk(tree))
+    called = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "main"
+                 for n in ast.walk(tree))
+    assert imported and called
+
+
+def test_the_book_dir_may_be_the_option_book_directory_itself(tmp_path):
+    """``--book-dir`` named ``option_book`` itself found no book.
+
+    The config's ``parquet_dir`` is the directory that *holds* ``option_book/``;
+    an operator pointing at ``option_book`` instead has the right data and the
+    wrong level. Both resolve to the same root, and neither guesses.
+    """
+    book = tmp_path / "parquet"
+    (book / DIR_NAME).mkdir(parents=True)
+    assert et._book_root(book) == book
+    assert et._book_root(book / DIR_NAME) == book
+    with pytest.raises(ValueError, match="option_book"):
+        et._book_root(tmp_path)
