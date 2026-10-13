@@ -99,6 +99,16 @@ def test_a_timed_out_step_held_the_run_for_ever(env):
     assert res.report["seconds"] < 30
 
 
+def test_a_one_and_a_half_second_timeout_was_worded_as_two():
+    """``:.0f`` rounded the ceiling in the sentence the report and the page show: a 1.5 s
+    limit read 'timed out after 2 s'. Cosmetic, and it said a number nobody had set."""
+    got = rd.run_child([sys.executable, "-c", "import time; time.sleep(30)"], timeout_s=1.5)
+    assert got.exit_code is None
+    assert got.error == "timed out after 1.5 s and was stopped"
+    assert rd.run_child([sys.executable, "-c", "import time; time.sleep(30)"],
+                        timeout_s=2.0).error == "timed out after 2 s and was stopped"
+
+
 def test_a_child_ran_at_normal_priority(env):
     """The tools shared the live bot's CPU at the shell's own priority. Each child is niced
     to 19 between fork and exec; the runner's own process is left as it was.

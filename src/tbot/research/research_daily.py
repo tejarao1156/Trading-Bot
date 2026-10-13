@@ -274,7 +274,7 @@ def run_child(argv: Sequence[str], *, timeout_s: float, cwd: str | Path | None =
             preexec_fn=_renice, check=False)
     except subprocess.TimeoutExpired as exc:
         return Child(None, _text(exc.stdout), _text(exc.stderr), time.monotonic() - started,
-                     f"timed out after {timeout_s:.0f} s and was stopped")
+                     f"timed out after {timeout_s:g} s and was stopped")
     except (OSError, ValueError) as exc:
         return Child(None, "", "", time.monotonic() - started,
                      f"could not be started ({type(exc).__name__}: {exc})")
