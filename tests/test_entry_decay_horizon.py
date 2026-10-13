@@ -636,25 +636,26 @@ def test_an_unusable_horizon_in_the_configuration_was_said_nowhere():
 
 
 # ===================================================================== the bounds
-@pytest.mark.parametrize("value", ["0.49", "0.25", "4.01", "99", "0", "-1", "nan"])
-def test_an_out_of_range_horizon_was_accepted_by_the_environment(value, caplog):
+@pytest.mark.parametrize("door", ["environment", "settings row"])
+@pytest.mark.parametrize("value", [0.49, 0.25, 4.01, 99.0, 0.0, -1.0, float("nan"), float("inf")])
+def test_an_out_of_range_horizon_was_accepted(door, value, caplog):
     """``TBOT_ENTRY_DECAY_HORIZON_HOURS=99`` (a 13% ceiling that refuses everything) and ``=0.01``
-    (a 1,300% one that refuses nothing) must not load as written: refused at ERROR naming the
-    variable, and the shipped default stands (the QUICK-PROFIT keys' rule)."""
-    with caplog.at_level(logging.ERROR, logger="tbot.config"):
-        cfg = load_config(env={"TBOT_ENTRY_DECAY_HORIZON_HOURS": value})
-    assert cfg[KEY] == DEFAULTS[KEY], f"{value} was obeyed"
-    assert any(r.levelno >= logging.ERROR and "TBOT_ENTRY_DECAY_HORIZON_HOURS" in r.getMessage()
-               for r in caplog.records), "the refusal was not said at ERROR"
+    (a 1,300% one that refuses nothing) must not load as written, by either door.
 
-
-@pytest.mark.parametrize("value", [0.49, 0.0, -1.0, 4.01, 99.0, float("nan"), float("inf")])
-def test_an_out_of_range_horizon_was_accepted_by_a_settings_row(value):
-    """The same bound at the other door: a shared row is refused with a complaint and the
-    standing value is kept (the module's rule: refused rather than clamped)."""
-    accepted, complaints = validate_overlay({KEY: value}, dict(DEFAULTS))
-    assert KEY not in accepted, f"a row of {value} was accepted"
-    assert complaints and KEY in complaints[0]
+    Environment: refused at ERROR naming the variable, and the shipped default stands (the
+    QUICK-PROFIT keys' rule). Settings row: refused with a complaint and the standing value kept
+    (the table's rule: refused rather than clamped)."""
+    if door == "environment":
+        with caplog.at_level(logging.ERROR, logger="tbot.config"):
+            cfg = load_config(env={"TBOT_ENTRY_DECAY_HORIZON_HOURS": str(value)})
+        assert cfg[KEY] == DEFAULTS[KEY], f"{value} was obeyed"
+        assert any(r.levelno >= logging.ERROR
+                   and "TBOT_ENTRY_DECAY_HORIZON_HOURS" in r.getMessage()
+                   for r in caplog.records), "the refusal was not said at ERROR"
+    else:
+        accepted, complaints = validate_overlay({KEY: value}, dict(DEFAULTS))
+        assert KEY not in accepted, f"a row of {value} was accepted"
+        assert complaints and KEY in complaints[0]
 
 
 @pytest.mark.parametrize("value", [0.5, 0.75, 1.0, 2.0, 4.0])
