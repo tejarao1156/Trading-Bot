@@ -9,11 +9,11 @@ ledger can never call a model (CLAUDE.md section 6: replay is pure).
 The rules, each from a mistake paid for elsewhere in this repository:
 
 * **Entry is the first FRESH price at or after the anchor, never the story's own
-  time.** A pre-open view is anchored at 09:31 ET: the open's first print is the
-  earliest price a pre-open view could have been acted on, and the headline's
-  timestamp says nothing about when anything could be bought. A session view is
-  anchored at the instant the answer arrived and the entry is strictly AFTER it: a
-  view is never filled on the bar it was asked about.
+  time.** Every view is anchored no earlier than 09:31 ET: the open's first print is
+  the earliest price a view could have been acted on, and the headline's timestamp
+  says nothing about when anything could be bought. A session view asked after
+  09:31 is anchored at the instant the answer arrived and the entry is strictly
+  AFTER it: a view is never filled on the bar it was asked about.
 * **Fresh means measured and young.** A row whose age was assumed, whose age is
   over 60 seconds, or that carries no spot is not a price. Unknown is not fresh.
 * **One source.** Every point is the bot's own chain spot (``webull_chain``); the
@@ -126,11 +126,14 @@ def is_fresh(point: SpotPoint) -> bool:
 def anchor_for(phase: Phase, answered_at: dt.datetime, session: Session) -> dt.datetime:
     """The earliest instant the entry may be struck at.
 
-    Pre-open: 09:31 ET (the first minute after the open). Session: the instant the
-    answer arrived, and the caller takes the first price STRICTLY after it.
+    Never before 09:31 ET (the first minute after the open): the opening print is
+    not an entry for any view. A pre-open view is anchored there, at or after. A
+    session view asked after 09:31 is anchored at the instant the answer arrived
+    and the caller takes the first price STRICTLY after it.
     """
-    if phase is Phase.PREOPEN:
-        return session.open + dt.timedelta(minutes=1)
+    floor = session.open + dt.timedelta(minutes=1)
+    if phase is Phase.PREOPEN or answered_at < floor:
+        return floor
     return answered_at
 
 
@@ -154,9 +157,9 @@ def grade(*, word: YesNo, phase: Phase, answered_at: dt.datetime,
         return _unresolved("NO_SESSION")
     anchor = anchor_for(phase, answered_at, session)
     fresh = sorted((p for p in points if is_fresh(p)), key=lambda p: p.at)
-    if phase is Phase.PREOPEN:
+    if anchor > answered_at:           # held back to the 09:31 floor: at or after it
         entries = [p for p in fresh if p.at >= anchor]
-    else:
+    else:                              # asked after the floor: strictly after the answer
         entries = [p for p in fresh if p.at > anchor]
     session_over = now >= session.close
     if not entries:

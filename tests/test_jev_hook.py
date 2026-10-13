@@ -271,7 +271,7 @@ def test_the_refusal_rule_waited_on_jev(tmp_path):
     done: list = []
     thread = threading.Thread(
         target=lambda: done.append(
-            r19_the_model_may_only_lower(intent(), context(tmp_path))))
+            r19_the_model_may_only_lower(intent(), context(tmp_path))), daemon=True)
     thread.start()
     thread.join(timeout=3.0)
     assert not thread.is_alive(), "the rule blocked on the board file"
@@ -288,6 +288,48 @@ def test_the_refusal_rule_waited_on_jev(tmp_path):
                            "threading", "subprocess", "fcntl", "tbot.llm", "tbot.agents",
                            "tbot.storage"}, sorted(imported)
     assert not any(m.startswith(("tbot.llm", "tbot.agents", "tbot.storage")) for m in imported)
+
+
+def test_the_refusal_rule_opened_a_database_or_a_file_it_does_not_own(tmp_path, monkeypatch):
+    """The rule reads the board and, for its own bookkeeping, writes a latch and a log
+    line. Every path it opens is one of those three, in the data directory."""
+    post(tmp_path, view(word="no"))
+    seen: list[str] = []
+    real_open = os.open
+
+    def spy(path, *args, **kwargs):
+        seen.append(os.fspath(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    import builtins
+
+    real_builtin_open = builtins.open
+    monkeypatch.setattr(builtins, "open",
+                        lambda p, *a, **k: seen.append(os.fspath(p)) or real_builtin_open(p, *a, **k))
+    r19_the_model_may_only_lower(intent(), context(tmp_path))
+    names = {pathlib.Path(p).name for p in seen if str(tmp_path) in p}
+    assert names, "the rule touched no file at all"
+    assert all(n.startswith(("llm_board.json", "llm_jev_latch.json", "llm_hook.jsonl"))
+               for n in names), names
+    assert not any(n.endswith((".sqlite3", ".db", ".env")) for n in names)
+
+
+def test_the_hook_raised_into_the_risk_engine(tmp_path, monkeypatch):
+    """The rules are not wrapped in a try: whatever goes wrong inside the hook is
+    'no effect' and a MISSED line, never an exception into the candidate loop."""
+    post(tmp_path, view(word="no"))
+
+    def boom(*a, **k):
+        raise RuntimeError("disk exploded")
+
+    monkeypatch.setattr(jev_hook, "read_board", boom)
+    verdict = r19_the_model_may_only_lower(intent(), context(tmp_path))
+    assert verdict.passed and "failed" in verdict.detail
+    monkeypatch.setattr(jev_hook, "_decide", boom)
+    assert r19_the_model_may_only_lower(intent(), context(tmp_path)).passed
+    decision = evaluate(intent(), context(tmp_path))
+    assert decision.allowed
 
 
 def test_a_clock_stamp_without_a_zone_refused_an_entry(tmp_path):

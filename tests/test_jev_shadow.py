@@ -336,6 +336,53 @@ def test_a_model_call_was_sent_outside_the_window(tmp_path, monkeypatch, provide
     assert provider.call_count == 0
 
 
+def test_a_request_left_the_sidecar_without_a_reservation(tmp_path, monkeypatch, provider):
+    """Every request that reached the host has a settled reservation behind it, under
+    the pinned id, and the gate that made it is the live gate whose owner proof is the
+    sidecar's own lock: let go of the lock and the GATE (not a pre-check) refuses."""
+    from tbot.llm.gate import LiveGate
+    from tbot.llm.hours import Phase
+    from tbot.llm.jev_view import Kind
+    from tbot.llm.shadow import PassReport
+
+    rig = build_rig(tmp_path, monkeypatch)
+    seed(rig, 4)
+    rig.shadow.run_pass()
+    assert isinstance(rig.shadow.client.gate, LiveGate)
+    rows = calls(rig, "state='SETTLED'")
+    assert provider.call_count == len(rows) == 4
+    for row in rows:
+        assert row["model_id"] == JEV and row["use"] == "NEWS" and row["route"] == "decision"
+        assert row["reserved_micro_usd"] > 0 and row["prompt_sha256"] and row["http_status"] == 200
+    rig.shadow.lock.release()
+    report = PassReport(at=rig.clock.now)
+    sent = rig.shadow._send(report, Kind.NEWS, Phase.SESSION, "news|manual", '{"x":1}', MON)
+    assert sent is False and report.deferred == 1 and report.reason == "NOT_SENT:NOT_OWNER"
+    assert provider.call_count == 4, "a request left without the lock"
+    assert views(rig, "subject='news|manual'") == [], "the pending row was withdrawn"
+
+
+def test_a_reservation_left_by_a_crash_stayed_reserved_forever(tmp_path, monkeypatch, provider):
+    """A RESERVED row from a dead process can no longer be waited for: at boot it is
+    UNKNOWN (still counted at its reservation) and nothing is re-sent."""
+    rig = build_rig(tmp_path, monkeypatch, start=False)
+    from tbot.llm.spend import open_llm_db
+
+    conn = open_llm_db(rig.data_dir / "llm.sqlite3")
+    conn.execute(
+        "INSERT INTO llm_call (call_key, market_date, model_id, route, use, requested_at_utc,"
+        " state, reserved_micro_usd, reserved_tokens) VALUES"
+        " ('orphan', '2026-10-05', ?, 'decision', 'NEWS', ?, 'RESERVED', 42, 1256)",
+        (JEV, (rig.clock.now - dt.timedelta(seconds=5)).astimezone(dt.UTC)
+         .strftime("%Y-%m-%dT%H:%M:%S.%fZ")))
+    conn.close()
+    assert rig.shadow.start() == ""
+    (row,) = calls(rig, "call_key='orphan'")
+    assert (row["state"], row["outcome"], row["reserved_micro_usd"]) == (
+        "UNKNOWN", "ORPHAN_SWEPT", 42)
+    assert provider.call_count == 0
+
+
 def test_the_llm_off_file_stopped_the_next_call_without_a_restart(tmp_path, monkeypatch,
                                                                   provider):
     rig = build_rig(tmp_path, monkeypatch)

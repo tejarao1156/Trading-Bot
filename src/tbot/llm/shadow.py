@@ -57,8 +57,7 @@ import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-
-import httpx
+from typing import TYPE_CHECKING
 
 from tbot.agents.schemas import YesNo
 from tbot.compute.timeto import market_date as market_date_of
@@ -109,6 +108,9 @@ __all__ = [
     "SidecarLock",
     "load_key",
 ]
+
+if TYPE_CHECKING:        # the sidecar never opens a socket of its own; DecisionClient does
+    import httpx
 
 log = logging.getLogger(__name__)
 
@@ -298,6 +300,16 @@ class Shadow:
                 log.warning("%d view(s) left PENDING by a previous run are LOST_RESTART "
                             "and will not be re-asked", swept)
             self.spend = SpendLedger(self.data_dir / STORE_FILENAME)
+            # The lock proves the previous owner is gone, so nobody can still be
+            # waiting on a RESERVED row: it becomes UNKNOWN (still counted at its
+            # reservation, never re-sent). The sweep's own cutoff is two call
+            # timeouts, so it is asked as of that long from now.
+            timeout = float(self.settings_fn().call_timeout_s)
+            orphans = self.spend.sweep_orphans(
+                now=hours.wall_now() + dt.timedelta(seconds=2.0 * timeout))
+            if orphans:
+                log.warning("%d reserved call(s) left by a previous run are UNKNOWN and "
+                            "stay counted", orphans)
             gate = LiveGate(self.settings_fn, self.spend, HostBreaker(),
                             self.spend.read_plan, self.lock.held, self.kill_path)
             if self.key:

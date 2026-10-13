@@ -321,3 +321,7 @@ tbot.storage.bar_book:BarBook.record_versions  # called by name through WebullBa
 tbot.compute.premarket:params_fingerprint  # PM-A: pinned by tests/test_premarket_report.py (a constant changed without a new RULE_VERSION); a test is its only caller by design, so this is permanent, not pending
 tbot.learning.premarket:build_view  # DASH-PANELS: the locked reference reader; GET /api/premarket reads the same rows on the dashboard's private connection without write_lock (web.api._premarket_view_lock_free) and tests/test_premarket_panel.py pins the two equal field for field; a rows-in reader inside learning/ would make this live again, permanent until then
 tbot.llm.hours:Phase
+tbot.llm.gate:LiveGate.admit_listing  # the pinned-model listing check is a keyless second GET: not part of the Jev view slice, and a second egress the operator has not decided on
+tbot.llm.gate:LiveGate.note_listing  # applies the listing comparison; goes with the listing check above
+tbot.llm.spend:SpendLedger.estimate_ratio  # the token-estimate report; read by the status script of the full L2 sidecar, which this slice does not build
+tbot.risk.jev_hook:jev_raise  # a model may make the bot do less, never more: the raise half is a stub that raises NotImplementedError by decision, and tests/test_jev_hook.py fails the build if anything in src calls it

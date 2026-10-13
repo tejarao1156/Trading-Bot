@@ -58,6 +58,14 @@ def test_a_model_view_was_filled_on_the_bar_it_was_asked_about():
     assert result.entry_at is not None and result.entry_at > et(10, 0, 0)
 
 
+def test_a_view_answered_in_the_first_minute_was_entered_on_the_opening_print():
+    """Answered at 09:30:20 the entry is still the first fresh print at or after 09:31."""
+    points = [pt(9, 30, 100.0, ss=30), pt(9, 30, 100.5, ss=50), pt(9, 31, 101.0, ss=5),
+              *tape(9, 32, 80, base=101.0)]
+    result = run(answered=dt.datetime(2026, 10, 5, 9, 30, 20, tzinfo=ET), points=points)
+    assert result.entry_at == et(9, 31, 5) and result.entry_spot == 101.0
+
+
 def test_a_model_view_was_graded_before_its_window_closed():
     """An hour has not passed: PENDING, not a grade from a lucky first minutes."""
     points = tape(10, 1, 20, drift=0.5)

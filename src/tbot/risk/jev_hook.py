@@ -385,21 +385,28 @@ def decide(*, config: Mapping, strategy: str | None, is_exit: bool,
     market's Eastern date (never the UTC date). The returned :class:`Decision`
     refuses only when :attr:`Decision.refuses` is true.
     """
-    if config.get("llm_jev_lower_enabled") is not True:
-        return Decision(Outcome.OFF, "llm_jev_lower_enabled is off")
-    if strategy != NAMED_STRATEGY or is_exit:
-        return Decision(Outcome.NOT_APPLICABLE, "not an entry of the named strategy")
-    day = market_day.isoformat()
-    data_dir_raw = config.get("data_dir")
-    if not data_dir_raw:
-        return Decision(Outcome.MISSED, "no data directory is configured")
-    data_dir = Path(str(data_dir_raw)).expanduser()
-    result = _decide(data_dir, config, rights, now, market_day, day)
     try:
-        _record(data_dir, now, strategy, result, day)
-    except Exception:                                   # a record never stops a decision
-        log.debug("hook row not recorded", exc_info=True)
-    return result
+        if config.get("llm_jev_lower_enabled") is not True:
+            return Decision(Outcome.OFF, "llm_jev_lower_enabled is off")
+        if strategy != NAMED_STRATEGY or is_exit:
+            return Decision(Outcome.NOT_APPLICABLE, "not an entry of the named strategy")
+        day = market_day.isoformat()
+        data_dir_raw = config.get("data_dir")
+        if not data_dir_raw:
+            return Decision(Outcome.MISSED, "no data directory is configured")
+        data_dir = Path(str(data_dir_raw)).expanduser()
+        result = _decide(data_dir, config, rights, now, market_day, day)
+        try:
+            _record(data_dir, now, strategy, result, day)
+        except Exception:                               # a record never stops a decision
+            log.debug("hook row not recorded", exc_info=True)
+        return result
+    except Exception as exc:
+        # The risk engine's rules are not wrapped in a try, and a rule that raised
+        # would take the candidate (and the cycle's error list) with it. Whatever
+        # went wrong here, the answer is "no effect", and it is said.
+        log.error("the Jev hook failed; no effect (%s)", type(exc).__name__, exc_info=True)
+        return Decision(Outcome.MISSED, f"the hook failed ({type(exc).__name__}); no effect")
 
 
 def _decide(data_dir: Path, config: Mapping, rights: list[str], now: dt.datetime,
