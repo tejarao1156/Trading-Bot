@@ -371,9 +371,24 @@ def r4_single_leg_delta(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     The band is ``single_leg_delta_min``/``max``. This docstring said "0.40 and
     0.65" until 2026-09-09, months after config was widened to 0.08, so a reader
     checking whether a delta-0.12 acceptance was correct was told it was a bug.
+
+    **A leg-less intent refuses here rather than raising.** ``is_spread`` is
+    ``len(legs) > 1``, so an empty ``legs`` is "not a spread" and fell through to
+    ``legs[0]``: an ``IndexError`` inside the risk gate, which ``evaluate`` does
+    not catch and which took every other rule's verdict with it (R10 had been
+    taught the same lesson and said so in its own docstring). The delta of a
+    contract the order does not name cannot be read, so the answer is the same
+    one R10 gives -- a refusal that carries its rule code and its reason. No
+    producer builds one (every one makes a single ``Leg``); this is the
+    regression net, guarded by
+    ``test_a_legless_intent_raised_out_of_the_risk_gate``.
     """
     if intent.is_spread:
         return Verdict.ok("R4", "not a single leg")
+    if not intent.legs:
+        return Verdict.fail(
+            "R4", "no legs: the delta band cannot be read from an order that "
+                  "names no contract")
     lo = ctx.config["single_leg_delta_min"]
     hi = ctx.config["single_leg_delta_max"]
     d = abs(intent.legs[0].quote.delta)
@@ -659,6 +674,37 @@ def r9_quote_freshness(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     Nasdaq down the bot would have gone silent and the reason would have read as
     a rule rather than an outage. Two checks against one number, where one of
     them was already doing the job.
+
+    **The relative half is one-signed, and this says so.** ``lag`` is
+    ``underlying_age_s - quote_age_s`` and the half fails when it is POSITIVE and
+    over the limit: the spot older than the book it prices, which is also what
+    its message says. A negative lag -- the spot FRESHER than the row -- is not
+    refused by this half; how old a row may be beside a fresh spot is bounded by
+    the absolute half alone, ``max_chain_staleness_s``. Every producer in this tree
+    hands over the book's own declared age as the spot's
+    (``app.underlying_age_s``, ``signal_desk``), and ``quote_age_for`` never
+    returns less than it, so ``lag <= 0`` for every intent they build and this
+    half cannot fire on one -- by design, pinned by
+    ``test_the_measured_age_cannot_loosen_r9s_relative_lag_half``
+    (AUDIT-RISK-REFUTE C1: no decision depended on it -- of the 72 live entries
+    matchable to a recorded snapshot the oldest row was 13.3 s -- and the
+    absolute bound held). Reading it as symmetric would be a policy change and
+    not a bug fix -- a row's allowed age beside a fresh spot falling from the
+    chain limit to this one -- and it cannot be made here alone: the lab
+    (``research/lab.py``) builds its entry intents with ``quote_age_s`` from
+    ``quote_age_for`` and ``underlying_age_s`` left at the dataclass's 0.0, so a
+    symmetric half would refuse every lab entry on a row older than the limit
+    whatever the spot was. See ``docs/audit-rules-harden.md``.
+
+    **A non-finite age is refused, not read as fresh** (AUDIT-RISK-REFUTE C4).
+    Every ordered comparison against NaN is False, so a NaN age used to walk
+    through both halves above and pass; ``-inf`` as the spot's age did the same
+    through a lag of ``-inf``. The two tests keep the reason they always gave an
+    age they refuse (``+inf`` included) and the finiteness test runs after them.
+    This is the rule's side only: ``ChainSnapshot.data_age_s`` turns a NaN
+    declared delay into 0.0 upstream, before this rule sees it.
+    ``test_r9_passed_a_nan_age`` and
+    ``test_the_r9_hardening_changed_a_decision_on_a_finite_age`` guard both.
     """
     max_lag = ctx.config["max_underlying_staleness_s"]
     max_c = ctx.config["max_chain_staleness_s"]
@@ -669,6 +715,20 @@ def r9_quote_freshness(intent: OrderIntent, ctx: RuleContext) -> Verdict:
                   f"limit {max_lag}s")
     if intent.quote_age_s > max_c:
         return Verdict.fail("R9", f"chain {intent.quote_age_s:.0f}s old, limit {max_c}s")
+    # An age that is not a number is an age nobody measured. Every ordered
+    # comparison against NaN is False, so a NaN walked through BOTH halves above
+    # and the rule that exists to refuse unknown or excessive age passed it
+    # (``test_r9_passed_a_nan_age``); ``-inf`` as the spot's age made the lag
+    # ``-inf`` and passed the same way. Unknown is not zero (CLAUDE.md section
+    # 2), so it is refused, with the number in the reason. Placed AFTER the two
+    # tests above on purpose: an intent they already refused keeps the exact
+    # reason it had (``+inf`` among them), and only what they passed gets here.
+    for which, age in (("quote", intent.quote_age_s),
+                       ("spot", intent.underlying_age_s)):
+        if not math.isfinite(age):
+            return Verdict.fail(
+                "R9", f"the {which} age is {age}, not a finite number; an "
+                      f"unknown age is not a fresh one")
     return Verdict.ok("R9")
 
 
