@@ -478,6 +478,30 @@ def test_a_skipped_tick_published_a_mark_it_did_not_read():
     assert second.state == "on"
 
 
+def test_a_tick_that_read_nothing_was_painted_healthy():
+    """A request that failed, or one answered with no two-sided quote, is a tick that read no
+    price. The reading says so and the health row calls it degraded; it is never green."""
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import create_app
+
+    clock = Clock()
+    builder = Builder(clock, answers={})              # asked, and the venue returned nothing
+    app = _app(clock, builder)
+    assert app._watch_tick() is True
+    reading = app.dashboard.watch
+    assert dict(reading.marks) == {} and reading.skipped == "the request returned nothing"
+    health = {h["source"]: h for h in
+              TestClient(create_app(app.dashboard)).get("/api/health").json()}
+    assert health["held_watch"]["status"] == "degraded"
+
+    # One-sided everywhere: the venue answered, there is no price.
+    builder.answers = {OCC: Answer(_quote(OCC, 0.0, 0.5), WALL0)}
+    clock.t = 5.0
+    assert app._watch_tick() is True
+    assert "no two-sided quote" in app.dashboard.watch.skipped
+
+
 def test_the_watch_published_into_the_cycle_s_own_state():
     """What the watch publishes goes to ``DashboardState.watch`` and nowhere else: not to the
     cycle's marks, snapshot, history or view (a three-row book there would blank every panel)."""

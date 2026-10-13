@@ -8384,9 +8384,12 @@ def create_app(state: DashboardState) -> FastAPI:
         seconds behind reads healthy. ``staleness_basis`` says in words which
         clock was used, so the page never has to infer it.
         """
-        if state.registry is None:
-            return []
         now = dt.datetime.now(dt.UTC)
+        if state.registry is None:
+            # No registry means no sources to report; the watch's own row (built from its own
+            # reading, and absent until it publishes) is still true and still served.
+            only = _watch_health_row(state, now)
+            return [] if only is None else [only]
         rows = [
             {
                 "source": name,

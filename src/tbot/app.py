@@ -1947,6 +1947,13 @@ class Application:
                 period["skipped"] = period.get("skipped", 0) + 1
             received = refresh.received_at or wall0
             marks = held_marks(refresh.answers)
+            # A tick that asked and read no price is not a healthy tick: said on the reading, so
+            # the health row calls it degraded instead of ticking green over a venue that failed
+            # or answered one-sidedly.
+            note = refresh.skipped
+            if note is None and not marks:
+                note = ("the request returned nothing" if not refresh.answers else
+                        "the venue answered no two-sided quote for any held contract")
             quotes: dict[str, WatchedQuote] = {}
             contracts: dict[str, dict[str, Any]] = {}
             for sym, answer in refresh.answers.items():
@@ -1965,7 +1972,7 @@ class Application:
                 period["ticks"] = period.get("ticks", 0) + 1
                 period["last"] = (received, len(marks), len(symbols))
                 if dash is not None:
-                    hw.last_status = ("on", None, refresh.skipped, 0)
+                    hw.last_status = ("on", None, note, 0)
                     dash.publish_watch(WatchReading(
                         state="on", reason=None, status_at=received, at=received,
                         marks=marks, quotes=quotes,
@@ -1973,7 +1980,7 @@ class Application:
                         spot_at=None if stock is None else usable_quote_stamp(stock, received),
                         interval_s=hw.seconds, ticks=hw.ticks, failures=0,
                         window_used=refresh.window_used, window_cap=refresh.window_cap,
-                        skipped=refresh.skipped))
+                        skipped=note))
             else:
                 self._watch_status("on", None, skipped=refresh.skipped, failures=0)
             if hw.recorder is not None:
