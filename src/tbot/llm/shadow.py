@@ -128,7 +128,6 @@ PREOPEN_ASK_FROM = dt.time(7, 30)
 """Pre-open asks start here: 6 in the first hour and 6 in the next (the gate's
 rolling hourly cap), all before the open, rather than a burst the gate refuses."""
 
-PREOPEN_STORY_MAX_AGE_MIN = 18 * 60
 SESSION_STORY_MAX_AGE_MIN = 120
 ASKS_PER_PASS = 4
 """A pass sends at most this many requests, so one slow provider cannot starve the
@@ -450,23 +449,31 @@ class Shadow:
         already = self.store.count_views(day, Kind.NEWS.value, Phase.PREOPEN.value)
         if already >= PREOPEN_TOP_N or slots <= 0:
             return budget
-        prev = hours.last_sessions(day - dt.timedelta(days=1), 1)
-        since = (session_for(prev[0]).close if prev and session_for(prev[0]) is not None
-                 else now - dt.timedelta(hours=36))
+        since = self._since_last_close(day, now)
         found = self.ledger.clusters(as_of=now, since=since, min_confidence=0.0,
                                      limit=PREOPEN_TOP_N * 3)
         if isinstance(found, Unreadable):
             report.errors.append(found.reason)
             report.reason = report.reason or found.reason
             return budget
+        # Everything since the last close counts, a weekend included: a Monday's
+        # pre-open stories were published on Friday evening or on Sunday.
+        max_age = (now - since).total_seconds() / 60.0 + 30.0
         wanted = PREOPEN_TOP_N - already
         for cluster in found:
             if budget <= 0 or slots <= 0 or wanted <= 0:
                 break
-            if self._ask_story(report, cluster, Phase.PREOPEN, day, now,
-                               PREOPEN_STORY_MAX_AGE_MIN):
+            if self._ask_story(report, cluster, Phase.PREOPEN, day, now, max_age):
                 budget, slots, wanted = budget - 1, slots - 1, wanted - 1
         return budget
+
+    @staticmethod
+    def _since_last_close(day: dt.date, now: dt.datetime) -> dt.datetime:
+        """The previous session's close, from the calendar; 36 hours back if the
+        calendar cannot say."""
+        prev = hours.last_sessions(day - dt.timedelta(days=1), 1)
+        session = session_for(prev[0]) if prev else None
+        return session.close if session is not None else now - dt.timedelta(hours=36)
 
     def _ask_session_news(self, report: PassReport, session: Session, day: dt.date,
                           now: dt.datetime, settings: LlmSettings, budget: int) -> int:
@@ -474,8 +481,11 @@ class Shadow:
         slots = self._news_slots(now, settings)
         if slots <= 0:
             return budget
+        # By first-write time a slowly built story is old before it is strong, so
+        # candidates are every cluster since the last close; a story is FRESH when
+        # its newest allowed headline is within SESSION_STORY_MAX_AGE_MIN of now.
         found = self.ledger.clusters(
-            as_of=now, since=now - dt.timedelta(minutes=SESSION_STORY_MAX_AGE_MIN),
+            as_of=now, since=self._since_last_close(day, now),
             min_confidence=NEWS_TRIGGER_CONFIDENCE, limit=24)
         if isinstance(found, Unreadable):
             report.errors.append(found.reason)

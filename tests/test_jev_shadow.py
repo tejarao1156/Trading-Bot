@@ -253,6 +253,73 @@ def test_a_pre_open_pass_burst_past_the_hourly_cap_and_burned_the_stories(tmp_pa
     assert len(set(ranked)) == 12
 
 
+def test_a_mondays_pre_open_dropped_the_weekends_news(tmp_path, monkeypatch, provider):
+    """Friday evening's filing is 65 hours old at 08:00 Monday and is still the news
+    since the last close: the age limit is measured from that close, not from 18 hours."""
+    rig = build_rig(tmp_path, monkeypatch, now=et(8, 0))
+    friday = dt.date(2026, 10, 2)
+    when = et(17, 5, day=friday)
+    add_cluster(rig.ledger_path, "weekend", confidence=0.4, recorded_at=when,
+                members=[("sec_edgar", "Tesla files a Friday evening 8-K", "sec.gov", when)])
+    thursday = et(10, 0, day=dt.date(2026, 10, 1))
+    add_cluster(rig.ledger_path, "stale", confidence=0.9, recorded_at=thursday,
+                members=[("sec_edgar", "Tesla filed something last Thursday", "sec.gov",
+                          thursday)])
+    rig.shadow.run_pass()
+    assert provider.call_count == 1
+    assert "Friday evening" in bodies(provider)[0]["state"]
+
+
+def test_a_slowly_built_story_was_never_asked_because_it_was_first_seen_hours_ago(
+        tmp_path, monkeypatch, provider):
+    """A cluster first written at 09:35 that crosses 0.20 and gains a headline at 11:50
+    is a fresh story at 12:00: freshness is its newest headline, not its first write."""
+    rig = session_rig(tmp_path, monkeypatch)
+    add_cluster(rig.ledger_path, "slow", confidence=0.31, recorded_at=et(9, 35),
+                members=[("sec_edgar", "Tesla files a routine form early", "sec.gov", et(9, 35)),
+                         ("pr_newswire", "Tesla announces a new Supercharger milestone",
+                          "prnewswire.com", et(11, 50))])
+    rig.at(12, 0)
+    rig.shadow.run_pass()
+    assert provider.call_count == 1
+    state = bodies(provider)[0]["state"]
+    assert "Supercharger" in state and "routine form" not in state
+
+
+def test_the_sidecar_loop_ran_until_asked_to_stop(tmp_path, monkeypatch, provider):
+    """``serve`` runs passes and returns only when its stop event is set."""
+    import threading
+
+    rig = build_rig(tmp_path, monkeypatch)
+    seed(rig, 1)
+    stop = threading.Event()
+    done = threading.Thread(target=rig.shadow.serve, args=(stop,),
+                            kwargs={"interval_s": 0.01}, daemon=True)
+    done.start()
+    for _ in range(500):
+        if rig.shadow.loop_n >= 3:
+            break
+        threading.Event().wait(0.01)
+    assert rig.shadow.loop_n >= 3 and done.is_alive(), "the loop returned unasked"
+    stop.set()
+    done.join(timeout=5)
+    assert not done.is_alive()
+    assert provider.call_count == 1
+
+
+def test_an_unwritable_board_stopped_the_sidecar(tmp_path, monkeypatch, provider):
+    rig = build_rig(tmp_path, monkeypatch)
+    seed(rig, 2)
+    rig.board_path.mkdir()                       # the board cannot be replaced
+    report = rig.shadow.run_pass()
+    assert provider.call_count == 2, "the asks still happened and were recorded"
+    assert any("board not written" in e for e in report.errors)
+    assert len(views(rig)) == 2
+    rig.board_path.rmdir()
+    rig.shadow.run_pass()
+    assert rig.board()["counts"]["ANSWERED"] == 2
+
+
 def test_the_same_story_was_sent_to_the_model_every_cycle(tmp_path, monkeypatch, provider):
     rig = build_rig(tmp_path, monkeypatch)
     seed(rig, 3)

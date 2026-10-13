@@ -232,30 +232,35 @@ def test_the_sidecar_ledger_read_waited_more_than_two_hundred_milliseconds():
 
 
 def test_the_sidecar_held_a_read_transaction_open_on_the_trading_ledger(tmp_path, monkeypatch):
-    """No ledger snapshot is open at the moment of any send, and each snapshot is
-    committed and closed before the call that opened it returns."""
-    open_now = {"n": 0, "max": 0}
-    real = Ledger.snapshot
+    """Every ledger connection the sidecar opens is closed before the call that opened
+    it returns, so none is open at the moment of any send; and the file can be written
+    by its owner the instant a pass returns."""
+    import types
 
-    import contextlib
+    opened: list = []
 
-    @contextlib.contextmanager
-    def counted(self):
-        with real(self) as conn:
-            open_now["n"] += 1
-            open_now["max"] = max(open_now["max"], open_now["n"])
-            try:
-                yield conn
-            finally:
-                open_now["n"] -= 1
+    class Tracked:
+        def __init__(self, conn):
+            self._conn, self.closed = conn, False
+            opened.append(self)
 
-    monkeypatch.setattr(Ledger, "snapshot", counted)
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def close(self):
+            self.closed = True
+            self._conn.close()
+
+    shim = types.SimpleNamespace(
+        connect=lambda *a, **k: Tracked(sqlite3.connect(*a, **k)), Error=sqlite3.Error,
+        Connection=sqlite3.Connection)
+    monkeypatch.setattr(jev_inputs, "sqlite3", shim)
     seen_during_send: list[int] = []
 
     def reply(request):
-        seen_during_send.append(open_now["n"])
         import httpx
 
+        seen_during_send.append(sum(1 for c in opened if not c.closed))
         return httpx.Response(200, json=decision_reply_body(answers=decision_answers("yes")))
 
     with respx.mock(assert_all_called=False) as mock:
@@ -266,9 +271,10 @@ def test_the_sidecar_held_a_read_transaction_open_on_the_trading_ledger(tmp_path
             add_cluster(rig.ledger_path, f"c{n}", confidence=0.8, recorded_at=when,
                         members=[("sec_edgar", f"Tesla files form number {n}", "sec.gov", when)])
         rig.shadow.run_pass()
-    assert route.call_count == 3 and seen_during_send == [0, 0, 0]
-    assert open_now["n"] == 0 and open_now["max"] == 1
-    # and the file can be written by its owner the instant a pass returns
+    assert route.call_count == 3
+    assert opened, "the sidecar read the ledger through the tracked door"
+    assert seen_during_send == [0, 0, 0], "a ledger connection was open during a send"
+    assert all(c.closed for c in opened), "a ledger connection was never closed"
     writer = sqlite3.connect(rig.ledger_path, timeout=0.2)
     try:
         writer.execute("BEGIN IMMEDIATE")
