@@ -60,6 +60,40 @@ shadow result is about timing and hold, not about what the live ladder would hav
 done. Fires use the snapshot's real-time ``underlying_last``, which is fresher
 than the one-minute bars the live drive reads, so the fire clock is a best case;
 the S1 pricing (one snapshot of delay on each leg) is the check on that.
+
+**ENTRY-ARMS-2: four isolated timing arms (the last section of this module).** FADE (the
+opposite side at the drive's reading), WAIT_PULLBACK (the drive's side after a pullback and a
+one-minute close back), NEAR_MONEY (the drive's side at delta 0.40-0.50, DTE 2-7) and LATE_SKIP
+(the drive's trade, refused when the move is already 1.5% or more) are recorded beside the
+drive's baseline trade, priced from recorded quotes alone, and graded by the same paired
+cells, independence windows, floors and verdict rules. They are a **separate section** with
+their own registry, records and summary, so nothing the DRIVE-WAIT arms record, hash or
+conclude can change when a timing arm is added, changed or fails (rule J0). The script that
+runs them guards every stage the timing arms own on its own: the plan (fires, bars, signals and
+the snapshot keys they read), a SECOND chain load and a SECOND contract-series load for the
+snapshots and contracts only they read (DRIVE-WAIT's inputs are loaded first, exactly as before),
+the decisions, the pricing, the summary, and the serialisation of the finished section. A
+failure in any of them is recorded in the timing section (``unloadable``, or an explicit
+``timing section failed`` record) and never reaches a DRIVE-WAIT row, note, hash or the exit
+code. Their writer, cycle, reader and restart behaviour are the DRIVE-WAIT shadow's own (see
+above): the same script, the same nightly row, the same file under a new key.
+
+**What the operator should know before reading any of it (measured on the recorded book).**
+
+* *Nothing schedules the nightly runner*, so neither these arms nor the DRIVE-WAIT arms write
+  a file anyone can read until a person runs ``scripts/replay_entry_arms.py`` after 16:05 ET
+  (or installs the runner's job). The recorded book accumulates meanwhile and loses nothing.
+* *NEAR_MONEY cannot buy at the $191 contract budget.* At every one of 33 fires there were 2 to
+  6 contracts in the 0.40-0.50 delta band at 2-7 DTE, none within budget; the cheapest ask was
+  $3.25, a $325 contract. Applying the drive's affordability gate before ranking, as asked,
+  makes the arm unbuyable on this account: it will not reach a window at this budget.
+* *WAIT_PULLBACK's 11:00 ET give-up excludes 61% of fires* (20 of 33 came at or after it: the
+  live drive re-fires through the day), and 9 more fell on sessions whose bars were written
+  after the fact. It bought at 4 of 33 (3 windows over 2 sessions). It has no minimum
+  extension: one signal was armed on a $0.31 extension.
+* *The control still fails calibration against the real orders* (the replayed W0's ask is off
+  the real limit by $0.35 on average and picks the same contract for 6 of 13), so at the floors
+  every arm reads ``withheld`` until it passes. The comparator is honest, not yet validated.
 """
 
 from __future__ import annotations
@@ -92,11 +126,15 @@ __all__ = [
     "CELLS",
     "CONTINUITY_FLOOR",
     "CONTROL_ARM",
+    "FADE",
     "FLOOR_SESSIONS",
     "FLOOR_WINDOWS",
     "HOLDS_MIN",
     "HORIZONS_MIN",
+    "LATE_SKIP",
+    "LATE_SKIP_MOVE",
     "MAX_GAP_S",
+    "NEAR_MONEY",
     "OPEN_FROM_BARS",
     "OPEN_FROM_FILE",
     "PRIMARY",
@@ -104,10 +142,22 @@ __all__ = [
     "RICH_SURFACE_FILTER",
     "SCHEMA_VERSION",
     "SELECTION_CONFIG_KEYS",
+    "TIMING_ARMS",
+    "TIMING_HOLDS_MIN",
+    "TIMING_JUDGED",
+    "TIMING_PRIMARY_HOLD_MIN",
+    "TIMING_PROMOTION_RULE",
+    "TIMING_SCHEMA_VERSION",
+    "TIMING_TRIAL_CELLS",
+    "WAIT_DEADLINE_ET",
+    "WAIT_PULLBACK",
+    "WAIT_PULLBACK_FRACTION",
     "Arm",
     "ArmDecision",
     "ArmPrice",
     "ArmPricing",
+    "Bar1m",
+    "BarsReading",
     "CalibrationPair",
     "Cell",
     "Continuity",
@@ -115,22 +165,36 @@ __all__ = [
     "OpenReading",
     "PairedCell",
     "Persistence",
+    "RealDriveTrade",
     "SnapMeta",
     "Timeline",
+    "TimingArm",
+    "TimingDecision",
+    "WaitSignal",
     "arm_records",
     "atm_iv",
     "build_summary",
+    "build_timing_summary",
     "calibration_check",
     "control_table",
     "decide_arm",
+    "decide_control",
+    "decide_fade",
+    "decide_late_skip",
+    "decide_near_money",
+    "decide_timing",
+    "decide_wait_pullback",
     "detect_fires",
     "fire_record",
+    "late_skip_real",
     "mechanism_lines",
     "mechanism_summary",
+    "minute_bars_from_book",
     "official_open_from_bars",
     "paired_cell",
     "path_after",
     "persistence_ok",
+    "pick_near_money",
     "price_arm",
     "price_decision",
     "promotion_check",
@@ -139,8 +203,16 @@ __all__ = [
     "selection_rule",
     "session_bootstrap",
     "session_continuity",
+    "skip_cell",
+    "snapshot_after",
     "summarise_cell",
+    "timing_cell",
+    "timing_protocol",
+    "timing_records",
+    "timing_registry_hash",
+    "timing_snapshot_keys",
     "verdict",
+    "wait_signal",
 ]
 
 SCHEMA_VERSION = 2
@@ -526,7 +598,8 @@ class Fire:
 
 
 def detect_fires(timeline: Timeline, official_open: float | None,
-                 config: Mapping[str, Any], *, day: dt.date) -> list[Fire]:
+                 config: Mapping[str, Any], *, day: dt.date,
+                 start_min: float | None = None) -> list[Fire]:
     """The drive's trigger and its re-fire rule, replayed over one session's snapshots.
 
     A fire is the first snapshot **held** inside the drive's window whose own
@@ -535,6 +608,11 @@ def detect_fires(timeline: Timeline, official_open: float | None,
     under the day's cap, at least the gap since the last fire, and the move changed
     by a full threshold since it. Unknown is not zero: a snapshot with no print is
     skipped, and an absent or non-positive open produces no fire.
+
+    ``start_min`` moves the window's start (minutes after the open); the default is the
+    pinned :data:`DRIVE_START_MIN`, so every DRIVE-WAIT call is unchanged. The timing arms
+    pass the live drive's own first-entry minute (which is after the 09:30 bar has closed,
+    so the open it reads the move against is the one the live drive reads).
     """
     open_px = _num(official_open)
     if open_px is None or open_px <= 0:
@@ -543,7 +621,8 @@ def detect_fires(timeline: Timeline, official_open: float | None,
     if session is None:
         return []
     threshold = float(config.get("opening_drive_move_threshold", 0.0030))
-    start = session.open + dt.timedelta(minutes=DRIVE_START_MIN)
+    start = session.open + dt.timedelta(
+        minutes=DRIVE_START_MIN if start_min is None else float(start_min))
     end = session.open + dt.timedelta(minutes=float(config.get("opening_drive_end_min", 28.0)))
     limit = int(config.get("opening_drive_max_fires_per_day", 1) or 1)
     gap = float(config.get("drive_refire_min_gap_min", 120.0))
@@ -1406,3 +1485,888 @@ def build_summary(records: Sequence[Mapping[str, Any]], *, calibration: Mapping[
     status, reason = verdict(summary)
     summary["verdict"] = {"status": status, "reason": reason}
     return _clean(summary)
+
+
+# =====================================================================================
+# ENTRY-ARMS-2: the timing arms (FADE, WAIT_PULLBACK, NEAR_MONEY, LATE_SKIP)
+# =====================================================================================
+#
+# Everything below is a SEPARATE section (rule J0: a new strategy may never change an
+# existing one). It has its own registry, its own records and its own summary. Nothing above
+# this line reads anything below it, so adding, changing or failing a timing arm cannot move a
+# DRIVE-WAIT row, hash, cell or verdict. It reuses the snapshot timeline, the picker, the
+# pricing, the cost model, the independence sweep, the paired cell, the summary and the
+# verdict by calling them, never by copying them.
+
+TIMING_SCHEMA_VERSION = 1
+
+FADE = "FADE"
+WAIT_PULLBACK = "WAIT_PULLBACK"
+NEAR_MONEY = "NEAR_MONEY"
+LATE_SKIP = "LATE_SKIP"
+
+ROLE_CONTROL = "control"
+ROLE_CANDIDATE = "candidate"
+ROLE_REFUSAL = "refusal"
+
+TIMING_HOLDS_MIN: tuple[int, ...] = (15, 30, 45, 60)
+"""Minutes held after each arm's own fill. 15 and 30 are the horizons the 8-year tape study
+(``entry-timing.md``, second study) found the fade's effect at; 45 and 60 are the DRIVE-WAIT
+holds, kept so a timing cell and a wait cell can be read side by side."""
+
+TIMING_PRIMARY_HOLD_MIN = 30
+"""The one hold each timing arm is judged on (the others are secondary). Chosen before any
+timing row existed: 30 minutes is the longer of the two horizons the study named, and the one
+the option's spread is least able to swallow."""
+
+WAIT_PULLBACK_FRACTION = 1.0 / 3.0
+"""A drive must give back at least this share of its extension before a resume can signal."""
+
+WAIT_DEADLINE_ET = dt.time(11, 0)
+"""WAIT_PULLBACK gives up at this Eastern clock time: no signal at or after it, no fill at or
+after it. The exchange calendar's early closes all fall after it."""
+
+NEAR_MONEY_DELTA_MIN = 0.40
+NEAR_MONEY_DELTA_MAX = 0.50
+NEAR_MONEY_DTE_MIN = 2
+NEAR_MONEY_DTE_MAX = 7
+
+LATE_SKIP_MOVE = 0.015
+"""LATE_SKIP refuses a fire whose move off the open, at the reading, is at least this."""
+
+_PRICE_EPS = 1e-9
+
+REASON_NO_SNAPSHOT = "no_snapshot"
+REASON_NO_CHAIN = "no_chain"
+REASON_NO_CONTRACT = "no_contract"
+REASON_SKIPPED = "skipped_late_move"
+
+
+@dataclass(frozen=True, slots=True)
+class TimingArm:
+    """One timing arm, frozen: a changed arm is a new trial (a new registry hash)."""
+
+    name: str
+    role: str
+    rule: str
+
+
+TIMING_ARMS: tuple[TimingArm, ...] = (
+    TimingArm(CONTROL_ARM, ROLE_CONTROL,
+              "the drive's own contract at the fire snapshot: the DRIVE-WAIT control's rule, "
+              "replayed on this section's own fires and holds"),
+    TimingArm(FADE, ROLE_CANDIDATE,
+              "at the fire snapshot, buy the OPPOSITE side by the drive's own contract rule"),
+    TimingArm(WAIT_PULLBACK, ROLE_CANDIDATE,
+              "the drive's side, only after the move gave back at least one third of its "
+              "extension and a one-minute bar then closed back in the drive's direction "
+              "(signal on the bar's close, fill on the next snapshot, give up at 11:00 ET)"),
+    TimingArm(NEAR_MONEY, ROLE_CANDIDATE,
+              "the drive's side, at |delta| 0.40-0.50 and 2-7 DTE, every other gate the "
+              "drive's own picker's, all applied before ranking"),
+    TimingArm(LATE_SKIP, ROLE_REFUSAL,
+              "the drive's own trade, refused when the move off the open at the reading is "
+              "already 1.5% or more"),
+)
+
+TIMING_JUDGED: tuple[str, ...] = tuple(a.name for a in TIMING_ARMS if a.role != ROLE_CONTROL)
+"""The arms with a verdict. The control is the baseline every one of them is read against."""
+
+TIMING_TRIAL_CELLS = len(TIMING_JUDGED) * len(TIMING_HOLDS_MIN)
+
+TIMING_PROMOTION_RULE = (
+    "Promotion rule (printed, not applied; nothing here promotes anything), per arm: at "
+    f"{FLOOR_WINDOWS} independent windows over {FLOOR_SESSIONS} sessions, the arm's primary cell "
+    f"(its paired difference against the baseline at {TIMING_PRIMARY_HOLD_MIN} minutes) has a "
+    f"mean at S1 pricing of at least +${PROMOTION_MEAN_USD:.0f} a contract with a 95% "
+    f"session-bootstrap lower bound above zero, positive on at least {PROMOTION_SIGN_SHARE:.0%} "
+    "of sessions and in BOTH halves, and the same cell at S0 pricing is also positive. "
+    f"{TIMING_TRIAL_CELLS} cells are judged here besides the DRIVE-WAIT cells, so a pass is "
+    "eligibility for an operator decision about a paper arm and never a finding. "
+    "Otherwise: no edge shown.")
+
+
+# ------------------------------------------------------------- the registry
+def timing_protocol(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Everything a timing result depends on, as one JSON-safe mapping.
+
+    The fire window starts at the live drive's own first-entry minute (read from the shipped
+    configuration, so a change to it is a new trial, not a silent move of a pre-registered
+    window). Nothing here is shared with :func:`protocol`: a change to either registry can
+    never invalidate the other.
+    """
+    threshold = float(config.get("opening_drive_move_threshold", 0.003))
+    return {
+        "schema": TIMING_SCHEMA_VERSION,
+        "arms": [dataclasses.asdict(a) for a in TIMING_ARMS],
+        "holds_min": list(TIMING_HOLDS_MIN),
+        "primary_hold_min": TIMING_PRIMARY_HOLD_MIN,
+        "control": CONTROL_ARM,
+        "fees_usd": [ca.FEE_BUY_USD, ca.FEE_SELL_USD],
+        "max_gap_s": MAX_GAP_S,
+        "control_budget_usd": ca.CONTROL_BUDGET_USD,
+        "selection": selection_rule(config),
+        "flatten_before_close_min": ExitRules().close_before_end_min,
+        "continuity_floor": CONTINUITY_FLOOR,
+        "floors": {"windows": FLOOR_WINDOWS, "sessions": FLOOR_SESSIONS},
+        "promotion": {"mean_usd": PROMOTION_MEAN_USD, "sign_share": PROMOTION_SIGN_SHARE},
+        "pricing": {"S0": "buy the ask, sell the bid", "S1": "one snapshot of delay on each leg"},
+        "bootstrap": {"resamples": BOOTSTRAP_RESAMPLES, "seed": BOOTSTRAP_SEED},
+        "fire": {
+            "threshold": threshold,
+            "start_min": float(config.get("opening_drive_first_entry_min", DRIVE_START_MIN)),
+            "end_min": float(config.get("opening_drive_end_min", 28.0)),
+            "max_fires": int(config.get("opening_drive_max_fires_per_day", 1) or 1),
+            "refire_gap_min": float(config.get("drive_refire_min_gap_min", 120.0)),
+            "refire_move_change": float(config.get("drive_refire_min_move_change", threshold)),
+        },
+        "wait_pullback": {
+            "pullback_fraction": WAIT_PULLBACK_FRACTION,
+            "deadline_et": WAIT_DEADLINE_ET.strftime("%H:%M"),
+            "bars": "finalised one-minute bars of the recorded Webull bars book; a hole is "
+                    "no signal",
+            "extension": "the most extended bar close so far, from the open",
+            "resume": "a bar that closes beyond its own open in the drive's direction, after "
+                      "the bar that made the pullback",
+            "signal": "the instant the last bar read was held final, never before the signal "
+                      "bar closed; a bar first held after the deadline is no signal",
+            "fill": "the first snapshot received at or after the signal, never the snapshot "
+                    "the contract was chosen on",
+        },
+        "near_money": {"delta_min": NEAR_MONEY_DELTA_MIN, "delta_max": NEAR_MONEY_DELTA_MAX,
+                       "dte_min": NEAR_MONEY_DTE_MIN, "dte_max": NEAR_MONEY_DTE_MAX},
+        "late_skip": {"move": LATE_SKIP_MOVE},
+    }
+
+
+def timing_registry_hash(config: Mapping[str, Any]) -> str:
+    """A short digest of :func:`timing_protocol`. Timing output with another hash is not pooled."""
+    blob = json.dumps(timing_protocol(config), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+# ------------------------------------------------- the bars the pullback is read from
+@dataclass(frozen=True, slots=True)
+class Bar1m:
+    """One FINALISED one-minute Webull bar, stamped at the start of its minute."""
+
+    ts: dt.datetime
+    open: float
+    close: float
+    first_seen: dt.datetime | None
+    final_at: dt.datetime
+    """The first cycle at which this version was served as final. Only a bar with one is a bar.
+
+    On a session recorded live it is seconds after the bar closes (a median of about 30 s, and
+    up to about two minutes on a bad cycle); on a session whose bars were written after the fact
+    it is days later. It is the
+    instant the recorder's own cycle, the same cycle the live drive reads its bars on, could
+    first hold the close, so a signal is never placed before it."""
+
+    @property
+    def closes_at(self) -> dt.datetime:
+        """The instant the bar is complete: a bar still forming is not a bar."""
+        return self.ts + dt.timedelta(seconds=60)
+
+    @property
+    def known_at(self) -> dt.datetime:
+        """The instant a reader could hold this bar's final close: never before it closed."""
+        return max(self.closes_at, self.final_at)
+
+
+@dataclass(frozen=True, slots=True)
+class BarsReading:
+    bars: tuple[Bar1m, ...]
+    held_only: int
+    """Stamps whose only versions were never served as final. A held version is never used."""
+
+    foreign: int
+    """Records of another symbol, interval or source. Counted and refused, never blended."""
+
+    revised: int
+    """Stamps with more than one finalised version that disagree on the close."""
+
+    bad_stamp: int
+    """Records with a naive or unparseable stamp: an error, never a guess of UTC."""
+
+
+def _stamp(value: object) -> dt.datetime | None:
+    try:
+        parsed = dt.datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return None if parsed.tzinfo is None else parsed.astimezone(ET)
+
+
+def minute_bars_from_book(records: Iterable[Mapping[str, Any]], day: dt.date) -> BarsReading:
+    """The session's finalised one-minute bars, from the recorded Webull bars book's lines.
+
+    Only a ``version`` line with a matching ``final`` line (same bar stamp, same content hash)
+    is a bar: a version that was only ever held is not a bar anyone had. Where one stamp has
+    several finalised versions the earliest-finalised is used, as
+    :func:`official_open_from_bars` does, and the disagreement is counted.
+    """
+    session = session_for(day)
+    if session is None:
+        return BarsReading((), 0, 0, 0, 0)
+    finals: dict[tuple[str, str], dt.datetime] = {}
+    versions: list[tuple[dt.datetime, Mapping[str, Any]]] = []
+    foreign = bad = 0
+    for r in records:
+        kind = r.get("kind")
+        if kind not in ("version", "final"):
+            continue
+        if r.get("symbol") != BARS_SYMBOL or r.get("interval") != BARS_INTERVAL \
+                or r.get("source") != BARS_SOURCE:
+            foreign += 1
+            continue
+        stamp = _stamp(r.get("bar_ts"))
+        if stamp is None:
+            bad += 1
+            continue
+        if not (session.open <= stamp < session.close):
+            continue
+        if kind == "final":
+            final_at = _stamp(r.get("final_at"))
+            if final_at is None or not r.get("content_hash"):
+                bad += 1
+                continue
+            k = (stamp.isoformat(), str(r["content_hash"]))
+            if k not in finals or final_at < finals[k]:
+                finals[k] = final_at
+        else:
+            versions.append((stamp, r))
+    per_stamp: dict[dt.datetime, list[Bar1m]] = {}
+    held: set[dt.datetime] = set()
+    for stamp, r in versions:
+        o, c = _num(r.get("o")), _num(r.get("c"))
+        if o is None or c is None or o <= 0 or c <= 0:
+            continue
+        final_at = finals.get((stamp.isoformat(), str(r.get("content_hash"))))
+        if final_at is None:
+            held.add(stamp)
+            continue
+        per_stamp.setdefault(stamp, []).append(
+            Bar1m(stamp, o, c, _stamp(r.get("first_seen")), final_at))
+    revised = 0
+    chosen: list[Bar1m] = []
+    for vs in per_stamp.values():
+        vs.sort(key=lambda b: b.final_at)
+        if len({b.close for b in vs}) > 1:
+            revised += 1
+        chosen.append(vs[0])
+    chosen.sort(key=lambda b: b.ts)
+    return BarsReading(tuple(chosen), len(held - set(per_stamp)), foreign, revised, bad)
+
+
+# ----------------------------------------------------------- the snapshot after
+def snapshot_after(timeline: Timeline, at: dt.datetime, *, not_key: str | None = None,
+                   max_gap_s: float = MAX_GAP_S) -> tuple[SnapMeta | None, str | None]:
+    """The first snapshot received at or after ``at`` and within ``max_gap_s`` of it.
+
+    ``not_key`` is the snapshot a decision was read from: it is never the fill, even when it
+    was received at exactly ``at``. A signal fires on a bar's close and fills on the next
+    snapshot. A signal with no snapshot inside the window is missed, never filled from a
+    later one.
+    """
+    _aware(at, "at")
+    snaps = timeline.snaps
+    i = bisect.bisect_left(snaps, at, key=lambda s: s.ingest_ts)
+    while i < len(snaps) and snaps[i].key == not_key:
+        i += 1
+    if i >= len(snaps):
+        return None, "no snapshot was received after the signal"
+    lag = (snaps[i].ingest_ts - at).total_seconds()
+    if lag > max_gap_s:
+        return None, (f"the first snapshot after the signal arrived {lag:.0f} s later, over the "
+                      f"{max_gap_s:.0f} s limit (a recording gap is missed, never filled)")
+    return snaps[i], None
+
+
+# ------------------------------------------------------------ WAIT_PULLBACK
+@dataclass(frozen=True, slots=True)
+class WaitSignal:
+    """What WAIT_PULLBACK saw after one fire: a signal and its fill, or why none."""
+
+    ok: bool
+    code: str
+    reason: str
+    deadline: dt.datetime | None = None
+    armed_bar: Bar1m | None = None
+    """The bar whose close first gave back a third of the extension."""
+
+    signal_bar: Bar1m | None = None
+    """The later bar that closed back in the drive's direction."""
+
+    signal_at: dt.datetime | None = None
+    """When the signal existed: the instant the last bar it read (the open's bar through the
+    signal bar) was held final, and never before the signal bar closed."""
+
+    extreme: float | None = None
+    """The most extended close in the drive's direction known when the pullback was armed."""
+
+    reach: float | None = None
+    decision: SnapMeta | None = None
+    """The snapshot held at the signal: the contract is chosen on it."""
+
+    fill: SnapMeta | None = None
+    """The first snapshot received at or after the signal: the contract is bought on it."""
+
+
+def _no_signal(code: str, reason: str, *, deadline: dt.datetime | None = None,
+               armed: Bar1m | None = None) -> WaitSignal:
+    return WaitSignal(ok=False, code=code, reason=reason, deadline=deadline, armed_bar=armed)
+
+
+def wait_signal(fire: Fire, bars: Sequence[Bar1m], timeline: Timeline) -> WaitSignal:
+    """When, if at all, WAIT_PULLBACK would have bought after ``fire``. Pure; reads no chain.
+
+    From the session open, bar by bar, with the running extension (the most extended CLOSE in
+    the drive's direction so far, never the session's eventual extreme). On a bar the live
+    system came to hold after the fire: the move is *armed* when a close has given back at
+    least :data:`WAIT_PULLBACK_FRACTION` of the extension known before that bar; the first
+    LATER bar that closes beyond its own open in the drive's direction is the signal. The
+    signal exists when the last bar it read was held final (a bar still forming is not a
+    bar), the contract is chosen on the snapshot held then, and the fill is the first snapshot
+    received after, inside the deadline: a signal on a close fills on the next snapshot, never
+    the same one. A minute with no finalised bar is a hole in the tape the extension was read
+    from: no signal (unknown, never a flat minute). A bar the recorder only held after the
+    deadline (a session whose bars were written after the fact) is a bar the live system did
+    not have: no signal, and said so, never read as a move that did not pull back.
+    """
+    session = session_for(fire.market_date)
+    if session is None:
+        return _no_signal("not_a_session", f"{fire.market_date} is not a trading session")
+    deadline = dt.datetime.combine(fire.market_date, WAIT_DEADLINE_ET, tzinfo=ET)
+    if fire.at >= deadline:
+        return _no_signal("after_deadline", f"the fire came at or after the "
+                          f"{WAIT_DEADLINE_ET:%H:%M} ET deadline", deadline=deadline)
+    by_ts = {b.ts: b for b in bars}
+    up = fire.direction == "up"
+    open_px = fire.official_open
+    extreme: float | None = None
+    armed: Bar1m | None = None
+    armed_extreme = armed_reach = None
+    signal: Bar1m | None = None
+    held_by: dt.datetime | None = None
+    t = session.open.astimezone(ET)
+    one_minute = dt.timedelta(minutes=1)
+    while t + one_minute < deadline:          # a bar that closes at the deadline is too late
+        bar = by_ts.get(t)
+        if bar is None:
+            return _no_signal("bars_missing", f"no finalised one-minute bar at {t:%H:%M} ET: a "
+                              "hole in the tape the extension is read from is not a flat minute",
+                              deadline=deadline, armed=armed)
+        held_by = bar.known_at if held_by is None else max(held_by, bar.known_at)
+        if held_by >= deadline:
+            return _no_signal("bars_not_held_in_time",
+                              f"the {t:%H:%M} ET bar was first held final at "
+                              f"{held_by.astimezone(ET):%Y-%m-%d %H:%M} ET, at or after the "
+                              f"{WAIT_DEADLINE_ET:%H:%M} deadline: the live system did not have "
+                              "it (a session whose bars were written after the fact)",
+                              deadline=deadline, armed=armed)
+        if bar.known_at > fire.at and extreme is not None:
+            reach = (extreme - open_px) if up else (open_px - extreme)
+            if reach > _PRICE_EPS:
+                if armed is None:
+                    given = (extreme - bar.close) if up else (bar.close - extreme)
+                    if given + _PRICE_EPS >= WAIT_PULLBACK_FRACTION * reach:
+                        armed, armed_extreme, armed_reach = bar, extreme, reach
+                else:
+                    resumed = bar.close > bar.open if up else bar.close < bar.open
+                    if resumed:
+                        signal = bar
+                        break
+        extreme = bar.close if extreme is None else (
+            max(extreme, bar.close) if up else min(extreme, bar.close))
+        t += one_minute
+    if signal is None:
+        if armed is None:
+            return _no_signal("no_pullback", "the move never gave back a third of its extension "
+                              f"before {WAIT_DEADLINE_ET:%H:%M} ET", deadline=deadline)
+        return _no_signal("no_resume", "the move pulled back but no bar closed back in the "
+                          f"drive's direction before {WAIT_DEADLINE_ET:%H:%M} ET",
+                          deadline=deadline, armed=armed)
+    assert held_by is not None
+    signal_at = held_by
+    decision, why = timeline.held(signal_at)
+    if decision is None:
+        return _no_signal("no_snapshot_at_signal", why or "no snapshot held at the signal",
+                          deadline=deadline, armed=armed)
+    fill, why = snapshot_after(timeline, signal_at, not_key=decision.key)
+    if fill is None:
+        return _no_signal("missed_fill", why or "no fill snapshot", deadline=deadline,
+                          armed=armed)
+    if fill.ingest_ts >= deadline:
+        return _no_signal("after_deadline", f"the first snapshot after the signal came at or "
+                          f"after the {WAIT_DEADLINE_ET:%H:%M} ET deadline: gave up, no fill",
+                          deadline=deadline, armed=armed)
+    return WaitSignal(ok=True, code="signal", reason="signalled", deadline=deadline,
+                      armed_bar=armed, signal_bar=signal, signal_at=signal_at,
+                      extreme=armed_extreme, reach=armed_reach, decision=decision, fill=fill)
+
+
+# --------------------------------------------------------------- decisions
+@dataclass(frozen=True, slots=True)
+class TimingDecision:
+    """What one timing arm did at one fire: a priceable decision, or why it did not buy."""
+
+    arm: str
+    decision: ArmDecision
+    code: str | None
+    """Why nothing was bought (``None`` when something was): a short stable word."""
+
+    detail: Mapping[str, Any] = dataclasses.field(default_factory=dict, compare=False)
+    skipped: bool = False
+    """A refusal arm that declined a fire the baseline took. Distinct from "could not trade":
+    a skip is a decision (P&L exactly zero), a missing quote is unknown (never zero)."""
+
+
+def _no_buy(arm: str, fire: Fire, nominal: dt.datetime, why: str, *,
+            snapshot_key: str | None = None) -> ArmDecision:
+    return ArmDecision(arm=arm, fire_key=fire.key, nominal_at=nominal, snapshot_key=snapshot_key,
+                       traded=False, reason=why, persistence_move=None, right=fire.right,
+                       symbol=None)
+
+
+def _decide_at_fire(arm: Arm, fire: Fire, timeline: Timeline,
+                    chain_at: Callable[[SnapMeta], ca.ChainView | None],
+                    config: Mapping[str, Any]) -> tuple[ArmDecision, str | None]:
+    """:func:`decide_arm` for a no-delay arm, and a structural reason code if it bought nothing."""
+    chain_missing = False
+
+    def spy(snap: SnapMeta) -> ca.ChainView | None:
+        nonlocal chain_missing
+        chain = chain_at(snap)
+        chain_missing = chain is None
+        return chain
+
+    d = decide_arm(fire, arm, timeline, spy, config)
+    if d.traded:
+        return d, None
+    if d.snapshot_key is None:
+        return d, REASON_NO_SNAPSHOT
+    return d, REASON_NO_CHAIN if chain_missing else REASON_NO_CONTRACT
+
+
+def decide_control(fire: Fire, timeline: Timeline,
+                   chain_at: Callable[[SnapMeta], ca.ChainView | None],
+                   config: Mapping[str, Any]) -> TimingDecision:
+    """The baseline: the drive's own contract at the fire snapshot (the W0 rule, called)."""
+    arm = next(a for a in ARMS if a.name == CONTROL_ARM)
+    d, code = _decide_at_fire(arm, fire, timeline, chain_at, config)
+    return TimingDecision(CONTROL_ARM, d, code, {"right": fire.right})
+
+
+def decide_fade(fire: Fire, timeline: Timeline,
+                chain_at: Callable[[SnapMeta], ca.ChainView | None],
+                config: Mapping[str, Any]) -> TimingDecision:
+    """Buy the OPPOSITE side at the drive's reading, by the drive's own contract rule.
+
+    The fire is mirrored (direction flipped) and handed to the same function the control
+    uses, so the contract rule, the budget, the book gate and the cost model are the drive's,
+    on the other side. It is the *rule* that is mirrored, not the control's strike.
+    """
+    mirrored = dataclasses.replace(fire, direction="down" if fire.direction == "up" else "up")
+    arm = Arm(FADE, 0, False, False, ROLE_CANDIDATE)
+    d, code = _decide_at_fire(arm, mirrored, timeline, chain_at, config)
+    return TimingDecision(FADE, d, code, {"drive_right": fire.right, "fade_right": mirrored.right})
+
+
+def pick_near_money(chain: ca.ChainView, *, right: str, asof: dt.date,
+                    config: Mapping[str, Any]) -> tuple[ca.Leg | None, dict[str, Any]]:
+    """The drive's own picker, restricted to |delta| 0.40-0.50 and 2-7 DTE. Hard limits first.
+
+    The expiry window is applied by removing every other contract from the chain **before**
+    the picker ranks anything, and the delta band and the tenor cap are the picker's own
+    configuration keys, so liquidity, premium, the spread, the decay ceiling, the stale-book
+    refusal and the per-contract budget are exactly the drive's, all applied before the
+    picker ranks: "rank only what you can buy". The diagnostics (how many contracts were in
+    the band, how many of those the budget could buy, the cheapest ask) say *why* an arm that
+    bought nothing could not: at a $191 contract budget an at-the-money TSLA option is
+    usually out of reach, and the report must say so rather than look like an arm that
+    chose not to trade.
+    """
+    budget = ca.effective_budget(config, ca.CONTROL_BUDGET_USD)
+    in_dte = tuple(leg for leg in chain.legs
+                   if NEAR_MONEY_DTE_MIN <= (leg.expiry - asof).days <= NEAR_MONEY_DTE_MAX)
+    band = [leg for leg in in_dte if leg.right == right and leg.abs_delta is not None
+            and NEAR_MONEY_DELTA_MIN <= leg.abs_delta <= NEAR_MONEY_DELTA_MAX]
+    asks = [leg.ask for leg in band if leg.ask is not None and leg.ask > 0]
+    diag: dict[str, Any] = {
+        "in_band": len(band),
+        "in_band_within_budget": sum(1 for a in asks if a * 100.0 <= budget),
+        "cheapest_in_band_ask": min(asks) if asks else None,
+        "budget_usd": budget,
+    }
+    if not in_dte:
+        return None, diag
+    cfg = dict(config)
+    cfg["single_leg_delta_min"] = NEAR_MONEY_DELTA_MIN
+    cfg["single_leg_delta_max"] = NEAR_MONEY_DELTA_MAX
+    cfg["max_dte"] = NEAR_MONEY_DTE_MAX
+    narrowed = dataclasses.replace(chain, legs=in_dte)
+    leg = ca.pick_at_budget(narrowed, right=right, asof=asof, budget=ca.CONTROL_BUDGET_USD,
+                            config=cfg)
+    return leg, diag
+
+
+def decide_near_money(fire: Fire, timeline: Timeline,
+                      chain_at: Callable[[SnapMeta], ca.ChainView | None],
+                      config: Mapping[str, Any]) -> TimingDecision:
+    """The drive's side at the fire snapshot, on a near-the-money contract."""
+    snap, why = timeline.held(fire.at)
+    if snap is None:
+        return TimingDecision(NEAR_MONEY, _no_buy(NEAR_MONEY, fire, fire.at,
+                                                  why or "no snapshot"), REASON_NO_SNAPSHOT)
+    chain = chain_at(snap)
+    if chain is None:
+        return TimingDecision(NEAR_MONEY, _no_buy(NEAR_MONEY, fire, fire.at,
+                                                  "the snapshot's chain could not be built",
+                                                  snapshot_key=snap.key), REASON_NO_CHAIN)
+    leg, diag = pick_near_money(chain, right=fire.right, asof=fire.market_date, config=config)
+    if leg is None:
+        cheapest = diag["cheapest_in_band_ask"]
+        why = (f"no contract at |delta| {NEAR_MONEY_DELTA_MIN:.2f}-{NEAR_MONEY_DELTA_MAX:.2f}, "
+               f"{NEAR_MONEY_DTE_MIN}-{NEAR_MONEY_DTE_MAX} DTE passes the drive's gates at the "
+               f"${diag['budget_usd']:.0f} contract budget ({diag['in_band']} in the band, "
+               f"{diag['in_band_within_budget']} within budget"
+               + ("" if cheapest is None else f", cheapest ask ${cheapest:.2f}") + ")")
+        return TimingDecision(NEAR_MONEY, _no_buy(NEAR_MONEY, fire, fire.at, why,
+                                                  snapshot_key=snap.key), REASON_NO_CONTRACT, diag)
+    d = ArmDecision(arm=NEAR_MONEY, fire_key=fire.key, nominal_at=fire.at, snapshot_key=snap.key,
+                    traded=True, reason=None, persistence_move=None, right=fire.right,
+                    symbol=leg.occ_symbol, leg=leg)
+    return TimingDecision(NEAR_MONEY, d, None,
+                          {**diag, "delta": leg.delta, "dte": (leg.expiry - fire.market_date).days})
+
+
+def decide_wait_pullback(fire: Fire, signal: WaitSignal,
+                         chain_at: Callable[[SnapMeta], ca.ChainView | None],
+                         config: Mapping[str, Any]) -> TimingDecision:
+    """The drive's side on the first snapshot after a pullback and a resume.
+
+    The contract is chosen by the drive's rule on the snapshot held at the signal and bought
+    at the ask the same contract was recorded at on the fill snapshot (the next one): the
+    signal fires on a bar's close and the fill is on the next. A contract the fill snapshot
+    does not quote is not bought and is never read from a neighbour.
+    """
+    nominal = signal.fill.ingest_ts if signal.fill is not None else fire.at
+    detail: dict[str, Any] = {"signal_code": signal.code}
+    if not signal.ok or signal.decision is None or signal.fill is None:
+        return TimingDecision(WAIT_PULLBACK, _no_buy(WAIT_PULLBACK, fire, nominal, signal.reason),
+                              signal.code, detail)
+    detail.update({
+        "armed_bar": _iso(signal.armed_bar.ts) if signal.armed_bar else None,
+        "signal_bar": _iso(signal.signal_bar.ts) if signal.signal_bar else None,
+        "signal_at": _iso(signal.signal_at), "extreme": signal.extreme, "reach": signal.reach,
+        "decision_snapshot": signal.decision.key, "fill_snapshot": signal.fill.key,
+        "deadline": _iso(signal.deadline),
+        "signal_bar_closes_at": _iso(signal.signal_bar.closes_at) if signal.signal_bar else None,
+        "signal_bar_final_at": _iso(signal.signal_bar.final_at) if signal.signal_bar else None})
+    chain = chain_at(signal.decision)
+    if chain is None:
+        return TimingDecision(WAIT_PULLBACK, _no_buy(
+            WAIT_PULLBACK, fire, nominal, "the signal snapshot's chain could not be built",
+            snapshot_key=signal.decision.key), REASON_NO_CHAIN, detail)
+    pick = ca.pick_at_budget(chain, right=fire.right, asof=fire.market_date,
+                             budget=ca.CONTROL_BUDGET_USD, config=config)
+    if pick is None:
+        return TimingDecision(WAIT_PULLBACK, _no_buy(
+            WAIT_PULLBACK, fire, nominal, "no contract passes the drive's filters at the "
+            "control budget on the signal snapshot", snapshot_key=signal.decision.key),
+            REASON_NO_CONTRACT, detail)
+    fill_chain = chain_at(signal.fill)
+    fill_leg = None if fill_chain is None else fill_chain.get(pick.occ_symbol)
+    if fill_leg is None:
+        return TimingDecision(WAIT_PULLBACK, _no_buy(
+            WAIT_PULLBACK, fire, nominal, f"{pick.occ_symbol} was not quoted on the fill "
+            "snapshot (never read from a neighbour)", snapshot_key=signal.fill.key),
+            "not_quoted_at_fill", detail)
+    d = ArmDecision(arm=WAIT_PULLBACK, fire_key=fire.key, nominal_at=nominal,
+                    snapshot_key=signal.fill.key, traded=True, reason=None,
+                    persistence_move=None, right=fire.right, symbol=pick.occ_symbol,
+                    leg=fill_leg)
+    return TimingDecision(WAIT_PULLBACK, d, None, detail)
+
+
+def decide_late_skip(fire: Fire, control: TimingDecision) -> TimingDecision:
+    """The drive's own trade, refused when the move off the open at the reading is 1.5%+.
+
+    At or over the threshold the arm *declines* (a decision: its P&L is exactly zero and the
+    baseline's trade is what it avoided). Under it the arm takes the baseline's trade
+    unchanged, so there is nothing to learn from that fire and none is graded.
+    """
+    detail = {"fire_move": fire.move, "threshold": LATE_SKIP_MOVE}
+    if abs(fire.move) + _MOVE_EPS >= LATE_SKIP_MOVE:
+        why = (f"skipped: the move off the open at the reading was {fire.move:+.2%}, at least "
+               f"{LATE_SKIP_MOVE:.2%}")
+        d = _no_buy(LATE_SKIP, fire, fire.at, why, snapshot_key=control.decision.snapshot_key)
+        return TimingDecision(LATE_SKIP, d, REASON_SKIPPED, detail, skipped=True)
+    return TimingDecision(LATE_SKIP, dataclasses.replace(control.decision, arm=LATE_SKIP),
+                          control.code, detail)
+
+
+def decide_timing(fire: Fire, *, timeline: Timeline,
+                  chain_at: Callable[[SnapMeta], ca.ChainView | None],
+                  config: Mapping[str, Any], signal: WaitSignal) -> dict[str, TimingDecision]:
+    """Every timing arm's decision for one fire, the baseline first."""
+    control = decide_control(fire, timeline, chain_at, config)
+    return {
+        CONTROL_ARM: control,
+        FADE: decide_fade(fire, timeline, chain_at, config),
+        WAIT_PULLBACK: decide_wait_pullback(fire, signal, chain_at, config),
+        NEAR_MONEY: decide_near_money(fire, timeline, chain_at, config),
+        LATE_SKIP: decide_late_skip(fire, control),
+    }
+
+
+def timing_snapshot_keys(fire: Fire, timeline: Timeline, signal: WaitSignal) -> set[str]:
+    """The snapshots whose chains the timing decisions of one fire read."""
+    keys: set[str] = set()
+    snap, _why = timeline.held(fire.at)
+    if snap is not None:
+        keys.add(snap.key)
+    if signal.ok and signal.decision is not None and signal.fill is not None:
+        keys.update((signal.decision.key, signal.fill.key))
+    return keys
+
+
+# ---------------------------------------------------------------- records
+def _skipped_price() -> dict[str, Any]:
+    return _price_dict(_unpriced("skipped by the arm: no position was opened"))
+
+
+def timing_records(fire: Fire, decisions: Mapping[str, TimingDecision],
+                   pricing: Mapping[str, ArmPricing | None], *,
+                   open_source: str) -> list[dict[str, Any]]:
+    """One record per timing arm and hold for one fire. The key is deterministic.
+
+    ``(market_date, fire_ts, arm, hold)``, in this section's own list: a rerun replaces a
+    record and never adds a second, and no key can equal a DRIVE-WAIT record's (the control
+    here is its own row, not a reference to that section's).
+    """
+    out: list[dict[str, Any]] = []
+    for arm in TIMING_ARMS:
+        td = decisions.get(arm.name)
+        if td is None:
+            continue
+        ap = pricing.get(arm.name)
+        for hold in TIMING_HOLDS_MIN:
+            s0 = s1 = _skipped_price()
+            if ap is not None:
+                s0, s1 = _price_dict(ap.s0[hold]), _price_dict(ap.s1[hold])
+            d = td.decision
+            out.append(_clean({
+                "key": f"{fire.key}|{arm.name}|{hold}", "schema": TIMING_SCHEMA_VERSION,
+                "market_date": fire.market_date.isoformat(), "fire_ts": _iso(fire.at),
+                "arm": arm.name, "role": arm.role, "hold_min": hold,
+                "direction": fire.direction, "fire_move": fire.move,
+                "official_open": fire.official_open, "open_source": open_source,
+                "venue": VENUE, "source": SOURCE, "price_basis": PRICE_BASIS,
+                "decided_at": _iso(d.nominal_at), "decision_snapshot": d.snapshot_key,
+                "traded": d.traded, "skipped": td.skipped, "reason": d.reason,
+                "reason_code": td.code, "symbol": d.symbol, "right": d.right,
+                "detail": dict(td.detail), "s0": s0, "s1": s1}))
+    return out
+
+
+# --------------------------------------------------------------- the pairing
+def skip_cell(records: Iterable[Mapping[str, Any]], arm: str, hold_min: int,
+              pricing: str = "S1") -> PairedCell:
+    """A refusal arm less the baseline, over the fires the arm DECLINED and no others.
+
+    On a fire the arm took, it did exactly what the baseline did, so the pair would be zero
+    by construction and would only count windows the rule never touched. On a fire it
+    declined the arm's P&L is exactly zero (no position), so the pair is the avoided trade's
+    loss: ``0 - baseline``. **A baseline that is unpriced is not a zero**: it has no pair and
+    is counted, never read as "avoided nothing".
+    """
+    if pricing not in PRICING:
+        raise ValueError(f"pricing must be one of {PRICING}, not {pricing!r}")
+    key = pricing.lower()
+    pool = [r for r in records if r.get("hold_min") == hold_min]
+    controls = {r["fire_ts"]: r for r in pool if r.get("arm") == CONTROL_ARM
+                and r.get("market_date") is not None and _is_ours(r)}
+    excluded = {"control_no_trade": 0, "not_skipped": 0, "unpriced": 0,
+                "cut_by_flatten": 0, "stale_quote": 0, FOREIGN_KEY: 0}
+    rows: list[PairRow] = []
+    seen = 0
+    for r in pool:
+        if r.get("arm") != arm:
+            continue
+        seen += 1
+        if not _is_ours(r):
+            excluded[FOREIGN_KEY] += 1
+            continue
+        c = controls.get(r["fire_ts"])
+        if c is None or not c.get("traded"):
+            excluded["control_no_trade"] += 1
+            continue
+        if not r.get("skipped"):
+            excluded["not_skipped"] += 1
+            continue
+        b = c.get(key) or {}
+        if not (b.get("priced") and b.get("pnl_usd") is not None):
+            excluded["unpriced"] += 1
+            continue
+        if b.get("cut_by_flatten"):
+            excluded["cut_by_flatten"] += 1
+            continue
+        if not b.get("fresh"):
+            excluded["stale_quote"] += 1
+            continue
+        start, end = _parse(r["fire_ts"]), _parse(b.get("exit_at"))
+        if start is None or end is None:
+            excluded["unpriced"] += 1
+            continue
+        rows.append(PairRow(r["market_date"], r["fire_ts"], 0.0 - b["pnl_usd"], b["pnl_usd"],
+                            0.0, start, end))
+    return PairedCell(arm, hold_min, pricing, tuple(rows), excluded, seen)
+
+
+def timing_cell(records: Iterable[Mapping[str, Any]], arm: str, hold_min: int,
+                pricing: str = "S1") -> PairedCell:
+    """The paired cell of one timing arm: the refusal arm's own pairing, else the standard one."""
+    records = list(records)
+    if arm == LATE_SKIP:
+        return skip_cell(records, arm, hold_min, pricing)
+    return paired_cell(records, arm, hold_min, pricing)
+
+
+# -------------------------------------------------------- real trades (ledger)
+@dataclass(frozen=True, slots=True)
+class RealDriveTrade:
+    """One real, recorded-tier Webull opening-drive round trip, from the ledger."""
+
+    market_date: dt.date
+    opened_at: dt.datetime
+    closed_at: dt.datetime
+    symbol: str
+    direction: str | None
+    move: float | None
+    """The move off the open at the drive's own reading, as the caller read it from the entry
+    decision's record. ``None`` when that record carries none: unknown is neither skipped nor
+    kept. This module reads no ledger; the caller does, and hands the trips in."""
+
+    net_usd: float
+    """The ledger's own arithmetic: exit less entry, less both fees, times the quantity."""
+
+
+def late_skip_real(trades: Iterable[RealDriveTrade], *, threshold: float = LATE_SKIP_MOVE,
+                   floor_windows: int | None = None,
+                   floor_sessions: int | None = None) -> dict[str, Any]:
+    """Which REAL trades LATE_SKIP would have avoided, and what each made.
+
+    The pairs are the real round trips the rule would have declined: ``0 - net`` each, over
+    the repository's own independence sweep and floors. A trade with no recorded reading is
+    counted apart and never judged. Below the floors the mean and interval are withheld; the
+    trades themselves are listed (a description, with their real P&L).
+    """
+    listed: list[dict[str, Any]] = []
+    rows: list[PairRow] = []
+    no_reading = kept = 0
+    total = 0
+    for t in sorted(trades, key=lambda x: x.opened_at):
+        total += 1
+        if t.move is None:
+            no_reading += 1
+            continue
+        skip = abs(t.move) + _MOVE_EPS >= threshold
+        kept += 0 if skip else 1
+        if skip:
+            listed.append({"market_date": t.market_date.isoformat(),
+                           "opened_at": _iso(t.opened_at), "symbol": t.symbol,
+                           "direction": t.direction, "move": t.move, "net_usd": t.net_usd})
+            rows.append(PairRow(t.market_date.isoformat(), _iso(t.opened_at) or "",
+                                0.0 - t.net_usd, t.net_usd, 0.0, t.opened_at, t.closed_at))
+    cell = PairedCell(LATE_SKIP, 0, "REAL", tuple(rows),
+                      {"not_skipped": kept, "no_reading": no_reading}, total)
+    stats = summarise_cell(cell, floor_windows=floor_windows, floor_sessions=floor_sessions)
+    stats["label"] = f"{LATE_SKIP} on real trades (ledger, recorded tier): declined less taken"
+    stats["label_shadow"] = ("REAL: the ledger's own fills and fees, one contract each; a "
+                             "different exit ladder from the replayed holds")
+    return _clean({"threshold": threshold, "trades": total, "with_reading": total - no_reading,
+                   "no_reading": no_reading, "would_skip": len(rows), "would_keep": kept,
+                   "skipped_trades": listed, "cell": stats})
+
+
+# ------------------------------------------------------------- the summary
+def _arm_activity(records: Sequence[Mapping[str, Any]], arm: str) -> dict[str, Any]:
+    """What an arm did at the fires, from the primary hold's records: bought, or why not."""
+    mine = [r for r in records if r.get("arm") == arm
+            and r.get("hold_min") == TIMING_PRIMARY_HOLD_MIN and _is_ours(r)]
+    reasons: dict[str, int] = {}
+    for r in mine:
+        if not r.get("traded"):
+            code = str(r.get("reason_code") or "unspecified")
+            reasons[code] = reasons.get(code, 0) + 1
+    out: dict[str, Any] = {"fires": len(mine), "bought": sum(1 for r in mine if r.get("traded")),
+                           "not_bought": dict(sorted(reasons.items()))}
+    if arm == NEAR_MONEY:
+        details = [r.get("detail") or {} for r in mine]
+        seen = [d for d in details if d.get("in_band") is not None]
+        asks = [d["cheapest_in_band_ask"] for d in seen
+                if d.get("cheapest_in_band_ask") is not None]
+        out["band"] = {
+            "fires_read": len(seen),
+            "fires_with_a_contract_in_band": sum(1 for d in seen if d["in_band"] > 0),
+            "fires_with_one_within_budget": sum(1 for d in seen if d["in_band_within_budget"] > 0),
+            "cheapest_ask_seen": min(asks) if asks else None,
+            "budget_usd": next((d["budget_usd"] for d in seen), None)}
+    return out
+
+
+def build_timing_summary(records: Sequence[Mapping[str, Any]], *,
+                         real_trades: Sequence[RealDriveTrade],
+                         calibration: Mapping[str, Any],
+                         sessions: Mapping[str, Mapping[str, Any]],
+                         fires: Sequence[Mapping[str, Any]],
+                         floor_windows: int | None = None,
+                         floor_sessions: int | None = None) -> dict[str, Any]:
+    """Everything the timing report prints, from the timing records on file. Pure.
+
+    The verdict of each arm is :func:`verdict` called on that arm's primary cell, so the
+    floors, the S0 and S1 agreement, the bootstrap bound, the halves, the calibration
+    withhold and the non-bars-open withhold are the DRIVE-WAIT shadow's own rules.
+    """
+    used_dates = {r["market_date"] for r in records}
+    non_bars = sum(1 for d in used_dates if (sessions.get(d) or {}).get("open_source")
+                   not in (None, OPEN_FROM_BARS))
+    computed = [d for d, s in sessions.items() if s.get("status") == STATUS_COMPUTED]
+    arms: dict[str, Any] = {}
+    for arm in TIMING_ARMS:
+        if arm.role == ROLE_CONTROL:
+            continue
+        cells: dict[str, Any] = {}
+        for hold in TIMING_HOLDS_MIN:
+            for pricing in PRICING:
+                cells[f"{hold}|{pricing}"] = summarise_cell(
+                    timing_cell(records, arm.name, hold, pricing),
+                    floor_windows=floor_windows, floor_sessions=floor_sessions)
+        primary = {p: cells[f"{TIMING_PRIMARY_HOLD_MIN}|{p}"] for p in PRICING}
+        status, reason = verdict({"primary": primary, "calibration": dict(calibration),
+                                  "non_bars_open_sessions": non_bars})
+        arms[arm.name] = {"role": arm.role, "rule": arm.rule,
+                          "activity": _arm_activity(records, arm.name),
+                          "cells": cells, "primary": primary,
+                          "verdict": {"status": status, "reason": reason}}
+    statuses = {name: a["verdict"]["status"] for name, a in arms.items()}
+    if all(s == "INSUFFICIENT" for s in statuses.values()):
+        windows = ", ".join(f"{n} {a['primary']['S1']['windows']}" for n, a in arms.items())
+        overall = ("INSUFFICIENT", f"independent windows at the primary hold (floor "
+                                   f"{floor_windows or FLOOR_WINDOWS}): {windows}")
+    else:
+        overall = ("per arm", "; ".join(f"{n}: {s}" for n, s in statuses.items()))
+    return _clean({
+        "schema": TIMING_SCHEMA_VERSION, "venue": VENUE, "source": SOURCE,
+        "price_basis": PRICE_BASIS, "sessions_computed": len(computed),
+        "sessions_excluded": {d: s.get("status") for d, s in sorted(sessions.items())
+                              if s.get("status") != STATUS_COMPUTED},
+        "fires": len(fires), "primary_hold_min": TIMING_PRIMARY_HOLD_MIN,
+        "trial_cells": TIMING_TRIAL_CELLS, "non_bars_open_sessions": non_bars,
+        "arms": arms,
+        "late_skip_real": late_skip_real(real_trades, floor_windows=floor_windows,
+                                         floor_sessions=floor_sessions),
+        "promotion_rule": TIMING_PROMOTION_RULE, "promotion_applied": False,
+        "verdict": {"status": overall[0], "reason": overall[1]}})
