@@ -56,7 +56,14 @@ from pathlib import Path
 from typing import Any
 
 from tbot.config import DEFAULTS as BUILT_IN
-from tbot.config import DYN_LITE_RANGES, ENTRY_DECAY_RANGES, QUICK_PROFIT_RANGES
+from tbot.config import (
+    DYN_LITE_RANGES,
+    ENTRY_DECAY_RANGES,
+    HELD_WATCH_ACT_REFUSAL,
+    HELD_WATCH_MODES,
+    HELD_WATCH_RANGES,
+    QUICK_PROFIT_RANGES,
+)
 from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
@@ -206,6 +213,13 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # has spoken, so a row cannot change it; the format only keeps a row from
     # holding something no build has ever meant.
     "profile": (lambda v: v in {"paper", "prod"}, '"paper" or "prod"'),
+    # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
+    # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
+    # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.
+    "held_watch_mode": (
+        lambda v: v in HELD_WATCH_MODES,
+        f'"off" or "publish" -- {HELD_WATCH_ACT_REFUSAL}: "act" is reserved for the engine acting '
+        f"on a tick (part B) and is refused here rather than read as publish"),
 }
 """What a text setting may hold, since its type alone says nothing.
 
@@ -409,6 +423,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # is a ceiling of 260% down to 32.5% of premium a day. 2.0 (the prod value and the way
     # back) is inside, so writing it into a row is a legal rollback.
     "entry_decay_horizon_hours": ENTRY_DECAY_RANGES["entry_decay_horizon_hours"],
+    # HELD-WATCH-A (13 Oct 2026): the held-position watch's cadence and its own request ceiling,
+    # declared ONCE in `config.HELD_WATCH_RANGES` and read by both doors. The mode is a text key and
+    # lives in FORMATS. A row cannot make the watch ask faster than two seconds or spend more than
+    # 24 of the endpoint's 48-request window; the reservation rule is tighter than either.
+    "held_watch_seconds": HELD_WATCH_RANGES["held_watch_seconds"],
+    "held_watch_max_requests_per_60s": HELD_WATCH_RANGES["held_watch_max_requests_per_60s"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on
