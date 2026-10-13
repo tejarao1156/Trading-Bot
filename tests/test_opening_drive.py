@@ -25,6 +25,7 @@ from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET, session_for
+from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 # A normal Tuesday. 09:30-16:00 Eastern.
 DAY = dt.date(2026, 9, 8)
@@ -87,7 +88,15 @@ def config():
                               # desk_cap` below and in
                               # test_the_drive_budget_followed_half_of_the_
                               # account_cap.py.
-                              "opening_drive_budget_share": 0.5}
+                              "opening_drive_budget_share": 0.5,
+                              # Pinned to the two-hour entry decay horizon (a 65%
+                              # a day ceiling) these tests were measured on, ON
+                              # PURPOSE (13 Oct 2026): the shipped horizon is the
+                              # ladder's one hour, a 130% ceiling, and the
+                              # decay-ceiling tests below quote contracts at 97%
+                              # a day against a 65% one. What ships is covered by
+                              # `tests/test_entry_decay_horizon.py`.
+                              **LEGACY_ENTRY_HORIZON}
 
 
 @pytest.fixture()

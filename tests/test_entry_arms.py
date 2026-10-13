@@ -646,6 +646,7 @@ SELECTION_KEYS = (
     "min_premium", "max_spread_fraction", "min_open_interest",        # the liquidity gate
     "capital", "max_position_fraction", "max_cost_per_contract",      # the budget rule
     "opening_drive_budget_share", "theta_budget", "max_hold_hours",   # budget share, decay ceiling
+    "entry_decay_horizon_hours",                  # the horizon the ceiling is priced against
     "target_friction_multiple", "quick_profit_enabled", "quick_profit_dollars",  # the cost line
 )
 
@@ -720,7 +721,11 @@ def test_a_selection_key_the_drive_reads_was_left_out_of_the_registry():
                 found.add(resolve(n.args[0]))
         return found
 
-    read = (keys_read(od.select_contract, od) | keys_read(od.lab_budget, od)
+    # `DriveFilter.build` is where the selection's constants are read since the stage tests
+    # became named pure functions (13 Oct 2026); `select_contract` stays in the scan so a key
+    # read there again is still caught.
+    read = (keys_read(od.select_contract, od) | keys_read(od.DriveFilter.build, od)
+            | keys_read(od.lab_budget, od)
             | keys_read(od._budget_share, od) | keys_read(rules.passes_liquidity, rules))
     assert {"single_leg_delta_min", "single_leg_delta_max", "max_dte", "min_premium"} <= read, (
         "the key scan found nothing: it no longer reads the drive")

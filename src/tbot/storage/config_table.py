@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.config import DEFAULTS as BUILT_IN
-from tbot.config import DYN_LITE_RANGES, QUICK_PROFIT_RANGES
+from tbot.config import DYN_LITE_RANGES, ENTRY_DECAY_RANGES, QUICK_PROFIT_RANGES
 from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
@@ -404,6 +404,11 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "stop_fraction": DYN_LITE_RANGES["stop_fraction"],
     "loser_cut_minutes": DYN_LITE_RANGES["loser_cut_minutes"],
     "loser_cut_reach_dollars": DYN_LITE_RANGES["loser_cut_reach_dollars"],
+    # DECAY-HORIZON (13 Oct 2026): the hold the two entry decay filters price a contract
+    # against, declared ONCE in `config.ENTRY_DECAY_RANGES` and read by both doors. 0.5 to 4.0
+    # is a ceiling of 260% down to 32.5% of premium a day. 2.0 (the prod value and the way
+    # back) is inside, so writing it into a row is a legal rollback.
+    "entry_decay_horizon_hours": ENTRY_DECAY_RANGES["entry_decay_horizon_hours"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on

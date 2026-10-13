@@ -63,6 +63,7 @@ from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tests.legacy_caps import LEGACY_CAPS
 from tests.legacy_cost_gate import LEGACY_COST_GATE
+from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 from tests.test_opening_drive import DAY, _quote, _reading, _snapshot
 
 AT = dt.datetime(2026, 9, 3, 9, 47, tzinfo=ET)   # inside the drive's window
@@ -97,6 +98,11 @@ def app(tmp_path):
     # measured at: the shipped share became 0.40 on 13 Oct 2026 (paper only). The share is an
     # input of this file; tests/test_the_operator_caps.py covers what ships. tests/legacy_caps.py.
     a.config.update(LEGACY_CAPS)
+    # And at the two-hour entry decay horizon the recorded chain's picks were measured under: the
+    # shipped one became the ladder's one hour on 13 Oct 2026 (a 130% a day ceiling), which
+    # admits faster contracts and moves the pick. This file's subject is the budget, not the
+    # ceiling. tests/legacy_entry_horizon.py.
+    a.config.update(LEGACY_ENTRY_HORIZON)
     yield a
     a.close()
 
@@ -230,7 +236,8 @@ def config():
     """The shipped defaults at the HALF share this file was measured on: a $1,000
     float, so a $125 lab budget. See `HALF` above for why it is pinned. At the 25% R2 share too
     (tests/legacy_caps.py): a $600 float's live cap is $150 here, not the shipped 40%'s $240."""
-    return load_config({}) | {"opening_drive_budget_share": HALF} | LEGACY_CAPS
+    return (load_config({}) | {"opening_drive_budget_share": HALF} | LEGACY_CAPS
+            | LEGACY_ENTRY_HORIZON)
 
 
 def test_a_drawn_down_float_still_buys_the_contract_its_lab_fraction_affords(

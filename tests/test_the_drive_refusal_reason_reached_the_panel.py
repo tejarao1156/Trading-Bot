@@ -48,6 +48,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio
 from tests.legacy_cost_gate import LEGACY_COST_GATE
+from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 # The first cycle at which the early drive can price: Thursday 3 Sep 2026,
 # 09:31:49 ET, a book ingested at that second.
@@ -70,6 +71,10 @@ def app(tmp_path):
     # (tests/test_quick_profit_fix_cost_gate_before_rank.py); this file's subject is the
     # WORDING of a drive refusal, so it judges the same chain at the gate it was measured at.
     a.config.update(LEGACY_COST_GATE)
+    # And at the two-hour entry decay horizon CHOSEN was measured under (the shipped one became
+    # the ladder's one hour on 13 Oct 2026, a 130% a day ceiling, which takes a faster contract
+    # from the same chain). This file's subject is the WORDING of a refusal, not the ceiling.
+    a.config.update(LEGACY_ENTRY_HORIZON)
     yield a
     a.close()
 
@@ -215,7 +220,11 @@ def test_a_budget_refusal_still_reads_as_a_budget_refusal(
     assert intents == []
     band = _drive_lines(errors)
     assert len(band) == 1, band
-    assert GENERIC in band[0] and "lab budget" in band[0], band
+    # The generic sentence is gone from this path (13 Oct 2026: it named four rules and
+    # omitted the fifth that bound): the funnel names the stage that emptied the book, and
+    # on a $400 float that is the lab budget.
+    assert "0 left after the lab budget" in band[0], band
+    assert GENERIC not in band[0], band
     assert "captured at" not in band[0], band
     assert len(calls) == 1, f"nothing in the band: {len(calls)} selections"
 
@@ -380,7 +389,10 @@ CAUSES = {
     "a pre-bell book": (_cause_stale_book, "before the official open", GENERIC),
     "an offered price over the budget": (
         _cause_over_budget, "is over the drive's", GENERIC),
-    "nothing in the band": (_cause_nothing_in_the_band, GENERIC, "captured at"),
+    # (the funnel's sentence, not the generic one: see
+    # tests/test_the_no_contract_reason_named_the_rule_that_bound.py)
+    "nothing in the band": (_cause_nothing_in_the_band,
+                            "0 left after the lab budget", "captured at"),
     "an unknown friction": (_cause_unknown_friction, "friction", GENERIC),
     "a level that sizes it to nothing": (
         _cause_sized_to_nothing, "sizes", GENERIC),

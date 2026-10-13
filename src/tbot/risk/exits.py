@@ -87,13 +87,18 @@ take one away.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
+from typing import Any
 
 from tbot.compute.timeto import market_date
-from tbot.config import load_config
+from tbot.config import ENTRY_DECAY_RANGES, load_config
 from tbot.market_calendar import ET, session_for
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "COOLOFF_AFTER_PROFIT",
@@ -101,13 +106,17 @@ __all__ = [
     "EXIT_CONCESSION_CAP",
     "EXIT_CONCESSION_PER_UNFILLED",
     "MIN_TICK",
+    "THETA_BUDGET_DEFAULT",
     "ExitDecision",
     "ExitReason",
     "ExitRules",
     "SpotTrail",
     "TrendVerdict",
+    "daily_decay_fraction",
     "desired_stop",
     "donchian_trend_verdict",
+    "entry_decay_ceiling",
+    "entry_decay_horizon_hours",
     "exit_limit",
     "sellable_mark",
     "should_exit",
@@ -759,22 +768,111 @@ class ExitRules:
 
 ENTRY_DECAY_HORIZON_HOURS: float = next(
     f.default for f in fields(ExitRules) if f.name == "max_hold_hours")
-"""The hold, in trading hours, the ENTRY-side decay filters were derived for: 2.0.
+"""The hold, in trading hours, the ENTRY-side decay filters were DERIVED for: 2.0.
 
-Two entry filters refuse a contract that decays faster than ``theta_budget *
-SESSION_HOURS / hold`` of its premium a day -- the opening drive's
-``select_contract`` and the desk's ``_candidate_universe`` -- and both used to take ``hold``
-from the exit ladder. On 2026-10-05 the operator shortened the LADDER's hold to one hour
-(QUICK-PROFIT, ``config["max_hold_hours"]``); following it would have doubled both
-ceilings from 65% to 130% of premium a day, which re-admits exactly the contracts the
-drive was measured to lose on (seven of nine real entries were struck at 95-97% a day;
-1-DTE expectancy -$7.75 a trade against -$0.56 at 6-8 DTE, on a two-hour hold). That is a
-change to which contracts are BOUGHT, nobody asked for it, and nothing measured it, so the
-filters are held at the horizon they were derived and measured for. Read from the
-declaration (not from ``ExitRules()``, whose other fields load the config), exactly as
-``rules._LADDER_TARGET_FRACTION`` is. Moving it is a decision for the operator and a
-measurement, not a side effect of an exit setting.
+Since 13 Oct 2026 (DECAY-HORIZON) this is no longer what the paper bot's filters run on --
+that is the ``entry_decay_horizon_hours`` configuration key, read by :func:`entry_decay_horizon_
+hours`, one hour by default. This is what that function falls back to, and what a prod profile
+is pinned at (``config.PROD_PINNED``):
+
+* a configuration that names no horizon (a registered research protocol's pinned picker, a
+  hand-built test config) reads the two hours, so a frozen trial's picks cannot be moved by a
+  live setting (the rule ``passes_cost_gate`` states for the friction line);
+* prod keeps the horizon the filters were measured on (seven of nine real entries had been
+  struck at 95-97% a day; 1-DTE expectancy replayed at -$7.75 a trade against -$0.56 at 6-8
+  DTE on the five-session tape, a two-hour hold).
+
+History, kept because it is why the key is separate from the ladder's own: on 2026-10-05 the
+operator shortened the LADDER's hold to one hour (QUICK-PROFIT, ``config["max_hold_hours"]``);
+following it would have doubled both entry ceilings from 65% to 130% of premium a day, a change
+to which contracts are BOUGHT that nobody had asked for, so the filters were held here. The
+operator then asked for it on 13 Oct 2026 ("Even short trades with profits are good"), as a
+setting of its own, so that an exit setting still cannot move entries as a side effect. Read
+from the declaration (not from ``ExitRules()``, whose other fields load the config), exactly as
+``rules._LADDER_TARGET_FRACTION`` is.
 """
+
+THETA_BUDGET_DEFAULT: float = next(
+    f.default for f in fields(ExitRules) if f.name == "theta_budget")
+"""``ExitRules.theta_budget`` as declared: the share of premium a position may spend on time."""
+
+_refused_horizons: set[str] = set()
+"""Values already reported by :func:`entry_decay_horizon_hours`, so a bad one is one line."""
+
+
+def entry_decay_horizon_hours(config: Mapping[str, Any] | None = None) -> float:
+    """The hold, in trading hours, the entry-side decay filters price a contract against.
+
+    The one reader of ``config["entry_decay_horizon_hours"]`` for both entry filters -- the
+    opening drive's ``select_contract`` and the signal desk's candidate universe -- so the two
+    cannot disagree about it (``test_the_signal_desk_kept_the_pinned_horizon``). The ceiling
+    they refuse above is ``theta_budget x SESSION_HOURS / this`` of premium a day.
+
+    * **Absent** -- no key, ``None``, or no configuration at all -- reads
+      :data:`ENTRY_DECAY_HORIZON_HOURS`, the horizon the filters were derived on (and so the
+      pre-change 65% a day). Unknown is not the optimistic value, and a protocol that pins its
+      own picker configuration is not moved by a live setting.
+    * **A value outside** :data:`tbot.config.ENTRY_DECAY_RANGES`, non-finite or not a number
+      reads the same two hours, said once at ERROR. The loud refusal belongs to the doors
+      (``load_config`` for a ``TBOT_*`` line, ``validate_overlay`` for a settings row), which
+      keep the shipped default; this is the last guard for a hand-built configuration, and the
+      two-hour answer is the tighter of the two (a smaller ceiling refuses more, never less).
+
+    A prod profile never reaches this with 1.0: ``config.PROD_PINNED`` pins the key at 2.0
+    after the environment and again after the settings table.
+    """
+    raw = None if config is None else config.get("entry_decay_horizon_hours")
+    if raw is None:
+        return ENTRY_DECAY_HORIZON_HOURS
+    low, high = ENTRY_DECAY_RANGES["entry_decay_horizon_hours"]
+    if (not isinstance(raw, bool) and isinstance(raw, (int, float))
+            and math.isfinite(raw) and low <= raw <= high):
+        return float(raw)
+    marker = repr(raw)
+    if marker not in _refused_horizons:
+        _refused_horizons.add(marker)
+        log.error("entry_decay_horizon_hours=%r is not a number from %s to %s; the entry "
+                  "decay filters use %s hours, the horizon they were derived on",
+                  raw, low, high, ENTRY_DECAY_HORIZON_HOURS)
+    return ENTRY_DECAY_HORIZON_HOURS
+
+
+def daily_decay_fraction(theta: float | None, mid: float | None) -> float | None:
+    """A contract's decay as a share of its premium per day, or ``None`` when it is unreadable.
+
+    The one place the two entry filters (the opening drive's decay stage and the desk's
+    candidate universe) turn a vendor's theta and mid into a rate, and the one place "unknown
+    counts as too fast" is decided. A reading is usable only when BOTH are finite numbers, the
+    theta is negative (a long option does not decay at nothing or gain from time) and the mid is
+    positive. Anything else is ``None``, which the callers refuse at any ceiling.
+
+    **NaN is unreadable, not "not over".** Every comparison with NaN is False: ``theta >= 0.0``
+    passed it as negative, ``abs(nan) / mid > ceiling`` passed it as slow, and a contract with a
+    NaN theta was PICKED at 96% a day (found 13 Oct 2026). The same holds for a NaN mid under a
+    finite theta, and ``inf`` is no reading. Named test: ``test_a_nan_theta_passed_the_decay_
+    ceiling`` (in ``tests/test_entry_decay_horizon.py``).
+    """
+    if theta is None or mid is None:
+        return None
+    if not (math.isfinite(theta) and math.isfinite(mid)):
+        return None
+    if theta >= 0.0 or mid <= 0.0:
+        return None
+    return abs(theta) / mid
+
+
+def entry_decay_ceiling(config: Mapping[str, Any] | None = None) -> float:
+    """The fastest daily decay, as a share of premium, an entry filter admits: 1.3 means 130%.
+
+    ``theta_budget x SESSION_HOURS / entry_decay_horizon_hours`` -- the arithmetic the drive
+    and the desk apply, written once for what *says* the ceiling (the boot line and
+    ``/api/switches``). ``theta_budget`` is the configuration's when it carries one and the
+    ladder's declared 0.20 otherwise, exactly as ``select_contract`` reads it.
+    """
+    budget = THETA_BUDGET_DEFAULT
+    if config is not None and config.get("theta_budget") is not None:
+        budget = float(config["theta_budget"])
+    return budget * SESSION_HOURS / max(entry_decay_horizon_hours(config), 1e-9)
 
 
 COOLOFF_AFTER_PROFIT: frozenset[ExitReason] = frozenset({ExitReason.QUICK_PROFIT})

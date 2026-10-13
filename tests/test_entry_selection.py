@@ -40,6 +40,7 @@ from tbot.market_calendar import ET
 from tbot.ops.health import Level
 from tbot.risk.exits import SESSION_HOURS, ExitRules
 from tbot.web.api import DashboardState
+from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 DAY = dt.date(2026, 9, 8)
 """A Tuesday. The capture's own week, and an ordinary open session."""
@@ -93,8 +94,14 @@ def _cluster() -> NewsCluster:
         event_class=EventClass.RECALL)
 
 
-def _propose(quotes: list[OptionQuote], *, clusters=None):
+def _propose(quotes: list[OptionQuote], *, clusters=None, horizon: float | None = None):
     """Run the live proposer over one built chain.
+
+    **The entry decay horizon is pinned at the two hours these tests were measured on**
+    (``LEGACY_ENTRY_HORIZON``, a 65% a day ceiling) unless ``horizon`` says otherwise. The
+    shipped horizon became the ladder's one hour on 13 Oct 2026 (a 130% ceiling); what ships is
+    covered by ``test_the_desk_ceiling_followed_the_entry_horizon_and_not_the_ladders_hold``
+    below and by ``tests/test_entry_decay_horizon.py``.
 
     Built rather than captured, for the reason `_chain_for_lab` already records
     in `test_app.py`: the end-to-end capture yields nothing tradeable under the
@@ -113,7 +120,9 @@ def _propose(quotes: list[OptionQuote], *, clusters=None):
     selection logic under test. A test's result must depend on what it does
     and nothing else.
     """
-    cfg = load_config(env={}) | {"signal_desk_enabled": False}
+    cfg = load_config(env={}) | {"signal_desk_enabled": False} | LEGACY_ENTRY_HORIZON
+    if horizon is not None:
+        cfg["entry_decay_horizon_hours"] = horizon
     state = DashboardState(config=cfg)
     snap = ChainSnapshot(source="cboe_delayed", snapshot_ts=TS, ingest_ts=TS,
                          spot=SPOT, quotes=quotes, publisher_stamped=True)
@@ -469,5 +478,33 @@ def test_the_theta_ceiling_is_read_from_the_exit_ladder_not_copied(theta, expect
     intents, _result, _state, _cfg = _propose(
         _book((slow, 0.43), (later, 0.43),
               buy=[_quote(385.0, "P", slow, bid=1.49, ask=1.51, delta=-0.25, theta=theta)]))
+    got = f"TSLA{slow:%y%m%d}P00385000" in _symbols(intents)
+    assert got is expected
+
+
+@pytest.mark.parametrize("horizon,theta,expected", [
+    (1.0, -1.05, True),      # 70% a day: refused at 65%, inside the shipped 130%
+    (1.0, -1.90, True),      # 126.7%: still inside
+    (1.0, -2.05, False),     # 136.7%: over 130%
+    (2.0, -1.05, False),     # prod's two hours: 70% is over 65%, as it always was
+    (2.0, -0.90, True),      # 60%
+])
+def test_the_desk_ceiling_followed_the_entry_horizon_and_not_the_ladders_hold(
+        horizon, theta, expected):
+    """The desk's candidate universe through the whole news-path proposer, at the shipped horizon.
+
+    The ceiling is ``theta_budget * SESSION_HOURS / entry_decay_horizon_hours``: 130% of premium a
+    day at one hour, 65% at two. The call site handed ``_candidate_universe`` the pinned
+    two-hour constant while the ladder ran one, so a 70%-a-day contract the drive was by then
+    allowed to buy was one the desk could not even rank (13 Oct 2026). The ladder's own hold is
+    left at its shipped one hour in every row: it is not what decides this.
+    """
+    slow = DAY + dt.timedelta(days=8)
+    later = DAY + dt.timedelta(days=15)
+    intents, _result, _state, cfg = _propose(
+        _book((slow, 0.43), (later, 0.43),
+              buy=[_quote(385.0, "P", slow, bid=1.49, ask=1.51, delta=-0.25, theta=theta)]),
+        horizon=horizon)
+    assert cfg["max_hold_hours"] == 1.0
     got = f"TSLA{slow:%y%m%d}P00385000" in _symbols(intents)
     assert got is expected

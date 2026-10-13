@@ -9,6 +9,12 @@ was measured to lose on, and the open-clock replay showed the drive then picking
 contracts from the ones it really bought. The operator changed an exit setting; nothing about
 entries was asked for. These tests pin the filters to the horizon they were derived for.
 
+13 Oct 2026 (DECAY-HORIZON): the operator then asked for it ("Even short trades with profits
+are good") as a setting of its own, ``entry_decay_horizon_hours`` -- one hour by default, two
+on prod and for a configuration that names none. What these tests guard is unchanged and is
+now stated against that key: the LADDER's ``max_hold_hours`` still cannot move an entry,
+whatever it is set to. The new key's own tests are in ``tests/test_entry_decay_horizon.py``.
+
 Every test is named after the mistake it prevents.
 """
 from __future__ import annotations
@@ -26,11 +32,16 @@ from tests.test_opening_drive import config as drive_config  # noqa: F401 -- the
 
 
 def test_the_entry_decay_horizon_is_the_two_hours_it_was_measured_on():
+    """The constant is the horizon the filters were DERIVED for -- what prod is pinned at and
+    what a configuration that names no horizon reads -- and no longer what the paper bot runs
+    (``DEFAULTS["entry_decay_horizon_hours"]``, one hour, 13 Oct 2026)."""
     assert ENTRY_DECAY_HORIZON_HOURS == 2.0
     assert DEFAULTS["max_hold_hours"] == 1.0, "the ladder's hold is the operator's one hour"
     assert DEFAULTS["max_hold_hours"] != ENTRY_DECAY_HORIZON_HOURS
     # read from the declaration, never from a constructed ExitRules (which loads the config)
     assert ExitRules().max_hold_hours == ENTRY_DECAY_HORIZON_HOURS
+    # the paper default is a key of its own
+    assert DEFAULTS["entry_decay_horizon_hours"] == 1.0
 
 
 @pytest.mark.parametrize("hold", [0.5, 1.0, 2.0, 4.0])
@@ -42,7 +53,11 @@ def test_the_ladders_one_hour_hold_doubled_the_drives_decay_ceiling(drive_config
                   theta=-0.938, **_at(0.6, drive_config))
     slow = _quote(402.0, "C", DAY + dt.timedelta(days=8), delta=0.38,
                   theta=-0.293, **_at(0.6, drive_config))
-    cfg = {**drive_config, "max_hold_hours": hold}
+    # The horizon is pinned at the two hours this fixture's contracts were measured on, ON
+    # PURPOSE (13 Oct 2026): the shipped entry horizon became one hour, a 130% a day ceiling,
+    # which admits the 125%-a-day `fast` contract. What is under test is that the LADDER's hold
+    # does not reach the choice, and that needs a ceiling this pair straddles.
+    cfg = {**drive_config, "entry_decay_horizon_hours": 2.0, "max_hold_hours": hold}
     chosen = select_contract(_snapshot([fast, slow]), _reading(), asof=DAY, config=cfg)
     assert chosen is not None and chosen.expiry == slow.expiry, (
         f"with the ladder's hold at {hold}h the drive took {chosen and chosen.occ_symbol}")
@@ -57,10 +72,11 @@ def test_the_desk_candidate_universe_followed_the_ladders_hold_into_a_looser_fil
     import tbot.app as app_mod
 
     src = pathlib.Path(app_mod.__file__).read_text()
-    assert "max_hold_hours=ENTRY_DECAY_HORIZON_HOURS" in src
+    assert "max_hold_hours=entry_decay_horizon_hours(config)" in src
     assert src.count("_candidate_universe(view, config=config, cap=cap,") == 1
     call = src[src.index("_candidate_universe(view, config=config, cap=cap,"):][:400]
-    assert "replace(" in call and "ENTRY_DECAY_HORIZON_HOURS" in call
+    assert "replace(" in call and "entry_decay_horizon_hours(config)" in call
+    assert 'config.get("max_hold_hours"' not in call and 'config["max_hold_hours"]' not in call
 
 
 def test_the_drive_read_the_ladders_hold_from_the_config():
@@ -70,7 +86,7 @@ def test_the_drive_read_the_ladders_hold_from_the_config():
 
     src = pathlib.Path(od.__file__).read_text()
     assert 'config.get("max_hold_hours"' not in src
-    assert "ENTRY_DECAY_HORIZON_HOURS" in src
+    assert "entry_decay_horizon_hours(config)" in src
     assert load_config(env={})["max_hold_hours"] == 1.0
 
 

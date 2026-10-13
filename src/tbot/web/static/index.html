@@ -4400,9 +4400,22 @@ function renderCostGate(cg){
         +`${esc(k)} = ${esc(String(cp.values[k]))} (${esc(String(cs[k]||"unknown"))})</span>`;
     }).join(" · ")+(cp.problem?`<br><b>${esc(cp.problem)}</b>`:"");
   }
-  el.className="cap"+((cg.problem||(cp&&cp.problem))?" warn":"");
+  // The entry decay ceiling (DECAY-HORIZON, 13 Oct 2026), from the same reading and the same
+  // arithmetic the opening drive and the signal desk apply: server-decided, the page computes
+  // nothing. A horizon the filters refused is drawn as a warning with the sentence.
+  const ed=cg.entry_decay||null;
+  let decayLine="";
+  if(ed&&ed.values){
+    const dw=ed.what||{}, ds=ed.sources||{};
+    decayLine="<br>Entry decay: "+esc(ed.text||"")+" · "
+      +(ed.keys||Object.keys(ed.values)).map(k=>
+        `<span title="${esc(String(dw[k]||""))}">${esc(k)} = ${esc(String(ed.values[k]))} `
+        +`(${esc(String(ds[k]||"unknown"))})</span>`).join(" · ")
+      +(ed.problem?`<br><b>${esc(ed.problem)}</b>`:"");
+  }
+  el.className="cap"+((cg.problem||(cp&&cp.problem)||(ed&&ed.problem))?" warn":"");
   el.innerHTML=esc(head)+esc(cg.text||"")+".<br>"+parts.join(" · ")
-    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+capsLine;
+    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+capsLine+decayLine;
 }
 
 // Open positions, as one chip beside the money. "Open now", not "opened today".

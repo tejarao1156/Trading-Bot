@@ -34,6 +34,9 @@ log = logging.getLogger(__name__)
 __all__ = [
     "DEFAULTS",
     "DYN_LITE_RANGES",
+    "ENTRY_DECAY_PROD_HOURS",
+    "ENTRY_DECAY_RANGES",
+    "ENTRY_DECAY_ROLLBACK",
     "ENV_OVERRIDES",
     "NAN_REFUSED_DOWNSTREAM",
     "PAPER",
@@ -417,6 +420,40 @@ DEFAULTS: dict[str, Any] = {
     # spread again for one thesis. Same session only, like the loss rule. Bounded 5 to 120 in
     # `config.QUICK_PROFIT_RANGES`: a row cannot switch it off (the tier has its own switch).
     "reentry_after_profit_cooloff_minutes": 15.0,
+    # --- the entry decay horizon (DECAY-HORIZON, 13 Oct 2026) ---
+    #
+    # The hold, in trading hours, that the two ENTRY-side decay filters price a contract
+    # against: the opening drive's `select_contract` and the signal desk's candidate
+    # universe refuse a contract that decays faster than
+    # `theta_budget (0.20) x 6.5 session hours / entry_decay_horizon_hours` of its premium a
+    # day. 2.0 (the old pinned horizon) is 65% a day; 1.0 is 130% a day.
+    #
+    # The operator, 13 Oct 2026, answering the diagnosis that the drive bought nothing from
+    # 09:31 to 10:14: "Even short trades with profits are good". The funnel
+    # (docs/audit/research/live-no-contract-2026-10-13.md): the cap, the rich-expiry skip and
+    # this ceiling together left no contract; 0 of 84 affordable 14 Oct call observations sat
+    # under 65% a day, and with the ceiling at 100% a pick existed on 41 of 44 recorded books.
+    # The ladder's real hold limit has been one hour since 5 Oct and its +$12 tier has a median
+    # first touch of 11 to 12 minutes, so a two-hour decay horizon no longer described the trade
+    # the bot makes.
+    #
+    # **What this does NOT claim.** Admitting these contracts is a decision to take short
+    # trades, not a measured edge: on the 22 live lots the QUICK-PROFIT ladder replays at -$167
+    # (-$7.57 a lot, 9 winners of 22), and the repository's own tape put 1-DTE expectancy at
+    # -$7.75 a trade against -$0.56 at 6-8 DTE (seven of nine real entries had been struck at
+    # 95-97% a day). That was measured on a two-hour hold; a one-hour hold on these contracts
+    # has not been measured forward. A hypothesis acted on by decision, paper money only.
+    #
+    # **A NEW key on purpose**, with its own bounds (0.5 to 4.0, `ENTRY_DECAY_RANGES`): a
+    # settings row outranks a changed default (the R17D-A lesson) and a key nobody has seen has
+    # no stale row to hold it off; `max_hold_hours` (the ladder's clock) is NOT read by the
+    # entry filters and a row for it moves nothing here. **Paper only, and enforced:** a prod
+    # profile, or any real-money venue's credentials, runs 2.0 whatever a row or a line says
+    # (`PROD_PINNED`). Rollback needs no deploy: SET the row (or `TBOT_ENTRY_DECAY_HORIZON_HOURS`)
+    # to 2.0 and restart; `standing_rollback_rows` keeps that row from a bare `config_sync
+    # --apply`. A configuration that names no horizon at all (a registered research protocol's
+    # pinned picker, a hand-built config) reads 2.0, the horizon these filters were derived on.
+    "entry_decay_horizon_hours": 1.0,
     # --- the stop dial and the loser cut (STACK-1 / DYN-LITE, 13 Oct 2026) ---
     #
     # The operator, 13 Oct 2026: no hard +50% target, no hard clock, "everything dynamic", a
@@ -1540,6 +1577,38 @@ ladder's own clock has already sold it. ``loser_cut_reach_dollars`` 1 to 20: und
 protects a lot from the cut, over $20 it is the $12 tier's job, not this rule's.
 """
 
+ENTRY_DECAY_RANGES: dict[str, tuple[float, float]] = {
+    "entry_decay_horizon_hours": (0.5, 4.0),
+}
+"""The closed range the entry decay horizon may take, from ANY source (DECAY-HORIZON).
+
+Declared once, here, and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+The ceiling is ``theta_budget x 6.5 / horizon``, so the ends are the ceilings they make:
+0.5 hours is 260% of premium a day (above that nothing is refused for time alone and the
+filter is a decoration), 4.0 hours is 32.5% (below that nearly every affordable contract is
+refused, which is a halt and not a rule). 2.0 -- the horizon the filters were derived and
+measured on, and what prod runs -- is inside, so that the way back is a legal value.
+"""
+
+ENTRY_DECAY_PROD_HOURS: float = QUICK_PROFIT_ROLLBACK["max_hold_hours"]
+"""The entry decay horizon a prod profile runs: the two-hour hold the filters were derived on.
+
+Taken from the documented rollback's ``max_hold_hours`` (never a second literal), because that
+two hours IS the horizon: :data:`tbot.risk.exits.ENTRY_DECAY_HORIZON_HOURS` is the same number
+read from the ladder's own declaration, and ``test_the_entry_decay_horizon_has_one_value_in_
+three_places`` fails if the three ever differ.
+"""
+
+ENTRY_DECAY_ROLLBACK: dict[str, float] = {"entry_decay_horizon_hours": ENTRY_DECAY_PROD_HOURS}
+"""The one row that puts the entry decay filters back at the 65% a day ceiling (DECAY-HORIZON).
+
+A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the
+built-in default (1.0) IS the paper decision, so deleting the 2.0 row re-seeds it and silently
+undoes the rollback. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync`
+leaves it. Not part of :data:`QUICK_PROFIT_ROLLBACK`, whose three keys are pinned as a set.
+"""
+
 PROD_FLOORS: dict[str, float] = {
     "target_friction_multiple": QUICK_PROFIT_ROLLBACK["target_friction_multiple"],
 }
@@ -1560,6 +1629,11 @@ PROD_PINNED: dict[str, Any] = {
     # real money, which is the QUICK-PROFIT-2 F7 mistake in a new place. The stop dial has no
     # pin: a tighter stop only sells sooner, and its range ends at the ladder's own 0.50.
     "loser_cut_enabled": False,
+    # DECAY-HORIZON (13 Oct 2026): the shorter entry decay horizon is the paper account's own
+    # decision (a one-hour horizon doubles the ceiling from 65% to 130% of premium a day, which
+    # admits the contracts the drive was measured to lose on). Prod keeps the two hours the
+    # filters were derived for, whatever a row or a line says.
+    "entry_decay_horizon_hours": ENTRY_DECAY_PROD_HOURS,
 }
 """Keys a PROD profile runs at exactly the pre-override value, whatever any source says.
 
@@ -1573,6 +1647,11 @@ so a real-money venue's credentials landing in ``.env`` ran the paper override
 ``loser_cut_enabled`` joined on 13 Oct 2026 (STACK-1): the early cut of a lot that never got
 into profit is an unproven exit built to collect evidence, off by default everywhere, and held
 off on prod whatever a row or a line says (``test_a_prod_host_ran_the_loser_cut``).
+
+``entry_decay_horizon_hours`` joined on 13 Oct 2026 (DECAY-HORIZON): paper runs the ladder's
+one-hour horizon through the entry decay filters (a 130% a day ceiling), prod keeps the two
+hours (65% a day) whatever a row or a line says, through ``load_config``, the settings-row
+path and the environment alike (``test_a_prod_host_ran_the_papers_decay_horizon``).
 """
 
 _PROD_BRAKES = frozenset({"drawdown_halt_fraction",
@@ -1603,6 +1682,7 @@ ENV_RANGES: dict[str, tuple[float, float]] = {
     "drawdown_halt_fraction": (0.0, 1.0),
     **QUICK_PROFIT_RANGES,
     **DYN_LITE_RANGES,
+    **ENTRY_DECAY_RANGES,
     # A limit that `0` or `1e9` would silently switch off is not a limit: the
     # sleep guard's own range, the same one the settings table enforces.
     "host_sleep_gap_s": (5.0, 300.0),
@@ -1898,13 +1978,22 @@ def standing_rollback_rows(config: Mapping[str, Any],
     With the switch ON the same rows are a different thing -- a stale multiple of 10 under a
     $12 tier refuses most entries (:data:`tbot.risk.cost_gate.BOOT_ERROR_CEILING_DOLLARS`) --
     so nothing is deliberate and the ordinary remedy applies.
+
+    The entry decay horizon's own row (:data:`ENTRY_DECAY_ROLLBACK`, 2.0) is deliberate in
+    either state of the switch: it is a different, newer key with no stale seeded copy.
     """
+    # The entry decay horizon's way back is one row, and it is deliberate whatever the tier's
+    # state is: the key is NEW (no old default can have seeded a stale 2.0), so a row at the
+    # prod value is the operator going back, and a bare `--apply` would re-seed 1.0 under it
+    # (``test_the_horizon_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints``).
+    horizon = frozenset(k for k, v in ENTRY_DECAY_ROLLBACK.items()
+                        if k in rows and rows[k] == v)
     master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
     switch = rows.get(master, config.get(master))
     if switch is not QUICK_PROFIT_ROLLBACK[master]:
-        return frozenset()
-    return frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
-                     if k in rows and rows[k] == v)
+        return horizon
+    return horizon | frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
+                               if k in rows and rows[k] == v)
 
 
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
@@ -2098,7 +2187,8 @@ def enforce_profile(cfg: dict[str, Any],
             if key in cfg and cfg[key] != pinned:
                 log.warning(
                     "prod: %s=%r is the paper override; using %r. The quick-profit "
-                    "tier, the one-hour hold and the loser cut are paper-only",
+                    "tier, the one-hour hold, the loser cut and the one-hour entry "
+                    "decay horizon are paper-only",
                     key, cfg[key], pinned)
                 cfg[key] = pinned
     except Exception as exc:                        # pragma: no cover - guard

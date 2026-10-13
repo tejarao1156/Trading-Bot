@@ -33,6 +33,7 @@ from tbot.research.metrics import MIN_SAMPLE
 from tbot.research.option_book_replay import BookQuote
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tests.legacy_caps import LEGACY_CAPS
+from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "replay_open_clocks.py"
 _FIXTURE = Path(__file__).parent / "fixtures" / "open_clock_real_entries.json.gz"
@@ -150,8 +151,14 @@ $800 is $200). The fraction is therefore an INPUT here, declared once, never inh
 
 
 def _then(cfg: dict) -> dict:
-    """``cfg`` with R2's fraction at the value the recorded entries were decided under."""
-    return {**cfg, "max_position_fraction": REAL_ENTRIES_FRACTION}
+    """``cfg`` with R2's fraction -- and the entry decay horizon -- at the values the recorded
+    entries were decided under.
+
+    The horizon is the two hours the drive's 65% a day ceiling was derived on
+    (``tests/legacy_entry_horizon.py``): the shipped one became the ladder's one hour on
+    13 Oct 2026 (130%), and the twelve real contracts reproduce only under the ceiling they
+    were bought under, exactly as they reproduce only under the 25% share."""
+    return {**cfg, "max_position_fraction": REAL_ENTRIES_FRACTION, **LEGACY_ENTRY_HORIZON}
 
 
 def _replay(root: Path, *, opens=None, logged=None, accounts=ACCOUNT):

@@ -79,10 +79,12 @@ from tbot.compute.marketview import (
 )
 from tbot.compute.opening_drive import (
     OPENING_DRIVE_CONFIDENCE,
+    DriveFunnel,
     OpeningDriveLog,
     book_captured_at,
     book_refusal,
     drive_budget,
+    drive_funnel,
     read_drive,
     select_contract,
 )
@@ -153,6 +155,7 @@ from tbot.research.trials import TrialRegistry
 from tbot.risk.cost_gate import (
     CAP_KEYS,
     COST_GATE_KEYS,
+    ENTRY_DECAY_KEYS,
     cost_gate,
     cost_gate_reading,
     passes_cost_gate,
@@ -1744,7 +1747,7 @@ class Application:
             # rest rather than living only in a log line.
             for err in result.errors:
                 record_rejection(self.conn, as_of=now, rule_code=_refusal_code(err),
-                                 detail=err[:400],
+                                 detail=err[:_REFUSAL_DETAIL_CHARS],
                                  underlying=self.config["symbol"])
             for order in result.orders:
                 meta = order.intent.meta or {}
@@ -3932,9 +3935,17 @@ def _median_move(hold_hours: float) -> float:
     return _MEDIAN_5M_MOVE * math.sqrt(max(bars, 1e-9))
 
 
+_REFUSAL_DETAIL_CHARS = 400
+"""How much of a refusal sentence survives into the ledger: ``Application._record_refusals``
+clips ``detail`` at this, and the refusals panel shows what the ledger kept. A sentence the
+operator must read whole is built to fit it with the rule that bound FIRST, so that a clip can
+only ever take counts and never the answer."""
+
+
 def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
                         priced: list[OptionQuote], offer, budget: float,
-                        config: dict | None = None) -> str:
+                        config: dict | None = None,
+                        funnel: DriveFunnel | None = None) -> str:
     """Why the drive fired and `select_contract` returned nothing -- the TRUE
     cause, in the sentence the log carries. Never raises.
 
@@ -3957,8 +3968,18 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
       them, ranked here as `select_contract` ranks (nearest expiry, then highest
       delta) to name the one it would have chosen. This is what the removed
       second `select_contract` call computed.
-    * **Nothing was inside the band**, in the original words, because there the
-      generic sentence is true.
+    * **Nothing was inside the band**, which until 13 Oct 2026 was a sentence naming the
+      lab budget, the delta band, the liquidity gate and a tenor the surface does not call
+      rich, whichever of them had emptied the funnel -- and it omitted the decay ceiling,
+      the rule that did, on 44 consecutive books. It is now :meth:`DriveFunnel.lead`: the
+      FIRST stage at which the survivors reached zero, in the order the selection applies
+      them, with the counts at every stage.
+
+    ``funnel`` is :func:`tbot.compute.opening_drive.drive_funnel` over the same book, built
+    from the very stages the selection ran. Given, it also closes the cost-gate and the
+    offered-price sentences with the stage-by-stage counts (where they fit the ledger's
+    clip). Absent -- the unit tests that hold no book, or a funnel that could not be built --
+    the sentences are what they were.
     """
     head = reading.describe()
     try:
@@ -3981,6 +4002,24 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
         except Exception:
             age = ""
         return f"{head}, and no contract was selected, {stale}{age}"
+
+    usable = funnel if funnel is not None and not funnel.survivors else None
+    if funnel is not None and usable is None:
+        # The selection returned nothing and the funnel found candidates: the two ran the
+        # same stages, so one of them was handed different inputs. Said, not smoothed over.
+        log.warning("drive: the selection funnel left %d candidate(s) that the selection "
+                    "did not return; the refusal sentence is the generic one",
+                    len(funnel.survivors))
+
+    # What is left of the ledger's clip once the drive's own head is written.
+    room = _REFUSAL_DETAIL_CHARS - len(head) - len(", and ")
+
+    def closed(cause: str) -> str:
+        """``cause`` after the head, and the funnel's counts when they fit the ledger."""
+        if usable is None:
+            return f"{head}, and {cause}"
+        return f"{head}, and {usable.compose(cause, room)}"
+
     try:
         if priced:
             offers = {q.occ_symbol: offer(q) for q in priced}
@@ -4010,8 +4049,8 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
                 if friction is not None:
                     gate = cost_gate(friction, limit, config)
                     if not gate.ok:
-                        return (
-                            f"{head}, and none of the {len(within)} contract(s) inside "
+                        return closed(
+                            f"none of the {len(within)} contract(s) inside "
                             f"the drive's ${budget:.2f} budget clears the cost gate: "
                             f"{top.occ_symbol}, the one it would have taken, has "
                             f"${friction:.2f} of round-trip friction against the "
@@ -4032,16 +4071,37 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
                           key=lambda q: (abs(q.delta), q.occ_symbol))
             over = offers[blocked.occ_symbol]
             if over is not None:
-                return (f"{head}, and {blocked.occ_symbol}'s {over.basis} limit "
-                        f"${over.price * 100.0:.2f} is over the drive's "
-                        f"${budget:.2f} budget, with no other contract in the "
-                        f"band inside it at the price it would be offered")
+                return closed(
+                    f"{blocked.occ_symbol}'s {over.basis} limit "
+                    f"${over.price * 100.0:.2f} is over the drive's "
+                    f"${budget:.2f} budget, with no other contract in the "
+                    f"band inside it at the price it would be offered")
     except Exception:
         log.warning("drive: could not name the contract the budget refused",
                     exc_info=True)
+    if usable is not None:
+        # Nothing priced reached the offered-price test: the selection's own funnel is the
+        # whole answer, its binding stage first.
+        return f"{head}, and {usable.sentence(room)}"
     return (f"{head}, and no contract in the nearest expiries "
             f"is inside the lab budget, the delta band, the liquidity gate "
             f"and a tenor the surface does not call rich")
+
+
+def _why_with_cause(reading, line: str) -> str:
+    """The drive's own ``why`` with the reason it bought nothing appended, for the page.
+
+    ``line`` is what :func:`_no_contract_reason` returned: ``{head}, and {cause}``. The
+    chip on the dashboard shows ``DriveReading.why``, which says why the drive FIRED and
+    nothing of why it then bought nothing, so the operator saw "drive up" over an empty
+    book of trades and no reason. Bounded at the ledger's own clip.
+    """
+    prefix = f"{reading.describe()}, and "
+    cause = line[len(prefix):] if line.startswith(prefix) else line
+    why = f"{reading.why}; {cause}"
+    if len(why) <= _REFUSAL_DETAIL_CHARS:
+        return why
+    return why[:_REFUSAL_DETAIL_CHARS - 1] + "…"
 
 
 def _opening_drive_intents(
@@ -4284,17 +4344,37 @@ def _opening_drive_intents(
     # a second one that re-ran it and logged its refusal twice.
     priced: list[OptionQuote] = []
 
-    def _offered(q: OptionQuote) -> float | None:
-        priced.append(q)
+    def _offered_price(q: OptionQuote) -> float | None:
+        """The per-share limit for ``q``, or ``None`` -- and no record of having asked."""
         el = _offer(q)
         return None if el is None else el.price
+
+    def _offered(q: OptionQuote) -> float | None:
+        priced.append(q)
+        return _offered_price(q)
 
     quote = select_contract(snapshot, reading, asof=asof, config=config,
                             vols=vols, budget=budget, offered=_offered)
     if quote is None:
-        result.errors.append(_no_contract_reason(
+        # The stages the selection just ran, counted over the same book: which one took the
+        # survivors to zero, and which single rule alone would have left candidates. Built
+        # from `select_contract`'s own `DriveFilter`, so the sentence cannot drift from the
+        # decision. Priced with `_offered_price`, which records nothing: `priced` above is
+        # what the selection asked, and the budget and cost-gate sentences read it as that.
+        # Never raises: a funnel that cannot be built leaves the sentence it replaces.
+        funnel = None
+        try:
+            funnel = drive_funnel(snapshot, reading, asof=asof, config=config,
+                                  vols=vols, budget=budget, offered=_offered_price)
+        except Exception:
+            log.warning("drive: could not count the selection funnel", exc_info=True)
+        line = _no_contract_reason(
             reading, snapshot, priced=priced, offer=_offer, budget=budget,
-            config=config))
+            config=config, funnel=funnel)
+        result.errors.append(line)
+        # The chip the operator reads said why the drive FIRED and nothing of why it then
+        # bought nothing; the reading is rebuilt every cycle, so this cannot go stale.
+        state.opening_drive = replace(reading, why=_why_with_cause(reading, line))
         return []
 
     rp = reprice(quote, surface=surface, live_spot=snapshot.spot, asof=asof,
@@ -4948,7 +5028,7 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
     import math
     from statistics import median
 
-    from tbot.risk.exits import SESSION_HOURS
+    from tbot.risk.exits import SESSION_HOURS, daily_decay_fraction
 
     decay_ceiling = (exit_rules.theta_budget * SESSION_HOURS
                      / exit_rules.max_hold_hours)
@@ -4972,12 +5052,18 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
     kink_threshold = config.get("event_iv_kink_threshold", 0.15)
 
     def _daily_decay(row) -> float:
-        """This contract's decay as a share of its premium, per day."""
+        """This contract's decay as a share of its premium, per day.
+
+        An unmeasured theta is not a rate: it is unbounded, and refused at ANY ceiling. It used
+        to return ``exit_rules.assumed_daily_decay`` (118.8%), which a 65% ceiling refused by
+        arithmetic and a one-hour horizon's 130% would have admitted; and a NaN theta (or mid)
+        passed every comparison here. One definition of "unreadable" for this filter and the
+        drive's: :func:`tbot.risk.exits.daily_decay_fraction` (DECAY-HORIZON, 13 Oct 2026).
+        """
         q = view.quote(row.occ_symbol)
         theta = None if q is None else q.theta
-        if theta is None or theta >= 0.0 or row.premium <= 0:
-            return exit_rules.assumed_daily_decay
-        return abs(theta) / row.premium
+        decay = daily_decay_fraction(theta, row.premium)
+        return math.inf if decay is None else decay
 
     # (c) ROOM LEFT IN A CONTRACT THE BOOK ALREADY HOLDS. R2 caps the
     #     *position* -- what is already held in the contract plus this order,
@@ -5248,7 +5334,7 @@ def _make_proposer(config: dict, state: DashboardState,
         # today.
         cap = affordable_cap(config, getattr(state, "portfolio", None),
                              getattr(state, "marks", None))
-        from tbot.risk.exits import ENTRY_DECAY_HORIZON_HOURS, SESSION_HOURS, ExitRules
+        from tbot.risk.exits import SESSION_HOURS, ExitRules, entry_decay_horizon_hours
         # The rules the engine is actually exiting on when it has published
         # them, and its own defaults otherwise -- the same fallback
         # `/api/positions` uses, so the entry gate and the exit ladder cannot
@@ -5279,14 +5365,15 @@ def _make_proposer(config: dict, state: DashboardState,
         # to REMOVE the ceiling here because R2 had none; leaving that override in
         # place would rank a contract R2 then refuses every cycle.
         position_cap = affordable_cap(config, book, getattr(state, "marks", None))
-        # The decay ceiling is held at the horizon it was derived and measured for, not at
-        # the ladder's one-hour hold (QUICK-PROFIT, 2026-10-05): see
-        # `tbot.risk.exits.ENTRY_DECAY_HORIZON_HOURS`. Only `_candidate_universe` is given
-        # the pinned rules; the cost estimates below keep the real hold.
+        # The decay ceiling runs on the entry decay horizon, a setting of its own and NOT the
+        # ladder's hold (QUICK-PROFIT, 2026-10-05; DECAY-HORIZON, 13 Oct 2026): the one reader,
+        # `tbot.risk.exits.entry_decay_horizon_hours`, is the one the opening drive's
+        # `select_contract` calls. Only `_candidate_universe` is given the replaced rules; the
+        # cost estimates below keep the real hold.
         cu = _candidate_universe(view, config=config, cap=cap,
                                  exit_rules=replace(
                                      exit_rules,
-                                     max_hold_hours=ENTRY_DECAY_HORIZON_HOURS),
+                                     max_hold_hours=entry_decay_horizon_hours(config)),
                                  session=market_date(result.at),
                                  held_cost=held_cost,
                                  position_cap=position_cap)
@@ -6146,10 +6233,16 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     each is shown with its source, and a row or a line that still holds a different value is said
     at ERROR (it is the old default: seeded, certainly unintended) or WARNING (some other number),
     naming every such key and the one command that clears them by name.
+    DECAY-HORIZON (13 Oct 2026): the same report states the ENTRY decay ceiling in percent of
+    premium a day and the source of ``entry_decay_horizon_hours``, from the one reading the
+    Switches page serves (``cost_gate_reading``'s ``entry_decay``). That reading names a prod
+    profile's pin itself, so a row that asked for one hour on a real-money host is never read
+    as obeyed.
     Never raises: this runs in ``build``, and a reporting fault must not stop the bot.
     """
     try:
-        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS), built_in, rows, env=env)
+        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS), built_in, rows,
+                                env=env)
         for key in (*COST_GATE_KEYS, *CAP_KEYS):
             # The value the source asked for, against the one the bot will run with: the prod
             # profile's floor and pin are applied after both, and a source that says
@@ -6171,6 +6264,12 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
             f"{k}={caps['values'][k]!r} [{sources[k]}]" for k in CAP_KEYS))
         if caps["problem"]:
             (log.error if caps["severity"] == "error" else log.warning)("%s", caps["problem"])
+        decay = reading["entry_decay"]
+        log.info("entry decay ceiling: %s. Values and where they came from: %s", decay["text"],
+                 "; ".join(f"{k}={decay['values'][k]!r} [{decay['sources'][k]}]"
+                           for k in ENTRY_DECAY_KEYS))
+        if decay["problem"]:
+            log.error("%s", decay["problem"])
         return reading
     except Exception:
         log.exception("could not report the effective cost gate; trading is unaffected")
