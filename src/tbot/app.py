@@ -151,6 +151,7 @@ from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import StrategyLab
 from tbot.research.trials import TrialRegistry
 from tbot.risk.cost_gate import (
+    CAP_KEYS,
     COST_GATE_KEYS,
     cost_gate,
     cost_gate_reading,
@@ -6119,11 +6120,17 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     value and the SOURCE (default, settings row, environment, or the profile that clamped it)
     of each of the four keys, and a ceiling under ``BOOT_ERROR_CEILING_DOLLARS`` is logged at
     ERROR, naming the keys and where they came from and the command that clears the row.
+    STACK-1 (13 Oct 2026): the same report, extended and not duplicated, for the operator's three
+    caps -- ``max_trades_per_day`` 15, ``opening_drive_max_fires_per_day`` 15 and
+    ``max_position_fraction`` 0.40. A row seeded from the old default outranks the new one, so
+    each is shown with its source, and a row or a line that still holds a different value is said
+    at ERROR (it is the old default: seeded, certainly unintended) or WARNING (some other number),
+    naming every such key and the one command that clears them by name.
     Never raises: this runs in ``build``, and a reporting fault must not stop the bot.
     """
     try:
-        sources = value_sources(COST_GATE_KEYS, built_in, rows, env=env)
-        for key in COST_GATE_KEYS:
+        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS), built_in, rows, env=env)
+        for key in (*COST_GATE_KEYS, *CAP_KEYS):
             # The value the source asked for, against the one the bot will run with: the prod
             # profile's floor and pin are applied after both, and a source that says
             # "settings row" for a number the profile replaced would be the lie this exists
@@ -6139,6 +6146,11 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
                            for k in COST_GATE_KEYS))
         if reading["problem"]:
             log.error("%s", reading["problem"])
+        caps = reading["caps"]
+        log.info("operator caps: %s", "; ".join(
+            f"{k}={caps['values'][k]!r} [{sources[k]}]" for k in CAP_KEYS))
+        if caps["problem"]:
+            (log.error if caps["severity"] == "error" else log.warning)("%s", caps["problem"])
         return reading
     except Exception:
         log.exception("could not report the effective cost gate; trading is unaffected")

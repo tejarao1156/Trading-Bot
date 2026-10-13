@@ -36,6 +36,7 @@ __all__ = [
     "ENV_OVERRIDES",
     "NAN_REFUSED_DOWNSTREAM",
     "PAPER",
+    "PREVIOUS_CAPS",
     "PROD",
     "PROD_CEILINGS",
     "PROD_FLOORS",
@@ -209,11 +210,27 @@ DEFAULTS: dict[str, Any] = {
     # it, so it never refused anything. R16 (risk/rules.py) is the enforcement:
     # a request that would make trades_today reach 20 is refused before it
     # reaches the venue, whatever strategy proposed it. Independent of, and
-    # tighter than, the drive's own opening_drive_max_fires_per_day (8) and the
+    # no looser than, the drive's own opening_drive_max_fires_per_day (8 then,
+    # 15 since 2026-10-13) and the
     # dollar ceilings (max_total_exposure_fraction, daily_trading_budget) --
     # a count cap, a dollar cap and a per-strategy cap are three different
     # questions and none of them makes the other two redundant.
-    "max_trades_per_day": 20,
+    #
+    # 2026-10-13, operator: "Max trades per day make it 15". 20 -> 15, on every
+    # profile (a lower count is the safe direction, so prod needs no ceiling and
+    # simply takes the lower number; the real desk's first five sessions are held
+    # to 2 a day by `money.first_sessions_clamp` regardless). **What it will do,
+    # measured, and what it will not:** R7's budget is 5% of the base, $17.24 on
+    # the $344.88 trading base, and a round trip at the cost gate's $3.00
+    # ceiling uses $3.00 of it, so the friction budget binds at about 5 to 6
+    # trades -- well before 15. This count is the backstop for a day of cheap
+    # round trips, not the thing that limits an ordinary day.
+    #
+    # A settings row seeded from the old default (20) OUTRANKS this value, and
+    # `ConfigTable.seed` writes rows ON CONFLICT DO NOTHING, so the live table almost
+    # certainly holds it. The boot names it (`tbot.risk.cost_gate.CAP_KEYS`);
+    # deployment order is in CLAUDE.md section 4 and docs/gaps.md section 13.
+    "max_trades_per_day": 15,
     # $250: the per-position limit exactly, so the cap and the fraction agree
     # rather than one quietly making the other unreachable.
     # `capital x max_position_fraction` = $500 x 0.50 = $250, and
@@ -226,7 +243,23 @@ DEFAULTS: dict[str, Any] = {
     # contracts through the liquidity gate and 47 in the delta band on the live
     # chain 2026-09-14, with the highest reachable |delta| 0.356.
     "max_cost_per_contract": 250.0,
-    "max_position_fraction": 0.25,
+    # 2026-10-13, operator: "you can increase the buying cap". 0.25 -> 0.40, on
+    # PAPER money only: `PROD_CEILINGS` holds a prod profile (and any real-money
+    # venue's credentials, which force prod) at the previous 0.25, so the real
+    # desk's size is exactly what it was. **What it is worth, measured:** R2's cap
+    # is `min(base x fraction, max_cost_per_contract)`, and the operator's
+    # trading base on 13 Oct 2026 is $344.88 (the capital ledger, not `capital`
+    # below), so the per-position cap moves from $86.22 to $137.95 -- the
+    # fraction, not the $250 contract ceiling, is what binds on this account. The
+    # identity this comment used to state ("the cap and the fraction agree") no
+    # longer holds on paper at the configured $1,000 capital ($400 against $250),
+    # by decision: at that float the $250 contract ceiling is the tighter of the
+    # two, and R2 takes the lesser. A larger position is a larger loss on the
+    # same stop (-50% of a $138 position is $69, 20% of the base); the
+    # kill switch and the drawdown halt are sized on the float and are unchanged.
+    #
+    # Same stale-row hazard as the count above: a row of 0.25 outranks this.
+    "max_position_fraction": 0.40,
     # Four on paper, one in prod. The operator's instruction, 2026-09-16:
     # "dont have to be 1 trade. We can do multiple trades. With max of $1000."
     #
@@ -958,7 +991,19 @@ DEFAULTS: dict[str, Any] = {
     #
     # The day's hard ceiling is elsewhere and unchanged: `max_trades_per_day` is
     # 20 and R16 enforces it across every strategy, not just this one.
-    "opening_drive_max_fires_per_day": 8,
+    #
+    # 2026-10-13, operator: "Max trades per day make it 15" (the day's ceiling,
+    # above) and the drive's own count is set to the same 15: 8 -> 15 on paper.
+    # Prod is clamped to 1 by `PROD_CEILINGS` and that is unchanged. **What the
+    # number is, measured and stated so it is not mistaken for a target:** the
+    # 30-minute re-fire gap below allows at most 12 fires across the 09:46-15:30
+    # window, so 15 is a cap that the clock never reaches -- the move-change
+    # condition, the five position slots, R7's friction budget (about 5 to 6
+    # round trips on a $17.24 day) and `max_trades_per_day` (15, R16) are the
+    # limits that actually bind, which is the right way round. It equals the
+    # day's trade ceiling so the drive is never the thing that stops a day the
+    # other guards still allow. A stale row of 8 outranks it (see the key above).
+    "opening_drive_max_fires_per_day": 15,
     # 30 minutes. It was 120 -- deliberately equal to `max_hold_hours` -- so the
     # previous position had closed and its outcome was a separate fact before
     # another could open. **Five concurrent slots removed that reason.** The
@@ -1280,6 +1325,24 @@ ENV_OVERRIDES: dict[str, str] = {
     f"TBOT_{key.upper()}": key for key in DEFAULTS
 }
 
+PREVIOUS_CAPS: dict[str, Any] = {
+    "max_trades_per_day": 20,
+    "opening_drive_max_fires_per_day": 8,
+    "max_position_fraction": 0.25,
+}
+"""The three caps as they stood before the operator's instruction of 13 Oct 2026.
+
+"Max trades per day make it 15" and "you can increase the buying cap" moved three built-in
+defaults (``DEFAULTS``: 15, 15 and 0.40). This is the way they were, declared once, for the three
+things that need it: the prod ceiling on the position fraction (the override is PAPER money, so
+prod keeps 0.25), the boot's report of a settings row or an environment line that still holds
+one of these (``tbot.risk.cost_gate``: the row outranks the new default and, being seeded
+``ON CONFLICT DO NOTHING``, almost certainly does), and the documented way back -- set the three
+rows to these values, then restart. Not a rollback the sync tool protects: a row equal to one of
+these cannot be told from a stale seeded one, so naming it for clearing is the right thing, and
+the way back is to set them again after clearing.
+"""
+
 PROD_CEILINGS: dict[str, float] = {
     "drawdown_halt_fraction": 0.30,
     "kill_switch_daily_loss_fraction": 0.30,
@@ -1287,6 +1350,9 @@ PROD_CEILINGS: dict[str, float] = {
     "max_total_exposure_fraction": 0.60,
     "opening_drive_max_fires_per_day": 1,
     "opening_drive_end_min": 28.0,
+    # The operator's 13 Oct 2026 "buying cap" increase (0.25 -> 0.40) is paper money. The prod
+    # ceiling is the value it had, taken from PREVIOUS_CAPS so the two cannot differ.
+    "max_position_fraction": PREVIOUS_CAPS["max_position_fraction"],
 }
 """The most a prod day or a prod drawdown may ever be allowed to lose.
 
@@ -1311,8 +1377,13 @@ The two counts are here for the same reason as the two fractions. Concurrency is
 the multiplier on a bad day: prod holds one position, stage holds the two the
 exposure ceiling permits. And the drive fires once a day in prod, which is the
 strategy as designed and measured -- one contract, once a day, in the direction
-of the move -- against twenty on stage, which is not a target but the absence of
-one.
+of the move -- against fifteen on stage since 13 Oct 2026 (eight before), which is
+not a target but the absence of one.
+
+``max_position_fraction`` is here since 13 Oct 2026 for a different reason: it is a
+PAPER-money increase (0.25 -> 0.40, the operator's "you can increase the buying
+cap"), so the real desk's per-position share is held at the 0.25 it always had.
+The ceiling is :data:`PREVIOUS_CAPS`'s value, never a second copy of it.
 """
 
 QUICK_PROFIT_ROLLBACK: dict[str, Any] = {

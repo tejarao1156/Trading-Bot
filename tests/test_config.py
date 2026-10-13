@@ -16,7 +16,9 @@ from tbot.config import DEFAULTS, ConfigError, load_config
 def test_defaults_load_without_env():
     cfg = load_config(env={})
     assert cfg["capital"] == 1000.0
-    assert cfg["max_position_fraction"] == 0.25
+    # 0.25 until the operator's 13 Oct 2026 "you can increase the buying cap" (paper only; a prod
+    # profile holds 0.25 through PROD_CEILINGS: tests/test_the_operator_caps.py).
+    assert cfg["max_position_fraction"] == 0.40
     assert cfg["symbol"] == "TSLA"
 
 
@@ -183,9 +185,15 @@ def test_the_defaults_describe_the_account_that_actually_exists():
         "every slot fits at the cap, so the portfolio ceiling never binds"
     assert cfg["capital"] - ceiling >= cfg["capital"] * cfg["daily_friction_budget_fraction"], \
         "the cash buffer no longer covers a full day of friction"
-    # The per-contract cap is the per-position limit exactly, so neither makes
-    # the other unreachable.
-    assert cfg["capital"] * cfg["max_position_fraction"] == cfg["max_cost_per_contract"]
+    # The per-contract cap and the per-position limit agreed exactly ($250 each) until the
+    # operator's 13 Oct 2026 "you can increase the buying cap": paper takes 40% of the base for
+    # one position, so at the configured $1,000 float the fraction ($400) is the looser of the
+    # two and R2 takes the lesser. What must still hold is that the fraction never makes the
+    # contract cap unreachable -- a $250 contract fits one position at this float -- and that a
+    # PROD profile keeps the exact identity (its ceiling is the previous 0.25).
+    assert cfg["capital"] * cfg["max_position_fraction"] >= cfg["max_cost_per_contract"]
+    prod = load_config(env={"TBOT_PROFILE": "prod"})
+    assert prod["capital"] * prod["max_position_fraction"] == prod["max_cost_per_contract"]
 
 
 def test_operator_limits_are_present():
@@ -206,10 +214,13 @@ def test_operator_limits_are_present():
     history -- to an explicit ceiling R16 enforces before an order reaches the
     venue, independent of the dollar caps above and of any single strategy's
     own limit.
+
+    **15 since 2026-10-13**, the operator's "Max trades per day make it 15"; it was 20
+    ("Max 20 trades.", 2026-09-17) until then.
     """
     cfg = load_config(env={})
     assert cfg["daily_trading_budget"] == 900.0
-    assert cfg["max_trades_per_day"] == 20
+    assert cfg["max_trades_per_day"] == 15
     assert cfg["max_cost_per_contract"] == 250.0
 
 

@@ -1629,7 +1629,10 @@ def test_prod_keeps_one_entry_in_a_twelve_minute_window():
     assert prod["opening_drive_end_min"] == 28.0
 
     paper = load_config({})
-    assert paper["opening_drive_max_fires_per_day"] == 8
+    # 8 until the operator's 13 Oct 2026 "Max trades per day make it 15": the drive's own count
+    # is set to the day's ceiling. The 30-minute re-fire gap below allows 12 fires at most, so
+    # this is a cap the clock never reaches; prod is still clamped to one (asserted above).
+    assert paper["opening_drive_max_fires_per_day"] == 15
     # 360.0 (15:30 ET), ten minutes inside the 15:40 flatten. It was 240 (13:30)
     # so the last entry could complete a full 2-hour hold -- the clean boundary
     # for measuring the strategy, but it left 2h10m of every session unusable.

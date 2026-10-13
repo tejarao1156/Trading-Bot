@@ -1240,3 +1240,51 @@ arm therefore stays "no data yet" until it fires once. That is the conservative 
 (unknown is not zero) and its cost: a quiet arm's sample starts at its first firing, which
 biases its mean away from zero. A heartbeat row per arm per session would remove the bias;
 it is not built.
+
+---
+
+## 13. The operator's caps of 13 Oct 2026 (STACK-1, commit 1)
+
+**What moved.** Three built-in defaults, on the operator's words "Max trades per day make
+it 15" and "you can increase the buying cap":
+
+| key | before | now | profile |
+|---|---|---|---|
+| `max_trades_per_day` | 20 | 15 | every profile (a lower count only tightens prod) |
+| `opening_drive_max_fires_per_day` | 8 | 15 | paper; prod stays clamped to 1 (`PROD_CEILINGS`) |
+| `max_position_fraction` | 0.25 | 0.40 | **paper only**: prod keeps 0.25 (new `PROD_CEILINGS` row, `PREVIOUS_CAPS`) |
+
+**What it is worth, measured.** On the $344.88 trading base R2's cap moves from $86.22 to
+$137.95 (`min(base x fraction, max_cost_per_contract)`; at the configured $1,000 float the
+$250 contract ceiling is the tighter of the two, so the old "cap and fraction agree"
+identity no longer holds on paper, by decision). R7's friction budget is 5% of the base,
+$17.24, and a round trip at the cost gate's $3.00 ceiling uses $3.00 of it: it binds at
+about 5 to 6 trades, well before 15. The drive's 30-minute re-fire gap allows at most 12
+fires a window, so its cap of 15 is one the clock never reaches. A larger position is a
+larger loss on the same stop (-50% of a $138 position is $69, 20% of the base); the kill
+switch (0.50) and the drawdown halt (0.80) are unchanged and are the bounds on that.
+
+**Deployment order, and why it matters.** `ConfigTable.seed` writes every key
+`ON CONFLICT DO NOTHING`, so the live settings table almost certainly holds 20, 8 and 0.25,
+and a row outranks a default: merging this and starting would change nothing, silently
+(section 10.3 is the same failure). Merge, then clear the three rows by name,
+`python -m tbot.storage.config_sync --apply max_trades_per_day opening_drive_max_fires_per_day max_position_fraction`,
+then start. The boot now logs an INFO line with the three values and where each came from,
+and an ERROR (a row or line equal to the old default) or WARNING (any other disagreement)
+naming every such key and that command; the Switches page draws the same reading.
+
+**The way back** is three rows set to 20, 8 and 0.25 (or the three `TBOT_*` lines), then a
+restart. Unlike the 5 Oct rollback these rows are not protected from a bare `--apply`: a row
+equal to an old default cannot be told from a stale seeded one, so never run a bare
+`--apply` after setting them.
+
+**Downstream, named so nobody finds it by surprise.** The entry-arms registry hashes
+`max_position_fraction` and the drive's fire cap from the shipped defaults, so its hash
+changes: output made after this is a new registry and is never pooled with the earlier
+forward sample (that is the registry working as designed). The open-clock replay follows
+"the rule as shipped" and now prints a 40% cap; its tests that reproduce the twelve REAL
+entries pin 0.25, the fraction they were decided under.
+
+**Not verified.** No live boot against the real settings table was run (no `.env`, no
+network, no Postgres); the claim that the table holds the old rows rests on `seed`'s
+documented behaviour and the 14 Sep measurement in `tests/test_config_sync.py`.

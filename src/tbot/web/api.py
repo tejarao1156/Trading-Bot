@@ -6445,12 +6445,14 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
     """
     try:
         from tbot.config import env_set_keys
-        from tbot.risk.cost_gate import COST_GATE_KEYS, cost_gate_reading
+        from tbot.risk.cost_gate import CAP_KEYS, COST_GATE_KEYS, cost_gate_reading
         from tbot.storage.config_sync import remedy_for
 
         pinned = env_set_keys(dict(env))
         sources: dict[str, str] = {}
-        for key in COST_GATE_KEYS:
+        # The cost gate's four and, beside them, the operator's three caps of 13 Oct 2026
+        # (STACK-1): one reading, one panel, so a stale row for any of the seven is said once.
+        for key in (*COST_GATE_KEYS, *CAP_KEYS):
             built_in = DEFAULTS.get(key)
             if key in pinned:
                 sources[key] = "environment"

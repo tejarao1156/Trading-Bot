@@ -62,13 +62,19 @@ def fixture_rows() -> list:
 
 def config() -> dict:
     from tbot.config import load_config
+    from tests.legacy_caps import LEGACY_CAPS
     from tests.legacy_cost_gate import LEGACY_COST_GATE
 
     # The golden was produced by the code as it stood at the merge base, whose R6 was ten times
     # friction. The claim under test is that capital events move nothing, not what R6 says, so the
     # rule grid is judged at the gate the golden was made under (the operator's 2026-10-05
     # override changed the shipped gate; tests/test_quick_profit_cost_gate.py covers that one).
-    cfg = load_config(env={}) | LEGACY_COST_GATE
+    #
+    # And at the position share it was made under: R2's cap is a figure in the golden
+    # (``affordable_cap`` 233.73 on a $934.92 float, 172.27 on $689.08), and the shipped share
+    # became 0.40 on 13 Oct 2026, paper only. tests/legacy_caps.py;
+    # tests/test_the_operator_caps.py covers what ships.
+    cfg = load_config(env={}) | LEGACY_COST_GATE | LEGACY_CAPS
     cfg["capital"] = 1000.0
     return cfg
 

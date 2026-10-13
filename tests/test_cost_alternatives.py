@@ -41,6 +41,7 @@ from tbot.research import cost_alternatives as ca
 from tbot.research.option_book_replay import BookQuote
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tbot.storage.roundtrips import RoundTrip
+from tests.legacy_caps import LEGACY_CAPS
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +53,7 @@ UTC = dt.UTC
 # subject here is the replay's arithmetic to the cent on recorded rows, and the shipped gate
 # removes one of the recorded picks before the ranking (QUICK-PROFIT-2), which is the live
 # drive's behaviour and has its own tests. See tests/legacy_cost_gate.py.
-CFG = {**load_config({}), **LEGACY_COST_GATE}
+CFG = {**load_config({}), **LEGACY_COST_GATE, **LEGACY_CAPS}
 
 
 def _load_script():

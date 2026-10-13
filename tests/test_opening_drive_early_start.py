@@ -44,6 +44,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.storage.config_table import BOUNDS, RELATIONS, validate_overlay
+from tests.legacy_caps import LEGACY_CAPS
 
 NEW = "opening_drive_first_entry_min"
 OLD = "opening_drive_start_min"
@@ -815,7 +816,11 @@ def test_the_same_morning_book_read_as_yesterdays_proposes_nothing(
 def test_the_budget_and_the_cap_are_what_they_were_at_nine_thirty_one(tmp_path):
     """One contract, the same budget, the same live cap: nothing but the clock
     moved."""
-    cfg = load_config({})
+    # The fraction is an INPUT of this test, not its subject (the subject is the clock): 0.25 is
+    # the value the $191.11 cap on a $764.44 float was measured at (tests/legacy_caps.py). The
+    # shipped default moved to 0.40 on 13 Oct 2026 (paper only); tests/test_the_operator_caps.py
+    # covers the drive's budget at that number.
+    cfg = {**load_config({}), **LEGACY_CAPS}
     assert cfg["opening_drive_budget_share"] == 1.0
     assert cfg["opening_drive_max_fires_per_day"] >= 1
     assert drive_budget(cfg) == pytest.approx(250.0)

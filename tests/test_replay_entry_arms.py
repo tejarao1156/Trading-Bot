@@ -35,8 +35,9 @@ from tests._entry_arms_support import (
     write_book,
 )
 from tests._entry_arms_support import at as _at
+from tests.legacy_caps import LEGACY_CAPS
 
-_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "replay_entry_arms.py"
+_SCRIPT =Path(__file__).resolve().parents[1] / "scripts" / "replay_entry_arms.py"
 UTC = dt.UTC
 DAY2 = DAY + dt.timedelta(days=1)
 OCT1 = dt.date(2026, 10, 1)
@@ -565,7 +566,10 @@ def test_the_script_read_the_floors_as_literals_instead_of_from_the_module(env, 
 
 
 def test_a_real_entry_was_replayed_at_a_budget_the_account_never_had():
-    cfg = ra.rule_config()
+    # The real entry was decided at R2's share of that day (1 Oct 2026: a quarter of buying
+    # power); the shipped share moved to 0.40 on 13 Oct 2026, paper only. The replay's
+    # `rule_config` is "the rule as shipped", so the share is an INPUT here (tests/legacy_caps.py).
+    cfg = {**ra.rule_config(), **LEGACY_CAPS}
     accounts = [ra.AccountPoint(_at(9, 50, day=OCT1), 939.0, 764.0),
                 ra.AccountPoint(_at(11, 0, day=OCT1), 700.0, 300.0)]
     full = ra.entry_budget(accounts, _at(10, 0, day=OCT1), cfg)
@@ -585,6 +589,10 @@ def test_a_real_entry_was_replayed_at_a_budget_the_account_never_had():
 
 def _calibrated_run(env, monkeypatch, accounts, *, limit=1.02):
     env.session(drop_snaps(OCT1, first_ask=1.02), day=OCT1)
+    # The real entry of 1 Oct 2026 was decided at a quarter of buying power (see above); the
+    # replay's shipped rule moved to 0.40 on 13 Oct 2026. The share is the entry's own.
+    shipped = ra.rule_config
+    monkeypatch.setattr(ra, "rule_config", lambda: {**shipped(), **LEGACY_CAPS})
     entry = ra.RealEntry(OCT1, _at(9, 46, 10, day=OCT1), CALL, "C", limit=limit)
     monkeypatch.setattr(ra, "read_real_entries", lambda path: ([entry], []))
     monkeypatch.setattr(ra, "read_accounts", lambda path: (accounts, []))

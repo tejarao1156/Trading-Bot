@@ -4347,9 +4347,23 @@ function renderCostGate(cg){
   const head=cg.ceiling_dollars!=null
     ? `Cost gate: R6 refuses friction above $${Number(cg.ceiling_dollars).toFixed(2)} a contract. `
     : "Cost gate: no fixed dollar ceiling (the quick-profit tier is off). ";
-  el.className="cap"+(cg.problem?" warn":"");
+  // The operator's three caps of 13 Oct 2026 (STACK-1), from the same reading. Server-decided:
+  // their values, where each came from, and -- when a row or a line still holds another number --
+  // the sentence that names the keys and the command that clears them.
+  const cp=cg.caps||null;
+  let capsLine="";
+  if(cp&&cp.values){
+    const cw=cp.what||{}, cs=cp.sources||{}, cd=cp.defaults||{}, cb=cp.previous||{};
+    const stale=new Set(cp.stale||[]);
+    capsLine="<br>Caps: "+(cp.keys||Object.keys(cp.values)).map(k=>{
+      const tip=`${cw[k]||""} Built-in ${cd[k]}; it was ${cb[k]} before 13 Oct 2026.`;
+      return `<span title="${esc(tip)}"${stale.has(k)?' style="color:var(--warn)"':""}>`
+        +`${esc(k)} = ${esc(String(cp.values[k]))} (${esc(String(cs[k]||"unknown"))})</span>`;
+    }).join(" · ")+(cp.problem?`<br><b>${esc(cp.problem)}</b>`:"");
+  }
+  el.className="cap"+((cg.problem||(cp&&cp.problem))?" warn":"");
   el.innerHTML=esc(head)+esc(cg.text||"")+".<br>"+parts.join(" · ")
-    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"");
+    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+capsLine;
 }
 
 // Open positions, as one chip beside the money. "Open now", not "opened today".

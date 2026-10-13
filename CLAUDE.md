@@ -90,8 +90,17 @@ request conflicts with one, say so before building.
   `config_sync --apply`) re-seeds it: the tool leaves them and names every key it
   would clear. **Deployment order:** merge, then clear the old
   `target_friction_multiple` row by name (`python -m tbot.storage.config_sync
-  --apply target_friction_multiple`), then start the new process. Every other
-  rule in this section stands.
+  --apply target_friction_multiple`), then start the new process.
+  *Operator caps, 2026-10-13:* `max_trades_per_day` 20 to 15,
+  `opening_drive_max_fires_per_day` 8 to 15 and `max_position_fraction` 0.25 to
+  0.40 ("Max trades per day make it 15", "you can increase the buying cap");
+  paper only for the position share, which a prod profile keeps at 0.25
+  (`PROD_CEILINGS`), and the drive stays at one fire a day there. A settings row
+  seeded from an old default outranks the new one, so the boot names every such
+  row and the command that clears it by name; deployment order: merge, clear
+  `max_trades_per_day`, `opening_drive_max_fires_per_day` and
+  `max_position_fraction` by name, then start. Every other rule in this section
+  stands.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
