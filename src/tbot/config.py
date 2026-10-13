@@ -465,7 +465,8 @@ DEFAULTS: dict[str, Any] = {
     # (docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md) is smaller, and these four keys
     # are exactly that and no more -- **as STACK-1 shipped them, all four at the values the
     # ladder has always had**, so that merge changed no exit decision on any path
-    # (tests/test_dyn_lite_equivalence.py). **PROFIT-TURN, below, moved two of them on paper.**
+    # (tests/test_dyn_lite_equivalence.py). **PROFIT-TURN, below, moved one of them on paper
+    # (`stop_fraction`) and left the loser cut off.**
     #
     #   stop_fraction              0.50 = the ladder's own stop (ExitRules.stop_fraction, which
     #       had no key: its dataclass default reached the engine). 0.10 to 0.50 as a row AND as
