@@ -5028,7 +5028,7 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
     import math
     from statistics import median
 
-    from tbot.risk.exits import SESSION_HOURS
+    from tbot.risk.exits import SESSION_HOURS, daily_decay_fraction
 
     decay_ceiling = (exit_rules.theta_budget * SESSION_HOURS
                      / exit_rules.max_hold_hours)
@@ -5056,14 +5056,14 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
 
         An unmeasured theta is not a rate: it is unbounded, and refused at ANY ceiling. It used
         to return ``exit_rules.assumed_daily_decay`` (118.8%), which a 65% ceiling refused by
-        arithmetic and a one-hour horizon's 130% would have admitted -- the same rule as
-        ``select_contract._too_fast``, which says why (DECAY-HORIZON, 13 Oct 2026).
+        arithmetic and a one-hour horizon's 130% would have admitted; and a NaN theta (or mid)
+        passed every comparison here. One definition of "unreadable" for this filter and the
+        drive's: :func:`tbot.risk.exits.daily_decay_fraction` (DECAY-HORIZON, 13 Oct 2026).
         """
         q = view.quote(row.occ_symbol)
         theta = None if q is None else q.theta
-        if theta is None or theta >= 0.0 or row.premium <= 0:
-            return math.inf
-        return abs(theta) / row.premium
+        decay = daily_decay_fraction(theta, row.premium)
+        return math.inf if decay is None else decay
 
     # (c) ROOM LEFT IN A CONTRACT THE BOOK ALREADY HOLDS. R2 caps the
     #     *position* -- what is already held in the contract plus this order,

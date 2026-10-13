@@ -54,6 +54,7 @@ from tbot.risk.exits import (
     ENTRY_DECAY_HORIZON_HOURS,
     SESSION_HOURS,
     ExitRules,
+    daily_decay_fraction,
     entry_decay_ceiling,
     entry_decay_horizon_hours,
 )
@@ -168,8 +169,57 @@ def test_an_unreadable_theta_was_admitted_under_the_one_hour_ceiling(horizon, th
     assert _pick([_decaying(0.20)], cfg) is not None
 
 
+NAN, INF = float("nan"), float("inf")
+
+
 @pytest.mark.parametrize("horizon", [0.5, 1.0, 2.0])
-def test_the_desk_universe_admitted_a_contract_with_no_theta_under_the_one_hour_ceiling(horizon):
+@pytest.mark.parametrize("theta", [NAN, INF, -INF])
+def test_a_nan_theta_passed_the_decay_ceiling(horizon, theta):
+    """The drive's decay test read a NaN theta as a slow one and PICKED the contract at 96% a day
+    (found 13 Oct 2026, beside this change). ``theta >= 0.0`` is False for NaN, so it was not "no
+    decay", and ``abs(nan) / mid > ceiling`` is False, so it was not "too fast"; the docstring
+    said unknown counts as yes. ``inf`` and ``-inf`` are no reading either (``-inf`` was refused
+    only because the quotient happens to be infinite). Refused at every horizon, by the
+    selection and by the desk's universe (the next test) through one definition of "unreadable".
+    """
+    cfg = {**load_config(env={}), KEY: horizon}
+    victim = dataclasses.replace(_decaying(0.96), theta=theta)
+    assert _pick([victim], cfg) is None, f"theta={theta} was picked at a {horizon} h horizon"
+    # the same contract with a READABLE theta of 96% a day: inside the one-hour ceiling, over
+    # the two-hour one -- so the refusal above is the theta, not the contract
+    readable = _pick([_decaying(0.96)], cfg)
+    assert (readable is not None) is (horizon < 1.4)
+
+
+def test_a_nan_mid_under_a_finite_theta_passed_the_decay_ceiling():
+    """The other operand: a theta whose absolute value is finite over a mid that is NaN (or
+    infinite, or zero, or negative) is not a rate either. Asked of the one function both entry
+    filters use, because the selection would refuse such a contract at a LATER stage anyway and
+    a test through ``select_contract`` could not tell the decay stage from the liquidity one."""
+    assert daily_decay_fraction(-0.9, NAN) is None
+    assert daily_decay_fraction(-0.9, INF) is None
+    assert daily_decay_fraction(-0.9, 0.0) is None
+    assert daily_decay_fraction(-0.9, -0.75) is None
+    assert daily_decay_fraction(NAN, 0.75) is None
+    assert daily_decay_fraction(INF, 0.75) is None
+    assert daily_decay_fraction(-INF, 0.75) is None
+    assert daily_decay_fraction(NAN, NAN) is None
+    assert daily_decay_fraction(None, 0.75) is None
+    assert daily_decay_fraction(-0.9, None) is None
+    assert daily_decay_fraction(0.0, 0.75) is None and daily_decay_fraction(0.1, 0.75) is None
+    # and a readable pair is the rate, to the digit
+    assert daily_decay_fraction(-0.75, 0.75) == pytest.approx(1.0)
+    assert daily_decay_fraction(-0.375, 0.75) == pytest.approx(0.5)
+    # through the selection: a NaN quote is never picked, whichever stage refuses it
+    for bid, ask in ((NAN, NAN), (INF, INF)):
+        q = dataclasses.replace(_decaying(0.5), bid=bid, ask=ask)
+        assert _pick([q], load_config(env={})) is None
+
+
+@pytest.mark.parametrize("horizon", [0.5, 1.0, 2.0])
+@pytest.mark.parametrize("theta", [None, NAN, INF, -INF])
+def test_the_desk_universe_admitted_a_contract_with_no_theta_under_the_one_hour_ceiling(
+        horizon, theta):
     """The desk's half: ``_candidate_universe`` charged an unreadable theta at the assumed
     118.8% and compared it with the ceiling, so 130% admitted it. The recorded row with its
     theta removed must be dropped by the universe at every horizon while the measured one stays."""
@@ -190,10 +240,10 @@ def test_the_desk_universe_admitted_a_contract_with_no_theta_under_the_one_hour_
     assert kept, "premise: the recorded book keeps at least one contract at this horizon"
     victim = kept[0]
     blanked = dataclasses.replace(
-        snap, quotes=[dataclasses.replace(q, theta=None) if q.occ_symbol == victim else q
+        snap, quotes=[dataclasses.replace(q, theta=theta) if q.occ_symbol == victim else q
                       for q in snap.quotes])
     after = [r.occ_symbol for r in universe(blanked)["rows"]]
-    assert victim not in after, "a contract with no theta stayed in the desk's universe"
+    assert victim not in after, f"theta={theta} stayed in the desk's universe"
     assert set(after) == set(kept) - {victim}, "removing one theta moved other contracts"
 
 

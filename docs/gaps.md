@@ -1348,3 +1348,73 @@ then decide.
 **Not verified.** No live boot, no order, no real quote: everything above is code run against
 recorded paths and synthetic books. The R6 cost gate is deliberately unchanged
 (`min(stated target, +50%, quick_profit_dollars)`): nothing here is a target.
+
+---
+
+## 15. The entry decay horizon (13 Oct 2026, DECAY-HORIZON)
+
+**Built.** A new key, `entry_decay_horizon_hours`: 1.0 on paper, bounds 0.5 to 4.0 (a row and a
+`TBOT_ENTRY_DECAY_HORIZON_HOURS` line alike, one declaration, `config.ENTRY_DECAY_RANGES`), pinned
+at 2.0 on a prod profile through all three doors (`PROD_PINNED`). The opening drive's
+`select_contract` and the signal desk's candidate universe both read it through one function
+(`risk.exits.entry_decay_horizon_hours`), so the ceiling `theta_budget x 6.5 / horizon` is **130%
+of premium a day** where the module constant of two hours made it 65%. A configuration that names
+no horizon (a registered research protocol's pinned picker) reads 2.0, so a frozen trial's picks
+cannot be moved by a live setting. The operator, answering the diagnosis that the drive bought
+nothing from 09:31 to 10:14: "Even short trades with profits are good."
+
+**What it does on the recorded books (read-only, `tests/fixtures`, 14 Webull chains of 28 Sep to
+1 Oct, calls and puts, budgets $137.95 and $250).** Contracts that survive the whole drive funnel
+(offered price and cost gate included; the RICH skip is not replayed, the fixtures carry no term
+structure): calls 104 -> 138 and puts 55 -> 86 at $137.95, calls 191 -> 235 and puts 101 -> 140 at
+$250. **The pick moves, not only the count.** On 32 of 56 book-by-right-by-budget cells the pick
+CHANGES, and on all 32 it moves to an EARLIER expiry (the drive takes the nearest expiry, then the
+highest delta): at $137.95 the median decay of the picks that changed goes from 46% to 95% of
+premium a day. The 65 newly admitted contracts at $137.95 decay 65% to 105% a day (median 80%).
+On the 13 Oct books the diagnosis replayed (44 books, 09:30 to 10:14 ET, 0 picks at 65%) a pick
+exists on 41 of 44 for calls and 42 of 44 for puts at 130%. Against the base commit's own code
+(43f05cf exported and run beside this tree) 120 recorded cells are byte-identical at a horizon of
+2.0; at the shipped 1.0, 81 of the 120 differ and 5 go from no pick to a pick (all on the Cboe
+capture of 3 Sep: `TSLA260904P00352500`, the contract the decay filter was written to refuse at
+97.3% a day, and `TSLA260904C00397500` at the $100 budget).
+
+**What it does NOT claim.** Admitting these contracts is a decision to take short trades, not a
+measured edge. The QUICK-PROFIT ladder replays at -$167 on the 22 live lots (-$7.57 a lot, 9
+winners of 22), and the repository's own tape put 1-DTE expectancy at -$7.75 a trade against -$0.56
+at 6-8 DTE on a two-hour hold. A one-hour hold on these contracts has not been measured forward.
+The drive's own ranking turns a looser ceiling into a nearer, faster-decaying pick wherever a
+slower one existed; that is the arithmetic of "nearest expiry, highest delta" and is stated here
+so it is not discovered on a fill.
+
+**One consequence that was NOT asked for, and is closed.** An unreadable theta was refused by
+arithmetic: it was charged at the ladder's assumed 118.8% a day and the ceiling was 65%. At 130%
+the same comparison admits it, so a change that only meant to move a horizon would have bought
+every contract with no theta (`chain._f` reads a vendor's `--` as 0.0; 637 of 4,720 rows of the
+3 Sep capture). The drive and the desk now refuse an unreadable theta at EVERY horizon
+(`test_an_unreadable_theta_was_admitted_under_the_one_hour_ceiling`); at two hours the answer is
+unchanged.
+
+**A pre-existing hole in the same test, closed beside it (found 13 Oct 2026 by the
+NO-CONTRACT-REASON build).** A NaN theta passed the decay ceiling at EVERY horizon, including the
+two hours that shipped: `theta >= 0.0` and `abs(nan) / mid > ceiling` are both False for NaN, so
+the contract was neither "no decay" nor "too fast" and was PICKED at 96% a day, by the drive and
+by the desk's universe alike. "Unreadable" is now one function
+(`risk.exits.daily_decay_fraction`: both operands finite, theta negative, mid positive, else
+`None`), which both filters ask and refuse at any ceiling
+(`test_a_nan_theta_passed_the_decay_ceiling`, `test_a_nan_mid_under_a_finite_theta_...`).
+
+**Downstream, named.** The entry-arms registry hashes the key, so every registry hash moves once
+and output made after this is a new registry, never pooled with the earlier forward sample. The
+`FLIP-A` protocol pins its own picker configuration and names no horizon, so its picks are
+unmoved. Tests that were struck at the 65% ceiling (recorded entries, a measurement quoted in a
+docstring) pin it through `tests/legacy_entry_horizon.py`, in the `LEGACY_CAPS` convention.
+
+**Way back.** One row to SET (not clear): `entry_decay_horizon_hours` 2, or
+`TBOT_ENTRY_DECAY_HORIZON_HOURS=2`, then a restart. The row is named by `standing_rollback_rows`,
+so a bare `config_sync --apply` leaves it. There is no deployment-order step: the key is new, so
+no seeded row can hold it off; its first boot seeds the default as a row.
+
+**Not verified.** No live boot, no order, no real quote and no model: the boot line and the
+Switches reading were run against the application built by `app.build` in tests, and the picks
+against recorded chains. The 13 Oct figures are the diagnostician's (`variants.txt`), not
+re-run: the recorded book lives under `~/.trading-bot`, which this build did not read.

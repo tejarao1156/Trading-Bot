@@ -112,6 +112,7 @@ __all__ = [
     "ExitRules",
     "SpotTrail",
     "TrendVerdict",
+    "daily_decay_fraction",
     "desired_stop",
     "donchian_trend_verdict",
     "entry_decay_ceiling",
@@ -834,6 +835,30 @@ def entry_decay_horizon_hours(config: Mapping[str, Any] | None = None) -> float:
                   "decay filters use %s hours, the horizon they were derived on",
                   raw, low, high, ENTRY_DECAY_HORIZON_HOURS)
     return ENTRY_DECAY_HORIZON_HOURS
+
+
+def daily_decay_fraction(theta: float | None, mid: float | None) -> float | None:
+    """A contract's decay as a share of its premium per day, or ``None`` when it is unreadable.
+
+    The one place the two entry filters (the opening drive's decay stage and the desk's
+    candidate universe) turn a vendor's theta and mid into a rate, and the one place "unknown
+    counts as too fast" is decided. A reading is usable only when BOTH are finite numbers, the
+    theta is negative (a long option does not decay at nothing or gain from time) and the mid is
+    positive. Anything else is ``None``, which the callers refuse at any ceiling.
+
+    **NaN is unreadable, not "not over".** Every comparison with NaN is False: ``theta >= 0.0``
+    passed it as negative, ``abs(nan) / mid > ceiling`` passed it as slow, and a contract with a
+    NaN theta was PICKED at 96% a day (found 13 Oct 2026). The same holds for a NaN mid under a
+    finite theta, and ``inf`` is no reading. Named test: ``test_a_nan_theta_passed_the_decay_
+    ceiling`` (in ``tests/test_entry_decay_horizon.py``).
+    """
+    if theta is None or mid is None:
+        return None
+    if not (math.isfinite(theta) and math.isfinite(mid)):
+        return None
+    if theta >= 0.0 or mid <= 0.0:
+        return None
+    return abs(theta) / mid
 
 
 def entry_decay_ceiling(config: Mapping[str, Any] | None = None) -> float:

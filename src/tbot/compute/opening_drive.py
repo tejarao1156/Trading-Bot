@@ -156,7 +156,12 @@ from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.nasdaq_chain import ASSUMED_DELAY_S as ASSUMED_BOOK_DELAY_S
 from tbot.market_calendar import ET, Session, session_for
 from tbot.risk.cost_gate import cost_gate, passes_cost_gate
-from tbot.risk.exits import SESSION_HOURS, ExitRules, entry_decay_horizon_hours
+from tbot.risk.exits import (
+    SESSION_HOURS,
+    ExitRules,
+    daily_decay_fraction,
+    entry_decay_horizon_hours,
+)
 from tbot.risk.rules import passes_liquidity
 
 log = logging.getLogger(__name__)
@@ -1208,12 +1213,11 @@ class DriveFilter:
         Unknown is not zero, and zero is the permissive answer here: a missing or
         non-negative theta is charged at the rate the exit ladder will manage the
         position under, which is over the ceiling and therefore refused. The desk
-        path reasons identically.
+        path reasons identically. This is the rate REPORTED for an unreadable contract
+        (the assumed one); whether it is REFUSED is :meth:`decay_is_unreadable`.
         """
-        mid = q.mid
-        if q.theta is None or q.theta >= 0.0 or mid is None or mid <= 0:
-            return self.assumed_decay
-        return abs(q.theta) / mid
+        decay = daily_decay_fraction(q.theta, q.mid)
+        return self.assumed_decay if decay is None else decay
 
     def decay_is_unreadable(self, q: OptionQuote) -> bool:
         """True when ``q`` has no usable theta or mid: refused at ANY ceiling.
@@ -1224,9 +1228,14 @@ class DriveFilter:
         been admitted by a change that only meant to move the horizon (four tests named it:
         `test_an_unreadable_theta_is_refused_rather_than_read_as_free`). The rule is the
         refusal, so it is the refusal; at two hours the answer is the one the comparison gave.
+
+        **And NaN is unreadable.** `theta >= 0.0` and `abs(nan) / mid > ceiling` are both
+        False for NaN, so a contract with a NaN theta (or a NaN mid) passed this stage as a
+        slow one and was PICKED at 96% a day. "Unreadable" is decided in one function,
+        `tbot.risk.exits.daily_decay_fraction`, which the desk's candidate universe asks
+        too: `test_a_nan_theta_passed_the_decay_ceiling`.
         """
-        mid = q.mid
-        return q.theta is None or q.theta >= 0.0 or mid is None or mid <= 0
+        return daily_decay_fraction(q.theta, q.mid) is None
 
     def slow_enough(self, q: OptionQuote) -> bool:
         return (not self.decay_is_unreadable(q)
