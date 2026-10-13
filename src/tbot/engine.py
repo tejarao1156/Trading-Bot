@@ -3865,7 +3865,11 @@ class Engine:
                     _quote_age = age_by_symbol[pos.occ_symbol]
                     quote_age_s = None if math.isinf(_quote_age) else _quote_age
                 elif snapshot is not None and quote is not None:
-                    quote_age_s = snapshot.quote_age_for(quote)
+                    # A SELL never acts on an age inferred from neighbours: an
+                    # unstamped row keeps the whole book's oldest stamp
+                    # (DATA-AGE-BAND), the band reading is for entries only.
+                    quote_age_s = snapshot.quote_age_for(
+                        quote, unstamped_scope="whole_book")
                 else:
                     quote_age_s = None
                 sigma_1m, sigma_1m_n = self._minute_sigma.sigma_1m()

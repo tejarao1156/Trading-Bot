@@ -27,7 +27,12 @@ The rule these tests pin, all of it conservative:
   a row outside the band, and a band with no stamped row at all, all read the
   WHOLE book's oldest stamp -- today's behaviour: an unknown is never fresher
   than the oldest known;
-* a book with no unstamped row reads exactly what it read before.
+* a book with no unstamped row reads exactly what it read before;
+* this is the ENTRY reading (the default ``unstamped_scope="band"``). A SELL keeps
+  the whole book's oldest stamp (``unstamped_scope="whole_book"``), as the
+  coordinator ruled: see ``test_an_exit_was_aged_over_the_neighbours_of_an_
+  unstamped_row.py``, which also fails the build on an exit-side call that reads
+  the band.
 
 Every test is named after the mistake. Tests 1 and 2 are red on the code that
 shipped as DATA-AGE F1 and green on this change; tests 3, 4 and the single-source

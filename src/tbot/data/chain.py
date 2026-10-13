@@ -30,8 +30,17 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-__all__ = ["ChainSnapshot", "OptionQuote", "occ_symbol", "parse_cboe",
-           "parse_occ_symbol"]
+__all__ = ["UNSTAMPED_BAND", "UNSTAMPED_WHOLE_BOOK", "ChainSnapshot",
+           "OptionQuote", "occ_symbol", "parse_cboe", "parse_occ_symbol"]
+
+UNSTAMPED_BAND = "band"
+"""``ChainSnapshot.quote_age_for(unstamped_scope=...)``: an unstamped row is aged
+over its own tradeable band. The default, and the ENTRY-side reading."""
+
+UNSTAMPED_WHOLE_BOOK = "whole_book"
+"""``ChainSnapshot.quote_age_for(unstamped_scope=...)``: an unstamped row is aged
+at the whole book's oldest stamp (DATA-AGE F1). The reading every call that feeds
+a SELL decision passes, as a string literal so a call site reads as intent."""
 
 # OCC 21-character symbol: root(6, space-padded) + YYMMDD + C/P + strike(8, x1000)
 #
@@ -356,8 +365,9 @@ class OptionQuote:
         primary book, ``webull_chain``, never attaches a stamp more than
         ``quote.MAX_CLOCK_AHEAD_S`` ahead of its ingest clock (it ships the row
         unstamped, and :meth:`ChainSnapshot.quote_age_for` ages that at the
-        oldest stamp among the rows in its own tradeable band, or the whole
-        book's when it has none). DATA-AGE F2, DATA-AGE-BAND.
+        oldest stamp among the rows in its own tradeable band on an entry, or
+        the whole book's when it has none or on an exit). DATA-AGE F2,
+        DATA-AGE-BAND.
         """
         if self.quoted_at is None:
             return None
@@ -471,10 +481,12 @@ class ChainSnapshot:
     such a book a row with no ``quoted_at`` is not read at the book's age -- the
     MEDIAN stamp, fresher than a row stamped hours ago -- but at the oldest
     stamp among the stamped rows in its OWN tradeable band
-    (:class:`~tbot.compute.confidence.TradeableBand`; DATA-AGE-BAND), and at the
-    whole book's oldest stamp (:attr:`measured_age_s`) when it has no band to be
-    judged in, still worse-of with :attr:`data_age_s`, so a declared delay that
-    beat the stamps is never read below. With no stamped row at all (the
+    (:class:`~tbot.compute.confidence.TradeableBand`; DATA-AGE-BAND) when the
+    age feeds an ENTRY, and at the whole book's oldest stamp
+    (:attr:`measured_age_s`) when it has no band to be judged in or when the age
+    feeds a SELL (``quote_age_for(unstamped_scope="whole_book")``), still
+    worse-of with :attr:`data_age_s`, so a declared delay that beat the stamps is
+    never read below. With no stamped row at all (the
     declared-delay fallback) there is no oldest stamp to read and the row keeps
     :attr:`data_age_s`; a book that leaves this ``None`` is read exactly as
     before (DATA-AGE F1). Which of the two bases won (``"measured_stamps"`` or
@@ -834,7 +846,8 @@ class ChainSnapshot:
         return max(ages) if ages else None
 
     def quote_age_for(self, *quotes: OptionQuote,
-                      band: TradeableBand | None = None) -> float:
+                      band: TradeableBand | None = None,
+                      unstamped_scope: str = UNSTAMPED_BAND) -> float:
         """The age a **per-order** risk gate should read for these contracts.
 
         ``data_age_s`` is what the source declares about the *book*: on the
@@ -935,21 +948,53 @@ class ChainSnapshot:
         be established, or a band holding no stamped row at all. An unknown
         is never fresher than the oldest known. A book with no unstamped row
         never reaches this branch, and reads what it always read.
+
+        **``unstamped_scope`` says which decision the age feeds, and it is
+        keyword-only so a call site reads as intent.** ``"band"`` (the default)
+        is the reading above, for an ENTRY: the drive's and the desk's
+        order intents (R9), the funnel. ``"whole_book"`` is what DATA-AGE F1
+        shipped -- the oldest stamp over the whole book, wings included -- for
+        anything that feeds a SELL: the trail's ``quote_age_s``, the
+        quick-profit tier's "fresh, printed bid" gate, the stop and target
+        marks, a research replay that mirrors the live exit ladder. An exit may
+        not act on an age INFERRED from neighbours: CLAUDE.md section 4 has the
+        quick-profit tier selling only off a fresh, printed bid, and section 2
+        has an unknown take the conservative reading. The two scopes agree on
+        every book with no unstamped row (and on a stamped row always).
+
+        A value that is neither is read as ``"whole_book"``, never as the
+        band, and never raises: this gate sits inside the exit stage, where a
+        raise skips the position's STOP for the cycle, and a mistyped scope
+        must fail on the side that refuses.
+        ``test_every_exit_in_the_tree_reads_the_whole_book_age_of_an_unstamped_row``
+        fails the build when an exit-side call site does not say so.
         """
         age = self.data_age_s
         priced = self.priced_age_s
         if priced is not None and priced > age:
             age = priced
+        # Anything but the band is the whole book: the conservative side.
+        read_band = unstamped_scope == UNSTAMPED_BAND
+        if not read_band and unstamped_scope != UNSTAMPED_WHOLE_BOOK:
+            _log_unknown_scope_once(unstamped_scope)
         # The unknown-row reader, built at most once and only for a row that
         # needs it: a book with no unstamped row never constructs it, which is
         # what keeps every recorded book byte-identical.
         unknown: _UnstampedAge | None = None
+        whole_book_oldest: float | None = None
+        whole_book_read = False
         for q in quotes:
             measured = q.measured_age_s(self.ingest_ts)
             if measured is None and self.age_basis is not None:
-                if unknown is None:
-                    unknown = _UnstampedAge(self, band)
-                measured = unknown.age_of(q)
+                if read_band:
+                    if unknown is None:
+                        unknown = _UnstampedAge(self, band)
+                    measured = unknown.age_of(q)
+                else:
+                    if not whole_book_read:
+                        whole_book_oldest = self.measured_age_s
+                        whole_book_read = True
+                    measured = whole_book_oldest
             if measured is not None and measured > age:
                 age = measured
         return age
@@ -989,6 +1034,20 @@ _BAND_UNREADABLE_LOGGED = False
 once this process. The path is reached only by an unstamped row, which no
 recorded capture contains, so one line is evidence and a line per row per cycle
 would be noise."""
+
+_UNKNOWN_SCOPES_LOGGED: set[str] = set()
+"""Scope values already warned about, so a mistyped one on an exit path that runs
+every cycle for every held position is one line, not one per call."""
+
+
+def _log_unknown_scope_once(scope: object) -> None:
+    key = repr(scope)
+    if key in _UNKNOWN_SCOPES_LOGGED or len(_UNKNOWN_SCOPES_LOGGED) >= 8:
+        return
+    _UNKNOWN_SCOPES_LOGGED.add(key)
+    log.warning("quote_age_for was given unstamped_scope=%s, which is neither "
+                "%r nor %r; it is read as the whole book, the conservative side",
+                key, UNSTAMPED_BAND, UNSTAMPED_WHOLE_BOOK)
 
 
 class _UnstampedAge:
