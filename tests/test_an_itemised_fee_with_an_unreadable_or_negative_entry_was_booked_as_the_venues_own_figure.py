@@ -32,6 +32,7 @@ import pytest
 from tbot.broker.base import OrderStatus, order_records
 from tbot.broker.fees import schedule_for
 from tbot.broker.webull import (
+    WebullBroker,
     _number,
     _venue_itemised_fee,
     _venue_itemised_total,
@@ -48,7 +49,10 @@ from tests.test_exv1_fill_epoch_and_fees import (
     broker as fill_broker,
 )
 from tests.test_the_venue_nests_the_order_one_level_below_the_row import (
+    CREDS,
     LIVE_FILLED_BUY,
+    READ_AT,
+    FakeVenue,
 )
 
 COID = "f" * 32
@@ -295,6 +299,25 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
               if r.name == WEBULL_LOG and "booked at" in r.getMessage()]
     assert f"${defective:.4f}" not in line, (
         "the booking line presented a partial sum as the venue's itemised figure")
+
+
+@pytest.mark.parametrize("bad", [entry("n/a"), entry("-0.02")])
+def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_venues_own_figure_through_reconcile(
+        bad):
+    """The path the book actually reads the venue's history by: ``reconcile``
+    answers the filled order, and its fill is what ``apply_fill`` charges. Not a
+    direct call of ``_fills_from_row``, so a second route to the same booking
+    cannot keep the old reading."""
+    row = row_of([entry("0.02"), entry("0.03", "CLEARING_FEE"), bad])
+    b = WebullBroker(**CREDS, orders=FakeVenue(history=[row]),
+                     clock=lambda: READ_AT, sleep=lambda _s: None)
+
+    found = b.reconcile()
+    fill = next(o for o in found if o.order_id == row["client_order_id"]).fills[0]
+
+    assert fill.fee_basis == "modelled"
+    assert fill.fees == pytest.approx(schedule_fee(Side.BUY, 1, fill.price))
+    assert fill.fees != pytest.approx(the_defective_sum(row))
 
 
 # ------------------------------------------------- the readers, side by side
