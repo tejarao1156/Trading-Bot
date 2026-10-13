@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "example": true,
+  "note": "EXAMPLE ONLY. This file shows the registry format and nothing else: it was not measured, it is not a finding and no hypothesis here is recommended. Copy it, change the names, register the copy with --register, then grade. threshold is a PERCENT of the open (0.3 means 0.30 percent); arm, drag and x are basis points of the fill price; at_minute is the Eastern wall-clock minute at which the signal is known (09:31 is when the first final one-minute bar closes) and the fill is the next bar's open. holdout_cutoff and round_trip_cost_bp are part of what is registered: moving either is a new hypothesis. The cost is an ASSUMPTION about the underlying's spread, not a measurement of any option's.",
+  "holdout_cutoff": "2024-07-01",
+  "round_trip_cost_bp": 2.0,
+  "hypotheses": [
+    {
+      "name": "example_follow_first_move_0931_hold_30m",
+      "note": "Follow the move from the open if it is at least 0.30 percent when the first bar closes at 09:31; hold 30 minutes.",
+      "entry": {"rule": "follow_move", "threshold": 0.3, "at_minute": "09:31"},
+      "exit": {"rule": "fixed_minutes", "n": 30},
+      "direction": "both"
+    },
+    {
+      "name": "example_fade_first_move_0931_hold_30m",
+      "note": "The same trigger, taken the other way (fade the move).",
+      "entry": {"rule": "fade_move", "threshold": 0.3, "at_minute": "09:31"},
+      "exit": {"rule": "fixed_minutes", "n": 30},
+      "direction": "both"
+    },
+    {
+      "name": "example_follow_at_1001_when_quiet_hold_60m",
+      "note": "At 10:01 follow the direction of the move from the open, but only if no close since the open has reached 1.5 percent from it; hold 60 minutes.",
+      "entry": {"rule": "follow_after_quiet", "threshold": 1.5, "at_minute": "10:01"},
+      "exit": {"rule": "fixed_minutes", "n": 60},
+      "direction": "both"
+    }
+  ]
+}
