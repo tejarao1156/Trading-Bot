@@ -1059,6 +1059,120 @@ def load_fills(conn: sqlite3.Connection, *,
     return out
 
 
+# ------------------------------- the cross-venue fills the replay is KNOWN to skip
+#
+# CP1-2. Replay refuses a fill reported by one venue against a position held at
+# another (see `rebuild_portfolio`), and says so at ERROR on every boot. Three
+# such fills are permanent history -- 2026-09-22's phantom simulator sells -- so
+# the line fired at every boot for weeks with nothing anyone could do, and an
+# alarm nobody can act on is read as wallpaper: the day a real new cross-venue
+# fill lands it arrives in the same sentence. Hence a short, explicit list of
+# the fills a person has looked at and accepted, and a report that keeps the two
+# apart. **Reporting only**: which fills are skipped, and the book they leave,
+# are decided before this list is read and never by it.
+
+CROSS_VENUE_BASELINE_PATH = Path(__file__).with_name("cross_venue_baseline.tsv")
+
+
+@dataclass(frozen=True)
+class AcknowledgedFill:
+    """One line of ``cross_venue_baseline.tsv``: a skipped fill someone accepted."""
+
+    key: str                  # the ledger's natural key: `fill.idempotency_key`
+    filled_on: str            # the fill's Eastern market date (ISO)
+    acknowledged_on: str      # the day it was accepted (ISO)
+    acknowledged_by: str      # who accepted it
+    why: str                  # what it is and why skipping it is right
+
+
+def load_cross_venue_baseline(path: Path | None = None) -> dict[str, AcknowledgedFill]:
+    """The acknowledged cross-venue fills, by natural key. Never raises.
+
+    The file is tab-separated, one fill per line, five fields::
+
+        key <TAB> filled_on <TAB> acknowledged_on <TAB> acknowledged_by <TAB> why
+
+    A line starting with ``#`` and a blank line are skipped (a key itself holds
+    ``|`` and ``#``, so neither can be a field delimiter or a trailing comment).
+
+    **A list that cannot be read acknowledges nothing**, which is more noise and
+    never less: an unreadable or missing file, and every line that is not five
+    non-empty tab-separated fields with two ISO dates and no stray padding, is
+    skipped and named at WARNING, so each fill it would have covered stays an
+    ERROR. ``build()`` is not inside any ``try``; a hand-edited file must not be
+    able to stop the process, and a line that is not understood must not be
+    guessed at -- and a key is matched whole, never by prefix.
+    """
+    path = CROSS_VENUE_BASELINE_PATH if path is None else path
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        log.warning("the cross-venue baseline %s could not be read (%s); no "
+                    "skipped fill is acknowledged, so every one is reported as "
+                    "NEW", path, exc)
+        return {}
+    out: dict[str, AcknowledgedFill] = {}
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        fields = line.split("\t")
+        problem = None
+        if len(fields) != 5:
+            problem = f"{len(fields)} tab-separated field(s), not 5"
+        elif any(not f or f != f.strip() for f in fields):
+            problem = "an empty field, or one padded with whitespace"
+        else:
+            try:
+                dt.date.fromisoformat(fields[1])
+                dt.date.fromisoformat(fields[2])
+            except ValueError:
+                problem = "a date that is not YYYY-MM-DD"
+        if problem is None and fields[0] in out:
+            problem = "a key already acknowledged on an earlier line"
+        if problem is not None:
+            log.warning("%s line %d is not a usable acknowledgement (%s) and "
+                        "was skipped: %.120r", path.name, number, problem, line)
+            continue
+        out[fields[0]] = AcknowledgedFill(*fields)
+    return out
+
+
+def _report_cross_venue_skips(refused: list[tuple[str | None, str, str]]) -> None:
+    """Say what replay skipped: the known ones once at INFO, anything else ERROR.
+
+    ``refused`` is ``(natural key, venue the fill reported, message)`` per
+    skipped fill. The ERROR keeps the sentence it always had and gains the count
+    of fills that are NOT on the list, and it lists only those -- so the three
+    old ones are never re-listed to bury the fourth.
+    """
+    if not refused:
+        return
+    baseline = load_cross_venue_baseline()
+    legacy = [r for r in refused if r[0] in baseline]
+    new = [r for r in refused if r[0] not in baseline]
+    if legacy:
+        venues: dict[str, int] = {}
+        for _key, venue, _msg in legacy:
+            venues[venue] = venues.get(venue, 0) + 1
+        days = sorted({baseline[k].filled_on for k, _v, _m in legacy})
+        log.info(
+            "replay: %d legacy cross-venue fill(s) acknowledged in %s, none "
+            "absorbed into the book (%s; filled %s)", len(legacy),
+            CROSS_VENUE_BASELINE_PATH.name,
+            ", ".join(f"{n} reported by {v}" for v, n in venues.items()),
+            days[0] if len(days) == 1 else f"{days[0]} to {days[-1]}")
+    if new:
+        # One line, not one per fill. A repeating wall of ERROR is how 56,669
+        # warnings went unread here; the list is what is still unaccepted.
+        log.error(
+            "replay skipped %d cross-venue fill(s) (%d NEW, not in the "
+            "acknowledged baseline %s; %d legacy acknowledged and logged at "
+            "INFO); the book describes the venue holding each position and "
+            "these were not absorbed into it -- reconcile by hand: %s",
+            len(refused), len(new), CROSS_VENUE_BASELINE_PATH.name, len(legacy),
+            " | ".join(f"{msg} [fill key {key}]" for key, _v, msg in new))
+
+
 def _interleave(rows: list[tuple[str, str, Fill]],
                 events: list[CapitalEvent]):
     """The fills in ledger order, each capital event placed before the first fill
@@ -1121,6 +1235,7 @@ def _whole_book_replay(rows: list[tuple[str, str, Fill]], starting_cash: float,
     net = 0.0
     touched: set[str] = set()
     cross_messages: list[str] = []
+    cross_refused: list[tuple[str | None, str, str]] = []
     for what, item in _interleave(rows, list(capital_events or ())):
         if what == "event":
             try:
@@ -1141,6 +1256,9 @@ def _whole_book_replay(rows: list[tuple[str, str, Fill]], starting_cash: float,
             if simulated:
                 cross += 1
                 cross_messages.append(str(exc))
+                # With the fill's natural key and the venue it reported, so the
+                # boot report can tell an acknowledged fill from a new one.
+                cross_refused.append((key, exc.fill_venue, str(exc)))
             continue
         if not done:
             continue
@@ -1153,7 +1271,8 @@ def _whole_book_replay(rows: list[tuple[str, str, Fill]], starting_cash: float,
                 trips += 1
             touched.discard(fill.occ_symbol)
     return whole, {"booked": booked, "round_trips": trips, "net": net,
-                   "cross_venue": cross, "cross_messages": cross_messages}
+                   "cross_venue": cross, "cross_messages": cross_messages,
+                   "cross_refused": cross_refused}
 
 
 def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
@@ -1189,6 +1308,13 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     float equity -- also printed as one ``mandate:`` line. Nothing in the ledger
     is deleted or edited. A ledger that has never recorded a real-venue fill (a
     temporary store, a laptop) replays exactly as before and prints no line.
+
+    **Skipped cross-venue fills are reported in two parts** (CP1-2). A fill
+    reported by one venue against a position held at another is skipped, never
+    absorbed. Those a person has acknowledged in ``cross_venue_baseline.tsv`` are
+    named once at INFO; any other is still the one ERROR, with a count of how
+    many are NEW. The list decides what is SAID and never what is skipped or
+    booked: the book is identical with it present, absent or unreadable.
 
     A pure function of the rows: no environment, no clock (``as_of`` is a
     label, excluded from equality), so an armed and an unarmed restart rebuild
@@ -1227,7 +1353,11 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
     real_desk = bool(real_venues_named(f.venue for _o, _k, f in rows))
     pf = Portfolio(starting_cash=starting_cash, real_desk=real_desk)
     applied = 0
-    refused: list[str] = []
+    # (natural key, venue the fill reported, message) per skipped fill. The key
+    # and venue are carried so the boot report can tell a fill someone has
+    # acknowledged from a new one (`_report_cross_venue_skips`); they change
+    # nothing about which fills are skipped.
+    refused: list[tuple[str | None, str, str]] = []
     excluded = 0
     excluded_lots: set[str] = set()      # contracts a simulated buy was left out of
     without_counted_lot = 0
@@ -1288,7 +1418,7 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
             if pf.apply_fill(fill, fill_key=key):
                 applied += 1
         except VenueMismatch as exc:
-            refused.append(str(exc))
+            refused.append((key, exc.fill_venue, str(exc)))
     measured = None
     if real_desk:
         accepted = {c.event_key for c in pf.book.capital}
@@ -1297,7 +1427,7 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
             [ev for ev in judged.usable if ev.event_key in accepted])
         # The simulated sells the OLD rule already refused as cross-venue keep
         # the words "cross-venue" in the boot record, and the one ERROR below.
-        refused = measured["cross_messages"] + refused
+        refused = measured["cross_refused"] + refused
         def cents(x: float) -> float:
             return round(float(x), 2) + 0.0          # never -0.0
 
@@ -1354,14 +1484,23 @@ def rebuild_portfolio(conn: sqlite3.Connection, starting_cash: float, *,
         # change is reported with its dollar amount, never silent.
         log.log(logging.INFO if ex.shift_float_equity == 0.0 else logging.WARNING,
                 "%s", line)
-    if refused:
-        # One line, not one per fill. This is permanent history: it prints on
-        # every boot for the life of the ledger, and a repeating wall of ERROR
-        # is how 56,669 warnings went unread here.
-        log.error(
-            "replay skipped %d cross-venue fill(s); the book describes the "
-            "venue holding each position and these were not absorbed into it "
-            "-- reconcile by hand: %s", len(refused), " | ".join(refused))
+    # One INFO line for the fills a person has acknowledged and one ERROR line,
+    # naming how many are NEW, for any that are not. This is permanent history:
+    # it prints on every boot for the life of the ledger, and a repeating wall
+    # of ERROR is how 56,669 warnings went unread here (CP1-2).
+    try:
+        _report_cross_venue_skips(refused)
+    except Exception:                    # a report must never be what stops a boot
+        log.warning("the cross-venue skip report failed; reporting every "
+                    "skipped fill as NEW", exc_info=True)
+        if refused:
+            log.error(
+                "replay skipped %d cross-venue fill(s) (%d NEW, not in the "
+                "acknowledged baseline; the list could not be applied); the "
+                "book describes the venue holding each position and these "
+                "were not absorbed into it -- reconcile by hand: %s",
+                len(refused), len(refused),
+                " | ".join(f"{msg} [fill key {key}]" for key, _v, msg in refused))
     return pf
 
 
