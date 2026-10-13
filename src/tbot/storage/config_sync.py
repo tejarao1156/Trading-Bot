@@ -164,7 +164,7 @@ def value_sources(keys: Iterable[str], config: Mapping[str, Any],
         if key in pinned:
             out[key] = "environment"
         elif key in rows:
-            built_in = config.get(key, DEFAULTS.get(key))
+            built_in = DEFAULTS.get(key)
             out[key] = ("settings row" if rows[key] == built_in
                         else f"settings row (the built-in default is {built_in!r})")
         else:

@@ -957,6 +957,7 @@
   <section class="s12" id="switches-sec">
     <h2>Switches <span class="tag" id="t-switches"></span></h2>
     <div class="cap" id="switches-asof">No reading yet</div>
+    <div class="cap" id="costgate"></div>
     <div class="scroll" style="max-height:520px">
       <table><thead><tr><th>Switch</th><th>State</th><th>Set by</th>
         <th style="text-align:left">What it does</th>
@@ -4315,6 +4316,31 @@ function renderSwitches(d){
       +`<td class="swline"><code>${esc(r.change_line)}</code></td></tr>`;
   }).join("");
   note.textContent=String(d.note||"")+(d.settings_copy_note?` Settings table: ${d.settings_copy_note}.`:"");
+  renderCostGate(d.cost_gate);
+}
+
+// The cost gate's effective friction ceiling and the source of each of the override's four
+// values. Server-decided (`/api/switches.cost_gate`, the same reading the boot logs): the page
+// computes nothing. A ceiling under the server's own error line is drawn as a warning with the
+// sentence that names the keys and where they came from.
+function renderCostGate(cg){
+  const el=$("costgate"); if(!el) return;
+  if(cg==null||cg.available===false){
+    el.className="cap warn";
+    el.textContent="Cost gate: "+((cg&&cg.note)||"no reading")+" — the friction ceiling is not shown.";
+    return;
+  }
+  const v=cg.values||{}, s=cg.sources||{};
+  const keys=Object.keys(v);
+  const w=cg.what||{};
+  const parts=keys.map(k=>`<span title="${esc(String(w[k]||""))}">${esc(k)} = `
+    +`${esc(String(v[k]))} (${esc(String(s[k]||"unknown"))})</span>`);
+  const head=cg.ceiling_dollars!=null
+    ? `Cost gate: R6 refuses friction above $${Number(cg.ceiling_dollars).toFixed(2)} a contract. `
+    : "Cost gate: no fixed dollar ceiling (the quick-profit tier is off). ";
+  el.className="cap"+(cg.problem?" warn":"");
+  el.innerHTML=esc(head)+esc(cg.text||"")+".<br>"+parts.join(" · ")
+    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"");
 }
 
 // Open positions, as one chip beside the money. "Open now", not "opened today".

@@ -150,6 +150,7 @@ from tbot.ops.notify import Notifier, build_notifier
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import StrategyLab
 from tbot.research.trials import TrialRegistry
+from tbot.risk.cost_gate import COST_GATE_KEYS, cost_gate_reading
 from tbot.risk.drawdown import (
     CLEAR_COMMAND,
     DrawdownHalt,
@@ -190,7 +191,7 @@ from tbot.storage.capital import (
     judge,
     load_capital_events,
 )
-from tbot.storage.config_sync import apply_overlay
+from tbot.storage.config_sync import apply_overlay, remedy_for, value_sources
 from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import (
     connect,
@@ -5991,6 +5992,42 @@ def _premarket_ms(value: object) -> str:
     return "-" if value is None else f"{float(value):.1f}"
 
 
+def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
+    """Say, at every boot, what the cost gate will actually refuse and where each number came from.
+
+    QUICK-PROFIT-2 (F4). The override is four values, and the ceiling they make is their
+    ratio: the $12 tier over a multiple of 4 is $3.00, over a stale row's 10 it is $1.20, and
+    nothing in the first build said which. A refused trade is silent -- one row of the
+    refusals page -- so the effective friction ceiling in dollars is logged at INFO, with the
+    value and the SOURCE (default, settings row, environment, or the profile that clamped it)
+    of each of the four keys, and a ceiling under ``BOOT_ERROR_CEILING_DOLLARS`` is logged at
+    ERROR, naming the keys and where they came from and the command that clears the row.
+    Never raises: this runs in ``build``, and a reporting fault must not stop the bot.
+    """
+    try:
+        sources = value_sources(COST_GATE_KEYS, built_in, rows, env=env)
+        for key in COST_GATE_KEYS:
+            # The value the source asked for, against the one the bot will run with: the prod
+            # profile's floor and pin are applied after both, and a source that says
+            # "settings row" for a number the profile replaced would be the lie this exists
+            # to end.
+            asked = (rows[key] if str(sources[key]).startswith("settings row")
+                     else built_in.get(key))
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, clamped to "
+                                f"{config[key]!r} by the {config.get('profile', '?')} profile")
+        reading = cost_gate_reading(config, sources, remedy=remedy_for)
+        log.info("cost gate: %s. Values and where they came from: %s", reading["text"],
+                 "; ".join(f"{k}={reading['values'][k]!r} [{sources[k]}]"
+                           for k in COST_GATE_KEYS))
+        if reading["problem"]:
+            log.error("%s", reading["problem"])
+        return reading
+    except Exception:
+        log.exception("could not report the effective cost gate; trading is unaffected")
+        return {}
+
+
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
           quotes_source: object | None = None,
           read_only: bool = False) -> Application:
@@ -6101,7 +6138,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # editable table is for -- but it can no longer win in silence, and a
     # TBOT_* variable set on this host is no longer overruled by a shared table
     # that cannot know about this host.
-    config = apply_overlay(config, settings.load(config), env=env)
+    _built_in = dict(config)
+    _settings_rows = settings.load(config)
+    config = apply_overlay(config, _settings_rows, env=env)
     # D3 clamp (design §3.1, §9-D3; operator-approved 2026-09-27): applied
     # HERE, after the settings overlay, so a shared row can no longer loosen
     # entry freshness past what a real-time-only source justifies -- the same
@@ -6126,6 +6165,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # read) is made to say what is actually running, so a stale `false` row for
     # it cannot make the page report "switched off" of a shadow that is on.
     config["exit_arms_enabled"] = bool(config["exit_arms_shadow_enabled"])
+    # F4: the effective cost-gate ceiling and the source of each of its four values, at every
+    # boot, and an ERROR when a stale row or variable has made the ceiling refuse most entries.
+    _report_cost_gate(config, _built_in, _settings_rows, _merged_env)
     # The store's snapshot bucket, re-declared from the cadence the loop will
     # actually run. `ConfigTable.load` declares it from the rows it accepted,
     # and `apply_overlay` then drops any row the environment pins -- so with

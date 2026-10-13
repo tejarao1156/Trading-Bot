@@ -6225,8 +6225,15 @@ _SWITCH_WHAT: dict[str, str] = {
         "Mirror of exit_arms_shadow_enabled, copied at start so older readers say what "
         "is running. Changing this key does nothing: use TBOT_EXIT_ARMS_SHADOW_ENABLED."),
     "exit_arms_shadow_enabled": (
-        "Exit arms (shadow): grades four pre-set exit rules against every real lot. "
-        "It sends no order and changes no exit. On unless this is switched off."),
+        "Exit arms (shadow): grades five pre-set exit rules (HOLD60, HOLD30, GB30C, MOM3 and "
+        "TP8) against every real lot, from the recorded bid path. It sends no order and "
+        "changes no exit. Higher take-profit levels and the dragging lock are studied OFFLINE "
+        "from the recorded book (the exit replay), not here. On unless this is switched off."),
+    "quick_profit_enabled": (
+        "Quick profit: sells a long lot as soon as its BID is quick_profit_dollars above the "
+        "price paid (a fresh, printed bid only), instead of waiting for +50% or the clock. "
+        "Paper only: a prod profile runs with it off. Off puts the old exit ladder back; the "
+        "cost gate then reads target_friction_multiple, so set that to 10 with it."),
     "learning_mode": (
         "Learning mode: lifts the cap on the chart path so it can collect graded "
         "outcomes; risks no extra money."),
@@ -6401,6 +6408,45 @@ def _switch_label(value: bool | None) -> str:
     return "UNKNOWN" if value is None else ("ON" if value else "OFF")
 
 
+def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
+                       rows_table: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The effective cost gate for the Switches panel: the friction ceiling in dollars and where
+    each of the override's four values came from (QUICK-PROFIT-2, F4). Never raises.
+
+    The same reading the boot logs (:func:`tbot.risk.cost_gate.cost_gate_reading`), so the
+    page and the log cannot say two different ceilings. A source is ``environment`` for a key
+    the host environment sets, ``settings row`` for a key this host's copy of the settings
+    table holds, ``default`` otherwise -- and when the copy of the table cannot be read, a
+    value that is not the built-in default is ``unknown``, never ``default``.
+    """
+    try:
+        from tbot.config import env_set_keys
+        from tbot.risk.cost_gate import COST_GATE_KEYS, cost_gate_reading
+        from tbot.storage.config_sync import remedy_for
+
+        pinned = env_set_keys(dict(env))
+        sources: dict[str, str] = {}
+        for key in COST_GATE_KEYS:
+            built_in = DEFAULTS.get(key)
+            if key in pinned:
+                sources[key] = "environment"
+            elif rows_table is None:
+                sources[key] = ("default" if cfg.get(key) == built_in else
+                                "unknown (no readable copy of the settings table)")
+            elif key in rows_table:
+                sources[key] = ("settings row" if rows_table[key] == built_in else
+                                f"settings row (the built-in default is {built_in!r})")
+            else:
+                sources[key] = "default"
+        reading = cost_gate_reading(cfg, sources, remedy=remedy_for)
+        reading["available"] = True
+        return reading
+    except Exception as exc:                       # a panel never raises
+        log.info("cost gate reading failed: %s", type(exc).__name__)
+        return {"available": False,
+                "note": f"the cost gate could not be read ({type(exc).__name__})"}
+
+
 def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     """The body of ``GET /api/switches``. Never raises.
 
@@ -6482,6 +6528,7 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     return {
         "available": True, "rows": rows, "counts": counts,
         "settings_copy_note": table_note,
+        "cost_gate": _cost_gate_payload(cfg, env, rows_table),
         "computed_at": now.isoformat(),
         "note": ("Read from the configuration this process is running with. This page "
                  "changes nothing: to change a switch, put the line shown in .env and "

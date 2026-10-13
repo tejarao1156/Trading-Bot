@@ -24,7 +24,7 @@ contract: does the cost of crossing its spread clear the aim the position will b
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -33,10 +33,12 @@ from tbot.risk.exits import ExitRules
 
 __all__ = [
     "BOOT_ERROR_CEILING_DOLLARS",
+    "COST_GATE_KEYS",
     "LADDER_TARGET_FRACTION",
     "CostGate",
     "FrictionCeiling",
     "cost_gate",
+    "cost_gate_reading",
     "friction_ceiling",
     "single_leg_target",
 ]
@@ -200,3 +202,95 @@ def friction_ceiling(config: Mapping[str, Any], *,
                                       DEFAULTS["quick_profit_dollars"])),
         dollars=fixed,
         per_premium_dollar=(ladder_fraction * 100.0 / mult) if mult > 0 else math.inf)
+
+
+COST_GATE_KEYS: tuple[str, ...] = (
+    "target_friction_multiple", "quick_profit_enabled", "quick_profit_dollars",
+    "max_hold_hours")
+"""The four configuration keys the paper override is made of, and the order they are shown in.
+
+``target_friction_multiple`` and ``quick_profit_dollars`` set the ceiling; ``quick_profit_enabled``
+decides whether the tier term exists; ``max_hold_hours`` is the ladder's clock that travels
+with them. Their sources (default, settings row, environment) are shown together because a
+stale one of them is how the whole gate goes wrong without a word
+(``test_a_stale_row_set_the_cost_ceiling_to_one_twenty_and_boot_said_nothing_loud``).
+"""
+
+
+_WHAT: dict[str, str] = {
+    "target_friction_multiple": (
+        "R6 refuses a trade whose round-trip friction is more than 1/N of the target the "
+        "position is held to (the smallest of its stated target, the ladder's +50% and the "
+        "quick-profit tier). 10 until 5 Oct 2026; 4 is the paper override. A prod profile "
+        "never runs below 10."),
+    "quick_profit_enabled": (
+        "Sells a long lot once its fresh, printed bid is quick_profit_dollars above the price "
+        "paid. Off restores the old exit ladder. Paper only: a prod profile runs it off."),
+    "quick_profit_dollars": (
+        "Dollars per contract, bid minus the price paid, at which the quick profit sells. "
+        "Also the middle term of the cost gate's target while the tier is on."),
+    "max_hold_hours": (
+        "The exit ladder's clock in trading hours, one hour on paper and two on prod. It is a "
+        "hold limit, not a hard cap: a position the underlying is trending with is carried "
+        "past it to the 4-hour ceiling."),
+}
+"""One line on each of the four keys, for the panel (the numeric ones have no switch row)."""
+
+
+def cost_gate_reading(config: Mapping[str, Any],
+                      sources: Mapping[str, str] | None = None, *,
+                      remedy: Callable[[str], str] | None = None) -> dict[str, Any]:
+    """The effective cost gate, in words and numbers, for the boot log and the dashboard.
+
+    ``sources`` maps each of :data:`COST_GATE_KEYS` to ``default``, ``settings row`` or
+    ``environment`` (see :func:`tbot.storage.config_sync.value_sources`); a key it does not
+    name reads ``unknown``, never ``default``. ``remedy`` is an optional callable taking a key
+    and returning the command that clears its settings row, so this module stays below the
+    storage layer.
+
+    ``problem`` is a sentence when the fixed friction ceiling is under
+    :data:`BOOT_ERROR_CEILING_DOLLARS` -- the state a stale ``target_friction_multiple`` row of
+    10 leaves under the $12 tier ($1.20, which admitted 3 of the 49 entries the desk made) --
+    and ``None`` otherwise. The caller logs it at ERROR: a refused trade is silent, and this is
+    the one place the cause can be said once.
+    """
+    ceiling = friction_ceiling(config)
+    src = {k: (sources or {}).get(k, "unknown") for k in COST_GATE_KEYS}
+    values = {k: config.get(k) for k in COST_GATE_KEYS}
+    problem = None
+    if ceiling.dollars is not None and ceiling.dollars < BOOT_ERROR_CEILING_DOLLARS:
+        named = [k for k in ("target_friction_multiple", "quick_profit_dollars")
+                 if not str(src[k]).startswith("default")]
+        inputs = ", ".join(
+            f"{k}={values[k]!r} ({src[k]})"
+            for k in ("target_friction_multiple", "quick_profit_dollars",
+                      "quick_profit_enabled"))
+        fix = ""
+        if remedy is not None and named:
+            cmds = [remedy(k) for k in named if str(src[k]).startswith("settings row")]
+            envs = [f"TBOT_{k.upper()}" for k in named if src[k] == "environment"]
+            parts = []
+            if cmds:
+                parts.append("clear the stale settings row by name: " + "; ".join(cmds))
+            if envs:
+                parts.append("remove from the host environment: " + ", ".join(envs))
+            fix = (" To fix: " + " | ".join(parts) + ".") if parts else ""
+        problem = (
+            f"COST GATE CEILING IS ${ceiling.dollars:.2f} a contract, under the "
+            f"${BOOT_ERROR_CEILING_DOLLARS:.2f} that still admits a normal entry "
+            f"({ceiling.tier_dollars:g} / {ceiling.multiple:g}): most entries will be refused "
+            f"by R6. The inputs and where each came from: {inputs}.{fix}")
+    return {
+        "ceiling_dollars": ceiling.dollars,
+        "per_premium_dollar": (None if not math.isfinite(ceiling.per_premium_dollar)
+                               else ceiling.per_premium_dollar),
+        "crossover_premium": ceiling.crossover_premium,
+        "tier_enabled": ceiling.tier_on,
+        "multiple": ceiling.multiple,
+        "values": values,
+        "sources": src,
+        "text": ceiling.describe(),
+        "problem": problem,
+        "error_below_dollars": BOOT_ERROR_CEILING_DOLLARS,
+        "what": dict(_WHAT),
+    }
