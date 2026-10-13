@@ -391,6 +391,15 @@ def test_every_exit_reason_can_actually_fire():
         ExitReason.QUICK_PROFIT: decide(
             mark=1.33, sellable=1.32, quote_age_s=5.0, printed_bid=1.32,
             rules=ExitRules(quick_profit_enabled=True)),
+        # GIVEBACK (PROFIT-TURN, 13 Oct 2026): off by default, so the worked example turns it on
+        # and hands it the verdict the engine's per-cycle step produced: a bid $5 above the
+        # $1.20 paid at its peak, now two ticks under it, fresh and printed.
+        ExitReason.GIVEBACK: decide(
+            mark=1.24, sellable=1.23, quote_age_s=5.0, printed_bid=1.23,
+            giveback=exits.GivebackReading(
+                fired=True, bid=1.23, previous_bid=1.25, peak_bid=1.25, armed=True,
+                sell_at=1.23),
+            rules=ExitRules(giveback_enabled=True)),
         # exits v2 (DESIGN-exits-v2.md sections 2 and 3): both switches are
         # off by default, so both worked examples flip the relevant one on.
         ExitReason.TRAIL: decide(
@@ -576,7 +585,13 @@ def test_an_unknown_theta_was_read_as_no_decay_at_all():
     published_zero = should_exit(**common, theta=0.0)
     unknown = should_exit(**common, theta=None)
 
-    assert published_zero.reason is ExitReason.HOLD, "a published zero is data"
+    # SUPERSEDED 13 Oct 2026 (PROFIT-TURN, the risk refute pass): this asserted HOLD, "a published
+    # zero is data". It is not: a long option does not decay at nothing, and a 0.0 theta is a
+    # vendor's placeholder -- the entry filters already refuse it (`daily_decay_fraction`). An
+    # unreadable theta is charged at the measured worst case exactly as an absent one is. See
+    # `test_a_nan_or_zero_theta_was_read_as_no_decay_and_the_theta_exit_never_fired`.
+    assert published_zero.reason is ExitReason.THETA, "a placeholder zero is not a decay rate"
+    assert "assumed" in published_zero.detail
     assert unknown.reason is ExitReason.THETA, (
         "an absent theta was charged as no decay, which is the one rate the "
         "measured distribution does not contain")
@@ -993,6 +1008,13 @@ def test_every_exit_reason_still_fires_with_a_sellable_price_supplied():
         ExitReason.QUICK_PROFIT: decide(
             mark=1.33, sellable=1.32, quote_age_s=5.0, printed_bid=1.32,
             rules=ExitRules(quick_profit_enabled=True)),
+        # GIVEBACK (PROFIT-TURN): with the sellable and printed bids supplied, as the engine does.
+        ExitReason.GIVEBACK: decide(
+            mark=1.24, sellable=1.23, quote_age_s=5.0, printed_bid=1.23,
+            giveback=exits.GivebackReading(
+                fired=True, bid=1.23, previous_bid=1.25, peak_bid=1.25, armed=True,
+                sell_at=1.23),
+            rules=ExitRules(giveback_enabled=True)),
         ExitReason.TRAIL: decide(
             entry_price=2.00, mark=2.90, sellable=sell(2.90), trail_stop=2.90,
             rules=ExitRules(trailing_enabled=True)),

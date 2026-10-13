@@ -115,8 +115,14 @@ def test_the_profit_cooling_off_held_back_the_next_morning():
 
 def test_the_cooling_off_follows_an_exit_that_took_no_profit():
     """A stop is not a profit take, and the loss cooling-off owns it: only the reasons in
-    ``COOLOFF_AFTER_PROFIT`` start this window."""
-    assert {ExitReason.QUICK_PROFIT} == COOLOFF_AFTER_PROFIT
+    ``COOLOFF_AFTER_PROFIT`` start this window. (PROFIT-TURN, 13 Oct 2026, added the other
+    three profit sales -- the +50% target, the give-back and the chart-reading exit -- and kept
+    every loss out: a stop, a loser cut, the clock and the flatten are not in it.)"""
+    assert {ExitReason.QUICK_PROFIT, ExitReason.TARGET, ExitReason.GIVEBACK,
+            ExitReason.TREND} == COOLOFF_AFTER_PROFIT
+    for loss in (ExitReason.STOP, ExitReason.LOSER_CUT, ExitReason.TIME, ExitReason.THETA,
+                 ExitReason.SESSION_END, ExitReason.TRAIL):
+        assert loss not in COOLOFF_AFTER_PROFIT, loss
     eng, _pf, _broker, _snap, _q = _scene(bid=0.50, ask=0.52)     # a -58% stop
     r = eng.tick(MIDDAY)
     assert any("stop" in e for e in r.exits), r.exits
