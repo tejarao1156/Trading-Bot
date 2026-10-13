@@ -163,15 +163,17 @@ class HeldWatchRecorder:
         self.last_error = message
         log.warning("held watch record: %s", message)
 
-    def _read(self, path: Path) -> list[dict[str, Any]]:
-        """Every parseable tick row in a file; a torn or foreign line is counted."""
+    def _read(self, path: Path) -> list[dict[str, Any]] | None:
+        """Every parseable tick row in a file; a torn or foreign line is counted. ``None`` when
+        the file exists and cannot be read: idempotency cannot be verified, which is not the
+        same as "no rows" and must not be treated as it."""
         try:
             raw = path.read_bytes()
         except FileNotFoundError:
             return []
         except OSError as exc:
             self._fail(f"cannot read {path.name}: {exc}")
-            return []
+            return None
         out: list[dict[str, Any]] = []
         torn = 0
         for line in raw.decode("utf-8", errors="replace").split("\n"):
@@ -200,7 +202,10 @@ class HeldWatchRecorder:
             with self._lock:
                 known = self._keys.get(path)
                 if known is None:
-                    known = {int(r["ts_ms"]) for r in self._read(path)
+                    existing = self._read(path)
+                    if existing is None:
+                        return False          # cannot verify idempotency: write nothing
+                    known = {int(r["ts_ms"]) for r in existing
                              if isinstance(r.get("ts_ms"), int | float)}
                     self._keys[path] = known
                 if key in known:
@@ -223,4 +228,5 @@ class HeldWatchRecorder:
     def ticks(self, day: dt.date) -> list[dict[str, Any]]:
         """Every tick recorded for an Eastern market date, oldest first (a research read)."""
         with self._lock:
-            return sorted(self._read(self.path_for(day)), key=lambda r: r["ts_ms"])
+            rows = self._read(self.path_for(day)) or []
+            return sorted(rows, key=lambda r: r["ts_ms"])
