@@ -547,6 +547,7 @@ def process_session(parquet: Path, day: dt.date, *, bars_records: Sequence[Mappi
     # Nothing here needs a chain, so the snapshots it will read can join ``wanted`` below.
     t_fires: list[ea.Fire] = []
     t_signals: dict[str, ea.WaitSignal] = {}
+    t_keys: set[str] = set()
     t_failed: str | None = None
     t_extra: dict[str, Any] = {}
     if want_timing:
@@ -555,6 +556,8 @@ def process_session(parquet: Path, day: dt.date, *, bars_records: Sequence[Mappi
             t_fires = ea.detect_fires(timeline, open_px, cfg, day=day, start_min=first_min)
             minute_bars = ea.minute_bars_from_book(bars_records, day)
             t_signals = {f.key: ea.wait_signal(f, minute_bars.bars, timeline) for f in t_fires}
+            for f in t_fires:
+                t_keys.update(ea.timing_snapshot_keys(f, timeline, t_signals[f.key]))
             t_extra = {"start_min": first_min,
                        "minute_bars": len(minute_bars.bars),
                        "minute_bars_held_only": minute_bars.held_only,
@@ -562,7 +565,7 @@ def process_session(parquet: Path, day: dt.date, *, bars_records: Sequence[Mappi
                        "minute_bars_revised": minute_bars.revised}
         except Exception as exc:  # the timing plan must never reach the DRIVE-WAIT result
             t_failed = f"{type(exc).__name__}: {exc}"
-            t_fires, t_signals = [], {}
+            t_fires, t_signals, t_keys = [], {}, set()
 
     wanted: set[str] = set()
     for f in fires:
@@ -576,14 +579,28 @@ def process_session(parquet: Path, day: dt.date, *, bars_records: Sequence[Mappi
         if snap is not None:
             held_at_fill[e.fill_at] = snap
             wanted.add(snap.key)
-    for f in t_fires:
-        wanted.update(ea.timing_snapshot_keys(f, timeline, t_signals[f.key]))
+    # DRIVE-WAIT's chains are loaded exactly as they were before the timing arms existed. The
+    # timing arms' own snapshots are a SECOND call, guarded on its own: a bad recorded row on a
+    # snapshot only they read must not be able to reach the chains DRIVE-WAIT decides on.
     chains, chain_notes = _chains(parquet, frame, day, wanted)
     result.notes.extend(chain_notes)
+    t_chains = chains
+    if want_timing and t_failed is None:
+        try:
+            need = t_keys - set(chains)
+            if need:
+                extra, extra_notes = _chains(parquet, frame, day, need)
+                t_chains = {**chains, **extra}
+                result.timing_notes.extend(extra_notes)
+        except Exception as exc:
+            t_failed = f"{type(exc).__name__}: {exc}"
     del frame
 
     def chain_at(snap: ea.SnapMeta) -> ca.ChainView | None:
         return chains.get(snap.key)
+
+    def t_chain_at(snap: ea.SnapMeta) -> ca.ChainView | None:
+        return t_chains.get(snap.key)
 
     decisions: dict[str, dict[str, ea.ArmDecision]] = {}
     symbols: set[str] = set()
@@ -597,18 +614,30 @@ def process_session(parquet: Path, day: dt.date, *, bars_records: Sequence[Mappi
         decisions[f.key] = per
 
     t_decisions: dict[str, dict[str, ea.TimingDecision]] = {}
+    t_symbols: set[str] = set()
     if want_timing and t_failed is None:
         try:
             for f in t_fires:
                 t_decisions[f.key] = ea.decide_timing(
-                    f, timeline=timeline, chain_at=chain_at, config=cfg,
+                    f, timeline=timeline, chain_at=t_chain_at, config=cfg,
                     signal=t_signals[f.key])
-                symbols.update(str(td.decision.symbol) for td in t_decisions[f.key].values()
-                               if td.decision.traded and td.decision.symbol)
+                t_symbols.update(str(td.decision.symbol) for td in t_decisions[f.key].values()
+                                 if td.decision.traded and td.decision.symbol)
         except Exception as exc:
             t_failed = f"{type(exc).__name__}: {exc}"
             t_decisions = {}
+            t_symbols = set()
+    # DRIVE-WAIT's contract rows first, from its own symbols alone; then the timing arms' other
+    # contracts in a call of their own, for the same reason as the chains above.
     series = _series(parquet, day, symbols)
+    t_series = series
+    if want_timing and t_failed is None:
+        try:
+            more = t_symbols - symbols
+            if more:
+                t_series = {**series, **_series(parquet, day, more)}
+        except Exception as exc:
+            t_failed = f"{type(exc).__name__}: {exc}"
 
     result.status = ea.STATUS_COMPUTED
     if want_wait:
@@ -628,7 +657,7 @@ def process_session(parquet: Path, day: dt.date, *, bars_records: Sequence[Mappi
                 for f in t_fires:
                     td_all = t_decisions[f.key]
                     priced = {name: (None if td.skipped else
-                                     ea.price_arm(td.decision, series, timeline,
+                                     ea.price_arm(td.decision, t_series, timeline,
                                                   ea.TIMING_HOLDS_MIN))
                               for name, td in td_all.items()}
                     result.timing_records.extend(
@@ -926,31 +955,68 @@ def build_timing_section(rule: Mapping[str, Any], registry: str, old: Mapping[st
                          results: Sequence[SessionResult], *,
                          real_trades: Sequence[ea.RealDriveTrade],
                          calibration: Mapping[str, Any], notes: Sequence[str]) -> dict[str, Any]:
-    """The file's ``timing`` key. Never raises: a failure is the section's own status.
+    """The file's ``timing`` key. Never raises: a failure is the section's own record.
 
-    On a failure the rows already on file are kept as they were and the section says it is
-    ``unloadable``; the DRIVE-WAIT keys, written by the caller, are not touched by it.
+    The finished section is serialised here, with the same strictness the file is written with
+    (no NaN, nothing that is not JSON), **inside this guard**. A value that would have made the
+    atomic write raise out of ``main`` (exit 1, no file, the night's DRIVE-WAIT result lost with
+    it) instead replaces the whole section with :func:`timing_failure`: an explicit record that
+    says it failed and why. The DRIVE-WAIT keys, written by the caller, never see it.
     """
     try:
         sessions, fires, records = merge_timing(old, results)
         summary = ea.build_timing_summary(
             records, real_trades=real_trades, calibration=calibration, sessions=sessions,
             fires=fires)
-        return {"schema": ea.TIMING_SCHEMA_VERSION, "registry_hash": registry,
-                "protocol": ea.timing_protocol(rule), "venue": ea.VENUE, "source": ea.SOURCE,
-                "price_basis": ea.PRICE_BASIS, "sessions": sessions, "fires": fires,
-                "records": records, "notes": list(notes), "summary": summary}
+        section = {"schema": ea.TIMING_SCHEMA_VERSION, "registry_hash": registry,
+                   "protocol": ea.timing_protocol(rule), "venue": ea.VENUE, "source": ea.SOURCE,
+                   "price_basis": ea.PRICE_BASIS, "sessions": sessions, "fires": fires,
+                   "records": records, "notes": list(notes), "summary": summary}
+        json.dumps(section, allow_nan=False)    # what write_atomically will do, here, guarded
+        return section
     except Exception as exc:
-        kept = old or {}
-        return {"schema": ea.TIMING_SCHEMA_VERSION, "registry_hash": registry,
-                "protocol": ea.timing_protocol(rule), "venue": ea.VENUE, "source": ea.SOURCE,
-                "price_basis": ea.PRICE_BASIS, "sessions": dict(kept.get("sessions") or {}),
-                "fires": list(kept.get("fires") or []), "records": list(kept.get("records") or []),
-                "notes": [*notes, f"the timing section FAILED ({type(exc).__name__}: {exc}); "
-                                  "the rows already on file are kept and nothing was judged"],
-                "summary": {"schema": ea.TIMING_SCHEMA_VERSION, "arms": {},
-                            "verdict": {"status": "unloadable",
-                                        "reason": f"{type(exc).__name__}: {exc}"}}}
+        return timing_failure(registry, notes, f"{type(exc).__name__}: {exc}")
+
+
+def timing_failure(registry: str, notes: Sequence[str], why: str) -> dict[str, Any]:
+    """The ``timing`` key when the section could not be built or serialised.
+
+    Explicit, never silent and never a partial section: no rows (they are a cache, rebuilt from
+    the recorded book on the next run, because no date is marked computed), the reason, and the
+    ``unloadable`` verdict the report prints. Every field is a plain string, list or number.
+    """
+    reason = f"timing section failed: {why}"
+    return {"schema": ea.TIMING_SCHEMA_VERSION, "registry_hash": registry, "failed": True,
+            "failure": reason, "venue": ea.VENUE, "source": ea.SOURCE,
+            "price_basis": ea.PRICE_BASIS, "sessions": {}, "fires": [], "records": [],
+            "notes": [*(str(n) for n in notes),
+                      f"{reason}; the section was replaced by this record and nothing was "
+                      "judged; the DRIVE-WAIT section and the exit code are unaffected"],
+            "summary": {"schema": ea.TIMING_SCHEMA_VERSION, "arms": {},
+                        "verdict": {"status": "unloadable", "reason": reason}}}
+
+
+def usable_timing_section(raw: Any, registry: str, notes: list[str]) -> dict[str, Any] | None:
+    """The timing section already on file, if it is this registry's and shaped as one.
+
+    Anything else (another registry, another schema, a damaged shape) is dropped with a note and
+    rebuilt from the recorded book; it is never pooled and never allowed to raise out of ``main``.
+    """
+    if raw is None:
+        return None
+    ok = (isinstance(raw, dict) and raw.get("registry_hash") == registry
+          and raw.get("schema") == ea.TIMING_SCHEMA_VERSION
+          and isinstance(raw.get("sessions"), dict)
+          and all(isinstance(v, dict) for v in raw["sessions"].values())
+          and isinstance(raw.get("fires"), list) and isinstance(raw.get("records"), list)
+          and all(isinstance(r, dict) for r in raw["fires"] + raw["records"]))
+    if ok:
+        return raw
+    had = raw.get("registry_hash") if isinstance(raw, dict) else None
+    notes.append(f"timing section: written under registry {had!r} or damaged, this run's is "
+                 f"{registry}; a changed arm, hold or trigger is a new trial, so the section "
+                 "is rebuilt from the recorded book and never pooled")
+    return None
 
 
 # --------------------------------------------------------------------- main
@@ -1016,21 +1082,22 @@ def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> in
     # ENTRY-ARMS-2 is its own section with its own registry. A changed timing registry is a
     # new trial for THAT section only: it is rebuilt from the book rather than pooled, and it
     # never refuses the DRIVE-WAIT run above (rule J0).
-    t_hash = ea.timing_registry_hash(rule)
-    old_timing = (existing or {}).get("timing")
     timing_notes: list[str] = []
-    if old_timing is not None and not (
-            isinstance(old_timing, dict) and old_timing.get("registry_hash") == t_hash
-            and old_timing.get("schema") == ea.TIMING_SCHEMA_VERSION):
-        had = old_timing.get("registry_hash") if isinstance(old_timing, dict) else None
-        timing_notes.append(f"timing section: written under registry {had!r}, this run's is "
-                            f"{t_hash}; a changed arm, hold or trigger is a new trial, so the "
-                            "section is rebuilt from the recorded book and never pooled")
-        old_timing = None
+    timing_enabled = True
+    t_hash = "unavailable"
+    old_timing: dict[str, Any] | None = None
+    try:
+        t_hash = ea.timing_registry_hash(rule)
+        old_timing = usable_timing_section((existing or {}).get("timing"), t_hash, timing_notes)
+    except Exception as exc:   # nothing about the timing section may stop the DRIVE-WAIT run
+        timing_enabled = False
+        timing_notes.append(f"timing section: its registry could not be built "
+                            f"({type(exc).__name__}: {exc}); the section is not computed this "
+                            "run and the DRIVE-WAIT section is unaffected")
     old_t_sessions = (old_timing or {}).get("sessions") or {}
-    timing_todo = {d for d in days if args.recompute
-                   or (old_t_sessions.get(d.isoformat()) or {}).get("status")
-                   != ea.STATUS_COMPUTED}
+    timing_todo = {d for d in days if timing_enabled and (
+        args.recompute
+        or (old_t_sessions.get(d.isoformat()) or {}).get("status") != ea.STATUS_COMPUTED)}
     wait_todo = set(todo)
 
     opens_file, problems = load_opens_file(args.opens)
@@ -1082,9 +1149,13 @@ def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> in
         "source": ea.SOURCE, "price_basis": ea.PRICE_BASIS,
         "sessions": sessions, "fires": fires, "records": records,
         "notes": notes, "summary": summary}
-    payload["timing"] = build_timing_section(
-        rule, t_hash, old_timing, [r for r in results if r.timing_status is not None],
-        real_trades=real_trades, calibration=calibration, notes=timing_notes)
+    if timing_enabled:
+        payload["timing"] = build_timing_section(
+            rule, t_hash, old_timing, [r for r in results if r.timing_status is not None],
+            real_trades=real_trades, calibration=calibration, notes=timing_notes)
+    else:
+        payload["timing"] = timing_failure(t_hash, timing_notes,
+                                           "the timing registry could not be built")
     write_atomically(out_path, payload)
     print(render_report(payload))
     print("\n" + render_timing_report_safely(payload["timing"]))

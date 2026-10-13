@@ -256,6 +256,132 @@ def test_a_timing_render_failure_stopped_the_drive_wait_exit(env, monkeypatch, c
     assert "could not be rendered" in capsys.readouterr().out
 
 
+# --- the doors a timing failure could reach DRIVE-WAIT through (rule J0, one test each) ---
+def _whole_drive_wait(payload: dict) -> dict:
+    """Every DRIVE-WAIT key the file holds, notes included. Only the clock and ``timing`` go."""
+    return {k: v for k, v in payload.items() if k not in ("generated_at", "timing")}
+
+
+def _boom(message: str):
+    def raiser(*a, **k):
+        raise RuntimeError(message)
+
+    return raiser
+
+
+def _door(env, monkeypatch, inject) -> tuple[dict, int, dict]:
+    """A clean run, then the same book with one failure armed: (clean payload, exit, payload)."""
+    env.session(wait_snaps())
+    assert env.run() == ra.INSUFFICIENT_EXIT
+    clean = env.payload()
+    assert len(clean["records"]) == 8 and len(clean["fires"]) == 1
+    env.out.unlink()
+    inject(monkeypatch)
+    code = env.run()
+    return clean, code, env.payload()
+
+
+def _drive_wait_untouched(clean: dict, code: int, got: dict) -> None:
+    assert code == ra.INSUFFICIENT_EXIT, "a timing failure moved the exit code"
+    assert _whole_drive_wait(got) == _whole_drive_wait(clean), \
+        "a timing failure changed what the DRIVE-WAIT section recorded"
+    assert len(got["records"]) == len(clean["records"]) == 8
+
+
+def test_a_timing_snapshot_key_failure_took_the_drive_wait_rows(env, monkeypatch):
+    """The keys the timing arms read are worked out inside the timing plan's guard."""
+    clean, code, got = _door(env, monkeypatch, lambda mp: mp.setattr(
+        ea, "timing_snapshot_keys", _boom("a snapshot key could not be derived")))
+    _drive_wait_untouched(clean, code, got)
+    t = got["timing"]
+    assert t["sessions"][DAY.isoformat()]["status"] == ea.STATUS_UNLOADABLE
+    assert t["records"] == [] and any("a snapshot key could not be derived" in n
+                                      for n in t["notes"])
+
+
+def test_a_parity_error_on_a_timing_only_snapshot_took_the_drive_wait_rows(env, monkeypatch):
+    """A bad recorded row on a snapshot only the timing arms read, in a chain load of its own.
+
+    09:38:05 is WAIT_PULLBACK's fill snapshot; DRIVE-WAIT fires at 09:46:05 and never reads it.
+    """
+    real = ra._chains
+    bad = _at(9, 38, 5).isoformat()
+
+    def parity(parquet, frame, day, keys):
+        if any(bad in k for k in keys):
+            raise RuntimeError("adapter parity broken on TSLA261002C00375000: ask: recorded 1.1")
+        return real(parquet, frame, day, keys)
+
+    clean, code, got = _door(env, monkeypatch, lambda mp: mp.setattr(ra, "_chains", parity))
+    _drive_wait_untouched(clean, code, got)
+    t = got["timing"]
+    assert t["sessions"][DAY.isoformat()]["status"] == ea.STATUS_UNLOADABLE
+    assert any("adapter parity broken" in n for n in t["notes"])
+    assert not any("adapter parity" in n for n in got["notes"])
+
+
+def test_a_bad_row_for_a_timing_only_contract_took_the_drive_wait_rows(env, monkeypatch):
+    """The put only FADE buys cannot be read: its series is loaded in a call of its own."""
+    real = ra._series
+
+    def series(parquet, day, symbols):
+        if any(s.endswith("P00335000") for s in symbols):
+            raise ValueError("a naive timestamp in a recorded row")
+        return real(parquet, day, symbols)
+
+    clean, code, got = _door(env, monkeypatch, lambda mp: mp.setattr(ra, "_series", series))
+    _drive_wait_untouched(clean, code, got)
+    t = got["timing"]
+    assert t["sessions"][DAY.isoformat()]["status"] == ea.STATUS_UNLOADABLE
+    assert any("a naive timestamp" in n for n in t["notes"])
+
+
+@pytest.mark.parametrize("poison", [float("nan"), {"a", "b"}], ids=["nan", "a-set"])
+def test_a_non_json_value_in_the_timing_section_lost_the_whole_file(env, monkeypatch, poison):
+    """A value the file cannot hold, past every ``_clean``: the section fails, the file is written.
+
+    Before the section was serialised inside its own guard this was exit 1 and no file at all.
+    """
+    real = ea.timing_records
+
+    def poisoned(*a, **k):
+        rows = real(*a, **k)
+        rows[0]["detail"] = {"x": poison}
+        return rows
+
+    clean, code, got = _door(env, monkeypatch, lambda mp: mp.setattr(ea, "timing_records", poisoned))
+    _drive_wait_untouched(clean, code, got)
+    t = got["timing"]
+    assert t["failed"] is True and t["records"] == [] and t["fires"] == []
+    assert t["failure"].startswith("timing section failed: ")
+    assert t["summary"]["verdict"]["status"] == "unloadable"
+    assert any(n.startswith("timing section failed: ") for n in t["notes"])
+
+
+def test_a_timing_registry_failure_stopped_the_run(env, monkeypatch):
+    clean, code, got = _door(env, monkeypatch, lambda mp: mp.setattr(
+        ea, "timing_registry_hash", _boom("the timing protocol could not be built")))
+    _drive_wait_untouched(clean, code, got)
+    t = got["timing"]
+    assert t["failed"] is True and "the timing registry could not be built" in t["failure"]
+    assert t["records"] == []
+
+
+def test_a_damaged_timing_section_on_file_stopped_the_run(env):
+    env.session(wait_snaps())
+    env.run()
+    clean = env.payload()
+    doc = dict(clean)
+    doc["timing"] = {**clean["timing"], "sessions": ["not", "a", "mapping"]}
+    env.out.write_text(json.dumps(doc))
+    assert env.run() == ra.INSUFFICIENT_EXIT
+    got = env.payload()
+    assert _whole_drive_wait(got) == _whole_drive_wait(clean)
+    assert got["timing"]["sessions"][DAY.isoformat()]["status"] == "computed"
+    assert got["timing"]["records"] == clean["timing"]["records"]
+    assert any("damaged" in n for n in got["timing"]["notes"])
+
+
 def test_the_timing_verdict_decided_the_exit_code(env, monkeypatch):
     """The exit code is the DRIVE-WAIT verdict's alone."""
     env.session(wait_snaps())

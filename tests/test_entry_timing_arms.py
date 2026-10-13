@@ -697,6 +697,15 @@ def test_late_skip_judged_a_real_trade_with_no_recorded_reading():
     assert [t["net_usd"] for t in got["skipped_trades"]] == [-20.0]
 
 
+@pytest.mark.parametrize(("move", "skipped"), [
+    (0.0150, True), (-0.0150, True), (0.0149, False), (-0.0149, False)])
+def test_late_skip_kept_a_real_trade_at_exactly_the_threshold(move, skipped):
+    """A real trade whose recorded reading is exactly 1.50% is one the arm declines."""
+    got = ea.late_skip_real([_real(dt.date(2026, 9, 29), 10, move, -20.0)])
+    assert (got["would_skip"], got["would_keep"]) == ((1, 0) if skipped else (0, 1))
+    assert len(got["skipped_trades"]) == (1 if skipped else 0)
+
+
 def test_late_skip_published_a_mean_over_real_trades_below_the_floor():
     day = dt.date(2026, 9, 29)
     got = ea.late_skip_real([_real(day, 10, -0.02, -20.0), _real(day, 12, 0.03, 15.0)])
@@ -796,6 +805,50 @@ def test_a_timing_key_collided_with_a_drive_wait_key():
             twin = next(w for w in wait_rows if w["key"] == r["key"])
             assert (twin["s0"], twin["s1"], twin["symbol"]) == (r["s0"], r["s1"], r["symbol"]), \
                 "the timing baseline disagrees with the DRIVE-WAIT control it restates"
+
+
+FIRE_TIMES_UTC = ("13:40:00", "14:50:00", "16:00:00", "17:10:00", "18:20:00", "19:30:00")
+"""Seventy minutes apart: no two 55-minute holds overlap, so every fire is its own window."""
+
+
+def _fade_cell(sessions: int, windows: int) -> dict:
+    """``windows`` independent FADE-less-baseline pairs spread over ``sessions`` distinct dates."""
+    rows = []
+    for i in range(windows):
+        day = dt.date(2026, 9, 1) + dt.timedelta(days=i % sessions)
+        fire = FIRE_TIMES_UTC[i // sessions]
+        rows += [rec(day, "W0", 30, fire=fire, s0=-10.0, s1=-10.0),
+                 rec(day, "FADE", 30, fire=fire, s0=0.0, s1=0.0)]
+    dates = {r["market_date"] for r in rows}
+    summary = ea.build_timing_summary(
+        rows, real_trades=[], calibration={"status": "ok", "reason": "ok"},
+        sessions={d: {"status": "computed", "open_source": ea.OPEN_FROM_BARS} for d in dates},
+        fires=[{}])
+    cell = summary["arms"]["FADE"]["primary"]["S1"]
+    assert (cell["windows"], cell["sessions"]) == (windows, sessions), "the builder is wrong"
+    return cell
+
+
+def test_the_session_floor_was_dropped_from_a_timing_cell():
+    """30 independent windows are enough windows and still too few days: INSUFFICIENT."""
+    cell = _fade_cell(sessions=5, windows=30)
+    assert cell["insufficient"] is True and cell["mean_usd"] is None
+    assert cell["interval_usd"] is None and cell["floor_sessions"] == 15
+
+
+def test_the_window_floor_was_dropped_from_a_timing_cell():
+    """29 windows over 20 days are enough days and one window short: INSUFFICIENT."""
+    cell = _fade_cell(sessions=20, windows=29)
+    assert cell["insufficient"] is True and cell["mean_usd"] is None
+    assert cell["interval_usd"] is None and cell["floor_windows"] == 30
+
+
+@pytest.mark.parametrize(("sessions", "windows"), [(15, 30), (16, 32)])
+def test_a_timing_cell_at_both_floors_was_called_insufficient(sessions, windows):
+    """The floors are exactly 30 windows and 15 sessions: at both, the statistics are computed."""
+    cell = _fade_cell(sessions=sessions, windows=windows)
+    assert cell["insufficient"] is False
+    assert cell["mean_usd"] == pytest.approx(10.0) and cell["interval_usd"] is not None
 
 
 def test_a_timing_cell_below_thirty_windows_published_a_statistic():

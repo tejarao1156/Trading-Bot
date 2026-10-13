@@ -68,9 +68,32 @@ one-minute close back), NEAR_MONEY (the drive's side at delta 0.40-0.50, DTE 2-7
 drive's baseline trade, priced from recorded quotes alone, and graded by the same paired
 cells, independence windows, floors and verdict rules. They are a **separate section** with
 their own registry, records and summary, so nothing the DRIVE-WAIT arms record, hash or
-conclude can change when a timing arm is added, changed or fails (rule J0). Their writer, cycle,
-reader and restart behaviour are the DRIVE-WAIT shadow's own (see above): the same script, the
-same nightly row, the same file under a new key.
+conclude can change when a timing arm is added, changed or fails (rule J0). The script that
+runs them guards every stage the timing arms own on its own: the plan (fires, bars, signals and
+the snapshot keys they read), a SECOND chain load and a SECOND contract-series load for the
+snapshots and contracts only they read (DRIVE-WAIT's inputs are loaded first, exactly as before),
+the decisions, the pricing, the summary, and the serialisation of the finished section. A
+failure in any of them is recorded in the timing section (``unloadable``, or an explicit
+``timing section failed`` record) and never reaches a DRIVE-WAIT row, note, hash or the exit
+code. Their writer, cycle, reader and restart behaviour are the DRIVE-WAIT shadow's own (see
+above): the same script, the same nightly row, the same file under a new key.
+
+**What the operator should know before reading any of it (measured on the recorded book).**
+
+* *Nothing schedules the nightly runner*, so neither these arms nor the DRIVE-WAIT arms write
+  a file anyone can read until a person runs ``scripts/replay_entry_arms.py`` after 16:05 ET
+  (or installs the runner's job). The recorded book accumulates meanwhile and loses nothing.
+* *NEAR_MONEY cannot buy at the $191 contract budget.* At every one of 33 fires there were 2 to
+  6 contracts in the 0.40-0.50 delta band at 2-7 DTE, none within budget; the cheapest ask was
+  $3.25, a $325 contract. Applying the drive's affordability gate before ranking, as asked,
+  makes the arm unbuyable on this account: it will not reach a window at this budget.
+* *WAIT_PULLBACK's 11:00 ET give-up excludes 61% of fires* (20 of 33 came at or after it: the
+  live drive re-fires through the day), and 9 more fell on sessions whose bars were written
+  after the fact. It bought at 4 of 33 (3 windows over 2 sessions). It has no minimum
+  extension: one signal was armed on a $0.31 extension.
+* *The control still fails calibration against the real orders* (the replayed W0's ask is off
+  the real limit by $0.35 on average and picks the same contract for 6 of 13), so at the floors
+  every arm reads ``withheld`` until it passes. The comparator is honest, not yet validated.
 """
 
 from __future__ import annotations
@@ -1631,8 +1654,9 @@ class Bar1m:
     final_at: dt.datetime
     """The first cycle at which this version was served as final. Only a bar with one is a bar.
 
-    On a session recorded live it is seconds after the bar closes (a median of about 30 s, 65 s
-    at most); on a session whose bars were written after the fact it is days later. It is the
+    On a session recorded live it is seconds after the bar closes (a median of about 30 s, and
+    up to about two minutes on a bad cycle); on a session whose bars were written after the fact
+    it is days later. It is the
     instant the recorder's own cycle, the same cycle the live drive reads its bars on, could
     first hold the close, so a signal is never placed before it."""
 
