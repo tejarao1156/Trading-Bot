@@ -2442,7 +2442,14 @@ class StrategyLab:
                 # (``loser_cut_enabled`` is False), and a lab book keeps no recorded bid path
                 # to establish one from, so ``None`` -- unknown, never zero -- is the literal
                 # truth, passed for the same structural reason as the keywords above.
-                peak_bid=None)
+                peak_bid=None,
+                # PROFIT-TURN (13 Oct 2026): the give-back rung's verdict and the chart-reading
+                # exit's verdict. A lab book's ``ExitRules`` carry neither (``giveback_enabled``
+                # is False and ``trend_mode`` is "off"), and a lab book keeps no per-lot bid path
+                # for the one nor a 1-minute bar book for the other, so ``None`` -- unknown, never
+                # zero -- is the literal truth, passed for the same structural reason as the
+                # keywords above: so the desk's call and the lab's stay one predicate.
+                giveback=None, trend_verdict=None)
             if not decision.should_close:
                 continue
             if quote is None:
