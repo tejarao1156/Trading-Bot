@@ -60,6 +60,9 @@ from tbot.config import (
     DYN_LITE_RANGES,
     ENTRY_DECAY_RANGES,
     GIVEBACK_RANGES,
+    HELD_WATCH_ACT_REFUSAL,
+    HELD_WATCH_MODES,
+    HELD_WATCH_RANGES,
     QUICK_PROFIT_RANGES,
 )
 from tbot.config import DEFAULTS as BUILT_IN
@@ -215,6 +218,13 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # PROFIT-TURN: the chart-reading exit's mode. Anything else is an unreadable mode, refused
     # rather than guessed; "off" is the documented way back and is a legal row.
     "exit_trend_mode": (lambda v: v in {"off", "shadow", "act"}, '"off", "shadow" or "act"'),
+    # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
+    # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
+    # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.
+    "held_watch_mode": (
+        lambda v: v in HELD_WATCH_MODES,
+        f'"off" or "publish" -- {HELD_WATCH_ACT_REFUSAL}: "act" is reserved for the engine acting '
+        f"on a tick (part B) and is refused here rather than read as publish"),
 }
 """What a text setting may hold, since its type alone says nothing.
 
@@ -558,6 +568,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "max_chain_staleness_s": (30, 7_200),
     "max_underlying_staleness_s": (5, 3_600),
     "cycle_seconds": (5, 3_600),
+    # HELD-WATCH-A (13 Oct 2026): the held-position watch's cadence and its own request ceiling,
+    # declared ONCE in `config.HELD_WATCH_RANGES` and read by both doors. The mode is a text key and
+    # lives in FORMATS. A row cannot make the watch ask faster than two seconds or spend more than
+    # 24 of the endpoint's 48-request window; the reservation rule is tighter than either.
+    "held_watch_seconds": HELD_WATCH_RANGES["held_watch_seconds"],
+    "held_watch_max_requests_per_60s": HELD_WATCH_RANGES["held_watch_max_requests_per_60s"],
     # The news stage's share of ingest. The upper bound is arithmetic, not
     # taste: ingest is budgeted at 15s (`Engine.ingest_deadline_s`) and the
     # chain is fetched first, so a row setting this above 15 would be obeyed

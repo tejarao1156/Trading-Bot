@@ -185,6 +185,7 @@ __all__ = [
     "TBOT_WEBULL_BARS",
     "TBOT_WEBULL_CHAIN",
     "TIMEOUT_COOLDOWN_BASE_S",
+    "WATCH_BACKOFF_S",
     "BarFetch",
     "StockPrint",
     "WebullQuotes",
@@ -629,6 +630,16 @@ conservative case. One of those anywhere in a run, on any endpoint, takes the
 full :data:`BREAKER_COOLDOWN_S`. The names ``only_timeouts``,
 ``_non_timeout_sources`` and ``_bar_run_timeouts_only`` below keep their original
 spelling and now mean "only these kinds"."""
+
+WATCH_BACKOFF_S = 60.0
+"""How long the held-position watch stays quiet after a request the VENUE refused (a 429, a 5xx,
+a 401 or anything unclassified), on top of whatever the shared breaker decides (HELD-WATCH-A).
+
+One cycle. A 429 puts the shared breaker at :data:`BREAKER_COOLDOWN_S` and the watch checks that
+breaker first, so the figure only matters for a refusal that did NOT open it (the first 5xx of a
+run): without it the watch, ticking every five seconds, would draw the shared failure count to its
+threshold of three in fifteen seconds and open the scan's breaker for 900 s over a blip the scan,
+asking once a minute, would have outlived. The scan's own next request is the probe."""
 
 _TIMEOUT_TYPE_NAMES = frozenset({
     "Timeout", "ReadTimeout", "ConnectTimeout", "ReadTimeoutError",
@@ -1676,6 +1687,13 @@ class WebullQuotes:
         self._bar_openings = 0
         self._bar_cutoff: float | None = None
         self._bar_last_failure_at: float | None = None      # as ``_last_failure_at``
+        # HELD-WATCH-A: the watch's OWN transient breaker (see `watch_snapshot`). Its failure
+        # count, its cooldown and its escalation are kept apart from the shared pair above, so
+        # a watch that times out cannot move the scan's `_failures`. In memory only: a restart
+        # starts closed, with a clean slate, exactly as every breaker here does.
+        self._watch_failures = 0
+        self._watch_open_until: float | None = None
+        self._watch_openings = 0
         # The wall clock, read for exactly one purpose: `BarFetch.requested_at`
         # (and the reopen time `bar_breaker_reason` prints). Never used to
         # decide whether the breaker is open -- that is `_clock`, monotonic.
@@ -2202,6 +2220,16 @@ class WebullQuotes:
             self._record_failure(exc, 1, "stock_snapshot", sent=sent_at)
             return None
         self._record_success("stock_snapshot", sent=sent_at)
+        return self._stock_print_from(resp, symbol)
+
+    @staticmethod
+    def _stock_print_from(resp: Any, symbol: str) -> StockPrint | None:
+        """One stock-snapshot answer as a :class:`StockPrint`, or ``None``.
+
+        The reading half of :meth:`stock_snapshot`, extracted unchanged so that the held-position
+        watch (:meth:`watch_stock_snapshot`) reads the print by the one rule and cannot drift from
+        the scan's. Never raises on a body it cannot read.
+        """
         try:
             body = resp.json() if hasattr(resp, "json") else resp
         except Exception:
@@ -2222,6 +2250,142 @@ class WebullQuotes:
             return None
         return StockPrint(price=price, bid=_f(row, "bid"), ask=_f(row, "ask"),
                           quote_time=_when(row, "quote_time"))
+
+    # ----------------------------------------------------- the held-position watch
+    # HELD-WATCH-A (docs/held-watch.md). Two reads that exist for the idle gap between
+    # cycles: one batched option request for the held contracts and one stock print, each
+    # with its own TRANSIENT breaker, so that a watch that is timing out can never put the
+    # chain scan's reader into a cooldown. A 429, a 5xx, a 401 and anything unclassified are
+    # NOT the watch's to judge: they go through :meth:`_record_failure`, the scan's own
+    # machinery, exactly as if the scan had sent the request -- "a 429 means STOP", and the
+    # shared breaker's 900 s is unchanged. And the watch never sends while the shared
+    # breaker is open or counting failures: it reads between healthy cycles, it does not
+    # probe a struggling host.
+    def _watch_breaker_open(self) -> bool:
+        return (self._watch_open_until is not None
+                and self._clock() < self._watch_open_until)
+
+    def watch_hold_reason(self) -> str | None:
+        """Why the watch must not ask the venue right now, or ``None`` when it may.
+
+        Three reasons, in order: the shared breaker is open (a 429 or a run of failures: the
+        scan's own cooldown, which the watch does not shorten); the shared reader is counting
+        failures or half open (the scan's next request is the probe, and the watch is not
+        one); the watch's own transient breaker is open. Never raises -- an unreadable state
+        is a reason to wait.
+        """
+        try:
+            if self._breaker_open():
+                return self.breaker_reason() or "the reader's breaker is open"
+            if self._failures > 0:
+                return (f"{self._endpoint}: {self._failures} consecutive failure(s) on the "
+                        f"shared reader; the cycle's own request is the probe")
+            if self._watch_breaker_open():
+                remaining = max(0.0, (self._watch_open_until or 0.0) - self._clock())
+                return f"{self._endpoint}: watch breaker open ({remaining:.0f}s)"
+        except Exception:                       # a hold reason that raises would raise in a tick
+            return "the reader's breaker state could not be read"
+        return None
+
+    def _record_watch_success(self) -> None:
+        """The host answered a watch request. Closes the WATCH breaker only: an answer to a
+        request the scan did not send is not evidence the shared reader's run is over."""
+        if self._watch_open_until is not None:
+            log.info("webull quotes: %s answered the watch again; watch breaker closed",
+                     self._endpoint)
+        self._watch_failures = 0
+        self._watch_open_until = None
+        self._watch_openings = 0
+
+    def _record_watch_failure(self, exc: BaseException, n: int, source: str, *,
+                              sent: float | None = None) -> None:
+        """A watch request failed.
+
+        A timeout or a connection error is transient and is the watch's alone: it counts toward
+        the watch breaker (the same threshold and ladder as the shared one, but never the
+        shared breaker's failure count). Anything else is the venue answering and refusing, so
+        the shared machinery decides -- and the watch itself then stays quiet for
+        :data:`WATCH_BACKOFF_S`, so it cannot be the request that re-probes a refusing host.
+        """
+        now = self._clock()
+        kind = classify_failure(exc)
+        if kind in _TRANSIENT_KINDS:
+            self._watch_failures += 1
+            if self._watch_failures == 1 or self._watch_failures >= BREAKER_THRESHOLD:
+                log.warning("webull quotes: watch request for %d symbol(s) failed (%s: %s)",
+                            n, type(exc).__name__, self._redacted(exc))
+            if self._watch_failures >= BREAKER_THRESHOLD:
+                cooldown = breaker_cooldown_s(True, self._watch_openings)
+                self._watch_open_until = now + cooldown
+                self._watch_openings += 1
+                log.warning("webull quotes: %d consecutive watch timeouts or connection errors "
+                            "against %s; the watch is not asking again for %.0fs. The chain "
+                            "scan's breaker is unaffected.", self._watch_failures,
+                            self._endpoint, cooldown)
+            return
+        self._record_failure(exc, n, source, sent=sent)
+        self._watch_open_until = max(self._watch_open_until or 0.0, now + WATCH_BACKOFF_S)
+
+    def watch_snapshot(self, symbols: list[str]) -> dict[str, Snapshot]:
+        """Quotes for these held OCC symbols, keyed by symbol, for the watch. Never raises.
+
+        The same request :meth:`snapshot` sends (one batch of at most
+        :data:`MAX_SYMBOLS_PER_REQUEST`, the same SDK call and the same row reader) behind the
+        watch's own gate, :meth:`watch_hold_reason`. A symbol the venue did not answer, or
+        answered one-sidedly, is simply absent (:func:`quote_from_snapshot` returns ``None``
+        for a row with no bid or no ask): unknown is not a price. ONE failed request ends the
+        call, so a struggling host is asked once per tick and never in a burst.
+        """
+        if not symbols:
+            return {}
+        wanted = list(symbols)
+        out: dict[str, Snapshot] = {}
+        for i in range(0, len(wanted), MAX_SYMBOLS_PER_REQUEST):
+            if self.watch_hold_reason() is not None:
+                break
+            batch = wanted[i:i + MAX_SYMBOLS_PER_REQUEST]
+            sent_at = self._clock()
+            try:
+                resp = self._client().get_option_snapshot(batch, _CATEGORY)
+            except Exception as exc:
+                # The scan's own source key, deliberately: a refusal recorded here must be
+                # forgotten by the scan's next answer, not stranded under a watch-only name.
+                self._record_watch_failure(exc, len(batch), "snapshot", sent=sent_at)
+                break
+            self._record_watch_success()
+            try:
+                body = resp.json() if hasattr(resp, "json") else resp
+            except Exception:
+                log.warning("webull quotes: watch snapshot body was not readable JSON")
+                continue
+            if not isinstance(body, list):
+                log.warning("webull quotes: watch snapshot returned %s, not a list",
+                            type(body).__name__)
+                continue
+            for row in body:
+                if not isinstance(row, dict):
+                    continue
+                snap = quote_from_snapshot(row)
+                if snap is not None:
+                    out[snap.quote.occ_symbol] = snap
+        return out
+
+    def watch_stock_snapshot(self, symbol: str) -> StockPrint | None:
+        """The equity print for the watch, or ``None``. Never raises.
+
+        The stock endpoint is a separate endpoint with its own 60-per-60-s limit, and this is
+        :meth:`stock_snapshot` behind the watch's gate and the watch's breaker.
+        """
+        if self.watch_hold_reason() is not None:
+            return None
+        sent_at = self._clock()
+        try:
+            resp = self._market_client().get_snapshot([symbol], _STOCK_CATEGORY)
+        except Exception as exc:
+            self._record_watch_failure(exc, 1, "stock_snapshot", sent=sent_at)
+            return None
+        self._record_watch_success()
+        return self._stock_print_from(resp, symbol)
 
     def stock_bars_fetch(self, symbol: str, count: int = 200, *,
                          now: dt.datetime,

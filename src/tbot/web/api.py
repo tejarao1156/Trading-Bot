@@ -121,7 +121,8 @@ from tbot.web.buystate import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["FEATURES", "CycleView", "DashboardState", "VenueStatus", "create_app"]
+__all__ = ["FEATURES", "CycleView", "DashboardState", "VenueStatus", "WatchReading",
+           "WatchedQuote", "create_app"]
 
 _STATIC = Path(__file__).parent / "static"
 
@@ -868,6 +869,69 @@ class VenueStatus:
     """
 
 
+@dataclass(frozen=True, slots=True)
+class WatchedQuote:
+    """One held contract's two-sided quote as the held-position watch read it."""
+
+    bid: float
+    ask: float
+    bid_size: float | None = None
+    ask_size: float | None = None
+    quoted_at: dt.datetime | None = None
+    """The VENUE's own stamp of the last change to this quote (aware), or ``None`` when it did
+    not stamp it or stamped it ahead of this machine's clock. Never the receipt time."""
+
+
+@dataclass(frozen=True, slots=True)
+class WatchReading:
+    """What the held-position watch last read, frozen, published in one act (HELD-WATCH-A).
+
+    **Written by the trading loop, never by a request.** ``Application._watch_tick`` calls
+    :meth:`DashboardState.publish_watch` with one of these between two cycles, and a request only
+    ever reads the reference. It is frozen and its two mappings are ``MappingProxyType``, so a
+    read-only dashboard cannot reach into the loop's state through it (rule 7).
+
+    ``marks`` holds a mid for a contract only where the quote was two-sided: a one-sided or
+    crossed quote is absent, never a price. ``at`` is when those quotes were RECEIVED, by this
+    machine's wall clock; ``WatchedQuote.quoted_at`` is what the venue says about each. The two
+    ages are served apart because they answer different questions, and the page shows both.
+
+    ``state`` is ``on`` (ticking), ``idle`` (nothing held, so nothing to read) or ``stopped``
+    (a breaker, a sleep, repeated failures: ``reason`` says which). A stopped or idle reading
+    carries the LAST ``marks`` and ``at`` forward, so a mark keeps its true, growing age instead
+    of snapping back to an older cycle mark or vanishing.
+    """
+
+    state: str
+    reason: str | None
+    status_at: dt.datetime
+    at: dt.datetime | None = None
+    marks: Mapping[str, float] = _EMPTY
+    quotes: Mapping[str, WatchedQuote] = _EMPTY
+    spot: float | None = None
+    spot_at: dt.datetime | None = None
+    interval_s: float = 5.0
+    ticks: int = 0
+    failures: int = 0
+    window_used: int | None = None
+    window_cap: int | None = None
+    skipped: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("status_at", "at", "spot_at"):
+            stamp = getattr(self, name)
+            if stamp is not None and stamp.tzinfo is None:
+                # A naive stamp is an error, not a default-to-UTC (CLAUDE.md section 1).
+                raise ValueError(f"WatchReading.{name} must be timezone-aware")
+        object.__setattr__(self, "marks", MappingProxyType(dict(self.marks)))
+        object.__setattr__(self, "quotes", MappingProxyType(dict(self.quotes)))
+
+
+WATCH_MARK_STALE_S = 15.0
+"""A watch mark older than this renders as stale (CLAUDE.md section 7), served with each row as
+``mark_stale`` so the page does not carry a second copy of the number."""
+
+
 @dataclass
 class DashboardState:
     """What the API is allowed to see. Written by the bot, read by the API."""
@@ -1167,6 +1231,19 @@ class DashboardState:
     immediately after ``dashboard.portfolio = engine.portfolio``.
     """
 
+    watch: WatchReading | None = None
+    """What the held-position watch last read, or ``None`` (HELD-WATCH-A).
+
+    **Writer:** ``Application._watch_tick`` (and ``_watch_status``), on the trading loop's thread
+    between two cycles, through :meth:`publish_watch`: one rebind of an immutable object.
+    **Reader:** ``/api/positions``, ``/api/account`` and ``/api/health``, which overlay it on the
+    cycle's marks through :func:`_marks_with_watch`; the page reads ``mark_age_s``,
+    ``mark_source``, ``mark_stale`` and ``mark_basis`` from the first. **Across a restart:** it is
+    ``None`` until the first tick, which is the unchanged payload -- nothing is persisted, and
+    nothing is relied on. ``None`` is also what ``held_watch_mode: off`` leaves for the life of
+    the process, so every payload is then exactly what it was before the watch existed.
+    """
+
     _view: CycleView | None = None
     """The last view the writer published in one act, or ``None``.
 
@@ -1329,6 +1406,18 @@ class DashboardState:
         self._view_parts = (result, self.marks, self.snapshot, self.clusters)
         self._view = view
         return view
+
+    def publish_watch(self, reading: WatchReading) -> WatchReading:
+        """Publish what the held-position watch read, in one act.
+
+        One rebind of an immutable reading. It does NOT touch the cycle: ``cycles``, ``marks``,
+        ``snapshot``, ``clusters`` and the published view are exactly the cycle's, because the
+        watch reads three contracts and a three-row book assigned there would blank every panel
+        that reads a whole one. The overlay is applied on the way OUT, per request
+        (:func:`_marks_with_watch`), and only where the reading is newer than the cycle.
+        """
+        self.watch = reading
+        return reading
 
     @property
     def view(self) -> CycleView:
@@ -6380,6 +6469,11 @@ def _event_study_feature_row(state: DashboardState, today: str) -> tuple[str, st
 
 _SWITCH_WHAT: dict[str, str] = {
     "dry_run": "Dry run: orders are decided and recorded but never sent anywhere.",
+    "held_watch_suspend_warm": (
+        "Held-position watch (publish only): while a lot is held, the chain scan's warm sweep "
+        "(wings and GEX; no exit reads it) gives up its six batches so the scan and the watch "
+        "fit one request window. Only meaningful while held_watch_mode is publish; the watch "
+        "places no order and changes no exit."),
     "protective_orders_enabled": (
         "Standing sell: a venue-held stop for each open position, so it still closes "
         "if this machine stops."),
@@ -7136,6 +7230,121 @@ def _mandate_basis(pf) -> dict[str, Any] | None:
     }
 
 
+def _marks_with_watch(state: DashboardState, view: CycleView, now: dt.datetime):
+    """The marks a request should price the book with, and where each came from (HELD-WATCH-A).
+
+    Returns ``(marks, meta)``. With nothing published by the watch -- ``held_watch_mode: off``,
+    or the first minute of a process -- ``marks`` is ``view.marks`` itself, the very same object,
+    and ``meta`` is ``None``: the payload is exactly what it was before the watch existed.
+
+    With a reading, a held contract takes the WATCH's mark only where the reading is NEWER than
+    the cycle the view describes (``reading.at > view.at``). A cycle that has since published
+    carries its own, later mark and wins by that comparison alone; a stopped watch's last mark
+    keeps its true, growing age and is replaced the moment the next cycle publishes. The cycle's
+    ``snapshot`` and every other part of the view are never replaced: this overlays prices on the
+    way out and nothing else. ``meta(symbol)`` answers the four fields a row carries:
+    ``marked_at`` (when this machine received the quote the mark is the mid of, or the cycle's
+    own instant), ``mark_age_s``, ``mark_source`` (``watch`` or ``cycle``) and ``mark_stale``.
+    Never raises.
+    """
+    watch = getattr(state, "watch", None)
+    if watch is None:
+        return view.marks, None
+    try:
+        cycle_at = view.at
+        use_watch = watch.at is not None and (cycle_at is None or watch.at > cycle_at)
+        marks = dict(view.marks)
+        taken: dict[str, WatchedQuote | None] = {}
+        if use_watch:
+            for sym, value in watch.marks.items():
+                marks[sym] = value
+                taken[sym] = watch.quotes.get(sym)
+        cycle_stale_s = 2.0 * float(state.config.get("cycle_seconds", 60) or 60)
+
+        def meta(symbol: str) -> dict[str, Any]:
+            if symbol in taken:
+                age = max(0.0, (now - watch.at).total_seconds())
+                q = taken[symbol]
+                basis = (f"the venue's snapshot, received {watch.at.astimezone(ET):%H:%M:%S} ET "
+                         f"between cycles")
+                if q is not None:
+                    basis += f", bid {q.bid:.2f} / ask {q.ask:.2f}"
+                    if q.quoted_at is not None:
+                        changed = max(0.0, (watch.at - q.quoted_at).total_seconds())
+                        basis += f"; the quote last changed {changed:.0f}s before that"
+                    else:
+                        basis += "; the venue did not stamp when it last changed"
+                return {"marked_at": watch.at.isoformat(), "mark_age_s": round(age, 1),
+                        "mark_source": "watch", "mark_stale": age > WATCH_MARK_STALE_S,
+                        "mark_basis": basis}
+            if cycle_at is None:
+                return {"marked_at": None, "mark_age_s": None, "mark_source": "cycle",
+                        "mark_stale": None,
+                        "mark_basis": "no cycle has published a mark yet"}
+            age = max(0.0, (now - cycle_at).total_seconds())
+            return {"marked_at": cycle_at.isoformat(), "mark_age_s": round(age, 1),
+                    "mark_source": "cycle", "mark_stale": age > cycle_stale_s,
+                    "mark_basis": (f"the cycle of {cycle_at.astimezone(ET):%H:%M:%S} ET; the "
+                                   f"watch has no newer reading of this contract")}
+
+        return marks, meta
+    except Exception:                      # the overlay is display; it never takes a panel down
+        log.exception("the held-watch overlay could not be applied; the cycle's marks stand")
+        return view.marks, None
+
+
+def _watch_health_row(state: DashboardState, now: dt.datetime) -> dict[str, Any] | None:
+    """The watch as one more row of ``/api/health``, or ``None`` when it never published.
+
+    Display only: it is built here, from the reading, and is not in the source registry, so it
+    cannot move the capability ladder. It carries exactly the keys every other row does, so the
+    page's one row renderer draws it. ``healthy`` means ticking with a fresh reading; ``degraded``
+    means it says it is ticking and has gone quiet, or its last tick could not read; ``unknown``
+    is what a watch that is not asking is, with the reason in ``detail`` -- idle on a flat book is
+    not a fault and is not painted as one.
+    """
+    watch = getattr(state, "watch", None)
+    if watch is None:
+        return None
+    try:
+        age = (None if watch.at is None
+               else max(0.0, (now - watch.at).total_seconds()))
+        quiet_after = max(3.0 * watch.interval_s, WATCH_MARK_STALE_S)
+        if watch.state == "on":
+            gone_quiet = age is None or age > quiet_after
+            status = "degraded" if gone_quiet or watch.skipped else "healthy"
+        else:
+            status = "unknown"
+        parts = [f"held watch {watch.state}"]
+        if watch.reason:
+            parts.append(watch.reason)
+        if watch.skipped:
+            parts.append(f"last tick skipped: {watch.skipped}")
+        if watch.window_used is not None and watch.window_cap is not None:
+            parts.append(f"option window {watch.window_used}/{watch.window_cap}")
+        if watch.spot is not None:
+            parts.append(f"TSLA {watch.spot:.2f}")
+        parts.append(f"{watch.ticks} tick(s) this process every {watch.interval_s:g}s")
+        return {
+            "source": "held_watch",
+            "status": status,
+            "critical": False,
+            "sparse": False,
+            "staleness_s": age,
+            "effective_staleness_s": age,
+            "staleness_basis": ("wall clock since the watch last received a held quote; "
+                                "not a source the ladder reads"),
+            "expected_gap_s": watch.interval_s,
+            "consecutive_failures": watch.failures,
+            "consecutive_unusable": 0,
+            "unusable_limit": None,
+            "detail": "; ".join(parts),
+        }
+    except Exception:
+        log.exception("the held-watch health row could not be built")
+        return None
+
+
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
     app.add_middleware(_SecurityHeaders, docs_paths=frozenset(
@@ -7264,7 +7473,11 @@ def create_app(state: DashboardState) -> FastAPI:
         # counts a position the line beneath it calls unpriceable. The friction
         # budget now depends on the same mapping, so it had to join them rather
         # than take a read of its own.
-        marks = state.view.marks
+        view = state.view
+        now_ = dt.datetime.now(dt.UTC)
+        # HELD-WATCH-A: priced with the newer of the cycle's mark and the watch's. `marks` IS
+        # `view.marks` while the watch has published nothing.
+        marks, wmeta = _marks_with_watch(state, view, now_)
         # ONE read of the book, and every figure below comes from it. This used to
         # ask the portfolio seven questions in a row (`pf.float_equity`, `pf.cash`,
         # `pf.equity`, `pf.reserve`, `pf.float_amount`, ...), and the loop thread
@@ -7292,7 +7505,7 @@ def create_app(state: DashboardState) -> FastAPI:
             capital_block = {"available": False,
                              "enabled": bool(state.config.get("capital_events_enabled", True)),
                              "why": "the capital block could not be built"}
-        return {
+        out = {
             "available": True,
             "cash": book.cash,
             "equity": book.equity(marks),
@@ -7349,6 +7562,18 @@ def create_app(state: DashboardState) -> FastAPI:
             "per_trade_cap": cap,
             "per_trade_cap_basis": cap_basis,
         }
+        if wmeta is not None:
+            # The book is exactly as old as its OLDEST mark: said once, beside the equity it
+            # qualifies, and only while the watch has published.
+            ages = [m for m in (wmeta(p.occ_symbol) for p in book.open_positions)
+                    if m.get("mark_age_s") is not None]
+            if ages:
+                oldest = max(ages, key=lambda m: m["mark_age_s"])
+                out["marked_at"] = oldest["marked_at"]
+                out["mark_age_s"] = oldest["mark_age_s"]
+                out["mark_source"] = oldest["mark_source"]
+                out["mark_stale"] = any(m["mark_stale"] for m in ages)
+        return out
 
     @app.get("/api/forecast")
     def forecast() -> dict[str, Any]:
@@ -7438,6 +7663,9 @@ def create_app(state: DashboardState) -> FastAPI:
                       else "ExitRules defaults (the engine is built with them)")
         multiple = float(state.config.get("target_friction_multiple", 10))
         now = dt.datetime.now(dt.UTC)
+        # HELD-WATCH-A: the newer of the cycle's mark and the watch's, per contract, with its own
+        # age. `marks` IS `view.marks` and `wmeta` is None while the watch has published nothing.
+        marks, wmeta = _marks_with_watch(state, view, now)
 
         out = []
         # The engine's own last word on each position. Read defensively: the
@@ -7447,7 +7675,7 @@ def create_app(state: DashboardState) -> FastAPI:
         looks = state.exit_looks or {}
         for pos in pf.open_positions:
             look = looks.get(pos.occ_symbol)
-            mark = view.marks.get(pos.occ_symbol)
+            mark = marks.get(pos.occ_symbol)
             quote = by_symbol.get(pos.occ_symbol)
             friction = quote.round_trip_friction() if quote else None
             entry = pos.avg_cost
@@ -7502,7 +7730,7 @@ def create_app(state: DashboardState) -> FastAPI:
                 except ValueError:
                     held_h = None       # a naive timestamp is an error, not a 0
 
-            out.append({
+            row = {
                 "symbol": pos.occ_symbol,
                 # Days to the expiry from the WALL CLOCK's Eastern date, as the
                 # exit rule counts them -- never from the chain's date.
@@ -7570,7 +7798,12 @@ def create_app(state: DashboardState) -> FastAPI:
                 # max_hold_hours and nothing says that was a decision.
                 "exit_reason": look[0] if look else None,
                 "exit_detail": look[1] if look else None,
-            })
+            }
+            if wmeta is not None:
+                # `marked_at`, `mark_age_s`, `mark_source`, `mark_stale`, `mark_basis`: only
+                # while the watch has published, so the payload is otherwise unchanged.
+                row.update(wmeta(pos.occ_symbol))
+            out.append(row)
         return out
 
     @app.get("/api/freshness")
@@ -8165,10 +8398,13 @@ def create_app(state: DashboardState) -> FastAPI:
         seconds behind reads healthy. ``staleness_basis`` says in words which
         clock was used, so the page never has to infer it.
         """
-        if state.registry is None:
-            return []
         now = dt.datetime.now(dt.UTC)
-        return [
+        if state.registry is None:
+            # No registry means no sources to report; the watch's own row (built from its own
+            # reading, and absent until it publishes) is still true and still served.
+            only = _watch_health_row(state, now)
+            return [] if only is None else [only]
+        rows = [
             {
                 "source": name,
                 "status": str(h.status(now)),
@@ -8188,6 +8424,12 @@ def create_app(state: DashboardState) -> FastAPI:
             }
             for name, h in sorted(state.registry.sources.items())
         ]
+        # HELD-WATCH-A: the watch, as one more row built from its own reading, only once it has
+        # published. Not a registry source: it cannot move the capability ladder.
+        watch_row = _watch_health_row(state, now)
+        if watch_row is not None:
+            rows.append(watch_row)
+        return rows
 
     @app.get("/api/market")
     def market() -> dict[str, Any]:

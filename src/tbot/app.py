@@ -26,6 +26,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from tbot.agents.panel import AgentPanel
@@ -124,7 +125,12 @@ from tbot.data.spot import (
 )
 from tbot.data.webull_bars import WebullBarBook
 from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
-from tbot.data.webull_chain import WebullChainBuilder
+from tbot.data.webull_chain import (
+    WATCH_NOISE_RESERVE,
+    WebullChainBuilder,
+    held_marks,
+    usable_quote_stamp,
+)
 from tbot.data.webull_quotes import (
     MAX_SYMBOLS_PER_REQUEST,
     TBOT_WEBULL_BARS,
@@ -147,6 +153,7 @@ from tbot.llm.quota import QuotaLedger
 from tbot.llm.router import DEFAULT_MODELS, DEFAULT_QUOTAS, FreeFirstRouter
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, SourceRegistry
+from tbot.ops.hostclock import HostClock, gap_threshold_s, hidden_seconds, real_host_clock
 from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
 from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
 from tbot.ops.notify import Notifier, build_notifier
@@ -188,6 +195,7 @@ from tbot.risk.portfolio import (
     affordable_cap,
     real_venues_named,
     venue_parts,
+    venues_disagree,
 )
 from tbot.risk.rules import passes_liquidity
 from tbot.storage import news_store, signal_reading
@@ -217,6 +225,7 @@ from tbot.storage.health_log import (
     record_capability_event,
     record_source_health,
 )
+from tbot.storage.held_watch import HeldWatchRecorder
 from tbot.storage.history import record_snapshot
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
@@ -235,7 +244,7 @@ from tbot.storage.trades import (
     record_order,
     record_rejection,
 )
-from tbot.web.api import DashboardState, VenueStatus
+from tbot.web.api import DashboardState, VenueStatus, WatchedQuote, WatchReading
 
 __all__ = ["Application", "build", "main"]
 
@@ -1028,6 +1037,55 @@ def _desk_broker(portfolio: object, *, corrected_marks,
                               no_venue=stranded.no_venue)
 
 
+WATCH_STOP_BEFORE_CYCLE_S = 4.0
+"""The held-position watch asks nothing in the last seconds before the next cycle is due.
+
+One tick is at most an option request and a stock request, each bounded by the reader's 2 s connect
+and 3 s read timeouts; the watch stops starting ticks this far from the deadline so that a slow
+venue delays a cycle by a few seconds at the worst and never by a whole tick. (The design note's
+``held_watch_stop_before_cycle_s``, a constant in this group: the group ships four keys.)"""
+
+WATCH_MAX_FAILURES_IN_A_ROW = 3
+"""Consecutive ticks that RAISED before the watch stops for the rest of the idle period and
+leaves the wait to the plain wait the loop always had. A tick that merely read nothing is not a
+failure; this counts bugs and broken seams."""
+
+WATCH_WARN_EVERY_S = 60.0
+"""A watch failure is logged at WARNING at most this often; the rest go to DEBUG (the 56,669
+warnings pattern CLAUDE.md records, at twelve ticks a minute)."""
+
+
+@dataclass
+class HeldWatch:
+    """The held-position watch's wiring and the memory it may lose (HELD-WATCH-A).
+
+    **Nothing in memory is relied on.** Every field below the settings is a counter or a log
+    throttle; a restart zeroes them and the watch behaves the same: the shared rate ledger still
+    carries the window, the first scan re-teaches the reservation its request count, and the
+    recorder reads its own file back for its keys. The settings are read once at build, from the
+    same post-overlay ``config`` every other consumer reads.
+
+    ``mode`` is ``publish`` or the object is never built (``off`` builds nothing: the loop is
+    then the loop it was), and ``act`` does not exist (``config.HELD_WATCH_MODES``).
+    """
+
+    builder: WebullChainBuilder
+    mode: str
+    seconds: float
+    max_requests_per_60s: int
+    suspend_warm: bool
+    recorder: HeldWatchRecorder | None = None
+    stop_before_cycle_s: float = WATCH_STOP_BEFORE_CYCLE_S
+    host_clock: HostClock = real_host_clock
+    """Wall clock (aware) and monotonic seconds, read together: the same pair the engine's own
+    sleep guard reads, so a test puts a machine to sleep without sleeping."""
+    ticks: int = 0
+    failures_in_a_row: int = 0
+    warned_at: float | None = None
+    last_status: tuple | None = None
+    period: dict = field(default_factory=dict)
+
+
 @dataclass
 class Application:
     config: dict
@@ -1252,6 +1310,22 @@ class Application:
     snapshot in place, and a lab that re-ran on it would open a second position
     against the same instant: two entries the market never offered twice.
     """
+
+    held_watch: HeldWatch | None = None
+    """The held-position watch (HELD-WATCH-A), or ``None``.
+
+    ``None`` is ``held_watch_mode: off``, a build with no Webull reader, and a reporting process
+    (``read_only``): in every one the idle wait is the plain ``self._wake.wait`` it always was.
+    **Writer:** :func:`build`, once. **Reader:** :meth:`run`, at the end of every cycle, through
+    :meth:`_watch_until`. **Visible:** the published readings on ``/api/positions``,
+    ``/api/account`` and ``/api/health``, the per-period INFO line, and the recorder's file.
+    **Across a restart:** nothing in it is relied on (see :class:`HeldWatch`).
+    """
+    _cycle_running: bool = False
+    """True from the moment :meth:`run` hands control to :meth:`run_once` until it returns or
+    raises. The watch reads it and asks nothing while it is set: a tick is the idle gap's, and a
+    tick inside a cycle would race the engine for the venue's request window and its own state
+    (``test_the_watch_ran_while_a_cycle_was_running``)."""
 
     # ------------------------------------------------------------ persistence
     def save_checkpoint(self) -> None:
@@ -1664,6 +1738,7 @@ class Application:
             if max_cycles is not None and done >= max_cycles:
                 break
             started = time.monotonic()
+            self._cycle_running = True
             try:
                 result = self.run_once()
                 done += 1
@@ -1678,9 +1753,16 @@ class Application:
                 # A cycle must never take the process down. The next tick retries.
                 log.exception("cycle raised; continuing")
             finally:
+                self._cycle_running = False
                 self._iterations += 1
             if self._stop or self._restart_loop:
                 break
+            if self._watch_wanted(max_cycles):
+                # HELD-WATCH-A: the idle gap, spent reading the held contracts. It returns only
+                # at the deadline, on a stop or a restart request, and after waiting out whatever
+                # is left if it stopped early -- so the cadence is the loop's, exactly.
+                self._watch_until(started + interval)
+                continue
             # Interruptible: a stop asked for between cycles ends the wait now,
             # rather than a full cadence later. See `_wake`.
             self._wake.wait(max(0.0, interval - (time.monotonic() - started)))
@@ -1693,6 +1775,271 @@ class Application:
                 self._wake.clear()
             log.warning("loop restart requested; handing back to the supervisor")
         return results
+
+    # ------------------------------------------------------ the held-position watch
+    # HELD-WATCH-A (docs/held-watch.md). The ONE gap in the loop is the wait after a cycle; while
+    # a lot is held it is spent reading the held contracts and TSLA every `held_watch_seconds`
+    # and PUBLISHING what was read. It is single-threaded (no thread is added: the engine's
+    # SQLite connection stays on the one thread that owns it), it places no order, it calls no
+    # engine method and it changes no exit decision: the engine still decides once a cycle on
+    # the cycle's own book. Any failure degrades to the plain wait this loop always had.
+    def _watch_wanted(self, max_cycles: int | None) -> bool:
+        """Should the idle gap be spent watching? ``False`` is the loop as it was.
+
+        Never for a finite run (``--once``, ``--cycles N``, a test): those callers asked for a
+        count and read what came back, and a sub-loop that reads the venue between their cycles
+        would change both.
+        """
+        hw = self.held_watch
+        return (hw is not None and hw.mode == "publish" and max_cycles is None
+                and not self._stop and not self._restart_loop)
+
+    def _watch_symbols(self) -> list[str]:
+        """The open LONG positions this process's broker is the venue for, sorted.
+
+        A short is a ledger inconsistency this bot never manages, and a lot at another venue is
+        one this broker cannot sell (the venue interlock names it every cycle); neither is read.
+        Unknown is not a mismatch (:func:`~tbot.risk.portfolio.venues_disagree`).
+        """
+        portfolio = getattr(self.engine, "portfolio", None)
+        mine = getattr(getattr(self.engine, "broker", None), "venue", None)
+        out: set[str] = set()
+        for pos in getattr(portfolio, "open_positions", ()) or ():
+            if pos.quantity > 0 and not venues_disagree(pos.venue, mine):
+                out.add(pos.occ_symbol)
+        return sorted(out)
+
+    def _watch_status(self, state: str, reason: str | None, *, skipped: str | None = None,
+                      failures: int | None = None) -> None:
+        """Publish a status-only reading, carrying the last marks forward, if it changed.
+
+        A mark keeps its true and growing age rather than vanishing when the watch stops, and
+        the page says why it stopped. Never raises.
+        """
+        hw = self.held_watch
+        dash = self.dashboard
+        if hw is None or dash is None:
+            return
+        try:
+            key = (state, reason, skipped, failures)
+            if hw.last_status == key:
+                return
+            hw.last_status = key
+            wall = hw.host_clock()[0]
+            prev = getattr(dash, "watch", None)
+            fields: dict[str, Any] = {}
+            if prev is not None:
+                fields = {"at": prev.at, "marks": prev.marks, "quotes": prev.quotes,
+                          "spot": prev.spot, "spot_at": prev.spot_at,
+                          "window_used": prev.window_used, "window_cap": prev.window_cap}
+            dash.publish_watch(WatchReading(
+                state=state, reason=reason, status_at=wall, interval_s=hw.seconds,
+                ticks=hw.ticks, skipped=skipped,
+                failures=hw.failures_in_a_row if failures is None else failures, **fields))
+        except Exception:
+            log.exception("held watch: the status could not be published")
+
+    def _watch_gate(self) -> str | None:
+        """Why the watch must not tick right now, or ``None``. Publishes the status it implies.
+
+        Checked before every wait and again inside the tick: a flat book and any open breaker
+        stop it AT ONCE, which is the whole of "it never asks a venue that is saying no".
+        """
+        hw = self.held_watch
+        if hw is None or hw.mode != "publish":
+            return "off"
+        if self._cycle_running:
+            return "a cycle is running"
+        if not self._watch_symbols():
+            self._watch_status("idle", "no open long position at this venue")
+            return "book flat"
+        why = hw.builder.hold_reason()
+        if why is not None:
+            self._watch_status("stopped", why)
+            return why
+        if hw.failures_in_a_row >= WATCH_MAX_FAILURES_IN_A_ROW:
+            self._watch_status("stopped", f"{hw.failures_in_a_row} ticks in a row raised; "
+                                          f"the plain wait until the next cycle",
+                               failures=hw.failures_in_a_row)
+            return "repeated failures"
+        return None
+
+    def _watch_until(self, deadline: float) -> None:
+        """Spend the idle gap until ``deadline`` (a ``host_clock`` monotonic reading) watching.
+
+        Returns at the deadline, on a stop or restart request (it wakes at once, like the wait it
+        replaces), and after waiting out whatever is left when it stopped early: **a cycle is
+        never started early and never started late by this**. Never raises: anything that goes
+        wrong is logged and the remainder is the plain wait.
+        """
+        hw = self.held_watch
+        assert hw is not None
+        hw.failures_in_a_row = 0
+        hw.period = {"ticks": 0, "skipped": 0, "option": 0, "stock": 0, "last": None}
+        try:
+            self._watch_period(deadline)
+        except Exception:
+            log.exception("held watch: the idle sub-loop raised; the rest of the gap is the "
+                          "plain wait")
+        finally:
+            self._watch_log_period()
+        remaining = deadline - hw.host_clock()[1]
+        if remaining > 0.0 and not (self._stop or self._restart_loop):
+            self._wake.wait(remaining)
+
+    def _watch_period(self, deadline: float) -> None:
+        hw = self.held_watch
+        assert hw is not None
+        last_wall, last_mono = hw.host_clock()
+        while not (self._stop or self._restart_loop):
+            _wall, mono = hw.host_clock()
+            remaining = deadline - mono
+            if remaining <= hw.stop_before_cycle_s:
+                return                      # the last seconds are the plain wait's
+            if self._watch_gate() is not None:
+                return
+            if self._wake.wait(min(hw.seconds, remaining - hw.stop_before_cycle_s)):
+                return                      # a stop or a restart: `run` reads the flag
+            wall, mono = hw.host_clock()
+            hidden = hidden_seconds(last_wall, last_mono, wall, mono)
+            if hidden > gap_threshold_s(self.config):
+                # The host slept between two ticks. The cycle reconciles with the venue before it
+                # decides; a tick on a clock and a book it has just learned are stale would only
+                # publish a number from before the sleep as though it were from now.
+                self._watch_status("stopped", f"the host slept {hidden:.0f}s; the cycle "
+                                              f"reconciles first")
+                return
+            last_wall, last_mono = wall, mono
+            if deadline - mono <= hw.stop_before_cycle_s:
+                return
+            if not self._watch_tick():
+                return
+
+    def _watch_tick(self) -> bool:
+        """One tick: read the held contracts and TSLA, publish, record. ``False`` stops the
+        watch for the rest of this idle period. Never raises.
+
+        It calls the builder's :meth:`~tbot.data.webull_chain.WebullChainBuilder.refresh` and
+        nothing on the engine, the broker or the ledger. What it publishes goes to
+        :meth:`DashboardState.publish_watch` and never to ``latest["chain"]``, the engine's
+        snapshot or the recent history: a three-row book written there would blank every panel
+        and the proposer that reads a whole one.
+        """
+        hw = self.held_watch
+        if hw is None or hw.mode != "publish":
+            return False
+        if self._cycle_running:
+            # The structural guard. The sub-loop only runs between cycles, so this fires only
+            # for a caller that reached the watch from inside one.
+            return False
+        try:
+            symbols = self._watch_symbols()
+            if not symbols:
+                self._watch_status("idle", "no open long position at this venue")
+                return False
+            wall0, mono0 = hw.host_clock()
+            refresh = hw.builder.refresh(symbols, wall0, purpose="held")
+            latency_ms = max(0.0, (hw.host_clock()[1] - mono0) * 1000.0)
+            asked = refresh.option_requests > 0
+            period = hw.period
+            period["option"] = period.get("option", 0) + refresh.option_requests
+            period["stock"] = period.get("stock", 0) + refresh.stock_requests
+            if refresh.skipped is not None and not asked:
+                period["skipped"] = period.get("skipped", 0) + 1
+            received = refresh.received_at or wall0
+            marks = held_marks(refresh.answers)
+            # A tick that asked and read no price is not a healthy tick: said on the reading, so
+            # the health row calls it degraded instead of ticking green over a venue that failed
+            # or answered one-sidedly.
+            note = refresh.skipped
+            if note is None and not marks:
+                note = ("the request returned nothing" if not refresh.answers else
+                        "the venue answered no two-sided quote for any held contract")
+            quotes: dict[str, WatchedQuote] = {}
+            contracts: dict[str, dict[str, Any]] = {}
+            for sym, answer in refresh.answers.items():
+                q = answer.quote
+                stamp = usable_quote_stamp(answer, received)
+                contracts[sym] = {"bid": q.bid, "ask": q.ask, "bid_size": q.bid_size,
+                                  "ask_size": q.ask_size, "quote_time": stamp,
+                                  "mark": marks.get(sym)}
+                if sym in marks:
+                    quotes[sym] = WatchedQuote(bid=q.bid, ask=q.ask, bid_size=q.bid_size,
+                                               ask_size=q.ask_size, quoted_at=stamp)
+            stock = refresh.stock
+            dash = self.dashboard
+            if asked:
+                hw.ticks += 1
+                period["ticks"] = period.get("ticks", 0) + 1
+                period["last"] = (received, len(marks), len(symbols))
+                if dash is not None:
+                    hw.last_status = ("on", None, note, 0)
+                    dash.publish_watch(WatchReading(
+                        state="on", reason=None, status_at=received, at=received,
+                        marks=marks, quotes=quotes,
+                        spot=None if stock is None else stock.price,
+                        spot_at=None if stock is None else usable_quote_stamp(stock, received),
+                        interval_s=hw.seconds, ticks=hw.ticks, failures=0,
+                        window_used=refresh.window_used, window_cap=refresh.window_cap,
+                        skipped=note))
+            else:
+                self._watch_status("on", None, skipped=refresh.skipped, failures=0)
+            if hw.recorder is not None:
+                hw.recorder.record_tick(
+                    ts=wall0, mode=hw.mode, symbols=symbols, contracts=contracts,
+                    spot=(None if stock is None else {
+                        "price": stock.price, "bid": stock.bid, "ask": stock.ask,
+                        "quote_time": usable_quote_stamp(stock, received)}),
+                    option_requests=refresh.option_requests,
+                    stock_requests=refresh.stock_requests,
+                    window_used=refresh.window_used if refresh.window_used >= 0 else None,
+                    window_cap=refresh.window_cap, k_last=refresh.k_last, share=refresh.share,
+                    watch_in_window=refresh.watch_in_window, skipped=refresh.skipped,
+                    latency_ms=latency_ms if asked else None, interval_s=hw.seconds)
+            hw.failures_in_a_row = 0
+            return True
+        except Exception as exc:
+            hw.failures_in_a_row += 1
+            mono_now = hw.host_clock()[1]
+            if hw.warned_at is None or mono_now - hw.warned_at >= WATCH_WARN_EVERY_S:
+                hw.warned_at = mono_now
+                log.exception("held watch: a tick raised (%d in a row); the cycle is "
+                              "unaffected", hw.failures_in_a_row)
+            else:
+                log.debug("held watch: a tick raised again: %s", type(exc).__name__)
+            # `_watch_status` never raises (it is its own guard).
+            if hw.failures_in_a_row >= WATCH_MAX_FAILURES_IN_A_ROW:
+                self._watch_status(
+                    "stopped", f"{hw.failures_in_a_row} ticks in a row raised "
+                               f"({type(exc).__name__}); the plain wait until the next cycle",
+                    failures=hw.failures_in_a_row)
+                return False
+            self._watch_status("on", None, skipped=f"a tick raised {type(exc).__name__}",
+                               failures=hw.failures_in_a_row)
+            return True
+
+    def _watch_log_period(self) -> None:
+        """One INFO line per idle period, and nothing at all when the watch did nothing."""
+        hw = self.held_watch
+        if hw is None:
+            return
+        try:
+            p = hw.period or {}
+            if not (p.get("ticks") or p.get("skipped")):
+                return
+            last = p.get("last")
+            reading = getattr(self.dashboard, "watch", None) if self.dashboard else None
+            log.info(
+                "held watch: %d tick(s), %d skipped, %d option + %d stock request(s) this gap; "
+                "last read %s of %s held mark(s); option window %s/%s%s",
+                p.get("ticks", 0), p.get("skipped", 0), p.get("option", 0), p.get("stock", 0),
+                "-" if last is None else last[1], "-" if last is None else last[2],
+                "-" if reading is None or reading.window_used is None else reading.window_used,
+                "-" if reading is None or reading.window_cap is None else reading.window_cap,
+                "" if reading is None or not reading.skipped
+                else f"; last tick skipped: {reading.skipped}")
+        except Exception:
+            log.debug("held watch: the period line could not be written", exc_info=True)
 
     def _record_refusals(self, now: dt.datetime, result) -> None:
         """Write down what the bot considered and what stopped it.
@@ -6263,6 +6610,77 @@ def _premarket_ms(value: object) -> str:
     return "-" if value is None else f"{float(value):.1f}"
 
 
+HELD_WATCH_KEYS: tuple[str, ...] = ("held_watch_mode", "held_watch_seconds",
+                                    "held_watch_max_requests_per_60s", "held_watch_suspend_warm")
+"""The watch's four keys, in the order the boot line shows them."""
+
+
+def _build_held_watch(config: dict, builder: WebullChainBuilder | None, *,
+                      read_only: bool) -> HeldWatch | None:
+    """The watch, or ``None`` -- which is the loop exactly as it was (HELD-WATCH-A).
+
+    ``None`` for ``off``, for any mode this build does not have (``act`` is refused long before
+    here, and is not read as ``publish`` if it ever arrived), for a reporting process beside a
+    live service (it must not read a venue the service is rate-limited on), and for a build with
+    no Webull chain builder (nothing to ask with). Never raises.
+    """
+    try:
+        if str(config.get("held_watch_mode")) != "publish" or read_only or builder is None:
+            return None
+        return HeldWatch(
+            builder=builder, mode="publish",
+            seconds=float(config["held_watch_seconds"]),
+            max_requests_per_60s=int(config["held_watch_max_requests_per_60s"]),
+            suspend_warm=bool(config["held_watch_suspend_warm"]),
+            recorder=HeldWatchRecorder(config["data_dir"]))
+    except Exception:
+        log.exception("could not build the held-position watch; the idle wait is the plain wait")
+        return None
+
+
+def _report_held_watch(config: dict, built_in: dict, rows: dict, env,
+                       watch: HeldWatch | None, *, builder_present: bool,
+                       read_only: bool) -> None:
+    """Say, at every boot, whether the watch runs, with what, and where each value came from.
+
+    The value and the SOURCE of each of the four keys (default, settings row, environment, or the
+    prod profile that clamped it), the way ``_report_exit_dials`` does; and why it is NOT running
+    when it is not, because a feature that is silently absent is the defect. Never raises.
+    """
+    try:
+        sources = value_sources(HELD_WATCH_KEYS, built_in, rows, env=env)
+        for key in HELD_WATCH_KEYS:
+            asked = rows[key] if str(sources[key]).startswith("settings row") else built_in.get(key)
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, held to {config[key]!r} by the "
+                                f"{config.get('profile', '?')} profile")
+        values = "; ".join(f"{k}={config[k]!r} [{sources[k]}]" for k in HELD_WATCH_KEYS)
+        if watch is not None:
+            log.info("held watch: ON, publish only (it places no order and changes no exit "
+                     "decision). Every %.1fs between cycles while a lot is held, at most %d "
+                     "option requests per 60 s inside the scan's window and a reserve of %d; "
+                     "the warm sweep %s while a lot is held. Values and where they came from: "
+                     "%s. Rollback: set held_watch_mode to off, then restart.",
+                     watch.seconds, watch.max_requests_per_60s,
+                     WATCH_NOISE_RESERVE,
+                     "yields" if watch.suspend_warm else "keeps sweeping", values)
+            return
+        mode = config.get("held_watch_mode")
+        if mode == "off":
+            why = "held_watch_mode is off"
+        elif read_only:
+            why = "this is a reporting process, which must not read a venue the service is limited on"
+        elif not builder_present:
+            why = ("held_watch_mode is publish but there is no Webull chain builder in this "
+                   "process, so there is nothing to ask with")
+        else:
+            why = f"held_watch_mode {mode!r} is not a mode this build has"
+        log.info("held watch: OFF (%s); the idle wait is the plain wait. Values and where they "
+                 "came from: %s", why, values)
+    except Exception:
+        log.exception("could not report the held-position watch; trading is unaffected")
+
+
 def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     """Say, at every boot, what the cost gate will actually refuse and where each number came from.
 
@@ -7287,6 +7705,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                     [p.occ_symbol for p in dashboard.portfolio.open_positions]
                     if dashboard is not None and dashboard.portfolio is not None
                     else []),
+                # HELD-WATCH-A: while a lot is held the warm sweep yields its batches to the
+                # watch that reads that lot between cycles. Only when the watch will actually run
+                # (mode `publish`, not a reporting process); with `off` both stay the builder's
+                # own defaults and the scan asks exactly what it always did.
+                suspend_warm_while_held=(config["held_watch_mode"] == "publish"
+                                         and bool(config["held_watch_suspend_warm"])
+                                         and not read_only),
+                watch_max_requests_per_60s=int(config["held_watch_max_requests_per_60s"]),
             )
         else:
             log.error("%s is set, but the shared Webull reader could not be "
@@ -7913,7 +8339,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         registry=registry, bar_stage=bar_stage, quote_reader=quote_reader,
         read_only=read_only)
 
+    # The held-position watch (HELD-WATCH-A). `None` in `off`, in a reporting build and with no
+    # Webull chain builder: the idle wait is then the plain wait, byte for byte.
+    held_watch = _build_held_watch(config, webull_chain_builder, read_only=read_only)
+    _report_held_watch(config, _built_in, _settings_rows, _merged_env, held_watch,
+                       builder_present=webull_chain_builder is not None, read_only=read_only)
+
     return Application(
+        held_watch=held_watch,
         watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),
         read_only=read_only,
         discovered_entries=discovered_entries,

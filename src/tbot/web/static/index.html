@@ -3719,6 +3719,13 @@ function renderPositions(pos, acct, mk, fr, st){
       ? `marked from the ${chainAt} chain; this mark was ${durText(fm.effective_age_s)} old `
         +`at the ${checkAt} check (${fm.basis} mid)`
       : "no mark detail served";
+    // The mark's own age, served only while the held-position watch is publishing
+    // (`mark_age_s` is absent otherwise, and nothing is drawn). A watch mark older
+    // than the server's stale threshold is drawn as stale, never left looking live.
+    const wAge=p.mark_age_s==null?""
+      :` <span class="muted" style="font-size:9.5px${p.mark_stale?";color:var(--warn)":""}"`
+       +` title="marked at ${esc(p.marked_at||"an unrecorded time")}">`
+       +`${p.mark_source==="watch"?"live ":""}${durText(p.mark_age_s)}${p.mark_stale?" old":""}</span>`;
     // Which venue is holding this. `null` is a position replayed off a ledger
     // written before the venue column existed: it reads "unknown", never
     // "simulator", because a label nobody recorded is not evidence that the
@@ -3726,7 +3733,7 @@ function renderPositions(pos, acct, mk, fr, st){
     return `<tr class="bs-HELD"><td title="${esc(p.symbol)}">${cname}${mcAllChip()}<br>${expiryCell(p.symbol, p.dte)}</td>`
       +`<td>${p.quantity}</td>`
       +`<td title="cost basis ${money(p.cost_basis)} for ${p.quantity} contract${p.quantity===1?"":"s"}">${money(p.bought_at)}</td>`
-      +`<td title="${esc(markTitle)}">${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}</td>`
+      +`<td title="${esc(p.mark_source==="watch"&&p.mark_basis?p.mark_basis:markTitle)}">${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}${wAge}</td>`
       +`<td class="${p.unrealised>0?'pos':p.unrealised<0?'neg':''}">${p.unrealised==null?"—":money(p.unrealised)}</td>`
       +`<td style="color:var(--accent)">${p.target_price==null?"—":money(p.target_price)}`
         +`${frac(p.target_fraction)}${bar}${togo}${quick}</td>`

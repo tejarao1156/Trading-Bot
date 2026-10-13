@@ -1,0 +1,152 @@
+# The held-position watch (HELD-WATCH-A: the data plane and the publish half)
+
+Read first: `CLAUDE.md` sections 1, 2, 4, 6, 7 and the working-practice rules on timeouts, breakers,
+rate limits and threads. The design note this implements is
+`docs/audit/research/held-watch-2026-10-13.md` (13 Oct 2026); this group is its **part A** and
+nothing of part B.
+
+## What it is, in one paragraph
+
+The loop decides once a cycle (60 s). The one gap in it is the idle wait after a cycle. While a lot
+is held, that wait is spent reading the held contracts (one batched option request) and TSLA's print
+(one stock request) every `held_watch_seconds` (5), **publishing** the fresh marks to the dashboard
+and **recording** each tick to disk. It places no order, calls no engine method and changes no exit
+decision: the engine still decides once a cycle, on the cycle's own book. The operator's words
+(13 Oct 2026): "the data is getting updated every one minute ... it has to update every one or two
+seconds ... because in one minute, everything might change" and "I want something real-time".
+
+**What it is not.** It is not real time. REST polling cannot fund 1 to 2 s without starving the
+chain scan (the scan alone is p50 28, p99 43 of the 48 cap); 1 to 2 s needs the push transport
+(REALTIME-FEED, unmeasured). It does not make the engine act on a tick (part B, behind
+`held_watch_mode: act`, which is **reserved and refused**: "act is not built yet"). It does not
+change one exit decision, one order, one limit or one risk rule. **No live cadence has been
+measured**, and the design note's model is optimistic by about 10x against the live refusal rate
+(0.1% modelled, about 1.4% observed on 13 Oct).
+
+## The four things CLAUDE.md asks of a feature
+
+| | |
+|---|---|
+| **Writer, and its cycle** | `Application._watch_tick`, on the loop's own thread, every `held_watch_seconds` inside the idle gap of each cycle while a long lot is held at this broker's venue. Inputs: `WebullChainBuilder.refresh` (one option request for every held contract, one stock print). |
+| **Reader, and where it is visible** | `/api/positions` (a row's `mark` is the newer of the cycle's and the watch's, with `marked_at`, `mark_age_s`, `mark_source`, `mark_stale`, `mark_basis`), `/api/account` (equity priced with the same marks, `mark_age_s` of the OLDEST mark), `/api/health` (one `held_watch` row), the page's mark cell, a per-gap INFO line, the boot line, and `data_dir/held_watch/<ET date>.jsonl`. No new route. |
+| **Across a restart** | Nothing in memory is relied on. The shared rate ledger still carries the window (another writer's sends count against this process); the first scan re-teaches the reservation its request count and until then the watch asks nothing; the recorder reads its own file back for its keys; the dashboard reading is `None` until the first tick, which is the unchanged payload. |
+| **Which venue is asking** | The lots read are the long lots whose venue agrees with `engine.broker.venue` (or is unknown, as `venues_disagree` reads it). A lot at another venue is the interlock's to name, not the watch's to read. |
+
+## The request budget (the arithmetic the code uses)
+
+The option-snapshot endpoint is 60 per 60 s per `app_key`; the bot caps itself at **C = 48** (80%) in
+one rolling ledger shared by every process on the key (`~/.trading-bot/webull-rate/`). The watch
+counts on that same limiter and ledger. Let **K** be the scan's own option requests (the largest of
+its last three scans that asked anything; a scan is 23 hot + 6 warm on 13 Oct, so K = 29), and
+**R = 8** the reserve for the overlap of one cycle's tail with the next one's head.
+
+* The watch's own share of any 60 s window: **S = min(held_watch_max_requests_per_60s, C - K - R)**
+  (12 at most).
+* A request goes out only if the watch's own sends in the last 60 s, with this one, are within S
+  **and** the shared window (every process) still has `1 + R` free after it.
+* A request the rule refuses is **skipped, never waited for**; the next tick tries.
+
+| scan K | S | note |
+|---|---|---|
+| 21 | 12 | the ceiling binds |
+| 27 | 12 | 13 would fit; the ceiling is 12 |
+| 29 | 11 | the 13 Oct scan with its warm sweep kept |
+| 34 | 6 | |
+| 41+ | 0 | the scan wants the window; the watch asks nothing and says why |
+
+While a lot is held and `held_watch_suspend_warm` is on, the scan's six warm batches (wings and GEX
+only; no exit reads them) yield, so K is the hot band alone (23 on 13 Oct) and S is the ceiling.
+
+The idle gap is the cycle's slack, not 60 s: a cycle takes 12 to 25 s and the watch stops 4 s before
+the next one, so at 5 s there are about 7 to 9 ticks a minute, not 12. The stock print is a separate
+endpoint with its own 60 per 60 s and its own ledger file (`stock_snapshot.json`, cap 30, and the
+watch's own ceiling); the scan's once-a-cycle print is not in that ledger, which the 30 covers.
+
+**Breakers.** The watch has its OWN transient breaker (3 consecutive timeouts or connection errors,
+then the same 30 s ladder), so a watch that times out can never put the scan's reader into a
+cooldown. A 429, a 5xx, a 401 or anything unclassified is the venue answering and refusing: it goes
+through the **shared** `_record_failure` exactly as if the scan had sent the request (a 429 is 900 s
+for everyone, unchanged), and the watch itself then stays quiet for a further 60 s (`WATCH_BACKOFF_S`)
+so it cannot be the request that re-probes a refusing host. The watch also asks nothing while the
+shared reader is open, counting failures or half open: the scan's next request is the probe.
+
+**Stamps.** Every send is stamped with the wall clock of the call. The builder's own
+`_dispatch_instant` is not used: `_cycle_started` is set by the scan and never reset, so between
+cycles it stamps a send as many seconds in the future as the scan was ago, and the window counts it
+that much younger than it is (`test_the_watch_stamped_a_request_with_the_cycle_s_start`).
+
+## What the page is told, and what it is not
+
+A held contract's mark is the **mid of the venue's two-sided quote, as received** (`marked_at` is
+this machine's receipt time; the venue's own stamp of the last change is in `mark_basis`). A
+one-sided, crossed, NaN or missing quote is **a gap, never a price**: the position keeps the cycle's
+mark, labelled the cycle's, with its own age. A watch mark older than 15 s (a stopped watch) is
+`mark_stale`. The overlay applies only where the watch's reading is newer than the cycle the view
+describes; the cycle's snapshot, marks, history and view are never written by the watch. With the
+watch off (or before its first tick) every payload is exactly what it was.
+
+No freshmark shift is applied to a watch mark: a book seconds old has no age to correct, the shift
+needs a second spot source the watch does not have, and a modelled number on a fresh book is
+invention.
+
+## Keys (all NEW on purpose: a settings row outranks a changed default)
+
+| key | default | bounds | paper | prod |
+|---|---|---|---|---|
+| `held_watch_mode` | `publish` | `off`, `publish` (`act` refused: "act is not built yet") | free | may be `off`; never beyond `publish` |
+| `held_watch_seconds` | 5.0 | 2 to 30 | free | floor 5.0 |
+| `held_watch_max_requests_per_60s` | 12 | 6 to 24 | free | ceiling 12 |
+| `held_watch_suspend_warm` | true | bool | free | free |
+
+Every door applies the same rules: a settings row (`config_table.BOUNDS`, `FORMATS`), a `TBOT_*`
+variable (`ENV_RANGES`; an unreadable mode is `off` at ERROR, never `publish`), the prod profile
+(`PROD_HELD_WATCH`, applied after both, kept out of `PROD_PINNED`/`PROD_FLOORS`/`PROD_CEILINGS`
+whose exact sets other tests pin and whose pin would force the watch ON on prod against a
+rollback). The boot line states the value and the source of each (`value_sources`) and why the watch
+is not running when it is not.
+
+**Rollback is one row, and a restart.** SET `held_watch_mode` to `off` (a settings row or
+`TBOT_HELD_WATCH_MODE=off`). It is a row to **keep**, not to clear: the default is `publish`, so
+deleting it re-seeds it. `standing_rollback_rows` names it so a bare `config_sync --apply` leaves
+it. With `off` the idle wait is the plain `self._wake.wait` of base_tsla: no object is built, no
+request is made, no payload changes, and the warm sweep is not suspended.
+
+## What was verified, and what was not
+
+Verified by test (fakes and fake clocks, no network): the reservation arithmetic against two scan
+sizes and a second process on the same ledger; a vendor that enforces 60 per 60 s and 429s; the
+shared breaker's 900 s on a watch 429; the watch's own breaker never moving the shared one; stamps;
+one-sided quotes never published; the loop's cadence, stop, flat-book, breaker, host-sleep and
+failure paths; the overlay's newer-wins and staleness; the equivalence of every dashboard payload
+with the watch off against base_tsla `527ef28` (byte-identical but one added row on
+`/api/switches` for the new boolean key); every prod door; the recorder's idempotency.
+
+**Not verified:** any live cadence or latency; whether the snapshot endpoint caches for N seconds
+(a 2 to 3 s poll could return identical rows); the venue's quote update rate below 60 s; the real
+overlap noise (modelled p99 14); whether the vendor's window is rolling or fixed; the paper venue's
+behaviour under the watch; the sleep guard on a real sleeping Mac; any benefit to expectancy
+(none is claimed: the watch changes WHEN a mark is shown, not what any rule decides).
+
+## Not built here (part B and later, named so nobody mistakes the key for it)
+
+`act` (the engine's exit action on a tick), `_exit_one`, `marks_from`, the confirmation rule, the
+redefined give-back, the entry-ask refresh (`purpose="entry"` is refused by `refresh`) and the
+measurement script. The recorder's file is the dataset the later group must be replayed on before
+it may sell anything; at about 1.5 independent windows a session the 30-window floor of CLAUDE.md
+section 5 is roughly four weeks away.
+
+## Proposed CLAUDE.md paragraph
+
+(For the lead to place; this group does not edit `CLAUDE.md`.)
+
+- **A watch reads; it never decides, and its budget is the scan's.** The held-position watch
+  (`held_watch_mode`, `docs/held-watch.md`) spends the idle gap between cycles reading the held
+  contracts and TSLA and publishing the marks. It counts on the scan's own rolling ledger and sends
+  only inside `min(12, 48 - the scan's own requests - 8)`; a request the rule refuses is skipped,
+  never waited for, and a 429 on it opens the shared breaker for 900 s exactly as the scan's would.
+  A one-sided quote is a gap, not a mark. `act` is reserved and refused ("act is not built yet"):
+  a mode that exists as a spelling and not in the code is a setting that works and does nothing.
+  Rollback is one row to SET (`held_watch_mode` off), then a restart; with it off the loop is
+  base_tsla's, byte for byte. Paper and prod both run `publish`; prod may switch it off and never
+  runs it faster than 5 s or above 12 requests a minute. **Not measured:** any live cadence. The
+  design note's model is optimistic by about 10x.
