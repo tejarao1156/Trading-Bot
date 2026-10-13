@@ -21,7 +21,6 @@ import ast
 import json
 import logging
 import pathlib
-import tempfile
 
 import pytest
 
@@ -39,9 +38,12 @@ ENV = "TBOT_NEWS_WIDENED_DIRECTION_ENABLED"
 @pytest.fixture(autouse=True)
 def _read_the_switch_afresh(monkeypatch):
     """The reader keeps its answer for the life of the process; each test starts with
-    none and with the variable absent, whatever this machine's environment holds."""
+    none and with the variable EMPTY, whatever this machine's environment holds. Empty,
+    not absent: ``build`` merges ``.env`` into every key that is absent, so an absent
+    variable lets an operator's armed line in. An empty one is ignored by the loader and
+    kept by ``load_dotenv``."""
     monkeypatch.setattr(polarity, "_widened_switch", None)
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setenv(ENV, "")
 
 
 def _reread(monkeypatch) -> bool:
@@ -168,13 +170,14 @@ def test_a_host_only_switch_was_read_from_the_overlaid_configuration():
 
 
 @pytest.mark.parametrize("value, expected", [("true", True), ("false", False)])
-def test_the_build_and_the_reader_read_one_value(monkeypatch, value, expected):
+def test_the_build_and_the_reader_read_one_value(monkeypatch, value, expected, tmp_path):
     """``build`` loads the configuration the app runs on; the polarity reader loads its
     own. Both come from the same environment, so the dashboard and the loop cannot
     show and trade different directions for one cluster."""
     monkeypatch.setenv(ENV, value)
     monkeypatch.setattr(polarity, "_widened_switch", None)
-    app = build({"TBOT_DATA_DIR": tempfile.mkdtemp(), ENV: value})
+    monkeypatch.chdir(tmp_path)
+    app = build({"TBOT_DATA_DIR": str(tmp_path), ENV: value})
     try:
         assert app.config[KEY] is expected
         assert polarity.widened_direction_enabled() is expected
@@ -182,8 +185,29 @@ def test_the_build_and_the_reader_read_one_value(monkeypatch, value, expected):
         app.close()
 
 
-def test_the_shipped_default_build_left_the_widening_off(monkeypatch):
-    app = build({"TBOT_DATA_DIR": tempfile.mkdtemp()})
+def test_the_shipped_default_build_left_the_widening_off(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    app = build({"TBOT_DATA_DIR": str(tmp_path)})
+    try:
+        assert app.config[KEY] is False
+        assert polarity.widened_direction_enabled() is False
+    finally:
+        app.close()
+
+
+def test_arming_the_news_switch_in_env_failed_the_default_off_tests(monkeypatch, tmp_path):
+    """``build`` calls ``load_dotenv()``, which merges ``.env`` into ``os.environ`` for
+    every key not already there. The autouse fixture used to ``delenv`` the switch, which
+    left it absent, so on the day the operator armed the switch in ``.env`` the build
+    merged that line in and the default-off tests read an armed switch. The fixture now
+    ``setenv``s it to the empty string, which ``load_dotenv`` leaves alone and the loader
+    ignores, and monkeypatch restores the original (absent) state afterwards.
+
+    Reinstating ``delenv`` in the fixture makes this test fail on the polarity reader."""
+    (tmp_path / ".env").write_text(f"{ENV}=true")
+    monkeypatch.chdir(tmp_path)
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path)})
     try:
         assert app.config[KEY] is False
         assert polarity.widened_direction_enabled() is False

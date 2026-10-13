@@ -17,6 +17,7 @@ Every test is named after the mistake it prevents.
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import io
 import json
@@ -41,6 +42,7 @@ from tbot.engine import EXIT_ARMS_FLUSH_BUDGET_S
 from tbot.risk.portfolio import Portfolio
 from tbot.storage.db import write_lock
 from tests import exit_arms_golden as golden
+from tests.offline_support import load_tolerant_timeout
 from tests.test_exit_arms_engine import OCC, Rig, _at
 
 GOLDEN_PATH = Path(__file__).parent / "fixtures" / "exit_arms_golden_pre_ea2.json"
@@ -352,7 +354,7 @@ def _extract_tree_before_ea2(dest: Path) -> None:
     try:
         done = subprocess.run(
             ["git", "-C", str(REPO), "archive", "--format=tar", BEFORE_EA2, "src"],
-            capture_output=True, timeout=120, check=False)
+            capture_output=True, timeout=load_tolerant_timeout(120), check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         pytest.skip(f"git is not usable here: {exc!r}")
     if done.returncode != 0:
@@ -388,7 +390,7 @@ def test_the_golden_recording_was_made_on_the_tree_before_ea2(tmp_path):
         "import tbot.engine as e\n"
         "print(json.dumps({'engine_file': e.__file__, 'sessions': s}))\n")
     ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True,
-                         timeout=300, cwd=str(REPO), check=False)
+                         timeout=load_tolerant_timeout(300), cwd=str(REPO), check=False)
     assert ran.returncode == 0, ran.stderr[-1500:]
     out = json.loads(ran.stdout.strip().splitlines()[-1])
     assert Path(out["engine_file"]).resolve().is_relative_to(old_src.resolve()), (
@@ -396,6 +398,70 @@ def test_the_golden_recording_was_made_on_the_tree_before_ea2(tmp_path):
     assert out["sessions"] == data["sessions"], (
         "the fixture is not what the tree before EA-2 produces: "
         + _first_difference(out["sessions"], data["sessions"]))
+
+
+_CHILD_CALLS = frozenset({"run", "call", "check_call", "check_output"})
+
+
+def _child_process_calls(source: str) -> list[tuple[int, str, bool]]:
+    """Every ``subprocess.run`` / ``call`` / ``check_call`` / ``check_output`` in
+    ``source`` as ``(line, text, wrapped)``, where ``wrapped`` is true only when its
+    ``timeout`` is a call of ``load_tolerant_timeout``. A missing timeout and a bare
+    number are both unwrapped: the first can hang the suite, the second measures how
+    busy the machine is instead of whether the child hung."""
+    found: list[tuple[int, str, bool]] = []
+    for node in ast.walk(ast.parse(source)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _CHILD_CALLS
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess"):
+            continue
+        timeout = next((kw.value for kw in node.keywords if kw.arg == "timeout"), None)
+        name = f"subprocess.{node.func.attr}"
+        if timeout is None:
+            found.append((node.lineno, f"{name}(...) with no timeout", False))
+            continue
+        wrapped = (isinstance(timeout, ast.Call) and isinstance(timeout.func, ast.Name)
+                   and timeout.func.id == "load_tolerant_timeout")
+        found.append((node.lineno, f"{name}(timeout={ast.unparse(timeout)})", wrapped))
+    return sorted(found)
+
+
+def test_the_exit_arms_golden_failed_only_under_machine_load():
+    """The golden recording's two child processes -- ``git archive`` of the tree before
+    EA-2 and the nested engine run that reproduces the fixture -- were guarded by
+    ``timeout=120`` and ``timeout=300``. A constant measures how busy the machine is, not
+    whether the child hung (the same shape refused the AC-3 gate on 28 Sep with
+    ``TimeoutExpired 300.065 s``; the helper and its scan are in
+    ``tests/test_a_hang_guard_was_a_constant_on_a_loaded_machine.py``), and the golden
+    test asserts on decisions, never on duration. Both go through
+    ``load_tolerant_timeout`` now; a child that really hangs still dies, at six times its
+    base at most. A number written back in, or a child started with no limit at all,
+    fails here and not at the next gate."""
+    sites = _child_process_calls(Path(__file__).read_text(encoding="utf-8"))
+    assert len(sites) >= 2, (
+        f"the scan found {len(sites)} child-process call(s) in this file; the golden test "
+        f"starts two, so it is not looking at them: {sites}")
+    unwrapped = [f"line {line}: {text}" for line, text, wrapped in sites if not wrapped]
+    assert not unwrapped, (
+        "a child process in the exit-arms golden test is guarded by a fixed number of "
+        "seconds (or by none), which measures the machine's load rather than a hang; "
+        "wrap it in load_tolerant_timeout():\n  " + "\n  ".join(unwrapped))
+
+
+def test_the_fixed_child_timeout_scan_sees_every_shape_it_was_written_for():
+    """Control: a bare number, a missing timeout and a wrapped call are told apart, so
+    the guard above cannot pass by reading nothing."""
+    sample = ("import subprocess\n"
+              "subprocess.run(['git'], timeout=120)\n"
+              "subprocess.run(['x'])\n"
+              "subprocess.check_output(['x'], timeout=load_tolerant_timeout(300))\n"
+              "other.run(['x'], timeout=5)\n")
+    assert _child_process_calls(sample) == [
+        (2, "subprocess.run(timeout=120)", False),
+        (3, "subprocess.run(...) with no timeout", False),
+        (4, "subprocess.check_output(timeout=load_tolerant_timeout(300))", True),
+    ]
 
 
 def test_the_exit_arms_switched_off_changed_nothing_golden():
