@@ -1047,8 +1047,13 @@ def _jsonable(value: Any) -> Any:
 #   writers   the bot's own recorders, each on the bot's cycle: the option-book
 #             parquet (`storage/option_book.py`), the log, and the ledger tables.
 #   reader    `load_session`, called from `main()` (`python -m
-#             research.controlled_replay.inputs`) and from the tests. The
-#             orchestrator (`scripts/controlled_replay.py`) does not call it yet.
+#             research.controlled_replay.inputs`), from the tests and, since
+#             CR-6-FOLLOW, from `scripts/controlled_replay.py validate`, which
+#             judges an arm's JSONL against the loaded day (V1, V2, V3, V5) and
+#             writes the report `compare --validation-report` reads. The arm
+#             driver (`orchestrate`) does not call it yet: nothing serves a
+#             loaded day's book, bars or news to an arm until an operational run
+#             exists (design §0, §9 D1/D3).
 #   restart   nothing is held: every call re-reads the stores, so a restart of
 #             the bot or of this tool changes nothing.
 #   venue     the source of every book read (`BookRow.source`) and every fill's

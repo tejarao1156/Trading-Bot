@@ -63,26 +63,7 @@ def _skip_reason(callable_, *args, **kwargs) -> str:
     return str(caught.value)
 
 
-def _trades(conn) -> None:
-    conn.execute(
-        "INSERT INTO option_contract (contract_id, occ_symbol, underlying, expiry, strike, right, "
-        "root_symbol, first_seen, last_seen) VALUES (7,'TSLA260930C00370000','TSLA','2026-09-30',"
-        "370,'C','TSLA','x','y')"
-    )
-    for decision_id, action, at in (("b1", "buy", 20), ("s1", "sell", 40), ("h1", "hold", 41)):
-        stamp = fx.iso(fx.cycle_clock(at))
-        conn.execute(
-            "INSERT INTO decision (decision_id, as_of, action, contract_id, qty, limit_price, "
-            "capability_level, recorded_at) VALUES (?,?,?,7,1,0.9,'L3',?)",
-            (decision_id, stamp, action, stamp),
-        )
-    for key, qty, at in (("f-buy", 1, 20), ("f-sell", -1, 40)):
-        stamp = fx.iso(fx.cycle_clock(at) + dt.timedelta(seconds=9))
-        conn.execute(
-            "INSERT INTO fill (order_id, contract_id, qty, price, fees, filled_at, "
-            "idempotency_key, venue) VALUES (?,7,?,0.9,0.07,?,?,'webull')",
-            (key, qty, stamp, key),
-        )
+_trades = fx.seed_one_round_trip
 
 
 # ---------------------------------------------------------------------------
