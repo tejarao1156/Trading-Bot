@@ -616,20 +616,30 @@ def test_the_chain_book_changed_when_the_print_carried_an_open(tmp_path):
         _raw,
     )
 
-    sym = "TSLA261020C00100000"
+    # Five strikes, so the reference spot decides which are asked about: the
+    # hot band is selected on it ("for selection only"), and an open used as
+    # that reference moves the asked set long before it moves a book.
+    strikes = (70.0, 85.0, 100.0, 115.0, 130.0)
+    syms = [f"TSLA261020C{int(k * 1000):08d}" for k in strikes]
 
     def book(sub: str, **extra):
         stock = ChainPrint(price=100.0, bid=99.9, ask=100.1,
                            quote_time=NOW - dt.timedelta(seconds=1), **extra)
-        answers = {sym: VendorAnswer(
-            _q(sym, "TSLA", EXPIRY, "C", 100.0, delta=0.50, iv=0.76),
-            NOW - dt.timedelta(seconds=2))}
-        reader = FakeReader(listing_pages=[[_raw(sym)]], answers=answers, stock=stock)
-        return _builder(reader, tmp_path / sub).fetch(NOW)
+        answers = {s: VendorAnswer(
+            _q(s, "TSLA", EXPIRY, "C", k, delta=0.50, iv=0.76),
+            NOW - dt.timedelta(seconds=2)) for s, k in zip(syms, strikes, strict=True)}
+        reader = FakeReader(listing_pages=[[_raw(s) for s in syms]],
+                            answers=answers, stock=stock)
+        built = _builder(reader, tmp_path / sub).fetch(NOW)
+        return built, reader.snapshot_calls
 
-    plain = book("plain")
-    extra = book("extra", open=99.0, regular_trade_at=NOW - dt.timedelta(seconds=30))
+    plain, plain_asked = book("plain")
+    extra, extra_asked = book("extra", open=70.0,
+                              regular_trade_at=NOW - dt.timedelta(seconds=30))
     assert plain is not None and extra is not None
+    assert plain_asked, "the fixture asked the venue about nothing"
+    assert plain_asked == extra_asked, (
+        "the snapshot's open moved which contracts the builder asked about")
     assert dataclasses.asdict(plain) == dataclasses.asdict(extra)
 
 
