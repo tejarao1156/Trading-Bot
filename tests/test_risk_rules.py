@@ -512,7 +512,8 @@ def test_r16_rejects_once_the_daily_budget_is_spent():
 
 
 def test_r16_rejects_beyond_the_daily_trade_count():
-    """20, at the operator's explicit instruction, 2026-09-17: "Max 20 trades."
+    """15, at the operator's explicit instruction, 2026-10-13: "Max trades per day make it 15."
+    (20, 2026-09-17: "Max 20 trades.", until then.)
 
     It was 500 before this -- a count so large nothing in this bot's history
     had ever come close, so the rule fired on money alone
@@ -525,14 +526,14 @@ def test_r16_rejects_beyond_the_daily_trade_count():
     from tbot.config import DEFAULTS
 
     limit = DEFAULTS["max_trades_per_day"]
-    assert limit == 20, "the operator's explicit ceiling moved; update it here too"
+    assert limit == 15, "the operator's explicit ceiling moved; update it here too"
     busy = account(trades_today=limit)
     d = evaluate(single_leg(), ctx(account=busy))
-    assert "R16" in d.reason_codes, "the rule must fire at the 20th trade"
+    assert "R16" in d.reason_codes, "the rule must fire at the 15th trade"
 
     room = account(trades_today=limit - 1)
     ok = evaluate(single_leg(), ctx(account=room))
-    assert "R16" not in ok.reason_codes, "the 19th trade must not be refused on count"
+    assert "R16" not in ok.reason_codes, "the 14th trade must not be refused on count"
 
 
 def test_r16_allows_a_normal_trade():

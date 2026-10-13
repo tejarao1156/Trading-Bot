@@ -41,6 +41,7 @@ from tbot.risk.rules import (
     r6_profit_target,
     r15_concurrent_exposure,
 )
+from tests.legacy_caps import LEGACY_CAPS
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.test_risk_rules import ASOF, TRADING_TS, debit_spread, quote
 
@@ -56,6 +57,10 @@ def _cfg(**over) -> dict:
     # are judged at the gate they were proved under; the shipped gate is covered in
     # tests/test_quick_profit_cost_gate.py. R2, R3 and R15 read none of these keys.
     cfg.update(LEGACY_COST_GATE)
+    # R2's cap in this file is a quarter of the float ($125 on $500, $312.50 on $1,250): the
+    # figures are the 23 Sep measurement, and the shipped share became 0.40 on 13 Oct 2026
+    # (paper only). tests/legacy_caps.py; tests/test_the_operator_caps.py covers what ships.
+    cfg.update(LEGACY_CAPS)
     cfg.update(over)
     return cfg
 

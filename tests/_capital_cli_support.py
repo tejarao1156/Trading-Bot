@@ -53,10 +53,17 @@ def run_cli(tmp_path: Path, *argv: str, now: dt.datetime,
             env: dict[str, str] | None = None) -> tuple[int, str]:
     """``python -m tbot.capital`` in-process: ``(exit code, everything it printed)``."""
     from tbot import capital
+    from tests.legacy_caps import LEGACY_CAPS
 
     buf = io.StringIO()
+    # The per-trade cap in these tests' figures ($172.2698 on $689.08, $249.9998, "$150.00 held
+    # under a $155.6117 cap") was measured at a quarter of the float. The shipped share became
+    # 0.40 on 13 Oct 2026 (paper only), so the share is an INPUT of every command run here, the
+    # same way ``TBOT_DATA_DIR`` is. tests/legacy_caps.py; a test that means another share passes
+    # ``env={"TBOT_MAX_POSITION_FRACTION": ...}``.
+    pinned = {f"TBOT_{key.upper()}": str(value) for key, value in LEGACY_CAPS.items()}
     code = capital.main(list(argv), now=now, out=buf,
-                        environ={"TBOT_DATA_DIR": str(tmp_path), **(env or {})})
+                        environ={"TBOT_DATA_DIR": str(tmp_path), **pinned, **(env or {})})
     return code, buf.getvalue()
 
 

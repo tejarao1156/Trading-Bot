@@ -30,6 +30,29 @@ TP8         sell when the sellable BID is at least the lot's price paid + $8 a
             live $12 tier, so it fires first and is observable while the tier is on
 ==========  ====================================================================
 
+Three more in the live shadow, added 13 Oct 2026 for the DYN-LITE decision (STACK-1; shadow
+rows only, no live effect). They are the evidence stream for the early cut of a lot that never
+got into profit and for a price-only profit exit, both from
+``docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md``:
+
+==========  ====================================================================
+CUT5        the loser cut at 5 trading minutes: sell when the lot's own age is
+            at least 5 minutes, the sellable bid is BELOW the price paid and no
+            readable bid since the fill has reached paid + $5. No indicator
+CUT10       the same at 10 trading minutes -- the live ``LOSER_CUT`` default
+D7P5        price only: once a readable bid has been at or above paid + $5, sell
+            at the first readable reading below the previous one (the replay's D7
+            reference, built as worded in the DYN-LITE brief: the gate is LATCHED
+            by an earlier peak, which the replay ran as its LATCH sensitivity;
+            its primary convention also required the firing reading to still be
+            at or above paid + $5)
+==========  ====================================================================
+
+All three lean on a high-water mark this process must have measured, so a lot opened before the
+process started is ``ineligible_restart`` for them, exactly as for GB30C and MOM3. There is NO
+MACD arm: the replay's D6a needs a multi-session indicator history chain that the shadow does
+not have. They are new arms and are graded from their own first row.
+
 **Three arms are evaluated OFFLINE, not in the live shadow** (QUICK-PROFIT-2, 13 Oct 2026),
 and are in :data:`OFFLINE_ARMS`, never in :data:`ARMS`:
 
@@ -117,12 +140,14 @@ __all__ = [
     "ReportRow",
     "arm_report",
     "cap_trigger",
+    "downtick_trigger",
     "eligibility",
     "evaluate_arm",
     "evaluate_lots",
     "giveback_trigger",
     "independent_window_count",
     "lock_trigger",
+    "loser_cut_trigger",
     "lot_net",
     "momentum_trigger",
     "pair_with_real",
@@ -163,6 +188,16 @@ KIND_GIVEBACK = "giveback"
 KIND_MOMENTUM = "momentum"
 KIND_TAKE_PROFIT = "take_profit"
 KIND_LOCK = "lock"
+KIND_LOSER_CUT = "loser_cut"
+KIND_DOWNTICK = "downtick"
+
+DOWNTICK_MAX_GAP_S = 150.0
+"""D7P5 compares a reading with the previous one only when they are a cycle or so apart.
+
+The replay's D7 was a one-minute reading against the minute before. A previous reading ten
+minutes old is not "the previous minute": a lower bid against it is a drift, not a down-tick,
+and the arm answers ``None`` (unknown) rather than call it one. 150 s is two and a half 60-second
+cycles, so one missed cycle is tolerated and two are not."""
 
 
 # --------------------------------------------------------------------------- registry
@@ -185,6 +220,9 @@ class ArmSpec:
     """Lock only: dollars a contract above the price paid that the lock never sits below."""
     drag: float = 0.0
     """Lock only: dollars a contract the lock trails the highest bid by."""
+    reach: float = 0.0
+    """Loser cut only: dollars a contract above the price paid that, once reached by a readable
+    bid since the fill, takes the lot out of the cut's reach for good."""
 
 
 ARMS: Mapping[str, ArmSpec] = MappingProxyType({
@@ -205,8 +243,21 @@ ARMS: Mapping[str, ArmSpec] = MappingProxyType({
     # ever see fire while the tier is on; the others are in OFFLINE_ARMS, below.
     "TP8": ArmSpec("TP8", KIND_TAKE_PROFIT, 8.0, False,
                    note="bid at or above the price paid + $8 a contract, sold at the bid"),
+    # DYN-LITE shadow arms (13 Oct 2026, STACK-1). The loser cut at the two ages the replay
+    # studied, with the live reach of $5 and no indicator; and the price-only profit exit.
+    # Frozen like every arm: changing one later is a new trial, not an edit. High-water arms:
+    # they need the whole path since the fill, so a lot opened before this process started is
+    # ineligible for them and written as such.
+    "CUT5": ArmSpec("CUT5", KIND_LOSER_CUT, 5.0, True, reach=5.0,
+                    note="age >= 5 trading minutes, bid under the price paid, and no readable "
+                         "bid since the fill has reached paid + $5; sold at the bid"),
+    "CUT10": ArmSpec("CUT10", KIND_LOSER_CUT, 10.0, True, reach=5.0,
+                     note="the same at 10 trading minutes (the live LOSER_CUT default)"),
+    "D7P5": ArmSpec("D7P5", KIND_DOWNTICK, 5.0, True,
+                    note="once a readable bid has been at or above paid + $5, the first "
+                         "readable reading below the previous one; price only, no indicator"),
 })
-"""The five arms the LIVE shadow evaluates, in the order they are reported. Read-only.
+"""The eight arms the LIVE shadow evaluates, in the order they are reported. Read-only.
 
 Only arms the live exit can leave standing are here. With the quick-profit tier on, the live
 ladder sells a lot at +$12; arms evaluated "while the lot is in the book" never see a bid above
@@ -230,7 +281,7 @@ The live exit sells at +$12 while the tier is on, so none of these can be observ
 :data:`ARMS`). The replay script walks each lot's whole recorded bid path and so can."""
 
 ALL_ARMS: Mapping[str, ArmSpec] = MappingProxyType({**ARMS, **OFFLINE_ARMS})
-"""Every arm this module knows how to evaluate: the five live ones, then the three offline.
+"""Every arm this module knows how to evaluate: the eight live ones, then the three offline.
 
 For the offline replay and the unit tests. **Not** what the engine iterates (that is
 :data:`ARMS`): a loop over this in the live path would write a row for an arm that cannot
@@ -430,6 +481,77 @@ def lock_trigger(
     return new, sellable <= lock + _BID_EPSILON
 
 
+def loser_cut_trigger(
+    state: ArmState | None, *, price_paid: float, opened_at: dt.datetime, now: dt.datetime,
+    sellable: float | None, quote_age_s: float | None, minutes: float, reach: float,
+    rules: ExitRules,
+) -> tuple[ArmState, bool | None]:
+    """CUT5 / CUT10: a lot ``minutes`` old, under its price paid, that never reached ``reach``.
+
+    The lot's own age is in exchange-calendar trading minutes from its own fill. "Never reached"
+    is the highest READABLE bid since the fill (the state's ``high``, raw and monotone, seeded at
+    the lot's first readable bid) against paid + ``reach`` dollars, in whole hundredths of a
+    cent. The lot is "under" when the bid is strictly below the price paid. It is the same rule
+    as ``ExitReason.LOSER_CUT`` with this arm's own frozen numbers, and it is evaluated on every
+    readable observation even before the age is reached so that the high is the whole path's.
+
+    ``None`` -- state untouched -- when the bid is unreadable or older than the trail's freshness
+    gate, or the clock ran backwards: "it did not fire" and "nobody could tell" differ.
+    """
+    _require_aware(now, opened_at)
+    prior = state or ArmState()
+    if not _readable(sellable, quote_age_s, rules):
+        return prior, None
+    assert sellable is not None  # narrowed by _readable
+    high = sellable if prior.high is None else max(prior.high, sellable)
+    new = ArmState(high=high, prev=(now, sellable), prev_age_s=quote_age_s,
+                   unevaluable_cycles=prior.unevaluable_cycles)
+    aged = cap_trigger(opened_at=opened_at, now=now, minutes=minutes)
+    if aged is None:
+        return prior, None
+    if not aged:
+        return new, False
+    reached = round((high - price_paid) * SHARES_PER_CONTRACT, 4) >= reach
+    under = round((price_paid - sellable) * SHARES_PER_CONTRACT, 4) > 0.0
+    return new, bool(under and not reached)
+
+
+def downtick_trigger(
+    state: ArmState | None, *, price_paid: float, now: dt.datetime, sellable: float | None,
+    quote_age_s: float | None, gate_dollars: float, rules: ExitRules,
+) -> tuple[ArmState, bool | None]:
+    """D7P5: once a readable bid has been at or above paid + ``gate_dollars``, the first
+    readable reading below the previous readable reading. Price only; no indicator.
+
+    **Latched, as the brief words it.** Armed by the highest readable bid seen BEFORE this
+    reading (``state.high``), so the reading that first reaches the gate cannot itself be the
+    sale, and a down-tick that falls back under the gate still is one. The replay's primary
+    convention (D7) additionally required the firing reading to be at or above the gate; its
+    LATCH sensitivity is this one. The two are different arms: this is the one built.
+
+    The previous reading must be within :data:`DOWNTICK_MAX_GAP_S` for a comparison to be a
+    one-cycle down-tick; a stale previous reading makes the answer ``None``, not ``False`` and
+    never ``True``. The first readable reading has nothing to be below: ``False``.
+    """
+    _require_aware(now)
+    prior = state or ArmState()
+    if not _readable(sellable, quote_age_s, rules):
+        return prior, None
+    assert sellable is not None  # narrowed by _readable
+    high = sellable if prior.high is None else max(prior.high, sellable)
+    new = ArmState(high=high, prev=(now, sellable), prev_age_s=quote_age_s,
+                   unevaluable_cycles=prior.unevaluable_cycles)
+    armed = (prior.high is not None
+             and round((prior.high - price_paid) * SHARES_PER_CONTRACT, 4) >= gate_dollars)
+    if prior.prev is None:
+        return new, False
+    prev_at, prev_bid = prior.prev
+    gap = (now - prev_at).total_seconds()
+    if gap < 0.0 or gap > DOWNTICK_MAX_GAP_S:
+        return new, None if armed else False
+    return new, bool(armed and round((sellable - prev_bid) * SHARES_PER_CONTRACT, 4) < 0.0)
+
+
 def underlying_change(
     *, now: dt.datetime, underlying: float | None,
     history: Sequence[tuple[dt.datetime, float]], opened_at: dt.datetime,
@@ -569,6 +691,15 @@ def evaluate_arm(
             prior, price_paid=lot.price, now=obs.at, sellable=obs.sellable,
             quote_age_s=obs.quote_age_s, arm_gain=arm.param, floor_gain=arm.floor,
             drag=arm.drag, rules=rules)
+    elif arm.kind == KIND_LOSER_CUT:
+        new, fired = loser_cut_trigger(
+            prior, price_paid=lot.price, opened_at=lot.opened_at, now=obs.at,
+            sellable=obs.sellable, quote_age_s=obs.quote_age_s, minutes=arm.param,
+            reach=arm.reach, rules=rules)
+    elif arm.kind == KIND_DOWNTICK:
+        new, fired = downtick_trigger(
+            prior, price_paid=lot.price, now=obs.at, sellable=obs.sellable,
+            quote_age_s=obs.quote_age_s, gate_dollars=arm.param, rules=rules)
     else:  # pragma: no cover - the registry is frozen
         raise ValueError(f"unknown arm kind {arm.kind!r}")
 

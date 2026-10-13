@@ -151,6 +151,7 @@ from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import StrategyLab
 from tbot.research.trials import TrialRegistry
 from tbot.risk.cost_gate import (
+    CAP_KEYS,
     COST_GATE_KEYS,
     cost_gate,
     cost_gate_reading,
@@ -6139,11 +6140,17 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     value and the SOURCE (default, settings row, environment, or the profile that clamped it)
     of each of the four keys, and a ceiling under ``BOOT_ERROR_CEILING_DOLLARS`` is logged at
     ERROR, naming the keys and where they came from and the command that clears the row.
+    STACK-1 (13 Oct 2026): the same report, extended and not duplicated, for the operator's three
+    caps -- ``max_trades_per_day`` 15, ``opening_drive_max_fires_per_day`` 15 and
+    ``max_position_fraction`` 0.40. A row seeded from the old default outranks the new one, so
+    each is shown with its source, and a row or a line that still holds a different value is said
+    at ERROR (it is the old default: seeded, certainly unintended) or WARNING (some other number),
+    naming every such key and the one command that clears them by name.
     Never raises: this runs in ``build``, and a reporting fault must not stop the bot.
     """
     try:
-        sources = value_sources(COST_GATE_KEYS, built_in, rows, env=env)
-        for key in COST_GATE_KEYS:
+        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS), built_in, rows, env=env)
+        for key in (*COST_GATE_KEYS, *CAP_KEYS):
             # The value the source asked for, against the one the bot will run with: the prod
             # profile's floor and pin are applied after both, and a source that says
             # "settings row" for a number the profile replaced would be the lie this exists
@@ -6159,10 +6166,52 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
                            for k in COST_GATE_KEYS))
         if reading["problem"]:
             log.error("%s", reading["problem"])
+        caps = reading["caps"]
+        log.info("operator caps: %s", "; ".join(
+            f"{k}={caps['values'][k]!r} [{sources[k]}]" for k in CAP_KEYS))
+        if caps["problem"]:
+            (log.error if caps["severity"] == "error" else log.warning)("%s", caps["problem"])
         return reading
     except Exception:
         log.exception("could not report the effective cost gate; trading is unaffected")
         return {}
+
+
+EXIT_DIAL_KEYS: tuple[str, ...] = ("stop_fraction", "loser_cut_enabled", "loser_cut_minutes",
+                                   "loser_cut_reach_dollars")
+"""The stop dial and the loser cut's three keys, in the order the boot line shows them."""
+
+
+def _report_exit_dials(config: dict, built_in: dict, rows: dict, env) -> None:
+    """Say, at every boot, what the stop and the early cut are and where each came from.
+
+    STACK-1 / DYN-LITE. The dials ship at the ladder's own values, so the line is INFO and says
+    so. A WARNING when the stop has been tightened and the cut is OFF: the replay
+    (``docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md`` section 4.8) found no robust
+    tighter stop without the early cut -- -$171 / -$104 against no stop on two sets of real lots,
+    the whipsawed ones -- and the only code that pairs them is this sentence, so it is said where
+    the operator will read it. Never raises: this runs in ``build``.
+    """
+    try:
+        sources = value_sources(EXIT_DIAL_KEYS, built_in, rows, env=env)
+        stop = float(config["stop_fraction"])
+        cut_on = bool(config["loser_cut_enabled"])
+        log.info("exit dials: stop_fraction=%r [%s]; loser cut %s (loser_cut_enabled=%r [%s]; "
+                 "after %r trading minutes [%s], a bid that never printed paid + $%r "
+                 "[%s])", stop, sources["stop_fraction"], "ON" if cut_on else "OFF", cut_on,
+                 sources["loser_cut_enabled"], config["loser_cut_minutes"],
+                 sources["loser_cut_minutes"], config["loser_cut_reach_dollars"],
+                 sources["loser_cut_reach_dollars"])
+        if stop < 0.50 and not cut_on:
+            log.warning(
+                "the stop is %.0f%%, tighter than the ladder's own 50%%, and the loser cut is "
+                "OFF. The replay priced a tighter stop WITHOUT the early cut at -$171 / -$104 "
+                "against no stop on two sets of real lots (the whipsawed ones: "
+                "docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md section 4.8); with the "
+                "cut it was never worse. Tighten the stop together with "
+                "TBOT_LOSER_CUT_ENABLED=true, or put stop_fraction back to 0.5", stop * 100.0)
+    except Exception:
+        log.exception("could not report the exit dials; trading is unaffected")
 
 
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
@@ -7425,7 +7474,19 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # `ExitRules` -- tests, the research replays, the Strategy Lab -- is unaffected.
         quick_profit_enabled=bool(config["quick_profit_enabled"]),
         quick_profit_dollars=float(config["quick_profit_dollars"]),
-        max_hold_hours=float(config["max_hold_hours"]))
+        max_hold_hours=float(config["max_hold_hours"]),
+        # STACK-1 / DYN-LITE (13 Oct 2026): the stop dial and the early cut of a lot that never
+        # got into profit, the one place they reach the engine, off the same post-
+        # `apply_overlay` `config` so a settings row changes what the engine exits on and not
+        # only what a page says. `stop_fraction` is the field the ladder has always had, now
+        # with a key (0.50, the value it always was); the cut's three are new and OFF. Each
+        # field's dataclass default is the same value, so every other construction of
+        # `ExitRules` -- tests, the replays, the Strategy Lab -- is unaffected.
+        stop_fraction=float(config["stop_fraction"]),
+        loser_cut_enabled=bool(config["loser_cut_enabled"]),
+        loser_cut_minutes=float(config["loser_cut_minutes"]),
+        loser_cut_reach_dollars=float(config["loser_cut_reach_dollars"]))
+    _report_exit_dials(config, _built_in, _settings_rows, _merged_env)
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,

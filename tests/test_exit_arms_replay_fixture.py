@@ -343,11 +343,12 @@ def test_the_history_window_cannot_reach_the_momentum_lookback(script):
 def test_the_replay_report_printed_numbers_and_verdicts_it_did_not_have(script, recorded):
     """The rendered report: signed two-decimal figures, a 'n/a' for what is unknown, one
     line per arm in the paired table, and the INSUFFICIENT sentence naming exactly the
-    four arms and never claiming the floor."""
+    arms it was run over (eleven since 13 Oct 2026: CUT5, CUT10 and D7P5 sit after TP8, in
+    ``ALL_ARMS`` order) and never claiming the floor."""
     lots, degraded = recorded
     out = script.render(script.run(lots, degraded))
-    assert ("INSUFFICIENT: HOLD60, HOLD30, GB30C, MOM3, TP8, TP15, TP25, LK12_6 are below "
-            "the floor.") in out
+    assert ("INSUFFICIENT: HOLD60, HOLD30, GB30C, MOM3, TP8, CUT5, CUT10, D7P5, TP15, TP25, "
+            "LK12_6 are below the floor.") in out
     assert "AT THE FLOOR" not in out
     assert "ledger net (A)                         -56.32" in out
     assert "real exit times at the recorded bid    -59.32  (S1 -55.32)" in out

@@ -28,11 +28,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from typing import Any
 
-from tbot.config import DEFAULTS
+from tbot.config import DEFAULTS, PREVIOUS_CAPS, PROD, PROD_CEILINGS
 from tbot.risk.exits import ExitRules
 
 __all__ = [
     "BOOT_ERROR_CEILING_DOLLARS",
+    "CAP_KEYS",
     "COST_GATE_KEYS",
     "LADDER_TARGET_FRACTION",
     "CostGate",
@@ -290,23 +291,117 @@ _WHAT: dict[str, str] = {
 }
 """One line on each of the four keys, for the panel (the numeric ones have no switch row)."""
 
+CAP_KEYS: tuple[str, ...] = tuple(PREVIOUS_CAPS)
+"""The three counts and fractions the operator moved on 13 Oct 2026, in the order they are shown.
+
+``max_trades_per_day`` 20 -> 15 ("Max trades per day make it 15"), ``opening_drive_max_fires_per_day``
+8 -> 15 and ``max_position_fraction`` 0.25 -> 0.40 ("you can increase the buying cap"). They are not
+part of the cost gate's arithmetic, and are NOT in :data:`COST_GATE_KEYS` (a test pins that set);
+they travel in this module because its reading is the one place the boot and the Switches page
+already say, once, what a stale row costs and the command that clears it. The same mechanism,
+extended -- not a second one: a row seeded from the old default outranks the new one and
+nothing else says so.
+"""
+
+_CAP_WHAT: dict[str, str] = {
+    "max_trades_per_day": (
+        "R16's count of entries in one market day, across every strategy. 20 until 13 Oct "
+        "2026; 15 is the operator's cap. R7's friction budget usually binds first."),
+    "opening_drive_max_fires_per_day": (
+        "How many times the opening drive may fire in one session. 8 until 13 Oct 2026; 15 on "
+        "paper, and always 1 on a prod profile."),
+    "max_position_fraction": (
+        "The share of the sizing base one position may cost (R2). 0.25 until 13 Oct 2026; 0.40 "
+        "on paper only: a prod profile keeps 0.25."),
+}
+"""One line on each cap, for the panel."""
+
+
+def _caps_reading(config: Mapping[str, Any], sources: Mapping[str, str] | None,
+                  remedy: Callable[..., str] | None) -> dict[str, Any]:
+    """The three caps: their values, where each came from, and which a row or a line has kept.
+
+    A cap is **stale** when its value came from a settings row or the environment (or from a
+    source nobody could name) and is not the built-in default. The row outranks the default, so
+    the operator's instruction is not in force on this host and nothing else says so: the boot's
+    ordinary drift line is one WARNING among others, per key, with no view of the three together.
+
+    Severity is a fact, not a mood. A value that equals :data:`tbot.config.PREVIOUS_CAPS` is a
+    row seeded from the old default, which is certainly not what the operator asked for: ERROR.
+    Any other disagreement may be a tighter number somebody chose: WARNING, still named and
+    still with the command, because an ERROR that is sometimes a decision is read as noise.
+
+    On a prod profile a cap the profile's ceiling decides is never stale: whatever the row says,
+    the host runs the ceiling, and a seeded 0.25 beside it would be a siren on every boot.
+    """
+    src = {k: (sources or {}).get(k, "unknown") for k in CAP_KEYS}
+    values = {k: config.get(k) for k in CAP_KEYS}
+    profile = config.get("profile")
+    stale: list[str] = []
+    for key in CAP_KEYS:
+        origin = str(src[key])
+        if not (origin.startswith(("settings row", "environment", "unknown"))):
+            continue                    # the built-in default is, by definition, the instruction
+        if values[key] == DEFAULTS[key]:
+            continue
+        if profile == PROD and key in PROD_CEILINGS and values[key] == PROD_CEILINGS[key]:
+            continue                    # the profile decides this one, not the row
+        stale.append(key)
+
+    problem: str | None = None
+    severity: str | None = None
+    if stale:
+        seeded = [k for k in stale if values[k] == PREVIOUS_CAPS[k]]
+        severity = "error" if seeded else "warning"
+        head = ("OPERATOR CAPS NOT IN FORCE" if seeded else "OPERATOR CAPS DIFFER FROM THE "
+                "OPERATOR'S INSTRUCTION")
+        named = "; ".join(
+            f"{k}={values[k]!r} ({src[k]}; the operator asked for {DEFAULTS[k]!r}, "
+            f"it was {PREVIOUS_CAPS[k]!r} before 13 Oct 2026)" for k in stale)
+        parts = []
+        if remedy is not None:
+            rows = [k for k in stale if not str(src[k]).startswith("environment")]
+            envs = [f"TBOT_{k.upper()}" for k in stale if str(src[k]).startswith("environment")]
+            if rows:
+                parts.append("clear the stale settings rows by name: " + remedy(*rows))
+            if envs:
+                parts.append("remove from the host environment: " + ", ".join(envs))
+        fix = (" To fix: " + " | ".join(parts) + ". Then restart.") if parts else ""
+        problem = (f"{head}: {named}. A settings row or an environment line outranks the "
+                   f"built-in default, so this host trades at the value shown, not the one "
+                   f"asked for.{fix}")
+    return {
+        "keys": list(CAP_KEYS),
+        "values": values,
+        "defaults": {k: DEFAULTS[k] for k in CAP_KEYS},
+        "previous": dict(PREVIOUS_CAPS),
+        "sources": src,
+        "stale": stale,
+        "severity": severity,
+        "problem": problem,
+        "what": dict(_CAP_WHAT),
+    }
+
 
 def cost_gate_reading(config: Mapping[str, Any],
                       sources: Mapping[str, str] | None = None, *,
-                      remedy: Callable[[str], str] | None = None) -> dict[str, Any]:
+                      remedy: Callable[..., str] | None = None) -> dict[str, Any]:
     """The effective cost gate, in words and numbers, for the boot log and the dashboard.
 
-    ``sources`` maps each of :data:`COST_GATE_KEYS` to ``default``, ``settings row`` or
-    ``environment`` (see :func:`tbot.storage.config_sync.value_sources`); a key it does not
-    name reads ``unknown``, never ``default``. ``remedy`` is an optional callable taking a key
-    and returning the command that clears its settings row, so this module stays below the
-    storage layer.
+    ``sources`` maps each of :data:`COST_GATE_KEYS` (and :data:`CAP_KEYS`, for the ``caps``
+    entry) to ``default``, ``settings row`` or ``environment`` (see
+    :func:`tbot.storage.config_sync.value_sources`); a key it does not name reads ``unknown``,
+    never ``default``. ``remedy`` is an optional callable taking keys and returning the command
+    that clears their settings rows, so this module stays below the storage layer.
 
     ``problem`` is a sentence when the fixed friction ceiling is under
     :data:`BOOT_ERROR_CEILING_DOLLARS` -- the state a stale ``target_friction_multiple`` row of
     10 leaves under the $12 tier ($1.20, which admitted 3 of the 49 entries the desk made) --
     and ``None`` otherwise. The caller logs it at ERROR: a refused trade is silent, and this is
     the one place the cause can be said once.
+
+    ``caps`` is the same reading for the operator's three caps of 13 Oct 2026
+    (:func:`_caps_reading`): its own ``problem``, ``severity`` and the stale keys.
     """
     ceiling = friction_ceiling(config)
     src = {k: (sources or {}).get(k, "unknown") for k in COST_GATE_KEYS}
@@ -347,4 +442,5 @@ def cost_gate_reading(config: Mapping[str, Any],
         "problem": problem,
         "error_below_dollars": BOOT_ERROR_CEILING_DOLLARS,
         "what": dict(_WHAT),
+        "caps": _caps_reading(config, sources, remedy),
     }

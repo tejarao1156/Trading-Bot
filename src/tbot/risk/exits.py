@@ -204,6 +204,7 @@ class ExitReason(StrEnum):
     STOP = "stop"                     # the loss limit was reached
     TRAIL = "trail"                   # the volatility-scaled trailing stop was reached
     TREND = "trend"                   # a profitable position's trend turned adverse
+    LOSER_CUT = "loser_cut"           # a long lot under its price paid that never got into profit
     THETA = "theta"                   # decay is outrunning the remaining upside
     TIME = "time"                     # the holding window expired
     SESSION_END = "session_end"       # never hold this universe overnight
@@ -274,6 +275,21 @@ class ExitRules:
     towards stopping rather than away from it, and cost **$0.02 a position** --
     +$2,947 in total, which on this sample is a wash. It is adopted because the
     rule now means what it says, not because it earns anything.
+
+    **A dial since 13 Oct 2026 (STACK-1 / DYN-LITE).** The value reaches the engine from
+    ``config["stop_fraction"]`` -- default 0.50, the value it has always had, bounded 0.10 to
+    0.50 for a settings row and for a ``TBOT_STOP_FRACTION`` line alike -- in ``app.build``'s one
+    ``ExitRules(...)`` construction, and every reader (the trail's base stop, the standing
+    sell's price, the Positions page) takes it from this object so none can disagree. What it
+    is measured on is unchanged: the SELLABLE bid, firing on any quote.
+
+    The operator asked for minus 20 or 25 percent. The replay
+    (``docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md``, section 4.8) found no robust
+    stop level without an early cut: with no target, no clock and no cut a 20% stop was worth
+    -$171 / -$104 against no stop at all (sets A and B; the whipsawed lots cost $244 / $183),
+    and with the cut it was never worse (+$6 / +$6 / +$26 at 20%, sets A / A20 / B; in-sample,
+    below the floor of 30 windows, so a description). Tighten it together with
+    ``loser_cut_enabled``, not before; the boot says so when it is not.
     """
 
     max_hold_hours: float = 2.0
@@ -702,6 +718,42 @@ class ExitRules:
     Webull trades only 5 reached the +50% target, and on the 11 lots with a recorded bid
     path a take-profit of +$8 to +$15 turned -$56 into +$10 to +$24. In sample, five
     independent windows, puts only; a hypothesis and an operator decision, not a finding.
+    """
+
+    # ----------------------------------------------------------------- loser cut
+    # STACK-1 / DYN-LITE (operator, 13 Oct 2026: "everything dynamic", a stop of minus 20 or
+    # 25 percent, "do it intelligently"). The switch's own dataclass default is OFF and its
+    # numbers are the shipped ones, so every bare ``ExitRules()`` -- every test, the research
+    # replays, the Strategy Lab -- decides exactly as before; the live engine reads the three
+    # keys from configuration in ``app.build``'s one ``ExitRules(...)`` construction. The stop
+    # dial is the existing ``stop_fraction`` field above: its value now reaches the engine from
+    # ``config["stop_fraction"]`` (default 0.50, the value it always had).
+
+    loser_cut_enabled: bool = False
+    """Master switch for the early cut of a lot that never got into profit (``LOSER_CUT``).
+
+    Off here by construction and off in ``config.DEFAULTS``: **a hypothesis recorded and not yet
+    a finding.** The replay behind it (``docs/audit/research/wk-dynamic-exit-replay-2026-10-13
+    .md``) priced a cut of lots that never reached +$5 at +$55 / +$35 / +$42 against the 1-hour
+    clock on three sets of 20-26 real lots -- 6 to 7 session dates, 11 to 17 independent windows
+    against a floor of 30, every set in-sample -- and the repository's own 2,014-session study
+    found no robust exit rule. It is built so that the shadow arms (``exit_arms``: CUT5, CUT10)
+    can collect the evidence that decides whether to turn it on. While off, ``should_exit``
+    never returns ``LOSER_CUT`` however the peak is supplied.
+    """
+
+    loser_cut_minutes: float = 10.0
+    """Trading minutes after the lot's OWN fill before the cut may fire (3 to 60 as a setting).
+
+    Trading minutes from the exchange calendar, never wall-clock: a lot filled at 15:55 and read
+    the next morning has had a handful of minutes, not eighteen hours.
+    """
+
+    loser_cut_reach_dollars: float = 5.0
+    """Dollars a contract above the price paid that, once printed, protects a lot from the cut.
+
+    A lot whose readable printed bid has EVER been at or above paid + this is not a loser the
+    cut may sell: it is the lot the +$12 tier is waiting for (1 to 20 as a setting).
     """
 
 
@@ -1597,6 +1649,7 @@ def should_exit(
     exit_fees: float | None = None,
     quote_age_s: float | None = None,
     printed_bid: float | None = None,
+    peak_bid: float | None = None,
 ) -> ExitDecision:
     """Decide whether to close one position.
 
@@ -1707,8 +1760,17 @@ def should_exit(
       order would then be struck at the minimum tick. See
       ``test_a_quick_profit_fired_on_a_modelled_bid_the_book_never_printed``.
 
+    ``peak_bid`` is read by ``LOSER_CUT`` and by nothing else (STACK-1 / DYN-LITE): the highest
+    readable PRINTED bid this lot has had since its own fill, from
+    :mod:`tbot.risk.loser_cut`, or ``None`` when the path since the fill is not established (a
+    restart the recorded book could not bridge, an unread stretch, another venue's lot). It is
+    **unknown, never zero**: with ``None`` the cut does not fire, because "never reached +$5" is a
+    claim about the whole path and a hole in the path cannot support it. The stop is the backstop
+    for every lot the cut declines. See ``test_a_loser_cut_forgot_the_peak_after_a_restart``.
+
     Precedence (section 3.4): expired, UNPRICEABLE, DTE floor, SESSION_END,
-    TARGET, **QUICK_PROFIT**, STOP, **TRAIL**, **TREND**, THETA, TIME/hold-extension.
+    TARGET, **QUICK_PROFIT**, STOP, **TRAIL**, **TREND**, **LOSER_CUT**, THETA,
+    TIME/hold-extension.
     """
     r = rules or ExitRules()
 
@@ -2023,6 +2085,49 @@ def should_exit(
                     f"{trend_verdict.reason}, net ${net_profit:,.2f} after "
                     f"${fees:,.2f} assumed exit fees "
                     f"({stop_change:+.0%} gross on the {basis})")
+
+    # 7b. The loser cut (STACK-1 / DYN-LITE), off unless `rules.loser_cut_enabled`.
+    #
+    #    A LONG lot, at least `loser_cut_minutes` TRADING minutes after its own fill, whose bid
+    #    is BELOW the price paid and has never printed at or above paid + `loser_cut_reach_
+    #    dollars` since the fill, is sold -- through the same marketable limit, confirmation and
+    #    idempotent key as every other reason (the engine has one sell path and names no reason).
+    #
+    #    Placed after STOP, TRAIL and TREND on purpose: every rule that already decides keeps its
+    #    own name and its own price, and this one only converts what would have been THETA, TIME
+    #    or a hold. It therefore cannot move a decision the old ladder would have made as a stop
+    #    or a profit -- the equivalence ``test_loser_cut_off_changed_the_old_ladder`` pins on a
+    #    grid, and with the switch off nothing below this line runs at all.
+    #
+    #    Preconditions, exactly as QUICK_PROFIT's and for the same reasons (it is an OPTIONAL
+    #    rung that sells early): a readable, FRESH, PRINTED bid (:func:`quick_profit_bid`: the
+    #    lower of the corrected and the printed bid, rounded down to the tick, withheld on a
+    #    stale or unknown age and on a non-finite printed bid) and a ``peak_bid`` the caller
+    #    established. Neither: no cut. Unknown is not zero -- an unread bid is not "under the
+    #    price paid", and an unestablished peak is not "never reached"; the stop is the backstop.
+    #
+    #    `qty > 0`: a short is a leg this bot never closes by selling (the engine refuses to
+    #    evaluate one at all, BOOK SHORT) and the engine withholds the peak from every lot of a
+    #    book that holds one, so a spread leg is not cut on its own.
+    if (r.loser_cut_enabled and qty > 0 and peak_bid is not None
+            and math.isfinite(peak_bid) and peak_bid > 0.0
+            and math.isfinite(r.loser_cut_minutes) and r.loser_cut_minutes > 0.0
+            and math.isfinite(r.loser_cut_reach_dollars) and r.loser_cut_reach_dollars > 0.0):
+        cut_bid = quick_profit_bid(sellable, printed_bid, quote_age_s, r)
+        if cut_bid is not None:
+            # Whole hundredths of a cent, not raw floats (1.07 - 0.95 is not exactly 0.12), and
+            # the same epsilon `exit_arms.cap_trigger` uses on a clock that lands on the minute.
+            under_by = round((entry_price - cut_bid) * 100.0, 4)
+            reached = round((peak_bid - entry_price) * 100.0, 4) >= r.loser_cut_reach_dollars
+            if under_by > 0.0 and not reached:
+                held_min = trading_hours_between(opened_at, now) * 60.0
+                if held_min + 1e-6 >= r.loser_cut_minutes:
+                    return ExitDecision(
+                        ExitReason.LOSER_CUT,
+                        f"the bid ${cut_bid:.2f} is ${under_by:.2f} a contract under the "
+                        f"${entry_price:.2f} paid, {held_min:.0f} trading minutes after the "
+                        f"fill (limit {r.loser_cut_minutes:.0f}), and no printed bid since has "
+                        f"reached +${r.loser_cut_reach_dollars:.2f} (highest ${peak_bid:.2f})")
 
     # 8. Decay. The reason this module leads with time rather than price.
     #

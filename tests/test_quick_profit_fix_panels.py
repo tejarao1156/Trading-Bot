@@ -59,8 +59,9 @@ def test_the_exit_arms_switch_described_a_roster_the_engine_does_not_run():
     """It said four rules; the live shadow runs ``len(ARMS)``, and says which are studied
     offline instead."""
     text = api_mod._SWITCH_WHAT["exit_arms_shadow_enabled"]
-    assert "four" not in text.lower()
-    assert "five" in text.lower() and len(ARMS) == 5
+    assert "four" not in text.lower() and "five" not in text.lower()
+    # eight since 13 Oct 2026: CUT5, CUT10 and D7P5 joined the five (STACK-1 / DYN-LITE)
+    assert "eight" in text.lower() and len(ARMS) == 8
     for name in ARMS:
         assert name in text, f"{name} runs in the live shadow and the description omits it"
     assert "OFFLINE" in text

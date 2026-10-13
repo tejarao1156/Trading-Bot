@@ -377,6 +377,14 @@ def test_every_exit_reason_can_actually_fire():
             now=dt.datetime(2026, 9, 4, 13, 0, tzinfo=ET), entry_price=1.20,
             mark=1.20, opened_at=open_bell, expiry=EXPIRY, theta=-0.01),
         ExitReason.HOLD: decide(),
+        # LOSER-CUT (STACK-1, 2026-10-13): off by default, so the worked example turns it on.
+        # Thirty trading minutes after the fill, a fresh printed bid $6 under the $1.20 paid,
+        # and a peak that never got to paid + $5: the ladder's other rungs (the -50% stop, the
+        # hold limit, theta) are all still far away, so the cut, not they, is the reason.
+        ExitReason.LOSER_CUT: decide(
+            mark=1.15, sellable=1.14, quote_age_s=5.0, printed_bid=1.14, peak_bid=1.20,
+            opened_at=NOW - dt.timedelta(minutes=30),
+            rules=ExitRules(loser_cut_enabled=True)),
         # QUICK-PROFIT (2026-10-05): off by default like the v2 switches, so the worked
         # example turns it on. A bid $12 above the $1.20 paid, nowhere near +50%, on a quote the
         # engine would call fresh (QUICK-PROFIT-2: an unknown age withholds the tier).
@@ -975,6 +983,12 @@ def test_every_exit_reason_still_fires_with_a_sellable_price_supplied():
         # 1.20 against a 1.20 entry is 0% on the mark and -1.7% on the bid:
         # comfortably inside the stop, so the position is still held.
         ExitReason.HOLD: decide(sellable=sell(1.20)),
+        # LOSER-CUT (STACK-1, 2026-10-13): with the sellable and printed bids supplied, as the
+        # engine always does, and a peak that never got to paid + $5.
+        ExitReason.LOSER_CUT: decide(
+            mark=1.15, sellable=1.14, quote_age_s=5.0, printed_bid=1.14, peak_bid=1.20,
+            opened_at=NOW - dt.timedelta(minutes=30),
+            rules=ExitRules(loser_cut_enabled=True)),
         # QUICK-PROFIT (2026-10-05): with a sellable price supplied, as the engine always does.
         ExitReason.QUICK_PROFIT: decide(
             mark=1.33, sellable=1.32, quote_age_s=5.0, printed_bid=1.32,

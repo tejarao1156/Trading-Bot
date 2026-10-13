@@ -32,6 +32,7 @@ from tbot.market_calendar import ET
 from tbot.research.metrics import MIN_SAMPLE
 from tbot.research.option_book_replay import BookQuote
 from tbot.storage.option_book import DIR_NAME, SCHEMA
+from tests.legacy_caps import LEGACY_CAPS
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "replay_open_clocks.py"
 _FIXTURE = Path(__file__).parent / "fixtures" / "open_clock_real_entries.json.gz"
@@ -138,10 +139,26 @@ def _minutes(first: tuple[int, int], last: tuple[int, int], und, *, day: dt.date
 ACCOUNT = [rc.AccountPoint(at(9, 29), 900.0, 800.0)]
 
 
+REAL_ENTRIES_FRACTION = LEGACY_CAPS["max_position_fraction"]
+"""R2's per-position share of buying power when the twelve real entries were placed (0.25).
+
+The replay's ``rule_config`` is "the rule as shipped" and so follows ``config.DEFAULTS``, which
+moved to 0.40 on 13 Oct 2026 (the operator's "you can increase the buying cap", paper only).
+These tests are about what the drive DID: the real picks reproduce only under the fraction they
+were made under, and the synthetic books below are sized in the cap's own arithmetic (25% of
+$800 is $200). The fraction is therefore an INPUT here, declared once, never inherited."""
+
+
+def _then(cfg: dict) -> dict:
+    """``cfg`` with R2's fraction at the value the recorded entries were decided under."""
+    return {**cfg, "max_position_fraction": REAL_ENTRIES_FRACTION}
+
+
 def _replay(root: Path, *, opens=None, logged=None, accounts=ACCOUNT):
     return rc.replay_sessions(root, accounts=accounts,
                               opens_file=opens or {DAY: OPEN_PX},
-                              logged_opens=logged or {})
+                              logged_opens=logged or {},
+                              cfg=_then(rc.rule_config()))
 
 
 def _result(rp, clock: str, day: dt.date = DAY):
@@ -171,7 +188,7 @@ def _chain(entry: dict) -> list:
 
 
 def _pick(entry: dict, *, budget: float | None = None) -> str | None:
-    cfg = rc.rule_config(entry["budget_share"])
+    cfg = _then(rc.rule_config(entry["budget_share"]))
     when = dt.datetime.fromisoformat(entry["snapshot_ingest_ts"])
     if budget is None:
         budget = rc.entry_budget(rc.AccountPoint(
@@ -224,7 +241,7 @@ def test_the_open_clock_replay_budget_followed_equity_not_buying_power():
     by_bp = sum(_pick(e) == e["bought"] for e in entries)
     assert by_bp == 11, by_bp
 
-    cfg = rc.rule_config(1.0)
+    cfg = _then(rc.rule_config(1.0))
     acct = rc.AccountPoint(at(9, 30), equity=900.0, buying_power=800.0)
     assert rc.entry_budget(acct, cfg) == pytest.approx(
         drive_budget(cfg, live_cap=cfg["max_position_fraction"] * 800.0))
@@ -234,7 +251,7 @@ def test_the_open_clock_replay_budget_followed_equity_not_buying_power():
     # the control: the same twelve with the cap taken from equity, as a prototype
     # could have, so the fixture is shown to be able to tell the two apart
     def on_equity(e: dict) -> str | None:
-        cfg_e = rc.rule_config(e["budget_share"])
+        cfg_e = _then(rc.rule_config(e["budget_share"]))
         return _pick(e, budget=drive_budget(
             cfg_e, live_cap=cfg_e["max_position_fraction"] * e["equity"]))
 

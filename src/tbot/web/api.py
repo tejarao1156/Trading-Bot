@@ -6393,10 +6393,17 @@ _SWITCH_WHAT: dict[str, str] = {
         "Mirror of exit_arms_shadow_enabled, copied at start so older readers say what "
         "is running. Changing this key does nothing: use TBOT_EXIT_ARMS_SHADOW_ENABLED."),
     "exit_arms_shadow_enabled": (
-        "Exit arms (shadow): grades five pre-set exit rules (HOLD60, HOLD30, GB30C, MOM3 and "
-        "TP8) against every real lot, from the recorded bid path. It sends no order and "
-        "changes no exit. Higher take-profit levels and the dragging lock are studied OFFLINE "
-        "from the recorded book (the exit replay), not here. On unless this is switched off."),
+        "Exit arms (shadow): grades eight pre-set exit rules (HOLD60, HOLD30, GB30C, MOM3, TP8, "
+        "CUT5, CUT10 and D7P5) against every real lot, from the recorded bid path. It sends no "
+        "order and changes no exit. Higher take-profit levels and the dragging lock are studied "
+        "OFFLINE from the recorded book (the exit replay), not here. On unless this is "
+        "switched off."),
+    "loser_cut_enabled": (
+        "Loser cut: sells a long lot that is under its price paid, a few trading minutes "
+        "(loser_cut_minutes) after its own fill, and has never printed a readable bid at or "
+        "above paid + loser_cut_reach_dollars. Off by default and paper only: a prod profile "
+        "runs with it off whatever a row says. An early exit built to collect evidence "
+        "(arms CUT5 and CUT10), not a finding; a tighter stop_fraction belongs with it."),
     "quick_profit_enabled": (
         "Quick profit: sells a long lot as soon as its BID is quick_profit_dollars above the "
         "price paid (a fresh, printed bid only), instead of waiting for +50% or the clock. "
@@ -6596,12 +6603,14 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
     """
     try:
         from tbot.config import env_set_keys
-        from tbot.risk.cost_gate import COST_GATE_KEYS, cost_gate_reading
+        from tbot.risk.cost_gate import CAP_KEYS, COST_GATE_KEYS, cost_gate_reading
         from tbot.storage.config_sync import remedy_for
 
         pinned = env_set_keys(dict(env))
         sources: dict[str, str] = {}
-        for key in COST_GATE_KEYS:
+        # The cost gate's four and, beside them, the operator's three caps of 13 Oct 2026
+        # (STACK-1): one reading, one panel, so a stale row for any of the seven is said once.
+        for key in (*COST_GATE_KEYS, *CAP_KEYS):
             built_in = DEFAULTS.get(key)
             if key in pinned:
                 sources[key] = "environment"
