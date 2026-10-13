@@ -179,12 +179,12 @@ def test_the_budget_could_never_be_the_only_rule_that_refused_a_contract():
     funnel = drive_funnel(_snapshot([pricey]), _reading(), asof=DAY, config=cfg,
                           budget=250.0, offered=lambda q: q.ask + 0.05)
 
-    assert RULE_OF == {"offered": "budget"}
     by_stage = {s.stage: s for s in funnel.stages}
     assert by_stage["budget"].removed == 1 and by_stage["offered"].removed == 0
     assert by_stage["budget"].alone == 1 and by_stage["offered"].alone == 0
     assert [name for name, _, _ in funnel.alone_items] == ["lab budget"]
     assert funnel.first_zero == "budget"
+    assert RULE_OF == {"offered": "budget"}
 
 
 def test_the_liquidity_reason_drifted_from_the_gate():
