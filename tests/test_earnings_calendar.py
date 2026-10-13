@@ -89,7 +89,7 @@ def test_r17_refuses_everything_once_the_earnings_calendar_has_run_out():
 def test_r17_goes_blind_the_moment_it_sails_past_an_unconfirmed_earnings_date():
     """A guessed date that has passed is no better than no date at all.
 
-    None of the four entries was ever read off a Tesla announcement. Checked
+    None of the four entries had been read off a Tesla announcement. Checked
     2026-09-15: Tesla had published no Q3 2026 date -- no 8-K after 2026-09-09
     and no ``ir.tesla.com/webcast-2026-10-*`` page -- while the aggregators
     carried 2026-10-28 and this list carried 2026-10-21.
@@ -100,10 +100,29 @@ def test_r17_goes_blind_the_moment_it_sails_past_an_unconfirmed_earnings_date():
     contract to be held straight through the announcement two days later. Past
     an unconfirmed date the calendar cannot say whether the event is still
     ahead, and saying nothing is the one answer R17 may not give.
+
+    EVENTS-Q3 (2026-10-13): Tesla announced the Q3 date on 2026-10-02 and the
+    real entry is now confirmed, so the real calendar no longer produces this
+    case on 2026-10-26 (see
+    ``test_the_q3_earnings_date_stayed_a_guess_after_tesla_announced_it``). The
+    guard is a property of the mechanism, not of that one entry, so it is pinned
+    here against a calendar that holds an unconfirmed guess whose date has
+    passed -- the state the next quarter's entry will be in, if nobody reads it
+    off an announcement.
     """
+    guess = [
+        ScheduledEvent("Q3 2026 earnings", dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET),
+                       "earnings", source="extrapolated from the quarterly cadence",
+                       confirmed=False, blackout_days_before=3),
+        ScheduledEvent("Q4 2026 earnings", dt.datetime(2027, 1, 27, 16, 5, tzinfo=ET),
+                       "earnings", source="extrapolated from the quarterly cadence",
+                       confirmed=False, blackout_days_before=3),
+    ]
     when = dt.datetime(2026, 10, 26, 11, 0, tzinfo=ET)
     intent = single_leg(quote=quote(expiry=dt.date(2026, 11, 20)))
-    v = r17_no_premium_across_earnings(intent, ctx(now=when, asof=when.date()))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(events_module, "TSLA_SCHEDULE", guess)
+        v = r17_no_premium_across_earnings(intent, ctx(now=when, asof=when.date()))
     assert not v.passed
     assert "calendar" in v.detail
 

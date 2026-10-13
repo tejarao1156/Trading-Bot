@@ -981,8 +981,9 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     that has quietly turned itself off.
 
     **The halt has a date, and the suite carries it.** As this is written the
-    calendar runs out at 2026-10-21 16:05 ET -- the unconfirmed Q3 2026 entry --
-    so the first session R17 refuses outright is Friday 2026-10-23, the Thursday
+    calendar runs out at 2027-01-27 16:05 ET -- the unconfirmed Q4 2026 entry;
+    Q3 2026 was confirmed from Tesla's announcement on 2026-10-13 -- so the
+    first session R17 refuses outright is Friday 2027-01-29, the Thursday
     before it already being inside the blackout.
     ``test_the_earnings_calendar_goes_red_before_r17_starts_refusing_everything``
     fails the build a fortnight before that rather than asking anyone to

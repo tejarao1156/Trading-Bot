@@ -235,8 +235,9 @@ _FORWARD_LOOKING = re.compile(
 # Tesla's recurring calendar. Deliveries land in the first days of a quarter and
 # earnings a few weeks later, historically after the close.
 #
-# **Not one of these dates has ever been read off a Tesla announcement**, and
-# the list has no feed behind it. That is the state of this calendar, recorded
+# **As of 2026-09-15 not one of these dates had been read off a Tesla
+# announcement** (two have been since: see CAL-52 and EVENTS-Q3 below), and the
+# list has no feed behind it. That is the state of this calendar, recorded
 # here rather than implied, because it is the input to R17 -- the
 # best-evidenced rule in the codebase -- and CLAUDE.md's holiday rule applies to
 # it in spirit: a hard-coded list silently rots. There is no exchange calendar
@@ -440,6 +441,76 @@ _DELIVERIES_Q3_2026_SOURCE = (
     "release. Secondary, headline figure only: the bot's news feed carried "
     "\"Q3 2026 deliveries slip 2% to 486,532\" from two outlets at 09:11 ET")
 
+# EVENTS-Q3 (13 Oct 2026). Tesla announced its Q3 2026 results date in the
+# production-and-deliveries release of 2 Oct 2026, and this entry went on
+# calling it a guess. The value was right: the release says results come "after
+# market close on Wednesday, October 21, 2026", with the Q&A webcast at 4:30 p.m.
+# Central (5:30 p.m. Eastern) -- the day and minute the cadence had already put
+# here. The aggregators' 2026-10-28 is contradicted by that text.
+#
+# What changes is `confirmed`, because it is what `_schedule_coverage` reads once
+# a date has passed: an unconfirmed entry stops the walk and the calendar goes
+# blind, so R17 would have refused every new position, open-ended, from Thu 22
+# Oct 16:06 ET (Fri 23 Oct, Mon 26 Oct and on) until someone replaced the entry
+# in place. Confirmed, the announcement is stepped over once it has happened and
+# the next entry answers.
+#
+# What does not change: the date, the minute and the blackout window. The window
+# is Sun 18 Oct 16:05 to Thu 22 Oct 16:05 ET, which refuses Mon 19 to Thu 22 Oct;
+# `window()` never reads `confirmed`. The next halt is now Q4 2026 earnings, an
+# unconfirmed guess at 2027-01-27: its lead-time warning starts Wed 13 Jan 2027,
+# the calendar goes blind at 16:05 ET on Wed 27 Jan, and the first session
+# refused outright is Fri 29 Jan 2027. Tesla's Q4 deliveries release, in the
+# first days of January, is what should confirm or move it.
+#
+# What was read, and what was not, stated plainly. The reading was done by a
+# research check on 13 Oct 2026 and was not repeated when this was built:
+#   * READ at a primary host, the filing's existence only: data.sec.gov
+#     submissions for Tesla, an 8-K, Item 2.02, accession 0001628280-26-064366,
+#     reportDate 2026-10-02, accepted 13:04:26 UTC, which is 09:04:26 EDT. That
+#     record does not carry the release text.
+#   * READ, secondary: the announcing sentence verbatim in a Business Wire copy
+#     of the release (financialcontent.com, stamped 9:06 AM EDT on 2 Oct 2026).
+#     Also read, at ir.tesla.com: the same wording in the seven preceding
+#     quarters' deliveries 8-Ks, each with a date Tesla then kept.
+#   * NOT READ: the Q3 2026 release page on ir.tesla.com (HTTP 403 to a neutral
+#     fetch), Tesla's own copy of this 8-K (HTTP 404) and the exhibit on sec.gov
+#     (refused an unidentified agent). This one release's text has not been read
+#     at its own primary page, and a wrong flip is bounded: the date and window
+#     are the same either way, and what the flag buys is only the stepping over.
+#   * The check that settles it empirically: after Wed 21 Oct 16:15 ET,
+#     data.sec.gov should list a new 8-K with reportDate 2026-10-21 and items
+#     2.02, 9.01. If it does not, the flag was wrong and this entry needs the
+#     same in-place replacement the gap sentence describes.
+#   * `tbot.research.event_calendar` keeps `date_verified=False` for this date on
+#     purpose. It means "a primary page was read", which has not happened;
+#     `confirmed` here means "the company has announced it", which has.
+#
+# The source string is what a test reads (`test_a_confirmed_entry_whose_source_
+# never_names_what_was_read_is_refused`): a confirmed entry must say at what
+# level it was read and when. The date of the release is written as "2 Oct 2026"
+# and not in ISO form on purpose, because `test_no_scheduled_events_source_cites_
+# another_events_dates` reads an ISO date in a source as an example and a 2 in a
+# 21st-of-the-month entry fails it.
+_EARNINGS_Q3_2026_SOURCE = (
+    "Tesla's own announcement, in its Q3 2026 production-and-deliveries release of "
+    "2 Oct 2026 (8-K, Item 2.02, accession 0001628280-26-064366, accepted 09:04:26 "
+    "ET): \"Tesla will post its financial results for the third quarter of 2026 "
+    "after market close on Wednesday, October 21, 2026\", with the Q&A webcast "
+    "\"that day at 4:30 p.m. Central Time (5:30 p.m. Eastern Time)\". Secondary "
+    "reading: a research check read that sentence on 13 Oct 2026 in a Business "
+    "Wire copy of the release (financialcontent.com, stamped 9:06 AM EDT on 2 Oct "
+    "2026), and read the same wording, each with a date Tesla then kept, in the "
+    "seven preceding quarters' 8-Ks on ir.tesla.com. The filing's existence and "
+    "acceptance time were read at data.sec.gov, a primary record that does not "
+    "carry the release text. NOT READ at a primary source: the ir.tesla.com "
+    "release page (HTTP 403), ir.tesla.com's own copy of this 8-K (HTTP 404) and "
+    "the 8-K exhibit on sec.gov (refused an unidentified agent), so this one "
+    "release is unverified at its own page. The release minute is nominal: 'after "
+    "market close', and Tesla's results pages carried 16:02 to 16:10 ET over the "
+    "last eight quarters. The aggregators' 2026-10-28 is contradicted by Tesla's "
+    "own text")
+
 TSLA_SCHEDULE: list[ScheduledEvent] = [
     ScheduledEvent("Q3 2026 deliveries", dt.datetime(2026, 10, 2, 9, 1, tzinfo=ET),
                    "deliveries", source=_DELIVERIES_Q3_2026_SOURCE,
@@ -448,9 +519,9 @@ TSLA_SCHEDULE: list[ScheduledEvent] = [
                    blackout_after=_DELIVERIES_AFTER,
                    note="pre-open release"),
     ScheduledEvent("Q3 2026 earnings", dt.datetime(2026, 10, 21, 16, 5, tzinfo=ET),
-                   "earnings",
-                   source=_EARNINGS_CADENCE + "; the aggregators say 2026-10-28",
-                   blackout_days_before=3, note="after the close"),
+                   "earnings", source=_EARNINGS_Q3_2026_SOURCE, confirmed=True,
+                   blackout_days_before=3,
+                   note="after the close; Q&A webcast 17:30 ET (4:30 p.m. CT)"),
     ScheduledEvent("Q4 2026 deliveries", dt.datetime(2027, 1, 2, 9, 1, tzinfo=ET),
                    "deliveries",
                    blackout_before=_DELIVERIES_BEFORE,
