@@ -476,9 +476,10 @@ def test_a_refused_marker_was_never_retried(tmp_path, monkeypatch):
         _hold(rig, m, 0.92)
     assert len(refused) == 1
     markers = {r.rule for r in rig.rows() if r.exit_reason == INELIGIBLE_RESTART_REASON}
-    # every arm that needs a high this process measured (GB30C, MOM3 and, since 2026-10-05, LK12_6)
+    # every LIVE arm that needs a high this process measured (GB30C and MOM3; the lock LK12_6
+    # needs one too but is studied offline only since QUICK-PROFIT-2, so no marker is written)
     needs_high = {n for n, a in ARMS.items() if a.needs_high_water}
-    assert needs_high == {"GB30C", "MOM3", "LK12_6"}
+    assert needs_high == {"GB30C", "MOM3"}
     assert markers == needs_high, "a refused marker was lost for the whole lot"
 
 

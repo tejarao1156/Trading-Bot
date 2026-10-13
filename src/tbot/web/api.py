@@ -5452,12 +5452,19 @@ def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
     ``rows`` are ``exit_shadow`` rows, ``trips`` the ledger's round trips. Pure.
 
     *The unit is a lot.* A lot is every round trip that shares a contract and a
-    fill instant. Its real net is the ledger's, after fees. An arm is graded on
-    every lot opened from the arms' first write on (or that has a row): where it
-    wrote nothing the arm did not fire before the real exit and the paired
-    difference is exactly zero, as in ``pair_with_real``. The table records no
-    cycle in which the step ran, so a lot with no row cannot be told from a lot
-    the arms never saw if they were switched off in between; the panel says so.
+    fill instant. Its real net is the ledger's, after fees. **An arm is graded from
+    ITS OWN first row**, not from the earliest row of any arm (QUICK-PROFIT-2, F5): a
+    lot that has a row for it is graded, and so is a lot opened on or after the arm's
+    first row that has none, where the arm did not fire before the real exit and the
+    paired difference is exactly zero, as in ``pair_with_real``. An arm that has
+    written nothing is ``NO_DATA``: it has no first row, so no lot is graded for it.
+    Taking the earliest row of ANY arm as every arm's start let an arm added later
+    read every earlier lot as "compared, no difference" and reach the sample floor
+    on a history of zeros it never evaluated (the reviewers read TP8, TP15, TP25 and
+    LK12_6 at ten lots and six windows with a mean of 0.00 on an arm that had never
+    run a cycle: ``test_a_new_arm_inherited_the_old_arms_sample_count``). The table
+    records no cycle in which the step ran, so the first row is the only evidence
+    an arm was running that this reader has, and it is not claimed to be more.
 
     *Fired before the real exit.* A row exists only while the lot was held.
     Priced at a LATER observation, it fired in an earlier cycle than the real
@@ -5493,6 +5500,7 @@ def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
 
     arm_rows = [r for r in rows if r.rule in ARMS]
     since: dt.datetime | None = None
+    since_by_arm: dict[str, dt.datetime | None] = dict.fromkeys(arm_names)
     last_write: dt.datetime | None = None
     unmatched = dict.fromkeys(arm_names, 0)
     open_rows = dict.fromkeys(arm_names, 0)
@@ -5504,6 +5512,9 @@ def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
         made = _parse_instant(r.recorded_at)
         if made is not None and (since is None or made < since):
             since = made
+        own = since_by_arm[r.rule]
+        if made is not None and (own is None or made < own):
+            since_by_arm[r.rule] = made
         opened = _parse_instant(r.opened_at)
         lot = by_lot.get((r.occ_symbol, opened.astimezone(dt.UTC))) if opened else None
         if lot is None:
@@ -5528,6 +5539,12 @@ def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
         lot_key = f"{lot['occ']}@{key[1].isoformat()}"
         for arm in arm_names:
             row = lot["rows"].get(arm)
+            if row is None:
+                own = since_by_arm[arm]
+                if own is None or lot["opened_at"] < own:
+                    # Not graded: this arm had written nothing yet when the lot opened (or
+                    # has written nothing at all). Its history begins at its own first row.
+                    continue
             d0: float | None = 0.0
             d1: float | None = 0.0
             status = "compared"
@@ -5574,7 +5591,13 @@ def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
         spec = ARMS[arm]
         arms_out.append({
             "arm": arm, "primary": spec.primary, "note": spec.note,
-            "verdict": rep.verdict if rep else "INSUFFICIENT",
+            # `NO_DATA` is not `INSUFFICIENT`: an arm that has written no row has no history
+            # to be short of a floor on. It reads as what it is, never as zero lots of a
+            # sample or as lots compared with no difference.
+            "verdict": (rep.verdict if rep else
+                        ("NO_DATA" if since_by_arm[arm] is None else "INSUFFICIENT")),
+            "since": (since_by_arm[arm].isoformat()
+                      if since_by_arm[arm] is not None else None),
             "lots": rep.lots if rep else 0,
             "fired": sum(1 for f in counted if f in ("fired", "fired_unpriced")),
             "fired_unpriced": sum(1 for f in counted if f == "fired_unpriced"),

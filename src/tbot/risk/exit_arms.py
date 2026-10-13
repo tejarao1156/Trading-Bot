@@ -21,17 +21,34 @@ MOM3        sell when the underlying's 3-minute change is against the lot, or
             the sellable is at or below 0.75 x the RAW high (information arm)
 ==========  ====================================================================
 
-Four more, added 5 Oct 2026 for the QUICK-PROFIT decision (shadow rows only, no live
-effect; the live tier is the single fixed ``ExitRules.quick_profit_dollars``):
+One more in the live shadow, added 5 Oct 2026 for the QUICK-PROFIT decision (shadow rows
+only, no live effect; the live tier is the single fixed ``ExitRules.quick_profit_dollars``):
 
 ==========  ====================================================================
-TP8 TP15    sell when the sellable BID is at least the lot's price paid + $8,
-TP25        $15 or $25 a contract (a fixed take-profit, sold at the bid)
+TP8         sell when the sellable BID is at least the lot's price paid + $8 a
+            contract (a fixed take-profit, sold at the bid). It sits BELOW the
+            live $12 tier, so it fires first and is observable while the tier is on
+==========  ====================================================================
+
+**Three arms are evaluated OFFLINE, not in the live shadow** (QUICK-PROFIT-2, 13 Oct 2026),
+and are in :data:`OFFLINE_ARMS`, never in :data:`ARMS`:
+
+==========  ====================================================================
+TP15 TP25   sell at the BID >= the price paid + $15 or $25 a contract
 LK12_6      a profit lock that drags with the price: nothing until the bid
             reaches paid + $12; then the larger of paid + $6 and (the highest bid
             since the fill - $6), only ever moving up; sells when the bid falls
             to it
 ==========  ====================================================================
+
+The live shadow evaluates an arm only while the lot is in the book, and with the tier on
+the live exit sells the lot at +$12. An arm whose trigger is above +$12 can therefore NEVER
+fire in the live shadow, and the lock (armed at +$12, sold only after a fall) cannot get past
+its arming: each would sit in the report as "compared, no difference" for ever and reach the
+sample floor on a history of zeros (``test_an_arm_the_live_exit_always_preempted_read_as_no_
+difference``). What cannot be observed is not evidence of no difference. They are studied
+offline from the recorded book instead (``scripts/replay_exit_arms.py``, the exit-replay
+study), which walks the whole recorded bid path of each lot, and never write a shadow row.
 
 **What this module will not do.** It performs no I/O, reads no clock, and reads
 no configuration at import or at construction: nothing here builds an
@@ -82,9 +99,11 @@ from tbot.risk.exits import (
 )
 
 __all__ = [
+    "ALL_ARMS",
     "ARMS",
     "ELIGIBLE",
     "INELIGIBLE_RESTART",
+    "OFFLINE_ARMS",
     "ROUND_TRIP_FEES",
     "ArmKey",
     "ArmLot",
@@ -179,15 +198,23 @@ ARMS: Mapping[str, ArmSpec] = MappingProxyType({
     "MOM3": ArmSpec("MOM3", KIND_MOMENTUM, 0.25, True,
                     note="underlying 3-minute change against the lot, or bid at "
                          "or below 0.75 x the raw high; information arm"),
-    # QUICK-PROFIT shadow arms (5 Oct 2026). Fixed take-profits at paid + N dollars a
-    # contract, sold at the bid, and a lock that drags with the price. They derive from the
-    # recorded bid path alone, so (like the HOLD arms) the three take-profits stay valid for
-    # a lot opened before a restart; the lock leans on a high this process must have
-    # measured, so it does not. The LIVE tier is the single fixed value in
-    # `ExitRules.quick_profit_dollars`; these rows are how the record decides whether a
-    # different fixed value, or a dragging lock, ever replaces it.
+    # QUICK-PROFIT shadow arm (5 Oct 2026): a fixed take-profit at paid + $8 a contract, sold
+    # at the bid. It derives from the recorded bid path alone, so (like the HOLD arms) it stays
+    # valid for a lot opened before a restart. It is the one take-profit that sits BELOW the live
+    # tier (`ExitRules.quick_profit_dollars`, $12), so it is the only one the live shadow can
+    # ever see fire while the tier is on; the others are in OFFLINE_ARMS, below.
     "TP8": ArmSpec("TP8", KIND_TAKE_PROFIT, 8.0, False,
                    note="bid at or above the price paid + $8 a contract, sold at the bid"),
+})
+"""The five arms the LIVE shadow evaluates, in the order they are reported. Read-only.
+
+Only arms the live exit can leave standing are here. With the quick-profit tier on, the live
+ladder sells a lot at +$12; arms evaluated "while the lot is in the book" never see a bid above
+that, so a take-profit above +$12 or a lock armed at +$12 cannot fire and would read "no
+difference" for ever. They are :data:`OFFLINE_ARMS`, evaluated from the recorded book by the
+exit-replay study (``scripts/replay_exit_arms.py``), and nothing live iterates them."""
+
+OFFLINE_ARMS: Mapping[str, ArmSpec] = MappingProxyType({
     "TP15": ArmSpec("TP15", KIND_TAKE_PROFIT, 15.0, False,
                     note="bid at or above the price paid + $15 a contract, sold at the bid"),
     "TP25": ArmSpec("TP25", KIND_TAKE_PROFIT, 25.0, False,
@@ -197,7 +224,18 @@ ARMS: Mapping[str, ArmSpec] = MappingProxyType({
                            "larger of paid + $6 and the highest bid since the fill - $6, "
                            "only ever moving up; sells when the bid falls to it"),
 })
-"""The eight arms, in the order they are reported. Read-only."""
+"""Arms evaluated OFFLINE from the recorded book only; never in the live shadow, never written.
+
+The live exit sells at +$12 while the tier is on, so none of these can be observed there (see
+:data:`ARMS`). The replay script walks each lot's whole recorded bid path and so can."""
+
+ALL_ARMS: Mapping[str, ArmSpec] = MappingProxyType({**ARMS, **OFFLINE_ARMS})
+"""Every arm this module knows how to evaluate: the five live ones, then the three offline.
+
+For the offline replay and the unit tests. **Not** what the engine iterates (that is
+:data:`ARMS`): a loop over this in the live path would write a row for an arm that cannot
+be observed there."""
+
 
 
 # --------------------------------------------------------------------------- inputs

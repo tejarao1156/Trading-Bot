@@ -49,7 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tbot.research.metrics import MIN_SAMPLE
 from tbot.research.readiness import MIN_TRADING_DAYS
 from tbot.risk.exit_arms import (
-    ARMS,
+    ALL_ARMS,
     ROUND_TRIP_FEES,
     ArmLot,
     ArmObservation,
@@ -428,12 +428,15 @@ def run(lots: list[RecordedLot], degraded: list[tuple[dt.datetime, dt.datetime]]
 
     standalone: dict[str, dict] = {}
     rows: list[ReportRow] = []
-    for arm in [*ARMS.values(), BASELINE_HOLD45]:
+    # Every arm the module can evaluate, the five the live shadow runs and the three studied
+    # only here (`OFFLINE_ARMS`): this walks each lot's whole recorded bid path, which the live
+    # shadow cannot once the tier has sold the lot at +$12.
+    for arm in [*ALL_ARMS.values(), BASELINE_HOLD45]:
         per = []
         for r in closed:
             out = replay_lot(r, arm, rules)
             per.append((r, out))
-            if arm.name in ARMS:
+            if arm.name in ALL_ARMS:
                 rows.append(pair_with_real(
                     out, venue=r.venue, lot_key=r.lot_id, market_day=r.market_day,
                     opened_at=r.entry_at, closed_at=r.exit_at,

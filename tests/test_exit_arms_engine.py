@@ -738,10 +738,9 @@ def test_the_live_arm_and_the_replay_arm_agree_on_identical_inputs(tmp_path, nam
     expected = {"steady": {"HOLD30", "HOLD60"},
                 "collapse": {"HOLD30", "HOLD60", "GB30C", "MOM3"},
                 # The one-cycle spike is a bid the lot could have been sold into, so the
-                # raw-bid arms added on 2026-10-05 (the three take-profits, and the lock once
-                # the spike has gone back down) fire on it by design; the confirmed-high
-                # GB30C is what the spike must NOT raise.
-                "flash": {"HOLD30", "HOLD60", "GB30C", "MOM3", "TP8", "TP15", "TP25",
-                          "LK12_6"},
+                # raw-bid take-profit added on 2026-10-05 (TP8) fires on it by design; the
+                # confirmed-high GB30C is what the spike must NOT raise. (TP15, TP25 and the
+                # lock are studied offline only since QUICK-PROFIT-2 and are not run here.)
+                "flash": {"HOLD30", "HOLD60", "GB30C", "MOM3", "TP8"},
                 "rising_spot": {"HOLD30", "HOLD60", "MOM3"}}[name]
     assert set(fired_live) == expected, (name, fired_live)

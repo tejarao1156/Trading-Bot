@@ -3842,10 +3842,15 @@ function renderExitArms(d){
         a.s1_unpriced?`${a.s1_unpriced} with no next bid`:"",
         a.rows_without_a_round_trip?`${a.rows_without_a_round_trip} rows with no round trip`:"",
         a.rows_on_lots_still_open?`${a.rows_on_lots_still_open} on lots still open`:""].filter(Boolean).join(" · ");
-      const verdict = a.verdict==="INSUFFICIENT"
+      // NO_DATA: this arm has written no row, so it has no history and no lot is graded for it.
+      // Said as that, never as zero lots of a short sample.
+      const verdict = a.verdict==="NO_DATA"
+        ? '<b style="color:var(--warn)">NO DATA YET</b> <span class="muted easet">no row from this arm</span>'
+        : a.verdict==="INSUFFICIENT"
         ? '<b style="color:var(--warn)">INSUFFICIENT</b>'
         : '<b>AT THE FLOOR</b> <span class="muted easet">described, not decided</span>';
-      return `<tr><td title="${esc(a.note)}">${esc(a.arm)}${a.primary?' <span class="muted easet">primary</span>':""}</td>`
+      const own = a.since?`<div class="muted easet">graded from ${esc(etStamp(a.since))}</div>`:"";
+      return `<tr><td title="${esc(a.note)}">${esc(a.arm)}${a.primary?' <span class="muted easet">primary</span>':""}${own}</td>`
         +`<td>${a.lots}</td><td>${a.fired} of ${a.lots}${tied}${nobid}</td>`
         +`<td>${eaMean(a.mean_diff_s1,a.se_s1,a.sessions_s1)}`
         +`<div class="muted easet">${a.better_s1} better · ${a.worse_s1} worse · ${a.same_s1} no difference</div></td>`
@@ -3857,9 +3862,9 @@ function renderExitArms(d){
   const parts=[String(d.pricing||"")];
   parts.push(String(d.venue||"webull")+" lots only: a simulator lot is set aside and counted. A window when the bot could not exit is set aside and counted. "
     +"Lots held at the same time are one independent window.");
-  parts.push(d.since?`Graded from ${etStamp(d.since)}, the first row the arms wrote; ${Number(d.lots_before_first_write)||0} earlier lot(s) are not graded.`
+  parts.push(d.since?`The first row any arm wrote is ${etStamp(d.since)}; ${Number(d.lots_before_first_write)||0} earlier lot(s) are graded for no arm.`
                     :"No row has been written, so no lot is graded.");
-  parts.push("A lot where an arm wrote nothing counts as not having fired before the real exit (no difference); the record cannot tell that from the arms having been switched off at the time.");
+  parts.push("Each arm is graded from ITS OWN first row, shown under its name. After that, a lot where it wrote nothing counts as not having fired before the real exit (no difference); the record cannot tell that from the arm having been switched off at the time. An arm with no row yet reads NO DATA YET: it is not a sample of zeros.");
   parts.push(`Below ${fw||"?"} independent windows over ${fd||"?"} trading days an arm is INSUFFICIENT and nothing here is a finding.`);
   note.textContent=parts.join(" ");
 }

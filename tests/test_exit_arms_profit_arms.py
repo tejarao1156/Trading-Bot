@@ -23,8 +23,10 @@ import pytest
 
 from tbot.market_calendar import ET
 from tbot.risk.exit_arms import (
+    ALL_ARMS,
     ARMS,
     INELIGIBLE_RESTART,
+    OFFLINE_ARMS,
     ArmLot,
     ArmObservation,
     ArmState,
@@ -64,7 +66,7 @@ def walk(arm: str, bids, *, ages=None):
     statuses = []
     for i, b in enumerate(bids):
         age = 5.0 if ages is None else ages[i]
-        step = evaluate_arm(ARMS[arm], lot(), obs(i + 1, b, age), state,
+        step = evaluate_arm(ALL_ARMS[arm], lot(), obs(i + 1, b, age), state,
                             process_started_at=STARTED, rules=RULES)
         state = step.state
         statuses.append(step.status)
@@ -77,8 +79,10 @@ def walk(arm: str, bids, *, ages=None):
 def test_a_pre_registered_arm_was_dropped_or_reordered_by_the_new_ones():
     """The roster is the original four in their original order, then the four new ones, and the
     original four are untouched (changing one later is a new trial, not an edit)."""
-    assert list(ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8", "TP15", "TP25", "LK12_6"]
-    table = {n: (a.kind, a.param, a.needs_high_water, a.primary) for n, a in ARMS.items()}
+    assert list(ALL_ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8", "TP15", "TP25", "LK12_6"]
+    assert list(ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8"]
+    assert list(OFFLINE_ARMS) == ["TP15", "TP25", "LK12_6"]
+    table = {n: (a.kind, a.param, a.needs_high_water, a.primary) for n, a in ALL_ARMS.items()}
     assert table["HOLD60"] == ("cap", 60.0, False, True)
     assert table["HOLD30"] == ("cap", 30.0, False, False)
     assert table["GB30C"] == ("giveback", 0.30, True, False)
@@ -87,10 +91,10 @@ def test_a_pre_registered_arm_was_dropped_or_reordered_by_the_new_ones():
     assert table["TP15"] == ("take_profit", 15.0, False, False)
     assert table["TP25"] == ("take_profit", 25.0, False, False)
     assert table["LK12_6"] == ("lock", 12.0, True, False)
-    assert (ARMS["LK12_6"].floor, ARMS["LK12_6"].drag) == (6.0, 6.0)
-    assert [n for n, a in ARMS.items() if a.primary] == ["HOLD60"], "only HOLD60 is primary"
+    assert (ALL_ARMS["LK12_6"].floor, ALL_ARMS["LK12_6"].drag) == (6.0, 6.0)
+    assert [n for n, a in ALL_ARMS.items() if a.primary] == ["HOLD60"], "only HOLD60 is primary"
     with pytest.raises(dataclasses.FrozenInstanceError):
-        ARMS["TP15"].param = 14.0  # type: ignore[misc]
+        ALL_ARMS["TP15"].param = 14.0  # type: ignore[misc]
 
 
 # ------------------------------------------------------------- the fixed take-profits
@@ -99,9 +103,9 @@ def test_a_take_profit_arm_fired_one_cent_short_of_its_dollars(arm, dollars):
     """Paid + N dollars exactly fires; one cent less does not (whole cents, not float noise)."""
     for paid in (1.00, 0.95, 1.11, 2.52):
         held = lot(price=paid)
-        at = evaluate_arm(ARMS[arm], held, obs(1, px(dollars, paid)), None,
+        at = evaluate_arm(ALL_ARMS[arm], held, obs(1, px(dollars, paid)), None,
                           process_started_at=STARTED, rules=RULES)
-        under = evaluate_arm(ARMS[arm], held, obs(1, round(px(dollars, paid) - 0.01, 2)), None,
+        under = evaluate_arm(ALL_ARMS[arm], held, obs(1, round(px(dollars, paid) - 0.01, 2)), None,
                              process_started_at=STARTED, rules=RULES)
         assert at.fired is True and at.status == "fired", (arm, paid)
         assert under.fired is False and under.status == "not_fired", (arm, paid)
@@ -116,12 +120,12 @@ def test_a_take_profit_arm_used_a_bid_it_could_not_have_sold_into(arm):
     huge = px(60)
     for bid, age in ((huge, 31.0), (huge, 600.0), (huge, None), (huge, float("nan")),
                      (None, 5.0), (float("nan"), 5.0), (0.0, 5.0), (-1.0, 5.0)):
-        step = evaluate_arm(ARMS[arm], lot(), obs(1, bid, age), None,
+        step = evaluate_arm(ALL_ARMS[arm], lot(), obs(1, bid, age), None,
                             process_started_at=STARTED, rules=RULES)
         assert step.fired is None and step.status == "unevaluable", (bid, age, step)
         assert step.bid_at_signal is None
         assert step.state.unevaluable_cycles == 1
-    fresh = evaluate_arm(ARMS[arm], lot(), obs(1, huge, 30.0), None,
+    fresh = evaluate_arm(ALL_ARMS[arm], lot(), obs(1, huge, 30.0), None,
                          process_started_at=STARTED, rules=RULES)
     assert fresh.fired is True, "a quote exactly at the freshness gate is still usable"
 
@@ -131,7 +135,7 @@ def test_a_take_profit_arm_was_priced_at_zero_when_no_next_bid_existed():
     on: its S1 is unpriced (``None``), and the report counts it as unpriced rather than as a
     $0 or a -$100 outcome."""
     path = [obs(1, px(2)), obs(2, px(16))]                    # TP15 fires on the last row
-    out = replay_arm(ARMS["TP15"], lot(), path, flatten_at=None,
+    out = replay_arm(ALL_ARMS["TP15"], lot(), path, flatten_at=None,
                      process_started_at=STARTED, rules=RULES)
     assert out.status == "fired" and out.index == 1
     assert out.verdict.net_at_signal == pytest.approx(16.0 - 0.12)
@@ -198,7 +202,7 @@ def test_the_lock_floor_never_bound_below_its_own_arming_gain():
     the second term once armed (high >= +$12 so high - 6 >= +6). Pinned so a change to either
     number is seen to change the meaning: at the pre-registered values the floor is a
     guarantee, not a lever."""
-    spec = ARMS["LK12_6"]
+    spec = ALL_ARMS["LK12_6"]
     assert spec.param - spec.drag == spec.floor
 
 
@@ -218,15 +222,15 @@ def test_a_lock_used_a_high_it_did_not_measure_after_a_restart():
     take-profits derive from the bid alone and stay valid, like the HOLD arms."""
     opened = T0
     restart = T0 + dt.timedelta(minutes=30)
-    assert eligibility(ARMS["LK12_6"], opened_at=opened,
+    assert eligibility(ALL_ARMS["LK12_6"], opened_at=opened,
                        process_started_at=restart) == INELIGIBLE_RESTART
     for name in ("TP8", "TP15", "TP25", "HOLD60"):
-        assert eligibility(ARMS[name], opened_at=opened,
+        assert eligibility(ALL_ARMS[name], opened_at=opened,
                            process_started_at=restart) == "eligible", name
-    step = evaluate_arm(ARMS["LK12_6"], lot(), obs(40, px(30)), None,
+    step = evaluate_arm(ALL_ARMS["LK12_6"], lot(), obs(40, px(30)), None,
                         process_started_at=restart, rules=RULES)
     assert step.status == INELIGIBLE_RESTART and step.fired is None
-    tp = evaluate_arm(ARMS["TP25"], lot(), obs(40, px(30)), None,
+    tp = evaluate_arm(ALL_ARMS["TP25"], lot(), obs(40, px(30)), None,
                       process_started_at=restart, rules=RULES)
     assert tp.fired is True
 
@@ -239,7 +243,7 @@ def test_a_profit_arm_judged_a_lot_on_the_wrong_venues_book():
                            at=T0 + dt.timedelta(minutes=1), sellable=px(50), quote_age_s=5.0)
     for name in ("TP8", "TP15", "TP25", "LK12_6"):
         for o in (wrong, other):
-            step = evaluate_arm(ARMS[name], lot(), o, None, process_started_at=STARTED,
+            step = evaluate_arm(ALL_ARMS[name], lot(), o, None, process_started_at=STARTED,
                                 rules=RULES)
             assert step.status == "unevaluable" and step.fired is None, (name, o.venue, o.occ)
 
@@ -249,9 +253,9 @@ def test_a_replayed_lock_peeked_at_a_later_observation():
     lock at k must not change if every later bid is rewritten."""
     base = [obs(i + 1, b) for i, b in enumerate([px(12), px(20), px(13), px(40), px(1)])]
     scrambled = [*base[:3], obs(4, px(999)), obs(5, px(-999))]
-    a = replay_arm(ARMS["LK12_6"], lot(), base, flatten_at=None,
+    a = replay_arm(ALL_ARMS["LK12_6"], lot(), base, flatten_at=None,
                    process_started_at=STARTED, rules=RULES)
-    b = replay_arm(ARMS["LK12_6"], lot(), scrambled, flatten_at=None,
+    b = replay_arm(ALL_ARMS["LK12_6"], lot(), scrambled, flatten_at=None,
                    process_started_at=STARTED, rules=RULES)
     assert a.index == b.index == 2
     assert a.verdict.bid_at_signal == b.verdict.bid_at_signal == px(13)
@@ -262,7 +266,7 @@ def test_a_profit_arm_fired_after_the_session_flatten():
     flat = T0 + dt.timedelta(minutes=3)
     path = [obs(1, px(2)), obs(2, px(3)), obs(3, px(40))]
     for name in ("TP8", "TP15", "TP25"):
-        out = replay_arm(ARMS[name], lot(), path, flatten_at=flat,
+        out = replay_arm(ALL_ARMS[name], lot(), path, flatten_at=flat,
                          process_started_at=STARTED, rules=RULES)
         assert out.status == "session_end", (name, out)
 
@@ -289,16 +293,13 @@ def test_a_profit_arm_row_was_never_written_by_the_engine(tmp_path):
     for minute, bid in enumerate([1.03, 1.09, 1.17, 1.10, 1.27, 1.26], start=1):
         rig.cycle(_at(minute), bid)
 
+    # TP8 is the one profit arm the live shadow runs. TP15, TP25 and the lock are studied offline
+    # (QUICK-PROFIT-2): the live shadow writes NO row for them, however far the bid goes.
     got = {r.rule: r for r in rig.verdicts() if r.rule in ("TP8", "TP15", "TP25", "LK12_6")}
-    assert set(got) == {"TP8", "TP15", "TP25", "LK12_6"}, sorted(got)
+    assert set(got) == {"TP8"}, sorted(got)
     assert got["TP8"].signal_at == _at(2).isoformat()
-    assert got["TP15"].signal_at == _at(3).isoformat()
-    assert got["LK12_6"].signal_at == _at(4).isoformat()
-    assert got["TP25"].signal_at == _at(5).isoformat()
-    for row in got.values():
-        assert row.avg_cost == 1.00
+    assert got["TP8"].avg_cost == 1.00
     assert got["TP8"].bid_at_signal == 1.09 and got["TP8"].would_exit_price == 1.17
-    assert got["LK12_6"].bid_at_signal == 1.10 and got["LK12_6"].would_exit_price == 1.27
     # first would-fire only: one row per (lot, arm), however many cycles the condition stayed true
     assert len([r for r in rig.verdicts() if r.rule == "TP8"]) == 1
 
