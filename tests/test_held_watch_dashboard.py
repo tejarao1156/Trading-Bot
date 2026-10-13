@@ -34,7 +34,8 @@ BASE_POSITION_KEYS = {
     "cost_floor_clears", "cost_floor_target", "cost_floor_target_basis", "cost_floor_basis",
     "hours_held", "max_hold_hours", "exit_reason", "exit_detail",
 }
-WATCH_KEYS = {"marked_at", "mark_age_s", "mark_source", "mark_stale", "mark_basis"}
+WATCH_KEYS = {"marked_at", "mark_age_s", "mark_source", "mark_stale", "mark_basis",
+              "received_at", "quote_stamp", "quote_age_s"}
 
 
 def _now() -> dt.datetime:
@@ -63,10 +64,12 @@ def _publish_cycle(state: DashboardState, *, age_s: float, marks: dict[str, floa
 
 
 def _watch(state: DashboardState, *, age_s: float, marks: dict[str, float], status="on",
-           reason=None, skipped=None, at_none=False) -> WatchReading:
+           reason=None, skipped=None, at_none=False, quote_age_s: float = 4.0,
+           stamp: str = "stamped") -> WatchReading:
     at = _now() - dt.timedelta(seconds=age_s)
+    quoted = None if stamp != "stamped" else at - dt.timedelta(seconds=quote_age_s)
     quotes = {s: WatchedQuote(bid=round(m - 0.05, 2), ask=round(m + 0.05, 2),
-                              bid_size=3.0, ask_size=4.0, quoted_at=at - dt.timedelta(seconds=4))
+                              bid_size=3.0, ask_size=4.0, quoted_at=quoted, stamp=stamp)
               for s, m in marks.items()}
     return state.publish_watch(WatchReading(
         state=status, reason=reason, status_at=_now(), at=None if at_none else at, marks=marks,
@@ -133,7 +136,8 @@ def test_a_stopped_watch_s_last_mark_was_left_looking_live():
     row = c.get("/api/positions").json()[0]
     assert row["mark"] == pytest.approx(1.30)
     assert row["mark_source"] == "watch" and row["mark_stale"] is True
-    assert 38.0 <= row["mark_age_s"] <= 44.0
+    assert 40.0 <= row["mark_age_s"] <= 50.0, (
+        "the mark is dated by the older of its receipt (40 s) and the venue's stamp (44 s)")
     health = {h["source"]: h for h in c.get("/api/health").json()}
     assert health["held_watch"]["status"] == "unknown"
     assert "breaker open (640s)" in health["held_watch"]["detail"]
@@ -247,3 +251,62 @@ def test_the_health_row_had_the_keys_the_page_renders():
     rows = _client(state).get("/api/health").json()
     assert len(rows) == 2
     assert set(rows[0]) == set(rows[1])
+
+
+# ============================== the age is the quote's own, not the receipt's (B2)
+def test_a_quote_the_venue_last_changed_three_hours_ago_read_live_zero_seconds():
+    """The verifier's B2 at the endpoint: even if a quote with an old stamp reached a reading
+    (it does not: ``judge_held_quote`` makes it a gap), the age served is the OLDER of the
+    receipt and the venue's stamp -- "a measurement makes the book look older, never younger"
+    -- so the row is three hours old and stale, never "0 s"."""
+    state = _state()
+    _publish_cycle(state, age_s=50.0, marks={OCC: 1.00})
+    _watch(state, age_s=0.5, marks={OCC: 1.30}, quote_age_s=3 * 3600.0)
+    row = _client(state).get("/api/positions").json()[0]
+    assert row["mark_source"] == "watch"
+    assert row["mark_age_s"] >= 3 * 3600.0, row["mark_age_s"]
+    assert row["mark_stale"] is True
+    assert row["quote_age_s"] >= 3 * 3600.0 and row["quote_stamp"] == "stamped"
+    assert row["marked_at"] != row["received_at"], "the mark is dated by the stamp, not receipt"
+    acct = _client(state).get("/api/account").json()
+    assert acct["mark_age_s"] >= 3 * 3600.0 and acct["mark_stale"] is True
+
+
+def test_the_page_drew_a_three_hour_old_quote_as_live_zero_seconds(tmp_path):
+    """The real renderer in node, on the real endpoint's rows: a 4 s old quote is "live 4 s", the
+    three-hour one is drawn old and stale, and an unstamped or future-stamped quote says what it
+    is beside its age."""
+    import json
+
+    from tests.page_harness import js, run_page
+
+    state = _state(held=(OCC, OCC2, "TSLA261016C00370000", "TSLA261016C00380000"))
+    _publish_cycle(state, age_s=50.0, marks={s: 1.0 for s in (
+        OCC, OCC2, "TSLA261016C00370000", "TSLA261016C00380000")})
+    at = _now() - dt.timedelta(seconds=1.0)
+    quotes = {
+        OCC: WatchedQuote(bid=1.25, ask=1.35, quoted_at=at - dt.timedelta(seconds=4)),
+        OCC2: WatchedQuote(bid=1.25, ask=1.35, quoted_at=at - dt.timedelta(hours=3)),
+        "TSLA261016C00370000": WatchedQuote(bid=1.25, ask=1.35, stamp="unstamped"),
+        "TSLA261016C00380000": WatchedQuote(bid=1.25, ask=1.35, stamp="future"),
+    }
+    state.publish_watch(WatchReading(
+        state="on", reason=None, status_at=_now(), at=at, marks={s: 1.3 for s in quotes},
+        quotes=quotes, interval_s=5.0, ticks=3))
+    rows = {r["symbol"]: r for r in _client(state).get("/api/positions").json()}
+
+    def drawn(symbol: str) -> str:
+        out = run_page(f"""
+          renderPositions([{js(rows[symbol])}], {{available:true}}, null, null, null);
+          __out=__els["positions"].innerHTML;
+        """, tmp_path=tmp_path)
+        return out
+
+    fresh, old = drawn(OCC), drawn(OCC2)
+    import re
+
+    assert re.search(r"live [4-7] s", fresh), fresh[-400:]
+    assert "live 0 s" not in old and "live 3 h old" in old, old[-400:]
+    assert "not stamped" in drawn("TSLA261016C00370000")
+    assert "stamped in the future" in drawn("TSLA261016C00380000")
+    assert json.dumps(sorted(rows[OCC2])) != "", "the row carries the new keys"

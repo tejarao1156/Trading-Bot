@@ -3712,10 +3712,17 @@ function renderPositions(pos, acct, mk, fr, st){
     // The mark's own age, served only while the held-position watch is publishing
     // (`mark_age_s` is absent otherwise, and nothing is drawn). A watch mark older
     // than the server's stale threshold is drawn as stale, never left looking live.
+    // `mark_age_s` is the OLDER of the receipt age and the venue's own stamp of the quote
+    // (`quote_age_s`); a quote with no usable stamp says so beside its age (`quote_stamp`).
+    const wStamp=p.quote_stamp==="unstamped"?" · not stamped"
+      :p.quote_stamp==="future"?" · stamped in the future":"";
     const wAge=p.mark_age_s==null?""
       :` <span class="muted" style="font-size:9.5px${p.mark_stale?";color:var(--warn)":""}"`
-       +` title="marked at ${esc(p.marked_at||"an unrecorded time")}">`
-       +`${p.mark_source==="watch"?"live ":""}${durText(p.mark_age_s)}${p.mark_stale?" old":""}</span>`;
+       +` title="marked at ${esc(p.marked_at||"an unrecorded time")}; received `
+       +`${esc(p.received_at||"-")}${p.quote_age_s==null?"":`; the quote's own stamp is `
+       +`${durText(p.quote_age_s)} old`}">`
+       +`${p.mark_source==="watch"?"live ":""}${durText(p.mark_age_s)}${p.mark_stale?" old":""}`
+       +`${wStamp}</span>`;
     // Which venue is holding this. `null` is a position replayed off a ledger
     // written before the venue column existed: it reads "unknown", never
     // "simulator", because a label nobody recorded is not evidence that the
