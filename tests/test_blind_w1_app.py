@@ -73,9 +73,9 @@ def _propose_with_held(held_price: float):
     )
     quotes = _book((MONDAY, 0.40), (WED, 0.45), (FRI, 0.45), (MON2, 0.45),
                    (WED2, 0.45),
-                   buy=[_quote(390.0, "P", WED, bid=1.48, ask=1.52, delta=-0.22,
+                   buy=[_quote(390.0, "P", WED, bid=1.49, ask=1.51, delta=-0.22,
                                theta=-0.19, iv=0.45),
-                        _quote(385.0, "P", WED2, bid=1.48, ask=1.52,
+                        _quote(385.0, "P", WED2, bid=1.49, ask=1.51,
                                delta=-0.25, theta=-0.10, iv=0.45)])
     cfg = load_config(env={}) | {"signal_desk_enabled": False}
     pf = Portfolio(starting_cash=float(cfg["capital"]))

@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.config import DEFAULTS as BUILT_IN
+from tbot.config import DYN_LITE_RANGES, QUICK_PROFIT_RANGES
 from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
@@ -111,6 +112,20 @@ NEVER_SHARED: frozenset[str] = frozenset({
     "symbol", "dry_run",
     # Exposure is a host decision, never a row in a shared table.
     "bind_host", "learning_mode",
+    # The gated model layer. A row that could arm paid model use, switch one of
+    # the two pinned models on, loosen a budget or move the window's end would be
+    # a second path to spend; every one of these is a host decision, set in the
+    # environment and read once at boot by `tbot.llm.budget.LlmSettings`.
+    "llm_shadow_enabled", "llm_window_start_et", "llm_preopen_enabled", "llm_mimo_enabled", "llm_jev_enabled", "llm_decision_path",
+    "llm_day_ceiling_usd", "llm_day_ceiling_tokens", "llm_day_ceiling_calls",
+    "llm_month_ceiling_usd", "llm_cap_news", "llm_cap_drive", "llm_cap_canary",
+    "llm_news_per_hour_cap", "llm_window_end_margin_min", "llm_call_timeout_s",
+    "llm_max_completion_tokens",
+    # The decision hook. A settings row that could arm a model's power to refuse an
+    # entry, or loosen how old its word may be, is a second path into the risk
+    # rules; both are host decisions, read from the configuration this process
+    # runs with and set in the environment.
+    "llm_jev_lower_enabled", "llm_jev_raise_enabled", "llm_jev_board_max_age_min",
 })
 """Keys that never travel through the settings table, in either direction.
 
@@ -323,8 +338,20 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # **The cost gate, which gates everything.** `required = per_contract *
     # mult` at `risk/rules.py:242`, and the house rule is "a trade whose
     # friction exceeds a tenth of its target is rejected before any other
-    # consideration". A tenth is the rule, so 10.0 is the floor and a row may
+    # consideration". A tenth was the rule, so 10.0 was the floor and a row could
     # only ask for more.
+    #
+    # **QUICK-PROFIT, 2026-10-05: the floor is 3.0.** The operator overrode the
+    # rule on paper money (multiple 4, a $12 quick-profit tier; CLAUDE.md section 4
+    # records it), and the bound has to admit the operator's own value and the way
+    # back: 10.0 is still inside, so the rollback is a row and not a deploy. 3.0 and
+    # not lower because R6 now takes the SMALLEST of the stated target, the
+    # ladder's +50% and the quick-profit tier: at 3.0 the line is $4.00 of friction,
+    # and below 3.0 the gate admits a trade that pays more than a third of its aim to
+    # the spread. The reasoning below about producers still holds and is why a row
+    # may not go lower: all three producers set the target from this same key, so
+    # lowering the multiple lowers the target and the threshold it is checked
+    # against together, and only the tier keeps R6 a gate.
     #
     # The floor is load-bearing in a way R6 itself cannot see. All three
     # producers of a profit target set it from this same key -- `app.py:2124`,
@@ -343,7 +370,40 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # what is reachable -- thirteen recorded round trips is no sample for one --
     # it is the point at which the target exceeds the contract's own price and
     # the position can only ever exit on the clock or the stop.
-    "target_friction_multiple": (10.0, 30.0),
+    #
+    # **This key and the next two are declared ONCE, in `config.QUICK_PROFIT_RANGES`,**
+    # and the same ranges bound a `TBOT_*` environment line (`config.ENV_RANGES`):
+    # the environment path had no bounds, and `TBOT_QUICK_PROFIT_DOLLARS=0.5` loaded
+    # while the same value in a row was refused (QUICK-PROFIT-2, F8).
+    "target_friction_multiple": QUICK_PROFIT_RANGES["target_friction_multiple"],
+    # QUICK-PROFIT (2026-10-05). Dollars per contract, bid minus the price paid, at
+    # which a long lot is sold. The floor is the part that matters: the measured round
+    # trip is $2.57 of spread plus $0.12 of fees, and a tier below it SELLS AT A LOSS
+    # after cost and calls it a profit. $5 clears both with room and is the lowest value
+    # the research evidence covers (a +$5 take-profit touched 8 of 11 recorded paths).
+    # $40 is the ceiling because above it the tier is a slower +50% target on every
+    # contract this account can afford (median entry cost $98), and the switch for
+    # that is `quick_profit_enabled`, not a larger number.
+    "quick_profit_dollars": QUICK_PROFIT_RANGES["quick_profit_dollars"],
+    # The ladder's TIME rung, in trading hours. 2.0 was the shipped value until
+    # 2026-10-05 and must stay inside the range, because writing 2.0 into a row is the
+    # rollback. 4.0 is `ExitRules.max_hold_hours_ceiling`: a TIME limit above the
+    # ceiling would be a limit the hold extension can never pass. 0.5 is the floor
+    # because below half an hour the round trip is paid for a hold shorter than the
+    # evidence ever looked at (the exits replay's shortest cap was 30 minutes).
+    "max_hold_hours": QUICK_PROFIT_RANGES["max_hold_hours"],
+    # How long a contract sold for a quick profit is kept out of the entry loop, in trading
+    # minutes. Five is the floor so a row cannot make the buy-back-in-the-same-tick the
+    # default again; 120 is the hold horizon, past which it would be a day-long ban.
+    "reentry_after_profit_cooloff_minutes": QUICK_PROFIT_RANGES[
+        "reentry_after_profit_cooloff_minutes"],
+    # STACK-1 / DYN-LITE (13 Oct 2026): the stop dial and the loser cut's two numbers, declared
+    # ONCE in `config.DYN_LITE_RANGES` and read by both doors (this table and a TBOT_* line), as
+    # the three above are. The stop's upper end is 0.50, the ladder's own stop, so that the way
+    # back is a legal value and nothing above it is a tighter stop.
+    "stop_fraction": DYN_LITE_RANGES["stop_fraction"],
+    "loser_cut_minutes": DYN_LITE_RANGES["loser_cut_minutes"],
+    "loser_cut_reach_dollars": DYN_LITE_RANGES["loser_cut_reach_dollars"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on
@@ -536,6 +596,13 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # the traded universe, and recording beyond where the rules could ever
     # reach answers no question the record will be asked.
     "option_book_max_dte": (0, 365),
+    # The host-sleep guard's limit (`ops/hostclock.py`). Both ends are meanings
+    # rather than taste: under five seconds ordinary clock slew across a long
+    # cycle could trip it and the bot would refuse healthy orders; over five
+    # minutes it is the watchdog's own timeout and the guard no longer guards
+    # anything a person would call a stall. A row outside the range is refused,
+    # so a settings typo cannot switch the guard off.
+    "host_sleep_gap_s": (5.0, 300.0),
 }
 """Hard ranges no configuration row may leave.
 

@@ -57,7 +57,10 @@ from tbot.storage.db import (
     STAGE_ERROR,
     cycle_seconds,
     has_column,
+    instant_sort_key,
     looks_like_a_raised_stage,
+    note_unusable_stamp,
+    stamp_order_key,
     utcnow_iso,
     write_lock,
 )
@@ -947,9 +950,28 @@ def load_fills(conn: sqlite3.Connection, *,
     onto a flat book and a ``SimulatedBroker``, with three WARNINGs as the only
     sign.
 
-    Ordered by `filled_at` then `fill_id`, so a replay is deterministic even when
-    several fills share a timestamp — which they do, because the engine stamps
-    one submission time across a cycle.
+    Ordered by the INSTANT `filled_at` names, then `fill_id`, so a replay is
+    deterministic even when several fills share a timestamp — which they do,
+    because the engine stamps one submission time across a cycle.
+
+    **The instant, not the spelling.** This was `ORDER BY f.filled_at`, a TEXT
+    sort, which is chronological only while every stamp is written in one
+    offset: `10:45:00-04:00` (14:45 UTC) sorts before `14:30:00+00:00`, so a
+    sell replayed ahead of the buy it closes, the book refused it, and a
+    restart booted a phantom open position and the sale's proceeds short. Every
+    producer on record stamps `+00:00`, so it never fired; it needed one venue
+    answering with another offset. The rows are read in `fill_id` order and
+    sorted here on the parsed instant. The stored spelling is never rewritten:
+    `broker.base.protective_client_order_id` hashes the spelling of a
+    position's `opened_at`.
+
+    **A stamp that names no instant never raises, at boot or anywhere.** A naive
+    stamp is returned (the book then refuses it, as it always did) and placed by
+    what the fill did, not by a time it does not have: an undated buy BEFORE
+    every dated fill and an undated sell AFTER them (`db.instant_sort_key` says
+    why, and why that cannot cost the book anything). A stamp that is not a
+    timestamp at all cannot become a `Fill` and is left out, with one ERROR per
+    process naming the row. `build()` is not inside any `try`.
 
     **The venue is read back.** `record_order` writes it, and a reader that
     dropped it left every fill coming off disk on `Fill.venue`'s default -- so a
@@ -978,12 +1000,13 @@ def load_fills(conn: sqlite3.Connection, *,
     try:
         with write_lock():
             rows = conn.execute(
-                f"""SELECT f.order_id, f.qty, f.price, f.fees, f.spread_at_fill,
-                          f.repriced_estimate, f.filled_at, f.idempotency_key,
+                f"""SELECT f.fill_id, f.order_id, f.qty, f.price, f.fees,
+                          f.spread_at_fill, f.repriced_estimate, f.filled_at,
+                          f.idempotency_key,
                           {venue_col}, {est_col}, {basis_col}, c.occ_symbol
                      FROM fill f
                      JOIN option_contract c ON c.contract_id = f.contract_id
-                 ORDER BY f.filled_at, f.fill_id"""
+                 ORDER BY f.fill_id"""
             ).fetchall()
     except sqlite3.Error as exc:
         if strict:
@@ -991,15 +1014,34 @@ def load_fills(conn: sqlite3.Connection, *,
         log.warning("could not read the trade ledger: %s", exc)
         return []
 
-    out: list[tuple[str, int, Fill]] = []
+    # Parse once, here, so a stamp that is not a timestamp is dealt with where
+    # the row is still a row: it cannot become a `Fill`, and it must not raise.
+    dated: list[tuple[sqlite3.Row, dt.datetime]] = []
     for r in rows:
+        try:
+            when = dt.datetime.fromisoformat(r["filled_at"])
+        except (TypeError, ValueError):
+            note_unusable_stamp("load_fills", f"fill {r['fill_id']} "
+                                f"(order {r['order_id']})", r["filled_at"],
+                                left_out=True)
+            continue
+        if when.tzinfo is None or when.utcoffset() is None:
+            note_unusable_stamp("load_fills", f"fill {r['fill_id']} "
+                                f"(order {r['order_id']})", r["filled_at"])
+        dated.append((r, when))
+    # Stable, so ties (and every stamp that names no instant) keep `fill_id`
+    # order, which is what the SQL gave and what the old tie-break was.
+    dated.sort(key=lambda pair: instant_sort_key(pair[1], pair[0]["qty"]))
+
+    out: list[tuple[str, int, Fill]] = []
+    for r, when in dated:
         key = r["idempotency_key"]
         out.append((
             r["order_id"], key,
             Fill(
                 occ_symbol=r["occ_symbol"], quantity=int(r["qty"]),
                 price=float(r["price"]), fees=float(r["fees"]),
-                filled_at=dt.datetime.fromisoformat(r["filled_at"]),
+                filled_at=when,
                 spread_at_fill=r["spread_at_fill"],
                 repriced_estimate=r["repriced_estimate"],
                 venue=r["venue"] or VENUE_UNKNOWN,
@@ -1751,8 +1793,9 @@ def fill_residuals(conn: sqlite3.Connection) -> list[dict]:
     written by :func:`residual_of` and by nothing else, which is what makes
     reading them safe.
 
-    Oldest first, on ``filled_at`` then ``fill_id``, matching
-    :func:`load_fills` so the two orderings cannot drift.
+    Oldest first, on the INSTANT ``filled_at`` names then ``fill_id``, matching
+    :func:`load_fills` so the two orderings cannot drift. ``filled_at`` is still
+    returned exactly as stored.
 
     Every residual column is *asked for*. An archived ledger opened by a script
     that never migrated is a real case, and this reader is reached from a web
@@ -1778,11 +1821,16 @@ def fill_residuals(conn: sqlite3.Connection) -> list[dict]:
                           {basis_col}, c.occ_symbol
                      FROM fill f
                      JOIN option_contract c ON c.contract_id = f.contract_id
-                 ORDER BY f.filled_at, f.fill_id"""
+                 ORDER BY f.fill_id"""
             ).fetchall()
     except sqlite3.Error as exc:
         log.warning("could not read the fill residuals: %s", exc)
         return []
+
+    # The instant, not the spelling -- see `load_fills`. Stable over `fill_id`.
+    rows = sorted(rows, key=lambda r: stamp_order_key(
+        "fill_residuals", f"fill {r['fill_id']} (order {r['order_id']})",
+        r["filled_at"], r["qty"]))
     out = []
     for r in rows:
         qty = int(r["qty"])

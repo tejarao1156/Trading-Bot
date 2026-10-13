@@ -25,7 +25,7 @@ from tbot.risk.exit_arms import ARMS
 from tbot.web import api as api_mod
 from tbot.web.api import CycleView, DashboardState, _clustered_se, create_app
 from tests.page_harness import js, run_page
-from tests.postmortem_wiring_support import client
+from tests.postmortem_wiring_support import client, other_contract
 from tests.test_dashboard_render import INDEX, fetched_paths, script_source
 from tests.test_no_control_exists_anywhere_on_the_page import violations
 from tests.ui2b_ledger import et, fire, marker, outage, trip
@@ -77,9 +77,12 @@ def test_the_reader_paired_each_lot_with_its_real_exit(ledger):
     assert h60["mean_diff_s1"] == pytest.approx(13.98 / 2)
     assert h60["mean_diff_s0"] == pytest.approx(14.98 / 2)
     assert (h60["better_s1"], h60["worse_s1"], h60["same_s1"]) == (1, 0, 1)
-    # An arm that never fired is graded at exactly zero, not "unknown": the lots were
-    # seen, and the arm did not sell before the real exit.
-    assert h30["lots"] == 2 and h30["fired"] == 0 and h30["mean_diff_s1"] == 0.0
+    # An arm that has written NO row has no history to grade (QUICK-PROFIT-2, F5): it reads
+    # "no data yet", not "two lots compared, no difference". An arm that HAS fired is graded at
+    # exactly zero on the later lots it did not fire on -- that is lot 1 of HOLD60 above.
+    assert h30["verdict"] == "NO_DATA" and h30["lots"] == 0 and h30["fired"] == 0
+    assert h30["mean_diff_s1"] is None and h30["independent_windows"] == 0
+    assert h30["since"] is None
     assert h60["independent_windows"] == 2 and h60["trading_days"] == 1
     assert h60["verdict"] == "INSUFFICIENT"
     assert body["last_write_at"] and body["last_write_age_s"] is not None
@@ -97,6 +100,11 @@ def test_a_simulator_lot_counted_in_the_webull_exit_arm_comparison(ledger):
          nxt_bid=0.90, sold=et(13, 30), venue="simulator")
     # No exit_shadow row at all; opened after the arms' first write, so it is graded.
     trip(ledger, 6, bought=et(14, 20), sold=et(14, 50), sell=0.10, venue="simulator")
+    # HOLD30 fired on the first lot too, so it has a first row of its own to be graded from
+    # (an arm that has written nothing has nothing to grade: see the reader's NO_DATA).
+    first = other_contract(0)
+    fire(ledger, first, et(9, 47), "HOLD30", signal=et(10, 17), bid=0.97,
+         nxt_at=et(10, 18), nxt_bid=0.96, sold=et(11, 47))
     body = served(ledger)
     h60, h30 = by_arm(body)["HOLD60"], by_arm(body)["HOLD30"]
     assert h60["lots"] == 2, "a simulator lot was counted in the Webull comparison"
@@ -213,7 +221,10 @@ def test_a_fire_in_the_real_exits_own_cycle_was_counted_as_an_early_exit(ledger)
 def test_a_lot_opened_before_a_restart_was_graded_by_the_high_water_arms(ledger):
     """GB30C and MOM3 have no high-water mark for a lot opened before this process
     started: the row says so, and the reader counts it as not graded, never as zero."""
-    two_lots(ledger)
+    o0, _o1 = two_lots(ledger)
+    # GB30C fired on the first lot, so the arm has a first row of its own to be graded from.
+    fire(ledger, o0, et(9, 47), "GB30C", signal=et(10, 5), bid=0.90, nxt_at=et(10, 6),
+         nxt_bid=0.90, sold=et(11, 47))
     o = trip(ledger, 4, bought=et(12, 30), sold=et(13, 30), sell=0.90)
     marker(ledger, o, et(12, 30), "GB30C", at=et(12, 31))
     gb = by_arm(served(ledger))["GB30C"]
@@ -228,7 +239,8 @@ def test_lots_before_the_first_row_were_graded_as_if_the_arms_had_run(ledger):
     two_lots(ledger)
     body = served(ledger)
     assert body["lots_before_first_write"] == 1
-    assert by_arm(body)["HOLD30"]["lots"] == 2
+    assert by_arm(body)["HOLD60"]["lots"] == 2
+    assert by_arm(body)["HOLD30"]["lots"] == 0       # wrote no row: graded for nothing
     assert body["since"].startswith("2026-09-28T10:47")
 
 

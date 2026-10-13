@@ -443,8 +443,18 @@ def test_a_stale_trail_quote_stopped_the_trail_exit_from_firing():
     # No freshness/staleness keyword governs whether TRAIL *fires*; the only
     # freshness gate in this module lives in trail_distance/desired_stop,
     # which govern whether the stop may *ratchet*, a different question.
-    assert "quote_age_s" not in sig.parameters
     assert "trail_fresh" not in sig.parameters
+    # `quote_age_s` IS a keyword now (QUICK-PROFIT-2): it is read by the quick-profit tier and
+    # by nothing else -- an optional profit rung that can only sell a winner early, so doubt
+    # withholds it. It must never reach a rule that protects money, and it does not: a quote
+    # of unknown age, and one forty minutes old, still fire the trail, the stop and the target.
+    assert "quote_age_s" in sig.parameters
 
-    d = decide(entry_price=2.00, mark=2.90, sellable=2.30, trail_stop=2.35)
-    assert d.reason is ExitReason.TRAIL
+    for age in (None, 2400.0, float("inf"), float("nan")):
+        d = decide(entry_price=2.00, mark=2.90, sellable=2.30, trail_stop=2.35,
+                   quote_age_s=age)
+        assert d.reason is ExitReason.TRAIL, (age, d)
+        stop = decide(entry_price=2.00, mark=0.90, sellable=0.89, quote_age_s=age)
+        assert stop.reason is ExitReason.STOP, (age, stop)
+        target = decide(entry_price=1.00, mark=1.60, sellable=1.59, quote_age_s=age)
+        assert target.reason is ExitReason.TARGET, (age, target)

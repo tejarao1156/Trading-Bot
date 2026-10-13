@@ -201,10 +201,10 @@ def _moved(script, recorded_lots, decide):
 def test_an_arm_decision_moved_when_a_later_snapshot_changed(script, recorded):
     """The section 2.2 mutation harness as a unit test: overwrite every field of every
     snapshot after the decision (and every later underlying print) with garbage and
-    re-run all four arms on all 11 trips; no decision, and no firing bid, may move."""
+    re-run every arm on all 11 trips; no decision, and no firing bid, may move."""
     lots, _ = recorded
     moved, tested = _moved(script, lots, _arm_decision)
-    assert tested == 44
+    assert tested == 11 * len(ARMS)   # 11 lots; 44 until the four profit arms of 2026-10-05
     assert moved == 0
 
 
@@ -220,7 +220,7 @@ def test_the_point_in_time_harness_can_fail(script, recorded):
         return None
 
     moved, tested = _moved(script, lots, leaky)
-    assert tested == 44
+    assert tested == 11 * len(ARMS)   # 11 lots; 44 until the four profit arms of 2026-10-05
     assert moved >= 20
 
 
@@ -253,7 +253,7 @@ def test_the_point_in_time_harness_missed_a_leak_through_a_later_underlying_prin
         return None
 
     moved, tested = _moved(script, lots, leaky_spot)
-    assert tested == 44
+    assert tested == 11 * len(ARMS)   # 11 lots; 44 until the four profit arms of 2026-10-05
     assert moved >= 10
 
 
@@ -343,10 +343,12 @@ def test_the_history_window_cannot_reach_the_momentum_lookback(script):
 def test_the_replay_report_printed_numbers_and_verdicts_it_did_not_have(script, recorded):
     """The rendered report: signed two-decimal figures, a 'n/a' for what is unknown, one
     line per arm in the paired table, and the INSUFFICIENT sentence naming exactly the
-    four arms and never claiming the floor."""
+    arms it was run over (eleven since 13 Oct 2026: CUT5, CUT10 and D7P5 sit after TP8, in
+    ``ALL_ARMS`` order) and never claiming the floor."""
     lots, degraded = recorded
     out = script.render(script.run(lots, degraded))
-    assert "INSUFFICIENT: HOLD60, HOLD30, GB30C, MOM3 are below the floor." in out
+    assert ("INSUFFICIENT: HOLD60, HOLD30, GB30C, MOM3, TP8, CUT5, CUT10, D7P5, TP15, TP25, "
+            "LK12_6 are below the floor.") in out
     assert "AT THE FLOOR" not in out
     assert "ledger net (A)                         -56.32" in out
     assert "real exit times at the recorded bid    -59.32  (S1 -55.32)" in out

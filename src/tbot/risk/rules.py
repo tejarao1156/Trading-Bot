@@ -16,11 +16,12 @@ import datetime as dt
 import math
 import statistics
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 from tbot.data.events import earnings_coverage, is_in_event_window
 from tbot.market_calendar import ET, can_submit_order, session_for
-from tbot.risk.exits import ExitRules
+from tbot.risk import jev_hook
+from tbot.risk.cost_gate import LADDER_TARGET_FRACTION, cost_gate
 from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
 from tbot.risk.portfolio import per_contract_ceiling
 
@@ -397,8 +398,7 @@ def r5_spread_width(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     return Verdict.ok("R5")
 
 
-_LADDER_TARGET_FRACTION: float = next(
-    f.default for f in fields(ExitRules) if f.name == "target_fraction")
+_LADDER_TARGET_FRACTION: float = LADDER_TARGET_FRACTION
 """``ExitRules.target_fraction`` as declared: the rung the live exit ladder takes.
 
 Read from the declaration rather than from ``ExitRules()``, whose other fields
@@ -410,7 +410,13 @@ other way, so this is the fraction the engine exits on.
 
 
 def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
-    """The target must exceed ten times measured round-trip friction.
+    """The target must exceed ``target_friction_multiple`` times measured round-trip friction.
+
+    The multiple was ten until 2026-10-05. The operator, on paper money, lowered it to
+    four and added a $12 quick-profit exit tier (CLAUDE.md section 4 records the
+    override and the way back); the single-leg target tested here is then the SMALLEST of
+    the stated target, the ladder's +50% of the premium and ``quick_profit_dollars``, and
+    the failure message names whichever one it used.
 
     Measured: friction runs $15-$46 per round trip, so a $100 target loses 15% to
     46% of itself before the trade can be right. The honest floor is about $150
@@ -457,25 +463,30 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     headroom. What it adds is that the invariant now holds by rule rather than
     by coincidence: a lower ``target_fraction`` or a higher multiple binds here.
     """
-    mult = ctx.config["target_friction_multiple"]
     friction = intent.round_trip_friction()
     if friction is None:
         return Verdict.fail("R6", "friction not computable from these quotes")
     if intent.profit_target is None:
         return Verdict.fail("R6", "no profit target set")
     per_contract = friction / max(1, intent.quantity)
-    required = per_contract * mult
-    target, whose = intent.profit_target, "stated"
-    if len(intent.legs) == 1 and not intent.legs[0].is_short:
-        ladder = _LADDER_TARGET_FRACTION * intent.limit_price * 100.0
-        if ladder < target:
-            target, whose = ladder, (f"the exit ladder's +{_LADDER_TARGET_FRACTION:.0%} "
-                                     f"of a ${intent.limit_price:.2f} premium")
-    if target < required:
+    # The arithmetic is `tbot.risk.cost_gate.cost_gate`, the one the opening drive, the signal
+    # desk, the candidate funnel and the week table also call BEFORE they rank, so the line
+    # they refuse on and the line this rule refuses on cannot drift apart
+    # (`test_the_cost_gate_line_was_computed_in_two_places`). Everything R6 said about the
+    # target above -- the lesser of the stated target, the ladder's +50% of the premium and,
+    # with the quick-profit exit on, its tier -- is decided there, for a single bought leg;
+    # a spread keeps its stated target. `_LADDER_TARGET_FRACTION` is passed in so the pin
+    # on this module's name for it still means something.
+    gate = cost_gate(
+        per_contract, intent.limit_price, ctx.config,
+        stated_target=intent.profit_target,
+        single_long_leg=len(intent.legs) == 1 and not intent.legs[0].is_short,
+        ladder_fraction=_LADDER_TARGET_FRACTION)
+    if not gate.ok:
         return Verdict.fail(
             "R6",
-            f"target ${target:.0f} a contract ({whose}) below {mult:.0f}x "
-            f"friction (${required:.0f})",
+            f"target ${gate.target:.0f} a contract ({gate.whose}) below "
+            f"{gate.multiple:g}x friction (${gate.required:.0f})",
         )
     return Verdict.ok("R6")
 
@@ -622,11 +633,21 @@ def r9_quote_freshness(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     `ChainSnapshot.quote_age_for(quote)` -- the worse of the book's declared age
     and any second venue's stamp on *that contract* -- and not from
     `data_age_s`, which is the assumed 900 on every Nasdaq row of the live store
-    and so could never trip the absolute check. `quote_age_for` returns
-    `data_age_s` unchanged for an unstamped row, which today is every row: the
-    stamping venue ships disarmed and no file in the option-book store carries a
-    `quoted_at` at all. So this rule's behaviour is unchanged until a stamp
-    exists, and then it tightens.
+    and so could never trip the absolute check. What `quote_age_for` returns
+    depends on the book. On the Webull primary book, whose rows the vendor
+    stamps individually (`ChainSnapshot.age_basis` is set), a stamped row reads
+    the worse of the book's age and its own stamp, and a row with NO stamp reads
+    the worse of the book's age and the book's OLDEST stamp -- never the median
+    that `data_age_s` is, which is fresher than a row stamped hours ago
+    (DATA-AGE F1; `test_an_unknown_age_was_read_as_a_fresh_one.py`). A Webull
+    book that carries no stamp at all (its declared-delay fallback) and every
+    book whose producer leaves `age_basis` unset (Nasdaq, Cboe, Yahoo, an
+    overlay that stamps a few contracts) still return `data_age_s` for an
+    unstamped row, as they always did: there is no oldest stamp to read, or the
+    book never said its rows are stamped. On the live feed this tightens the
+    rule only for a quotable row the vendor answered without a `quote_time`,
+    which no capture on record contains. `quote_age_for` can raise the age and
+    never lower it.
     `test_every_order_intent_in_the_tree_reads_the_per_contract_age` fails the
     build if a construction site goes back to the constant.
 
@@ -981,9 +1002,10 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     that has quietly turned itself off.
 
     **The halt has a date, and the suite carries it.** As this is written the
-    calendar runs out at 2026-10-21 16:05 ET -- the unconfirmed Q3 2026 entry --
-    so the first session R17 refuses outright is Friday 2026-10-23, the Thursday
-    before it already being inside the blackout.
+    calendar runs out at 2027-01-27 16:05 ET -- the unconfirmed Q4 2026 entry;
+    Q3 2026 was confirmed on 2026-10-13 from Tesla's announcement of 2026-10-02
+    -- so the first session R17 refuses outright is Friday 2027-01-29, the
+    Thursday before it already being inside the blackout.
     ``test_the_earnings_calendar_goes_red_before_r17_starts_refusing_everything``
     fails the build a fortnight before that rather than asking anyone to
     remember, because the events panel beside the refusal log will still be
@@ -1113,6 +1135,40 @@ def r18_no_zero_dte_premium(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     return Verdict.ok("R18")
 
 
+def r19_the_model_may_only_lower(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """A model's word may stop one opening-drive entry; it can never make one.
+
+    Off by default (``llm_jev_lower_enabled`` is a host-only key, False in
+    ``DEFAULTS``), and when off this rule passes without reading a file. When on
+    it reads ONE thing, the board file the sidecar writes atomically, and refuses
+    only when that file holds a FRESH answer about THIS fire whose word
+    contradicts the entry's side: ``no`` to "will TSLA be higher in an hour" against
+    a call, ``yes`` against a put. Everything else -- a missing, bad, stale or
+    for-another-subject board, an ``unclear``, agreement -- is NO EFFECT, with a
+    MISSED row in ``llm_hook.jsonl``. It never waits on a model, never opens a
+    database and never makes an entry larger, earlier or more likely. See
+    :mod:`tbot.risk.jev_hook` for the latch that keeps a refused fire refused.
+
+    It runs LAST and only when every other rule has passed (see ``evaluate``): a
+    "cancel" of an order another rule had already refused cancels nothing, and
+    must not consume the fire's latch.
+    """
+    meta = intent.meta or {}
+    rights = [leg.quote.right for leg in intent.legs if not leg.is_short]
+    d = jev_hook.decide(config=ctx.config, strategy=meta.get("strategy"),
+                        is_exit=bool(meta.get("exit")), rights=rights, now=ctx.now,
+                        market_day=ctx.asof)
+    if d.refuses:
+        return Verdict.fail("R19", d.reason)
+    if d.outcome in (jev_hook.Outcome.OFF, jev_hook.Outcome.NOT_APPLICABLE):
+        return Verdict.ok("R19")
+    return Verdict.ok("R19", f"{d.outcome}: {d.reason}"[:300])
+
+
+r19_the_model_may_only_lower.after_the_others = True        # type: ignore[attr-defined]
+r19_the_model_may_only_lower.rule_code = "R19"              # type: ignore[attr-defined]
+
+
 RULES: list[RuleFn] = [
     r13_session_gate,        # cheapest and most often decisive, so first
     r8_limit_orders_only,
@@ -1132,6 +1188,7 @@ RULES: list[RuleFn] = [
     r15_concurrent_exposure,
     r16_operator_limits,
     r14_buying_power,
+    r19_the_model_may_only_lower,   # last, and only if every rule above passed
 ]
 
 
@@ -1153,6 +1210,13 @@ def evaluate(intent: OrderIntent, ctx: RuleContext, *, stop_early: bool = False,
     """
     verdicts: list[Verdict] = []
     for rule in (RULES if rules is None else rules):
+        if getattr(rule, "after_the_others", False) and any(not v.passed for v in verdicts):
+            # A rule that can only CANCEL an approved order has nothing to cancel
+            # once another rule has refused it. Recorded, so the verdict count is
+            # still one per rule and the skip is visible.
+            verdicts.append(Verdict.ok(getattr(rule, "rule_code", rule.__name__),
+                                       "not evaluated: another rule already refused"))
+            continue
         v = rule(intent, ctx)
         verdicts.append(v)
         if stop_early and not v.passed:

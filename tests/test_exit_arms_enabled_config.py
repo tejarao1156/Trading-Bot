@@ -96,7 +96,9 @@ def test_flipping_the_exit_arms_switch_started_and_stopped_the_step(env_value, e
         rows = load_exit_shadow(eng.exit_shadow_conn)
         assert bool(rows) is expect_rows
         if expect_rows:
-            assert {r.rule for r in rows} == {"HOLD30"}
+            # HOLD30 by age, and the loser-cut arms added 13 Oct 2026 (the lot sits at 0.92
+            # against 0.95 paid and never gets up $5).
+            assert {r.rule for r in rows} == {"HOLD30", "CUT5", "CUT10"}
     finally:
         app.close()
 

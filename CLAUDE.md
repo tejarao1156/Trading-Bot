@@ -64,6 +64,56 @@ request conflicts with one, say so before building.
 - **Cost gates everything.** A trade whose friction exceeds a tenth of its target
   is rejected before any other consideration. Measured: bid-ask runs $15-46 per
   round trip, and options under $0.25 have a median spread of 100% of mid.
+  *Operator override, 2026-10-05, paper account only:* the gate's multiple is 4,
+  not 10 (a trade is refused when friction exceeds a quarter of its target), with
+  a $12 quick-profit tier and a one-hour hold limit. R6 tests the smallest of the
+  stated target, the ladder's +50% and the $12 tier, so the effective friction
+  ceiling is **$3.00 a contract** (tier over multiple; lower for a premium under
+  $0.24, where +50% is smaller). It is logged at every boot with the source of
+  each of the four values, shown on the Switches page, and an ERROR below $2.00:
+  a stale `target_friction_multiple` row of 10 under the tier gives $1.20 and
+  refuses most entries. That line is one function (`tbot.risk.cost_gate`) and is
+  applied before any ranking, by R6 and by the opening drive, the signal desk,
+  the candidate funnel and the page alike. "One hour" is a hold *limit*, not a
+  hard cap: a position the underlying is trending with is still carried to the
+  4-hour ceiling, as before. The tier sells only off a fresh, printed bid (never a
+  stale or a modelled one), and a contract sold for a quick profit is not bought
+  back for 15 trading minutes. **Paper only, and enforced:** a prod profile, or
+  any real-money venue's credentials, runs the multiple at 10 or more, the tier
+  off and a two-hour hold, whatever the environment or a settings row says. Chosen
+  on paper money after the 49-trade record in
+  `docs/audit/research/entry-timing.md`; a hypothesis acted on by decision, not a
+  finding. Rollback needs no deploy and is three rows to **set**, not rows to
+  clear: `quick_profit_enabled` false, `target_friction_multiple` 10 and
+  `max_hold_hours` 2 (settings rows or `TBOT_*` variables), then a restart. The
+  built-in defaults ARE the override, so deleting a rollback row (a bare
+  `config_sync --apply`) re-seeds it: the tool leaves them and names every key it
+  would clear. **Deployment order:** merge, then clear the old
+  `target_friction_multiple` row by name (`python -m tbot.storage.config_sync
+  --apply target_friction_multiple`), then start the new process.
+  *Operator caps, 2026-10-13:* `max_trades_per_day` 20 to 15,
+  `opening_drive_max_fires_per_day` 8 to 15 and `max_position_fraction` 0.25 to
+  0.40 ("Max trades per day make it 15", "you can increase the buying cap");
+  paper only for the position share, which a prod profile keeps at 0.25
+  (`PROD_CEILINGS`), and the drive stays at one fire a day there. A settings row
+  seeded from an old default outranks the new one, so the boot names every such
+  row and the command that clears it by name; deployment order: merge, clear
+  `max_trades_per_day`, `opening_drive_max_fires_per_day` and
+  `max_position_fraction` by name, then start.
+  *Exit dials, 2026-10-13 (STACK-1):* `stop_fraction` (0.50, the ladder's own stop;
+  0.10 to 0.50) and an early cut of a long lot under its price that never printed
+  paid + $5 (`loser_cut_enabled`, OFF and paper only; 10 trading minutes) exist
+  and change no decision at their defaults. The evidence
+  (`docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md`): the cut is the
+  only component with a consistent sign, +$55 / +$35 / +$42 against the one-hour
+  clock on three sets (A / A20 / B) -- on the lots that by HINDSIGHT never
+  reached +$5; the causal cut also sells lots that later would have, and the
+  whole-book totals with it were -$100 / -$88 / -$101 against the stop-25
+  ladder's -$98 / -$110 / -$141 (level within noise), the best design -$24 /
+  -$18 / -$92. A tighter stop only with it. Not claimed: no design made money,
+  each set is below the 30-window floor (11 to 17) and in-sample, no MACD or RSI
+  exit was robust. A hypothesis recorded, not a finding; shadow arms CUT5, CUT10
+  and D7P5 collect the evidence. Every other rule in this section stands.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.

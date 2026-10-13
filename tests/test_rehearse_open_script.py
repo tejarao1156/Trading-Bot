@@ -723,10 +723,13 @@ def _synthetic_morning(root: pathlib.Path, *, bar_step: float = 0.5) -> tuple[pa
         ingest = at(h, m, s + 8)
         quotes = []
         for strike, delta in ((400.0, 0.52), (402.5, 0.45), (405.0, 0.38)):
-            bid = round(1.5 - (strike - 400.0) * 0.1, 2)
+            # A $0.02 spread (it was $0.05) with the ask where it always was ($1.55 at the money, the
+            # golden limit): since the operator's 2026-10-05 override R6 refuses a contract with more
+            # than $3.00 of friction, and "all 18 rules pass" has to be true of the rules that ship.
+            bid = round(1.53 - (strike - 400.0) * 0.1, 2)
             quotes.append(OptionQuote(
                 occ_symbol=f"TSLA261002C{int(strike * 1000):08d}", root="TSLA", expiry=dt.date(2026, 10, 2),
-                right="C", strike=strike, bid=bid, ask=round(bid + 0.05, 2), bid_size=10.0, ask_size=10.0,
+                right="C", strike=strike, bid=bid, ask=round(bid + 0.02, 2), bid_size=10.0, ask_size=10.0,
                 last=bid, volume=500.0, open_interest=900.0, iv=0.35, delta=delta, gamma=0.02, theta=-0.5,
                 vega=0.1, quoted_at=ingest - dt.timedelta(seconds=3)))
         spot = 400.0 + bar_step * (k + 1)

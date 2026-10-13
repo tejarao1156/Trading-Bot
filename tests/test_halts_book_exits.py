@@ -322,7 +322,7 @@ def _one_exit_from_the_halt() -> tuple[Portfolio, ChainSnapshot, str]:
     occ = "TSLA260918C00380000"
     held = quote(occ_symbol=occ, bid=0.68, ask=0.72, last=0.70)
     offered = quote(occ_symbol="TSLA260918C00390000", strike=390.0,
-                    bid=0.98, ask=1.02, last=1.00)
+                    bid=0.99, ask=1.01, last=1.00)
     pf = Portfolio(starting_cash=500.0)
     old = OPEN - dt.timedelta(days=3)
     bought(pf, "OLD", 2.00, old)
@@ -697,7 +697,7 @@ def test_a_colliding_resubmit_does_not_charge_the_days_budget_twice():
     fill that happened once.
     """
     occ = "TSLA260918C00380000"
-    q = quote(occ_symbol=occ, bid=1.38, ask=1.42)
+    q = quote(occ_symbol=occ, bid=1.39, ask=1.41)
     snap = snapshot_of(q)
     pf = Portfolio(starting_cash=500.0)
     eng = engine_for(pf, snap, marks=dict, exit_rules=None)

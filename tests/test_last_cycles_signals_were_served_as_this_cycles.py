@@ -41,9 +41,9 @@ def test_last_cycles_signals_were_served_as_this_cycles():
     proposer = _make_proposer(cfg, state)
 
     tradeable = _book((FRONT, 0.45), (BACK, 0.45),
-                      buy=[_quote(390.0, "P", FRONT, bid=1.48, ask=1.52,
+                      buy=[_quote(390.0, "P", FRONT, bid=1.49, ask=1.51,
                                   delta=-0.22, theta=-0.10),
-                           _quote(385.0, "P", BACK, bid=1.48, ask=1.52,
+                           _quote(385.0, "P", BACK, bid=1.49, ask=1.51,
                                   delta=-0.25, theta=-0.08)])
     _cycle(proposer, tradeable, TS)
     assert state.signals, "the fixture published nothing; this proves nothing"
@@ -66,7 +66,7 @@ def test_a_cycle_that_ranks_contracts_still_publishes_them():
     state = DashboardState(config=cfg)
     proposer = _make_proposer(cfg, state)
     tradeable = _book((FRONT, 0.45), (BACK, 0.45),
-                      buy=[_quote(390.0, "P", FRONT, bid=1.48, ask=1.52,
+                      buy=[_quote(390.0, "P", FRONT, bid=1.49, ask=1.51,
                                   delta=-0.22, theta=-0.10)])
     _cycle(proposer, tradeable, TS)
     _cycle(proposer, tradeable, LATER)

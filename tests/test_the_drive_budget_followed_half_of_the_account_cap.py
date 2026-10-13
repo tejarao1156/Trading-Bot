@@ -33,6 +33,8 @@ from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.risk.rules import r2_max_position
 from tbot.storage.config_table import BOUNDS, validate_overlay
+from tests.legacy_caps import LEGACY_CAPS
+from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.test_risk_rules import account, ctx
 from tests.test_the_drive_chose_under_its_budget_and_offered_over_it import AT
 
@@ -144,7 +146,11 @@ def test_the_drive_spent_more_than_the_account_cap():
     from tests.test_opening_drive import DAY, _quote, _reading, _snapshot
     from tests.test_risk_rules import single_leg
 
-    cfg = load_config(env={})
+    # The 25% R2 share is an input of this test (the figures are the 30 Sep measurement); the
+    # shipped default moved to 0.40 on 13 Oct 2026, so both the drive's config and R2's are
+    # declared here instead of inherited (tests/legacy_caps.py).
+    # tests/test_the_operator_caps.py covers 0.40.
+    cfg = {**load_config(env={}), **LEGACY_CAPS}
     expiry = DAY + dt.timedelta(days=2)
     dear = _quote(404.0, "C", expiry, bid=2.18, ask=2.20, delta=0.45)
     cheap = _quote(408.0, "C", expiry, bid=1.78, ask=1.80, delta=0.30)
@@ -152,7 +158,7 @@ def test_the_drive_spent_more_than_the_account_cap():
 
     def r2(equity, quote):
         intent = single_leg(quote=quote, limit_price=quote.ask)
-        return r2_max_position(intent, ctx(account=account(
+        return r2_max_position(intent, ctx(config=cfg, account=account(
             equity=equity, cash=equity, buying_power=equity,
             maintenance_excess=equity)))
 
@@ -174,6 +180,15 @@ def test_the_drive_spent_more_than_the_account_cap():
 @pytest.fixture()
 def app(tmp_path):
     a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    # About the BUDGET, on a recorded chain whose picks are $4-$5-friction contracts the shipped
+    # cost gate now refuses before the ranking (QUICK-PROFIT-2, own tests): judged at the gate
+    # these figures were measured at. See tests/legacy_cost_gate.py.
+    a.config.update(LEGACY_COST_GATE)
+    # And at the 25% R2 share they were measured at: the shipped default moved to 0.40 on 13 Oct
+    # 2026 (paper only), which makes a $764.44 float's cap $250 and this file's $191.11 figures
+    # vanish. The share is an input here (tests/legacy_caps.py);
+    # tests/test_the_operator_caps.py covers 0.40.
+    a.config.update(LEGACY_CAPS)
     yield a
     a.close()
 

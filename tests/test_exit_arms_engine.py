@@ -183,9 +183,11 @@ def test_a_shadow_arm_wrote_a_row_every_cycle_it_stayed_true(tmp_path, monkeypat
     rig.buy(0.95, _at(0), "lot1")
     for m in range(0, 121):
         rig.cycle(_at(m), 0.92 - 0.0005 * m)
-    assert sorted(calls) == ["HOLD30", "HOLD60"], (
-        f"the writer was called {len(calls)} times for two verdicts")
-    assert len(asks) == 2, (
+    # Four verdicts since 13 Oct 2026: HOLD30 and HOLD60 by age, and the loser-cut arms CUT5 and
+    # CUT10 (the lot sits under its price and never gets up $5). One call and one read EACH.
+    assert sorted(calls) == ["CUT10", "CUT5", "HOLD30", "HOLD60"], (
+        f"the writer was called {len(calls)} times for four verdicts")
+    assert len(asks) == 4, (
         f"the ledger was read {len(asks)} times in 121 cycles: an arm that has "
         "fired is decided once in memory, not re-asked every cycle")
     assert all(r.bar_ts == r.opened_at for r in rig.rows()), (
@@ -206,7 +208,7 @@ def test_a_restarted_process_wrote_the_same_arm_a_second_time(tmp_path, monkeypa
     for m in range(0, 70):
         rig.cycle(_at(m), 0.92)
     before = {(r.rule, r.signal_at, r.bid_at_signal) for r in rig.verdicts()}
-    assert {r[0] for r in before} == {"HOLD30", "HOLD60"}
+    assert {r[0] for r in before} == {"HOLD30", "HOLD60", "CUT5", "CUT10"}
     calls = _count_writes(monkeypatch)
     again = Rig(tmp_path, pf=rig.pf, conn=rig.conn, started=_at(65))
     for m in range(70, 80):
@@ -257,14 +259,18 @@ def test_an_arm_fired_after_the_session_flatten(tmp_path):
     early.buy(0.95, day + dt.timedelta(hours=15, minutes=9), "e")
     for m in range(9, 40):
         early.cycle(day + dt.timedelta(hours=15, minutes=m), 0.92)
-    assert [r.rule for r in early.verdicts()] == ["HOLD30"], (
+    # The loser-cut arms (13 Oct 2026) come due at 5 and 10 minutes, well before the flatten, and
+    # write their own rows; the subject here is the arm that comes due AT the flatten.
+    assert [r.rule for r in early.verdicts()] == ["CUT5", "CUT10", "HOLD30"], (
         "HOLD30 due at 15:39 belongs to the arm")
     late = Rig(tmp_path / "b", started=day + dt.timedelta(hours=14))
     late.buy(0.95, day + dt.timedelta(hours=15, minutes=10), "l")
     for m in range(10, 45):
         late.cycle(day + dt.timedelta(hours=15, minutes=m), 0.92)
-    assert late.verdicts() == [], (
+    flatten = (day + dt.timedelta(hours=15, minutes=40)).isoformat()
+    assert [r.rule for r in late.verdicts()] == ["CUT5", "CUT10"], (
         "an arm wrote a verdict at or after the 15:40 session-end flatten")
+    assert all(r.signal_at < flatten for r in late.verdicts())
 
 
 # ============================================================ restart eligibility
@@ -438,7 +444,8 @@ def test_the_shadow_never_placed_an_order(tmp_path):
     for m in range(0, 65):
         rig.cycle(_at(m), 0.92)
     assert calls == [], f"the shadow reached the broker: {calls}"
-    assert len(rig.verdicts()) == 2
+    # HOLD30 and HOLD60 by age, and CUT5 and CUT10 (added 13 Oct 2026: under the price, never up $5)
+    assert sorted(r.rule for r in rig.verdicts()) == ["CUT10", "CUT5", "HOLD30", "HOLD60"]
 
 
 def test_the_arm_code_touched_the_broker_by_a_method_the_spy_did_not_know(tmp_path, monkeypatch):
@@ -532,10 +539,14 @@ def test_the_shadow_waited_on_the_ledger_before_the_real_sell(tmp_path):
     for m in range(0, 30):
         rig.cycle(_at(m), 0.92)
     rig.cycle(_at(30), 0.92, started=time.monotonic() - 1_000.0)
-    assert rig.rows() == [], "a write was made on a cycle that was over its deadline"
+    # CUT5 and CUT10 (13 Oct 2026) fired on minutes 5 and 10 and were written on time; HOLD30,
+    # due on the over-budget cycle, is the one held back.
+    assert [r for r in rig.rows() if r.rule == "HOLD30"] == [], (
+        "a write was made on a cycle that was over its deadline")
     rig.cycle(_at(31), 0.92)
-    assert [r.rule for r in rig.verdicts()] == ["HOLD30"]
-    assert rig.verdicts()[0].signal_at == _at(30).isoformat()
+    hold30 = [r for r in rig.verdicts() if r.rule == "HOLD30"]
+    assert [r.rule for r in hold30] == ["HOLD30"]
+    assert hold30[0].signal_at == _at(30).isoformat()
 
 
 def test_an_unreadable_bid_became_a_fired_giveback(tmp_path):
@@ -705,7 +716,7 @@ def test_the_live_arm_and_the_replay_arm_agree_on_identical_inputs(tmp_path, nam
     """One implementation: the live engine step and ``replay_arm`` fed the same
     observations decide each arm at the same observation, with the same firing bid
     -- including a path that never fires GB30C or MOM3 (``None == None`` proves
-    nothing, so the four paths between them make every arm fire)."""
+    nothing, so the four paths between them make every arm fire; eight arms since 2026-10-05)."""
     path = _paths()[name]
     rig = Rig(tmp_path)
     rig.buy(0.95, _at(0), "lot1")
@@ -735,8 +746,17 @@ def test_the_live_arm_and_the_replay_arm_agree_on_identical_inputs(tmp_path, nam
             fired_live[arm.name] = out.index
         else:
             assert live == [], (name, arm.name, [r.signal_at for r in live])
-    expected = {"steady": {"HOLD30", "HOLD60"},
-                "collapse": {"HOLD30", "HOLD60", "GB30C", "MOM3"},
-                "flash": {"HOLD30", "HOLD60", "GB30C", "MOM3"},
+    # CUT5 / CUT10 / D7P5 were added on 2026-10-13 (STACK-1 / DYN-LITE; eleven live arms in all
+    # with the three offline). steady sits under the price all along: both cuts. collapse is
+    # paid + $5.00 for twenty minutes (so the cuts' reach protects it) and then falls: the
+    # down-tick exit fires at the fall. flash's spike to 1.40 protects it from the cuts and arms
+    # the down-tick exit, which fires at the very next reading; rising_spot never leaves 0.95.
+    expected = {"steady": {"HOLD30", "HOLD60", "CUT5", "CUT10"},
+                "collapse": {"HOLD30", "HOLD60", "GB30C", "MOM3", "D7P5"},
+                # The one-cycle spike is a bid the lot could have been sold into, so the
+                # raw-bid take-profit added on 2026-10-05 (TP8) fires on it by design; the
+                # confirmed-high GB30C is what the spike must NOT raise. (TP15, TP25 and the
+                # lock are studied offline only since QUICK-PROFIT-2 and are not run here.)
+                "flash": {"HOLD30", "HOLD60", "GB30C", "MOM3", "TP8", "D7P5"},
                 "rising_spot": {"HOLD30", "HOLD60", "MOM3"}}[name]
     assert set(fired_live) == expected, (name, fired_live)

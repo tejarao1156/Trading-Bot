@@ -30,7 +30,7 @@ CFG = {"symbol": "TSLA", "capital": 1000.0, "dry_run": True,
 def _snap(**kw) -> ChainSnapshot:
     q = OptionQuote(occ_symbol="TSLA260918C00350000", root="TSLA",
                     expiry=dt.date(2026, 9, 18), right="C", strike=350.0,
-                    bid=2.0, ask=2.1, bid_size=5.0, ask_size=5.0, last=2.05,
+                    bid=2.04, ask=2.06, bid_size=5.0, ask_size=5.0, last=2.05,
                     volume=500.0, open_interest=1000.0, iv=0.5, delta=0.45,
                     gamma=0.01, theta=-0.1, vega=0.1)
     return ChainSnapshot(source="cboe_delayed", snapshot_ts=TS, ingest_ts=TS,
@@ -290,9 +290,9 @@ def test_the_proposer_clear_and_the_publish_witness_disagreed_about_a_quiet_cycl
         return client.get("/api/signals").json()
 
     tradeable = _book((front, 0.45), (back, 0.45),
-                      buy=[_quote(390.0, "P", front, bid=1.48, ask=1.52,
+                      buy=[_quote(390.0, "P", front, bid=1.49, ask=1.51,
                                   delta=-0.22, theta=-0.10),
-                           _quote(385.0, "P", back, bid=1.48, ask=1.52,
+                           _quote(385.0, "P", back, bid=1.49, ask=1.51,
                                   delta=-0.25, theta=-0.08)])
     first = cycle(ETS, tradeable, propose=True)
     assert first["signals"], "the fixture ranked nothing; this proves nothing"

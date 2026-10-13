@@ -36,16 +36,16 @@ CFG = load_config(env={})
 def _quote():
     return OptionQuote(
         occ_symbol=OCC, root="TSLA", expiry=EXPIRY, right="C", strike=380.0,
-        bid=3.40, ask=3.50, bid_size=50, ask_size=50, last=3.45, volume=9000,
+        bid=3.44, ask=3.46, bid_size=50, ask_size=50, last=3.45, volume=9000,
         open_interest=2000, iv=0.45, delta=0.30, gamma=0.01, theta=-0.4,
         vega=0.2)
 
 
 def _row():
     base = dict(occ_symbol=OCC, expiry=EXPIRY, dte=10, strike=380.0, right="C",
-                premium=3.45, cost=345.0, bid=3.40, ask=3.50,
-                spread_fraction=0.029, volume=9000, open_interest=2000,
-                vol_oi=4.5, gex=0.0, delta=0.30, iv=0.45, friction=12.0,
+                premium=3.45, cost=345.0, bid=3.44, ask=3.46,
+                spread_fraction=0.0058, volume=9000, open_interest=2000,
+                vol_oi=4.5, gex=0.0, delta=0.30, iv=0.45, friction=2.0,
                 unusual=False)
     return ContractRow(**{k: v for k, v in base.items()
                           if k in ContractRow.__dataclass_fields__})
@@ -61,7 +61,7 @@ def _signal(confidence, action, quantity):
 
 def _state(signal, threshold):
     return buy_state(
-        occ_symbol=OCC, dte=10, cost=345.0, ask_cost=350.0, friction=12.0,
+        occ_symbol=OCC, dte=10, cost=345.0, ask_cost=346.0, friction=2.0,
         quote=_quote(), signal=signal, watch=None, held_quantity=0,
         threshold=threshold, cap=800.0, config=CFG, dry_run=False,
         may_open=True)

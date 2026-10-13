@@ -25,7 +25,7 @@ from types import MappingProxyType
 from typing import Annotated, Any
 
 from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from tbot.agents.panel import DIRECTIONAL_PRIOR  # noqa: F401  (re-exported for tests)
@@ -90,6 +90,7 @@ from tbot.market_calendar import ET, age_at_least_s, market_seconds_between, ses
 from tbot.ops import instance_lock
 from tbot.ops.health import SourceRegistry
 from tbot.research.lab_heartbeat import sentence as lab_sentence
+from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
 from tbot.risk.exits import ExitRules, trading_hours_between
 from tbot.risk.losing_streak import (
@@ -134,6 +135,76 @@ caller sends either; a request that does gets a 422 rather than a surprising
 answer. ``Annotated`` so the handlers keep plain integer defaults and remain
 callable as functions -- ``news_to_trade`` calls ``news(limit=24, ...)``.
 """
+
+WindowHours = Annotated[float, Query(gt=0, le=24 * 365, allow_inf_nan=False)]
+"""A look-back window in hours: finite, positive, and at most a year.
+
+``/api/news?max_age_h=`` was an unbounded float: ``inf``, ``nan`` and ``1e400``
+(which parses to ``inf``) overflowed ``dt.timedelta`` and answered 500. A
+request outside the bound is a 422, like ``Limit``.
+"""
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+_PAGE_POLICY = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'")
+"""What the dashboard page is, as a policy: ``index.html`` is one inline
+``<script>`` and one inline ``<style>`` (253 elements carry ``style=""``) with a
+single same-origin ``fetch``, no external resource and no form. So the only
+sources named are ``'unsafe-inline'`` for script and style and ``'self'`` for
+connections; ``default-src 'none'`` withholds everything else and
+``connect-src 'self'`` is what stops an injected script posting data elsewhere.
+``tests/test_every_response_carries_the_security_headers.py`` reads the page
+and fails if it starts to need something this refuses -- a browser would
+silently blank it instead."""
+_DOCS_POLICY = "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+"""FastAPI's generated docs pages load Swagger UI / ReDoc from a CDN, so they
+get the framing and form directives and no fetch directives."""
+
+
+class _SecurityHeaders:
+    """Adds the response headers above to every HTTP response.
+
+    Pure ASGI, not ``BaseHTTPMiddleware``: no per-request task group on a page
+    that polls 39 endpoints, and no second code path for a client that hangs up.
+    A header a handler already set is left alone. No Host allow-list on
+    purpose: the quick tunnel's hostname changes on every start and cloudflared
+    forwards it, so a list would turn the dashboard dark.
+    """
+
+    def __init__(self, app, docs_paths: frozenset[str] = frozenset()):
+        self.app = app
+        self.docs_paths = docs_paths
+        self._page = self._encode(_PAGE_POLICY)
+        self._docs = self._encode(_DOCS_POLICY)
+
+    @staticmethod
+    def _encode(policy: str) -> list[tuple[bytes, bytes]]:
+        merged = {**_SECURITY_HEADERS, "Content-Security-Policy": policy}
+        return [(k.lower().encode(), v.encode()) for k, v in merged.items()]
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        wanted = self._docs if scope.get("path") in self.docs_paths else self._page
+
+        async def send_hardened(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                present = {name.lower() for name, _ in headers}
+                message["headers"] = headers + [
+                    (k, v) for k, v in wanted if k not in present]
+            await send(message)
+
+        await self.app(scope, receive, send_hardened)
+
+
 _STALE_AFTER_S = 180.0
 
 PROTECTION_READING_MAX_AGE_S = 300.0
@@ -556,6 +627,33 @@ def _trigger_cent(entry: float, fraction: float, *, up: bool) -> float | None:
         if (change >= fraction) if up else (change <= -fraction):
             return price
         cents += 1 if up else -1
+    return price
+
+
+def _quick_profit_cent(entry: float, dollars: float) -> float | None:
+    """The first BID, on a price an order can be struck at, at which the quick-profit exit fires.
+
+    The same discipline as :func:`_trigger_cent`, for the same reason: a price printed a
+    cent short of the trigger is a number the operator watches the bid reach while the
+    exit cannot come. Stepped with the engine's own comparison (``should_exit`` tests
+    ``round((bid - entry) * 100, 4) >= dollars``) rather than a reimplementation of
+    the arithmetic.
+
+    **On the tick grid.** The tier measures the gain on the bid rounded DOWN to the tick the
+    sell limit is struck at (:func:`tbot.risk.exits.quick_profit_bid`), so above $3.00, where
+    the tick is a nickel, a bid is never 3.19 and the first price that fires is 3.20. The
+    price is therefore searched on the grid and not cent by cent. ``None`` for an entry or a
+    figure that is not a positive number.
+    """
+    from tbot.compute.repricer import round_to_tick, tick_size
+
+    if not (math.isfinite(entry) and entry > 0 and math.isfinite(dollars) and dollars > 0):
+        return None
+    price = round_to_tick(round(entry + dollars / 100.0, 6), "up")
+    for _ in range(4):
+        if round((round_to_tick(price, "down") - entry) * 100.0, 4) >= dollars:
+            return price
+        price = round(price + tick_size(price), 2)
     return price
 
 
@@ -2869,6 +2967,33 @@ def _put_call_summary(snap, asof: dt.date, budget: float) -> dict[str, Any]:
     return {"this_week": box(0, 7), "long_term": box(8, 65), "budget": budget}
 
 
+def _public_lock_detail(seen: instance_lock.Peek) -> str:
+    """The sentence this page may serve about the lock, never the record.
+
+    ``Peek.describe()`` is written for an operator at a terminal and prints the
+    holder's host name and ``started as: <argv>``; the lock module hardens the
+    file to 0600 because that command line can carry a key. This page is
+    unauthenticated and sits behind a public tunnel, so it renders its own
+    sentence from the pid and the time the lock was taken, and from the errno
+    when the lockfile could not be read -- never the host, argv or a path.
+    """
+    if seen.state == instance_lock.FREE:
+        return "no process holds this data directory"
+    if seen.state == instance_lock.HELD:
+        holder = seen.holder
+        if holder is None or holder.pid is None:
+            return ("held by an unidentified process (the lockfile records "
+                    "nothing readable, so the holder cannot be named)")
+        since = f", holding since {holder.acquired_at_et}" if holder.acquired_at_et else ""
+        return f"held by pid {holder.pid}{since}"
+    # ``Peek.reason`` is "<lockfile path>: [EACCES] Permission denied": keep the
+    # errno and its meaning, drop the path.
+    _, sep, tail = (seen.reason or "").rpartition(": [")
+    if sep:
+        return f"could not be determined ([{tail})"
+    return "could not be determined (the lockfile could not be read)"
+
+
 def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
     """Who holds the single-instance lock on the configured data directory.
 
@@ -2903,7 +3028,7 @@ def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
         "state": seen.state,
         "pid": seen.holder.pid if seen.holder else None,
         "since": seen.holder.acquired_at_et if seen.holder else None,
-        "detail": seen.describe(),
+        "detail": _public_lock_detail(seen),
     }
 
 
@@ -3915,6 +4040,21 @@ def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
     }
 
 
+def _latch_file_name(halt: Any) -> str:
+    """The latch file's NAME. The absolute path carries the home directory."""
+    return Path(str(getattr(halt, "path", "") or "")).name
+
+
+def _without_latch_path(text: str, halt: Any) -> str:
+    """``text`` with the latch file's absolute path replaced by its name.
+
+    An unreadable latch file writes "the ... file at <path> could not be read"
+    into the record's reason, and the reason is served verbatim.
+    """
+    path = str(getattr(halt, "path", "") or "")
+    return text.replace(path, Path(path).name) if path and text else text
+
+
 def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
     """The consecutive-losing-days halt, for the drawdown panel. Read only.
 
@@ -3949,7 +4089,7 @@ def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
         "latched": record.halted,
         "armed": record.halted,
         "armed_at": record.armed_at,
-        "reason": record.reason,
+        "reason": _without_latch_path(record.reason, halt),
         "cleared_at": record.cleared_at,
         "cleared_by": record.cleared_by,
         # What a past clear signed off. The halt arms again on the next losing
@@ -3957,7 +4097,7 @@ def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
         # describing a desk as free when it is one bad session from stopping.
         "acknowledged_days": list(record.acknowledged_days),
         "armed_state": record.state,
-        "path": str(getattr(halt, "path", "")),
+        "path": _latch_file_name(halt),
     })
     return out
 
@@ -4077,6 +4217,38 @@ def _masked_account(account: str | None) -> str | None:
         return account
     tail = account[-4:]
     return "•" * max(0, len(account) - 4) + tail
+
+
+_ACCOUNT_PARAM = re.compile(
+    r"(account[_-]?id[\"']?\s*[=:]\s*[\"']?)[A-Za-z0-9_\-]+", re.I)
+
+
+def _without_account_id(text: Any, account: str | None = None) -> Any:
+    """``text`` with the venue's account identifier replaced by ``<account>``.
+
+    ``_masked_account`` covers the one field that *is* the identifier. The
+    venue's own exception text is a second way out: the SDK sends the id in the
+    query string of its read calls and ``requests`` prints the URL into the
+    ``ConnectionError``, which the engine appends to ``CycleResult.errors`` and
+    the rejection table keeps for good. Applied where these fields are SERVED
+    (``/api/cycles``, ``/api/refusals``, ``/api/webull``), so the stored record
+    is untouched and the engine's prefix classification still reads the
+    original. Removes, in order: the configured id wherever it appears; the
+    value of any ``account_id=`` / ``"accountId":`` parameter, whole or clipped
+    by the 180-character health detail; and, as a net, a bare alphanumeric
+    token of the id's own width (20 or more characters when the configured id
+    is not known) that mixes letters and digits.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    known = account if account and len(account) >= 8 else None
+    if known:
+        text = text.replace(known, "<account>")
+    text = _ACCOUNT_PARAM.sub(r"\1<account>", text)
+    width = str(len(known)) if known else "20,"
+    return re.sub(
+        rf"\b(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{{{width}}}\b",
+        "<account>", text)
 
 
 def _realtime_spot(state: DashboardState) -> dict[str, Any]:
@@ -5425,12 +5597,19 @@ def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
     ``rows`` are ``exit_shadow`` rows, ``trips`` the ledger's round trips. Pure.
 
     *The unit is a lot.* A lot is every round trip that shares a contract and a
-    fill instant. Its real net is the ledger's, after fees. An arm is graded on
-    every lot opened from the arms' first write on (or that has a row): where it
-    wrote nothing the arm did not fire before the real exit and the paired
-    difference is exactly zero, as in ``pair_with_real``. The table records no
-    cycle in which the step ran, so a lot with no row cannot be told from a lot
-    the arms never saw if they were switched off in between; the panel says so.
+    fill instant. Its real net is the ledger's, after fees. **An arm is graded from
+    ITS OWN first row**, not from the earliest row of any arm (QUICK-PROFIT-2, F5): a
+    lot that has a row for it is graded, and so is a lot opened on or after the arm's
+    first row that has none, where the arm did not fire before the real exit and the
+    paired difference is exactly zero, as in ``pair_with_real``. An arm that has
+    written nothing is ``NO_DATA``: it has no first row, so no lot is graded for it.
+    Taking the earliest row of ANY arm as every arm's start let an arm added later
+    read every earlier lot as "compared, no difference" and reach the sample floor
+    on a history of zeros it never evaluated (the reviewers read TP8, TP15, TP25 and
+    LK12_6 at ten lots and six windows with a mean of 0.00 on an arm that had never
+    run a cycle: ``test_a_new_arm_inherited_the_old_arms_sample_count``). The table
+    records no cycle in which the step ran, so the first row is the only evidence
+    an arm was running that this reader has, and it is not claimed to be more.
 
     *Fired before the real exit.* A row exists only while the lot was held.
     Priced at a LATER observation, it fired in an earlier cycle than the real
@@ -5466,6 +5645,7 @@ def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
 
     arm_rows = [r for r in rows if r.rule in ARMS]
     since: dt.datetime | None = None
+    since_by_arm: dict[str, dt.datetime | None] = dict.fromkeys(arm_names)
     last_write: dt.datetime | None = None
     unmatched = dict.fromkeys(arm_names, 0)
     open_rows = dict.fromkeys(arm_names, 0)
@@ -5477,6 +5657,9 @@ def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
         made = _parse_instant(r.recorded_at)
         if made is not None and (since is None or made < since):
             since = made
+        own = since_by_arm[r.rule]
+        if made is not None and (own is None or made < own):
+            since_by_arm[r.rule] = made
         opened = _parse_instant(r.opened_at)
         lot = by_lot.get((r.occ_symbol, opened.astimezone(dt.UTC))) if opened else None
         if lot is None:
@@ -5501,6 +5684,12 @@ def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
         lot_key = f"{lot['occ']}@{key[1].isoformat()}"
         for arm in arm_names:
             row = lot["rows"].get(arm)
+            if row is None:
+                own = since_by_arm[arm]
+                if own is None or lot["opened_at"] < own:
+                    # Not graded: this arm had written nothing yet when the lot opened (or
+                    # has written nothing at all). Its history begins at its own first row.
+                    continue
             d0: float | None = 0.0
             d1: float | None = 0.0
             status = "compared"
@@ -5547,7 +5736,13 @@ def exit_arms_report(rows: Sequence[Any], trips: Sequence[Any],
         spec = ARMS[arm]
         arms_out.append({
             "arm": arm, "primary": spec.primary, "note": spec.note,
-            "verdict": rep.verdict if rep else "INSUFFICIENT",
+            # `NO_DATA` is not `INSUFFICIENT`: an arm that has written no row has no history
+            # to be short of a floor on. It reads as what it is, never as zero lots of a
+            # sample or as lots compared with no difference.
+            "verdict": (rep.verdict if rep else
+                        ("NO_DATA" if since_by_arm[arm] is None else "INSUFFICIENT")),
+            "since": (since_by_arm[arm].isoformat()
+                      if since_by_arm[arm] is not None else None),
             "lots": rep.lots if rep else 0,
             "fired": sum(1 for f in counted if f in ("fired", "fired_unpriced")),
             "fired_unpriced": sum(1 for f in counted if f == "fired_unpriced"),
@@ -6198,8 +6393,22 @@ _SWITCH_WHAT: dict[str, str] = {
         "Mirror of exit_arms_shadow_enabled, copied at start so older readers say what "
         "is running. Changing this key does nothing: use TBOT_EXIT_ARMS_SHADOW_ENABLED."),
     "exit_arms_shadow_enabled": (
-        "Exit arms (shadow): grades four pre-set exit rules against every real lot. "
-        "It sends no order and changes no exit. On unless this is switched off."),
+        "Exit arms (shadow): grades eight pre-set exit rules (HOLD60, HOLD30, GB30C, MOM3, TP8, "
+        "CUT5, CUT10 and D7P5) against every real lot, from the recorded bid path. It sends no "
+        "order and changes no exit. Higher take-profit levels and the dragging lock are studied "
+        "OFFLINE from the recorded book (the exit replay), not here. On unless this is "
+        "switched off."),
+    "loser_cut_enabled": (
+        "Loser cut: sells a long lot that is under its price paid, a few trading minutes "
+        "(loser_cut_minutes) after its own fill, and has never printed a readable bid at or "
+        "above paid + loser_cut_reach_dollars. Off by default and paper only: a prod profile "
+        "runs with it off whatever a row says. An early exit built to collect evidence "
+        "(arms CUT5 and CUT10), not a finding; a tighter stop_fraction belongs with it."),
+    "quick_profit_enabled": (
+        "Quick profit: sells a long lot as soon as its BID is quick_profit_dollars above the "
+        "price paid (a fresh, printed bid only), instead of waiting for +50% or the clock. "
+        "Paper only: a prod profile runs with it off. Off puts the old exit ladder back; the "
+        "cost gate then reads target_friction_multiple, so set that to 10 with it."),
     "learning_mode": (
         "Learning mode: lifts the cap on the chart path so it can collect graded "
         "outcomes; risks no extra money."),
@@ -6238,6 +6447,13 @@ _SWITCH_WHAT: dict[str, str] = {
     "llm_enabled": (
         "Model layer: lets a language model classify news. It never prices, sizes "
         "or decides."),
+    "llm_jev_lower_enabled": (
+        "Jev may refuse: a fresh Jev answer about the opening drive's next fire, from "
+        "the sidecar's board file, may stop that one entry. It can only refuse, never "
+        "add or enlarge an order. Host-only; off unless set in the environment."),
+    "llm_jev_raise_enabled": (
+        "Jev may raise: NOT BUILT. A model may make the bot do less, never more, so "
+        "nothing reads this and changing it does nothing."),
 }
 
 # Keys that are COPIES of another key, written by the application at start so older readers
@@ -6374,6 +6590,47 @@ def _switch_label(value: bool | None) -> str:
     return "UNKNOWN" if value is None else ("ON" if value else "OFF")
 
 
+def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
+                       rows_table: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The effective cost gate for the Switches panel: the friction ceiling in dollars and where
+    each of the override's four values came from (QUICK-PROFIT-2, F4). Never raises.
+
+    The same reading the boot logs (:func:`tbot.risk.cost_gate.cost_gate_reading`), so the
+    page and the log cannot say two different ceilings. A source is ``environment`` for a key
+    the host environment sets, ``settings row`` for a key this host's copy of the settings
+    table holds, ``default`` otherwise -- and when the copy of the table cannot be read, a
+    value that is not the built-in default is ``unknown``, never ``default``.
+    """
+    try:
+        from tbot.config import env_set_keys
+        from tbot.risk.cost_gate import CAP_KEYS, COST_GATE_KEYS, cost_gate_reading
+        from tbot.storage.config_sync import remedy_for
+
+        pinned = env_set_keys(dict(env))
+        sources: dict[str, str] = {}
+        # The cost gate's four and, beside them, the operator's three caps of 13 Oct 2026
+        # (STACK-1): one reading, one panel, so a stale row for any of the seven is said once.
+        for key in (*COST_GATE_KEYS, *CAP_KEYS):
+            built_in = DEFAULTS.get(key)
+            if key in pinned:
+                sources[key] = "environment"
+            elif rows_table is None:
+                sources[key] = ("default" if cfg.get(key) == built_in else
+                                "unknown (no readable copy of the settings table)")
+            elif key in rows_table:
+                sources[key] = ("settings row" if rows_table[key] == built_in else
+                                f"settings row (the built-in default is {built_in!r})")
+            else:
+                sources[key] = "default"
+        reading = cost_gate_reading(cfg, sources, remedy=remedy_for)
+        reading["available"] = True
+        return reading
+    except Exception as exc:                       # a panel never raises
+        log.info("cost gate reading failed: %s", type(exc).__name__)
+        return {"available": False,
+                "note": f"the cost gate could not be read ({type(exc).__name__})"}
+
+
 def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     """The body of ``GET /api/switches``. Never raises.
 
@@ -6455,11 +6712,36 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     return {
         "available": True, "rows": rows, "counts": counts,
         "settings_copy_note": table_note,
+        "cost_gate": _cost_gate_payload(cfg, env, rows_table),
         "computed_at": now.isoformat(),
         "note": ("Read from the configuration this process is running with. This page "
                  "changes nothing: to change a switch, put the line shown in .env and "
                  "restart. A TBOT_ line outranks a settings-table row."),
     }
+
+
+def _jev_readout(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The Jev sidecar's board, the hook's switches and today's hook outcomes.
+
+    Read from the board file and the hook's own log in the data directory and from
+    nothing else: no database, no model layer, no call. Absent is absent: a board
+    that is missing, malformed or old says so and is never shown as healthy.
+    ``board_age_s`` is the sidecar's own last write, so a dead sidecar is an old
+    number here, drawn as stale by the page.
+    """
+    from tbot.risk.jev_hook import summary
+
+    cfg = state.config or {}
+    try:
+        out = summary(cfg.get("data_dir"), now)
+    except Exception as exc:                          # a panel never raises
+        log.debug("jev board not readable", exc_info=True)
+        out = {"available": False, "note": f"not readable: {type(exc).__name__}"}
+    out["lower_enabled"] = cfg.get("llm_jev_lower_enabled") is True
+    out["raise_enabled"] = False
+    out["raise_note"] = "not built: a model may make the bot do less, never more"
+    out["max_age_min"] = cfg.get("llm_jev_board_max_age_min")
+    return out
 
 
 # ---- positions, quote, chain age, calendar, mandate ----
@@ -6841,6 +7123,18 @@ def _mandate_basis(pf) -> dict[str, Any] | None:
 
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
+    app.add_middleware(_SecurityHeaders, docs_paths=frozenset(
+        p for p in (app.docs_url, app.redoc_url,
+                    app.swagger_ui_oauth2_redirect_url) if p))
+
+    @app.exception_handler(Exception)
+    async def _unhandled(request, exc):
+        # An unhandled error is answered outside the middleware stack, so the
+        # headers are put on it here. Same status and body as Starlette's own;
+        # the exception is still re-raised after the response, and logged.
+        return PlainTextResponse(
+            "Internal Server Error", status_code=500,
+            headers={**_SECURITY_HEADERS, "Content-Security-Policy": _PAGE_POLICY})
 
     @app.get("/api/status")
     def status() -> dict[str, Any]:
@@ -6927,7 +7221,7 @@ def create_app(state: DashboardState) -> FastAPI:
             "latched": record.halted,
             "armed": record.halted,
             "armed_at": record.armed_at,
-            "reason": record.reason,
+            "reason": _without_latch_path(record.reason, halt),
             "cleared_at": record.cleared_at,
             "cleared_by": record.cleared_by,
             # What a past clear acknowledged. The halt arms again below it, so
@@ -6938,7 +7232,7 @@ def create_app(state: DashboardState) -> FastAPI:
             # now. Both are served: an operator reading this hours later needs
             # to know what tripped it as well as where the book stands.
             "armed_state": record.state,
-            "path": str(getattr(halt, "path", "")),
+            "path": _latch_file_name(halt),
         })
         return payload
 
@@ -7159,11 +7453,27 @@ def create_app(state: DashboardState) -> FastAPI:
             # `None` where there is no quote to measure a spread from -- an
             # unmeasured friction is not a friction of zero, and a zero here
             # would render as "the target clears the cost" on no evidence.
+            # QUICK-PROFIT: the other price limit that fires, on the BID, in dollars a
+            # contract. Served beside the +50% target because it is the one that fires
+            # first on nearly every contract this account can afford; the page used to
+            # show only the +50% line, a trigger the position would not reach.
+            quick_on = bool(getattr(rules, "quick_profit_enabled", False))
+            quick_dollars = float(getattr(rules, "quick_profit_dollars", 0.0) or 0.0)
+            quick_price = (_quick_profit_cent(entry, quick_dollars)
+                           if quick_on and pos.quantity > 0 else None)
+
             floor_gain = friction * multiple if friction else None
             floor_price = (entry + floor_gain / 100.0 / size
                            if floor_gain is not None else None)
-            clears_floor = (None if floor_gain is None or target_gain is None
-                            else target_gain >= floor_gain)
+            # R6's own answer for this position, from the one function R6 calls
+            # (`tbot.risk.cost_gate.cost_gate`): the target it is held to is the SMALLEST of the
+            # +50% ladder, the quick-profit tier and any stated target, not the +50% alone. The
+            # panel used to compare the +50% against the cost floor, so with the $12 tier on it
+            # said "the target clears it" for a position R6 would refuse (QUICK-PROFIT-2, F11).
+            # `None` where there is no spread to measure: unknown is not a pass.
+            floor_gate = (cost_gate(friction, entry, state.config)
+                          if friction is not None and entry > 0 else None)
+            clears_floor = None if floor_gate is None else floor_gate.ok
 
             # The clock is shown beside the price limits because it fires too:
             # of the five exits in this bot's ledger, two were TARGET, two were
@@ -7205,6 +7515,15 @@ def create_app(state: DashboardState) -> FastAPI:
                 "target_basis": (f"+{rules.target_fraction:.0%} from the "
                                  f"${entry:.2f} entry -- the exit rule that "
                                  f"fires, from {rules_from}"),
+                # QUICK-PROFIT, served as what it is: a BID, not a mark. `None` when the
+                # tier is off, so the page draws nothing rather than a stale promise.
+                "quick_profit_price": (round(quick_price, 2)
+                                       if quick_price is not None else None),
+                "quick_profit_dollars": quick_dollars if quick_price is not None else None,
+                "quick_profit_basis": (
+                    f"sold when the BID is ${quick_dollars:.2f} a contract above the "
+                    f"${entry:.2f} paid -- the exit rule that fires first, from {rules_from}"
+                    if quick_price is not None else None),
                 "stop_price": round(stop_price, 2) if stop_price else None,
                 "stop_fraction": rules.stop_fraction,
                 "progress": round(progress, 3) if progress is not None else None,
@@ -7216,8 +7535,15 @@ def create_app(state: DashboardState) -> FastAPI:
                 "cost_floor_gain": (round(floor_gain, 2)
                                     if floor_gain is not None else None),
                 "cost_floor_clears": clears_floor,
+                # The target R6 holds the position to, and which term it is (the quick-profit
+                # tier, the ladder's +50%, or the stated one): so the page can say what "clears"
+                # was judged against.
+                "cost_floor_target": (round(floor_gate.target, 2)
+                                      if floor_gate is not None else None),
+                "cost_floor_target_basis": (floor_gate.whose
+                                            if floor_gate is not None else None),
                 "cost_floor_basis": (
-                    f"{multiple:.0f}x measured round-trip friction -- the cost "
+                    f"{multiple:g}x measured round-trip friction -- the cost "
                     f"gate on opening (R6), not an exit trigger"
                     if floor_gain is not None else
                     "no quote in this cycle's book to measure the spread from"),
@@ -7721,7 +8047,8 @@ def create_app(state: DashboardState) -> FastAPI:
         else:
             connected = bool(status.connected)
             connection = "connected" if connected else "disconnected"
-            detail = status.detail or ""
+            detail = _without_account_id(status.detail or "",
+                                         getattr(status, "account", None))
             checked_at = status.checked_at
 
         # The balance's own stamp. A naive stamp is not guessed at: it is unknown.
@@ -7743,7 +8070,8 @@ def create_app(state: DashboardState) -> FastAPI:
             "detail": detail,
             # ---- F4: the venue halt, and what it has stranded.
             "halted": halt["halted"],
-            "halt_reason": halt["reason"],
+            "halt_reason": _without_account_id(
+                halt["reason"], getattr(status, "account", None)),
             "halt_basis": halt["basis"],
             "stranded": stranded,
             "stranded_cost_basis": stranded_cost,
@@ -7982,7 +8310,7 @@ def create_app(state: DashboardState) -> FastAPI:
         }
 
     @app.get("/api/news")
-    def news(limit: Limit = 12, max_age_h: float = 24.0) -> dict[str, Any]:
+    def news(limit: Limit = 12, max_age_h: WindowHours = 24.0) -> dict[str, Any]:
         """Breaking news, split into scheduled and unscheduled.
 
         The split matters because the two demand opposite trades. Scheduled news
@@ -9153,6 +9481,7 @@ def create_app(state: DashboardState) -> FastAPI:
         is a panel that reports a healthy afternoon in red.
         """
         out = []
+        account = getattr(state.venue_status, "account", None)
         for c in state.view.cycles[-limit:]:
             out.append({
                 "at": c.at.isoformat(),
@@ -9164,8 +9493,10 @@ def create_app(state: DashboardState) -> FastAPI:
                 "candidates": c.candidates,
                 "orders": len(c.orders),
                 "rejections": c.rejections,
-                "errors": [e for e in c.errors if not _is_normal_cycle_note(e)],
-                "notes": [e for e in c.errors if _is_normal_cycle_note(e)],
+                "errors": [_without_account_id(e, account) for e in c.errors
+                           if not _is_normal_cycle_note(e)],
+                "notes": [_without_account_id(e, account) for e in c.errors
+                          if _is_normal_cycle_note(e)],
                 "truncated": c.truncated,
                 "elapsed_s": c.elapsed_s,
                 "summary": c.summary(),
@@ -9238,16 +9569,18 @@ def create_app(state: DashboardState) -> FastAPI:
                         LIMIT ?""",
                     (max(1, min(int(limit), 200)),),
                 ).fetchall()
+            account = getattr(state.venue_status, "account", None)
             by_rule = [
                 {"rule_code": r["rule_code"], "count": int(r["n"]),
                  "plain": _refusal_plain(str(r["rule_code"])),
                  "first_seen": r["first_seen"], "last_seen": r["last_seen"],
-                 "detail": r["detail"]}
+                 "detail": _without_account_id(r["detail"], account)}
                 for r in rules
             ]
             latest = [
                 {"as_of": r["as_of"], "rule_code": r["rule_code"],
-                 "detail": r["detail"], "symbol": r["occ_symbol"]}
+                 "detail": _without_account_id(r["detail"], account),
+                 "symbol": r["occ_symbol"]}
                 for r in recent
             ]
             total = sum(int(r["n"]) for r in rules)
@@ -9303,7 +9636,7 @@ def create_app(state: DashboardState) -> FastAPI:
 
     @app.get("/api/exit_arms")
     def exit_arms() -> dict[str, Any]:
-        """The four exit arms graded against the real exits, per arm.
+        """The live exit arms graded against the real exits, per arm.
 
         EA-4. The writer is ``Engine._exit_arms_step`` (behind
         ``exit_arms_shadow_enabled``, ON by default); this reads the ``exit_shadow`` rows
@@ -9412,19 +9745,30 @@ def create_app(state: DashboardState) -> FastAPI:
         configuration and not a fault -- the deterministic path is the floor and
         does not need a model.
         """
+        now = dt.datetime.now(dt.UTC)
+        jev = _jev_readout(state, now)
         panel = getattr(state, "agents", None)
         if panel is None:
-            return {"available": False,
+            return {"available": False, "jev": jev,
                     "note": ("the agent layer is off in this process -- no "
                              "OPENROUTER_API_KEY, or llm_enabled is false -- so "
                              "the deterministic path decides at its own "
                              "confidence ceiling")}
         try:
-            return {"available": True,
-                    **panel.status(dt.datetime.now(dt.UTC))}
+            status = panel.status(now)
+            if status.get("gate") == "DenyAll":
+                # Built with the L1 deny-all gate: it can never send, so "enabled" and
+                # "available" would say something false about it. The reason is the
+                # answer, and the page draws it as one.
+                why = ("denied by the L1 gate: this layer's client was built with "
+                       "DenyAll and every call is refused, so the deterministic path "
+                       "decides")
+                return {"available": False, "enabled": False, "gate": "DenyAll",
+                        "why": why, "note": why, "jev": jev}
+            return {"available": True, "jev": jev, **status}
         except Exception as exc:                   # never break the panel
             log.debug("agent layer status unavailable", exc_info=True)
-            return {"available": False,
+            return {"available": False, "jev": jev,
                     "note": f"agent status not readable: {type(exc).__name__}"}
 
     @app.get("/api/lab")

@@ -80,7 +80,7 @@ def quote(**kw) -> OptionQuote:
     base = dict(
         occ_symbol="TSLA260925P00360000", root="TSLA",
         expiry=dt.date(2026, 9, 25), right="P", strike=360.0,
-        bid=0.97, ask=1.01, bid_size=40, ask_size=40, last=0.99, volume=900,
+        bid=0.99, ask=1.01, bid_size=40, ask_size=40, last=1.00, volume=900,
         open_interest=2500, iv=0.5, delta=-0.4, gamma=0.02, theta=-0.5,
         vega=0.25,
     )
@@ -884,7 +884,8 @@ def test_a_stranded_partial_fill_was_rediscovered_without_the_spread_it_crossed(
 
     Settling it off the engine's own intent rebuilds the fill against the book
     the decision was actually priced against, so the spread is measured:
-    ``spread_estimated`` is False and the number is the decision's own $0.04.
+    ``spread_estimated`` is False and the number is the decision's own $0.02 (the fixture's
+    spread, narrowed from $0.04 on 2026-10-05 so it clears the shipped cost gate).
     """
     venue = FakeVenue(history=Resp(
         {"data": [history_row("FILLED", filled="1")]}))
@@ -896,7 +897,7 @@ def test_a_stranded_partial_fill_was_rediscovered_without_the_spread_it_crossed(
     assert len(mine) == 1, found
     order = mine[0]
     fill = order.fills[0]
-    assert fill.spread_at_fill == pytest.approx(0.04), \
+    assert fill.spread_at_fill == pytest.approx(0.02), \
         "the recovered fill crossed a spread and reported none"
     assert not fill.spread_estimated, \
         "a spread the decision measured was re-labelled as an estimate"

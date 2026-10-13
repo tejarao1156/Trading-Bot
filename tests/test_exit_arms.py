@@ -27,7 +27,9 @@ import tbot.risk.exit_arms as arms
 from tbot.data.events import ScheduledEvent
 from tbot.market_calendar import ET, session_for
 from tbot.risk.exit_arms import (
+    ALL_ARMS,
     ARMS,
+    OFFLINE_ARMS,
     ArmKey,
     ArmLot,
     ArmObservation,
@@ -88,14 +90,29 @@ def spec(kind, param, name="X", needs_high_water=False):
 def test_an_arm_parameter_changed_without_a_new_trial():
     """The four arms are fixed in code now; a later edit is a new trial in the
     trial registry, not a tweak. This pins the pre-registered table."""
-    table = {n: (a.kind, a.param, a.needs_high_water, a.primary) for n, a in ARMS.items()}
+    table = {n: (a.kind, a.param, a.needs_high_water, a.primary) for n, a in ALL_ARMS.items()}
     assert table == {
         "HOLD60": ("cap", 60.0, False, True),
         "HOLD30": ("cap", 30.0, False, False),
         "GB30C": ("giveback", 0.30, True, False),
         "MOM3": ("momentum", 0.25, True, False),
+        # Added 2026-10-05 (QUICK-PROFIT, shadow only): see tests/test_exit_arms_profit_arms.py.
+        "TP8": ("take_profit", 8.0, False, False),
+        "TP15": ("take_profit", 15.0, False, False),
+        "TP25": ("take_profit", 25.0, False, False),
+        "LK12_6": ("lock", 12.0, True, False),
+        # Added 2026-10-13 (STACK-1 / DYN-LITE, shadow only): see tests/test_dyn_lite_arms.py.
+        "CUT5": ("loser_cut", 5.0, True, False),
+        "CUT10": ("loser_cut", 10.0, True, False),
+        "D7P5": ("downtick", 5.0, True, False),
     }
-    assert list(ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3"]
+    # The live shadow runs eight; the other three are studied offline only (QUICK-PROFIT-2): with
+    # the $12 tier on, the live exit sells at +$12 and none of them could ever fire there. The
+    # three added on 13 Oct 2026 sit BELOW the tier (a loser is under its price and a +$5 gate is
+    # under +$12), so each can fire live.
+    assert list(ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8", "CUT5", "CUT10", "D7P5"]
+    assert list(OFFLINE_ARMS) == ["TP15", "TP25", "LK12_6"]
+    assert list(ALL_ARMS) == [*ARMS, *OFFLINE_ARMS]
     assert arms.MOM_LOOKBACK_S == 180.0
     assert arms.MOM_LOOKBACK_TOLERANCE_S == 40.0
     assert arms.ROUND_TRIP_FEES == 0.12

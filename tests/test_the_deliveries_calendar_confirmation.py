@@ -164,7 +164,12 @@ def test_the_deliveries_window_after_confirmation_is_unchanged():
     # Earnings keep their multi-day window, untouched.
     assert EARNINGS.window() == (EARNINGS.when - dt.timedelta(days=3),
                                  EARNINGS.when + dt.timedelta(days=1))
-    assert not EARNINGS.confirmed, "this fix confirms only what was read"
+    # This fix confirmed deliveries only. Q3 earnings was confirmed afterwards, on
+    # Tesla's own announcement (EVENTS-Q3, 2026-10-13; pinned in
+    # test_the_q3_earnings_date_stayed_a_guess_after_tesla_announced_it), so the
+    # entry that still has to be a guess is the one nobody has read: Q4 earnings.
+    q4_earnings = next(e for e in TSLA_SCHEDULE if e.name == "Q4 2026 earnings")
+    assert not q4_earnings.confirmed, "this fix confirms only what was read"
 
     # R17 is unchanged through the release window: refused inside, clear after.
     expiry = dt.date(2026, 10, 9)

@@ -957,6 +957,7 @@
   <section class="s12" id="switches-sec">
     <h2>Switches <span class="tag" id="t-switches"></span></h2>
     <div class="cap" id="switches-asof">No reading yet</div>
+    <div class="cap" id="costgate"></div>
     <div class="scroll" style="max-height:520px">
       <table><thead><tr><th>Switch</th><th>State</th><th>Set by</th>
         <th style="text-align:left">What it does</th>
@@ -2013,12 +2014,47 @@ function renderPrecedent(d){
 // a docstring saying "the dashboard renders this dict" and no caller anywhere.
 // Off is not broken: without a key the deterministic path decides, which is the
 // designed floor, and the panel says which of the two it is looking at.
+// The Jev sidecar's board, as the trading path reads it. Read-only: the page asks
+// nothing and arms nothing. Stale is drawn as stale: the age is the SIDECAR's own
+// last write, so a dead sidecar is an old number in the warning colour, never a
+// healthy-looking row.
+function jevRows(j){
+  if(!j) return "";
+  const rows=[];
+  if(!j.available){
+    rows.push(["jev sidecar",`<span class="muted">${esc(j.note||"no board")}</span>`]);
+  }else{
+    const age=Number(j.board_age_s);
+    const stale=!(age>=0)||age>300;
+    const sc=esc(j.state||"?")+(j.sidecar_reason?" · "+esc(j.sidecar_reason):"");
+    rows.push(["jev sidecar",stale
+      ?`<span style="color:#ff9d3d">STALE · ${isFinite(age)?Math.round(age/60)+" min":"age unknown"} old · ${sc}</span>`
+      :`<span style="color:#5fd97a">${sc}</span> <span class="muted">${Math.round(age)}s old</span>`]);
+    const c=j.counts||{}, r=j.record||{};
+    rows.push(["jev views",`${c.ANSWERED??"—"} answered · ${c.MISSED??"—"} missed today · `
+      +esc(r.text||"insufficient (n=0 of 30)")]);
+  }
+  rows.push(["jev may refuse",j.lower_enabled
+    ?'<span style="color:#ff9d3d">ON (host switch)</span>':'<span class="muted">off</span>']);
+  rows.push(["jev may raise",'<span class="muted">not built</span>']);
+  const h=j.hook_today||{};
+  const keys=Object.keys(h).sort();
+  rows.push(["hook today",keys.length?keys.map(k=>`${esc(k)} ${Number(h[k])}`).join(" · ")
+    :'<span class="muted">none</span>']);
+  if(j.latched_today) rows.push(["latch",'<span style="color:#ff9d3d">a fire was refused; the drive is latched for today</span>']);
+  return rows.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
+}
+
 function renderRouter(d){
   const el=$("router"); if(!el) return;
+  const jev=jevRows(d&&d.jev);
   if(!d||!d.available){
-    el.innerHTML='<dt class="empty" style="grid-column:1/-1">off</dt>';
-    $("t-router").textContent="off";
-    $("routernote").textContent=(d&&d.note)||"no reading yet";
+    // A layer whose gate denies every call says so, in words, not as "off".
+    const denied=!!(d&&d.why);
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1">'
+      +(denied?"denied by the L1 gate · never sends":"off")+'</dt>'+jev;
+    $("t-router").textContent=denied?"denied":"off";
+    $("routernote").textContent=(d&&(d.why||d.note))||"no reading yet";
     return;
   }
   const r=d.router||{}, cat=d.catalog||{};
@@ -2033,7 +2069,7 @@ function renderRouter(d){
     ["prompt refusals", d.prompt_refusals??0],
     ["models", cat.count==null?"—":`${cat.count}${cat.live?" live":" seed only"}`],
     ["spend", r.spend_usd==null?"—":"$"+Number(r.spend_usd).toFixed(4)],
-  ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
+  ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("")+jev;
   $("routernote").textContent=
     "Read-only. No model output is ever treated as a measurement, and the "
     +"trading loop never waits on one: with the quota spent the deterministic "
@@ -2298,6 +2334,34 @@ function orphanBlock(d){
 // have reached the DOM helper with an array, thrown, and left this panel blank
 // with nothing in the log. That is the same silent-blank failure as the
 // duplicate `const rs`, minus the parse error that made it findable.
+// ---- Exit reasons in plain English (QUICK-PROFIT, 2026-10-05). The engine writes the reason
+// as a code (tbot.risk.exits.ExitReason) and /api/trades serves it as written; this is the
+// ONE place the page turns a code into words, so a reason the operator has never seen is
+// not shown as a bare machine word. A code with no entry here is shown AS WRITTEN, never
+// hidden and never guessed at; tests/test_quick_profit_config.py fails the build if an
+// ExitReason has no entry, which is how `quick_profit` would otherwise have shipped bare.
+const EXIT_REASON_LABELS={
+  target:"profit target (+50%)",
+  quick_profit:"quick profit (sold for a small gain)",
+  // No fixed percentage: the stop is a dial since 13 Oct 2026 (config `stop_fraction`, 0.10 to
+  // 0.50), so "-50%" here would be a false statement at 0.30. The figure is in the trade's own
+  // detail ("-31% on the bid against a -30% stop").
+  stop:"stop loss",
+  trail:"trailing stop",
+  trend:"trend turned against it",
+  loser_cut:"loser cut (under its price, never got into profit)",
+  theta:"time decay",
+  time:"hold-time limit",
+  session_end:"session-end flatten",
+  expiry:"contract about to expire",
+  unpriceable:"no price to value it",
+  hold:"still held"
+};
+function exitReasonLabel(code){
+  if(code==null||code==="") return "—";
+  const k=String(code);
+  return Object.prototype.hasOwnProperty.call(EXIT_REASON_LABELS,k)?EXIT_REASON_LABELS[k]:k;
+}
 function whyList(pairs){
   return "<dl>"+pairs.filter(p=>p[1]!=null&&p[1]!==""&&p[1]!=="—")
     .map(p=>`<dt>${p[0]}</dt><dd>${p[1]}</dd>`).join("")+"</dl>";
@@ -2504,7 +2568,7 @@ function renderTrades(d, pl){
       ["greeks at entry", Object.keys(b.greeks||{}).length
         ? Object.entries(b.greeks).map(([k,v])=>
             `${k} ${v==null?"—":Number(v).toFixed(3)}`).join(" · ") : null],
-      ["why sold", sold.reason||"—"],
+      ["why sold", esc(exitReasonLabel(sold.reason))],
       ["exit detail", sold.detail],
       // LOT-CLOCK plan A4. The exit ladder times a whole position from its FIRST
       // purchase, so an add-on can be sold by "held 2.0 hours" after far less of its
@@ -2542,7 +2606,7 @@ function renderTrades(d, pl){
       +`<td class="muted">${money(t.fees)}</td>`
       +`<td class="${c}">${signed(t.net)}</td>`
       +balanceCell(t,d.running)
-      +`<td class="muted">${esc(sold.reason||"—")}</td>`
+      +`<td class="muted" title="${esc(sold.reason||"")}">${esc(exitReasonLabel(sold.reason))}</td>`
       +`<td class="muted">${esc(t.venue||"unknown")}</td></tr>`
       +`<tr class="why" id="why-${i}" hidden><td colspan="12">${why}</td></tr>`;
   });
@@ -2963,7 +3027,7 @@ function renderWebull(w){
       const net=t.net;
       return `<tr><td>${esc(String(t.symbol||"").slice(-9))}</td>${leg(t.entry||{})}`
         +`<td class="muted">—</td></tr>`
-        +`<tr><td class="muted">↳ ${esc(t.closed_by||"unknown")}</td>${leg(t.exit||{})}`
+        +`<tr><td class="muted" title="${esc(t.closed_by||"")}">↳ ${esc(exitReasonLabel(t.closed_by||"unknown"))}</td>${leg(t.exit||{})}`
         +`<td class="${net>0?'pos':net<0?'neg':''}">${signed(net)}</td></tr>`
         +(t.wholly_at_venue===false
           ? `<tr><td colspan="9" style="color:var(--warn);font-size:10px">`
@@ -3615,6 +3679,12 @@ function renderPositions(pos, acct, mk, fr, st){
       ? `<div class="muted" style="font-size:9.5px">${money(p.target_price-p.mark)} to go</div>`:"";
     const bar=p.progress!=null?`<div class="bar" style="height:5px;margin-top:2px">
       <i style="width:${(p.progress*100).toFixed(0)}%"></i></div>`:"";
+    // QUICK-PROFIT: the first exit to fire on a winner, on the BID. Absent (null) when the
+    // tier is off, in which case nothing is drawn -- never a stale price.
+    const quick=p.quick_profit_price!=null
+      ? `<div style="font-size:9.5px" title="${esc(p.quick_profit_basis||"")}">`
+        +`quick profit: sells at a bid of ${money(p.quick_profit_price)}`
+        +`${p.quick_profit_dollars!=null?` (+$${Number(p.quick_profit_dollars).toFixed(2)} a contract)`:""}</div>`:"";
     // The clock is an exit too, and it has closed as many of this bot's
     // positions as the target has. Unknown stays a dash: a hold that could not
     // be measured is not a hold of zero hours.
@@ -3649,7 +3719,7 @@ function renderPositions(pos, acct, mk, fr, st){
       +`<td title="${esc(markTitle)}">${p.mark==null?'<span style="color:var(--warn)">no price</span>':money(p.mark)}</td>`
       +`<td class="${p.unrealised>0?'pos':p.unrealised<0?'neg':''}">${p.unrealised==null?"—":money(p.unrealised)}</td>`
       +`<td style="color:var(--accent)">${p.target_price==null?"—":money(p.target_price)}`
-        +`${frac(p.target_fraction)}${bar}${togo}</td>`
+        +`${frac(p.target_fraction)}${bar}${togo}${quick}</td>`
       +`<td class="neg">${p.stop_price==null?"—":money(p.stop_price)}${frac(p.stop_fraction)}</td>`
       +`<td class="muted">${held}</td>`
       +`<td class="muted">${esc(p.venue||"unknown")}</td></tr>`;
@@ -3666,8 +3736,12 @@ function renderPositions(pos, acct, mk, fr, st){
       ? `cost floor: ${esc(p.cost_floor_basis)}`
       : `cost floor ${money(p.cost_floor_price)} (${esc(p.cost_floor_basis)}) — `
         +(p.cost_floor_clears==null?"not comparable"
-          :p.cost_floor_clears?"the target clears it":"the target does NOT clear it");
+          :(p.cost_floor_target!=null
+              ?`the target it is held to, $${Number(p.cost_floor_target).toFixed(2)} (${esc(p.cost_floor_target_basis||"")}), `
+              :"the target ")
+            +(p.cost_floor_clears?"clears it":"does NOT clear it"));
     return `<div style="margin-top:3px">${esc(occLabel(p.symbol))} — Exit trigger: `
+      +(p.quick_profit_basis?`${esc(p.quick_profit_basis)}; failing that, `:"")
       +`${esc(p.target_basis)} · ${floor}</div>`;
   }).join("");
 }
@@ -3811,10 +3885,15 @@ function renderExitArms(d){
         a.s1_unpriced?`${a.s1_unpriced} with no next bid`:"",
         a.rows_without_a_round_trip?`${a.rows_without_a_round_trip} rows with no round trip`:"",
         a.rows_on_lots_still_open?`${a.rows_on_lots_still_open} on lots still open`:""].filter(Boolean).join(" · ");
-      const verdict = a.verdict==="INSUFFICIENT"
+      // NO_DATA: this arm has written no row, so it has no history and no lot is graded for it.
+      // Said as that, never as zero lots of a short sample.
+      const verdict = a.verdict==="NO_DATA"
+        ? '<b style="color:var(--warn)">NO DATA YET</b> <span class="muted easet">no row from this arm</span>'
+        : a.verdict==="INSUFFICIENT"
         ? '<b style="color:var(--warn)">INSUFFICIENT</b>'
         : '<b>AT THE FLOOR</b> <span class="muted easet">described, not decided</span>';
-      return `<tr><td title="${esc(a.note)}">${esc(a.arm)}${a.primary?' <span class="muted easet">primary</span>':""}</td>`
+      const own = a.since?`<div class="muted easet">graded from ${esc(etStamp(a.since))}</div>`:"";
+      return `<tr><td title="${esc(a.note)}">${esc(a.arm)}${a.primary?' <span class="muted easet">primary</span>':""}${own}</td>`
         +`<td>${a.lots}</td><td>${a.fired} of ${a.lots}${tied}${nobid}</td>`
         +`<td>${eaMean(a.mean_diff_s1,a.se_s1,a.sessions_s1)}`
         +`<div class="muted easet">${a.better_s1} better · ${a.worse_s1} worse · ${a.same_s1} no difference</div></td>`
@@ -3826,9 +3905,9 @@ function renderExitArms(d){
   const parts=[String(d.pricing||"")];
   parts.push(String(d.venue||"webull")+" lots only: a simulator lot is set aside and counted. A window when the bot could not exit is set aside and counted. "
     +"Lots held at the same time are one independent window.");
-  parts.push(d.since?`Graded from ${etStamp(d.since)}, the first row the arms wrote; ${Number(d.lots_before_first_write)||0} earlier lot(s) are not graded.`
+  parts.push(d.since?`The first row any arm wrote is ${etStamp(d.since)}; ${Number(d.lots_before_first_write)||0} earlier lot(s) are graded for no arm.`
                     :"No row has been written, so no lot is graded.");
-  parts.push("A lot where an arm wrote nothing counts as not having fired before the real exit (no difference); the record cannot tell that from the arms having been switched off at the time.");
+  parts.push("Each arm is graded from ITS OWN first row, shown under its name. After that, a lot where it wrote nothing counts as not having fired before the real exit (no difference); the record cannot tell that from the arm having been switched off at the time. An arm with no row yet reads NO DATA YET: it is not a sample of zeros.");
   parts.push(`Below ${fw||"?"} independent windows over ${fd||"?"} trading days an arm is INSUFFICIENT and nothing here is a finding.`);
   note.textContent=parts.join(" ");
 }
@@ -4285,6 +4364,45 @@ function renderSwitches(d){
       +`<td class="swline"><code>${esc(r.change_line)}</code></td></tr>`;
   }).join("");
   note.textContent=String(d.note||"")+(d.settings_copy_note?` Settings table: ${d.settings_copy_note}.`:"");
+  renderCostGate(d.cost_gate);
+}
+
+// The cost gate's effective friction ceiling and the source of each of the override's four
+// values. Server-decided (`/api/switches.cost_gate`, the same reading the boot logs): the page
+// computes nothing. A ceiling under the server's own error line is drawn as a warning with the
+// sentence that names the keys and where they came from.
+function renderCostGate(cg){
+  const el=$("costgate"); if(!el) return;
+  if(cg==null||cg.available===false){
+    el.className="cap warn";
+    el.textContent="Cost gate: "+((cg&&cg.note)||"no reading")+" — the friction ceiling is not shown.";
+    return;
+  }
+  const v=cg.values||{}, s=cg.sources||{};
+  const keys=Object.keys(v);
+  const w=cg.what||{};
+  const parts=keys.map(k=>`<span title="${esc(String(w[k]||""))}">${esc(k)} = `
+    +`${esc(String(v[k]))} (${esc(String(s[k]||"unknown"))})</span>`);
+  const head=cg.ceiling_dollars!=null
+    ? `Cost gate: R6 refuses friction above $${Number(cg.ceiling_dollars).toFixed(2)} a contract. `
+    : "Cost gate: no fixed dollar ceiling (the quick-profit tier is off). ";
+  // The operator's three caps of 13 Oct 2026 (STACK-1), from the same reading. Server-decided:
+  // their values, where each came from, and -- when a row or a line still holds another number --
+  // the sentence that names the keys and the command that clears them.
+  const cp=cg.caps||null;
+  let capsLine="";
+  if(cp&&cp.values){
+    const cw=cp.what||{}, cs=cp.sources||{}, cd=cp.defaults||{}, cb=cp.previous||{};
+    const stale=new Set(cp.stale||[]);
+    capsLine="<br>Caps: "+(cp.keys||Object.keys(cp.values)).map(k=>{
+      const tip=`${cw[k]||""} Built-in ${cd[k]}; it was ${cb[k]} before 13 Oct 2026.`;
+      return `<span title="${esc(tip)}"${stale.has(k)?' style="color:var(--warn)"':""}>`
+        +`${esc(k)} = ${esc(String(cp.values[k]))} (${esc(String(cs[k]||"unknown"))})</span>`;
+    }).join(" · ")+(cp.problem?`<br><b>${esc(cp.problem)}</b>`:"");
+  }
+  el.className="cap"+((cg.problem||(cp&&cp.problem))?" warn":"");
+  el.innerHTML=esc(head)+esc(cg.text||"")+".<br>"+parts.join(" · ")
+    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+capsLine;
 }
 
 // Open positions, as one chip beside the money. "Open now", not "opened today".
@@ -5928,7 +6046,7 @@ function renderHomeTrades(D){
     return `<tr><td class="muted">${esc(hhmm(t.closed_at))}</td><td>${esc(occLabel(t.occ_symbol))}</td>`
       +`<td>${money(t.entry_price)}</td><td>${money(t.exit_price)}</td>`
       +`<td class="${net>0?"pos":net<0?"neg":"muted"}">${sgn(net)}</td>`
-      +`<td class="muted" style="text-align:left">${esc(sold.reason||"—")}</td></tr>`;
+      +`<td class="muted" style="text-align:left" title="${esc(sold.reason||"")}">${esc(exitReasonLabel(sold.reason))}</td></tr>`;
   }).join("");
   const w=pl.today, said=w&&chN(w.trades);
   const bits=[];

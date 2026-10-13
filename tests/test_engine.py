@@ -47,7 +47,7 @@ def make_engine(ladder, snapshot, *, propose=None, dry_run=True, **kw):
     def default_propose(snap, clusters, result):
         # Under the operator's $150 per-contract cap, with a limit that
         # actually reaches the market.
-        q = quote(bid=1.38, ask=1.42, last=1.40)
+        q = quote(bid=1.39, ask=1.41, last=1.40)
         return [OrderIntent(
             legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
             submitted_at=OPEN, profit_target=q.round_trip_friction() * 10,
@@ -255,7 +255,7 @@ def test_live_mode_submits_an_allowed_order(ladder, snapshot):
 
 def test_a_rejected_order_is_recorded_with_its_reason(ladder, snapshot):
     def bad_propose(snap, clusters, result):
-        q = quote(bid=1.38, ask=1.42, last=1.40)
+        q = quote(bid=1.39, ask=1.41, last=1.40)
         return [OrderIntent(
             legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
             submitted_at=OPEN, profit_target=1.0,      # far below 10x friction
@@ -346,7 +346,7 @@ def test_two_candidates_in_one_cycle_describing_the_same_decision_do_not_double_
     the same fill twice and a belief had been attributed to whichever
     candidate happened to be evaluated second.
     """
-    q = quote(bid=1.38, ask=1.42, last=1.40)
+    q = quote(bid=1.39, ask=1.41, last=1.40)
 
     def two_identical(snap, clusters, result):
         intent = OrderIntent(
@@ -415,7 +415,7 @@ def test_the_friction_budget_bites_within_a_single_tick(ladder, snapshot):
             # 4.3% spread so the liquidity gate passes and the friction budget
             # is the binding constraint: $20 per round trip against a $125 day.
             # 2.9% spread so the liquidity gate passes; $4 round-trip friction.
-            q = quote(bid=1.38, ask=1.42, last=1.40,
+            q = quote(bid=1.39, ask=1.41, last=1.40,
                       occ_symbol=f"TSLA260918C0038{i:04d}")
             out.append(OrderIntent(
                 legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
@@ -456,7 +456,7 @@ def test_concurrent_exposure_stops_the_account_being_fully_deployed(ladder, snap
     def many(snap, clusters, result):
         out = []
         for i in range(12):
-            q = quote(bid=1.38, ask=1.42, last=1.40,
+            q = quote(bid=1.39, ask=1.41, last=1.40,
                       occ_symbol=f"TSLA260918C0039{i:04d}")
             out.append(OrderIntent(
                 legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
@@ -481,7 +481,7 @@ def test_the_engine_stamps_the_submission_time(ladder, snapshot):
     stale = OPEN - dt.timedelta(hours=6)
 
     def old_stamp(snap, clusters, result):
-        q = quote(bid=1.38, ask=1.42, last=1.40)
+        q = quote(bid=1.39, ask=1.41, last=1.40)
         return [OrderIntent(
             legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
             submitted_at=stale, profit_target=q.round_trip_friction() * 10,
@@ -497,7 +497,7 @@ def test_the_engine_stamps_the_submission_time(ladder, snapshot):
 # ----------------------------------------- what the venue is left holding
 def two_lots(snap, clusters, result):
     """Two contracts, so the simulator has a remainder to leave behind."""
-    q = quote(bid=1.38, ask=1.42, last=1.40)
+    q = quote(bid=1.39, ask=1.41, last=1.40)
     return [OrderIntent(
         legs=[Leg(quote=q, side=Side.BUY)], quantity=2, limit_price=1.42,
         submitted_at=OPEN, profit_target=q.round_trip_friction() * 20,
@@ -742,7 +742,7 @@ def test_a_truncated_cycle_silently_drops_what_it_never_reached(ladder, snapshot
 
     def three(snap, clusters, result):
         return [
-            OrderIntent(legs=[Leg(quote=_quote(bid=1.38, ask=1.42, last=1.40),
+            OrderIntent(legs=[Leg(quote=_quote(bid=1.39, ask=1.41, last=1.40),
                                   side=Side.BUY)],
                         quantity=1, limit_price=1.42, submitted_at=OPEN,
                         profit_target=100.0, quote_age_s=60.0,
@@ -798,7 +798,7 @@ def test_the_daily_budget_counts_todays_spend_not_open_exposure(ladder, snapshot
         ladder, snapshot, dry_run=False, portfolio=pf,
         config=the_live_september_configuration(),
         propose=lambda snap, clusters, result: [
-            _priced(f"TSLA260918C0038{i:04d}", bid=4.30, ask=4.40)
+            _priced(f"TSLA260918C0038{i:04d}", bid=4.38, ask=4.40)
             for i in range(3)
         ])
     first = eng.tick(OPEN)
@@ -829,7 +829,7 @@ def test_a_closed_position_does_not_give_back_the_days_budget(ladder, snapshot):
     eng = make_engine(ladder, snapshot, dry_run=False, portfolio=pf,
                       config=the_live_september_configuration(),
                       propose=lambda snap, clusters, result: [
-                          _priced("TSLA260918C00380000", bid=4.30, ask=4.40)])
+                          _priced("TSLA260918C00380000", bid=4.38, ask=4.40)])
     eng.tick(OPEN)
     opened = eng._account_state(OPEN, {}).spent_today
     assert opened == pytest.approx(440.0), "the entry debit, in dollars"
@@ -886,7 +886,7 @@ def test_a_second_entry_in_the_same_contract_counts_as_a_second_trade(
     the same contract at the same limit is the duplicate it exists to refuse.
     """
     pf = Portfolio(starting_cash=5000.0)
-    prices = iter([(4.30, 4.40), (4.50, 4.60)])
+    prices = iter([(4.38, 4.40), (4.58, 4.60)])
 
     def same_contract(snap, clusters, result):
         bid, ask = next(prices)

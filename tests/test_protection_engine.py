@@ -714,7 +714,7 @@ def test_a_position_is_protected_on_the_cycle_that_buys_it(ladder):
     """
     from tbot.risk.order import Leg, OrderIntent, Side
 
-    q = quote(bid=1.38, ask=1.42, last=1.40)
+    q = quote(bid=1.39, ask=1.41, last=1.40)
     broker = StandingSellVenue(clock=NOW)
     pf = Portfolio(starting_cash=5000.0)
 
@@ -757,7 +757,7 @@ def test_a_standing_sell_covers_what_arrived_not_what_was_asked_for(ladder):
     """
     from tbot.risk.order import Leg, OrderIntent, Side
 
-    q = quote(bid=1.38, ask=1.42, last=1.40)
+    q = quote(bid=1.39, ask=1.41, last=1.40)
     broker = StandingSellVenue(clock=NOW, partial_fill_ratio=0.5)
     pf = Portfolio(starting_cash=5000.0)
 

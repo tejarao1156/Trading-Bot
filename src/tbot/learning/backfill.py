@@ -93,6 +93,7 @@ from tbot.compute.greeks import bs_delta, bs_price
 from tbot.compute.opening_drive import _MOVE_EPS
 from tbot.learning.evidence import Claim, independent_windows
 from tbot.risk.exits import SESSION_HOURS
+from tbot.storage.db import stamp_order_key
 
 log = logging.getLogger(__name__)
 
@@ -237,7 +238,18 @@ def replay_real_ledger(conn: sqlite3.Connection, *,
                   oc.expiry, f.qty, f.price, f.filled_at, f.venue
              FROM fill f JOIN option_contract oc
                ON oc.contract_id = f.contract_id
-            ORDER BY f.filled_at ASC""").fetchall()
+            ORDER BY f.fill_id ASC""").fetchall()
+
+    # FIFO pairing needs the order the fills HAPPENED in. This was
+    # `ORDER BY f.filled_at ASC` -- a TEXT sort, with no tie-break at all --
+    # which is chronological only while every stamp is spelled in one offset:
+    # `10:45:00-04:00` (14:45 UTC) sorts before `14:30:00+00:00`, so an exit was
+    # paired before the buy it closes and the buy was reported as still open.
+    # Sorted on the parsed instant, stable over `fill_id`; a stamp that names no
+    # instant is placed by what the fill did (an undated buy first, an undated
+    # sell last -- `db.instant_sort_key`) and once-logged.
+    rows = sorted(rows, key=lambda r: stamp_order_key(
+        "replay_real_ledger", f"fill {r['fill_id']}", r["filled_at"], r["qty"]))
 
     # One FIFO queue per (venue, contract): a position exists at one venue, so
     # an exit can only close a lot bought there. Keyed on the contract alone,

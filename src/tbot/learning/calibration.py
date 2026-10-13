@@ -39,13 +39,34 @@ __all__ = [
     "MIN_CLASS_SAMPLE",
     "MIN_SOURCE_SAMPLE",
     "SET_ASIDE_BUCKETS",
+    "SOURCE_WRITER_FIXED_AT",
     "Adjustment",
     "Calibration",
     "calibrate",
     "grade_paths",
     "graded_for_path",
+    "restate_refusals",
     "tier_by_path",
 ]
+
+SOURCE_WRITER_FIXED_AT = dt.datetime(2026, 9, 25, 4, 0, tzinfo=dt.UTC)
+"""The instant before which a lesson's ``sources`` came from the OLD writer.
+
+25 Sep 2026 00:00 Eastern, which is 04:00Z. Commit ``6f62831`` (learning-core#10,
+committed 24 Sep 22:43 CDT, 23:43 ET) stopped ``Application._learn`` filing
+confidence-factor and strategy names as a decision's sources.
+
+MEASURED on the live record, read-only 2026-10-13: 28 lessons carry a strategy
+name as a source (24 ``opening_drive``, 4 ``signal_desk``), resolved 9 Sep to
+24 Sep 15:45 ET; the 30 lessons resolved since, the first at 25 Sep 10:56 ET,
+all carry ``sources=()``. The cutoff lies between the two groups with no lesson
+within hours of it on either side.
+
+A lesson is placed by ``resolved_at`` because that is the only timestamp a
+``Reflection`` carries. A decision recorded by the old writer and resolved
+after this instant would be counted as live -- the conservative direction: the
+alarm stays up and says so. None exists in the data.
+"""
 
 # Floors, chosen so an adjustment means something. Separating a 55% hit rate
 # from 50% needs hundreds of observations; thirty is the minimum at which a
@@ -130,6 +151,28 @@ class Calibration:
 
     It exists because the failure it records was silent and plausible. See the
     refusal in :func:`calibrate`.
+
+    Only lessons resolved AT OR AFTER :data:`SOURCE_WRITER_FIXED_AT` are
+    counted here. Earlier ones are in :attr:`legacy_sources`: they were filed by
+    a writer that has since been fixed, so they describe history, and counting
+    them made this alarm impossible to clear for ever.
+    """
+    legacy_sources: dict[str, int] = field(default_factory=dict)
+    """Names a lesson filed BEFORE the writer fix carries, and their counts.
+
+    The same shape as :attr:`refused_sources`, for lessons resolved before
+    :data:`SOURCE_WRITER_FIXED_AT`. A reporting bucket and nothing more: the
+    name is refused exactly as it is in ``refused_sources`` and never learned,
+    so no weight, floor or decision reads this. It exists so the history is
+    named plainly instead of being either an alarm that cannot clear or a
+    silence that would also hide a regression. Read by :meth:`summary`, which
+    `/api/learning` serves and the learning panel draws.
+    """
+    legacy_lessons: int = 0
+    """How many DISTINCT lessons ``legacy_sources`` covers.
+
+    A lesson filed under five names is five entries in the dict and one lesson,
+    and the sentence the operator reads says lessons.
     """
 
     @property
@@ -147,13 +190,26 @@ class Calibration:
             f"({', '.join(sorted(self.refused_sources))})"
             if self.refused_sources else ""
         )
+        # History is reported, plainly, in a different sentence from the
+        # alarm: a lesson from before the writer was fixed is not a live
+        # defect and must not borrow the wording of one, and a live regression
+        # must not be reachable only through a count that includes history.
+        n = self.legacy_lessons or sum(self.legacy_sources.values())
+        legacy = (
+            f"; {n} {'lesson predates' if n == 1 else 'lessons predate'} the "
+            f"writer fix, not counted as a live defect ("
+            + ", ".join(f"{k} {self.legacy_sources[k]}"
+                        for k in sorted(self.legacy_sources))
+            + "; ignored, never learned from)"
+            if self.legacy_sources else ""
+        )
         if not self.is_learning:
             return (
                 f"no adjustments yet: {self.observations} observations, "
-                f"all thresholds at their priors{refused}"
+                f"all thresholds at their priors{refused}{legacy}"
             )
         return (f"{len(self.adjustments)} learned adjustments from "
-                f"{self.observations} observations{refused}")
+                f"{self.observations} observations{refused}{legacy}")
 
     # ------------------------------------------------------------ persistence
     def as_dict(self) -> dict:
@@ -178,6 +234,8 @@ class Calibration:
             "updated_at": self.updated_at,
             "observations": self.observations,
             "refused_sources": self.refused_sources,
+            "legacy_sources": self.legacy_sources,
+            "legacy_lessons": self.legacy_lessons,
         }
 
     def save(self, path: str | Path) -> None:
@@ -211,6 +269,14 @@ class Calibration:
             updated_at=raw.get("updated_at"),
             observations=int(raw.get("observations", 0)),
             refused_sources=raw.get("refused_sources", {}),
+            # Absent in a file written before the field existed, and tolerated
+            # when malformed: a reporting bucket is not worth refusing to boot
+            # over, and `_restore_calibration` would answer a raise here by
+            # discarding the whole stored calibration.
+            legacy_sources=(raw["legacy_sources"]
+                            if isinstance(raw.get("legacy_sources"), dict)
+                            else {}),
+            legacy_lessons=_count(raw.get("legacy_lessons")),
         )
 
 
@@ -280,6 +346,101 @@ def _hit_rate(rows: list[Reflection]) -> float:
     if not rows:
         return 0.0
     return sum(1 for r in rows if r.outcome.was_right_directionally) / len(rows)
+
+
+def _count(raw) -> int:
+    """A stored non-negative count, or 0 for anything that is not one."""
+    try:
+        return max(int(raw), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _predates(r: Reflection, legacy_before: dt.datetime | None) -> bool:
+    """Whether this lesson was written before the cutoff.
+
+    ``False`` for a lesson whose ``resolved_at`` carries no zone: a naive
+    datetime is an error, not a default-to-UTC, so it cannot be placed before
+    the cutoff and is NOT given the benefit of the doubt -- the alarm keeps it.
+    Never raises on the comparison, so one malformed row cannot stop every
+    other lesson being calibrated.
+    """
+    if legacy_before is None:
+        return False
+    at = r.resolved_at
+    if at.tzinfo is None or at.utcoffset() is None:
+        return False
+    return at < legacy_before
+
+
+def _split_refusals(filed: dict[str, list[Reflection]],
+                    legacy_before: dt.datetime | None,
+                    ) -> tuple[dict[str, int], dict[str, int], int]:
+    """``(refused, legacy, legacy_lessons)`` for lessons filed under non-sources.
+
+    ``filed`` maps each refused name to every usable lesson carrying it. A name
+    is counted in ``refused`` over lessons resolved at or after
+    ``legacy_before`` and in ``legacy`` over the earlier ones; with
+    ``legacy_before=None`` every lesson is refused, exactly as before there was
+    a partition. The name is never learned on either side -- this only decides
+    which sentence reports it.
+
+    ``legacy_lessons`` counts distinct lessons, not names: one lesson filed
+    under five names is one lesson.
+    """
+    refused: dict[str, int] = {}
+    legacy: dict[str, int] = {}
+    legacy_ids: set[str] = set()
+    for name, rows in filed.items():
+        old = [r for r in rows if _predates(r, legacy_before)]
+        live = len(rows) - len(old)
+        if live:
+            refused[name] = live
+        if old:
+            legacy[name] = len(old)
+            legacy_ids.update(r.decision_id for r in old)
+    return refused, legacy, len(legacy_ids)
+
+
+def restate_refusals(cal: Calibration, reflections: list[Reflection],
+                     legacy_before: dt.datetime | None) -> bool:
+    """Re-partition a RESTORED calibration's refusal counts. ``True`` if changed.
+
+    A stored calibration is put back verbatim at startup and served until the
+    next lesson resolves, and a session in which nothing resolves is the
+    ordinary case (so is the 19 to 21 Oct blackout). Without this a file the
+    previous build wrote -- ``refused_sources`` holding history, no
+    ``legacy_sources`` -- would keep raising the alarm after the fix was
+    merged and restarted, which is the same defect with a new commit.
+
+    Only names the stored calibration already refused are looked at, and only
+    when the lessons visible now ACCOUNT FOR the stored count exactly (per
+    name: visible usable lessons == stored refused + legacy). If they do not --
+    a row that failed to parse is kept verbatim and not loaded, or the file
+    and the calibration disagree -- the stored figures are left exactly as they
+    were: missing data must never become a clean bill of health. A recalibration
+    on the next resolved lesson then settles it from the whole record.
+
+    Idempotent: the result is a pure function of the lessons and the cutoff,
+    so a second start changes nothing.
+    """
+    names = set(cal.refused_sources) | set(cal.legacy_sources)
+    if not names or legacy_before is None:
+        return False
+    usable = [r for r in reflections if r.usable_for_learning]
+    filed = {n: [r for r in usable if n in r.sources] for n in names}
+    for n in names:
+        stored = cal.refused_sources.get(n, 0) + cal.legacy_sources.get(n, 0)
+        if len(filed[n]) != stored:
+            return False
+    refused, legacy, lessons = _split_refusals(filed, legacy_before)
+    if (refused, legacy, lessons) == (
+            cal.refused_sources, cal.legacy_sources, cal.legacy_lessons):
+        return False
+    cal.refused_sources = refused
+    cal.legacy_sources = legacy
+    cal.legacy_lessons = lessons
+    return True
 
 
 def _independent(rows: list[Reflection]) -> list[Reflection]:
@@ -644,6 +805,7 @@ def calibrate(
     round_trip_net: dict[str, float] | None = None,
     venue_of: dict[str, str] | None = None,
     ledger_tier_of: dict[str, str] | None = None,
+    legacy_before: dt.datetime | None = None,
 ) -> Calibration:
     """Derive learned values from resolved outcomes.
 
@@ -686,7 +848,22 @@ def calibrate(
     were set aside as untiered and only 7 reached a path's record; with it,
     12 do. See :func:`grade_paths` for the breakdown of which six and why one
     of them stays out.
+
+    ``legacy_before`` is the instant the source WRITER was fixed
+    (:data:`SOURCE_WRITER_FIXED_AT`; the one production caller passes it). A
+    lesson that carries a name which is not a source is reported in
+    ``refused_sources`` only if it resolved at or after it; an earlier one is
+    history, reported in ``legacy_sources``. Without it the refusal counted all
+    28 lessons the old writer had filed, so the alarm could never clear and a
+    regression of the writer would have hidden in the same noise. It decides
+    only WHICH sentence reports a name: the name is never learned either way,
+    and ``None`` (the default) refuses every unknown name exactly as before.
+    Must be timezone-aware -- a naive instant is an error, not UTC.
     """
+    if legacy_before is not None and legacy_before.utcoffset() is None:
+        raise ValueError(
+            "legacy_before must be timezone-aware; a naive datetime is an "
+            "error, not a default-to-UTC")
     usable = [r for r in reflections if r.usable_for_learning]
     cal = Calibration(
         band_floors=dict(prior_band_floors),
@@ -746,7 +923,10 @@ def calibrate(
     learning = [r for r in usable if id(r) in learnable]
 
     # --- source reliability, from whether a source's news preceded a move -----
-    refused: dict[str, int] = {}
+    # Every lesson filed under a name that is not a source, by name. Split into
+    # the live alarm and the legacy history only at the end -- see
+    # `_split_refusals` -- so the refusal itself stays one decision.
+    refused_filed: dict[str, list[Reflection]] = {}
     by_source: dict[str, list[Reflection]] = {}
     # Over every usable lesson: a refusal is a diagnostic about the WRITER, and
     # a factor name filed as a source is a defect whatever venue executed it.
@@ -778,7 +958,7 @@ def calibrate(
             # of an error. Refusing here makes it visible on the first cycle.
             # It cannot suppress a real source: the live caller passes
             # `dict(SOURCE_RELIABILITY)`, all 31 of them.
-            refused[source] = len(filed)
+            refused_filed[source] = filed
             continue
         rows = [r for r in filed if id(r) in learnable]
         if len(rows) < MIN_SOURCE_SAMPLE:
@@ -859,7 +1039,10 @@ def calibrate(
             reason="75th percentile of realised fill against the repriced estimate",
         ))
 
-    cal.refused_sources = refused
+    # Which sentence reports a refused name is the only thing the cutoff
+    # decides. The name was refused above and never reached a weight.
+    cal.refused_sources, cal.legacy_sources, cal.legacy_lessons = \
+        _split_refusals(refused_filed, legacy_before)
     cal.adjustments = adjustments
     return cal
 

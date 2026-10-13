@@ -88,7 +88,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 
 from tbot.compute.timeto import market_date
@@ -96,6 +96,8 @@ from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
 
 __all__ = [
+    "COOLOFF_AFTER_PROFIT",
+    "ENTRY_DECAY_HORIZON_HOURS",
     "EXIT_CONCESSION_CAP",
     "EXIT_CONCESSION_PER_UNFILLED",
     "MIN_TICK",
@@ -198,9 +200,11 @@ def _default_trend_exit_fee(trade_date: dt.date) -> float:
 
 class ExitReason(StrEnum):
     TARGET = "target"                 # the profit target was reached
+    QUICK_PROFIT = "quick_profit"     # a long lot is up the operator's small take-profit
     STOP = "stop"                     # the loss limit was reached
     TRAIL = "trail"                   # the volatility-scaled trailing stop was reached
     TREND = "trend"                   # a profitable position's trend turned adverse
+    LOSER_CUT = "loser_cut"           # a long lot under its price paid that never got into profit
     THETA = "theta"                   # decay is outrunning the remaining upside
     TIME = "time"                     # the holding window expired
     SESSION_END = "session_end"       # never hold this universe overnight
@@ -271,6 +275,21 @@ class ExitRules:
     towards stopping rather than away from it, and cost **$0.02 a position** --
     +$2,947 in total, which on this sample is a wash. It is adopted because the
     rule now means what it says, not because it earns anything.
+
+    **A dial since 13 Oct 2026 (STACK-1 / DYN-LITE).** The value reaches the engine from
+    ``config["stop_fraction"]`` -- default 0.50, the value it has always had, bounded 0.10 to
+    0.50 for a settings row and for a ``TBOT_STOP_FRACTION`` line alike -- in ``app.build``'s one
+    ``ExitRules(...)`` construction, and every reader (the trail's base stop, the standing
+    sell's price, the Positions page) takes it from this object so none can disagree. What it
+    is measured on is unchanged: the SELLABLE bid, firing on any quote.
+
+    The operator asked for minus 20 or 25 percent. The replay
+    (``docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md``, section 4.8) found no robust
+    stop level without an early cut: with no target, no clock and no cut a 20% stop was worth
+    -$171 / -$104 against no stop at all (sets A and B; the whipsawed lots cost $244 / $183),
+    and with the cut it was never worse (+$6 / +$6 / +$26 at 20%, sets A / A20 / B; in-sample,
+    below the floor of 30 windows, so a description). Tighten it together with
+    ``loser_cut_enabled``, not before; the boot says so when it is not.
     """
 
     max_hold_hours: float = 2.0
@@ -673,6 +692,102 @@ class ExitRules:
     defence in depth -- see
     ``test_a_trend_exit_fired_on_a_bar_that_had_not_closed``.
     """
+
+    # ------------------------------------------------------------ quick profit
+    # QUICK-PROFIT (operator override of CLAUDE.md section 4, 5 Oct 2026). Same
+    # Requirement Zero as exits v2: the switch's own dataclass default is OFF, so
+    # every bare ``ExitRules()`` -- every existing test, the research replays, the
+    # Strategy Lab -- decides exactly as before. The operator's "ships ON" lives in
+    # ``config.DEFAULTS["quick_profit_enabled"]`` and reaches the live engine through
+    # exactly one place, ``app.build``'s ``ExitRules(...)`` construction.
+
+    quick_profit_enabled: bool = False
+    """Master switch for the small take-profit (``ExitReason.QUICK_PROFIT``).
+
+    Off here by construction; on in the live engine by config. While off,
+    ``should_exit`` never returns ``QUICK_PROFIT`` however the dollar figure is set.
+    """
+
+    quick_profit_dollars: float = 12.0
+    """Sell a long lot once the BID is this many dollars a contract above the price paid.
+
+    Dollars per contract (one contract is 100 shares), measured on the sellable price --
+    the bid, the price the position can actually be sold at -- never on the mid, which is
+    a price nobody is offering (:func:`sellable_mark`). Evidence and its limits:
+    ``docs/audit/research/entry-timing.md`` ("RESULT of the third look"): of 49 counted
+    Webull trades only 5 reached the +50% target, and on the 11 lots with a recorded bid
+    path a take-profit of +$8 to +$15 turned -$56 into +$10 to +$24. In sample, five
+    independent windows, puts only; a hypothesis and an operator decision, not a finding.
+    """
+
+    # ----------------------------------------------------------------- loser cut
+    # STACK-1 / DYN-LITE (operator, 13 Oct 2026: "everything dynamic", a stop of minus 20 or
+    # 25 percent, "do it intelligently"). The switch's own dataclass default is OFF and its
+    # numbers are the shipped ones, so every bare ``ExitRules()`` -- every test, the research
+    # replays, the Strategy Lab -- decides exactly as before; the live engine reads the three
+    # keys from configuration in ``app.build``'s one ``ExitRules(...)`` construction. The stop
+    # dial is the existing ``stop_fraction`` field above: its value now reaches the engine from
+    # ``config["stop_fraction"]`` (default 0.50, the value it always had).
+
+    loser_cut_enabled: bool = False
+    """Master switch for the early cut of a lot that never got into profit (``LOSER_CUT``).
+
+    Off here by construction and off in ``config.DEFAULTS``: **a hypothesis recorded and not yet
+    a finding.** The replay behind it (``docs/audit/research/wk-dynamic-exit-replay-2026-10-13
+    .md``) priced a cut of lots that never reached +$5 at +$55 / +$35 / +$42 against the 1-hour
+    clock on three sets of 20-26 real lots -- 6 to 7 session dates, 11 to 17 independent windows
+    against a floor of 30, every set in-sample -- and the repository's own 2,014-session study
+    found no robust exit rule. It is built so that the shadow arms (``exit_arms``: CUT5, CUT10)
+    can collect the evidence that decides whether to turn it on. While off, ``should_exit``
+    never returns ``LOSER_CUT`` however the peak is supplied.
+    """
+
+    loser_cut_minutes: float = 10.0
+    """Trading minutes after the lot's OWN fill before the cut may fire (3 to 60 as a setting).
+
+    Trading minutes from the exchange calendar, never wall-clock: a lot filled at 15:55 and read
+    the next morning has had a handful of minutes, not eighteen hours.
+    """
+
+    loser_cut_reach_dollars: float = 5.0
+    """Dollars a contract above the price paid that, once printed, protects a lot from the cut.
+
+    A lot whose readable printed bid has EVER been at or above paid + this is not a loser the
+    cut may sell: it is the lot the +$12 tier is waiting for (1 to 20 as a setting).
+    """
+
+
+ENTRY_DECAY_HORIZON_HOURS: float = next(
+    f.default for f in fields(ExitRules) if f.name == "max_hold_hours")
+"""The hold, in trading hours, the ENTRY-side decay filters were derived for: 2.0.
+
+Two entry filters refuse a contract that decays faster than ``theta_budget *
+SESSION_HOURS / hold`` of its premium a day -- the opening drive's
+``select_contract`` and the desk's ``_candidate_universe`` -- and both used to take ``hold``
+from the exit ladder. On 2026-10-05 the operator shortened the LADDER's hold to one hour
+(QUICK-PROFIT, ``config["max_hold_hours"]``); following it would have doubled both
+ceilings from 65% to 130% of premium a day, which re-admits exactly the contracts the
+drive was measured to lose on (seven of nine real entries were struck at 95-97% a day;
+1-DTE expectancy -$7.75 a trade against -$0.56 at 6-8 DTE, on a two-hour hold). That is a
+change to which contracts are BOUGHT, nobody asked for it, and nothing measured it, so the
+filters are held at the horizon they were derived and measured for. Read from the
+declaration (not from ``ExitRules()``, whose other fields load the config), exactly as
+``rules._LADDER_TARGET_FRACTION`` is. Moving it is a decision for the operator and a
+measurement, not a side effect of an exit setting.
+"""
+
+
+COOLOFF_AFTER_PROFIT: frozenset[ExitReason] = frozenset({ExitReason.QUICK_PROFIT})
+"""Exit reasons after which the contract is not bought straight back (QUICK-PROFIT-2, F10).
+
+A loss has a cooling-off (``Engine._cooling_off``: a stop is a thesis the market falsified), and
+a profitable close had none. After a quick-profit sale the desk could, in the SAME tick -- exits
+run before entries -- buy the identical contract at the ask and pay the spread a second time for
+one thesis (traced: sold at the bid 1.32, bought back at 1.34, position open again). The engine
+holds a contract sold for one of these reasons out of the entry loop for
+``reentry_after_profit_cooloff_minutes``. A set, not a flag on the reason, so the engine names no
+reason: it asks whether the reason is in here.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1476,6 +1591,45 @@ def donchian_trend_verdict(
                f"on {edge_ts}, still holding")
 
 
+def quick_profit_bid(sellable: float | None, printed_bid: float | None,
+                     quote_age_s: float | None, rules: ExitRules) -> float | None:
+    """The bid the quick-profit tier may be measured on, or ``None`` when it is withheld.
+
+    Three conditions, each the mistake a reviewer found in the first build:
+
+    * **A readable bid.** ``sellable`` must be a finite positive number. No bid, no fire: an
+      optional profit tier that fires on a mid nobody bid is the TREND mistake again.
+    * **A fresh quote.** ``quote_age_s`` must be finite, non-negative and at most
+      :attr:`ExitRules.trail_max_quote_age_s`; ``None`` is unknown and unknown counts as
+      stale. The live build computed the age and never passed it, so a $12 "profit" was
+      sold off a bid nobody had seen in forty minutes.
+    * **A printed bid.** ``sellable`` is the corrected mark less the half spread, which after a
+      freshmark shift is a modelled price the book never printed, while the order is struck at
+      the worse of that and the PRINTED bid. Reviewer reproduction: recorded 1.14/1.18, paid
+      1.20, shifted mid 1.36 -> sellable 1.34 fired "+$14", the order went out at 1.14 and
+      booked -$6.00 labelled ``quick_profit``. The price returned is the lower of the two,
+      rounded DOWN to the tick the way :func:`exit_limit` rounds the limit, so the trigger
+      can never exceed what the order can book. ``printed_bid=None`` is "none supplied" and
+      leaves ``sellable``; a non-finite or non-positive one is a bid the order cannot be
+      struck at, and withholds the tier.
+    """
+    if sellable is None or not math.isfinite(sellable) or sellable <= 0.0:
+        return None
+    age = quote_age_s
+    if (age is None or not math.isfinite(age) or age < 0.0
+            or age > rules.trail_max_quote_age_s):
+        return None
+    bid = float(sellable)
+    if printed_bid is not None:
+        if not math.isfinite(printed_bid) or printed_bid <= 0.0:
+            return None
+        bid = min(bid, float(printed_bid))
+    from tbot.compute.repricer import round_to_tick
+
+    bid = round_to_tick(bid, "down")
+    return bid if bid > 0.0 else None
+
+
 def should_exit(
     *,
     now: dt.datetime,
@@ -1493,6 +1647,9 @@ def should_exit(
     trend_verdict: TrendVerdict | None = None,
     qty: int = 1,
     exit_fees: float | None = None,
+    quote_age_s: float | None = None,
+    printed_bid: float | None = None,
+    peak_bid: float | None = None,
 ) -> ExitDecision:
     """Decide whether to close one position.
 
@@ -1582,8 +1739,38 @@ def should_exit(
       decision. See
       ``test_a_trend_exit_fired_on_a_gross_profit_that_was_a_net_loss_after_fees``.
 
+    ``quote_age_s`` and ``printed_bid`` are read by ``QUICK_PROFIT`` and by nothing else, and
+    each answers a different way the tier could fire on a price the position cannot sell at
+    (QUICK-PROFIT-2, 2026-10-13; see :func:`quick_profit_bid`):
+
+    * ``quote_age_s`` is how old the quote behind ``sellable`` is. The tier is an OPTIONAL
+      profit-taking rung, so unlike STOP it is withheld on a quote that is stale or of
+      unknown age -- ``None`` is unknown, and unknown counts as stale, exactly as
+      ``exit_arms._readable`` and the trail's raise gate read it. A caller that does not
+      pass it gets no quick profit, which is the safe direction for a rung that can only
+      sell a winner early. See
+      ``test_a_quick_profit_was_sold_off_a_bid_nobody_had_seen_in_forty_minutes``.
+    * ``printed_bid`` is the bid the book printed for this contract, the price the sell
+      order is struck at (:func:`exit_limit` takes the worse of it and ``sellable``, and the
+      fill is priced at the worse of the recorded and corrected views). ``sellable`` can be
+      a freshmark-SHIFTED modelled mark the book never printed; the gain is therefore
+      measured on the lower of the two, so the trigger can never exceed what the order can
+      book. ``None`` means "no printed bid supplied" (a replay, a test) and leaves
+      ``sellable`` alone; a NON-FINITE or non-positive one withholds the tier, because the
+      order would then be struck at the minimum tick. See
+      ``test_a_quick_profit_fired_on_a_modelled_bid_the_book_never_printed``.
+
+    ``peak_bid`` is read by ``LOSER_CUT`` and by nothing else (STACK-1 / DYN-LITE): the highest
+    readable PRINTED bid this lot has had since its own fill, from
+    :mod:`tbot.risk.loser_cut`, or ``None`` when the path since the fill is not established (a
+    restart the recorded book could not bridge, an unread stretch, another venue's lot). It is
+    **unknown, never zero**: with ``None`` the cut does not fire, because "never reached +$5" is a
+    claim about the whole path and a hole in the path cannot support it. The stop is the backstop
+    for every lot the cut declines. See ``test_a_loser_cut_forgot_the_peak_after_a_restart``.
+
     Precedence (section 3.4): expired, UNPRICEABLE, DTE floor, SESSION_END,
-    TARGET, STOP, **TRAIL**, **TREND**, THETA, TIME/hold-extension.
+    TARGET, **QUICK_PROFIT**, STOP, **TRAIL**, **TREND**, **LOSER_CUT**, THETA,
+    TIME/hold-extension.
     """
     r = rules or ExitRules()
 
@@ -1722,6 +1909,37 @@ def should_exit(
     if change >= r.target_fraction and not trail_is_holding_this_position_open:
         return ExitDecision(ExitReason.TARGET, f"{change:+.0%} against a "
                                                f"{r.target_fraction:+.0%} target")
+    # QUICK_PROFIT: where TARGET sits in the precedence list, and checked after it, so
+    # a position the old ladder would have sold is sold, and named, exactly as before.
+    #
+    # Three things about the number it fires on. (1) The BID (`sellable`), not the mark:
+    # the sale happens at the bid, so a trigger on the mid books a profit smaller than the
+    # one the rule quotes by half a spread plus the fees. (2) No bid, no fire -- an
+    # unreadable spread falls back to the mark for the STOP, because a stop that does not
+    # fire loses money; an optional profit tier that fires on a mid nobody bid is the
+    # TREND mistake again (unknown is not zero), so it is withheld. (3) A long, bought lot
+    # only: `qty` must be positive. A short is a leg this bot never closes by selling, and
+    # the engine refuses to evaluate one at all (BOOK SHORT); this is the function's own
+    # second gate. (4) A quote that is FRESH and a bid that was PRINTED: see
+    # `quick_profit_bid`. The stop is never gated on either, because a stop that does not
+    # fire loses money; this rung can only sell a winner early, so doubt withholds it.
+    #
+    # Deliberately NOT suppressed by an active trail, unlike the +50% target (S4). The
+    # target is the rung the trail exists to run past; this tier is the opposite instruction
+    # -- a position that is up a little is SOLD -- and an active trail needs the bid to have
+    # risen by its own distance first, which is exactly the position this tier is for.
+    if (r.quick_profit_enabled and qty > 0
+            and math.isfinite(r.quick_profit_dollars) and r.quick_profit_dollars > 0.0):
+        qp_bid = quick_profit_bid(sellable, printed_bid, quote_age_s, r)
+        if qp_bid is not None:
+            # Whole hundredths of a cent, not raw floats: 1.07 - 0.95 is not exactly 0.12.
+            gain = round((qp_bid - entry_price) * 100.0, 4)
+            if gain >= r.quick_profit_dollars:
+                return ExitDecision(
+                    ExitReason.QUICK_PROFIT,
+                    f"the bid ${qp_bid:.2f} is ${gain:.2f} a contract above the "
+                    f"${entry_price:.2f} paid, against a ${r.quick_profit_dollars:.2f} "
+                    f"quick profit")
     # Unknown is not zero: with no readable spread the stop falls back to the
     # mark, which is exactly the behaviour that stood before. What must never
     # happen is a stop that does not fire because a quote could not be read.
@@ -1867,6 +2085,49 @@ def should_exit(
                     f"{trend_verdict.reason}, net ${net_profit:,.2f} after "
                     f"${fees:,.2f} assumed exit fees "
                     f"({stop_change:+.0%} gross on the {basis})")
+
+    # 7b. The loser cut (STACK-1 / DYN-LITE), off unless `rules.loser_cut_enabled`.
+    #
+    #    A LONG lot, at least `loser_cut_minutes` TRADING minutes after its own fill, whose bid
+    #    is BELOW the price paid and has never printed at or above paid + `loser_cut_reach_
+    #    dollars` since the fill, is sold -- through the same marketable limit, confirmation and
+    #    idempotent key as every other reason (the engine has one sell path and names no reason).
+    #
+    #    Placed after STOP, TRAIL and TREND on purpose: every rule that already decides keeps its
+    #    own name and its own price, and this one only converts what would have been THETA, TIME
+    #    or a hold. It therefore cannot move a decision the old ladder would have made as a stop
+    #    or a profit -- the equivalence ``test_loser_cut_off_changed_the_old_ladder`` pins on a
+    #    grid, and with the switch off nothing below this line runs at all.
+    #
+    #    Preconditions, exactly as QUICK_PROFIT's and for the same reasons (it is an OPTIONAL
+    #    rung that sells early): a readable, FRESH, PRINTED bid (:func:`quick_profit_bid`: the
+    #    lower of the corrected and the printed bid, rounded down to the tick, withheld on a
+    #    stale or unknown age and on a non-finite printed bid) and a ``peak_bid`` the caller
+    #    established. Neither: no cut. Unknown is not zero -- an unread bid is not "under the
+    #    price paid", and an unestablished peak is not "never reached"; the stop is the backstop.
+    #
+    #    `qty > 0`: a short is a leg this bot never closes by selling (the engine refuses to
+    #    evaluate one at all, BOOK SHORT) and the engine withholds the peak from every lot of a
+    #    book that holds one, so a spread leg is not cut on its own.
+    if (r.loser_cut_enabled and qty > 0 and peak_bid is not None
+            and math.isfinite(peak_bid) and peak_bid > 0.0
+            and math.isfinite(r.loser_cut_minutes) and r.loser_cut_minutes > 0.0
+            and math.isfinite(r.loser_cut_reach_dollars) and r.loser_cut_reach_dollars > 0.0):
+        cut_bid = quick_profit_bid(sellable, printed_bid, quote_age_s, r)
+        if cut_bid is not None:
+            # Whole hundredths of a cent, not raw floats (1.07 - 0.95 is not exactly 0.12), and
+            # the same epsilon `exit_arms.cap_trigger` uses on a clock that lands on the minute.
+            under_by = round((entry_price - cut_bid) * 100.0, 4)
+            reached = round((peak_bid - entry_price) * 100.0, 4) >= r.loser_cut_reach_dollars
+            if under_by > 0.0 and not reached:
+                held_min = trading_hours_between(opened_at, now) * 60.0
+                if held_min + 1e-6 >= r.loser_cut_minutes:
+                    return ExitDecision(
+                        ExitReason.LOSER_CUT,
+                        f"the bid ${cut_bid:.2f} is ${under_by:.2f} a contract under the "
+                        f"${entry_price:.2f} paid, {held_min:.0f} trading minutes after the "
+                        f"fill (limit {r.loser_cut_minutes:.0f}), and no printed bid since has "
+                        f"reached +${r.loser_cut_reach_dollars:.2f} (highest ${peak_bid:.2f})")
 
     # 8. Decay. The reason this module leads with time rather than price.
     #

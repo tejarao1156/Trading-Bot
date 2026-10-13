@@ -22,6 +22,7 @@ truncated rather than allowed to run into the next tick (EC-92).
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import logging
 import math
@@ -34,6 +35,7 @@ from dataclasses import dataclass, field, fields, replace
 from tbot.broker.base import (
     VENUE_UNKNOWN,
     Broker,
+    BrokerError,
     Fill,
     PlacedOrder,
     Protection,
@@ -51,6 +53,14 @@ from tbot.ops.health import (
     Level,
     venue_halt_reason,
 )
+from tbot.ops.hostclock import (
+    STAGE_HOST_SLEEP_GAP,
+    CycleWatch,
+    HostClock,
+    gap_threshold_s,
+    real_host_clock,
+    wake_between,
+)
 from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt, float_state
 from tbot.risk.exit_arms import (
     ARMS,
@@ -64,6 +74,7 @@ from tbot.risk.exit_arms import (
     session_flatten_at,
 )
 from tbot.risk.exits import (
+    COOLOFF_AFTER_PROFIT,
     MIN_TICK,
     ExitReason,
     ExitRules,
@@ -78,6 +89,12 @@ from tbot.risk.exits import (
     trail_distance,
     update_high_water_mark,
 )
+from tbot.risk.loser_cut import (
+    PeakState,
+    derive_peak_from_book,
+    fresh_state,
+)
+from tbot.risk.loser_cut import observe as observe_peak
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
 )
@@ -107,7 +124,21 @@ __all__ = [
     "VENUE_FILL_KEY_PREFIX",
     "CycleResult",
     "Engine",
+    "HostSleptError",
 ]
+
+
+class HostSleptError(BrokerError):
+    """Raised before an order is sent, because this cycle's clock cannot be trusted.
+
+    A :class:`~tbot.broker.base.BrokerError` on purpose: it is the same kind of
+    refusal the adapter already makes when there is no time left -- *nothing was
+    sent* -- and every handler that treats a refused submit correctly already
+    catches that. Never raised after a send; the only place it is raised is
+    :meth:`Engine._offer_budget`, on :meth:`Engine._clear_to_send`'s word,
+    immediately before one.
+    """
+
 
 PROTECTIVE_ORDERS_KEY = "protective_orders_enabled"
 """The one config key that arms the standing sell. ``False`` in ``DEFAULTS``.
@@ -1009,6 +1040,32 @@ class Engine:
     held -- but an ERROR repeated every sixty seconds for a session is how a
     log stops being read, which this repository has paid for once already.
     """
+    _profit_taken_at: dict[str, dt.datetime] = field(default_factory=dict, repr=False)
+    """Contracts this process sold, flat, for a reason in ``COOLOFF_AFTER_PROFIT``: occ -> when.
+
+    The memory behind the profit cooling-off (QUICK-PROFIT-2, F10). *Writer:* ``_run_exits``,
+    the cycle the sale closes the lot, and :meth:`seed_profit_taken` at boot from the ledger's
+    own round trips. *Reader:* the entry loop in :meth:`tick`, through
+    :meth:`_profit_cooloff`, which refuses a candidate on a contract in it for
+    ``reentry_after_profit_cooloff_minutes`` of the same session. *Restart:* an in-memory map,
+    so a restart would forget it; ``Application`` re-seeds it from the ledger. *Venue:* keyed
+    by contract, and a contract is held at one venue.
+    """
+    _loser_peaks: dict[tuple[str, str, dt.datetime], PeakState] = field(
+        default_factory=dict, repr=False)
+    """What this process knows of each held lot's bids since its fill, for the loser cut.
+
+    STACK-1 / DYN-LITE; the four things CLAUDE.md asks be named. *Writer:*
+    :meth:`_loser_cut_peak`, once per held long position per cycle in the exit stage, and only
+    while ``loser_cut_enabled`` -- with the switch off nothing is read, kept or written, which is
+    what ``test_loser_cut_off_changed_the_old_ladder`` pins. *Reader:* the same method's return
+    value, handed to ``should_exit(peak_bid=...)``; the cut fires on nothing else. *Across a
+    restart:* gone, and RE-DERIVED, not forgotten -- a lot opened before this process started has
+    its peak read back from the recorded option book (:func:`tbot.risk.loser_cut.
+    derive_peak_from_book`), and a path the book cannot bridge is "not established", on which the
+    cut does not fire. *Which venue:* the key carries the position's own venue, its contract and
+    its own fill time, so a re-opened contract or a lot at another venue never inherits a peak.
+    """
     _unfilled_exit_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive cycles a position's exit came back with no fill.
 
@@ -1253,6 +1310,44 @@ class Engine:
     this process and always answers.
     """
 
+    host_clock: HostClock | None = None
+    """Both clocks, read together, for the host-sleep guard (OPS-D1).
+
+    ``None`` is the real pair (UTC wall time and ``time.monotonic``). A callable
+    so a test can put a machine to sleep -- wall clock +600 s, monotonic +2 s --
+    without sleeping. See :mod:`tbot.ops.hostclock`, which says what the guard
+    is for and what it is not.
+
+    **Writer:** :meth:`begin_cycle`, called first thing by the loop
+    (``Application.run_once``), and :meth:`_open_watch` for a bare ``tick``.
+    **Readers:** :meth:`_stale_cycle` at the stage boundaries, and
+    :meth:`_clear_to_send` immediately before every order. **Across a restart:**
+    nothing is carried and nothing needs to be -- a new process reconciles
+    before its first decision anyway. **Which venue:** none; a sleep is a
+    property of the host, not of an account.
+    """
+    _armed_watch: CycleWatch | None = field(default=None, repr=False)
+    """The stopwatch the loop started for the tick it is about to run."""
+    _watch: CycleWatch | None = field(default=None, repr=False)
+    """The stopwatch of the tick in progress; ``None`` outside one, and then
+    every guard below reads "nothing seen" and the engine behaves as before."""
+    _watch_result: CycleResult | None = field(default=None, repr=False)
+    """The tick in progress's own result, so a refusal made deep inside a stage
+    can say so in the cycle record without a ``result`` argument threaded
+    through every caller."""
+    _last_look: tuple[dt.datetime, float] | None = field(default=None, repr=False)
+    """The last point at which both clocks were read together (the last cycle
+    start, or the moment a sleep was found): what a wake *between* cycles is
+    measured from."""
+    _wake_note: str | None = field(default=None, repr=False)
+    """A sleep found between cycles, waiting to be written into the next
+    tick's record. Consumed by :meth:`_open_watch`."""
+    _guard_refused: set[str] = field(default_factory=set, repr=False)
+    """Contracts whose exit the clock guard held back before the interlock, this
+    cycle. Read and cleared by :meth:`_forgive_refused_exits`, so a refusal that
+    sent nothing is not later reported as a standing sell that would not come
+    off (``EXIT NOT SENT: ... could not be confirmed withdrawn``)."""
+
     # ------------------------------------------------------------------ tick
     def tick(self, now: dt.datetime) -> CycleResult:
         started = time.monotonic()
@@ -1262,6 +1357,10 @@ class Engine:
 
         result = CycleResult(at=local, level=self.ladder.level, market_open=market_open)
         self.cycles += 1
+        # This cycle's two stopwatches (OPS-D1). Claimed here, from the loop,
+        # where the clock it holds was made: see `tbot.ops.hostclock` for why a
+        # monotonic budget cannot see the host sleep and the wall clock can.
+        self._open_watch(now, result)
 
         # The attempt counters are per session, because the session is part of
         # what they count. Dropped on the turnover so a process that runs for
@@ -1323,6 +1422,14 @@ class Engine:
 
         result.news_items = len(news)
         result.chain_contracts = len(snapshot.quotes) if snapshot else 0
+        # A cycle that slept through its own ingest holds a clock and a book
+        # that are both old, and what it fetched after waking is stamped with
+        # the clock it went to sleep on. Nothing below may be believed, not
+        # even the spot trail, which would record the post-wake price at the
+        # pre-sleep time. See `_stale_cycle`.
+        if self._stale_cycle(result, "after the ingest"):
+            result.elapsed_s = time.monotonic() - started
+            return result
         if snapshot is not None and fetched_chain:
             # Only on a real fetch. Re-noting a reused snapshot would fill the
             # spot trail with copies of one price and make a flat weekend look
@@ -1556,7 +1663,7 @@ class Engine:
                 # order-history read when there is not enough left to pay for
                 # it, which is the difference between discovery seeing less on
                 # one cycle and the cycle overrunning.
-                self._offer_budget(started)
+                self._offer_budget(started, sending=False)
                 found = list(self.broker.reconcile() or [])
                 self.reconciled = True
                 reconciled_now = True
@@ -1581,6 +1688,13 @@ class Engine:
         except Exception as exc:
             log.exception("venue fill discovery failed; the book is unchanged")
             result.errors.append(f"discovery: {type(exc).__name__}: {exc}")
+
+        # What the venue holds is now booked, and that is true whatever the
+        # clock says. What this cycle was about to *do* about it was decided on
+        # a clock and a book that a sleep may have just made old.
+        if self._stale_cycle(result, "after the venue was reconciled"):
+            result.elapsed_s = time.monotonic() - started
+            return result
 
         # 4a. What the venue says is standing against each open position.
         #
@@ -1670,11 +1784,23 @@ class Engine:
             #     on resting -- which is what keeps it consistent with the rule
             #     that no halt, gate or budget may take a protective order off.
             try:
-                self._maintain_protection(now, marks, snapshot, result)
+                # Placing, amending and cancelling a standing sell are orders
+                # priced off this cycle's book; a cycle that slept through the
+                # exit stage maintains none of them (OPS-D1).
+                if not self._stale_cycle(
+                        result, "after the exits and before the standing sells"):
+                    self._maintain_protection(now, marks, snapshot, result)
             except Exception as exc:
                 log.exception("the standing sells could not be maintained; "
                               "in-process exits are unaffected")
                 result.errors.append(f"protection: {type(exc).__name__}: {exc}")
+
+        # A sleep during the exit stage -- a submit polls the venue for up to
+        # the cycle budget, in monotonic seconds -- leaves a cycle with a stale
+        # clock about to open a position on it. No entry is built on one.
+        if self._stale_cycle(result, "before the entry stage"):
+            result.elapsed_s = time.monotonic() - started
+            return result
 
         # 5b. The approval gate. **After the exits, deliberately.**
         #
@@ -1831,6 +1957,21 @@ class Engine:
                     f"{cooling[occ][0]:.2f} trading hours ago, inside the "
                     f"{self._cooldown_hours():.1f}-hour cooling-off window")
                 continue
+            # A contract just sold for a profit is not bought straight back at the ask:
+            # exits run before entries in this very tick, and the spread is paid again for
+            # the same thesis. Same shape as the loss cooling-off above and recomputed per
+            # candidate for the same reason.
+            sold = self._profit_cooloff(now)
+            sold_back = [leg.quote.occ_symbol for leg in intent.legs
+                         if leg.quote.occ_symbol in sold]
+            if sold_back:
+                occ = sold_back[0]
+                result.errors.append(
+                    f"no entry in {occ}: it was sold for a profit {sold[occ]:.0f} trading "
+                    f"minutes ago, inside the "
+                    f"{self._profit_cooloff_minutes():.0f}-minute window in which buying it "
+                    f"back pays the spread again for the same thesis")
+                continue
             # Recomputed for every candidate, not once per tick. Cash, buying
             # power and the day's friction all move as orders fill, so a single
             # snapshot of account state would let a whole tick's worth of trades
@@ -1953,15 +2094,232 @@ class Engine:
                 # whole cadence, sixty seconds live, and the cycle that opened
                 # a position is exactly the one that can end in a crash, a
                 # deploy or a laptop lid.
-                self._arm_protection(order, now, result)
+                if not self._stale_cycle(
+                        result, "after the entry and before its standing sell"):
+                    self._arm_protection(order, now, result)
             except Exception as exc:
                 # The outcome is unknown, so the key is not retired: the next
                 # cycle's identical proposal reuses it and the venue returns the
                 # order it already has instead of opening a second position.
-                result.errors.append(f"submit: {type(exc).__name__}: {exc}")
+                #
+                # Not for the clock guard's own refusal (OPS-D1): nothing was
+                # sent, and the cycle's record already carries it once, under
+                # its stage name and with the seconds.
+                if not isinstance(exc, HostSleptError):
+                    result.errors.append(
+                        f"submit: {type(exc).__name__}: {exc}")
 
         result.elapsed_s = time.monotonic() - started
         return result
+
+    # ------------------------------------------------- host sleep (OPS-D1)
+    def begin_cycle(self, now: dt.datetime) -> None:
+        """Start this cycle's two stopwatches. The loop's first act of a cycle.
+
+        Called by ``Application.run_once`` at the instant it makes the clock it
+        will hand to :meth:`tick` -- not from inside ``tick``, because the stages
+        that run before it (rates, the chart, the spot poll, the venue check)
+        are network calls too, and a machine that slept in one of them arrives
+        at ``tick`` holding a clock that is already old.
+
+        It also does the second half of the guard: the look *between* cycles.
+        If the wall clock has moved on by more than three cadences since the
+        last cycle began and the monotonic clock saw almost none of it, the
+        host was asleep while no cycle was running. No single cycle can see
+        that, and what it leaves behind is a book, a set of marks and a list of
+        what the venue holds that are all from before the sleep. The next
+        decision is therefore taken through the engine's own first-reconcile
+        gate (``reconciled = False``), the one every restart already goes
+        through, and the finding is written into that cycle's record.
+
+        Never raises: a clock that cannot be read leaves the engine behaving
+        exactly as it did before this guard existed.
+        """
+        try:
+            clock = self.host_clock or real_host_clock
+            config = getattr(self, "config", None)
+            limit = gap_threshold_s(config)
+            watch = CycleWatch(clock, now, limit)
+            self._armed_watch = watch
+            look = (watch.wall0, watch.mono0)
+            previous, self._last_look = self._last_look, look
+            if previous is None:
+                return
+            cadence = float((config or {}).get("cycle_seconds") or 60.0)
+            wake = wake_between(previous, look, cadence_s=cadence,
+                                threshold_s=limit)
+            if wake is None:
+                return
+            self.reconciled = False
+            self._wake_note = (
+                f"{STAGE_HOST_SLEEP_GAP}: the host slept {wake.slept_s:.0f}s "
+                f"between cycles (consecutive cycle starts were "
+                f"{wake.wall_gap_s:.0f}s apart on the wall clock and "
+                f"{wake.mono_gap_s:.0f}s on the monotonic clock; the cadence "
+                f"is {cadence:.0f}s and the limit {limit:.0f}s). The book, "
+                f"the marks and the venue's order list held from before the "
+                f"sleep are not trusted: this cycle reconciles with the venue "
+                f"before it decides anything")
+            log.error("%s", self._wake_note)
+        except Exception:
+            log.exception("the host clock guard could not start this cycle's "
+                          "stopwatch; the cycle goes on without it")
+
+    def _open_watch(self, now: dt.datetime, result: CycleResult) -> None:
+        """Claim the stopwatch the loop armed for this tick, or start one now.
+
+        A tick the loop did not arm (a test, a replay, ``--once``) is measured
+        from its own start, which is still all of the cycle it controls. A
+        stopwatch armed for a different clock is not reused: it measured some
+        other cycle. Never raises.
+        """
+        try:
+            armed, self._armed_watch = self._armed_watch, None
+            if armed is None or armed.cycle_now != now:
+                armed = CycleWatch(self.host_clock or real_host_clock, now,
+                                   gap_threshold_s(getattr(self, "config", None)))
+            self._watch = armed
+            self._watch_result = result
+            note, self._wake_note = self._wake_note, None
+            if note is not None:
+                result.errors.append(note)
+        except Exception:
+            self._watch = None
+            self._watch_result = None
+            log.exception("the host clock guard could not open this cycle's "
+                          "stopwatch; the cycle goes on without it")
+
+    def _declare_stale(self, note: str, *, slept: bool) -> None:
+        """Write a refusal into the cycle record, once, and arrange the recovery.
+
+        **Loud, not silent.** The sentence goes in ``result.errors`` -- which is
+        what ``/api/cycles`` serves and ``app._record_refusals`` files in the
+        rejection table, so it survives a restart and reaches the page -- and
+        in the log at ERROR. The cycle's level reads ``L0_HALTED`` for the
+        record: nothing may be sent this cycle, which is what that level means,
+        and learning reads the level of a cycle to exclude a period the system
+        was degraded in. The ladder itself is not touched; the next cycle
+        evaluates it from live health as always. (Only the cycle that slept is
+        marked: the cycle after a wake is healthy, on a fresh clock after a
+        reconcile, and an entry it opens is not stamped impaired at birth.)
+
+        **Recovery is the existing path.** ``reconciled = False`` makes the next
+        tick take the gate that every restart takes: the venue is asked what
+        exists before any decision, on a fresh clock from the loop.
+        """
+        watch, result = self._watch, self._watch_result
+        if watch is None or result is None:
+            return
+        first = not (watch.said if slept else watch.session_said)
+        if slept:
+            watch.said = True
+        else:
+            watch.session_said = True
+        if not first:
+            return
+        result.errors.append(note)
+        result.level = Level.L0_HALTED
+        if slept:
+            self.reconciled = False
+            # Counted from here, so the next cycle's look between starts does
+            # not find the same sleep a second time.
+            with contextlib.suppress(Exception):
+                self._last_look = watch.clock()
+        log.error("%s", note)
+
+    def _stale_cycle(self, result: CycleResult, where: str) -> bool:
+        """Has this cycle slept? The stage boundary's question; never raises.
+
+        ``True`` means the caller must stop and return the result as it
+        stands: nothing is sent, nothing is opened, and the record already says
+        why. ``False`` is a pair of clock reads and a subtraction, and every
+        cycle that has not slept goes straight through.
+
+        The caller passes ``result`` for symmetry and for the test that reads
+        the signature; the finding is written to the tick's own result
+        (:attr:`_watch_result`), which is the same object.
+        """
+        watch = self._watch
+        if watch is None:
+            return False
+        try:
+            note = watch.sleep_note(where)
+            if note is None:
+                return False
+            self._declare_stale(note, slept=True)
+            return True
+        except Exception:
+            log.exception("the host clock guard failed at %s; the cycle goes "
+                          "on as it would have without it", where)
+            return False
+
+    def _clear_to_send(self, now: dt.datetime | None = None) -> str | None:
+        """The sentence that stops an order, or ``None`` if it may go.
+
+        Two refusals, both made **before anything is sent**, which is the only
+        kind of refusal that costs nothing:
+
+        * the cycle slept (:meth:`CycleWatch.sleep_note`): its clock and every
+          price it holds are old by the sleep;
+        * the exchange is not open at the wall clock *now* -- the cycle's clock
+          moved on by the real elapsed time (:meth:`CycleWatch.session_note`).
+          This is "session end is judged at the moment of sending": a flatten
+          built at 15:47 for "13 min to close" and held thirteen minutes by a
+          hung call reaches the venue at 16:00:06, after the bell.
+
+        ``now`` is the clock of the stage asking. When it is given and is not
+        the clock of the tick in progress, the stage is being driven directly
+        (a test, a tool) and is not part of the cycle this stopwatch measures;
+        it is cleared, as it was before the guard existed.
+
+        Never raises. A guard that fails reads as "clear": the cost of a guard
+        bug must never be an exit that does not go.
+        """
+        watch = self._watch
+        if watch is None:
+            return None
+        if now is not None and now != watch.cycle_now:
+            return None
+        try:
+            note = watch.sleep_note("immediately before an order was sent")
+            if note is not None:
+                self._declare_stale(note, slept=True)
+                return note
+            note = watch.session_note()
+            if note is not None:
+                self._declare_stale(note, slept=False)
+                return note
+        except Exception:
+            log.exception("the host clock guard failed before an order; the "
+                          "order is judged as it would have been without it")
+        return None
+
+    def _forgive_refused_exits(self) -> None:
+        """An exit the clock guard refused was never sent, so nothing is unknown.
+
+        ``_run_exits`` treats every raise out of ``broker.submit`` as an exit
+        whose outcome is unknown: it marks the contract, and the next cycle
+        will not send a second sell until the venue has said nothing rests on
+        it. That is right for a place that timed out and wrong for a refusal
+        made *before* the place -- it would hold a flatten back a cycle, and
+        longer if the venue's open orders cannot be read, because of an order
+        that does not exist. The guard's own exception names itself in the
+        record the stage left, so the mark is lifted for exactly those
+        contracts and no others. A real submit that raised stays marked.
+
+        The same goes for an exit the guard held back *before* the interlock,
+        which the stage counts as one held by a standing sell that would not
+        come off: that count is dropped for the contracts the guard named.
+        """
+        refused = getattr(self, "_guard_refused", None)
+        if refused:
+            for occ in list(refused):
+                self._deferred_exit_cycles.pop(occ, None)
+            refused.clear()
+        for occ, (_, why) in list(self._unsent_exit_cycles.items()):
+            if HostSleptError.__name__ in why:
+                self._unsent_exit_cycles.pop(occ, None)
+                self._exit_outcome_unknown.discard(occ)
 
     # ------------------------------------------------------ venue discovery
     def _book_discovered(self, orders: list[PlacedOrder], result: CycleResult,
@@ -2621,7 +2979,7 @@ class Engine:
 
     # ------------------------------------------------------------------ exits
     def _offer_budget(self, started: float | None, *,
-                      floor: float | None = None) -> None:
+                      floor: float | None = None, sending: bool = True) -> None:
         """Tell the broker how much of this cycle is left, before it is spent.
 
         A no-op for the simulator, which does no I/O. It matters for a venue on
@@ -2647,6 +3005,15 @@ class Engine:
         risk is reduced, so it is never gated on the permission to take new
         risk*. An exit that runs the cycle eight seconds long is strictly
         better than a stop that is never sent.
+
+        **It is also the last gate before an order (OPS-D1).** Called
+        immediately before every ``broker.submit`` -- entries and exits alike
+        -- it raises :class:`HostSleptError` when the cycle's clock cannot be
+        trusted (the host slept in it, or it has run past the bell), so that
+        nothing is sent. A floor does not override that: an exit priced and
+        timed on a clock that is no longer true is not the stop this docstring
+        is protecting. ``sending=False`` is for the one call that is not before
+        an order, the reconcile's.
         """
         if started is None:
             return
@@ -2658,6 +3025,15 @@ class Engine:
         except Exception:
             log.exception("broker refused a cycle budget; the submit goes ahead "
                           "on whatever ceiling it has of its own")
+        # The last thing before the order: the one line every submit passes
+        # through, entries and exits alike, and the one a stage cannot skip.
+        # Reconcile calls this too and sends nothing, so it says `sending`. A
+        # direct drive of the exit stage (`started is None`) has returned above
+        # and has no cycle's clock to be stale.
+        if sending:
+            why = self._clear_to_send()
+            if why is not None:
+                raise HostSleptError(why)
 
     def _trail_step(self, pos, *, now: dt.datetime, quote, mark: float | None,
                     sellable: float | None, spot: float | None,
@@ -2789,6 +3165,80 @@ class Engine:
         state = "active" if trail_sized else "frozen (last reading kept)"
         hwm_text = f"{hwm:.2f}" if hwm is not None else "unknown"
         return f"trail: {state}, high-water mark {hwm_text}, stop {trail_stop:.2f}"
+
+    def _loser_cut_peak(self, pos, *, now: dt.datetime, quote,
+                        quote_age_s: float | None) -> float | None:
+        """The highest readable printed bid ``pos`` has had since its fill, or ``None``.
+
+        The writer and the reader of the loser cut's memory (STACK-1 / DYN-LITE; see
+        :mod:`tbot.risk.loser_cut` for why it is not just a number in a dict). ``None`` means
+        "do not cut", and it means it in five different ways, each said where it happens:
+
+        * the switch is off -- **nothing is read, kept or written**, so a switch-off process is
+          byte for byte the engine that existed before this;
+        * the position is not a long lot with a known fill time;
+        * the book holds a short anywhere (a spread's other leg, or a ledger inconsistency the
+          exit stage refuses to manage): this lot is not a single leg this rule may sell alone;
+        * the path since the fill is not established: a restart the recorded book could not
+          bridge, or a stretch of more than five minutes this process did not read;
+        * nothing readable has been printed yet.
+
+        A lot opened by THIS process is watched from its fill. A lot opened before it started
+        has its peak re-derived once from the recorded option book, which is what makes a
+        restart not forget that a lot was once up $6. Never raises: a failure here is
+        "unknown", and the real exit stage runs exactly as it would without the cut.
+        """
+        rules = self.exit_rules
+        if rules is None or not rules.loser_cut_enabled:
+            return None
+        try:
+            if pos.quantity <= 0 or pos.opened_at is None:
+                return None
+            if any(p.quantity < 0 for p in self.portfolio.open_positions):
+                return None
+            key = (pos.venue or VENUE_UNKNOWN, pos.occ_symbol, pos.opened_at)
+            state = self._loser_peaks.get(key)
+            if state is None:
+                if pos.opened_at >= self.process_started_at:
+                    state = fresh_state(pos.opened_at)
+                else:
+                    state = self._loser_cut_reseed(pos, now, rules)
+            before = state.established
+            state = observe_peak(
+                state, now=now, bid=None if quote is None else getattr(quote, "bid", None),
+                age_s=quote_age_s, max_age_s=rules.trail_max_quote_age_s)
+            if before and not state.established:
+                log.warning("loser cut: the path of %s since its fill is no longer "
+                            "established (%s); the cut will not fire on this lot",
+                            pos.occ_symbol, state.why)
+            self._loser_peaks[key] = state
+            return state.peak if state.established else None
+        except Exception:
+            log.exception("loser cut: the peak of %s could not be read; the cut will not fire "
+                          "on it this cycle", getattr(pos, "occ_symbol", "?"))
+            return None
+
+    def _loser_cut_reseed(self, pos, now: dt.datetime, rules: ExitRules) -> PeakState:
+        """A lot this process did not open: its peak, re-read from the recorded option book.
+
+        Once per lot per process. The book is written by ``Application._record_history`` after
+        every cycle, so it holds the bids the previous process saw. A book that cannot be read,
+        or one with a hole, comes back "not established" and the cut then declines the lot.
+        """
+        from tbot.storage.option_book import load_option_book
+
+        state = derive_peak_from_book(
+            self.config.get("parquet_dir"), pos.occ_symbol, since=pos.opened_at, until=now,
+            max_age_s=rules.trail_max_quote_age_s, loader=load_option_book)
+        if state.established:
+            log.info("loser cut: %s was opened before this process started; its highest "
+                     "readable bid since the fill, $%.2f, was re-derived from the recorded "
+                     "option book", pos.occ_symbol, state.peak if state.peak is not None else 0.0)
+        else:
+            log.warning("loser cut: %s was opened before this process started and its peak "
+                        "could not be re-derived (%s); the cut will not fire on this lot",
+                        pos.occ_symbol, state.why)
+        return state
 
     def _rules_at(self, now: dt.datetime) -> ExitRules | None:
         """``exit_rules`` with the release-aware session-end flatten (R17D-B).
@@ -3325,6 +3775,13 @@ class Engine:
             self._trail_last_stop.pop(occ, None)
         for occ in [o for o in self._trail_prev_reading if o not in held_now]:
             self._trail_prev_reading.pop(occ, None)
+        # The loser cut's per-lot memory (STACK-1), forgotten the same way: a contract that
+        # leaves the book and is bought again is a NEW lot with its own fill time, and must not
+        # inherit the peak of the one that closed.
+        held_lots = {(p.venue or VENUE_UNKNOWN, p.occ_symbol, p.opened_at)
+                     for p in self.portfolio.open_positions}
+        for lot_key in [k for k in self._loser_peaks if k not in held_lots]:
+            self._loser_peaks.pop(lot_key, None)
         for pos in list(self.portfolio.open_positions):
             # Per position, not per stage.
             #
@@ -3484,6 +3941,23 @@ class Engine:
                            else (quote.theta if quote else None)),
                     trail_stop=trail_stop,
                     trail_sized_this_cycle=trail_sized,
+                    # What the quick-profit tier needs to know about the price it is
+                    # asked to sell into, and nothing else reads: how OLD the quote
+                    # behind `sellable` is (the same `quote_age_s` the trail's raise
+                    # gate and the exit arms read: unknown counts as stale), and the
+                    # bid the BOOK PRINTED, which is what `exit_limit` strikes the
+                    # order at -- `sellable` can be a freshmark-shifted mark the book
+                    # never printed. QUICK-PROFIT-2: this was computed above and never
+                    # passed, so a +$12 "profit" sold off a bid nobody had seen in
+                    # forty minutes, and off a modelled bid the order could not book.
+                    quote_age_s=quote_age_s,
+                    printed_bid=(None if quote is None else getattr(quote, "bid", None)),
+                    # The highest readable PRINTED bid this lot has had since its own fill,
+                    # or None when that path is not established (STACK-1). Read by the loser
+                    # cut and by nothing else; None while the switch is off, so nothing is
+                    # read or kept. See `_loser_cut_peak`.
+                    peak_bid=self._loser_cut_peak(
+                        pos, now=now, quote=quote, quote_age_s=quote_age_s),
                     rules=self._rules_at(now),
                 )
                 if decision.reason is ExitReason.TRAIL:
@@ -3772,6 +4246,13 @@ class Engine:
                     self._log_exit(closed, pos, decision,
                                    self._exit_outcome(order),
                                    venue=order.venue, book=exit_book)
+                    if decision.reason in COOLOFF_AFTER_PROFIT:
+                        # Remembered only once the lot is flat: an order that is still
+                        # resting leaves the position open, and nothing can be bought
+                        # back that is still held.
+                        after = self.portfolio.positions.get(pos.occ_symbol)
+                        if after is not None and not after.is_open:
+                            self._profit_taken_at[pos.occ_symbol] = now
                 except VenueMismatch as exc:
                     # The third gate, and the only one that can fire after an
                     # order has actually been placed. `broker.venue` passed the
@@ -3889,6 +4370,9 @@ class Engine:
         -- ``result.exits`` already had no reader beyond a length.
         """
         out: list[str] = []
+        # Before the counters below are read: a send the clock guard refused is
+        # neither an unknown outcome nor a run of "not sent" cycles.
+        self._forgive_refused_exits()
         # Drained, not copied: see `_late_venue_findings`. One event, reported
         # once, on the cycle it happened.
         out.extend(self._late_venue_findings)
@@ -4554,6 +5038,14 @@ class Engine:
                 f"rather than a price being invented")
             return
         stop, limit = prices
+        # The last line before a standing sell is placed (OPS-D1). Placing one is
+        # an order priced off this cycle's book, and the venue reads above can
+        # be where a host falls asleep: the stage-boundary check was made before
+        # them. Nothing is sent, and the cycle's record already says why
+        # (`_clear_to_send` writes it, once); the next cycle, on a fresh clock
+        # and a reconcile, finds the lot unprotected and places it.
+        if self._clear_to_send(now) is not None:
+            return
         reading = broker.protect(occ, abs(pos.quantity), pos.opened_at,
                                  stop, limit)
         self.protection[occ] = reading
@@ -4631,6 +5123,11 @@ class Engine:
                      f"A SELL IS RESTING ON {occ} UNDER THE IDENTITY IT HAD AT "
                      f"{opened_at.isoformat()}, AND THE POSITION HELD NOW "
                      f"OPENED AT {held.opened_at.isoformat()}")
+            # A cancel is a send (OPS-D1): one on a clock that cannot be trusted
+            # is not made, and neither is any later one this pass. The identity
+            # stays in `_protected_since`, so the next cycle asks again.
+            if self._clear_to_send(now) is not None:
+                break
             try:
                 reading = broker.release_protection(occ, opened_at)
             except Exception as exc:
@@ -4782,6 +5279,12 @@ class Engine:
                 f"at {pos.venue or VENUE_UNKNOWN} and this process is wired to "
                 f"{getattr(broker, 'venue', None) or VENUE_UNKNOWN}.")
             return
+        # Amending a sell is sending one, on a stop computed from this cycle's
+        # mark (OPS-D1). A sleep after the stage boundary -- in the held-quote
+        # fallback just above, say -- must not become a replace priced from a
+        # book that is no longer true. The order stays where it rests.
+        if self._clear_to_send(now) is not None:
+            return
         reading = broker.reprice_protection(occ, pos.opened_at, stop, limit)
         self.protection[occ] = reading
         if reading.is_protected:
@@ -4832,6 +5335,17 @@ class Engine:
         identity recorded there is withdrawn first, under the stamp it was
         placed with, and the exit waits if the venue will not let go of it.
         """
+        # Before anything is cancelled or sent for this exit (OPS-D1). The
+        # release below is itself a cancel priced off this cycle's book, and an
+        # exit that is going to be refused at the send must not first take the
+        # standing sell off the lot. The sentence comes back as the exit's
+        # outcome, exactly as the interlock's own refusals do, so it needs no
+        # new path through `_run_exits` and leaves `_exit_outcome_unknown`
+        # alone: nothing was sent, so no outcome is unknown.
+        stale = self._clear_to_send(now)
+        if stale is not None:
+            getattr(self, "_guard_refused", set()).add(pos.occ_symbol)
+            return stale
         broker = self._protective_venue()
         if broker is None:
             return self._orphaned_sell_on_the_lot(pos.occ_symbol)
@@ -4842,7 +5356,8 @@ class Engine:
             # contract *used* to have, and filing it under the contract would
             # tell the rest of the cycle that the position held now is protected
             # by an order nothing can address.
-            blocked = self._withdraw(broker, occ, recorded, publish=False)
+            blocked = self._withdraw(broker, occ, recorded, publish=False,
+                                     now=now)
             if blocked is not None:
                 return blocked
         standing = self._protection_of(broker, pos, now)
@@ -4872,7 +5387,8 @@ class Engine:
             # it too, with the same asymmetry -- a false positive delays one
             # exit by a cycle and says why; a false negative is the short.
             return self._nothing_else_rests(broker, occ)
-        blocked = self._withdraw(broker, occ, pos.opened_at, publish=True)
+        blocked = self._withdraw(broker, occ, pos.opened_at, publish=True,
+                                 now=now)
         # And even when OUR identity is confirmed gone, ask the lot itself.
         # Reaching here means the cancel was sent and confirmed *for this id*;
         # a sell under any other id is untouched by it, and `_withdraw` re-reads
@@ -5103,14 +5619,26 @@ class Engine:
             return True
 
     def _withdraw(self, broker, occ: str, opened_at: dt.datetime, *,
-                  publish: bool) -> str | None:
+                  publish: bool, now: dt.datetime | None = None) -> str | None:
         """Cancel one identity's standing sell. ``None`` once it is gone.
 
         A sentence otherwise, and the sentence is the exit's reason for waiting.
         Only ``may_place`` -- the venue positively saying it holds nothing --
         counts as gone: an unconfirmed cancel leaves a sell that can still fill
         beside ours, and ``UNKNOWN`` is not a "no".
+
+        ``now`` is the clock of the exit stage that asked (OPS-D1): the cancel
+        is refused, with the clock guard's own sentence as the reason the exit
+        waits, when that clock cannot be trusted. Nothing is cancelled for an
+        exit that is going to be refused at the send.
         """
+        stale = self._clear_to_send(now)
+        if stale is not None:
+            # The exit stage counts this as an exit held by a standing sell that
+            # would not come off; it was held by the clock. Named for
+            # `_forgive_refused_exits`, as the pre-interlock refusal is.
+            getattr(self, "_guard_refused", set()).add(occ)
+            return stale
         try:
             released = broker.release_protection(occ, opened_at)
         except Exception as exc:
@@ -5830,6 +6358,56 @@ class Engine:
             return float(self.config.get("reentry_cooldown_hours", fallback))
         except (TypeError, ValueError):
             return float(fallback)
+
+    def _profit_cooloff_minutes(self) -> float:
+        """How long a contract sold for a profit is left alone, in trading minutes."""
+        try:
+            return float(self.config.get("reentry_after_profit_cooloff_minutes", 15.0))
+        except (TypeError, ValueError):
+            return 15.0
+
+    def _profit_cooloff(self, now: dt.datetime) -> dict[str, float]:
+        """Contracts sold flat for a profit inside the window: occ -> trading minutes ago.
+
+        The mirror of :meth:`_cooling_off` for the close that realised a gain, and for the
+        same reasons it is bounded the way it is: trading time from the exchange calendar,
+        and **within one session only** (an overnight is not a thesis restarted by a night of
+        repricing, and a sale at 15:55 must not hold the next morning's open). Never raises:
+        a cooling-off that could fail the cycle would be a new way to stop trading.
+        """
+        try:
+            window = self._profit_cooloff_minutes()
+            if window <= 0 or not self._profit_taken_at:
+                return {}
+            today = market_date(now)
+            out: dict[str, float] = {}
+            for occ, at in list(self._profit_taken_at.items()):
+                if at.tzinfo is None or market_date(at) != today:
+                    continue
+                minutes = trading_hours_between(at, now) * 60.0
+                if minutes < window:
+                    out[occ] = minutes
+            return out
+        except Exception:
+            log.exception("the profit cooling-off check failed; no contract is held back "
+                          "this cycle")
+            return {}
+
+    def seed_profit_taken(self, sold: dict[str, dt.datetime]) -> None:
+        """Tell the engine which contracts an earlier process sold for a profit, and when.
+
+        A restart forgets :attr:`_profit_taken_at`; ``Application`` rebuilds it from the
+        ledger's own round trips (their ``why_sold`` reason and close time), the same way
+        :meth:`seed_spend` rebuilds the day's spend. Naive stamps are refused: a naive
+        datetime is an error, not a default-to-UTC.
+        """
+        for occ, at in sold.items():
+            if at.tzinfo is None:
+                log.error("profit sale of %s has a naive close time; not seeded", occ)
+                continue
+            prior = self._profit_taken_at.get(occ)
+            if prior is None or prior < at:
+                self._profit_taken_at[occ] = at
 
     def _cooling_off(self, now: dt.datetime) -> dict[str, tuple[float, float]]:
         """Contracts closed at a loss inside the window: occ -> (hours, loss).

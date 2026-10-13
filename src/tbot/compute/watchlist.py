@@ -41,6 +41,7 @@ from tbot.compute.timeto import market_date
 from tbot.compute.volatility import Richness, VolReading
 from tbot.config import load_config
 from tbot.market_calendar import session_for
+from tbot.risk.cost_gate import passes_cost_gate
 from tbot.risk.exits import ExitRules
 from tbot.risk.rules import passes_liquidity
 
@@ -287,8 +288,15 @@ class _RowAsQuote:
 
 
 def _is_buyable(row: ContractRow, config: dict) -> bool:
-    return passes_liquidity(
+    """Could the bot ever buy this contract: R3's liquidity predicate AND R6's friction line.
+
+    The second half is QUICK-PROFIT-2: a watch on a contract the cost gate refuses on every
+    cycle is a panel waiting on a trade nothing can release -- the same defect the liquidity
+    half was added for. ``tbot.risk.cost_gate.passes_cost_gate`` is the arithmetic R6 runs.
+    """
+    return (passes_liquidity(
         _RowAsQuote(row.premium, row.spread_fraction, row.open_interest), config)
+        and passes_cost_gate(row.friction, row.ask, config))
 
 
 def _releasable_confidence(sig: ContractSignal, trigger: Trigger) -> float:

@@ -22,7 +22,7 @@ import tbot.engine as _engine_module
 import tbot.storage.exit_shadow as shadow_module
 from tbot.broker.base import Fill
 from tbot.engine import Engine
-from tbot.risk.exit_arms import lot_net
+from tbot.risk.exit_arms import ARMS, lot_net
 from tbot.risk.exits import ExitRules
 from tbot.risk.portfolio import Lot, Portfolio, Position
 from tbot.storage.exit_shadow import (
@@ -213,7 +213,9 @@ def test_a_verdict_was_priced_again_every_cycle_after_it_was_priced(tmp_path, mo
     rig.buy(0.95, _at(0), "lot1")
     for m in range(0, 100):
         _hold(rig, m, 0.92)
-    assert sorted(calls) == ["HOLD30", "HOLD60"], calls
+    # The lot sits at 0.92 against 0.95 paid for 100 minutes: HOLD30 and HOLD60 by age, and the
+    # two loser-cut arms added 13 Oct 2026 (CUT5, CUT10: under the price and never up $5).
+    assert sorted(calls) == ["CUT10", "CUT5", "HOLD30", "HOLD60"], calls
     assert rig.eng._arm_pending == {}
 
 
@@ -265,7 +267,10 @@ def test_a_shadow_without_a_ledger_kept_work_it_could_never_do(tmp_path):
         _hold(rig, m, 0.92, settle=False)
         assert rig.eng._arm_outbox == [], f"minute {m}"
         assert rig.eng._arm_pending == {}, f"minute {m}"
-    assert {k.arm for k, v in rig.eng._arm_done.items() if v == "fired"} == {"HOLD30"}
+    # HOLD30 by age; CUT5 and CUT10 (13 Oct 2026) because the lot sits under its price and never
+    # got up $5. D7P5 needs a bid at +$5 first and never fires on this path.
+    assert {k.arm for k, v in rig.eng._arm_done.items() if v == "fired"} == {
+        "HOLD30", "CUT5", "CUT10"}
     restarted = Rig(tmp_path / "r", with_conn=False, started=_at(5))
     restarted.buy(0.95, _at(0), "old")
     _hold(restarted, 6, 0.92, settle=False)
@@ -427,7 +432,8 @@ def test_one_failed_shadow_write_stopped_the_rest_of_the_batch(tmp_path, monkeyp
     said: list[str] = []
     rig.cycle(_at(62), 0.92)
     _findings(rig, said)
-    assert [r.rule for r in rig.verdicts()] == ["HOLD60"]
+    # CUT5 and CUT10 (added 13 Oct 2026) fired on the way and are written; only HOLD30's raised.
+    assert [r.rule for r in rig.verdicts()] == ["CUT5", "CUT10", "HOLD60"]
     assert len(said) == 1
 
 
@@ -439,6 +445,10 @@ def test_a_refused_write_was_never_retried(tmp_path, monkeypatch):
     results: list[bool] = []
 
     def refuse_once(conn, **kw):
+        # The subject is HOLD30's row. The loser-cut arms added 13 Oct 2026 write their own rows
+        # earlier (CUT5 at minute 5), so the refusal is scoped to the arm this test is about.
+        if kw["rule"] != "HOLD30":
+            return real(conn, **kw)
         if not results:
             results.append(False)
             return False
@@ -476,7 +486,12 @@ def test_a_refused_marker_was_never_retried(tmp_path, monkeypatch):
         _hold(rig, m, 0.92)
     assert len(refused) == 1
     markers = {r.rule for r in rig.rows() if r.exit_reason == INELIGIBLE_RESTART_REASON}
-    assert markers == {"GB30C", "MOM3"}, "a refused marker was lost for the whole lot"
+    # every LIVE arm that needs a high this process measured (GB30C and MOM3, and since 13 Oct
+    # 2026 the loser cuts and the down-tick exit; the lock LK12_6 needs one too but is studied
+    # offline only since QUICK-PROFIT-2, so no marker is written)
+    needs_high = {n for n, a in ARMS.items() if a.needs_high_water}
+    assert needs_high == {"GB30C", "MOM3", "CUT5", "CUT10", "D7P5"}
+    assert markers == needs_high, "a refused marker was lost for the whole lot"
 
 
 def test_a_failing_orphan_sweep_raised_out_of_the_cycle(tmp_path, monkeypatch):

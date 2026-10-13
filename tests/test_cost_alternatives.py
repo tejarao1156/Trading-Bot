@@ -41,13 +41,19 @@ from tbot.research import cost_alternatives as ca
 from tbot.research.option_book_replay import BookQuote
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tbot.storage.roundtrips import RoundTrip
+from tests.legacy_caps import LEGACY_CAPS
+from tests.legacy_cost_gate import LEGACY_COST_GATE
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "cost_alternatives_report.py"
 MODULE = ROOT / "src" / "tbot" / "research" / "cost_alternatives.py"
 FIXTURE = Path(__file__).parent / "fixtures" / "cost_alternatives_snapshots.json"
 UTC = dt.UTC
-CFG = load_config({})
+# Judged at the cost gate the research brief's figures were struck at (multiple 10, no tier): the
+# subject here is the replay's arithmetic to the cent on recorded rows, and the shipped gate
+# removes one of the recorded picks before the ranking (QUICK-PROFIT-2), which is the live
+# drive's behaviour and has its own tests. See tests/legacy_cost_gate.py.
+CFG = {**load_config({}), **LEGACY_COST_GATE, **LEGACY_CAPS}
 
 
 def _load_script():
@@ -1137,6 +1143,8 @@ def _run(tmp_path, monkeypatch, trips, *, book_extra=None, name="ca.json"):
     root = _write_book(tmp_path / "pq", extra_rows=book_extra)
     ledger = _ledger(tmp_path / "ledger.sqlite3")
     monkeypatch.setattr(car, "load_ledger_round_trips", lambda p: (list(trips), []))
+    # The brief's recorded picks were struck at the old cost gate (see CFG above).
+    monkeypatch.setattr(car, "rule_config", lambda: dict(CFG))
     out = tmp_path / name
     code = car.main(["--parquet", str(root), "--sqlite", str(ledger), "--out", str(out)],
                     now=dt.datetime(2026, 10, 1, 22, 0, tzinfo=UTC))

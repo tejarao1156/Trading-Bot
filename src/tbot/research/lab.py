@@ -653,6 +653,13 @@ class BookSpec:
         # on every tick.
         cfg["single_leg_delta_min"] = self.effective_delta_min
         cfg["single_leg_delta_max"] = self.effective_delta_max
+        # QUICK-PROFIT (2026-10-05). R6's third term is the live ladder's quick-profit tier, and
+        # only the live ladder takes it: a book exits on its own `exit_rules()`, which carry no
+        # tier. Judging a book against a $12 aim it will never have would refuse every contract
+        # with more than $3.00 of friction -- and the lab's contracts are $300-$900 premiums with
+        # one-tick ($5) spreads -- so the whole lab would stop opening. Off here; the multiple
+        # still tracks the desk's (see `lab_gates`).
+        cfg["quick_profit_enabled"] = False
         return cfg
 
     # The parameters that define the experiment. Anything not here -- the name,
@@ -2422,7 +2429,20 @@ class StrategyLab:
                 # predicate` keeps reading this site as declining the same
                 # keyword the desk was handed, rather than as a site that
                 # fell behind it.
-                trail_stop=None, trail_sized_this_cycle=False)
+                trail_stop=None, trail_sized_this_cycle=False,
+                # QUICK-PROFIT-2: the two facts the quick-profit tier reads, passed for the
+                # same structural reason as the pair above. A lab book's `ExitRules` carry no
+                # tier, so neither can change a lab decision; they are the lab's own quote's
+                # per-contract age on the book it is judging and the bid that book printed,
+                # the same two things the engine hands over.
+                quote_age_s=(view.snapshot.quote_age_for(quote)
+                             if quote is not None else None),
+                printed_bid=(quote.bid if quote is not None else None),
+                # STACK-1: the loser cut's peak. A lab book's ``ExitRules`` carry no cut
+                # (``loser_cut_enabled`` is False), and a lab book keeps no recorded bid path
+                # to establish one from, so ``None`` -- unknown, never zero -- is the literal
+                # truth, passed for the same structural reason as the keywords above.
+                peak_bid=None)
             if not decision.should_close:
                 continue
             if quote is None:

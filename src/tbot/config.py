@@ -33,11 +33,17 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "DEFAULTS",
+    "DYN_LITE_RANGES",
     "ENV_OVERRIDES",
     "NAN_REFUSED_DOWNSTREAM",
     "PAPER",
+    "PREVIOUS_CAPS",
     "PROD",
     "PROD_CEILINGS",
+    "PROD_FLOORS",
+    "PROD_PINNED",
+    "QUICK_PROFIT_RANGES",
+    "QUICK_PROFIT_ROLLBACK",
     "REAL_MONEY_VENUES",
     "ConfigError",
     "active_profile",
@@ -45,6 +51,7 @@ __all__ = [
     "env_set_keys",
     "load_config",
     "real_money_venues",
+    "standing_rollback_rows",
 ]
 
 PAPER = "paper"
@@ -204,11 +211,27 @@ DEFAULTS: dict[str, Any] = {
     # it, so it never refused anything. R16 (risk/rules.py) is the enforcement:
     # a request that would make trades_today reach 20 is refused before it
     # reaches the venue, whatever strategy proposed it. Independent of, and
-    # tighter than, the drive's own opening_drive_max_fires_per_day (8) and the
+    # no looser than, the drive's own opening_drive_max_fires_per_day (8 then,
+    # 15 since 2026-10-13) and the
     # dollar ceilings (max_total_exposure_fraction, daily_trading_budget) --
     # a count cap, a dollar cap and a per-strategy cap are three different
     # questions and none of them makes the other two redundant.
-    "max_trades_per_day": 20,
+    #
+    # 2026-10-13, operator: "Max trades per day make it 15". 20 -> 15, on every
+    # profile (a lower count is the safe direction, so prod needs no ceiling and
+    # simply takes the lower number; the real desk's first five sessions are held
+    # to 2 a day by `money.first_sessions_clamp` regardless). **What it will do,
+    # measured, and what it will not:** R7's budget is 5% of the base, $17.24 on
+    # the $344.88 trading base, and a round trip at the cost gate's $3.00
+    # ceiling uses $3.00 of it, so the friction budget binds at about 5 to 6
+    # trades -- well before 15. This count is the backstop for a day of cheap
+    # round trips, not the thing that limits an ordinary day.
+    #
+    # A settings row seeded from the old default (20) OUTRANKS this value, and
+    # `ConfigTable.seed` writes rows ON CONFLICT DO NOTHING, so the live table almost
+    # certainly holds it. The boot names it (`tbot.risk.cost_gate.CAP_KEYS`);
+    # deployment order is in CLAUDE.md section 4 and docs/gaps.md section 13.
+    "max_trades_per_day": 15,
     # $250: the per-position limit exactly, so the cap and the fraction agree
     # rather than one quietly making the other unreachable.
     # `capital x max_position_fraction` = $500 x 0.50 = $250, and
@@ -221,7 +244,23 @@ DEFAULTS: dict[str, Any] = {
     # contracts through the liquidity gate and 47 in the delta band on the live
     # chain 2026-09-14, with the highest reachable |delta| 0.356.
     "max_cost_per_contract": 250.0,
-    "max_position_fraction": 0.25,
+    # 2026-10-13, operator: "you can increase the buying cap". 0.25 -> 0.40, on
+    # PAPER money only: `PROD_CEILINGS` holds a prod profile (and any real-money
+    # venue's credentials, which force prod) at the previous 0.25, so the real
+    # desk's size is exactly what it was. **What it is worth, measured:** R2's cap
+    # is `min(base x fraction, max_cost_per_contract)`, and the operator's
+    # trading base on 13 Oct 2026 is $344.88 (the capital ledger, not `capital`
+    # below), so the per-position cap moves from $86.22 to $137.95 -- the
+    # fraction, not the $250 contract ceiling, is what binds on this account. The
+    # identity this comment used to state ("the cap and the fraction agree") no
+    # longer holds on paper at the configured $1,000 capital ($400 against $250),
+    # by decision: at that float the $250 contract ceiling is the tighter of the
+    # two, and R2 takes the lesser. A larger position is a larger loss on the
+    # same stop (-50% of a $138 position is $69, 20% of the base); the
+    # kill switch and the drawdown halt are sized on the float and are unchanged.
+    #
+    # Same stale-row hazard as the count above: a row of 0.25 outranks this.
+    "max_position_fraction": 0.40,
     # Four on paper, one in prod. The operator's instruction, 2026-09-16:
     # "dont have to be 1 trade. We can do multiple trades. With max of $1000."
     #
@@ -322,7 +361,100 @@ DEFAULTS: dict[str, Any] = {
     # word, which left 45 as a ceiling no operator could move.
     "max_dte": 45,
     # --- profit target and cost budget (PRD 7.2 R6/R7) ---
-    "target_friction_multiple": 10.0,
+    #
+    # QUICK-PROFIT: the operator's override of the cost gate and the exit ladder,
+    # 2026-10-05, on this PAPER account (CLAUDE.md section 4 records it and the way
+    # back). Four values, one decision:
+    #
+    #   target_friction_multiple  10.0 -> 4.0. R6 refuses a trade whose friction is
+    #       more than 1/4 of its target instead of 1/10. Lowering it ALONE guts the
+    #       gate (every producer states the target as friction x this multiple, so R6
+    #       compares a number with itself); what keeps it a gate is the quick-profit
+    #       tier below, which R6 takes as a term: friction above $3.00 is refused.
+    #   quick_profit_enabled      the new exit tier, ON. A long lot whose BID is
+    #       `quick_profit_dollars` above the price paid is sold instead of waiting for
+    #       +50% or the clock. False restores the old ladder exactly.
+    #   quick_profit_dollars      12.0, dollars PER CONTRACT (bid minus price paid).
+    #   max_hold_hours            2.0 -> 1.0, trading hours; the ladder's TIME rung. A
+    #       hold LIMIT, not a hard one-hour cap: a position the underlying is trending
+    #       with is still carried past it to `ExitRules.max_hold_hours_ceiling` (4.0), as
+    #       before. That ceiling is not one of these four keys; a hard hour would need it
+    #       set equal to this.
+    #
+    # Chosen on paper money after the 49-trade record in
+    # docs/audit/research/entry-timing.md (5 of 49 reached +50%; 22 two-hour time exits
+    # lost $16.43 each). A hypothesis acted on by decision, not a finding: the in-sample
+    # evidence is five independent windows.
+    #
+    # PAPER ONLY, AND ENFORCED (QUICK-PROFIT-2, F7): a prod profile -- or any real-money
+    # venue's credentials, which force prod -- runs `target_friction_multiple` at 10 or
+    # more, `quick_profit_enabled` off and `max_hold_hours` 2, whatever the environment or a
+    # settings row says (`PROD_FLOORS`, `PROD_PINNED`, applied after both). All three
+    # numbers are bounded for an environment line exactly as for a row
+    # (`QUICK_PROFIT_RANGES`).
+    #
+    # The effective friction ceiling these make -- quick_profit_dollars over the multiple,
+    # $3.00 shipped -- is logged at every boot with the SOURCE (default, settings row,
+    # environment) of each value, and an ERROR below $2.00 (`tbot.risk.cost_gate`).
+    #
+    # Rollback, no deploy needed: SET settings rows `quick_profit_enabled` false,
+    # `target_friction_multiple` 10, `max_hold_hours` 2 (or the TBOT_* variables), then a
+    # restart. They are rows to keep, not rows to clear: these defaults ARE the override, so
+    # deleting a rollback row re-seeds it (`config_sync` leaves them and names every key it
+    # would clear). DEPLOYMENT ORDER: a row ALREADY IN the settings table for
+    # `target_friction_multiple` (seeded at 10.0) outranks this default and under the $12
+    # tier gives a $1.20 ceiling. Merge, clear that row BY NAME
+    # (`python -m tbot.storage.config_sync --apply target_friction_multiple`), then start the
+    # new process.
+    "target_friction_multiple": 4.0,
+    "quick_profit_enabled": True,
+    "quick_profit_dollars": 12.0,
+    "max_hold_hours": 1.0,
+    # A contract sold for a quick profit is not bought straight back for this many trading
+    # minutes (QUICK-PROFIT-2, F10). A loss has had a cooling-off since the first week; a
+    # profitable close had none, and exits run before entries inside one tick, so the desk
+    # sold at the bid and bought the same contract at the ask in the same tick, paying the
+    # spread again for one thesis. Same session only, like the loss rule. Bounded 5 to 120 in
+    # `config.QUICK_PROFIT_RANGES`: a row cannot switch it off (the tier has its own switch).
+    "reentry_after_profit_cooloff_minutes": 15.0,
+    # --- the stop dial and the loser cut (STACK-1 / DYN-LITE, 13 Oct 2026) ---
+    #
+    # The operator, 13 Oct 2026: no hard +50% target, no hard clock, "everything dynamic", a
+    # stop of minus 20 or 25 percent, "do it intelligently". What the replay allows
+    # (docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md) is smaller, and these four keys
+    # are exactly that and no more -- **all four at the values the ladder has always had**, so a
+    # merge changes no exit decision on any path (tests/test_dyn_lite_equivalence.py):
+    #
+    #   stop_fraction              0.50 = the ladder's own stop (ExitRules.stop_fraction, which
+    #       had no key: its dataclass default reached the engine). 0.10 to 0.50 as a row AND as
+    #       a TBOT_ line. A 20 or 25 percent stop is acceptable ONLY together with the cut below:
+    #       a 20% stop alone was worth -$171 / -$104 against no stop on two sets of real lots
+    #       (the whipsawed ones), and with the cut it was never worse. The boot says so when it
+    #       is tightened without it.
+    #   loser_cut_enabled          False. The early cut of a long lot that never got into profit
+    #       (ExitReason.LOSER_CUT); evidence below. Paper only and enforced: PROD_PINNED.
+    #   loser_cut_minutes          10, trading minutes after the lot's own fill (3 to 60).
+    #   loser_cut_reach_dollars    5.0, dollars a contract: a lot that has EVER printed a
+    #       readable bid at or above paid + this is not cut (1 to 20).
+    #
+    # **What it is evidence for, and what it is not.** The only component with a consistent sign
+    # on three sets of real lots (26, 20, 22; 6-7 session dates; 11-17 independent windows
+    # against a floor of 30; all in-sample) was the early cut: +$55 / +$35 / +$42 against the
+    # one-hour clock on the lots that never reached +$5. No design in the replay made money
+    # (the best: -$24 / -$18 / -$92), no MACD or RSI exit was robust (the sign differed between
+    # sets in 4 of 7 contrasts) and the repository's own 2,014-session study found reversal exits
+    # worse than a plain hold. This ships the dials and the shadow arms (CUT5, CUT10, D7P5 in
+    # `risk/exit_arms.py`) that collect the evidence; turning the cut ON is the operator's call,
+    # by an environment line (a row would do, and is outranked by one).
+    #
+    # **All four are NEW keys on purpose.** A settings row outranks a changed default (the
+    # R17D-A lesson), and a key nobody has seen has no stale row to hold it off. The first boot
+    # of this build seeds the defaults as rows; arming is `TBOT_LOSER_CUT_ENABLED=true` or an
+    # edit of the row, never a flip of the default in this file.
+    "stop_fraction": 0.50,
+    "loser_cut_enabled": False,
+    "loser_cut_minutes": 10.0,
+    "loser_cut_reach_dollars": 5.0,
     # 5.0%, which is the ceiling `tests/test_config.py` calls churn, and at a
     # $500 float it is also the floor -- the two have met, and that is stated
     # rather than left to be discovered. It was 1%, then 2.5% against a
@@ -524,7 +656,7 @@ DEFAULTS: dict[str, Any] = {
     # default (the R17D-A lesson) -- so flipping that default would have changed
     # nothing, silently. A key nobody has seen has no stale row.
     #
-    # Why it may ship on: it only RECORDS. The shadow evaluates four pre-set rules on
+    # Why it may ship on: it only RECORDS. The shadow evaluates five pre-set rules on
     # the very snapshot and quote `should_exit` used and writes what each would have
     # done; it places, cancels, amends and previews nothing, and its ledger work is
     # bounded (`tbot.engine.EXIT_ARMS_FLUSH_BUDGET_S`) so a locked or slow ledger
@@ -898,7 +1030,19 @@ DEFAULTS: dict[str, Any] = {
     #
     # The day's hard ceiling is elsewhere and unchanged: `max_trades_per_day` is
     # 20 and R16 enforces it across every strategy, not just this one.
-    "opening_drive_max_fires_per_day": 8,
+    #
+    # 2026-10-13, operator: "Max trades per day make it 15" (the day's ceiling,
+    # above) and the drive's own count is set to the same 15: 8 -> 15 on paper.
+    # Prod is clamped to 1 by `PROD_CEILINGS` and that is unchanged. **What the
+    # number is, measured and stated so it is not mistaken for a target:** the
+    # 30-minute re-fire gap below allows at most 12 fires across the 09:46-15:30
+    # window, so 15 is a cap that the clock never reaches -- the move-change
+    # condition, the five position slots, R7's friction budget (about 5 to 6
+    # round trips on a $17.24 day) and `max_trades_per_day` (15, R16) are the
+    # limits that actually bind, which is the right way round. It equals the
+    # day's trade ceiling so the drive is never the thing that stops a day the
+    # other guards still allow. A stale row of 8 outranks it (see the key above).
+    "opening_drive_max_fires_per_day": 15,
     # 30 minutes. It was 120 -- deliberately equal to `max_hold_hours` -- so the
     # previous position had closed and its outcome was a separate fact before
     # another could open. **Five concurrent slots removed that reason.** The
@@ -1212,6 +1356,71 @@ DEFAULTS: dict[str, Any] = {
     # per-request timeout bounds one request; this bounds the stage, which is
     # the thing the trading loop actually has to fit inside.
     "llm_cycle_budget_s": 15.0,
+    # --- host sleep (OPS-D1) ---
+    # How many seconds of wall clock the monotonic clock may fail to see inside
+    # one cycle before the cycle is declared to have straddled a host sleep and
+    # sends nothing. The process's own budgets all run on `time.monotonic()`,
+    # which does not advance while the machine sleeps, so a cycle that slept 13
+    # minutes (6 Oct 2026) kept its start clock, read "13 min to close" and
+    # placed a flatten after the bell. 20 s sits between a healthy cycle's
+    # sub-second clock disagreement and the shortest sleep that matters (a
+    # 45 s DarkWake). Bounded 5 to 300 s: below, clock slew could trip it;
+    # above, it is the watchdog's timeout and guards nothing. See
+    # `tbot.ops.hostclock`.
+    "host_sleep_gap_s": 20.0,
+    # --- the gated shadow model layer ---
+    # Every key below is read by `tbot.llm.budget.LlmSettings.from_config` and by
+    # nothing else, is a HOST decision (all are in `NEVER_SHARED`: a settings row
+    # can never arm or raise model spend), and has a NEW name on purpose.
+    # `llm_enabled` above is True in the live cache and keeps its meaning for the
+    # old in-bot layer only; a feature gated on it would have switched on at merge.
+    #
+    # The layer RECORDS and GRADES a model's reading beside the bot. It never
+    # changes what the bot buys, sells or sizes, and a failure of it can never stop
+    # a cycle, so it ships ON. It is inert until the sidecar's own key exists and
+    # its job is installed. One-line rollback: TBOT_LLM_SHADOW_ENABLED=false, or
+    # `touch ~/.trading-bot/llm.off` (stops the next call with no restart).
+    #
+    # There is NO key for the hours rule: a switch that disables the operator's
+    # constraint is a hole. Relaxing it is a code change through the gate.
+    "llm_shadow_enabled": True,
+    "llm_window_start_et": "04:00",
+    "llm_preopen_enabled": True,
+    "llm_mimo_enabled": True,
+    "llm_jev_enabled": True,
+    # The decision hook (rule R19), both HOST-ONLY (`NEVER_SHARED`) and both off.
+    # `lower`: a fresh Jev answer about the fire, from the board file the sidecar
+    # writes, may REFUSE one opening-drive entry; it can never make one, and it
+    # never waits. Arming is `TBOT_LLM_JEV_LOWER_ENABLED=true` in `.env`, then a
+    # restart while flat; rollback is the line removed. `raise` is NOT IMPLEMENTED:
+    # nothing reads it, `tbot.risk.jev_hook.jev_raise` raises NotImplementedError, and
+    # a model may make the bot do less, never more.
+    "llm_jev_lower_enabled": False,
+    "llm_jev_raise_enabled": False,
+    # How old a board entry may be, in minutes, and still count. Older is "no view"
+    # and a MISSED row, never a refusal. 1..120; anything else reads as 20.
+    "llm_jev_board_max_age_min": 20.0,
+    # Which OpenRouter path the decision model uses. The alpha path was never
+    # called and is never a fallback; it is selectable here and nowhere else.
+    "llm_decision_path": "v1_systemone",
+    # Ceilings. Calls and tokens apply PER MODEL; dollars are COMBINED across both,
+    # so asking both models the same subject never trips a ceiling sized for one.
+    # 0 means OFF ("budget 0"), never "no limit"; a negative refuses everything.
+    "llm_day_ceiling_usd": 0.10,
+    "llm_day_ceiling_tokens": 60000,
+    "llm_day_ceiling_calls": 40,
+    "llm_month_ceiling_usd": 2.50,
+    # Per-use caps per model, before scaling by the session's use window.
+    "llm_cap_news": 24,
+    "llm_cap_drive": 8,
+    "llm_cap_canary": 2,
+    "llm_news_per_hour_cap": 6,
+    # How long before the close the news and drive windows end. Must stay at or
+    # above the flatten (close_before_end_min + pre_release_extra_flatten_min).
+    "llm_window_end_margin_min": 30.0,
+    "llm_call_timeout_s": 30.0,
+    # An outer bound on a chat reply. Each use also carries its own, smaller cap.
+    "llm_max_completion_tokens": 64,
 }
 
 # Environment variable -> config key. Adding a row is the only step needed to
@@ -1220,6 +1429,24 @@ ENV_OVERRIDES: dict[str, str] = {
     f"TBOT_{key.upper()}": key for key in DEFAULTS
 }
 
+PREVIOUS_CAPS: dict[str, Any] = {
+    "max_trades_per_day": 20,
+    "opening_drive_max_fires_per_day": 8,
+    "max_position_fraction": 0.25,
+}
+"""The three caps as they stood before the operator's instruction of 13 Oct 2026.
+
+"Max trades per day make it 15" and "you can increase the buying cap" moved three built-in
+defaults (``DEFAULTS``: 15, 15 and 0.40). This is the way they were, declared once, for the three
+things that need it: the prod ceiling on the position fraction (the override is PAPER money, so
+prod keeps 0.25), the boot's report of a settings row or an environment line that still holds
+one of these (``tbot.risk.cost_gate``: the row outranks the new default and, being seeded
+``ON CONFLICT DO NOTHING``, almost certainly does), and the documented way back -- set the three
+rows to these values, then restart. Not a rollback the sync tool protects: a row equal to one of
+these cannot be told from a stale seeded one, so naming it for clearing is the right thing, and
+the way back is to set them again after clearing.
+"""
+
 PROD_CEILINGS: dict[str, float] = {
     "drawdown_halt_fraction": 0.30,
     "kill_switch_daily_loss_fraction": 0.30,
@@ -1227,6 +1454,9 @@ PROD_CEILINGS: dict[str, float] = {
     "max_total_exposure_fraction": 0.60,
     "opening_drive_max_fires_per_day": 1,
     "opening_drive_end_min": 28.0,
+    # The operator's 13 Oct 2026 "buying cap" increase (0.25 -> 0.40) is paper money. The prod
+    # ceiling is the value it had, taken from PREVIOUS_CAPS so the two cannot differ.
+    "max_position_fraction": PREVIOUS_CAPS["max_position_fraction"],
 }
 """The most a prod day or a prod drawdown may ever be allowed to lose.
 
@@ -1251,8 +1481,98 @@ The two counts are here for the same reason as the two fractions. Concurrency is
 the multiplier on a bad day: prod holds one position, stage holds the two the
 exposure ceiling permits. And the drive fires once a day in prod, which is the
 strategy as designed and measured -- one contract, once a day, in the direction
-of the move -- against twenty on stage, which is not a target but the absence of
-one.
+of the move -- against fifteen on stage since 13 Oct 2026 (eight before), which is
+not a target but the absence of one.
+
+``max_position_fraction`` is here since 13 Oct 2026 for a different reason: it is a
+PAPER-money increase (0.25 -> 0.40, the operator's "you can increase the buying
+cap"), so the real desk's per-position share is held at the 0.25 it always had.
+The ceiling is :data:`PREVIOUS_CAPS`'s value, never a second copy of it.
+"""
+
+QUICK_PROFIT_ROLLBACK: dict[str, Any] = {
+    "quick_profit_enabled": False,
+    "target_friction_multiple": 10.0,
+    "max_hold_hours": 2.0,
+}
+"""The three values that put the cost gate and the exit ladder back as they were on 4 Oct 2026.
+
+The operator's paper-money override of 5 Oct 2026 (CLAUDE.md section 4: multiple 4, a $12
+quick-profit tier, a one-hour hold) is undone by SETTING these three keys -- as settings
+rows or ``TBOT_*`` variables -- and restarting. They are **rows to keep, not rows to clear**:
+the built-in defaults are the override, so a row equal to one of these is a deliberate
+rollback and :mod:`tbot.storage.config_sync` must not tell the operator to delete it (a delete
+re-seeds the override's defaults and silently undoes the rollback; test
+``test_the_rollback_rows_were_deleted_by_the_remedy_the_sync_tool_prints``). It is also what a
+PROD profile runs: the override is paper-only (:data:`PROD_FLOORS`, :data:`PROD_PINNED`).
+"""
+
+QUICK_PROFIT_RANGES: dict[str, tuple[float, float]] = {
+    "target_friction_multiple": (3.0, 30.0),
+    "quick_profit_dollars": (5.0, 40.0),
+    "max_hold_hours": (0.5, 4.0),
+    "reentry_after_profit_cooloff_minutes": (5.0, 120.0),
+}
+"""The closed range each of the override's numbers may take, from ANY source.
+
+Declared once, here, and read by both doors: ``config_table.BOUNDS`` (a shared settings
+row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable). The environment path had no bounds at
+all, so ``TBOT_QUICK_PROFIT_DOLLARS=0.5`` -- a take-profit that nets under the round-trip fee
+-- and ``TBOT_MAX_HOLD_HOURS=99`` loaded without a word while the same values in a row were
+refused (``test_an_environment_value_outside_the_bounds_was_accepted``). The reasons for each
+end are written where the row's bound is, in ``config_table``.
+"""
+
+DYN_LITE_RANGES: dict[str, tuple[float, float]] = {
+    "stop_fraction": (0.10, 0.50),
+    "loser_cut_minutes": (3.0, 60.0),
+    "loser_cut_reach_dollars": (1.0, 20.0),
+}
+"""The closed range each of the stop dial and the loser cut's numbers may take, from ANY source.
+
+Declared once, here, and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+``stop_fraction``'s upper end is 0.50 -- the ladder's own stop, which must stay inside so that
+the way back is a legal value -- and nothing above it is a tighter stop; its lower end is 0.10,
+under which ordinary variance on a $100 contract stops it out. ``loser_cut_minutes`` 3 to 60:
+under three minutes the cut sells a lot on the spread it was bought across; over an hour the
+ladder's own clock has already sold it. ``loser_cut_reach_dollars`` 1 to 20: under $1 nothing
+protects a lot from the cut, over $20 it is the $12 tier's job, not this rule's.
+"""
+
+PROD_FLOORS: dict[str, float] = {
+    "target_friction_multiple": QUICK_PROFIT_ROLLBACK["target_friction_multiple"],
+}
+"""The least a PROD profile may run a limit at: a **floor**, so a stricter value is kept.
+
+The mirror of :data:`PROD_CEILINGS` for a key where HIGHER is safer. The cost gate's multiple
+is the only one: a prod account refuses a trade whose friction exceeds a tenth of its target,
+and the operator's paper override (multiple 4) is for paper money only. ``enforce_profile``
+applies it with ``max`` after the environment AND after the settings table, so neither a
+``TBOT_`` line nor a shared row can lower it.
+"""
+
+PROD_PINNED: dict[str, Any] = {
+    "quick_profit_enabled": QUICK_PROFIT_ROLLBACK["quick_profit_enabled"],
+    "max_hold_hours": QUICK_PROFIT_ROLLBACK["max_hold_hours"],
+    # STACK-1 / DYN-LITE: an unproven early exit is paper-only, like the tier. It is OFF
+    # everywhere by default; this keeps a shared settings row or a TBOT_ line from putting it on
+    # real money, which is the QUICK-PROFIT-2 F7 mistake in a new place. The stop dial has no
+    # pin: a tighter stop only sells sooner, and its range ends at the ladder's own 0.50.
+    "loser_cut_enabled": False,
+}
+"""Keys a PROD profile runs at exactly the pre-override value, whatever any source says.
+
+The quick-profit tier is switched OFF and the hold stays at two hours: a boolean has no
+"stricter", and the hold's horizon is what the entry filters and the evidence were measured
+on. CLAUDE.md section 4 says the override is paper-only; until this existed nothing tied it to
+the profile (``load_config(env={"TBOT_PROFILE": "prod"})`` returned multiple 4, tier on, hold 1),
+so a real-money venue's credentials landing in ``.env`` ran the paper override
+(``test_a_prod_host_ran_the_papers_cost_gate_override``).
+
+``loser_cut_enabled`` joined on 13 Oct 2026 (STACK-1): the early cut of a lot that never got
+into profit is an unproven exit built to collect evidence, off by default everywhere, and held
+off on prod whatever a row or a line says (``test_a_prod_host_ran_the_loser_cut``).
 """
 
 _PROD_BRAKES = frozenset({"drawdown_halt_fraction",
@@ -1281,6 +1601,11 @@ _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
 ENV_RANGES: dict[str, tuple[float, float]] = {
     "drawdown_halt_fraction": (0.0, 1.0),
+    **QUICK_PROFIT_RANGES,
+    **DYN_LITE_RANGES,
+    # A limit that `0` or `1e9` would silently switch off is not a limit: the
+    # sleep guard's own range, the same one the settings table enforces.
+    "host_sleep_gap_s": (5.0, 300.0),
 }
 """The values an environment override may take at all, closed at both ends.
 
@@ -1292,6 +1617,10 @@ with no word said: ``float_state`` put the halt level at ``-inf`` for any
 fraction that was not above zero, so ``-0.5`` disabled it, and ``8`` meant for
 ``0.8`` put the level at -$3,500 where no book can reach it. One is "the whole
 float, then stop", which is a real limit and is kept.
+
+The three QUICK-PROFIT numbers (:data:`QUICK_PROFIT_RANGES`) are here too, and they are the
+very same ranges a settings row is held to (``config_table.BOUNDS`` reads them from there):
+an environment line was the other way in and had none.
 """
 
 
@@ -1313,9 +1642,10 @@ def _in_range(env_name: str, key: str, value: Any) -> Any:
     if low <= value <= high:                 # False for NaN, which is the point
         return value
     fallback = DEFAULTS[key]
-    log.error("%s=%r is outside %s to %s, where it would silently disable the "
-              "control it sets; using the default %s instead. Fix the value in "
-              "the environment", env_name, value, low, high, fallback)
+    log.error("%s=%r is outside %s to %s, the range this setting may take, where "
+              "it would silently disable or gut the control it sets; REFUSED, and "
+              "the default %s is used instead. Fix the value in the environment",
+              env_name, value, low, high, fallback)
     return fallback
 
 
@@ -1383,8 +1713,12 @@ def _coerce(env_name: str, raw: str, reference: Any, key: str = "") -> Any:
 
 _ACCOUNT_TYPES = frozenset({"margin", "cash"})
 _CLOCK = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$")
-_POSITIVE_ONLY = frozenset({"cycle_seconds"})
+_POSITIVE_ONLY = frozenset({"cycle_seconds", "max_hold_hours", "quick_profit_dollars"})
 """Keys where zero has no reading at all. ``cycle_seconds=0`` is a spin loop.
+
+``max_hold_hours=0`` is a TIME rung that fires on every position's first cycle, and
+``quick_profit_dollars=0`` is a profit tier that sells at any gain, including one smaller
+than the round trip cost; neither is a setting anyone meant, so both take the default.
 
 Deliberately short. Zero has a reading for most keys --
 ``drawdown_halt_fraction`` and ``kill_switch_daily_loss_fraction`` 0 switch a
@@ -1418,6 +1752,15 @@ _CEILINGS = frozenset({
     "option_book_max_dte",
     "llm_spend_ceiling_usd",
     "llm_daily_call_cap",
+    "llm_day_ceiling_usd",
+    "llm_day_ceiling_tokens",
+    "llm_day_ceiling_calls",
+    "llm_month_ceiling_usd",
+    "llm_cap_news",
+    "llm_cap_drive",
+    "llm_cap_canary",
+    "llm_news_per_hour_cap",
+    "llm_max_completion_tokens",
     "databento_budget_usd",
 })
 """Limits where a larger number is looser, and a negative one refuses everything.
@@ -1537,6 +1880,31 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
     log.error("%s=%r %s; using %r. Repair the environment -- this value was "
               "not obeyed as written", env_name, value, why, replacement)
     return replacement
+
+
+def standing_rollback_rows(config: Mapping[str, Any],
+                           rows: Mapping[str, Any]) -> frozenset[str]:
+    """The settings rows that ARE the documented rollback, and are kept on purpose.
+
+    ``config`` is the built-in configuration with the environment applied (what the rows
+    compete with); ``rows`` the settings table. The rollback of the 5 Oct 2026 paper override
+    is three rows (:data:`QUICK_PROFIT_ROLLBACK`) and it is in force while the quick-profit
+    switch is OFF -- by its own row, or by the environment. In that state every row that
+    equals its rollback value is deliberate, and :mod:`tbot.storage.config_sync` must neither
+    describe it as drift to be cleared nor delete it on a bare ``--apply``: deleting a
+    rollback row re-seeds the override's defaults and silently undoes the rollback
+    (``test_the_rollback_rows_were_deleted_by_the_remedy_the_sync_tool_prints``).
+
+    With the switch ON the same rows are a different thing -- a stale multiple of 10 under a
+    $12 tier refuses most entries (:data:`tbot.risk.cost_gate.BOOT_ERROR_CEILING_DOLLARS`) --
+    so nothing is deliberate and the ordinary remedy applies.
+    """
+    master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
+    switch = rows.get(master, config.get(master))
+    if switch is not QUICK_PROFIT_ROLLBACK[master]:
+        return frozenset()
+    return frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
+                     if k in rows and rows[k] == v)
 
 
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
@@ -1714,6 +2082,25 @@ def enforce_profile(cfg: dict[str, Any],
                     "limits may be tightened, never widened", key, asked,
                     ceiling, ceiling)
                 cfg[key] = ceiling
+        # The paper-only override's keys (CLAUDE.md section 4). A floor where higher is
+        # safer, a pin where the value is a switch or a horizon. Both run AFTER the
+        # environment and the settings table, so neither can put the override back.
+        for key, floor in PROD_FLOORS.items():
+            asked = cfg.get(key)
+            if isinstance(asked, bool) or not isinstance(asked, (int, float)):
+                continue
+            if not math.isfinite(asked) or asked < floor:
+                log.warning(
+                    "prod: %s=%s is below the prod floor %s; using %s. The cost "
+                    "gate's paper override is paper-only", key, asked, floor, floor)
+                cfg[key] = floor
+        for key, pinned in PROD_PINNED.items():
+            if key in cfg and cfg[key] != pinned:
+                log.warning(
+                    "prod: %s=%r is the paper override; using %r. The quick-profit "
+                    "tier, the one-hour hold and the loser cut are paper-only",
+                    key, cfg[key], pinned)
+                cfg[key] = pinned
     except Exception as exc:                        # pragma: no cover - guard
         log.error("could not enforce the profile (%s); the configuration in "
                   "hand stands", type(exc).__name__)

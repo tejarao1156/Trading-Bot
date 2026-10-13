@@ -791,7 +791,8 @@ _NO_OPEN_INTEREST = (
 _NO_DELTA_BAND = (
     "R4's delta band ({delta_lo}-{delta_hi}) is NOT applied: cbbo-1m publishes "
     "no greeks and computing one would be a modelled number inside a recorded "
-    "snapshot. This is the one live rule that is skipped outright.")
+    "snapshot. This is the one live rule that is skipped outright for want of "
+    "a recorded input (R19, below, is skipped for a different reason).")
 _NO_EVENT_KINK = (
     "R10 is run and can never refuse: it needs a front-month against baseline "
     "implied-volatility term structure, which this recording does not carry, so "
@@ -804,6 +805,12 @@ _VACUOUS_FRESHNESS = (
     "bounds ({chain_s}s chain, {lag_s}s relative lag) cannot bind. See the "
     "stale-book divergence below for what that is worth.")
 
+_NO_MODEL_BOARD = (
+    "R19 is NOT applied: it lets a fresh answer from the model sidecar refuse one "
+    "opening-drive entry, it reads a board file the live sidecar writes, and it is "
+    "off by default (llm_jev_lower_enabled). A recording has no such file, so this "
+    "replay is the live system with that switch off.")
+
 _GATE_NOTES: tuple[_GateNote, ...] = (
     # R3's premium and spread terms are applied to the whole universe before
     # anything is ranked, by `_price_eligible`; only its open-interest floor
@@ -814,6 +821,7 @@ _GATE_NOTES: tuple[_GateNote, ...] = (
     _GateNote("r4_single_leg_delta", "R4", False, "skipped", _NO_DELTA_BAND),
     _GateNote("r9_quote_freshness", "R9", True, "partial", _VACUOUS_FRESHNESS),
     _GateNote("r10_event_guard", "R10", True, "partial", _NO_EVENT_KINK),
+    _GateNote("r19_the_model_may_only_lower", "R19", False, "skipped", _NO_MODEL_BOARD),
 )
 
 RULES_APPLIED: tuple[str, ...] = (
