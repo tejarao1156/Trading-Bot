@@ -1,0 +1,28 @@
+# CP1-2: the cross-venue fills that ledger replay skips and a person has accepted.
+#
+# `rebuild_portfolio` refuses a fill reported by one venue against a position held at
+# another and says so, at ERROR, on every boot. A fill listed here is named once at
+# INFO instead ("N legacy cross-venue fill(s) acknowledged ... none absorbed"); any
+# skipped fill NOT listed still logs the ERROR, with a count of how many are NEW and
+# each new fill's natural key (`[fill key ...]`). Listing a fill changes what is SAID,
+# never what is booked: the same fills are skipped and the book is the same book.
+#
+# One fill per line, five TAB-separated fields (a key holds `|` and `#`, so neither
+# can be a delimiter or a trailing comment):
+#
+#   key  filled_on  acknowledged_on  acknowledged_by  why
+#
+#   key              the ledger's natural key (`fill.idempotency_key`), matched whole
+#   filled_on        the fill's Eastern market date, YYYY-MM-DD (it is also in the key)
+#   acknowledged_on  the day it was looked at and accepted, YYYY-MM-DD
+#   acknowledged_by  who accepted it
+#   why              what the fill is and why skipping it is right, as a sentence
+#
+# ADD A LINE ONLY AFTER the fill is understood and the book is known to describe the
+# venue that holds the position; the reason is the line. Never to quiet an alarm that
+# has not been explained. A line that is not five non-empty fields with two ISO dates
+# is skipped at boot with a WARNING, and the fill it covered stays an ERROR.
+#
+exit|2026-09-22|TSLA260925C00402500:sell:1|1|0.62#0:0	2026-09-22	2026-10-13	operator, via backlog row CP1-2 (entered by builder CP1-2, claude-sonnet-5-5)	Simulator fill of -1 TSLA260925C00402500 at 09:32:41 ET on 2026-09-22, after a launchd edit dropped TBOT_ALLOW_WEBULL and the in-process SimulatedBroker ran against a book of three Webull positions; the venue never received this sell, so replay refuses it and the book keeps describing webull. Webull's own sell closed the lot (fill 43, 13:28 ET) and the book ends flat on it with cash exact.
+exit|2026-09-22|TSLA260925C00400000:sell:1|2|0.80#0:0	2026-09-22	2026-10-13	operator, via backlog row CP1-2 (entered by builder CP1-2, claude-sonnet-5-5)	Simulator fill of -2 TSLA260925C00400000 at 09:32:41 ET on 2026-09-22, the same incident (TBOT_ALLOW_WEBULL dropped, SimulatedBroker run against Webull-held positions); the venue never received this sell, so replay refuses it and the book keeps describing webull. Webull's own sells closed the lot (fills 44 and 46, 13:28 and 13:29 ET) and the book ends flat on it with cash exact.
+exit|2026-09-22|TSLA260925C00397500:sell:1|3|1.01#0:0	2026-09-22	2026-10-13	operator, via backlog row CP1-2 (entered by builder CP1-2, claude-sonnet-5-5)	Simulator fill of -3 TSLA260925C00397500 at 09:32:41 ET on 2026-09-22, the same incident (TBOT_ALLOW_WEBULL dropped, SimulatedBroker run against Webull-held positions); the venue never received this sell, so replay refuses it and the book keeps describing webull. Webull's own sells closed the lot (fills 45, 47 and 48, 13:28 to 13:52 ET) and the book ends flat on it with cash exact.
