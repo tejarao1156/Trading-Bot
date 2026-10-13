@@ -131,6 +131,9 @@ def test_learning_moves_only_part_way_toward_the_evidence():
 def test_weights_stay_inside_valid_bounds():
     cal = run([reflection(i, right=False, source="stocktwits")
                for i in range(200)])
+    assert cal.source_weights["stocktwits"] != PRIOR_SOURCES["stocktwits"], (
+        "fixture: 200 independent windows must move the weight, or the bounds "
+        "below are checked on the untouched prior")
     assert 0.0 < cal.source_weights["stocktwits"] <= 1.0
 
 
@@ -192,6 +195,9 @@ def test_too_few_fills_leave_the_pricing_default_alone():
 # -------------------------------------------------------------- persistence
 def test_learning_survives_a_restart(tmp_path):
     cal = run([reflection(i, right=False) for i in range(MIN_SOURCE_SAMPLE)])
+    assert cal.adjustments, (
+        "fixture: thirty independent windows must learn something, or the "
+        "round trip below proves nothing")
     path = tmp_path / "calibration.json"
     cal.save(path)
     loaded = Calibration.load(path)
@@ -244,6 +250,9 @@ def test_a_corrupt_file_loads_as_empty_rather_than_raising(tmp_path):
 # ------------------------------------------------------------- explanation
 def test_every_adjustment_carries_its_evidence():
     cal = run([reflection(i, right=False) for i in range(MIN_SOURCE_SAMPLE)])
+    assert cal.adjustments, (
+        "fixture: thirty independent windows must learn something, or the "
+        "loop below checks nothing")
     for a in cal.adjustments:
         assert a.sample >= MIN_SOURCE_SAMPLE
         assert a.reason
