@@ -121,7 +121,8 @@ from tbot.web.buystate import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["FEATURES", "CycleView", "DashboardState", "VenueStatus", "create_app"]
+__all__ = ["FEATURES", "CycleView", "DashboardState", "VenueStatus", "WatchReading",
+           "WatchedQuote", "create_app"]
 
 _STATIC = Path(__file__).parent / "static"
 

@@ -566,6 +566,24 @@ def test_a_429_on_the_watch_still_opens_the_shared_breaker_for_nine_hundred_seco
     assert q.breaker_reason() is None
 
 
+def test_the_watch_asked_while_the_shared_breaker_was_open_and_counting_nothing():
+    """The shared breaker is checked on its own, not only through the failure count that
+    normally accompanies it: a breaker with a deadline and a clear count (a straddle hold, a
+    state restored by hand, a later change to the counting) is still a host the scan is not
+    asking."""
+    clock = _Clock(t=50.0)
+    q, api = _quotes(clock, lambda n, c: None)
+    q._open_until = clock.t + 100.0
+    q._failures = 0
+    assert q.breaker_reason() is not None
+    assert q.watch_hold_reason() == q.breaker_reason()
+    assert q.watch_snapshot(_symbols(5)) == {} and q.watch_stock_snapshot("TSLA") is None
+    assert api.times == [], "the venue was dialled through an open shared breaker"
+    clock.t = 151.0
+    assert q.watch_hold_reason() is None
+    assert len(q.watch_snapshot(_symbols(5))) == 1
+
+
 def test_a_watch_that_timed_out_blinded_the_scan_s_reader():
     """The mistake the watch's OWN breaker exists for: a watch ticking every five seconds into a
     host that is timing out must never put the scan's reader into a cooldown. Three watch
@@ -593,14 +611,21 @@ def test_a_watch_that_was_refused_kept_probing_a_host_that_was_saying_no():
     q, api = _quotes(clock, lambda n, c: _server_error() if n == 1 else None)
     assert q.watch_snapshot(_symbols(5)) == {}
     assert q._failures == 1, "a refusal was not counted by the shared machinery"
-    for dt_s in (5.0, 30.0, WATCH_BACKOFF_S - 1.0):
-        clock.t = dt_s
-        assert q.watch_hold_reason() is not None
-        assert q.watch_snapshot(_symbols(5)) == {}
+    clock.t = 5.0
+    assert q.watch_hold_reason() is not None             # the shared reader is counting
+    assert q.watch_snapshot(_symbols(5)) == {}
     assert len(api.times) == 1
-    # The scan's own next request is the probe, and its answer closes the run.
+    # The scan's own next request is the probe, and its answer closes the run...
+    clock.t = 10.0
     assert len(q.snapshot(_symbols(5))) == 1
     assert q._failures == 0
+    # ...and the watch still stays quiet: the shared count being clear is not the venue having
+    # stopped saying no, and a tick every five seconds must not be the next thing it hears.
+    for dt_s in (11.0, 30.0, WATCH_BACKOFF_S - 1.0):
+        clock.t = dt_s
+        assert q.watch_hold_reason() is not None, f"asked again {dt_s}s after a refusal"
+        before = len(api.times)
+        assert q.watch_snapshot(_symbols(5)) == {} and len(api.times) == before
     clock.t = WATCH_BACKOFF_S + 1.0
     assert q.watch_hold_reason() is None
 
