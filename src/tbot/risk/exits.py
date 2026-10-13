@@ -96,6 +96,7 @@ from tbot.config import load_config
 from tbot.market_calendar import ET, session_for
 
 __all__ = [
+    "COOLOFF_AFTER_PROFIT",
     "ENTRY_DECAY_HORIZON_HOURS",
     "EXIT_CONCESSION_CAP",
     "EXIT_CONCESSION_PER_UNFILLED",
@@ -721,6 +722,19 @@ filters are held at the horizon they were derived and measured for. Read from th
 declaration (not from ``ExitRules()``, whose other fields load the config), exactly as
 ``rules._LADDER_TARGET_FRACTION`` is. Moving it is a decision for the operator and a
 measurement, not a side effect of an exit setting.
+"""
+
+
+COOLOFF_AFTER_PROFIT: frozenset[ExitReason] = frozenset({ExitReason.QUICK_PROFIT})
+"""Exit reasons after which the contract is not bought straight back (QUICK-PROFIT-2, F10).
+
+A loss has a cooling-off (``Engine._cooling_off``: a stop is a thesis the market falsified), and
+a profitable close had none. After a quick-profit sale the desk could, in the SAME tick -- exits
+run before entries -- buy the identical contract at the ask and pay the spread a second time for
+one thesis (traced: sold at the bid 1.32, bought back at 1.34, position open again). The engine
+holds a contract sold for one of these reasons out of the entry loop for
+``reentry_after_profit_cooloff_minutes``. A set, not a flag on the reason, so the engine names no
+reason: it asks whether the reason is in here.
 """
 
 

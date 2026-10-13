@@ -378,6 +378,11 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # because below half an hour the round trip is paid for a hold shorter than the
     # evidence ever looked at (the exits replay's shortest cap was 30 minutes).
     "max_hold_hours": QUICK_PROFIT_RANGES["max_hold_hours"],
+    # How long a contract sold for a quick profit is kept out of the entry loop, in trading
+    # minutes. Five is the floor so a row cannot make the buy-back-in-the-same-tick the
+    # default again; 120 is the hold horizon, past which it would be a day-long ban.
+    "reentry_after_profit_cooloff_minutes": QUICK_PROFIT_RANGES[
+        "reentry_after_profit_cooloff_minutes"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on

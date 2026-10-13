@@ -4758,6 +4758,44 @@ def _refusal_code(err: str) -> str:
     return "NO_CANDIDATE"
 
 
+def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
+    """Give the engine back its memory of what was sold for a profit this session.
+
+    QUICK-PROFIT-2, F10. The engine keeps the contracts it sold for a quick profit in memory,
+    for ``reentry_after_profit_cooloff_minutes``, so a restart inside the window would forget
+    them and the desk could buy one straight back. The ledger's round trips carry the sale's
+    reason and close time; this reads them, read-only, and seeds the ones from TODAY'S
+    session. An unreadable ledger leaves the memory empty, which is where it was before this
+    function existed, and says so. Never raises.
+    """
+    try:
+        from tbot.risk.exits import COOLOFF_AFTER_PROFIT
+        from tbot.storage.roundtrips import read_round_trips
+
+        read = read_round_trips(conn)
+        if read is None:
+            log.warning("cannot read the round trips; the profit cooling-off starts empty")
+            return
+        today = market_date(now)
+        reasons = {str(r) for r in COOLOFF_AFTER_PROFIT}
+        sold = {}
+        for trip in read[0]:
+            reason = (trip.why_sold or {}).get("reason")
+            closed = trip.closed_at
+            if (reason in reasons and closed is not None and closed.tzinfo is not None
+                    and market_date(closed) == today):
+                prior = sold.get(trip.occ_symbol)
+                if prior is None or prior < closed:
+                    sold[trip.occ_symbol] = closed
+        if sold:
+            engine.seed_profit_taken(sold)
+            log.info("recovered %d contract(s) sold for a profit this session from the "
+                     "ledger; the cooling-off continues from there", len(sold))
+    except Exception as exc:
+        log.warning("could not recover the profit cooling-off from the ledger (%s); it "
+                    "starts empty", type(exc).__name__)
+
+
 def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
     """Recover what an earlier process already spent today, from the ledger.
 
@@ -7414,6 +7452,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # What `get_marks` keys "the first write of a cycle" on. See there.
     latest["cycle_of"] = lambda: getattr(engine, "cycles", None)
     _seed_todays_spend(engine, conn, now=dt.datetime.now(dt.UTC))
+    _seed_profit_cooloff(engine, conn, now=dt.datetime.now(dt.UTC))
     dashboard.portfolio = engine.portfolio
     # `DashboardState.exit_rules`'s own docstring has named this exact line,
     # next to this exact assignment, since the field was added -- and it was

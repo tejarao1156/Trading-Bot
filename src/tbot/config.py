@@ -342,21 +342,47 @@ DEFAULTS: dict[str, Any] = {
     #       +50% or the clock. False restores the old ladder exactly.
     #   quick_profit_dollars      12.0, dollars PER CONTRACT (bid minus price paid).
     #   max_hold_hours            2.0 -> 1.0, trading hours; the ladder's TIME rung. A
-    #       trend-favoured hold may still run past it to `ExitRules.max_hold_hours_ceiling`
-    #       (4.0), as before.
+    #       hold LIMIT, not a hard one-hour cap: a position the underlying is trending
+    #       with is still carried past it to `ExitRules.max_hold_hours_ceiling` (4.0), as
+    #       before. That ceiling is not one of these four keys; a hard hour would need it
+    #       set equal to this.
     #
     # Chosen on paper money after the 49-trade record in
     # docs/audit/research/entry-timing.md (5 of 49 reached +50%; 22 two-hour time exits
     # lost $16.43 each). A hypothesis acted on by decision, not a finding: the in-sample
-    # evidence is five independent windows. Rollback, no deploy needed: settings rows
-    # `quick_profit_enabled` false, `target_friction_multiple` 10, `max_hold_hours` 2
-    # (or the TBOT_* variables), then a restart. NB a row ALREADY IN the settings table
-    # for `target_friction_multiple` (seeded at 10.0) outranks this default and must be
-    # cleared (`python -m tbot.storage.config_sync --apply`) for 4.0 to reach the bot.
+    # evidence is five independent windows.
+    #
+    # PAPER ONLY, AND ENFORCED (QUICK-PROFIT-2, F7): a prod profile -- or any real-money
+    # venue's credentials, which force prod -- runs `target_friction_multiple` at 10 or
+    # more, `quick_profit_enabled` off and `max_hold_hours` 2, whatever the environment or a
+    # settings row says (`PROD_FLOORS`, `PROD_PINNED`, applied after both). All three
+    # numbers are bounded for an environment line exactly as for a row
+    # (`QUICK_PROFIT_RANGES`).
+    #
+    # The effective friction ceiling these make -- quick_profit_dollars over the multiple,
+    # $3.00 shipped -- is logged at every boot with the SOURCE (default, settings row,
+    # environment) of each value, and an ERROR below $2.00 (`tbot.risk.cost_gate`).
+    #
+    # Rollback, no deploy needed: SET settings rows `quick_profit_enabled` false,
+    # `target_friction_multiple` 10, `max_hold_hours` 2 (or the TBOT_* variables), then a
+    # restart. They are rows to keep, not rows to clear: these defaults ARE the override, so
+    # deleting a rollback row re-seeds it (`config_sync` leaves them and names every key it
+    # would clear). DEPLOYMENT ORDER: a row ALREADY IN the settings table for
+    # `target_friction_multiple` (seeded at 10.0) outranks this default and under the $12
+    # tier gives a $1.20 ceiling. Merge, clear that row BY NAME
+    # (`python -m tbot.storage.config_sync --apply target_friction_multiple`), then start the
+    # new process.
     "target_friction_multiple": 4.0,
     "quick_profit_enabled": True,
     "quick_profit_dollars": 12.0,
     "max_hold_hours": 1.0,
+    # A contract sold for a quick profit is not bought straight back for this many trading
+    # minutes (QUICK-PROFIT-2, F10). A loss has had a cooling-off since the first week; a
+    # profitable close had none, and exits run before entries inside one tick, so the desk
+    # sold at the bid and bought the same contract at the ask in the same tick, paying the
+    # spread again for one thesis. Same session only, like the loss rule. Bounded 5 to 120 in
+    # `config.QUICK_PROFIT_RANGES`: a row cannot switch it off (the tier has its own switch).
+    "reentry_after_profit_cooloff_minutes": 15.0,
     # 5.0%, which is the ceiling `tests/test_config.py` calls churn, and at a
     # $500 float it is also the floor -- the two have met, and that is stated
     # rather than left to be discovered. It was 1%, then 2.5% against a
@@ -1310,6 +1336,7 @@ QUICK_PROFIT_RANGES: dict[str, tuple[float, float]] = {
     "target_friction_multiple": (3.0, 30.0),
     "quick_profit_dollars": (5.0, 40.0),
     "max_hold_hours": (0.5, 4.0),
+    "reentry_after_profit_cooloff_minutes": (5.0, 120.0),
 }
 """The closed range each of the override's numbers may take, from ANY source.
 
