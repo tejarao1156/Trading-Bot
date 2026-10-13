@@ -378,9 +378,10 @@ def test_every_exit_reason_can_actually_fire():
             mark=1.20, opened_at=open_bell, expiry=EXPIRY, theta=-0.01),
         ExitReason.HOLD: decide(),
         # QUICK-PROFIT (2026-10-05): off by default like the v2 switches, so the worked
-        # example turns it on. A bid $12 above the $1.20 paid, nowhere near +50%.
+        # example turns it on. A bid $12 above the $1.20 paid, nowhere near +50%, on a quote the
+        # engine would call fresh (QUICK-PROFIT-2: an unknown age withholds the tier).
         ExitReason.QUICK_PROFIT: decide(
-            mark=1.33, sellable=1.32,
+            mark=1.33, sellable=1.32, quote_age_s=5.0, printed_bid=1.32,
             rules=ExitRules(quick_profit_enabled=True)),
         # exits v2 (DESIGN-exits-v2.md sections 2 and 3): both switches are
         # off by default, so both worked examples flip the relevant one on.
@@ -976,7 +977,7 @@ def test_every_exit_reason_still_fires_with_a_sellable_price_supplied():
         ExitReason.HOLD: decide(sellable=sell(1.20)),
         # QUICK-PROFIT (2026-10-05): with a sellable price supplied, as the engine always does.
         ExitReason.QUICK_PROFIT: decide(
-            mark=1.33, sellable=1.32,
+            mark=1.33, sellable=1.32, quote_age_s=5.0, printed_bid=1.32,
             rules=ExitRules(quick_profit_enabled=True)),
         ExitReason.TRAIL: decide(
             entry_price=2.00, mark=2.90, sellable=sell(2.90), trail_stop=2.90,

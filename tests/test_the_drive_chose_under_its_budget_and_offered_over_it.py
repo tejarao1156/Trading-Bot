@@ -61,6 +61,7 @@ from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
+from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.test_opening_drive import DAY, _quote, _reading, _snapshot
 
 AT = dt.datetime(2026, 9, 3, 9, 47, tzinfo=ET)   # inside the drive's window
@@ -86,6 +87,11 @@ HALF = 0.5
 def app(tmp_path):
     a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
     a.config["opening_drive_budget_share"] = HALF
+    # The picks every test here was measured on are $4-$5-friction contracts on a recorded Cboe
+    # chain. The shipped cost gate refuses them before the ranking now (QUICK-PROFIT-2), which
+    # has its own tests; this file is about the BUDGET, so it judges the same chain at the gate
+    # it was measured at. See tests/legacy_cost_gate.py.
+    a.config.update(LEGACY_COST_GATE)
     yield a
     a.close()
 

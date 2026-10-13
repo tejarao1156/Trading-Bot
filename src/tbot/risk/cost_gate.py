@@ -182,8 +182,9 @@ def passes_cost_gate(friction: float | None, ask: float | None,
 
     **A configuration that states no cost gate is not judged.** The registered research
     protocols pin a picker configuration of their own precisely so that a live setting cannot
-    move a frozen trial's picks (``flip_shadow.PICKER_CONFIG``: "a drive-config change must
-    not move a registered trial's picks"), and theirs names no ``target_friction_multiple``.
+    move a frozen trial's picks (the FLIP-A replay's pinned picker settings: "a drive-config
+    change must not move a registered trial's picks"), and theirs names no
+    ``target_friction_multiple``.
     Judging them on the shipped default would be exactly that move. Every real producer's
     configuration -- the live drive, the desk, the dashboard, the lab books -- carries the key
     (R6 itself reads it with ``[]``), so for them the gate is always in force.

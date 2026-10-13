@@ -64,6 +64,7 @@ SRC = pathlib.Path(tbot.__file__).parent
 
 MONEY_PATH = (
     "risk/rules.py",            # the rules that refuse or allow an order
+    "risk/cost_gate.py",        # R6's line, written once (QUICK-PROFIT-2): R6 and every ranker call it
     "compute/signal_desk.py",   # the live signal desk's proposer
     "compute/opening_drive.py", # the proposer that has actually traded
     "compute/decision.py",      # the ranker every proposer draws from
@@ -74,7 +75,7 @@ MONEY_PATH = (
 Named rather than globbed. A glob over ``src`` would pull in the offline
 Strategy Lab, the research writers and the dashboard, and a bound justified
 "because something somewhere reads it" is a bound nobody can argue with or
-check. These five are where an intent is built, priced, gated and sent.
+check. These six are where an intent is built, priced, gated and sent.
 """
 
 CONFIG_HOLDERS = frozenset({"config", "cfg"})
@@ -553,7 +554,9 @@ def test_all_three_producers_of_a_profit_target_read_the_same_key():
     """
     producers = [rel for rel in MONEY_PATH
                  if "target_friction_multiple" in config_keys_read(SRC / rel)]
-    assert set(producers) >= {"risk/rules.py", "compute/signal_desk.py",
+    # R6's own read moved into `risk/cost_gate.py` (QUICK-PROFIT-2), the one function R6 and the
+    # pre-ranking sites call, so the consumer of the stated target is named there now.
+    assert set(producers) >= {"risk/cost_gate.py", "compute/signal_desk.py",
                               "app.py"}, producers
 
 
