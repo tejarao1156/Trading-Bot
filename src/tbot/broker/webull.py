@@ -1655,13 +1655,16 @@ the path are kept -- they are what makes the line useful -- and the query is
 not."""
 
 _CREDENTIAL_FIELD = re.compile(
-    r"(?i)\b(app[_-]?key|app[_-]?secret|x-app-key|x-signature|signature|secret|"
-    r"token|access[_-]?token|api[_-]?key|authorization|password)"
-    r"(\s*[=:]\s*)[^\s,;&'\"}]+")
-"""A credential-named field and its value, in ``k=v`` and ``k: v`` spellings."""
+    r"(?i)(\b(?:app[_-]?key|app[_-]?secret|x-app-key|x-signature|signature|"
+    r"secret|token|access[_-]?token|api[_-]?key|authorization|password)"
+    r"['\"]?\s*[=:]\s*['\"]?)"
+    r"(?:(?:bearer|basic|digest)\s+)?[^\s,;&'\"}]+")
+"""A credential-named field and its value, in ``k=v``, ``k: v`` and the quoted
+``'k': 'v'`` of a dict's repr -- and a scheme word (``Bearer``, ``Basic``) is
+part of the value, so the token after it goes with it."""
 
 _BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]+")
-"""A bearer credential in an echoed header."""
+"""A bearer credential in an echoed header that no field name introduced."""
 
 
 def _failure_cause(exc: BaseException, secrets: Iterable[str | None] = ()) -> str:
@@ -1686,12 +1689,14 @@ def _failure_cause(exc: BaseException, secrets: Iterable[str | None] = ()) -> st
         getter = getattr(exc, "get_error_msg", None)
         said = getter() if callable(getter) else None
         text = f"{type(exc).__name__}: {said if said else exc}"
+        # Shapes first, exact secrets last: a replaced secret carries `<` and
+        # `>`, which would end a URL's query match early and leave its tail.
+        text = _URL_QUERY.sub(r"\1?<redacted>", text)
+        text = _CREDENTIAL_FIELD.sub(r"\1<redacted>", text)
+        text = _BEARER.sub("Bearer <redacted>", text)
         for secret in secrets:
             if isinstance(secret, str) and len(secret) >= 4:
                 text = text.replace(secret, "<redacted>")
-        text = _URL_QUERY.sub(r"\1?<redacted>", text)
-        text = _CREDENTIAL_FIELD.sub(r"\1\2<redacted>", text)
-        text = _BEARER.sub("Bearer <redacted>", text)
         text = " ".join(text.split())
         if len(text) > _CAUSE_CHARS:
             text = text[:_CAUSE_CHARS - 1].rstrip() + "…"

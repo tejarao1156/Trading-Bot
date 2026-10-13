@@ -69,20 +69,41 @@ def test_the_unsettled_order_log_kept_the_original_exception(caplog):
         f"the log line dropped the original exception: {lines[0]}")
 
 
-def test_the_cause_never_carries_a_credential_or_a_signed_url():
-    """The exception text is redacted before it is written anywhere."""
-    echoed = (
-        f"POST https://api.sandbox.webull.com/openapi/trade/order/place"
-        f"?x-signature=SIGNEDVALUE123&app_key={KEY}&t=99 failed: "
-        f"x-app-key: {KEY} secret={SECRET} account {ACCOUNT} "
-        f"Authorization: Bearer abcDEF123456.tok")
+@pytest.mark.parametrize("echoed, leaks", [
+    (f"POST https://api.sandbox.webull.com/openapi/trade/order/place"
+     f"?x-signature=SIGNEDVALUE123&app_key={KEY}&t=99 failed",
+     ["SIGNEDVALUE123", KEY, "t=99"]),
+    (f"x-app-key: {KEY} secret={SECRET} account {ACCOUNT}",
+     [KEY, SECRET, ACCOUNT]),
+    ("Authorization: Bearer abcDEF123456.tok", ["abcDEF123456"]),
+    ("headers={'Authorization': 'Bearer abcDEF123456.tok', "
+     "'x-signature': 'SIG999'}", ["abcDEF123456", "SIG999"]),
+    ("Authorization: Basic dXNlcjpwYXNz", ["dXNlcjpwYXNz"]),
+    ("a bare Bearer abcDEF123456.tok in a message", ["abcDEF123456"]),
+    ("password=hunter2 token: tok123 \"secret\": \"shh\"",
+     ["hunter2", "tok123", "shh"]),
+])
+def test_the_cause_never_carries_a_credential_or_a_signed_url(echoed, leaks):
+    """The exception text is redacted before it is written anywhere.
+
+    Each case is short enough to sit well inside the 200-character clip, which
+    matters: a leak that happens to fall past the clip would pass an assertion
+    made on a long string and still be a leak the day the message is shorter.
+    """
     cause = _failure_cause(RuntimeError(echoed), (KEY, SECRET, ACCOUNT))
 
-    for leaked in (KEY, SECRET, ACCOUNT, "SIGNEDVALUE123", "abcDEF123456"):
+    assert "…" not in cause, f"the case was clipped, so it proves nothing: {cause!r}"
+    for leaked in leaks:
         assert leaked not in cause, f"{leaked!r} leaked into {cause!r}"
     assert cause.startswith("RuntimeError: "), cause
-    assert "api.sandbox.webull.com/openapi/trade/order/place" in cause, (
-        "the host and the path are what make the line useful and are kept")
+
+
+def test_the_host_and_path_of_a_failed_request_are_kept_because_they_are_the_use():
+    cause = _failure_cause(RuntimeError(
+        "POST https://api.sandbox.webull.com/openapi/trade/order/place"
+        "?x-signature=SIGNEDVALUE123 failed: Read timed out"))
+    assert "api.sandbox.webull.com/openapi/trade/order/place" in cause, cause
+    assert "Read timed out" in cause, cause
 
 
 def test_the_adapters_own_secrets_are_redacted_from_the_event_and_the_log(caplog):
