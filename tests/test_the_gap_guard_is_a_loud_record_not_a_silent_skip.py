@@ -149,6 +149,42 @@ def test_a_real_cycle_files_the_sleep_in_the_ledger_a_restart_survives(tmp_path)
         app.close()
 
 
+def test_a_sleep_in_the_loops_own_stages_before_the_tick_is_still_a_straddle(
+        tmp_path):
+    """``run_once`` makes the cycle's clock first and then does five network
+    things before it calls ``tick``: rates, the bar book, the chart, the quote
+    and the spot. A machine that sleeps in one of them reaches ``tick`` holding a
+    clock that is already old -- and a stopwatch started *inside* ``tick`` would
+    start after the sleep and see nothing. This is why the loop starts it.
+    """
+    app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        host = FakeHost(INCIDENT_START)
+        app.engine.host_clock = host
+        app.engine.fetch_chain = lambda now: None
+        app.engine.fetch_news = lambda now: []
+        app.engine.marks = lambda: {}
+        app.engine.reconciled = True
+        app.spot_rotation = None
+        if app.dashboard is not None:
+            app.dashboard.regime_reader = None
+
+        def quote_reader():
+            host.sleep(SLEPT_S, awake_s=AWAKE_S)      # asleep in the quote read
+            return None
+
+        app.quote_reader = quote_reader
+
+        result = app.run_once(INCIDENT_START)
+
+        notes = [e for e in result.errors if e.startswith("host_sleep_gap:")]
+        assert len(notes) == 1, result.errors
+        assert "slept 598s" in notes[0], notes[0]
+        assert app.engine.reconciled is False
+    finally:
+        app.close()
+
+
 def test_the_engine_has_the_methods_the_loop_calls():
     """The call path, named: the loop's first act is ``begin_cycle`` and the
     engine's last act before an order is ``_clear_to_send``."""
