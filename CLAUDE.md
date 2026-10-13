@@ -113,7 +113,30 @@ request conflicts with one, say so before building.
   -$18 / -$92. A tighter stop only with it. Not claimed: no design made money,
   each set is below the 30-window floor (11 to 17) and in-sample, no MACD or RSI
   exit was robust. A hypothesis recorded, not a finding; shadow arms CUT5, CUT10
-  and D7P5 collect the evidence. Every other rule in this section stands.
+  and D7P5 collect the evidence.
+  *Entry decay horizon, 2026-10-13 (DECAY-HORIZON):* the opening drive and the
+  signal desk refuse a contract that decays faster than `theta_budget x 6.5 /
+  entry_decay_horizon_hours` of its premium a day. That horizon is a key of its
+  own (0.5 to 4.0) and is now 1.0 on paper, so the ceiling is **130% a day**
+  where it was a two-hour constant and 65%. The operator, answering the
+  diagnosis that the drive bought nothing from 09:31 to 10:14: "Even short
+  trades with profits are good". The funnel
+  (`docs/audit/research/live-no-contract-2026-10-13.md`): the cap, the
+  rich-expiry skip and the 65% ceiling together left no contract, none of 84
+  affordable 14 Oct call observations sat under the ceiling, and with it at
+  100% a pick existed on 41 of 44 books. **Paper only, and enforced:** a prod
+  profile, or any real-money venue's credentials, keeps two hours whatever a
+  row or a line says (`PROD_PINNED`). Rollback is one row to **set**, not clear:
+  `entry_decay_horizon_hours` 2 (or `TBOT_ENTRY_DECAY_HORIZON_HOURS=2`), then a
+  restart. The boot logs the ceiling in percent of premium a day and the source
+  of the horizon; a contract with no readable theta stays refused at any
+  horizon. **Not claimed:** admitting these contracts is a decision to take
+  short trades, not a measured edge. On the 22 live lots the QUICK-PROFIT ladder
+  replays at -$167 (-$7.57 a lot, 9 winners of 22), and the repository's own
+  tape put 1-DTE expectancy at -$7.75 a trade against -$0.56 at 6-8 DTE (seven
+  of nine real entries were struck at 95-97% a day, on a two-hour hold). A
+  hypothesis acted on by decision, with its sample still below the floor. Every
+  other rule in this section stands.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
