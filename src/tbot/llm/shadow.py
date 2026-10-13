@@ -318,7 +318,7 @@ class Shadow:
                     secrets=tuple({*self.secrets, self.key}), _client=self._http)
             return ""
         except Exception as exc:               # a start that cannot finish says why
-            self.lock.release()
+            self.close()                       # whatever opened, and the lock
             return f"could not start: {type(exc).__name__}"
 
     def close(self) -> None:

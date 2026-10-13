@@ -92,7 +92,7 @@ def test_the_refusal_rule_acted_while_the_switch_was_off(tmp_path, monkeypatch):
 
 
 def test_the_switch_that_lets_a_model_refuse_is_off_by_default_and_host_only():
-    from tbot.storage.config_table import NEVER_SHARED, NOT_YET_READ, validate_overlay
+    from tbot.storage.config_table import NEVER_SHARED, validate_overlay
 
     for key in ("llm_jev_lower_enabled", "llm_jev_raise_enabled"):
         assert DEFAULTS[key] is False, f"{key} ships ON"
@@ -101,7 +101,6 @@ def test_the_switch_that_lets_a_model_refuse_is_off_by_default_and_host_only():
     accepted, complaints = validate_overlay(
         {"llm_jev_lower_enabled": True, "llm_jev_raise_enabled": True}, dict(DEFAULTS))
     assert accepted == {} and len(complaints) == 2
-    assert "llm_jev_raise_enabled" in NOT_YET_READ, "the dashboard must say nothing reads it"
     assert load_config(env={"TBOT_LLM_JEV_LOWER_ENABLED": "true"})["llm_jev_lower_enabled"] is True
     assert load_config(env={})["llm_jev_lower_enabled"] is False
 

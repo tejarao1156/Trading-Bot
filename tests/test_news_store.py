@@ -707,9 +707,16 @@ def test_nothing_in_the_decision_path_reads_these_tables():
     paths = [root / "engine.py"]
     for sub in ("compute", "risk", "agents", "llm"):
         paths.extend((root / sub).rglob("*.py"))
+    # The Jev sidecar's input reader (LLM-JEV) opens the ledger mode=ro to RECORD
+    # views of stories; it is the one reader named here, and it is not the decision
+    # path: nothing under engine/compute/risk imports it
+    # (tests/test_jev_structure.py::test_a_trading_module_imported_the_shadow_sidecar)
+    # and nothing it returns can reach an order.
+    sidecar_reader = root / "llm" / "jev_inputs.py"
     readers = [p for p in paths
-               if "FROM news_item" in p.read_text()
-               or "FROM news_cluster" in p.read_text()]
+               if p != sidecar_reader
+               and ("FROM news_item" in p.read_text()
+                    or "FROM news_cluster" in p.read_text())]
     assert readers == [], (
         f"{[p.name for p in readers]} read the news record from the decision "
         f"path; that is a trade on an untested hypothesis and belongs behind "

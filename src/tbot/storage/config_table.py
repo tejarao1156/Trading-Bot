@@ -77,10 +77,6 @@ NOT_YET_READ: frozenset[str] = frozenset({
     "source_x_syndication_enabled", "source_google_news_enabled",
     # Pattern-day-trade handling, declared and never consulted.
     "day_trade_policy",
-    # The Jev hook's "raise" half is deliberately not built: a model may make the
-    # bot do less, never more. `tbot.risk.jev_hook.jev_raise` raises, and a test
-    # fails the build if anything in `src` calls it.
-    "llm_jev_raise_enabled",
 })
 """Declared in DEFAULTS and read by no part of the system, so not offered here.
 

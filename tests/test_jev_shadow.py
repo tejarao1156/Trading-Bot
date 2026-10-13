@@ -192,6 +192,23 @@ def test_a_second_sidecar_held_the_same_gate(tmp_path, monkeypatch):
     assert SidecarLock(first.data_dir / "llm.lock").acquire() is True
 
 
+def test_a_start_that_failed_halfway_kept_the_lock(tmp_path, monkeypatch):
+    """A start that cannot finish gives back what it took: the lock and the files."""
+    import tbot.llm.shadow as shadow_mod
+
+    rig = build_rig(tmp_path, monkeypatch, start=False)
+
+    def boom(*a, **k):
+        raise RuntimeError("the spend file is damaged")
+
+    monkeypatch.setattr(shadow_mod, "SpendLedger", boom)
+    assert rig.shadow.start() == "could not start: RuntimeError"
+    assert rig.shadow.store is None and rig.shadow.client is None
+    other = SidecarLock(rig.data_dir / "llm.lock")
+    assert other.acquire() is True, "the failed start still holds llm.lock"
+    other.release()
+
+
 def test_mimo_was_called_by_the_sidecar(tmp_path, monkeypatch):
     with respx.mock(assert_all_called=False) as mock:
         decision = mock.post(DECISION_URL).mock(side_effect=reply_with("yes"))
