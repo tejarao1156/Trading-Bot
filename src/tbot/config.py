@@ -1138,7 +1138,7 @@ DEFAULTS: dict[str, Any] = {
     # the move from the open must have changed by this much since the fire on record ("the move
     # is +0.77% against +1.04% when it fired -- the same signal, not a new one"). A fraction of
     # the open, like `opening_drive_move_threshold`: 0.003 is 0.30%. It was READ by
-    # `read_drive` and `research.entry_arms` since 15 Sep but never DECLARED here, so no
+    # `read_drive` and the entry-arm shadow since 15 Sep but never DECLARED here, so no
     # `TBOT_*` line and no settings row could reach it (a wiring audit, 13 Oct 2026); the reader
     # fell back to the move threshold, which is the same 0.003 on every shipped configuration.
     # Declared now, at 0.003, with bounds 0.05% to 0.60% (`CHART_GATE_RANGES`) and pinned at

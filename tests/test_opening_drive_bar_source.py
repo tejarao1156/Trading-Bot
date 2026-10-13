@@ -21,6 +21,7 @@ from tbot.compute.regime import Extension, Momentum, Regime, read_regime
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET, session_for
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 
 DAY = dt.date(2026, 9, 8)          # an ordinary Tuesday, 09:30-16:00 Eastern
 
