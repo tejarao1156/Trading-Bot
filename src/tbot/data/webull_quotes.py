@@ -1689,11 +1689,13 @@ class WebullQuotes:
         self._bar_last_failure_at: float | None = None      # as ``_last_failure_at``
         # HELD-WATCH-A: the watch's OWN transient breaker (see `watch_snapshot`). Its failure
         # count, its cooldown and its escalation are kept apart from the shared pair above, so
-        # a watch that times out cannot move the scan's `_failures`. In memory only: a restart
-        # starts closed, with a clean slate, exactly as every breaker here does.
-        self._watch_failures = 0
+        # a watch that times out cannot move the scan's `_failures`. The count and the climb are
+        # kept PER ENDPOINT (`snapshot`, `stock_snapshot`), as the shared pair's escalation is:
+        # a stock print that answers must not make three option timeouts forget themselves. In
+        # memory only: a restart starts closed, with a clean slate, as every breaker here does.
+        self._watch_failures: dict[str, int] = {}
         self._watch_open_until: float | None = None
-        self._watch_openings = 0
+        self._watch_openings: dict[str, int] = {}
         # The wall clock, read for exactly one purpose: `BarFetch.requested_at`
         # (and the reopen time `bar_breaker_reason` prints). Never used to
         # decide whether the breaker is open -- that is `_clock`, monotonic.
@@ -2287,15 +2289,17 @@ class WebullQuotes:
             return "the reader's breaker state could not be read"
         return None
 
-    def _record_watch_success(self) -> None:
-        """The host answered a watch request. Closes the WATCH breaker only: an answer to a
-        request the scan did not send is not evidence the shared reader's run is over."""
+    def _record_watch_success(self, source: str = "snapshot") -> None:
+        """The host answered a watch request to ``source``. Closes the WATCH breaker only: an
+        answer to a request the scan did not send is not evidence the shared reader's run is
+        over. Only THAT endpoint forgets its failures and its climb; the other keeps its own,
+        so a half-open watch breaker re-opens at once on a second failed probe."""
         if self._watch_open_until is not None:
             log.info("webull quotes: %s answered the watch again; watch breaker closed",
                      self._endpoint)
-        self._watch_failures = 0
+        self._watch_failures.pop(source, None)
         self._watch_open_until = None
-        self._watch_openings = 0
+        self._watch_openings.pop(source, None)
 
     def _record_watch_failure(self, exc: BaseException, n: int, source: str, *,
                               sent: float | None = None) -> None:
@@ -2310,18 +2314,20 @@ class WebullQuotes:
         now = self._clock()
         kind = classify_failure(exc)
         if kind in _TRANSIENT_KINDS:
-            self._watch_failures += 1
-            if self._watch_failures == 1 or self._watch_failures >= BREAKER_THRESHOLD:
+            failures = self._watch_failures.get(source, 0) + 1
+            self._watch_failures[source] = failures
+            if failures == 1 or failures >= BREAKER_THRESHOLD:
                 log.warning("webull quotes: watch request for %d symbol(s) failed (%s: %s)",
                             n, type(exc).__name__, self._redacted(exc))
-            if self._watch_failures >= BREAKER_THRESHOLD:
-                cooldown = breaker_cooldown_s(True, self._watch_openings)
+            if failures >= BREAKER_THRESHOLD:
+                openings = self._watch_openings.get(source, 0)
+                cooldown = breaker_cooldown_s(True, openings)
                 self._watch_open_until = now + cooldown
-                self._watch_openings += 1
+                self._watch_openings[source] = openings + 1
                 log.warning("webull quotes: %d consecutive watch timeouts or connection errors "
-                            "against %s; the watch is not asking again for %.0fs. The chain "
-                            "scan's breaker is unaffected.", self._watch_failures,
-                            self._endpoint, cooldown)
+                            "against %s (%s); the watch is not asking again for %.0fs. The chain "
+                            "scan's breaker is unaffected.", failures,
+                            self._endpoint, source, cooldown)
             return
         self._record_failure(exc, n, source, sent=sent)
         self._watch_open_until = max(self._watch_open_until or 0.0, now + WATCH_BACKOFF_S)
@@ -2352,7 +2358,7 @@ class WebullQuotes:
                 # forgotten by the scan's next answer, not stranded under a watch-only name.
                 self._record_watch_failure(exc, len(batch), "snapshot", sent=sent_at)
                 break
-            self._record_watch_success()
+            self._record_watch_success("snapshot")
             try:
                 body = resp.json() if hasattr(resp, "json") else resp
             except Exception:
@@ -2384,7 +2390,7 @@ class WebullQuotes:
         except Exception as exc:
             self._record_watch_failure(exc, 1, "stock_snapshot", sent=sent_at)
             return None
-        self._record_watch_success()
+        self._record_watch_success("stock_snapshot")
         return self._stock_print_from(resp, symbol)
 
     def stock_bars_fetch(self, symbol: str, count: int = 200, *,
