@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 import respx
+from _permissive_gate import PermissiveTestGate
 
 from tbot.agents.panel import AgentPanel
 from tbot.data.news import EventClass, NewsCluster, NewsItem
@@ -31,7 +32,7 @@ FOUR = [ModelSpec(f"m{i}:free", "openrouter") for i in range(4)]
 
 @pytest.fixture()
 def client():
-    c = OpenRouterClient(api_key="test-key")
+    c = OpenRouterClient(api_key="test-key", gate=PermissiveTestGate())
     yield c
     c.close()
 
@@ -141,7 +142,7 @@ def test_a_request_cancelled_in_a_full_pool_was_reported_as_a_timeout(ledger):
         release.wait(10)
         return httpx.Response(200, json=answer('{"direction":"up"}'))
 
-    c = OpenRouterClient(api_key="k", timeout_s=0.2,
+    c = OpenRouterClient(api_key="k", gate=PermissiveTestGate(), timeout_s=0.2,
                          _client=httpx.Client(transport=httpx.MockTransport(stall)))
     try:
         r = FreeFirstRouter(ledger=ledger, models=list(FOUR))
@@ -191,7 +192,7 @@ def test_when_every_model_answers_prose_the_panel_still_says_review(ledger):
     unavailable stage."""
     respx.post(ENDPOINT).mock(return_value=httpx.Response(
         200, json=answer("I'm sorry, I can't help.")))
-    c = OpenRouterClient(api_key="k")
+    c = OpenRouterClient(api_key="k", gate=PermissiveTestGate())
     try:
         panel = AgentPanel(router=FreeFirstRouter(ledger=ledger, models=list(FOUR)),
                            call=c.as_callable(need_json=True), budget_s=10.0)
@@ -211,7 +212,7 @@ def test_a_prose_model_hands_the_rotation_to_one_that_answers(ledger):
         return httpx.Response(200, json=answer('{"direction":"up"}'))
 
     respx.post(ENDPOINT).mock(side_effect=reply)
-    c = OpenRouterClient(api_key="k")
+    c = OpenRouterClient(api_key="k", gate=PermissiveTestGate())
     try:
         r = FreeFirstRouter(ledger=ledger, models=list(FOUR))
         result = r.complete("hi", now=T0, call=c.as_callable(need_json=True))

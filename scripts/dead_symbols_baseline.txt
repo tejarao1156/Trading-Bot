@@ -24,6 +24,8 @@
 # reaches it), so the two entries this round adds below are genuinely
 # unwired, not a false positive of the old, narrower guard.
 
+tbot.agents.schemas:parse_drive_view  # pending G-L2 LLM-SHADOW: the sidecar parses a model reply into a closed view (parse_news_view2 / parse_drive_view)
+tbot.agents.schemas:parse_news_view2  # pending G-L2 LLM-SHADOW: the sidecar parses a model reply into a closed view (parse_news_view2 / parse_drive_view)
 tbot.app:StrandedBookBroker.get_order
 tbot.app:StrandedBookBroker.health
 tbot.app:StrandedBookBroker.reconcile
@@ -126,9 +128,55 @@ tbot.learning.shadow:independent_n
 tbot.learning.shadow:independent_rows
 tbot.learning.shadow:stats_for
 tbot.learning.shadow:wilson_interval
+tbot.llm.breaker:BreakerEffect  # pending G-L2 LLM-SHADOW: LiveGate records each attempt's outcome on its (host, route) breaker
+tbot.llm.breaker:HostBreaker.until  # pending G-L2 LLM-SHADOW: LiveGate records each attempt's outcome on its (host, route) breaker
+tbot.llm.breaker:breaker_effect  # pending G-L2 LLM-SHADOW: LiveGate records each attempt's outcome on its (host, route) breaker
+tbot.llm.budget:LlmSettings.cap  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
+tbot.llm.budget:LlmSettings.out_cap  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
+tbot.llm.budget:Plan.cap_for  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
+tbot.llm.budget:UseSpec.in_cap  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
+tbot.llm.budget:UseSpec.out_cap  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
+tbot.llm.budget:compute_plan  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
+tbot.llm.budget:model_enabled  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
+tbot.llm.budget:plan_line  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
+tbot.llm.budget:read_plan  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
+tbot.llm.budget:write_plan  # pending G-L2 LLM-SHADOW: the sidecar's plan writer calls compute_plan / write_plan / plan_line at 08:30 ET and the gate reads the row
+tbot.llm.catalog:fetch_pinned_listing  # pending G-L2 LLM-SHADOW: the sidecar schedules the pinned-model listing check after the daily canary
+tbot.llm.catalog:parse_pinned_listing  # pending G-L2 LLM-SHADOW: the sidecar schedules the pinned-model listing check after the daily canary
+tbot.llm.client:OpenRouterClient.send  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks each pinned chat model through OpenRouterClient.send
+tbot.llm.decision:Choice  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
+tbot.llm.decision:DecisionAnswer  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
+tbot.llm.decision:DecisionClient  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
+tbot.llm.decision:DecisionReply  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
+tbot.llm.decision:DecisionRequest  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
+tbot.llm.decision:DecisionStatus  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
+tbot.llm.decision:Noul  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
+tbot.llm.decision:ReviewReason  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
+tbot.llm.decision:Score  # pending G-L2 LLM-SHADOW: the sidecar's shadow loop asks the decision model through DecisionClient.send
+tbot.llm.gate:DenyAll.admit_listing  # pending G-L2 LLM-SHADOW: the sidecar builds LiveGate and hands it to both clients; resolve_shadow_key reads its own key
+tbot.llm.gate:EgressGate.admit_listing  # pending G-L2 LLM-SHADOW: the sidecar builds LiveGate and hands it to both clients; resolve_shadow_key reads its own key
+tbot.llm.gate:LiveGate  # pending G-L2 LLM-SHADOW: the sidecar builds LiveGate and hands it to both clients; resolve_shadow_key reads its own key
+tbot.llm.gate:resolve_shadow_key  # pending G-L2 LLM-SHADOW: the sidecar builds LiveGate and hands it to both clients; resolve_shadow_key reads its own key
+tbot.llm.hours:check  # pending G-L2 LLM-SHADOW: LiveGate and the plan writer ask whether a model may be called now
+tbot.llm.hours:iso_utc  # pending G-L2 LLM-SHADOW: LiveGate and the plan writer ask whether a model may be called now
+tbot.llm.hours:last_sessions  # pending G-L2 LLM-SHADOW: LiveGate and the plan writer ask whether a model may be called now
+tbot.llm.hours:use_window  # pending G-L2 LLM-SHADOW: LiveGate and the plan writer ask whether a model may be called now
+tbot.llm.pinned:ListingStatus  # pending G-L2 LLM-SHADOW: LiveGate checks every request against the pin; the listing check compares prices
+tbot.llm.pinned:PinnedModel.cost_micro  # pending G-L2 LLM-SHADOW: LiveGate checks every request against the pin; the listing check compares prices
+tbot.llm.pinned:compare_listing  # pending G-L2 LLM-SHADOW: LiveGate checks every request against the pin; the listing check compares prices
+tbot.llm.pinned:lookup  # pending G-L2 LLM-SHADOW: LiveGate checks every request against the pin; the listing check compares prices
+tbot.llm.prompt_shape:assemble  # pending G-L2 LLM-SHADOW: the sidecar's prompt builder shapes every prompt through assemble
 tbot.llm.quota:QuotaExceeded
 tbot.llm.quota:QuotaLedger.reset_at
 tbot.llm.quota:QuotaLedger.usage
+tbot.llm.spend:LlmDbError  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
+tbot.llm.spend:SpendLedger  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
+tbot.llm.spend:computed_micro  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
+tbot.llm.spend:estimate_ratio  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
+tbot.llm.spend:open_llm_db  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
+tbot.llm.spend:open_llm_db_readonly  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
+tbot.llm.spend:read_day_totals  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
+tbot.llm.spend:sweep_orphans  # pending G-L2 LLM-SHADOW: the sidecar opens the ledger, sweeps orphans at boot, and the status script calls read_day_totals
 tbot.market_calendar:regular_bars_between
 tbot.money:FirstSessionsRefused  # RM-A round 3, as below -- returned by first_sessions_clamp in place of cfg; RM-H's B12 check acts on it (design section 2.6: entries halted, exits run)
 tbot.money:MoneyMode  # RM-A (DESIGN-real-money-switch.md section 6.2): the switch's own value type, built ahead of RM-H, which wires money_mode/load_live_credentials/first_sessions_clamp into app.py's composition root and the registry
@@ -272,3 +320,4 @@ tbot.storage.bar_book:BarBook.record_versions  # called by name through WebullBa
 # test_a_pending_wiring_entry_outlived_its_owner only reads the G-<x> kind).
 tbot.compute.premarket:params_fingerprint  # PM-A: pinned by tests/test_premarket_report.py (a constant changed without a new RULE_VERSION); a test is its only caller by design, so this is permanent, not pending
 tbot.learning.premarket:build_view  # DASH-PANELS: the locked reference reader; GET /api/premarket reads the same rows on the dashboard's private connection without write_lock (web.api._premarket_view_lock_free) and tests/test_premarket_panel.py pins the two equal field for field; a rows-in reader inside learning/ would make this live again, permanent until then
+tbot.llm.hours:Phase

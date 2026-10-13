@@ -1,9 +1,11 @@
 """OpenRouter client: redaction, JSON extraction, and never raising."""
+import re
 import time
 
 import httpx
 import pytest
 import respx
+from _permissive_gate import PermissiveTestGate
 
 from tbot.llm.client import (
     OpenRouterClient,
@@ -22,7 +24,7 @@ PAID = ModelSpec("deepseek/deepseek-v4-flash", "openrouter", free=False,
 
 @pytest.fixture()
 def client():
-    c = OpenRouterClient(api_key="test-key")
+    c = OpenRouterClient(api_key="test-key", gate=PermissiveTestGate())
     yield c
     c.close()
 
@@ -136,7 +138,9 @@ def test_a_prompt_carrying_account_state_is_never_sent(client):
     assert route.call_count == 0, "nothing left the process"
     assert status == 0 and "refused" in content
     assert (pt, ct) == (0, 0)
-    assert client.refusals == ["buying power"]
+    # The pattern's NAME and a hash of the match, never the matched text.
+    assert len(client.refusals) == 1
+    assert re.fullmatch(r"buying_power:[0-9a-f]{8}", client.refusals[0]), client.refusals
 
 
 # ---------------------------------------------------------------- requests
