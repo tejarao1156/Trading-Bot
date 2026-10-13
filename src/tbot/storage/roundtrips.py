@@ -34,6 +34,7 @@ import logging
 import math
 import sqlite3
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from tbot.broker.base import SIMULATED_VENUES, VENUE_UNKNOWN
 from tbot.market_calendar import ET
@@ -43,7 +44,7 @@ from tbot.risk.portfolio import (
     real_venues_named,
     venues_disagree,
 )
-from tbot.storage.db import has_column, write_lock
+from tbot.storage.db import has_column, stamp_order_key, write_lock
 
 log = logging.getLogger(__name__)
 
@@ -608,6 +609,26 @@ def _as_datetime(value: object) -> dt.datetime | None:
         return None
 
 
+def _stamp_order_key(row: Any) -> tuple[int, Any]:
+    """Sort key for one ledger row of :func:`read_round_trips`: the INSTANT its
+    ``filled_at`` (column 4) names. Never raises -- a row shaped some other way,
+    or a stamp that is naive or not a timestamp, is undated and is placed by
+    what the fill did (``db.instant_sort_key``)."""
+    try:
+        value = row[4]
+    except (IndexError, KeyError, TypeError):
+        value = None
+    try:
+        who = f"order {row[0]}"
+    except (IndexError, KeyError, TypeError):
+        who = "a ledger row"
+    try:
+        quantity = row[1]
+    except (IndexError, KeyError, TypeError):
+        quantity = None
+    return stamp_order_key("read_round_trips", who, value, quantity)
+
+
 def load_round_trips(conn: sqlite3.Connection) -> tuple[list[RoundTrip], list[dict]]:
     """Every closed round trip, oldest first, and any unmatched sells.
 
@@ -689,12 +710,23 @@ def read_round_trips(
                           {venue_col}, c.occ_symbol
                      FROM fill f
                      JOIN option_contract c ON c.contract_id = f.contract_id
-                 ORDER BY f.filled_at, f.fill_id"""
+                 ORDER BY f.fill_id"""
             ).fetchall()
         except sqlite3.Error as exc:
             log.warning("could not read the trade ledger: %s", exc)
             return None
         meta = _meta_by_order(conn)
+    # Paired in the order the fills HAPPENED. This was `ORDER BY f.filled_at`,
+    # a TEXT sort, which is chronological only while every stamp is spelled in
+    # one offset: `10:45:00-04:00` (14:45 UTC) sorts before `14:30:00+00:00`, so
+    # a sell was paired before the buy it closed and reported as a sell with no
+    # recorded buy. Sorted on the parsed instant, stable over `fill_id` (the SQL
+    # order above). A stamp that names no instant is placed by what the fill
+    # did -- an undated buy before the dated rows (it may be the one that
+    # opened the position), an undated sell after them -- never by a time it
+    # does not have (see `db.instant_sort_key`). The stored spelling is not
+    # touched.
+    rows = sorted(rows, key=_stamp_order_key)
     # Rule M. Whether this is a real desk's ledger is a fact about EVERY row --
     # the same question `rebuild_portfolio` asks of the same fills -- so it is
     # asked of the whole read before any trip is paired. A trip with a

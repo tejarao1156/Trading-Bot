@@ -114,6 +114,7 @@ from tbot.compute.parity import implied_spot
 from tbot.compute.timeto import market_date, years_to_expiry
 from tbot.data.chain import ChainSnapshot, OptionQuote, parse_occ_symbol
 from tbot.data.chain_router import SourceNotDue
+from tbot.data.quote import MAX_CLOCK_AHEAD_S
 from tbot.data.spot import MAX_PYTH_STAMP_AGE_S
 
 log = logging.getLogger(__name__)
@@ -1076,7 +1077,37 @@ def _mean_finite(values: Iterable[float]) -> float | None:
     return statistics.fmean(values) if values else None
 
 
-def _stamped(answer: VendorQuote) -> OptionQuote:
+def _usable_stamp(stamp: dt.datetime | None,
+                  ingest_ts: dt.datetime) -> dt.datetime | None:
+    """``stamp`` unless it cannot be a statement about the past, else ``None``.
+
+    A vendor stamp more than :data:`~tbot.data.quote.MAX_CLOCK_AHEAD_S` ahead
+    of this machine's clock is a broken clock on one side or the other -- or a
+    zone written as UTC, the shape ``ops-time-config#3`` already met -- not the
+    freshest quote there could be. Clamping it to age zero (which
+    :attr:`ChainSnapshot.data_age_s` still does, for ordinary skew) turned a
+    book of unknown age into a book of age 0 that R9 and the router ceiling
+    both passed (DATA-AGE F2, the blind audit of 2026-10-13, confirmed by an
+    independent refuter; no live row on record carries one). The bound is the
+    repo's own, the one ``quote.py`` and ``spot.py`` apply to a stock print.
+
+    ``None`` means *unstamped*, and an unstamped row is aged at the book's
+    oldest stamp by :meth:`ChainSnapshot.quote_age_for` -- never at zero. A
+    naive stamp is unusable for the same reason it is an error everywhere else
+    in this tree: it has no instant, and guessing one is how a session ends up
+    an hour wrong.
+    """
+    if stamp is None:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    if (stamp - ingest_ts).total_seconds() > MAX_CLOCK_AHEAD_S:
+        return None
+    return stamp
+
+
+def _stamped(answer: VendorQuote,
+             ingest_ts: dt.datetime | None = None) -> OptionQuote:
     """``answer.quote`` carrying the vendor's own ``quote_time`` as
     :attr:`~tbot.data.chain.OptionQuote.quoted_at`.
 
@@ -1086,10 +1117,22 @@ def _stamped(answer: VendorQuote) -> OptionQuote:
     reader's own ``.quote`` is expected unstamped (``quoted_at=None``), the
     same object shape the credentialed reader module's own row parser already
     returns; this is the one place that attaches the stamp.
+
+    With ``ingest_ts``, a stamp :func:`_usable_stamp` refuses (ahead of the
+    clock, or naive) is not attached, and the row comes back unstamped -- the
+    wrong stamp is not carried on the quote under another name either.
     """
-    if answer.quote_time is None or answer.quote.quoted_at == answer.quote_time:
+    if answer.quote_time is None:
         return answer.quote
-    return replace(answer.quote, quoted_at=answer.quote_time)
+    stamp = (answer.quote_time if ingest_ts is None
+             else _usable_stamp(answer.quote_time, ingest_ts))
+    if stamp is None:
+        if answer.quote.quoted_at is not None:
+            return replace(answer.quote, quoted_at=None)
+        return answer.quote
+    if answer.quote.quoted_at == stamp:
+        return answer.quote
+    return replace(answer.quote, quoted_at=stamp)
 
 
 # ------------------------------------------------------------------ builder
@@ -1368,6 +1411,11 @@ class WebullChainBuilder:
             # tradeable" rather than "not computed this cycle".
             "tradeable": None,
             "tradeable_answered": None,
+            # `None` until the cycle reads its ingest clock: how many answers
+            # in the book carried a quote_time that is naive or ahead of this
+            # machine's clock by more than `MAX_CLOCK_AHEAD_S`, and so were
+            # read as unstamped (DATA-AGE F2). Not "0" on a refused cycle.
+            "unusable_stamps_dropped": None,
         }
         if coverage < self._hot_min_coverage:
             if asked_hot == 0:
@@ -1450,9 +1498,31 @@ class WebullChainBuilder:
             1 for sym in tradeable if sym in hot_answers)
 
         ingest_ts = self._wall_clock()
+        # A vendor stamp ahead of this machine's clock by more than the repo's
+        # own 30 s skew bound is a WRONG stamp, and a wrong stamp is an
+        # unstamped row -- not age zero (DATA-AGE F2). Counted over everything
+        # that goes into the book, hot and warm, and recorded: in the cycle
+        # stats and in one log line, never dropped in silence.
+        warm_only = {sym: a for sym, a in self._warm_cache.items()
+                     if sym not in hot_answers}
+        unusable_stamps = [
+            a.quote_time for a in (*hot_answers.values(), *warm_only.values())
+            if a.quote_time is not None
+            and _usable_stamp(a.quote_time, ingest_ts) is None]
+        self.last_cycle_stats["unusable_stamps_dropped"] = len(unusable_stamps)
+        if unusable_stamps:
+            aware = [s for s in unusable_stamps if s.tzinfo is not None]
+            log.warning(
+                "webull_chain: %d row(s) carried a quote_time that is naive or "
+                "more than %.0fs ahead of this machine's clock (furthest %s); "
+                "read as UNSTAMPED, never as age zero",
+                len(unusable_stamps), MAX_CLOCK_AHEAD_S,
+                (f"{max((s - ingest_ts).total_seconds() for s in aware):.0f}s"
+                 if aware else "n/a"))
         quotable_hot = [a for a in hot_answers.values()
                         if a.quote.mid is not None]
-        stamps = [a.quote_time for a in quotable_hot if a.quote_time is not None]
+        stamps = [s for a in quotable_hot
+                  if (s := _usable_stamp(a.quote_time, ingest_ts)) is not None]
         if stamps:
             snapshot_ts = _median_ts(stamps)
             publisher_stamped, assumed_delay_s, age_basis = (
@@ -1490,6 +1560,15 @@ class WebullChainBuilder:
                 self.last_refusal = (
                     "no quotable hot row carries a quote_time or a "
                     "declared delay")
+                if unusable_stamps:
+                    # Say WHY the stamps are gone, because "carries no
+                    # quote_time" is what a vendor outage reads as and this is
+                    # a clock fault: it reaches /api/health as this line.
+                    self.last_refusal += (
+                        f" ({len(unusable_stamps)} row(s) carried a "
+                        f"quote_time ahead of this machine's clock by more "
+                        f"than {MAX_CLOCK_AHEAD_S:.0f}s, or naive, and were "
+                        f"dropped as wrong stamps)")
                 return None
 
         measured_age_s = max(0.0, (ingest_ts - snapshot_ts).total_seconds())
@@ -1504,10 +1583,8 @@ class WebullChainBuilder:
         # not the quote alone -- is what a later cycle re-reads, and this
         # function is the only place that turns an answer into a stamped
         # quote.
-        hot_quotes = [_stamped(a) for a in hot_answers.values()]
-        warm_only = {sym: a for sym, a in self._warm_cache.items()
-                    if sym not in hot_answers}
-        warm_quotes = [_stamped(a) for a in warm_only.values()]
+        hot_quotes = [_stamped(a, ingest_ts) for a in hot_answers.values()]
+        warm_quotes = [_stamped(a, ingest_ts) for a in warm_only.values()]
         all_quotes = [q for q in (*hot_quotes, *warm_quotes) if q.is_standard]
 
         spot = implied_spot(hot_quotes, snapshot_ts, reference=ref_spot)
@@ -1560,7 +1637,22 @@ class WebullChainBuilder:
             underlying_last_ts = stock_print.quote_time
             if stock_print.quote_time is not None:
                 stock_age_s = (now - stock_print.quote_time).total_seconds()
-                underlying_realtime = stock_age_s <= MAX_PYTH_STAMP_AGE_S
+                if stock_age_s < -MAX_CLOCK_AHEAD_S:
+                    # A print stamped ahead of this machine's clock by more
+                    # than the skew bound measured nothing, so it is NOT
+                    # "measured real-time": `None`, the label for a stamp that
+                    # cannot be used. A LABEL only (DATA-AGE F2, refuter §3.4):
+                    # `correction_available` reads `is not False`, so `None`
+                    # permits exactly what `True` did, the shifted price is
+                    # vetoed independently by the spot-disagreement guard, and
+                    # the pairing check above still reads the print's own age.
+                    underlying_realtime = None
+                    log.warning(
+                        "webull_chain: the stock print is stamped %.0fs ahead "
+                        "of this machine's clock; it is not labelled "
+                        "real-time", -stock_age_s)
+                else:
+                    underlying_realtime = stock_age_s <= MAX_PYTH_STAMP_AGE_S
 
         self._last_book_spot = (spot, now)
         # A book is shipping: any refusal reason from an earlier cycle is

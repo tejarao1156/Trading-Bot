@@ -345,6 +345,13 @@ class OptionQuote:
         vendor clock 26 seconds ahead of this machine's produced a negative age
         once already, and nothing downstream expects data that is fresher than
         now.
+
+        The clamp is for SKEW, not for a wrong stamp: a stamp hours ahead
+        would read as age zero here. The one producer of per-row stamps on a
+        primary book, ``webull_chain``, never attaches a stamp more than
+        ``quote.MAX_CLOCK_AHEAD_S`` ahead of its ingest clock (it ships the row
+        unstamped, and :meth:`ChainSnapshot.quote_age_for` ages that at the
+        book's oldest stamp). DATA-AGE F2.
         """
         if self.quoted_at is None:
             return None
@@ -447,10 +454,24 @@ class ChainSnapshot:
     producer has not said -- every source in this tree predating this field
     leaves it at that default, and nothing about their behaviour changes.
 
-    **Purely informational.** :attr:`publisher_stamped` and
+    **What it does and does not decide.** :attr:`publisher_stamped` and
     :attr:`assumed_delay_s` alone still decide :attr:`data_age_s` and
-    :attr:`age_is_measured`, exactly as before this field existed; nothing
-    downstream branches on this one.
+    :attr:`age_is_measured`, exactly as before this field existed; neither
+    reads this one. It is **not** purely informational any more, though: one
+    thing downstream branches on whether it is set, and that is
+    :meth:`quote_age_for`. ``age_basis is not None`` is how a book says its rows
+    carry their own vendor stamps, wherever the vendor sent one
+    (``webull_chain`` is the one producer in this tree that sets it), and on
+    such a book a row with no ``quoted_at`` is not read at the book's age -- the
+    MEDIAN stamp, fresher than a row stamped hours ago -- but at the book's
+    oldest stamp
+    (:attr:`measured_age_s`), still worse-of with :attr:`data_age_s`, so a
+    declared delay that beat the stamps is never read below. With no stamped row
+    at all (the declared-delay fallback) there is no oldest stamp to read and
+    the row keeps :attr:`data_age_s`; a book that leaves this ``None`` is read
+    exactly as before (DATA-AGE F1). Which of the two bases won
+    (``"measured_stamps"`` or ``"declared_delay"``) changes nothing: only
+    whether the field is set does.
 
     It exists because :attr:`publisher_stamped` alone can understate what a
     "worse of measured and declared" book actually knows
@@ -855,13 +876,39 @@ class ChainSnapshot:
         though it were -- then it is 17.5 hours old, and saying 900 seconds is
         the silent optimistic assumption. Keeping one and rejecting the other
         would leave the snapshot arguing with itself.
+
+        **A row nobody stamped is not fresher than a row somebody did.** On a
+        primary book that stamps its own rows (``age_basis`` is set, as
+        ``webull_chain`` does) ``data_age_s`` is the MEDIAN stamp, so an
+        unstamped row used to read the typical row's age -- fresher than a row
+        stamped three hours ago sitting beside it -- and ``r9_quote_freshness``
+        passed an entry on an age nobody had measured (DATA-AGE F1, the blind
+        audit of 2026-10-13, confirmed by an independent refuter and reachable
+        only on a quotable row the vendor answered without a ``quote_time``,
+        which no capture on record shows). An unknown is aged at the oldest
+        stamp the book holds, :attr:`measured_age_s`: the one conservative,
+        finite reading (a sentinel such as ``inf`` is not JSON, and the trail
+        gate turns it into ``None``). The condition is the shape of the book,
+        not the row: with no stamp anywhere (a declared-delay fallback) there is
+        no oldest known to read, and a book that never stamps its rows
+        (``age_basis`` is ``None`` -- Nasdaq, Cboe, Yahoo, and an overlay that
+        stamps a few contracts) keeps the worse-of above exactly as it was.
         """
         age = self.data_age_s
         priced = self.priced_age_s
         if priced is not None and priced > age:
             age = priced
+        # The oldest stamp, computed at most once and only for a row that
+        # needs it. `None` on a book with no stamped row at all.
+        oldest_known: float | None = None
+        oldest_read = False
         for q in quotes:
             measured = q.measured_age_s(self.ingest_ts)
+            if measured is None and self.age_basis is not None:
+                if not oldest_read:
+                    oldest_known = self.measured_age_s
+                    oldest_read = True
+                measured = oldest_known
             if measured is not None and measured > age:
                 age = measured
         return age

@@ -27,8 +27,12 @@ __all__ = [
     "cycle_seconds",
     "declare_cycle_seconds",
     "has_column",
+    "instant_sort_key",
     "journal_mode",
     "migrate",
+    "note_unusable_stamp",
+    "stamp_instant",
+    "stamp_order_key",
     "utcnow_iso",
     "write_lock",
 ]
@@ -40,6 +44,121 @@ _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 def utcnow_iso() -> str:
     """Ingest timestamps are always UTC and always explicit."""
     return dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
+
+
+# ------------------------------------------------ ordering stored timestamps
+_UNUSABLE_STAMPS_LOGGED: set[tuple[str, str]] = set()
+"""``(reader, row)`` pairs already reported, so a ledger read on every dashboard
+request names a bad stamp once per process and not once per request. Bounded by
+:data:`_UNUSABLE_STAMPS_LOG_CAP`: a table of garbage must not grow it forever."""
+_UNUSABLE_STAMPS_LOG_CAP = 256
+
+
+def stamp_instant(value: object) -> dt.datetime | None:
+    """A stored timestamp as an AWARE datetime, or ``None`` when it names no
+    instant: not a string or datetime, not ISO 8601, or naive.
+
+    Never raises and never guesses a zone. SQLite does not enforce a column's
+    declared type, so a TEXT column can hold a NULL, a float or ``'not-a-time'``,
+    and a naive stamp is an error under this repository's first rule -- it
+    belongs to no instant, and ``astimezone`` on one assumes the HOST's zone.
+    """
+    if isinstance(value, dt.datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = dt.datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
+
+
+def instant_sort_key(value: object,
+                     quantity: object = None) -> tuple[int, dt.datetime | int]:
+    """A sort key that orders stored fill timestamps by the INSTANT they name.
+
+    ``(1, instant)`` for a usable stamp. A stamp that names no instant (naive,
+    NULL, ``''``, not a timestamp) is placed by **what the fill DID**, because
+    an undated fill is not "now" and is not "then" -- it is somewhere, and the
+    only thing known about where is that a position's buys precede its sells:
+
+    * an undated BUY (``quantity > 0``) sorts BEFORE every dated row, ``(0, 0)``.
+      It may be the buy that opened the position, so a later, readable buy must
+      not claim the position's clock as its own
+      (``test_the_lot_without_a_fill_time_was_given_its_positions_clock``), and
+      a book that replays it first never refuses a sell for want of it;
+    * an undated SELL (or a quantity that is not a buy) sorts AFTER every dated
+      row, ``(2, 0)``, where it can close what the dated buys opened and cannot
+      be refused for want of a position
+      (``test_summing_a_decisions_lots_never_raises_out_of_the_join``).
+
+    Ties fall to whatever order the caller already had (Python's sort is
+    stable; readers pre-order by ``fill_id``). The second element is never
+    compared across groups, so a datetime is never compared with an int. Never
+    raises.
+
+    **Why this exists.** ``ORDER BY filled_at`` in SQL is a TEXT sort, and ISO
+    stamps in different offsets do not sort by instant: ``10:45:00-04:00`` (14:45
+    UTC) sorts before ``14:30:00+00:00``. It is chronological only while every
+    stamp is spelled in one offset, which is true of every row on record and was
+    the reasoning that was wrong the previous three times this repository
+    compared stamps as text (see ``trades.account_curve``).
+
+    The stored spelling is NEVER rewritten to make this work:
+    ``broker.base.protective_client_order_id`` hashes the spelling of a
+    position's ``opened_at``, so a normalised copy would be a second identity
+    and a second standing sell.
+    """
+    parsed = stamp_instant(value)
+    if parsed is not None:
+        return (1, parsed)
+    try:
+        is_buy = float(quantity) > 0
+    except (TypeError, ValueError):
+        is_buy = False
+    return (0, 0) if is_buy else (2, 0)
+
+
+def stamp_order_key(reader: str, row: object, value: object,
+                    quantity: object = None) -> tuple[int, dt.datetime | int]:
+    """:func:`instant_sort_key`, saying once per process (and per ``row``) when
+    ``value`` names no instant. What a reader's ``sorted(key=...)`` calls."""
+    key = instant_sort_key(value, quantity)
+    if key[0] != 1:                      # not a dated row
+        note_unusable_stamp(reader, row, value)
+    return key
+
+
+def note_unusable_stamp(reader: str, row: object, value: object, *,
+                        left_out: bool = False) -> None:
+    """Say once per process that a stored stamp names no instant.
+
+    ``left_out`` is for a reader that could not keep the row at all (an
+    unparseable stamp cannot become a ``Fill``): that is an ERROR, because the
+    book is then missing a fill the ledger holds, and the only thing between
+    that and silence is this line.
+    """
+    mark = (reader, str(row))
+    if mark in _UNUSABLE_STAMPS_LOGGED:
+        return
+    if len(_UNUSABLE_STAMPS_LOGGED) < _UNUSABLE_STAMPS_LOG_CAP:
+        _UNUSABLE_STAMPS_LOGGED.add(mark)
+    if left_out:
+        log.error(
+            "%s: %s carries a filled_at that is not a timestamp (%r); the fill "
+            "is LEFT OUT of what this reader returns, so the book built from it "
+            "is missing a fill the ledger holds -- repair the row",
+            reader, row, value)
+        return
+    log.warning(
+        "%s: %s carries a filled_at that names no instant (%r: naive or not a "
+        "timestamp); it is placed by what the fill did (a buy before the dated "
+        "rows, a sell after them) and never dated by guesswork",
+        reader, row, value)
 
 
 # One lock for the shared connection. sqlite3 refuses cross-thread use by
