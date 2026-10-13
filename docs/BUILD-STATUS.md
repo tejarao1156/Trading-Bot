@@ -1,6 +1,6 @@
 # Build status
 
-**Updated 23:06:27 ET, Mon 12 Oct 2026.** Status only. The history, lessons, finished and queued lists are kept in [docs/audit/archive/](audit/archive/README.md).
+**Updated 00:08:06 ET, Tue 13 Oct 2026.** Status only. The history, lessons, finished and queued lists are kept in [docs/audit/archive/](audit/archive/README.md).
 
 <!-- COUNTS:BEGIN -->
 | ✅ DONE | 🔄 RUNNING | 🟧 WAITING | ⬜ TO DO | **LEFT** | TOTAL |
@@ -13,18 +13,18 @@
 ## Antigravity: what each builder is doing now
 
 <!-- AGY:BEGIN -->
-_Read live from each builder's clone, message queue and run log at 23:06:29 ET; refreshed with this page every minute. Antigravity builds on its own quota; Claude validates and the gate merges._
+_Read live from each builder's clone, message queue and run log at 00:08:07 ET; refreshed with this page every minute. Antigravity builds on its own quota; Claude validates and the gate merges._
 
 | Task | State | Doing now (the builder's own words) | Commits ahead of base | Files changed (not committed) | Last activity |
 |---|---|---|---|---|---|
-| **AUDIT-LEARN** | built: report ready | started / no tests yet / reading code | none | none | 190 h ago |
-| **AUDIT-RISK** | built: report ready, commit 42290f1 | environment verified, starting read-only audit of risk, engine, exits and broker / 0/0 / auditing src/tbot/risk/ | `42290f1 docs: add audit findings` | none | 190 h ago |
-| **LLM-SHADOW** | built: report ready, commit f9c1e6d | H1d committed (362a485): breaker admits single probe on half-open / 113/113 gate tests passing / H1e: verifier test gaps F1-F5 | `f9c1e6d Add config switches for jev lower and raise`<br>`c97e58f Update dead symbols baseline`<br>`df4b659 Fix LLM budget and hours issues` | none | 167 h ago |
-| **NEWS-SWITCH-TESTFIX** | built: report ready | log: {"event":"result","result":{"conversation_id":"3041365c-d42c-4ef7-8223-6a14efa234cc","status":"SUCCESS","response":"","duration_seconds":169.818863,"num_turns":1,"us | `d096345 NEWS-SWITCH-TESTFIX: the switch's default-off tests no longer ` | `tests/test_news_widened_direction_enabled_config.py` | 186 h ago |
-| **AUDIT-DATA** | HELD: paused Mon 5 Oct 05:0x: Gemini allowance goes to LLM-SHADOW (the Jev work) and NEWS-SWITCH-TESTFIX first; resume later if quota remains | Read rules and verified environment / 0/0 / Start blind audit of src/tbot/data/, src/tbot/compute/, src/tbot/storage/ | none | none | 186 h ago |
-| **AUDIT-WEB** | HELD: paused Mon 5 Oct 05:0x: Gemini allowance goes to LLM-SHADOW (the Jev work) and NEWS-SWITCH-TESTFIX first; resume later if quota remains | Started reading task and rules / N/A / Next: auditing src/tbot/web/api.py and static/index.html | none | none | 190 h ago |
-| **FASTER-TESTS** | HELD: paused Mon 5 Oct 05:0x: Gemini allowance goes to LLM-SHADOW (the Jev work) and NEWS-SWITCH-TESTFIX first; resume later if quota remains | started; read AGENT-TASK/CLAUDE.md; STEP0 + import path OK / n/a (measurement task) / baseline serial run, then static parallel-safety read | none | none | 186 h ago |
-| **LOAD-FLAKES** | idle (no activity for 11557 min) | queue round-trip test / 0/0 / nothing | `c4de70a LOAD-FLAKES: wrap fixed subprocess timeouts in test_exit_arms_` | none | 192 h ago |
+| **AUDIT-LEARN** | built: report ready | started / no tests yet / reading code | none | none | 191 h ago |
+| **AUDIT-RISK** | built: report ready, commit 42290f1 | environment verified, starting read-only audit of risk, engine, exits and broker / 0/0 / auditing src/tbot/risk/ | `42290f1 docs: add audit findings` | none | 191 h ago |
+| **LLM-SHADOW** | built: report ready, commit f9c1e6d | H1d committed (362a485): breaker admits single probe on half-open / 113/113 gate tests passing / H1e: verifier test gaps F1-F5 | `f9c1e6d Add config switches for jev lower and raise`<br>`c97e58f Update dead symbols baseline`<br>`df4b659 Fix LLM budget and hours issues` | none | 168 h ago |
+| **NEWS-SWITCH-TESTFIX** | built: report ready | log: {"event":"result","result":{"conversation_id":"3041365c-d42c-4ef7-8223-6a14efa234cc","status":"SUCCESS","response":"","duration_seconds":169.818863,"num_turns":1,"us | `d096345 NEWS-SWITCH-TESTFIX: the switch's default-off tests no longer ` | `tests/test_news_widened_direction_enabled_config.py` | 187 h ago |
+| **AUDIT-DATA** | HELD: paused Mon 5 Oct 05:0x: Gemini allowance goes to LLM-SHADOW (the Jev work) and NEWS-SWITCH-TESTFIX first; resume later if quota remains | Read rules and verified environment / 0/0 / Start blind audit of src/tbot/data/, src/tbot/compute/, src/tbot/storage/ | none | none | 187 h ago |
+| **AUDIT-WEB** | HELD: paused Mon 5 Oct 05:0x: Gemini allowance goes to LLM-SHADOW (the Jev work) and NEWS-SWITCH-TESTFIX first; resume later if quota remains | Started reading task and rules / N/A / Next: auditing src/tbot/web/api.py and static/index.html | none | none | 191 h ago |
+| **FASTER-TESTS** | HELD: paused Mon 5 Oct 05:0x: Gemini allowance goes to LLM-SHADOW (the Jev work) and NEWS-SWITCH-TESTFIX first; resume later if quota remains | started; read AGENT-TASK/CLAUDE.md; STEP0 + import path OK / n/a (measurement task) / baseline serial run, then static parallel-safety read | none | none | 187 h ago |
+| **LOAD-FLAKES** | idle (no activity for 11618 min) | queue round-trip test / 0/0 / nothing | `c4de70a LOAD-FLAKES: wrap fixed subprocess timeouts in test_exit_arms_` | none | 193 h ago |
 
 _Prepared clones with no work yet: NEWS-SWITCH, OVN-A-FIX, REVIEW-NEWS-FIXES._
 <!-- AGY:END -->
@@ -36,8 +36,8 @@ _Prepared clones with no work yet: NEWS-SWITCH, OVN-A-FIX, REVIEW-NEWS-FIXES._
 
 | # | | ID | Why it matters | Built by | State | ETA (ET) |
 |--:|:-:|---|---|---|---|---|
-| 20 | 🟠 | **`WAVE-OVN-A`** | Looking for a strategy with an edge, because the opening drive loses about 7.6 basis points a fire after costs: the overnight shadow. | Claude (built); Antigravity (test fix, queued) | merge gate refused 02:01: CONFLICT against current base_tsla — need... | est. Tue 01:21 |
-| 21 | 🟠 | **`OVN-A-FIX`** | One decorative test makes the merge gate refuse the overnight shadow; this rewrites it so the shadow can merge Monday evening. | Antigravity (ready: waits for the paste) | merge gate refused 02:01: CONFLICT against current base_tsla — need... | est. Tue 01:21 |
+| 20 | 🟠 | **`WAVE-OVN-A`** | Looking for a strategy with an edge, because the opening drive loses about 7.6 basis points a fire after costs: the overnight shadow. | Claude (built); Antigravity (test fix, queued) | merge gate refused 02:01: CONFLICT against current base_tsla — need... | est. Tue 02:23 |
+| 21 | 🟠 | **`OVN-A-FIX`** | One decorative test makes the merge gate refuse the overnight shadow; this rewrites it so the shadow can merge Monday evening. | Antigravity (ready: waits for the paste) | merge gate refused 02:01: CONFLICT against current base_tsla — need... | est. Tue 02:23 |
 
 _21 more important item(s) are queued next: they head the 'Still to do' list below, marked 🔴. 8 important item(s) are finished and kept at the bottom of the board for reference._
 <!-- PRIO:END -->
@@ -51,7 +51,7 @@ _21 more important item(s) are queued next: they head the 'Still to do' list bel
 Everything verified but not yet merged, everything still being built, and everything planned that is waiting on something. Read from the run journals and git every minute, so a commit cannot sit unmerged unseen.
 
 <!-- MERGEQ:BEGIN -->
-**1 verified commit(s) waiting to merge · 0 group(s) being built or verified · 9 planned · 0 refused by a verifier.** Read from the run journals and git every minute; main is at `7764ab8`.
+**1 verified commit(s) waiting to merge · 0 group(s) being built or verified · 9 planned · 0 refused by a verifier.** Read from the run journals and git every minute; main is at `a6a6626`.
 
 | Verified, not merged | Commit | Run | Opus needed | Opus review | Where it is |
 |---|---|---|---|---|---|
@@ -81,11 +81,11 @@ _5 older unmerged attempt(s) belong to groups the gate has since merged under an
 |---|---|
 | Bot | live · loop live · level **L0** · market_open=False · profile paper · dry_run=False |
 | Account | cash **$519.99** · equity $519.99 · open positions **0** |
-| Agents and quota | **AUTH** · 5-hour window 0% (resets Fri 14:00 ET) · week 0% (resets Thu 06:00 ET) · everything stops at 95% · work owed after a limit: 0 · pinged 6 s ago |
+| Agents and quota | **AUTH** · 5-hour window 0% (resets Fri 14:00 ET) · week 0% (resets Thu 06:00 ET) · everything stops at 95% · work owed after a limit: 0 · pinged 12 s ago |
 | Trades | **today: 0 bought** (0 open now, 0 closed today) · all time: webull 54 round trips (net $-480.01) · simulator 1 round trips (net $-65.08) |
-| Option data | webull_chain **healthy** · book age 25344s (measured) |
+| Option data | webull_chain **healthy** · book age 28957s (measured) |
 | Antigravity | `AUDIT-DATA` 0 commit(s), no report · `AUDIT-LEARN` 0 commit(s), report · `AUDIT-RISK` 1 commit(s), report · `AUDIT-WEB` 0 commit(s), no report · `FASTER-TESTS` 0 commit(s), no report · `LLM-SHADOW` 11 commit(s), report · `LOAD-FLAKES` 1 commit(s), report · `NEWS-SWITCH-TESTFIX` 1 commit(s), no report · `NEWS-SWITCH` 0 commit(s), no report · `OVN-A-FIX` 0 commit(s), no report · `REVIEW-NEWS-FIXES` 0 commit(s), no report · supervisor **running** · it builds in its own clone and never merges; Claude validates and the gate merges |
-| Code | `main` 7764ab8 = `base_tsla` 7764ab8 · the running bot booted on `7764ab8` (same code) |
+| Code | `main` 7764ab8 ≠ `base_tsla` a6a6626 · the running bot booted on `7764ab8` (same code) |
 <!-- BOT:END -->
 
 ## What is left
@@ -99,8 +99,8 @@ _nothing is running_
 
 | ETA (ET) | ID | What | Built by | State |
 |---|---|---|---|---|
-| est. Tue 01:21 | 🔴 `WAVE-OVN-A` | OVN-A overnight shadow replay (not money path): at 15:45 the bot's own picker cho... | Claude (built); Antigravity (test fix, queued) | merge gate refused 02:01: CONFLICT against current ba... |
-| est. Tue 01:21 | 🔴 `OVN-A-FIX` | Rewrite the one decorative test the verifier found in OVN-A (test_a_look_taken_wi... | Antigravity (ready: waits for the paste) | merge gate refused 02:01: CONFLICT against current ba... |
+| est. Tue 02:23 | 🔴 `WAVE-OVN-A` | OVN-A overnight shadow replay (not money path): at 15:45 the bot's own picker cho... | Claude (built); Antigravity (test fix, queued) | merge gate refused 02:01: CONFLICT against current ba... |
+| est. Tue 02:23 | 🔴 `OVN-A-FIX` | Rewrite the one decorative test the verifier found in OVN-A (test_a_look_taken_wi... | Antigravity (ready: waits for the paste) | merge gate refused 02:01: CONFLICT against current ba... |
 | — | `RM-E` | Real-money wave 2: Webull adapter live-account reader, LIVE_ENDPOINTS, allowed_en... | Claude | merged 56b3770 |
 
 ### <span style="color:#d4002a">🔴 Important, queued next (21)</span>
