@@ -79,10 +79,12 @@ from tbot.compute.marketview import (
 )
 from tbot.compute.opening_drive import (
     OPENING_DRIVE_CONFIDENCE,
+    DriveFunnel,
     OpeningDriveLog,
     book_captured_at,
     book_refusal,
     drive_budget,
+    drive_funnel,
     read_drive,
     select_contract,
 )
@@ -1744,7 +1746,7 @@ class Application:
             # rest rather than living only in a log line.
             for err in result.errors:
                 record_rejection(self.conn, as_of=now, rule_code=_refusal_code(err),
-                                 detail=err[:400],
+                                 detail=err[:_REFUSAL_DETAIL_CHARS],
                                  underlying=self.config["symbol"])
             for order in result.orders:
                 meta = order.intent.meta or {}
@@ -3932,9 +3934,17 @@ def _median_move(hold_hours: float) -> float:
     return _MEDIAN_5M_MOVE * math.sqrt(max(bars, 1e-9))
 
 
+_REFUSAL_DETAIL_CHARS = 400
+"""How much of a refusal sentence survives into the ledger: ``Application._record_refusals``
+clips ``detail`` at this, and the refusals panel shows what the ledger kept. A sentence the
+operator must read whole is built to fit it with the rule that bound FIRST, so that a clip can
+only ever take counts and never the answer."""
+
+
 def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
                         priced: list[OptionQuote], offer, budget: float,
-                        config: dict | None = None) -> str:
+                        config: dict | None = None,
+                        funnel: DriveFunnel | None = None) -> str:
     """Why the drive fired and `select_contract` returned nothing -- the TRUE
     cause, in the sentence the log carries. Never raises.
 
@@ -3957,8 +3967,18 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
       them, ranked here as `select_contract` ranks (nearest expiry, then highest
       delta) to name the one it would have chosen. This is what the removed
       second `select_contract` call computed.
-    * **Nothing was inside the band**, in the original words, because there the
-      generic sentence is true.
+    * **Nothing was inside the band**, which until 13 Oct 2026 was a sentence naming the
+      lab budget, the delta band, the liquidity gate and a tenor the surface does not call
+      rich, whichever of them had emptied the funnel -- and it omitted the decay ceiling,
+      the rule that did, on 44 consecutive books. It is now :meth:`DriveFunnel.lead`: the
+      FIRST stage at which the survivors reached zero, in the order the selection applies
+      them, with the counts at every stage.
+
+    ``funnel`` is :func:`tbot.compute.opening_drive.drive_funnel` over the same book, built
+    from the very stages the selection ran. Given, it also closes the cost-gate and the
+    offered-price sentences with the stage-by-stage counts (where they fit the ledger's
+    clip). Absent -- the unit tests that hold no book, or a funnel that could not be built --
+    the sentences are what they were.
     """
     head = reading.describe()
     try:
@@ -3981,6 +4001,24 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
         except Exception:
             age = ""
         return f"{head}, and no contract was selected, {stale}{age}"
+
+    usable = funnel if funnel is not None and not funnel.survivors else None
+    if funnel is not None and usable is None:
+        # The selection returned nothing and the funnel found candidates: the two ran the
+        # same stages, so one of them was handed different inputs. Said, not smoothed over.
+        log.warning("drive: the selection funnel left %d candidate(s) that the selection "
+                    "did not return; the refusal sentence is the generic one",
+                    len(funnel.survivors))
+
+    # What is left of the ledger's clip once the drive's own head is written.
+    room = _REFUSAL_DETAIL_CHARS - len(head) - len(", and ")
+
+    def closed(cause: str) -> str:
+        """``cause`` after the head, and the funnel's counts when they fit the ledger."""
+        if usable is None:
+            return f"{head}, and {cause}"
+        return f"{head}, and {usable.compose(cause, room)}"
+
     try:
         if priced:
             offers = {q.occ_symbol: offer(q) for q in priced}
@@ -4010,8 +4048,8 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
                 if friction is not None:
                     gate = cost_gate(friction, limit, config)
                     if not gate.ok:
-                        return (
-                            f"{head}, and none of the {len(within)} contract(s) inside "
+                        return closed(
+                            f"none of the {len(within)} contract(s) inside "
                             f"the drive's ${budget:.2f} budget clears the cost gate: "
                             f"{top.occ_symbol}, the one it would have taken, has "
                             f"${friction:.2f} of round-trip friction against the "
@@ -4032,16 +4070,37 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
                           key=lambda q: (abs(q.delta), q.occ_symbol))
             over = offers[blocked.occ_symbol]
             if over is not None:
-                return (f"{head}, and {blocked.occ_symbol}'s {over.basis} limit "
-                        f"${over.price * 100.0:.2f} is over the drive's "
-                        f"${budget:.2f} budget, with no other contract in the "
-                        f"band inside it at the price it would be offered")
+                return closed(
+                    f"{blocked.occ_symbol}'s {over.basis} limit "
+                    f"${over.price * 100.0:.2f} is over the drive's "
+                    f"${budget:.2f} budget, with no other contract in the "
+                    f"band inside it at the price it would be offered")
     except Exception:
         log.warning("drive: could not name the contract the budget refused",
                     exc_info=True)
+    if usable is not None:
+        # Nothing priced reached the offered-price test: the selection's own funnel is the
+        # whole answer, its binding stage first.
+        return f"{head}, and {usable.sentence(room)}"
     return (f"{head}, and no contract in the nearest expiries "
             f"is inside the lab budget, the delta band, the liquidity gate "
             f"and a tenor the surface does not call rich")
+
+
+def _why_with_cause(reading, line: str) -> str:
+    """The drive's own ``why`` with the reason it bought nothing appended, for the page.
+
+    ``line`` is what :func:`_no_contract_reason` returned: ``{head}, and {cause}``. The
+    chip on the dashboard shows ``DriveReading.why``, which says why the drive FIRED and
+    nothing of why it then bought nothing, so the operator saw "drive up" over an empty
+    book of trades and no reason. Bounded at the ledger's own clip.
+    """
+    prefix = f"{reading.describe()}, and "
+    cause = line[len(prefix):] if line.startswith(prefix) else line
+    why = f"{reading.why}; {cause}"
+    if len(why) <= _REFUSAL_DETAIL_CHARS:
+        return why
+    return why[:_REFUSAL_DETAIL_CHARS - 1] + "…"
 
 
 def _opening_drive_intents(
@@ -4284,17 +4343,37 @@ def _opening_drive_intents(
     # a second one that re-ran it and logged its refusal twice.
     priced: list[OptionQuote] = []
 
-    def _offered(q: OptionQuote) -> float | None:
-        priced.append(q)
+    def _offered_price(q: OptionQuote) -> float | None:
+        """The per-share limit for ``q``, or ``None`` -- and no record of having asked."""
         el = _offer(q)
         return None if el is None else el.price
+
+    def _offered(q: OptionQuote) -> float | None:
+        priced.append(q)
+        return _offered_price(q)
 
     quote = select_contract(snapshot, reading, asof=asof, config=config,
                             vols=vols, budget=budget, offered=_offered)
     if quote is None:
-        result.errors.append(_no_contract_reason(
+        # The stages the selection just ran, counted over the same book: which one took the
+        # survivors to zero, and which single rule alone would have left candidates. Built
+        # from `select_contract`'s own `DriveFilter`, so the sentence cannot drift from the
+        # decision. Priced with `_offered_price`, which records nothing: `priced` above is
+        # what the selection asked, and the budget and cost-gate sentences read it as that.
+        # Never raises: a funnel that cannot be built leaves the sentence it replaces.
+        funnel = None
+        try:
+            funnel = drive_funnel(snapshot, reading, asof=asof, config=config,
+                                  vols=vols, budget=budget, offered=_offered_price)
+        except Exception:
+            log.warning("drive: could not count the selection funnel", exc_info=True)
+        line = _no_contract_reason(
             reading, snapshot, priced=priced, offer=_offer, budget=budget,
-            config=config))
+            config=config, funnel=funnel)
+        result.errors.append(line)
+        # The chip the operator reads said why the drive FIRED and nothing of why it then
+        # bought nothing; the reading is rebuilt every cycle, so this cannot go stale.
+        state.opening_drive = replace(reading, why=_why_with_cause(reading, line))
         return []
 
     rp = reprice(quote, surface=surface, live_spot=snapshot.spot, asof=asof,

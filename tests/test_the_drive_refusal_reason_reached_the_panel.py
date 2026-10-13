@@ -215,7 +215,11 @@ def test_a_budget_refusal_still_reads_as_a_budget_refusal(
     assert intents == []
     band = _drive_lines(errors)
     assert len(band) == 1, band
-    assert GENERIC in band[0] and "lab budget" in band[0], band
+    # The generic sentence is gone from this path (13 Oct 2026: it named four rules and
+    # omitted the fifth that bound): the funnel names the stage that emptied the book, and
+    # on a $400 float that is the lab budget.
+    assert "0 left after the lab budget" in band[0], band
+    assert GENERIC not in band[0], band
     assert "captured at" not in band[0], band
     assert len(calls) == 1, f"nothing in the band: {len(calls)} selections"
 
@@ -380,7 +384,10 @@ CAUSES = {
     "a pre-bell book": (_cause_stale_book, "before the official open", GENERIC),
     "an offered price over the budget": (
         _cause_over_budget, "is over the drive's", GENERIC),
-    "nothing in the band": (_cause_nothing_in_the_band, GENERIC, "captured at"),
+    # (the funnel's sentence, not the generic one: see
+    # tests/test_the_no_contract_reason_named_the_rule_that_bound.py)
+    "nothing in the band": (_cause_nothing_in_the_band,
+                            "0 left after the lab budget", "captured at"),
     "an unknown friction": (_cause_unknown_friction, "friction", GENERIC),
     "a level that sizes it to nothing": (
         _cause_sized_to_nothing, "sizes", GENERIC),
