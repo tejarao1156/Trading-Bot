@@ -150,7 +150,12 @@ from tbot.ops.notify import Notifier, build_notifier
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import StrategyLab
 from tbot.research.trials import TrialRegistry
-from tbot.risk.cost_gate import COST_GATE_KEYS, cost_gate_reading
+from tbot.risk.cost_gate import (
+    COST_GATE_KEYS,
+    cost_gate,
+    cost_gate_reading,
+    passes_cost_gate,
+)
 from tbot.risk.drawdown import (
     CLEAR_COMMAND,
     DrawdownHalt,
@@ -3532,7 +3537,7 @@ def publish_view(state, snapshot, clusters, *, config: dict,
 
 
 def describe_empty_universe(*, near: int, affordable: int, quoted: int,
-                            cap: float, config: dict) -> str:
+                            cap: float, config: dict, cost_gated: int = 0) -> str:
     """Name the filter that actually emptied the candidate list.
 
     "Why not trading" is the one panel whose entire job is naming the true
@@ -3556,6 +3561,13 @@ def describe_empty_universe(*, near: int, affordable: int, quoted: int,
         return f"{near} contracts near spot, none at or under ${cap:,.0f}"
     if quoted == 0:
         return f"{affordable} affordable, none with a usable quote"
+    if cost_gated:
+        # Liquid, in the band, and removed by R6's friction line alone: said as that, not as
+        # a liquidity refusal, which would be specific, plausible and wrong.
+        from tbot.risk.cost_gate import friction_ceiling
+
+        return (f"{cost_gated} affordable, liquid, in-band contracts, every one refused by "
+                f"the cost gate: {friction_ceiling(config).describe()}")
     return (f"{quoted} affordable and quoted, none passing the liquidity gate "
             f"(min premium ${config['min_premium']:.2f}, max spread "
             f"{config['max_spread_fraction']:.0%}, min open interest "
@@ -3904,11 +3916,19 @@ def _median_move(hold_hours: float) -> float:
 
 
 def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
-                        priced: list[OptionQuote], offer, budget: float) -> str:
+                        priced: list[OptionQuote], offer, budget: float,
+                        config: dict | None = None) -> str:
     """Why the drive fired and `select_contract` returned nothing -- the TRUE
     cause, in the sentence the log carries. Never raises.
 
-    There are three, told apart by what the one selection left behind:
+    There are four, told apart by what the one selection left behind:
+
+    * **The cost gate refused every contract the budget could pay for**
+      (QUICK-PROFIT-2): with ``config`` given and at least one priced contract inside the
+      budget at its offered price, the contracts the budget did not refuse were removed
+      by R6's friction line, and the sentence names the one the drive would have taken
+      and its friction against the ceiling. Before this the same state read as a budget
+      refusal.
 
     * **The book was refused** (captured before the official open). The caller
       used to file the generic "no contract in the nearest expiries is inside
@@ -3946,10 +3966,54 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
         return f"{head}, and no contract was selected, {stale}{age}"
     try:
         if priced:
-            nearest = min(q.expiry for q in priced)
-            blocked = max((q for q in priced if q.expiry == nearest),
+            offers = {q.occ_symbol: offer(q) for q in priced}
+
+            def _over_budget(q) -> bool:
+                o = offers[q.occ_symbol]
+                return o is not None and (not math.isfinite(o.price)
+                                          or o.price * 100.0 > budget)
+
+            within = [q for q in priced if not _over_budget(q)]
+            if config is not None and within:
+                # Inside the budget and still not selected: the one other hard
+                # constraint applied after the price is R6's friction line.
+                near = min(q.expiry for q in within)
+                top = max((q for q in within if q.expiry == near),
                           key=lambda q: (abs(q.delta), q.occ_symbol))
-            over = offer(blocked)
+                o = offers[top.occ_symbol]
+                limit = o.price if o is not None else top.ask
+                friction = top.round_trip_friction()
+                if friction is None:
+                    # Unknown is not zero, and it is not a pass: the cost gate cannot judge
+                    # a contract with no two-sided market, so none was selected. Said as
+                    # the proposer's own sentence for it always was.
+                    return (f"{head}, and {top.occ_symbol}'s round-trip friction is "
+                            f"unknown (no usable bid/ask spread), so the cost of the "
+                            f"trade cannot be measured and no order is placed")
+                if friction is not None:
+                    gate = cost_gate(friction, limit, config)
+                    if not gate.ok:
+                        return (
+                            f"{head}, and none of the {len(within)} contract(s) inside "
+                            f"the drive's ${budget:.2f} budget clears the cost gate: "
+                            f"{top.occ_symbol}, the one it would have taken, has "
+                            f"${friction:.2f} of round-trip friction against the "
+                            f"${gate.friction_ceiling:.2f} the gate admits at a "
+                            f"${limit:.2f} premium ({gate.whose}, over a multiple of "
+                            f"{gate.multiple:g})")
+            # The contract the budget alone kept the drive out of: the one the removed
+            # second `select_contract` call (no `offered`) would have returned, which now
+            # applies the cost gate on the ask. Ranked from what clears that gate, and
+            # from everything priced only when nothing does.
+            pool = priced
+            if config is not None:
+                gated = [q for q in priced if passes_cost_gate(
+                    q.round_trip_friction(), q.ask, config)]
+                pool = gated or priced
+            nearest = min(q.expiry for q in pool)
+            blocked = max((q for q in pool if q.expiry == nearest),
+                          key=lambda q: (abs(q.delta), q.occ_symbol))
+            over = offers[blocked.occ_symbol]
             if over is not None:
                 return (f"{head}, and {blocked.occ_symbol}'s {over.basis} limit "
                         f"${over.price * 100.0:.2f} is over the drive's "
@@ -4212,7 +4276,8 @@ def _opening_drive_intents(
                             vols=vols, budget=budget, offered=_offered)
     if quote is None:
         result.errors.append(_no_contract_reason(
-            reading, snapshot, priced=priced, offer=_offer, budget=budget))
+            reading, snapshot, priced=priced, offer=_offer, budget=budget,
+            config=config))
         return []
 
     rp = reprice(quote, surface=surface, live_spot=snapshot.spot, asof=asof,
@@ -4786,7 +4851,12 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
     rows, funnel = view.affordable_funnel(
         config=config, max_cost=cap, dte_min=tenor_floor,
         dte_max=config.get("max_dte", 45),
-        delta_min=delta_lo, delta_max=delta_hi, limit=400)
+        delta_min=delta_lo, delta_max=delta_hi, limit=400,
+        # R6's friction line is a hard constraint too: applied here, before the decay
+        # and kink filters and before anything is scored, so every ranker that reads
+        # this universe -- the news path and the signal desk -- sees only what R6 will
+        # not refuse on its friction (QUICK-PROFIT-2, F3).
+        apply_cost_gate=True)
     out = {"cap": cap, "delta_lo": delta_lo, "delta_hi": delta_hi,
           "tenor_floor": tenor_floor, "funnel": funnel,
           "funnel_rows": len(rows), "rows": rows, "universe": len(rows),
@@ -5349,7 +5419,8 @@ def _make_proposer(config: dict, state: DashboardState,
             result.errors.append(
                 describe_empty_universe(
                     near=funnel["in_tenor"], affordable=funnel["affordable"],
-                    quoted=funnel["quoted"], cap=cap, config=config)
+                    quoted=funnel["quoted"], cap=cap, config=config,
+                    cost_gated=funnel.get("cost_gated", 0))
                 + f"; the window is {tenor_floor}-{config.get('max_dte', 45)} "
                   f"days and the band {delta_lo:.2f}-{delta_hi:.2f} delta, "
                   f"applied here because R18 and R4 refuse outside them")
@@ -5436,7 +5507,8 @@ def _make_proposer(config: dict, state: DashboardState,
         # cannot see is a refusal the learning loop cannot grade either.
         dropped = {"below threshold": 0, "no quote or over the cap": 0,
                    "unrepriceable": 0, "asking above fair value": 0,
-                   "friction not computable": 0, "sized to zero": 0}
+                   "friction not computable": 0, "sized to zero": 0,
+                   "friction over the cost gate": 0}
 
         for sig in signals:
             if not sig.is_actionable:
@@ -5473,6 +5545,13 @@ def _make_proposer(config: dict, state: DashboardState,
             friction = quote.round_trip_friction()
             if friction is None:
                 dropped["friction not computable"] += 1
+                continue
+            # R6's friction line on the limit this order will actually carry. The universe
+            # was cut on a lower bound of that limit (never looser than R6), so this only
+            # ever removes the contract whose real limit, shifted or rounded up, is not
+            # enough to carry the ladder term: counted, not silent.
+            if not cost_gate(friction, limit, config).ok:
+                dropped["friction over the cost gate"] += 1
                 continue
             qty = _sized_for_level(sig.quantity, result.level)
             if qty <= 0:

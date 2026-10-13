@@ -116,6 +116,7 @@ from tbot.compute.volatility import (
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.events import classify_timing, is_in_event_window
 from tbot.data.news import NewsCluster, score_cluster
+from tbot.risk.cost_gate import passes_cost_gate
 from tbot.risk.rules import passes_liquidity
 
 __all__ = [
@@ -556,8 +557,19 @@ class MarketView:
         delta_min: float | None = None,
         delta_max: float | None = None,
         limit: int = 400,
+        apply_cost_gate: bool = False,
     ) -> tuple[list[ContractRow], dict[str, int]]:
         """:meth:`affordable`, and a count of what each stage removed.
+
+        ``apply_cost_gate`` adds R6's friction line (:func:`tbot.risk.cost_gate.passes_cost_gate`,
+        the arithmetic the risk engine runs) as one more hard constraint BEFORE the ``limit``
+        truncates and before anything downstream ranks (QUICK-PROFIT-2, F3): a contract whose
+        round trip is over the smaller of the quick-profit tier and the ladder's +50% of its
+        premium, over the multiple, is refused by R6 on every cycle, and ranking it first
+        spends the one open slot on a certain refusal. What it removes is counted separately,
+        as ``cost_gated``, so "why is it not trading" can name it. Off by default for the
+        callers whose rules are their own (the Strategy Lab's books judge each candidate at
+        their own configuration through R6); the live proposer's universe passes it on.
 
         One implementation, two answers. The counts exist because "why is it not
         trading" is the one panel whose entire job is naming the true
@@ -583,7 +595,10 @@ class MarketView:
                   # specific, plausible and wrong answer -- the exact failure
                   # this funnel was built to end. A modelled price is never
                   # reported as a recorded one, on the diagnostic either.
-                  "priced_out_by_correction": 0}
+                  "priced_out_by_correction": 0,
+                  # Of the contracts that cleared liquidity and the delta band, how many
+                  # R6's friction line removes (only counted when `apply_cost_gate`).
+                  "cost_gated": 0}
         for row in self.rows:
             funnel["near"] += 1
             if not (dte_min <= row.dte <= dte_max):
@@ -612,6 +627,11 @@ class MarketView:
                     continue
                 if delta_max is not None and d > delta_max:
                     continue
+            if apply_cost_gate and not passes_cost_gate(
+                    row.friction, row.ask, config,
+                    floor_cost=self.entry_cost(row)):
+                funnel["cost_gated"] += 1
+                continue
             out.append(row)
             if len(out) >= limit:
                 break

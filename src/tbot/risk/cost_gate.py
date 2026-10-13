@@ -40,6 +40,7 @@ __all__ = [
     "cost_gate",
     "cost_gate_reading",
     "friction_ceiling",
+    "passes_cost_gate",
     "single_leg_target",
 ]
 
@@ -86,6 +87,13 @@ class CostGate:
     def friction_ceiling(self) -> float:
         """The most friction, per contract, this target would have admitted."""
         return self.target / self.multiple if self.multiple > 0 else math.inf
+
+
+def _multiple(config: Mapping[str, Any]) -> float:
+    """``target_friction_multiple``, with the shipped default for a hand-built configuration
+    that lacks the key. Read, never assumed absent to mean "no gate"."""
+    return float(config.get("target_friction_multiple",
+                            DEFAULTS["target_friction_multiple"]))
 
 
 def _tier_dollars(config: Mapping[str, Any]) -> float | None:
@@ -137,7 +145,7 @@ def cost_gate(per_contract_friction: float, limit_price: float,
     ``single_long_leg=False`` is a spread: the ladder exits each leg as its own position and
     has no spread target to read, so the stated target stands alone and is required.
     """
-    mult = float(config["target_friction_multiple"])
+    mult = _multiple(config)
     required = per_contract_friction * mult
     if single_long_leg:
         target, whose = single_leg_target(limit_price, config, stated=stated_target,
@@ -149,6 +157,51 @@ def cost_gate(per_contract_friction: float, limit_price: float,
     ok = round(target, _COMPARE_PLACES) >= round(required, _COMPARE_PLACES)
     return CostGate(ok=ok, target=target, whose=whose, required=required,
                     multiple=mult, friction=per_contract_friction)
+
+
+def passes_cost_gate(friction: float | None, ask: float | None,
+                     config: Mapping[str, Any], *,
+                     limit_price: float | None = None,
+                     floor_cost: float | None = None) -> bool:
+    """Would R6 admit this single long contract? For a caller that ranks BEFORE an intent exists.
+
+    One question, asked of the same arithmetic R6 runs (:func:`cost_gate`), so the opening
+    drive, the signal desk, the candidate funnel, the watchlist and the week table refuse a
+    contract on the line the risk engine will -- not after they have ranked it first.
+
+    ``friction`` is the contract's round trip in dollars (``round_trip_friction()``) and
+    ``ask`` its printed ask per share. **Unknown is not a pass**: no friction, or no positive
+    ask, is refused, which is what R6 does with "friction not computable".
+
+    The limit price R6 will see is not known yet, so it is bounded from BELOW: the ask rounded
+    UP to the tick (``marketable_limit("buy")`` at the shipped crossing), or the caller's
+    ``limit_price`` when it has already priced the contract exactly (the drive's ``offered``),
+    and never under ``floor_cost / 100`` (the funnel's freshness-corrected cost). The ladder
+    term grows with the limit, so a lower bound can only be stricter than R6, never looser:
+    a contract this admits is a contract R6 admits on the same friction.
+
+    **A configuration that states no cost gate is not judged.** The registered research
+    protocols pin a picker configuration of their own precisely so that a live setting cannot
+    move a frozen trial's picks (``flip_shadow.PICKER_CONFIG``: "a drive-config change must
+    not move a registered trial's picks"), and theirs names no ``target_friction_multiple``.
+    Judging them on the shipped default would be exactly that move. Every real producer's
+    configuration -- the live drive, the desk, the dashboard, the lab books -- carries the key
+    (R6 itself reads it with ``[]``), so for them the gate is always in force.
+    """
+    if "target_friction_multiple" not in config:
+        return True
+    if (friction is None or not math.isfinite(friction)
+            or ask is None or not math.isfinite(ask) or ask <= 0.0):
+        return False
+    from tbot.compute.repricer import round_to_tick
+
+    if limit_price is not None and math.isfinite(limit_price) and limit_price > 0.0:
+        price = float(limit_price)
+    else:
+        price = round_to_tick(float(ask), "up")
+        if floor_cost is not None and math.isfinite(floor_cost):
+            price = max(price, floor_cost / 100.0)
+    return cost_gate(friction, price, config).ok
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,7 +246,7 @@ def friction_ceiling(config: Mapping[str, Any], *,
 
     Pure arithmetic over the same terms :func:`single_leg_target` takes the minimum of.
     """
-    mult = float(config["target_friction_multiple"])
+    mult = _multiple(config)
     tier = _tier_dollars(config)
     fixed = None if tier is None or mult <= 0 else tier / mult
     return FrictionCeiling(

@@ -142,9 +142,18 @@ CFG = None
 
 
 def config() -> dict:
-    """The shipped drive configuration, no environment overlaid."""
+    """The shipped drive configuration, no environment overlaid, judged at the cost gate the
+    synthetic worlds here were written against.
+
+    The worlds price a contract whose spread WIDENS across the day (ask 1.02 against a bid of
+    0.90 is $12 of friction) to test the one-snapshot-of-delay arithmetic. The shipped gate
+    (multiple 4, a $12 tier) refuses such a contract before the ranking now -- the live
+    drive's behaviour since QUICK-PROFIT-2, with its own tests -- so these tests judge the
+    pricing at the gate they were written for. See ``tests/legacy_cost_gate.py``.
+    """
     from tbot.config import load_config
-    return dict(load_config({}))
+    from tests.legacy_cost_gate import LEGACY_COST_GATE
+    return {**load_config({}), **LEGACY_COST_GATE}
 
 
 def fires_and_pricing(world: World, official_open: float = OPEN_PX, *, day: dt.date = DAY,

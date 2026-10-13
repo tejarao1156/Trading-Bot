@@ -34,16 +34,21 @@ NOW = dt.datetime(2026, 9, 8, 14, 30, tzinfo=dt.UTC)      # 10:30 ET, a full ses
 # --------------------------------------------------------------- the universe
 @pytest.fixture()
 def chain():
-    """Cheap, liquid, one-tick-spread quotes on both sides, well under the
-    default $250 cap -- see `test_strategy_lab.chain`'s own docstring for why
-    a real capture will not do: the default $250 cap admits nothing on it.
+    """Cheap, liquid quotes on both sides, well under the default $250 cap -- see
+    `test_strategy_lab.chain`'s own docstring for why a real capture will not do:
+    the default $250 cap admits nothing on it.
+
+    A two-cent spread ($2.00 of round-trip friction) at the same $1.78 mid it had
+    with five cents. The desk applies R6's friction line before it ranks
+    (QUICK-PROFIT-2), the shipped line is $3.00 a contract, and a fixture that is a
+    contract the shipped gate refuses is a fixture that tests the refusal.
     """
     expiry = dt.date(2026, 9, 18)     # 10 days out: comfortably past MIN_DTE
     spot = 356.55
     quotes = [
-        _quote(expiry, 370.0, "C", 1.75, 1.80, delta=0.35, theta=-0.05,
+        _quote(expiry, 370.0, "C", 1.77, 1.79, delta=0.35, theta=-0.05,
               volume=9000.0, oi=2000.0),
-        _quote(expiry, 345.0, "P", 1.75, 1.80, delta=0.35, theta=-0.05,
+        _quote(expiry, 345.0, "P", 1.77, 1.79, delta=0.35, theta=-0.05,
               volume=9000.0, oi=2000.0),
     ]
     return ChainSnapshot(source="cboe_delayed", snapshot_ts=NOW, ingest_ts=NOW,

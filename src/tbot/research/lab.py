@@ -2429,7 +2429,15 @@ class StrategyLab:
                 # predicate` keeps reading this site as declining the same
                 # keyword the desk was handed, rather than as a site that
                 # fell behind it.
-                trail_stop=None, trail_sized_this_cycle=False)
+                trail_stop=None, trail_sized_this_cycle=False,
+                # QUICK-PROFIT-2: the two facts the quick-profit tier reads, passed for the
+                # same structural reason as the pair above. A lab book's `ExitRules` carry no
+                # tier, so neither can change a lab decision; they are the lab's own quote's
+                # per-contract age on the book it is judging and the bid that book printed,
+                # the same two things the engine hands over.
+                quote_age_s=(view.snapshot.quote_age_for(quote)
+                             if quote is not None else None),
+                printed_bid=(quote.bid if quote is not None else None))
             if not decision.should_close:
                 continue
             if quote is None:

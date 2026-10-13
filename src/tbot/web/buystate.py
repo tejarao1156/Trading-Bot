@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 
 from tbot.compute.decision import ContractSignal
 from tbot.compute.volatility import CHEAP_FACTOR
+from tbot.risk.cost_gate import cost_gate, passes_cost_gate
 from tbot.risk.rules import passes_liquidity
 
 log = logging.getLogger(__name__)
@@ -202,6 +203,21 @@ def buy_state(
             f"fails the liquidity gate (min premium ${config['min_premium']:.2f}, "
             f"max spread {config['max_spread_fraction']:.0%}, min open interest "
             f"{config.get('min_open_interest', 0)})")
+
+    # R6's friction line (QUICK-PROFIT-2). A certain refusal like the ones above, and the one
+    # this page painted BUYING anyway: the week table said "buying" for a contract the cost
+    # gate then refused on every cycle. The ask is what the buy limit is built from, so it is
+    # the premium the ladder term is measured on; the mid's cost stands in only when the row
+    # carries no ask, and with neither the line is not judged -- an absent price is not a
+    # rejection (see the parameters below). The same arithmetic R6 runs, imported.
+    price = (ask_cost / 100.0) if ask_cost else (cost / 100.0 if cost else None)
+    if price is not None and not passes_cost_gate(friction, price, config,
+                                                  limit_price=price):
+        ceiling = cost_gate(friction, price, config).friction_ceiling
+        return BuyState(
+            "NO", "NO",
+            f"round-trip friction ${friction:,.2f} is over the ${ceiling:,.2f} the cost "
+            f"gate (R6) admits at this premium")
 
     if signal is not None:
         blockers = tuple(signal.blockers or ())

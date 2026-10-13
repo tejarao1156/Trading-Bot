@@ -17,7 +17,7 @@ CFG = load_config(env={})
 def _quote(**kw):
     base = dict(
         occ_symbol=OCC, root="TSLA", expiry=EXPIRY, right="C", strike=380.0,
-        bid=3.40, ask=3.50, bid_size=50, ask_size=50, last=3.45, volume=9000,
+        bid=3.44, ask=3.46, bid_size=50, ask_size=50, last=3.45, volume=9000,
         open_interest=2000, iv=0.45, delta=0.30, gamma=0.01, theta=-0.4,
         vega=0.2)
     base.update(kw)
@@ -26,9 +26,9 @@ def _quote(**kw):
 
 def _row(**kw):
     base = dict(occ_symbol=OCC, expiry=EXPIRY, dte=10, strike=380.0, right="C",
-                premium=3.45, cost=345.0, bid=3.40, ask=3.50,
-                spread_fraction=0.029, volume=9000, open_interest=2000,
-                vol_oi=4.5, gex=0.0, delta=0.30, iv=0.45, friction=12.0,
+                premium=3.45, cost=345.0, bid=3.44, ask=3.46,
+                spread_fraction=0.0058, volume=9000, open_interest=2000,
+                vol_oi=4.5, gex=0.0, delta=0.30, iv=0.45, friction=2.0,
                 unusual=False)
     base.update(kw)
     return ContractRow(**{k: v for k, v in base.items()
@@ -45,7 +45,7 @@ def _signal(confidence=0.60, blockers=(), action="buy", quantity=1, **kw):
 
 def _state(**kw):
     args = dict(
-        occ_symbol=OCC, dte=10, cost=345.0, ask_cost=350.0, friction=12.0,
+        occ_symbol=OCC, dte=10, cost=345.0, ask_cost=346.0, friction=2.0,
         quote=_quote(), signal=None, watch=None, held_quantity=0,
         threshold=0.44, cap=800.0, config=CFG, dry_run=False, may_open=True)
     args.update(kw)

@@ -63,6 +63,7 @@ from tbot.compute.money_gate import real_money_refusal
 from tbot.compute.repricer import reprice
 from tbot.data.chain import ChainSnapshot
 from tbot.research.lab_signals import SIGNALS, reading_for
+from tbot.risk.cost_gate import cost_gate, passes_cost_gate
 from tbot.risk.order import Leg, OrderIntent, Side
 
 log = logging.getLogger(__name__)
@@ -378,7 +379,14 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
     only what you can buy."
     """
     want = "C" if reading.direction == "up" else "P"
-    side_rows = [r for r in rows if r.right == want]
+    # R6's friction line is applied BEFORE the ranking, like the side and like every other
+    # hard constraint (QUICK-PROFIT-2, F3). `rows` normally arrives already cut on it by
+    # the candidate universe; this is the desk holding itself to the same line whatever it
+    # is handed, because the line it ranks beside is the one R6 refuses on afterwards and a
+    # ranked-then-refused contract spends the signal's one candidate on a certain refusal.
+    # `passes_cost_gate` is the very arithmetic R6 runs (`tbot.risk.cost_gate`).
+    side_rows = [r for r in rows if r.right == want
+                 and passes_cost_gate(r.friction, r.ask, config)]
     if not side_rows:
         return None
 
@@ -407,6 +415,13 @@ def _best_intent(reading, *, tag: str, rows: list, view: MarketView,
             continue      # the market is asking above fair value
         friction = quote.round_trip_friction()
         if friction is None:
+            continue
+        # On the limit this order will really carry (shifted or rounded up), and the next
+        # ranked candidate is tried when it does not clear. The pre-rank cut used a LOWER
+        # bound of this limit, so this should never remove what the cut admitted; it is here
+        # so that the line R6 refuses on is checked against the real order and not only
+        # against its bound -- defence in depth, not a second ranking.
+        if not cost_gate(friction, el.price, config).ok:
             continue
         qty = sized_for_level(sig.quantity, level)
         if qty <= 0:
