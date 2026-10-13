@@ -13,9 +13,20 @@ the venue's own total: cost understated, cash overstated, and the label said
 already refused both, so the book and its own note disagreed about the same row.
 
 **The fix.** Any entry that is unreadable or negative makes the whole
-itemisation unknown (``None``), so the booking falls back to the schedule fee,
-labelled ``modelled``. An empty itemisation, a stated ``"0"`` and a fully
-readable one are exactly as before.
+itemisation unknown (``None``), so the booking is never labelled
+``venue_recorded``. An empty itemisation, a stated ``"0"`` and a fully readable
+one are exactly as before.
+
+**The floor (lead's decision, FEE-ITEMISED-PARTIAL round 2).** The fallback is
+``max(schedule fee, the readable part)``, plus the configured commission rule
+exactly as before (:func:`_commission_floored_fee`), labelled ``modelled``: the
+sum of the entries the venue DID state is a known charge, and booking less than
+it was the kind simulator CLAUDE.md section 4 forbids. An unreadable entry is
+never booked as zero inside a recorded figure.
+
+**The shape (round 2).** A record whose ``fees`` is present but not a list was
+skipped by both readers, so a readable list in another record was booked as the
+order's whole fee. It is unreadable now, in both readers.
 
 Every test here is named after the mistake. The ones that end in ``counter_case``
 are the over-correction guards: a rule that refused too much would pass the
@@ -59,6 +70,11 @@ COID = "f" * 32
 FILLED_ON = dt.date(2026, 9, 21)     # LIVE_FILLED_BUY's own fill date
 WEBULL_LOG = "tbot.broker.webull"
 
+STEM = ("test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_"
+        "as_the_venues_own_figure")
+NO_SECOND = object()
+"""Sentinel: the row carries no second order record."""
+
 
 # ----------------------------------------------------------------- helpers
 def entry(value, kind: str = "REGULATORY_FEE") -> dict:
@@ -66,13 +82,15 @@ def entry(value, kind: str = "REGULATORY_FEE") -> dict:
     return {"type": kind, "actual_value": value}
 
 
-def row_of(first: list, second: list | None = None, *, side: str = "BUY") -> dict:
+def row_of(first, second=NO_SECOND, *, side: str = "BUY") -> dict:
     """The live row with ``orders[0].fees`` replaced by ``first``; with
     ``second`` a copy of that order record is appended carrying those fees (a
     combo holds more than one record and the venue's fee is additive across
-    them)."""
-    row = live_shaped_row(first, side=side)
-    if second is not None:
+    them). ``first`` and ``second`` are put in the ``fees`` slot as given, so a
+    non-list shape can be placed there on purpose."""
+    row = live_shaped_row([], side=side)
+    row["orders"][0]["fees"] = copy.deepcopy(first)
+    if second is not NO_SECOND:
         extra = copy.deepcopy(row["orders"][0])
         extra["fees"] = copy.deepcopy(second)
         row["orders"].append(extra)
@@ -93,7 +111,8 @@ def fills(b, row, *, side=Side.BUY, coid=COID):
 
 
 def schedule_fee(side: Side, n: int, price: float, commission: float | None = None):
-    """The fallback, derived here from the schedule rather than read off the adapter."""
+    """The schedule's own fee, derived here from the schedule rather than read
+    off the adapter."""
     sched = schedule_for(FILLED_ON, commission=commission or 0.0)
     return (sched.buy_fees(n) if side is Side.BUY
             else sched.sell_fees(n, price * 100.0 * n))
@@ -120,10 +139,42 @@ def the_defective_sum(row) -> float | None:
     return total if stated else None
 
 
+def the_readable_part(row) -> float | None:
+    """The charges the venue DID state, stated independently of the adapter:
+    every finite, non-negative ``actual_value`` of every entry of every list.
+    ``None`` when there is none, or when their sum is not finite."""
+    total, stated = 0.0, False
+    for rec in order_records(row):
+        entries = rec.get("fees")
+        if not isinstance(entries, list):
+            continue
+        for e in entries:
+            if not isinstance(e, Mapping):
+                continue
+            v = _number(e, ("actual_value",))
+            if v is not None and v >= 0:
+                total += v
+                stated = True
+    if not stated or not math.isfinite(total):
+        return None
+    return total
+
+
+def expected_modelled_fee(row, side: Side, n: int, price: float,
+                          commission: float | None = None) -> float:
+    """The rule: ``max(schedule, readable part + commission x contracts)``, or
+    just the schedule when the venue stated nothing usable."""
+    schedule = schedule_fee(side, n, price, commission)
+    readable = the_readable_part(row)
+    if readable is None:
+        return schedule
+    return max(schedule, readable + (commission or 0.0) * n)
+
+
 # ------------------------------------------------------------------- cases
 # Each row is the live buy of one contract with the fee list below. The
-# schedule's fee for it is $0.0575, so every case's defective sum differs from
-# it (asserted per case).
+# schedule's fee for it is $0.0575 and every readable part here is below it, so
+# the booking is the schedule's own figure (the floor cases are further down).
 UNREADABLE = {
     "empty_string_value": [entry("0.02"), entry("")],
     "text_value": [entry("0.02"), entry("n/a")],
@@ -166,6 +217,31 @@ ANOTHER_RECORD = {
     "negative_in_the_first_record": ([entry("-0.01")], [entry("0.02"), entry("0.03")]),
 }
 
+# ``fees`` present but not a list. Both readers used to skip it, so a readable
+# list in another record was booked as the order's whole fee.
+NON_LIST = {
+    "a_string_beside_a_readable_list": ([entry("0.02"), entry("0.03")], "0.05"),
+    "an_object_beside_a_readable_list": (
+        [entry("0.02"), entry("0.03")], {"REGULATORY_FEE": "0.05"}),
+    "a_number_beside_a_readable_list": ([entry("0.02"), entry("0.03")], 0.05),
+    "a_string_in_the_first_record": ("0.05", [entry("0.02"), entry("0.03")]),
+    "a_non_list_alone": ("0.05", NO_SECOND),
+}
+
+# The readable part exceeds the schedule's fee: the floor decides the booking.
+FLOOR = {
+    "unreadable_beside_an_eight_cent_pair": (
+        [entry("0.05"), entry("0.03", "CLEARING_FEE"), entry("n/a")], NO_SECOND),
+    "negative_beside_an_eight_cent_pair": (
+        [entry("0.05"), entry("0.03", "CLEARING_FEE"), entry("-0.01")], NO_SECOND),
+    "unreadable_in_the_second_record": (
+        [entry("0.05"), entry("0.03", "CLEARING_FEE")], [entry("")]),
+    "negative_in_the_second_record": (
+        [entry("0.05"), entry("0.03", "CLEARING_FEE")], [entry("-0.01")]),
+    "a_non_list_in_the_second_record": (
+        [entry("0.05"), entry("0.03", "CLEARING_FEE")], "0.02"),
+}
+
 
 def refused_rows() -> dict[str, dict]:
     """Every row whose itemisation must be unknown, by case name."""
@@ -175,20 +251,31 @@ def refused_rows() -> dict[str, dict]:
             rows[name] = row_of(entries)
     for name, (first, second) in ANOTHER_RECORD.items():
         rows[name] = row_of(first, second)
+    for name, (first, second) in NON_LIST.items():
+        rows[name] = row_of(first, second)
+    for name, (first, second) in FLOOR.items():
+        rows[f"floor_{name}"] = row_of(first, second)
     return rows
 
 
 def readable_rows() -> dict[str, dict]:
     """Rows that are fully readable and non-negative, or itemise nothing."""
+    pair = [entry("0.02"), entry("0.03")]
     return {
         "the_live_buy": copy.deepcopy(LIVE_FILLED_BUY),
         "the_eight_cent_sell": copy.deepcopy(SELL_ROW_EIGHT_CENTS),
         "two_records_both_readable": row_of(
-            [entry("0.02"), entry("0.03")], [entry("0.01", "CLEARING_FEE")]),
+            pair, [entry("0.01", "CLEARING_FEE")]),
         "a_stated_zero": row_of([entry("0"), entry("0.00", "CLEARING_FEE")]),
         "an_empty_list": row_of([]),
         "no_fees_key": _without_fees(row_of([])),
         "a_null_fees": _with_fees(row_of([]), None),
+        # A second record that says nothing does not refuse the first.
+        "readable_beside_a_null": row_of(pair, None),
+        "readable_beside_an_empty_list": row_of(pair, []),
+        "readable_beside_an_empty_object": row_of(pair, {}),
+        "readable_beside_an_empty_string": row_of(pair, ""),
+        "readable_beside_a_bare_zero": row_of(pair, 0),
     }
 
 
@@ -203,22 +290,25 @@ def _with_fees(row: dict, value) -> dict:
 
 
 # ----------------------------------------------------- the mistake, booked
-def assert_booked_from_the_schedule(fill, row, *, side=Side.BUY, n=1,
-                                    commission=None):
-    defective = the_defective_sum(row)
-    want = schedule_fee(side, n, fill.price, commission)
-    if defective is not None:
-        assert not math.isclose(defective, want, abs_tol=1e-9), (
-            f"premise: the defective sum ${defective:.4f} equals the schedule's "
-            f"${want:.4f}, so this case cannot tell the old rule from the new")
+def assert_booked_modelled(fill, row, *, side=Side.BUY, n=1, commission=None):
+    """Never the venue's own figure; never below the schedule; never below the
+    charges the venue did state; exactly ``max(schedule, readable part)``."""
+    want = expected_modelled_fee(row, side, n, fill.price, commission)
+    schedule = schedule_fee(side, n, fill.price, commission)
     assert fill.fee_basis == "modelled", (
         f"booked fee_basis={fill.fee_basis!r} with fees={fill.fees!r}: an "
         "itemisation with an entry the book could not use was labelled as the "
         "venue's own figure")
     assert fill.fees == pytest.approx(want), (
-        f"booked ${fill.fees!r}, not the schedule's ${want:.4f} "
-        f"(the defective partial sum was {defective!r})")
+        f"booked ${fill.fees!r}, not max(schedule ${schedule:.4f}, readable "
+        f"part {the_readable_part(row)!r}) = ${want:.4f}; the defective sum "
+        f"was {the_defective_sum(row)!r}")
     assert fill.fees >= 0, f"a fee of {fill.fees!r} was booked: a credit"
+    assert fill.fees >= schedule - 1e-12
+    readable = the_readable_part(row)
+    if readable is not None:
+        assert fill.fees >= readable - 1e-12, (
+            f"booked ${fill.fees!r}, below the ${readable:.4f} the venue stated")
 
 
 @pytest.mark.parametrize("name", sorted(UNREADABLE))
@@ -228,7 +318,7 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
     was skipped and what was left was called the venue's total."""
     row = row_of(UNREADABLE[name])
     [fill] = fills(fill_broker(), row)
-    assert_booked_from_the_schedule(fill, row)
+    assert_booked_modelled(fill, row)
 
 
 @pytest.mark.parametrize("name", sorted(NEGATIVE))
@@ -238,7 +328,7 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
     credit, as the venue's own fee."""
     row = row_of(NEGATIVE[name])
     [fill] = fills(fill_broker(), row)
-    assert_booked_from_the_schedule(fill, row)
+    assert_booked_modelled(fill, row)
 
 
 @pytest.mark.parametrize("name", sorted(BOTH))
@@ -246,7 +336,7 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
         name):
     row = row_of(BOTH[name])
     [fill] = fills(fill_broker(), row)
-    assert_booked_from_the_schedule(fill, row)
+    assert_booked_modelled(fill, row)
 
 
 @pytest.mark.parametrize("name", sorted(ANOTHER_RECORD))
@@ -258,47 +348,40 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
     first, second = ANOTHER_RECORD[name]
     row = row_of(first, second)
     [fill] = fills(fill_broker(), row)
-    assert_booked_from_the_schedule(fill, row)
+    assert_booked_modelled(fill, row)
 
 
 def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_venues_own_figure_on_a_three_contract_sell():
     """The sell branch prices off the notional and the per-contract count; the
-    fallback is the schedule's own sell fee for all three contracts, not the
-    venue's partial figure for one."""
+    fallback is the schedule's own sell fee for all three contracts (the venue's
+    $0.08 for one is below it), not the venue's partial figure."""
     row = with_contracts(
         row_of([entry("0.05"), entry("0.03"), entry("")], side="SELL"), 3)
     [fill] = fills(fill_broker(), row, side=Side.SELL)
     assert abs(fill.quantity) == 3
-    assert_booked_from_the_schedule(fill, row, side=Side.SELL, n=3)
+    assert_booked_modelled(fill, row, side=Side.SELL, n=3)
+    assert fill.fees > the_readable_part(row), "premise: the schedule is the larger"
 
 
+@pytest.mark.parametrize("commission", [0.01, 0.65])
 @pytest.mark.parametrize("bad", [entry("n/a"), entry("-0.001")])
 def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_venues_own_figure_with_a_commission_configured(
-        bad, caplog):
-    """With a commission configured the booking floored the schedule at
-    ``itemised + commission``, and the itemised figure was the partial sum. The
-    fee is the schedule's own (commission included), and the line does not
-    present the partial sum as the venue's itemised figure."""
-    commission = 0.01
+        bad, commission, caplog):
+    """With a commission configured the readable part is floored exactly as an
+    itemised figure always was: ``max(schedule, readable + commission x n)``.
+    The partial sum is not presented as the venue's own itemised figure."""
     row = row_of([entry("0.05"), entry("0.03", "CLEARING_FEE"), bad])
-    defective = the_defective_sum(row)
-    want = schedule_fee(Side.BUY, 1, 1.02, commission)
-    assert defective + commission > want, (
-        "premise: the old floor must have been above the schedule, or this "
-        "case cannot tell the old rule from the new")
     b = fill_broker(commission_per_contract=commission)
 
     with caplog.at_level(logging.DEBUG, logger=WEBULL_LOG):
         [fill] = fills(b, row)
 
-    assert fill.fee_basis == "modelled"
-    assert fill.fees == pytest.approx(want), (
-        f"booked {fill.fees!r}: the partial itemised sum {defective!r} plus "
-        "the commission set the fee")
+    assert_booked_modelled(fill, row, commission=commission)
     [line] = [r.getMessage() for r in caplog.records
               if r.name == WEBULL_LOG and "booked at" in r.getMessage()]
-    assert f"${defective:.4f}" not in line, (
+    assert "venue's itemised $" not in line, (
         "the booking line presented a partial sum as the venue's itemised figure")
+    assert "venue-recorded, not modelled" not in line
 
 
 @pytest.mark.parametrize("bad", [entry("n/a"), entry("-0.02")])
@@ -351,7 +434,9 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
 @pytest.mark.parametrize("name", ["text_value", "negative_beside_a_readable_entry",
                                   "unreadable_then_negative",
                                   "the_only_entry_unreadable",
-                                  "unreadable_in_the_second_record"])
+                                  "unreadable_in_the_second_record",
+                                  "a_string_beside_a_readable_list",
+                                  "floor_unreadable_beside_an_eight_cent_pair"])
 def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_venues_own_figure_and_the_booking_line_said_none_was_itemised(
         name, caplog):
     """The fallback line says "the venue's own row itemised none", which is
@@ -375,12 +460,19 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
     ("the_live_buy", 0.05),
     ("the_eight_cent_sell", 0.08),
     ("two_records_both_readable", 0.06),
+    ("readable_beside_a_null", 0.05),
+    ("readable_beside_an_empty_list", 0.05),
+    ("readable_beside_an_empty_object", 0.05),
+    ("readable_beside_an_empty_string", 0.05),
+    ("readable_beside_a_bare_zero", 0.05),
 ])
 def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_venues_own_figure_counter_case_a_fully_readable_itemisation_is_still_the_venues_figure(
         name, expected):
     """Over-correction guard. A fully readable, non-negative itemisation is
     booked as the venue's own figure, exactly as before: the venue's sum, not
-    the schedule's, labelled ``venue_recorded``."""
+    the schedule's and not a floor, labelled ``venue_recorded`` -- also when it
+    EXCEEDS the schedule (the eight-cent sell) and also beside a record whose
+    ``fees`` says nothing (null, empty, a bare zero)."""
     row = readable_rows()[name]
     side = Side.SELL if name == "the_eight_cent_sell" else Side.BUY
     [fill] = fills(fill_broker(), row, side=side)
@@ -422,7 +514,7 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
         name, caplog):
     """A row that itemises nothing states no fee: unknown, not $0.00. It falls
     back to the schedule, labelled modelled, and the line still says the row
-    itemised none -- which is true of it."""
+    itemised none -- which is true of it. No floor: there is no readable part."""
     row = readable_rows()[name]
     assert _venue_itemised_total(row) is None
     assert _venue_itemised_fee(row) is None
@@ -440,8 +532,8 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
 
 def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_venues_own_figure_counter_case_an_overflowing_sum_still_says_it_is_not_finite(
         caplog):
-    """The fallback line has three honest wordings now. The sum of two readable
-    entries that overflows is still "not finite", not "unreadable"."""
+    """The fallback line has several honest wordings now. The sum of two
+    readable entries that overflows is still "not finite", not "unreadable"."""
     row = row_of([entry("1e308"), entry("1e308", "CLEARING_FEE")])
     assert _venue_itemised_total(row) == math.inf
     with caplog.at_level(logging.DEBUG, logger=WEBULL_LOG):
@@ -453,3 +545,169 @@ def test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_the_
     assert "not finite" in line
     assert "unreadable or negative" not in line
     assert "itemised none" not in line
+
+
+# ===================================================================== floor
+FLOOR_STEM = ("test_the_schedule_fallback_for_a_partly_unreadable_itemisation_"
+              "booked_below_the_readable_part_the_venue_stated")
+
+
+@pytest.mark.parametrize("name", sorted(FLOOR))
+def test_the_schedule_fallback_for_a_partly_unreadable_itemisation_booked_below_the_readable_part_the_venue_stated(
+        name):
+    """``[0.05, 0.03, "n/a"]`` on one contract: the venue stated $0.08 and the
+    schedule's buy is $0.0575. Falling back to the schedule alone booked $0.0575,
+    less than the venue is known to have charged. The booking is the readable
+    part, labelled ``modelled`` (part of the figure is still an estimate), and
+    the unreadable entry is not booked as zero inside a recorded figure."""
+    first, second = FLOOR[name]
+    row = row_of(first, second)
+    [fill] = fills(fill_broker(), row)
+
+    schedule = schedule_fee(Side.BUY, 1, fill.price)
+    assert the_readable_part(row) == pytest.approx(0.08)
+    assert schedule < 0.08, "premise: the schedule is below the readable part"
+    assert fill.fee_basis == "modelled", (
+        "the readable part of a partial itemisation was labelled as the "
+        "venue's own recorded figure")
+    assert fill.fees == pytest.approx(0.08)
+
+
+def test_the_schedule_fallback_for_a_partly_unreadable_itemisation_booked_below_the_readable_part_the_venue_stated_on_a_sell():
+    """The sell schedule is a different function of the notional; the floor is
+    taken against it, not against the buy's."""
+    row = row_of([entry("0.05"), entry("0.03", "CLEARING_FEE"), entry("")],
+                 side="SELL")
+    [fill] = fills(fill_broker(), row, side=Side.SELL)
+
+    schedule = schedule_fee(Side.SELL, 1, fill.price)
+    assert schedule < 0.08, "premise: the sell schedule is below the readable part"
+    assert fill.fee_basis == "modelled"
+    assert fill.fees == pytest.approx(0.08)
+
+
+def test_the_schedule_fallback_for_a_partly_unreadable_itemisation_booked_below_the_readable_part_the_venue_stated_on_three_contracts():
+    """One figure for the order: the readable part is the order's, not per
+    contract, and is compared with the schedule's fee for all three."""
+    row = with_contracts(
+        row_of([entry("0.30"), entry("0.30", "CLEARING_FEE"), entry("n/a")]), 3)
+    [fill] = fills(fill_broker(), row)
+
+    assert abs(fill.quantity) == 3
+    schedule = schedule_fee(Side.BUY, 3, fill.price)
+    assert schedule < 0.60, "premise: the schedule for three is below the readable part"
+    assert fill.fee_basis == "modelled"
+    assert fill.fees == pytest.approx(0.60)
+
+
+@pytest.mark.parametrize("commission", [0.01, 0.65])
+def test_the_schedule_fallback_for_a_partly_unreadable_itemisation_booked_below_the_readable_part_the_venue_stated_with_a_commission(
+        commission):
+    """The configured commission is added exactly as it is to a recorded
+    itemised figure: ``max(schedule, readable + commission x contracts)``. At
+    0.01 the readable $0.08 plus it ($0.09) beats the schedule ($0.0675); at 0.65
+    the sum ($0.73) still beats the schedule ($0.7075)."""
+    row = row_of([entry("0.05"), entry("0.03", "CLEARING_FEE"), entry("n/a")])
+    [fill] = fills(fill_broker(commission_per_contract=commission), row)
+
+    schedule = schedule_fee(Side.BUY, 1, fill.price, commission)
+    assert 0.08 + commission > schedule, "premise: the floor beats the schedule"
+    assert fill.fee_basis == "modelled"
+    assert fill.fees == pytest.approx(0.08 + commission)
+
+
+def test_the_schedule_fallback_for_a_partly_unreadable_itemisation_booked_below_the_readable_part_the_venue_stated_but_the_schedule_wins_when_larger():
+    """The floor is a floor: a readable part BELOW the schedule leaves the
+    schedule's own figure (with the commission it carries). Over-correction
+    guard against booking the readable part whenever one exists."""
+    row = row_of([entry("0.02"), entry("n/a")])
+    b = fill_broker(commission_per_contract=0.65)
+    [fill] = fills(b, row)
+
+    schedule = schedule_fee(Side.BUY, 1, fill.price, 0.65)
+    assert schedule > 0.02 + 0.65, "premise: the schedule is the larger"
+    assert fill.fee_basis == "modelled"
+    assert fill.fees == pytest.approx(schedule)
+
+
+def test_the_schedule_fallback_for_a_partly_unreadable_itemisation_booked_below_the_readable_part_the_venue_stated_not_an_overflowing_one():
+    """A readable part that is not finite is not a floor: two entries of 1e308
+    beside an unreadable one book the schedule, finite, labelled modelled."""
+    row = row_of([entry("1e308"), entry("1e308", "CLEARING_FEE"), entry("n/a")])
+    [fill] = fills(fill_broker(), row)
+
+    assert math.isfinite(fill.fees), f"booked {fill.fees!r}"
+    assert fill.fee_basis == "modelled"
+    assert fill.fees == pytest.approx(schedule_fee(Side.BUY, 1, fill.price))
+
+
+def test_the_schedule_fallback_for_a_partly_unreadable_itemisation_booked_below_the_readable_part_the_venue_stated_and_the_line_said_which(
+        caplog):
+    """Which figure set the fee is said, in both directions: the readable part
+    when it exceeded the schedule, the schedule fee when it did not."""
+    b = fill_broker()
+    with caplog.at_level(logging.DEBUG, logger=WEBULL_LOG):
+        fills(b, row_of([entry("0.05"), entry("0.03", "CLEARING_FEE"), entry("n/a")]),
+              coid="a" * 32)
+        fills(b, row_of([entry("0.02"), entry("n/a")]), coid="b" * 32)
+
+    lines = [r.getMessage() for r in caplog.records
+             if r.name == WEBULL_LOG and "booked at" in r.getMessage()]
+    assert len(lines) == 2, lines
+    floored, scheduled = lines
+    assert ("the readable part of a partial itemisation, which exceeded "
+            "the schedule") in floored, floored
+    assert "$0.0800" in floored and "$0.0575" in floored, floored
+    assert "itemised none" not in floored
+    assert "schedule fee" in scheduled, scheduled
+    assert "which exceeded" not in scheduled, scheduled
+    assert "itemised none" not in scheduled
+
+
+def test_the_schedule_fallback_for_a_partly_unreadable_itemisation_booked_below_the_readable_part_the_venue_stated_through_reconcile():
+    """The route the book reads history by books the floor too."""
+    row = row_of([entry("0.05"), entry("0.03", "CLEARING_FEE"), entry("n/a")])
+    b = WebullBroker(**CREDS, orders=FakeVenue(history=[row]),
+                     clock=lambda: READ_AT, sleep=lambda _s: None)
+
+    found = b.reconcile()
+    fill = next(o for o in found if o.order_id == row["client_order_id"]).fills[0]
+
+    assert fill.fee_basis == "modelled"
+    assert fill.fees == pytest.approx(0.08)
+
+
+# ===================================================================== shape
+SHAPE_STEM = ("test_a_fees_field_that_was_not_a_list_was_skipped_beside_a_readable_"
+              "one_and_booked_as_the_venues_own_figure")
+
+
+@pytest.mark.parametrize("name", sorted(NON_LIST))
+def test_a_fees_field_that_was_not_a_list_was_skipped_beside_a_readable_one_and_booked_as_the_venues_own_figure(
+        name):
+    """Both readers skipped a record whose ``fees`` was not a list, so the
+    readable list in the other record was booked as the order's whole fee,
+    ``venue_recorded``. A ``fees`` that states something the book cannot read is
+    unreadable like an entry is: the figure is unknown, both readers say so, and
+    the booking is the schedule (floored at the readable part)."""
+    row = refused_rows()[name]
+    assert _venue_itemised_total(row) is None, "the booking reader skipped it"
+    assert _venue_itemised_fee(row) is None
+    assert _venue_reported_fees(row) is None, "the log reader skipped it"
+
+    [fill] = fills(fill_broker(), row)
+    assert_booked_modelled(fill, row)
+
+
+def test_a_fees_field_that_was_not_a_list_was_skipped_beside_a_readable_one_and_booked_as_the_venues_own_figure_and_the_line_said_so(
+        caplog):
+    row = row_of([entry("0.05"), entry("0.03", "CLEARING_FEE")], "0.02")
+    with caplog.at_level(logging.DEBUG, logger=WEBULL_LOG):
+        [fill] = fills(fill_broker(), row)
+
+    assert fill.fee_basis == "modelled"
+    assert fill.fees == pytest.approx(0.08), "floored at the readable list"
+    [line] = [r.getMessage() for r in caplog.records
+              if r.name == WEBULL_LOG and "booked at" in r.getMessage()]
+    assert "unreadable or negative" in line, line
+    assert "itemised none" not in line, line
