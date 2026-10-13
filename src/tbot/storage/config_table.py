@@ -423,6 +423,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "chart_gate_rsi_floor": CHART_GATE_RANGES["chart_gate_rsi_floor"],
     "chart_gate_ema_period": CHART_GATE_RANGES["chart_gate_ema_period"],
     "drive_refire_gap_chart_agrees_min": CHART_GATE_RANGES["drive_refire_gap_chart_agrees_min"],
+    # The re-fire's second condition, declared at last (it was read since 15 Sep and reachable
+    # by no row), and its paper-only chart-agrees value. Fractions of the open, like
+    # `opening_drive_move_threshold` above: 0.0005 is 0.05%.
+    "drive_refire_min_move_change": CHART_GATE_RANGES["drive_refire_min_move_change"],
+    "drive_refire_min_move_change_when_chart_agrees": CHART_GATE_RANGES[
+        "drive_refire_min_move_change_when_chart_agrees"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on

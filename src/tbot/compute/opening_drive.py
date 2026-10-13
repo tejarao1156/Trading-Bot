@@ -212,7 +212,10 @@ __all__ = [
     "ASSUMED_BOOK_DELAY_S",
     "CHART_GATE_KEY",
     "CHART_REFIRE_GAP_KEY",
+    "DIRECTIONAL_KEY",
     "MIN_DTE",
+    "MOVE_CHANGE_AGREES_KEY",
+    "MOVE_CHANGE_KEY",
     "OPENING_DRIVE_CONFIDENCE",
     "RULE_OF",
     "STAGES",
@@ -289,6 +292,9 @@ the desk is acting at, which is what this paragraph always claimed.
 # ----------------------------------------------------------------------- the chart gate
 CHART_GATE_KEY = "chart_gate_enabled"
 CHART_REFIRE_GAP_KEY = "drive_refire_gap_chart_agrees_min"
+MOVE_CHANGE_KEY = "drive_refire_min_move_change"
+MOVE_CHANGE_AGREES_KEY = "drive_refire_min_move_change_when_chart_agrees"
+DIRECTIONAL_KEY = "drive_refire_directional"
 _RSI_CEILING_KEY = "chart_gate_rsi_ceiling"
 _RSI_FLOOR_KEY = "chart_gate_rsi_floor"
 _EMA_PERIOD_KEY = "chart_gate_ema_period"
@@ -656,8 +662,19 @@ class OpeningDriveLog:
     def blocked(self, day: dt.date, *, limit: int = 1,
                 move: float | None = None, now: dt.datetime | None = None,
                 min_gap_min: float = 0.0,
-                min_move_change: float = 0.0) -> str | None:
+                min_move_change: float = 0.0,
+                directional: bool = False) -> str | None:
         """Why the drive may not fire again today, or ``None`` if it may.
+
+        ``directional`` (``drive_refire_directional``, paper only; CHART-GATE) makes the move
+        condition one-sided on the side the last fire was taken: a re-entry on the same side
+        of the open is a new signal only if the move has EXTENDED away from the open by
+        ``min_move_change`` since that fire. A move that has faded toward the open is momentum
+        draining, not a new bullish (or bearish) signal -- 13 Oct 2026, the first call fired at
+        +1.04%, the move faded to +0.64%, ``abs(0.64 - 1.04)`` cleared 0.30% and a second call
+        was bought into a falling stock. A move on the OTHER side of the open is a reversal and
+        stays a new signal on the symmetric test. Off (the default here, and on prod), the
+        condition is the symmetric one it always was.
 
         ``limit`` is ``opening_drive_max_fires_per_day``: one in prod, which is
         the strategy as designed and measured, and twenty on paper, where the
@@ -735,7 +752,20 @@ class OpeningDriveLog:
                 # PERMITTED the re-fire. Unknown is not the favourable value.
                 return (f"the last fire's recorded move ({prior!r}) will not "
                         "parse, so it cannot be shown this is a new signal")
-            if abs(move - prior_move) < min_move_change:
+            if directional and move * prior_move > 0:
+                # Same side of the open as the fire on record. Positive `gained` is distance
+                # travelled AWAY from the open since then, in either direction of trade.
+                gained = (move - prior_move) if prior_move > 0 else (prior_move - move)
+                if gained + _MOVE_EPS < min_move_change:
+                    if gained < 0:
+                        return (f"the move has faded to {move:+.2%} from {prior_move:+.2%} "
+                                f"when it fired -- momentum draining toward the open, not "
+                                f"a new signal (it must extend {min_move_change:.2%} beyond "
+                                f"{prior_move:+.2%})")
+                    return (f"the move is {move:+.2%} against {prior_move:+.2%} when it "
+                            f"fired -- extended by only {gained:.2%}, short of the "
+                            f"{min_move_change:.2%} a new signal needs")
+            elif abs(move - prior_move) < min_move_change:
                 return (f"the move is {move:+.2%} against {prior_move:+.2%} "
                         f"when it fired -- the same signal, not a new one "
                         f"({min_move_change:.2%} of change is needed)")
@@ -1202,6 +1232,7 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     # that has always run (`test_a_decision_changed_when_the_chart_gate_was_added`).
     verdict: ChartVerdict | None = None
     refire_gap: float | None = None
+    refire_change: float | None = None
     if chart_gate_enabled(config):
         cleared = float(config.get("opening_drive_move_threshold", 0.0030))
         if abs(move) + _MOVE_EPS >= cleared:
@@ -1211,10 +1242,14 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
                 asked.series, "up" if move > 0 else "down", now=now, config=config,
                 source=asked.source or source, missing=asked.missing)
             if verdict.passed:
-                # Never LONGER than the gap the drive already had: the gate shortens a wait
-                # for a chart that agrees, it does not lengthen one.
+                # Never LONGER than the gap and the change the drive already needed: the gate
+                # shortens a wait for a chart that agrees, it does not lengthen one.
                 refire_gap = min(float(config.get("drive_refire_min_gap_min", 120.0)),
                                  _chart_number(config, CHART_REFIRE_GAP_KEY))
+                refire_change = min(
+                    float(config.get(MOVE_CHANGE_KEY, config.get(
+                        "opening_drive_move_threshold", 0.003))),
+                    _chart_number(config, MOVE_CHANGE_AGREES_KEY))
 
     # Asked AFTER the move is known, because a re-fire is permitted only on a
     # move that differs from the one already traded -- see `blocked`. The gate
@@ -1226,8 +1261,11 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
             move=move, now=local,
             min_gap_min=(refire_gap if refire_gap is not None
                          else float(config.get("drive_refire_min_gap_min", 120.0))),
-            min_move_change=float(config.get("drive_refire_min_move_change",
-                                             config.get("opening_drive_move_threshold", 0.003))))
+            min_move_change=(refire_change if refire_change is not None
+                             else float(config.get(
+                                 MOVE_CHANGE_KEY,
+                                 config.get("opening_drive_move_threshold", 0.003)))),
+            directional=config.get(DIRECTIONAL_KEY, False) is True)
         if blocked is not None:
             return no(blocked, in_window=True, move=move, session_open=open_px,
                       last=last, bar_age_s=bar_age, verdict=verdict)

@@ -96,7 +96,7 @@ from tbot.compute.repricer import reprice
 from tbot.compute.shock import read_shock
 from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.compute.timeto import market_date
-from tbot.config import load_config
+from tbot.config import DEFAULTS, load_config
 from tbot.data.bars import (
     BarSeries,
     StockAnalysisBarClient,
@@ -6354,6 +6354,82 @@ def _report_exit_dials(config: dict, built_in: dict, rows: dict, env) -> None:
         log.exception("could not report the exit dials; trading is unaffected")
 
 
+CHART_GATE_BOOT_KEYS: tuple[str, ...] = (
+    "chart_gate_enabled", "chart_gate_rsi_ceiling", "chart_gate_rsi_floor",
+    "chart_gate_ema_period", "drive_refire_min_gap_min", "drive_refire_gap_chart_agrees_min",
+    "drive_refire_min_move_change", "drive_refire_min_move_change_when_chart_agrees",
+    "drive_refire_directional")
+"""The keys the chart gate and the drive's re-fire rule are made of, in the order the boot line
+shows them."""
+
+
+def _report_chart_gate(config: dict, built_in: dict, rows: dict, env) -> str:
+    """Say, at every boot, what the drive's chart gate and re-fire rule are and where each number
+    came from (CHART-GATE, 13 Oct 2026).
+
+    A refusal is silent -- one row of the refusals page -- and the gate changes which entries the
+    drive may take, so the value and the SOURCE (default, settings row, environment, or the
+    profile that pinned it) of every number it is made of is logged at INFO: the gate's switch,
+    its three thresholds, the standing re-entry gap and move change and the two numbers that
+    apply only when the chart agrees, and whether the move condition is one-sided. A source that
+    asked for a value the prod profile replaced is said so, never shown as obeyed. Never raises:
+    this runs in ``build``.
+    """
+    try:
+        sources = value_sources(CHART_GATE_BOOT_KEYS, built_in, rows, env=env)
+        for key in CHART_GATE_BOOT_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                # The line's own value, parsed as its key's type: `built_in` is the
+                # configuration AFTER the profile's pin, so a line that asked for the paper
+                # value on a prod host would otherwise show as obeyed.
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                shipped = DEFAULTS.get(key)
+                try:
+                    if isinstance(shipped, bool):
+                        asked = str(raw).strip().lower() in ("1", "true", "yes", "on")
+                    elif isinstance(shipped, (int, float)):
+                        asked = float(raw)
+                    else:
+                        asked = raw
+                except (TypeError, ValueError):
+                    asked = raw
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
+                                f"by the {config.get('profile', '?')} profile")
+        on = config.get("chart_gate_enabled") is True
+        agree_gap = config.get("drive_refire_gap_chart_agrees_min")
+        agree_change = config.get("drive_refire_min_move_change_when_chart_agrees")
+        change = config.get("drive_refire_min_move_change")
+        shape = ("one-sided: a re-entry on the same side needs the move to EXTEND, a fade is "
+                 "refused" if config.get("drive_refire_directional") is True
+                 else "symmetric (any change of the move counts as a new signal)")
+        if on:
+            text = (f"the drive reads the five-minute chart (closed bars) before it buys: "
+                    f"MACD(12,26,9) histogram with the move and not shrinking, last close on its "
+                    f"side of the {config.get('chart_gate_ema_period')}-bar EMA, RSI(14) under "
+                    f"{config.get('chart_gate_rsi_ceiling')} going up / over "
+                    f"{config.get('chart_gate_rsi_floor')} going down; an unreadable chart "
+                    f"refuses. When it agrees a re-entry waits {agree_gap}m and a "
+                    f"{(agree_change or 0.0):.2%} change (otherwise "
+                    f"{config.get('drive_refire_min_gap_min')}m and "
+                    f"{(change or 0.0):.2%})")
+        else:
+            text = (f"the drive does NOT read the chart; a re-entry waits "
+                    f"{config.get('drive_refire_min_gap_min')}m and a {(change or 0.0):.2%} change")
+        line = (f"chart gate {'ON' if on else 'OFF'}: {text}; the re-fire's move condition is "
+                f"{shape}. Values and where they came from: "
+                + "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]"
+                            for k in CHART_GATE_BOOT_KEYS))
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report the chart gate; trading is unaffected")
+        return ""
+
+
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
           quotes_source: object | None = None,
           read_only: bool = False) -> Application:
@@ -7627,6 +7703,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         loser_cut_minutes=float(config["loser_cut_minutes"]),
         loser_cut_reach_dollars=float(config["loser_cut_reach_dollars"]))
     _report_exit_dials(config, _built_in, _settings_rows, _merged_env)
+    _report_chart_gate(config, _built_in, _settings_rows, _merged_env)
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,

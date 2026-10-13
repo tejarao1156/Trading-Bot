@@ -63,7 +63,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay
-from tests.chart_gate_replay import five_minute_series
+from tests.chart_gate_replay import BOOK_SESSIONS, five_minute_series, verdict_at
 from tests.chart_gate_tape import NOW, find_cut, spec, tape, wave
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
@@ -305,8 +305,10 @@ def test_the_gate_and_the_replay_read_the_chart_two_ways(tmp_path):
     several cycle clocks the book's served five-minute series is compared bar for bar with the
     replay's, and so are both verdicts, in both directions.
     """
-    from tbot.data.webull_bars import WebullBarBook
+    from tbot.data.webull_bars import _SEED_SESSIONS, WebullBarBook
     from tests.test_webull_bar_book import FakeReader
+
+    assert BOOK_SESSIONS == _SEED_SESSIONS, "the replay keeps a different history than the book"
 
     days = [dt.date(2026, 9, 30), dt.date(2026, 10, 1), dt.date(2026, 10, 2),
             dt.date(2026, 10, 5), dt.date(2026, 10, 6)]
@@ -335,6 +337,8 @@ def test_the_gate_and_the_replay_read_the_chart_two_ways(tmp_path):
             live = chart_agreement(served, direction, now=at, config=config, source="webull")
             replay = chart_agreement(replayed, direction, now=at, config=config, source="webull")
             assert replay == live, (at, direction)
+            # and the replay's own entry point, the one the ledger replay calls
+            assert verdict_at(minutes.bars, at, direction, config) == live, (at, direction)
             compared += live.state != "unreadable"
     assert compared >= 4, "the replay was never compared on a readable chart"
 
@@ -352,14 +356,9 @@ def test_the_faster_refire_ran_with_the_gate_off(cfg):
     config = cfg | {"opening_drive_max_fires_per_day": 15}
     fired_at = NOW - dt.timedelta(minutes=15)
 
-    def log() -> OpeningDriveLog:
-        fresh = OpeningDriveLog(path=None)
-        fresh.record(DAY, occ_symbol="TSLA260909C00400000", direction="up", move=0.0042,
-                     at=fired_at)
-        return fresh
-
-    series = _drive_bars(last_px=402.0)              # +0.50%: 0.08% from 0.42%?  see below
-    # the move since the fire must differ by a full threshold: fired at +0.42%? use -0.5%
+    series = _drive_bars(last_px=402.0)               # +0.50% from the open
+    # one fire on record 15 minutes ago at -0.45%: the move since it differs by a full threshold,
+    # so the move condition is clear and only the gap can be what binds
     fired = OpeningDriveLog(path=None)
     fired.record(DAY, occ_symbol="TSLA260909P00400000", direction="down", move=-0.0045,
                  at=fired_at)
@@ -593,21 +592,30 @@ def test_a_drive_caller_never_passed_the_chart():
 
 
 def test_the_new_keys_are_read_by_one_module_only():
-    """``drive_refire_gap_chart_agrees_min`` and the gate switch are read in the drive and nowhere
-    else. The signal desk reads ``drive_refire_min_gap_min`` for its own re-fire hold and must
-    keep reading THAT key: the desk is not a chart-gated path and its gap is not shortened."""
-    readers = {}
+    """``drive_refire_gap_chart_agrees_min`` and the gate switch are read in the drive and
+    nowhere else (``app.py`` only NAMES them, in the boot line). The signal desk reads
+    ``drive_refire_min_gap_min`` for its own re-fire hold and must keep reading THAT key: the desk
+    is not a chart-gated path and its gap is not shortened."""
+    allowed = {"config.py", "storage/config_table.py", "compute/opening_drive.py", "app.py"}
     for key in KEYS:
         found = sorted(str(p.relative_to(SRC)) for p in SRC.rglob("*.py")
                        if f'"{key}"' in p.read_text())
-        readers[key] = found
-    allowed = {"config.py", "storage/config_table.py", "compute/opening_drive.py"}
-    for key, files in readers.items():
-        assert set(files) <= allowed, (key, files)
-        assert "compute/opening_drive.py" in files or "config.py" in files
+        assert set(found) <= allowed, (key, found)
+        assert "compute/opening_drive.py" in found or "config.py" in found
     text = (SRC / "app.py").read_text()
     assert 'config.get("drive_refire_min_gap_min", 30.0)' in text
-    assert "drive_refire_gap_chart_agrees_min" not in text
+    # every mention of the new keys in app.py is the boot report's, never a decision's
+    tree = ast.parse(text)
+    for top in tree.body:
+        name = getattr(top, "name", None)
+        if name is None and isinstance(top, ast.AnnAssign) and isinstance(top.target, ast.Name):
+            name = top.target.id
+        if name is None and isinstance(top, ast.Assign):
+            name = next((t.id for t in top.targets if isinstance(t, ast.Name)), None)
+        mentions = [n for n in ast.walk(top) if isinstance(n, ast.Constant)
+                    and n.value in KEYS]
+        if mentions:
+            assert name in {"CHART_GATE_BOOT_KEYS", "_report_chart_gate"}, (name, mentions)
 
 
 # =========================================================================================
@@ -621,7 +629,8 @@ def test_a_prod_host_ran_the_papers_chart_gate(bad_row):
     # (1) the loader: the profile alone
     prod = load_config(env=dict(PROD))
     assert prod[CHART_GATE_KEY] is False and prod[CHART_REFIRE_GAP_KEY] == 30.0
-    assert CHART_GATE_PINNED == {CHART_GATE_KEY: False, CHART_REFIRE_GAP_KEY: 30.0}
+    assert CHART_GATE_PINNED[CHART_GATE_KEY] is False
+    assert CHART_GATE_PINNED[CHART_REFIRE_GAP_KEY] == 30.0
     assert set(CHART_GATE_PINNED).isdisjoint(PROD_PINNED), "an exact-equality test owns that dict"
     # a real-money venue's credentials force prod whatever TBOT_PROFILE says
     venue = load_config(env={"TBOT_PROFILE": "paper", "HOOD_USERNAME": "set"})

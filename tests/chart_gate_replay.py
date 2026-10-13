@@ -41,7 +41,7 @@ from tbot.data.bar_aggregate import aggregate_bars
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET
 
-__all__ = ["Trade", "five_minute_series", "load_minutes", "load_trades", "replay", "verdict_at"]
+__all__ = ["BOOK_SESSIONS", "Trade", "five_minute_series", "load_minutes", "load_trades", "replay", "verdict_at"]
 
 
 def five_minute_series(minutes: Iterable[Bar], *, now: dt.datetime,
@@ -56,11 +56,24 @@ def five_minute_series(minutes: Iterable[Bar], *, now: dt.datetime,
     return BarSeries(symbol, "5m", agg.bars)
 
 
+BOOK_SESSIONS = 5
+"""How many sessions the Webull book holds: ``tbot.data.webull_bars._SEED_SESSIONS`` (a test
+holds the two equal). The live chart is read from AT MOST this many sessions of history, so the
+replay keeps no more, or its indicators would be warmer than the live ones ever were."""
+
+
 def verdict_at(minutes: Iterable[Bar], at: dt.datetime, direction: str, config: dict, *,
                source: str | None = "webull") -> ChartVerdict:
-    """The gate's verdict at clock ``at`` from the one-minute bars that had ended by then."""
+    """The gate's verdict at clock ``at`` from the one-minute bars that had ended by then.
+
+    Only the newest ``BOOK_SESSIONS`` session dates up to ``at``'s own are kept, as the book's
+    tape is trimmed to them: a replay may not know more history than the live gate was given.
+    """
     one = dt.timedelta(minutes=1)
     known = [b for b in minutes if b.ts + one <= at]
+    days = sorted({b.ts.astimezone(ET).date() for b in known})[-BOOK_SESSIONS:]
+    keep = set(days)
+    known = [b for b in known if b.ts.astimezone(ET).date() in keep]
     return chart_agreement(five_minute_series(known, now=at), direction, now=at,
                            config=config, source=source)
 
@@ -195,10 +208,11 @@ def main(argv: list[str] | None = None) -> int:
     rows = replay(trades, minutes, config, source=source)
     print(f"\n{len(rows)} entries replayed (in-sample, below the 30-window floor: a description, "
           f"not a finding)\n")
-    print("| id | date | decided (ET) | strategy | dir | verdict | failed | bars | net $ | why |")
+    print("| id | decided (ET) | booked | strategy | dir | verdict | failed | bars | net $ | why |")
     print("|---|---|---|---|---|---|---|---|---|---|")
     for t, v in rows:
-        print(f"| {t.trade_id} | {t.market_date} | {t.decided_at:%H:%M:%S} | {t.strategy} | "
+        print(f"| {t.trade_id} | {t.decided_at:%Y-%m-%d %H:%M:%S} | {t.market_date} | "
+              f"{t.strategy} | "
               f"{t.direction} | {v.state} | {','.join(v.failed) or '-'} | {v.bars} | "
               f"{t.net:+.2f} | {v.why[:110]} |")
     print()

@@ -1134,6 +1134,36 @@ DEFAULTS: dict[str, Any] = {
     # prod. The daily cap and every other gate are untouched. The signal desk keeps reading
     # `drive_refire_min_gap_min`: it is not chart-gated and its hold is not shortened.
     "drive_refire_gap_chart_agrees_min": 10.0,
+    # The SECOND condition on a re-fire, which is what actually stops one in the same direction:
+    # the move from the open must have changed by this much since the fire on record ("the move
+    # is +0.77% against +1.04% when it fired -- the same signal, not a new one"). A fraction of
+    # the open, like `opening_drive_move_threshold`: 0.003 is 0.30%. It was READ by
+    # `read_drive` and `research.entry_arms` since 15 Sep but never DECLARED here, so no
+    # `TBOT_*` line and no settings row could reach it (a wiring audit, 13 Oct 2026); the reader
+    # fell back to the move threshold, which is the same 0.003 on every shipped configuration.
+    # Declared now, at 0.003, with bounds 0.05% to 0.60% (`CHART_GATE_RANGES`) and pinned at
+    # 0.003 on a prod profile (`CHART_GATE_PINNED`). One consequence: a row that moves the
+    # threshold alone no longer moves this with it.
+    "drive_refire_min_move_change": 0.003,
+    # PAPER ONLY, and used only when `chart_gate_enabled` is on and the chart has just agreed
+    # with this move: the smaller change that makes a re-entry "a new signal". 0.0015 is 0.15%,
+    # half of the above (bounds 0.05% to 0.30%). Never larger than `drive_refire_min_move_change`
+    # (the reader takes the smaller of the two, so this can only shorten the wait), and 0.003
+    # again on prod. It is the operator's request for more trades ("We can increase number of
+    # trades, right?") and it adds none by itself: the daily cap, R7's friction budget, the cost
+    # gate, the cool-off after a profitable sale and one position per contract all still apply.
+    "drive_refire_min_move_change_when_chart_agrees": 0.0015,
+    # Whether the re-fire's move condition is ONE-SIDED. The rule was symmetric by design
+    # ("covers both continuation and reversal"): any change of 0.30% from the fire on record is
+    # "a new signal". 13 Oct 2026: the first call fired at +1.04%, the move FADED to +0.64%,
+    # |0.64 - 1.04| = 0.40% cleared the bar and a second call was bought while the first was
+    # down $26 and the stock was sliding. A fade toward the open is momentum draining, not a new
+    # bullish signal. True (paper): on the side the last fire was taken, a re-entry needs the
+    # move to have EXTENDED by the change; a fade is refused and said so; a move across the
+    # open is a reversal and stays a new signal. False is the symmetric rule exactly as it was
+    # and is what a prod profile runs, whatever a row or a line says (`CHART_GATE_PINNED`):
+    # the way back is one row, `drive_refire_directional` false. Independent of the chart gate.
+    "drive_refire_directional": True,
     # --- the live signal desk (tbot.compute.signal_desk) ---
     # `tbot.research.lab_signals` has six direction generators -- conviction,
     # momentum, mean_reversion, macd_cross, negative_gamma, clock -- and until
@@ -1646,6 +1676,8 @@ CHART_GATE_RANGES: dict[str, tuple[float, float]] = {
     "chart_gate_rsi_floor": (10.0, 40.0),
     "chart_gate_ema_period": (5.0, 60.0),
     "drive_refire_gap_chart_agrees_min": (5.0, 60.0),
+    "drive_refire_min_move_change": (0.0005, 0.006),
+    "drive_refire_min_move_change_when_chart_agrees": (0.0005, 0.003),
 }
 """The closed range each chart-gate number may take, from ANY source (CHART-GATE).
 
@@ -1656,12 +1688,24 @@ floor of 0 would silently end term (c), and ``chart_gate_enabled`` is the switch
 cannot cross (a floor of at most 40 against a ceiling of at least 60). The EMA period is five to
 sixty bars (25 minutes to 5 hours). The re-entry gap is five to sixty minutes: under five the
 same bar is re-read, over sixty the faster gap is no faster than a one-hour hold; thirty, what
-prod runs and the way back, is inside.
+prod runs and the way back, is inside. The two move-change keys are fractions of the open (the
+unit ``opening_drive_move_threshold`` is in): 0.05% to 0.60% for the standing one, 0.05% to 0.30%
+for the chart-agrees one -- under 0.05% a re-entry is the same print read again (TSLA's
+five-minute bar moves 11 to 36 basis points), and 0.30% is the standing value, so the way back
+is inside both.
 """
+
+DRIVE_REFIRE_MOVE_CHANGE_PROD: float = 0.003
+"""The move change a re-entry needs on a prod profile: 0.30% of the open, what the reader fell
+back to before the key was declared. A literal on purpose: the pin must not move if the shipped
+default one day does."""
 
 CHART_GATE_PINNED: dict[str, Any] = {
     "chart_gate_enabled": False,
     "drive_refire_gap_chart_agrees_min": DEFAULTS["drive_refire_min_gap_min"],
+    "drive_refire_min_move_change": DRIVE_REFIRE_MOVE_CHANGE_PROD,
+    "drive_refire_min_move_change_when_chart_agrees": DRIVE_REFIRE_MOVE_CHANGE_PROD,
+    "drive_refire_directional": False,
 }
 """Keys a PROD profile runs at exactly this value, whatever any source says (CHART-GATE).
 
@@ -1673,13 +1717,15 @@ not part of the quick-profit rollback. :func:`enforce_profile` applies both afte
 environment AND after the settings table.
 """
 
-CHART_GATE_ROLLBACK: dict[str, Any] = {"chart_gate_enabled": False}
-"""The one row that switches the chart gate off (CHART-GATE).
+CHART_GATE_ROLLBACK: dict[str, Any] = {"chart_gate_enabled": False,
+                                       "drive_refire_directional": False}
+"""The two rows that put the drive back as it was (CHART-GATE): the chart gate off and the
+re-fire's move condition symmetric again.
 
-A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the
-built-in default (ON) IS the paper decision, so deleting the False row re-seeds it and silently
-undoes the rollback. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync`
-leaves it.
+Rows to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
+defaults (ON, one-sided) ARE the paper decision, so deleting a False row re-seeds the default
+and silently undoes the rollback. :func:`standing_rollback_rows` names them so
+:mod:`tbot.storage.config_sync` leaves them.
 """
 
 PROD_FLOORS: dict[str, float] = {
