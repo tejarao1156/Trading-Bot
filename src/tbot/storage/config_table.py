@@ -423,12 +423,6 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # is a ceiling of 260% down to 32.5% of premium a day. 2.0 (the prod value and the way
     # back) is inside, so writing it into a row is a legal rollback.
     "entry_decay_horizon_hours": ENTRY_DECAY_RANGES["entry_decay_horizon_hours"],
-    # HELD-WATCH-A (13 Oct 2026): the held-position watch's cadence and its own request ceiling,
-    # declared ONCE in `config.HELD_WATCH_RANGES` and read by both doors. The mode is a text key and
-    # lives in FORMATS. A row cannot make the watch ask faster than two seconds or spend more than
-    # 24 of the endpoint's 48-request window; the reservation rule is tighter than either.
-    "held_watch_seconds": HELD_WATCH_RANGES["held_watch_seconds"],
-    "held_watch_max_requests_per_60s": HELD_WATCH_RANGES["held_watch_max_requests_per_60s"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on
@@ -547,6 +541,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "max_chain_staleness_s": (30, 7_200),
     "max_underlying_staleness_s": (5, 3_600),
     "cycle_seconds": (5, 3_600),
+    # HELD-WATCH-A (13 Oct 2026): the held-position watch's cadence and its own request ceiling,
+    # declared ONCE in `config.HELD_WATCH_RANGES` and read by both doors. The mode is a text key and
+    # lives in FORMATS. A row cannot make the watch ask faster than two seconds or spend more than
+    # 24 of the endpoint's 48-request window; the reservation rule is tighter than either.
+    "held_watch_seconds": HELD_WATCH_RANGES["held_watch_seconds"],
+    "held_watch_max_requests_per_60s": HELD_WATCH_RANGES["held_watch_max_requests_per_60s"],
     # The news stage's share of ingest. The upper bound is arithmetic, not
     # taste: ingest is budgeted at 15s (`Engine.ingest_deadline_s`) and the
     # chain is fetched first, so a row setting this above 15 would be obeyed

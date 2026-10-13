@@ -1519,6 +1519,58 @@ these cannot be told from a stale seeded one, so naming it for clearing is the r
 the way back is to set them again after clearing.
 """
 
+HELD_WATCH_MODES: tuple[str, ...] = ("off", "publish")
+"""The values ``held_watch_mode`` may hold, from ANY source (HELD-WATCH-A).
+
+``act`` is deliberately NOT here. It is the name part B will give the engine acting on a tick, it is
+not built, and a mode that exists in a spelling but not in the code is how a setting "works" and does
+nothing (the failure :data:`tbot.storage.config_table.NOT_YET_READ` exists for). So it is refused, by
+name, at every door (a settings row, ``TBOT_HELD_WATCH_MODE``, a prod profile) with
+:data:`HELD_WATCH_ACT_REFUSAL`, and is never read as ``publish``:
+``test_held_watch_mode_act_was_accepted_before_it_was_built``.
+"""
+
+HELD_WATCH_ACT_REFUSAL = "act is not built yet"
+"""The words every refusal of ``held_watch_mode: act`` carries."""
+
+HELD_WATCH_RANGES: dict[str, tuple[float, float]] = {
+    "held_watch_seconds": (2.0, 30.0),
+    "held_watch_max_requests_per_60s": (6, 24),
+}
+"""The closed range each of the watch's numbers may take, from ANY source.
+
+Declared once and read by both doors, as :data:`QUICK_PROFIT_RANGES` is: ``config_table.BOUNDS``
+(a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable). Two seconds is the floor
+because the venue's own quote moves no faster than this poll can read and a request a second is 60 of
+the endpoint's 60; 30 s is where a "watch" is just a second cycle. Six to 24 a minute: below six the
+watch reads a held lot less often than every ten seconds, which is a cadence no operator asked for;
+above 24 it would spend half the 48-request window by itself (the reservation would refuse most of it
+anyway). 5.0 and 12 are inside, so the way back is a legal value.
+"""
+
+HELD_WATCH_ROLLBACK: dict[str, str] = {"held_watch_mode": "off"}
+"""The one row that puts the loop back exactly as it was (HELD-WATCH-A).
+
+A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
+default is ``publish``, so deleting the ``off`` row re-seeds it and silently undoes the rollback.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
+"""
+
+PROD_HELD_WATCH: dict[str, Any] = {
+    "mode_ceiling": "publish",
+    "seconds_floor": 5.0,
+    "max_requests_ceiling": 12,
+}
+"""What a PROD profile may run of the held-position watch, whatever any source says.
+
+Not in :data:`PROD_CEILINGS`, :data:`PROD_FLOORS` or :data:`PROD_PINNED` on purpose: those three are
+pinned by exact-set tests, and the watch needs all three SHAPES at once -- a ceiling on the request
+count (lower is safer), a floor on the cadence (higher is safer), and an ORDERED mode where prod may
+choose ``off`` (a rollback must work on prod too, so a plain pin to ``publish`` would force the watch
+ON) but may never exceed ``publish``. Applied by :func:`enforce_profile` after the environment AND
+the settings table. Paper is bounded only by :data:`HELD_WATCH_RANGES`.
+"""
+
 PROD_CEILINGS: dict[str, float] = {
     "drawdown_halt_fraction": 0.30,
     "kill_switch_daily_loss_fraction": 0.30,
@@ -1642,58 +1694,6 @@ A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s 
 built-in default (1.0) IS the paper decision, so deleting the 2.0 row re-seeds it and silently
 undoes the rollback. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync`
 leaves it. Not part of :data:`QUICK_PROFIT_ROLLBACK`, whose three keys are pinned as a set.
-"""
-
-HELD_WATCH_MODES: tuple[str, ...] = ("off", "publish")
-"""The values ``held_watch_mode`` may hold, from ANY source (HELD-WATCH-A).
-
-``act`` is deliberately NOT here. It is the name part B will give the engine acting on a tick, it is
-not built, and a mode that exists in a spelling but not in the code is how a setting "works" and does
-nothing (the failure :data:`tbot.storage.config_table.NOT_YET_READ` exists for). So it is refused, by
-name, at every door (a settings row, ``TBOT_HELD_WATCH_MODE``, a prod profile) with
-:data:`HELD_WATCH_ACT_REFUSAL`, and is never read as ``publish``:
-``test_held_watch_mode_act_was_accepted_before_it_was_built``.
-"""
-
-HELD_WATCH_ACT_REFUSAL = "act is not built yet"
-"""The words every refusal of ``held_watch_mode: act`` carries."""
-
-HELD_WATCH_RANGES: dict[str, tuple[float, float]] = {
-    "held_watch_seconds": (2.0, 30.0),
-    "held_watch_max_requests_per_60s": (6, 24),
-}
-"""The closed range each of the watch's numbers may take, from ANY source.
-
-Declared once and read by both doors, as :data:`QUICK_PROFIT_RANGES` is: ``config_table.BOUNDS``
-(a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable). Two seconds is the floor
-because the venue's own quote moves no faster than this poll can read and a request a second is 60 of
-the endpoint's 60; 30 s is where a "watch" is just a second cycle. Six to 24 a minute: below six the
-watch reads a held lot less often than every ten seconds, which is a cadence no operator asked for;
-above 24 it would spend half the 48-request window by itself (the reservation would refuse most of it
-anyway). 5.0 and 12 are inside, so the way back is a legal value.
-"""
-
-HELD_WATCH_ROLLBACK: dict[str, str] = {"held_watch_mode": "off"}
-"""The one row that puts the loop back exactly as it was (HELD-WATCH-A).
-
-A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
-default is ``publish``, so deleting the ``off`` row re-seeds it and silently undoes the rollback.
-:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
-"""
-
-PROD_HELD_WATCH: dict[str, Any] = {
-    "mode_ceiling": "publish",
-    "seconds_floor": 5.0,
-    "max_requests_ceiling": 12,
-}
-"""What a PROD profile may run of the held-position watch, whatever any source says.
-
-Not in :data:`PROD_CEILINGS`, :data:`PROD_FLOORS` or :data:`PROD_PINNED` on purpose: those three are
-pinned by exact-set tests, and the watch needs all three SHAPES at once -- a ceiling on the request
-count (lower is safer), a floor on the cadence (higher is safer), and an ORDERED mode where prod may
-choose ``off`` (a rollback must work on prod too, so a plain pin to ``publish`` would force the watch
-ON) but may never exceed ``publish``. Applied by :func:`enforce_profile` after the environment AND
-the settings table. Paper is bounded only by :data:`HELD_WATCH_RANGES`.
 """
 
 PROD_FLOORS: dict[str, float] = {
@@ -2082,23 +2082,22 @@ def standing_rollback_rows(config: Mapping[str, Any],
     The entry decay horizon's own row (:data:`ENTRY_DECAY_ROLLBACK`, 2.0) is deliberate in
     either state of the switch: it is a different, newer key with no stale seeded copy.
     """
+    # HELD-WATCH-A: the watch's way back is one row too (`held_watch_mode` off), deliberate in
+    # either state of the tier for the same reason -- a NEW key, no stale seeded copy -- and a bare
+    # `--apply` would delete it and re-seed `publish` under the operator's rollback.
+    watch = frozenset(k for k, v in HELD_WATCH_ROLLBACK.items() if k in rows and rows[k] == v)
     # The entry decay horizon's way back is one row, and it is deliberate whatever the tier's
     # state is: the key is NEW (no old default can have seeded a stale 2.0), so a row at the
     # prod value is the operator going back, and a bare `--apply` would re-seed 1.0 under it
     # (``test_the_horizon_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints``).
     horizon = frozenset(k for k, v in ENTRY_DECAY_ROLLBACK.items()
                         if k in rows and rows[k] == v)
-    # HELD-WATCH-A: the watch's way back is one row too (`held_watch_mode` off), deliberate in
-    # either state of the tier for the same reason -- a NEW key, no stale seeded copy -- and a bare
-    # `--apply` would delete it and re-seed `publish` under the operator's rollback.
-    horizon |= frozenset(k for k, v in HELD_WATCH_ROLLBACK.items()
-                         if k in rows and rows[k] == v)
     master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
     switch = rows.get(master, config.get(master))
     if switch is not QUICK_PROFIT_ROLLBACK[master]:
-        return horizon
-    return horizon | frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
-                               if k in rows and rows[k] == v)
+        return horizon | watch
+    return horizon | watch | frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
+                                       if k in rows and rows[k] == v)
 
 
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
@@ -2281,6 +2280,10 @@ def enforce_profile(cfg: dict[str, Any],
         cfg["profile"] = profile = active_profile(env)
         if profile != PROD:
             return cfg
+        # HELD-WATCH-A: the watch's three limits (an ordered mode, a cadence floor, a request
+        # ceiling); see :data:`PROD_HELD_WATCH`. Applied here, after the environment and the
+        # settings table have both had their say, like every clamp below.
+        _hold_the_watch_on_prod(cfg)
         for key, ceiling in PROD_CEILINGS.items():
             asked = cfg.get(key)
             if not isinstance(asked, (int, float)):
@@ -2326,7 +2329,6 @@ def enforce_profile(cfg: dict[str, Any],
                     "decay horizon are paper-only",
                     key, cfg[key], pinned)
                 cfg[key] = pinned
-        _hold_the_watch_on_prod(cfg)
     except Exception as exc:                        # pragma: no cover - guard
         log.error("could not enforce the profile (%s); the configuration in "
                   "hand stands", type(exc).__name__)

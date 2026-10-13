@@ -6564,6 +6564,77 @@ def _premarket_ms(value: object) -> str:
     return "-" if value is None else f"{float(value):.1f}"
 
 
+HELD_WATCH_KEYS: tuple[str, ...] = ("held_watch_mode", "held_watch_seconds",
+                                    "held_watch_max_requests_per_60s", "held_watch_suspend_warm")
+"""The watch's four keys, in the order the boot line shows them."""
+
+
+def _build_held_watch(config: dict, builder: WebullChainBuilder | None, *,
+                      read_only: bool) -> HeldWatch | None:
+    """The watch, or ``None`` -- which is the loop exactly as it was (HELD-WATCH-A).
+
+    ``None`` for ``off``, for any mode this build does not have (``act`` is refused long before
+    here, and is not read as ``publish`` if it ever arrived), for a reporting process beside a
+    live service (it must not read a venue the service is rate-limited on), and for a build with
+    no Webull chain builder (nothing to ask with). Never raises.
+    """
+    try:
+        if str(config.get("held_watch_mode")) != "publish" or read_only or builder is None:
+            return None
+        return HeldWatch(
+            builder=builder, mode="publish",
+            seconds=float(config["held_watch_seconds"]),
+            max_requests_per_60s=int(config["held_watch_max_requests_per_60s"]),
+            suspend_warm=bool(config["held_watch_suspend_warm"]),
+            recorder=HeldWatchRecorder(config["data_dir"]))
+    except Exception:
+        log.exception("could not build the held-position watch; the idle wait is the plain wait")
+        return None
+
+
+def _report_held_watch(config: dict, built_in: dict, rows: dict, env,
+                       watch: HeldWatch | None, *, builder_present: bool,
+                       read_only: bool) -> None:
+    """Say, at every boot, whether the watch runs, with what, and where each value came from.
+
+    The value and the SOURCE of each of the four keys (default, settings row, environment, or the
+    prod profile that clamped it), the way ``_report_exit_dials`` does; and why it is NOT running
+    when it is not, because a feature that is silently absent is the defect. Never raises.
+    """
+    try:
+        sources = value_sources(HELD_WATCH_KEYS, built_in, rows, env=env)
+        for key in HELD_WATCH_KEYS:
+            asked = rows[key] if str(sources[key]).startswith("settings row") else built_in.get(key)
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, held to {config[key]!r} by the "
+                                f"{config.get('profile', '?')} profile")
+        values = "; ".join(f"{k}={config[k]!r} [{sources[k]}]" for k in HELD_WATCH_KEYS)
+        if watch is not None:
+            log.info("held watch: ON, publish only (it places no order and changes no exit "
+                     "decision). Every %.1fs between cycles while a lot is held, at most %d "
+                     "option requests per 60 s inside the scan's window and a reserve of %d; "
+                     "the warm sweep %s while a lot is held. Values and where they came from: "
+                     "%s. Rollback: set held_watch_mode to off, then restart.",
+                     watch.seconds, watch.max_requests_per_60s,
+                     WATCH_NOISE_RESERVE,
+                     "yields" if watch.suspend_warm else "keeps sweeping", values)
+            return
+        mode = config.get("held_watch_mode")
+        if mode == "off":
+            why = "held_watch_mode is off"
+        elif read_only:
+            why = "this is a reporting process, which must not read a venue the service is limited on"
+        elif not builder_present:
+            why = ("held_watch_mode is publish but there is no Webull chain builder in this "
+                   "process, so there is nothing to ask with")
+        else:
+            why = f"held_watch_mode {mode!r} is not a mode this build has"
+        log.info("held watch: OFF (%s); the idle wait is the plain wait. Values and where they "
+                 "came from: %s", why, values)
+    except Exception:
+        log.exception("could not report the held-position watch; trading is unaffected")
+
+
 def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     """Say, at every boot, what the cost gate will actually refuse and where each number came from.
 
@@ -6658,77 +6729,6 @@ def _report_exit_dials(config: dict, built_in: dict, rows: dict, env) -> None:
                 "TBOT_LOSER_CUT_ENABLED=true, or put stop_fraction back to 0.5", stop * 100.0)
     except Exception:
         log.exception("could not report the exit dials; trading is unaffected")
-
-
-HELD_WATCH_KEYS: tuple[str, ...] = ("held_watch_mode", "held_watch_seconds",
-                                    "held_watch_max_requests_per_60s", "held_watch_suspend_warm")
-"""The watch's four keys, in the order the boot line shows them."""
-
-
-def _build_held_watch(config: dict, builder: WebullChainBuilder | None, *,
-                      read_only: bool) -> HeldWatch | None:
-    """The watch, or ``None`` -- which is the loop exactly as it was (HELD-WATCH-A).
-
-    ``None`` for ``off``, for any mode this build does not have (``act`` is refused long before
-    here, and is not read as ``publish`` if it ever arrived), for a reporting process beside a
-    live service (it must not read a venue the service is rate-limited on), and for a build with
-    no Webull chain builder (nothing to ask with). Never raises.
-    """
-    try:
-        if str(config.get("held_watch_mode")) != "publish" or read_only or builder is None:
-            return None
-        return HeldWatch(
-            builder=builder, mode="publish",
-            seconds=float(config["held_watch_seconds"]),
-            max_requests_per_60s=int(config["held_watch_max_requests_per_60s"]),
-            suspend_warm=bool(config["held_watch_suspend_warm"]),
-            recorder=HeldWatchRecorder(config["data_dir"]))
-    except Exception:
-        log.exception("could not build the held-position watch; the idle wait is the plain wait")
-        return None
-
-
-def _report_held_watch(config: dict, built_in: dict, rows: dict, env,
-                       watch: HeldWatch | None, *, builder_present: bool,
-                       read_only: bool) -> None:
-    """Say, at every boot, whether the watch runs, with what, and where each value came from.
-
-    The value and the SOURCE of each of the four keys (default, settings row, environment, or the
-    prod profile that clamped it), the way ``_report_exit_dials`` does; and why it is NOT running
-    when it is not, because a feature that is silently absent is the defect. Never raises.
-    """
-    try:
-        sources = value_sources(HELD_WATCH_KEYS, built_in, rows, env=env)
-        for key in HELD_WATCH_KEYS:
-            asked = rows[key] if str(sources[key]).startswith("settings row") else built_in.get(key)
-            if key in config and asked is not None and config[key] != asked:
-                sources[key] = (f"{sources[key]}, asked {asked!r}, held to {config[key]!r} by the "
-                                f"{config.get('profile', '?')} profile")
-        values = "; ".join(f"{k}={config[k]!r} [{sources[k]}]" for k in HELD_WATCH_KEYS)
-        if watch is not None:
-            log.info("held watch: ON, publish only (it places no order and changes no exit "
-                     "decision). Every %.1fs between cycles while a lot is held, at most %d "
-                     "option requests per 60 s inside the scan's window and a reserve of %d; "
-                     "the warm sweep %s while a lot is held. Values and where they came from: "
-                     "%s. Rollback: set held_watch_mode to off, then restart.",
-                     watch.seconds, watch.max_requests_per_60s,
-                     WATCH_NOISE_RESERVE,
-                     "yields" if watch.suspend_warm else "keeps sweeping", values)
-            return
-        mode = config.get("held_watch_mode")
-        if mode == "off":
-            why = "held_watch_mode is off"
-        elif read_only:
-            why = "this is a reporting process, which must not read a venue the service is limited on"
-        elif not builder_present:
-            why = ("held_watch_mode is publish but there is no Webull chain builder in this "
-                   "process, so there is nothing to ask with")
-        else:
-            why = f"held_watch_mode {mode!r} is not a mode this build has"
-        log.info("held watch: OFF (%s); the idle wait is the plain wait. Values and where they "
-                 "came from: %s", why, values)
-    except Exception:
-        log.exception("could not report the held-position watch; trading is unaffected")
 
 
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
