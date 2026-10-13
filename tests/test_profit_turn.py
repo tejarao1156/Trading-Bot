@@ -356,6 +356,21 @@ def test_the_giveback_rule_depended_on_how_often_the_book_was_read(step_s):
     assert 1.04 <= sold_bid <= 1.06, sold_bid
 
 
+def test_the_two_tick_floor_was_a_one_cent_flicker_at_the_lowest_gate():
+    """At the bottom of both dials -- gate $3, fraction 0.10 -- a tenth of the peak gain is
+    $0.003: a bid one cent under its peak would be a sale on the fraction alone. The two-tick
+    floor is what keeps the one-cent flicker from selling the lot: one tick holds, two sell."""
+    rules = replace(GB, giveback_fraction=0.10, quick_profit_enabled=False)
+    drv = Driver(rules, paid=1.00, gate=3.0)
+    drv.read(1, 1.00)
+    d = drv.read(2, 1.03)                       # the gate, exactly: arms
+    assert d.reason is ExitReason.HOLD and drv.reading.armed is True
+    assert drv.reading.sell_at == pytest.approx(1.01)
+    assert drv.read(3, 1.02).reason is ExitReason.HOLD            # one cent under the peak
+    assert drv.read(4, 1.03).reason is ExitReason.HOLD
+    assert drv.read(5, 1.01).reason is ExitReason.GIVEBACK        # two cents
+
+
 @pytest.mark.parametrize("peak_gain, fraction, sells_at_or_below_gain", [
     (5.0, 0.25, 3.0),       # the gate: two ticks bind (25% of $5 is $1.25)
     (8.0, 0.25, 6.0),       # the operator's example: a $8 peak sells at +$6 or lower
