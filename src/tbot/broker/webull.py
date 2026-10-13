@@ -994,6 +994,47 @@ _ERROR_FIELDS = ("error_code", "code", "msg", "message")
 same four on the submit path."""
 
 
+def _itemised_entry_value(entry: Any) -> float | None:
+    """One itemised fee entry's amount, or ``None`` when it is not usable.
+
+    Usable is a finite, **non-negative** number in ``actual_value``. ``None``
+    for everything else: a value that is empty, absent, text, ``nan`` or
+    ``inf``; an entry that is not an object at all; and a negative amount, which
+    is a sign error or a credit and in neither case a charge the venue made.
+    One definition for the booking reader and for the line that explains the
+    booking, so they cannot disagree about what "unusable" means.
+    """
+    if not isinstance(entry, Mapping):
+        return None
+    value = _number(entry, ("actual_value",))
+    if value is None or value < 0:
+        return None
+    return value
+
+
+def _itemised_fees_of(rec: Mapping[str, Any]) -> tuple[list[Any], bool]:
+    """One record's itemised entries, and whether its ``fees`` field is unreadable.
+
+    ``(entries, False)`` for a list. ``([], False)`` when the record states no
+    charge: absent, ``null``, an empty object or string, or a bare zero -- the
+    live row sends ``"commission": {}`` for "nothing" and an empty ``fees`` is
+    the same word, and a bare zero hides no charge. ``([], True)`` for anything
+    else that is not a list (a non-empty object, a string, a non-zero number):
+    the venue stated *something* in the slot and it is not a shape this book
+    reads, so it is unreadable exactly as an entry is
+    (FEE-ITEMISED-PARTIAL, ``test_a_fees_field_that_was_not_a_list_was_skipped_
+    beside_a_readable_one_and_booked_as_the_venues_own_figure``). Skipped, as it
+    used to be, a readable list in another record was booked as the order's
+    whole fee. One definition for both readers.
+    """
+    fees = rec.get("fees")
+    if isinstance(fees, list):
+        return fees, False
+    if not fees:
+        return [], False
+    return [], True
+
+
 def _venue_itemised_total(row: Mapping[str, Any]) -> float | None:
     """The sum of every itemised entry the row states, **unchecked**, or ``None``.
 
@@ -1003,21 +1044,76 @@ def _venue_itemised_total(row: Mapping[str, Any]) -> float | None:
     refuses the rest), but a *sum* of finite entries is not necessarily finite:
     two entries of ``"1e308"`` add to ``inf``. Nothing books this figure
     directly -- go through :func:`_venue_itemised_fee`.
+
+    **``None`` when ANY entry is unusable** (FEE-ITEMISED-PARTIAL): unreadable,
+    not an object, or negative (:func:`_itemised_entry_value`), or when a
+    record's ``fees`` is present but not a list (:func:`_itemised_fees_of`).
+    This used to skip the unreadable ones and add the negative ones, and the
+    remainder was booked ``venue_recorded`` as though it were the venue's whole
+    figure -- a partial sum, or one a sign error had dragged below zero,
+    labelled as measured:
+    ``test_an_itemised_fee_with_an_unreadable_or_negative_entry_was_booked_as_
+    the_venues_own_figure``. An itemisation that cannot be read in full is
+    unknown, and unknown is never labelled as the venue's. It is the same rule
+    :func:`_venue_reported_fees` has always applied to the figure it only logs,
+    so the book and its note now read one row one way.
     """
     total = 0.0
     stated = False
     for rec in order_records(row):
-        fees = rec.get("fees")
-        if not isinstance(fees, list):
-            continue
-        for entry in fees:
-            if not isinstance(entry, Mapping):
-                continue
-            value = _number(entry, ("actual_value",))
+        entries, unreadable = _itemised_fees_of(rec)
+        if unreadable:
+            return None
+        for entry in entries:
+            value = _itemised_entry_value(entry)
+            if value is None:
+                return None
+            total += value
+            stated = True
+    return total if stated else None
+
+
+def _venue_itemised_entries_refused(row: Mapping[str, Any]) -> bool:
+    """Did the row itemise something the book could not use?
+
+    The booking line's other question. ``_venue_itemised_total`` answers
+    ``None`` both for "the row itemised nothing" and for "an entry was
+    unreadable or negative", and a line that calls the second one "itemised
+    none" is false. Reads exactly what it reads, through the same
+    :func:`_itemised_fees_of` and :func:`_itemised_entry_value`.
+    """
+    for rec in order_records(row):
+        entries, unreadable = _itemised_fees_of(rec)
+        if unreadable or any(_itemised_entry_value(e) is None for e in entries):
+            return True
+    return False
+
+
+def _venue_itemised_readable_part(row: Mapping[str, Any]) -> float | None:
+    """The sum of the charges the venue DID state in a row it half-itemised.
+
+    Every finite, non-negative ``actual_value`` of every entry of every list,
+    summed in the order the venue states them, or ``None`` when there is none or
+    their sum is not finite. It is a **floor**, never a figure: the booking is
+    ``max(schedule fee, this + commission x contracts)``, labelled ``modelled``,
+    because part of the order's fee (the unreadable entries) is still unknown
+    and is neither booked as zero nor presented as recorded
+    (FEE-ITEMISED-PARTIAL, lead's decision). Only ever asked of a row
+    :func:`_venue_itemised_entries_refused` has refused: a fully readable row is
+    the venue's own figure and is booked as such.
+    """
+    total = 0.0
+    stated = False
+    for rec in order_records(row):
+        entries, _ = _itemised_fees_of(rec)
+        for entry in entries:
+            value = _itemised_entry_value(entry)
             if value is not None:
                 total += value
                 stated = True
-    return total if stated else None
+    if not stated or not math.isfinite(total):
+        return None
+    return total
 
 
 def _venue_itemised_fee(row: Mapping[str, Any]) -> float | None:
@@ -1060,6 +1156,18 @@ def _venue_itemised_fee(row: Mapping[str, Any]) -> float | None:
     ``venue_recorded``. The sum is checked too: a figure that is not a number
     is unknown, and unknown falls back to the model, labelled -- never to a
     number made from it.
+
+    **An itemisation with an unusable entry is not a fee either
+    (FEE-ITEMISED-PARTIAL).** One entry that is unreadable, not an object, or
+    negative -- or a ``fees`` that is present but not a list -- makes the whole
+    figure unknown (:func:`_venue_itemised_total` returns ``None``), so it is
+    never booked ``venue_recorded``. Summing what could be read booked a partial
+    figure -- or a negative one -- as the venue's own: cost understated, cash
+    overstated, and the label said measured. The booking falls back to the
+    schedule, **floored at the readable part**
+    (:func:`_venue_itemised_readable_part`): ``max(schedule fee, readable part +
+    commission x contracts)``, labelled ``modelled``. Not here -- this returns
+    ``None`` -- but in :meth:`WebullBroker._fills_from_row`.
     """
     total = _venue_itemised_total(row)
     if total is None or not math.isfinite(total):
@@ -1108,6 +1216,11 @@ def _commission_floored_fee(schedule_fee: float, itemised: float,
     refuses a non-finite total. On a tie the schedule is reported as the setter.
     One function for the booking and for the note that explains it
     (:meth:`WebullBroker._say_venue_fee`), so the two cannot disagree.
+
+    **Also the floor for a half-itemised row (FEE-ITEMISED-PARTIAL).** ``itemised``
+    is then the readable part (:func:`_venue_itemised_readable_part`, finite by
+    construction) and the commission is added exactly as above; the caller
+    labels the booking ``modelled`` either way.
     """
     with_commission = itemised + commission_per_contract * contracts
     if with_commission > schedule_fee:
@@ -1510,16 +1623,21 @@ def _venue_reported_fees(row: Mapping[str, Any]) -> float | None:
     are each finite and add to ``inf``), exactly as :func:`_venue_itemised_fee`
     refuses it: the two readers must agree that there is no usable figure, or
     the log reports a venue fee of ``$inf`` beside a booking that never used it.
+
+    ``None`` too when a record's ``fees`` is present but not a list
+    (:func:`_itemised_fees_of`): the readable list in another record is not the
+    order's whole fee, and this reader used to skip the slot exactly as the
+    booking reader did (FEE-ITEMISED-PARTIAL). Entries are judged by
+    :func:`_itemised_entry_value`, the same function the booking reads.
     """
     total: float | None = None
     for rec in order_records(row):
-        entries = rec.get("fees")
-        if not isinstance(entries, list) or not entries:
-            continue
+        entries, unreadable = _itemised_fees_of(rec)
+        if unreadable:
+            return None
         for entry in entries:
-            value = (_number(entry, ("actual_value",))
-                     if isinstance(entry, Mapping) else None)
-            if value is None or value < 0:
+            value = _itemised_entry_value(entry)
+            if value is None:
                 return None
             total = (total or 0.0) + value
     if total is not None and not math.isfinite(total):
@@ -3095,6 +3213,22 @@ class WebullBroker(Broker):
         labelled ``modelled`` (``test_two_huge_venue_fee_entries_summed_to_
         infinity_and_were_booked``).
 
+        **Nor is a partly-readable itemisation (FEE-ITEMISED-PARTIAL).** One
+        entry that is unreadable or negative, or a ``fees`` that is present but
+        not a list, makes the whole itemisation unknown, so it is never booked
+        ``venue_recorded`` (``test_an_itemised_fee_with_an_unreadable_or_
+        negative_entry_was_booked_as_the_venues_own_figure``). The booking is
+        ``max(schedule fee, the readable part + commission x contracts)``,
+        labelled ``modelled`` (:func:`_venue_itemised_readable_part`,
+        :func:`_commission_floored_fee`): the charges the venue DID state are
+        known, so the fee is never below them
+        (``test_the_schedule_fallback_for_a_partly_unreadable_itemisation_
+        booked_below_the_readable_part_the_venue_stated``), and the part it did
+        not state is neither booked as zero nor called recorded. The line says
+        which figure set it: the schedule fee, or the readable part when it
+        exceeded the schedule. A commission object in the row is untouched, as
+        it always was (:func:`_venue_states_commission`).
+
         ``fee_basis`` is persisted by the ledger (``fill.fee_basis``, schema
         v11), so what priced a fill is readable after a restart.
 
@@ -3108,11 +3242,12 @@ class WebullBroker(Broker):
         A second, independent reader, :func:`_venue_reported_fees`, sets the
         venue's own figure beside whichever one was actually booked -- once per
         order (:meth:`_say_venue_fee`) -- so the two paths' agreement is a
-        checked fact rather than an assumption. It differs from
-        :func:`_venue_itemised_fee` only in how a partially-unreadable
-        ``fees`` list is treated (it refuses the whole row rather than
-        counting what it can), which is the conservative direction for a
-        figure that is logged, not booked.
+        checked fact rather than an assumption. Both refuse a ``fees`` list
+        with an unreadable or negative entry outright rather than counting
+        what they can (FEE-ITEMISED-PARTIAL: the booking reader used to be the
+        more tolerant of the two and booked the partial sum as
+        ``venue_recorded``), and both refuse a total that is not finite, so
+        they now answer ``None`` together or the same number together.
 
         ``repriced_estimate`` is carried through so simulator-versus-venue
         divergence is measured from the first live fill rather than discovered
@@ -3159,6 +3294,15 @@ class WebullBroker(Broker):
         # pessimistic direction, and the one that never silently discards a
         # fee the venue actually charged.
         venue_fee = _venue_itemised_fee(row)
+        # FEE-ITEMISED-PARTIAL. A row that itemised an entry the book could not
+        # use (unreadable, negative, or a `fees` that is not a list) has no
+        # venue figure -- `venue_fee` is None -- but it is not a row that
+        # itemised nothing: the entries it DID state are charges that were made.
+        # They are a floor under the booking (never the booking: the rest of the
+        # figure is unknown and is not booked as zero), and the label stays
+        # `modelled` because part of the figure is still an estimate.
+        refused = venue_fee is None and _venue_itemised_entries_refused(row)
+        readable = _venue_itemised_readable_part(row) if refused else None
         # EXV-4 N3. `_venue_itemised_fee` sums only the regulatory and clearing
         # rows. When a commission is configured (here or through the config
         # key, whichever stamped `sched`) those rows are not the whole fee: the
@@ -3235,6 +3379,50 @@ class WebullBroker(Broker):
                             sched.commission_per_contract, n,
                             itemised + sched.commission_per_contract * n,
                             commission_says)
+                elif refused:
+                    # An entry was stated that is unreadable or negative, or a
+                    # `fees` that is not a list (FEE-ITEMISED-PARTIAL): the
+                    # figure is incomplete or corrupt, which is not the same
+                    # fact as the row itemising nothing, nor as a sum that
+                    # overflows. The booking is the schedule fee, floored at
+                    # the readable part plus the configured commission -- the
+                    # same `_commission_floored_fee` a recorded itemised figure
+                    # goes through, so the commission rule is exactly as
+                    # before -- and is labelled `modelled`, never recorded.
+                    schedule_fee = fees
+                    set_by = _FEE_SET_BY_SCHEDULE
+                    if readable is not None:
+                        fees, set_by = _commission_floored_fee(
+                            schedule_fee, readable,
+                            sched.commission_per_contract, n)
+                    if set_by == _FEE_SET_BY_ITEMISED_PLUS_COMMISSION:
+                        plus = (
+                            " plus the configured commission of "
+                            f"${sched.commission_per_contract:.4f} a "
+                            f"contract on {n:g} contract(s)"
+                            if sched.commission_per_contract > 0 else "")
+                        say(
+                            "webull: fill for %s booked at $%.4f in fees, "
+                            "modelled: the readable part of a partial "
+                            "itemisation, which exceeded the schedule fee of "
+                            "$%.4f ($%.4f stated by the venue%s) -- the "
+                            "venue's own row itemised an entry that is "
+                            "unreadable or negative, so the rest of its "
+                            "figure is unknown, is not booked as zero, and "
+                            "no venue figure is booked as recorded",
+                            leg.quote.occ_symbol, fees, schedule_fee,
+                            readable, plus)
+                    else:
+                        say(
+                            "webull: fill for %s booked at $%.4f in fees, "
+                            "modelled: the schedule fee -- the venue's own "
+                            "row itemised an entry that is unreadable or "
+                            "negative, so its figure is incomplete and no "
+                            "venue figure is booked as recorded; %s",
+                            leg.quote.occ_symbol, fees,
+                            "nothing in it was readable" if readable is None
+                            else f"the readable part, ${readable:.4f}, did "
+                            "not exceed it")
                 else:
                     unusable = _venue_itemised_total(row)
                     if unusable is not None:
@@ -3278,9 +3466,10 @@ class WebullBroker(Broker):
         With no commission configured it is ``"venue_recorded"`` here: both
         readers walk the same ``fees`` nesting with the same per-entry parser,
         so whenever :func:`_venue_reported_fees` returns a figure (the guard
-        just above), :func:`_venue_itemised_fee` -- the more tolerant of the
-        two -- found the same one and it is what :meth:`_fills_from_row`
-        booked. The ``"modelled"`` branch **is** reached once a commission is
+        just above), :func:`_venue_itemised_fee` -- which refuses the same
+        entries and the same non-finite total since FEE-ITEMISED-PARTIAL --
+        found the same one and it is what :meth:`_fills_from_row` booked.
+        The ``"modelled"`` branch **is** reached once a commission is
         configured (EXV-4 N3): the row itemises a fee, and the booked figure is
         ``max(schedule fee, itemised + commission x contracts)``
         (EXV-4a-FOLLOW-2), labelled modelled. The line then names the figure
