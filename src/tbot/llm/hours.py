@@ -199,7 +199,7 @@ def rth_open(now: dt.datetime, window_start_et: str = "04:00", preopen_enabled: 
     if isinstance(located, HoursCheck):
         return False
     try:
-        day, session = located
+        _day, session = located
         if not preopen_enabled:
             return session.contains(now)
         try:
