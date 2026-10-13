@@ -1165,6 +1165,10 @@ def _hms(value: dt.datetime | None) -> str:
     return "unknown" if value is None else f"{value.astimezone(ET):%H:%M:%S}"
 
 
+def _hm(value: dt.datetime | None) -> str:
+    return "unknown" if value is None else f"{value.astimezone(ET):%H:%M}"
+
+
 @dataclass(frozen=True, slots=True)
 class OpenBasis:
     """Both opens at one drive read, the gap between them and how much of the
@@ -1250,7 +1254,7 @@ class OpenBasis:
         """One greppable line: ``key=value`` pairs, unknown spelled ``unknown``."""
         v = self.vendor
         parts = [f"at={_hms(self.at)}", f"bar_open={_px(self.bar_open)}",
-                 f"bar_ts={_hms(self.bar_open_at)[:5]}",
+                 f"bar_ts={_hm(self.bar_open_at)}",
                  f'bar_src="{self.bar_label}"']
         if v.readable:
             age = (max(0.0, (self.at - v.observed_at).total_seconds())

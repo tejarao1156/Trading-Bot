@@ -413,6 +413,8 @@ def test_an_unreadable_vendor_open_erased_the_bar_open_from_the_record():
     none = open_basis(at=at, bar_open=None, bar_source="webull 1m bar",
                       vendor=vendor, threshold=0.003)
     assert none.trigger is None and "bar_open=unknown" in none.line()
+    assert "bar_ts=unknown" in none.line() and "share=unknown" in none.line()
+    assert "bar_ts=09:30" in rec.line()
     for bad in (0.0, -1.0, math.nan):
         assert open_basis(at=at, bar_open=bad, bar_source="x", vendor=vendor,
                           threshold=0.003).bar_open is None
