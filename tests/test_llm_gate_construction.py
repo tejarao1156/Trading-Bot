@@ -119,7 +119,8 @@ def test_a_client_was_built_without_a_gate():
                 assert gate_name == "DenyAll", f"{path}:{call.lineno} must pass gate=DenyAll()"
             else:
                 assert gate_name in ("LiveGate", "gate"), f"{path}:{call.lineno} sidecar site must pass LiveGate"
-    assert _constructions("DecisionClient") == []
+    assert {path for path, _ in _constructions("DecisionClient")} == {"llm/shadow.py"}, \
+        "the Jev view's sidecar is the one place a decision client is constructed"
 
 
 def test_no_permissive_gate_can_be_reached_from_src():
