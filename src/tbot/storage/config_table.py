@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.config import DEFAULTS as BUILT_IN
-from tbot.config import DYN_LITE_RANGES, ENTRY_DECAY_RANGES, QUICK_PROFIT_RANGES
+from tbot.config import DYN_LITE_RANGES, ENTRY_DECAY_RANGES, GIVEBACK_RANGES, QUICK_PROFIT_RANGES
 from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
@@ -206,6 +206,9 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # has spoken, so a row cannot change it; the format only keeps a row from
     # holding something no build has ever meant.
     "profile": (lambda v: v in {"paper", "prod"}, '"paper" or "prod"'),
+    # PROFIT-TURN: the chart-reading exit's mode. Anything else is an unreadable mode, refused
+    # rather than guessed; "off" is the documented way back and is a legal row.
+    "exit_trend_mode": (lambda v: v in {"off", "shadow", "act"}, '"off", "shadow" or "act"'),
 }
 """What a text setting may hold, since its type alone says nothing.
 
@@ -404,6 +407,13 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "stop_fraction": DYN_LITE_RANGES["stop_fraction"],
     "loser_cut_minutes": DYN_LITE_RANGES["loser_cut_minutes"],
     "loser_cut_reach_dollars": DYN_LITE_RANGES["loser_cut_reach_dollars"],
+    # PROFIT-TURN (13 Oct 2026): the give-back rung's gate, declared ONCE in
+    # `config.GIVEBACK_RANGES` and read by both doors. Under $3 the contract's own spread noise
+    # arms the rung; above $12 the quick-profit tier has already sold the lot. $5, the D7P5
+    # arm's frozen value, is inside.
+    "giveback_gate_dollars": GIVEBACK_RANGES["giveback_gate_dollars"],
+    # The share of the peak gain a bid must give back to be sold, declared in the same place.
+    "giveback_fraction": GIVEBACK_RANGES["giveback_fraction"],
     # DECAY-HORIZON (13 Oct 2026): the hold the two entry decay filters price a contract
     # against, declared ONCE in `config.ENTRY_DECAY_RANGES` and read by both doors. 0.5 to 4.0
     # is a ceiling of 260% down to 32.5% of premium a day. 2.0 (the prod value and the way

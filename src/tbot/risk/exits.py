@@ -102,6 +102,7 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "COOLOFF_AFTER_PROFIT",
+    "COOLOFF_NEEDS_A_GAIN",
     "ENTRY_DECAY_HORIZON_HOURS",
     "EXIT_CONCESSION_CAP",
     "EXIT_CONCESSION_PER_UNFILLED",
@@ -110,6 +111,7 @@ __all__ = [
     "ExitDecision",
     "ExitReason",
     "ExitRules",
+    "GivebackReading",
     "SpotTrail",
     "TrendVerdict",
     "daily_decay_fraction",
@@ -118,12 +120,16 @@ __all__ = [
     "entry_decay_ceiling",
     "entry_decay_horizon_hours",
     "exit_limit",
+    "fresh_printed_bid",
+    "giveback_look_text",
+    "quick_profit_bid",
     "sellable_mark",
     "should_exit",
     "too_late_to_open",
     "trading_hours_between",
     "trail_distance",
     "trend_favours",
+    "trend_look_text",
     "update_high_water_mark",
 ]
 
@@ -210,6 +216,7 @@ def _default_trend_exit_fee(trade_date: dt.date) -> float:
 class ExitReason(StrEnum):
     TARGET = "target"                 # the profit target was reached
     QUICK_PROFIT = "quick_profit"     # a long lot is up the operator's small take-profit
+    GIVEBACK = "giveback"             # a gain of the gate's size was given back from its peak
     STOP = "stop"                     # the loss limit was reached
     TRAIL = "trail"                   # the volatility-scaled trailing stop was reached
     TREND = "trend"                   # a profitable position's trend turned adverse
@@ -765,6 +772,50 @@ class ExitRules:
     cut may sell: it is the lot the +$12 tier is waiting for (1 to 20 as a setting).
     """
 
+    # ------------------------------------------------------------------- give-back
+    # PROFIT-TURN (operator, 13 Oct 2026: "Whenever you see profits and whenever you think it
+    # goes down, you have to exit it. Whatever gains you got."). The switch's own dataclass
+    # default is OFF, so every bare ``ExitRules()`` -- every test, the research replays, the
+    # Strategy Lab -- decides exactly as before; ``app.build`` reads the two keys from
+    # configuration, where the paper default is ON and a prod profile is pinned OFF.
+
+    giveback_enabled: bool = False
+    """Master switch for the give-back rung (``ExitReason.GIVEBACK``).
+
+    A long lot whose fresh, printed bid has been at or above paid + ``giveback_gate_dollars`` is
+    sold once that bid is at least ``max(two ticks, giveback_fraction x the peak gain)`` below the
+    highest fresh printed bid since the fill: the price turned, and the gain is taken as it
+    stands. The rule is :func:`tbot.risk.exit_arms.giveback_fraction_trigger`, reached by the
+    live step :func:`tbot.risk.exit_arms.giveback_step`; this module only applies the verdict, in
+    its place in the precedence. It does not depend on how often the book is read (a rule on
+    "the previous reading" sells every gain at the first one-cent flicker once readings come
+    every second or two) and it is NOT the D7P5 shadow arm, which keeps its own definition as
+    the evidence stream. **A hypothesis acted on by the operator's decision, not a finding:** no
+    exit design in ``docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md`` made money (the
+    best, -$24 / -$18 / -$92 against about -$100 for the old ladder, is in-sample on 20-26 lots
+    and below the 30-window floor), and a give-back sells on noise and cuts some winners that
+    would have run, each round trip costing the spread plus about $0.12 in fees.
+    """
+
+    giveback_gate_dollars: float = 5.0
+    """Dollars a contract above the price paid that a printed bid must have reached to arm the rung.
+
+    $5 is the D7P5 arm's frozen value and the loser cut's reach: a lot that has been up this much
+    is the rung's, a lot that never was is the cut's, and no lot is both. Bounded 3 to 12 as a
+    setting: under $3 the rung sells on spread noise, and at $12 it is the quick-profit tier's
+    job.
+    """
+
+    giveback_fraction: float = 0.25
+    """The share of the peak gain a bid must give back from its peak for the rung to sell.
+
+    The threshold is ``max(two ticks of $0.01, this x (peak - price paid))`` below the highest
+    fresh printed bid: at 0.25 a $8 peak gain sells at +$6 or lower, a $20 peak at +$15 or lower,
+    and the $5 gate at +$3 (the two-tick floor binds under a $8 peak). Bounded 0.10 to 0.50 as a
+    setting: under a tenth it is the one-cent flicker again, over a half it is a stop, not a
+    profit lock.
+    """
+
 
 ENTRY_DECAY_HORIZON_HOURS: float = next(
     f.default for f in fields(ExitRules) if f.name == "max_hold_hours")
@@ -875,7 +926,8 @@ def entry_decay_ceiling(config: Mapping[str, Any] | None = None) -> float:
     return budget * SESSION_HOURS / max(entry_decay_horizon_hours(config), 1e-9)
 
 
-COOLOFF_AFTER_PROFIT: frozenset[ExitReason] = frozenset({ExitReason.QUICK_PROFIT})
+COOLOFF_AFTER_PROFIT: frozenset[ExitReason] = frozenset(
+    {ExitReason.QUICK_PROFIT, ExitReason.TARGET, ExitReason.GIVEBACK, ExitReason.TREND})
 """Exit reasons after which the contract is not bought straight back (QUICK-PROFIT-2, F10).
 
 A loss has a cooling-off (``Engine._cooling_off``: a stop is a thesis the market falsified), and
@@ -885,7 +937,100 @@ one thesis (traced: sold at the bid 1.32, bought back at 1.34, position open aga
 holds a contract sold for one of these reasons out of the entry loop for
 ``reentry_after_profit_cooloff_minutes``. A set, not a flag on the reason, so the engine names no
 reason: it asks whether the reason is in here.
+
+``GIVEBACK``, ``TREND`` and ``TARGET`` joined on 13 Oct 2026 (PROFIT-TURN): a gain sold as it
+turns, a gain sold because the chart broke, and a +50% target are all profit sales, and buying
+the contract back at the ask the same tick pays the spread twice for one thesis -- the operator
+wants more trades, not the same contract churned at the bid. ``TARGET`` was the omission: with
+the $12 tier on it almost never fires first on paper, but on a prod profile (tier off) it is the
+profit rung, and the next drive fire could buy the contract straight back. That prod effect is
+real and stated: a refusal to RE-BUY the same contract for 15 trading minutes after a +50% sale,
+an entry-side withholding; no exit changes.
 """
+
+COOLOFF_NEEDS_A_GAIN: frozenset[ExitReason] = frozenset(
+    {ExitReason.TARGET, ExitReason.GIVEBACK, ExitReason.TREND})
+"""Reasons in :data:`COOLOFF_AFTER_PROFIT` that are remembered as a profit sale ONLY when the
+round trip realised no loss.
+
+``QUICK_PROFIT`` is a gain by construction (the bid is $12 over the price paid) and is
+unconditional, as it has always been. ``GIVEBACK`` is not: a bid that gaps from +$6 to under the
+price paid between two readings is sold at a loss, and filing that as "sold for a profit" would
+put the wrong words on the refusal. ``TARGET`` and ``TREND`` are gains by their own rules, but
+the fill is struck at the bid and can land a cent under the price paid. A loss is the loss
+cooling-off's (``Engine._cooling_off``, which keys on the realised result and so holds it for
+its longer window), so such a sale is not added to the profit memory. See
+``test_a_gap_down_giveback_sale_was_remembered_as_a_profit_sale``.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class GivebackReading:
+    """What the live give-back step saw on one cycle: the verdict and the numbers behind it.
+
+    Built by :func:`tbot.risk.exit_arms.giveback_step` (the one function that applies the
+    rule) and handed to :func:`should_exit` the way a :class:`TrendVerdict` is: ``should_exit``
+    holds no copy of the rule, it only places the verdict in the ladder and re-checks that the
+    bid it fires on is still a fresh, printed one.
+
+    ``fired`` is **tri-state**: ``True`` sell, ``False`` no turn, ``None`` unknown -- a stale or
+    unreadable bid, a gap in the readings, a lot this process did not watch from its fill. "It
+    did not fire" and "nobody could tell" are different claims and the second is never a sale.
+    """
+
+    fired: bool | None
+    bid: float | None
+    """The fresh, printed bid this reading was judged on (the lower of the corrected and the
+    printed bid, :func:`fresh_printed_bid`), or ``None`` when there was none this cycle."""
+    previous_bid: float | None
+    """The readable bid BEFORE this one (for the look; the rule does not read it)."""
+    peak_bid: float | None
+    """The highest readable fresh bid since the lot's fill that this process measured, this
+    reading included."""
+    armed: bool
+    """The peak has reached paid + the gate: from here a bid ``sell_at`` or lower is a sale."""
+    eligible: bool = True
+    """``False`` for a lot opened before this process started: it has no measured bid path."""
+    why: str = ""
+    """In words, when the verdict is unknown or the lot is not eligible."""
+    sell_at: float | None = None
+    """The bid at or below which the rung sells (the peak less its threshold), or ``None``
+    while the gate has not latched."""
+
+
+def giveback_look_text(reading: GivebackReading, *, paid: float, gate_dollars: float) -> str:
+    """One sentence for the operator: is the gate armed, how far up has the lot been, and what a
+    sale waits for. The text ``/api/positions`` serves as ``exit_detail`` after the exit's own
+    detail. Pure; never raises on a missing number (it says it is unknown)."""
+    def money(x: float) -> str:
+        return f"{'+' if x >= 0 else '-'}${abs(x):.2f}"
+
+    if not reading.eligible:
+        return f"giveback: not eligible ({reading.why})"
+    peak = reading.peak_bid
+    if peak is None or not math.isfinite(peak) or not math.isfinite(paid):
+        return f"giveback: waiting for a fresh printed bid ({reading.why or 'none read yet'})"
+    gain = (peak - paid) * 100.0
+    gate = f"gate {money(gate_dollars)}"
+    if not reading.armed:
+        return (f"giveback: not armed (peak bid ${peak:.2f} is {money(gain)} a contract; {gate})"
+                + (f"; {reading.why}" if reading.why else ""))
+    below = (f"; sells at the first fresh printed bid at or below ${reading.sell_at:.2f}"
+             if reading.sell_at is not None else "")
+    return (f"giveback: armed (peak bid ${peak:.2f} is {money(gain)} a contract; {gate})"
+            + below + (f"; {reading.why}" if reading.why else ""))
+
+
+def trend_look_text(verdict: TrendVerdict, *, mode: str) -> str:
+    """One sentence for the operator on the chart-reading exit: what the closed 1-minute bars say.
+
+    The text ``/api/positions`` serves as ``exit_detail`` after the exit's own detail. ``shadow``
+    says it is not acted on, so a verdict that would have sold is not mistaken for one that did.
+    Pure; never raises.
+    """
+    mode_text = "shadow, not acted on" if mode == "shadow" else mode
+    verdict_text = verdict.reason or ("adverse edge holding" if verdict.fired else "no adverse edge")
+    return f"trend ({mode_text}): {verdict_text}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1689,6 +1834,32 @@ def donchian_trend_verdict(
                f"on {edge_ts}, still holding")
 
 
+def fresh_printed_bid(sellable: float | None, printed_bid: float | None,
+                      quote_age_s: float | None, rules: ExitRules) -> float | None:
+    """The bid an OPTIONAL rung may be measured on, un-rounded, or ``None`` when it is withheld.
+
+    The three conditions of :func:`quick_profit_bid` and nothing else (that function is this one
+    followed by the tick rounding): a readable bid, a FRESH quote, a PRINTED bid -- the lower of
+    ``sellable`` and the printed bid, so a freshmark-shifted number the book never printed can
+    neither trigger nor arm anything. Split out for the give-back rung (PROFIT-TURN), which
+    compares a bid with its own peak and must not have the tick rounding invent or hide a fall:
+    rounding 4.03 and 4.02 both to 4.00 reads a falling bid as flat. On a real print (already
+    on its tick) the two functions agree to the cent.
+    """
+    if sellable is None or not math.isfinite(sellable) or sellable <= 0.0:
+        return None
+    age = quote_age_s
+    if (age is None or not math.isfinite(age) or age < 0.0
+            or age > rules.trail_max_quote_age_s):
+        return None
+    bid = float(sellable)
+    if printed_bid is not None:
+        if not math.isfinite(printed_bid) or printed_bid <= 0.0:
+            return None
+        bid = min(bid, float(printed_bid))
+    return bid
+
+
 def quick_profit_bid(sellable: float | None, printed_bid: float | None,
                      quote_age_s: float | None, rules: ExitRules) -> float | None:
     """The bid the quick-profit tier may be measured on, or ``None`` when it is withheld.
@@ -1710,18 +1881,12 @@ def quick_profit_bid(sellable: float | None, printed_bid: float | None,
       can never exceed what the order can book. ``printed_bid=None`` is "none supplied" and
       leaves ``sellable``; a non-finite or non-positive one is a bid the order cannot be
       struck at, and withholds the tier.
+
+    The three conditions are :func:`fresh_printed_bid`'s; this adds only the tick rounding.
     """
-    if sellable is None or not math.isfinite(sellable) or sellable <= 0.0:
+    bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, rules)
+    if bid is None:
         return None
-    age = quote_age_s
-    if (age is None or not math.isfinite(age) or age < 0.0
-            or age > rules.trail_max_quote_age_s):
-        return None
-    bid = float(sellable)
-    if printed_bid is not None:
-        if not math.isfinite(printed_bid) or printed_bid <= 0.0:
-            return None
-        bid = min(bid, float(printed_bid))
     from tbot.compute.repricer import round_to_tick
 
     bid = round_to_tick(bid, "down")
@@ -1748,6 +1913,7 @@ def should_exit(
     quote_age_s: float | None = None,
     printed_bid: float | None = None,
     peak_bid: float | None = None,
+    giveback: GivebackReading | None = None,
 ) -> ExitDecision:
     """Decide whether to close one position.
 
@@ -1866,8 +2032,18 @@ def should_exit(
     claim about the whole path and a hole in the path cannot support it. The stop is the backstop
     for every lot the cut declines. See ``test_a_loser_cut_forgot_the_peak_after_a_restart``.
 
+    ``giveback`` is read by ``GIVEBACK`` and by nothing else (PROFIT-TURN): the verdict of
+    :func:`tbot.risk.exit_arms.giveback_step` for this cycle -- once a fresh printed bid has been
+    at or above paid + ``giveback_gate_dollars``, a fresh printed bid at least
+    ``max(two ticks, giveback_fraction x the peak gain)`` below the highest one since the fill.
+    This function holds no copy of that rule: it applies the verdict at its place in the
+    precedence and re-checks, as the quick-profit tier does, that the bid it would sell at is
+    still a fresh, PRINTED one (:func:`fresh_printed_bid`). ``None``, an unknown verdict
+    (``fired`` None), a lot not eligible after a restart and a switch that is off sell nothing.
+    See ``test_a_gain_that_turned_was_held_to_the_clock``.
+
     Precedence (section 3.4): expired, UNPRICEABLE, DTE floor, SESSION_END,
-    TARGET, **QUICK_PROFIT**, STOP, **TRAIL**, **TREND**, **LOSER_CUT**, THETA,
+    TARGET, **QUICK_PROFIT**, STOP, **GIVEBACK**, **TRAIL**, **TREND**, **LOSER_CUT**, THETA,
     TIME/hold-extension.
     """
     r = rules or ExitRules()
@@ -2055,6 +2231,50 @@ def should_exit(
             detail += f" (the mark shows {change:+.0%})"
         return ExitDecision(ExitReason.STOP, detail)
 
+    # 5b. GIVEBACK (PROFIT-TURN, 13 Oct 2026). The operator: "Whenever you see profits and
+    #     whenever you think it goes down, you have to exit it. Whatever gains you got."
+    #
+    #     Placed after TARGET, QUICK_PROFIT and STOP -- every rule that already sells keeps its
+    #     own name and its own price -- and before TRAIL, TREND and LOSER_CUT, so it only
+    #     converts what would have been one of those, THETA, TIME or a hold. It cannot sell a
+    #     lot that never printed paid + the gate (that is the loser cut's lot), and a lot cannot
+    #     be both.
+    #
+    #     **Never under the price paid.** The rung protects a GAIN: a bid that has gapped from
+    #     the peak to under what was paid has no gain left, and selling there would turn a
+    #     drawdown into a realised loss at the reading that may be its low. That lot is the
+    #     stop's (25% on paper, which comes first), the loser cut's and the clock's. One recorded
+    #     real lot (a put that printed +$5, gapped to -$18 in two minutes and was back to -$2 at
+    #     the hour) is the entire difference this made in the replay: one lot, a description.
+    #
+    #     No copy of the rule lives here. ``giveback`` is the verdict of
+    #     `exit_arms.giveback_step`, which does not depend on how often the book is read; what
+    #     this block adds is the gate that the rung is on, a long lot, and -- the same defence
+    #     in depth TREND applies to its bar -- that the bid it sells at is STILL fresh and
+    #     printed on this call. An optional rung that can only sell early is withheld on doubt
+    #     (unknown is not zero), unlike STOP.
+    if (r.giveback_enabled and qty > 0 and giveback is not None and giveback.eligible
+            and giveback.fired is True and math.isfinite(r.giveback_gate_dollars)
+            and r.giveback_gate_dollars > 0.0):
+        gb_bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, r)
+        # Never under the price paid (the verdict says so too; re-checked here like the bid is):
+        # the rung protects a gain, and a bid already under what was paid is the stop's lot.
+        if gb_bid is not None and round((gb_bid - entry_price) * 100.0, 2) >= 0.0:
+            gain = round((gb_bid - entry_price) * 100.0, 2)
+            peak = giveback.peak_bid
+            if peak is not None and math.isfinite(peak):
+                peak_gain = round((peak - entry_price) * 100.0, 2)
+                was = (f"the peak bid ${peak:.2f} "
+                       f"({'+' if peak_gain >= 0 else '-'}${abs(peak_gain):.2f} a contract, "
+                       f"gate +${r.giveback_gate_dollars:.2f}) less {r.giveback_fraction:.0%} of "
+                       f"its gain, and at least two ticks")
+            else:
+                was = "the lot's peak bid"
+            sold = f"sold at +${gain:.2f} a contract against the ${entry_price:.2f} paid"
+            return ExitDecision(
+                ExitReason.GIVEBACK,
+                f"the bid ${gb_bid:.2f} is at or below {was}; {sold}")
+
     # `basis`/`stop_change` computed for STOP above are reused for TRAIL and
     # TREND below: both measure the same sellable-first, mark-fallback price
     # STOP already settled on, so the three price rules never disagree about
@@ -2238,11 +2458,22 @@ def should_exit(
     #    position an unmanaged hold: unknown was read as no decay, and no decay
     #    is the one rate the measured distribution does not contain. See
     #    ``ExitRules.assumed_daily_decay``.
+    #
+    #    The fix handled ``None`` and nothing else: a placeholder ``0.0`` theta and a NaN
+    #    still bought the unmanaged hold (entry 2.00, held 1.5 h on a 2 h clock: None gave
+    #    THETA, 0.0 and NaN gave HOLD). "Readable" is now the entry filters' own definition,
+    #    ``daily_decay_fraction``: finite, negative (a long option does not decay at nothing),
+    #    over a positive premium. Anything else is charged at ``assumed_daily_decay`` exactly
+    #    as an absent theta is -- unknown is not zero (CLAUDE.md section 2). A readable theta
+    #    is charged by the unchanged arithmetic below. See
+    #    ``test_a_nan_or_zero_theta_was_read_as_no_decay_and_the_theta_exit_never_fired``.
     held_h = trading_hours_between(opened_at, now)
-    if theta is None:
+    if daily_decay_fraction(theta, entry_price) is None:
         daily = r.assumed_daily_decay * entry_price
         provenance = (" (no theta published; assumed at the measured worst "
-                      f"case of {r.assumed_daily_decay:.0%} a day)")
+                      f"case of {r.assumed_daily_decay:.0%} a day)" if theta is None else
+                      f" (the published theta {theta!r} is not a decay rate; assumed at the "
+                      f"measured worst case of {r.assumed_daily_decay:.0%} a day)")
     else:
         daily, provenance = abs(theta), ""
     spent = daily * (held_h / SESSION_HOURS) / entry_price
