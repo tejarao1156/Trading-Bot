@@ -54,8 +54,8 @@ already computed for DRIVE-WAIT is never recomputed for it; a timing failure is 
 in its own section and leaves every DRIVE-WAIT row, hash and exit code untouched.
 
 * *Writer and cycle*: this script, once after the close, called by the nightly runner's
-  ``entry_arms`` row (``scripts/nightly_learning.py``); by hand otherwise. Nothing schedules
-  the runner itself yet: its launchd plist is text for the operator to install.
+  ``entry_arms`` row; by hand otherwise. Nothing schedules the runner itself yet: its launchd
+  plist is text for the operator to install.
 * *Reader*: the printed report (the nightly digest keeps its last lines) and the file's
   ``timing`` key. The dashboard has no entry-arms panel; that is stated, not hidden.
 * *Across a restart*: stateless. The ``timing`` section is rebuilt from the recorded book;
