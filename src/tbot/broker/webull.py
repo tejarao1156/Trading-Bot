@@ -219,6 +219,7 @@ import hashlib
 import logging
 import math
 import os
+import re
 import time
 from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
@@ -1639,6 +1640,66 @@ def _order_never_present(exc: Exception) -> bool:
     return "order not present" in text
 
 
+_CAUSE_CHARS = 200
+"""How much of an exception reaches a log line and an order's event.
+
+The rejection log keeps 400 characters of a detail and the order's own sentence
+spends about 90 of them, so 200 is what fits whole. Clipped with an ellipsis,
+never mid-word, for the reason ``_HEALTH_DETAIL_CHARS`` says: an SDK exception
+wraps a urllib3 message wrapping a socket error, and a hard cut lands inside a
+hostname."""
+
+_URL_QUERY = re.compile(r"(https?://[^\s?#'\"<>]+)\?[^\s'\"<>]*", re.I)
+"""A URL's query string, where a token or a signature would ride. The host and
+the path are kept -- they are what makes the line useful -- and the query is
+not."""
+
+_CREDENTIAL_FIELD = re.compile(
+    r"(?i)\b(app[_-]?key|app[_-]?secret|x-app-key|x-signature|signature|secret|"
+    r"token|access[_-]?token|api[_-]?key|authorization|password)"
+    r"(\s*[=:]\s*)[^\s,;&'\"}]+")
+"""A credential-named field and its value, in ``k=v`` and ``k: v`` spellings."""
+
+_BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]+")
+"""A bearer credential in an echoed header."""
+
+
+def _failure_cause(exc: BaseException, secrets: Iterable[str | None] = ()) -> str:
+    """What an exception said, for a log line and an order's event. Never raises.
+
+    ``Class: message``, from the venue's own error message where the SDK's
+    exception carries one (``get_error_msg``, as :func:`_order_never_present`
+    reads it) and from ``str(exc)`` otherwise. **Redacted before it is
+    clipped**, in this order: the exact secrets this adapter holds (the app
+    key, the app secret, the account id), then any URL query string, then any
+    credential-named field. A log line is a record that outlives the process
+    and that people paste into tickets, and an exception raised by an HTTP
+    client can echo a request, and the request carries the signature.
+
+    This exists because ``submit`` chained the original exception with
+    ``from failure`` and then printed only its own sentence. What the venue had
+    actually answered at 16:00:06 on 6 Oct 2026 -- when a flatten went out
+    after the bell and was never settled -- could not be read from anywhere
+    afterwards. See ``test_the_unsettled_order_log_kept_the_original_exception``.
+    """
+    try:
+        getter = getattr(exc, "get_error_msg", None)
+        said = getter() if callable(getter) else None
+        text = f"{type(exc).__name__}: {said if said else exc}"
+        for secret in secrets:
+            if isinstance(secret, str) and len(secret) >= 4:
+                text = text.replace(secret, "<redacted>")
+        text = _URL_QUERY.sub(r"\1?<redacted>", text)
+        text = _CREDENTIAL_FIELD.sub(r"\1\2<redacted>", text)
+        text = _BEARER.sub("Bearer <redacted>", text)
+        text = " ".join(text.split())
+        if len(text) > _CAUSE_CHARS:
+            text = text[:_CAUSE_CHARS - 1].rstrip() + "…"
+        return text
+    except Exception:
+        return f"{type(exc).__name__}: <unreadable>"
+
+
 _UNSUPPLIED: Any = object()
 """"The caller did not hand over a book" -- which is not "the book was empty".
 
@@ -2681,14 +2742,27 @@ class WebullBroker(Broker):
             return order
 
         self._remember_unsettled(coid, intent, idempotency_key, ts)
+        # The original exception, in the line and in the event. Chaining it with
+        # `from failure` keeps it for a debugger and for nobody who reads a log
+        # or the cycle's errors, and that is how what the venue answered at
+        # 16:00:06 on 6 Oct 2026 was lost. `None` is a finding too: the order
+        # was placed and polled without anything raising, and still never
+        # reached a terminal state inside its budget.
+        cause = (
+            _failure_cause(failure, (self._app_key, self._app_secret,
+                                     self._account_id))
+            if failure is not None else
+            "nothing raised; the order never reached a terminal state inside "
+            "the budget and the cancel did not confirm")
         log.error(
             "webull order %s could not be settled: it was sent, it is not "
-            "terminal, and the cancel did not confirm. It is NOT in the book. "
-            "No further order will be placed for this decision until the venue "
-            "resolves it; every reconcile from here asks.",
-            coid)
+            "terminal, and the cancel did not confirm (cause: %s). It is NOT "
+            "in the book. No further order will be placed for this decision "
+            "until the venue resolves it; every reconcile from here asks.",
+            coid, cause)
         raise BrokerError(
-            f"webull: order {coid} was sent and its outcome is unknown"
+            f"webull: order {coid} was sent and its outcome is unknown "
+            f"(cause: {cause})"
         ) from failure
 
     def _cancel_and_confirm(
