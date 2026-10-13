@@ -653,7 +653,8 @@ def test_the_table_printed_the_bonferroni_bar_as_if_it_were_the_pass_bar(tmp_pat
     assert bar["holm_step_p_bar"] == pytest.approx(rt.ALPHA / 1)
     assert first["bar"]["holm_step_p_bar"] == pytest.approx(rt.ALPHA / 2)
     table = rt.render_table(result)
-    assert "Bonf |t|" in table and "Holm |t|" in table
+    header = next(ln for ln in table.splitlines() if ln.startswith("hypothesis"))
+    assert "Bonf |t|" in header and "Holm |t|" in header
     assert "needs every better-ranked row" in table
     assert "is not detected" in table, "the log's limits are on the page"
 
