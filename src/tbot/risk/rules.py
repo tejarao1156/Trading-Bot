@@ -16,12 +16,11 @@ import datetime as dt
 import math
 import statistics
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
-from tbot.config import DEFAULTS
 from tbot.data.events import earnings_coverage, is_in_event_window
 from tbot.market_calendar import ET, can_submit_order, session_for
-from tbot.risk.exits import ExitRules
+from tbot.risk.cost_gate import LADDER_TARGET_FRACTION, cost_gate
 from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
 from tbot.risk.portfolio import per_contract_ceiling
 
@@ -398,8 +397,7 @@ def r5_spread_width(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     return Verdict.ok("R5")
 
 
-_LADDER_TARGET_FRACTION: float = next(
-    f.default for f in fields(ExitRules) if f.name == "target_fraction")
+_LADDER_TARGET_FRACTION: float = LADDER_TARGET_FRACTION
 """``ExitRules.target_fraction`` as declared: the rung the live exit ladder takes.
 
 Read from the declaration rather than from ``ExitRules()``, whose other fields
@@ -464,43 +462,30 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     headroom. What it adds is that the invariant now holds by rule rather than
     by coincidence: a lower ``target_fraction`` or a higher multiple binds here.
     """
-    mult = ctx.config["target_friction_multiple"]
     friction = intent.round_trip_friction()
     if friction is None:
         return Verdict.fail("R6", "friction not computable from these quotes")
     if intent.profit_target is None:
         return Verdict.fail("R6", "no profit target set")
     per_contract = friction / max(1, intent.quantity)
-    required = per_contract * mult
-    target, whose = intent.profit_target, "stated"
-    if len(intent.legs) == 1 and not intent.legs[0].is_short:
-        ladder = _LADDER_TARGET_FRACTION * intent.limit_price * 100.0
-        if ladder < target:
-            target, whose = ladder, (f"the exit ladder's +{_LADDER_TARGET_FRACTION:.0%} "
-                                     f"of a ${intent.limit_price:.2f} premium")
-        # QUICK-PROFIT (operator override, 2026-10-05; CLAUDE.md section 4). When the
-        # quick-profit exit is on, the ladder sells this lot at `quick_profit_dollars`
-        # a contract, so that is what the position really aims at and it is the third
-        # term of the minimum. It is the term that keeps this a gate at the lower
-        # multiple: every producer states the target as friction x the multiple, so
-        # without it R6 compares a number with itself and refuses nothing. A lower
-        # stated or ladder target still wins and is still named; the message says
-        # which target was used. Read with the shipped default when a hand-built config
-        # lacks the key, never as "off" -- the tier can only make this rule stricter.
-        if ctx.config.get("quick_profit_enabled", DEFAULTS["quick_profit_enabled"]):
-            tier = float(ctx.config.get("quick_profit_dollars",
-                                        DEFAULTS["quick_profit_dollars"]))
-            if tier < target:
-                target, whose = tier, f"the quick-profit tier of ${tier:.0f}"
-    # Compared to a hundredth of a cent. A three-cent spread is the commonest there is, its
-    # friction is "$3.00" in dollars and 3.0000000000000027 in floats (ask - bid), and at
-    # multiple 4 against the $12 tier the line sits exactly on it: a raw `<` refused or
-    # admitted the same contract on the last bit of a subtraction.
-    if round(target, 4) < round(required, 4):
+    # The arithmetic is `tbot.risk.cost_gate.cost_gate`, the one the opening drive, the signal
+    # desk, the candidate funnel and the week table also call BEFORE they rank, so the line
+    # they refuse on and the line this rule refuses on cannot drift apart
+    # (`test_the_cost_gate_line_was_computed_in_two_places`). Everything R6 said about the
+    # target above -- the lesser of the stated target, the ladder's +50% of the premium and,
+    # with the quick-profit exit on, its tier -- is decided there, for a single bought leg;
+    # a spread keeps its stated target. `_LADDER_TARGET_FRACTION` is passed in so the pin
+    # on this module's name for it still means something.
+    gate = cost_gate(
+        per_contract, intent.limit_price, ctx.config,
+        stated_target=intent.profit_target,
+        single_long_leg=len(intent.legs) == 1 and not intent.legs[0].is_short,
+        ladder_fraction=_LADDER_TARGET_FRACTION)
+    if not gate.ok:
         return Verdict.fail(
             "R6",
-            f"target ${target:.0f} a contract ({whose}) below {mult:g}x "
-            f"friction (${required:.0f})",
+            f"target ${gate.target:.0f} a contract ({gate.whose}) below "
+            f"{gate.multiple:g}x friction (${gate.required:.0f})",
         )
     return Verdict.ok("R6")
 

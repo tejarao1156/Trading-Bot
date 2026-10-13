@@ -1,0 +1,202 @@
+"""R6's friction line, written once.
+
+**Why this module exists.** R6 (:func:`tbot.risk.rules.r6_profit_target`) refuses a trade whose
+round-trip friction is more than ``1 / target_friction_multiple`` of the target the position
+really aims at, and since the operator's 2026-10-05 override (CLAUDE.md section 4) that target
+is the SMALLEST of the producer's stated target, the exit ladder's +50% of the premium and the
+quick-profit tier. The line therefore binds on a real share of the contracts that pass R3 (the
+reviewers measured 14 to 53 percent), and it was applied in exactly one place: the last one, the
+risk engine. Everything that ranks contracts ahead of it -- the opening drive's
+``select_contract``, the signal desk, the candidate funnel and the week table -- ranked first
+and let R6 refuse afterwards, so the drive picked the widest dollar spread in the delta band,
+R6 refused it, and the same refused pick was proposed again every cycle while a contract that
+passes sat unexamined (21 percent of drive cycles at a $130 budget, 61 percent at $250).
+CLAUDE.md: "Rank only what you can buy. Apply hard constraints before scoring, never after."
+
+So the arithmetic lives here, and R6 and every pre-ranking site import it, so that they cannot
+drift: a second copy of this line is exactly the parallel predicate this repository has been
+bitten by twice (``test_the_cost_gate_line_was_computed_in_two_places``).
+
+This module decides nothing about direction, size or price. It answers one question about one
+contract: does the cost of crossing its spread clear the aim the position will be held to?
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
+from typing import Any
+
+from tbot.config import DEFAULTS
+from tbot.risk.exits import ExitRules
+
+__all__ = [
+    "BOOT_ERROR_CEILING_DOLLARS",
+    "LADDER_TARGET_FRACTION",
+    "CostGate",
+    "FrictionCeiling",
+    "cost_gate",
+    "friction_ceiling",
+    "single_leg_target",
+]
+
+LADDER_TARGET_FRACTION: float = next(
+    f.default for f in fields(ExitRules) if f.name == "target_fraction")
+"""``ExitRules.target_fraction`` as declared: the rung the live exit ladder takes.
+
+Read from the declaration rather than from ``ExitRules()``, whose other fields load the
+configuration -- this runs once per candidate per cycle. ``rules._LADDER_TARGET_FRACTION`` is
+this value, passed back in by R6 so the existing pin on it still holds.
+"""
+
+BOOT_ERROR_CEILING_DOLLARS = 2.00
+"""Below this a boot says so at ERROR: a friction ceiling under $2.00 refuses most entries.
+
+Measured on the 49 counted Webull entries (``docs/audit/research/entry-timing.md``): median
+round-trip friction $3.00, and a $2.00 ceiling would have admitted 22 of 49. A stale settings
+row that left ``target_friction_multiple`` at 10 under the $12 tier gives $1.20, which admits 3.
+"""
+
+_COMPARE_PLACES = 4
+"""Compared to a hundredth of a cent. A three-cent spread is the commonest there is: its
+friction is "$3.00" in dollars and 3.0000000000000027 in floats (ask - bid), and at multiple 4
+against the $12 tier the line sits exactly on it. A raw ``<`` refused or admitted the same
+contract on the last bit of a subtraction."""
+
+
+@dataclass(frozen=True, slots=True)
+class CostGate:
+    """One contract's answer to R6, with the numbers it was reached on."""
+
+    ok: bool
+    target: float
+    """Dollars per contract the position is held to: the smallest term that applies."""
+    whose: str
+    """Which term that was, in the words R6's refusal prints."""
+    required: float
+    """``friction x multiple``, dollars per contract. ``ok`` is ``target >= required``."""
+    multiple: float
+    friction: float
+    """Round-trip friction, dollars per contract."""
+
+    @property
+    def friction_ceiling(self) -> float:
+        """The most friction, per contract, this target would have admitted."""
+        return self.target / self.multiple if self.multiple > 0 else math.inf
+
+
+def _tier_dollars(config: Mapping[str, Any]) -> float | None:
+    """The quick-profit tier in dollars a contract, or ``None`` when the tier is off.
+
+    Read with the shipped default when a hand-built configuration lacks the key, never as
+    "off": the tier can only make the rule stricter.
+    """
+    if not config.get("quick_profit_enabled", DEFAULTS["quick_profit_enabled"]):
+        return None
+    return float(config.get("quick_profit_dollars", DEFAULTS["quick_profit_dollars"]))
+
+
+def single_leg_target(limit_price: float, config: Mapping[str, Any], *,
+                      stated: float | None = None,
+                      ladder_fraction: float = LADDER_TARGET_FRACTION,
+                      ) -> tuple[float, str]:
+    """The target a single bought contract is held to, and which term it is.
+
+    The smallest of the producer's ``stated`` target (when it states one), the ladder's
+    ``ladder_fraction`` of the premium paid, and -- with the quick-profit exit on -- the tier.
+    A lower stated or ladder target still wins and is still named. ``stated=None`` is a
+    pre-ranking caller that has no intent yet; the producers all state the target as
+    ``friction x multiple``, which can never be the binding term against ``friction x multiple``.
+    """
+    target = math.inf if stated is None else stated
+    whose = "stated"
+    ladder = ladder_fraction * limit_price * 100.0
+    if ladder < target:
+        target, whose = ladder, (f"the exit ladder's +{ladder_fraction:.0%} "
+                                 f"of a ${limit_price:.2f} premium")
+    tier = _tier_dollars(config)
+    if tier is not None and tier < target:
+        target, whose = tier, f"the quick-profit tier of ${tier:.0f}"
+    return target, whose
+
+
+def cost_gate(per_contract_friction: float, limit_price: float,
+              config: Mapping[str, Any], *, stated_target: float | None = None,
+              single_long_leg: bool = True,
+              ladder_fraction: float = LADDER_TARGET_FRACTION) -> CostGate:
+    """R6, as one function: does this contract's friction clear its aim at this multiple?
+
+    ``per_contract_friction`` is the whole round trip for ONE contract, in dollars
+    (``OptionQuote.round_trip_friction()``); the caller divides a multi-contract order's
+    total by its quantity first, because the ratio is scale-free. ``limit_price`` is the buy
+    limit, per share. ``stated_target`` is the intent's own ``profit_target`` (per contract).
+
+    ``single_long_leg=False`` is a spread: the ladder exits each leg as its own position and
+    has no spread target to read, so the stated target stands alone and is required.
+    """
+    mult = float(config["target_friction_multiple"])
+    required = per_contract_friction * mult
+    if single_long_leg:
+        target, whose = single_leg_target(limit_price, config, stated=stated_target,
+                                          ladder_fraction=ladder_fraction)
+    else:
+        if stated_target is None:
+            raise ValueError("a spread's target is its stated target; none was given")
+        target, whose = stated_target, "stated"
+    ok = round(target, _COMPARE_PLACES) >= round(required, _COMPARE_PLACES)
+    return CostGate(ok=ok, target=target, whose=whose, required=required,
+                    multiple=mult, friction=per_contract_friction)
+
+
+@dataclass(frozen=True, slots=True)
+class FrictionCeiling:
+    """What the cost gate admits for a long single leg under one configuration."""
+
+    multiple: float
+    tier_on: bool
+    tier_dollars: float
+    dollars: float | None
+    """The fixed ceiling, dollars of friction per contract, set by the quick-profit tier:
+    ``tier / multiple``. ``None`` with the tier off, where only the premium-proportional
+    ladder term applies."""
+    per_premium_dollar: float
+    """The ladder term: dollars of friction admitted per $1.00 of limit price,
+    ``ladder_fraction x 100 / multiple``. It binds below the premium where it is the smaller."""
+
+    @property
+    def crossover_premium(self) -> float | None:
+        """The limit price (per share) below which the ladder term is the tighter one."""
+        if self.dollars is None or self.per_premium_dollar <= 0:
+            return None
+        return self.dollars / self.per_premium_dollar
+
+    def describe(self) -> str:
+        if self.dollars is None:
+            return (f"the cost gate admits friction up to ${self.per_premium_dollar:.2f} for "
+                    f"every $1.00 of premium (the +{LADDER_TARGET_FRACTION:.0%} ladder over a "
+                    f"multiple of {self.multiple:g}); the quick-profit tier is off")
+        low = self.crossover_premium
+        below = (f"; below a ${low:.2f} premium the ladder's +{LADDER_TARGET_FRACTION:.0%} is "
+                 f"tighter, ${self.per_premium_dollar:.2f} for every $1.00 of premium"
+                 if low is not None else "")
+        return (f"the cost gate refuses friction above ${self.dollars:.2f} a contract "
+                f"(the ${self.tier_dollars:g} quick-profit tier over a multiple of "
+                f"{self.multiple:g}){below}")
+
+
+def friction_ceiling(config: Mapping[str, Any], *,
+                     ladder_fraction: float = LADDER_TARGET_FRACTION) -> FrictionCeiling:
+    """The effective R6 friction ceiling for ``config``, for the boot log and the page.
+
+    Pure arithmetic over the same terms :func:`single_leg_target` takes the minimum of.
+    """
+    mult = float(config["target_friction_multiple"])
+    tier = _tier_dollars(config)
+    fixed = None if tier is None or mult <= 0 else tier / mult
+    return FrictionCeiling(
+        multiple=mult, tier_on=tier is not None,
+        tier_dollars=float(config.get("quick_profit_dollars",
+                                      DEFAULTS["quick_profit_dollars"])),
+        dollars=fixed,
+        per_premium_dollar=(ladder_fraction * 100.0 / mult) if mult > 0 else math.inf)
