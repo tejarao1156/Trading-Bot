@@ -117,7 +117,7 @@ def test_a_future_vendor_stamp_read_as_a_fresh_quote(tmp_path):
     assert one.quote_age_for(row) > 0.0
     # It is recorded, not dropped in silence.
     assert builder_b.last_cycle_stats is not None
-    assert builder_b.last_cycle_stats["future_stamps_dropped"] == 1
+    assert builder_b.last_cycle_stats["unusable_stamps_dropped"] == 1
 
 
 def test_a_small_vendor_clock_skew_still_clamps_to_age_zero(tmp_path):
@@ -137,7 +137,7 @@ def test_a_small_vendor_clock_skew_still_clamps_to_age_zero(tmp_path):
             f"a stamp {ahead_s}s ahead was treated as a wrong stamp")
         assert snap.quote_age_for(snap.quotes[0]) == 0.0
         assert snap.underlying_realtime is True
-        assert builder.last_cycle_stats["future_stamps_dropped"] == 0
+        assert builder.last_cycle_stats["unusable_stamps_dropped"] == 0
 
     # And one second past the bound is on the other side of it: every stamp is
     # wrong, none is left, and an unmeasured book with no declared delay is
@@ -209,7 +209,7 @@ def test_a_future_stamped_wing_kept_its_stamp_from_the_warm_cache(tmp_path):
         f"a warm wing stamped three hours ahead kept {wing.quoted_at}")
     assert snap.quote_age_for(wing) == pytest.approx(snap.measured_age_s)
     assert snap.quote_age_for(wing) > 0.0
-    assert builder.last_cycle_stats["future_stamps_dropped"] == 1
+    assert builder.last_cycle_stats["unusable_stamps_dropped"] == 1
 
 
 def test_a_naive_vendor_stamp_was_neither_trusted_nor_allowed_to_crash_the_cycle(
@@ -235,4 +235,4 @@ def test_a_naive_vendor_stamp_was_neither_trusted_nor_allowed_to_crash_the_cycle
     row = next(q for q in snap.quotes if q.occ_symbol == naive_sym)
     assert row.quoted_at is None, "a naive stamp was attached to the row"
     assert snap.quote_age_for(row) == pytest.approx(snap.measured_age_s)
-    assert builder.last_cycle_stats["future_stamps_dropped"] == 1
+    assert builder.last_cycle_stats["unusable_stamps_dropped"] == 1

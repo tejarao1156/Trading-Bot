@@ -1415,7 +1415,7 @@ class WebullChainBuilder:
             # in the book carried a quote_time that is naive or ahead of this
             # machine's clock by more than `MAX_CLOCK_AHEAD_S`, and so were
             # read as unstamped (DATA-AGE F2). Not "0" on a refused cycle.
-            "future_stamps_dropped": None,
+            "unusable_stamps_dropped": None,
         }
         if coverage < self._hot_min_coverage:
             if asked_hot == 0:
@@ -1509,7 +1509,7 @@ class WebullChainBuilder:
             a.quote_time for a in (*hot_answers.values(), *warm_only.values())
             if a.quote_time is not None
             and _usable_stamp(a.quote_time, ingest_ts) is None]
-        self.last_cycle_stats["future_stamps_dropped"] = len(unusable_stamps)
+        self.last_cycle_stats["unusable_stamps_dropped"] = len(unusable_stamps)
         if unusable_stamps:
             aware = [s for s in unusable_stamps if s.tzinfo is not None]
             log.warning(
