@@ -2,7 +2,7 @@
 
 `/api/learning` said "2 name(s) reached the source bucket that are not sources
 and were refused (opening_drive, signal_desk)". Those are 28 lessons resolved
-9 to 24 Sep, written by the writer that commit 6f62831 fixed (merged 24 Sep
+9 to 24 Sep, written by the writer that commit 6f62831 fixed (committed 24 Sep
 22:43 CDT). All 30 of 30 lessons since 25 Sep carry `sources=()`. The refusal
 could never clear, because `calibrate` re-reads every lesson ever written, so
 the alarm described history rather than the writer -- and a real regression of
@@ -220,22 +220,28 @@ def test_a_lesson_filed_under_several_legacy_names_is_one_lesson():
 
 
 # ----------------------------------------------------- nothing is learned
-def test_a_legacy_or_refused_name_never_moves_a_source_weight():
-    """Legacy is a REPORTING bucket. At or past the sample floor, with a hit
-    rate far from any prior, a name that is not a source still must not
-    produce a weight, an adjustment, or a `learning` flag."""
-    rows = [_lesson(i, at=LEGACY_START + dt.timedelta(hours=i),
-                    sources=("opening_drive",), win=(i % 2 == 0))
-            for i in range(MIN_SOURCE_SAMPLE + 6)]
-    rows += [_lesson(1000 + i, at=POST_FIX + dt.timedelta(hours=i),
-                     sources=("opening_drive",), win=False)
-             for i in range(MIN_SOURCE_SAMPLE + 6)]
+@pytest.mark.parametrize("start, bucket", [
+    (LEGACY_START, "legacy_sources"),
+    (POST_FIX, "refused_sources"),
+])
+def test_a_legacy_or_refused_name_never_moves_a_source_weight(start, bucket):
+    """Legacy is a REPORTING bucket. At or past the sample floor, with every
+    lesson a winner (a hit rate of 100% against a 0.30 default would move a
+    weight by 0.23 if the name were learned from), a name that is not a source
+    must not produce a weight, an adjustment, or a `learning` flag -- on
+    either side of the cutoff. Winners on purpose: a mixed record can land
+    inside the 0.02 move threshold and let a learned-from-a-name defect
+    survive, which is exactly what the first version of this test did."""
+    n = MIN_SOURCE_SAMPLE + 6
+    rows = [_lesson(i, at=start + dt.timedelta(hours=i),
+                    sources=("opening_drive",), win=True)
+            for i in range(n)]
     cal = _recalibrate(rows)
 
     assert cal.source_weights == dict(SOURCE_RELIABILITY)
     assert not [a for a in cal.adjustments if a.key.startswith("source:")]
-    assert cal.legacy_sources == {"opening_drive": MIN_SOURCE_SAMPLE + 6}
-    assert cal.refused_sources == {"opening_drive": MIN_SOURCE_SAMPLE + 6}
+    assert not cal.is_learning
+    assert getattr(cal, bucket) == {"opening_drive": n}
 
 
 def test_a_real_source_is_still_learned_beside_legacy_history():
