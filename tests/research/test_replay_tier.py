@@ -239,6 +239,20 @@ def test_a_hypothesis_edited_after_it_was_registered_was_graded_under_its_old_na
                  clock=lambda: NOW)
 
 
+def test_a_cost_change_kept_the_same_registration(tmp_path):
+    """The round-trip cost decides every net number, so it is part of what is registered."""
+    sessions, cutoff = scenario((40, 10.0, 30.0), (20, 10.0, 30.0))
+    log_path = tmp_path / "log.jsonl"
+    cheap = rt.load_registry(write_registry(tmp_path, [FOLLOW], cutoff=cutoff, cost=1.0))
+    rt.register(cheap, log_path, now=REGISTERED_AT)
+    kind = rt.load_registry(write_registry(tmp_path, [FOLLOW], cutoff=cutoff, cost=0.0,
+                                           name="kinder.json"))
+    assert kind.hypotheses[0].sha256 != cheap.hypotheses[0].sha256
+    with pytest.raises(rt.NotRegisteredError):
+        rt.grade(kind, rt.read_registry_log(log_path), lambda: load_of(sessions),
+                 clock=lambda: NOW)
+
+
 def test_a_holdout_cutoff_moved_after_registration_was_graded(tmp_path):
     """The cutoff is part of what is registered: moving it is a new hypothesis."""
     sessions, cutoff = scenario((40, 10.0, 30.0), (20, 10.0, 30.0))
@@ -269,6 +283,25 @@ def test_an_unreadable_log_line_was_skipped_and_the_family_shrank(tmp_path):
     log_path.write_text('{"kind": "registration", "name": "x"\n')
     with pytest.raises(rt.RegistryLogError, match="line 1"):
         rt.read_registry_log(log_path)
+
+
+def test_a_duplicated_log_line_kept_the_later_stamp(tmp_path):
+    """A hand-edited log may hold one hypothesis twice; the earlier stamp is the registration."""
+    log_path = tmp_path / "log.jsonl"
+    early, late = REGISTERED_AT - dt.timedelta(days=3), REGISTERED_AT
+    sha = "a" * 64
+    with log_path.open("w") as fh:
+        for stamp in (late, early):
+            fh.write(json.dumps({"kind": "registration", "name": "x", "sha256": sha,
+                                 "registered_at": stamp.astimezone(dt.UTC).isoformat()}) + "\n")
+    log = rt.read_registry_log(log_path)
+    assert log.k == 1
+    assert log.entries[("x", sha)] == early.astimezone(dt.UTC)
+
+
+def test_the_default_clock_was_naive():
+    stamp = rt._default_clock()
+    assert stamp.tzinfo is not None and stamp.utcoffset() == dt.timedelta(0)
 
 
 def test_registering_twice_wrote_the_hypothesis_twice(tmp_path):
@@ -353,6 +386,15 @@ def test_a_long_only_hypothesis_took_the_short_side(tmp_path):
     assert w.side == 1
 
 
+def test_a_short_only_hypothesis_took_the_long_side(tmp_path):
+    day = trading_days(1)[0]
+    h = one(tmp_path, direction="short")
+    assert rt.windows_for_session(h, follow_session(day, 10.0), cost_bp=0.0) == []
+    down = follow_session(day, 10.0, first_move_pct=-0.4)
+    (w,) = rt.windows_for_session(h, down, cost_bp=0.0)
+    assert w.side == -1
+
+
 def test_a_modelled_round_trip_cost_was_left_out_of_the_replay_return(tmp_path):
     sessions, cutoff = scenario((40, 12.0, 30.0), (20, 12.0, 30.0))
     result = graded(tmp_path, [FOLLOW], sessions, cutoff, cost=7.0)
@@ -405,6 +447,22 @@ def test_a_same_day_cluster_counted_as_independent_windows(tmp_path):
     assert r["holdout"]["n_windows"] == 1                 # and one on the last day
 
 
+def test_the_last_signal_of_the_day_was_graded_instead_of_the_first(tmp_path):
+    """Every minute of the day is a signal, at two different prices. The window is the
+    FIRST: nobody can know at 09:31 that a signal at 15:59 is the last of the day."""
+    day = trading_days(1)[0]
+    p = np.full(minutes_of(day) + 1, BASE * 1.004)
+    p[0] = BASE
+    p[100:] = BASE * 1.0055
+    h = one(tmp_path, until="15:59", exit_rule={"rule": "fixed_minutes", "n": 5})
+    sess = session_from_prices(day, p)
+    signals = list(rt._signals(h, sess))
+    assert signals[0][0] == 1 and signals[-1][0] == 389 and len(signals) > 300
+    (w,) = rt.windows_for_session(h, sess, cost_bp=0.0)
+    assert w.signal_t == 1, "the last signal of the day was graded"
+    assert w.fill_price == pytest.approx(BASE * 1.004)
+
+
 # ============================================================ 4. floors and multiplicity
 def test_a_hypothesis_below_thirty_windows_was_reported_as_a_finding(tmp_path):
     """Twenty-nine perfect windows carry no mean, no t, no interval and no verdict stronger
@@ -417,7 +475,7 @@ def test_a_hypothesis_below_thirty_windows_was_reported_as_a_finding(tmp_path):
     assert r["train"]["bootstrap"]["interval_bp"] is None
     assert r["bar"]["clears_bar"] is False
 
-    sessions30, cutoff30 = scenario((30, 50.0, 10.0), (20, 50.0, 10.0))
+    sessions30, cutoff30 = scenario((30, 50.0, 10.0), (30, 50.0, 10.0))
     r30 = row(graded(tmp_path / "n30", [FOLLOW], sessions30, cutoff30))
     assert r30["train"]["insufficient"] is False
     assert r30["train"]["mean_bp_net"] == pytest.approx(50.0)
@@ -456,6 +514,35 @@ def test_the_normal_approximation_was_used_for_thirty_windows():
         assert rt.student_t_two_sided_p(t, df) == pytest.approx(want, rel=1e-7, abs=1e-15)
     for p, df in [(0.05 / 3, 59), (0.05 / 20, 59), (0.05 / 100, 1500)]:
         assert rt.student_t_abs_bar(p, df) == pytest.approx(stats.t.isf(p / 2, df), rel=1e-7)
+
+
+def test_a_bootstrap_resampled_fewer_windows_than_it_had():
+    """A percentile interval of the mean of n windows has a width of about 2 x 1.96 x sd / sqrt(n).
+    Resampling half as many windows widens it by sqrt(2): 41 percent."""
+    n, sd = 100, 30.0
+    lo, hi = rt.bootstrap_interval(standardised(n, 10.0, sd, 5))
+    assert hi - lo == pytest.approx(2 * 1.96 * sd / np.sqrt(n), rel=0.12)
+
+
+def test_the_degrees_of_freedom_were_n_not_n_minus_one(tmp_path):
+    """Thirty windows have 29 degrees of freedom, and the p-value is read at 29."""
+    from scipy import stats
+
+    sessions, cutoff = scenario((30, 20.0, 30.0), (30, 20.0, 30.0))
+    train = row(graded(tmp_path, [FOLLOW], sessions, cutoff))["train"]
+    t = 20.0 / (30.0 / np.sqrt(30))
+    assert train["df"] == 29
+    assert train["t"] == pytest.approx(t)
+    assert train["p_two_sided"] == pytest.approx(2 * stats.t.sf(t, 29), rel=1e-6)
+
+
+def test_the_standard_deviation_divided_by_n_instead_of_n_minus_one(tmp_path):
+    """The sample sd (ddof=1) of the planted returns is 30; ddof=0 would give 29.49 and
+    inflate t by about 1.7 percent at thirty windows."""
+    sessions, cutoff = scenario((30, 20.0, 30.0), (30, 20.0, 30.0))
+    train = row(graded(tmp_path, [FOLLOW], sessions, cutoff))["train"]
+    assert train["sd_bp"] == pytest.approx(30.0, abs=1e-6)
+    assert train["t"] == pytest.approx(20.0 / (30.0 / np.sqrt(30)), rel=1e-9)
 
 
 def test_a_bootstrap_interval_could_not_be_reproduced_from_its_seed(tmp_path):
@@ -497,14 +584,80 @@ def test_a_hypothesis_that_flipped_sign_on_the_holdout_was_called_a_pass(tmp_pat
 
 
 def test_a_holdout_of_a_few_windows_confirmed_a_train_result(tmp_path):
-    sessions, cutoff = scenario((60, 20.0, 30.0), (10, 20.0, 30.0))
-    r = row(graded(tmp_path, [FOLLOW], sessions, cutoff))
+    """Twenty-nine hold-out windows cannot confirm a train result; the thirtieth can."""
+    sessions, cutoff = scenario((60, 20.0, 30.0), (29, 20.0, 30.0))
+    r = row(graded(tmp_path / "n29", [FOLLOW], sessions, cutoff))
     assert r["verdict"] == rt.INSUFFICIENT
-    assert "hold-out has 10 windows" in r["reason"]
+    assert "hold-out has 29 windows" in r["reason"]
     assert r["holdout"]["mean_bp_net"] is None
+
+    sessions30, cutoff30 = scenario((60, 20.0, 30.0), (30, 20.0, 30.0))
+    r30 = row(graded(tmp_path / "n30", [FOLLOW], sessions30, cutoff30))
+    assert r30["holdout"]["insufficient"] is False
+    assert r30["verdict"] == rt.CANDIDATE
+
+
+def test_a_holdout_below_the_floor_was_printed_as_a_number(tmp_path):
+    """Twenty hold-out windows are above half the floor and below the floor: the row
+    carries their count and no mean, no t, no p and no interval (CLAUDE.md section 5)."""
+    sessions, cutoff = scenario((60, 20.0, 30.0), (20, 20.0, 30.0))
+    r = row(graded(tmp_path, [FOLLOW], sessions, cutoff))
+    hold = r["holdout"]
+    assert hold["n_windows"] == 20 and hold["insufficient"] is True
+    for key in ("mean_bp_net", "mean_bp_gross", "sd_bp", "t", "df", "p_two_sided", "hit_rate"):
+        assert hold[key] is None, key
+    assert hold["bootstrap"]["interval_bp"] is None
+    assert r["holdout_check"]["size_ratio"] is None and r["holdout_check"]["passed"] is False
+    assert r["verdict"] == rt.INSUFFICIENT
+    assert r["bar"]["clears_bar"] is True, "the train result itself cleared the bar"
+    assert rt.HOLDOUT_FLOOR_WINDOWS == rt.FLOOR_WINDOWS
 
 
 # ============================================================ 6. provenance
+def test_a_losing_rule_was_called_a_candidate_for_a_shadow_arm(tmp_path):
+    """The example's fade rule loses what the follow rule makes: significant the wrong way,
+    with a hold-out of the same sign and size. A train mean at or below zero, net of cost,
+    is never a candidate, however well it replicates."""
+    sessions, cutoff = scenario((60, 20.0, 30.0), (30, 20.0, 30.0))
+    result = graded(tmp_path, [FOLLOW, hyp("fade_0931_30m", rule="fade_move")], sessions, cutoff)
+    follow, fade = row(result), row(result, "fade_0931_30m")
+    assert follow["verdict"] == rt.CANDIDATE
+    assert fade["train"]["mean_bp_net"] < 0 and fade["holdout"]["mean_bp_net"] < 0
+    assert fade["bar"]["clears_bar"] is True, "significant, the wrong way"
+    assert fade["holdout_check"]["passed"] is True, "and it replicates"
+    assert fade["verdict"] == rt.NO_DIFFERENCE
+    assert "below zero" in fade["reason"]
+
+
+def test_the_table_printed_the_bonferroni_bar_as_if_it_were_the_pass_bar(tmp_path):
+    """Holm decides, and the second-best of two clears 2.17 under a Bonferroni |t| of 2.30.
+    The row carries both bars, labelled, and the table says what a pass needs."""
+    days = trading_days(90)
+    ra = np.concatenate([standardised(60, 20.0, 30.0, 11), standardised(30, 20.0, 30.0, 13)])
+    rb = np.concatenate([standardised(60, 7.0, 25.0, 12), standardised(30, 7.0, 25.0, 14)])
+    fill = BASE * 1.004
+    sessions = {}
+    for d, a, b in zip(days, ra, rb, strict=True):
+        p = np.full(minutes_of(d) + 1, fill)
+        p[0] = BASE
+        p[31:46] = fill * (1 + a / 1e4)      # the 30 minute hold exits here
+        p[46:] = fill * (1 + b / 1e4)        # and the 45 minute hold here
+        sessions[d] = session_from_prices(d, p)
+    slow = hyp("slow_follow", exit_rule={"rule": "fixed_minutes", "n": 45})
+    result = graded(tmp_path, [FOLLOW, slow], sessions, days[60])
+    first, second = row(result), row(result, "slow_follow")
+    assert first["verdict"] == rt.CANDIDATE and second["verdict"] == rt.CANDIDATE
+    bar = second["bar"]
+    assert abs(second["train"]["t"]) < bar["bonferroni_abs_t_bar"], "under the Bonferroni bar"
+    assert abs(second["train"]["t"]) > bar["holm_step_abs_t_bar"], "over its own Holm step"
+    assert bar["holm_step_p_bar"] == pytest.approx(rt.ALPHA / 1)
+    assert first["bar"]["holm_step_p_bar"] == pytest.approx(rt.ALPHA / 2)
+    table = rt.render_table(result)
+    assert "Bonf |t|" in table and "Holm |t|" in table
+    assert "needs every better-ranked row" in table
+    assert "is not detected" in table, "the log's limits are on the page"
+
+
 def test_replay_output_claimed_option_dollars_it_never_priced(tmp_path):
     """Basis points of the underlying only: no key or value names a currency figure, and
     every row says in words that it is a modelled replay of the underlying."""
@@ -749,6 +902,48 @@ def test_two_providers_disagreeing_on_one_minute_were_mixed_in_one_session(tmp_p
     load = rt.load_bars_dir(tmp_path)
     assert day not in load.sessions
     assert load.skipped == {rt.SKIP_CONFLICTING: 1}
+
+
+def test_a_window_filled_on_a_carried_minute_looked_like_a_real_fill(tmp_path):
+    """Three sessions, one minute missing in each: the fill bar, the exit bar, and one in
+    the middle of the hold that nothing depends on. The first two are flagged."""
+    d0, d1, d2 = trading_days(3)
+    bars = tmp_path / "bars"
+    bars.mkdir()
+    for day, gone in ((d0, {1}), (d1, {31}), (d2, {100})):
+        write_csv(bars / f"{day}.csv", session_csv(follow_session(day, 10.0), skip=gone))
+    load = rt.load_bars_dir(bars)
+    assert load.skipped == {} and sum(s.carried for s in load.sessions.values()) == 3
+    h = one(tmp_path)
+    flags = {d: rt.windows_for_session(h, load.sessions[d], cost_bp=0.0)[0].on_carried_minute
+             for d in (d0, d1, d2)}
+    assert flags == {d0: True, d1: True, d2: False}
+    reg = rt.load_registry(write_registry(tmp_path, [FOLLOW], cutoff=d2))
+    rt.register(reg, tmp_path / "log.jsonl", now=REGISTERED_AT)
+    result = rt.grade(reg, rt.read_registry_log(tmp_path / "log.jsonl"), lambda: load,
+                      clock=lambda: NOW, bar_source="b")
+    assert row(result)["windows_on_carried_minutes"] == 2
+    assert "2 on a carried minute" in rt.render_table(result)
+
+
+def test_a_bar_stamped_off_the_minute_was_filed_under_the_minute_below(tmp_path):
+    day = trading_days(1)[0]
+    rows = session_csv(follow_session(day, 5.0))
+    rows[20] = (rows[20][0].replace(":00Z", ":30Z"), *rows[20][1:])
+    write_csv(tmp_path / "bars.csv", rows)
+    load = rt.load_bars_dir(tmp_path)
+    assert load.bars_rejected == {"not_on_a_minute": 1}
+    assert load.sessions[day].carried == 1
+
+
+def test_the_operator_script_did_not_reach_the_module():
+    """``scripts/replay_tier.py`` is the dead-symbol guard's caller for this module; it
+    must actually run the module's ``main`` (``--help`` is its argparse, not the script's)."""
+    script = HERE.parents[2] / "scripts" / "replay_tier.py"
+    done = subprocess.run([sys.executable, str(script), "--help"], capture_output=True,
+                          text=True, env=dict(os.environ), timeout=180, check=False)
+    assert done.returncode == 0, done.stderr
+    assert "--register" in done.stdout and "MODELLED-fill replay" in done.stdout
 
 
 def test_a_bar_with_an_impossible_price_was_kept(tmp_path):

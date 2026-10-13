@@ -48,7 +48,11 @@ Conventions, each paid for elsewhere in this repository
 * **Unknown is not zero.** A minute with no print repeats the last print and is
   counted (at most ten percent of a session, the event study's own limit); the
   opening minute must be a real print. A session that cannot be read is skipped and
-  counted with its reason. Two bars for one minute that disagree skip the session.
+  counted with its reason. Two bars for one minute that disagree skip the session. A
+  window whose signal bar, fill bar or exit bar (or, for an exit that watches a
+  price, any bar it watched) was a carried minute is flagged and counted per row
+  (``windows_on_carried_minutes``): its price is the last real print, stated and
+  never zero, but it was not observed at that minute.
 * **One observation per session per hypothesis**: the first signal of the day. A
   cluster of same-day signals is ONE window. Holds never cross a close, so windows
   of different sessions cannot overlap and are independent by construction.
@@ -62,17 +66,35 @@ Conventions, each paid for elsewhere in this repository
   hypothesis clears the Holm-adjusted two-sided Student-t p below 0.05 for that
   ``K``, never the unadjusted t. The Bonferroni bar is printed with every row.
 * **Split.** Windows before the registry's ``holdout_cutoff`` are TRAIN, from the
-  cutoff HOLD-OUT. The bar applies to TRAIN. A pass also needs the hold-out to have
-  at least half the floor of windows, the same sign, and at least half the size.
+  cutoff HOLD-OUT. The bar applies to TRAIN. A pass also needs the hold-out to clear
+  the SAME floor (30 windows over 15 sessions: below it the hold-out is printed as
+  ``INSUFFICIENT`` with no number, and a train result that cannot be confirmed is
+  ``INSUFFICIENT`` too), the same sign, and at least half the size. A train mean at or
+  below zero net of cost is never a candidate, however significant.
 * **Verdicts** are three and only three: ``INSUFFICIENT``, ``NO DIFFERENCE SHOWN``,
   ``CANDIDATE FOR A SHADOW ARM``. Refusing to conclude is a valid outcome.
+
+**What the registry log does, and what it does NOT prevent.** It is a plain JSONL file
+this tool only appends to. It *does*: refuse to grade a hypothesis that is not in it
+under its exact name and content (so an edit after registering is a new hypothesis and
+raises K), refuse a registration stamped at or after the run's start, refuse a naive
+stamp, a torn line and a duplicated JSON key, and refuse before a single bar is read.
+It does *not*: stop anyone editing, deleting or appending lines (no chain, no signature,
+no lock), so deleting a line shrinks K and a hand-appended line with an old stamp passes;
+stop a fresh ``--registry-log`` (or a registry copied to another directory, whose
+default log sits beside it) from resetting K; make register-then-grade anything but
+immediate (the ordering is proven against this tool's own clock, to the millisecond,
+and not against anyone having looked at the same bars with another tool first); or
+record a run, so re-running edited hypotheses until one passes costs only K, and only
+inside one log. Every run reads the hold-out. The tool proves what it can prove about
+ordering and multiplicity; honesty about the rest is the operator's.
 
 **What was reused and why.** ``market_date`` (Eastern date), ``session_for`` (the
 exchange calendar, never a hard-coded list), ``MIN_INDEPENDENT`` and
 ``MIN_TRADING_DAYS`` (the floors) and ``holm_adjust`` (one Holm in this repository
-that this module does not copy). Not reused: ``entry_arms.session_bootstrap`` and
-``flip_shadow`` import ``tbot.broker`` transitively, which the isolation guard
-forbids here, and ``flip_shadow`` takes its p-value from scipy; the bootstrap and
+that this module does not copy). Not reused: the two sibling shadow studies' session
+bootstrap and Holm import ``tbot.broker`` transitively, which the isolation guard
+forbids here, and one of them takes its p-value from scipy; the bootstrap and
 the Student-t tail below are small, stdlib plus numpy, and are pinned against scipy
 by test.
 
@@ -88,6 +110,9 @@ Run it::
     python -m tbot.research.replay_tier --register --registry FILE [--registry-log FILE]
     python -m tbot.research.replay_tier --registry FILE --bars-dir DIR --out FILE \
         [--registry-log FILE] [--bar-source NAME]
+
+``scripts/replay_tier.py`` runs the same ``main`` and is the operator entry the
+dead-symbol guard counts as this module's caller.
 
 Exit codes: 0 graded; 2 refused (an unregistered hypothesis, a malformed registry,
 log or bar file); 3 refused because the market is open (CPU belongs to the live bot).
@@ -127,6 +152,7 @@ __all__ = [
     "EXIT_RULES",
     "FLOOR_DAYS",
     "FLOOR_WINDOWS",
+    "HOLDOUT_FLOOR_DAYS",
     "HOLDOUT_FLOOR_WINDOWS",
     "INSUFFICIENT",
     "MAX_WINDOWS_PER_SESSION",
@@ -165,8 +191,9 @@ FLOOR_WINDOWS = MIN_INDEPENDENT
 """Independent windows below which a row is INSUFFICIENT (30)."""
 FLOOR_DAYS = MIN_TRADING_DAYS
 """Distinct sessions below which a row is INSUFFICIENT (15)."""
-HOLDOUT_FLOOR_WINDOWS = FLOOR_WINDOWS // 2
-"""The hold-out's own floor: half the floor, the event study's per-half rule."""
+HOLDOUT_FLOOR_WINDOWS = FLOOR_WINDOWS
+"""The hold-out clears the SAME floor: a statistic below it is insufficient, never a number."""
+HOLDOUT_FLOOR_DAYS = FLOOR_DAYS
 HOLDOUT_MIN_RATIO = 0.5
 """A hold-out must show at least this share of the train effect, same sign."""
 ALPHA = 0.05
@@ -612,6 +639,8 @@ class SessionBars:
     """Minutes with no print that repeat the last one. Counted, never a move."""
     open_clock_min: int
     """The session open's Eastern minute of day (570 for 09:30)."""
+    carried_mask: np.ndarray | None = None
+    """True at each minute that had no print (``None``: none carried)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -766,7 +795,7 @@ def load_bars_dir(bars_dir: Path | str) -> BarLoad:
             close_full = c_arr[last_print]
             open_full = np.where(seen, o_arr, close_full)
             sessions[day] = SessionBars(day, open_epoch, minutes, open_full, close_full,
-                                        carried, open_clock)
+                                        carried, open_clock, ~seen)
     return BarLoad(sessions, skipped, read, rejected, outside, len(paths), first_day, last_day)
 
 
@@ -787,6 +816,22 @@ class Window:
     exit_kind: str
     gross_bp: float
     net_bp: float
+    on_carried_minute: bool = False
+    """The signal, fill or exit print (or a price the exit rule watched) was a carried
+    minute: the last real print, stated and never zero, but not observed at that minute."""
+
+
+def _on_carried_minute(h: Hypothesis, s: SessionBars, t: int, exit_k: int) -> bool:
+    """Whether any bar this window's result rests on had no print of its own."""
+    mask = s.carried_mask
+    if mask is None or s.carried == 0:
+        return False
+    last = min(exit_k, s.minutes - 1)
+    if h.exit["rule"] == "fixed_minutes":
+        bars: Sequence[int] = (t - 1, t, last)
+    else:
+        bars = range(t - 1, last + 1)      # every close the exit rule was watching
+    return any(bool(mask[k]) for k in bars)
 
 
 def _signals(h: Hypothesis, s: SessionBars) -> Iterator[tuple[int, int]]:
@@ -843,7 +888,7 @@ def windows_for_session(h: Hypothesis, s: SessionBars, *, cost_bp: float) -> lis
         exit_k, exit_price, kind = _exit(h, s, t, side, fill_price)
         gross = side * (exit_price / fill_price - 1.0) * _BP
         out.append(Window(s.day, side, t, t, fill_price, exit_k, exit_price, kind, gross,
-                          gross - cost_bp))
+                          gross - cost_bp, _on_carried_minute(h, s, t, exit_k)))
     return out
 
 
@@ -980,9 +1025,10 @@ def _holdout_check(train: Mapping[str, Any], hold: Mapping[str, Any]) -> dict[st
     out: dict[str, Any] = {"floor_windows": HOLDOUT_FLOOR_WINDOWS,
                            "required_size_ratio": HOLDOUT_MIN_RATIO,
                            "same_sign": None, "size_ratio": None, "passed": False}
-    if hold["n_windows"] < HOLDOUT_FLOOR_WINDOWS:
-        out["reason"] = (f"hold-out has {hold['n_windows']} windows, below its floor of "
-                         f"{HOLDOUT_FLOOR_WINDOWS}")
+    if hold["insufficient"]:
+        out["reason"] = (f"hold-out has {hold['n_windows']} windows over {hold['n_days']} "
+                         f"sessions, below its floor of {HOLDOUT_FLOOR_WINDOWS} windows and "
+                         f"{HOLDOUT_FLOOR_DAYS} sessions")
         return out
     tm, hm = train["mean_bp_net"], hold["mean_bp_net"]
     if tm is None or hm is None or tm == 0:
@@ -1017,7 +1063,7 @@ def _verdict(train: Mapping[str, Any], hold: Mapping[str, Any], holm_p: float | 
     if holm_p >= ALPHA:
         return NO_DIFFERENCE, (f"the Holm-adjusted p of {holm_p:.4f} does not clear "
                                f"{ALPHA} for the family; the unadjusted t is not the bar")
-    if hold["n_windows"] < HOLDOUT_FLOOR_WINDOWS:
+    if hold["insufficient"]:
         return INSUFFICIENT, str(check["reason"]) + ": the train result cannot be confirmed"
     if not check["passed"]:
         return NO_DIFFERENCE, f"cleared the bar on train but not the hold-out: {check['reason']}"
@@ -1031,7 +1077,7 @@ def _row(h: Hypothesis, registry: Registry, load: BarLoad, bar_source: str,
     train_w = [w for w in windows if w.day < cutoff]
     hold_w = [w for w in windows if w.day >= cutoff]
     train = _block(train_w, floor=FLOOR_WINDOWS, floor_days=FLOOR_DAYS)
-    hold = _block(hold_w, floor=HOLDOUT_FLOOR_WINDOWS, floor_days=1)
+    hold = _block(hold_w, floor=HOLDOUT_FLOOR_WINDOWS, floor_days=HOLDOUT_FLOOR_DAYS)
     days = sorted(load.sessions)
     return {
         "name": h.name,
@@ -1047,6 +1093,7 @@ def _row(h: Hypothesis, registry: Registry, load: BarLoad, bar_source: str,
         "sessions_graded": len(windows),
         "sessions_without_signal": no_signal,
         "windows_cut_by_session_end": sum(1 for w in windows if w.exit_kind == "session_end"),
+        "windows_on_carried_minutes": sum(1 for w in windows if w.on_carried_minute),
         "train": train,
         "holdout": hold,
     }
@@ -1084,6 +1131,11 @@ def grade(registry: Registry, log: RegistryLog, load_bars: Callable[[], BarLoad]
         family[f"\x00not-graded-{i}"] = None
     adjusted = holm_adjust(family)
     p_bar = ALPHA / k
+    # Holm's own step for each member: the i-th smallest p (ties by key, as holm_adjust
+    # sorts) is compared with alpha / (K - i). A pass ALSO needs every better step to pass,
+    # which is what the adjusted p carries.
+    ranked = sorted(family.items(), key=lambda kv: (1.0 if kv[1] is None else kv[1], kv[0]))
+    step_p_bar = {key: ALPHA / (len(family) - i) for i, (key, _pv) in enumerate(ranked)}
     for r in rows:
         train, hold = r["train"], r["holdout"]
         holm_p = adjusted.get(r["name"])
@@ -1096,6 +1148,9 @@ def grade(registry: Registry, log: RegistryLog, load_bars: Callable[[], BarLoad]
             "bonferroni_p_bar": p_bar,
             "bonferroni_abs_t_bar": (student_t_abs_bar(p_bar, train["df"])
                                      if train["df"] else None),
+            "holm_step_p_bar": step_p_bar[r["name"]],
+            "holm_step_abs_t_bar": (student_t_abs_bar(step_p_bar[r["name"]], train["df"])
+                                    if train["df"] else None),
             "clears_bar": bool(holm_p is not None and holm_p < ALPHA),
         }
         r["holdout_check"] = check
@@ -1114,7 +1169,8 @@ def grade(registry: Registry, log: RegistryLog, load_bars: Callable[[], BarLoad]
         "bootstrap": {"draws": BOOTSTRAP_DRAWS, "seed": BOOTSTRAP_SEED,
                       "level": BOOTSTRAP_LEVEL},
         "floors": {"windows": FLOOR_WINDOWS, "days": FLOOR_DAYS,
-                   "holdout_windows": HOLDOUT_FLOOR_WINDOWS},
+                   "holdout_windows": HOLDOUT_FLOOR_WINDOWS,
+                   "holdout_days": HOLDOUT_FLOOR_DAYS},
         "bars": {"source": bar_source, "files": load.files, "bars_read": load.bars_read,
                  "bars_rejected": dict(sorted(load.bars_rejected.items())),
                  "bars_outside_regular_session": load.bars_outside_regular,
@@ -1156,10 +1212,13 @@ def render_table(result: Mapping[str, Any]) -> str:
                f"{r['round_trip_cost_bp']:g} bp")
     out.append(f"bootstrap: {bs['draws']} draws, seed {bs['seed']}, "
                f"{bs['level']:.0%} percentile interval of the mean, resampling sessions")
+    out.append("registry log: a plain file. Editing, deleting or back-dating its lines, or "
+               "pointing at another log, is not detected; K is only as complete as the log.")
     out.append("")
     width = min(48, max([len("hypothesis"), *(len(r["name"]) for r in result["hypotheses"])]))
     head = (f"{'hypothesis':<{width}} {'verdict':<27} {'n':>5} {'mean bp':>8} {'t':>6} "
-            f"{'95% interval bp':>18} {'Holm p':>8} {'bar |t|':>7} {'hold n':>6} {'hold bp':>8}")
+            f"{'95% interval bp':>18} {'Holm p':>8} {'Bonf |t|':>8} {'Holm |t|':>8} "
+            f"{'hold n':>6} {'hold bp':>8}")
     out.append(head)
     out.append("-" * len(head))
     for row in result["hypotheses"]:
@@ -1170,8 +1229,12 @@ def render_table(result: Mapping[str, Any]) -> str:
             f"{row['name'][:width]:<{width}} {row['verdict']:<27} {tr['n_windows']:>5} "
             f"{_num(tr['mean_bp_net']):>8} {_num(tr['t']):>6} {interval:>18} "
             f"{_p(bar['holm_adjusted_p']):>8} "
-            f"{_num(bar['bonferroni_abs_t_bar'], '.2f'):>7} {ho['n_windows']:>6} "
+            f"{_num(bar['bonferroni_abs_t_bar'], '.2f'):>8} "
+            f"{_num(bar['holm_step_abs_t_bar'], '.2f'):>8} {ho['n_windows']:>6} "
             f"{_num(ho['mean_bp_net']):>8}")
+    out.append("pass = Holm p below alpha on train. Bonf |t| is the strictest bar (alpha / K); "
+               "Holm |t| is this row's own step (alpha / (K - rank + 1)), and a pass also "
+               "needs every better-ranked row to have passed.")
     out.append("")
     for row in result["hypotheses"]:
         out.append(f"{row['name']}: {row['verdict']} - {row['reason']}")
@@ -1179,7 +1242,8 @@ def render_table(result: Mapping[str, Any]) -> str:
         out.append(f"    span {row['date_span']['first']} to {row['date_span']['last']}; "
                    f"{row['sessions_graded']} sessions with a signal, "
                    f"{row['sessions_without_signal']} without; {sk['count']} skipped; "
-                   f"{row['windows_cut_by_session_end']} cut by the close")
+                   f"{row['windows_cut_by_session_end']} cut by the close; "
+                   f"{row['windows_on_carried_minutes']} on a carried minute")
     out.append("")
     out.append("Verdicts are INSUFFICIENT, NO DIFFERENCE SHOWN or CANDIDATE FOR A SHADOW ARM; "
                "nothing here is a recommendation.")
