@@ -148,8 +148,13 @@ def rule_grid(pf, table: list[str]) -> dict:
             intent = single_leg(quote=q, limit_price=ask, quantity=1)
             ctx = RuleContext(account=_account(pf, held_lots, ask), config=cfg,
                               now=TRADING_TS, asof=ASOF)
-            decision = evaluate(intent, ctx)
-            assert len(decision.verdicts) == len(RULES) == 18
+            # The eighteen rules this golden was recorded with. Rule 19 (the model
+            # may only lower, LLM-JEV) is switched off by default and is a different
+            # question -- whether capital events move a decision -- so it is not part
+            # of this identity; it has its own tests (tests/test_jev_hook.py).
+            eighteen = [r for r in RULES if getattr(r, "rule_code", None) != "R19"]
+            decision = evaluate(intent, ctx, rules=eighteen)
+            assert len(decision.verdicts) == len(eighteen) == 18
             ids = []
             for v in decision.verdicts:
                 text = f"{v.rule}|{int(v.passed)}|{v.detail}"

@@ -20,6 +20,7 @@ from dataclasses import dataclass, fields
 
 from tbot.data.events import earnings_coverage, is_in_event_window
 from tbot.market_calendar import ET, can_submit_order, session_for
+from tbot.risk import jev_hook
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
 from tbot.risk.portfolio import per_contract_ceiling
@@ -1113,6 +1114,40 @@ def r18_no_zero_dte_premium(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     return Verdict.ok("R18")
 
 
+def r19_the_model_may_only_lower(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """A model's word may stop one opening-drive entry; it can never make one.
+
+    Off by default (``llm_jev_lower_enabled`` is a host-only key, False in
+    ``DEFAULTS``), and when off this rule passes without reading a file. When on
+    it reads ONE thing, the board file the sidecar writes atomically, and refuses
+    only when that file holds a FRESH answer about THIS fire whose word
+    contradicts the entry's side: ``no`` to "will TSLA be higher in an hour" against
+    a call, ``yes`` against a put. Everything else -- a missing, bad, stale or
+    for-another-subject board, an ``unclear``, agreement -- is NO EFFECT, with a
+    MISSED row in ``llm_hook.jsonl``. It never waits on a model, never opens a
+    database and never makes an entry larger, earlier or more likely. See
+    :mod:`tbot.risk.jev_hook` for the latch that keeps a refused fire refused.
+
+    It runs LAST and only when every other rule has passed (see ``evaluate``): a
+    "cancel" of an order another rule had already refused cancels nothing, and
+    must not consume the fire's latch.
+    """
+    meta = intent.meta or {}
+    rights = [leg.quote.right for leg in intent.legs if not leg.is_short]
+    d = jev_hook.decide(config=ctx.config, strategy=meta.get("strategy"),
+                        is_exit=bool(meta.get("exit")), rights=rights, now=ctx.now,
+                        market_day=ctx.asof)
+    if d.refuses:
+        return Verdict.fail("R19", d.reason)
+    if d.outcome in (jev_hook.Outcome.OFF, jev_hook.Outcome.NOT_APPLICABLE):
+        return Verdict.ok("R19")
+    return Verdict.ok("R19", f"{d.outcome}: {d.reason}"[:300])
+
+
+r19_the_model_may_only_lower.after_the_others = True        # type: ignore[attr-defined]
+r19_the_model_may_only_lower.rule_code = "R19"              # type: ignore[attr-defined]
+
+
 RULES: list[RuleFn] = [
     r13_session_gate,        # cheapest and most often decisive, so first
     r8_limit_orders_only,
@@ -1132,6 +1167,7 @@ RULES: list[RuleFn] = [
     r15_concurrent_exposure,
     r16_operator_limits,
     r14_buying_power,
+    r19_the_model_may_only_lower,   # last, and only if every rule above passed
 ]
 
 
@@ -1153,6 +1189,13 @@ def evaluate(intent: OrderIntent, ctx: RuleContext, *, stop_early: bool = False,
     """
     verdicts: list[Verdict] = []
     for rule in (RULES if rules is None else rules):
+        if getattr(rule, "after_the_others", False) and any(not v.passed for v in verdicts):
+            # A rule that can only CANCEL an approved order has nothing to cancel
+            # once another rule has refused it. Recorded, so the verdict count is
+            # still one per rule and the skip is visible.
+            verdicts.append(Verdict.ok(getattr(rule, "rule_code", rule.__name__),
+                                       "not evaluated: another rule already refused"))
+            continue
         v = rule(intent, ctx)
         verdicts.append(v)
         if stop_early and not v.passed:

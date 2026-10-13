@@ -1232,8 +1232,18 @@ DEFAULTS: dict[str, Any] = {
     "llm_preopen_enabled": True,
     "llm_mimo_enabled": True,
     "llm_jev_enabled": True,
+    # The decision hook (rule R19), both HOST-ONLY (`NEVER_SHARED`) and both off.
+    # `lower`: a fresh Jev answer about the fire, from the board file the sidecar
+    # writes, may REFUSE one opening-drive entry; it can never make one, and it
+    # never waits. Arming is `TBOT_LLM_JEV_LOWER_ENABLED=true` in `.env`, then a
+    # restart while flat; rollback is the line removed. `raise` is NOT IMPLEMENTED:
+    # nothing reads it, `tbot.risk.jev_hook.jev_raise` raises NotImplementedError, and
+    # a model may make the bot do less, never more.
     "llm_jev_lower_enabled": False,
     "llm_jev_raise_enabled": False,
+    # How old a board entry may be, in minutes, and still count. Older is "no view"
+    # and a MISSED row, never a refusal. 1..120; anything else reads as 20.
+    "llm_jev_board_max_age_min": 20.0,
     # Which OpenRouter path the decision model uses. The alpha path was never
     # called and is never a fallback; it is selectable here and nowhere else.
     "llm_decision_path": "v1_systemone",

@@ -333,9 +333,20 @@ def test_a_settings_row_switched_paid_models_on():
     assert accepted == {}
 
 
+# The decision hook's keys (LLM-JEV). They are read by ``tbot.risk.jev_hook`` from the
+# configuration the rules are handed, not by ``LlmSettings`` (which prices and gates
+# CALLS), so they are named here rather than in ``NEW_KEYS``; each is host-only, and
+# ``tests/test_jev_hook.py`` pins their defaults, their readers and that nothing reads
+# the "raise" switch.
+HOOK_KEYS = {"llm_jev_lower_enabled", "llm_jev_raise_enabled", "llm_jev_board_max_age_min"}
+
+
 def test_every_llm_key_has_a_reader_and_a_bound():
     new = {k for k in DEFAULTS if k.startswith("llm_")} - OLD_KEYS
-    assert new == set(NEW_KEYS), f"an llm_ key with no reader or no test: {sorted(new ^ set(NEW_KEYS))}"
+    assert new == set(NEW_KEYS) | HOOK_KEYS, \
+        f"an llm_ key with no reader or no test: {sorted(new ^ (set(NEW_KEYS) | HOOK_KEYS))}"
+    for key in HOOK_KEYS:
+        assert key in NEVER_SHARED, f"{key} could be set from a settings row"
     base = load_config(env={})
     for key in NEW_KEYS:
         assert key in NEVER_SHARED and key not in BOUNDS, key

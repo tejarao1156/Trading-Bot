@@ -77,6 +77,10 @@ NOT_YET_READ: frozenset[str] = frozenset({
     "source_x_syndication_enabled", "source_google_news_enabled",
     # Pattern-day-trade handling, declared and never consulted.
     "day_trade_policy",
+    # The Jev hook's "raise" half is deliberately not built: a model may make the
+    # bot do less, never more. `tbot.risk.jev_hook.jev_raise` raises, and a test
+    # fails the build if anything in `src` calls it.
+    "llm_jev_raise_enabled",
 })
 """Declared in DEFAULTS and read by no part of the system, so not offered here.
 
@@ -120,6 +124,11 @@ NEVER_SHARED: frozenset[str] = frozenset({
     "llm_month_ceiling_usd", "llm_cap_news", "llm_cap_drive", "llm_cap_canary",
     "llm_news_per_hour_cap", "llm_window_end_margin_min", "llm_call_timeout_s",
     "llm_max_completion_tokens",
+    # The decision hook. A settings row that could arm a model's power to refuse an
+    # entry, or loosen how old its word may be, is a second path into the risk
+    # rules; both are host decisions, read from the configuration this process
+    # runs with and set in the environment.
+    "llm_jev_lower_enabled", "llm_jev_raise_enabled", "llm_jev_board_max_age_min",
 })
 """Keys that never travel through the settings table, in either direction.
 
