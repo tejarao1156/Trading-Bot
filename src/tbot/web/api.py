@@ -6238,6 +6238,13 @@ _SWITCH_WHAT: dict[str, str] = {
     "llm_enabled": (
         "Model layer: lets a language model classify news. It never prices, sizes "
         "or decides."),
+    "llm_jev_lower_enabled": (
+        "Jev may refuse: a fresh Jev answer about the opening drive's next fire, from "
+        "the sidecar's board file, may stop that one entry. It can only refuse, never "
+        "add or enlarge an order. Host-only; off unless set in the environment."),
+    "llm_jev_raise_enabled": (
+        "Jev may raise: NOT BUILT. A model may make the bot do less, never more, so "
+        "nothing reads this and changing it does nothing."),
 }
 
 # Keys that are COPIES of another key, written by the application at start so older readers
@@ -6460,6 +6467,30 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
                  "changes nothing: to change a switch, put the line shown in .env and "
                  "restart. A TBOT_ line outranks a settings-table row."),
     }
+
+
+def _jev_readout(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The Jev sidecar's board, the hook's switches and today's hook outcomes.
+
+    Read from the board file and the hook's own log in the data directory and from
+    nothing else: no database, no model layer, no call. Absent is absent: a board
+    that is missing, malformed or old says so and is never shown as healthy.
+    ``board_age_s`` is the sidecar's own last write, so a dead sidecar is an old
+    number here, drawn as stale by the page.
+    """
+    from tbot.risk.jev_hook import summary
+
+    cfg = state.config or {}
+    try:
+        out = summary(cfg.get("data_dir"), now)
+    except Exception as exc:                          # a panel never raises
+        log.debug("jev board not readable", exc_info=True)
+        out = {"available": False, "note": f"not readable: {type(exc).__name__}"}
+    out["lower_enabled"] = cfg.get("llm_jev_lower_enabled") is True
+    out["raise_enabled"] = False
+    out["raise_note"] = "not built: a model may make the bot do less, never more"
+    out["max_age_min"] = cfg.get("llm_jev_board_max_age_min")
+    return out
 
 
 # ---- positions, quote, chain age, calendar, mandate ----
@@ -9412,19 +9443,20 @@ def create_app(state: DashboardState) -> FastAPI:
         configuration and not a fault -- the deterministic path is the floor and
         does not need a model.
         """
+        now = dt.datetime.now(dt.UTC)
+        jev = _jev_readout(state, now)
         panel = getattr(state, "agents", None)
         if panel is None:
-            return {"available": False,
+            return {"available": False, "jev": jev,
                     "note": ("the agent layer is off in this process -- no "
                              "OPENROUTER_API_KEY, or llm_enabled is false -- so "
                              "the deterministic path decides at its own "
                              "confidence ceiling")}
         try:
-            return {"available": True,
-                    **panel.status(dt.datetime.now(dt.UTC))}
+            return {"available": True, "jev": jev, **panel.status(now)}
         except Exception as exc:                   # never break the panel
             log.debug("agent layer status unavailable", exc_info=True)
-            return {"available": False,
+            return {"available": False, "jev": jev,
                     "note": f"agent status not readable: {type(exc).__name__}"}
 
     @app.get("/api/lab")
