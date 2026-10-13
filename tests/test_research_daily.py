@@ -682,7 +682,9 @@ def test_the_research_report_was_served_with_no_age(env):
     assert fresh["available"] is True and fresh["market_date"] == "2026-10-13"
     assert fresh["input_dates"] == ["2026-10-12", "2026-10-13"]
     assert fresh["generated_at"] and fresh["generated_age_s"] is not None
-    assert 1799 <= fresh["generated_age_s"] <= 1900 and fresh["stale"] is False
+    # the age is the injected 30 minutes plus however long the real run took between writing the report and
+    # serving it; the upper bound was 100 s and failed under machine load (13 Oct, verifier finding F4)
+    assert 1799 <= fresh["generated_age_s"] <= 1800 + 900 and fresh["stale"] is False
 
     next_evening = _served(env, dt.datetime(2026, 10, 14, 16, 30, tzinfo=ET))
     assert next_evening["stale"] is True
