@@ -1307,6 +1307,16 @@ class Application:
         # The cycle's own stopwatch, for the one stage that must not add to a
         # cycle that is already late (`_settle_postmortems`).
         cycle_started = time.monotonic()
+        # Both clocks, started the instant the cycle's clock is made (OPS-D1).
+        # `time.monotonic()` above does not advance while the host sleeps, so
+        # it cannot tell a cycle that ran for four seconds from one that slept
+        # through the close; the engine measures the difference between it and
+        # the wall clock, refuses to send on a stale cycle, and -- here, between
+        # cycles -- notices a sleep nobody was running through. Duck-typed
+        # because a hand-built Application may carry a stand-in engine.
+        begin_cycle = getattr(self.engine, "begin_cycle", None)
+        if callable(begin_cycle):
+            begin_cycle(at)
         # The bar clock, FIRST, before anything that can raise (WB-D, design
         # 4.4): every read of the Webull book this cycle is made at this one
         # instant, so a failing rate refresh or bar refresh cannot leave a stale
@@ -2637,8 +2647,11 @@ class Application:
             # (which is always L4/L3 -- entries are gated to it). Without
             # this a trade opened healthy and left running through an outage
             # that froze its exit was taught as an ordinary market loss
-            # (learning-core#6).
-            level=str(result.level).split("_")[0],
+            # (learning-core#6). A cycle the host slept through, or began
+            # after it had, is degraded in the same sense (OPS-D1): the
+            # decisions held across it saw no observations for that time.
+            level=("L0" if getattr(self.engine, "host_slept_this_cycle", False)
+                   else str(result.level).split("_")[0]),
             iv_marks=iv_marks,
         )
 
@@ -4687,7 +4700,11 @@ def _refusal_code(err: str) -> str:
         return "STAGE_ERROR"
     if ": " in err and err.split(":", 1)[0].strip() in (
             "news", "chain", "exits", "propose", "marks", "reconcile",
-            "discovery"):
+            "discovery",
+            # OPS-D1: a cycle that slept, or whose clock ran past the bell, is
+            # a stage that did not complete -- filed where the page already
+            # says "a step failed", with the seconds in the detail.
+            "host_sleep_gap", "stale_clock"):
         return "STAGE_ERROR"
     return "NO_CANDIDATE"
 

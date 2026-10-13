@@ -22,6 +22,7 @@ truncated rather than allowed to run into the next tick (EC-92).
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import logging
 import math
@@ -34,6 +35,7 @@ from dataclasses import dataclass, field, fields, replace
 from tbot.broker.base import (
     VENUE_UNKNOWN,
     Broker,
+    BrokerError,
     Fill,
     PlacedOrder,
     Protection,
@@ -50,6 +52,14 @@ from tbot.ops.health import (
     CapabilityLadder,
     Level,
     venue_halt_reason,
+)
+from tbot.ops.hostclock import (
+    STAGE_HOST_SLEEP_GAP,
+    CycleWatch,
+    HostClock,
+    gap_threshold_s,
+    real_host_clock,
+    wake_between,
 )
 from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt, float_state
 from tbot.risk.exit_arms import (
@@ -107,7 +117,21 @@ __all__ = [
     "VENUE_FILL_KEY_PREFIX",
     "CycleResult",
     "Engine",
+    "HostSleptError",
 ]
+
+
+class HostSleptError(BrokerError):
+    """Raised before an order is sent, because this cycle's clock cannot be trusted.
+
+    A :class:`~tbot.broker.base.BrokerError` on purpose: it is the same kind of
+    refusal the adapter already makes when there is no time left -- *nothing was
+    sent* -- and every handler that treats a refused submit correctly already
+    catches that. Never raised after a send; the only place it is raised is
+    :meth:`Engine._offer_budget`, on :meth:`Engine._clear_to_send`'s word,
+    immediately before one.
+    """
+
 
 PROTECTIVE_ORDERS_KEY = "protective_orders_enabled"
 """The one config key that arms the standing sell. ``False`` in ``DEFAULTS``.
@@ -1253,6 +1277,49 @@ class Engine:
     this process and always answers.
     """
 
+    host_clock: HostClock | None = None
+    """Both clocks, read together, for the host-sleep guard (OPS-D1).
+
+    ``None`` is the real pair (UTC wall time and ``time.monotonic``). A callable
+    so a test can put a machine to sleep -- wall clock +600 s, monotonic +2 s --
+    without sleeping. See :mod:`tbot.ops.hostclock`, which says what the guard
+    is for and what it is not.
+
+    **Writer:** :meth:`begin_cycle`, called first thing by the loop
+    (``Application.run_once``), and :meth:`_open_watch` for a bare ``tick``.
+    **Readers:** :meth:`_stale_cycle` at the stage boundaries, and
+    :meth:`_clear_to_send` immediately before every order. **Across a restart:**
+    nothing is carried and nothing needs to be -- a new process reconciles
+    before its first decision anyway. **Which venue:** none; a sleep is a
+    property of the host, not of an account.
+    """
+    _armed_watch: CycleWatch | None = field(default=None, repr=False)
+    """The stopwatch the loop started for the tick it is about to run."""
+    _watch: CycleWatch | None = field(default=None, repr=False)
+    """The stopwatch of the tick in progress; ``None`` outside one, and then
+    every guard below reads "nothing seen" and the engine behaves as before."""
+    _watch_result: CycleResult | None = field(default=None, repr=False)
+    """The tick in progress's own result, so a refusal made deep inside a stage
+    can say so in the cycle record without a ``result`` argument threaded
+    through every caller."""
+    _last_look: tuple[dt.datetime, float] | None = field(default=None, repr=False)
+    """The last point at which both clocks were read together (the last cycle
+    start, or the moment a sleep was found): what a wake *between* cycles is
+    measured from."""
+    _wake_note: str | None = field(default=None, repr=False)
+    """A sleep found between cycles, waiting to be written into the next
+    tick's record. Consumed by :meth:`_open_watch`."""
+    host_slept_this_cycle: bool = False
+    """Did the host sleep through some part of the cycle that just ran?
+
+    True from the moment a sleep is found (inside the cycle, or between it and
+    the one before) until the next tick opens. ``Application._learn`` reads it
+    and settles with a degraded level, so a decision held through the sleep is
+    stamped impaired and never taught as a market condition: "periods when the
+    system was degraded are excluded" applies to a machine that was not there
+    exactly as it does to a dead feed. **Writer:** :meth:`_open_watch` and
+    :meth:`_declare_stale`. **Reader:** ``Application._learn``, the same cycle."""
+
     # ------------------------------------------------------------------ tick
     def tick(self, now: dt.datetime) -> CycleResult:
         started = time.monotonic()
@@ -1262,6 +1329,10 @@ class Engine:
 
         result = CycleResult(at=local, level=self.ladder.level, market_open=market_open)
         self.cycles += 1
+        # This cycle's two stopwatches (OPS-D1). Claimed here, from the loop,
+        # where the clock it holds was made: see `tbot.ops.hostclock` for why a
+        # monotonic budget cannot see the host sleep and the wall clock can.
+        self._open_watch(now, result)
 
         # The attempt counters are per session, because the session is part of
         # what they count. Dropped on the turnover so a process that runs for
@@ -1323,6 +1394,14 @@ class Engine:
 
         result.news_items = len(news)
         result.chain_contracts = len(snapshot.quotes) if snapshot else 0
+        # A cycle that slept through its own ingest holds a clock and a book
+        # that are both old, and what it fetched after waking is stamped with
+        # the clock it went to sleep on. Nothing below may be believed, not
+        # even the spot trail, which would record the post-wake price at the
+        # pre-sleep time. See `_stale_cycle`.
+        if self._stale_cycle(result, "after the ingest"):
+            result.elapsed_s = time.monotonic() - started
+            return result
         if snapshot is not None and fetched_chain:
             # Only on a real fetch. Re-noting a reused snapshot would fill the
             # spot trail with copies of one price and make a flat weekend look
@@ -1556,7 +1635,7 @@ class Engine:
                 # order-history read when there is not enough left to pay for
                 # it, which is the difference between discovery seeing less on
                 # one cycle and the cycle overrunning.
-                self._offer_budget(started)
+                self._offer_budget(started, sending=False)
                 found = list(self.broker.reconcile() or [])
                 self.reconciled = True
                 reconciled_now = True
@@ -1581,6 +1660,13 @@ class Engine:
         except Exception as exc:
             log.exception("venue fill discovery failed; the book is unchanged")
             result.errors.append(f"discovery: {type(exc).__name__}: {exc}")
+
+        # What the venue holds is now booked, and that is true whatever the
+        # clock says. What this cycle was about to *do* about it was decided on
+        # a clock and a book that a sleep may have just made old.
+        if self._stale_cycle(result, "after the venue was reconciled"):
+            result.elapsed_s = time.monotonic() - started
+            return result
 
         # 4a. What the venue says is standing against each open position.
         #
@@ -1670,11 +1756,23 @@ class Engine:
             #     on resting -- which is what keeps it consistent with the rule
             #     that no halt, gate or budget may take a protective order off.
             try:
-                self._maintain_protection(now, marks, snapshot, result)
+                # Placing, amending and cancelling a standing sell are orders
+                # priced off this cycle's book; a cycle that slept through the
+                # exit stage maintains none of them (OPS-D1).
+                if not self._stale_cycle(
+                        result, "after the exits and before the standing sells"):
+                    self._maintain_protection(now, marks, snapshot, result)
             except Exception as exc:
                 log.exception("the standing sells could not be maintained; "
                               "in-process exits are unaffected")
                 result.errors.append(f"protection: {type(exc).__name__}: {exc}")
+
+        # A sleep during the exit stage -- a submit polls the venue for up to
+        # the cycle budget, in monotonic seconds -- leaves a cycle with a stale
+        # clock about to open a position on it. No entry is built on one.
+        if self._stale_cycle(result, "before the entry stage"):
+            result.elapsed_s = time.monotonic() - started
+            return result
 
         # 5b. The approval gate. **After the exits, deliberately.**
         #
@@ -1953,7 +2051,9 @@ class Engine:
                 # whole cadence, sixty seconds live, and the cycle that opened
                 # a position is exactly the one that can end in a crash, a
                 # deploy or a laptop lid.
-                self._arm_protection(order, now, result)
+                if not self._stale_cycle(
+                        result, "after the entry and before its standing sell"):
+                    self._arm_protection(order, now, result)
             except Exception as exc:
                 # The outcome is unknown, so the key is not retired: the next
                 # cycle's identical proposal reuses it and the venue returns the
@@ -1962,6 +2062,207 @@ class Engine:
 
         result.elapsed_s = time.monotonic() - started
         return result
+
+    # ------------------------------------------------- host sleep (OPS-D1)
+    def begin_cycle(self, now: dt.datetime) -> None:
+        """Start this cycle's two stopwatches. The loop's first act of a cycle.
+
+        Called by ``Application.run_once`` at the instant it makes the clock it
+        will hand to :meth:`tick` -- not from inside ``tick``, because the stages
+        that run before it (rates, the chart, the spot poll, the venue check)
+        are network calls too, and a machine that slept in one of them arrives
+        at ``tick`` holding a clock that is already old.
+
+        It also does the second half of the guard: the look *between* cycles.
+        If the wall clock has moved on by more than three cadences since the
+        last cycle began and the monotonic clock saw almost none of it, the
+        host was asleep while no cycle was running. No single cycle can see
+        that, and what it leaves behind is a book, a set of marks and a list of
+        what the venue holds that are all from before the sleep. The next
+        decision is therefore taken through the engine's own first-reconcile
+        gate (``reconciled = False``), the one every restart already goes
+        through, and the finding is written into that cycle's record.
+
+        Never raises: a clock that cannot be read leaves the engine behaving
+        exactly as it did before this guard existed.
+        """
+        try:
+            clock = self.host_clock or real_host_clock
+            config = getattr(self, "config", None)
+            limit = gap_threshold_s(config)
+            watch = CycleWatch(clock, now, limit)
+            self._armed_watch = watch
+            look = (watch.wall0, watch.mono0)
+            previous, self._last_look = self._last_look, look
+            if previous is None:
+                return
+            cadence = float((config or {}).get("cycle_seconds") or 60.0)
+            wake = wake_between(previous, look, cadence_s=cadence,
+                                threshold_s=limit)
+            if wake is None:
+                return
+            self.reconciled = False
+            self._wake_note = (
+                f"{STAGE_HOST_SLEEP_GAP}: the host slept {wake.slept_s:.0f}s "
+                f"between cycles (consecutive cycle starts were "
+                f"{wake.wall_gap_s:.0f}s apart on the wall clock and "
+                f"{wake.mono_gap_s:.0f}s on the monotonic clock; the cadence "
+                f"is {cadence:.0f}s and the limit {limit:.0f}s). The book, "
+                f"the marks and the venue's order list held from before the "
+                f"sleep are not trusted: this cycle reconciles with the venue "
+                f"before it decides anything")
+            log.error("%s", self._wake_note)
+        except Exception:
+            log.exception("the host clock guard could not start this cycle's "
+                          "stopwatch; the cycle goes on without it")
+
+    def _open_watch(self, now: dt.datetime, result: CycleResult) -> None:
+        """Claim the stopwatch the loop armed for this tick, or start one now.
+
+        A tick the loop did not arm (a test, a replay, ``--once``) is measured
+        from its own start, which is still all of the cycle it controls. A
+        stopwatch armed for a different clock is not reused: it measured some
+        other cycle. Never raises.
+        """
+        try:
+            armed, self._armed_watch = self._armed_watch, None
+            if armed is None or armed.cycle_now != now:
+                armed = CycleWatch(self.host_clock or real_host_clock, now,
+                                   gap_threshold_s(getattr(self, "config", None)))
+            self._watch = armed
+            self._watch_result = result
+            self.host_slept_this_cycle = False
+            note, self._wake_note = self._wake_note, None
+            if note is not None:
+                result.errors.append(note)
+                self.host_slept_this_cycle = True
+        except Exception:
+            self._watch = None
+            self._watch_result = None
+            log.exception("the host clock guard could not open this cycle's "
+                          "stopwatch; the cycle goes on without it")
+
+    def _declare_stale(self, note: str, *, slept: bool) -> None:
+        """Write a refusal into the cycle record, once, and arrange the recovery.
+
+        **Loud, not silent.** The sentence goes in ``result.errors`` -- which is
+        what ``/api/cycles`` serves and ``app._record_refusals`` files in the
+        rejection table, so it survives a restart and reaches the page -- and
+        in the log at ERROR. The cycle's level reads ``L0_HALTED`` for the
+        record: nothing may be sent this cycle, which is what that level means,
+        and learning reads the level of a cycle to exclude a period the system
+        was degraded in. The ladder itself is not touched; the next cycle
+        evaluates it from live health as always.
+
+        **Recovery is the existing path.** ``reconciled = False`` makes the next
+        tick take the gate that every restart takes: the venue is asked what
+        exists before any decision, on a fresh clock from the loop.
+        """
+        watch, result = self._watch, self._watch_result
+        if watch is None or result is None:
+            return
+        first = not (watch.said if slept else watch.session_said)
+        if slept:
+            watch.said = True
+        else:
+            watch.session_said = True
+        if not first:
+            return
+        result.errors.append(note)
+        result.level = Level.L0_HALTED
+        if slept:
+            self.host_slept_this_cycle = True
+            self.reconciled = False
+            # Counted from here, so the next cycle's look between starts does
+            # not find the same sleep a second time.
+            with contextlib.suppress(Exception):
+                self._last_look = watch.clock()
+        log.error("%s", note)
+
+    def _stale_cycle(self, result: CycleResult, where: str) -> bool:
+        """Has this cycle slept? The stage boundary's question; never raises.
+
+        ``True`` means the caller must stop and return the result as it
+        stands: nothing is sent, nothing is opened, and the record already says
+        why. ``False`` is a pair of clock reads and a subtraction, and every
+        cycle that has not slept goes straight through.
+
+        The caller passes ``result`` for symmetry and for the test that reads
+        the signature; the finding is written to the tick's own result
+        (:attr:`_watch_result`), which is the same object.
+        """
+        watch = self._watch
+        if watch is None:
+            return False
+        try:
+            note = watch.sleep_note(where)
+            if note is None:
+                return False
+            self._declare_stale(note, slept=True)
+            return True
+        except Exception:
+            log.exception("the host clock guard failed at %s; the cycle goes "
+                          "on as it would have without it", where)
+            return False
+
+    def _clear_to_send(self, now: dt.datetime | None = None) -> str | None:
+        """The sentence that stops an order, or ``None`` if it may go.
+
+        Two refusals, both made **before anything is sent**, which is the only
+        kind of refusal that costs nothing:
+
+        * the cycle slept (:meth:`CycleWatch.sleep_note`): its clock and every
+          price it holds are old by the sleep;
+        * the exchange is not open at the wall clock *now* -- the cycle's clock
+          moved on by the real elapsed time (:meth:`CycleWatch.session_note`).
+          This is "session end is judged at the moment of sending": a flatten
+          built at 15:47 for "13 min to close" and held thirteen minutes by a
+          hung call reaches the venue at 16:00:06, after the bell.
+
+        ``now`` is the clock of the stage asking. When it is given and is not
+        the clock of the tick in progress, the stage is being driven directly
+        (a test, a tool) and is not part of the cycle this stopwatch measures;
+        it is cleared, as it was before the guard existed.
+
+        Never raises. A guard that fails reads as "clear": the cost of a guard
+        bug must never be an exit that does not go.
+        """
+        watch = self._watch
+        if watch is None:
+            return None
+        if now is not None and now != watch.cycle_now:
+            return None
+        try:
+            note = watch.sleep_note("immediately before an order was sent")
+            if note is not None:
+                self._declare_stale(note, slept=True)
+                return note
+            note = watch.session_note()
+            if note is not None:
+                self._declare_stale(note, slept=False)
+                return note
+        except Exception:
+            log.exception("the host clock guard failed before an order; the "
+                          "order is judged as it would have been without it")
+        return None
+
+    def _forgive_refused_exits(self) -> None:
+        """An exit the clock guard refused was never sent, so nothing is unknown.
+
+        ``_run_exits`` treats every raise out of ``broker.submit`` as an exit
+        whose outcome is unknown: it marks the contract, and the next cycle
+        will not send a second sell until the venue has said nothing rests on
+        it. That is right for a place that timed out and wrong for a refusal
+        made *before* the place -- it would hold a flatten back a cycle, and
+        longer if the venue's open orders cannot be read, because of an order
+        that does not exist. The guard's own exception names itself in the
+        record the stage left, so the mark is lifted for exactly those
+        contracts and no others. A real submit that raised stays marked.
+        """
+        for occ, (_, why) in list(self._unsent_exit_cycles.items()):
+            if HostSleptError.__name__ in why:
+                self._unsent_exit_cycles.pop(occ, None)
+                self._exit_outcome_unknown.discard(occ)
 
     # ------------------------------------------------------ venue discovery
     def _book_discovered(self, orders: list[PlacedOrder], result: CycleResult,
@@ -2621,7 +2922,7 @@ class Engine:
 
     # ------------------------------------------------------------------ exits
     def _offer_budget(self, started: float | None, *,
-                      floor: float | None = None) -> None:
+                      floor: float | None = None, sending: bool = True) -> None:
         """Tell the broker how much of this cycle is left, before it is spent.
 
         A no-op for the simulator, which does no I/O. It matters for a venue on
@@ -2647,6 +2948,15 @@ class Engine:
         risk is reduced, so it is never gated on the permission to take new
         risk*. An exit that runs the cycle eight seconds long is strictly
         better than a stop that is never sent.
+
+        **It is also the last gate before an order (OPS-D1).** Called
+        immediately before every ``broker.submit`` -- entries and exits alike
+        -- it raises :class:`HostSleptError` when the cycle's clock cannot be
+        trusted (the host slept in it, or it has run past the bell), so that
+        nothing is sent. A floor does not override that: an exit priced and
+        timed on a clock that is no longer true is not the stop this docstring
+        is protecting. ``sending=False`` is for the one call that is not before
+        an order, the reconcile's.
         """
         if started is None:
             return
@@ -2658,6 +2968,15 @@ class Engine:
         except Exception:
             log.exception("broker refused a cycle budget; the submit goes ahead "
                           "on whatever ceiling it has of its own")
+        # The last thing before the order: the one line every submit passes
+        # through, entries and exits alike, and the one a stage cannot skip.
+        # Reconcile calls this too and sends nothing, so it says `sending`. A
+        # direct drive of the exit stage (`started is None`) has returned above
+        # and has no cycle's clock to be stale.
+        if sending:
+            why = self._clear_to_send()
+            if why is not None:
+                raise HostSleptError(why)
 
     def _trail_step(self, pos, *, now: dt.datetime, quote, mark: float | None,
                     sellable: float | None, spot: float | None,
@@ -3889,6 +4208,9 @@ class Engine:
         -- ``result.exits`` already had no reader beyond a length.
         """
         out: list[str] = []
+        # Before the counters below are read: a send the clock guard refused is
+        # neither an unknown outcome nor a run of "not sent" cycles.
+        self._forgive_refused_exits()
         # Drained, not copied: see `_late_venue_findings`. One event, reported
         # once, on the cycle it happened.
         out.extend(self._late_venue_findings)
@@ -4832,6 +5154,16 @@ class Engine:
         identity recorded there is withdrawn first, under the stamp it was
         placed with, and the exit waits if the venue will not let go of it.
         """
+        # Before anything is cancelled or sent for this exit (OPS-D1). The
+        # release below is itself a cancel priced off this cycle's book, and an
+        # exit that is going to be refused at the send must not first take the
+        # standing sell off the lot. The sentence comes back as the exit's
+        # outcome, exactly as the interlock's own refusals do, so it needs no
+        # new path through `_run_exits` and leaves `_exit_outcome_unknown`
+        # alone: nothing was sent, so no outcome is unknown.
+        stale = self._clear_to_send(now)
+        if stale is not None:
+            return stale
         broker = self._protective_venue()
         if broker is None:
             return self._orphaned_sell_on_the_lot(pos.occ_symbol)
