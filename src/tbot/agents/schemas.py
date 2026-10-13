@@ -25,6 +25,7 @@ __all__ = [
     "NewsView2",
     "PanelView",
     "Subject",
+    "YesNo",
     "parse_drive_view",
     "parse_news_view",
     "parse_news_view2",
@@ -53,6 +54,21 @@ class Subject(StrEnum):
     THIRD_PARTY = "third_party"
     UNCLEAR = "unclear"
     REVIEW = "review"          # unparseable: never an answer
+
+
+class YesNo(StrEnum):
+    """A closed yes/no/unclear answer, for the Jev view's one question.
+
+    Three answerable words and no sentinel: a view that could not be answered is
+    a status (``MISSED``) in the view's own table, never a fourth word here, so a
+    parser bug can never be read as a considered "unclear". There is no number
+    in this module's schemas and none is added: the integer the Jev view stores
+    lives with the view, not in a closed-word schema.
+    """
+
+    YES = "yes"
+    NO = "no"
+    UNCLEAR = "unclear"
 
 
 REVIEW = Direction.REVIEW

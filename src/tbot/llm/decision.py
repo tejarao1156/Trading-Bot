@@ -47,7 +47,7 @@ from types import MappingProxyType
 
 import httpx
 
-from tbot.agents.schemas import Conviction, Direction, Subject
+from tbot.agents.schemas import Conviction, Direction, Subject, YesNo
 from tbot.llm import hours
 from tbot.llm.budget import USE_SPECS
 from tbot.llm.client import leak_report, redact, usage_count, usd_to_micro
@@ -109,9 +109,10 @@ _KEY = re.compile(r"[a-z][a-z0-9_]{0,39}")
 VOCABULARY: frozenset[str] = frozenset(
     {d.value for d in Direction if d is not Direction.REVIEW}
     | {c.value for c in Conviction if c is not Conviction.NONE}
-    | {s.value for s in Subject if s is not Subject.REVIEW})
-"""The only option names a Choice may carry: the Direction, Conviction and Subject
-words. Free options would let a contract or a price travel as an "option"."""
+    | {s.value for s in Subject if s is not Subject.REVIEW}
+    | {y.value for y in YesNo})
+"""The only option names a Choice may carry: the Direction, Conviction, Subject and
+YesNo words. Free options would let a contract or a price travel as an "option"."""
 
 
 class ReviewReason(StrEnum):
@@ -243,6 +244,7 @@ class DecisionAnswer:
     claimed_probabilities: Mapping[str, float] | None = None
     claimed_confidence: float | None = None
     claimed_noul: float | None = None
+
 
 
 @dataclass(frozen=True, slots=True)

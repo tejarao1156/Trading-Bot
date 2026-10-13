@@ -425,8 +425,10 @@ def test_no_list_of_alternative_request_bodies_exists_in_the_model_layer():
 
 # ------------------------------------------------------------ what leaves the machine
 def test_a_choice_option_outside_the_vocabulary_cannot_even_be_built():
+    # "yes" and "no" joined with the Jev view (LLM-JEV): the same closed-word rule,
+    # two more words, and still no number and no free text.
     assert {"up", "down", "unclear", "low", "medium", "high", "tesla",
-                          "third_party"} == VOCABULARY
+            "third_party", "yes", "no"} == VOCABULARY
     for smuggled in ("TSLA260918C00360000", "buy 400C", "362.5", "up ", "review", "none"):
         with pytest.raises(ValueError, match="vocabulary"):
             Choice("which?", {"up": "yes", smuggled: "no"})
