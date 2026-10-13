@@ -42,6 +42,10 @@ From the repository root, after 16:05 ET (or on a weekend or holiday):
   JSON (a previous result), so `--out .env` cannot destroy the credentials.
 * `--dry-run` prints the plan and whether the run would be refused, reads no
   credential and opens no connection.
+* `--connect-timeout S`: how long to wait for the stream to accept the
+  connection (default 30). The SDK's own HTTP configuration and token requests
+  run inside that deadline, each bounded at 5 s to connect and 10 s to read, so a
+  timeout can be the token step and not the stream; the report says so.
 * `--mqtt-host HOST`, `--mqtt-port PORT`, `--no-tls`: the SDK's own defaults are
   used unless given (region host, port 1883, TLS). See "If it cannot connect".
 * `--token-dir DIR`: where the SDK keeps its access token (see "Side effects").
