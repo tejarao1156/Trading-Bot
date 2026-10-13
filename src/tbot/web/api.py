@@ -3942,6 +3942,21 @@ def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
     }
 
 
+def _latch_file_name(halt: Any) -> str:
+    """The latch file's NAME. The absolute path carries the home directory."""
+    return Path(str(getattr(halt, "path", "") or "")).name
+
+
+def _without_latch_path(text: str, halt: Any) -> str:
+    """``text`` with the latch file's absolute path replaced by its name.
+
+    An unreadable latch file writes "the ... file at <path> could not be read"
+    into the record's reason, and the reason is served verbatim.
+    """
+    path = str(getattr(halt, "path", "") or "")
+    return text.replace(path, Path(path).name) if path and text else text
+
+
 def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
     """The consecutive-losing-days halt, for the drawdown panel. Read only.
 
@@ -3976,7 +3991,7 @@ def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
         "latched": record.halted,
         "armed": record.halted,
         "armed_at": record.armed_at,
-        "reason": record.reason,
+        "reason": _without_latch_path(record.reason, halt),
         "cleared_at": record.cleared_at,
         "cleared_by": record.cleared_by,
         # What a past clear signed off. The halt arms again on the next losing
@@ -3984,7 +3999,7 @@ def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
         # describing a desk as free when it is one bad session from stopping.
         "acknowledged_days": list(record.acknowledged_days),
         "armed_state": record.state,
-        "path": str(getattr(halt, "path", "")),
+        "path": _latch_file_name(halt),
     })
     return out
 
@@ -6986,7 +7001,7 @@ def create_app(state: DashboardState) -> FastAPI:
             "latched": record.halted,
             "armed": record.halted,
             "armed_at": record.armed_at,
-            "reason": record.reason,
+            "reason": _without_latch_path(record.reason, halt),
             "cleared_at": record.cleared_at,
             "cleared_by": record.cleared_by,
             # What a past clear acknowledged. The halt arms again below it, so
@@ -6997,7 +7012,7 @@ def create_app(state: DashboardState) -> FastAPI:
             # now. Both are served: an operator reading this hours later needs
             # to know what tripped it as well as where the book stands.
             "armed_state": record.state,
-            "path": str(getattr(halt, "path", "")),
+            "path": _latch_file_name(halt),
         })
         return payload
 
