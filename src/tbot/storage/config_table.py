@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.config import DEFAULTS as BUILT_IN
+from tbot.config import QUICK_PROFIT_RANGES
 from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
@@ -355,7 +356,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # what is reachable -- thirteen recorded round trips is no sample for one --
     # it is the point at which the target exceeds the contract's own price and
     # the position can only ever exit on the clock or the stop.
-    "target_friction_multiple": (3.0, 30.0),
+    #
+    # **This key and the next two are declared ONCE, in `config.QUICK_PROFIT_RANGES`,**
+    # and the same ranges bound a `TBOT_*` environment line (`config.ENV_RANGES`):
+    # the environment path had no bounds, and `TBOT_QUICK_PROFIT_DOLLARS=0.5` loaded
+    # while the same value in a row was refused (QUICK-PROFIT-2, F8).
+    "target_friction_multiple": QUICK_PROFIT_RANGES["target_friction_multiple"],
     # QUICK-PROFIT (2026-10-05). Dollars per contract, bid minus the price paid, at
     # which a long lot is sold. The floor is the part that matters: the measured round
     # trip is $2.57 of spread plus $0.12 of fees, and a tier below it SELLS AT A LOSS
@@ -364,14 +370,14 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # $40 is the ceiling because above it the tier is a slower +50% target on every
     # contract this account can afford (median entry cost $98), and the switch for
     # that is `quick_profit_enabled`, not a larger number.
-    "quick_profit_dollars": (5.0, 40.0),
+    "quick_profit_dollars": QUICK_PROFIT_RANGES["quick_profit_dollars"],
     # The ladder's TIME rung, in trading hours. 2.0 was the shipped value until
     # 2026-10-05 and must stay inside the range, because writing 2.0 into a row is the
     # rollback. 4.0 is `ExitRules.max_hold_hours_ceiling`: a TIME limit above the
     # ceiling would be a limit the hold extension can never pass. 0.5 is the floor
     # because below half an hour the round trip is paid for a hold shorter than the
     # evidence ever looked at (the exits replay's shortest cap was 30 minutes).
-    "max_hold_hours": (0.5, 4.0),
+    "max_hold_hours": QUICK_PROFIT_RANGES["max_hold_hours"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on

@@ -38,6 +38,10 @@ __all__ = [
     "PAPER",
     "PROD",
     "PROD_CEILINGS",
+    "PROD_FLOORS",
+    "PROD_PINNED",
+    "QUICK_PROFIT_RANGES",
+    "QUICK_PROFIT_ROLLBACK",
     "REAL_MONEY_VENUES",
     "ConfigError",
     "active_profile",
@@ -1284,6 +1288,64 @@ of the move -- against twenty on stage, which is not a target but the absence of
 one.
 """
 
+QUICK_PROFIT_ROLLBACK: dict[str, Any] = {
+    "quick_profit_enabled": False,
+    "target_friction_multiple": 10.0,
+    "max_hold_hours": 2.0,
+}
+"""The three values that put the cost gate and the exit ladder back as they were on 4 Oct 2026.
+
+The operator's paper-money override of 5 Oct 2026 (CLAUDE.md section 4: multiple 4, a $12
+quick-profit tier, a one-hour hold) is undone by SETTING these three keys -- as settings
+rows or ``TBOT_*`` variables -- and restarting. They are **rows to keep, not rows to clear**:
+the built-in defaults are the override, so a row equal to one of these is a deliberate
+rollback and :mod:`tbot.storage.config_sync` must not tell the operator to delete it (a delete
+re-seeds the override's defaults and silently undoes the rollback; test
+``test_the_rollback_rows_were_deleted_by_the_remedy_the_sync_tool_prints``). It is also what a
+PROD profile runs: the override is paper-only (:data:`PROD_FLOORS`, :data:`PROD_PINNED`).
+"""
+
+QUICK_PROFIT_RANGES: dict[str, tuple[float, float]] = {
+    "target_friction_multiple": (3.0, 30.0),
+    "quick_profit_dollars": (5.0, 40.0),
+    "max_hold_hours": (0.5, 4.0),
+}
+"""The closed range each of the override's numbers may take, from ANY source.
+
+Declared once, here, and read by both doors: ``config_table.BOUNDS`` (a shared settings
+row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable). The environment path had no bounds at
+all, so ``TBOT_QUICK_PROFIT_DOLLARS=0.5`` -- a take-profit that nets under the round-trip fee
+-- and ``TBOT_MAX_HOLD_HOURS=99`` loaded without a word while the same values in a row were
+refused (``test_an_environment_value_outside_the_bounds_was_accepted``). The reasons for each
+end are written where the row's bound is, in ``config_table``.
+"""
+
+PROD_FLOORS: dict[str, float] = {
+    "target_friction_multiple": QUICK_PROFIT_ROLLBACK["target_friction_multiple"],
+}
+"""The least a PROD profile may run a limit at: a **floor**, so a stricter value is kept.
+
+The mirror of :data:`PROD_CEILINGS` for a key where HIGHER is safer. The cost gate's multiple
+is the only one: a prod account refuses a trade whose friction exceeds a tenth of its target,
+and the operator's paper override (multiple 4) is for paper money only. ``enforce_profile``
+applies it with ``max`` after the environment AND after the settings table, so neither a
+``TBOT_`` line nor a shared row can lower it.
+"""
+
+PROD_PINNED: dict[str, Any] = {
+    "quick_profit_enabled": QUICK_PROFIT_ROLLBACK["quick_profit_enabled"],
+    "max_hold_hours": QUICK_PROFIT_ROLLBACK["max_hold_hours"],
+}
+"""Keys a PROD profile runs at exactly the pre-override value, whatever any source says.
+
+The quick-profit tier is switched OFF and the hold stays at two hours: a boolean has no
+"stricter", and the hold's horizon is what the entry filters and the evidence were measured
+on. CLAUDE.md section 4 says the override is paper-only; until this existed nothing tied it to
+the profile (``load_config(env={"TBOT_PROFILE": "prod"})`` returned multiple 4, tier on, hold 1),
+so a real-money venue's credentials landing in ``.env`` ran the paper override
+(``test_a_prod_host_ran_the_papers_cost_gate_override``).
+"""
+
 _PROD_BRAKES = frozenset({"drawdown_halt_fraction",
                           "kill_switch_daily_loss_fraction"})
 """The prod ceilings where a *negative* number means no limit rather than a tight one.
@@ -1310,6 +1372,7 @@ _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
 ENV_RANGES: dict[str, tuple[float, float]] = {
     "drawdown_halt_fraction": (0.0, 1.0),
+    **QUICK_PROFIT_RANGES,
 }
 """The values an environment override may take at all, closed at both ends.
 
@@ -1321,6 +1384,10 @@ with no word said: ``float_state`` put the halt level at ``-inf`` for any
 fraction that was not above zero, so ``-0.5`` disabled it, and ``8`` meant for
 ``0.8`` put the level at -$3,500 where no book can reach it. One is "the whole
 float, then stop", which is a real limit and is kept.
+
+The three QUICK-PROFIT numbers (:data:`QUICK_PROFIT_RANGES`) are here too, and they are the
+very same ranges a settings row is held to (``config_table.BOUNDS`` reads them from there):
+an environment line was the other way in and had none.
 """
 
 
@@ -1342,9 +1409,10 @@ def _in_range(env_name: str, key: str, value: Any) -> Any:
     if low <= value <= high:                 # False for NaN, which is the point
         return value
     fallback = DEFAULTS[key]
-    log.error("%s=%r is outside %s to %s, where it would silently disable the "
-              "control it sets; using the default %s instead. Fix the value in "
-              "the environment", env_name, value, low, high, fallback)
+    log.error("%s=%r is outside %s to %s, the range this setting may take, where "
+              "it would silently disable or gut the control it sets; REFUSED, and "
+              "the default %s is used instead. Fix the value in the environment",
+              env_name, value, low, high, fallback)
     return fallback
 
 
@@ -1747,6 +1815,24 @@ def enforce_profile(cfg: dict[str, Any],
                     "limits may be tightened, never widened", key, asked,
                     ceiling, ceiling)
                 cfg[key] = ceiling
+        # The paper-only override's keys (CLAUDE.md section 4). A floor where higher is
+        # safer, a pin where the value is a switch or a horizon. Both run AFTER the
+        # environment and the settings table, so neither can put the override back.
+        for key, floor in PROD_FLOORS.items():
+            asked = cfg.get(key)
+            if isinstance(asked, bool) or not isinstance(asked, (int, float)):
+                continue
+            if not math.isfinite(asked) or asked < floor:
+                log.warning(
+                    "prod: %s=%s is below the prod floor %s; using %s. The cost "
+                    "gate's paper override is paper-only", key, asked, floor, floor)
+                cfg[key] = floor
+        for key, pinned in PROD_PINNED.items():
+            if key in cfg and cfg[key] != pinned:
+                log.warning(
+                    "prod: %s=%r is the paper override; using %r. The quick-profit "
+                    "tier and the one-hour hold are paper-only", key, cfg[key], pinned)
+                cfg[key] = pinned
     except Exception as exc:                        # pragma: no cover - guard
         log.error("could not enforce the profile (%s); the configuration in "
                   "hand stands", type(exc).__name__)
