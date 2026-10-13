@@ -137,6 +137,52 @@ request conflicts with one, say so before building.
   of nine real entries were struck at 95-97% a day, on a two-hour hold). A
   hypothesis acted on by decision, with its sample still below the floor. Every
   other rule in this section stands.
+  *Profit turn, 2026-10-13 (PROFIT-TURN), paper account only:* the operator, in
+  words: "no hard +50% target and no hard clock, everything dynamic ... if you
+  see some money ... hold, otherwise just sell; doesn't matter if it's 10% or 5%
+  profit; we don't have to lose money", "you can put stop loss for minus 20%. So
+  not 50%, but 20% or 25%. Do it intelligently.", "Whenever you see profits and
+  whenever you think it goes down, you have to exit it. Whatever gains you got.",
+  and "look at the graphs ... if you think that it's going down you have to sell
+  it". What changes, each switch on paper and pinned to the old value on a prod
+  profile (`PROD_PINNED`, whatever a row or a line says): (1) a **give-back
+  rung** (`ExitReason.GIVEBACK`, `giveback_enabled`, `giveback_gate_dollars` 5,
+  `giveback_fraction` 0.25): once a fresh printed bid has been $5 a contract above
+  the price paid, the lot is sold when the fresh bid is at least `max(two ticks,
+  0.25 x the peak gain)` below the highest one since the fill and still at or
+  above the price paid -- defined on the PEAK, not on the previous reading, so a
+  book read every second does not sell every gain on a one-cent flicker; the
+  D7P5 shadow arm stays as it was defined and now measures the more sensitive
+  alternative; (2) `stop_fraction` 0.50 to 0.25; (3) `loser_cut_enabled` on (10
+  trading minutes, reach $5); (4) the chart-reading exit (`exit_trend_mode`
+  "act": a lot IN PROFIT is sold when the closed 1-minute bars break their own
+  10-bar channel against it, never a loss) now has a producer -- until today
+  "act" was a silent no-op, because nothing set the mode and nothing built the
+  verdict; (5) the decay rung charges an unreadable theta (0.0, NaN) at the
+  assumed worst case as it always did a missing one; (6) a TARGET, GIVEBACK or
+  TREND sale in profit joins the 15-trading-minute re-buy cool-off, a sale at a
+  loss does not (the loss cooling-off holds it). **Not claimed.** On 11 real
+  lots (14 with three trimmed 1 Oct calls), 8 to 10 independent windows against a
+  floor of 30, in-sample, the ladder's total went from -$29 to -$47 (-$64 to
+  -$67): the give-back alone +$4 / +$15, the 10-minute cut alone -$22 / -$18 (it
+  sold three lots at a loss that the old ladder later sold at +$12 to +$15), the
+  chart-reading exit changed no decision. No design in
+  `docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md` made money (the best
+  -$24 / -$18 / -$92 against about -$100); the repository's 2,014-session study
+  found reversal exits worse than a plain hold and the replay found no MACD or
+  RSI exit robust; a give-back sells on noise and cuts some winners, and each
+  round trip pays the spread plus about $0.12. No replay exists at a 2 to 3
+  second cadence (the book stores one row per cycle). A decision acted on by the
+  operator, a hypothesis, not a finding. Rollback needs no deploy and is four
+  rows to **set**, not clear: `giveback_enabled` false, `stop_fraction` 0.5,
+  `loser_cut_enabled` false, `exit_trend_mode` off (or the `TBOT_*` lines), then
+  a restart; a bare `config_sync --apply` leaves them
+  (`standing_rollback_rows`). **Deployment order:** rows seeded from the old
+  defaults outrank the new ones -- merge, clear `stop_fraction` and
+  `loser_cut_enabled` by name (`python -m tbot.storage.config_sync --apply
+  stop_fraction loser_cut_enabled`), then start; the boot names each such row.
+  Detail, writers, readers and restart behaviour: `docs/profit-turn.md`. Every
+  other rule in this section stands.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
