@@ -41,6 +41,7 @@ from tbot.risk.rules import (
     r6_profit_target,
     r15_concurrent_exposure,
 )
+from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.test_risk_rules import ASOF, TRADING_TS, debit_spread, quote
 
 FLOAT = 1000.0
@@ -49,6 +50,12 @@ FLOAT = 1000.0
 def _cfg(**over) -> dict:
     cfg = load_config(env={})
     cfg["capital"] = FLOAT
+    # QUICK-PROFIT (2026-10-05): the R6 findings below are theorems about the LADDER term of the
+    # target (half the premium against ten times friction), which the operator's shipped gate
+    # (multiple 4, a $12 tier that is the smallest term on every premium over $0.24) masks. They
+    # are judged at the gate they were proved under; the shipped gate is covered in
+    # tests/test_quick_profit_cost_gate.py. R2, R3 and R15 read none of these keys.
+    cfg.update(LEGACY_COST_GATE)
     cfg.update(over)
     return cfg
 

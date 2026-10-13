@@ -158,8 +158,8 @@ def install_spies(monkeypatch, spies: Spies) -> None:
 
 def drive_chain():
     return _snapshot([
-        _quote(402.0, "C", EXPIRY, bid=2.00, ask=2.04, delta=0.45),
-        _quote(398.0, "P", EXPIRY, bid=2.00, ask=2.04, delta=-0.45),
+        _quote(402.0, "C", EXPIRY, bid=2.00, ask=2.02, delta=0.45),
+        _quote(398.0, "P", EXPIRY, bid=2.00, ask=2.02, delta=-0.45),
         _quote(410.0, "C", EXPIRY, bid=1.00, ask=1.02, delta=0.22),
     ])
 

@@ -47,6 +47,7 @@ from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio
+from tests.legacy_cost_gate import LEGACY_COST_GATE
 
 # The first cycle at which the early drive can price: Thursday 3 Sep 2026,
 # 09:31:49 ET, a book ingested at that second.
@@ -63,6 +64,12 @@ def app(tmp_path):
     # $125 budget on the $1,000 float); the shipped share is 1.0, at which the
     # fixture's $140 shifted limit is inside the budget and nothing is refused.
     a.config["opening_drive_budget_share"] = 0.5
+    # The pick every test here was measured on (CHOSEN) is a $5-friction contract on a
+    # recorded Cboe chain. The shipped cost gate (multiple 4, $12 tier) refuses it before the
+    # ranking now, which is the QUICK-PROFIT-2 behaviour and has its own tests
+    # (tests/test_quick_profit_fix_cost_gate_before_rank.py); this file's subject is the
+    # WORDING of a drive refusal, so it judges the same chain at the gate it was measured at.
+    a.config.update(LEGACY_COST_GATE)
     yield a
     a.close()
 

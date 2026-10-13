@@ -304,6 +304,8 @@ def buy_state_app(snapshot):
     session the ladder is L0, `may_open` is false and every row correctly
     collapses to unscored -- so the states that matter are driven here.
     """
+    import dataclasses
+
     from tbot.compute.contracts import week_table
     from tbot.compute.decision import ContractSignal
     from tbot.compute.timeto import market_date
@@ -312,14 +314,27 @@ def buy_state_app(snapshot):
     asof = market_date(snapshot.snapshot_ts)
     rows = list(week_table(snapshot, asof))
     assert rows, "the fixture chain yields no week rows"
+    strong, weak = rows[0], rows[1]
+
+    # The two busiest rows on the recorded chain are $4-$9 spreads, which the shipped cost gate
+    # refuses on every cycle, and the page now (correctly) paints such a row NO
+    # (QUICK-PROFIT-2). This fixture is about the buy-intent SCALE, so the two contracts its
+    # signals sit on are narrowed to a two-cent spread at the same mid -- contracts that can be
+    # bought; the gate has its own tests (test_quick_profit_fix_cost_gate_before_rank.py).
+    narrowed = {}
+    for r in (strong, weak):
+        q = next(q for q in snapshot.quotes if q.occ_symbol == r.occ_symbol)
+        mid = (q.bid + q.ask) / 2.0
+        narrowed[q.occ_symbol] = dataclasses.replace(
+            q, bid=round(mid - 0.01, 2), ask=round(mid + 0.01, 2))
+    snapshot = dataclasses.replace(
+        snapshot, quotes=[narrowed.get(q.occ_symbol, q) for q in snapshot.quotes])
 
     cfg = load_config(env={})
     cfg["dry_run"] = False
     st = DashboardState(config=cfg, portfolio=Portfolio(starting_cash=5000.0),
                         snapshot=snapshot)
     st.cycles = [CycleResult(at=NOW, level=Level.L4_FULL, market_open=True)]
-
-    strong, weak = rows[0], rows[1]
 
     def sig(row, confidence, blockers=()):
         return ContractSignal(

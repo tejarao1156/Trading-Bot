@@ -38,6 +38,10 @@ __all__ = [
     "PAPER",
     "PROD",
     "PROD_CEILINGS",
+    "PROD_FLOORS",
+    "PROD_PINNED",
+    "QUICK_PROFIT_RANGES",
+    "QUICK_PROFIT_ROLLBACK",
     "REAL_MONEY_VENUES",
     "ConfigError",
     "active_profile",
@@ -45,6 +49,7 @@ __all__ = [
     "env_set_keys",
     "load_config",
     "real_money_venues",
+    "standing_rollback_rows",
 ]
 
 PAPER = "paper"
@@ -322,7 +327,62 @@ DEFAULTS: dict[str, Any] = {
     # word, which left 45 as a ceiling no operator could move.
     "max_dte": 45,
     # --- profit target and cost budget (PRD 7.2 R6/R7) ---
-    "target_friction_multiple": 10.0,
+    #
+    # QUICK-PROFIT: the operator's override of the cost gate and the exit ladder,
+    # 2026-10-05, on this PAPER account (CLAUDE.md section 4 records it and the way
+    # back). Four values, one decision:
+    #
+    #   target_friction_multiple  10.0 -> 4.0. R6 refuses a trade whose friction is
+    #       more than 1/4 of its target instead of 1/10. Lowering it ALONE guts the
+    #       gate (every producer states the target as friction x this multiple, so R6
+    #       compares a number with itself); what keeps it a gate is the quick-profit
+    #       tier below, which R6 takes as a term: friction above $3.00 is refused.
+    #   quick_profit_enabled      the new exit tier, ON. A long lot whose BID is
+    #       `quick_profit_dollars` above the price paid is sold instead of waiting for
+    #       +50% or the clock. False restores the old ladder exactly.
+    #   quick_profit_dollars      12.0, dollars PER CONTRACT (bid minus price paid).
+    #   max_hold_hours            2.0 -> 1.0, trading hours; the ladder's TIME rung. A
+    #       hold LIMIT, not a hard one-hour cap: a position the underlying is trending
+    #       with is still carried past it to `ExitRules.max_hold_hours_ceiling` (4.0), as
+    #       before. That ceiling is not one of these four keys; a hard hour would need it
+    #       set equal to this.
+    #
+    # Chosen on paper money after the 49-trade record in
+    # docs/audit/research/entry-timing.md (5 of 49 reached +50%; 22 two-hour time exits
+    # lost $16.43 each). A hypothesis acted on by decision, not a finding: the in-sample
+    # evidence is five independent windows.
+    #
+    # PAPER ONLY, AND ENFORCED (QUICK-PROFIT-2, F7): a prod profile -- or any real-money
+    # venue's credentials, which force prod -- runs `target_friction_multiple` at 10 or
+    # more, `quick_profit_enabled` off and `max_hold_hours` 2, whatever the environment or a
+    # settings row says (`PROD_FLOORS`, `PROD_PINNED`, applied after both). All three
+    # numbers are bounded for an environment line exactly as for a row
+    # (`QUICK_PROFIT_RANGES`).
+    #
+    # The effective friction ceiling these make -- quick_profit_dollars over the multiple,
+    # $3.00 shipped -- is logged at every boot with the SOURCE (default, settings row,
+    # environment) of each value, and an ERROR below $2.00 (`tbot.risk.cost_gate`).
+    #
+    # Rollback, no deploy needed: SET settings rows `quick_profit_enabled` false,
+    # `target_friction_multiple` 10, `max_hold_hours` 2 (or the TBOT_* variables), then a
+    # restart. They are rows to keep, not rows to clear: these defaults ARE the override, so
+    # deleting a rollback row re-seeds it (`config_sync` leaves them and names every key it
+    # would clear). DEPLOYMENT ORDER: a row ALREADY IN the settings table for
+    # `target_friction_multiple` (seeded at 10.0) outranks this default and under the $12
+    # tier gives a $1.20 ceiling. Merge, clear that row BY NAME
+    # (`python -m tbot.storage.config_sync --apply target_friction_multiple`), then start the
+    # new process.
+    "target_friction_multiple": 4.0,
+    "quick_profit_enabled": True,
+    "quick_profit_dollars": 12.0,
+    "max_hold_hours": 1.0,
+    # A contract sold for a quick profit is not bought straight back for this many trading
+    # minutes (QUICK-PROFIT-2, F10). A loss has had a cooling-off since the first week; a
+    # profitable close had none, and exits run before entries inside one tick, so the desk
+    # sold at the bid and bought the same contract at the ask in the same tick, paying the
+    # spread again for one thesis. Same session only, like the loss rule. Bounded 5 to 120 in
+    # `config.QUICK_PROFIT_RANGES`: a row cannot switch it off (the tier has its own switch).
+    "reentry_after_profit_cooloff_minutes": 15.0,
     # 5.0%, which is the ceiling `tests/test_config.py` calls churn, and at a
     # $500 float it is also the floor -- the two have met, and that is stated
     # rather than left to be discovered. It was 1%, then 2.5% against a
@@ -524,7 +584,7 @@ DEFAULTS: dict[str, Any] = {
     # default (the R17D-A lesson) -- so flipping that default would have changed
     # nothing, silently. A key nobody has seen has no stale row.
     #
-    # Why it may ship on: it only RECORDS. The shadow evaluates four pre-set rules on
+    # Why it may ship on: it only RECORDS. The shadow evaluates five pre-set rules on
     # the very snapshot and quote `should_exit` used and writes what each would have
     # done; it places, cancels, amends and previews nothing, and its ledger work is
     # bounded (`tbot.engine.EXIT_ARMS_FLUSH_BUDGET_S`) so a locked or slow ledger
@@ -1255,6 +1315,65 @@ of the move -- against twenty on stage, which is not a target but the absence of
 one.
 """
 
+QUICK_PROFIT_ROLLBACK: dict[str, Any] = {
+    "quick_profit_enabled": False,
+    "target_friction_multiple": 10.0,
+    "max_hold_hours": 2.0,
+}
+"""The three values that put the cost gate and the exit ladder back as they were on 4 Oct 2026.
+
+The operator's paper-money override of 5 Oct 2026 (CLAUDE.md section 4: multiple 4, a $12
+quick-profit tier, a one-hour hold) is undone by SETTING these three keys -- as settings
+rows or ``TBOT_*`` variables -- and restarting. They are **rows to keep, not rows to clear**:
+the built-in defaults are the override, so a row equal to one of these is a deliberate
+rollback and :mod:`tbot.storage.config_sync` must not tell the operator to delete it (a delete
+re-seeds the override's defaults and silently undoes the rollback; test
+``test_the_rollback_rows_were_deleted_by_the_remedy_the_sync_tool_prints``). It is also what a
+PROD profile runs: the override is paper-only (:data:`PROD_FLOORS`, :data:`PROD_PINNED`).
+"""
+
+QUICK_PROFIT_RANGES: dict[str, tuple[float, float]] = {
+    "target_friction_multiple": (3.0, 30.0),
+    "quick_profit_dollars": (5.0, 40.0),
+    "max_hold_hours": (0.5, 4.0),
+    "reentry_after_profit_cooloff_minutes": (5.0, 120.0),
+}
+"""The closed range each of the override's numbers may take, from ANY source.
+
+Declared once, here, and read by both doors: ``config_table.BOUNDS`` (a shared settings
+row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable). The environment path had no bounds at
+all, so ``TBOT_QUICK_PROFIT_DOLLARS=0.5`` -- a take-profit that nets under the round-trip fee
+-- and ``TBOT_MAX_HOLD_HOURS=99`` loaded without a word while the same values in a row were
+refused (``test_an_environment_value_outside_the_bounds_was_accepted``). The reasons for each
+end are written where the row's bound is, in ``config_table``.
+"""
+
+PROD_FLOORS: dict[str, float] = {
+    "target_friction_multiple": QUICK_PROFIT_ROLLBACK["target_friction_multiple"],
+}
+"""The least a PROD profile may run a limit at: a **floor**, so a stricter value is kept.
+
+The mirror of :data:`PROD_CEILINGS` for a key where HIGHER is safer. The cost gate's multiple
+is the only one: a prod account refuses a trade whose friction exceeds a tenth of its target,
+and the operator's paper override (multiple 4) is for paper money only. ``enforce_profile``
+applies it with ``max`` after the environment AND after the settings table, so neither a
+``TBOT_`` line nor a shared row can lower it.
+"""
+
+PROD_PINNED: dict[str, Any] = {
+    "quick_profit_enabled": QUICK_PROFIT_ROLLBACK["quick_profit_enabled"],
+    "max_hold_hours": QUICK_PROFIT_ROLLBACK["max_hold_hours"],
+}
+"""Keys a PROD profile runs at exactly the pre-override value, whatever any source says.
+
+The quick-profit tier is switched OFF and the hold stays at two hours: a boolean has no
+"stricter", and the hold's horizon is what the entry filters and the evidence were measured
+on. CLAUDE.md section 4 says the override is paper-only; until this existed nothing tied it to
+the profile (``load_config(env={"TBOT_PROFILE": "prod"})`` returned multiple 4, tier on, hold 1),
+so a real-money venue's credentials landing in ``.env`` ran the paper override
+(``test_a_prod_host_ran_the_papers_cost_gate_override``).
+"""
+
 _PROD_BRAKES = frozenset({"drawdown_halt_fraction",
                           "kill_switch_daily_loss_fraction"})
 """The prod ceilings where a *negative* number means no limit rather than a tight one.
@@ -1281,6 +1400,7 @@ _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
 ENV_RANGES: dict[str, tuple[float, float]] = {
     "drawdown_halt_fraction": (0.0, 1.0),
+    **QUICK_PROFIT_RANGES,
 }
 """The values an environment override may take at all, closed at both ends.
 
@@ -1292,6 +1412,10 @@ with no word said: ``float_state`` put the halt level at ``-inf`` for any
 fraction that was not above zero, so ``-0.5`` disabled it, and ``8`` meant for
 ``0.8`` put the level at -$3,500 where no book can reach it. One is "the whole
 float, then stop", which is a real limit and is kept.
+
+The three QUICK-PROFIT numbers (:data:`QUICK_PROFIT_RANGES`) are here too, and they are the
+very same ranges a settings row is held to (``config_table.BOUNDS`` reads them from there):
+an environment line was the other way in and had none.
 """
 
 
@@ -1313,9 +1437,10 @@ def _in_range(env_name: str, key: str, value: Any) -> Any:
     if low <= value <= high:                 # False for NaN, which is the point
         return value
     fallback = DEFAULTS[key]
-    log.error("%s=%r is outside %s to %s, where it would silently disable the "
-              "control it sets; using the default %s instead. Fix the value in "
-              "the environment", env_name, value, low, high, fallback)
+    log.error("%s=%r is outside %s to %s, the range this setting may take, where "
+              "it would silently disable or gut the control it sets; REFUSED, and "
+              "the default %s is used instead. Fix the value in the environment",
+              env_name, value, low, high, fallback)
     return fallback
 
 
@@ -1383,8 +1508,12 @@ def _coerce(env_name: str, raw: str, reference: Any, key: str = "") -> Any:
 
 _ACCOUNT_TYPES = frozenset({"margin", "cash"})
 _CLOCK = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$")
-_POSITIVE_ONLY = frozenset({"cycle_seconds"})
+_POSITIVE_ONLY = frozenset({"cycle_seconds", "max_hold_hours", "quick_profit_dollars"})
 """Keys where zero has no reading at all. ``cycle_seconds=0`` is a spin loop.
+
+``max_hold_hours=0`` is a TIME rung that fires on every position's first cycle, and
+``quick_profit_dollars=0`` is a profit tier that sells at any gain, including one smaller
+than the round trip cost; neither is a setting anyone meant, so both take the default.
 
 Deliberately short. Zero has a reading for most keys --
 ``drawdown_halt_fraction`` and ``kill_switch_daily_loss_fraction`` 0 switch a
@@ -1537,6 +1666,31 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
     log.error("%s=%r %s; using %r. Repair the environment -- this value was "
               "not obeyed as written", env_name, value, why, replacement)
     return replacement
+
+
+def standing_rollback_rows(config: Mapping[str, Any],
+                           rows: Mapping[str, Any]) -> frozenset[str]:
+    """The settings rows that ARE the documented rollback, and are kept on purpose.
+
+    ``config`` is the built-in configuration with the environment applied (what the rows
+    compete with); ``rows`` the settings table. The rollback of the 5 Oct 2026 paper override
+    is three rows (:data:`QUICK_PROFIT_ROLLBACK`) and it is in force while the quick-profit
+    switch is OFF -- by its own row, or by the environment. In that state every row that
+    equals its rollback value is deliberate, and :mod:`tbot.storage.config_sync` must neither
+    describe it as drift to be cleared nor delete it on a bare ``--apply``: deleting a
+    rollback row re-seeds the override's defaults and silently undoes the rollback
+    (``test_the_rollback_rows_were_deleted_by_the_remedy_the_sync_tool_prints``).
+
+    With the switch ON the same rows are a different thing -- a stale multiple of 10 under a
+    $12 tier refuses most entries (:data:`tbot.risk.cost_gate.BOOT_ERROR_CEILING_DOLLARS`) --
+    so nothing is deliberate and the ordinary remedy applies.
+    """
+    master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
+    switch = rows.get(master, config.get(master))
+    if switch is not QUICK_PROFIT_ROLLBACK[master]:
+        return frozenset()
+    return frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
+                     if k in rows and rows[k] == v)
 
 
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
@@ -1714,6 +1868,24 @@ def enforce_profile(cfg: dict[str, Any],
                     "limits may be tightened, never widened", key, asked,
                     ceiling, ceiling)
                 cfg[key] = ceiling
+        # The paper-only override's keys (CLAUDE.md section 4). A floor where higher is
+        # safer, a pin where the value is a switch or a horizon. Both run AFTER the
+        # environment and the settings table, so neither can put the override back.
+        for key, floor in PROD_FLOORS.items():
+            asked = cfg.get(key)
+            if isinstance(asked, bool) or not isinstance(asked, (int, float)):
+                continue
+            if not math.isfinite(asked) or asked < floor:
+                log.warning(
+                    "prod: %s=%s is below the prod floor %s; using %s. The cost "
+                    "gate's paper override is paper-only", key, asked, floor, floor)
+                cfg[key] = floor
+        for key, pinned in PROD_PINNED.items():
+            if key in cfg and cfg[key] != pinned:
+                log.warning(
+                    "prod: %s=%r is the paper override; using %r. The quick-profit "
+                    "tier and the one-hour hold are paper-only", key, cfg[key], pinned)
+                cfg[key] = pinned
     except Exception as exc:                        # pragma: no cover - guard
         log.error("could not enforce the profile (%s); the configuration in "
                   "hand stands", type(exc).__name__)

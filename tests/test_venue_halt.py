@@ -149,7 +149,7 @@ def falling_snapshot(now: dt.datetime = OPEN) -> tuple[ChainSnapshot, object]:
 
 
 def entry_intent(now: dt.datetime = OPEN) -> OrderIntent:
-    q = quote(bid=1.38, ask=1.42, last=1.40)
+    q = quote(bid=1.39, ask=1.41, last=1.40)
     return OrderIntent(
         legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
         submitted_at=now, profit_target=q.round_trip_friction() * 10,

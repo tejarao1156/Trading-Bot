@@ -46,7 +46,7 @@ OCC = "TSLA260918C00380000"
 
 
 # ------------------------------------------------------------- the fixtures
-def quote(occ: str = OCC, *, bid: float = 1.38, ask: float = 1.42) -> OptionQuote:
+def quote(occ: str = OCC, *, bid: float = 1.39, ask: float = 1.41) -> OptionQuote:
     root, expiry, right, strike = parse_occ_symbol(occ)
     return OptionQuote(
         occ_symbol=occ, root=root, expiry=expiry, right=right, strike=strike,
@@ -254,7 +254,7 @@ def test_the_same_fill_submitted_and_then_discovered_did_not_double_count():
     """
     from tests.test_risk_rules import quote as risky_quote
 
-    q = risky_quote(bid=1.38, ask=1.42, last=1.40)
+    q = risky_quote(bid=1.39, ask=1.41, last=1.40)
     intents = [OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
                            limit_price=1.42, submitted_at=OPEN,
                            profit_target=q.round_trip_friction() * 10,

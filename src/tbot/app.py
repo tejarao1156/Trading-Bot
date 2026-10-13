@@ -150,6 +150,12 @@ from tbot.ops.notify import Notifier, build_notifier
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import StrategyLab
 from tbot.research.trials import TrialRegistry
+from tbot.risk.cost_gate import (
+    COST_GATE_KEYS,
+    cost_gate,
+    cost_gate_reading,
+    passes_cost_gate,
+)
 from tbot.risk.drawdown import (
     CLEAR_COMMAND,
     DrawdownHalt,
@@ -190,7 +196,7 @@ from tbot.storage.capital import (
     judge,
     load_capital_events,
 )
-from tbot.storage.config_sync import apply_overlay
+from tbot.storage.config_sync import apply_overlay, remedy_for, value_sources
 from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import (
     connect,
@@ -3531,7 +3537,7 @@ def publish_view(state, snapshot, clusters, *, config: dict,
 
 
 def describe_empty_universe(*, near: int, affordable: int, quoted: int,
-                            cap: float, config: dict) -> str:
+                            cap: float, config: dict, cost_gated: int = 0) -> str:
     """Name the filter that actually emptied the candidate list.
 
     "Why not trading" is the one panel whose entire job is naming the true
@@ -3555,6 +3561,13 @@ def describe_empty_universe(*, near: int, affordable: int, quoted: int,
         return f"{near} contracts near spot, none at or under ${cap:,.0f}"
     if quoted == 0:
         return f"{affordable} affordable, none with a usable quote"
+    if cost_gated:
+        # Liquid, in the band, and removed by R6's friction line alone: said as that, not as
+        # a liquidity refusal, which would be specific, plausible and wrong.
+        from tbot.risk.cost_gate import friction_ceiling
+
+        return (f"{cost_gated} affordable, liquid, in-band contracts, every one refused by "
+                f"the cost gate: {friction_ceiling(config).describe()}")
     return (f"{quoted} affordable and quoted, none passing the liquidity gate "
             f"(min premium ${config['min_premium']:.2f}, max spread "
             f"{config['max_spread_fraction']:.0%}, min open interest "
@@ -3903,11 +3916,19 @@ def _median_move(hold_hours: float) -> float:
 
 
 def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
-                        priced: list[OptionQuote], offer, budget: float) -> str:
+                        priced: list[OptionQuote], offer, budget: float,
+                        config: dict | None = None) -> str:
     """Why the drive fired and `select_contract` returned nothing -- the TRUE
     cause, in the sentence the log carries. Never raises.
 
-    There are three, told apart by what the one selection left behind:
+    There are four, told apart by what the one selection left behind:
+
+    * **The cost gate refused every contract the budget could pay for**
+      (QUICK-PROFIT-2): with ``config`` given and at least one priced contract inside the
+      budget at its offered price, the contracts the budget did not refuse were removed
+      by R6's friction line, and the sentence names the one the drive would have taken
+      and its friction against the ceiling. Before this the same state read as a budget
+      refusal.
 
     * **The book was refused** (captured before the official open). The caller
       used to file the generic "no contract in the nearest expiries is inside
@@ -3945,10 +3966,54 @@ def _no_contract_reason(reading, snapshot: ChainSnapshot, *,
         return f"{head}, and no contract was selected, {stale}{age}"
     try:
         if priced:
-            nearest = min(q.expiry for q in priced)
-            blocked = max((q for q in priced if q.expiry == nearest),
+            offers = {q.occ_symbol: offer(q) for q in priced}
+
+            def _over_budget(q) -> bool:
+                o = offers[q.occ_symbol]
+                return o is not None and (not math.isfinite(o.price)
+                                          or o.price * 100.0 > budget)
+
+            within = [q for q in priced if not _over_budget(q)]
+            if config is not None and within:
+                # Inside the budget and still not selected: the one other hard
+                # constraint applied after the price is R6's friction line.
+                near = min(q.expiry for q in within)
+                top = max((q for q in within if q.expiry == near),
                           key=lambda q: (abs(q.delta), q.occ_symbol))
-            over = offer(blocked)
+                o = offers[top.occ_symbol]
+                limit = o.price if o is not None else top.ask
+                friction = top.round_trip_friction()
+                if friction is None:
+                    # Unknown is not zero, and it is not a pass: the cost gate cannot judge
+                    # a contract with no two-sided market, so none was selected. Said as
+                    # the proposer's own sentence for it always was.
+                    return (f"{head}, and {top.occ_symbol}'s round-trip friction is "
+                            f"unknown (no usable bid/ask spread), so the cost of the "
+                            f"trade cannot be measured and no order is placed")
+                if friction is not None:
+                    gate = cost_gate(friction, limit, config)
+                    if not gate.ok:
+                        return (
+                            f"{head}, and none of the {len(within)} contract(s) inside "
+                            f"the drive's ${budget:.2f} budget clears the cost gate: "
+                            f"{top.occ_symbol}, the one it would have taken, has "
+                            f"${friction:.2f} of round-trip friction against the "
+                            f"${gate.friction_ceiling:.2f} the gate admits at a "
+                            f"${limit:.2f} premium ({gate.whose}, over a multiple of "
+                            f"{gate.multiple:g})")
+            # The contract the budget alone kept the drive out of: the one the removed
+            # second `select_contract` call (no `offered`) would have returned, which now
+            # applies the cost gate on the ask. Ranked from what clears that gate, and
+            # from everything priced only when nothing does.
+            pool = priced
+            if config is not None:
+                gated = [q for q in priced if passes_cost_gate(
+                    q.round_trip_friction(), q.ask, config)]
+                pool = gated or priced
+            nearest = min(q.expiry for q in pool)
+            blocked = max((q for q in pool if q.expiry == nearest),
+                          key=lambda q: (abs(q.delta), q.occ_symbol))
+            over = offers[blocked.occ_symbol]
             if over is not None:
                 return (f"{head}, and {blocked.occ_symbol}'s {over.basis} limit "
                         f"${over.price * 100.0:.2f} is over the drive's "
@@ -4211,7 +4276,8 @@ def _opening_drive_intents(
                             vols=vols, budget=budget, offered=_offered)
     if quote is None:
         result.errors.append(_no_contract_reason(
-            reading, snapshot, priced=priced, offer=_offer, budget=budget))
+            reading, snapshot, priced=priced, offer=_offer, budget=budget,
+            config=config))
         return []
 
     rp = reprice(quote, surface=surface, live_spot=snapshot.spot, asof=asof,
@@ -4692,6 +4758,44 @@ def _refusal_code(err: str) -> str:
     return "NO_CANDIDATE"
 
 
+def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
+    """Give the engine back its memory of what was sold for a profit this session.
+
+    QUICK-PROFIT-2, F10. The engine keeps the contracts it sold for a quick profit in memory,
+    for ``reentry_after_profit_cooloff_minutes``, so a restart inside the window would forget
+    them and the desk could buy one straight back. The ledger's round trips carry the sale's
+    reason and close time; this reads them, read-only, and seeds the ones from TODAY'S
+    session. An unreadable ledger leaves the memory empty, which is where it was before this
+    function existed, and says so. Never raises.
+    """
+    try:
+        from tbot.risk.exits import COOLOFF_AFTER_PROFIT
+        from tbot.storage.roundtrips import read_round_trips
+
+        read = read_round_trips(conn)
+        if read is None:
+            log.warning("cannot read the round trips; the profit cooling-off starts empty")
+            return
+        today = market_date(now)
+        reasons = {str(r) for r in COOLOFF_AFTER_PROFIT}
+        sold = {}
+        for trip in read[0]:
+            reason = (trip.why_sold or {}).get("reason")
+            closed = trip.closed_at
+            if (reason in reasons and closed is not None and closed.tzinfo is not None
+                    and market_date(closed) == today):
+                prior = sold.get(trip.occ_symbol)
+                if prior is None or prior < closed:
+                    sold[trip.occ_symbol] = closed
+        if sold:
+            engine.seed_profit_taken(sold)
+            log.info("recovered %d contract(s) sold for a profit this session from the "
+                     "ledger; the cooling-off continues from there", len(sold))
+    except Exception as exc:
+        log.warning("could not recover the profit cooling-off from the ledger (%s); it "
+                    "starts empty", type(exc).__name__)
+
+
 def _seed_todays_spend(engine, conn, *, now: dt.datetime) -> None:
     """Recover what an earlier process already spent today, from the ledger.
 
@@ -4785,7 +4889,12 @@ def _candidate_universe(view, *, config: dict, cap: float, exit_rules,
     rows, funnel = view.affordable_funnel(
         config=config, max_cost=cap, dte_min=tenor_floor,
         dte_max=config.get("max_dte", 45),
-        delta_min=delta_lo, delta_max=delta_hi, limit=400)
+        delta_min=delta_lo, delta_max=delta_hi, limit=400,
+        # R6's friction line is a hard constraint too: applied here, before the decay
+        # and kink filters and before anything is scored, so every ranker that reads
+        # this universe -- the news path and the signal desk -- sees only what R6 will
+        # not refuse on its friction (QUICK-PROFIT-2, F3).
+        apply_cost_gate=True)
     out = {"cap": cap, "delta_lo": delta_lo, "delta_hi": delta_hi,
           "tenor_floor": tenor_floor, "funnel": funnel,
           "funnel_rows": len(rows), "rows": rows, "universe": len(rows),
@@ -5118,7 +5227,7 @@ def _make_proposer(config: dict, state: DashboardState,
         # today.
         cap = affordable_cap(config, getattr(state, "portfolio", None),
                              getattr(state, "marks", None))
-        from tbot.risk.exits import SESSION_HOURS, ExitRules
+        from tbot.risk.exits import ENTRY_DECAY_HORIZON_HOURS, SESSION_HOURS, ExitRules
         # The rules the engine is actually exiting on when it has published
         # them, and its own defaults otherwise -- the same fallback
         # `/api/positions` uses, so the entry gate and the exit ladder cannot
@@ -5149,8 +5258,14 @@ def _make_proposer(config: dict, state: DashboardState,
         # to REMOVE the ceiling here because R2 had none; leaving that override in
         # place would rank a contract R2 then refuses every cycle.
         position_cap = affordable_cap(config, book, getattr(state, "marks", None))
+        # The decay ceiling is held at the horizon it was derived and measured for, not at
+        # the ladder's one-hour hold (QUICK-PROFIT, 2026-10-05): see
+        # `tbot.risk.exits.ENTRY_DECAY_HORIZON_HOURS`. Only `_candidate_universe` is given
+        # the pinned rules; the cost estimates below keep the real hold.
         cu = _candidate_universe(view, config=config, cap=cap,
-                                 exit_rules=exit_rules,
+                                 exit_rules=replace(
+                                     exit_rules,
+                                     max_hold_hours=ENTRY_DECAY_HORIZON_HOURS),
                                  session=market_date(result.at),
                                  held_cost=held_cost,
                                  position_cap=position_cap)
@@ -5342,7 +5457,8 @@ def _make_proposer(config: dict, state: DashboardState,
             result.errors.append(
                 describe_empty_universe(
                     near=funnel["in_tenor"], affordable=funnel["affordable"],
-                    quoted=funnel["quoted"], cap=cap, config=config)
+                    quoted=funnel["quoted"], cap=cap, config=config,
+                    cost_gated=funnel.get("cost_gated", 0))
                 + f"; the window is {tenor_floor}-{config.get('max_dte', 45)} "
                   f"days and the band {delta_lo:.2f}-{delta_hi:.2f} delta, "
                   f"applied here because R18 and R4 refuse outside them")
@@ -5429,7 +5545,8 @@ def _make_proposer(config: dict, state: DashboardState,
         # cannot see is a refusal the learning loop cannot grade either.
         dropped = {"below threshold": 0, "no quote or over the cap": 0,
                    "unrepriceable": 0, "asking above fair value": 0,
-                   "friction not computable": 0, "sized to zero": 0}
+                   "friction not computable": 0, "sized to zero": 0,
+                   "friction over the cost gate": 0}
 
         for sig in signals:
             if not sig.is_actionable:
@@ -5466,6 +5583,13 @@ def _make_proposer(config: dict, state: DashboardState,
             friction = quote.round_trip_friction()
             if friction is None:
                 dropped["friction not computable"] += 1
+                continue
+            # R6's friction line on the limit this order will actually carry. The universe
+            # was cut on a lower bound of that limit (never looser than R6), so this only
+            # ever removes the contract whose real limit, shifted or rounded up, is not
+            # enough to carry the ladder term: counted, not silent.
+            if not cost_gate(friction, limit, config).ok:
+                dropped["friction over the cost gate"] += 1
                 continue
             qty = _sized_for_level(sig.quantity, result.level)
             if qty <= 0:
@@ -5985,6 +6109,42 @@ def _premarket_ms(value: object) -> str:
     return "-" if value is None else f"{float(value):.1f}"
 
 
+def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
+    """Say, at every boot, what the cost gate will actually refuse and where each number came from.
+
+    QUICK-PROFIT-2 (F4). The override is four values, and the ceiling they make is their
+    ratio: the $12 tier over a multiple of 4 is $3.00, over a stale row's 10 it is $1.20, and
+    nothing in the first build said which. A refused trade is silent -- one row of the
+    refusals page -- so the effective friction ceiling in dollars is logged at INFO, with the
+    value and the SOURCE (default, settings row, environment, or the profile that clamped it)
+    of each of the four keys, and a ceiling under ``BOOT_ERROR_CEILING_DOLLARS`` is logged at
+    ERROR, naming the keys and where they came from and the command that clears the row.
+    Never raises: this runs in ``build``, and a reporting fault must not stop the bot.
+    """
+    try:
+        sources = value_sources(COST_GATE_KEYS, built_in, rows, env=env)
+        for key in COST_GATE_KEYS:
+            # The value the source asked for, against the one the bot will run with: the prod
+            # profile's floor and pin are applied after both, and a source that says
+            # "settings row" for a number the profile replaced would be the lie this exists
+            # to end.
+            asked = (rows[key] if str(sources[key]).startswith("settings row")
+                     else built_in.get(key))
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, clamped to "
+                                f"{config[key]!r} by the {config.get('profile', '?')} profile")
+        reading = cost_gate_reading(config, sources, remedy=remedy_for)
+        log.info("cost gate: %s. Values and where they came from: %s", reading["text"],
+                 "; ".join(f"{k}={reading['values'][k]!r} [{sources[k]}]"
+                           for k in COST_GATE_KEYS))
+        if reading["problem"]:
+            log.error("%s", reading["problem"])
+        return reading
+    except Exception:
+        log.exception("could not report the effective cost gate; trading is unaffected")
+        return {}
+
+
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
           quotes_source: object | None = None,
           read_only: bool = False) -> Application:
@@ -6095,7 +6255,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # editable table is for -- but it can no longer win in silence, and a
     # TBOT_* variable set on this host is no longer overruled by a shared table
     # that cannot know about this host.
-    config = apply_overlay(config, settings.load(config), env=env)
+    _built_in = dict(config)
+    _settings_rows = settings.load(config)
+    config = apply_overlay(config, _settings_rows, env=env)
     # D3 clamp (design §3.1, §9-D3; operator-approved 2026-09-27): applied
     # HERE, after the settings overlay, so a shared row can no longer loosen
     # entry freshness past what a real-time-only source justifies -- the same
@@ -6120,6 +6282,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # read) is made to say what is actually running, so a stale `false` row for
     # it cannot make the page report "switched off" of a shadow that is on.
     config["exit_arms_enabled"] = bool(config["exit_arms_shadow_enabled"])
+    # F4: the effective cost-gate ceiling and the source of each of its four values, at every
+    # boot, and an ERROR when a stale row or variable has made the ceiling refuse most entries.
+    _report_cost_gate(config, _built_in, _settings_rows, _merged_env)
     # The store's snapshot bucket, re-declared from the cadence the loop will
     # actually run. `ConfigTable.load` declares it from the rows it accepted,
     # and `apply_overlay` then drops any row the environment pins -- so with
@@ -7231,7 +7396,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # dataclass default stays `False`, so every other construction --
         # every existing test, the research replay, the Strategy Lab -- is
         # unaffected by this key existing at all.
-        trailing_enabled=bool(config["exit_trailing_enabled"]))
+        trailing_enabled=bool(config["exit_trailing_enabled"]),
+        # QUICK-PROFIT (operator override, 2026-10-05): the small take-profit and the
+        # one-hour hold, the other two of the four keys (the fourth,
+        # `target_friction_multiple`, is R6's). Same post-`apply_overlay` `config`, so a
+        # settings row changes what the engine exits on and not only what a page says.
+        # Each field's dataclass default stays OFF / 2.0, so every other construction of
+        # `ExitRules` -- tests, the research replays, the Strategy Lab -- is unaffected.
+        quick_profit_enabled=bool(config["quick_profit_enabled"]),
+        quick_profit_dollars=float(config["quick_profit_dollars"]),
+        max_hold_hours=float(config["max_hold_hours"]))
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,
@@ -7278,6 +7452,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # What `get_marks` keys "the first write of a cycle" on. See there.
     latest["cycle_of"] = lambda: getattr(engine, "cycles", None)
     _seed_todays_spend(engine, conn, now=dt.datetime.now(dt.UTC))
+    _seed_profit_cooloff(engine, conn, now=dt.datetime.now(dt.UTC))
     dashboard.portfolio = engine.portfolio
     # `DashboardState.exit_rules`'s own docstring has named this exact line,
     # next to this exact assignment, since the field was added -- and it was

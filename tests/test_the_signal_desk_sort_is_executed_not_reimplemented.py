@@ -179,7 +179,7 @@ def test_on_a_news_cycle_the_final_sort_offers_the_live_desk_contract_first(
     near = DAY + dt.timedelta(days=8)
     far = DAY + dt.timedelta(days=15)
     quotes = _book((near, 0.43), (far, 0.43),
-                   buy=[_book_quote(385.0, "P", near, bid=1.48, ask=1.52,
+                   buy=[_book_quote(385.0, "P", near, bid=1.49, ask=1.51,
                                     delta=-0.25, theta=-0.19)])
     cfg = load_config(env={})
     state = DashboardState(config=cfg)

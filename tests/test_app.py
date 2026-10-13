@@ -1243,10 +1243,12 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
     import dataclasses
 
     from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
+    from tbot.config import DEFAULTS
     from tbot.data.bars import Bar, BarSeries
     from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
     from tbot.market_calendar import session_for
     from tbot.risk.rules import RuleContext, evaluate
+    from tests.legacy_cost_gate import LEGACY_COST_GATE
 
     day = dt.date(2026, 9, 3)                 # the day the chain fixture is from
     session = session_for(day)
@@ -1285,6 +1287,7 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
         ingest_ts=at.astimezone(dt.UTC),
         snapshot_ts=fresh_quote.astimezone(dt.UTC),
         publisher_stamped=True, assumed_delay_s=0.0)
+    app.config.update(LEGACY_COST_GATE)       # see the end of this test
     propose = _make_proposer(app.config, app.dashboard,
                              app.dashboard.opening_drive_log)
     result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
@@ -1310,10 +1313,26 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
         app.config["capital"] * app.config["max_position_fraction"],
         app.config["max_cost_per_contract"])
 
+    # QUICK-PROFIT (2026-10-05). The captured chain's nearest-expiry pick carries $5 of round-trip
+    # friction, over the $3.00 line the operator's multiple (4) and $12 tier draw, so the SHIPPED
+    # gate refuses it -- by design, and for R6 alone. This walk's subject is that the drive's call
+    # path reaches an order every OTHER rule allows, so the intent above was produced, and is
+    # judged, at the gate the capture was measured under; the shipped gate's answer to the same
+    # contract is pinned beside it rather than lost.
+    account = app.engine._account_state(at, {})
     decision = evaluate(intent, RuleContext(
-        account=app.engine._account_state(at, {}), config=app.config,
-        now=at, asof=day))
+        account=account, config=app.config, now=at, asof=day))
     assert decision.allowed, f"the risk engine refused the drive: {decision}"
+
+    friction = intent.round_trip_friction()
+    assert friction == pytest.approx(5.0), friction
+    shipped_config = {**app.config, **{k: DEFAULTS[k] for k in LEGACY_COST_GATE}}
+    shipped_intent = dataclasses.replace(
+        intent, profit_target=friction * shipped_config["target_friction_multiple"])
+    shipped = evaluate(shipped_intent, RuleContext(
+        account=account, config=shipped_config, now=at, asof=day))
+    assert shipped.reason_codes == ["R6"], (
+        f"the shipped gate should refuse this $5-friction pick on R6 alone: {shipped}")
 
 
 # ------------------------------------------------------- the entry point's flags

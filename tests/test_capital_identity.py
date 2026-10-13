@@ -62,8 +62,13 @@ def fixture_rows() -> list:
 
 def config() -> dict:
     from tbot.config import load_config
+    from tests.legacy_cost_gate import LEGACY_COST_GATE
 
-    cfg = load_config(env={})
+    # The golden was produced by the code as it stood at the merge base, whose R6 was ten times
+    # friction. The claim under test is that capital events move nothing, not what R6 says, so the
+    # rule grid is judged at the gate the golden was made under (the operator's 2026-10-05
+    # override changed the shipped gate; tests/test_quick_profit_cost_gate.py covers that one).
+    cfg = load_config(env={}) | LEGACY_COST_GATE
     cfg["capital"] = 1000.0
     return cfg
 

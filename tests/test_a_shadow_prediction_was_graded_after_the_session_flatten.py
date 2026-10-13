@@ -53,7 +53,10 @@ def conn():
 
 
 def _record(conn, at: dt.datetime, *, cfg=None, occ=OCC) -> None:
-    cfg = cfg or load_config(env={})
+    # The clipping arithmetic below is stated for a TWO-hour hold, so the hold is stated, not
+    # inherited: since 2026-10-05 (QUICK-PROFIT) the shipped `max_hold_hours` is one hour, and
+    # these tests are about where the flatten cuts a hold, not about how long the shipped one is.
+    cfg = cfg or (load_config(env={}) | {"max_hold_hours": 2.0})
     q = quote(occ_symbol=occ, expiry=at.astimezone(ET).date())
     intent = OrderIntent(
         legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,

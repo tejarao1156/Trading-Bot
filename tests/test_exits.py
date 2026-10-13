@@ -377,6 +377,12 @@ def test_every_exit_reason_can_actually_fire():
             now=dt.datetime(2026, 9, 4, 13, 0, tzinfo=ET), entry_price=1.20,
             mark=1.20, opened_at=open_bell, expiry=EXPIRY, theta=-0.01),
         ExitReason.HOLD: decide(),
+        # QUICK-PROFIT (2026-10-05): off by default like the v2 switches, so the worked
+        # example turns it on. A bid $12 above the $1.20 paid, nowhere near +50%, on a quote the
+        # engine would call fresh (QUICK-PROFIT-2: an unknown age withholds the tier).
+        ExitReason.QUICK_PROFIT: decide(
+            mark=1.33, sellable=1.32, quote_age_s=5.0, printed_bid=1.32,
+            rules=ExitRules(quick_profit_enabled=True)),
         # exits v2 (DESIGN-exits-v2.md sections 2 and 3): both switches are
         # off by default, so both worked examples flip the relevant one on.
         ExitReason.TRAIL: decide(
@@ -783,10 +789,18 @@ def test_a_fifty_percent_target_only_just_clears_the_cost_cap(snapshot):
     would connect back to this field.
     """
     from tbot.config import load_config
+    from tests.legacy_cost_gate import LEGACY_COST_GATE
 
     cfg = load_config(env={})
     r = ExitRules()
+    # Updated 2026-10-05 (QUICK-PROFIT): the coincidence below is exact only at the multiple of
+    # ten the docstring describes. At the shipped multiple of four the +50% rung clears the
+    # cost cap with room to spare (0.50 against 4 x 0.05 = 0.20), so the equality is asserted at
+    # the gate it is a fact about and the inequality at the one that ships.
+    old_gate = load_config(env={}) | LEGACY_COST_GATE
     assert r.target_fraction == pytest.approx(
+        old_gate["target_friction_multiple"] * old_gate["max_spread_fraction"])
+    assert r.target_fraction >= (
         cfg["target_friction_multiple"] * cfg["max_spread_fraction"])
 
     inside_cap = [q for q in snapshot.quotes
@@ -961,6 +975,10 @@ def test_every_exit_reason_still_fires_with_a_sellable_price_supplied():
         # 1.20 against a 1.20 entry is 0% on the mark and -1.7% on the bid:
         # comfortably inside the stop, so the position is still held.
         ExitReason.HOLD: decide(sellable=sell(1.20)),
+        # QUICK-PROFIT (2026-10-05): with a sellable price supplied, as the engine always does.
+        ExitReason.QUICK_PROFIT: decide(
+            mark=1.33, sellable=1.32, quote_age_s=5.0, printed_bid=1.32,
+            rules=ExitRules(quick_profit_enabled=True)),
         ExitReason.TRAIL: decide(
             entry_price=2.00, mark=2.90, sellable=sell(2.90), trail_stop=2.90,
             rules=ExitRules(trailing_enabled=True)),

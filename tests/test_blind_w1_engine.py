@@ -277,7 +277,7 @@ def test_a_rejected_entry_was_reported_as_an_order_and_its_reason_was_lost():
     decision row for it, and the venue's ``reject_reason`` reached nothing. A
     venue refusing every entry looked like a desk that was trading.
     """
-    q = quote(bid=1.38, ask=1.42, last=1.40)
+    q = quote(bid=1.39, ask=1.41, last=1.40)
     snap = snapshot_of(q, at=MIDDAY)
     eng = engine(ladder_confirmed_up(MIDDAY), snap,
                  broker=Refuses(clock=MIDDAY),
@@ -307,7 +307,7 @@ def test_an_entry_cancelled_unfilled_was_reported_as_an_order():
             self._record(order)
             return order
 
-    q = quote(bid=1.38, ask=1.42, last=1.40)
+    q = quote(bid=1.39, ask=1.41, last=1.40)
     snap = snapshot_of(q, at=MIDDAY)
     eng = engine(ladder_confirmed_up(MIDDAY), snap,
                  broker=NothingFills(clock=MIDDAY),
@@ -321,7 +321,7 @@ def test_an_entry_cancelled_unfilled_was_reported_as_an_order():
 
 def test_a_filled_entry_is_still_reported_as_an_order():
     """Requirement zero: the ordinary fill is untouched."""
-    q = quote(bid=1.38, ask=1.42, last=1.40)
+    q = quote(bid=1.39, ask=1.41, last=1.40)
     snap = snapshot_of(q, at=MIDDAY)
     eng = engine(ladder_confirmed_up(MIDDAY), snap,
                  propose=lambda *_: [buy_intent(q, MIDDAY)])
@@ -341,7 +341,7 @@ def test_the_venues_dedupe_handed_back_the_old_filled_order_and_it_was_reported_
     handed the old order to the decision and learning path on every cycle
     while the book was flat.
     """
-    q = quote(bid=1.38, ask=1.42, last=1.40)
+    q = quote(bid=1.39, ask=1.41, last=1.40)
     snap = snapshot_of(q, at=MIDDAY)
     pf = Portfolio(starting_cash=2000.0)
     eng = engine(ladder_confirmed_up(MIDDAY), snap, pf=pf,

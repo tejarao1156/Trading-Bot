@@ -16,11 +16,11 @@ import datetime as dt
 import math
 import statistics
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 from tbot.data.events import earnings_coverage, is_in_event_window
 from tbot.market_calendar import ET, can_submit_order, session_for
-from tbot.risk.exits import ExitRules
+from tbot.risk.cost_gate import LADDER_TARGET_FRACTION, cost_gate
 from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
 from tbot.risk.portfolio import per_contract_ceiling
 
@@ -397,8 +397,7 @@ def r5_spread_width(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     return Verdict.ok("R5")
 
 
-_LADDER_TARGET_FRACTION: float = next(
-    f.default for f in fields(ExitRules) if f.name == "target_fraction")
+_LADDER_TARGET_FRACTION: float = LADDER_TARGET_FRACTION
 """``ExitRules.target_fraction`` as declared: the rung the live exit ladder takes.
 
 Read from the declaration rather than from ``ExitRules()``, whose other fields
@@ -410,7 +409,13 @@ other way, so this is the fraction the engine exits on.
 
 
 def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
-    """The target must exceed ten times measured round-trip friction.
+    """The target must exceed ``target_friction_multiple`` times measured round-trip friction.
+
+    The multiple was ten until 2026-10-05. The operator, on paper money, lowered it to
+    four and added a $12 quick-profit exit tier (CLAUDE.md section 4 records the
+    override and the way back); the single-leg target tested here is then the SMALLEST of
+    the stated target, the ladder's +50% of the premium and ``quick_profit_dollars``, and
+    the failure message names whichever one it used.
 
     Measured: friction runs $15-$46 per round trip, so a $100 target loses 15% to
     46% of itself before the trade can be right. The honest floor is about $150
@@ -457,25 +462,30 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     headroom. What it adds is that the invariant now holds by rule rather than
     by coincidence: a lower ``target_fraction`` or a higher multiple binds here.
     """
-    mult = ctx.config["target_friction_multiple"]
     friction = intent.round_trip_friction()
     if friction is None:
         return Verdict.fail("R6", "friction not computable from these quotes")
     if intent.profit_target is None:
         return Verdict.fail("R6", "no profit target set")
     per_contract = friction / max(1, intent.quantity)
-    required = per_contract * mult
-    target, whose = intent.profit_target, "stated"
-    if len(intent.legs) == 1 and not intent.legs[0].is_short:
-        ladder = _LADDER_TARGET_FRACTION * intent.limit_price * 100.0
-        if ladder < target:
-            target, whose = ladder, (f"the exit ladder's +{_LADDER_TARGET_FRACTION:.0%} "
-                                     f"of a ${intent.limit_price:.2f} premium")
-    if target < required:
+    # The arithmetic is `tbot.risk.cost_gate.cost_gate`, the one the opening drive, the signal
+    # desk, the candidate funnel and the week table also call BEFORE they rank, so the line
+    # they refuse on and the line this rule refuses on cannot drift apart
+    # (`test_the_cost_gate_line_was_computed_in_two_places`). Everything R6 said about the
+    # target above -- the lesser of the stated target, the ladder's +50% of the premium and,
+    # with the quick-profit exit on, its tier -- is decided there, for a single bought leg;
+    # a spread keeps its stated target. `_LADDER_TARGET_FRACTION` is passed in so the pin
+    # on this module's name for it still means something.
+    gate = cost_gate(
+        per_contract, intent.limit_price, ctx.config,
+        stated_target=intent.profit_target,
+        single_long_leg=len(intent.legs) == 1 and not intent.legs[0].is_short,
+        ladder_fraction=_LADDER_TARGET_FRACTION)
+    if not gate.ok:
         return Verdict.fail(
             "R6",
-            f"target ${target:.0f} a contract ({whose}) below {mult:.0f}x "
-            f"friction (${required:.0f})",
+            f"target ${gate.target:.0f} a contract ({gate.whose}) below "
+            f"{gate.multiple:g}x friction (${gate.required:.0f})",
         )
     return Verdict.ok("R6")
 

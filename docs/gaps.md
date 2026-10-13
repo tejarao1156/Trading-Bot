@@ -1218,3 +1218,25 @@ variants over six dimensions, volatility mispricing, time-of-day friction, and
 the convexity of a long option. What has NOT been tested is the option chain's
 own information -- flow, put/call balance, skew, gamma exposure -- which the bot
 collects on 4,882 contracts every cycle and has never mined.
+
+---
+
+## 12. The exit arms: what the live shadow can and cannot show (13 Oct 2026)
+
+**Five arms run live; three are studied offline.** The shadow evaluates an arm only while
+a lot is in the book, and with the operator's $12 quick-profit tier on the live exit sells
+at +$12. A take-profit above +$12 (TP15, TP25) and a lock armed at +$12 (LK12_6) can
+therefore never fire in the live shadow: they would read "compared, no difference" for
+ever and reach the 30-window floor on a history of zeros. They are `OFFLINE_ARMS` in
+`tbot.risk.exit_arms`, never written live, and are evaluated from the recorded book by
+`scripts/replay_exit_arms.py` (the exit-replay study), which walks each lot's whole
+recorded bid path. TP8 sits below the tier and stays in the live shadow.
+
+**Each arm is graded from its own first row.** `/api/exit_arms` used to take the earliest
+row of any arm as every arm's start, so an arm added later inherited the older arms'
+lot count. An arm with no row reads "no data yet". The table records no cycle in which
+the step ran, so the first row is the only evidence an arm was running; a never-firing
+arm therefore stays "no data yet" until it fires once. That is the conservative reading
+(unknown is not zero) and its cost: a quiet arm's sample starts at its first firing, which
+biases its mean away from zero. A heartbeat row per arm per session would remove the bias;
+it is not built.

@@ -274,6 +274,9 @@ SELECTION_CONFIG_KEYS = (
     "min_premium", "max_spread_fraction", "min_open_interest",
     "capital", "max_position_fraction", "max_cost_per_contract", od.BUDGET_SHARE_KEY,
     "theta_budget", "max_hold_hours",
+    # R6's friction line is a hard constraint of the pick since QUICK-PROFIT-2 (F3): the multiple,
+    # the quick-profit tier on/off and its dollars decide which contracts the drive may take.
+    "target_friction_multiple", "quick_profit_enabled", "quick_profit_dollars",
 )
 """Every configuration key the control's pick reads: the delta band, the tenor cap, the
 liquidity gate (``passes_liquidity``), the budget rule (``lab_budget``) and the decay ceiling

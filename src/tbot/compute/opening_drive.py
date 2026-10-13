@@ -155,7 +155,8 @@ from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.nasdaq_chain import ASSUMED_DELAY_S as ASSUMED_BOOK_DELAY_S
 from tbot.market_calendar import ET, Session, session_for
-from tbot.risk.exits import SESSION_HOURS, ExitRules
+from tbot.risk.cost_gate import passes_cost_gate
+from tbot.risk.exits import ENTRY_DECAY_HORIZON_HOURS, SESSION_HOURS, ExitRules
 from tbot.risk.rules import passes_liquidity
 
 log = logging.getLogger(__name__)
@@ -1090,10 +1091,14 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     traded nothing while a contract the account could buy sat in the band.
 
     Every hard constraint is applied **before** anything is compared: expiry
-    floor and cap, side, liquidity, the delta band and the lab budget. Ranking
+    floor and cap, side, liquidity, the delta band, the lab budget and **R6's
+    friction line** (:func:`tbot.risk.cost_gate.passes_cost_gate`, the arithmetic the
+    risk engine runs; QUICK-PROFIT-2). Ranking
     first and filtering afterwards is the mistake that once put contracts the
     account could never afford at the top of every list while 23 affordable ones
-    went unexamined.
+    went unexamined -- and, with the operator's lower cost multiple, put the
+    widest-spread contract in the band at the top of every list for R6 to refuse
+    on every cycle.
 
     Among what survives, the **highest delta** wins. That is not a preference
     for expensive contracts -- the budget has already excluded those -- it
@@ -1213,11 +1218,16 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     # It is not an edge and must not be described as one. It stops the account
     # bleeding out before it reaches the thirty observations that would show
     # whether an edge exists.
+    #
+    # QUICK-PROFIT (2026-10-05): `max_hold_hours` became a config key, set to one hour for
+    # the LADDER. The ceiling is NOT derived from it any more: that would have doubled
+    # this filter to 130% a day and re-admitted the contracts it was written to refuse,
+    # a change to what is bought that nobody asked for. It is held at the horizon it was
+    # measured on; see `tbot.risk.exits.ENTRY_DECAY_HORIZON_HOURS`.
     rules = ExitRules()
     decay_ceiling = (float(config.get("theta_budget", rules.theta_budget))
                      * SESSION_HOURS
-                     / max(float(config.get("max_hold_hours",
-                                            rules.max_hold_hours)), 1e-9))
+                     / max(float(ENTRY_DECAY_HORIZON_HOURS), 1e-9))
 
     def _too_fast(q: OptionQuote) -> bool:
         """Is this contract's decay over the ceiling? Unknown counts as yes.
@@ -1254,14 +1264,31 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         # two is a budget that is exceeded on every fill.
         if q.ask * 100.0 > budget:
             continue
-        # And the price actually offered, which is what the account pays. Last,
-        # because it is the one check that reprices. A non-finite price is
-        # refused: `nan * 100 > budget` is False and would admit it.
+        # And the price actually offered, which is what the account pays. A
+        # non-finite price is refused: `nan * 100 > budget` is False and would
+        # admit it.
+        price = None
         if offered is not None:
             price = offered(q)
             if price is not None and (not math.isfinite(price)
                                       or price * 100.0 > budget):
                 continue
+        # R6's friction line, a HARD constraint like every one above, applied before
+        # anything is ranked (QUICK-PROFIT-2, F3; CLAUDE.md "rank only what you can buy").
+        # The cost gate refuses a contract whose round-trip friction is over the smaller of
+        # the quick-profit tier and the ladder's +50% of its premium, over the multiple, and
+        # on the opening drive it removed 14 to 53 percent of the contracts R3 admits. The
+        # ranking below takes the HIGHEST DELTA, which is the widest dollar spread in the
+        # band: it picked a contract R6 then refused, and proposed the same refusal every
+        # cycle while one that passes sat unexamined -- 21 percent of drive cycles at a
+        # $130 budget and 61 percent at $250. The very arithmetic R6 runs
+        # (`tbot.risk.cost_gate`), on the limit the contract would be offered at when the
+        # caller priced it (`offered`) and on its ask otherwise (a lower bound, so never
+        # looser than R6). Last, after `offered`, so the caller's `priced` list still holds
+        # every contract that reached the price test and the refusal can be explained.
+        if not passes_cost_gate(q.round_trip_friction(), q.ask, config,
+                                limit_price=price):
+            continue
         affordable.setdefault(q.expiry, []).append(q)
 
     if not affordable:

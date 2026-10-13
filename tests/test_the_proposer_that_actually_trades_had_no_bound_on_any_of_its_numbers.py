@@ -64,6 +64,7 @@ SRC = pathlib.Path(tbot.__file__).parent
 
 MONEY_PATH = (
     "risk/rules.py",            # the rules that refuse or allow an order
+    "risk/cost_gate.py",        # R6's line, written once (QUICK-PROFIT-2): R6 and every ranker call it
     "compute/signal_desk.py",   # the live signal desk's proposer
     "compute/opening_drive.py", # the proposer that has actually traded
     "compute/decision.py",      # the ranker every proposer draws from
@@ -74,7 +75,7 @@ MONEY_PATH = (
 Named rather than globbed. A glob over ``src`` would pull in the offline
 Strategy Lab, the research writers and the dashboard, and a bound justified
 "because something somewhere reads it" is a bound nobody can argue with or
-check. These five are where an intent is built, priced, gated and sent.
+check. These six are where an intent is built, priced, gated and sent.
 """
 
 CONFIG_HOLDERS = frozenset({"config", "cfg"})
@@ -522,9 +523,16 @@ def test_the_multiple_that_gates_every_trade_was_the_one_left_unbounded():
     """
     assert "target_friction_multiple" in BOUNDS
     lo, hi = BOUNDS["target_friction_multiple"]
-    assert lo >= 10.0, (
-        f"the house rule is that friction above a TENTH of the target is "
-        f"rejected; a floor of {lo} lets a row buy trades aiming at less")
+    # Updated 2026-10-05 (QUICK-PROFIT): the floor was 10.0, "a tenth of the target". The
+    # operator overrode the rule on paper money (multiple 4, a $12 quick-profit tier; CLAUDE.md
+    # section 4), so the floor admits 3 -- the line the tier draws is $4.00 of friction there --
+    # and no lower. 10.0 stays inside the range: it is the rollback.
+    assert lo == 3.0, (
+        f"the operator's multiple is 4 and the floor admits 3; a floor of {lo} either refuses "
+        f"the shipped value or lets a row buy trades aiming at less than a third of the cost")
+    for ok_value in (3.0, 4.0, 10.0):
+        taken, none = validate_overlay({"target_friction_multiple": ok_value}, DEFAULTS)
+        assert taken == {"target_friction_multiple": ok_value} and not none, ok_value
 
     accepted, complaints = validate_overlay(
         {"target_friction_multiple": 1.0}, DEFAULTS)
@@ -546,7 +554,9 @@ def test_all_three_producers_of_a_profit_target_read_the_same_key():
     """
     producers = [rel for rel in MONEY_PATH
                  if "target_friction_multiple" in config_keys_read(SRC / rel)]
-    assert set(producers) >= {"risk/rules.py", "compute/signal_desk.py",
+    # R6's own read moved into `risk/cost_gate.py` (QUICK-PROFIT-2), the one function R6 and the
+    # pre-ranking sites call, so the consumer of the stated target is named there now.
+    assert set(producers) >= {"risk/cost_gate.py", "compute/signal_desk.py",
                               "app.py"}, producers
 
 

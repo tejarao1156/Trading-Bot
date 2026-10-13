@@ -33,6 +33,7 @@ from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.risk.rules import r2_max_position
 from tbot.storage.config_table import BOUNDS, validate_overlay
+from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.test_risk_rules import account, ctx
 from tests.test_the_drive_chose_under_its_budget_and_offered_over_it import AT
 
@@ -174,6 +175,10 @@ def test_the_drive_spent_more_than_the_account_cap():
 @pytest.fixture()
 def app(tmp_path):
     a = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    # About the BUDGET, on a recorded chain whose picks are $4-$5-friction contracts the shipped
+    # cost gate now refuses before the ranking (QUICK-PROFIT-2, own tests): judged at the gate
+    # these figures were measured at. See tests/legacy_cost_gate.py.
+    a.config.update(LEGACY_COST_GATE)
     yield a
     a.close()
 

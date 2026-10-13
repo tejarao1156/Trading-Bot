@@ -64,6 +64,7 @@ from tbot.risk.exit_arms import (
     session_flatten_at,
 )
 from tbot.risk.exits import (
+    COOLOFF_AFTER_PROFIT,
     MIN_TICK,
     ExitReason,
     ExitRules,
@@ -1009,6 +1010,17 @@ class Engine:
     held -- but an ERROR repeated every sixty seconds for a session is how a
     log stops being read, which this repository has paid for once already.
     """
+    _profit_taken_at: dict[str, dt.datetime] = field(default_factory=dict, repr=False)
+    """Contracts this process sold, flat, for a reason in ``COOLOFF_AFTER_PROFIT``: occ -> when.
+
+    The memory behind the profit cooling-off (QUICK-PROFIT-2, F10). *Writer:* ``_run_exits``,
+    the cycle the sale closes the lot, and :meth:`seed_profit_taken` at boot from the ledger's
+    own round trips. *Reader:* the entry loop in :meth:`tick`, through
+    :meth:`_profit_cooloff`, which refuses a candidate on a contract in it for
+    ``reentry_after_profit_cooloff_minutes`` of the same session. *Restart:* an in-memory map,
+    so a restart would forget it; ``Application`` re-seeds it from the ledger. *Venue:* keyed
+    by contract, and a contract is held at one venue.
+    """
     _unfilled_exit_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive cycles a position's exit came back with no fill.
 
@@ -1830,6 +1842,21 @@ class Engine:
                     f"${abs(cooling[occ][1]):,.2f} and it was stopped out "
                     f"{cooling[occ][0]:.2f} trading hours ago, inside the "
                     f"{self._cooldown_hours():.1f}-hour cooling-off window")
+                continue
+            # A contract just sold for a profit is not bought straight back at the ask:
+            # exits run before entries in this very tick, and the spread is paid again for
+            # the same thesis. Same shape as the loss cooling-off above and recomputed per
+            # candidate for the same reason.
+            sold = self._profit_cooloff(now)
+            sold_back = [leg.quote.occ_symbol for leg in intent.legs
+                         if leg.quote.occ_symbol in sold]
+            if sold_back:
+                occ = sold_back[0]
+                result.errors.append(
+                    f"no entry in {occ}: it was sold for a profit {sold[occ]:.0f} trading "
+                    f"minutes ago, inside the "
+                    f"{self._profit_cooloff_minutes():.0f}-minute window in which buying it "
+                    f"back pays the spread again for the same thesis")
                 continue
             # Recomputed for every candidate, not once per tick. Cash, buying
             # power and the day's friction all move as orders fill, so a single
@@ -3484,6 +3511,17 @@ class Engine:
                            else (quote.theta if quote else None)),
                     trail_stop=trail_stop,
                     trail_sized_this_cycle=trail_sized,
+                    # What the quick-profit tier needs to know about the price it is
+                    # asked to sell into, and nothing else reads: how OLD the quote
+                    # behind `sellable` is (the same `quote_age_s` the trail's raise
+                    # gate and the exit arms read: unknown counts as stale), and the
+                    # bid the BOOK PRINTED, which is what `exit_limit` strikes the
+                    # order at -- `sellable` can be a freshmark-shifted mark the book
+                    # never printed. QUICK-PROFIT-2: this was computed above and never
+                    # passed, so a +$12 "profit" sold off a bid nobody had seen in
+                    # forty minutes, and off a modelled bid the order could not book.
+                    quote_age_s=quote_age_s,
+                    printed_bid=(None if quote is None else getattr(quote, "bid", None)),
                     rules=self._rules_at(now),
                 )
                 if decision.reason is ExitReason.TRAIL:
@@ -3772,6 +3810,13 @@ class Engine:
                     self._log_exit(closed, pos, decision,
                                    self._exit_outcome(order),
                                    venue=order.venue, book=exit_book)
+                    if decision.reason in COOLOFF_AFTER_PROFIT:
+                        # Remembered only once the lot is flat: an order that is still
+                        # resting leaves the position open, and nothing can be bought
+                        # back that is still held.
+                        after = self.portfolio.positions.get(pos.occ_symbol)
+                        if after is not None and not after.is_open:
+                            self._profit_taken_at[pos.occ_symbol] = now
                 except VenueMismatch as exc:
                     # The third gate, and the only one that can fire after an
                     # order has actually been placed. `broker.venue` passed the
@@ -5830,6 +5875,56 @@ class Engine:
             return float(self.config.get("reentry_cooldown_hours", fallback))
         except (TypeError, ValueError):
             return float(fallback)
+
+    def _profit_cooloff_minutes(self) -> float:
+        """How long a contract sold for a profit is left alone, in trading minutes."""
+        try:
+            return float(self.config.get("reentry_after_profit_cooloff_minutes", 15.0))
+        except (TypeError, ValueError):
+            return 15.0
+
+    def _profit_cooloff(self, now: dt.datetime) -> dict[str, float]:
+        """Contracts sold flat for a profit inside the window: occ -> trading minutes ago.
+
+        The mirror of :meth:`_cooling_off` for the close that realised a gain, and for the
+        same reasons it is bounded the way it is: trading time from the exchange calendar,
+        and **within one session only** (an overnight is not a thesis restarted by a night of
+        repricing, and a sale at 15:55 must not hold the next morning's open). Never raises:
+        a cooling-off that could fail the cycle would be a new way to stop trading.
+        """
+        try:
+            window = self._profit_cooloff_minutes()
+            if window <= 0 or not self._profit_taken_at:
+                return {}
+            today = market_date(now)
+            out: dict[str, float] = {}
+            for occ, at in list(self._profit_taken_at.items()):
+                if at.tzinfo is None or market_date(at) != today:
+                    continue
+                minutes = trading_hours_between(at, now) * 60.0
+                if minutes < window:
+                    out[occ] = minutes
+            return out
+        except Exception:
+            log.exception("the profit cooling-off check failed; no contract is held back "
+                          "this cycle")
+            return {}
+
+    def seed_profit_taken(self, sold: dict[str, dt.datetime]) -> None:
+        """Tell the engine which contracts an earlier process sold for a profit, and when.
+
+        A restart forgets :attr:`_profit_taken_at`; ``Application`` rebuilds it from the
+        ledger's own round trips (their ``why_sold`` reason and close time), the same way
+        :meth:`seed_spend` rebuilds the day's spend. Naive stamps are refused: a naive
+        datetime is an error, not a default-to-UTC.
+        """
+        for occ, at in sold.items():
+            if at.tzinfo is None:
+                log.error("profit sale of %s has a naive close time; not seeded", occ)
+                continue
+            prior = self._profit_taken_at.get(occ)
+            if prior is None or prior < at:
+                self._profit_taken_at[occ] = at
 
     def _cooling_off(self, now: dt.datetime) -> dict[str, tuple[float, float]]:
         """Contracts closed at a loss inside the window: occ -> (hours, loss).

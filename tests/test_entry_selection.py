@@ -145,7 +145,7 @@ def test_the_volatility_baseline_warning_reaches_a_cycle_that_can_trade():
     """
     _intents, result, _state, _cfg = _propose(
         _book((DAY + dt.timedelta(days=8), 0.43), (DAY + dt.timedelta(days=15), 0.43),
-              buy=[_quote(385.0, "P", DAY + dt.timedelta(days=8), bid=1.48, ask=1.52,
+              buy=[_quote(385.0, "P", DAY + dt.timedelta(days=8), bid=1.49, ask=1.51,
                    delta=-0.25, theta=-0.19)]))
     assert any("realised-volatility baseline" in e for e in result.errors), (
         f"the cycle recorded {result.errors} and said nothing about the "
@@ -176,8 +176,8 @@ def test_a_contract_the_theta_guard_would_certainly_close_is_never_proposed():
     slow = DAY + dt.timedelta(days=8)      # $1.50 mid, theta 12.7% a day
     intents, _result, state, _cfg = _propose(
         _book((fast, 0.45), (slow, 0.43),
-              buy=[_quote(390.0, "P", fast, bid=0.78, ask=0.82, delta=-0.22, theta=-0.78),
-                   _quote(385.0, "P", slow, bid=1.48, ask=1.52, delta=-0.25, theta=-0.19)]))
+              buy=[_quote(390.0, "P", fast, bid=0.79, ask=0.81, delta=-0.22, theta=-0.78),
+                   _quote(385.0, "P", slow, bid=1.49, ask=1.51, delta=-0.25, theta=-0.19)]))
     doomed = f"TSLA{fast:%y%m%d}P00390000"
     assert doomed not in _symbols(intents), (
         "a contract certain to hit the theta budget before the hold limit was "
@@ -200,9 +200,9 @@ def test_no_proposed_contract_can_outspend_the_theta_budget_before_the_clock():
     slow = DAY + dt.timedelta(days=8)
     intents, _result, _state, _cfg = _propose(
         _book((fast, 0.45), (slow, 0.43),
-              buy=[_quote(390.0, "P", fast, bid=0.78, ask=0.82, delta=-0.22, theta=-0.78),
-                   _quote(392.5, "P", fast, bid=1.18, ask=1.22, delta=-0.30, theta=-0.90),
-                   _quote(385.0, "P", slow, bid=1.48, ask=1.52, delta=-0.25, theta=-0.19)]))
+              buy=[_quote(390.0, "P", fast, bid=0.79, ask=0.81, delta=-0.22, theta=-0.78),
+                   _quote(392.5, "P", fast, bid=1.19, ask=1.21, delta=-0.30, theta=-0.90),
+                   _quote(385.0, "P", slow, bid=1.49, ask=1.51, delta=-0.25, theta=-0.19)]))
     for intent in intents:
         for leg in intent.legs:
             q = leg.quote
@@ -235,7 +235,7 @@ def test_a_contract_that_publishes_no_theta_is_not_treated_as_decaying_slowly():
     slow = DAY + dt.timedelta(days=8)
     intents, _result, state, _cfg = _propose(
         _book((slow, 0.43), (DAY + dt.timedelta(days=15), 0.43),
-              buy=[_quote(385.0, "P", slow, bid=1.48, ask=1.52, delta=-0.25, theta=0.0)]))
+              buy=[_quote(385.0, "P", slow, bid=1.49, ask=1.51, delta=-0.25, theta=0.0)]))
     silent = f"TSLA{slow:%y%m%d}P00385000"
     assert silent not in _symbols(intents)
     assert silent not in _published(state)
@@ -257,8 +257,8 @@ def test_no_candidate_outside_the_band_r4_will_check_is_scored_or_published():
     later = DAY + dt.timedelta(days=15)
     intents, _result, state, cfg = _propose(
         _book((slow, 0.43), (later, 0.43),
-              buy=[_quote(360.0, "P", slow, bid=1.48, ask=1.52, delta=-0.05, theta=-0.10),
-                   _quote(385.0, "P", later, bid=1.48, ask=1.52, delta=-0.25, theta=-0.10)]))
+              buy=[_quote(360.0, "P", slow, bid=1.49, ask=1.51, delta=-0.05, theta=-0.10),
+                   _quote(385.0, "P", later, bid=1.49, ask=1.51, delta=-0.25, theta=-0.10)]))
     lo, hi = cfg["single_leg_delta_min"], cfg["single_leg_delta_max"]
     for sig in state.signals or []:
         assert lo <= abs(sig.row.delta) <= hi, (
@@ -283,8 +283,8 @@ def test_no_candidate_expiring_today_is_ranked_when_r18_refuses_every_one():
     later = DAY + dt.timedelta(days=15)
     intents, _result, state, _cfg = _propose(
         _book((today, 0.45), (later, 0.43),
-              buy=[_quote(395.0, "P", today, bid=1.18, ask=1.22, delta=-0.25, theta=-0.30),
-                   _quote(385.0, "P", later, bid=1.48, ask=1.52, delta=-0.25, theta=-0.10)]))
+              buy=[_quote(395.0, "P", today, bid=1.19, ask=1.21, delta=-0.25, theta=-0.30),
+                   _quote(385.0, "P", later, bid=1.49, ask=1.51, delta=-0.25, theta=-0.10)]))
     expiring = f"TSLA{today:%y%m%d}P00395000"
     assert expiring not in _published(state), (
         "a contract expiring today was ranked and published although R18 "
@@ -315,9 +315,9 @@ def test_no_candidate_inside_the_event_kink_r10_refuses_is_scored_or_published()
     # own, so what this test measures is the kink and nothing else.
     intents, _result, state, _cfg = _propose(
         _book((front, 0.72), (mid, 0.43), (back, 0.43), (farther, 0.43),
-              buy=[_quote(390.0, "P", front, bid=1.48, ask=1.52, delta=-0.22,
+              buy=[_quote(390.0, "P", front, bid=1.49, ask=1.51, delta=-0.22,
                           theta=-0.19, iv=0.72),
-                   _quote(385.0, "P", back, bid=1.48, ask=1.52, delta=-0.25,
+                   _quote(385.0, "P", back, bid=1.49, ask=1.51, delta=-0.25,
                           theta=-0.10, iv=0.43)]))
     rich = f"TSLA{front:%y%m%d}P00390000"
     assert rich not in _published(state), (
@@ -352,13 +352,13 @@ def test_every_intent_the_proposer_emits_would_pass_the_rules_it_will_meet():
     farther = DAY + dt.timedelta(days=22)
     quotes = (_book((DAY, 0.72), (front, 0.72), (mid, 0.43), (back, 0.43),
                    (farther, 0.43),
-              buy=[_quote(395.0, "P", DAY, bid=1.18, ask=1.22, delta=-0.25,
+              buy=[_quote(395.0, "P", DAY, bid=1.19, ask=1.21, delta=-0.25,
                           theta=-0.30, iv=0.72),
-                   _quote(390.0, "P", front, bid=1.48, ask=1.52, delta=-0.22,
+                   _quote(390.0, "P", front, bid=1.49, ask=1.51, delta=-0.22,
                           theta=-0.19, iv=0.72),
-                   _quote(360.0, "P", back, bid=1.48, ask=1.52, delta=-0.05,
+                   _quote(360.0, "P", back, bid=1.49, ask=1.51, delta=-0.05,
                           theta=-0.10),
-                   _quote(385.0, "P", back, bid=1.48, ask=1.52, delta=-0.25,
+                   _quote(385.0, "P", back, bid=1.49, ask=1.51, delta=-0.25,
                           theta=-0.10)]))
     intents, _result, _state, cfg = _propose(quotes)
 
@@ -409,7 +409,7 @@ def test_the_order_of_consideration_prices_the_decay_the_exit_ladder_charges():
         _book((near, 0.44), (far, 0.43),
               buy=[_quote(390.0, "P", near, bid=1.195, ask=1.205, delta=-0.22,
                           theta=-0.50),
-                   _quote(385.0, "P", far, bid=1.96, ask=2.04, delta=-0.25,
+                   _quote(385.0, "P", far, bid=1.99, ask=2.01, delta=-0.25,
                           theta=-0.12)]))
     assert len(intents) == 2, f"expected both to clear every gate, got {intents}"
     first = intents[0].legs[0].quote
@@ -433,9 +433,9 @@ def test_the_selection_changes_can_only_ever_remove_a_candidate():
     slow = DAY + dt.timedelta(days=8)
     later = DAY + dt.timedelta(days=15)
     quotes = (_book((slow, 0.43), (later, 0.43),
-              buy=[_quote(385.0, "P", slow, bid=1.48, ask=1.52, delta=-0.25,
+              buy=[_quote(385.0, "P", slow, bid=1.49, ask=1.51, delta=-0.25,
                           theta=-0.19),
-                   _quote(380.0, "P", later, bid=1.48, ask=1.52, delta=-0.25,
+                   _quote(380.0, "P", later, bid=1.49, ask=1.51, delta=-0.25,
                           theta=-0.12)]))
     intents, _result, state, cfg = _propose(quotes)
     # Nothing here is refused by any of the new constraints, so the universe is
@@ -468,6 +468,6 @@ def test_the_theta_ceiling_is_read_from_the_exit_ladder_not_copied(theta, expect
     later = DAY + dt.timedelta(days=15)
     intents, _result, _state, _cfg = _propose(
         _book((slow, 0.43), (later, 0.43),
-              buy=[_quote(385.0, "P", slow, bid=1.48, ask=1.52, delta=-0.25, theta=theta)]))
+              buy=[_quote(385.0, "P", slow, bid=1.49, ask=1.51, delta=-0.25, theta=theta)]))
     got = f"TSLA{slow:%y%m%d}P00385000" in _symbols(intents)
     assert got is expected
