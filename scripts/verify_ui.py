@@ -121,6 +121,8 @@ PANELS = [
     ("Book freshness",      "freshness",    False),   # "no chain this cycle" or nine rows
     ("Strategy grading",    "learnpaths",   False),   # rows, "no path graded yet" or "did not answer"
     ("Readiness summary",   "readysummary", False),   # the verdict sentence, or "no verdict yet"
+    ("Daily research run", "researchdaily", False),  # the panel, on every path (RESEARCH-RUNNER, merged beside PANEL-COVERAGE)
+    ("Daily research run state", "researchdaily-asof", False),  # the as-of caption, written on every path
     # The four captions that carry the option chain's age under the market-context panels
     # (ctxCaption). A blank one is a chain with no age on it, which is stale data not
     # visibly stale.
