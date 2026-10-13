@@ -483,6 +483,36 @@ def _independent(rows: list[Reflection]) -> list[Reflection]:
     return kept
 
 
+def _independent_count(rows: list[Reflection]) -> int:
+    """How many independent windows ``rows`` hold: the number a sample FLOOR reads.
+
+    The source, event-class and band arms gate on this. It is
+    ``len(_independent(...))`` over the lessons whose window can be placed in
+    time, and nothing else -- the rule itself is still the one sweep above.
+
+    A lesson with no place on the timeline -- a ``resolved_at`` that carries no
+    zone, or a ``holding_s`` that cannot be turned into a window -- cannot be
+    shown independent of anything, so it is not an observation here: unknown is
+    not evidence. It is also kept out of the sweep because the sweep sorts by
+    ``resolved_at`` and a naive datetime sorted against an aware one RAISES.
+    These arms never read a timestamp and so never raised on one; counting
+    windows must not let one malformed row stop every other lesson being
+    calibrated (CLAUDE.md section 6: a cycle never raises). The lesson still
+    counts in the arm's rate and reported sample, exactly as it did.
+    """
+    placed = []
+    for r in rows:
+        at = r.resolved_at
+        if at.tzinfo is None or at.utcoffset() is None:
+            continue
+        try:
+            at - dt.timedelta(seconds=r.outcome.holding_s)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        placed.append(r)
+    return len(_independent(placed))
+
+
 GRADED = "graded"
 SET_ASIDE_SIMULATED = "set_aside_simulated"
 SET_ASIDE_SPLIT_VENUE = "set_aside_split_venue"
@@ -968,7 +998,7 @@ def calibrate(
         # weight on it. CLAUDE.md section 5: nothing adapts below its floor.
         # Only the GATE counts windows. The rate and the `sample` an
         # adjustment reports are still over `rows`, exactly as they were.
-        if len(_independent(rows)) < MIN_SOURCE_SAMPLE:
+        if _independent_count(rows) < MIN_SOURCE_SAMPLE:
             continue
         prior = prior_source_weights[source]
         rate = _hit_rate(rows)
@@ -990,7 +1020,7 @@ def calibrate(
         by_class.setdefault(r.event_class, []).append(r)
     for cls, rows in by_class.items():
         # Independent windows, not lots: see the source arm above.
-        if len(_independent(rows)) < MIN_CLASS_SAMPLE:
+        if _independent_count(rows) < MIN_CLASS_SAMPLE:
             continue
         rate = _hit_rate(rows)
         prior_dir = prior_class_direction.get(cls)
@@ -1017,7 +1047,7 @@ def calibrate(
             # Independent windows, not lots: see the source arm above. A band
             # floor reaches the dashboard reading and the promotion hash, and
             # a lucky window of winners LOWERS it.
-            if len(_independent(rows)) < MIN_BAND_SAMPLE:
+            if _independent_count(rows) < MIN_BAND_SAMPLE:
                 continue
             rate = _hit_rate(rows)
             prior = prior_band_floors.get(band)

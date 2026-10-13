@@ -56,12 +56,12 @@ BAND_OF = {0.95: "strong", 0.80: "act", 0.65: "lean"}
 
 
 def _lot(i, *, resolved_at, right, source="cnbc", event="RECALL",
-         venue="webull", carried_by="news"):
+         venue="webull", carried_by="news", holding_s=HOLD_S):
     return Reflection(
         decision_id=f"d{i}", resolved_at=resolved_at, direction="down",
         event_class=event, sources=(source,),
         outcome=Outcome(realised_pnl=100.0 if right else -100.0, friction=4.0,
-                        fees=0.1, holding_s=HOLD_S),
+                        fees=0.1, holding_s=holding_s),
         lesson="", venue=venue, carried_by=carried_by)
 
 
@@ -234,6 +234,68 @@ def test_a_winning_run_of_thirty_independent_windows_still_loosens_a_floor():
     cal = _run(_independent_windows(N, right=True), confidence=0.95)
     assert cal.band_floors["strong"] == 0.87     # 0.90 - 0.03
     assert cal.source_weights["cnbc"] == 0.833   # 0.75 + (1.0 - 0.75) / 3
+
+
+# ============================ a lesson whose window cannot be placed in time
+#
+# The arms never read a timestamp, so they never raised on one. Counting
+# windows sorts the lessons by `resolved_at`, and a naive datetime sorted
+# against an aware one raises: one malformed row would stop every other lesson
+# being calibrated (CLAUDE.md section 6, "a cycle never raises"). A lesson with
+# no place on the timeline cannot be shown independent of anything, so it is
+# not an observation here -- unknown is not evidence -- and it still counts in
+# the arm's rate and reported sample exactly as it did. `venue=None` keeps these
+# out of a path's graded tier: the path arm's own sweep is a separate matter.
+NAIVE = dt.datetime(2026, 10, 9, 14, 0)
+UNPLACEABLE = {
+    "naive_resolved_at": {"resolved_at": NAIVE, "holding_s": HOLD_S},
+    "nan_holding": {"resolved_at": NOW, "holding_s": float("nan")},
+    "infinite_holding": {"resolved_at": NOW, "holding_s": float("inf")},
+}
+
+
+def _aware_untiered(n):
+    return _independent_windows(n, right=False, venue=None)
+
+
+@pytest.mark.parametrize("kind", sorted(UNPLACEABLE))
+def test_a_lesson_whose_window_cannot_be_placed_never_stops_the_arms(kind):
+    """30 placeable windows plus one stray: no raise, and the arms move as
+    before -- the same adjustments, and the stray still in the rate and the
+    sample (31), because only the GATE learned to count windows."""
+    stray = _lot(9000, right=False, venue=None, **UNPLACEABLE[kind])
+    cal = _run([*_aware_untiered(N), stray])
+
+    assert cal.source_weights["cnbc"] == 0.5
+    assert cal.class_direction["RECALL"] == "unclear"
+    assert cal.band_floors["strong"] == 0.95
+    assert [(a.key, a.sample, a.hit_rate) for a in cal.adjustments] == [
+        ("source:cnbc", N + 1, 0.0), ("class:RECALL", N + 1, 0.0),
+        ("band:strong", N + 1, 0.0)]
+
+
+@pytest.mark.parametrize("kind", sorted(UNPLACEABLE))
+def test_a_lesson_whose_window_cannot_be_placed_is_not_an_independent_window(
+        kind):
+    """29 placeable windows plus one stray is 30 LOTS and 29 observations."""
+    stray = _lot(9000, right=False, venue=None, **UNPLACEABLE[kind])
+    lots = [*_aware_untiered(N - 1), stray]
+    assert len(lots) == N
+
+    cal = _run(lots)
+    assert cal.source_weights == SOURCES
+    assert cal.class_direction == CLASSES
+    assert cal.band_floors == BANDS
+    assert cal.adjustments == []
+
+
+def test_thirty_lessons_none_of_whose_windows_can_be_placed_teach_nothing():
+    lots = [_lot(i, resolved_at=NAIVE, right=False, venue=None)
+            for i in range(N)]
+    cal = _run(lots)
+    assert cal.adjustments == []
+    assert cal.source_weights == SOURCES
+    assert cal.band_floors == BANDS
 
 
 # ============================================= nothing else changed (differential)
