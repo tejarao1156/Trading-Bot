@@ -484,6 +484,20 @@ def test_a_hook_log_that_grew_without_bound_filled_the_disk(tmp_path, monkeypatc
     assert wrote.count(True) < 10 and log_.dropped > 0
 
 
+def test_the_readout_dropped_a_hook_log_that_had_reached_its_size_cap(tmp_path, monkeypatch):
+    """The appender stops a little past its cap; a log AT the cap is still summarised."""
+    monkeypatch.setattr(jev_hook, "MAX_LOG_BYTES", 300)
+    row = {"at": NOW.isoformat(), "market_date": DAY.isoformat(), "strategy": "opening_drive",
+           "subject": "drive|2026-10-05|1", "outcome": "MISSED", "reason": "x" * 60}
+    lines = [json.dumps({**row, "n": i}) for i in range(2)]
+    text = "\n".join(lines) + "\n"
+    assert len(text.encode()) > 300, "the log is past the appender's cap"
+    (tmp_path / "llm_hook.jsonl").write_text(text)
+    post(tmp_path, view(word="no"))
+    assert 300 < len(text.encode()) <= 600
+    assert jev_hook.summary(tmp_path, NOW)["hook_today"] == {"MISSED": 2}
+
+
 def test_the_hook_log_was_replayed_from_a_stale_clock(tmp_path):
     """A line is throttled on a monotonic clock, never on the engine's stamp."""
     log_ = jev_hook.HookLog()

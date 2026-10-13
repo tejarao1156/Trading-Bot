@@ -487,7 +487,9 @@ def summary(data_dir: str | Path | None, now: dt.datetime) -> dict:
                                   if e.asked_at.astimezone(ET).date() == today_et),
         })
     counts: dict[str, int] = {}
-    data, _ = _read_small_file(base / HOOK_LOG_FILENAME, MAX_LOG_BYTES)
+    # The appender stops a little past MAX_LOG_BYTES (it checks before a line), so the
+    # reader's own cap is twice that: a log at its limit is still read, not dropped.
+    data, _ = _read_small_file(base / HOOK_LOG_FILENAME, MAX_LOG_BYTES * 2)
     if data is not None:
         today = today_et.isoformat()
         for raw in data.decode("utf-8", "replace").splitlines():
