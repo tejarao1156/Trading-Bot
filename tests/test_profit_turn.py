@@ -1108,6 +1108,19 @@ def test_the_random_walk_test_was_vacuous_because_the_call_raised_a_type_error()
     assert reading.fired is False and reading.armed is True and state.high == 1.06
 
 
+@pytest.mark.parametrize("fraction", [0.0, -0.25, float("nan"), float("inf")])
+def test_an_unusable_giveback_fraction_was_read_as_did_not_fire(fraction):
+    """Unknown is not 'did not fire': an armed lot whose fraction cannot be read has no sell level
+    and the verdict is ``None``, said in words, never a quiet ``False`` (and never a sale)."""
+    state = None
+    for k, bid in enumerate([1.00, 1.06, 1.05], start=1):
+        state, reading = giveback_step(
+            state, price_paid=PAID, opened_at=T0, now=T0 + dt.timedelta(minutes=k), sellable=bid,
+            printed_bid=bid, quote_age_s=5.0, gate_dollars=5.0, fraction=fraction,
+            process_started_at=STARTED, rules=GB)
+    assert reading.fired is None and "fraction is not a usable number" in reading.why
+
+
 # ============================================================================ theta
 @pytest.mark.parametrize("theta", [None, 0.0, float("nan"), float("inf"), -float("inf"), 0.05])
 def test_a_nan_or_zero_theta_was_read_as_no_decay_and_the_theta_exit_never_fired(theta):

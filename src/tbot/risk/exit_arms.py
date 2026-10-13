@@ -679,7 +679,11 @@ def giveback_step(
     new, fired, sell_at = giveback_fraction_trigger(
         prior, price_paid=price_paid, now=now, sellable=bid, quote_age_s=quote_age_s,
         gate_dollars=gate_dollars, fraction=fraction, rules=rules)
-    why = "" if fired is not None else "the rung's fraction is not a usable number"
+    why = ""
+    if fired is False and sell_at is None and _gate_reached(new.high, price_paid, gate_dollars):
+        # armed, and no sell level could be computed: the fraction is not a usable number.
+        # Unknown is not "did not fire".
+        fired, why = None, "the rung's fraction is not a usable number"
     if fired is True and round((bid - price_paid) * SHARES_PER_CONTRACT, 4) < 0.0:
         # The rung protects a GAIN. A bid that has already gone under the price paid has no
         # gain left to protect: selling there turns a drawdown into a realised loss at the
