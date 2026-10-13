@@ -25,12 +25,15 @@ import datetime as dt
 import pytest
 
 from tbot.data.quote import MAX_CLOCK_AHEAD_S
+from tbot.data.webull_chain import StockPrint
 from tests.test_webull_chain_builder import (
+    EXPIRY,
     NOW,
     FakeReader,
     VendorAnswer,
     _builder,
     _paired_book,
+    _q,
     _stock,
 )
 
@@ -172,6 +175,41 @@ def test_a_stock_print_from_the_future_was_labelled_real_time(tmp_path):
                          stock_age_s=-5.0, clock=clock2)
     assert normal is not None and normal.underlying_realtime is True, (
         "ordinary skew on the stock print lost its real-time label")
+
+
+def test_a_future_stamped_wing_kept_its_stamp_from_the_warm_cache(tmp_path):
+    """The warm band is a second place a stamp enters the book: a wing answered
+    (here, in the same cycle) and read back from ``_warm_cache``, outside the
+    hot answers the book's median is taken over. Its stamp is attached by the
+    same ``_stamped`` and must be refused by the same rule -- a wing three hours
+    ahead of the clock is an unstamped wing, counted, and aged at the book's
+    oldest stamp rather than at zero."""
+    hot_sym = "TSLA261020C00100000"     # near the money: hot band
+    warm_sym = "TSLA261020C00150000"    # far OTM: warm band only
+    answers = {
+        hot_sym: VendorAnswer(
+            _q(hot_sym, "TSLA", EXPIRY, "C", 100.0, delta=0.55, iv=0.76),
+            NOW - dt.timedelta(seconds=2)),
+        warm_sym: VendorAnswer(
+            _q(warm_sym, "TSLA", EXPIRY, "C", 150.0, bid=0.20, ask=0.25,
+               delta=0.03), NOW + HOURS_3),
+    }
+    stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    reader = FakeReader(listing_pages=[[
+        {"symbol": s, "root_symbol": "TSLA", "def_type": "STANDARD",
+         "multiplier": 100, "status": "LISTING"} for s in (hot_sym, warm_sym)]],
+        answers=answers, stock=stock)
+    builder = _builder(reader, tmp_path)
+
+    snap = builder.fetch(NOW)
+    assert snap is not None
+    wing = next(q for q in snap.quotes if q.occ_symbol == warm_sym)
+    assert wing.quoted_at is None, (
+        f"a warm wing stamped three hours ahead kept {wing.quoted_at}")
+    assert snap.quote_age_for(wing) == pytest.approx(snap.measured_age_s)
+    assert snap.quote_age_for(wing) > 0.0
+    assert builder.last_cycle_stats["future_stamps_dropped"] == 1
 
 
 def test_a_naive_vendor_stamp_was_neither_trusted_nor_allowed_to_crash_the_cycle(
