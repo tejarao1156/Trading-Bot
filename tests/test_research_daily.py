@@ -21,6 +21,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -427,6 +428,44 @@ def test_an_unreadable_ledger_was_read_as_no_trades(tmp_path):
     assert env.calls() == []
     assert res.report["overall"] == "failed" and res.exit_code == 1
     assert env.step(res, "entry_track")["status"] == "skipped"
+
+
+@pytest.mark.parametrize("bad", ["#", "?", "%"])
+def test_a_temp_directory_with_a_uri_character_broke_the_exit_arms_read(
+        env, monkeypatch, tmp_path, bad):
+    """The exit-arms replay opens ``file:{path}?mode=ro`` without percent-encoding, so a
+    ledger copy under a TMPDIR holding ``#``, ``?`` or ``%`` was opened as another file (or an
+    empty one was made at the cut name) and the step failed. The copy is made under the data
+    directory's own scratch directory instead, and no path handed to a tool holds one."""
+    unsafe = tmp_path / f"tmp{bad}dir"
+    unsafe.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(unsafe))
+    res = env.run()
+    handed = [Path(c["argv"][c["argv"].index("--sqlite") + 1])
+              for c in env.calls() if "--sqlite" in c["argv"]]
+    assert len(handed) == 2, "both ledger readers should have been run"
+    for path in handed:
+        assert not (set("#?%") & set(str(path))), path
+        assert str(env.data / "research_daily" / ".scratch") in str(path)
+    assert res.report["ledger"]["copied"] is True and res.exit_code == 0
+    assert not list(unsafe.iterdir()), "something was written under the unsafe directory"
+
+
+def test_a_data_directory_with_a_uri_character_had_no_safe_place_for_the_copy(
+        tmp_path, monkeypatch):
+    """When neither the system temporary directory nor the data directory can carry the path
+    unencoded, the ledger is not copied: every step is ``skipped`` with the reason and the run
+    fails, instead of a tool reading whatever file the truncated path names."""
+    env = Env(tmp_path / "x#y")
+    unsafe = tmp_path / "t#mp"
+    unsafe.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(unsafe))
+    res = env.run()
+    assert env.calls() == []
+    ledger = res.report["ledger"]
+    assert ledger["copied"] is False and "file: URI" in ledger["error"]
+    assert {s["status"] for s in res.report["steps"]} == {"skipped"}
+    assert res.report["overall"] == "failed" and res.exit_code == 1
 
 
 def test_a_ledger_that_copied_but_was_not_a_ledger_was_read_as_no_trades(tmp_path):

@@ -182,6 +182,32 @@ class LedgerCopyError(RuntimeError):
     """The live ledger could not be copied read-only."""
 
 
+SCRATCH_PREFIX = "research-daily-"
+URI_UNSAFE = frozenset("#?%")
+"""Characters that end or escape a ``file:`` URI's path. ``scripts/replay_exit_arms.py`` builds
+``file:{path}?mode=ro`` without percent-encoding, so a ledger copy under a path holding one is
+opened as a different file (or an empty one is created at the truncated name)."""
+
+
+def scratch_parent(data_root: Path, preferred: str | Path | None = None) -> tuple[Path, str | None]:
+    """``(directory, error)``: where the ledger copy may live.
+
+    The system temporary directory when its whole path survives an unencoded ``file:`` URI;
+    otherwise ``<data_dir>/research_daily/.scratch``; and when neither does, an error (the run
+    refuses to copy the ledger) rather than a tool reading the wrong file.
+    """
+    system = Path(preferred) if preferred is not None else Path(tempfile.gettempdir())
+    if not URI_UNSAFE & set(str(system)):
+        return system, None
+    own = data_root / REPORT_DIR / ".scratch"
+    if URI_UNSAFE & set(str(own)):
+        return system, ("neither the temporary directory nor the data directory has a path a "
+                        "file: URI can carry unencoded ('#', '?' or '%' in it), and the "
+                        "exit-arms replay builds one; the ledger was not copied")
+    own.mkdir(parents=True, exist_ok=True)
+    return own, None
+
+
 def snapshot_ledger(source: str | Path, dest: str | Path) -> dict[str, Any]:
     """Copy the ledger with sqlite's backup API, reading the source ``mode=ro``.
 
@@ -545,7 +571,8 @@ def run_daily(*, now: dt.datetime, data_dir: str | Path, parquet_dir: str | Path
               sqlite_path: str | Path, scripts_dir: str | Path | None = None,
               python: str | None = None, force: bool = False,
               allow_non_trading_day: bool = False,
-              timeout_s: Mapping[str, float] | float | None = None) -> DailyResult:
+              timeout_s: Mapping[str, float] | float | None = None,
+              scratch_dir: str | Path | None = None) -> DailyResult:
     """Run the three research tools once and write the day's report. Never raises.
 
     ``now`` is the start instant (aware). The report is
@@ -580,12 +607,25 @@ def run_daily(*, now: dt.datetime, data_dir: str | Path, parquet_dir: str | Path
         kw.setdefault("span", {})
         steps.append(_step_record(name, outcome, timeout_s=limits[name], **kw))
 
-    with tempfile.TemporaryDirectory(prefix="research-daily-") as tmp:
+    scratch_error: str | None = None
+    try:
+        scratch, scratch_error = scratch_parent(root, scratch_dir)
+    except OSError as exc:
+        scratch = Path(tempfile.gettempdir())
+        scratch_error = f"no directory for the ledger copy ({type(exc).__name__}: {exc})"
+    try:
+        holder = tempfile.TemporaryDirectory(prefix=SCRATCH_PREFIX, dir=scratch)
+    except OSError as exc:
+        return DailyResult(None, None, None, EXIT_UNWRITABLE,
+                           f"no scratch directory could be made ({type(exc).__name__}: {exc})")
+    with holder as tmp:
         tmpdir = Path(tmp)
         copy = tmpdir / "ledger.sqlite3"
         entries: list[dict[str, Any]] | None = None
         ledger_error: str | None = None
         try:
+            if scratch_error is not None:
+                raise LedgerCopyError(scratch_error)
             ledger.update(snapshot_ledger(sqlite_path, copy))
             ledger["copied"] = True
         except LedgerCopyError as exc:
@@ -751,7 +791,9 @@ def main(argv: Sequence[str] | None = None, *, now: dt.datetime | None = None) -
         print(f"REFUSED: {result.refused}. Nothing was read or written. Run it after 16:05 ET, "
               "or pass --force.")
         return result.exit_code
-    if result.report is None:                       # defensive: refused is the only such case
+    if result.report is None:                       # no scratch directory could be made
+        if result.error:
+            print(f"ERROR: {result.error}")
         return result.exit_code
     print(render(result.report))
     if result.error:
