@@ -25,7 +25,7 @@ from types import MappingProxyType
 from typing import Annotated, Any
 
 from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from tbot.agents.panel import DIRECTIONAL_PRIOR  # noqa: F401  (re-exported for tests)
@@ -142,6 +142,68 @@ WindowHours = Annotated[float, Query(gt=0, le=24 * 365, allow_inf_nan=False)]
 (which parses to ``inf``) overflowed ``dt.timedelta`` and answered 500. A
 request outside the bound is a 422, like ``Limit``.
 """
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+_PAGE_POLICY = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'")
+"""What the dashboard page is, as a policy: ``index.html`` is one inline
+``<script>`` and one inline ``<style>`` (253 elements carry ``style=""``) with a
+single same-origin ``fetch``, no external resource and no form. So the only
+sources named are ``'unsafe-inline'`` for script and style and ``'self'`` for
+connections; ``default-src 'none'`` withholds everything else and
+``connect-src 'self'`` is what stops an injected script posting data elsewhere.
+``tests/test_every_response_carries_the_security_headers.py`` reads the page
+and fails if it starts to need something this refuses -- a browser would
+silently blank it instead."""
+_DOCS_POLICY = "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+"""FastAPI's generated docs pages load Swagger UI / ReDoc from a CDN, so they
+get the framing and form directives and no fetch directives."""
+
+
+class _SecurityHeaders:
+    """Adds the response headers above to every HTTP response.
+
+    Pure ASGI, not ``BaseHTTPMiddleware``: no per-request task group on a page
+    that polls 39 endpoints, and no second code path for a client that hangs up.
+    A header a handler already set is left alone. No Host allow-list on
+    purpose: the quick tunnel's hostname changes on every start and cloudflared
+    forwards it, so a list would turn the dashboard dark.
+    """
+
+    def __init__(self, app, docs_paths: frozenset[str] = frozenset()):
+        self.app = app
+        self.docs_paths = docs_paths
+        self._page = self._encode(_PAGE_POLICY)
+        self._docs = self._encode(_DOCS_POLICY)
+
+    @staticmethod
+    def _encode(policy: str) -> list[tuple[bytes, bytes]]:
+        merged = {**_SECURITY_HEADERS, "Content-Security-Policy": policy}
+        return [(k.lower().encode(), v.encode()) for k, v in merged.items()]
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        wanted = self._docs if scope.get("path") in self.docs_paths else self._page
+
+        async def send_hardened(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                present = {name.lower() for name, _ in headers}
+                message["headers"] = headers + [
+                    (k, v) for k, v in wanted if k not in present]
+            await send(message)
+
+        await self.app(scope, receive, send_hardened)
+
+
 _STALE_AFTER_S = 180.0
 
 PROTECTION_READING_MAX_AGE_S = 300.0
@@ -6923,6 +6985,18 @@ def _mandate_basis(pf) -> dict[str, Any] | None:
 
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
+    app.add_middleware(_SecurityHeaders, docs_paths=frozenset(
+        p for p in (app.docs_url, app.redoc_url,
+                    app.swagger_ui_oauth2_redirect_url) if p))
+
+    @app.exception_handler(Exception)
+    async def _unhandled(request, exc):
+        # An unhandled error is answered outside the middleware stack, so the
+        # headers are put on it here. Same status and body as Starlette's own;
+        # the exception is still re-raised after the response, and logged.
+        return PlainTextResponse(
+            "Internal Server Error", status_code=500,
+            headers={**_SECURITY_HEADERS, "Content-Security-Policy": _PAGE_POLICY})
 
     @app.get("/api/status")
     def status() -> dict[str, Any]:
