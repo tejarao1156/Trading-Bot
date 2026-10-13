@@ -961,7 +961,14 @@ def calibrate(
             refused_filed[source] = filed
             continue
         rows = [r for r in filed if id(r) in learnable]
-        if len(rows) < MIN_SOURCE_SAMPLE:
+        # The floor is over INDEPENDENT windows, not lots. Thirty lots opened
+        # separately and settled together are one observation of this source,
+        # and `len(rows)` cleared the floor on that one: the path arm above
+        # reported such a record `insufficient` while this arm moved a live
+        # weight on it. CLAUDE.md section 5: nothing adapts below its floor.
+        # Only the GATE counts windows. The rate and the `sample` an
+        # adjustment reports are still over `rows`, exactly as they were.
+        if len(_independent(rows)) < MIN_SOURCE_SAMPLE:
             continue
         prior = prior_source_weights[source]
         rate = _hit_rate(rows)
@@ -982,7 +989,8 @@ def calibrate(
     for r in learning:
         by_class.setdefault(r.event_class, []).append(r)
     for cls, rows in by_class.items():
-        if len(rows) < MIN_CLASS_SAMPLE:
+        # Independent windows, not lots: see the source arm above.
+        if len(_independent(rows)) < MIN_CLASS_SAMPLE:
             continue
         rate = _hit_rate(rows)
         prior_dir = prior_class_direction.get(cls)
@@ -1006,7 +1014,10 @@ def calibrate(
             band = _band_name(conf, prior_band_floors)
             buckets.setdefault(band, []).append(r)
         for band, rows in buckets.items():
-            if len(rows) < MIN_BAND_SAMPLE:
+            # Independent windows, not lots: see the source arm above. A band
+            # floor reaches the dashboard reading and the promotion hash, and
+            # a lucky window of winners LOWERS it.
+            if len(_independent(rows)) < MIN_BAND_SAMPLE:
                 continue
             rate = _hit_rate(rows)
             prior = prior_band_floors.get(band)
