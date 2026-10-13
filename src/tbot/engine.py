@@ -1314,16 +1314,6 @@ class Engine:
     cycle. Read and cleared by :meth:`_forgive_refused_exits`, so a refusal that
     sent nothing is not later reported as a standing sell that would not come
     off (``EXIT NOT SENT: ... could not be confirmed withdrawn``)."""
-    host_slept_this_cycle: bool = False
-    """Did the host sleep through some part of the cycle that just ran?
-
-    True from the moment a sleep is found (inside the cycle, or between it and
-    the one before) until the next tick opens. ``Application._learn`` reads it
-    and settles with a degraded level, so a decision held through the sleep is
-    stamped impaired and never taught as a market condition: "periods when the
-    system was degraded are excluded" applies to a machine that was not there
-    exactly as it does to a dead feed. **Writer:** :meth:`_open_watch` and
-    :meth:`_declare_stale`. **Reader:** ``Application._learn``, the same cycle."""
 
     # ------------------------------------------------------------------ tick
     def tick(self, now: dt.datetime) -> CycleResult:
@@ -2142,11 +2132,9 @@ class Engine:
                                    gap_threshold_s(getattr(self, "config", None)))
             self._watch = armed
             self._watch_result = result
-            self.host_slept_this_cycle = False
             note, self._wake_note = self._wake_note, None
             if note is not None:
                 result.errors.append(note)
-                self.host_slept_this_cycle = True
         except Exception:
             self._watch = None
             self._watch_result = None
@@ -2163,7 +2151,9 @@ class Engine:
         record: nothing may be sent this cycle, which is what that level means,
         and learning reads the level of a cycle to exclude a period the system
         was degraded in. The ladder itself is not touched; the next cycle
-        evaluates it from live health as always.
+        evaluates it from live health as always. (Only the cycle that slept is
+        marked: the cycle after a wake is healthy, on a fresh clock after a
+        reconcile, and an entry it opens is not stamped impaired at birth.)
 
         **Recovery is the existing path.** ``reconciled = False`` makes the next
         tick take the gate that every restart takes: the venue is asked what
@@ -2182,7 +2172,6 @@ class Engine:
         result.errors.append(note)
         result.level = Level.L0_HALTED
         if slept:
-            self.host_slept_this_cycle = True
             self.reconciled = False
             # Counted from here, so the next cycle's look between starts does
             # not find the same sleep a second time.
@@ -4896,6 +4885,14 @@ class Engine:
                 f"rather than a price being invented")
             return
         stop, limit = prices
+        # The last line before a standing sell is placed (OPS-D1). Placing one is
+        # an order priced off this cycle's book, and the venue reads above can
+        # be where a host falls asleep: the stage-boundary check was made before
+        # them. Nothing is sent, and the cycle's record already says why
+        # (`_clear_to_send` writes it, once); the next cycle, on a fresh clock
+        # and a reconcile, finds the lot unprotected and places it.
+        if self._clear_to_send(now) is not None:
+            return
         reading = broker.protect(occ, abs(pos.quantity), pos.opened_at,
                                  stop, limit)
         self.protection[occ] = reading
@@ -4973,6 +4970,11 @@ class Engine:
                      f"A SELL IS RESTING ON {occ} UNDER THE IDENTITY IT HAD AT "
                      f"{opened_at.isoformat()}, AND THE POSITION HELD NOW "
                      f"OPENED AT {held.opened_at.isoformat()}")
+            # A cancel is a send (OPS-D1): one on a clock that cannot be trusted
+            # is not made, and neither is any later one this pass. The identity
+            # stays in `_protected_since`, so the next cycle asks again.
+            if self._clear_to_send(now) is not None:
+                break
             try:
                 reading = broker.release_protection(occ, opened_at)
             except Exception as exc:
@@ -5124,6 +5126,12 @@ class Engine:
                 f"at {pos.venue or VENUE_UNKNOWN} and this process is wired to "
                 f"{getattr(broker, 'venue', None) or VENUE_UNKNOWN}.")
             return
+        # Amending a sell is sending one, on a stop computed from this cycle's
+        # mark (OPS-D1). A sleep after the stage boundary -- in the held-quote
+        # fallback just above, say -- must not become a replace priced from a
+        # book that is no longer true. The order stays where it rests.
+        if self._clear_to_send(now) is not None:
+            return
         reading = broker.reprice_protection(occ, pos.opened_at, stop, limit)
         self.protection[occ] = reading
         if reading.is_protected:
@@ -5195,7 +5203,8 @@ class Engine:
             # contract *used* to have, and filing it under the contract would
             # tell the rest of the cycle that the position held now is protected
             # by an order nothing can address.
-            blocked = self._withdraw(broker, occ, recorded, publish=False)
+            blocked = self._withdraw(broker, occ, recorded, publish=False,
+                                     now=now)
             if blocked is not None:
                 return blocked
         standing = self._protection_of(broker, pos, now)
@@ -5225,7 +5234,8 @@ class Engine:
             # it too, with the same asymmetry -- a false positive delays one
             # exit by a cycle and says why; a false negative is the short.
             return self._nothing_else_rests(broker, occ)
-        blocked = self._withdraw(broker, occ, pos.opened_at, publish=True)
+        blocked = self._withdraw(broker, occ, pos.opened_at, publish=True,
+                                 now=now)
         # And even when OUR identity is confirmed gone, ask the lot itself.
         # Reaching here means the cancel was sent and confirmed *for this id*;
         # a sell under any other id is untouched by it, and `_withdraw` re-reads
@@ -5456,14 +5466,26 @@ class Engine:
             return True
 
     def _withdraw(self, broker, occ: str, opened_at: dt.datetime, *,
-                  publish: bool) -> str | None:
+                  publish: bool, now: dt.datetime | None = None) -> str | None:
         """Cancel one identity's standing sell. ``None`` once it is gone.
 
         A sentence otherwise, and the sentence is the exit's reason for waiting.
         Only ``may_place`` -- the venue positively saying it holds nothing --
         counts as gone: an unconfirmed cancel leaves a sell that can still fill
         beside ours, and ``UNKNOWN`` is not a "no".
+
+        ``now`` is the clock of the exit stage that asked (OPS-D1): the cancel
+        is refused, with the clock guard's own sentence as the reason the exit
+        waits, when that clock cannot be trusted. Nothing is cancelled for an
+        exit that is going to be refused at the send.
         """
+        stale = self._clear_to_send(now)
+        if stale is not None:
+            # The exit stage counts this as an exit held by a standing sell that
+            # would not come off; it was held by the clock. Named for
+            # `_forgive_refused_exits`, as the pre-interlock refusal is.
+            getattr(self, "_guard_refused", set()).add(occ)
+            return stale
         try:
             released = broker.release_protection(occ, opened_at)
         except Exception as exc:

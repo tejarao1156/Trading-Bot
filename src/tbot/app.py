@@ -2647,12 +2647,8 @@ class Application:
             # (which is always L4/L3 -- entries are gated to it). Without
             # this a trade opened healthy and left running through an outage
             # that froze its exit was taught as an ordinary market loss
-            # (learning-core#6). A cycle the host slept through, or began
-            # after it had, is degraded in the same sense (OPS-D1): the
-            # decisions held across it saw no observations for that time.
-            level=("L0"
-                   if getattr(self.engine, "host_slept_this_cycle", False) is True
-                   else str(result.level).split("_")[0]),
+            # (learning-core#6).
+            level=str(result.level).split("_")[0],
             iv_marks=iv_marks,
         )
 

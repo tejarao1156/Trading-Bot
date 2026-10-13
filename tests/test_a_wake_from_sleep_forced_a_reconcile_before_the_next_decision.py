@@ -176,40 +176,86 @@ def test_a_sleep_is_not_reported_twice_by_the_cycle_that_slept_and_the_next():
         second.errors)
 
 
-def test_a_decision_held_through_a_host_sleep_is_not_taught_as_a_market_loss():
-    """A position opened healthy and held across a machine that was not there
-    saw no observations for that time. It is stamped impaired -- through the
-    same ``level`` argument an outage already uses -- and excluded from what is
-    learned, exactly as a dead feed's hours are."""
-    from tbot.engine import CycleResult
-    from tbot.ops.health import Level
+def test_an_entry_opened_after_a_wake_is_not_stamped_impaired_at_birth():
+    """The guard's record is the cycle's record; it does not reach into learning.
+
+    An earlier version of this group settled a cycle that followed a wake at a
+    degraded level, so an entry opened in it -- healthy, on a fresh clock, after
+    the reconcile the wake forced -- was stamped ``impaired: true`` before it
+    had been held a second, and was excluded from what is learned. (The
+    verifier's probe: ordinary cycle ``impaired: None``, post-wake cycle
+    ``impaired: True``.) The cycle that *slept* is still L0 through
+    ``result.level``, which is how learning already excludes a degraded cycle;
+    the one after it is an ordinary cycle.
+    """
+    import tbot.app as app_mod
+    from tbot.learning.loop import LearningLoop
+    from tbot.risk.order import Leg, OrderIntent, Side
     from tbot.risk.portfolio import Portfolio
-    from tests.test_learn_records_the_quantity_and_friction_it_was_handed import (
-        _app,
-        _Engine,
-        _fill,
-        _order,
-    )
+    from tests.test_risk_rules import quote
 
-    class SleptEngine(_Engine):
-        host_slept_this_cycle = True
+    occs = ["TSLA261016C00405000", "TSLA261016C00410000"]
 
-    portfolio = Portfolio(starting_cash=10_000.0)
-    fill = _fill(1, 0.10)
-    portfolio.apply_fill(fill, fill_key="d-1")
-    app, loop = _app(portfolio)
-    entered = CycleResult(at=fill.filled_at, level=Level.L4_FULL,
-                          market_open=True, orders=[_order("d-1", fill)])
-    app._learn(fill.filled_at, entered)
+    def quote_of(occ):
+        return quote(occ_symbol=occ, expiry=dt.date(2026, 10, 16), bid=1.39,
+                     ask=1.41, last=1.40)
 
-    quiet = CycleResult(at=fill.filled_at, level=Level.L4_FULL, market_open=True)
-    app._learn(fill.filled_at + dt.timedelta(minutes=1), quiet)
-    assert not loop._entry["d-1"].get("impaired"), (
-        "a healthy cycle must not stamp a decision impaired")
+    def entry(occ, at):
+        q = quote_of(occ)
+        return OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                           limit_price=1.41, submitted_at=at,
+                           profit_target=q.round_trip_friction() * 10,
+                           quote_age_s=60.0, underlying_age_s=5.0)
 
-    app.engine = SleptEngine(portfolio)
-    app._learn(fill.filled_at + dt.timedelta(minutes=2), quiet)
-    assert loop._entry["d-1"]["impaired"] is True
+    host = FakeHost(MIDDAY)
+    venue = SpyVenue(clock=MIDDAY)
+    which = {"n": 0}
+
+    def fetch_chain(now):
+        # What the fetcher does to the registry when a source answers: fresh on
+        # every cycle, so the ladder holds L4 across the wake.
+        stamp = now.astimezone(dt.UTC)
+        for name in engine.ladder.registry.sources:
+            engine.ladder.registry.get(name).record_success(stamp, content_ts=stamp)
+        return snapshot_at(now, *[quote_of(o) for o in occs])
+
+    engine = build_engine(
+        host, venue, at=MIDDAY, portfolio=Portfolio(starting_cash=5000.0),
+        propose=lambda snap, clusters, result: [
+            entry(occs[which["n"]], result.at)],
+        fetch_chain=fetch_chain, marks=lambda: {o: 1.40 for o in occs})
+    engine.reconciled = True
+
+    app = app_mod.Application.__new__(app_mod.Application)
+    app.learning = LearningLoop()
+    app.engine = engine
+    app.dashboard = None
+    app.conn = None
+    app.discovered_entries = []
+    app.config = {}
+
+    engine.begin_cycle(MIDDAY)
+    first = engine.tick(MIDDAY)
+    app._learn(MIDDAY, first)
+    assert len(first.orders) == 1, first.errors
+    key_a = first.orders[0].idempotency_key
+    assert not app.learning._entry[key_a].get("impaired")
+
+    host.sleep(40 * 60.0, awake_s=1.0)
+    which["n"] = 1
+    second_at = MIDDAY + dt.timedelta(minutes=40)
+    engine.begin_cycle(second_at)
+    second = engine.tick(second_at)
+    app._learn(second_at, second)
+
+    assert any(e.startswith("host_sleep_gap:") for e in second.errors), (
+        "the premise: the wake was found")
+    assert len(second.orders) == 1, (
+        f"the premise: the first cycle after the wake opened an entry: "
+        f"{second.errors}")
+    key_b = second.orders[0].idempotency_key
+    assert not app.learning._entry[key_b].get("impaired"), (
+        "an entry opened healthy after the wake was stamped impaired at birth")
 
 
 def test_a_replay_of_the_event_log_stays_pure_with_the_clock_guard_in_place(
