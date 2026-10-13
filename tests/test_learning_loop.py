@@ -525,14 +525,17 @@ def test_a_restored_lesson_still_counts_toward_band_calibration(tmp_path):
     """
     path = tmp_path / "lessons.json"
     lp = loop(path=path)
+    # One lot per window, settled before the next is opened: thirty lots held
+    # and settled together are one observation, and the floor counts windows.
     for i in range(30):
-        record(lp, f"d{i}", conf=0.85, price=1.20)
-    lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 0.40}, spot=362.0)
+        at = NOW + dt.timedelta(hours=2 * i)
+        record(lp, f"d{i}", conf=0.85, price=1.20, at=at)
+        lp.settle(at + dt.timedelta(minutes=61), marks={SYM: 0.40}, spot=362.0)
     assert lp.save()
 
     fresh = loop(path=path)
     assert fresh.load() == 30
-    cal = fresh.recalibrate(NOW + dt.timedelta(minutes=61),
+    cal = fresh.recalibrate(NOW + dt.timedelta(hours=61),
                             band_floors={"act": 0.75}, source_weights={},
                             class_direction={})
     learned = {a.key: a for a in cal.adjustments}
@@ -752,7 +755,8 @@ def test_learning_is_derived_from_the_frozen_prior_not_the_last_learned_value():
 
     now = dt.datetime(2026, 9, 8, 16, 0, tzinfo=dt.UTC)
     rows = [
-        Reflection(decision_id=f"d{i}", resolved_at=now, direction="up",
+        Reflection(decision_id=f"d{i}",
+                   resolved_at=now - dt.timedelta(hours=2 * i), direction="up",
                    event_class="RECALL", sources=("electrek",),
                    outcome=Outcome(realised_pnl=-40.0, friction=8.0, fees=0.5,
                                    holding_s=3600.0, benchmark_move=-0.01),
@@ -850,9 +854,10 @@ def test_the_weight_learned_before_a_restart_is_back_in_force_after_it(tmp_path)
     path = tmp_path / "lessons.json"
     lp = loop(path=path)
     for i in range(30):
-        record(lp, f"d{i}", price=1.20, sources=("electrek",))
-    lp.settle(NOW + dt.timedelta(minutes=61), marks={SYM: 0.40}, spot=362.0)
-    cal = lp.recalibrate(NOW + dt.timedelta(minutes=61), band_floors={},
+        at = NOW + dt.timedelta(hours=2 * i)
+        record(lp, f"d{i}", price=1.20, sources=("electrek",), at=at)
+        lp.settle(at + dt.timedelta(minutes=61), marks={SYM: 0.40}, spot=362.0)
+    cal = lp.recalibrate(NOW + dt.timedelta(hours=61), band_floors={},
                          source_weights=dict(SOURCE_RELIABILITY),
                          class_direction={})
     learned = cal.source_weights["electrek"]

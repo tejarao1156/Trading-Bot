@@ -40,9 +40,9 @@ CLASSES = {"RECALL": "down"}
 N = 30  # MIN_BAND_SAMPLE == MIN_SOURCE_SAMPLE == MIN_CLASS_SAMPLE, this repo
 
 
-def _lesson(did, *, venue, right=False, path="opening_drive"):
+def _lesson(did, *, venue, right=False, path="opening_drive", at=NOW):
     return Reflection(
-        decision_id=did, resolved_at=NOW, direction="down",
+        decision_id=did, resolved_at=at, direction="down",
         event_class="RECALL", sources=("cnbc",),
         outcome=Outcome(realised_pnl=100.0 if right else -100.0,
                         friction=4.0, fees=0.1, holding_s=3600.0),
@@ -54,7 +54,9 @@ def _loop_with_live_evidence(conn):
     lp = LearningLoop(conn=conn, horizon_min=60)
     for i in range(N):
         did = f"d{i}"
-        lp.reflections.resolved.append(_lesson(did, venue="webull"))
+        # Each lesson its own window: the arms count independent windows.
+        lp.reflections.resolved.append(
+            _lesson(did, venue="webull", at=NOW - dt.timedelta(hours=2 * i)))
         lp._entry[did] = {"confidence": 0.95}
     return lp
 
@@ -140,7 +142,8 @@ def test_no_ledger_at_all_still_learns_from_an_unasked_lesson(tmp_path):
     lp = LearningLoop(conn=None, horizon_min=60)
     for i in range(N):
         did = f"d{i}"
-        lp.reflections.resolved.append(_lesson(did, venue="webull"))
+        lp.reflections.resolved.append(
+            _lesson(did, venue="webull", at=NOW - dt.timedelta(hours=2 * i)))
         lp._entry[did] = {"confidence": 0.95}
 
     cal = lp.recalibrate(NOW, band_floors=dict(BANDS),
