@@ -7900,7 +7900,8 @@ def create_app(state: DashboardState) -> FastAPI:
             "detail": detail,
             # ---- F4: the venue halt, and what it has stranded.
             "halted": halt["halted"],
-            "halt_reason": halt["reason"],
+            "halt_reason": _without_account_id(
+                halt["reason"], getattr(status, "account", None)),
             "halt_basis": halt["basis"],
             "stranded": stranded,
             "stranded_cost_basis": stranded_cost,

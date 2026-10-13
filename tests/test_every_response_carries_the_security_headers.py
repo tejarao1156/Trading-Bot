@@ -165,6 +165,11 @@ def test_no_host_allow_list_was_added(client):
 
 
 # ------------------------------------------------------------ the page's needs
+_FETCHING_CSS = re.compile(r"url\(\s*[\"']?(?!#)|@import|@font-face|image-set\(", re.I)
+"""CSS that asks the browser to fetch something. ``url(#id)`` is a reference
+into the same document (an SVG gradient or filter) and is not a fetch."""
+
+
 class _Markup(HTMLParser):
     """Collects what the static markup (comments excluded) asks the browser to
     fetch or run, and the inline script and style text."""
@@ -188,8 +193,10 @@ class _Markup(HTMLParser):
                 self.problems.append(f"inline handler {name} on <{tag}>")
             if name in {"src", "action", "formaction", "poster", "srcset", "data"}:
                 self.problems.append(f"<{tag} {name}=...>")
-            if name == "href" and value and not value.startswith("#"):
-                self.problems.append(f"<{tag} href={value!r}> leaves the document")
+            if name in {"href", "xlink:href"} and value and not value.startswith("#"):
+                self.problems.append(f"<{tag} {name}={value!r}> leaves the document")
+            if name == "style" and value and _FETCHING_CSS.search(value):
+                self.problems.append(f"<{tag} style=...> fetches something")
             if value and value.strip().lower().startswith("javascript:"):
                 self.problems.append(f"javascript: URL on <{tag} {name}>")
 
@@ -204,7 +211,18 @@ class _Markup(HTMLParser):
 
 
 def page_needs(html: str) -> list[str]:
-    """Everything in ``html`` that the page policy would refuse (empty: none)."""
+    """Everything in ``html`` that the page policy would refuse (empty: none).
+
+    Reads: the static markup (tags, every attribute including ``style=""``), the
+    inline ``<style>`` text, and the inline script's text for the shapes a
+    fetch takes there (``fetch``, other transports, template-string elements,
+    ``src=``, ``javascript:``, CSS ``url()`` / ``@import``).
+
+    Does NOT cover: a URL assembled from pieces at run time (``"ht" + "tp:"``),
+    an element built with ``createElement`` and given its address from data,
+    or a ``<use href>`` / ``<image href>`` inside a template string. A browser
+    would refuse those silently; ``scripts/verify_ui.py`` is what sees them.
+    """
     markup = _Markup()
     markup.feed(html)
     problems = list(markup.problems)
@@ -229,8 +247,10 @@ def page_needs(html: str) -> list[str]:
     for path in re.findall(r"(?<![.\w])get\(\s*[\"'`]([^\"'`]+)[\"'`]", script):
         if not path.startswith("/") or path.startswith("//"):
             problems.append(f"get({path!r}) is not a same-origin path")
-    if re.search(r"@import|url\(|@font-face", style):
+    if _FETCHING_CSS.search(style):
         problems.append("the stylesheet fetches something")
+    if _FETCHING_CSS.search(script):
+        problems.append("script builds CSS that fetches something")
     return problems
 
 
@@ -251,6 +271,17 @@ def test_the_page_needs_nothing_the_policy_withholds():
     ('<script>el.innerHTML=`<img src="x" onerror="y()">`;</script>', "builds <img"),
     ('<script>el.innerHTML=`<span onclick="y()">`;</script>', "inline handler attribute"),
     ('<style>body{background:url(https://example.test/b.png)}</style>', "stylesheet fetches"),
+    # A style ATTRIBUTE is CSS too: 253 elements carry one today, and none may fetch.
+    ('<div style="background:url(https://example.test/x.png)">x</div>',
+     "<div style=...> fetches"),
+    ("<div style=\"background-image:url('https://example.test/x.png')\">x</div>",
+     "<div style=...> fetches"),
+    ('<div style="background:image-set(\'a.png\' 1x)">x</div>', "<div style=...> fetches"),
+    ('<script>el.innerHTML=`<div style="background:url(https://example.test/x.png)">`;'
+     '</script>', "script builds CSS that fetches"),
+    ('<script>el.style.backgroundImage="url(https://example.test/x.png)";</script>',
+     "script builds CSS that fetches"),
+    ('<svg><image xlink:href="https://example.test/x.png"/></svg>', "leaves the document"),
 ])
 def test_the_scan_notices_a_page_that_starts_needing_something_withheld(
         addition, expected):
@@ -258,3 +289,16 @@ def test_the_scan_notices_a_page_that_starts_needing_something_withheld(
     html = PAGE.read_text(encoding="utf-8").replace("</body>", addition + "</body>")
     found = page_needs(html)
     assert any(expected in problem for problem in found), (expected, found)
+
+
+@pytest.mark.parametrize("addition", [
+    '<svg><defs><linearGradient id="g"/></defs><rect fill="url(#g)"/></svg>',
+    '<div style="fill:url(#g);color:red">x</div>',
+    '<script>el.innerHTML=`<rect fill="url(#g)"/>`;</script>',
+    '<a href="#home">home</a>',
+])
+def test_the_scan_does_not_flag_a_reference_into_the_same_document(addition):
+    """The scan must not cry wolf at ``url(#id)``: a chart that fills with an SVG
+    gradient is not a fetch, and a test that fails on it would be switched off."""
+    html = PAGE.read_text(encoding="utf-8").replace("</body>", addition + "</body>")
+    assert page_needs(html) == []
