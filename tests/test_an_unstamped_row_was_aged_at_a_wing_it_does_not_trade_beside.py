@@ -47,6 +47,7 @@ from tbot.compute import confidence
 from tbot.compute.confidence import DEFAULT_BAND, TENOR_FLOOR_DTE, TradeableBand
 from tbot.config import DEFAULTS, load_config
 from tbot.data.chain import ChainSnapshot, OptionQuote
+from tbot.market_calendar import ET
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.rules import RuleContext, r9_quote_freshness
 
@@ -352,6 +353,40 @@ def test_the_age_band_was_a_second_copy_of_the_band_the_desk_trades_in():
             f"TradeableBand.holds (inside={inside})")
 
 
+def test_the_age_band_counted_tenor_on_the_utc_date_not_the_markets():
+    """CLAUDE.md section 1: the market's date is Eastern, never UTC. At 21:30
+    Eastern on Tuesday 13 October the UTC date is already Wednesday 14th. A
+    contract expiring Wednesday has ONE day to run on the market's calendar --
+    inside the band, R18's floor -- and ZERO on the UTC one, outside it.
+
+    Read on the UTC date, the unstamped Wednesday contract was placed outside
+    the band and read the whole book's oldest stamp (the wing's 800 s) instead
+    of its fresh neighbours' 5 s.
+    """
+    late = dt.datetime(2026, 10, 14, 1, 30, tzinfo=dt.UTC)      # 21:30 ET on the 13th
+    assert late.date() != late.astimezone(ET).date()
+    wednesday, next_week = dt.date(2026, 10, 14), dt.date(2026, 10, 20)
+
+    def at(age_s, expiry, delta):
+        row = _row(age_s=None, delta=delta)
+        return dataclasses.replace(
+            row, expiry=expiry,
+            quoted_at=None if age_s is None else late - dt.timedelta(seconds=age_s))
+
+    fresh = [at(5.0, next_week, 0.30), at(5.0, next_week, 0.40)]
+    wing = at(800.0, next_week, WING_DELTA)
+    probe = at(None, wednesday, 0.30)
+    snap = ChainSnapshot(
+        source="webull_chain", snapshot_ts=late - dt.timedelta(seconds=3),
+        ingest_ts=late, spot=100.0, quotes=[*fresh, wing, probe],
+        age_basis="measured_stamps", greeks_source="vendor")
+
+    assert DEFAULT_BAND.holds(probe, dt.date(2026, 10, 13)), "the premise: ET date"
+    assert not DEFAULT_BAND.holds(probe, late.date()), "the premise: UTC date"
+    assert snap.quote_age_for(probe) == pytest.approx(5.0), (
+        "the band's tenor window was applied on the UTC date")
+
+
 def test_the_age_band_ignored_the_band_it_was_handed(monkeypatch):
     """A tuned band moves the age with it, by either route: passed in (the way
     ``assess_data(band=...)`` is) or, absent that, the module's default. A band
@@ -510,3 +545,68 @@ def test_an_unstamped_row_was_aged_fresher_than_the_book_or_older_than_before(se
         assert floor <= new <= old
         if q.quoted_at is not None or snap.age_basis is None:
             assert new == old, "a row with its own stamp, or on a legacy book, moved"
+
+
+# =========================================================================
+# 6. through the real builder, not a hand-built book
+# =========================================================================
+def test_a_warm_wing_aged_the_unstamped_hot_row_through_the_real_builder(tmp_path):
+    """The shipped path end to end: ``WebullChainBuilder.fetch`` over a fake
+    reader. Two near-the-money answers stamped 2 and 3 seconds old, one
+    near-the-money answer the vendor sent WITHOUT a ``quote_time``, and a far
+    out-of-the-money wing the warm sweep stamped 800 seconds ago.
+
+    The shipped book carries ``age_basis`` and the row's own ``quoted_at=None``;
+    the unstamped hot contract must read its hot neighbours' 3 s -- not the
+    wing's 800 s -- and R9 at the live 300 s limit must pass it.
+    """
+    from tbot.data.webull_chain import StockPrint
+    from tests.test_webull_chain_builder import (
+        EXPIRY,
+        NOW,
+        FakeReader,
+        VendorAnswer,
+        _builder,
+    )
+    from tests.test_webull_chain_builder import _q as _vendor_q
+
+    hot_a, hot_b = "TSLA261020C00100000", "TSLA261020C00105000"
+    hot_unstamped = "TSLA261020C00095000"
+    wing = "TSLA261020C00150000"           # far OTM: warm band only
+    answers = {
+        hot_a: VendorAnswer(
+            _vendor_q(hot_a, "TSLA", EXPIRY, "C", 100.0, delta=0.55, iv=0.76),
+            NOW - dt.timedelta(seconds=2)),
+        hot_b: VendorAnswer(
+            _vendor_q(hot_b, "TSLA", EXPIRY, "C", 105.0, delta=0.45, iv=0.76),
+            NOW - dt.timedelta(seconds=3)),
+        hot_unstamped: VendorAnswer(
+            _vendor_q(hot_unstamped, "TSLA", EXPIRY, "C", 95.0, delta=0.62,
+                      iv=0.76), None),
+        wing: VendorAnswer(
+            _vendor_q(wing, "TSLA", EXPIRY, "C", 150.0, bid=0.20, ask=0.25,
+                      delta=0.03), NOW - dt.timedelta(seconds=800)),
+    }
+    stock = StockPrint(price=100.0, bid=99.9, ask=100.1,
+                       quote_time=NOW - dt.timedelta(seconds=1))
+    reader = FakeReader(listing_pages=[[
+        {"symbol": s, "root_symbol": "TSLA", "def_type": "STANDARD",
+         "multiplier": 100, "status": "LISTING"} for s in answers]],
+        answers=answers, stock=stock)
+    snap = _builder(reader, tmp_path).fetch(NOW)
+
+    assert snap is not None
+    assert snap.age_basis is not None, "the premise: a self-stamping book"
+    by_sym = {q.occ_symbol: q for q in snap.quotes}
+    assert by_sym[hot_unstamped].quoted_at is None, "the premise: shipped unstamped"
+    assert by_sym[wing].quoted_at is not None
+    assert snap.measured_age_s == pytest.approx(800.0), "the premise: a wing is oldest"
+    assert not DEFAULT_BAND.holds(by_sym[wing], dt.date(2026, 9, 24))
+
+    unknown = snap.quote_age_for(by_sym[hot_unstamped])
+    assert unknown == pytest.approx(3.0), (
+        f"a hot row the vendor sent without a quote_time read {unknown}s: it "
+        f"was aged at the warm wing (800s), not at its hot neighbours (3s)")
+    assert _r9(by_sym[hot_unstamped], snap).passed
+    # The wing itself still reads its own stamp.
+    assert snap.quote_age_for(by_sym[wing]) == pytest.approx(800.0)

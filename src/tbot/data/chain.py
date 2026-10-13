@@ -907,10 +907,13 @@ class ChainSnapshot:
         asked for as its decision 4.1). The first reading took the oldest
         stamp over every row, warm-sweep wings included, which are retained up
         to ``WARM_MAX_AGE_S`` (900 s) beside hot rows a few seconds old. Against
-        R9's 300 s entry limit that refused an unstamped row on **92.0 %** of
-        recorded in-session cycles -- against **0.15 %** when aged at the
-        oldest HOT stamp (2,688 recorded snapshots, 11 sessions, read-only) --
-        because of a far-out-of-the-money row nobody can buy. That is the
+        R9's 300 s entry limit that WOULD refuse an unstamped row on **92.0 %**
+        of in-session cycles -- against **0.15 %** when aged at the oldest HOT
+        stamp -- because of a far-out-of-the-money row nobody can buy (the
+        verifier's measurement over 2,688 recorded snapshots of 11 sessions,
+        read-only, with "hot" approximated as |delta| 0.06-0.70, dte <= 45; not
+        re-measured on this exact band). It is unreachable on the record today
+        (0 unstamped rows in 1.6 million) and harsh when it fires. That is the
         mistake :func:`tbot.compute.confidence.assess_data` already fixed for
         the data score ("a warm-sweep wing row nobody can buy must not age the
         whole book", G3), and the same predicate answers it here:
