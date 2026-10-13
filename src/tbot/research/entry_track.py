@@ -617,11 +617,13 @@ def _read_quotes(root: Path, day: dt.date, wanted: list[str], mixed: set[str],
             else:
                 source = bid_src
         row_age = _num(cols["quote_age_s"][i])
-        # The row's own stamp speaks for the bid and ask only when nothing but
-        # the bid and ask were overlaid, or nothing was: a stamp that belongs to
-        # an overlaid greek is not the age of the price.
+        # The row's own stamp is the age of the price when nothing was overlaid
+        # (the venue is the row's own source and stamped it) or when the bid and
+        # ask are among the overlaid fields, which share that stamp. A stamp that
+        # belongs to an overlaid greek alone is not the age of the price.
+        bid_and_ask_overlaid = (bid_src is not None and bid_src == ask_src)
         own_stamp_is_the_price = (row_age is not None
-                                  and set(overlaid) <= {"bid", "ask", "bid_size", "ask_size"})
+                                  and (not overlaid or bid_and_ask_overlaid))
         if own_stamp_is_the_price:
             age, basis = max(0.0, row_age), "row_stamp"
         else:

@@ -634,6 +634,25 @@ def test_a_bid_from_one_source_and_an_ask_from_another_was_one_price(tmp_path):
     row = _by_minute(_track(_write(tmp_path / "half", half), _entry(when=t0), minutes=1))[0]
     assert row.bid is None and row.reason == "bid and ask come from different sources"
 
+    # The venue's stamp is the price's age when the bid and ask are among the
+    # fields it overlaid, even with a greek beside them; when only a greek was
+    # overlaid it is the greek's age and says nothing about the nasdaq price,
+    # whose own age (here 900 s) is the one that counts.
+    for fields, expected in (("ask=webull_chain;bid=webull_chain;delta=webull_chain", True),
+                             ("delta=webull_chain", False)):
+        rows = [_row(OCC, t0, 1.00, 1.04, source="nasdaq_chain", age=20.0, measured=False,
+                     quote_age=20.0, field_sources=fields),
+                _row(OTHER, t0, 2.00, 2.04, source="nasdaq_chain", age=20.0, measured=False)]
+        for r in rows:
+            r["data_age_s"] = 900.0
+        root = _write(tmp_path / f"fields-{expected}", rows)
+        row = _by_minute(_track(root, _entry(when=t0), minutes=1))[0]
+        assert (row.bid is not None) is expected, fields
+        if expected:
+            assert row.age_basis == "row_stamp" and row.source == "webull_chain"
+        else:
+            assert row.reason == "stale"
+
 
 def test_an_unknown_underlying_move_was_written_as_zero(tmp_path):
     """A minute with no spot got a move of 0 bp from the entry.
