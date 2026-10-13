@@ -70,11 +70,18 @@ def _fresh_warning_memory(monkeypatch):
     monkeypatch.setattr(db_module, "_UNUSABLE_STAMPS_LOGGED", set())
 
 
-def _book(conn, *, buy_at, sell_at, buy_key="buy-1", sell_key="sell-1"):
-    assert record_order(conn, order(buy_key, qty=1, price=2.00, limit=2.00,
-                                    at=buy_at, occ=OCC, fees=0.5))
-    assert record_order(conn, order(sell_key, qty=-1, price=7.00, limit=7.00,
-                                    at=sell_at, occ=OCC, fees=0.5))
+def _book(conn, *, buy_at, sell_at, buy_key="buy-1", sell_key="sell-1",
+          sell_first=False):
+    """Record one buy and the sell that closes it. ``sell_first`` records the
+    sell FIRST (a lower ``fill_id``): a fill the venue reported late, as a
+    venue-discovered one is, so the ledger's own insertion order is not the order
+    things happened in either."""
+    buy = order(buy_key, qty=1, price=2.00, limit=2.00, at=buy_at, occ=OCC,
+                fees=0.5)
+    sell = order(sell_key, qty=-1, price=7.00, limit=7.00, at=sell_at, occ=OCC,
+                 fees=0.5)
+    for placed in ((sell, buy) if sell_first else (buy, sell)):
+        assert record_order(conn, placed)
 
 
 def _stored(conn) -> list[str]:
@@ -91,14 +98,23 @@ def _text_order_ids(conn) -> list[str]:
 
 
 # ----------------------------------------------------------- the mistake
-def test_mixed_utc_offsets_replayed_a_phantom_open_position(ledger, tmp_path):
+@pytest.mark.parametrize("sell_first", [False, True],
+                         ids=["buy_recorded_first", "sell_recorded_first"])
+def test_mixed_utc_offsets_replayed_a_phantom_open_position(
+        ledger, tmp_path, sell_first):
     """The mistake, exactly: a buy stamped ``14:30:00+00:00`` and the sell that
     closed it stamped ``10:45:00-04:00`` (14:45 UTC). Text order puts the sell
     first; the book refuses it and boots OPEN, $699.50 short of the same
-    ledger spelled in one offset."""
-    _book(ledger, buy_at=BUY_AT, sell_at=SELL_AT)
-    assert _stored(ledger) == ["2026-10-13T14:30:00+00:00",
-                               "2026-10-13T10:45:00-04:00"], (
+    ledger spelled in one offset.
+
+    Run twice, because the fix has two halves and each needs a case only it can
+    pass: with the buy recorded first, ``fill_id`` order is already right and
+    only the TEXT sort is wrong; with the sell recorded first (a venue-discovered
+    fill lands late), ``fill_id`` order is wrong too, so a reader that merely
+    stopped sorting on the text would still fail."""
+    _book(ledger, buy_at=BUY_AT, sell_at=SELL_AT, sell_first=sell_first)
+    spellings = ["2026-10-13T14:30:00+00:00", "2026-10-13T10:45:00-04:00"]
+    assert _stored(ledger) == (spellings[::-1] if sell_first else spellings), (
         "the fixture's own premise: two spellings of one afternoon")
 
     # --- the boot replay
@@ -114,7 +130,8 @@ def test_mixed_utc_offsets_replayed_a_phantom_open_position(ledger, tmp_path):
     # --- the same afternoon spelled in ONE offset is the control
     control = connect(tmp_path / "control.sqlite3")
     migrate(control)
-    _book(control, buy_at=BUY_AT, sell_at=SELL_AT.astimezone(dt.UTC))
+    _book(control, buy_at=BUY_AT, sell_at=SELL_AT.astimezone(dt.UTC),
+          sell_first=sell_first)
     control_book = rebuild_portfolio(control, 1000.0)
     assert control_book.positions[OCC].quantity == 0
     assert book.cash == pytest.approx(control_book.cash) == pytest.approx(1499.0), (
@@ -132,10 +149,9 @@ def test_mixed_utc_offsets_replayed_a_phantom_open_position(ledger, tmp_path):
     # --- and the stored spelling was NOT normalised: the protective order's id
     # is a digest of `opened_at`'s spelling (broker.base), so a converted copy
     # would give the position a second identity.
-    assert _stored(ledger) == ["2026-10-13T14:30:00+00:00",
-                               "2026-10-13T10:45:00-04:00"]
+    assert _stored(ledger) == (spellings[::-1] if sell_first else spellings)
     spelled = [f.filled_at.isoformat() for _o, _k, f in fills]
-    assert spelled == ["2026-10-13T14:30:00+00:00", "2026-10-13T10:45:00-04:00"], (
+    assert spelled == spellings, (
         "a reader converted the stamp it handed the book; the offset it was "
         "written in must survive the round trip")
 
@@ -294,14 +310,17 @@ def test_the_recorded_ledger_replays_in_the_order_the_text_sort_gave(ledger):
 
 
 # ---------------------------------------------------- the fourth reader
-def test_the_backfill_replay_paired_a_sell_with_a_buy_from_its_future(ledger):
+@pytest.mark.parametrize("sell_first", [False, True],
+                         ids=["buy_recorded_first", "sell_recorded_first"])
+def test_the_backfill_replay_paired_a_sell_with_a_buy_from_its_future(
+        ledger, sell_first):
     """``learning.backfill.replay_real_ledger`` paired FIFO off
     ``ORDER BY f.filled_at ASC``, with no ``fill_id`` tie-break at all. Mixed
     offsets put the sell ahead of the buy it closes, so the exit closed nothing
     and the buy was reported as a still-open position."""
     from tbot.learning.backfill import replay_real_ledger
 
-    _book(ledger, buy_at=BUY_AT, sell_at=SELL_AT)
+    _book(ledger, buy_at=BUY_AT, sell_at=SELL_AT, sell_first=sell_first)
     # `strategy=""`: the orders here carry no strategy in their meta, and an
     # entry whose meta names none is "mine" for the empty string.
     trades = replay_real_ledger(ledger, strategy="")
