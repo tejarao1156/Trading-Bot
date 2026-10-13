@@ -168,7 +168,8 @@ def test_a_real_source_with_a_prior_is_still_calibrated():
 
     now = dt.datetime(2026, 9, 8, 16, 0, tzinfo=dt.UTC)
     rows = [
-        Reflection(decision_id=f"d{i}", resolved_at=now, direction="up",
+        Reflection(decision_id=f"d{i}",
+                   resolved_at=now - dt.timedelta(hours=2 * i), direction="up",
                    event_class="RECALL", sources=("electrek",),
                    outcome=Outcome(realised_pnl=-40.0, friction=8.0, fees=0.5,
                                    holding_s=3600.0),

@@ -19,9 +19,11 @@ PRIOR_CLASSES = {"RECALL": "down", "DELIVERIES": "up"}
 
 def reflection(i, *, right=True, source="cnbc", event="RECALL", impaired=False):
     pnl = 100.0 if right else -100.0
+    # One window each, two holds apart: the source, class and band arms count
+    # INDEPENDENT windows, and thirty lots at one instant are one observation.
     return Reflection(
-        decision_id=f"d{i}", resolved_at=NOW, direction="down", event_class=event,
-        sources=(source,),
+        decision_id=f"d{i}", resolved_at=NOW - dt.timedelta(hours=2 * i),
+        direction="down", event_class=event, sources=(source,),
         outcome=Outcome(realised_pnl=pnl, friction=10.0, fees=0.1, holding_s=3600),
         lesson="", impaired=impaired,
     )
