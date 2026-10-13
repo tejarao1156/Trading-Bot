@@ -2650,7 +2650,8 @@ class Application:
             # (learning-core#6). A cycle the host slept through, or began
             # after it had, is degraded in the same sense (OPS-D1): the
             # decisions held across it saw no observations for that time.
-            level=("L0" if getattr(self.engine, "host_slept_this_cycle", False)
+            level=("L0"
+                   if getattr(self.engine, "host_slept_this_cycle", False) is True
                    else str(result.level).split("_")[0]),
             iv_marks=iv_marks,
         )
