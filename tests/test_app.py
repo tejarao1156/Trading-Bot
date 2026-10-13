@@ -1249,6 +1249,7 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
     from tbot.market_calendar import session_for
     from tbot.risk.rules import RuleContext, evaluate
     from tests.legacy_cost_gate import LEGACY_COST_GATE
+    from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
     day = dt.date(2026, 9, 3)                 # the day the chain fixture is from
     session = session_for(day)
@@ -1288,6 +1289,10 @@ def test_the_opening_drive_can_reach_an_order_the_risk_engine_allows(app, snapsh
         snapshot_ts=fresh_quote.astimezone(dt.UTC),
         publisher_stamped=True, assumed_delay_s=0.0)
     app.config.update(LEGACY_COST_GATE)       # see the end of this test
+    # The capture's nearest-expiry pick ($5 of friction, asserted below) was measured under the
+    # two-hour entry decay horizon; the shipped one-hour horizon (13 Oct 2026) admits faster
+    # contracts and takes a different one. This walk's subject is the call path, not the pick.
+    app.config.update(LEGACY_ENTRY_HORIZON)
     propose = _make_proposer(app.config, app.dashboard,
                              app.dashboard.opening_drive_log)
     result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)

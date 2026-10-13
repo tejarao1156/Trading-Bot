@@ -43,6 +43,7 @@ from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tbot.storage.roundtrips import RoundTrip
 from tests.legacy_caps import LEGACY_CAPS
 from tests.legacy_cost_gate import LEGACY_COST_GATE
+from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "cost_alternatives_report.py"
@@ -53,7 +54,9 @@ UTC = dt.UTC
 # subject here is the replay's arithmetic to the cent on recorded rows, and the shipped gate
 # removes one of the recorded picks before the ranking (QUICK-PROFIT-2), which is the live
 # drive's behaviour and has its own tests. See tests/legacy_cost_gate.py.
-CFG = {**load_config({}), **LEGACY_COST_GATE, **LEGACY_CAPS}
+# ... and at the two-hour entry decay horizon the recorded entries were decided under (13 Oct 2026
+# made the shipped one the ladder's one hour; the figures above are quoted on the 65% ceiling).
+CFG = {**load_config({}), **LEGACY_COST_GATE, **LEGACY_CAPS, **LEGACY_ENTRY_HORIZON}
 
 
 def _load_script():

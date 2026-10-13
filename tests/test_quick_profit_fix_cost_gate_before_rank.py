@@ -40,6 +40,7 @@ from tbot.risk.rules import passes_liquidity, r6_profit_target
 from tbot.web.api import DashboardState, create_app
 from tbot.web.buystate import buy_state
 from tests.legacy_cost_gate import LEGACY_COST_GATE
+from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 from tests.test_an_unknown_was_served_as_a_definite_answer import (
     CFG as PAGE_CFG,
 )
@@ -124,6 +125,11 @@ def test_a_drive_refusal_by_the_cost_gate_was_filed_as_a_budget_problem(snapshot
     try:
         app.config["opening_drive_budget_share"] = 0.5
         app.config["quick_profit_dollars"] = 5.0
+        # "Nothing on the Cboe capture clears $1.25" was measured under the two-hour entry decay
+        # horizon (65% a day); the shipped one is the ladder's one hour (13 Oct 2026), whose 130%
+        # ceiling brings faster, narrower-spread contracts into the set. The subject here is the
+        # wording of a cost-gate refusal, so the capture is judged where it was measured.
+        app.config.update(LEGACY_ENTRY_HORIZON)
         fresh = AT + dt.timedelta(minutes=15)
         for cycle in range(2):
             app.dashboard.opening_drive_log.days.clear()

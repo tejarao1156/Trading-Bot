@@ -646,6 +646,7 @@ SELECTION_KEYS = (
     "min_premium", "max_spread_fraction", "min_open_interest",        # the liquidity gate
     "capital", "max_position_fraction", "max_cost_per_contract",      # the budget rule
     "opening_drive_budget_share", "theta_budget", "max_hold_hours",   # budget share, decay ceiling
+    "entry_decay_horizon_hours",                  # the horizon the ceiling is priced against
     "target_friction_multiple", "quick_profit_enabled", "quick_profit_dollars",  # the cost line
 )
 

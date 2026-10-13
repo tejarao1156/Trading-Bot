@@ -97,8 +97,12 @@ def test_the_prod_pins_and_floors_come_from_the_documented_rollback():
         QUICK_PROFIT_ROLLBACK["target_friction_multiple"])
     # `loser_cut_enabled` joined on 13 Oct 2026 (STACK-1 / DYN-LITE): the same mechanism, a new
     # paper-only switch. It is not a QUICK-PROFIT rollback value and is not in the rollback.
+    # `entry_decay_horizon_hours` joined on 13 Oct 2026 (DECAY-HORIZON): the paper account's
+    # one-hour entry decay horizon is paper-only, and prod keeps the two hours the filters were
+    # derived on. It is the ladder's pre-override hold taken from the rollback, never a copy.
     assert PROD_PINNED == {"quick_profit_enabled": False, "max_hold_hours": 2.0,
-                           "loser_cut_enabled": False}
+                           "loser_cut_enabled": False, "entry_decay_horizon_hours": 2.0}
+    assert PROD_PINNED["entry_decay_horizon_hours"] == QUICK_PROFIT_ROLLBACK["max_hold_hours"]
     assert dict(QUICK_PROFIT_ROLLBACK) == {
         "quick_profit_enabled": False, "target_friction_multiple": 10.0, "max_hold_hours": 2.0}
 

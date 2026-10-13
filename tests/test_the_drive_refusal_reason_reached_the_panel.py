@@ -48,6 +48,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio
 from tests.legacy_cost_gate import LEGACY_COST_GATE
+from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 # The first cycle at which the early drive can price: Thursday 3 Sep 2026,
 # 09:31:49 ET, a book ingested at that second.
@@ -70,6 +71,10 @@ def app(tmp_path):
     # (tests/test_quick_profit_fix_cost_gate_before_rank.py); this file's subject is the
     # WORDING of a drive refusal, so it judges the same chain at the gate it was measured at.
     a.config.update(LEGACY_COST_GATE)
+    # And at the two-hour entry decay horizon CHOSEN was measured under (the shipped one became
+    # the ladder's one hour on 13 Oct 2026, a 130% a day ceiling, which takes a faster contract
+    # from the same chain). This file's subject is the WORDING of a refusal, not the ceiling.
+    a.config.update(LEGACY_ENTRY_HORIZON)
     yield a
     a.close()
 
