@@ -2014,12 +2014,47 @@ function renderPrecedent(d){
 // a docstring saying "the dashboard renders this dict" and no caller anywhere.
 // Off is not broken: without a key the deterministic path decides, which is the
 // designed floor, and the panel says which of the two it is looking at.
+// The Jev sidecar's board, as the trading path reads it. Read-only: the page asks
+// nothing and arms nothing. Stale is drawn as stale: the age is the SIDECAR's own
+// last write, so a dead sidecar is an old number in the warning colour, never a
+// healthy-looking row.
+function jevRows(j){
+  if(!j) return "";
+  const rows=[];
+  if(!j.available){
+    rows.push(["jev sidecar",`<span class="muted">${esc(j.note||"no board")}</span>`]);
+  }else{
+    const age=Number(j.board_age_s);
+    const stale=!(age>=0)||age>300;
+    const sc=esc(j.state||"?")+(j.sidecar_reason?" · "+esc(j.sidecar_reason):"");
+    rows.push(["jev sidecar",stale
+      ?`<span style="color:#ff9d3d">STALE · ${isFinite(age)?Math.round(age/60)+" min":"age unknown"} old · ${sc}</span>`
+      :`<span style="color:#5fd97a">${sc}</span> <span class="muted">${Math.round(age)}s old</span>`]);
+    const c=j.counts||{}, r=j.record||{};
+    rows.push(["jev views",`${c.ANSWERED??"—"} answered · ${c.MISSED??"—"} missed today · `
+      +esc(r.text||"insufficient (n=0 of 30)")]);
+  }
+  rows.push(["jev may refuse",j.lower_enabled
+    ?'<span style="color:#ff9d3d">ON (host switch)</span>':'<span class="muted">off</span>']);
+  rows.push(["jev may raise",'<span class="muted">not built</span>']);
+  const h=j.hook_today||{};
+  const keys=Object.keys(h).sort();
+  rows.push(["hook today",keys.length?keys.map(k=>`${esc(k)} ${Number(h[k])}`).join(" · ")
+    :'<span class="muted">none</span>']);
+  if(j.latched_today) rows.push(["latch",'<span style="color:#ff9d3d">a fire was refused; the drive is latched for today</span>']);
+  return rows.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
+}
+
 function renderRouter(d){
   const el=$("router"); if(!el) return;
+  const jev=jevRows(d&&d.jev);
   if(!d||!d.available){
-    el.innerHTML='<dt class="empty" style="grid-column:1/-1">off</dt>';
-    $("t-router").textContent="off";
-    $("routernote").textContent=(d&&d.note)||"no reading yet";
+    // A layer whose gate denies every call says so, in words, not as "off".
+    const denied=!!(d&&d.why);
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1">'
+      +(denied?"denied by the L1 gate · never sends":"off")+'</dt>'+jev;
+    $("t-router").textContent=denied?"denied":"off";
+    $("routernote").textContent=(d&&(d.why||d.note))||"no reading yet";
     return;
   }
   const r=d.router||{}, cat=d.catalog||{};
@@ -2034,7 +2069,7 @@ function renderRouter(d){
     ["prompt refusals", d.prompt_refusals??0],
     ["models", cat.count==null?"—":`${cat.count}${cat.live?" live":" seed only"}`],
     ["spend", r.spend_usd==null?"—":"$"+Number(r.spend_usd).toFixed(4)],
-  ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
+  ].map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("")+jev;
   $("routernote").textContent=
     "Read-only. No model output is ever treated as a measurement, and the "
     +"trading loop never waits on one: with the quota spent the deterministic "

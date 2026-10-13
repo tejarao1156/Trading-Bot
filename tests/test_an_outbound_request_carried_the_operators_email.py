@@ -44,12 +44,14 @@ run time inside ``StockAnalysisQuoteClient.fetch`` passed 109 tests before the
 second kind existed.
 """
 import contextlib
+import json
 import re
 import runpy
 from pathlib import Path
 
 import httpx
 import pytest
+from _permissive_gate import PermissiveTestGate
 
 from tbot.data import fetch as fetch_module
 from tbot.data.fetch import (
@@ -212,20 +214,26 @@ def test_a_per_request_agent_overrides_the_clients_default_on_the_wire(wire):
         f.close()
 
 
-def test_the_llm_client_sends_no_personal_referer_and_a_project_name_title(wire):
+def test_the_llm_client_sends_no_personal_referer_and_no_project_name(wire):
+    """OpenRouter's ``X-Title`` and ``HTTP-Referer`` are optional attribution
+    headers for its public rankings. The title used to be sent on every call as the
+    project's name; it, the referer and a ``user`` field are all absent now, and
+    the transport's header allow-list is why."""
     from tbot.llm.client import OpenRouterClient
+    from tbot.llm.router import ModelSpec
 
-    c = OpenRouterClient(api_key="test-key")
+    c = OpenRouterClient(api_key="test-key", gate=PermissiveTestGate())
     try:
-        c._post({"model": "m", "messages": [{"role": "user", "content": "hi"}]}, 5.0)
+        c.call(ModelSpec("m/x:free", "openrouter"), "hi")
     finally:
         c.close()
     assert wire, "the request did not reach the transport"
     request = wire[0]
     sent = {k: v for k, v in request.headers.items() if k.lower() != "authorization"}
     _assert_anonymous("openrouter", sent)
-    assert request.headers.get("x-title") == "TSLA-PaperBot"
-    assert "github" not in request.headers.get("http-referer", "").lower()
+    assert "x-title" not in request.headers
+    assert "http-referer" not in request.headers
+    assert "user" not in json.loads(request.content), "no user field in the body"
     _assert_anonymous("openrouter body", {"body": request.content.decode()})
 
 
@@ -263,6 +271,9 @@ def _drive_every_client_method(wire) -> dict[str, list[httpx.Request]]:
     from tbot.data.spot import PythSpotClient
     from tbot.llm.catalog import fetch_free_models
     from tbot.llm.client import OpenRouterClient
+    from tbot.llm.decision import Choice, DecisionClient, DecisionRequest
+    from tbot.llm.hours import Use
+    from tbot.llm.pinned import PINNED
     from tbot.llm.router import ModelSpec
 
     now = dt.datetime(2026, 10, 5, 14, 0, tzinfo=dt.UTC)
@@ -294,10 +305,19 @@ def _drive_every_client_method(wire) -> dict[str, list[httpx.Request]]:
     run("spot (pyth) fetch", lambda: pyth.fetch(now), pyth.close)
     rates = TreasuryRates()
     run("rates (treasury) refresh", lambda: rates.refresh(year=2026), rates.close)
-    llm = OpenRouterClient(api_key="fake-key-for-the-wire-test")
+    llm = OpenRouterClient(api_key="fake-key-for-the-wire-test", gate=PermissiveTestGate())
     run("llm (openrouter) call",
         lambda: llm.call(ModelSpec("m/x:free", "openrouter"), "hello"), llm.close)
     run("llm (openrouter) catalogue", lambda: fetch_free_models(api_key="fake-key"))
+    # The decision model has its own client and its own body; it gets the same scan.
+    decision = DecisionClient(api_key="fake-key-for-the-wire-test",
+                              gate=PermissiveTestGate())
+    run("llm (decision) send",
+        lambda: decision.send(DecisionRequest(
+            PINNED["typesafe/jev-1.13-20260917"], Use.NEWS, "wire-test",
+            "TSLA headline: deliveries beat expectations",
+            {"direction": Choice("which way", {"up": "rises", "down": "falls"})})),
+        decision.close)
 
     fetcher = Fetcher(registry=SourceRegistry())
     try:
