@@ -407,13 +407,45 @@ class LearningLoop:
         healthy or unknown, and unknown is never treated as degraded here --
         the entry-level gate in `ReflectionLog.resolve` is the floor this
         adds to, not a floor this could lower.
+
+        **A degraded cycle cannot contaminate an outcome that was already
+        fixed.** A decision whose entry row carries ``closed_at`` was seen
+        flat by an EARLIER cycle (`_freeze_one` writes it), so what this cycle
+        reports about the system cannot change what that trade made. The
+        capability ladder returns ``L0 "market closed"`` before anything else
+        (`health.py`), so the 16:00 cycle is degraded by construction, and a
+        decision entered after 15:00 ET is still pending at the bell. MEASURED
+        on the live record, read-only 2026-10-13: of the 30 lessons resolved
+        since the writer fix, exactly 3 resolved after the bell (28 Sep, 29
+        Sep, 5 Oct), and all 3 are impaired although their entry rows carry a
+        ``closed_at`` of 15:41 to 15:42 ET -- discarded from
+        `usable_for_learning` (3 of 58 lessons in all). Only the 5 Oct one can
+        be shown to have seen no degraded cycle before the bell; the
+        capability record starts 3 Oct.
+
+        Three things are deliberately unchanged, each with a test:
+
+        * a position still OPEN at a degraded cycle is stamped, as before --
+          an outage during the hold contaminates the observation;
+        * the cycle that first sees the exit is still judged, because this
+          runs BEFORE `_freeze_exit_spots` writes ``closed_at`` in `settle`;
+        * a stamp already written is never cleared here -- this only declines
+          to write a new one.
+
+        A decision with no ``closed_at`` is unknown, not flat, and is stamped.
         """
         if not level or level in ("L4", "L3"):
             return
         for decision_id in self.reflections.pending:
             entry = self._entry.get(decision_id)
-            if entry is not None:
-                entry["impaired"] = True
+            if entry is None:
+                continue
+            if entry.get("closed_at") is not None:
+                # Flat on an earlier cycle: its outcome was fixed before this
+                # one ran. Nothing is cleared -- a stamp written while the
+                # position was open stays, and is read back as `impaired`.
+                continue
+            entry["impaired"] = True
 
     def _remember_iv(self, now: dt.datetime,
                      iv_marks: dict[str, float] | None) -> None:
