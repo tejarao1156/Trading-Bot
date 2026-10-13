@@ -134,6 +134,14 @@ caller sends either; a request that does gets a 422 rather than a surprising
 answer. ``Annotated`` so the handlers keep plain integer defaults and remain
 callable as functions -- ``news_to_trade`` calls ``news(limit=24, ...)``.
 """
+
+WindowHours = Annotated[float, Query(gt=0, le=24 * 365, allow_inf_nan=False)]
+"""A look-back window in hours: finite, positive, and at most a year.
+
+``/api/news?max_age_h=`` was an unbounded float: ``inf``, ``nan`` and ``1e400``
+(which parses to ``inf``) overflowed ``dt.timedelta`` and answered 500. A
+request outside the bound is a 422, like ``Limit``.
+"""
 _STALE_AFTER_S = 180.0
 
 PROTECTION_READING_MAX_AGE_S = 300.0
@@ -8057,7 +8065,7 @@ def create_app(state: DashboardState) -> FastAPI:
         }
 
     @app.get("/api/news")
-    def news(limit: Limit = 12, max_age_h: float = 24.0) -> dict[str, Any]:
+    def news(limit: Limit = 12, max_age_h: WindowHours = 24.0) -> dict[str, Any]:
         """Breaking news, split into scheduled and unscheduled.
 
         The split matters because the two demand opposite trades. Scheduled news
