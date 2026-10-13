@@ -6265,8 +6265,7 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
         if caps["problem"]:
             (log.error if caps["severity"] == "error" else log.warning)("%s", caps["problem"])
         decay = reading["entry_decay"]
-        log.info("entry decay ceiling: %.0f%% of premium a day: %s. Values and where they came "
-                 "from: %s", decay["ceiling_percent_per_day"], decay["text"],
+        log.info("entry decay ceiling: %s. Values and where they came from: %s", decay["text"],
                  "; ".join(f"{k}={decay['values'][k]!r} [{decay['sources'][k]}]"
                            for k in ENTRY_DECAY_KEYS))
         if decay["problem"]:

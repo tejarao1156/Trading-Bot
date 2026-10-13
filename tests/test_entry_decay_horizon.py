@@ -528,7 +528,7 @@ def test_the_boot_said_nothing_about_the_decay_ceiling():
              if r.levelno == logging.INFO and r.getMessage().startswith("entry decay ceiling:")]
     assert len(lines) == 1, [r.getMessage() for r in records if "decay" in r.getMessage()]
     text = lines[0]
-    assert "130% of premium a day" in text, text
+    assert "130% of its premium a day" in text, text
     assert "entry decay horizon of 1 h" in text, text
     assert f"{KEY}=1.0 [default]" in text, text
     assert not [r for r in records if r.levelno >= logging.ERROR
@@ -536,17 +536,17 @@ def test_the_boot_said_nothing_about_the_decay_ceiling():
 
     row = [r.getMessage() for r in _boot(rows={KEY: 2.0}) if r.levelno == logging.INFO
            and r.getMessage().startswith("entry decay ceiling:")]
-    assert len(row) == 1 and "65% of premium a day" in row[0], row
+    assert len(row) == 1 and "65% of its premium a day" in row[0], row
     assert f"{KEY}=2.0 [settings row (the built-in default is 1.0)]" in row[0], row
 
     env = [r.getMessage() for r in _boot(env={"TBOT_ENTRY_DECAY_HORIZON_HOURS": "0.5"})
            if r.levelno == logging.INFO and r.getMessage().startswith("entry decay ceiling:")]
-    assert len(env) == 1 and "260% of premium a day" in env[0], env
+    assert len(env) == 1 and "260% of its premium a day" in env[0], env
     assert f"{KEY}=0.5 [environment]" in env[0], env
 
     prod = [r.getMessage() for r in _boot(env=dict(PROD), rows={KEY: 1.0}) if
             r.levelno == logging.INFO and r.getMessage().startswith("entry decay ceiling:")]
-    assert len(prod) == 1 and "65% of premium a day" in prod[0], prod
+    assert len(prod) == 1 and "65% of its premium a day" in prod[0], prod
     assert "pinned at 2 h by the prod profile" in prod[0], prod
 
 
