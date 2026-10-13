@@ -51,13 +51,19 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from tbot.config import DEFAULTS, enforce_profile, env_set_keys, load_config
+from tbot.config import (
+    DEFAULTS,
+    enforce_profile,
+    env_set_keys,
+    load_config,
+    standing_rollback_rows,
+)
 from tbot.storage.config_table import _check_relations
 
 log = logging.getLogger(__name__)
 
 __all__ = ["REMEDY", "Cleared", "apply_overlay", "clear_rows", "describe",
-           "drift", "main"]
+           "drift", "main", "remedy_for", "value_sources"]
 
 REMEDY = "python -m tbot.storage.config_sync --apply"
 """How an operator makes the built-in value stand again.
@@ -65,7 +71,22 @@ REMEDY = "python -m tbot.storage.config_sync --apply"
 Named in every drift warning. A warning that reports a problem and not its
 remedy gets read once, which this project has already paid for: a dead settings
 row was logged as refused on every cycle until the log stopped being read.
+
+**Never printed bare.** A bare ``--apply`` deletes EVERY disagreeing row, and the rows
+that disagree include the documented rollback of the paper override (see
+:func:`remedy_for`), so a line that told the operator to run it without a name was a
+command that could undo the rollback it appeared beside.
 """
+
+
+def remedy_for(*keys: str) -> str:
+    """The command that clears exactly ``keys``: the remedy, with the key's name in it.
+
+    QUICK-PROFIT-2 (F9). The command printed beside a drifted row used to be the bare
+    ``--apply``, which deletes every disagreeing row. Naming the key makes the line mean
+    what it says and nothing else.
+    """
+    return f"{REMEDY} {' '.join(keys)}".rstrip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,13 +122,54 @@ def drift(config: Mapping[str, Any],
             if key in config and value != config[key]}
 
 
-def describe(drifted: Mapping[str, tuple[Any, Any]]) -> list[str]:
-    """One line per disagreement, naming both values and the remedy."""
-    return [
-        f"{key}: the settings table says {row!r}, the built-in configuration "
-        f"says {built_in!r}, and the table wins. Clear it with: {REMEDY}"
-        for key, (row, built_in) in sorted(drifted.items())
-    ]
+def describe(drifted: Mapping[str, tuple[Any, Any]], *,
+             deliberate: Iterable[str] = ()) -> list[str]:
+    """One line per disagreement, naming both values and the remedy, with the key in it.
+
+    ``deliberate`` is the set of rows that are the documented rollback of the paper override
+    (:func:`tbot.config.standing_rollback_rows`). Those are said to be kept on purpose and
+    are NOT told to be cleared: clearing one re-seeds the override's default and silently
+    undoes the rollback.
+    """
+    kept = set(deliberate)
+    out = []
+    for key, (row, built_in) in sorted(drifted.items()):
+        if key in kept:
+            out.append(
+                f"{key}: the settings table says {row!r} and the built-in configuration "
+                f"says {built_in!r}; this row is the documented rollback of the paper "
+                f"override (CLAUDE.md section 4) and is kept on purpose. Nothing to clear. "
+                f"Delete it, by name, only to go back to the override: {remedy_for(key)}")
+        else:
+            out.append(
+                f"{key}: the settings table says {row!r}, the built-in configuration "
+                f"says {built_in!r}, and the table wins. Clear it with: {remedy_for(key)}")
+    return out
+
+
+def value_sources(keys: Iterable[str], config: Mapping[str, Any],
+                  rows: Mapping[str, Any], *,
+                  env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Where each of ``keys`` takes its value from: ``environment``, ``settings row`` or
+    ``default``.
+
+    The same precedence :func:`apply_overlay` merges with and for the same reason it is
+    stated here: an explicit ``TBOT_*`` variable on this host outranks a row, a row outranks
+    a built-in default, and a value the operator did not choose is the hardest one to find.
+    ``config`` is only used to say what a row is overruling. Nothing is written or raised.
+    """
+    pinned = env_set_keys(env)
+    out: dict[str, str] = {}
+    for key in keys:
+        if key in pinned:
+            out[key] = "environment"
+        elif key in rows:
+            built_in = config.get(key, DEFAULTS.get(key))
+            out[key] = ("settings row" if rows[key] == built_in
+                        else f"settings row (the built-in default is {built_in!r})")
+        else:
+            out[key] = "default"
+    return out
 
 
 # ------------------------------------------------------------------ merging
@@ -152,8 +214,14 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
                 "settings row for %r ignored: the environment sets it "
                 "explicitly on this host (%r), and a shared table does not get "
                 "to overrule that", key, config.get(key))
-        for line in describe(drift(config, usable)):
-            log.warning("%s", line)
+        # The documented rollback rows are said once at INFO and are not told to be cleared:
+        # they are the operator's decision, and a WARNING that asks for them to be deleted
+        # every boot would be a standing instruction to undo it.
+        kept = standing_rollback_rows(config, usable)
+        for key, line in zip(sorted(drift(config, usable)),
+                             describe(drift(config, usable), deliberate=kept),
+                             strict=True):
+            (log.info if key in kept else log.warning)("%s", line)
         merged.update(usable)
         offered = set(usable)
     except Exception as exc:                        # pragma: no cover - guard
@@ -339,24 +407,46 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     rows = table.load(config) if overlay is None else dict(overlay)
 
     disagreeing = drift(config, rows)
-    for line in describe(disagreeing):
+    kept = standing_rollback_rows(config, rows)
+    for line in describe(disagreeing, deliberate=kept):
         print(line)
-    if not disagreeing:
-        print("the settings table agrees with the built-in configuration")
-        return 0
+    # What is left to clear: every disagreeing row except the documented rollback, which a
+    # bare `--apply` must never delete. Naming a rollback row on the command line still
+    # clears it -- that is the operator going back to the override, on purpose.
+    actionable = {k: v for k, v in disagreeing.items() if k not in kept}
+    if not actionable:
+        print("the settings table agrees with the built-in configuration"
+              + (f", except the documented rollback rows, which stand: "
+                 f"{', '.join(sorted(kept))}" if kept else ""))
+        return 0 if not args.keys else _clear_named(table, config, args.keys,
+                                                    disagreeing, apply=args.apply)
 
     if not args.apply:
-        print(f"\nnothing was written. To clear these rows: {REMEDY}")
+        print(f"\nnothing was written. To clear these rows: "
+              f"{remedy_for(*(args.keys or sorted(actionable)))}")
         return 1
 
-    wanted = args.keys or sorted(disagreeing)
+    wanted = args.keys or sorted(actionable)
     result = clear_rows(table, wanted, defaults=config)
     print(f"cleared {result.rows} settings row(s) and {result.cached} "
           f"cached key(s)")
     for complaint in result.complaints:
         print(f"  ! {complaint}")
-    remaining = {k: v for k, v in disagreeing.items() if k not in set(wanted)}
+    remaining = {k: v for k, v in actionable.items() if k not in set(wanted)}
     return 1 if remaining or result.complaints else 0
+
+
+def _clear_named(table: Any, config: Mapping[str, Any], keys: list[str],
+                 disagreeing: Mapping[str, tuple[Any, Any]], *, apply: bool) -> int:
+    """The operator named rows that are all deliberate rollback rows: clear exactly those."""
+    if not apply:
+        print(f"\nnothing was written. To clear these rows: {remedy_for(*keys)}")
+        return 1
+    result = clear_rows(table, keys, defaults=config)
+    print(f"cleared {result.rows} settings row(s) and {result.cached} cached key(s)")
+    for complaint in result.complaints:
+        print(f"  ! {complaint}")
+    return 1 if result.complaints else 0
 
 
 if __name__ == "__main__":                          # pragma: no cover

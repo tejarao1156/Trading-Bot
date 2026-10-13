@@ -49,6 +49,7 @@ __all__ = [
     "env_set_keys",
     "load_config",
     "real_money_venues",
+    "standing_rollback_rows",
 ]
 
 PAPER = "paper"
@@ -1638,6 +1639,31 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
     log.error("%s=%r %s; using %r. Repair the environment -- this value was "
               "not obeyed as written", env_name, value, why, replacement)
     return replacement
+
+
+def standing_rollback_rows(config: Mapping[str, Any],
+                           rows: Mapping[str, Any]) -> frozenset[str]:
+    """The settings rows that ARE the documented rollback, and are kept on purpose.
+
+    ``config`` is the built-in configuration with the environment applied (what the rows
+    compete with); ``rows`` the settings table. The rollback of the 5 Oct 2026 paper override
+    is three rows (:data:`QUICK_PROFIT_ROLLBACK`) and it is in force while the quick-profit
+    switch is OFF -- by its own row, or by the environment. In that state every row that
+    equals its rollback value is deliberate, and :mod:`tbot.storage.config_sync` must neither
+    describe it as drift to be cleared nor delete it on a bare ``--apply``: deleting a
+    rollback row re-seeds the override's defaults and silently undoes the rollback
+    (``test_the_rollback_rows_were_deleted_by_the_remedy_the_sync_tool_prints``).
+
+    With the switch ON the same rows are a different thing -- a stale multiple of 10 under a
+    $12 tier refuses most entries (:data:`tbot.risk.cost_gate.BOOT_ERROR_CEILING_DOLLARS`) --
+    so nothing is deliberate and the ordinary remedy applies.
+    """
+    master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
+    switch = rows.get(master, config.get(master))
+    if switch is not QUICK_PROFIT_ROLLBACK[master]:
+        return frozenset()
+    return frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
+                     if k in rows and rows[k] == v)
 
 
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
