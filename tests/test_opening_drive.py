@@ -25,6 +25,7 @@ from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET, session_for
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 # A normal Tuesday. 09:30-16:00 Eastern.

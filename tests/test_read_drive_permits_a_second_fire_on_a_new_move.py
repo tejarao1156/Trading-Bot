@@ -30,6 +30,7 @@ from tbot.compute.opening_drive import OpeningDriveLog, read_drive
 from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 
 # A normal Tuesday. 09:30-16:00 Eastern.
 DAY = dt.date(2026, 9, 8)

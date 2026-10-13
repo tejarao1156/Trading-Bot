@@ -62,6 +62,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tests.legacy_caps import LEGACY_CAPS
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 from tests.test_opening_drive import DAY, _quote, _reading, _snapshot

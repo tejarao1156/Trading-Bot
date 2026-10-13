@@ -703,7 +703,14 @@ def _synthetic_morning(root: pathlib.Path, *, bar_step: float = 0.5) -> tuple[pa
         conn = connect(fx / "ledger-copy.sqlite3")
         migrate(conn, parquet_dir=root / "unused-parquet")
         conn.close()
-        (fx / "config_cache.copy.json").write_text("{}")
+        # The rehearsal composes the live configuration from a COPY of the settings cache and
+        # never reads os.environ. This morning's fixtures hand the drive a one-session tape, not
+        # the five sessions of five-minute history the chart gate (13 Oct 2026) refuses to act
+        # without, so the cache says what the operator's own rollback says: gate off, symmetric
+        # re-fire -- the drive as the rehearsed chain was written against. What the gate does on
+        # a morning is `tests/test_chart_gate.py`'s subject, not this file's.
+        (fx / "config_cache.copy.json").write_text(
+            json.dumps({"chart_gate_enabled": False, "drive_refire_directional": False}))
         closes = [{"t": (day - dt.timedelta(days=30 - i)).isoformat(), "c": 400.0 * (1.0 + 0.02 * (-1) ** i)}
                   for i in range(30)]
         (fx / "stockanalysis_tsla_daily_10y.json").write_text(json.dumps({"data": closes}))

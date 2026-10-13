@@ -46,6 +46,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.web.api import create_app
 from tests._recorded_drive_chains import BASE, VARIANTS, recorded_chains, vols_for
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 LIVE_CAP = 137.95

@@ -79,6 +79,7 @@ from tbot.compute.marketview import (
 )
 from tbot.compute.opening_drive import (
     OPENING_DRIVE_CONFIDENCE,
+    ChartInput,
     DriveFunnel,
     OpeningDriveLog,
     book_captured_at,
@@ -95,7 +96,7 @@ from tbot.compute.repricer import reprice
 from tbot.compute.shock import read_shock
 from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.compute.timeto import market_date
-from tbot.config import load_config
+from tbot.config import DEFAULTS, load_config
 from tbot.data.bars import (
     BarSeries,
     StockAnalysisBarClient,
@@ -3094,6 +3095,24 @@ class _BarStage:
             return self.trading_series("1m", at), "webull", True
         return fallback, self.vendor_label, False
 
+    def chart_input(self, fallback, at: dt.datetime) -> ChartInput:
+        """The five-minute chart ``read_drive`` reads (CHART-GATE), of the SAME source as the move.
+
+        ``on``: the book's five-minute aggregate of the very one-minute tape the drive measured
+        its move on -- no other provider, no network call. ``off`` and ``shadow``: the
+        stockanalysis five-minute series the drive itself reads (``fallback``), labelled as
+        :meth:`drive_input` labels it. One source for the move and for the chart, never two
+        inside one snapshot (CLAUDE.md section 2). ``series`` is ``None`` with the feed's own
+        words when there is none, and the drive then refuses with them.
+        """
+        if self.mode == "on":
+            series = self.trading_series("5m", at)
+            return ChartInput(series, "webull",
+                              None if series is not None else self.reason("5m", at))
+        return ChartInput(fallback, self.vendor_label,
+                          None if fallback is not None
+                          else "no five-minute bars this cycle")
+
     def reason(self, interval: str, now: dt.datetime) -> str:
         """Words for 'no series': the breaker text, 'delayed N min', or the problem."""
         if self.book is None:
@@ -3156,9 +3175,16 @@ class _BarStage:
                          newest.close, f"{newest.ts.astimezone(ET):%H:%M}",
                          printed, delta_s, age)
             if self.mode == "shadow":
+                # The chart of the same Webull tape (CHART-GATE): without it the gate would
+                # read "no chart supplied" and this line would say the drive does not fire
+                # on Webull's bars when it would.
+                five = self.trading_series("5m", at)
                 cf = read_drive(now=at, series=series, config=config,
                                 drive_log=None, venue_is_remote=venue_is_remote,
-                                final_only=True, source="webull")
+                                final_only=True, source="webull",
+                                chart=ChartInput(
+                                    five, "webull",
+                                    None if five is not None else self.reason("5m", at)))
                 log.info("webull_drive_shadow: fires=%d move=%s bar_age_s=%s | "
                          "live: fires=%d move=%s bar_age_s=%s",
                          int(cf.fires), _fmt_move(cf.move), _fmt_age(cf.bar_age_s),
@@ -4161,10 +4187,17 @@ def _opening_drive_intents(
         series, source, final_only = bar_stage.drive_input(state.intraday,
                                                            result.at)
     venue_is_remote = None if venue is None else bool(venue.remote)
+    # The five-minute chart the drive reads before it buys (CHART-GATE): of the SAME source as
+    # the move above -- the Webull book's aggregate of the one-minute tape in `on`, the
+    # stockanalysis series in `off`/`shadow`. Never a second provider, never a request here.
+    chart = (bar_stage.chart_input(state.intraday, result.at) if bar_stage is not None
+             else ChartInput(state.intraday, None,
+                             None if state.intraday is not None
+                             else "no five-minute bars this cycle"))
     reading = read_drive(now=result.at, series=series,
                          config=config, drive_log=drive_log,
                          venue_is_remote=venue_is_remote,
-                         final_only=final_only, source=source)
+                         final_only=final_only, source=source, chart=chart)
     if (bar_stage is not None and bar_stage.mode == "on" and series is None
             and reading.in_window):
         # `read_drive` with no series says "no bar stamped at the official
@@ -4503,7 +4536,13 @@ def _opening_drive_intents(
                          "iv": quote.iv if quote.iv_known else None},
               "drive": {"direction": reading.direction, "move": reading.move,
                         "session_open": reading.session_open,
-                        "last": reading.last},
+                        "last": reading.last,
+                        # The chart the entry was made against (CHART-GATE): the numbers, the
+                        # bars' source and the newest bar's stamp, so a pass can be audited and
+                        # a veto compared with it. Absent -- not None -- with the gate off, so a
+                        # gate-off order's meta is the meta it always was.
+                        **({"chart": reading.chart.record()}
+                           if reading.chart is not None else {})},
               "factors": {"opening_drive": confidence}},
     )]
 
@@ -4698,6 +4737,8 @@ def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
         direction=str(drive.get("direction", "unknown")),
         move=drive.get("move"),
         at=at,
+        # The chart verdict this fire was made on (CHART-GATE), when the gate was on.
+        chart=drive.get("chart") if isinstance(drive.get("chart"), dict) else None,
     )
 
 
@@ -6313,6 +6354,82 @@ def _report_exit_dials(config: dict, built_in: dict, rows: dict, env) -> None:
         log.exception("could not report the exit dials; trading is unaffected")
 
 
+CHART_GATE_BOOT_KEYS: tuple[str, ...] = (
+    "chart_gate_enabled", "chart_gate_rsi_ceiling", "chart_gate_rsi_floor",
+    "chart_gate_ema_period", "drive_refire_min_gap_min", "drive_refire_gap_chart_agrees_min",
+    "drive_refire_min_move_change", "drive_refire_min_move_change_when_chart_agrees",
+    "drive_refire_directional")
+"""The keys the chart gate and the drive's re-fire rule are made of, in the order the boot line
+shows them."""
+
+
+def _report_chart_gate(config: dict, built_in: dict, rows: dict, env) -> str:
+    """Say, at every boot, what the drive's chart gate and re-fire rule are and where each number
+    came from (CHART-GATE, 13 Oct 2026).
+
+    A refusal is silent -- one row of the refusals page -- and the gate changes which entries the
+    drive may take, so the value and the SOURCE (default, settings row, environment, or the
+    profile that pinned it) of every number it is made of is logged at INFO: the gate's switch,
+    its three thresholds, the standing re-entry gap and move change and the two numbers that
+    apply only when the chart agrees, and whether the move condition is one-sided. A source that
+    asked for a value the prod profile replaced is said so, never shown as obeyed. Never raises:
+    this runs in ``build``.
+    """
+    try:
+        sources = value_sources(CHART_GATE_BOOT_KEYS, built_in, rows, env=env)
+        for key in CHART_GATE_BOOT_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                # The line's own value, parsed as its key's type: `built_in` is the
+                # configuration AFTER the profile's pin, so a line that asked for the paper
+                # value on a prod host would otherwise show as obeyed.
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                shipped = DEFAULTS.get(key)
+                try:
+                    if isinstance(shipped, bool):
+                        asked = str(raw).strip().lower() in ("1", "true", "yes", "on")
+                    elif isinstance(shipped, (int, float)):
+                        asked = float(raw)
+                    else:
+                        asked = raw
+                except (TypeError, ValueError):
+                    asked = raw
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
+                                f"by the {config.get('profile', '?')} profile")
+        on = config.get("chart_gate_enabled") is True
+        agree_gap = config.get("drive_refire_gap_chart_agrees_min")
+        agree_change = config.get("drive_refire_min_move_change_when_chart_agrees")
+        change = config.get("drive_refire_min_move_change")
+        shape = ("one-sided: a re-entry on the same side needs the move to EXTEND, a fade is "
+                 "refused" if config.get("drive_refire_directional") is True
+                 else "symmetric (any change of the move counts as a new signal)")
+        if on:
+            text = (f"the drive reads the five-minute chart (closed bars) before it buys: "
+                    f"MACD(12,26,9) histogram with the move and not shrinking, last close on its "
+                    f"side of the {config.get('chart_gate_ema_period')}-bar EMA, RSI(14) under "
+                    f"{config.get('chart_gate_rsi_ceiling')} going up / over "
+                    f"{config.get('chart_gate_rsi_floor')} going down; an unreadable chart "
+                    f"refuses. When it agrees a re-entry waits {agree_gap}m and a "
+                    f"{(agree_change or 0.0):.2%} change (otherwise "
+                    f"{config.get('drive_refire_min_gap_min')}m and "
+                    f"{(change or 0.0):.2%})")
+        else:
+            text = (f"the drive does NOT read the chart; a re-entry waits "
+                    f"{config.get('drive_refire_min_gap_min')}m and a {(change or 0.0):.2%} change")
+        line = (f"chart gate {'ON' if on else 'OFF'}: {text}; the re-fire's move condition is "
+                f"{shape}. Values and where they came from: "
+                + "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]"
+                            for k in CHART_GATE_BOOT_KEYS))
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report the chart gate; trading is unaffected")
+        return ""
+
+
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
           quotes_source: object | None = None,
           read_only: bool = False) -> Application:
@@ -7586,6 +7703,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         loser_cut_minutes=float(config["loser_cut_minutes"]),
         loser_cut_reach_dollars=float(config["loser_cut_reach_dollars"]))
     _report_exit_dials(config, _built_in, _settings_rows, _merged_env)
+    _report_chart_gate(config, _built_in, _settings_rows, _merged_env)
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,

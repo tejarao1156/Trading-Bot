@@ -15,6 +15,7 @@ changes what the drive does, in both directions.
 from tbot.compute.opening_drive import STRATEGY, OpeningDriveLog
 from tbot.config import load_config
 from tbot.learning.calibration import Calibration
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.test_opening_drive import (  # noqa: F401  (drive_chain is a fixture)
     DAY,
     _drive_surface,

@@ -16,6 +16,7 @@ from tbot.data.sources import NEWS_SOURCES
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 
 RSS = b"""<?xml version="1.0"?><rss version="2.0"><channel>
 <item><title>Tesla news</title><pubDate>Thu, 03 Sep 2026 13:45:00 GMT</pubDate>

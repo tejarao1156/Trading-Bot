@@ -34,6 +34,7 @@ from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.risk.rules import r2_max_position
 from tbot.storage.config_table import BOUNDS, validate_overlay
 from tests.legacy_caps import LEGACY_CAPS
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.test_risk_rules import account, ctx
 from tests.test_the_drive_chose_under_its_budget_and_offered_over_it import AT
