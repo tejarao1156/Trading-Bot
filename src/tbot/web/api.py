@@ -25,7 +25,7 @@ from types import MappingProxyType
 from typing import Annotated, Any
 
 from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from tbot.agents.panel import DIRECTIONAL_PRIOR  # noqa: F401  (re-exported for tests)
@@ -135,6 +135,76 @@ caller sends either; a request that does gets a 422 rather than a surprising
 answer. ``Annotated`` so the handlers keep plain integer defaults and remain
 callable as functions -- ``news_to_trade`` calls ``news(limit=24, ...)``.
 """
+
+WindowHours = Annotated[float, Query(gt=0, le=24 * 365, allow_inf_nan=False)]
+"""A look-back window in hours: finite, positive, and at most a year.
+
+``/api/news?max_age_h=`` was an unbounded float: ``inf``, ``nan`` and ``1e400``
+(which parses to ``inf``) overflowed ``dt.timedelta`` and answered 500. A
+request outside the bound is a 422, like ``Limit``.
+"""
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+_PAGE_POLICY = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'")
+"""What the dashboard page is, as a policy: ``index.html`` is one inline
+``<script>`` and one inline ``<style>`` (253 elements carry ``style=""``) with a
+single same-origin ``fetch``, no external resource and no form. So the only
+sources named are ``'unsafe-inline'`` for script and style and ``'self'`` for
+connections; ``default-src 'none'`` withholds everything else and
+``connect-src 'self'`` is what stops an injected script posting data elsewhere.
+``tests/test_every_response_carries_the_security_headers.py`` reads the page
+and fails if it starts to need something this refuses -- a browser would
+silently blank it instead."""
+_DOCS_POLICY = "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+"""FastAPI's generated docs pages load Swagger UI / ReDoc from a CDN, so they
+get the framing and form directives and no fetch directives."""
+
+
+class _SecurityHeaders:
+    """Adds the response headers above to every HTTP response.
+
+    Pure ASGI, not ``BaseHTTPMiddleware``: no per-request task group on a page
+    that polls 39 endpoints, and no second code path for a client that hangs up.
+    A header a handler already set is left alone. No Host allow-list on
+    purpose: the quick tunnel's hostname changes on every start and cloudflared
+    forwards it, so a list would turn the dashboard dark.
+    """
+
+    def __init__(self, app, docs_paths: frozenset[str] = frozenset()):
+        self.app = app
+        self.docs_paths = docs_paths
+        self._page = self._encode(_PAGE_POLICY)
+        self._docs = self._encode(_DOCS_POLICY)
+
+    @staticmethod
+    def _encode(policy: str) -> list[tuple[bytes, bytes]]:
+        merged = {**_SECURITY_HEADERS, "Content-Security-Policy": policy}
+        return [(k.lower().encode(), v.encode()) for k, v in merged.items()]
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        wanted = self._docs if scope.get("path") in self.docs_paths else self._page
+
+        async def send_hardened(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                present = {name.lower() for name, _ in headers}
+                message["headers"] = headers + [
+                    (k, v) for k, v in wanted if k not in present]
+            await send(message)
+
+        await self.app(scope, receive, send_hardened)
+
+
 _STALE_AFTER_S = 180.0
 
 PROTECTION_READING_MAX_AGE_S = 300.0
@@ -2897,6 +2967,33 @@ def _put_call_summary(snap, asof: dt.date, budget: float) -> dict[str, Any]:
     return {"this_week": box(0, 7), "long_term": box(8, 65), "budget": budget}
 
 
+def _public_lock_detail(seen: instance_lock.Peek) -> str:
+    """The sentence this page may serve about the lock, never the record.
+
+    ``Peek.describe()`` is written for an operator at a terminal and prints the
+    holder's host name and ``started as: <argv>``; the lock module hardens the
+    file to 0600 because that command line can carry a key. This page is
+    unauthenticated and sits behind a public tunnel, so it renders its own
+    sentence from the pid and the time the lock was taken, and from the errno
+    when the lockfile could not be read -- never the host, argv or a path.
+    """
+    if seen.state == instance_lock.FREE:
+        return "no process holds this data directory"
+    if seen.state == instance_lock.HELD:
+        holder = seen.holder
+        if holder is None or holder.pid is None:
+            return ("held by an unidentified process (the lockfile records "
+                    "nothing readable, so the holder cannot be named)")
+        since = f", holding since {holder.acquired_at_et}" if holder.acquired_at_et else ""
+        return f"held by pid {holder.pid}{since}"
+    # ``Peek.reason`` is "<lockfile path>: [EACCES] Permission denied": keep the
+    # errno and its meaning, drop the path.
+    _, sep, tail = (seen.reason or "").rpartition(": [")
+    if sep:
+        return f"could not be determined ([{tail})"
+    return "could not be determined (the lockfile could not be read)"
+
+
 def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
     """Who holds the single-instance lock on the configured data directory.
 
@@ -2931,7 +3028,7 @@ def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
         "state": seen.state,
         "pid": seen.holder.pid if seen.holder else None,
         "since": seen.holder.acquired_at_et if seen.holder else None,
-        "detail": seen.describe(),
+        "detail": _public_lock_detail(seen),
     }
 
 
@@ -3943,6 +4040,21 @@ def _webull_trades(state: DashboardState, limit: int) -> dict[str, Any]:
     }
 
 
+def _latch_file_name(halt: Any) -> str:
+    """The latch file's NAME. The absolute path carries the home directory."""
+    return Path(str(getattr(halt, "path", "") or "")).name
+
+
+def _without_latch_path(text: str, halt: Any) -> str:
+    """``text`` with the latch file's absolute path replaced by its name.
+
+    An unreadable latch file writes "the ... file at <path> could not be read"
+    into the record's reason, and the reason is served verbatim.
+    """
+    path = str(getattr(halt, "path", "") or "")
+    return text.replace(path, Path(path).name) if path and text else text
+
+
 def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
     """The consecutive-losing-days halt, for the drawdown panel. Read only.
 
@@ -3977,7 +4089,7 @@ def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
         "latched": record.halted,
         "armed": record.halted,
         "armed_at": record.armed_at,
-        "reason": record.reason,
+        "reason": _without_latch_path(record.reason, halt),
         "cleared_at": record.cleared_at,
         "cleared_by": record.cleared_by,
         # What a past clear signed off. The halt arms again on the next losing
@@ -3985,7 +4097,7 @@ def _streak_payload(state: DashboardState, pf) -> dict[str, Any]:
         # describing a desk as free when it is one bad session from stopping.
         "acknowledged_days": list(record.acknowledged_days),
         "armed_state": record.state,
-        "path": str(getattr(halt, "path", "")),
+        "path": _latch_file_name(halt),
     })
     return out
 
@@ -4105,6 +4217,38 @@ def _masked_account(account: str | None) -> str | None:
         return account
     tail = account[-4:]
     return "•" * max(0, len(account) - 4) + tail
+
+
+_ACCOUNT_PARAM = re.compile(
+    r"(account[_-]?id[\"']?\s*[=:]\s*[\"']?)[A-Za-z0-9_\-]+", re.I)
+
+
+def _without_account_id(text: Any, account: str | None = None) -> Any:
+    """``text`` with the venue's account identifier replaced by ``<account>``.
+
+    ``_masked_account`` covers the one field that *is* the identifier. The
+    venue's own exception text is a second way out: the SDK sends the id in the
+    query string of its read calls and ``requests`` prints the URL into the
+    ``ConnectionError``, which the engine appends to ``CycleResult.errors`` and
+    the rejection table keeps for good. Applied where these fields are SERVED
+    (``/api/cycles``, ``/api/refusals``, ``/api/webull``), so the stored record
+    is untouched and the engine's prefix classification still reads the
+    original. Removes, in order: the configured id wherever it appears; the
+    value of any ``account_id=`` / ``"accountId":`` parameter, whole or clipped
+    by the 180-character health detail; and, as a net, a bare alphanumeric
+    token of the id's own width (20 or more characters when the configured id
+    is not known) that mixes letters and digits.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    known = account if account and len(account) >= 8 else None
+    if known:
+        text = text.replace(known, "<account>")
+    text = _ACCOUNT_PARAM.sub(r"\1<account>", text)
+    width = str(len(known)) if known else "20,"
+    return re.sub(
+        rf"\b(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{{{width}}}\b",
+        "<account>", text)
 
 
 def _realtime_spot(state: DashboardState) -> dict[str, Any]:
@@ -6939,6 +7083,18 @@ def _mandate_basis(pf) -> dict[str, Any] | None:
 
 def create_app(state: DashboardState) -> FastAPI:
     app = FastAPI(title="Trading-Bot command centre", docs_url="/api/docs")
+    app.add_middleware(_SecurityHeaders, docs_paths=frozenset(
+        p for p in (app.docs_url, app.redoc_url,
+                    app.swagger_ui_oauth2_redirect_url) if p))
+
+    @app.exception_handler(Exception)
+    async def _unhandled(request, exc):
+        # An unhandled error is answered outside the middleware stack, so the
+        # headers are put on it here. Same status and body as Starlette's own;
+        # the exception is still re-raised after the response, and logged.
+        return PlainTextResponse(
+            "Internal Server Error", status_code=500,
+            headers={**_SECURITY_HEADERS, "Content-Security-Policy": _PAGE_POLICY})
 
     @app.get("/api/status")
     def status() -> dict[str, Any]:
@@ -7025,7 +7181,7 @@ def create_app(state: DashboardState) -> FastAPI:
             "latched": record.halted,
             "armed": record.halted,
             "armed_at": record.armed_at,
-            "reason": record.reason,
+            "reason": _without_latch_path(record.reason, halt),
             "cleared_at": record.cleared_at,
             "cleared_by": record.cleared_by,
             # What a past clear acknowledged. The halt arms again below it, so
@@ -7036,7 +7192,7 @@ def create_app(state: DashboardState) -> FastAPI:
             # now. Both are served: an operator reading this hours later needs
             # to know what tripped it as well as where the book stands.
             "armed_state": record.state,
-            "path": str(getattr(halt, "path", "")),
+            "path": _latch_file_name(halt),
         })
         return payload
 
@@ -7851,7 +8007,8 @@ def create_app(state: DashboardState) -> FastAPI:
         else:
             connected = bool(status.connected)
             connection = "connected" if connected else "disconnected"
-            detail = status.detail or ""
+            detail = _without_account_id(status.detail or "",
+                                         getattr(status, "account", None))
             checked_at = status.checked_at
 
         # The balance's own stamp. A naive stamp is not guessed at: it is unknown.
@@ -7873,7 +8030,8 @@ def create_app(state: DashboardState) -> FastAPI:
             "detail": detail,
             # ---- F4: the venue halt, and what it has stranded.
             "halted": halt["halted"],
-            "halt_reason": halt["reason"],
+            "halt_reason": _without_account_id(
+                halt["reason"], getattr(status, "account", None)),
             "halt_basis": halt["basis"],
             "stranded": stranded,
             "stranded_cost_basis": stranded_cost,
@@ -8112,7 +8270,7 @@ def create_app(state: DashboardState) -> FastAPI:
         }
 
     @app.get("/api/news")
-    def news(limit: Limit = 12, max_age_h: float = 24.0) -> dict[str, Any]:
+    def news(limit: Limit = 12, max_age_h: WindowHours = 24.0) -> dict[str, Any]:
         """Breaking news, split into scheduled and unscheduled.
 
         The split matters because the two demand opposite trades. Scheduled news
@@ -9283,6 +9441,7 @@ def create_app(state: DashboardState) -> FastAPI:
         is a panel that reports a healthy afternoon in red.
         """
         out = []
+        account = getattr(state.venue_status, "account", None)
         for c in state.view.cycles[-limit:]:
             out.append({
                 "at": c.at.isoformat(),
@@ -9294,8 +9453,10 @@ def create_app(state: DashboardState) -> FastAPI:
                 "candidates": c.candidates,
                 "orders": len(c.orders),
                 "rejections": c.rejections,
-                "errors": [e for e in c.errors if not _is_normal_cycle_note(e)],
-                "notes": [e for e in c.errors if _is_normal_cycle_note(e)],
+                "errors": [_without_account_id(e, account) for e in c.errors
+                           if not _is_normal_cycle_note(e)],
+                "notes": [_without_account_id(e, account) for e in c.errors
+                          if _is_normal_cycle_note(e)],
                 "truncated": c.truncated,
                 "elapsed_s": c.elapsed_s,
                 "summary": c.summary(),
@@ -9368,16 +9529,18 @@ def create_app(state: DashboardState) -> FastAPI:
                         LIMIT ?""",
                     (max(1, min(int(limit), 200)),),
                 ).fetchall()
+            account = getattr(state.venue_status, "account", None)
             by_rule = [
                 {"rule_code": r["rule_code"], "count": int(r["n"]),
                  "plain": _refusal_plain(str(r["rule_code"])),
                  "first_seen": r["first_seen"], "last_seen": r["last_seen"],
-                 "detail": r["detail"]}
+                 "detail": _without_account_id(r["detail"], account)}
                 for r in rules
             ]
             latest = [
                 {"as_of": r["as_of"], "rule_code": r["rule_code"],
-                 "detail": r["detail"], "symbol": r["occ_symbol"]}
+                 "detail": _without_account_id(r["detail"], account),
+                 "symbol": r["occ_symbol"]}
                 for r in recent
             ]
             total = sum(int(r["n"]) for r in rules)
