@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -100,12 +101,51 @@ def test_a_timed_out_step_held_the_run_for_ever(env):
 
 def test_a_child_ran_at_normal_priority(env):
     """The tools shared the live bot's CPU at the shell's own priority. Each child is niced
-    to 19 between fork and exec; the runner's own process is left as it was."""
+    to 19 between fork and exec; the runner's own process is left as it was.
+
+    A parent that is ALREADY at 20 (a suite wrapper that nices twice) cannot be lowered to
+    19 by an unprivileged child, and keeps 20: never less nice than 19, and exactly 19
+    whenever the parent is nicer than that. The wiring and the request itself are pinned
+    deterministically by the two tests below, which do not depend on the parent.
+    """
     before = os.getpriority(os.PRIO_PROCESS, 0)
     env.run()
-    assert {c["tool"]: c["nice"] for c in env.calls()} == {
-        "entry_arms": 19, "entry_track": 19, "exit_arms": 19}
+    got = {c["tool"]: c["nice"] for c in env.calls()}
+    assert set(got) == {"entry_arms", "entry_track", "exit_arms"}
+    expected = max(before, 19)
+    assert all(n == expected for n in got.values()), (before, got)
     assert os.getpriority(os.PRIO_PROCESS, 0) == before
+
+
+def test_the_renice_was_never_wired_into_the_child_launch(monkeypatch):
+    """``run_child`` built the subprocess with no ``preexec_fn``, so every tool ran at the
+    shell's priority and the only test that said so passed under a parent already at 19."""
+    seen: dict = {}
+
+    def fake_run(argv, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rd.run_child(["tool"], timeout_s=5.0)
+    assert seen.get("preexec_fn") is rd._renice
+    assert seen["timeout"] == 5.0 and seen["stdin"] is subprocess.DEVNULL
+
+
+def test_the_renice_asked_for_the_wrong_priority_or_raised_in_a_niced_parent(monkeypatch):
+    """The child asks for 19 and, when it cannot have it (a parent at 20 is refused a LOWER
+    niceness), carries on: ``preexec_fn`` raising would turn a tool that was already nice
+    enough into a failed launch."""
+    asked: list[tuple] = []
+    monkeypatch.setattr(os, "setpriority", lambda *a: asked.append(a))
+    rd._renice()
+    assert asked == [(os.PRIO_PROCESS, 0, 19)]
+
+    def refuse(*_a):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(os, "setpriority", refuse)
+    rd._renice()                                  # must not raise
 
 
 # ------------------------------------------------------------ an empty step
