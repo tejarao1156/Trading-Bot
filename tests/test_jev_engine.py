@@ -25,7 +25,11 @@ DAY = OPEN.date()
 
 def drive_entry(right: str = "C"):
     def propose(snap, clusters, result):
-        q = quote(bid=1.38, ask=1.42, last=1.40, right=right,
+        # A $0.02 spread ($2.00 round-trip friction), as the shared fixture's own: R6 under the
+        # QUICK-PROFIT multiple refuses a contract with more than $3.00 of friction, and these
+        # tests are about R19, not about the cost gate. Moved from 1.38 / 1.42 at consolidation
+        # (13 Oct 2026); the mid (1.40) is unchanged.
+        q = quote(bid=1.39, ask=1.41, last=1.40, right=right,
                   occ_symbol=f"TSLA260918{right}00380000")
         return [OrderIntent(
             legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
