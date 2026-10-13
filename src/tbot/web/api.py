@@ -2869,6 +2869,33 @@ def _put_call_summary(snap, asof: dt.date, budget: float) -> dict[str, Any]:
     return {"this_week": box(0, 7), "long_term": box(8, 65), "budget": budget}
 
 
+def _public_lock_detail(seen: instance_lock.Peek) -> str:
+    """The sentence this page may serve about the lock, never the record.
+
+    ``Peek.describe()`` is written for an operator at a terminal and prints the
+    holder's host name and ``started as: <argv>``; the lock module hardens the
+    file to 0600 because that command line can carry a key. This page is
+    unauthenticated and sits behind a public tunnel, so it renders its own
+    sentence from the pid and the time the lock was taken, and from the errno
+    when the lockfile could not be read -- never the host, argv or a path.
+    """
+    if seen.state == instance_lock.FREE:
+        return "no process holds this data directory"
+    if seen.state == instance_lock.HELD:
+        holder = seen.holder
+        if holder is None or holder.pid is None:
+            return ("held by an unidentified process (the lockfile records "
+                    "nothing readable, so the holder cannot be named)")
+        since = f", holding since {holder.acquired_at_et}" if holder.acquired_at_et else ""
+        return f"held by pid {holder.pid}{since}"
+    # ``Peek.reason`` is "<lockfile path>: [EACCES] Permission denied": keep the
+    # errno and its meaning, drop the path.
+    _, sep, tail = (seen.reason or "").rpartition(": [")
+    if sep:
+        return f"could not be determined ([{tail})"
+    return "could not be determined (the lockfile could not be read)"
+
+
 def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
     """Who holds the single-instance lock on the configured data directory.
 
@@ -2903,7 +2930,7 @@ def _data_dir_owner(state: DashboardState) -> dict[str, Any]:
         "state": seen.state,
         "pid": seen.holder.pid if seen.holder else None,
         "since": seen.holder.acquired_at_et if seen.holder else None,
-        "detail": seen.describe(),
+        "detail": _public_lock_detail(seen),
     }
 
 
