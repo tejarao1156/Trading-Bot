@@ -6492,6 +6492,11 @@ _SWITCH_WHAT: dict[str, str] = {
         "above paid + loser_cut_reach_dollars. Off by default and paper only: a prod profile "
         "runs with it off whatever a row says. An early exit built to collect evidence "
         "(arms CUT5 and CUT10), not a finding; a tighter stop_fraction belongs with it."),
+    "held_watch_suspend_warm": (
+        "Held-position watch (publish only): while a lot is held, the chain scan's warm sweep "
+        "(wings and GEX; no exit reads it) gives up its six batches so the scan and the watch "
+        "fit one request window. Only meaningful while held_watch_mode is publish; the watch "
+        "places no order and changes no exit."),
     "quick_profit_enabled": (
         "Quick profit: sells a long lot as soon as its BID is quick_profit_dollars above the "
         "price paid (a fresh, printed bid only), instead of waiting for +50% or the clock. "

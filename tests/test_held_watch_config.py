@@ -261,3 +261,21 @@ def test_the_value_sources_of_the_watch_keys_are_the_ones_the_loader_reports():
     assert src[KEY] == "environment"
     assert src["held_watch_seconds"].startswith("settings row")
     assert src["held_watch_suspend_warm"] == "default"
+
+
+def test_the_new_switch_had_no_description(tmp_path):
+    """``/api/switches`` lists every boolean key; a key with no sentence reads "no description has
+    been written for this switch yet". The page is where the operator learns what a switch does."""
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import DashboardState, create_app
+
+    cfg = {**DEFAULTS, "data_dir": str(tmp_path)}
+    body = TestClient(create_app(DashboardState(config=cfg))).get("/api/switches").json()
+    row = next(r for r in body["rows"] if r["name"] == "held_watch_suspend_warm")
+    assert "no description" not in row["what"], row["what"]
+    assert row["state"] == "ON" and row["default"] == "ON"
+    assert "places no order" in row["what"]
+    assert row["change_line"] == "TBOT_HELD_WATCH_SUSPEND_WARM=false"
+    # The mode is text, not a switch: it is not offered as one.
+    assert all(r["name"] != KEY for r in body["rows"])
