@@ -2435,7 +2435,8 @@ class StrategyLab:
                 # tier, so neither can change a lab decision; they are the lab's own quote's
                 # per-contract age on the book it is judging and the bid that book printed,
                 # the same two things the engine hands over.
-                quote_age_s=(view.snapshot.quote_age_for(quote)
+                quote_age_s=(view.snapshot.quote_age_for(
+                                 quote, unstamped_scope="whole_book")
                              if quote is not None else None),
                 printed_bid=(quote.bid if quote is not None else None),
                 # STACK-1: the loser cut's peak. A lab book's ``ExitRules`` carry no cut
