@@ -257,7 +257,10 @@ def test_a_held_lot_reached_the_exit_shadow_table_through_the_engine(tmp_path):
     from tests.test_exit_arms_engine import Rig, _at
 
     rig = Rig(tmp_path)
-    rig.buy(0.95, _at(0), "lot1")
+    # STACK-1 (13 Oct 2026): bought at 0.90, so the 0.92 bid is ABOVE the price paid. At 0.95 the
+    # lot sat under its price and the new CUT5 / CUT10 arms (a long lot under its price that never
+    # printed paid + $5) legitimately wrote their rows too, which is not what this test is about.
+    rig.buy(0.90, _at(0), "lot1")
     for m in range(0, 32):
         rig.cycle(_at(m), 0.92)
     assert [r.rule for r in load_exit_shadow(rig.conn)] == ["HOLD30"]

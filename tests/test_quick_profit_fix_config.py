@@ -95,7 +95,10 @@ def test_the_prod_pins_and_floors_come_from_the_documented_rollback():
     assert set(PROD_FLOORS) == {"target_friction_multiple"}
     assert PROD_FLOORS["target_friction_multiple"] == (
         QUICK_PROFIT_ROLLBACK["target_friction_multiple"])
-    assert PROD_PINNED == {"quick_profit_enabled": False, "max_hold_hours": 2.0}
+    # `loser_cut_enabled` joined on 13 Oct 2026 (STACK-1 / DYN-LITE): the same mechanism, a new
+    # paper-only switch. It is not a QUICK-PROFIT rollback value and is not in the rollback.
+    assert PROD_PINNED == {"quick_profit_enabled": False, "max_hold_hours": 2.0,
+                           "loser_cut_enabled": False}
     assert dict(QUICK_PROFIT_ROLLBACK) == {
         "quick_profit_enabled": False, "target_friction_multiple": 10.0, "max_hold_hours": 2.0}
 

@@ -78,9 +78,12 @@ def walk(arm: str, bids, *, ages=None):
 # ------------------------------------------------------------------ the registry
 def test_a_pre_registered_arm_was_dropped_or_reordered_by_the_new_ones():
     """The roster is the original four in their original order, then the four new ones, and the
-    original four are untouched (changing one later is a new trial, not an edit)."""
-    assert list(ALL_ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8", "TP15", "TP25", "LK12_6"]
-    assert list(ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8"]
+    original four are untouched (changing one later is a new trial, not an edit). Three more were
+    added on 13 Oct 2026 (STACK-1 / DYN-LITE: CUT5, CUT10, D7P5; tests/test_dyn_lite_arms.py)
+    and sit between the live take-profit and the offline three."""
+    assert list(ALL_ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8", "CUT5", "CUT10",
+                              "D7P5", "TP15", "TP25", "LK12_6"]
+    assert list(ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8", "CUT5", "CUT10", "D7P5"]
     assert list(OFFLINE_ARMS) == ["TP15", "TP25", "LK12_6"]
     table = {n: (a.kind, a.param, a.needs_high_water, a.primary) for n, a in ALL_ARMS.items()}
     assert table["HOLD60"] == ("cap", 60.0, False, True)

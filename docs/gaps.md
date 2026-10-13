@@ -1288,3 +1288,63 @@ entries pin 0.25, the fraction they were decided under.
 **Not verified.** No live boot against the real settings table was run (no `.env`, no
 network, no Postgres); the claim that the table holds the old rows rests on `seed`'s
 documented behaviour and the 14 Sep measurement in `tests/test_config_sync.py`.
+
+---
+
+## 14. The dynamic exit: a dial and an early cut built, the rest design only (13 Oct 2026, STACK-1 commit 2)
+
+**Built, at the values the ladder always had.** `stop_fraction` 0.50 (0.10 to 0.50, a row and
+a `TBOT_STOP_FRACTION` line alike), `loser_cut_enabled` False, `loser_cut_minutes` 10 (3 to
+60), `loser_cut_reach_dollars` 5 (1 to 20), the exit reason `LOSER_CUT` (a long lot under its
+price paid, `loser_cut_minutes` trading minutes after its own fill, that never printed a
+readable bid at paid + the reach; a fresh printed bid and an established peak, or it does not
+fire), and three shadow arms in `risk/exit_arms.py`: CUT5, CUT10 and D7P5. A merge changes no
+exit decision on any path (`tests/test_dyn_lite_equivalence.py`, the eleven real recorded
+paths through the rules `app.build` constructs). `loser_cut_enabled` is held OFF on a prod
+profile (`PROD_PINNED`).
+
+**What "never reached" rests on, and what it does not.** The peak is the highest readable
+PRINTED bid since the fill: the engine's own readings while it watches the lot, and, after a
+restart, the same readings re-derived from the recorded option book
+(`tbot.risk.loser_cut.derive_peak_from_book`; no table and no writer were added). A path with
+a stretch of more than five minutes unread, a book file the reader had to skip, an
+unconfigured `parquet_dir` or no rows is "not established" and the cut declines the lot: the
+stop is the backstop. Costs of that conservatism, named: a restart that takes more than five
+minutes ends the cut for every lot held across it; a contract that leaves the option book's
+research band (|delta| 0.02-0.70, dte <= 60) mid-hold does the same.
+
+**The evidence, and its limits** (`docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md`,
+git-ignored): the early cut is the only component with a consistent sign (+$55 / +$35 / +$42
+against the one-hour clock on the lots that never reached +$5, sets A / A20 / B of 26 / 20 /
+22 real lots), and a tighter stop is acceptable only with it. No design in the replay made
+money (the best -$24 / -$18 / -$92), none passed the pre-registered robustness bar (0 of 108
+cells), each set is below the floor of 30 independent windows (17 / 14 / 11) and in-sample, and
+the repository's 2,014-session study found reversal exits worse than a plain hold. The cut is a
+hypothesis recorded, not a finding.
+
+**The +$55 / +$35 / +$42 is a hindsight slice, and the causal rule is not it.** It is the
+cut against the clock on the lots that, looking back, never reached +$5. The rule that can
+actually run also sells lots that would LATER have reached it, and the note's whole-book
+totals show that: the early cut with the +$12 tier (TIER12 + E1) -$100 / -$88 / -$101
+against the stop-25 ladder's -$98 / -$110 / -$141, level within noise. On the eleven REAL
+recorded paths of 28-29 Sep (S0 prices, $0.12 fees, descriptive, in-sample) the cut ON would
+have sold 9 of 11 lots at their first fresh reading after ten trading minutes under the
+price; 6 of those 9 later printed paid + $5 or more, and three were lots the old ladder
+sold for +$12 to +$15 on the tier. The total moves from -$22.32 to -$54.32. That is a
+description of eleven lots (five independent windows), not a refutation of the replay's
+larger sets -- and it is the reason the switch ships OFF and the arms exist.
+
+**D7P5 is built as the brief words it:** the +$5 gate is LATCHED by an earlier peak (the
+replay ran that as its LATCH sensitivity); its primary convention also required the firing
+reading to be at or above the gate.
+
+**Design only, not built:** the full switchable dynamic mode (a MACD / RSI hold vote, a profit
+lock floor, a loser clock, an effective-stop accessor, the engine's bar feed) is
+`docs/audit/research/design-dynamic-exit-2026-10-13.md`. There is no MACD arm: the replay's D6a
+needs an indicator history chained over up to five prior sessions, which the live shadow does
+not have. The order the design recommends is: collect CUT5 / CUT10 / D7P5 rows to the floor,
+then decide.
+
+**Not verified.** No live boot, no order, no real quote: everything above is code run against
+recorded paths and synthetic books. The R6 cost gate is deliberately unchanged
+(`min(stated target, +50%, quick_profit_dollars)`): nothing here is a target.

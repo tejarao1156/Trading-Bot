@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.config import DEFAULTS as BUILT_IN
-from tbot.config import QUICK_PROFIT_RANGES
+from tbot.config import DYN_LITE_RANGES, QUICK_PROFIT_RANGES
 from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
@@ -383,6 +383,13 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # default again; 120 is the hold horizon, past which it would be a day-long ban.
     "reentry_after_profit_cooloff_minutes": QUICK_PROFIT_RANGES[
         "reentry_after_profit_cooloff_minutes"],
+    # STACK-1 / DYN-LITE (13 Oct 2026): the stop dial and the loser cut's two numbers, declared
+    # ONCE in `config.DYN_LITE_RANGES` and read by both doors (this table and a TBOT_* line), as
+    # the three above are. The stop's upper end is 0.50, the ladder's own stop, so that the way
+    # back is a legal value and nothing above it is a tighter stop.
+    "stop_fraction": DYN_LITE_RANGES["stop_fraction"],
+    "loser_cut_minutes": DYN_LITE_RANGES["loser_cut_minutes"],
+    "loser_cut_reach_dollars": DYN_LITE_RANGES["loser_cut_reach_dollars"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on

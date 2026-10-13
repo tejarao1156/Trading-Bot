@@ -101,10 +101,16 @@ def test_an_arm_parameter_changed_without_a_new_trial():
         "TP15": ("take_profit", 15.0, False, False),
         "TP25": ("take_profit", 25.0, False, False),
         "LK12_6": ("lock", 12.0, True, False),
+        # Added 2026-10-13 (STACK-1 / DYN-LITE, shadow only): see tests/test_dyn_lite_arms.py.
+        "CUT5": ("loser_cut", 5.0, True, False),
+        "CUT10": ("loser_cut", 10.0, True, False),
+        "D7P5": ("downtick", 5.0, True, False),
     }
-    # The live shadow runs five; the other three are studied offline only (QUICK-PROFIT-2): with
-    # the $12 tier on, the live exit sells at +$12 and none of them could ever fire there.
-    assert list(ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8"]
+    # The live shadow runs eight; the other three are studied offline only (QUICK-PROFIT-2): with
+    # the $12 tier on, the live exit sells at +$12 and none of them could ever fire there. The
+    # three added on 13 Oct 2026 sit BELOW the tier (a loser is under its price and a +$5 gate is
+    # under +$12), so each can fire live.
+    assert list(ARMS) == ["HOLD60", "HOLD30", "GB30C", "MOM3", "TP8", "CUT5", "CUT10", "D7P5"]
     assert list(OFFLINE_ARMS) == ["TP15", "TP25", "LK12_6"]
     assert list(ALL_ARMS) == [*ARMS, *OFFLINE_ARMS]
     assert arms.MOM_LOOKBACK_S == 180.0

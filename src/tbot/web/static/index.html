@@ -2308,9 +2308,13 @@ function orphanBlock(d){
 const EXIT_REASON_LABELS={
   target:"profit target (+50%)",
   quick_profit:"quick profit (sold for a small gain)",
-  stop:"stop loss (-50%)",
+  // No fixed percentage: the stop is a dial since 13 Oct 2026 (config `stop_fraction`, 0.10 to
+  // 0.50), so "-50%" here would be a false statement at 0.30. The figure is in the trade's own
+  // detail ("-31% on the bid against a -30% stop").
+  stop:"stop loss",
   trail:"trailing stop",
   trend:"trend turned against it",
+  loser_cut:"loser cut (under its price, never got into profit)",
   theta:"time decay",
   time:"hold-time limit",
   session_end:"session-end flatten",

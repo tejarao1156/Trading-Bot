@@ -89,7 +89,10 @@ def _selling_rig(tmp_path, **kw) -> Rig:
     cycle: the cycle that sells is also the cycle with shadow writes to make."""
     rig = Rig(tmp_path, dry_run=False, venue="simulator",
               broker=SimulatedBroker(clock=_at(0)), **kw)
-    rig.buy(0.95, _at(0), "lot1")
+    # Bought at 0.90, with the bid at 0.92 for the thirty minutes: $2 UP, so the loser-cut arms
+    # added 13 Oct 2026 (CUT5 / CUT10: under the price, never up $5) stay quiet and the cycle that
+    # sells is still the first with anything to write -- the premise of this whole file.
+    rig.buy(0.90, _at(0), "lot1")
     for m in range(0, 30):
         rig.cycle(_at(m), 0.92)
     return rig
@@ -300,7 +303,9 @@ def test_an_empty_outbox_waited_on_a_locked_ledger(tmp_path):
     """With nothing to write the flush must not touch the ledger lock at all -- a
     held lock with an empty outbox is not a skipped cycle, and costs nothing."""
     rig = Rig(tmp_path)
-    rig.buy(0.95, _at(0), "lot1")
+    # $2 up (bought at 0.90): nothing is due at minute 5 -- not the loser-cut arms added 13 Oct
+    # 2026, which would fire on a lot under its price at five minutes and make the outbox non-empty.
+    rig.buy(0.90, _at(0), "lot1")
     for m in range(0, 5):
         rig.cycle(_at(m), 0.92)
     with _Holder() as holder:

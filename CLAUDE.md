@@ -99,8 +99,21 @@ request conflicts with one, say so before building.
   seeded from an old default outranks the new one, so the boot names every such
   row and the command that clears it by name; deployment order: merge, clear
   `max_trades_per_day`, `opening_drive_max_fires_per_day` and
-  `max_position_fraction` by name, then start. Every other rule in this section
-  stands.
+  `max_position_fraction` by name, then start.
+  *Exit dials, 2026-10-13 (STACK-1):* `stop_fraction` (0.50, the ladder's own stop;
+  0.10 to 0.50) and an early cut of a long lot under its price that never printed
+  paid + $5 (`loser_cut_enabled`, OFF and paper only; 10 trading minutes) exist
+  and change no decision at their defaults. The evidence
+  (`docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md`): the cut is the
+  only component with a consistent sign, +$55 / +$35 / +$42 against the one-hour
+  clock on three sets (A / A20 / B) -- on the lots that by HINDSIGHT never
+  reached +$5; the causal cut also sells lots that later would have, and the
+  whole-book totals with it were -$100 / -$88 / -$101 against the stop-25
+  ladder's -$98 / -$110 / -$141 (level within noise), the best design -$24 /
+  -$18 / -$92. A tighter stop only with it. Not claimed: no design made money,
+  each set is below the 30-window floor (11 to 17) and in-sample, no MACD or RSI
+  exit was robust. A hypothesis recorded, not a finding; shadow arms CUT5, CUT10
+  and D7P5 collect the evidence. Every other rule in this section stands.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.

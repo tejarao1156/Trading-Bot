@@ -6157,6 +6157,43 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
         return {}
 
 
+EXIT_DIAL_KEYS: tuple[str, ...] = ("stop_fraction", "loser_cut_enabled", "loser_cut_minutes",
+                                   "loser_cut_reach_dollars")
+"""The stop dial and the loser cut's three keys, in the order the boot line shows them."""
+
+
+def _report_exit_dials(config: dict, built_in: dict, rows: dict, env) -> None:
+    """Say, at every boot, what the stop and the early cut are and where each came from.
+
+    STACK-1 / DYN-LITE. The dials ship at the ladder's own values, so the line is INFO and says
+    so. A WARNING when the stop has been tightened and the cut is OFF: the replay
+    (``docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md`` section 4.8) found no robust
+    tighter stop without the early cut -- -$171 / -$104 against no stop on two sets of real lots,
+    the whipsawed ones -- and the only code that pairs them is this sentence, so it is said where
+    the operator will read it. Never raises: this runs in ``build``.
+    """
+    try:
+        sources = value_sources(EXIT_DIAL_KEYS, built_in, rows, env=env)
+        stop = float(config["stop_fraction"])
+        cut_on = bool(config["loser_cut_enabled"])
+        log.info("exit dials: stop_fraction=%r [%s]; loser cut %s (loser_cut_enabled=%r [%s]; "
+                 "after %r trading minutes [%s], a bid that never printed paid + $%r "
+                 "[%s])", stop, sources["stop_fraction"], "ON" if cut_on else "OFF", cut_on,
+                 sources["loser_cut_enabled"], config["loser_cut_minutes"],
+                 sources["loser_cut_minutes"], config["loser_cut_reach_dollars"],
+                 sources["loser_cut_reach_dollars"])
+        if stop < 0.50 and not cut_on:
+            log.warning(
+                "the stop is %.0f%%, tighter than the ladder's own 50%%, and the loser cut is "
+                "OFF. The replay priced a tighter stop WITHOUT the early cut at -$171 / -$104 "
+                "against no stop on two sets of real lots (the whipsawed ones: "
+                "docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md section 4.8); with the "
+                "cut it was never worse. Tighten the stop together with "
+                "TBOT_LOSER_CUT_ENABLED=true, or put stop_fraction back to 0.5", stop * 100.0)
+    except Exception:
+        log.exception("could not report the exit dials; trading is unaffected")
+
+
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
           quotes_source: object | None = None,
           read_only: bool = False) -> Application:
@@ -7417,7 +7454,19 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # `ExitRules` -- tests, the research replays, the Strategy Lab -- is unaffected.
         quick_profit_enabled=bool(config["quick_profit_enabled"]),
         quick_profit_dollars=float(config["quick_profit_dollars"]),
-        max_hold_hours=float(config["max_hold_hours"]))
+        max_hold_hours=float(config["max_hold_hours"]),
+        # STACK-1 / DYN-LITE (13 Oct 2026): the stop dial and the early cut of a lot that never
+        # got into profit, the one place they reach the engine, off the same post-
+        # `apply_overlay` `config` so a settings row changes what the engine exits on and not
+        # only what a page says. `stop_fraction` is the field the ladder has always had, now
+        # with a key (0.50, the value it always was); the cut's three are new and OFF. Each
+        # field's dataclass default is the same value, so every other construction of
+        # `ExitRules` -- tests, the replays, the Strategy Lab -- is unaffected.
+        stop_fraction=float(config["stop_fraction"]),
+        loser_cut_enabled=bool(config["loser_cut_enabled"]),
+        loser_cut_minutes=float(config["loser_cut_minutes"]),
+        loser_cut_reach_dollars=float(config["loser_cut_reach_dollars"]))
+    _report_exit_dials(config, _built_in, _settings_rows, _merged_env)
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,

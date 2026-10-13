@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "DEFAULTS",
+    "DYN_LITE_RANGES",
     "ENV_OVERRIDES",
     "NAN_REFUSED_DOWNSTREAM",
     "PAPER",
@@ -416,6 +417,44 @@ DEFAULTS: dict[str, Any] = {
     # spread again for one thesis. Same session only, like the loss rule. Bounded 5 to 120 in
     # `config.QUICK_PROFIT_RANGES`: a row cannot switch it off (the tier has its own switch).
     "reentry_after_profit_cooloff_minutes": 15.0,
+    # --- the stop dial and the loser cut (STACK-1 / DYN-LITE, 13 Oct 2026) ---
+    #
+    # The operator, 13 Oct 2026: no hard +50% target, no hard clock, "everything dynamic", a
+    # stop of minus 20 or 25 percent, "do it intelligently". What the replay allows
+    # (docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md) is smaller, and these four keys
+    # are exactly that and no more -- **all four at the values the ladder has always had**, so a
+    # merge changes no exit decision on any path (tests/test_dyn_lite_equivalence.py):
+    #
+    #   stop_fraction              0.50 = the ladder's own stop (ExitRules.stop_fraction, which
+    #       had no key: its dataclass default reached the engine). 0.10 to 0.50 as a row AND as
+    #       a TBOT_ line. A 20 or 25 percent stop is acceptable ONLY together with the cut below:
+    #       a 20% stop alone was worth -$171 / -$104 against no stop on two sets of real lots
+    #       (the whipsawed ones), and with the cut it was never worse. The boot says so when it
+    #       is tightened without it.
+    #   loser_cut_enabled          False. The early cut of a long lot that never got into profit
+    #       (ExitReason.LOSER_CUT); evidence below. Paper only and enforced: PROD_PINNED.
+    #   loser_cut_minutes          10, trading minutes after the lot's own fill (3 to 60).
+    #   loser_cut_reach_dollars    5.0, dollars a contract: a lot that has EVER printed a
+    #       readable bid at or above paid + this is not cut (1 to 20).
+    #
+    # **What it is evidence for, and what it is not.** The only component with a consistent sign
+    # on three sets of real lots (26, 20, 22; 6-7 session dates; 11-17 independent windows
+    # against a floor of 30; all in-sample) was the early cut: +$55 / +$35 / +$42 against the
+    # one-hour clock on the lots that never reached +$5. No design in the replay made money
+    # (the best: -$24 / -$18 / -$92), no MACD or RSI exit was robust (the sign differed between
+    # sets in 4 of 7 contrasts) and the repository's own 2,014-session study found reversal exits
+    # worse than a plain hold. This ships the dials and the shadow arms (CUT5, CUT10, D7P5 in
+    # `risk/exit_arms.py`) that collect the evidence; turning the cut ON is the operator's call,
+    # by an environment line (a row would do, and is outranked by one).
+    #
+    # **All four are NEW keys on purpose.** A settings row outranks a changed default (the
+    # R17D-A lesson), and a key nobody has seen has no stale row to hold it off. The first boot
+    # of this build seeds the defaults as rows; arming is `TBOT_LOSER_CUT_ENABLED=true` or an
+    # edit of the row, never a flip of the default in this file.
+    "stop_fraction": 0.50,
+    "loser_cut_enabled": False,
+    "loser_cut_minutes": 10.0,
+    "loser_cut_reach_dollars": 5.0,
     # 5.0%, which is the ceiling `tests/test_config.py` calls churn, and at a
     # $500 float it is also the floor -- the two have met, and that is stated
     # rather than left to be discovered. It was 1%, then 2.5% against a
@@ -1419,6 +1458,23 @@ refused (``test_an_environment_value_outside_the_bounds_was_accepted``). The rea
 end are written where the row's bound is, in ``config_table``.
 """
 
+DYN_LITE_RANGES: dict[str, tuple[float, float]] = {
+    "stop_fraction": (0.10, 0.50),
+    "loser_cut_minutes": (3.0, 60.0),
+    "loser_cut_reach_dollars": (1.0, 20.0),
+}
+"""The closed range each of the stop dial and the loser cut's numbers may take, from ANY source.
+
+Declared once, here, and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+``stop_fraction``'s upper end is 0.50 -- the ladder's own stop, which must stay inside so that
+the way back is a legal value -- and nothing above it is a tighter stop; its lower end is 0.10,
+under which ordinary variance on a $100 contract stops it out. ``loser_cut_minutes`` 3 to 60:
+under three minutes the cut sells a lot on the spread it was bought across; over an hour the
+ladder's own clock has already sold it. ``loser_cut_reach_dollars`` 1 to 20: under $1 nothing
+protects a lot from the cut, over $20 it is the $12 tier's job, not this rule's.
+"""
+
 PROD_FLOORS: dict[str, float] = {
     "target_friction_multiple": QUICK_PROFIT_ROLLBACK["target_friction_multiple"],
 }
@@ -1434,6 +1490,11 @@ applies it with ``max`` after the environment AND after the settings table, so n
 PROD_PINNED: dict[str, Any] = {
     "quick_profit_enabled": QUICK_PROFIT_ROLLBACK["quick_profit_enabled"],
     "max_hold_hours": QUICK_PROFIT_ROLLBACK["max_hold_hours"],
+    # STACK-1 / DYN-LITE: an unproven early exit is paper-only, like the tier. It is OFF
+    # everywhere by default; this keeps a shared settings row or a TBOT_ line from putting it on
+    # real money, which is the QUICK-PROFIT-2 F7 mistake in a new place. The stop dial has no
+    # pin: a tighter stop only sells sooner, and its range ends at the ladder's own 0.50.
+    "loser_cut_enabled": False,
 }
 """Keys a PROD profile runs at exactly the pre-override value, whatever any source says.
 
@@ -1443,6 +1504,10 @@ on. CLAUDE.md section 4 says the override is paper-only; until this existed noth
 the profile (``load_config(env={"TBOT_PROFILE": "prod"})`` returned multiple 4, tier on, hold 1),
 so a real-money venue's credentials landing in ``.env`` ran the paper override
 (``test_a_prod_host_ran_the_papers_cost_gate_override``).
+
+``loser_cut_enabled`` joined on 13 Oct 2026 (STACK-1): the early cut of a lot that never got
+into profit is an unproven exit built to collect evidence, off by default everywhere, and held
+off on prod whatever a row or a line says (``test_a_prod_host_ran_the_loser_cut``).
 """
 
 _PROD_BRAKES = frozenset({"drawdown_halt_fraction",
@@ -1472,6 +1537,7 @@ _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 ENV_RANGES: dict[str, tuple[float, float]] = {
     "drawdown_halt_fraction": (0.0, 1.0),
     **QUICK_PROFIT_RANGES,
+    **DYN_LITE_RANGES,
 }
 """The values an environment override may take at all, closed at both ends.
 
@@ -1955,7 +2021,8 @@ def enforce_profile(cfg: dict[str, Any],
             if key in cfg and cfg[key] != pinned:
                 log.warning(
                     "prod: %s=%r is the paper override; using %r. The quick-profit "
-                    "tier and the one-hour hold are paper-only", key, cfg[key], pinned)
+                    "tier, the one-hour hold and the loser cut are paper-only",
+                    key, cfg[key], pinned)
                 cfg[key] = pinned
     except Exception as exc:                        # pragma: no cover - guard
         log.error("could not enforce the profile (%s); the configuration in "

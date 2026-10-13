@@ -79,6 +79,12 @@ from tbot.risk.exits import (
     trail_distance,
     update_high_water_mark,
 )
+from tbot.risk.loser_cut import (
+    PeakState,
+    derive_peak_from_book,
+    fresh_state,
+)
+from tbot.risk.loser_cut import observe as observe_peak
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
 )
@@ -1020,6 +1026,21 @@ class Engine:
     ``reentry_after_profit_cooloff_minutes`` of the same session. *Restart:* an in-memory map,
     so a restart would forget it; ``Application`` re-seeds it from the ledger. *Venue:* keyed
     by contract, and a contract is held at one venue.
+    """
+    _loser_peaks: dict[tuple[str, str, dt.datetime], PeakState] = field(
+        default_factory=dict, repr=False)
+    """What this process knows of each held lot's bids since its fill, for the loser cut.
+
+    STACK-1 / DYN-LITE; the four things CLAUDE.md asks be named. *Writer:*
+    :meth:`_loser_cut_peak`, once per held long position per cycle in the exit stage, and only
+    while ``loser_cut_enabled`` -- with the switch off nothing is read, kept or written, which is
+    what ``test_loser_cut_off_changed_the_old_ladder`` pins. *Reader:* the same method's return
+    value, handed to ``should_exit(peak_bid=...)``; the cut fires on nothing else. *Across a
+    restart:* gone, and RE-DERIVED, not forgotten -- a lot opened before this process started has
+    its peak read back from the recorded option book (:func:`tbot.risk.loser_cut.
+    derive_peak_from_book`), and a path the book cannot bridge is "not established", on which the
+    cut does not fire. *Which venue:* the key carries the position's own venue, its contract and
+    its own fill time, so a re-opened contract or a lot at another venue never inherits a peak.
     """
     _unfilled_exit_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive cycles a position's exit came back with no fill.
@@ -2817,6 +2838,80 @@ class Engine:
         hwm_text = f"{hwm:.2f}" if hwm is not None else "unknown"
         return f"trail: {state}, high-water mark {hwm_text}, stop {trail_stop:.2f}"
 
+    def _loser_cut_peak(self, pos, *, now: dt.datetime, quote,
+                        quote_age_s: float | None) -> float | None:
+        """The highest readable printed bid ``pos`` has had since its fill, or ``None``.
+
+        The writer and the reader of the loser cut's memory (STACK-1 / DYN-LITE; see
+        :mod:`tbot.risk.loser_cut` for why it is not just a number in a dict). ``None`` means
+        "do not cut", and it means it in five different ways, each said where it happens:
+
+        * the switch is off -- **nothing is read, kept or written**, so a switch-off process is
+          byte for byte the engine that existed before this;
+        * the position is not a long lot with a known fill time;
+        * the book holds a short anywhere (a spread's other leg, or a ledger inconsistency the
+          exit stage refuses to manage): this lot is not a single leg this rule may sell alone;
+        * the path since the fill is not established: a restart the recorded book could not
+          bridge, or a stretch of more than five minutes this process did not read;
+        * nothing readable has been printed yet.
+
+        A lot opened by THIS process is watched from its fill. A lot opened before it started
+        has its peak re-derived once from the recorded option book, which is what makes a
+        restart not forget that a lot was once up $6. Never raises: a failure here is
+        "unknown", and the real exit stage runs exactly as it would without the cut.
+        """
+        rules = self.exit_rules
+        if rules is None or not rules.loser_cut_enabled:
+            return None
+        try:
+            if pos.quantity <= 0 or pos.opened_at is None:
+                return None
+            if any(p.quantity < 0 for p in self.portfolio.open_positions):
+                return None
+            key = (pos.venue or VENUE_UNKNOWN, pos.occ_symbol, pos.opened_at)
+            state = self._loser_peaks.get(key)
+            if state is None:
+                if pos.opened_at >= self.process_started_at:
+                    state = fresh_state(pos.opened_at)
+                else:
+                    state = self._loser_cut_reseed(pos, now, rules)
+            before = state.established
+            state = observe_peak(
+                state, now=now, bid=None if quote is None else getattr(quote, "bid", None),
+                age_s=quote_age_s, max_age_s=rules.trail_max_quote_age_s)
+            if before and not state.established:
+                log.warning("loser cut: the path of %s since its fill is no longer "
+                            "established (%s); the cut will not fire on this lot",
+                            pos.occ_symbol, state.why)
+            self._loser_peaks[key] = state
+            return state.peak if state.established else None
+        except Exception:
+            log.exception("loser cut: the peak of %s could not be read; the cut will not fire "
+                          "on it this cycle", getattr(pos, "occ_symbol", "?"))
+            return None
+
+    def _loser_cut_reseed(self, pos, now: dt.datetime, rules: ExitRules) -> PeakState:
+        """A lot this process did not open: its peak, re-read from the recorded option book.
+
+        Once per lot per process. The book is written by ``Application._record_history`` after
+        every cycle, so it holds the bids the previous process saw. A book that cannot be read,
+        or one with a hole, comes back "not established" and the cut then declines the lot.
+        """
+        from tbot.storage.option_book import load_option_book
+
+        state = derive_peak_from_book(
+            self.config.get("parquet_dir"), pos.occ_symbol, since=pos.opened_at, until=now,
+            max_age_s=rules.trail_max_quote_age_s, loader=load_option_book)
+        if state.established:
+            log.info("loser cut: %s was opened before this process started; its highest "
+                     "readable bid since the fill, $%.2f, was re-derived from the recorded "
+                     "option book", pos.occ_symbol, state.peak if state.peak is not None else 0.0)
+        else:
+            log.warning("loser cut: %s was opened before this process started and its peak "
+                        "could not be re-derived (%s); the cut will not fire on this lot",
+                        pos.occ_symbol, state.why)
+        return state
+
     def _rules_at(self, now: dt.datetime) -> ExitRules | None:
         """``exit_rules`` with the release-aware session-end flatten (R17D-B).
 
@@ -3352,6 +3447,13 @@ class Engine:
             self._trail_last_stop.pop(occ, None)
         for occ in [o for o in self._trail_prev_reading if o not in held_now]:
             self._trail_prev_reading.pop(occ, None)
+        # The loser cut's per-lot memory (STACK-1), forgotten the same way: a contract that
+        # leaves the book and is bought again is a NEW lot with its own fill time, and must not
+        # inherit the peak of the one that closed.
+        held_lots = {(p.venue or VENUE_UNKNOWN, p.occ_symbol, p.opened_at)
+                     for p in self.portfolio.open_positions}
+        for lot_key in [k for k in self._loser_peaks if k not in held_lots]:
+            self._loser_peaks.pop(lot_key, None)
         for pos in list(self.portfolio.open_positions):
             # Per position, not per stage.
             #
@@ -3522,6 +3624,12 @@ class Engine:
                     # forty minutes, and off a modelled bid the order could not book.
                     quote_age_s=quote_age_s,
                     printed_bid=(None if quote is None else getattr(quote, "bid", None)),
+                    # The highest readable PRINTED bid this lot has had since its own fill,
+                    # or None when that path is not established (STACK-1). Read by the loser
+                    # cut and by nothing else; None while the switch is off, so nothing is
+                    # read or kept. See `_loser_cut_peak`.
+                    peak_bid=self._loser_cut_peak(
+                        pos, now=now, quote=quote, quote_age_s=quote_age_s),
                     rules=self._rules_at(now),
                 )
                 if decision.reason is ExitReason.TRAIL:

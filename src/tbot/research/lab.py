@@ -2437,7 +2437,12 @@ class StrategyLab:
                 # the same two things the engine hands over.
                 quote_age_s=(view.snapshot.quote_age_for(quote)
                              if quote is not None else None),
-                printed_bid=(quote.bid if quote is not None else None))
+                printed_bid=(quote.bid if quote is not None else None),
+                # STACK-1: the loser cut's peak. A lab book's ``ExitRules`` carry no cut
+                # (``loser_cut_enabled`` is False), and a lab book keeps no recorded bid path
+                # to establish one from, so ``None`` -- unknown, never zero -- is the literal
+                # truth, passed for the same structural reason as the keywords above.
+                peak_bid=None)
             if not decision.should_close:
                 continue
             if quote is None:
