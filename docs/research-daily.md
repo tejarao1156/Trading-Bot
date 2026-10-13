@@ -37,6 +37,16 @@ three steps see one snapshot and none can write the live file. (A read-only open
 WAL-mode ledger with no other process attached can leave empty `-wal`/`-shm` files beside it;
 the database file itself is never touched. The live bot holds them open anyway.)
 
+The copy lives in the system temporary directory (`research-daily-*`) when its whole path is
+safe for an unencoded `file:` URI, which `scripts/replay_exit_arms.py` builds; if the path holds
+`#`, `?` or `%` it lives under `<data_dir>/research_daily/.scratch` instead, and if that is
+unsafe too the ledger is not copied, every step is `skipped` with the reason and the run fails.
+A run killed before its cleanup leaves its copy behind, so each run first sweeps the
+`research-daily-*` directories of that same parent that are real directories (a symlink is
+never followed), this user's, untouched for over an hour and whose owning process (named in
+`owner.pid`) is no longer running; the names removed are in the report's
+`ledger.stale_copies_removed`.
+
 **What a step's status means.** `ok` measured something at or above its floor;
 `insufficient` measured something below the 30-window floor (a description, not a finding);
 `withheld` its own verdict was withheld; `no_data` measured nothing, or had nothing to run on
@@ -71,9 +81,10 @@ Webull only for the arms; a track carries each entry's own fill venue; tiers are
 * The entry-arms replay keeps its own clock, so no automated test of the runner can
   assert that step's `ok` at an hour inside the trading day; the classification of its real
   output is tested by running the script in-process with its clock injected.
-* `scripts/replay_exit_arms.py` builds its read-only URI without percent-encoding; a
-  `TMPDIR` containing `#` or `?` would break it (the runner's copy lives under the system
-  temporary directory).
+* `scripts/replay_exit_arms.py` builds its read-only URI without percent-encoding. The runner
+  does not rely on that being fixed: it never places the copy under a path holding `#`, `?` or
+  `%` (above). The script itself is unchanged and would still misbehave if run by hand on such
+  a path.
 * A track directory is pruned to the newest run of its date. A trade that closes after a
   run therefore replaces that date's files on the next run, as intended; nothing is kept
   of the earlier pair.

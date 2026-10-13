@@ -63,7 +63,9 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -206,6 +208,61 @@ def scratch_parent(data_root: Path, preferred: str | Path | None = None) -> tupl
                         "exit-arms replay builds one; the ledger was not copied")
     own.mkdir(parents=True, exist_ok=True)
     return own, None
+
+
+STALE_SCRATCH_S = 3600.0
+OWNER_FILE = "owner.pid"
+
+
+def _owner_alive(directory: Path) -> bool:
+    """Whether the process named in the directory's owner file is still running."""
+    try:
+        pid = int((directory / OWNER_FILE).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True                 # it exists, and is somebody else's
+    except OSError:
+        return False
+    return True
+
+
+def sweep_stale_scratch(parent: str | Path, *, now_epoch: float | None = None,
+                        max_age_s: float = STALE_SCRATCH_S) -> list[str]:
+    """Remove ledger copies a killed run left behind. Returns the names removed.
+
+    A run killed before its cleanup leaves a ``research-daily-*`` directory holding a full
+    copy of the ledger, and nothing else would ever remove it. Only entries of ``parent`` (the
+    runner's own scratch parent) are considered, and only a real directory (a symlink is never
+    followed), named with this runner's prefix, owned by this user, untouched for more than
+    ``max_age_s``, and whose owner process is no longer running (a concurrent run keeps its
+    directory, however long its step has taken).
+    """
+    cutoff = (time.time() if now_epoch is None else now_epoch) - max_age_s
+    removed: list[str] = []
+    try:
+        names = sorted(os.listdir(parent))
+    except OSError:
+        return removed
+    uid = os.getuid()
+    for name in names:
+        if not name.startswith(SCRATCH_PREFIX):
+            continue
+        path = Path(parent) / name
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or st.st_mtime > cutoff
+                or _owner_alive(path)):
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(name)
+    return removed
 
 
 def snapshot_ledger(source: str | Path, dest: str | Path) -> dict[str, Any]:
@@ -599,7 +656,7 @@ def run_daily(*, now: dt.datetime, data_dir: str | Path, parquet_dir: str | Path
                 "directory removed afterwards; every step reads that copy, never the live file",
         "copied": False, "bytes": None, "seconds": None, "error": None,
         "closed_entries": None, "first_entry_date": None, "last_entry_date": None,
-        "entries_in_input_dates": None, "notes": []}
+        "entries_in_input_dates": None, "notes": [], "stale_copies_removed": []}
 
     def record(name: str, outcome: Outcome, **kw: Any) -> None:
         kw.setdefault("command", None)
@@ -613,6 +670,7 @@ def run_daily(*, now: dt.datetime, data_dir: str | Path, parquet_dir: str | Path
     except OSError as exc:
         scratch = Path(tempfile.gettempdir())
         scratch_error = f"no directory for the ledger copy ({type(exc).__name__}: {exc})"
+    ledger["stale_copies_removed"] = sweep_stale_scratch(scratch)
     try:
         holder = tempfile.TemporaryDirectory(prefix=SCRATCH_PREFIX, dir=scratch)
     except OSError as exc:
@@ -620,6 +678,8 @@ def run_daily(*, now: dt.datetime, data_dir: str | Path, parquet_dir: str | Path
                            f"no scratch directory could be made ({type(exc).__name__}: {exc})")
     with holder as tmp:
         tmpdir = Path(tmp)
+        with contextlib.suppress(OSError):
+            (tmpdir / OWNER_FILE).write_text(str(os.getpid()), encoding="utf-8")
         copy = tmpdir / "ledger.sqlite3"
         entries: list[dict[str, Any]] | None = None
         ledger_error: str | None = None

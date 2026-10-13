@@ -22,6 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -466,6 +467,57 @@ def test_a_data_directory_with_a_uri_character_had_no_safe_place_for_the_copy(
     assert ledger["copied"] is False and "file: URI" in ledger["error"]
     assert {s["status"] for s in res.report["steps"]} == {"skipped"}
     assert res.report["overall"] == "failed" and res.exit_code == 1
+
+
+def test_a_killed_run_left_its_ledger_copy_behind_for_ever(env, tmp_path):
+    """A run killed before its cleanup left a ``research-daily-*`` directory holding a full
+    copy of the ledger (205 MB on the live one), and nothing ever removed it. The next run
+    sweeps only what is provably the runner's own and abandoned: a real directory, this
+    runner's prefix, this user's, untouched for more than an hour, and whose owning process
+    is gone. A concurrent run's directory, a younger one, another tool's, a file, and a
+    symlink (never followed, so its target survives) are all left alone."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    old = time.time() - 2 * 3600
+    finished = subprocess.Popen([sys.executable, "-c", "pass"])
+    finished.wait()
+    dead = str(finished.pid)
+
+    def directory(name: str, *, owner: str | None, age: float = old) -> Path:
+        path = scratch / name
+        path.mkdir()
+        (path / "ledger.sqlite3").write_bytes(b"x" * 1024)
+        if owner is not None:
+            (path / rd.OWNER_FILE).write_text(owner)
+        os.utime(path, (age, age))
+        return path
+
+    directory("research-daily-abandoned", owner=dead)
+    directory("research-daily-no-owner-file", owner=None)
+    directory("research-daily-concurrent-run", owner=str(os.getpid()))
+    directory("research-daily-younger-than-an-hour", owner=dead, age=time.time() - 600)
+    directory("another-tools-directory", owner=dead)
+    (scratch / "research-daily-a-file").write_text("not a directory")
+    os.utime(scratch / "research-daily-a-file", (old, old))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "precious").write_text("must survive")
+    os.utime(outside, (old, old))     # old too: only the link itself may be what protects it
+    link = scratch / "research-daily-a-symlink"
+    link.symlink_to(outside, target_is_directory=True)
+    os.utime(link, (old, old), follow_symlinks=False)
+
+    res = env.run(scratch_dir=scratch)
+    assert res.report["ledger"]["stale_copies_removed"] == [
+        "research-daily-abandoned", "research-daily-no-owner-file"]
+    assert sorted(p.name for p in scratch.iterdir()) == [
+        "another-tools-directory", "research-daily-a-file", "research-daily-a-symlink",
+        "research-daily-concurrent-run", "research-daily-younger-than-an-hour"]
+    assert (outside / "precious").read_text() == "must survive"
+    assert res.report["ledger"]["copied"] is True and res.exit_code == 0
+    handed = [Path(c["argv"][c["argv"].index("--sqlite") + 1])
+              for c in env.calls() if "--sqlite" in c["argv"]]
+    assert all(p.parent.parent == scratch for p in handed), "the copy left the scratch parent"
 
 
 def test_a_ledger_that_copied_but_was_not_a_ledger_was_read_as_no_trades(tmp_path):
