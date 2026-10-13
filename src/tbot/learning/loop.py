@@ -54,10 +54,12 @@ from tbot.learning.attribution import attribute
 from tbot.learning.calibration import (
     GRADED,
     MEASURED_NET_SOURCES,
+    SOURCE_WRITER_FIXED_AT,
     Calibration,
     calibrate,
     grade_paths,
     graded_for_path,
+    restate_refusals,
     tier_by_path,
 )
 from tbot.learning.precedent import MoveObservation, PrecedentBook
@@ -1093,6 +1095,13 @@ class LearningLoop:
             # forever, and `calibrate` -- correctly, on what it was given --
             # sets it aside. Measured live 2026-09-20: 6 of 13 round trips set
             # aside, 5 of those 6 recoverable from the ledger as `webull`.
+            #
+            # Which lessons were filed by the writer that has since been
+            # fixed. Reporting only: it decides which sentence names a
+            # strategy that reached the source bucket (an alarm, or history),
+            # never whether it is learned from. Without it 28 lessons from 9
+            # to 24 Sep kept the "refused sources" alarm on for ever.
+            legacy_before=SOURCE_WRITER_FIXED_AT,
         )
         self._carry_path_history(cal, now)
         self.calibration = cal
@@ -2110,6 +2119,28 @@ class LearningLoop:
                         "priors", type(exc).__name__)
             return
         self.calibration = cal
+        # The stored refusal counts are history until proven otherwise: a file
+        # the previous build wrote holds every lesson the old source writer
+        # filed under "refused", and it is served from here until a lesson next
+        # resolves. Re-partition it from the lessons just loaded. Guarded for
+        # the same reason as the block above -- a raise here dies before the
+        # process is up -- and a no-op when the lessons cannot account for the
+        # stored counts.
+        try:
+            if restate_refusals(cal, self.reflections.resolved,
+                                SOURCE_WRITER_FIXED_AT):
+                log.info(
+                    "refused-source counts restated at start: %d lesson(s) "
+                    "predate the writer fix and are reported as legacy "
+                    "(%s), %d name(s) still refused as a live defect",
+                    cal.legacy_lessons,
+                    ", ".join(f"{k} {v}"
+                              for k, v in sorted(cal.legacy_sources.items())),
+                    len(cal.refused_sources))
+        except Exception as exc:
+            log.warning("could not restate the refused-source counts "
+                        "(%s: %s); they stay as stored",
+                        type(exc).__name__, exc)
         try:
             # Imported here rather than at module scope for the same reason
             # `_learn` does it: the learning package must stay loadable by the
