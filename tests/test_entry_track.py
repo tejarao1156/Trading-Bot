@@ -189,6 +189,27 @@ def test_a_stale_quote_was_used_as_the_minutes_premium(tmp_path):
     assert on_the_limit.staleness_s == 150.0 and on_the_limit.bid == pytest.approx(1.00)
     assert past_it.bid is None and past_it.reason == "stale"
 
+    # The same boundary at a mark AFTER the fill, where the limit itself is the
+    # only thing deciding. (At minute 0 the window that picks a track's sources
+    # refuses a 151 s quote on its own, so the minute-0 pair above cannot tell a
+    # limit of 150 s from one of 151.) The only quote is struck after the fill;
+    # mark 3 is 10:03:00. Struck 10:00:30 it is 150 s old there: a value, and
+    # not one second more.
+    for struck, expected in ((at(10, 0, 30), True), (at(10, 0, 29), False)):
+        rows = [_row(OCC, struck, 1.00, 1.04), _row(OTHER, struck, 2.00, 2.04)]
+        track = _track(_write(tmp_path / f"post-{expected}", rows), _entry(when=t0), minutes=5)
+        m = _by_minute(track)
+        age = (at(10, 3) - struck).total_seconds()
+        assert age == (150.0 if expected else 151.0)
+        assert m[2].bid is not None and m[2].staleness_s == age - 60.0
+        if expected:
+            assert m[3].bid == pytest.approx(1.00) and m[3].staleness_s == 150.0
+            assert m[3].post_fill is True and m[3].reason is None
+        else:
+            assert m[3].bid is None and m[3].staleness_s is None
+            assert m[3].reason == "stale"
+        assert m[4].bid is None and m[4].reason == "stale"
+
 
 # ===================================================================== zero
 def test_an_unknown_premium_was_written_as_zero(tmp_path):
@@ -533,19 +554,26 @@ def test_a_first_touch_across_a_gap_was_called_a_fact(tmp_path):
     got = {n: _track(root, _entry(occs[n], t0), minutes=15).summary for n in occs}
 
     yes = got[10]["touch"]["12"]
-    assert yes == {"first_minute": 7, "prefix_complete": True, "could_have_sold": True}
+    assert yes == {"first_minute": 7, "touched": True, "prefix_complete": True,
+                   "could_have_sold": True}
     # Seen at minute 7, but minutes 3-5 never were: the touch is real, the "first"
-    # and the verdict are not claimed.
+    # and the verdict are not claimed. `touched` says what was SEEN regardless of
+    # the minutes before it, so the seen touch is not reported as no touch.
     maybe = got[11]["touch"]["12"]
     assert maybe["first_minute"] == 7 and maybe["prefix_complete"] is False
-    assert maybe["could_have_sold"] is None
-    assert got[12]["touch"]["12"] == {"first_minute": None, "prefix_complete": None,
-                                      "could_have_sold": False}
+    assert maybe["could_have_sold"] is None and maybe["touched"] is True
+    assert got[12]["touch"]["12"] == {"first_minute": None, "touched": False,
+                                      "prefix_complete": None, "could_have_sold": False}
     unknown = got[13]["touch"]["12"]
     assert unknown["first_minute"] is None and unknown["could_have_sold"] is None
-    # The flat field a reader of the JSONL looks for carries the same answer.
+    assert unknown["touched"] is False        # not SEEN at any mark; the verdict stays None
+    # The flat fields a reader of the JSONL looks for carry the same answers.
     assert [got[n]["could_have_sold_at_12"] for n in (10, 11, 12, 13)] == [
         True, None, False, None]
+    assert [got[n]["touched_at_12"] for n in (10, 11, 12, 13)] == [True, True, False, False]
+    # And at the other thresholds the same contract (rising to +$12) did not reach +$25.
+    assert got[10]["touch"]["25"]["touched"] is False
+    assert got[10]["touch"]["8"]["touched"] is True
 
 
 def test_a_quote_with_no_age_was_placed_at_capture_time(tmp_path):
@@ -875,3 +903,214 @@ def test_the_book_dir_may_be_the_option_book_directory_itself(tmp_path):
     assert et._book_root(book / DIR_NAME) == book
     with pytest.raises(ValueError, match="option_book"):
         et._book_root(tmp_path)
+
+
+# ====================================================== the fix round (verifier)
+def test_a_checkpoint_was_read_from_the_wrong_minute_or_written_as_zero(tmp_path):
+    """@15, @30 and @60 are what the operator reads, and nothing asserted a value.
+
+    The bid rises a cent a minute from 1.00 at the fill, so every minute has its
+    own number and a reader one minute off is wrong by a dollar. Minute 30 sits
+    inside a recording hole, where the answer is "unknown, and why", never 0.0:
+    zero is a position worth nothing.
+    """
+    t0 = at(10, 0)
+    rows = _snaps(at(9, 58), at(11, 5), _walk(t0), skip=lambda t: at(10, 28) <= t <= at(10, 32))
+    root = _write(tmp_path, rows)
+    track = _track(root, _entry(when=t0), minutes=60)
+    s, m = track.summary, _by_minute(track)
+    assert m[15].bid == pytest.approx(1.15) and m[60].bid == pytest.approx(1.60)
+
+    at15, at30, at60 = (s["bid_move_at"][k] for k in ("15", "30", "60"))
+    assert at15["usd"] == pytest.approx(11.0)                   # (1.15 - 1.04) x 100
+    assert at15["pct"] == pytest.approx(11.0 / 104.0 * 100.0) and at15["reason"] is None
+    assert at30 == {"usd": None, "pct": None, "reason": "stale"}
+    assert at60["usd"] == pytest.approx(56.0)                   # (1.60 - 1.04) x 100
+    assert at60["pct"] == pytest.approx(56.0 / 104.0 * 100.0)
+    # Each is the mark's own row, not a neighbour's.
+    assert at15["usd"] == m[15].bid_move_usd and at60["usd"] == m[60].bid_move_usd
+    assert m[30].bid is None and m[30].bid_move_usd is None
+
+    # A window shorter than the checkpoint says so, rather than reading a row.
+    short = _track(root, _entry(when=t0), minutes=20).summary["bid_move_at"]
+    assert short["15"]["usd"] == pytest.approx(11.0)
+    assert short["30"] == {"usd": None, "pct": None, "reason": "beyond the requested window"}
+    assert short["60"] == {"usd": None, "pct": None, "reason": "beyond the requested window"}
+
+
+def test_a_quote_struck_before_the_fill_counted_as_a_minute_observed_after_it(tmp_path):
+    """A mark served by a pre-fill quote was counted toward "every minute seen".
+
+    The fill is 10:00:30 and the recorder wrote nothing between 10:00:00 and
+    10:02:45. Marks 1 and 2 (10:01:30, 10:02:30) are inside the as-of limit and
+    carry the 10:00:00 quote, which says nothing about what happened after the
+    fill. They are *present* and they are not *observed*, so a bid that never
+    reached +$12 over the rest of the hour is "unknown", not "no".
+    """
+    t0 = at(10, 0, 30)
+    rows = [_row(OCC, at(10, 0), 1.00, 1.04), _row(OTHER, at(10, 0), 2.00, 2.04)]
+    rows += _snaps(at(10, 2, 45), at(10, 12), lambda t: (1.00, 1.04))
+    track = _track(_write(tmp_path, rows), _entry(when=t0), minutes=8)
+    m, s = _by_minute(track), track.summary
+    assert [m[k].post_fill for k in (0, 1, 2, 3, 4)] == [False, False, False, True, True]
+    assert m[1].bid is not None and m[2].bid is not None        # present: inside the limit
+    assert m[2].staleness_s == 150.0                            # the limit, inclusive
+    assert s["minutes_present"] == 8
+    assert s["minutes_observed_after_fill"] == 6                # not 8
+    for threshold in ("8", "12", "25"):
+        assert s["touch"][threshold]["touched"] is False
+        assert s["touch"][threshold]["could_have_sold"] is None, threshold
+
+
+def test_the_ledger_connection_could_write(tmp_path, monkeypatch):
+    """"Read-only" was asserted by comparing bytes, which a writable connection passes.
+
+    A connection opened ``mode=rw`` that never writes leaves the file unchanged
+    too. What matters is that the connection the reader is handed cannot write
+    the ledger it is measuring, so the reader is probed with a write.
+    """
+    path = _ledger(tmp_path / "ledger.sqlite3")
+    real = et.read_round_trips
+    probed: list[bool] = []
+
+    def probe(conn):
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("CREATE TABLE written_by_the_study (x)")
+        probed.append(True)
+        return real(conn)
+
+    monkeypatch.setattr(et, "read_round_trips", probe)
+    entries, _notes = et.entries_from_ledger(path)
+    assert probed == [True] and len(entries) == 2
+    check = sqlite3.connect(path)
+    try:
+        names = {r[0] for r in check.execute("SELECT name FROM sqlite_master")}
+    finally:
+        check.close()
+    assert "written_by_the_study" not in names
+
+
+def test_the_market_date_was_taken_from_the_utc_date(tmp_path):
+    """A Friday-evening fill was filed under Saturday.
+
+    At 21:34 Eastern on Friday 9 October the UTC date is already the 10th. The
+    market's date is Eastern: the session of the 9th existed and the fill is
+    outside it, which is a different refusal from "the market was closed".
+    """
+    friday_evening = dt.datetime(2026, 10, 9, 21, 34, tzinfo=ET)
+    assert friday_evening.astimezone(UTC).date() == dt.date(2026, 10, 10)
+    result = et.run_tracks([_entry(when=friday_evening)], tmp_path, minutes=5, generated_at=NOW)
+    res = result.results[0]
+    assert res.day == dt.date(2026, 10, 9)
+    assert res.refused == "opened outside the regular session"
+    record = next(r for r in et.result_records(result) if r["kind"] == "entry")
+    assert record["market_date"] == "2026-10-09"
+
+
+def test_a_crossed_quote_was_priced_as_a_sellable_bid(tmp_path):
+    """A bid above the ask was taken as what the position could be sold for.
+
+    131 rows of the recorded book are crossed. A crossed quote does not say which
+    side is wrong, so neither is a price: the minute is a gap, labelled, and the
+    +$16 "bid" is neither the peak nor a touch.
+    """
+    t0 = at(10, 0)
+
+    def quote(t: dt.datetime) -> Quote:
+        return (1.20, 1.05) if round((t - t0).total_seconds() / 60) == 3 else (1.00, 1.04)
+
+    track = _track(_write(tmp_path, _snaps(at(9, 58), at(10, 12), quote)),
+                   _entry(when=t0), minutes=8)
+    row, s = _by_minute(track)[3], track.summary
+    assert row.reason == "crossed quote"
+    assert row.bid is None and row.ask is None and row.mid is None
+    assert row.bid_move_usd is None and row.mid_move_usd is None
+    assert s["minutes_present"] == 7 and s["minutes_expected"] == 8
+    assert s["peak_bid_move"]["usd"] == pytest.approx(-4.0)
+    assert s["touch"]["12"]["touched"] is False
+    assert s["touch"]["12"]["could_have_sold"] is None         # a minute is unknown
+
+
+def test_the_primary_track_was_the_first_not_the_best_covered(tmp_path):
+    """``primary`` followed the order of the sources, not the minutes each covered.
+
+    Two sources record the contract in one window. The primary is the one with
+    the most minutes present, whichever sorts first, and a tie goes to the
+    smaller name. Both orders are exercised so neither "first" nor "last" passes.
+    """
+    t0 = at(10, 0)
+    for label, a_until, z_from, winner, present in (
+            ("late source covers more", at(10, 4), at(10, 5), "zeta_chain", (6, 16)),
+            ("early source covers more", at(10, 15), at(10, 16), "alpha_chain", (17, 5))):
+        rows = (_snaps(at(9, 58), a_until, lambda t: (1.00, 1.04), source="alpha_chain")
+                + _snaps(z_from, at(10, 20), lambda t: (1.30, 1.34), source="zeta_chain"))
+        tracks = et.run_tracks([_entry(when=t0)], _write(tmp_path / label, rows), minutes=20,
+                               generated_at=NOW).results[0].tracks
+        by_source = {t.source: t for t in tracks}
+        assert sorted(by_source) == ["alpha_chain", "zeta_chain"], label
+        assert [by_source[s].summary["minutes_present"] for s in ("alpha_chain", "zeta_chain")] \
+            == list(present), label
+        assert {s: t.primary for s, t in by_source.items()} == {
+            "alpha_chain": winner == "alpha_chain", "zeta_chain": winner == "zeta_chain"}, label
+
+
+def test_duplicate_entries_lost_their_quantity(tmp_path):
+    """Two lines for one fill became one entry of quantity one.
+
+    The same contract, instant and price listed twice is one opening of the
+    summed size, and the venue is whichever of the lines named one.
+    """
+    when = at(10, 0).isoformat()
+    base = {"occ_symbol": OCC, "opened_at": when, "entry_price": FILL}
+    entries = et.entries_from_json([
+        {**base, "quantity": 2},
+        {**base, "quantity": 3, "venue": "webull"},
+        {**base, "entry_price": 1.10},
+    ])
+    result = et.run_tracks(entries, tmp_path, minutes=1, generated_at=NOW)
+    assert [(r.entry.entry_price, r.entry.quantity, r.entry.venue) for r in result.results] == [
+        (1.04, 5, "webull"), (1.10, 1, None)]
+    quantities = [r["quantity"] for r in et.result_records(result) if r["kind"] == "entry"]
+    assert quantities == [5, 1]
+
+
+def test_a_missing_ask_was_read_as_a_zero_ask(tmp_path):
+    """A one-sided quote (a bid and no offer) lost its bid.
+
+    A NULL ask read as 0.0 puts the ask under the bid, which makes the quote
+    crossed and throws away a bid that is a perfectly good sellable price. The
+    ask and the mid are unknown; the bid is not.
+    """
+    t0 = at(10, 0)
+
+    def quote(t: dt.datetime) -> Quote:
+        return (1.00, None) if round((t - t0).total_seconds() / 60) == 4 else (1.00, 1.04)
+
+    track = _track(_write(tmp_path, _snaps(at(9, 58), at(10, 12), quote)),
+                   _entry(when=t0), minutes=8)
+    row = _by_minute(track)[4]
+    assert row.reason is None
+    assert row.bid == pytest.approx(1.00) and row.bid_move_usd == pytest.approx(-4.0)
+    assert row.ask is None and row.mid is None and row.mid_move_usd is None
+    assert track.summary["minutes_present"] == 8
+
+
+def test_a_snapshot_serving_three_marks_was_counted_as_three_minutes_recorded(tmp_path):
+    """One printed coverage number stood for two different things.
+
+    The recorder wrote every 120 s. The as-of join serves every mark from the
+    snapshot before it (30 s or 90 s old), so all 18 marks are present; but a
+    snapshot was captured in only 9 of the 18 minutes. Both are printed, in the
+    summary, in the table and in the digest, and neither stands for the other.
+    """
+    t0 = at(10, 0)
+    rows = _snaps(at(9, 58, 30), at(10, 21), _walk(t0), step_s=120)
+    result = et.run_tracks([_entry(when=t0)], _write(tmp_path / "book", rows), minutes=18,
+                           generated_at=NOW)
+    s = result.results[0].tracks[0].summary
+    assert s["minutes_expected"] == 18 and s["minutes_present"] == 18
+    assert s["minutes_with_a_snapshot"] == 9
+    assert s["coverage"] == 1.0 and s["snapshot_coverage"] == pytest.approx(0.5)
+    assert "snapshots 9/18" in et.render_text(result)
+    digest = et.render_digest(result)
+    assert "snap" in digest and " 18/18 " in digest and "  9/18 " in digest

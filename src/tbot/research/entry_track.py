@@ -29,9 +29,18 @@ What the track is, and is not
 * **A gap is a gap.** An as-of older than :data:`MAX_ASOF_AGE_S` is not that
   minute's quote. It is ``None`` with a reason, never forward-filled from the
   last quote and never written as zero (CLAUDE.md section 2: unknown is not zero).
-  Measured on the live ledger 2026-10-13: 29 of 55 trips had at least 50 of the
-  60 minutes after entry recorded, 24 had between 1 and 49, 2 had none, because
-  of cycle gaps and dark sessions. The track shows that, rather than hiding it.
+  "Covered" has two definitions here and they are not the same number. Measured
+  on the live ledger (55 trips) in the independent verifier's run of 2026-10-13
+  (``docs/audit/fix-ENTRY-TRACK-verify.md``): **29 / 24 / 2** trips had at least
+  50 / 1 to 49 / none of the 60 minutes after the fill when counting distinct
+  minutes in which any snapshot of the contract was captured, with no as-of join
+  (recounted from the raw rows; ``minutes_with_a_snapshot`` is the same count
+  taken per track, so per source); **46 / 7 / 2** when counting this tool's
+  marks served by an as-of quote up to 150 s old (``minutes_present``). One
+  snapshot can serve up to three consecutive marks, and 16.2% of the present
+  marks were served by a quote struck 60 s or more before the mark. The summary
+  prints both counts and every row prints its own staleness; neither is the
+  other.
 * **One source per track.** The book's ``source`` is a label on every row. When
   a contract was recorded by two sources inside one window the track is split
   into one track per source and every track is flagged; the two are never
@@ -812,8 +821,29 @@ def _point(row: MinuteRow | None) -> dict[str, Any] | None:
     return {"minute": row.minute, "usd": row.bid_move_usd, "pct": row.bid_move_pct}
 
 
+def _minutes_with_a_snapshot(captured: Iterable[dt.datetime], opened_at: dt.datetime,
+                             last_offset: int) -> int:
+    """Marks 1..``last_offset`` whose minute holds a capture, with no as-of carry.
+
+    Mark ``k`` owns the minute ``(opened_at + (k-1) min, opened_at + k min]``. It
+    counts when at least one snapshot containing the contract was **captured**
+    (``ingest_ts``, the instant the recorder wrote it) inside that minute. This is
+    the recorder's own density, the count that does not let one snapshot serve
+    the marks after it; ``minutes_present`` is the count that does.
+    """
+    hit: set[int] = set()
+    for at in captured:
+        seconds = (at - opened_at).total_seconds()
+        if seconds <= 0.0:
+            continue
+        k = math.ceil(seconds / 60.0)
+        if k <= last_offset:
+            hit.add(k)
+    return len(hit)
+
+
 def _summarise(rows: Sequence[MinuteRow], *, minutes: int, last_offset: int,
-               source: str | None) -> dict[str, Any]:
+               source: str | None, snapshot_minutes: int = 0) -> dict[str, Any]:
     """Coverage, extremes, first touches and checkpoints of one track."""
     by_minute = {r.minute: r for r in rows}
     expected = list(range(1, last_offset + 1))
@@ -835,6 +865,7 @@ def _summarise(rows: Sequence[MinuteRow], *, minutes: int, last_offset: int,
             prefix = all(m in observed for m in range(1, first.minute))
             could = True if prefix else None
         touch[f"{threshold:g}"] = {"first_minute": None if first is None else first.minute,
+                                   "touched": first is not None,
                                    "prefix_complete": prefix, "could_have_sold": could}
 
     at: dict[str, dict[str, Any]] = {}
@@ -858,7 +889,9 @@ def _summarise(rows: Sequence[MinuteRow], *, minutes: int, last_offset: int,
         "minutes_expected": len(expected),
         "minutes_present": len(present),
         "minutes_observed_after_fill": len(observed),
+        "minutes_with_a_snapshot": snapshot_minutes,
         "coverage": (len(present) / len(expected)) if expected else None,
+        "snapshot_coverage": (snapshot_minutes / len(expected)) if expected else None,
         "clipped_at_close": last_offset < minutes,
         "minutes_after_close": minutes - last_offset,
         "entry_mark": (None if entry_mark is None else {
@@ -868,6 +901,7 @@ def _summarise(rows: Sequence[MinuteRow], *, minutes: int, last_offset: int,
         "peak_bid_move": _point(peak),
         "worst_bid_move": _point(worst),
         "touch": touch,
+        "touched_at_12": touch.get("12", {}).get("touched"),
         "could_have_sold_at_12": touch.get("12", {}).get("could_have_sold"),
         "bid_move_at": at,
         "max_staleness_s": max((r.staleness_s for r in shown if r.staleness_s is not None),
@@ -910,9 +944,13 @@ def build_entry_tracks(entry: Entry, book: SessionBook, *, minutes: int = DEFAUL
     built: list[tuple[str | None, tuple[MinuteRow, ...], dict[str, Any]]] = []
     for source in (seen or [None]):
         rows = _track_for_source(entry, grid, source, book, every, max_asof_age_s, split=split)
+        captured = ([q.ingest_ts for q in book.quotes.get(entry.occ_symbol, ())
+                     if q.source == source] if source is not None else [])
         built.append((source, rows,
                       _summarise(rows, minutes=minutes, last_offset=last_offset,
-                                 source=source)))
+                                 source=source,
+                                 snapshot_minutes=_minutes_with_a_snapshot(
+                                     captured, entry.opened_at, last_offset))))
     # The track with the most minutes present; a tie goes to the lexicographically
     # smallest source, so the choice is a function of the rows and not of order.
     best = max(b[2]["minutes_present"] for b in built)
@@ -1047,12 +1085,18 @@ def _fmt(value: float | None, spec: str, none: str = "-") -> str:
 def _headline(summary: Mapping[str, Any]) -> list[str]:
     lines: list[str] = []
     cov = summary["coverage"]
+    snap = summary["snapshot_coverage"]
     lines.append(
-        f"  coverage {summary['minutes_present']}/{summary['minutes_expected']} minutes "
+        f"  coverage {summary['minutes_present']}/{summary['minutes_expected']} marks served "
+        f"by an as-of quote up to {MAX_ASOF_AGE_S:.0f} s old "
         f"({_fmt(None if cov is None else cov * 100, '.0f')}%), "
         f"{summary['minutes_observed_after_fill']} struck after the fill"
         + (f"; session ends {summary['minutes_after_close']} minute(s) short of the window"
            if summary["clipped_at_close"] else ""))
+    lines.append(
+        f"  snapshots {summary['minutes_with_a_snapshot']}/{summary['minutes_expected']} "
+        f"minutes in which one was captured, no as-of carry "
+        f"({_fmt(None if snap is None else snap * 100, '.0f')}%)")
     mark = summary["entry_mark"]
     if mark is not None:
         lines.append("  entry mark (quote the fill was struck against): " + (
@@ -1070,7 +1114,7 @@ def _headline(summary: Mapping[str, Any]) -> list[str]:
         lines.append(
             f"  bid first at fill+${thr}: "
             + ("never seen" if t["first_minute"] is None else f"minute {t['first_minute']}")
-            + f"  -> could have sold: {said}"
+            + f"  -> seen at a mark: {'yes' if t['touched'] else 'no'}; could have sold: {said}"
             + ("" if t["prefix_complete"] is not False
                else "  (minutes before the touch are missing)"))
     for m, v in summary["bid_move_at"].items():
@@ -1142,8 +1186,11 @@ def render_digest(result: RunResult) -> str:
              f"{len(result.results)} entr{'y' if len(result.results) == 1 else 'ies'}, "
              f"{result.minutes} min window",
              f"{'contract':<22} {'opened ET':<9} {'fill':>7} {'source':<14} {'tier':<16} "
-             f"{'cov':>7} {'peak$':>8} {'worst$':>8} {'@15':>8} {'@30':>8} {'@60':>8} "
-             f"{'+12?':>5}"]
+             f"{'cov':>7} {'snap':>7} {'peak$':>8} {'worst$':>8} {'@15':>8} {'@30':>8} "
+             f"{'@60':>8} {'seen':>5} {'+12?':>5}",
+             "cov = marks served by an as-of quote up to 150 s old; snap = minutes in which a "
+             "snapshot was captured (no carry); seen = bid at fill+$12 at some mark; "
+             "+12? = could have sold (? = unknown)"]
     for res in result.results:
         e = res.entry
         head = f"{e.occ_symbol:<22} {e.opened_at.astimezone(ET):%H:%M:%S} {e.entry_price:>7.2f}"
@@ -1154,12 +1201,14 @@ def render_digest(result: RunResult) -> str:
             s = t.summary
             peak, worst = s["peak_bid_move"], s["worst_bid_move"]
             cov = f"{s['minutes_present']}/{s['minutes_expected']}"
+            snap = f"{s['minutes_with_a_snapshot']}/{s['minutes_expected']}"
             c12 = s["touch"]["12"]["could_have_sold"]
+            seen12 = "yes" if s["touch"]["12"]["touched"] else "no"
             lines.append(
-                f"{head} {(t.source or 'none'):<14} {(s['tier'] or 'n/a'):<16} {cov:>7} "
+                f"{head} {(t.source or 'none'):<14} {(s['tier'] or 'n/a'):<16} {cov:>7} {snap:>7} "
                 f"{_fmt(peak and peak['usd'], '+.2f'):>8} {_fmt(worst and worst['usd'], '+.2f'):>8} "
                 + " ".join(f"{_fmt(s['bid_move_at'][m]['usd'], '+.2f'):>8}" for m in ("15", "30", "60"))
-                + f" {({True: 'yes', False: 'no', None: '?'})[c12]:>5}"
+                + f" {seen12:>5} {({True: 'yes', False: 'no', None: '?'})[c12]:>5}"
                 + (" SPLIT" if t.source_split else ""))
     return "\n".join(lines) + "\n"
 
