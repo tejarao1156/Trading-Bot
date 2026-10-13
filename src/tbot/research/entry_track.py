@@ -30,17 +30,16 @@ What the track is, and is not
   minute's quote. It is ``None`` with a reason, never forward-filled from the
   last quote and never written as zero (CLAUDE.md section 2: unknown is not zero).
   "Covered" has two definitions here and they are not the same number. Measured
-  on the live ledger (55 trips) in the independent verifier's run of 2026-10-13
-  (``docs/audit/fix-ENTRY-TRACK-verify.md``): **29 / 24 / 2** trips had at least
-  50 / 1 to 49 / none of the 60 minutes after the fill when counting distinct
-  minutes in which any snapshot of the contract was captured, with no as-of join
-  (recounted from the raw rows; ``minutes_with_a_snapshot`` is the same count
-  taken per track, so per source); **46 / 7 / 2** when counting this tool's
-  marks served by an as-of quote up to 150 s old (``minutes_present``). One
-  snapshot can serve up to three consecutive marks, and 16.2% of the present
-  marks were served by a quote struck 60 s or more before the mark. The summary
-  prints both counts and every row prints its own staleness; neither is the
-  other.
+  on the live ledger (55 trips) in an independent verifier's run of 2026-10-13:
+  **29 / 24 / 2** trips had at least 50 / 1 to 49 / none of the 60 minutes after
+  the fill when counting distinct minutes in which any snapshot of the contract
+  was captured, with no as-of join (recounted from the raw rows;
+  ``minutes_with_a_snapshot`` is the same count taken per track, so per
+  source); **46 / 7 / 2** when counting this tool's marks served by an as-of
+  quote up to 150 s old (``minutes_present``). One snapshot can serve up to
+  three consecutive marks, and 16.2% of the present marks were served by a
+  quote struck 60 s or more before the mark. The summary prints both counts and
+  every row prints its own staleness; neither is the other.
 * **One source per track.** The book's ``source`` is a label on every row. When
   a contract was recorded by two sources inside one window the track is split
   into one track per source and every track is flagged; the two are never

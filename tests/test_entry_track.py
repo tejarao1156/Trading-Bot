@@ -292,6 +292,12 @@ def test_two_sources_were_blended_inside_one_track(tmp_path):
     assert _by_minute(web)[15].reason == "recorded by another source (track split)"
     # The weakest tier of each track is its own, never a blend.
     assert web.summary["tier"] == "recorded" and nas.summary["tier"] == "recorded_delayed"
+    # And so is the count of minutes a snapshot was captured in: webull wrote in
+    # marks 1-10 and nasdaq in marks 11-20, one a minute each, so each track has
+    # 10 of its 20 -- not the 20 that counting both sources' captures would say.
+    assert web.summary["minutes_with_a_snapshot"] == 10
+    assert nas.summary["minutes_with_a_snapshot"] == 10
+    assert web.summary["minutes_expected"] == nas.summary["minutes_expected"] == 20
 
 
 # ============================================================ naive timestamp
