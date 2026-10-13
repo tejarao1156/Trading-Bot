@@ -110,7 +110,16 @@ def held_quote(*, bid: float = 1.18, ask: float = 1.22):
 
 
 def candidate_quote():
-    return quote(occ_symbol=CANDIDATE, expiry=EXPIRY, bid=1.38, ask=1.42,
+    """The contract the entry tests buy: a 2-cent spread on a $1.40 mid, so its
+    round-trip friction is $2.00.
+
+    Chosen against the cost gate that ships, not the one that preceded it: at a
+    target multiple of four with a $12 quick-profit tier the gate admits a
+    contract only up to about $3.00 of friction (the earlier 1.38 / 1.42 quote
+    had $4.00 and is refused). These tests are about the clock guard, so their
+    entry must reach the send under either gate; the same mid, a narrower
+    spread."""
+    return quote(occ_symbol=CANDIDATE, expiry=EXPIRY, bid=1.39, ask=1.41,
                  last=1.40)
 
 
@@ -146,7 +155,7 @@ def book_holding(occ: str = HELD, *, at: dt.datetime = INCIDENT_START) -> Portfo
 def an_entry(at: dt.datetime) -> OrderIntent:
     q = candidate_quote()
     return OrderIntent(
-        legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.42,
+        legs=[Leg(quote=q, side=Side.BUY)], quantity=1, limit_price=1.41,
         submitted_at=at, profit_target=q.round_trip_friction() * 10,
         quote_age_s=60.0, underlying_age_s=5.0)
 
