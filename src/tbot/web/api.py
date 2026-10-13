@@ -4106,6 +4106,38 @@ def _masked_account(account: str | None) -> str | None:
     return "•" * max(0, len(account) - 4) + tail
 
 
+_ACCOUNT_PARAM = re.compile(
+    r"(account[_-]?id[\"']?\s*[=:]\s*[\"']?)[A-Za-z0-9_\-]+", re.I)
+
+
+def _without_account_id(text: Any, account: str | None = None) -> Any:
+    """``text`` with the venue's account identifier replaced by ``<account>``.
+
+    ``_masked_account`` covers the one field that *is* the identifier. The
+    venue's own exception text is a second way out: the SDK sends the id in the
+    query string of its read calls and ``requests`` prints the URL into the
+    ``ConnectionError``, which the engine appends to ``CycleResult.errors`` and
+    the rejection table keeps for good. Applied where these fields are SERVED
+    (``/api/cycles``, ``/api/refusals``, ``/api/webull``), so the stored record
+    is untouched and the engine's prefix classification still reads the
+    original. Removes, in order: the configured id wherever it appears; the
+    value of any ``account_id=`` / ``"accountId":`` parameter, whole or clipped
+    by the 180-character health detail; and, as a net, a bare alphanumeric
+    token of the id's own width (20 or more characters when the configured id
+    is not known) that mixes letters and digits.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    known = account if account and len(account) >= 8 else None
+    if known:
+        text = text.replace(known, "<account>")
+    text = _ACCOUNT_PARAM.sub(r"\1<account>", text)
+    width = str(len(known)) if known else "20,"
+    return re.sub(
+        rf"\b(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{{{width}}}\b",
+        "<account>", text)
+
+
 def _realtime_spot(state: DashboardState) -> dict[str, Any]:
     """The independently-polled spot, or an explicit absence.
 
@@ -7748,7 +7780,8 @@ def create_app(state: DashboardState) -> FastAPI:
         else:
             connected = bool(status.connected)
             connection = "connected" if connected else "disconnected"
-            detail = status.detail or ""
+            detail = _without_account_id(status.detail or "",
+                                         getattr(status, "account", None))
             checked_at = status.checked_at
 
         # The balance's own stamp. A naive stamp is not guessed at: it is unknown.
@@ -9180,6 +9213,7 @@ def create_app(state: DashboardState) -> FastAPI:
         is a panel that reports a healthy afternoon in red.
         """
         out = []
+        account = getattr(state.venue_status, "account", None)
         for c in state.view.cycles[-limit:]:
             out.append({
                 "at": c.at.isoformat(),
@@ -9191,8 +9225,10 @@ def create_app(state: DashboardState) -> FastAPI:
                 "candidates": c.candidates,
                 "orders": len(c.orders),
                 "rejections": c.rejections,
-                "errors": [e for e in c.errors if not _is_normal_cycle_note(e)],
-                "notes": [e for e in c.errors if _is_normal_cycle_note(e)],
+                "errors": [_without_account_id(e, account) for e in c.errors
+                           if not _is_normal_cycle_note(e)],
+                "notes": [_without_account_id(e, account) for e in c.errors
+                          if _is_normal_cycle_note(e)],
                 "truncated": c.truncated,
                 "elapsed_s": c.elapsed_s,
                 "summary": c.summary(),
@@ -9265,16 +9301,18 @@ def create_app(state: DashboardState) -> FastAPI:
                         LIMIT ?""",
                     (max(1, min(int(limit), 200)),),
                 ).fetchall()
+            account = getattr(state.venue_status, "account", None)
             by_rule = [
                 {"rule_code": r["rule_code"], "count": int(r["n"]),
                  "plain": _refusal_plain(str(r["rule_code"])),
                  "first_seen": r["first_seen"], "last_seen": r["last_seen"],
-                 "detail": r["detail"]}
+                 "detail": _without_account_id(r["detail"], account)}
                 for r in rules
             ]
             latest = [
                 {"as_of": r["as_of"], "rule_code": r["rule_code"],
-                 "detail": r["detail"], "symbol": r["occ_symbol"]}
+                 "detail": _without_account_id(r["detail"], account),
+                 "symbol": r["occ_symbol"]}
                 for r in recent
             ]
             total = sum(int(r["n"]) for r in rules)
