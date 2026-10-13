@@ -129,6 +129,7 @@ from tbot.data.webull_quotes import (
     TBOT_WEBULL_BARS,
     TBOT_WEBULL_CHAIN,
     WebullQuotes,
+    open_basis_from_reader,
 )
 from tbot.data.webull_quotes import (
     armed_for as webull_armed_for,
@@ -3126,6 +3127,27 @@ class _BarStage:
             log.exception("webull bars: the vendor comparison rows were not "
                           "recorded")
 
+    def _log_open_basis(self, live, at: dt.datetime, config: dict) -> None:
+        """One ``open_basis:`` line per drive read: the open the drive measured
+        from beside the vendor's open, the gap, and its share of the trigger.
+
+        **Record only.** ``live`` was read before this, from the bar open, and
+        nothing here is read back by anything that decides: the next switch (the
+        drive measuring from the vendor open) waits on ~10 sessions of these
+        lines (``docs/open-basis.md``). The vendor side is the print the chain
+        build's ``stock_snapshot`` kept on the shared reader this cycle; a reader
+        without one is ``unreadable`` with that reason, never zero. Never raises
+        and never stops the lines beside it.
+        """
+        try:
+            record = open_basis_from_reader(
+                self._reader, self.symbol, at=at, bar_open=live.session_open,
+                bar_source="webull 1m bar" if self.mode == "on" else "stockanalysis bar",
+                threshold=float(config.get("opening_drive_move_threshold", 0.0030)))
+            log.info("open_basis: %s", record.line())
+        except Exception:
+            log.exception("webull bars: the open record line failed")
+
     def observe_drive(self, live, at: dt.datetime, *, config: dict,
                       venue_is_remote: bool | None,
                       chain_print: float | None) -> None:
@@ -3141,6 +3163,7 @@ class _BarStage:
         """
         if self.mode == "off" or self.book is None or not live.in_window:
             return
+        self._log_open_basis(live, at, config)
         try:
             series = self.trading_series("1m", at)
             if series is not None and series.bars:
