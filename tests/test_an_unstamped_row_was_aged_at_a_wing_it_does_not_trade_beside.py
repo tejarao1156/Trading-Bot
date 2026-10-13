@@ -429,7 +429,9 @@ def _random_book(rng: random.Random) -> ChainSnapshot:
             [rng.uniform(0.005, 0.07), rng.uniform(0.08, 0.65),
              rng.uniform(0.66, 0.95), 0.0]),
             dte=rng.randint(0, 60), right=rng.choice("CP")))
-    basis = rng.choice([None, "measured_stamps", "declared_delay"])
+    # Half the books are self-stamping ones (the only shape that can enter the
+    # new branch at all); the rest are the legacy and declared-delay shapes.
+    basis = rng.choice([None, "measured_stamps", "measured_stamps", "declared_delay"])
     stamped = basis != "declared_delay" and rng.random() < 0.7
     snap = _book(rows, age_basis=basis, publisher_stamped=stamped,
                  assumed_delay_s=0.0 if stamped else rng.choice([0.0, 100.0, 895.0]),
