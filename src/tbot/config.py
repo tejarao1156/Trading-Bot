@@ -1102,6 +1102,38 @@ DEFAULTS: dict[str, Any] = {
     # `opening_drive_max_fires_per_day` is clamped to 1 there, so there is never
     # a second fire for a gap to gate.
     "drive_refire_min_gap_min": 30.0,
+    # --- CHART-GATE (13 Oct 2026): the drive reads the five-minute chart before it buys ---
+    # The operator: "It has to look into the graphs ... before it makes trade", "whenever you
+    # think it is going up and if you think that it's going down you have to sell it", "We can
+    # increase number of trades, right?". The drive fired on ONE input, the move from the open
+    # clearing +/-0.30%; it read no indicator. With this on, after the move clears and before a
+    # contract is chosen it reads the five-minute chart from CLOSED bars only and buys only when
+    # the chart agrees with the move: (a) the MACD(12,26,9) histogram has the move's sign and
+    # has not shrunk against the previous closed bar, (b) the last closed close is on the move's
+    # side of its `chart_gate_ema_period`-bar EMA, (c) RSI(14) is not exhausted (under
+    # `chart_gate_rsi_ceiling` going up, over `chart_gate_rsi_floor` going down). A chart that
+    # cannot be read refuses, with the reason named. A veto never creates a trade.
+    #
+    # **No chart indicator has been shown to have an edge on this bot's trades** (the
+    # repository's own 60-session opening-range study had t=1.58; its 2,014-session study found
+    # reversal exits worse than a plain hold). This is the operator's decision, built so that it
+    # can be measured, and it claims nothing. Paper account only: `CHART_GATE_PINNED` holds a
+    # prod profile (or any real-money venue's credentials) at OFF and the gap at 30 whatever a
+    # row or a line says. Rollback needs no deploy: SET the row `chart_gate_enabled` false (a
+    # row to keep, not to clear: `standing_rollback_rows`), then restart.
+    "chart_gate_enabled": True,
+    # The pre-registered numbers, not fitted to anything (bounds: `CHART_GATE_RANGES`).
+    "chart_gate_rsi_ceiling": 75.0,
+    "chart_gate_rsi_floor": 25.0,
+    # A number of five-minute bars, held as a float so that a typo such as `20.5` in a line or a
+    # row is read (and rounded to a whole bar count) rather than raising at boot; the reader
+    # rounds it.
+    "chart_gate_ema_period": 20.0,
+    # The ONE place this change adds trades: the re-entry gap after a fire, used only when the
+    # gate is on and has just passed. 30 (`drive_refire_min_gap_min`) otherwise, and always on
+    # prod. The daily cap and every other gate are untouched. The signal desk keeps reading
+    # `drive_refire_min_gap_min`: it is not chart-gated and its hold is not shortened.
+    "drive_refire_gap_chart_agrees_min": 10.0,
     # --- the live signal desk (tbot.compute.signal_desk) ---
     # `tbot.research.lab_signals` has six direction generators -- conviction,
     # momentum, mean_reversion, macd_cross, negative_gamma, clock -- and until
@@ -1609,6 +1641,47 @@ undoes the rollback. :func:`standing_rollback_rows` names it so :mod:`tbot.stora
 leaves it. Not part of :data:`QUICK_PROFIT_ROLLBACK`, whose three keys are pinned as a set.
 """
 
+CHART_GATE_RANGES: dict[str, tuple[float, float]] = {
+    "chart_gate_rsi_ceiling": (60.0, 90.0),
+    "chart_gate_rsi_floor": (10.0, 40.0),
+    "chart_gate_ema_period": (5.0, 60.0),
+    "drive_refire_gap_chart_agrees_min": (5.0, 60.0),
+}
+"""The closed range each chart-gate number may take, from ANY source (CHART-GATE).
+
+Declared once, here, and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+The RSI ceiling's top (90) and floor's bottom (10) are not "off" switches: a ceiling of 100 or a
+floor of 0 would silently end term (c), and ``chart_gate_enabled`` is the switch. The two ranges
+cannot cross (a floor of at most 40 against a ceiling of at least 60). The EMA period is five to
+sixty bars (25 minutes to 5 hours). The re-entry gap is five to sixty minutes: under five the
+same bar is re-read, over sixty the faster gap is no faster than a one-hour hold; thirty, what
+prod runs and the way back, is inside.
+"""
+
+CHART_GATE_PINNED: dict[str, Any] = {
+    "chart_gate_enabled": False,
+    "drive_refire_gap_chart_agrees_min": DEFAULTS["drive_refire_min_gap_min"],
+}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (CHART-GATE).
+
+The chart gate is the paper account's own decision (the operator's, 13 Oct 2026) and the faster
+re-entry it permits is paper-only: prod keeps the thirty minutes it had, and the gate itself is
+OFF there. A separate dict from :data:`PROD_PINNED` on purpose: that one is held to an exact
+equality by ``test_the_prod_pins_and_floors_come_from_the_documented_rollback``, and these are
+not part of the quick-profit rollback. :func:`enforce_profile` applies both after the
+environment AND after the settings table.
+"""
+
+CHART_GATE_ROLLBACK: dict[str, Any] = {"chart_gate_enabled": False}
+"""The one row that switches the chart gate off (CHART-GATE).
+
+A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the
+built-in default (ON) IS the paper decision, so deleting the False row re-seeds it and silently
+undoes the rollback. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync`
+leaves it.
+"""
+
 PROD_FLOORS: dict[str, float] = {
     "target_friction_multiple": QUICK_PROFIT_ROLLBACK["target_friction_multiple"],
 }
@@ -1702,6 +1775,10 @@ The three QUICK-PROFIT numbers (:data:`QUICK_PROFIT_RANGES`) are here too, and t
 very same ranges a settings row is held to (``config_table.BOUNDS`` reads them from there):
 an environment line was the other way in and had none.
 """
+
+
+ENV_RANGES.update(CHART_GATE_RANGES)
+"""CHART-GATE's four numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 
 def _in_range(env_name: str, key: str, value: Any) -> Any:
@@ -1988,6 +2065,10 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # (``test_the_horizon_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints``).
     horizon = frozenset(k for k, v in ENTRY_DECAY_ROLLBACK.items()
                         if k in rows and rows[k] == v)
+    # The chart gate's way back is one row too (CHART-GATE), deliberate in either state of the
+    # quick-profit switch for the same reason: a new key, no stale seeded copy to confuse it with.
+    horizon |= frozenset(k for k, v in CHART_GATE_ROLLBACK.items()
+                         if k in rows and rows[k] is v)
     master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
     switch = rows.get(master, config.get(master))
     if switch is not QUICK_PROFIT_ROLLBACK[master]:
@@ -2190,6 +2271,14 @@ def enforce_profile(cfg: dict[str, Any],
                     "tier, the one-hour hold, the loser cut and the one-hour entry "
                     "decay horizon are paper-only",
                     key, cfg[key], pinned)
+                cfg[key] = pinned
+        # CHART-GATE (13 Oct 2026): the gate is the paper account's own decision and the
+        # faster re-entry is paper-only. Pinned here, after the environment and the table.
+        for key, pinned in CHART_GATE_PINNED.items():
+            if key in cfg and cfg[key] != pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's chart gate; using %r. The chart "
+                    "gate and its ten-minute re-entry are paper-only", key, cfg[key], pinned)
                 cfg[key] = pinned
     except Exception as exc:                        # pragma: no cover - guard
         log.error("could not enforce the profile (%s); the configuration in "

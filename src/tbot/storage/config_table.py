@@ -55,8 +55,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tbot.config import (
+    CHART_GATE_RANGES,
+    DYN_LITE_RANGES,
+    ENTRY_DECAY_RANGES,
+    QUICK_PROFIT_RANGES,
+)
 from tbot.config import DEFAULTS as BUILT_IN
-from tbot.config import DYN_LITE_RANGES, ENTRY_DECAY_RANGES, QUICK_PROFIT_RANGES
 from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
@@ -409,6 +414,15 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # is a ceiling of 260% down to 32.5% of premium a day. 2.0 (the prod value and the way
     # back) is inside, so writing it into a row is a legal rollback.
     "entry_decay_horizon_hours": ENTRY_DECAY_RANGES["entry_decay_horizon_hours"],
+    # CHART-GATE (13 Oct 2026): the four numbers of the drive's chart-agreement gate, declared
+    # ONCE in `config.CHART_GATE_RANGES` and read by both doors. The RSI ends are not "off"
+    # switches (a ceiling of 100 would end term (c) silently; `chart_gate_enabled` is the
+    # switch), the EMA period is 5 to 60 five-minute bars, and the faster re-entry gap is 5 to
+    # 60 minutes with 30 (the old gap, what prod runs) inside so the way back is legal.
+    "chart_gate_rsi_ceiling": CHART_GATE_RANGES["chart_gate_rsi_ceiling"],
+    "chart_gate_rsi_floor": CHART_GATE_RANGES["chart_gate_rsi_floor"],
+    "chart_gate_ema_period": CHART_GATE_RANGES["chart_gate_ema_period"],
+    "drive_refire_gap_chart_agrees_min": CHART_GATE_RANGES["drive_refire_gap_chart_agrees_min"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on

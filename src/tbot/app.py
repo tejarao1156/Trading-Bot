@@ -79,6 +79,7 @@ from tbot.compute.marketview import (
 )
 from tbot.compute.opening_drive import (
     OPENING_DRIVE_CONFIDENCE,
+    ChartInput,
     DriveFunnel,
     OpeningDriveLog,
     book_captured_at,
@@ -3094,6 +3095,24 @@ class _BarStage:
             return self.trading_series("1m", at), "webull", True
         return fallback, self.vendor_label, False
 
+    def chart_input(self, fallback, at: dt.datetime) -> ChartInput:
+        """The five-minute chart ``read_drive`` reads (CHART-GATE), of the SAME source as the move.
+
+        ``on``: the book's five-minute aggregate of the very one-minute tape the drive measured
+        its move on -- no other provider, no network call. ``off`` and ``shadow``: the
+        stockanalysis five-minute series the drive itself reads (``fallback``), labelled as
+        :meth:`drive_input` labels it. One source for the move and for the chart, never two
+        inside one snapshot (CLAUDE.md section 2). ``series`` is ``None`` with the feed's own
+        words when there is none, and the drive then refuses with them.
+        """
+        if self.mode == "on":
+            series = self.trading_series("5m", at)
+            return ChartInput(series, "webull",
+                              None if series is not None else self.reason("5m", at))
+        return ChartInput(fallback, self.vendor_label,
+                          None if fallback is not None
+                          else "no five-minute bars this cycle")
+
     def reason(self, interval: str, now: dt.datetime) -> str:
         """Words for 'no series': the breaker text, 'delayed N min', or the problem."""
         if self.book is None:
@@ -3156,9 +3175,16 @@ class _BarStage:
                          newest.close, f"{newest.ts.astimezone(ET):%H:%M}",
                          printed, delta_s, age)
             if self.mode == "shadow":
+                # The chart of the same Webull tape (CHART-GATE): without it the gate would
+                # read "no chart supplied" and this line would say the drive does not fire
+                # on Webull's bars when it would.
+                five = self.trading_series("5m", at)
                 cf = read_drive(now=at, series=series, config=config,
                                 drive_log=None, venue_is_remote=venue_is_remote,
-                                final_only=True, source="webull")
+                                final_only=True, source="webull",
+                                chart=ChartInput(
+                                    five, "webull",
+                                    None if five is not None else self.reason("5m", at)))
                 log.info("webull_drive_shadow: fires=%d move=%s bar_age_s=%s | "
                          "live: fires=%d move=%s bar_age_s=%s",
                          int(cf.fires), _fmt_move(cf.move), _fmt_age(cf.bar_age_s),
@@ -4161,10 +4187,17 @@ def _opening_drive_intents(
         series, source, final_only = bar_stage.drive_input(state.intraday,
                                                            result.at)
     venue_is_remote = None if venue is None else bool(venue.remote)
+    # The five-minute chart the drive reads before it buys (CHART-GATE): of the SAME source as
+    # the move above -- the Webull book's aggregate of the one-minute tape in `on`, the
+    # stockanalysis series in `off`/`shadow`. Never a second provider, never a request here.
+    chart = (bar_stage.chart_input(state.intraday, result.at) if bar_stage is not None
+             else ChartInput(state.intraday, None,
+                             None if state.intraday is not None
+                             else "no five-minute bars this cycle"))
     reading = read_drive(now=result.at, series=series,
                          config=config, drive_log=drive_log,
                          venue_is_remote=venue_is_remote,
-                         final_only=final_only, source=source)
+                         final_only=final_only, source=source, chart=chart)
     if (bar_stage is not None and bar_stage.mode == "on" and series is None
             and reading.in_window):
         # `read_drive` with no series says "no bar stamped at the official
@@ -4503,7 +4536,13 @@ def _opening_drive_intents(
                          "iv": quote.iv if quote.iv_known else None},
               "drive": {"direction": reading.direction, "move": reading.move,
                         "session_open": reading.session_open,
-                        "last": reading.last},
+                        "last": reading.last,
+                        # The chart the entry was made against (CHART-GATE): the numbers, the
+                        # bars' source and the newest bar's stamp, so a pass can be audited and
+                        # a veto compared with it. Absent -- not None -- with the gate off, so a
+                        # gate-off order's meta is the meta it always was.
+                        **({"chart": reading.chart.record()}
+                           if reading.chart is not None else {})},
               "factors": {"opening_drive": confidence}},
     )]
 
@@ -4698,6 +4737,8 @@ def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
         direction=str(drive.get("direction", "unknown")),
         move=drive.get("move"),
         at=at,
+        # The chart verdict this fire was made on (CHART-GATE), when the gate was on.
+        chart=drive.get("chart") if isinstance(drive.get("chart"), dict) else None,
     )
 
 
