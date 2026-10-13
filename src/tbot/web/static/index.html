@@ -897,6 +897,15 @@
     <div id="premarket"></div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="premarket-note"></div>
   </section>
+
+  <!-- The daily research run: a window onto the report scripts/research_daily.py writes after
+       the close. No control and no recommendation; it runs nothing and can run nothing. -->
+  <section class="s12" id="researchdaily-sec">
+    <h2>Daily research run, after the close <span class="tag" id="t-researchdaily"></span></h2>
+    <div class="cap" id="researchdaily-asof">No reading yet</div>
+    <div id="researchdaily"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="researchdaily-note"></div>
+  </section>
   </div>
   <div class="pane" id="pane-system" data-pane="system" role="region" aria-label="System">
   <!-- The standing sell. A WINDOW, NOT A CONSOLE: there is no control in this
@@ -4328,6 +4337,69 @@ function renderPremarket(pm){
     +pmRecordHtml(pm)+never;
 }
 
+// ---- Daily research run. A reading of the report scripts/research_daily.py writes once
+// after the close (/api/research_daily): what each research tool did, what it read and how
+// long it took, with the report's own age and the date it covers. Every number drawn is one
+// the report holds. A step with no data, below its floor or refused is drawn as exactly that
+// and never as a success. No control and no recommendation: it runs nothing.
+const RD_STATUS={
+  ok:["ok","var(--good)"], insufficient:["INSUFFICIENT","var(--warn)"],
+  withheld:["WITHHELD","var(--warn)"], no_data:["NO DATA","var(--warn)"],
+  refused:["REFUSED","var(--warn)"], failed:["FAILED","var(--bad)"],
+  skipped:["SKIPPED","var(--dim)"]};
+const RD_NAME={entry_arms:"Entry arms replay", entry_track:"Per-entry premium tracks",
+  exit_arms:"Exit arms replay"};
+function rdScalars(o){
+  const parts=Object.entries(o||{}).filter(([k,v])=>v!=null&&typeof v!=="object")
+    .map(([k,v])=>`${esc(k.replace(/_/g," "))} ${esc(String(v))}`);
+  return parts.join(" · ")||'<span class="muted">—</span>';
+}
+function renderResearchDaily(d){
+  const el=$("researchdaily"); if(!el) return;
+  const tag=$("t-researchdaily"), asof=$("researchdaily-asof"), note=$("researchdaily-note");
+  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
+  note.textContent="Read from the file the runner writes after the close; nothing on this panel is computed here and there is nothing to press. Recorded quotes, not live fills.";
+  if(d==null){
+    el.innerHTML='<div class="empty" style="color:var(--warn)">/api/research_daily did not answer — nothing here is current</div>';
+    tag.textContent="no reading"; cap("No reading: /api/research_daily did not answer.","dead"); return;
+  }
+  if(d.available===false||!Array.isArray(d.steps)){
+    const missing=d.status==="not_produced";
+    el.innerHTML=`<div class="empty">${missing?"Not produced yet":"Could not be read"} — ${esc(d.why||"no reason was given")}</div>`;
+    tag.textContent=missing?"not produced yet":"could not be read";
+    cap(missing?"No run is on disk, so there is nothing to show. That is not a run that found nothing."
+                :"A report file is there but could not be used. That is not a run that found nothing.",missing?"":"warn");
+    return;
+  }
+  const reasons=Array.isArray(d.stale_reasons)?d.stale_reasons:[];
+  cap(`Run written ${etStamp(d.generated_at)} (${durText(d.generated_age_s)} ago) for market date ${d.market_date||"unknown"}, `
+      +`inputs ${(d.input_dates||[]).join(" and ")||"unknown"}.`
+      +(d.stale?` NOT CURRENT: ${reasons.join("; ")||"it is older than the last close"}.`:"")
+      +(d.forced_inside_market_hours?" This run was forced inside market hours.":""),d.stale?"warn":"");
+  const c=d.counts||{};
+  tag.textContent=`${d.overall||"unknown"} · `+["ok","insufficient","withheld","no_data","refused","failed","skipped"]
+    .filter(k=>Number(c[k])>0).map(k=>`${Number(c[k])} ${k.replace("_"," ")}`).join(" · ");
+  const lg=d.ledger||{};
+  const ledger=`<div class="muted" style="font-size:10.5px;margin-bottom:6px">`
+    +(lg.copied?"The ledger was read through a read-only copy":`<b style="color:var(--bad)">The ledger was NOT copied</b> — ${esc(lg.error||"no reason was given")}`)
+    +`; ${lg.closed_entries==null?"?":Number(lg.closed_entries)} closed entries in it, `
+    +`${lg.entries_in_input_dates==null?"?":Number(lg.entries_in_input_dates)} in the input dates.</div>`;
+  const rows=d.steps.map(s=>{
+    const st=RD_STATUS[s.status]||[String(s.status||"unknown"),"var(--warn)"];
+    return `<tr><td>${esc(RD_NAME[s.name]||s.name)}`
+      +(s.command?`<div class="muted easet">${esc(s.command)}</div>`:`<div class="muted easet">not run</div>`)+`</td>`
+      +`<td><b style="color:${st[1]}">${esc(st[0])}</b><div class="muted easet">${esc(s.why||"")}</div></td>`
+      +`<td class="muted easet">${esc(s.venue||"?")} · ${esc(s.source||"?")}<div>${esc(s.tier||"")}</div>`
+      +`<div>${rdScalars(s.input_span)}</div></td>`
+      +`<td class="easet">${rdScalars(s.facts)}</td>`
+      +`<td>${s.exit_code==null?"—":esc(String(s.exit_code))}</td>`
+      +`<td>${s.seconds==null?"—":durText(Number(s.seconds))}</td></tr>`;
+  }).join("");
+  el.innerHTML=ledger+`<div class="scroll" style="max-height:340px"><table><thead><tr><th>Tool</th><th>Outcome</th>`
+    +`<th>What it read</th><th>Result</th><th>Exit</th><th>Took</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  if(d.not_run) note.textContent+=" "+d.not_run+".";
+}
+
 // ---- Switches (UI-2b). Every on/off setting, as /api/switches reads it off the live
 // configuration: ON, OFF or UNKNOWN (never OFF for a value that could not be read),
 // where it was set, what it does, and the .env line that would change it. The page
@@ -6151,10 +6223,10 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 39 GETs per refresh (/api/money_confidence, then /api/intraday for
+  // times. 40 GETs per refresh (/api/money_confidence, then /api/intraday for
   // the Graphs tab's TSLA chart, then UI-2b's /api/exit_arms,
   // /api/cost_alternatives and /api/switches, then EV-2's /api/event_study,
-  // then PM-B's /api/premarket).
+  // then PM-B's /api/premarket, then the daily research run's /api/research_daily).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -6164,6 +6236,9 @@ async function refresh(){
     get("/api/resilience"),get("/api/watchlist"),get("/api/features"),
     get("/api/lab"),get("/api/pnl"),get("/api/trades?limit=200"),
     get("/api/quote"),get("/api/webull")]);
+  // The daily research run (scripts/research_daily.py's report): one more read, started
+  // with the third batch and awaited after it, drawn from D.rd by its own panel.
+  const rdRead=get("/api/research_daily");
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
@@ -6174,11 +6249,13 @@ async function refresh(){
     get("/api/shadow"),get("/api/money_confidence"),get("/api/intraday"),
     get("/api/exit_arms"),get("/api/cost_alternatives"),get("/api/switches"),
     get("/api/event_study"),get("/api/premarket")]);
+  const rd=await rdRead;
   // Everything this refresh read, held together with the instant it finished:
   // opening a tab redraws from THIS, and the header's clock and the charts'
   // "read at" are this instant, never the instant of the redraw.
   const D={st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
     sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,at:Date.now()};
+  D.rd=rd;
   lastD=D;
   paint(D);
 }
@@ -6218,6 +6295,7 @@ function paint(D){
   dr("learning","costalt",()=>renderCostAlt(ca));
   dr("learning","evstudy",()=>renderEventStudy(evs));
   dr("learning","premarket",()=>renderPremarket(pm));
+  dr("learning","researchdaily",()=>renderResearchDaily(D.rd));
   dr("market","bars",()=>renderBars(rg));
   dr("system","switches",()=>renderSwitches(sw),"row");
   dr("system","router",()=>renderRouter(rt)); draw("c-drive",()=>renderDrive(od));
