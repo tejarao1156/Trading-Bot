@@ -40,6 +40,9 @@ from tbot.data.webull_quotes import (
 from tbot.engine import CycleResult
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level, SourceRegistry
+from tests.legacy_chart_gate import (
+    legacy_no_chart_gate,  # noqa: F401  (the drive reads no chart in this fixture)
+)
 
 DAY = dt.date(2026, 10, 1)          # a Thursday: the session whose first fire changed side
 MONDAY = dt.date(2026, 10, 5)       # the session the premarket probe was taken on
