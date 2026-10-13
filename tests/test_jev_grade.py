@@ -156,12 +156,25 @@ def test_a_naive_timestamp_was_guessed_to_be_utc():
 
 
 def test_a_utc_stamp_and_an_eastern_stamp_of_one_instant_graded_the_same():
-    """Compared as instants, never as text: 14:01Z is 10:01 ET."""
-    utc_points = [SpotPoint(p.at.astimezone(dt.UTC), p.spot, p.data_age_s, p.age_is_measured)
-                  for p in tape(10, 1, 80, drift=0.05)]
-    a = run(answered=et(10, 0), points=utc_points)
-    b = run(answered=et(10, 0).astimezone(dt.UTC), points=tape(10, 1, 80, drift=0.05))
-    assert (a.outcome, a.entry_spot, a.exit_spot) == (b.outcome, b.entry_spot, b.exit_spot)
+    """Compared as instants, never as text: 14:01Z is 10:01 ET. The ledger holds both
+    forms, so one price list can carry both: every third reading is in Eastern, the rest
+    in UTC, at a 90 second cadence so the exit minute falls on a different zone from
+    the entry."""
+    base = [SpotPoint(et(10, 1) + dt.timedelta(seconds=90 * i), 100.0 + 0.002 * i, 5, True)
+            for i in range(0, 80)]
+    mixed = [p if i % 3 == 0 else SpotPoint(p.at.astimezone(dt.UTC), p.spot, p.data_age_s,
+                                            p.age_is_measured)
+             for i, p in enumerate(base)]
+    all_utc = [SpotPoint(p.at.astimezone(dt.UTC), p.spot, p.data_age_s, p.age_is_measured)
+               for p in base]
+    results = [run(answered=et(10, 0), points=pts) for pts in (base, mixed, all_utc)]
+    first = results[0]
+    assert first.outcome == "UP" and first.exit_at is not None
+    for other in results[1:]:
+        assert (other.outcome, other.entry_spot, other.exit_spot) == (
+            first.outcome, first.entry_spot, first.exit_spot)
+        assert other.exit_at == first.exit_at, "the same instant, whatever its zone"
+    assert first.exit_at == et(10, 1) + dt.timedelta(minutes=60)
 
 
 def test_the_grader_could_reach_a_model_or_a_network():

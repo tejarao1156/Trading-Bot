@@ -689,7 +689,7 @@ def test_the_witness_read_the_ledger_write_time_instead_of_the_reading(tmp_path,
             " contracts_usable, data_age_s, age_is_measured, recorded_at)"
             " VALUES (?,?,?,?,?,?,?,?,?)",
             (f"k{i}", at.astimezone(dt.UTC).isoformat(), "webull_chain", 400.0 + i, 10, 9, 4, 1,
-             et(9, 38).astimezone(dt.UTC).isoformat()))
+             et(9, 34 + i).astimezone(dt.UTC).isoformat()))
     conn.commit()
     conn.close()
     rig.at(9, 38)
