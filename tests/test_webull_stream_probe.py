@@ -844,6 +844,8 @@ def test_the_probe_left_the_stream_open_after_a_timeout():
     result = run(script=Script(connect="hang"))
     assert result.summary["verdict"] == probe.ERROR
     assert result.summary["connect"]["result"] == "timeout"
+    # a slow token step is not the stream's fault, and the report must not say so
+    assert "token" in result.summary["connect"]["meaning"]
     stream = result.stream
     assert stream.disconnect_calls == 1
     assert stream.loop_finished.wait(2.0), "the stream thread was left running"
@@ -1075,10 +1077,16 @@ def test_delayed_data_was_called_real_time():
 
 
 def test_a_padded_option_symbol_was_not_attributed_to_the_option_leg():
+    """The venue may pad or re-case a symbol. Both legs are matched on the
+    symbol with whitespace removed and upper-cased: the option by that match (a
+    contract-shaped symbol is also attributed by form, so a padded stock symbol
+    is what pins the normalisation itself)."""
     padded = "TSLA  261014C00380000"
-    script = Script(messages=stock_msgs() + option_msgs(symbol=padded))
+    script = Script(messages=[*stock_msgs(symbol=" tsla "), *option_msgs(symbol=padded)])
     result = run(["--option", OPTION], script=script)
     assert result.summary["legs"]["US_OPTION"]["data_messages"] == 5
+    assert result.summary["legs"]["US_STOCK"]["data_messages"] == 7
+    assert result.summary["messages"]["unmatched_messages"] == 0
     assert result.summary["verdict"] == probe.ENTITLED
 
 

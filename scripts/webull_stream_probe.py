@@ -152,7 +152,7 @@ NOTICE_STATUS, NOTICE_PREEMPTED = "1001", "1002"
 # ------------------------------------------------------------ pre-registered
 DEFAULT_LISTEN_S = 60.0
 MAX_LISTEN_S = 300.0
-DEFAULT_CONNECT_TIMEOUT_S = 20.0
+DEFAULT_CONNECT_TIMEOUT_S = 30.0
 SUBSCRIBE_TIMEOUT_S = 40.0
 HTTP_CONNECT_TIMEOUT_S = 5.0
 HTTP_READ_TIMEOUT_S = 10.0
@@ -345,7 +345,7 @@ def _positive_price(raw: object) -> Decimal | None:
         return None
     if not value.is_finite() or value <= 0:
         return None
-    return value.normalize()
+    return value
 
 
 def _has_size(raw: object) -> bool:
@@ -951,7 +951,9 @@ def _connect_outcome(exc: BaseException | None, secrets: Sequence[str], *,
         return out
     if timed_out:
         out.update(result="timeout", rc=None,
-                   meaning="no CONNACK from the stream before the deadline")
+                   meaning=("no CONNACK from the stream before the deadline. The deadline "
+                            "also covers the SDK's own HTTP configuration and token "
+                            "requests that run before the stream is dialled"))
         return out
     out.update(result="error", rc=None, meaning="the stream thread ended without a result")
     return out
