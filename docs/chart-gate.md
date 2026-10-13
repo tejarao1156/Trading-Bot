@@ -184,6 +184,12 @@ have proposed, not on what would have filled):
 | **relaxed numbers alone** (10 min, 0.15%, no gate) | 197 | **14.1** (+7.6) |
 | **shipped paper configuration** (gate + one-sided + 10 min / 0.15% on a pass) | 52 | **3.7** |
 
+On the **recorded Webull tier** (U2; 7 sessions, of which 28 Sep holds 30 bars and 29 Sep and the
+morning of 1 Oct lack the 200 bars the gate needs, so those sessions are read as unreadable):
+actual fills 24, base 34 (4.9 a session), one-sided only 24, gate only 15, relaxed numbers alone
+81 (11.6 a session; the gate would veto 42, could not read 23, pass 16), **shipped 18 (2.6 a
+session)**. The same direction as the derived tier, on fewer and shorter sessions.
+
 Of the 197 proposals the relaxed numbers alone would allow, the chart gate would have vetoed
 **131**, could not read 15 (the first session, one session of history) and passed 51: 9.4 vetoed
 per session. The 15-a-day cap binds on 11 of the 14 sessions under the relaxed numbers alone.
