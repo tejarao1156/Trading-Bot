@@ -1312,12 +1312,19 @@ def open_basis_from_reader(reader: object, symbol: str, *, at: dt.datetime,
     A reader with no ``vendor_open`` (a fake, an older reader) or one that
     answers something else is ``unreadable`` with that reason: absent is not
     zero, and a guess is not an open.
+
+    The call is a plain attribute call on purpose. It used to be
+    ``getattr(reader, "vendor_open", None)``, and the dead-symbol guard
+    (``test_the_real_tree_has_no_dead_symbols_outside_the_shipped_baseline``)
+    cannot see a method looked up by a string: ``vendor_open`` and
+    ``vendor_open_reading`` read as unreachable, which is also what a record
+    nobody calls looks like.
     """
     vendor: VendorOpen | None = None
     try:
-        ask = getattr(reader, "vendor_open", None)
-        answer = ask(symbol, at=at) if callable(ask) else None
-        vendor = answer if isinstance(answer, VendorOpen) else None
+        if hasattr(reader, "vendor_open"):
+            answer = reader.vendor_open(symbol, at=at)  # type: ignore[attr-defined]
+            vendor = answer if isinstance(answer, VendorOpen) else None
     except Exception as exc:
         log.warning("webull quotes: asking the reader for the vendor open "
                     "failed (%s)", type(exc).__name__, exc_info=True)

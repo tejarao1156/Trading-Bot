@@ -740,8 +740,9 @@ class StockPrint:
         self.quote_time = quote_time
         # Carried by the hand-off and read by nothing in this module: the
         # snapshot's `open` and the time of the last regular-session trade it
-        # came with, kept so the print has the same shape as the reader's
-        # (`webull_quotes.StockPrint`). The book is built from `price` and
+        # came with, kept so the print has the same shape as the reader's own
+        # (the credentialed reader's module is never named here: its safety
+        # test greps `src/` for that name). The book is built from `price` and
         # `quote_time` alone (`test_the_chain_book_changed_when_the_print_
         # carried_an_open`); the open is judged by `vendor_open_reading`.
         self.open = open
