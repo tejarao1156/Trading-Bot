@@ -523,8 +523,13 @@ def chart_agreement(series: BarSeries | None, direction: str, *, now: dt.datetim
     failed = tuple(t for t, ok in (("a", a_ok), ("b", b_ok), ("c", c_ok)) if not ok)
 
     age = (now - (newest.ts + dt.timedelta(seconds=CHART_BAR_S))).total_seconds()
-    read = (f"{label}, {len(closes)} closed bars, newest "
-            f"{newest.ts.astimezone(ET):%H:%M} closed {age / 60:.1f} min ago")
+    if newest.ts.astimezone(ET).date() == now.astimezone(ET).date():
+        newest_said = f"{newest.ts.astimezone(ET):%H:%M} closed {age / 60:.1f} min ago"
+    else:
+        # Before the session's first bar has closed (09:31 to 09:35) the newest closed bar is
+        # the previous session's last: said as that, not as "3931 minutes ago".
+        newest_said = f"{newest.ts.astimezone(ET):%a %H:%M}, the previous session's last bar"
+    read = f"{label}, {len(closes)} closed bars, newest {newest_said}"
     numbers = dict(
         direction=direction, source=source, bars=len(closes), first_ts=first.ts,
         newest_ts=newest.ts, closed_age_s=age, close=close, macd_hist=float(h1),

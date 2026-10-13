@@ -331,6 +331,14 @@ def test_the_gate_and_the_replay_read_the_chart_two_ways(tmp_path):
         minutes = book.trading_series("1m", at)
         assert served is not None and minutes is not None
         replayed = five_minute_series(minutes.bars, now=at)
+        # the replay is given the WHOLE tape, the future included, and must still see only what
+        # had closed at the clock: a replay that read a bar the live gate could not is the
+        # backtest that invents an edge
+        everything = sorted((b for b in reader.truth.values() if b.ts >= minutes.bars[0].ts),
+                            key=lambda b: b.ts)
+        assert any(b.ts > at for b in everything), "the fixture holds no future minutes"
+        assert [b.ts for b in five_minute_series(everything, now=at).bars] == \
+               [b.ts for b in served.bars], at
         assert [(b.ts, b.open, b.high, b.low, b.close, b.volume) for b in replayed.bars] == \
                [(b.ts, b.open, b.high, b.low, b.close, b.volume) for b in served.bars], at
         for direction in ("up", "down"):

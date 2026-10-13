@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import itertools
 import json
 import math
 import sqlite3
@@ -97,9 +98,9 @@ def classify_refires(entries, change: float = 0.003):
     for e in entries:
         by_day[e[1].date()].append(e)
     rows = []
-    for day, items in sorted(by_day.items()):
+    for _day, items in sorted(by_day.items()):
         items.sort(key=lambda e: e[1])
-        for prev, cur in zip(items, items[1:], strict=False):
+        for prev, cur in itertools.pairwise(items):
             if prev[4] is None or cur[4] is None:
                 rows.append((cur, prev, "unknown", None))
                 continue
