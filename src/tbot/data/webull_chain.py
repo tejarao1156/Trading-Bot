@@ -1847,8 +1847,12 @@ class WebullChainBuilder:
         :meth:`refresh` as its own skip, not as a breaker. Never raises.
         """
         try:
-            probe = getattr(self._reader, "watch_hold_reason", None)
-            return probe() if callable(probe) else None
+            # Presence is asked by name and the call is a plain attribute call, so the
+            # call graph sees the reader's method called (a `getattr`ed alias hid all three
+            # from `validate_requirements --dead` and the build said so).
+            if not callable(getattr(self._reader, "watch_hold_reason", None)):
+                return None
+            return self._reader.watch_hold_reason()
         except Exception:
             return "the reader's breaker state could not be read"
 
@@ -1931,8 +1935,7 @@ class WebullChainBuilder:
 
         if purpose != "held":
             return result(skipped=f"purpose {purpose!r} is not built; only 'held' is")
-        watch_snapshot = getattr(self._reader, "watch_snapshot", None)
-        if not callable(watch_snapshot):
+        if not callable(getattr(self._reader, "watch_snapshot", None)):
             return result(skipped="the reader has no watch path")
         if not wanted:
             return result(skipped="nothing is held")
@@ -1970,7 +1973,7 @@ class WebullChainBuilder:
             self._watch_sends.append(at)
             sent += 1
             try:
-                got = watch_snapshot(batch)
+                got = self._reader.watch_snapshot(batch)
             except Exception as exc:            # the reader never raises; a fake might
                 log.exception("webull_chain: the watch's reader raised")
                 skipped = f"the reader raised {type(exc).__name__}"
@@ -1984,8 +1987,8 @@ class WebullChainBuilder:
 
         stock: StockPrint | None = None
         stock_sent = 0
-        watch_stock = getattr(self._reader, "watch_stock_snapshot", None)
-        if with_stock and callable(watch_stock) and self.hold_reason() is None:
+        if (with_stock and callable(getattr(self._reader, "watch_stock_snapshot", None))
+                and self.hold_reason() is None):
             at = elapsed_at()
             own_stock = self._in_window(self._watch_stock_sends, at)
             if own_stock + 1 <= self._watch_cap and self._stock_limiter.remaining(at) >= 1:
@@ -1993,7 +1996,7 @@ class WebullChainBuilder:
                 self._watch_stock_sends.append(at)
                 stock_sent = 1
                 try:
-                    stock = watch_stock(self._underlying)
+                    stock = self._reader.watch_stock_snapshot(self._underlying)
                 except Exception:
                     log.exception("webull_chain: the watch's stock read raised")
                     stock = None
