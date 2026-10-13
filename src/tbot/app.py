@@ -4911,7 +4911,7 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
     function existed, and says so. Never raises.
     """
     try:
-        from tbot.risk.exits import COOLOFF_AFTER_PROFIT
+        from tbot.risk.exits import COOLOFF_AFTER_PROFIT, COOLOFF_NEEDS_A_GAIN
         from tbot.storage.roundtrips import read_round_trips
 
         read = read_round_trips(conn)
@@ -4920,10 +4920,15 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
             return
         today = market_date(now)
         reasons = {str(r) for r in COOLOFF_AFTER_PROFIT}
+        needs_gain = {str(r) for r in COOLOFF_NEEDS_A_GAIN}
         sold = {}
         for trip in read[0]:
             reason = (trip.why_sold or {}).get("reason")
             closed = trip.closed_at
+            # A reason that is a gain only when the trip was one (a give-back that gapped under
+            # the price paid) is not a profit sale: the loss cooling-off holds it.
+            if reason in needs_gain and trip.exit_price < trip.entry_price:
+                continue
             if (reason in reasons and closed is not None and closed.tzinfo is not None
                     and market_date(closed) == today):
                 prior = sold.get(trip.occ_symbol)
@@ -6318,12 +6323,21 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
 
 
 EXIT_DIAL_KEYS: tuple[str, ...] = ("stop_fraction", "loser_cut_enabled", "loser_cut_minutes",
-                                   "loser_cut_reach_dollars")
-"""The stop dial and the loser cut's three keys, in the order the boot line shows them."""
+                                   "loser_cut_reach_dollars", "giveback_enabled",
+                                   "giveback_gate_dollars", "giveback_fraction",
+                                   "exit_trend_mode")
+"""The stop dial, the loser cut's three keys, the give-back's two and the chart-reading exit's
+mode, in the boot line's order."""
 
 
-def _report_exit_dials(config: dict, built_in: dict, rows: dict, env) -> None:
+def _report_exit_dials(config: dict, built_in: dict, rows: dict, env,
+                       bar_stage_mode: str = "off") -> None:
     """Say, at every boot, what the stop and the early cut are and where each came from.
+
+    PROFIT-TURN (13 Oct 2026) extends the same line to the give-back rung and the
+    chart-reading exit (``exit_trend_mode``), with each value's SOURCE, and says -- at ERROR --
+    when the chart-reading exit is "act" and the Webull bar book it reads is not ``on``: a rung
+    switched on that cannot fire. ``bar_stage_mode`` is the bar stage's mode.
 
     STACK-1 / DYN-LITE. The dials ship at the ladder's own values, so the line is INFO and says
     so. A WARNING when the stop has been tightened and the cut is OFF: the replay
@@ -6342,14 +6356,72 @@ def _report_exit_dials(config: dict, built_in: dict, rows: dict, env) -> None:
                  sources["loser_cut_enabled"], config["loser_cut_minutes"],
                  sources["loser_cut_minutes"], config["loser_cut_reach_dollars"],
                  sources["loser_cut_reach_dollars"])
+        gb_on = bool(config["giveback_enabled"])
+        # The cut ships OFF (13 Oct 2026, the lead's decision after the replay of the LIVE code:
+        # the 10-minute cut was the costly part of the new ladder). Said plainly where the
+        # operator reads it, with what the replay showed and the one row that turns it on.
+        cut_note = ("" if cut_on else
+                    "; shipped OFF on 13 Oct 2026: on the 11 / 14 recorded real lots the "
+                    "10-minute cut cost -$22 / -$18 against the old ladder (three lots under "
+                    "their price at minute 11 went on to +$12 to +$15 and were sold at a loss), "
+                    "below the 30-window floor so not a finding either way; "
+                    "loser_cut_enabled true (or TBOT_LOSER_CUT_ENABLED=true) turns it on, then "
+                    "a restart")
+        log.info("exit ladder (PROFIT-TURN): give-back %s (giveback_enabled=%r [%s]; once a "
+                 "fresh printed bid has been +$%r a contract above the price paid [%s], a "
+                 "fresh printed bid %.0f%% of that peak gain (at least two ticks) below the "
+                 "highest one since the fill is a sale [%s]); stop %.0f%% "
+                 "[%s]; loser cut %s [%s]%s. Paper only: a prod profile runs the old ladder",
+                 "ON" if gb_on else "OFF", gb_on, sources["giveback_enabled"],
+                 config["giveback_gate_dollars"], sources["giveback_gate_dollars"],
+                 float(config["giveback_fraction"]) * 100.0, sources["giveback_fraction"],
+                 stop * 100.0, sources["stop_fraction"], "ON" if cut_on else "OFF",
+                 sources["loser_cut_enabled"], cut_note)
+        trend_mode = str(config["exit_trend_mode"])
+        bars_on = bar_stage_mode == "on"
+        log.info("exit ladder (PROFIT-TURN): chart-reading exit %s (exit_trend_mode=%r [%s]; "
+                 "a lot IN PROFIT is sold when the closed 1-minute bars break their own "
+                 "10-bar channel against it, never a loss, bars closed and 60 s old). Bars: "
+                 "the Webull bar book, mode %s%s. Paper only: a prod profile runs it off",
+                 {"act": "ON", "shadow": "SHADOW (shown, never acted on)",
+                  "off": "OFF"}.get(trend_mode, trend_mode),
+                 trend_mode, sources["exit_trend_mode"], bar_stage_mode,
+                 "" if bars_on or trend_mode == "off" else
+                 " -- NOT ON: the rung has no chart to read and will fire nothing; "
+                 "set TBOT_WEBULL_BARS=on or switch exit_trend_mode off")
+        if trend_mode == "act" and not bars_on:
+            log.error("exit_trend_mode is 'act' but the Webull bar book is %r, not 'on': the "
+                      "chart-reading exit will fire NOTHING. A rung that is switched on and "
+                      "cannot fire is a false promise; turn the bars on or the mode off",
+                      bar_stage_mode)
+        # A row seeded from the OLD default (STACK-1's first boot wrote stop_fraction 0.5)
+        # outranks the new one, so the merge alone changes nothing: said here, with the one
+        # command that clears exactly that row by name. Only while the give-back master is ON --
+        # with it OFF the rows are the documented rollback. `loser_cut_enabled` is not in the
+        # list: its seeded false IS the default again (the cut ships OFF), and a row of true
+        # was chosen by somebody, not seeded.
+        # Only a row that holds the OLD default itself: a row of 0.20 was chosen by somebody.
+        old_defaults = {"stop_fraction": 0.50}
+        stale = [k for k, old in old_defaults.items()
+                 if str(sources[k]).startswith("settings row (the built-in default is")
+                 and config.get(k) == old and config.get("profile") != "prod"]
+        if stale and gb_on:
+            log.warning("a settings row holds a value other than the built-in default for %s, "
+                        "and the row wins: if it was seeded from the old default rather than "
+                        "chosen, the PROFIT-TURN ladder is NOT what this process runs. Clear "
+                        "it by name: %s", ", ".join(stale), remedy_for(*stale))
         if stop < 0.50 and not cut_on:
             log.warning(
                 "the stop is %.0f%%, tighter than the ladder's own 50%%, and the loser cut is "
-                "OFF. The replay priced a tighter stop WITHOUT the early cut at -$171 / -$104 "
-                "against no stop on two sets of real lots (the whipsawed ones: "
-                "docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md section 4.8); with the "
-                "cut it was never worse. Tighten the stop together with "
-                "TBOT_LOSER_CUT_ENABLED=true, or put stop_fraction back to 0.5", stop * 100.0)
+                "OFF. The research replay priced a tighter stop WITHOUT the early cut at "
+                "-$171 / -$104 against no stop on two sets of real lots (the whipsawed ones: "
+                "docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md section 4.8), and "
+                "with the cut it was never worse; the replay of the LIVE code "
+                "(docs/profit-turn.md) found the 10-minute cut the costly part (-$22 / -$18) and "
+                "the stop alone level (+$4 / -$5), all below the 30-window floor. The cut ships "
+                "OFF and the stop at this value: a decision, not a finding. TBOT_LOSER_CUT_"
+                "ENABLED=true turns the cut on; stop_fraction 0.5 puts the stop back",
+                stop * 100.0)
     except Exception:
         log.exception("could not report the exit dials; trading is unaffected")
 
@@ -7701,8 +7773,21 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         stop_fraction=float(config["stop_fraction"]),
         loser_cut_enabled=bool(config["loser_cut_enabled"]),
         loser_cut_minutes=float(config["loser_cut_minutes"]),
-        loser_cut_reach_dollars=float(config["loser_cut_reach_dollars"]))
-    _report_exit_dials(config, _built_in, _settings_rows, _merged_env)
+        loser_cut_reach_dollars=float(config["loser_cut_reach_dollars"]),
+        # PROFIT-TURN (13 Oct 2026): the give-back rung, the same place and the same
+        # post-`apply_overlay` `config`. ON on paper, pinned OFF on prod (`PROD_PINNED`); the
+        # field's dataclass default is OFF, so every other `ExitRules` is unaffected.
+        giveback_enabled=bool(config["giveback_enabled"]),
+        giveback_gate_dollars=float(config["giveback_gate_dollars"]),
+        giveback_fraction=float(config["giveback_fraction"]),
+        # PROFIT-TURN: the chart-reading exit's mode. This field was set by NOBODY before
+        # 13 Oct 2026 (its dataclass default "off" reached the engine, and no key existed), so
+        # "act" would have been a silent no-op; the verdict's producer is
+        # `Engine._trend_verdict`, fed by `fetch_bars` below. "act" on paper, "off" pinned on
+        # prod (`PROD_PINNED`).
+        trend_mode=str(config["exit_trend_mode"]))
+    _report_exit_dials(config, _built_in, _settings_rows, _merged_env,
+                       bar_stage_mode=bar_stage.mode)
     _report_chart_gate(config, _built_in, _settings_rows, _merged_env)
     engine = Engine(
         ladder=CapabilityLadder(registry),
@@ -7740,6 +7825,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         known_order_key=_known_order_key,
         marks=get_marks,
         held_quotes=get_held_quotes,
+        # PROFIT-TURN: the closed 1-minute bars the chart-reading exit reads -- the Webull bar
+        # book the opening drive already reads (`drive_input`), asked at the exit stage's own
+        # clock, and only while that book is the one that DECIDES (mode `on`): in `shadow` it
+        # is "fetched, recorded and measured" and a decision does not rest on it. No new
+        # provider and no new request: `trading_series` reads what `_BarStage.refresh` already
+        # fetched this cycle, and it never raises.
+        fetch_bars=(lambda at: bar_stage.trading_series("1m", at)
+                    if bar_stage.mode == "on" else None),
         dry_run=bool(config["dry_run"]),
         # EA-2: the exit-arms shadow. On unless `exit_arms_shadow_enabled` is
         # false (EA-2-FOLLOW-1, ship-on); the ledger connection is where the

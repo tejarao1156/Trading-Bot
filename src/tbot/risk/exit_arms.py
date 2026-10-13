@@ -53,6 +53,20 @@ process started is ``ineligible_restart`` for them, exactly as for GB30C and MOM
 MACD arm: the replay's D6a needs a multi-session indicator history chain that the shadow does
 not have. They are new arms and are graded from their own first row.
 
+**D7P5 is NOT the live ``ExitReason.GIVEBACK`` rung, and the two differ on purpose (PROFIT-TURN,
+13 Oct 2026).** D7P5 is the arm as defined above -- the first reading below the PREVIOUS one once
+a bid has touched paid + $5 -- designed and replayed on one reading a minute. The live rung is
+:func:`giveback_fraction_trigger`: once the gate has latched, sell when the fresh bid is at least
+``max(two ticks, giveback_fraction x the peak gain)`` below the HIGHEST readable fresh bid since
+the fill. It does not depend on how often the book is read: a previous-reading rule sells every
+gain at the first one-cent flicker the instant the gate latches once readings arrive every two or
+three seconds. The arm stays exactly as defined -- it is the evidence stream and must keep
+meaning what it meant -- so it now measures the more sensitive alternative against the real
+exit; the live rule has no shadow twin (an arm identical to the live exit is preempted by it and
+would read "no difference" for ever), and its evidence is the real round trips.
+``test_the_giveback_shadow_arm_was_redefined_to_match_the_live_rule`` holds the arm to its
+pre-change decisions.
+
 **Three arms are evaluated OFFLINE, not in the live shadow** (QUICK-PROFIT-2, 13 Oct 2026),
 and are in :data:`OFFLINE_ARMS`, never in :data:`ARMS`:
 
@@ -116,7 +130,9 @@ from tbot.compute.timeto import market_date
 from tbot.market_calendar import session_for
 from tbot.risk.exits import (
     ExitRules,
+    GivebackReading,
     event_aware_rules,
+    fresh_printed_bid,
     trading_hours_between,
     update_high_water_mark,
 )
@@ -125,6 +141,7 @@ __all__ = [
     "ALL_ARMS",
     "ARMS",
     "ELIGIBLE",
+    "GIVEBACK_MIN_DROP",
     "INELIGIBLE_RESTART",
     "OFFLINE_ARMS",
     "ROUND_TRIP_FEES",
@@ -144,6 +161,8 @@ __all__ = [
     "eligibility",
     "evaluate_arm",
     "evaluate_lots",
+    "giveback_fraction_trigger",
+    "giveback_step",
     "giveback_trigger",
     "independent_window_count",
     "lock_trigger",
@@ -550,6 +569,140 @@ def downtick_trigger(
     if gap < 0.0 or gap > DOWNTICK_MAX_GAP_S:
         return new, None if armed else False
     return new, bool(armed and round((sellable - prev_bid) * SHARES_PER_CONTRACT, 4) < 0.0)
+
+
+GIVEBACK_MIN_DROP = 0.02
+"""Two ticks of $0.01, in price: the least a bid may fall from its peak to be a give-back.
+
+A single tick is the quote's own flicker; the rung must not sell every gain on it. In dollars a
+contract it is $2.00, which at the $5 gate is the whole threshold (25% of a $5 gain is $1.25).
+"""
+
+
+def giveback_fraction_trigger(
+    state: ArmState | None, *, price_paid: float, now: dt.datetime, sellable: float | None,
+    quote_age_s: float | None, gate_dollars: float, fraction: float, rules: ExitRules,
+) -> tuple[ArmState, bool | None, float | None]:
+    """The live GIVEBACK rule: latched at paid + the gate, sold ``fraction`` of the gain below the peak.
+
+    PROFIT-TURN. Interval-free by construction: the verdict is a function of the highest
+    readable fresh bid since the fill and the current fresh bid, never of the previous reading,
+    so a book read every second and a book read every minute give the same answer on the same
+    price path. Returns ``(state, fired, sell_at)``:
+
+    * the state's ``high`` is the raw, monotone maximum of every readable fresh bid since the fill
+      (seeded at the first), the same memory :func:`loser_cut_trigger` keeps; a restart's
+      eligibility is :func:`giveback_step`'s;
+    * **armed** once ``round((high - paid) * 100, 4) >= gate_dollars`` -- whole hundredths of a
+      cent, so 1.12 - 1.07 is $5 and not $4.9999999;
+    * the rung sells when ``high - sellable >= max(GIVEBACK_MIN_DROP, fraction x (high - paid))``
+      compared the same way. At the default 0.25 a $8 peak gain sells at +$6 or lower, a $20 peak
+      at +$15 or lower, and the $5 gate at +$3 (two ticks);
+    * ``sell_at`` is the bid at or below which it sells (``None`` before the gate latches).
+
+    ``fired`` is ``None`` -- and the state untouched -- on an unreadable or stale bid: "it did not
+    fire" and "nobody could tell" differ, and a single stale reading is never a turn.
+    """
+    _require_aware(now)
+    prior = state or ArmState()
+    if not _readable(sellable, quote_age_s, rules):
+        return prior, None, _sell_at(prior.high, price_paid, gate_dollars, fraction)
+    assert sellable is not None  # narrowed by _readable
+    high = sellable if prior.high is None else max(prior.high, sellable)
+    new = ArmState(high=high, prev=(now, sellable), prev_age_s=quote_age_s,
+                   unevaluable_cycles=prior.unevaluable_cycles)
+    sell_at = _sell_at(high, price_paid, gate_dollars, fraction)
+    if sell_at is None:
+        return new, False, None
+    drop = round((high - sell_at) * SHARES_PER_CONTRACT, 4)
+    fell = round((high - sellable) * SHARES_PER_CONTRACT, 4)
+    return new, fell >= drop, sell_at
+
+
+def _sell_at(high: float | None, price_paid: float, gate_dollars: float, fraction: float
+             ) -> float | None:
+    """The bid at or below which the rung sells, or ``None`` while the gate has not latched."""
+    if not _gate_reached(high, price_paid, gate_dollars):
+        return None
+    if not (math.isfinite(fraction) and fraction > 0.0):
+        return None
+    assert high is not None
+    return high - max(GIVEBACK_MIN_DROP, fraction * (high - price_paid))
+
+
+def giveback_step(
+    state: ArmState | None, *, price_paid: float, opened_at: dt.datetime, now: dt.datetime,
+    sellable: float | None, printed_bid: float | None, quote_age_s: float | None,
+    gate_dollars: float, fraction: float, process_started_at: dt.datetime, rules: ExitRules,
+) -> tuple[ArmState, GivebackReading]:
+    """The live GIVEBACK rung's per-cycle step, on a bid the book printed.
+
+    PROFIT-TURN (13 Oct 2026). The rule is :func:`giveback_fraction_trigger`; what this adds is
+    what a SALE needs that a measurement does not:
+
+    * the bid is one the book printed -- :func:`tbot.risk.exits.fresh_printed_bid`, the lower of
+      the corrected and the PRINTED bid, withheld on a stale or unknown age and on a non-finite
+      price. A freshmark-shifted number the book never printed can neither arm the gate nor be
+      the reading that turns. Deliberately NOT rounded to the tick (``quick_profit_bid``'s last
+      step): a rung that compares a bid with its own peak must not have 4.03 and 4.02 both read
+      as 4.00;
+    * eligibility is :func:`eligibility`'s: a lot opened before this process started has no bid
+      path this process measured, so the latched gate cannot be known and the rung does not apply
+      to it (every other rung still does).
+
+    ``state`` is this lot's memory, returned updated -- one step per cycle per lot, whichever rung
+    then sells. A reading that cannot be used leaves it untouched and says ``fired=None``.
+    ``price_paid`` is the position's average cost, the same number every other rung measures a
+    gain against. Raises only for a naive timestamp (``ValueError``); the engine wraps the call,
+    because a failing stage is recorded and the cycle continues.
+    """
+    _require_aware(now, opened_at, process_started_at)
+    prior = state or ArmState()
+    if eligibility(ALL_ARMS["D7P5"], opened_at=opened_at,
+                   process_started_at=process_started_at) == INELIGIBLE_RESTART:
+        return prior, GivebackReading(
+            fired=None, bid=None, previous_bid=None, peak_bid=None, armed=False, eligible=False,
+            why="the lot was opened before this process started, so no bid path this process "
+                "measured exists to arm the gate on; the other exit rules still apply")
+    previous = None if prior.prev is None else prior.prev[1]
+    if not _positive(price_paid):
+        return prior, GivebackReading(
+            fired=None, bid=None, previous_bid=previous, peak_bid=prior.high, armed=False,
+            why="the price paid is not a usable number")
+    bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, rules)
+    if bid is None:
+        return prior, GivebackReading(
+            fired=None, bid=None, previous_bid=previous, peak_bid=prior.high,
+            armed=_gate_reached(prior.high, price_paid, gate_dollars),
+            sell_at=_sell_at(prior.high, price_paid, gate_dollars, fraction),
+            why="no fresh printed bid this cycle")
+    new, fired, sell_at = giveback_fraction_trigger(
+        prior, price_paid=price_paid, now=now, sellable=bid, quote_age_s=quote_age_s,
+        gate_dollars=gate_dollars, fraction=fraction, rules=rules)
+    why = ""
+    if fired is False and sell_at is None and _gate_reached(new.high, price_paid, gate_dollars):
+        # armed, and no sell level could be computed: the fraction is not a usable number.
+        # Unknown is not "did not fire".
+        fired, why = None, "the rung's fraction is not a usable number"
+    if fired is True and round((bid - price_paid) * SHARES_PER_CONTRACT, 4) < 0.0:
+        # The rung protects a GAIN. A bid that has already gone under the price paid has no
+        # gain left to protect: selling there turns a drawdown into a realised loss at the
+        # reading that may be its low, which is the stop's, the loser cut's and the clock's
+        # decision and not this rung's. On the recorded real lots one such sale -- a put that
+        # printed +$5, gapped to -$18 in two minutes and was back to -$2 at the hour -- is the
+        # whole difference between the rung and the old ladder (docs/profit-turn.md).
+        fired = False
+        why = ("the bid is under the price paid: the gain this rung protects is gone, and the "
+               "stop, the loser cut and the clock own the lot")
+    return new, GivebackReading(
+        fired=fired, bid=bid, previous_bid=previous, peak_bid=new.high,
+        armed=_gate_reached(new.high, price_paid, gate_dollars), sell_at=sell_at, why=why)
+
+
+def _gate_reached(high: float | None, price_paid: float, gate_dollars: float) -> bool:
+    """Whether a readable bid has been at or above paid + the gate, in whole hundredths of a cent."""
+    return (high is not None and _positive(high) and _positive(price_paid)
+            and round((high - price_paid) * SHARES_PER_CONTRACT, 4) >= gate_dollars)
 
 
 def underlying_change(

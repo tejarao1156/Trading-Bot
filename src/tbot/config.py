@@ -38,6 +38,7 @@ __all__ = [
     "ENTRY_DECAY_RANGES",
     "ENTRY_DECAY_ROLLBACK",
     "ENV_OVERRIDES",
+    "GIVEBACK_RANGES",
     "NAN_REFUSED_DOWNSTREAM",
     "PAPER",
     "PREVIOUS_CAPS",
@@ -45,9 +46,12 @@ __all__ = [
     "PROD_CEILINGS",
     "PROD_FLOORS",
     "PROD_PINNED",
+    "PROFIT_TURN_ROLLBACK",
     "QUICK_PROFIT_RANGES",
     "QUICK_PROFIT_ROLLBACK",
     "REAL_MONEY_VENUES",
+    "TREND_MODES",
+    "TREND_ROLLBACK",
     "ConfigError",
     "active_profile",
     "enforce_profile",
@@ -459,8 +463,10 @@ DEFAULTS: dict[str, Any] = {
     # The operator, 13 Oct 2026: no hard +50% target, no hard clock, "everything dynamic", a
     # stop of minus 20 or 25 percent, "do it intelligently". What the replay allows
     # (docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md) is smaller, and these four keys
-    # are exactly that and no more -- **all four at the values the ladder has always had**, so a
-    # merge changes no exit decision on any path (tests/test_dyn_lite_equivalence.py):
+    # are exactly that and no more -- **as STACK-1 shipped them, all four at the values the
+    # ladder has always had**, so that merge changed no exit decision on any path
+    # (tests/test_dyn_lite_equivalence.py). **PROFIT-TURN, below, moved one of them on paper
+    # (`stop_fraction`) and left the loser cut off.**
     #
     #   stop_fraction              0.50 = the ladder's own stop (ExitRules.stop_fraction, which
     #       had no key: its dataclass default reached the engine). 0.10 to 0.50 as a row AND as
@@ -488,10 +494,69 @@ DEFAULTS: dict[str, Any] = {
     # R17D-A lesson), and a key nobody has seen has no stale row to hold it off. The first boot
     # of this build seeds the defaults as rows; arming is `TBOT_LOSER_CUT_ENABLED=true` or an
     # edit of the row, never a flip of the default in this file.
-    "stop_fraction": 0.50,
+    #
+    # --- PROFIT-TURN (operator, 13 Oct 2026, PAPER ONLY) -- the defaults above that moved:
+    # "no hard +50% target and no hard clock, everything dynamic ... if you see some money ...
+    # hold, otherwise just sell; doesn't matter if it's 10% or 5% profit; we don't have to lose
+    # money", "you can put stop loss for minus 20%. So not 50%, but 20% or 25%. Do it
+    # intelligently.", and "Whenever you see profits and whenever you think it goes down, you
+    # have to exit it. Whatever gains you got." Four decisions, one paragraph:
+    #
+    #   stop_fraction          0.50 -> 0.25. Prod: 0.50 pinned. **It ships WITHOUT the loser cut**
+    #       (below), which the research's replay paired it with: a 20% stop alone was worth
+    #       -$171 / -$104 against no stop on its two sets of real lots (the whipsawed ones). On
+    #       the 11 / 14 lots of tests/profit_turn_replay.py the stop at 0.25 alone is +$4.00 (A)
+    #       and -$5.00 (B) against the old ladder (next-bid pricing): a wash, below the 30-window
+    #       floor. The boot says the stop is tighter than the ladder's own and the cut is off.
+    #   loser_cut_enabled      **stays False**, as at 9e5245d (the lead's decision, 13 Oct, after
+    #       the replay of the LIVE code). The 10-minute cut was the costly part: -$22.00 (A) and
+    #       -$18.00 (B) against the old ladder, because three lots under their price at minute 11
+    #       went on to +$12 to +$15 and were sold at a loss instead. The research's sets found the
+    #       opposite sign on THEIR lots; both are below the floor, so neither is a finding. It was
+    #       the lead's addition, not the operator's words. The dial, its bounds, the boot line,
+    #       the prod pin and the rollback row all stay; turning it on is one row
+    #       (`loser_cut_enabled` true) or `TBOT_LOSER_CUT_ENABLED=true`, then a restart; the
+    #       shadow arms CUT5 and CUT10 keep collecting the evidence.
+    #   giveback_enabled       NEW, True on paper: the GIVEBACK rung (see ExitRules). Prod: off,
+    #       pinned. NOT the D7P5 shadow arm's "first reading below the previous one": that rule
+    #       sells every gain at the first one-cent flicker once the book is read every second or
+    #       two, so the live rung is a drawdown from the PEAK, independent of the cadence.
+    #   giveback_gate_dollars  NEW, 5.0, 3 to 12: the printed bid must have been this many dollars
+    #       a contract above the price paid before the rung can sell.
+    #   giveback_fraction      NEW, 0.25, 0.10 to 0.50: sold once the fresh printed bid is at
+    #       least max(two ticks, this x the peak gain) below the highest one since the fill (a
+    #       $8 peak gain sells at +$6 or lower, a $20 peak at +$15 or lower).
+    #
+    # **What this does NOT claim.** No design in the replay made money: the best was -$24 / -$18 /
+    # -$92 against about -$100 for the old ladder on three sets of 20 to 26 real lots, in-sample,
+    # each below the 30-independent-window floor (11 to 17). A give-back sells on noise and cuts
+    # some winners that would have run; each round trip pays the spread plus about $0.12. On the
+    # 11 / 14 recorded lots of tests/profit_turn_replay.py the ladder as it ships (give-back +
+    # stop 0.25 + the chart-reading exit, cut OFF) is -$21.32 against the old -$29.32 (set A,
+    # priced on the next bid) and -$53.68 against -$63.68 (set B); priced on the firing row's own
+    # bid it is -$24.32 against -$22.32 on A (WORSE by $2.00) and -$55.68 against -$58.68 on B.
+    # Every total is negative, the sets are 8 and 10 independent windows against a floor of 30,
+    # and four lots (A) / six (B) differ from the old ladder at all. A hypothesis acted on by
+    # the operator's decision, built to be measured (the shadow arms CUT5, CUT10 and D7P5 keep
+    # collecting the evidence; D7P5 stays as defined and now measures the more sensitive
+    # first-down-tick alternative), not a finding.
+    #
+    # **Rollback needs no deploy, and is rows to SET, not rows to clear:** `giveback_enabled`
+    # false, `stop_fraction` 0.5 and `exit_trend_mode` off (`loser_cut_enabled` false is the
+    # default already; its row is kept in the set so a stale `true` is one place to put back), or
+    # the TBOT_* lines, then a restart. They are in `PROFIT_TURN_ROLLBACK` / `TREND_ROLLBACK` /
+    # `standing_rollback_rows`, so a bare `config_sync --apply` leaves them. **Deployment
+    # order:** a settings row seeded from an OLD default (`stop_fraction` 0.5 -- the STACK-1
+    # first boot wrote it) outranks the new default, so: merge, clear `stop_fraction` by name
+    # (`python -m tbot.storage.config_sync --apply stop_fraction`), then start. The boot names
+    # the row and that command. (`loser_cut_enabled`'s seeded false IS the default now.)
+    "stop_fraction": 0.25,
     "loser_cut_enabled": False,
     "loser_cut_minutes": 10.0,
     "loser_cut_reach_dollars": 5.0,
+    "giveback_enabled": True,
+    "giveback_gate_dollars": 5.0,
+    "giveback_fraction": 0.25,
     # 5.0%, which is the ceiling `tests/test_config.py` calls churn, and at a
     # $500 float it is also the floor -- the two have met, and that is stated
     # rather than left to be discovered. It was 1%, then 2.5% against a
@@ -666,6 +731,31 @@ DEFAULTS: dict[str, Any] = {
     # into the `ExitRules` the engine is built with; see
     # `test_exit_trailing_enabled_config.py`.
     "exit_trailing_enabled": True,
+    # The CHART-READING exit (PROFIT-TURN, operator 13 Oct 2026, PAPER ONLY): "whenever you
+    # think it is going up ... and if you think that it's going down you have to sell it".
+    # `ExitReason.TREND` sells a lot that is IN PROFIT (net of its sale; never a loss, design D2)
+    # when TSLA's closed 1-minute bars break their own 10-bar channel against the position (a
+    # call: a new 10-bar low; a put: a new 10-bar high) and the break still holds on the newest
+    # closed bar. "off" | "shadow" | "act". Until 13 Oct 2026 this was a switch with NO
+    # PRODUCER: `ExitRules.trend_mode` was never set by production code and the engine never
+    # built a verdict, so "act" would have been a silent no-op (the wiring audit's DEAD item 1).
+    # It is wired now -- the engine reads the closed 1-minute bars the opening drive already
+    # reads (the Webull bar book, mode `on`; no new provider, no new request), builds
+    # `donchian_trend_verdict` for each held position every cycle and hands it to `should_exit`
+    # -- and "act" on paper. "shadow" computes and SHOWS the verdict (the exit look) and sells
+    # nothing. A bar that is not closed and 60 s old, a stale or missing bar book, and fewer than
+    # eleven bars since the entry fire nothing and raise nothing. **Paper only and enforced:** a
+    # prod profile runs "off" whatever a row or a line says (`PROD_PINNED`).
+    #
+    # **What this does NOT claim.** The repository's 2,014-session study found reversal exits
+    # WORSE than a plain hold (-4.77 bp, t -1.68), the exit replay found no MACD or RSI exit
+    # robust (the sign differed between sets in 4 of 7 contrasts), and the recorded real lots
+    # are 11 to 26 against a floor of 30. Design D2 asked for 30 resolved SHADOW observations
+    # before "act"; the operator decided otherwise for paper money. A hypothesis acted on by
+    # decision and built to be measured, not a finding. Rollback needs no deploy: SET the row
+    # (or `TBOT_EXIT_TREND_MODE=off`) and restart; `standing_rollback_rows` keeps that row from
+    # a bare `config_sync --apply`.
+    "exit_trend_mode": "act",
     # The exit-arms SHADOW (docs/audit/research/exits-replay.md sections 4.2 and
     # 5; build group EA-2). For every real lot, each cycle, four pre-registered
     # exit rules (HOLD60, HOLD30, GB30C, MOM3) are evaluated on the very snapshot
@@ -1639,6 +1729,63 @@ ladder's own clock has already sold it. ``loser_cut_reach_dollars`` 1 to 20: und
 protects a lot from the cut, over $20 it is the $12 tier's job, not this rule's.
 """
 
+GIVEBACK_RANGES: dict[str, tuple[float, float]] = {
+    "giveback_gate_dollars": (3.0, 12.0),
+    "giveback_fraction": (0.10, 0.50),
+}
+"""The closed range the give-back rung's gate may take, from ANY source (PROFIT-TURN).
+
+Declared once and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+Under $3 a contract's own spread noise arms the rung and it sells on every tick of a lot that is
+up a few cents (the measured round trip is $2.57 of spread plus $0.12 of fees); above $12 it is
+the quick-profit tier's job, which sells at +$12 first. $5 -- the D7P5 arm's frozen value and the
+loser cut's reach -- is inside.
+
+``giveback_fraction`` 0.10 to 0.50: under a tenth of the peak gain the threshold is the two-tick
+floor again (the one-cent flicker the fraction exists to ignore); over a half it is a stop, not a
+profit lock. 0.25 is inside.
+"""
+
+PROFIT_TURN_ROLLBACK: dict[str, Any] = {
+    "giveback_enabled": False,
+    "stop_fraction": 0.50,
+    "loser_cut_enabled": False,
+}
+"""The three values that put the exit ladder back as it was on 12 Oct 2026 (PROFIT-TURN).
+
+The operator's paper-money decision of 13 Oct 2026 (give-back on, stop 0.25; the loser cut is
+OFF, as at 9e5245d) is undone by SETTING these keys -- as settings rows or ``TBOT_*`` variables --
+and restarting. **Rows to keep, not rows to clear:** the built-in defaults ARE the decision, so a
+row equal to one of these is a deliberate rollback and :mod:`tbot.storage.config_sync` must not
+tell the operator to delete it (a delete re-seeds the new defaults and silently undoes the
+rollback). It is also what a PROD profile runs (:data:`PROD_PINNED`).
+
+``loser_cut_enabled`` False is in the set although it is the default again (13 Oct, the lead's
+decision after the replay of the live code: the 10-minute cut cost -$22 / -$18 against the old
+ladder): the key, its bounds, its boot line and its prod pin stay, so a row of false is the one
+place the cut is held OFF if a future default turns it on, and a stale ``true`` has a documented
+way back.
+
+The master is ``giveback_enabled``: these rows are the rollback only while it is False (the
+rollback is a set, and a lone ``stop_fraction`` 0.5 under a live give-back is far more likely the
+first boot of STACK-1's seeded copy of the old default, which must be named for clearing). See
+:func:`standing_rollback_rows`.
+"""
+
+TREND_MODES: tuple[str, ...] = ("off", "shadow", "act")
+"""What ``exit_trend_mode`` may hold, from ANY source. Declared once: the settings table's format
+check and the environment's meaningless-value check both read it (PROFIT-TURN)."""
+
+TREND_ROLLBACK: dict[str, str] = {"exit_trend_mode": "off"}
+"""The one row that switches the chart-reading exit off again (PROFIT-TURN).
+
+A row to **keep**, not to clear, for the reason :data:`ENTRY_DECAY_ROLLBACK` is: the built-in
+default ("act") IS the paper decision, so deleting the "off" row re-seeds it and silently undoes
+the rollback. The key is NEW, so no old default can have seeded a stale "off": a row at this
+value is always the operator going back. :func:`standing_rollback_rows` names it.
+"""
+
 ENTRY_DECAY_RANGES: dict[str, tuple[float, float]] = {
     "entry_decay_horizon_hours": (0.5, 4.0),
 }
@@ -1748,6 +1895,17 @@ PROD_PINNED: dict[str, Any] = {
     # real money, which is the QUICK-PROFIT-2 F7 mistake in a new place. The stop dial has no
     # pin: a tighter stop only sells sooner, and its range ends at the ladder's own 0.50.
     "loser_cut_enabled": False,
+    # PROFIT-TURN (13 Oct 2026): the give-back rung and the 25% stop are the paper account's own
+    # decision (the operator's "Whatever gains you got" and "minus 20%. So not 50%, but 20% or
+    # 25%"). Prod runs the ladder it was measured on: no give-back, the ladder's own 0.50 stop,
+    # whatever a row or a line says. The stop is pinned rather than clamped to a ceiling (as
+    # `max_position_fraction` is) because the instruction for prod is TODAY'S behaviour, and a
+    # tighter prod stop would be a change to real-money exits nobody asked for.
+    "giveback_enabled": PROFIT_TURN_ROLLBACK["giveback_enabled"],
+    "stop_fraction": PROFIT_TURN_ROLLBACK["stop_fraction"],
+    # The chart-reading exit is the same decision (the operator's "if you think that it's going
+    # down you have to sell it"), paper only: prod's rung stays "off", as it always was.
+    "exit_trend_mode": TREND_ROLLBACK["exit_trend_mode"],
     # DECAY-HORIZON (13 Oct 2026): the shorter entry decay horizon is the paper account's own
     # decision (a one-hour horizon doubles the ceiling from 65% to 130% of premium a day, which
     # admits the contracts the drive was measured to lose on). Prod keeps the two hours the
@@ -1771,6 +1929,12 @@ off on prod whatever a row or a line says (``test_a_prod_host_ran_the_loser_cut`
 one-hour horizon through the entry decay filters (a 130% a day ceiling), prod keeps the two
 hours (65% a day) whatever a row or a line says, through ``load_config``, the settings-row
 path and the environment alike (``test_a_prod_host_ran_the_papers_decay_horizon``).
+
+``giveback_enabled`` and ``stop_fraction`` joined on 13 Oct 2026 (PROFIT-TURN): paper runs the
+give-back rung and a 25% stop (the loser cut stays off, as it was), prod keeps the ladder it was
+measured on -- no give-back and the ladder's own 0.50 stop, and the cut off above -- whatever a
+row or a line says, at every door (``test_a_prod_host_ran_the_papers_ladder_through_the_environment``,
+``..._through_a_settings_row`` and ``test_a_prod_host_booted_with_the_papers_ladder``).
 """
 
 _PROD_BRAKES = frozenset({"drawdown_halt_fraction",
@@ -1801,6 +1965,7 @@ ENV_RANGES: dict[str, tuple[float, float]] = {
     "drawdown_halt_fraction": (0.0, 1.0),
     **QUICK_PROFIT_RANGES,
     **DYN_LITE_RANGES,
+    **GIVEBACK_RANGES,
     **ENTRY_DECAY_RANGES,
     # A limit that `0` or `1e9` would silently switch off is not a limit: the
     # sleep guard's own range, the same one the settings table enforces.
@@ -2078,6 +2243,13 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
         if _CLOCK.match(str(value)):
             return value
         why = "is not a 24-hour HH:MM clock time"
+    elif key == "exit_trend_mode":
+        normal = str(value).strip().lower()
+        if normal in TREND_MODES:
+            return normal
+        why = f"is not one of {list(TREND_MODES)}"
+        # The reading that can only SELL less: an unreadable mode is the rung switched off.
+        replacement = "off"
     else:
         return value
     log.error("%s=%r %s; using %r. Repair the environment -- this value was "
@@ -2104,23 +2276,37 @@ def standing_rollback_rows(config: Mapping[str, Any],
 
     The entry decay horizon's own row (:data:`ENTRY_DECAY_ROLLBACK`, 2.0) is deliberate in
     either state of the switch: it is a different, newer key with no stale seeded copy.
+
+    The PROFIT-TURN rollback (:data:`PROFIT_TURN_ROLLBACK`: ``giveback_enabled`` false,
+    ``stop_fraction`` 0.5, ``loser_cut_enabled`` false) follows the same rule as the 5 Oct
+    override's three: its rows are the documented rollback only while its master switch
+    (``giveback_enabled``) is OFF, by its own row or by the environment. With the give-back ON, a
+    row of ``stop_fraction`` 0.5 or ``loser_cut_enabled`` false is far more likely the STACK-1
+    first boot's seeded copy of the OLD default, which outranks the new one and must be named for
+    clearing -- so nothing is deliberate and the ordinary remedy applies.
     """
     # The entry decay horizon's way back is one row, and it is deliberate whatever the tier's
     # state is: the key is NEW (no old default can have seeded a stale 2.0), so a row at the
     # prod value is the operator going back, and a bare `--apply` would re-seed 1.0 under it
     # (``test_the_horizon_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints``).
-    horizon = frozenset(k for k, v in ENTRY_DECAY_ROLLBACK.items()
-                        if k in rows and rows[k] == v)
+    kept = frozenset(k for k, v in {**ENTRY_DECAY_ROLLBACK, **TREND_ROLLBACK}.items()
+                     if k in rows and rows[k] == v)
     # The chart gate's way back is one row too (CHART-GATE), deliberate in either state of the
     # quick-profit switch for the same reason: a new key, no stale seeded copy to confuse it with.
-    horizon |= frozenset(k for k, v in CHART_GATE_ROLLBACK.items()
-                         if k in rows and rows[k] is v)
+    kept |= frozenset(k for k, v in CHART_GATE_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
     switch = rows.get(master, config.get(master))
-    if switch is not QUICK_PROFIT_ROLLBACK[master]:
-        return horizon
-    return horizon | frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
-                               if k in rows and rows[k] == v)
+    if switch is QUICK_PROFIT_ROLLBACK[master]:
+        kept |= frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
+                          if k in rows and rows[k] == v)
+    # PROFIT-TURN (13 Oct 2026): the ladder's three, judged by their own master.
+    master = next(k for k, v in PROFIT_TURN_ROLLBACK.items() if isinstance(v, bool))
+    switch = rows.get(master, config.get(master))
+    if switch is PROFIT_TURN_ROLLBACK[master]:
+        kept |= frozenset(k for k, v in PROFIT_TURN_ROLLBACK.items()
+                          if k in rows and rows[k] == v)
+    return kept
 
 
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
@@ -2314,8 +2500,8 @@ def enforce_profile(cfg: dict[str, Any],
             if key in cfg and cfg[key] != pinned:
                 log.warning(
                     "prod: %s=%r is the paper override; using %r. The quick-profit "
-                    "tier, the one-hour hold, the loser cut and the one-hour entry "
-                    "decay horizon are paper-only",
+                    "tier, the one-hour hold, the loser cut, the give-back rung, the "
+                    "25%% stop and the one-hour entry decay horizon are paper-only",
                     key, cfg[key], pinned)
                 cfg[key] = pinned
         # CHART-GATE (13 Oct 2026): the gate is the paper account's own decision and the

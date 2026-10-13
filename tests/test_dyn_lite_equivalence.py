@@ -1,10 +1,17 @@
-"""STACK-1 commit 2 (DYN-LITE): with every new key at its default the ladder is QUICK-PROFIT-2's.
+"""STACK-1 commit 2 (DYN-LITE): with every new key at its rollback value the ladder is QUICK-PROFIT-2's.
 
 The brief's headline requirement: the dials ship at the values the ladder always had
 (``stop_fraction`` 0.50, ``loser_cut_enabled`` False), so a merge changes no exit decision on any
 path. Proven here on the eleven REAL recorded Webull round trips (917 bid rows, 28-29 Sep 2026;
 ``tests/fixtures/exit_arms_eleven_paths.json``), through the rules ``app.build`` actually
-constructs from the shipped configuration, not through a hand-built ``ExitRules``.
+constructs from the configuration, not through a hand-built ``ExitRules``.
+
+**CHANGED 13 Oct 2026 (PROFIT-TURN).** The paper defaults moved (stop 0.25, the give-back rung
+on, the chart-reading exit "act"; the loser cut stays OFF, as here). "The shipped defaults are the
+old ladder" is no longer a true sentence, so the equivalence is stated where it still is: with
+the documented rollback -- ``giveback_enabled`` false, ``stop_fraction`` 0.5, ``loser_cut_enabled``
+false, ``exit_trend_mode`` off, set as environment lines -- the rules the build constructs
+decide byte for byte as the QUICK-PROFIT-2 build's did.
 
 Every test is named after the mistake it prevents.
 """
@@ -37,10 +44,16 @@ def _qp2_tip_rules(config) -> ExitRules:
         max_hold_hours=float(config["max_hold_hours"]))
 
 
-def _built_rules():
+ROLLBACK_ENV = {"TBOT_GIVEBACK_ENABLED": "false", "TBOT_STOP_FRACTION": "0.5",
+                "TBOT_LOSER_CUT_ENABLED": "false", "TBOT_EXIT_TREND_MODE": "off"}
+"""PROFIT-TURN's documented way back, as environment lines."""
+
+
+def _built_rules(env=None):
     from tbot import app as app_mod
 
-    app = app_mod.build({"TBOT_DATA_DIR": tempfile.mkdtemp(), "TBOT_DRY_RUN": "true"})
+    app = app_mod.build({"TBOT_DATA_DIR": tempfile.mkdtemp(), "TBOT_DRY_RUN": "true",
+                         **(env or {})})
     try:
         return app.engine.exit_rules, dict(app.config)
     finally:
@@ -72,10 +85,11 @@ def test_a_default_stop_fraction_changed_the_old_stop():
     wrong place). Through the rules ``app.build`` builds from the SHIPPED configuration, on every
     row of the eleven recorded paths, with the loser cut at its default: the same reason, detail
     and urgency as the rules QUICK-PROFIT-2's build constructed."""
-    built, config = _built_rules()
+    built, config = _built_rules(ROLLBACK_ENV)
     tip = _qp2_tip_rules(config)
     assert built.stop_fraction == tip.stop_fraction == 0.50
     assert built.loser_cut_enabled is False
+    assert built.giveback_enabled is False and built.trend_mode == "off"
     # every field the old build set is the old value, and the three new numbers are the shipped ones
     old = dataclasses.asdict(tip)
     new = dataclasses.asdict(built)
@@ -141,13 +155,15 @@ def test_a_stop_dial_row_reached_the_recorded_paths_and_tightened_the_stop(tmp_p
     from tbot import app as app_mod
 
     (tmp_path / "config_cache.json").write_text(json.dumps({"stop_fraction": 0.30}))
-    app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
+                         "TBOT_GIVEBACK_ENABLED": "false", "TBOT_LOSER_CUT_ENABLED": "false",
+                         "TBOT_EXIT_TREND_MODE": "off"})
     try:
         tight = app.engine.exit_rules
     finally:
         app.close()
     assert tight.stop_fraction == 0.30
-    loose, _ = _built_rules()
+    loose, _ = _built_rules(ROLLBACK_ENV)
     moved = 0
     for _lot, occ, expiry, entry_at, entry, obs in _paths():
         for at, bid, ask, age in obs:

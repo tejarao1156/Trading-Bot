@@ -100,8 +100,15 @@ def test_the_prod_pins_and_floors_come_from_the_documented_rollback():
     # `entry_decay_horizon_hours` joined on 13 Oct 2026 (DECAY-HORIZON): the paper account's
     # one-hour entry decay horizon is paper-only, and prod keeps the two hours the filters were
     # derived on. It is the ladder's pre-override hold taken from the rollback, never a copy.
+    # `giveback_enabled`, `stop_fraction` and `exit_trend_mode` joined on 13 Oct 2026
+    # (PROFIT-TURN): the give-back rung, the 25% stop and the chart-reading exit are the paper
+    # account's own decision; prod keeps the ladder it was measured on (no give-back, the ladder's
+    # own 0.50 stop, no chart-reading exit). Their values come from `PROFIT_TURN_ROLLBACK` /
+    # `TREND_ROLLBACK`, never a second literal (tests/test_profit_turn.py has the doors).
     assert PROD_PINNED == {"quick_profit_enabled": False, "max_hold_hours": 2.0,
-                           "loser_cut_enabled": False, "entry_decay_horizon_hours": 2.0}
+                           "loser_cut_enabled": False, "entry_decay_horizon_hours": 2.0,
+                           "giveback_enabled": False, "stop_fraction": 0.50,
+                           "exit_trend_mode": "off"}
     assert PROD_PINNED["entry_decay_horizon_hours"] == QUICK_PROFIT_ROLLBACK["max_hold_hours"]
     assert dict(QUICK_PROFIT_ROLLBACK) == {
         "quick_profit_enabled": False, "target_friction_multiple": 10.0, "max_hold_hours": 2.0}

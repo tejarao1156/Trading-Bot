@@ -31,6 +31,7 @@ import statistics
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
+from typing import Any
 
 from tbot.broker.base import (
     VENUE_UNKNOWN,
@@ -70,23 +71,30 @@ from tbot.risk.exit_arms import (
     ArmObservation,
     ArmState,
     evaluate_lots,
+    giveback_step,
     lot_net,
     session_flatten_at,
 )
 from tbot.risk.exits import (
     COOLOFF_AFTER_PROFIT,
+    COOLOFF_NEEDS_A_GAIN,
     MIN_TICK,
     ExitReason,
     ExitRules,
+    GivebackReading,
     SpotTrail,
+    TrendVerdict,
     desired_stop,
+    donchian_trend_verdict,
     event_aware_rules,
     exit_limit,
+    giveback_look_text,
     sellable_mark,
     should_exit,
     too_late_to_open,
     trading_hours_between,
     trail_distance,
+    trend_look_text,
     update_high_water_mark,
 )
 from tbot.risk.loser_cut import (
@@ -805,6 +813,18 @@ class Engine:
     Defaults to nothing, so an engine constructed without it behaves exactly as
     before. See :meth:`_safe_held_quotes` for why the exit path needs it.
     """
+    fetch_bars: Callable[[dt.datetime], Any] | None = None
+    """The CLOSED 1-minute bars of the underlying the chart-reading exit reads, or ``None``.
+
+    PROFIT-TURN (13 Oct 2026). A callable ``now -> BarSeries | None``: ``app.build`` hands in the
+    Webull bar book's ``trading_series("1m", now)`` -- the book the opening drive already reads,
+    no new provider and no new request -- and only while that book is the one that decides
+    (mode ``on``). ``None`` (the default, and every construction that does not name it: the
+    tests, the lab, a replay) means the rung has no chart to read and fires nothing. The engine
+    re-applies what a trading reader must: regular session only, a bar closed only once its
+    whole minute has passed, and a book more than one bar behind is no book
+    (:meth:`_trend_closes`).
+    """
     deadline_s: float = 30.0
     closed_chain_poll_s: float = 900.0
     """How often to refetch the option book while the market is SHUT.
@@ -1065,6 +1085,39 @@ class Engine:
     derive_peak_from_book`), and a path the book cannot bridge is "not established", on which the
     cut does not fire. *Which venue:* the key carries the position's own venue, its contract and
     its own fill time, so a re-opened contract or a lot at another venue never inherits a peak.
+    """
+    _giveback_states: dict[tuple[str, str, dt.datetime], ArmState] = field(
+        default_factory=dict, repr=False)
+    """What this process knows of each held position's bids since its fill, for the give-back rung.
+
+    PROFIT-TURN (13 Oct 2026); the four things CLAUDE.md asks be named. *Writer:*
+    :meth:`_giveback_reading`, once per held long position per cycle in the exit stage, through
+    :func:`tbot.risk.exit_arms.giveback_step` -- and only while ``giveback_enabled``: with the
+    switch off nothing is read, kept or written
+    (``test_a_giveback_switch_off_left_state_behind``). *Reader:* the same method's return value,
+    handed to ``should_exit(giveback=...)`` (the rung fires on nothing else) and rendered into
+    ``last_exit_look`` -- hence ``/api/positions``' ``exit_detail`` -- as armed / not armed, the
+    peak and the price a sale waits for. *Across a restart:* gone, and NOT re-derived: a lot
+    opened before this process started has no measured bid path, so the latched gate cannot be
+    known and the rung does not apply to it (it says so in the look; every other rung still
+    does). The loser cut re-derives its peak from the recorded book; this rung does not, by
+    decision, and a restart mid-position therefore costs that lot its give-back. *Which venue:*
+    the key carries the position's own venue, its contract and its fill time, so a re-opened
+    contract or a lot at another venue never inherits a peak.
+    """
+    _trend_bars_cache: tuple[dt.datetime, list, str] | None = field(default=None, repr=False)
+    """``(cycle clock, closed 1-minute closes, why none)`` for the chart-reading exit: the bars
+    are read once a cycle, not once a position (:meth:`_trend_closes`).
+
+    PROFIT-TURN, the four things CLAUDE.md asks be named. *Writer:* ``fetch_bars`` (the Webull
+    bar book the drive reads, refreshed once a cycle by ``_BarStage.refresh`` before the exit
+    stage), read here once per cycle. *Reader:* :meth:`_trend_verdict`, which hands
+    ``donchian_trend_verdict``'s answer to ``should_exit(trend_verdict=...)``, and the exit look
+    (``exit_detail``). *Across a restart:* nothing is lost -- the verdict is recomputed from the
+    closed bars since the lot's own fill, and the bar book re-seeds itself from disk -- so a lot
+    carried over a restart is read exactly as before it; the first ten bars after a fill are
+    the only window with no verdict. *Which venue:* the bars are the underlying's, one series
+    for every position; a position's own fill time bounds which bars count.
     """
     _unfilled_exit_cycles: dict[str, int] = field(default_factory=dict)
     """Consecutive cycles a position's exit came back with no fill.
@@ -3240,6 +3293,117 @@ class Engine:
                         pos.occ_symbol, state.why)
         return state
 
+    def _giveback_reading(self, pos, *, now: dt.datetime, sellable: float | None, quote,
+                          quote_age_s: float | None) -> GivebackReading | None:
+        """This cycle's give-back verdict for ``pos``, or ``None`` when the rung is not in play.
+
+        The writer and the reader of the rung's memory (PROFIT-TURN; see :attr:`_giveback_states`).
+        One call per held long position per cycle, BEFORE ``should_exit``, whichever rung then
+        sells: the memory has to see every reading, not only the ones on which nothing else fires.
+        ``None`` means "no give-back this cycle" and it means it three ways, each said where it
+        happens: the switch is off (**nothing is read, kept or written**, so a switched-off
+        process is byte for byte the engine that existed before this), the position is not a
+        single long leg with a known fill time (a short anywhere in the book is not a leg this
+        rule may sell alone), or the step raised. A reading that exists but is ``fired=None`` is
+        a different thing -- unknown, said in its ``why`` -- and sells nothing either.
+
+        Never raises: a failure here is "unknown", and the real exit stage runs exactly as it
+        would without the rung.
+        """
+        rules = self.exit_rules
+        if rules is None or not rules.giveback_enabled:
+            return None
+        try:
+            if pos.quantity <= 0 or pos.opened_at is None or not (pos.avg_cost > 0.0):
+                return None
+            if any(p.quantity < 0 for p in self.portfolio.open_positions):
+                return None
+            key = (pos.venue or VENUE_UNKNOWN, pos.occ_symbol, pos.opened_at)
+            state, reading = giveback_step(
+                self._giveback_states.get(key), price_paid=pos.avg_cost,
+                opened_at=pos.opened_at, now=now, sellable=sellable,
+                printed_bid=None if quote is None else getattr(quote, "bid", None),
+                quote_age_s=quote_age_s, gate_dollars=rules.giveback_gate_dollars,
+                fraction=rules.giveback_fraction,
+                process_started_at=self.process_started_at, rules=rules)
+            self._giveback_states[key] = state
+            return reading
+        except Exception:
+            log.exception("giveback: the step failed for %s; the rung will not fire on it this "
+                          "cycle and every other exit rule still runs",
+                          getattr(pos, "occ_symbol", "?"))
+            return None
+
+    def _trend_closes(self, now: dt.datetime) -> tuple[list[tuple[dt.datetime, float]], str]:
+        """The closed 1-minute closes the chart-reading exit may read, oldest first, and why not.
+
+        ``([], why)`` is the answer whenever there is no chart to read, and every such answer
+        withholds the rung rather than guess: no bar source wired, no usable series, no closed
+        regular-session bar, or a book more than one bar behind (the design's ``missed_bars <=
+        1``: a vendor that has stopped advancing still answers 200, and a stale chart is not a
+        trend). A bar counts only once its whole minute has passed (``closed_only``), because a
+        forming bar is the same-bar fill in another costume. Never raises: a failing read is "no
+        chart this cycle" and the ladder runs without it.
+        """
+        cached = self._trend_bars_cache
+        if cached is not None and cached[0] == now:
+            return cached[1], cached[2]
+        closes: list[tuple[dt.datetime, float]] = []
+        why = "no bar source is wired to the exit stage"
+        fetch = self.fetch_bars
+        if fetch is not None:
+            try:
+                series = fetch(now)
+                if series is None:
+                    why = "the 1-minute bar book has no usable series this cycle"
+                else:
+                    closed = series.regular_session().closed_only(now)
+                    behind = closed.missed_bars(now)
+                    if not closed.bars:
+                        why = "no closed regular-session 1-minute bar yet"
+                    elif behind > 1:
+                        why = (f"the newest closed 1-minute bar is {behind} bars behind "
+                               f"(more than one)")
+                    else:
+                        closes = sorted(
+                            ((b.ts, float(b.close)) for b in closed.bars
+                             if math.isfinite(b.close) and b.close > 0.0),
+                            key=lambda r: r[0])
+                        why = "" if closes else "no usable close among the closed bars"
+            except Exception:
+                log.exception("trend: reading the 1-minute bars failed; the chart-reading "
+                              "exit has no chart this cycle and every other rule still runs")
+                closes, why = [], "reading the 1-minute bars failed"
+        self._trend_bars_cache = (now, closes, why)
+        return closes, why
+
+    def _trend_verdict(self, pos, *, now: dt.datetime) -> TrendVerdict | None:
+        """``donchian_trend_verdict`` for ``pos`` on this cycle's closed bars, or ``None``.
+
+        The producer ``ExitRules.trend_mode`` never had (the wiring audit's DEAD item 1): until
+        13 Oct 2026 ``trend_verdict`` was passed by nobody in production, so the mode was a
+        switch wired to nothing. ``None`` means "the rung is not in play" -- the mode is
+        ``off``, the position is not a single long leg with a known fill, or the step raised.
+        A verdict that exists with ``fired=False`` is the other thing: no chart, too few bars
+        since the entry, or no adverse edge, said in its ``reason``. Never raises.
+        """
+        rules = self.exit_rules
+        if rules is None or rules.trend_mode == "off":
+            return None
+        try:
+            if pos.quantity <= 0 or pos.opened_at is None:
+                return None
+            closes, why = self._trend_closes(now)
+            if not closes:
+                return TrendVerdict(False, reason=f"no chart to read: {why}")
+            return donchian_trend_verdict(
+                occ_symbol=pos.occ_symbol, closes=closes, opened_at=pos.opened_at, rules=rules)
+        except Exception:
+            log.exception("trend: the verdict failed for %s; the chart-reading exit will not "
+                          "fire on it this cycle and every other rule still runs",
+                          getattr(pos, "occ_symbol", "?"))
+            return None
+
     def _rules_at(self, now: dt.datetime) -> ExitRules | None:
         """``exit_rules`` with the release-aware session-end flatten (R17D-B).
 
@@ -3782,6 +3946,10 @@ class Engine:
                      for p in self.portfolio.open_positions}
         for lot_key in [k for k in self._loser_peaks if k not in held_lots]:
             self._loser_peaks.pop(lot_key, None)
+        # The give-back rung's memory (PROFIT-TURN), forgotten the same way and for the same
+        # reason: a re-opened contract is a new lot and starts with no peak.
+        for lot_key in [k for k in self._giveback_states if k not in held_lots]:
+            self._giveback_states.pop(lot_key, None)
         for pos in list(self.portfolio.open_positions):
             # Per position, not per stage.
             #
@@ -3903,6 +4071,14 @@ class Engine:
                         f"other exit rule still ran this cycle with no "
                         f"trail.")
                     trail_stop, trail_sized = None, False
+                # PROFIT-TURN: the give-back rung's verdict for this cycle, computed BEFORE
+                # `should_exit` so the memory sees every reading whichever rung then sells.
+                # `None` while the switch is off -- nothing read, kept or written.
+                giveback_reading = self._giveback_reading(
+                    pos, now=now, sellable=sellable, quote=quote, quote_age_s=quote_age_s)
+                # PROFIT-TURN: the chart-reading exit's verdict, built from the closed
+                # 1-minute bars the drive already reads. `None` while `trend_mode` is "off".
+                trend_verdict = self._trend_verdict(pos, now=now)
                 decision = should_exit(
                     now=now,
                     entry_price=pos.avg_cost,
@@ -3962,6 +4138,13 @@ class Engine:
                     # read or kept. See `_loser_cut_peak`.
                     peak_bid=self._loser_cut_peak(
                         pos, now=now, quote=quote, quote_age_s=quote_age_s),
+                    # The give-back rung's verdict (PROFIT-TURN), read by GIVEBACK and by
+                    # nothing else; `None` while the switch is off.
+                    giveback=giveback_reading,
+                    # The chart-reading exit's verdict (PROFIT-TURN), read by TREND and by
+                    # nothing else. `trend=` above is a different thing: the hold-extension
+                    # float. Without this argument `trend_mode="act"` was a silent no-op.
+                    trend_verdict=trend_verdict,
                     rules=self._rules_at(now),
                 )
                 if decision.reason is ExitReason.TRAIL:
@@ -3998,6 +4181,23 @@ class Engine:
                 else:
                     self.last_exit_look[pos.occ_symbol] = (
                         str(decision.reason), decision.detail)
+                if ((giveback_reading is not None or trend_verdict is not None)
+                        and not decision.should_close and self.exit_rules is not None):
+                    # The reader of the give-back and chart-reading rungs' work (PROFIT-TURN):
+                    # `/api/positions` serves `last_exit_look`'s text as `exit_detail`, so
+                    # whether the give-back gate is armed, the peak and the price a sale waits
+                    # for, and what the closed 1-minute bars say, are said where the operator
+                    # looks. Only while a switch is on and the lot is still held: a sale says
+                    # what it needs to in its own detail.
+                    reason_text, detail_text = self.last_exit_look[pos.occ_symbol]
+                    if giveback_reading is not None:
+                        detail_text += " | " + giveback_look_text(
+                            giveback_reading, paid=pos.avg_cost,
+                            gate_dollars=self.exit_rules.giveback_gate_dollars)
+                    if trend_verdict is not None:
+                        detail_text += " | " + trend_look_text(
+                            trend_verdict, mode=self.exit_rules.trend_mode)
+                    self.last_exit_look[pos.occ_symbol] = (reason_text, detail_text)
                 if self.exit_arms_enabled:
                     # EA-2: the shadow, after the real decision and before the
                     # sell, in its OWN try. It is pure computation (its ledger
@@ -4256,7 +4456,14 @@ class Engine:
                         # back that is still held.
                         after = self.portfolio.positions.get(pos.occ_symbol)
                         if after is not None and not after.is_open:
-                            self._profit_taken_at[pos.occ_symbol] = now
+                            # A reason that is a gain only when the round trip was one
+                            # (GIVEBACK: a gap down from the peak is sold under the price paid)
+                            # is not filed as a profit sale when it realised a loss: the loss
+                            # cooling-off holds it, for its longer window.
+                            lost = (decision.reason in COOLOFF_NEEDS_A_GAIN
+                                    and (after.last_round_trip or 0.0) < 0.0)
+                            if not lost:
+                                self._profit_taken_at[pos.occ_symbol] = now
                 except VenueMismatch as exc:
                     # The third gate, and the only one that can fire after an
                     # order has actually been placed. `broker.venue` passed the
