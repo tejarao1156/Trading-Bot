@@ -307,6 +307,11 @@ def test_stacked_lots_beside_thirty_windows_are_reported_exactly_as_before():
     (40) are still counted over LOTS, exactly as they were. Pinned on purpose:
     changing either is a different decision from this one, and it must be
     taken as one.
+
+    This pins a decision recorded, not a fix: the gate counts independent
+    windows, but the hit rate and the sample are still computed over lots.
+    The follow-up row reads: "the hit rate and sample are computed over lots,
+    not independent windows".
     """
     stacked = [_lot(2000 + j, resolved_at=_own_window(0), right=True)
                for j in range(10)]
