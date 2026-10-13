@@ -886,12 +886,6 @@ def render_timing_report(timing: Mapping[str, Any]) -> str:
                 f"contract budget at {band['fires_with_one_within_budget']}; cheapest ask seen "
                 + ("n/a" if cheapest is None else f"${cheapest:.2f} (${cheapest * 100:.0f} a "
                                                   "contract)"))
-        tiers = act.get("tiers")
-        if tiers:
-            lines.append(
-                f"      signals the live system could have acted on (every bar read already "
-                f"final at the fill): {tiers['as_seen_live']}; bars written after the fact "
-                f"(recorded, never judged): {tiers['after_the_fact']}")
         for pricing in ea.PRICING:
             lines.extend("  " + ln for ln in _cell_line(arm["primary"][pricing]))
     real = summary["late_skip_real"]
@@ -1065,11 +1059,12 @@ def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> in
                                   want_wait=want_wait, want_timing=want_timing)
         except Exception as exc:  # one bad session must not erase the others; say so
             why_failed = f"{day}: FAILED ({type(exc).__name__}: {exc}); excluded"
-            res = SessionResult(day=day, status=ea.STATUS_UNLOADABLE, notes=[why_failed],
-                                waited=want_wait,
+            res = SessionResult(day=day, status=ea.STATUS_UNLOADABLE,
+                                notes=[why_failed] if want_wait else [], waited=want_wait,
                                 timing_status=ea.STATUS_UNLOADABLE if want_timing else None,
                                 timing_notes=[why_failed] if want_timing else [])
-        notes.extend(res.notes)
+        # a date computed for the timing arms alone adds nothing to the DRIVE-WAIT notes
+        (notes if res.waited else timing_notes).extend(res.notes)
         timing_notes.extend(res.timing_notes)
         results.append(res)
 

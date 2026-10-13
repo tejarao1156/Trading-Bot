@@ -1602,9 +1602,8 @@ def timing_protocol(config: Mapping[str, Any]) -> dict[str, Any]:
             "extension": "the most extended bar close so far, from the open",
             "resume": "a bar that closes beyond its own open in the drive's direction, after "
                       "the bar that made the pullback",
-            "signal": "the bar's close, on the market's clock; as_seen_live only when every "
-                      "bar read was already final when the fill was received, and a row that "
-                      "is not is recorded and never judged",
+            "signal": "the instant the last bar read was held final, never before the signal "
+                      "bar closed; a bar first held after the deadline is no signal",
             "fill": "the first snapshot received at or after the signal, never the snapshot "
                     "the contract was chosen on",
         },
@@ -1632,15 +1631,20 @@ class Bar1m:
     final_at: dt.datetime
     """The first cycle at which this version was served as final. Only a bar with one is a bar.
 
-    On a session recorded live it is seconds after the bar closes; on a session whose bars
-    were written after the fact it is days later. The close is the same market fact either
-    way, so a signal is placed at the bar's close and this stamp only labels the signal's
-    provenance (``as_seen_live``): the rule FLIP-A applies to its bars."""
+    On a session recorded live it is seconds after the bar closes (a median of about 30 s, 65 s
+    at most); on a session whose bars were written after the fact it is days later. It is the
+    instant the recorder's own cycle, the same cycle the live drive reads its bars on, could
+    first hold the close, so a signal is never placed before it."""
 
     @property
     def closes_at(self) -> dt.datetime:
         """The instant the bar is complete: a bar still forming is not a bar."""
         return self.ts + dt.timedelta(seconds=60)
+
+    @property
+    def known_at(self) -> dt.datetime:
+        """The instant a reader could hold this bar's final close: never before it closed."""
+        return max(self.closes_at, self.final_at)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1768,7 +1772,8 @@ class WaitSignal:
     """The later bar that closed back in the drive's direction."""
 
     signal_at: dt.datetime | None = None
-    """That bar's close: the instant the signal exists on the market's own clock."""
+    """When the signal existed: the instant the last bar it read (the open's bar through the
+    signal bar) was held final, and never before the signal bar closed."""
 
     extreme: float | None = None
     """The most extended close in the drive's direction known when the pullback was armed."""
@@ -1780,22 +1785,6 @@ class WaitSignal:
     fill: SnapMeta | None = None
     """The first snapshot received at or after the signal: the contract is bought on it."""
 
-    final_by: dt.datetime | None = None
-    """When the last of the bars the signal read (the open's bar through the signal bar) was
-    served as final."""
-
-    @property
-    def as_seen_live(self) -> bool:
-        """Was every bar the signal read already final when the fill was received?
-
-        ``False`` for a session whose bars were written after the fact (their close is the same
-        market fact, but it is not what the live system held then), and for a signal whose bar
-        was served final after the first snapshot that could fill it. Such a row is recorded
-        and is never judged beside a row the live system could have acted on.
-        """
-        return bool(self.ok and self.fill is not None and self.final_by is not None
-                    and self.final_by <= self.fill.ingest_ts)
-
 
 def _no_signal(code: str, reason: str, *, deadline: dt.datetime | None = None,
                armed: Bar1m | None = None) -> WaitSignal:
@@ -1806,15 +1795,17 @@ def wait_signal(fire: Fire, bars: Sequence[Bar1m], timeline: Timeline) -> WaitSi
     """When, if at all, WAIT_PULLBACK would have bought after ``fire``. Pure; reads no chain.
 
     From the session open, bar by bar, with the running extension (the most extended CLOSE in
-    the drive's direction so far, never the session's eventual extreme). On a bar that closes
-    after the fire: the move is *armed* when a close has given back at least
-    :data:`WAIT_PULLBACK_FRACTION` of the extension known before that bar; the first LATER bar
-    that closes beyond its own open in the drive's direction is the signal, and it exists at
-    that bar's close (a bar still forming is not a bar). The contract is chosen on the snapshot
-    held then, and the fill is the first snapshot received after, inside the deadline: a
-    signal on a close fills on the next snapshot, never the same one. A minute with no
-    finalised bar is a hole in the tape the extension was read from: no signal (unknown, never
-    a flat minute).
+    the drive's direction so far, never the session's eventual extreme). On a bar the live
+    system came to hold after the fire: the move is *armed* when a close has given back at
+    least :data:`WAIT_PULLBACK_FRACTION` of the extension known before that bar; the first
+    LATER bar that closes beyond its own open in the drive's direction is the signal. The
+    signal exists when the last bar it read was held final (a bar still forming is not a
+    bar), the contract is chosen on the snapshot held then, and the fill is the first snapshot
+    received after, inside the deadline: a signal on a close fills on the next snapshot, never
+    the same one. A minute with no finalised bar is a hole in the tape the extension was read
+    from: no signal (unknown, never a flat minute). A bar the recorder only held after the
+    deadline (a session whose bars were written after the fact) is a bar the live system did
+    not have: no signal, and said so, never read as a move that did not pull back.
     """
     session = session_for(fire.market_date)
     if session is None:
@@ -1830,18 +1821,24 @@ def wait_signal(fire: Fire, bars: Sequence[Bar1m], timeline: Timeline) -> WaitSi
     armed: Bar1m | None = None
     armed_extreme = armed_reach = None
     signal: Bar1m | None = None
-    used: list[Bar1m] = []
+    held_by: dt.datetime | None = None
     t = session.open.astimezone(ET)
-    while t < deadline:
+    one_minute = dt.timedelta(minutes=1)
+    while t + one_minute < deadline:          # a bar that closes at the deadline is too late
         bar = by_ts.get(t)
         if bar is None:
             return _no_signal("bars_missing", f"no finalised one-minute bar at {t:%H:%M} ET: a "
                               "hole in the tape the extension is read from is not a flat minute",
                               deadline=deadline, armed=armed)
-        if bar.closes_at >= deadline:
-            break
-        used.append(bar)
-        if bar.closes_at > fire.at and extreme is not None:
+        held_by = bar.known_at if held_by is None else max(held_by, bar.known_at)
+        if held_by >= deadline:
+            return _no_signal("bars_not_held_in_time",
+                              f"the {t:%H:%M} ET bar was first held final at "
+                              f"{held_by.astimezone(ET):%Y-%m-%d %H:%M} ET, at or after the "
+                              f"{WAIT_DEADLINE_ET:%H:%M} deadline: the live system did not have "
+                              "it (a session whose bars were written after the fact)",
+                              deadline=deadline, armed=armed)
+        if bar.known_at > fire.at and extreme is not None:
             reach = (extreme - open_px) if up else (open_px - extreme)
             if reach > _PRICE_EPS:
                 if armed is None:
@@ -1855,7 +1852,7 @@ def wait_signal(fire: Fire, bars: Sequence[Bar1m], timeline: Timeline) -> WaitSi
                         break
         extreme = bar.close if extreme is None else (
             max(extreme, bar.close) if up else min(extreme, bar.close))
-        t += dt.timedelta(minutes=1)
+        t += one_minute
     if signal is None:
         if armed is None:
             return _no_signal("no_pullback", "the move never gave back a third of its extension "
@@ -1863,7 +1860,8 @@ def wait_signal(fire: Fire, bars: Sequence[Bar1m], timeline: Timeline) -> WaitSi
         return _no_signal("no_resume", "the move pulled back but no bar closed back in the "
                           f"drive's direction before {WAIT_DEADLINE_ET:%H:%M} ET",
                           deadline=deadline, armed=armed)
-    signal_at = signal.closes_at
+    assert held_by is not None
+    signal_at = held_by
     decision, why = timeline.held(signal_at)
     if decision is None:
         return _no_signal("no_snapshot_at_signal", why or "no snapshot held at the signal",
@@ -1878,8 +1876,7 @@ def wait_signal(fire: Fire, bars: Sequence[Bar1m], timeline: Timeline) -> WaitSi
                           deadline=deadline, armed=armed)
     return WaitSignal(ok=True, code="signal", reason="signalled", deadline=deadline,
                       armed_bar=armed, signal_bar=signal, signal_at=signal_at,
-                      extreme=armed_extreme, reach=armed_reach, decision=decision, fill=fill,
-                      final_by=max(b.final_at for b in used))
+                      extreme=armed_extreme, reach=armed_reach, decision=decision, fill=fill)
 
 
 # --------------------------------------------------------------- decisions
@@ -2037,8 +2034,9 @@ def decide_wait_pullback(fire: Fire, signal: WaitSignal,
         "signal_bar": _iso(signal.signal_bar.ts) if signal.signal_bar else None,
         "signal_at": _iso(signal.signal_at), "extreme": signal.extreme, "reach": signal.reach,
         "decision_snapshot": signal.decision.key, "fill_snapshot": signal.fill.key,
-        "deadline": _iso(signal.deadline), "bars_final_by": _iso(signal.final_by),
-        "as_seen_live": signal.as_seen_live})
+        "deadline": _iso(signal.deadline),
+        "signal_bar_closes_at": _iso(signal.signal_bar.closes_at) if signal.signal_bar else None,
+        "signal_bar_final_at": _iso(signal.signal_bar.final_at) if signal.signal_bar else None})
     chain = chain_at(signal.decision)
     if chain is None:
         return TimingDecision(WAIT_PULLBACK, _no_buy(
@@ -2202,30 +2200,11 @@ def skip_cell(records: Iterable[Mapping[str, Any]], arm: str, hold_min: int,
 
 def timing_cell(records: Iterable[Mapping[str, Any]], arm: str, hold_min: int,
                 pricing: str = "S1") -> PairedCell:
-    """The paired cell of one timing arm: the refusal arm's own pairing, else the standard one.
-
-    A WAIT_PULLBACK row whose signal read a bar the live system did not yet hold when the fill
-    was received (``as_seen_live`` false: a session whose bars were written after the fact, or a
-    bar served final just after the fill) is **left out and counted**, never judged beside the
-    rows the live system could have acted on: the tiers are not blended.
-    """
+    """The paired cell of one timing arm: the refusal arm's own pairing, else the standard one."""
     records = list(records)
     if arm == LATE_SKIP:
         return skip_cell(records, arm, hold_min, pricing)
-    if arm != WAIT_PULLBACK:
-        return paired_cell(records, arm, hold_min, pricing)
-    kept, after_the_fact = [], 0
-    for r in records:
-        detail = r.get("detail") or {}
-        if (r.get("arm") == arm and r.get("hold_min") == hold_min and r.get("traded")
-                and not detail.get("as_seen_live")):
-            after_the_fact += 1
-            continue
-        kept.append(r)
-    cell = paired_cell(kept, arm, hold_min, pricing)
-    return PairedCell(cell.arm, cell.hold_min, cell.pricing, cell.rows,
-                      {**cell.excluded, "after_the_fact": after_the_fact},
-                      cell.seen + after_the_fact)
+    return paired_cell(records, arm, hold_min, pricing)
 
 
 # -------------------------------------------------------- real trades (ledger)
@@ -2308,12 +2287,6 @@ def _arm_activity(records: Sequence[Mapping[str, Any]], arm: str) -> dict[str, A
             "fires_with_one_within_budget": sum(1 for d in seen if d["in_band_within_budget"] > 0),
             "cheapest_ask_seen": min(asks) if asks else None,
             "budget_usd": next((d["budget_usd"] for d in seen), None)}
-    if arm == WAIT_PULLBACK:
-        traded = [r for r in mine if r.get("traded")]
-        out["tiers"] = {
-            "as_seen_live": sum(1 for r in traded if (r.get("detail") or {}).get("as_seen_live")),
-            "after_the_fact": sum(1 for r in traded
-                                  if not (r.get("detail") or {}).get("as_seen_live"))}
     return out
 
 

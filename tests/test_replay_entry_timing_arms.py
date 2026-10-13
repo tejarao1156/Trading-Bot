@@ -167,9 +167,18 @@ def test_a_new_arm_resolved_an_older_row(env, without_timing, monkeypatch):
     before = env.payload()
     assert before["records"] and before["timing"]["records"] == [], "the fixture has no wait rows"
     monkeypatch.undo()                          # now the timing arms exist
+    real_chains = ra._chains
+
+    def noted(*a, **k):
+        chains, chain_notes = real_chains(*a, **k)
+        return chains, [*chain_notes, "a note the book reader made"]
+
+    monkeypatch.setattr(ra, "_chains", noted)
     env.run()
     after = env.payload()
     assert _drive_wait_part(after) == _drive_wait_part(before), "an older row was resolved"
+    assert after["notes"] == before["notes"], "a timing-only date added to the DRIVE-WAIT notes"
+    assert "a note the book reader made" in after["timing"]["notes"]
     assert after["timing"]["sessions"][DAY.isoformat()]["status"] == "computed"
     assert after["timing"]["records"]
     # the two sections' key spaces are separate lists: nothing in one is the other's row
