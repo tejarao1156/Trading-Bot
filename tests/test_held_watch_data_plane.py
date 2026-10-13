@@ -295,6 +295,77 @@ def test_the_stock_print_spent_a_window_it_shared_with_nobody(tmp_path: Path):
     assert len(option_ledger) <= SNAPSHOT_REQUESTS_PER_60S * 10
 
 
+def test_the_watch_spent_what_another_process_on_the_key_had_left_it(tmp_path: Path):
+    """The reservation is judged on the WHOLE window as well as on the watch's own share: a
+    blue-green candidate's cold scan (a foreign writer on the same app_key) can leave the shared
+    window nearly full while the watch has sent nothing of its own. The watch must see that and
+    leave the scan its jitter."""
+    from tbot.data.webull_chain import _RollingRequestLimiter
+
+    rows, quotes = _book(**ROOMY)
+    held = sorted(quotes)[:2]
+    tl = Timeline()
+    shared = tmp_path / "rate"
+    reader = WatchReader(tl, quotes, rows)
+    builder = _builder(tmp_path / "a", reader, tl, held, rate=shared)
+    assert builder.fetch(tl.wall()) is not None            # K = 21: share would be 12
+    foreign = _RollingRequestLimiter(48, shared / "option_snapshot.json")
+    tl.t = 3.0
+    for i in range(25):                                    # another process: 25 more in the window
+        foreign.record(tl.wall() + dt.timedelta(milliseconds=i))
+    r = builder.refresh(held, tl.wall())
+    assert r.option_requests == 0, "the watch spent the room another process had already used"
+    assert "shared option window" in r.skipped, r.skipped
+    assert reader.watch_at == []
+
+
+def test_one_short_scan_opened_the_door_to_the_watch(tmp_path: Path):
+    """The reservation reads the LARGEST of the scan's last few request counts: one cut or
+    refused cycle (a breaker, a foreign burst) says little about what the next full one asks."""
+    from tbot.data.webull_chain import _RollingRequestLimiter
+
+    rows, quotes = _book(**TIGHT)
+    held = sorted(quotes)[:2]
+    tl = Timeline()
+    shared = tmp_path / "rate"
+    reader = WatchReader(tl, quotes, rows)
+    builder = _builder(tmp_path / "a", reader, tl, held, rate=shared)
+    for n in range(3):
+        tl.t = n * CYCLE_S
+        builder.fetch(tl.wall())
+        assert builder.refresh(held, tl.wall()).k_last is not None
+    full = max(builder._scan_requests)
+    assert full >= 34
+    # A cycle where another process had spent most of the window: the scan asks only a few.
+    tl.t = 3 * CYCLE_S + 1.0                               # the last real scan has aged out
+    foreign = _RollingRequestLimiter(48, shared / "option_snapshot.json")
+    for i in range(44):
+        foreign.record(tl.wall() - dt.timedelta(milliseconds=500 - i))
+    builder.fetch(tl.wall())
+    assert 0 < builder._cycle_option_requests <= 5, builder._cycle_option_requests
+    tl.t = 3 * CYCLE_S + 70.0                              # the foreign burst has aged out
+    r = builder.refresh(held, tl.wall())
+    assert r.k_last == full, (
+        f"one short scan of {builder._cycle_option_requests} made the reservation {r.k_last}")
+
+
+def test_the_stock_print_spent_more_than_its_own_window(tmp_path: Path):
+    """The stock endpoint has its own cap, and the watch obeys it: a ledger of its own, a
+    refusal that is a skip."""
+    rows, quotes = _book(**ROOMY)
+    held = sorted(quotes)[:2]
+    tl = Timeline()
+    reader = WatchReader(tl, quotes, rows)
+    builder = _builder(tmp_path, reader, tl, held, stock_requests_per_60s=3)
+    assert builder.fetch(tl.wall()) is not None
+    for i in range(8):
+        tl.t = 2.0 + i
+        r = builder.refresh(held, tl.wall())
+    assert len(reader.watch_stock_at) == 3, reader.watch_stock_at
+    assert r.stock is None and r.stock_requests == 0
+    assert len(reader.watch_at) == 8, "the stock cap held back the option read"
+
+
 # ===================================================== a refusal is not a wait
 def test_the_watch_waited_for_a_budget_that_was_spent(tmp_path: Path):
     """Honour a limit by not asking, never by waiting: a tick the rule refuses returns at once
