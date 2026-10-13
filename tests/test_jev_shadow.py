@@ -664,15 +664,21 @@ def test_the_drive_prompt_named_the_strategys_side(tmp_path, monkeypatch, provid
 
 
 def test_a_drive_view_was_asked_on_a_tape_that_was_not_there(tmp_path, monkeypatch, provider):
+    """Each of these readings sits on one of the tape's offsets, but the newest is six
+    minutes old at 09:55: the bot recorded nothing since, and nothing is asked."""
     rig = session_rig(tmp_path, monkeypatch)
-    for i in range(3):                       # three points, but the newest is 20 minutes old
-        add_spot(rig.ledger_path, et(9, 31 + i), 400.0 + i)
+    for minute in (34, 44, 49):
+        add_spot(rig.ledger_path, et(9, minute), 400.0 + minute / 10.0)
     rig.at(9, 55)
     rig.shadow.run_pass()
     assert provider.call_count == 0
     add_spot(rig.ledger_path, et(9, 55), 405.0, age_s=400)        # recorded, but stale
     rig.shadow.run_pass()
     assert provider.call_count == 0, "an old reading is not a tape"
+    add_spot(rig.ledger_path, et(9, 55, 20), 405.5)                # a fresh reading: now it is
+    rig.at(9, 55, 30)
+    rig.shadow.run_pass()
+    assert provider.call_count == 1
 
 
 def test_the_witness_read_the_ledger_write_time_instead_of_the_reading(tmp_path, monkeypatch,
@@ -689,7 +695,7 @@ def test_the_witness_read_the_ledger_write_time_instead_of_the_reading(tmp_path,
             " contracts_usable, data_age_s, age_is_measured, recorded_at)"
             " VALUES (?,?,?,?,?,?,?,?,?)",
             (f"k{i}", at.astimezone(dt.UTC).isoformat(), "webull_chain", 400.0 + i, 10, 9, 4, 1,
-             et(9, 34 + i).astimezone(dt.UTC).isoformat()))
+             et(9, (31, 33, 35, 36, 38)[i]).astimezone(dt.UTC).isoformat()))
     conn.commit()
     conn.close()
     rig.at(9, 38)
