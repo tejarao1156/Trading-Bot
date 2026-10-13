@@ -1212,6 +1212,18 @@ DEFAULTS: dict[str, Any] = {
     # per-request timeout bounds one request; this bounds the stage, which is
     # the thing the trading loop actually has to fit inside.
     "llm_cycle_budget_s": 15.0,
+    # --- host sleep (OPS-D1) ---
+    # How many seconds of wall clock the monotonic clock may fail to see inside
+    # one cycle before the cycle is declared to have straddled a host sleep and
+    # sends nothing. The process's own budgets all run on `time.monotonic()`,
+    # which does not advance while the machine sleeps, so a cycle that slept 13
+    # minutes (6 Oct 2026) kept its start clock, read "13 min to close" and
+    # placed a flatten after the bell. 20 s sits between a healthy cycle's
+    # sub-second clock disagreement and the shortest sleep that matters (a
+    # 45 s DarkWake). Bounded 5 to 300 s: below, clock slew could trip it;
+    # above, it is the watchdog's timeout and guards nothing. See
+    # `tbot.ops.hostclock`.
+    "host_sleep_gap_s": 20.0,
 }
 
 # Environment variable -> config key. Adding a row is the only step needed to
@@ -1281,6 +1293,9 @@ _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
 ENV_RANGES: dict[str, tuple[float, float]] = {
     "drawdown_halt_fraction": (0.0, 1.0),
+    # A limit that `0` or `1e9` would silently switch off is not a limit: the
+    # sleep guard's own range, the same one the settings table enforces.
+    "host_sleep_gap_s": (5.0, 300.0),
 }
 """The values an environment override may take at all, closed at both ends.
 

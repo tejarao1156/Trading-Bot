@@ -536,6 +536,13 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # the traded universe, and recording beyond where the rules could ever
     # reach answers no question the record will be asked.
     "option_book_max_dte": (0, 365),
+    # The host-sleep guard's limit (`ops/hostclock.py`). Both ends are meanings
+    # rather than taste: under five seconds ordinary clock slew across a long
+    # cycle could trip it and the bot would refuse healthy orders; over five
+    # minutes it is the watchdog's own timeout and the guard no longer guards
+    # anything a person would call a stall. A row outside the range is refused,
+    # so a settings typo cannot switch the guard off.
+    "host_sleep_gap_s": (5.0, 300.0),
 }
 """Hard ranges no configuration row may leave.
 
