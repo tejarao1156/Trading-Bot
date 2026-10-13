@@ -744,10 +744,11 @@ class StockPrint:
     kept here, next to that protocol, so the two are read together.
     """
 
-    __slots__ = ("ask", "bid", "price", "quote_time")
+    __slots__ = ("ask", "bid", "open", "price", "quote_time", "regular_trade_at")
 
     def __init__(self, *, price: float, bid: float | None, ask: float | None,
-                 quote_time: dt.datetime | None) -> None:
+                 quote_time: dt.datetime | None, open: float | None = None,
+                 regular_trade_at: dt.datetime | None = None) -> None:
         if quote_time is not None and quote_time.tzinfo is None:
             # A naive datetime is an error here, not a default to UTC --
             # guessing a zone is how a session ends up an hour wrong, and nothing
@@ -755,10 +756,23 @@ class StockPrint:
             raise ValueError(
                 "webull chain: a stock print's quote_time must be "
                 "timezone-aware")
+        if regular_trade_at is not None and regular_trade_at.tzinfo is None:
+            raise ValueError(
+                "webull chain: a stock print's regular_trade_at must be "
+                "timezone-aware")
         self.price = price
         self.bid = bid
         self.ask = ask
         self.quote_time = quote_time
+        # Carried by the hand-off and read by nothing in this module: the
+        # snapshot's `open` and the time of the last regular-session trade it
+        # came with, kept so the print has the same shape as the reader's own
+        # (the credentialed reader's module is never named here: its safety
+        # test greps `src/` for that name). The book is built from `price` and
+        # `quote_time` alone (`test_the_chain_book_changed_when_the_print_
+        # carried_an_open`); the open is judged by `vendor_open_reading`.
+        self.open = open
+        self.regular_trade_at = regular_trade_at
 
 
 class VendorQuote(Protocol):

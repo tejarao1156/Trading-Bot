@@ -961,10 +961,16 @@ def drive_budget(config: dict, live_cap: float | None = None) -> float:
 
 def official_open_price(series: BarSeries | None,
                         session: Session | None) -> float | None:
-    """The opening print, from the bar stamped exactly at the session open.
+    """The open of the bar stamped exactly at the session open.
+
+    That is the **first print of the 09:30 bar's interval**, not the vendor's
+    published daily open: on the four sessions where both are known they differ
+    by $0.11 to $0.69 against a trigger of about $1.10, with no stable sign
+    (``docs/open-basis.md``). The vendor's open is recorded beside it on every
+    drive read (``open_basis:`` in the log) and does not decide anything yet.
 
     Exactly, not approximately. A bar's timestamp is its **open** by vendor
-    convention, so the 09:30 bar's open is the opening auction print. Falling
+    convention, so this is the first print of that bar. Falling
     back to the earliest bar available would silently measure from 09:35 or
     later on any morning the feed missed a bar, and on TSLA that is not a
     rounding error: the opening half hour averages 35.8 bp per five-minute bar,

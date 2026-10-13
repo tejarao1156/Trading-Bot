@@ -169,10 +169,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from tbot.compute.timeto import market_date
 from tbot.data.bars import Bar, BarSeries, _finite_or_nan
 from tbot.data.chain import OptionQuote, parse_occ_symbol
 from tbot.data.quote_overlay import Overlay
-from tbot.market_calendar import ET
+from tbot.market_calendar import ET, session_for
 
 __all__ = [
     "ARM_KEY",
@@ -180,6 +181,7 @@ __all__ = [
     "BREAKER_THRESHOLD",
     "DEFAULT_DATA_ENDPOINT",
     "MAX_SYMBOLS_PER_REQUEST",
+    "OPEN_READING_MAX_AGE_S",
     "RATE_LIMIT_HTTP_STATUS",
     "STRADDLE_HOLD_S",
     "TBOT_WEBULL_BARS",
@@ -187,7 +189,9 @@ __all__ = [
     "TIMEOUT_COOLDOWN_BASE_S",
     "WATCH_BACKOFF_S",
     "BarFetch",
+    "OpenBasis",
     "StockPrint",
+    "VendorOpen",
     "WebullQuotes",
     "armed_for",
     "breaker_cooldown_s",
@@ -195,9 +199,12 @@ __all__ = [
     "classify_failure",
     "cutoff_after_failure",
     "endpoint_problem",
+    "open_basis",
+    "open_basis_from_reader",
     "overlay_from_snapshot",
     "quote_from_snapshot",
     "straddled",
+    "vendor_open_reading",
 ]
 
 log = logging.getLogger(__name__)
@@ -1009,6 +1016,335 @@ class StockPrint:
     bid: float | None
     ask: float | None
     quote_time: dt.datetime | None
+    open: float | None = None
+    """The snapshot's ``open`` field exactly as the venue sent it, or ``None``.
+
+    **Not necessarily today's.** Before the session's first regular print the
+    venue still sends the PREVIOUS session's open here (360.08 at 04:06 on
+    5 Oct was 2 Oct's). It is only today's when :attr:`regular_trade_at` is dated
+    today and at or after 09:30:00 ET, and that judgement is
+    :func:`vendor_open_reading`'s, made at the decision's own clock. Carried
+    raw, never zero when absent (``_f``), and read by nothing that decides.
+    """
+    regular_trade_at: dt.datetime | None = None
+    """When the venue's last REGULAR-session trade happened (the snapshot's
+    ``last_trade_time``), aware UTC or ``None``. Not ``quote_time`` and not the
+    extended-hours trade stamp: it is the field that dates :attr:`open`."""
+
+
+OPEN_READING_MAX_AGE_S = 300.0
+"""How old the last stock snapshot may be and still be read for its open.
+
+The same five minutes the chain builder allows a previous book's spot to steer
+selection (``webull_chain._PRIOR_SPOT_MAX_AGE_S``, design section 1). A reader
+whose stock endpoint has been failing keeps the last print it read; past this it
+is reported as unreadable with its age rather than passed off as this cycle's.
+"""
+
+VENDOR_OPEN_SOURCE = "webull stock snapshot"
+"""Where a vendor open comes from, as it is written on the record."""
+
+DRIVE_REFERENCE = "bar_open"
+"""What the opening drive measures its move from today. Written on every record
+so a reader of one line cannot mistake which of the two opens decides."""
+
+
+@dataclass(frozen=True, slots=True)
+class VendorOpen:
+    """The vendor's open for the market date, or why it cannot be read.
+
+    ONE of two things, never both and never a blend. ``price`` is a number (with
+    ``basis``, the sentence that makes it today's) or ``None`` (with ``reason``).
+    An open that cannot be shown to be today's is unreadable, not zero and not
+    yesterday's: CLAUDE.md section 2, "unknown is not zero".
+    """
+
+    price: float | None
+    basis: str | None
+    reason: str | None
+    observed_at: dt.datetime | None
+    """When this process read the snapshot (aware UTC), or ``None``."""
+    regular_trade_at: dt.datetime | None
+    """The snapshot's last regular-session trade stamp, when it carried one."""
+    source: str = VENDOR_OPEN_SOURCE
+
+    @property
+    def readable(self) -> bool:
+        return self.price is not None
+
+
+def _unreadable(reason: str, *, observed_at: dt.datetime | None = None,
+                regular_trade_at: dt.datetime | None = None) -> VendorOpen:
+    return VendorOpen(price=None, basis=None, reason=reason,
+                      observed_at=observed_at, regular_trade_at=regular_trade_at)
+
+
+def _aware(value: object) -> dt.datetime | None:
+    return value if isinstance(value, dt.datetime) and value.tzinfo is not None else None
+
+
+def _vendor_open_reading(stock_print: StockPrint | None, *, at: dt.datetime,
+                         observed_at: dt.datetime | None) -> VendorOpen:
+    if _aware(at) is None:
+        return _unreadable("the decision clock carried no timezone, so the "
+                           "market's date cannot be named")
+    seen = _aware(observed_at)
+    if stock_print is None:
+        return _unreadable("no stock snapshot has been read", observed_at=seen)
+    trade_at = _aware(getattr(stock_print, "regular_trade_at", None))
+    if seen is not None:
+        gap_s = (at - seen).total_seconds()
+        if abs(gap_s) > OPEN_READING_MAX_AGE_S:
+            how = (f"{gap_s:.0f}s old" if gap_s > 0
+                   else f"stamped {-gap_s:.0f}s after the decision clock")
+            return _unreadable(
+                f"the last stock snapshot is {how} (limit "
+                f"{OPEN_READING_MAX_AGE_S:.0f}s), so it is not this cycle's",
+                observed_at=seen, regular_trade_at=trade_at)
+    raw_open = getattr(stock_print, "open", None)
+    if raw_open is None:
+        return _unreadable("the snapshot carried no open", observed_at=seen,
+                           regular_trade_at=trade_at)
+    try:
+        price = float(raw_open)
+    except (TypeError, ValueError):
+        price = math.nan
+    if not math.isfinite(price) or price <= 0:
+        return _unreadable(f"the snapshot's open ({raw_open!r}) is not a price",
+                           observed_at=seen, regular_trade_at=trade_at)
+    if trade_at is None:
+        return _unreadable(
+            "the snapshot carried no time for its last regular-session trade, "
+            "so its open cannot be shown to be today's",
+            observed_at=seen)
+    today = market_date(at)
+    session = session_for(today)
+    if session is None:
+        return _unreadable(f"the market is closed on {today}, so there is no "
+                           f"open of the day", observed_at=seen,
+                           regular_trade_at=trade_at)
+    trade_day = market_date(trade_at)
+    if trade_day != today:
+        return _unreadable(
+            f"the last regular-session trade is dated {trade_day} and today is "
+            f"{today}: before the session's first print the snapshot's open is "
+            f"the previous session's", observed_at=seen, regular_trade_at=trade_at)
+    if trade_at < session.open:
+        return _unreadable(
+            f"the last regular-session trade is at "
+            f"{trade_at.astimezone(ET):%H:%M:%S} ET, before the "
+            f"{session.open.astimezone(ET):%H:%M} open",
+            observed_at=seen, regular_trade_at=trade_at)
+    return VendorOpen(
+        price=price,
+        basis=(f"snapshot open; last regular-session trade "
+               f"{trade_at.astimezone(ET):%H:%M:%S} ET on {today}"),
+        reason=None, observed_at=seen, regular_trade_at=trade_at)
+
+
+def vendor_open_reading(stock_print: StockPrint | None, *, at: dt.datetime,
+                        observed_at: dt.datetime | None = None) -> VendorOpen:
+    """The vendor's open for the market date of ``at``, or why it is unreadable.
+
+    **The stale-open trap.** Before the session's first regular print the
+    snapshot's ``open`` is the PREVIOUS session's (360.08 at 04:06 on 5 Oct was
+    2 Oct's, $8.58 from that day's open). The field is today's only when the
+    last REGULAR-session trade it came with is dated today -- on the market's
+    date, never the UTC one (CLAUDE.md section 1) -- and stamped at or after
+    that session's 09:30:00 ET open. Anything else is unreadable and says why.
+
+    ``at`` is the decision's own clock, not the instant the snapshot was read:
+    a print read yesterday evening cannot pass as today's however recent this
+    process thinks it is. ``observed_at`` (aware, optional) dates the read
+    itself; one older (or later) than :data:`OPEN_READING_MAX_AGE_S` is refused.
+
+    Never raises: a failing stage is recorded and the loop continues.
+    """
+    try:
+        return _vendor_open_reading(stock_print, at=at, observed_at=observed_at)
+    except Exception as exc:
+        log.warning("webull quotes: the vendor open could not be read (%s)",
+                    type(exc).__name__, exc_info=True)
+        return _unreadable(f"the open could not be read ({type(exc).__name__})")
+
+
+def _px(value: float | None) -> str:
+    return "unknown" if value is None else f"{value:.4f}"
+
+
+def _hms(value: dt.datetime | None) -> str:
+    return "unknown" if value is None else f"{value.astimezone(ET):%H:%M:%S}"
+
+
+def _hm(value: dt.datetime | None) -> str:
+    return "unknown" if value is None else f"{value.astimezone(ET):%H:%M}"
+
+
+@dataclass(frozen=True, slots=True)
+class OpenBasis:
+    """Both opens at one drive read, the gap between them and how much of the
+    trigger it is. **A record, never an input**: nothing that decides reads it.
+
+    ``bar_open`` is the open of the 09:30 bar -- the FIRST PRINT of that bar's
+    interval, which is what the drive measures from today
+    (:data:`DRIVE_REFERENCE`). ``vendor`` is the vendor's published daily open or
+    the reason it cannot be read. The two differed by $0.11 to $0.69 on the four
+    sessions where both are known, against a trigger of about $1.10
+    (``docs/open-basis.md``); this record is how the later switch to the vendor
+    open gets decided from sessions, not from four.
+
+    The difference is ``bar_open - vendor_open`` (so a bar open above the vendor
+    open is positive) and ``share_of_trigger`` carries its sign: ``abs`` is the
+    share the research note tabulates.
+    """
+
+    at: dt.datetime
+    bar_open: float | None
+    bar_open_at: dt.datetime | None
+    bar_source: str
+    vendor: VendorOpen
+    threshold: float
+
+    @property
+    def vendor_open(self) -> float | None:
+        return self.vendor.price
+
+    @property
+    def difference(self) -> float | None:
+        if self.bar_open is None or self.vendor.price is None:
+            return None
+        return self.bar_open - self.vendor.price
+
+    @property
+    def trigger(self) -> float | None:
+        """The move in dollars that fires the drive, measured from the bar open
+        exactly as ``read_drive`` measures it: threshold x bar open."""
+        if self.bar_open is None:
+            return None
+        try:
+            value = float(self.threshold) * self.bar_open
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value > 0 else None
+
+    @property
+    def share_of_trigger(self) -> float | None:
+        diff, trigger = self.difference, self.trigger
+        if diff is None or trigger is None:
+            return None
+        return diff / trigger
+
+    @property
+    def bar_label(self) -> str:
+        return f"{self.bar_source} (first print of its minute)"
+
+    def as_dict(self) -> dict:
+        v = self.vendor
+        return {
+            "at": self.at.isoformat(),
+            "bar_open": self.bar_open,
+            "bar_open_at": (self.bar_open_at.isoformat()
+                            if self.bar_open_at is not None else None),
+            "bar_source": self.bar_label,
+            "vendor_open": v.price,
+            "vendor_basis": v.basis,
+            "vendor_unreadable": v.reason,
+            "vendor_source": v.source,
+            "vendor_observed_at": (v.observed_at.isoformat()
+                                   if v.observed_at is not None else None),
+            "vendor_regular_trade_at": (v.regular_trade_at.isoformat()
+                                        if v.regular_trade_at is not None else None),
+            "difference": self.difference,
+            "trigger": self.trigger,
+            "share_of_trigger": self.share_of_trigger,
+            "threshold": self.threshold,
+            "drive_reference": DRIVE_REFERENCE,
+        }
+
+    def line(self) -> str:
+        """One greppable line: ``key=value`` pairs, unknown spelled ``unknown``."""
+        v = self.vendor
+        parts = [f"at={_hms(self.at)}", f"bar_open={_px(self.bar_open)}",
+                 f"bar_ts={_hm(self.bar_open_at)}",
+                 f'bar_src="{self.bar_label}"']
+        if v.readable:
+            age = (max(0.0, (self.at - v.observed_at).total_seconds())
+                   if v.observed_at is not None else None)
+            parts += [f"vendor_open={_px(v.price)}", f'vendor_src="{v.source}"',
+                      f"vendor_seen={_hms(v.observed_at)}",
+                      f"vendor_last_regular_trade={_hms(v.regular_trade_at)}",
+                      f"vendor_age_s={'unknown' if age is None else f'{age:.0f}'}"]
+        else:
+            parts += ["vendor_open=unreadable", f'vendor_src="{v.source}"',
+                      f"vendor_seen={_hms(v.observed_at)}",
+                      f'vendor_why="{v.reason}"']
+        diff, share = self.difference, self.share_of_trigger
+        parts += [f"diff={'unknown' if diff is None else f'{diff:+.4f}'}",
+                  f"trigger={_px(self.trigger)}",
+                  f"share={'unknown' if share is None else f'{share:+.1%}'}",
+                  f"drive_reference={DRIVE_REFERENCE}"]
+        return " ".join(parts)
+
+
+def open_basis(*, at: dt.datetime, bar_open: float | None, bar_source: str,
+               vendor: VendorOpen, threshold: float,
+               bar_open_at: dt.datetime | None = None) -> OpenBasis:
+    """One drive read's record of the two opens. Never raises.
+
+    ``bar_open`` is what the drive read (``DriveReading.session_open``): a
+    non-finite or non-positive one is ``None`` here, never carried as a price.
+    ``bar_open_at`` defaults to the session's open on the market date of ``at``
+    (the bar the drive reads is the one stamped exactly then), or ``None`` on a
+    day with no session.
+    """
+    try:
+        px = float(bar_open) if bar_open is not None else None
+    except (TypeError, ValueError):
+        px = None
+    if px is not None and (not math.isfinite(px) or px <= 0):
+        px = None
+    stamp = bar_open_at
+    if stamp is None and px is not None:
+        try:
+            session = session_for(market_date(at))
+            stamp = session.open if session is not None else None
+        except Exception:
+            stamp = None
+    return OpenBasis(at=at, bar_open=px, bar_open_at=stamp, bar_source=bar_source,
+                     vendor=vendor, threshold=threshold)
+
+
+def open_basis_from_reader(reader: object, symbol: str, *, at: dt.datetime,
+                           bar_open: float | None, bar_source: str,
+                           threshold: float) -> OpenBasis:
+    """The record for one drive read, asking the shared ``reader`` what vendor
+    open it holds for ``symbol``. Never raises, never asks the venue.
+
+    A reader with no ``vendor_open`` (a fake, an older reader) or one that
+    answers something else is ``unreadable`` with that reason: absent is not
+    zero, and a guess is not an open.
+
+    The call is a plain attribute call on purpose. It used to be
+    ``getattr(reader, "vendor_open", None)``, and the dead-symbol guard
+    (``test_the_real_tree_has_no_dead_symbols_outside_the_shipped_baseline``)
+    cannot see a method looked up by a string: ``vendor_open`` and
+    ``vendor_open_reading`` read as unreachable, which is also what a record
+    nobody calls looks like.
+    """
+    vendor: VendorOpen | None = None
+    try:
+        if hasattr(reader, "vendor_open"):
+            answer = reader.vendor_open(symbol, at=at)  # type: ignore[attr-defined]
+            vendor = answer if isinstance(answer, VendorOpen) else None
+    except Exception as exc:
+        log.warning("webull quotes: asking the reader for the vendor open "
+                    "failed (%s)", type(exc).__name__, exc_info=True)
+        vendor = _unreadable(f"the reader could not report its open "
+                             f"({type(exc).__name__})")
+    if vendor is None:
+        vendor = _unreadable("the reader holds no vendor open to report")
+    return open_basis(at=at, bar_open=bar_open, bar_source=bar_source,
+                      vendor=vendor, threshold=threshold)
 
 
 def quote_from_snapshot(row: dict) -> Snapshot | None:
@@ -1694,11 +2030,17 @@ class WebullQuotes:
         self._watch_failures = 0
         self._watch_open_until: float | None = None
         self._watch_openings = 0
-        # The wall clock, read for exactly one purpose: `BarFetch.requested_at`
-        # (and the reopen time `bar_breaker_reason` prints). Never used to
-        # decide whether the breaker is open -- that is `_clock`, monotonic.
+        # The wall clock, read for exactly two purposes: `BarFetch.requested_at`
+        # (and the reopen time `bar_breaker_reason` prints), and the instant a
+        # stock snapshot was read (`_stock_prints`, the open record). Never used
+        # to decide whether the breaker is open -- that is `_clock`, monotonic.
         self._wall_clock: Callable[[], dt.datetime] = (
             lambda: dt.datetime.now(dt.UTC))
+        # The last stock print this process read per symbol, with the instant
+        # it was read: what `vendor_open` reduces. In memory only -- the value
+        # lives at the vendor and is re-read by the first chain build after a
+        # restart. Written by `stock_snapshot`, read by `vendor_open`.
+        self._stock_prints: dict[str, tuple[StockPrint, dt.datetime]] = {}
 
     # ------------------------------------------------------------------ arming
     @classmethod
@@ -2220,7 +2562,21 @@ class WebullQuotes:
             self._record_failure(exc, 1, "stock_snapshot", sent=sent_at)
             return None
         self._record_success("stock_snapshot", sent=sent_at)
-        return self._stock_print_from(resp, symbol)
+        stock_print = self._stock_print_from(resp, symbol)
+        if stock_print is not None:
+            # OPEN-BASIS-RECORD: keep the print and the instant it was read for
+            # `vendor_open`. ONLY the scan's own read records it (the watch's
+            # `watch_stock_snapshot` reads through the same `_stock_print_from`
+            # and does not), and `_stock_print_from` stays a pure reader.
+            try:
+                self._stock_prints[str(symbol).strip().upper()] = (
+                    stock_print, self._wall_clock().astimezone(dt.UTC))
+            except Exception:
+                # A record kept for a reader. It must never cost the cycle the
+                # print it was asked for.
+                log.warning("webull quotes: the stock print for %r was not kept "
+                            "for the open record", symbol, exc_info=True)
+        return stock_print
 
     @staticmethod
     def _stock_print_from(resp: Any, symbol: str) -> StockPrint | None:
@@ -2248,8 +2604,38 @@ class WebullQuotes:
             log.warning("webull quotes: stock snapshot for %r carried no "
                         "readable price", symbol)
             return None
-        return StockPrint(price=price, bid=_f(row, "bid"), ask=_f(row, "ask"),
-                          quote_time=_when(row, "quote_time"))
+        # `open` and `last_trade_time` used to be dropped here, so the only
+        # second opinion on the 09:30 bar's open was read and thrown away every
+        # cycle. Kept RAW: whether the open is today's is `vendor_open_reading`'s
+        # call, made at the decision's own clock, never this method's.
+        stock_print = StockPrint(
+            price=price, bid=_f(row, "bid"), ask=_f(row, "ask"),
+            quote_time=_when(row, "quote_time"),
+            open=_f(row, "open"),
+            regular_trade_at=_when(row, "last_trade_time"))
+        return stock_print
+
+    def vendor_open(self, symbol: str, *, at: dt.datetime) -> VendorOpen:
+        """The vendor's open for ``symbol`` on the market date of ``at``, or why
+        it cannot be read. Never raises, never asks the venue.
+
+        Reads the print the chain build's :meth:`stock_snapshot` kept (one per
+        symbol, with the instant it was read). Nothing is persisted: the value
+        lives at the vendor, so a restart re-reads it with the first chain build
+        and the history of what it said lives in the ``open_basis:`` log line.
+        See :func:`vendor_open_reading` for what makes it today's.
+        """
+        try:
+            key = str(symbol or "").strip().upper()
+            held = self._stock_prints.get(key) if key else None
+            if held is None:
+                return vendor_open_reading(None, at=at)
+            stock_print, seen = held
+            return vendor_open_reading(stock_print, at=at, observed_at=seen)
+        except Exception as exc:
+            log.warning("webull quotes: the vendor open for %r could not be "
+                        "read", symbol, exc_info=True)
+            return _unreadable(f"the open could not be read ({type(exc).__name__})")
 
     # ----------------------------------------------------- the held-position watch
     # HELD-WATCH-A (docs/held-watch.md). Two reads that exist for the idle gap between
