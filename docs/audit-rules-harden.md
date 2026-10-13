@@ -108,6 +108,17 @@ and, more importantly, it refuses ones a producer never meant it to:
   what keeps them passing). The lab runs on the live snapshot in the live
   process and on recorded books in replay, and its premise is that "the difference
   between a book and the bot has to be the strategy, not the plumbing".
+* **The candidate, run on the copy.** With the symmetric half applied and `lab.py`
+  UNCHANGED, over the 32 test files that touch the lab, the signal desk, the rule engine
+  or R9 (638 tests): `test_the_repricer_is_never_handed_the_books_own_spot` FAILS on its
+  first assertion ("the fixture cannot show a refusal if it never buys anything": the lab
+  book that bought on the 900 s book no longer does), the differential's 1,000-triple test
+  fails as designed (101 triples), and one test unrelated to R9 failed only because the
+  fresh copy had no `__pycache__` (it asserts an import does no I/O and the child
+  interpreter wrote a .pyc). With the lab one-liner added, 8 of those files (301 tests:
+  the rule tests, the staleness tests, both lab files, both signal-desk files and the new
+  ones) pass except the same differential test. Not run with the one-liner: the other
+  lab files.
 * There is no `rules.py`-only discriminator: `underlying_age_s == 0.0` is also what a
   genuinely fresh book carries (and is the audit's own probe, "row 299 / spot 0"), and
   keying on `intent.meta` would be a hidden coupling worse than the hole.
