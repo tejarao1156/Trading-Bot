@@ -584,7 +584,7 @@ DEFAULTS: dict[str, Any] = {
     # default (the R17D-A lesson) -- so flipping that default would have changed
     # nothing, silently. A key nobody has seen has no stale row.
     #
-    # Why it may ship on: it only RECORDS. The shadow evaluates four pre-set rules on
+    # Why it may ship on: it only RECORDS. The shadow evaluates five pre-set rules on
     # the very snapshot and quote `should_exit` used and writes what each would have
     # done; it places, cancels, amends and previews nothing, and its ledger work is
     # bounded (`tbot.engine.EXIT_ARMS_FLUSH_BUDGET_S`) so a locked or slow ledger

@@ -9433,7 +9433,7 @@ def create_app(state: DashboardState) -> FastAPI:
 
     @app.get("/api/exit_arms")
     def exit_arms() -> dict[str, Any]:
-        """The four exit arms graded against the real exits, per arm.
+        """The live exit arms graded against the real exits, per arm.
 
         EA-4. The writer is ``Engine._exit_arms_step`` (behind
         ``exit_arms_shadow_enabled``, ON by default); this reads the ``exit_shadow`` rows
