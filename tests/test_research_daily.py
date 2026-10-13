@@ -419,6 +419,45 @@ def test_an_unreadable_ledger_was_read_as_no_trades(tmp_path):
     assert env.step(res, "entry_track")["status"] == "skipped"
 
 
+def test_a_ledger_that_copied_but_was_not_a_ledger_was_read_as_no_trades(tmp_path):
+    """The failed backup stops a file that is not a database (the test above). A valid sqlite
+    file with none of the ledger's tables passes the copy, and only the tracker's own read can
+    refuse it: that second guard had no test, and without it the tracker said ``no_data``
+    (nothing to track) beside two tools that ran on a file with no trades in it."""
+    env = Env(tmp_path)
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(env.ledger) + suffix).unlink(missing_ok=True)
+    con = sqlite3.connect(env.ledger)
+    con.execute("CREATE TABLE unrelated (x)")
+    con.commit()
+    con.close()
+    res = env.run()
+    ledger = res.report["ledger"]
+    assert ledger["copied"] is True, "the copy is what passed; the read is what must fail"
+    assert ledger["error"] and "could not be read as a ledger" in ledger["error"]
+    assert env.calls() == [], "a tool was run on a file that is not a ledger"
+    assert {s["status"] for s in res.report["steps"]} == {"skipped"}
+    assert env.step(res, "entry_track")["status"] == "skipped"
+    assert res.report["overall"] == "failed" and res.exit_code == 1
+
+
+def test_a_day_where_every_step_had_no_data_was_called_ok(tmp_path):
+    """Three steps that each measured nothing read as ``ok`` overall: the named test for an
+    empty step only asserted ``overall != ok`` with another step always below its floor.
+    Nothing was measured, so the day is ``incomplete``, and still exit 0 (no step failed)."""
+    older = dt.date(2026, 10, 9)
+    env = Env(tmp_path, trips=[(at(older, 10, 0), at(older, 10, 30))])
+    env.write_fake("entry_arms", Fake(code=4, out="NO FINDING: /x/parquet/option_book holds no "
+                                                  "trading-day partition in range.\n"))
+    env.write_fake("exit_arms", Fake(code=4, out="closed real lots: 0   trading days: 0\n"
+                                                 "NO CLOSED WEBULL ROUND TRIPS WERE RECORDED\n"))
+    res = env.run()
+    assert {s["name"]: s["status"] for s in res.report["steps"]} == {
+        "entry_arms": "no_data", "entry_track": "no_data", "exit_arms": "no_data"}
+    assert res.report["overall"] == "incomplete"
+    assert res.report["counts"]["no_data"] == 3 and res.exit_code == 0
+
+
 # ------------------------------------------------------------ the classifiers
 def _child(code, out="", err=""):
     return rd.Child(code, out, err, 0.1)
