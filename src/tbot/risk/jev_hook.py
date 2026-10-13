@@ -14,6 +14,9 @@ What it reads, and what it refuses to be:
   imports). The file is opened ``O_NONBLOCK``, must be a regular file and is read
   at most :data:`MAX_BOARD_BYTES`: a named pipe, a hung mount or a runaway file
   is "no view", never a stalled cycle. The loop never waits on a model.
+* **A board whose own ``written_at`` is older than five minutes (or than the entry
+  max age, if smaller) is NO EFFECT**, however fresh an entry in it looks: the fire
+  ordinal in its header is only as current as the sidecar that wrote it.
 * **A missing, unreadable, malformed, oversized, wrong-schema, for-another-date or
   stale board is NO EFFECT**, with the reason, and a MISSED row recorded
   (:class:`HookLog`). Never ``no``, never a refusal: absent evidence is not
@@ -91,6 +94,11 @@ NAMED_STRATEGY = "opening_drive"
 drive's own constant, because this module may not import it."""
 
 DEFAULT_MAX_AGE_MIN = 20.0
+BOARD_HEARTBEAT_MAX_S = 300.0
+"""The board's own ``written_at`` must be younger than this (or the entry max age, if
+that is smaller). The sidecar rewrites the board on every pass, 30 s in session and
+60 s outside, so a board older than five minutes was written by a sidecar that is no
+longer running, and the fire ordinal in its header is the last one it saw."""
 MAX_BOARD_BYTES = 256 * 1024
 MAX_LOG_BYTES = 1_000_000
 _THROTTLE_S = 300.0
@@ -426,6 +434,23 @@ def _decide(data_dir: Path, config: Mapping, rights: list[str], now: dt.datetime
     board = read_board(data_dir / BOARD_FILENAME)
     if not board.ok:
         return Decision(Outcome.MISSED, board.reason)
+    # The header names the NEXT fire. Its ordinal is only as current as the sidecar
+    # that wrote it: if the sidecar died after a fill, the header still says the fire
+    # that has already happened, and an old answer about that fire would be read as
+    # an answer about this one. An entry's own age cannot show it (the entry is
+    # about the old fire), so the board's own stamp is checked as well, whatever
+    # `llm_jev_board_max_age_min` is raised to.
+    written_age_s = (now - board.written_at).total_seconds() if board.written_at else None
+    heartbeat_s = min(_max_age_min(config) * 60.0, BOARD_HEARTBEAT_MAX_S)
+    if written_age_s is None or written_age_s < -_FUTURE_SLACK_S:
+        return Decision(Outcome.MISSED, "the board's own stamp is not usable (in the future "
+                        "of this clock or absent), so its header cannot be trusted",
+                        age_s=written_age_s)
+    if written_age_s > heartbeat_s:
+        return Decision(Outcome.MISSED,
+                        "the board has not been rewritten within its heartbeat limit, so the "
+                        "sidecar may be dead and its header's fire ordinal is not trusted",
+                        age_s=written_age_s)
     if board.drive_date != day or board.next_ordinal is None:
         return Decision(Outcome.MISSED, "the board's drive header is not for this market date")
     subject = f"drive|{day}|{board.next_ordinal}"

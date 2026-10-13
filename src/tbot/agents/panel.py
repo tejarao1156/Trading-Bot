@@ -329,6 +329,15 @@ class AgentPanel:
             "budget_s": self.budget_s,
             "prompt_refusals": self.refusals,
         }
+        # Which gate this layer's client was built with. ``DenyAll`` means every
+        # request is refused at the door, so ``enabled`` above (a router and a
+        # callable exist) must not be read as "can send".
+        gate = getattr(self.call, "gate", None)
+        if gate is not None:
+            try:
+                out["gate"] = str(gate.status().get("gate", ""))
+            except Exception:
+                out["gate"] = "unreadable"
         if self.router is not None:
             out["router"] = self.router.status(now)
         if self.catalog is not None:

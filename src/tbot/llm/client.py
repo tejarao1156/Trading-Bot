@@ -621,6 +621,10 @@ class OpenRouterClient:
         stage budget when it is there."""
         def call(model: ModelSpec, prompt: str, timeout_s: float | None = None):
             return self.call(model, prompt, need_json=need_json, timeout_s=timeout_s)
+        # Carried so the dashboard's model card can say whether this layer can send
+        # at all: a client built with DenyAll answers every request NOT_SENT, and a
+        # card that said "enabled, available" for it would be a stale-looking-fine lie.
+        call.gate = self.gate                                     # type: ignore[attr-defined]
         return call
 
     # ------------------------------------------------------------ the new path

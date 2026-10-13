@@ -136,3 +136,60 @@ def test_an_unreadable_board_took_the_card_down(tmp_path, bad):
     body = served(tmp_path)
     assert body["jev"]["available"] is False
     assert "jev sidecar" in drawn(body, tmp_path)["rows"]
+
+
+# --------------------------------------------- the old layer, behind the L1 deny-all gate
+LISTING_URL = "https://openrouter.ai/api/v1/models"
+
+
+def _old_layer(tmp_path, monkeypatch):
+    """The bot's own in-process free-model layer, built exactly as ``app`` builds it."""
+    import respx
+    from httpx import Response
+
+    from tbot.app import _build_agents
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-test-key-not-used")
+    cfg = {**load_config(env={}), "data_dir": str(tmp_path)}
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(LISTING_URL).mock(return_value=Response(200, json={"data": []}))
+        panel, closers = _build_agents(cfg)
+    return cfg, panel, closers
+
+
+def test_the_old_layer_said_available_while_its_gate_denied_every_call(tmp_path, monkeypatch):
+    """With the merged L1 gate the old in-process layer is built with ``DenyAll`` and can
+    never send, yet ``/api/router`` kept saying ``enabled: true, available: true`` for it
+    (the verifier's 'one difference'). It now says it is not available, and why, and
+    the page draws that plainly. A layer built with a gate that can send is unchanged."""
+    from _permissive_gate import PermissiveTestGate
+
+    from tbot.llm.client import OpenRouterClient
+
+    cfg, panel, closers = _old_layer(tmp_path, monkeypatch)
+    try:
+        assert panel is not None
+        client = TestClient(create_app(DashboardState(config=cfg, agents=panel)))
+        body = client.get("/api/router").json()
+        assert body["available"] is False, "a layer that can never send was called available"
+        assert body["enabled"] is False and body["gate"] == "DenyAll"
+        assert "denied by the L1 gate" in body["why"]
+        assert "jev" in body, "the board's line is still served beside it"
+        html = drawn(body, tmp_path)
+        assert "denied by the L1 gate" in html["rows"] and html["tag"] == "denied"
+        assert "denied by the L1 gate" in html["note"]
+        assert ">yes<" not in html["rows"] and "live" not in html["tag"]
+
+        # the counter-case: the same panel whose client could send is still reported live
+        permissive = OpenRouterClient(api_key="k", gate=PermissiveTestGate())
+        try:
+            panel.call = permissive.as_callable(need_json=True)
+            live = client.get("/api/router").json()
+            assert live["available"] is True and live["enabled"] is True
+            assert live.get("gate") == "PermissiveTestGate" and "why" not in live
+            assert drawn(live, tmp_path)["tag"] == "live"
+        finally:
+            permissive.close()
+    finally:
+        for close in closers:
+            close()

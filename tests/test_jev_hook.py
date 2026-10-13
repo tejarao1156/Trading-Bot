@@ -175,6 +175,45 @@ def test_the_max_age_is_the_hosts_and_a_bad_value_is_never_looser(tmp_path):
         assert r19_the_model_may_only_lower(intent(), context(sub, max_age=bad)).passed, bad
 
 
+def test_a_dead_sidecars_old_answer_refused_the_next_fire(tmp_path):
+    """The verifier's probe. The sidecar answered about fire 1 and died; fire 1 filled;
+    45 minutes later fire 2 is evaluated. The header still says next_ordinal 1, the
+    entry about fire 1 is 45 minutes old, and with the age lever raised to 60 it would
+    be read as an answer about fire 2. The board's own stamp is what shows the sidecar
+    is gone."""
+    ctx = context(tmp_path, max_age=60)
+    post(tmp_path, view(word="no", minutes_ago=45), ordinal=1, written_ago=44)
+    verdict = r19_the_model_may_only_lower(intent(right="C"), ctx)
+    assert verdict.passed, "a dead sidecar's old answer about fire 1 refused fire 2"
+    assert verdict.detail.startswith("MISSED") and "heartbeat" in verdict.detail
+    (row,) = log_rows(tmp_path)
+    assert row["outcome"] == "MISSED" and row["age_s"] == 44 * 60
+    assert not (tmp_path / "llm_jev_latch.json").exists(), "a no-effect must not latch"
+
+    # the counter-case: a live sidecar (board written 30 s ago, answer 3 minutes old)
+    live = tmp_path / "live"
+    live.mkdir()
+    post(live, view(word="no", minutes_ago=3), ordinal=1, written_ago=0.5)
+    refused = r19_the_model_may_only_lower(intent(right="C"), context(live, max_age=60))
+    assert refused.passed is False and "drive|2026-10-05|1" in refused.detail
+
+
+@pytest.mark.parametrize("written_ago, refuses", [
+    (0.0, True), (4.9, True), (5.5, False), (30.0, False)])
+def test_the_boards_heartbeat_bound_is_five_minutes_at_most(tmp_path, written_ago, refuses):
+    """A fresh answer does not save a board the sidecar stopped rewriting: the bound is
+    five minutes whatever the entry max age is raised to."""
+    post(tmp_path, view(word="no", minutes_ago=4.0), ordinal=1, written_ago=written_ago)
+    verdict = r19_the_model_may_only_lower(intent(right="C"), context(tmp_path, max_age=60))
+    assert verdict.passed is (not refuses), (written_ago, verdict)
+
+
+def test_a_board_stamped_in_the_future_was_trusted(tmp_path):
+    post(tmp_path, view(word="no", minutes_ago=4.0), ordinal=1, written_ago=-5.0)
+    verdict = r19_the_model_may_only_lower(intent(right="C"), context(tmp_path))
+    assert verdict.passed and "not usable" in verdict.detail
+
+
 def test_an_answer_for_another_fire_refused_an_entry(tmp_path):
     """The board holds the view for drive|date|1; the drive's next fire is ordinal 2."""
     post(tmp_path, view(subject="drive|2026-10-05|1"), ordinal=2)
@@ -553,6 +592,7 @@ def test_the_readout_showed_a_dead_sidecar_as_healthy(tmp_path):
     missing = jev_hook.summary(tmp_path / "nowhere", NOW)
     assert missing["available"] is False and "missing" in missing["note"]
     assert jev_hook.summary(None, NOW)["available"] is False
+    post(tmp_path, view(word="no"))          # the sidecar is back: a fresh board
     r19_the_model_may_only_lower(intent(), context(tmp_path))
     out = jev_hook.summary(tmp_path, NOW)
     assert out["hook_today"] == {"REFUSED": 1} and out["latched_today"] is True

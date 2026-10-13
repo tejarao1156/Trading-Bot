@@ -9453,7 +9453,17 @@ def create_app(state: DashboardState) -> FastAPI:
                              "the deterministic path decides at its own "
                              "confidence ceiling")}
         try:
-            return {"available": True, "jev": jev, **panel.status(now)}
+            status = panel.status(now)
+            if status.get("gate") == "DenyAll":
+                # Built with the L1 deny-all gate: it can never send, so "enabled" and
+                # "available" would say something false about it. The reason is the
+                # answer, and the page draws it as one.
+                why = ("denied by the L1 gate: this layer's client was built with "
+                       "DenyAll and every call is refused, so the deterministic path "
+                       "decides")
+                return {"available": False, "enabled": False, "gate": "DenyAll",
+                        "why": why, "note": why, "jev": jev}
+            return {"available": True, "jev": jev, **status}
         except Exception as exc:                   # never break the panel
             log.debug("agent layer status unavailable", exc_info=True)
             return {"available": False, "jev": jev,
