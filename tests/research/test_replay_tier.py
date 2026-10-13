@@ -764,6 +764,7 @@ def test_a_bar_with_an_impossible_price_was_kept(tmp_path):
 
 @pytest.mark.parametrize("mutate, message", [
     (lambda h: h["entry"].update(rule="buy_the_dip"), "closed set"),
+    (lambda h: h["entry"].update(rule=["follow_move"]), "closed set"),
     (lambda h: h["entry"].update(treshold=0.3), "unknown entry key"),
     (lambda h: h["entry"].update(threshold=0.003), "PERCENT"),
     (lambda h: h["entry"].update(at_minute="09:30"), "09:31"),
@@ -782,6 +783,15 @@ def test_a_misspelt_registry_key_was_ignored_silently(tmp_path, mutate, message)
     mutate(h)
     with pytest.raises(rt.RegistryError, match=message):
         rt.load_registry(write_registry(tmp_path, [h]))
+
+
+def test_a_key_written_twice_in_the_registry_kept_the_last(tmp_path):
+    path = write_registry(tmp_path, [FOLLOW])
+    text = path.read_text()
+    assert '"threshold": 0.3' in text
+    path.write_text(text.replace('"threshold": 0.3', '"threshold": 0.9, "threshold": 0.3'))
+    with pytest.raises(rt.RegistryError, match="written twice"):
+        rt.load_registry(path)
 
 
 def test_a_registry_without_a_stated_cost_or_cutoff_was_given_defaults(tmp_path):

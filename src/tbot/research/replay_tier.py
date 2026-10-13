@@ -342,6 +342,16 @@ def _reject_constant(token: str) -> Any:
     raise RegistryError(f"{token} is not valid JSON in a registry")
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A key written twice would keep only the last value: refuse rather than choose."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise RegistryError(f"the key {key!r} is written twice in one object")
+        out[key] = value
+    return out
+
+
 def _number(value: Any, where: str, *, lo: float, hi: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise RegistryError(f"{where} must be a number, got {value!r}")
@@ -373,7 +383,7 @@ def _parse_entry(raw: Any, who: str) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise RegistryError(f"{who}: entry must be an object")
     rule = raw.get("rule")
-    if rule not in ENTRY_RULES:
+    if not isinstance(rule, str) or rule not in ENTRY_RULES:
         raise RegistryError(
             f"{who}: entry.rule {rule!r} is not in the closed set {sorted(ENTRY_RULES)}")
     required, optional = _ENTRY_KEYS[rule]
@@ -402,7 +412,7 @@ def _parse_exit(raw: Any, who: str) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise RegistryError(f"{who}: exit must be an object")
     rule = raw.get("rule")
-    if rule not in EXIT_RULES:
+    if not isinstance(rule, str) or rule not in EXIT_RULES:
         raise RegistryError(f"{who}: exit.rule {rule!r} is not in the closed set {list(EXIT_RULES)}")
     keys = _EXIT_KEYS[rule]
     unknown = set(raw) - {"rule", *keys}
@@ -434,7 +444,8 @@ def load_registry(path: Path | str) -> Registry:
     p = Path(path)
     try:
         blob = p.read_bytes()
-        data = json.loads(blob.decode("utf-8"), parse_constant=_reject_constant)
+        data = json.loads(blob.decode("utf-8"), parse_constant=_reject_constant,
+                          object_pairs_hook=_reject_duplicate_keys)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RegistryError(f"cannot read registry {p.name}: {exc}") from exc
     if not isinstance(data, Mapping):
@@ -535,8 +546,6 @@ def read_registry_log(path: Path | str) -> RegistryLog:
             if not isinstance(name, str) or not isinstance(sha, str) or len(sha) != 64:
                 raise ValueError("name or sha256 is malformed")
             stamp = dt.datetime.fromisoformat(str(row["registered_at"]))
-        except NaiveTimestampError:
-            raise
         except (ValueError, KeyError, TypeError) as exc:
             raise RegistryLogError(f"{where} cannot be read: {exc}") from exc
         try:
@@ -1053,7 +1062,9 @@ def grade(registry: Registry, log: RegistryLog, load_bars: Callable[[], BarLoad]
     started = _aware(clock(), "the evaluation's start")
     _require_registered(registry, log, started)
     load = load_bars()
-    k = log.k
+    # The family is at least what is graded here: a log that somehow lacked a graded
+    # hypothesis would otherwise divide the bar by zero or understate it.
+    k = max(log.k, len(registry.hypotheses))
     rows: list[dict[str, Any]] = []
     for h in registry.hypotheses:
         windows: list[Window] = []
