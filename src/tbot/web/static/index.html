@@ -3854,6 +3854,37 @@ function renderShadow(d){
         +(bad?`, ${rc.failures} FAILED (${esc(rc.last_failure||"unknown")})`:"")+`.</div>`);
     }
   }
+  // The arms (LEARN-RICH-SHADOW 2): the contract each arm would have taken on the first fire of
+  // a session with the cost gate, the spread rule and the rich skip lifted. Counterfactuals,
+  // read SEPARATELY, one observation per arm per SESSION, and below the floor "not enough yet"
+  // with no win/loss split (the server serves none).
+  const ar=d.arms;
+  if(ar && typeof ar==="object" && Array.isArray(ar.arms)){
+    lines.push(`<div class="muted"><b>Arms</b> `+(ar.enabled===false?`(switched off). `:"")
+      +`${esc(ar.definition||"")}</div>`);
+    ar.arms.forEach(a=>{
+      const r=a.result||{};
+      const byDate=a.rows_by_market_date||{};
+      const perDate=Object.keys(byDate).map(k=>`${k}: ${byDate[k]}`).join(" · ");
+      const verdict=(r.verdict==="measured" && r.interval)
+        ? `would have made money in ${r.independent_wins} of ${r.effective_n} non-overlapping holds (modelled, before fees); true rate likely ${Math.round(r.interval[0]*100)}% to ${Math.round(r.interval[1]*100)}%`
+        : `not enough yet: ${Math.min(r.sessions||0, r.effective_n||0)} of ${ar.floor||floor} sessions graded`;
+      lines.push(`<div class="muted">${esc(a.label||a.signal||"")}: ${a.rows||0} row(s) over `
+        +`${a.market_dates||0} session(s)`+(perDate?` (${esc(perDate)})`:"")
+        +`. ${esc(verdict)}. `
+        +(a.last_recorded_at?`Last recorded ${esc(etStamp(a.last_recorded_at))} (${esc(durText(a.last_recorded_age_s))} ago).`
+                            :"None recorded yet.")+`</div>`);
+    });
+    const ac=ar.recorder;
+    if(ac && typeof ac==="object"){
+      const bad=(ac.failures||0)>0;
+      lines.push(`<div${bad?' style="color:var(--warn)"':' class="muted"'}>Arm recorder since this process started: `
+        +`${ac.rows_written||0} written on ${ac.sessions_staged||0} first fires, `
+        +`${ac.rows_duplicate||0} already held by the session, ${ac.arms_missing||0} arms with no priceable contract, `
+        +`${ac.unpriced||0} contracts the drive could not have priced`
+        +(bad?`, ${ac.failures} FAILED (${esc(ac.last_failure||"unknown")})`:"")+`.</div>`);
+    }
+  }
   const grace=Number(d.grace_hours)||4;
   if(d.waiting>0) lines.push(`<div class="muted">${d.waiting} waiting for their hold to end.</div>`);
   if(d.due>0) lines.push(`<div style="color:var(--warn)">${d.due} due and not yet graded. `

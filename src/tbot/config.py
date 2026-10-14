@@ -1597,6 +1597,19 @@ DEFAULTS: dict[str, Any] = {
     # A ceiling on NEW lifted rows per Eastern market date (a long refused day cannot flood
     # the table). Read from the table, so a restart does not reset it.
     "shadow_rich_lifted_max_rows_per_day": 600,
+    # LEARN-RICH-SHADOW 2 (14 Oct 2026): the ARMS. On the first cycle the opening drive fires in
+    # a session, per direction, record the contract three arms would have taken with the cost
+    # gate, the spread rule and the rich skip LIFTED (N0 the nearest legal expiry, L1 the
+    # nearest 5-9 DTE, L2 the nearest 10+ DTE), as shadow rows of the signals
+    # `opening_drive_arm_N0` / `_L1` / `_L2`, graded by the same resolver at the same hold.
+    # Evidence for the operator's own section-4 decision about the friction ceiling, which has
+    # NOT been made: RECORD-ONLY (no intent, no order, no decision moves), ON (record-only
+    # features ship ON), one row per arm per session per direction. A NEW key on purpose.
+    # Rollback is this set to false plus a restart; rows already written stay and are graded.
+    "shadow_arms_enabled": True,
+    # A stated backstop on NEW arm rows per Eastern market date. The key (one row per arm per
+    # session per direction) already caps a day at 3 arms x 2 directions = 6.
+    "shadow_arms_max_rows_per_day": 6,
     # --- the trade post-mortem (tbot.storage.postmortem, PM-2) ---
     # Why each closed round trip won or lost, split into the move, volatility,
     # time decay, spread and fees, from the option book already on disk. On by

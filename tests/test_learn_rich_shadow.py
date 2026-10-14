@@ -762,7 +762,8 @@ def test_a_new_reader_of_shadow_prediction_decided_nothing_about_the_lifted_rows
     reader fails here until someone decides -- the way the readers below each decided."""
     needle = re.compile(r"shadow_prediction\b|load_shadow_predictions|graded_by_signal|"
                         r"pending_predictions|unresolved_due_times|record_forward_cycle|"
-                        r"record_rich_lifted|resolve_due\(")
+                        r"record_rich_lifted|record_arm_batch|shadow_arm_session|"
+                        r"load_arm_sessions|resolve_due\(")
     found = set()
     for base in (ROOT / "src", ROOT / "scripts"):
         for p in base.rglob("*.py"):

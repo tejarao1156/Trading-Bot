@@ -85,6 +85,7 @@ from tbot.compute.opening_drive import (
     ChartInput,
     DriveFunnel,
     OpeningDriveLog,
+    arm_picks,
     book_captured_at,
     book_refusal,
     chart_gate_mode,
@@ -2874,6 +2875,26 @@ class Application:
                               written, result.at)
         except Exception:
             log.exception("shadow loop: rich-lifted recording failed; cycle unaffected")
+        # LEARN-RICH-SHADOW 2: the arms staged on THIS cycle (the first the drive fired in this
+        # session and direction). After the real candidates and the rich-lifted rows; its own
+        # guard so a failure cannot silence the resolution below.
+        try:
+            dash = getattr(self, "dashboard", None)
+            arms = getattr(dash, "arms", None)
+            if (result is not None and arms is not None
+                    and arms.cycle_at == result.at):
+                arm_stats = getattr(dash, "arms_stats", None)
+                if arm_stats is None:
+                    arm_stats = shadow_loop.ArmStats()
+                    with contextlib.suppress(Exception):
+                        dash.arms_stats = arm_stats
+                written = shadow_loop.record_arm_batch(
+                    self.conn, arms, config=config, stats=arm_stats)
+                if written:
+                    log.debug("shadow loop: %d arm row(s) recorded for %s", written,
+                              result.at)
+        except Exception:
+            log.exception("shadow loop: arm recording failed; cycle unaffected")
         try:
             root = config.get("parquet_dir") or ""
             if root:
@@ -4678,6 +4699,70 @@ def _stage_rich_lifted(
                     "unaffected", exc_info=True)
 
 
+def _stage_arms(
+    state: DashboardState, *, reading, snapshot: ChainSnapshot, result: CycleResult,
+    config: dict, vols, surface, view, asof: dt.date, now: dt.datetime, budget: float,
+    held, cooled, confidence: float, drive_occ: str | None,
+) -> None:
+    """RECORD-ONLY: stage the contract each ARM would take on the cycle the drive first fires.
+
+    LEARN-RICH-SHADOW 2 (14 Oct 2026). The cost gate and the spread rule, not the dollar cap,
+    decide what the drive buys; under them a 5-9 DTE contract was eligible in 2 of 12 recorded
+    fire sessions and a 10+ DTE one in 0 of 12. Changing the ceiling is the operator's
+    decision and has not been made, so the evidence is collected without it: three arms (N0
+    the nearest legal expiry, L1 the nearest 5-9 DTE, L2 the nearest 10+ DTE), each the
+    highest-|delta| contract inside the delta band within the drive's budget, with the cost
+    gate, the spread rule and the rich skip lifted and every other stage kept, priced by the
+    drive's own ``reprice`` then ``entry_limit`` under its own budget.
+
+    Once per session and direction (``state.arm_sessions_done``; the table's key makes a
+    restart write once too): the independent unit is the SESSION, and a 75-cycle day must not
+    look like 75 observations. Called right after ``select_contract`` whether or not it found
+    anything, and builds no ``OrderIntent``: the only thing it touches is the one record-only
+    attribute it sets. Never raises.
+    """
+    try:
+        if not bool(config.get("shadow_arms_enabled", True)):
+            return
+        right = "C" if reading.direction == "up" else "P"
+        day = market_date(result.at)
+        done = getattr(state, "arm_sessions_done", None)
+        if done is None or (day, right) in done:
+            return
+        qty = _sized_for_level(1, result.level)
+        if qty <= 0:
+            return
+        limits: dict = {}
+
+        def priced(q: OptionQuote):
+            rp = reprice(q, surface=surface, live_spot=snapshot.spot, asof=asof,
+                         staleness_s=snapshot.data_age_s, now=now)
+            if rp is None:
+                return None
+            el = entry_limit(
+                rp, view.mark(q.occ_symbol) if view is not None else None,
+                max_cost=budget)
+            if el is None:
+                return None
+            limits[q.occ_symbol] = el
+            return el.price
+
+        res = arm_picks(snapshot, reading, asof=asof, config=config, vols=vols,
+                        budget=budget, priced=priced, held=held, cooled_off=cooled)
+        if res is None:
+            return                      # not firing, or the book was refused whole: not a look
+        batch = shadow_loop.build_arm_batch(
+            res, limits=limits, vols=vols, band=drive_rich_band(config), quantity=qty,
+            cycle_at=result.at, right=right, direction=reading.direction,
+            fire_move=reading.move, spot=snapshot.spot, spot_source=snapshot.source,
+            confidence=confidence, drive_occ=drive_occ)
+        done.add((day, right))
+        state.arms = batch
+    except Exception:
+        log.warning("shadow loop: could not stage the arms; the cycle is unaffected",
+                    exc_info=True)
+
+
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
@@ -4757,6 +4842,7 @@ def _opening_drive_intents(
     # cycle that did not fire (or did buy) can never hand the writer the previous cycle's rows;
     # the writer also refuses a batch whose `cycle_at` is not this cycle's clock.
     state.rich_lifted = None
+    state.arms = None
     if reading.chart is not None:
         _log_chart_verdict(reading)
     if bar_stage is not None:
@@ -4963,6 +5049,13 @@ def _opening_drive_intents(
     quote = select_contract(snapshot, reading, asof=asof, config=config,
                             vols=vols, budget=budget, offered=_offered, held=held,
                             cooled_off=cooled)
+    # LEARN-RICH-SHADOW 2: RECORD-ONLY, once per session and direction, whether or not the
+    # selection found anything. It prices with its own function (`_offered` above records
+    # what the refusal sentences read) and builds no intent; see `_stage_arms`.
+    _stage_arms(state, reading=reading, snapshot=snapshot, result=result, config=config,
+                vols=vols, surface=surface, view=view, asof=asof, now=now, budget=budget,
+                held=held, cooled=cooled, confidence=confidence,
+                drive_occ=quote.occ_symbol if quote is not None else None)
     if quote is None:
         # The stages the selection just ran, counted over the same book: which one took the
         # survivors to zero, and which single rule alone would have left candidates. Built

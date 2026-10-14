@@ -30,6 +30,8 @@ from tbot.storage.db import utcnow_iso, write_lock
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "ARM_SIGNALS",
+    "COUNTERFACTUAL_SIGNALS",
     "DEGRADED_JOIN_S",
     "DESK_BLOCKED_MARKERS",
     "DETECTS",
@@ -41,11 +43,15 @@ __all__ = [
     "SignalRecord",
     "TimestampRepair",
     "UnresolvedRows",
+    "arm_rows_by_market_date",
+    "arm_slot_taken",
     "candidate_columns",
+    "count_arm_rows",
     "count_signal_rows",
     "degraded_windows",
     "graded_by_signal",
     "has_prediction",
+    "load_arm_sessions",
     "load_context",
     "load_shadow_predictions",
     "normalise_prediction_timestamps",
@@ -70,6 +76,17 @@ RICH_SKIP_RULE = "RICH_SKIP"
 """The ``refusing_rule`` of a counterfactual row. Not a risk rule's code: nothing in
 ``tbot.risk`` can emit it, so a row carrying it can never be mistaken for a candidate a risk rule
 refused."""
+
+ARM_SIGNALS = ("opening_drive_arm_N0", "opening_drive_arm_L1", "opening_drive_arm_L2")
+"""The ``signal`` of an ARM row (LEARN-RICH-SHADOW 2): the contract the opening drive WOULD have
+taken, on the cycle it first fired in a session, with the cost gate, the spread rule and the
+rich-expiry skip lifted. One row per arm per session per direction. Never ``opening_drive``;
+every reader that must not see them excludes them by these names."""
+
+COUNTERFACTUAL_SIGNALS = (RICH_LIFTED_SIGNAL, *ARM_SIGNALS)
+"""Every signal that is a counterfactual: written, graded and read apart from the bot's own
+record. A reader of ``shadow_prediction`` that computes a statement about what the bot proposed
+excludes exactly these."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,7 +196,8 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                             hold_hours: float, risk_allowed: bool,
                             refusing_rule: str | None, quantity: int,
                             resolve_after: dt.datetime,
-                            context: Mapping[str, object] | None = None) -> bool:
+                            context: Mapping[str, object] | None = None,
+                            arm_context: Mapping[str, object] | None = None) -> bool:
     """Write one ranked candidate. Idempotent on ``(cycle_at, occ_symbol)``.
 
     ``False`` when the key is already held by a DIFFERENT ``signal``: the
@@ -194,6 +212,13 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
     writes nothing there and the statement above is the statement it always
     was. A failure to write the context is logged and does NOT cost the
     prediction: the row is the evidence, the context is its annotation.
+
+    ``arm_context`` (LEARN-RICH-SHADOW 2) marks an ARM row and is the opposite: the session
+    slot in ``shadow_arm_session`` -- unique on ``(market_date, signal, right)`` -- is claimed
+    FIRST, in the same lock, and a slot already held means the session already has this arm
+    for this direction: nothing is written and ``False`` is returned, so a restart on the same
+    session, or a loop that fires every minute, writes one row. The slot is released again if
+    the prediction itself is then declined.
 
     ``ON CONFLICT ... DO UPDATE`` rather than ``DO NOTHING``: a cycle retried
     before this row's own resolution touches nothing new, but the columns
@@ -227,8 +252,18 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
         return False
     cycle_at = cycle_at.astimezone(dt.UTC)
     resolve_after = resolve_after.astimezone(dt.UTC)
+    claimed = False
     try:
         with write_lock():
+            if arm_context is not None:
+                claimed = _claim_arm_slot(
+                    conn, cycle_at=cycle_at, occ_symbol=occ_symbol, right=right,
+                    signal=signal, market_date=market_date, dte=dte, context=arm_context,
+                    now=now)
+                if not claimed:
+                    log.info("arm %s for %s %s not recorded: the session already has it",
+                             signal, market_date.isoformat(), right)
+                    return False
             cur = conn.execute(
                 """INSERT INTO shadow_prediction
                      (cycle_at, market_date, rank, occ_symbol, root, right,
@@ -272,6 +307,9 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                 log.info("shadow prediction %s at %s not recorded for %r: "
                          "already recorded this cycle for another strategy",
                          occ_symbol, cycle_at.isoformat(), signal)
+                if claimed:
+                    _release_arm_slot(conn, market_date=market_date, signal=signal,
+                                      right=right)
                 return False
             if context is not None:
                 _write_context(conn, cycle_at=cycle_at, occ_symbol=occ_symbol,
@@ -280,7 +318,109 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
         return True
     except sqlite3.Error as exc:
         log.warning("shadow prediction not recorded: %s", exc)
+        if claimed:
+            try:
+                with write_lock():
+                    _release_arm_slot(conn, market_date=market_date, signal=signal,
+                                      right=right)
+            except sqlite3.Error:
+                pass
         return False
+
+
+def _claim_arm_slot(conn: sqlite3.Connection, *, cycle_at: dt.datetime, occ_symbol: str,
+                    right: str, signal: str | None, market_date: dt.date, dte: int | None,
+                    context: Mapping[str, object], now: str) -> bool:
+    """Claim the ``(market_date, signal, right)`` slot with the arm's measurements.
+
+    ``True`` when this call wrote the slot, ``False`` when it was already held. Called under the
+    write lock. ``cycle_at`` is the key instant the prediction is stored under; the true cycle
+    instant is ``context["cycle_at"]``. A number nobody could read is NULL, never 0.0.
+    """
+    true_at = context.get("cycle_at")
+    true_iso = (true_at.astimezone(dt.UTC).isoformat()
+                if isinstance(true_at, dt.datetime) and true_at.tzinfo is not None
+                else cycle_at.isoformat())
+    text = context.get("same_as")
+    basis = context.get("limit_basis")
+    cur = conn.execute(
+        """INSERT INTO shadow_arm_session
+             (market_date, signal, right, arm, cycle_at, key_cycle_at, occ_symbol, dte,
+              abs_delta, cost, spread_dollars, spread_fraction, friction, rich_premium,
+              rich_band, stages_failed, same_as, fire_move, limit_basis, recorded_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(market_date, signal, right) DO NOTHING""",
+        (market_date.isoformat(), signal or "", right, str(context.get("arm") or ""),
+         true_iso, cycle_at.isoformat(), occ_symbol, dte,
+         _number(context.get("abs_delta")), _number(context.get("cost")),
+         _number(context.get("spread_dollars")), _number(context.get("spread_fraction")),
+         _number(context.get("friction")), _number(context.get("rich_premium")),
+         _number(context.get("rich_band")), str(context.get("stages_failed") or "NONE"),
+         None if text is None else str(text), _number(context.get("fire_move")),
+         None if basis is None else str(basis), now))
+    return cur.rowcount > 0
+
+
+def _release_arm_slot(conn: sqlite3.Connection, *, market_date: dt.date,
+                      signal: str | None, right: str) -> None:
+    conn.execute("DELETE FROM shadow_arm_session WHERE market_date = ? AND signal = ? "
+                 "AND right = ?", (market_date.isoformat(), signal or "", right))
+
+
+def arm_slot_taken(conn: sqlite3.Connection, *, market_date: dt.date, signal: str,
+                   right: str) -> bool:
+    """Does this session already hold this arm for this direction? ``False`` on any error."""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM shadow_arm_session WHERE market_date = ? AND signal = ? "
+            "AND right = ?", (market_date.isoformat(), signal, right)).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def count_arm_rows(conn: sqlite3.Connection, market_date: dt.date) -> int | None:
+    """Arm rows on one Eastern market date, all arms and both directions; ``None`` if unreadable."""
+    try:
+        row = conn.execute("SELECT count(*) FROM shadow_arm_session WHERE market_date = ?",
+                           (market_date.isoformat(),)).fetchone()
+    except sqlite3.Error:
+        return None
+    return int(row[0]) if row is not None else None
+
+
+def arm_rows_by_market_date(conn: sqlite3.Connection, signal: str) -> dict[str, int]:
+    """``{market_date: rows}`` for one arm, oldest first (at most two a date: C and P)."""
+    try:
+        rows = conn.execute(
+            "SELECT market_date, count(*) FROM shadow_arm_session WHERE signal = ? "
+            "GROUP BY market_date ORDER BY market_date", (signal,)).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {str(r[0]): int(r[1]) for r in rows}
+
+
+def load_arm_sessions(conn: sqlite3.Connection,
+                      signal: str | None = None) -> dict[tuple[str, str], dict]:
+    """``{(key_cycle_at, occ_symbol): measurements}`` for the arm rows, keyed like the
+    prediction they annotate. ``{}`` on a ledger without the table."""
+    sql = ("SELECT market_date, signal, right, arm, cycle_at, key_cycle_at, occ_symbol, dte, "
+           "abs_delta, cost, spread_dollars, spread_fraction, friction, rich_premium, "
+           "rich_band, stages_failed, same_as, fire_move, limit_basis "
+           "FROM shadow_arm_session")
+    params: tuple = ()
+    if signal is not None:
+        sql += " WHERE signal = ?"
+        params = (signal,)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return {}
+    names = ("market_date", "signal", "right", "arm", "cycle_at", "key_cycle_at",
+             "occ_symbol", "dte", "abs_delta", "cost", "spread_dollars", "spread_fraction",
+             "friction", "rich_premium", "rich_band", "stages_failed", "same_as",
+             "fire_move", "limit_basis")
+    return {(r[5], r[6]): dict(zip(names, tuple(r), strict=True)) for r in rows}
 
 
 def _number(raw: object) -> float | None:

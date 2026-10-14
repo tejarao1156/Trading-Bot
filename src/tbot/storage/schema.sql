@@ -590,6 +590,47 @@ CREATE TABLE IF NOT EXISTS shadow_prediction_context (
 CREATE INDEX IF NOT EXISTS ix_shadow_context_signal_date
     ON shadow_prediction_context(signal, market_date);
 
+-- One graded observation per ARM per SESSION per direction (LEARN-RICH-SHADOW 2).
+--
+-- An arm is the contract the opening drive WOULD have taken on the cycle it first fired, with
+-- the cost gate, the spread rule and the rich-expiry skip lifted (signals
+-- `opening_drive_arm_N0`, `_L1`, `_L2`; the rows themselves are in `shadow_prediction`, graded
+-- by the same resolver). The independent unit is the session, so the natural key of this table
+-- IS `(market_date, signal, right)`: the primary key is the guard that a restart on the same
+-- session, or a loop that fires seventy-five times, writes ONE row, not seventy-five. It lives
+-- here and not as a unique index on `shadow_prediction` because that table's key cannot be
+-- widened without a rebuild and it holds many rows per signal per day.
+--
+-- `cycle_at` is the cycle's TRUE instant; the prediction is stored a few microseconds later
+-- (`key_cycle_at`: +1 N0, +2 L1, +3 L2) because `shadow_prediction` is unique on
+-- `(cycle_at, occ_symbol)` and two arms may pick the same contract. Unknown is not zero: a
+-- number nobody could read is NULL. Local disk only, like the table it describes.
+CREATE TABLE IF NOT EXISTS shadow_arm_session (
+    market_date     TEXT NOT NULL,             -- Eastern trading date of the session
+    signal          TEXT NOT NULL,             -- opening_drive_arm_N0 | _L1 | _L2
+    right           TEXT NOT NULL,             -- C (an up drive) | P (a down drive)
+    arm             TEXT NOT NULL,             -- N0 | L1 | L2
+    cycle_at        TEXT NOT NULL,             -- the cycle the drive first fired on, UTC ISO
+    key_cycle_at    TEXT NOT NULL,             -- the prediction's own cycle_at (cycle_at + arm us)
+    occ_symbol      TEXT NOT NULL,
+    dte             INTEGER,
+    abs_delta       REAL,
+    cost            REAL,                      -- dollars: limit x 100 x quantity
+    spread_dollars  REAL,                      -- (ask - bid) x 100: one round trip's spread
+    spread_fraction REAL,                      -- (ask - bid) / mid
+    friction        REAL,                      -- round_trip_friction(): the cost gate's input
+    rich_premium    REAL,                      -- the expiry's premium over realised, a fraction of vol
+    rich_band       REAL,                      -- the drive's own rich line at the time
+    stages_failed   TEXT NOT NULL,             -- COST_GATE;SPREAD;RICH_SKIP in that order, or NONE
+    same_as         TEXT,                      -- other arms / DRIVE that picked this contract
+    fire_move       REAL,                      -- the move from the open the drive fired on
+    limit_basis     TEXT,                      -- 'recorded' | 'shifted': how entry_price was struck
+    recorded_at     TEXT NOT NULL,
+    PRIMARY KEY (market_date, signal, right)
+);
+CREATE INDEX IF NOT EXISTS ix_shadow_arm_session_arm
+    ON shadow_arm_session(arm, market_date);
+
 -- ----------------------------------------------------- exits v2: trend shadow
 -- What the trend exit (`risk.exits.should_exit(trend=...)`) WOULD have sold,
 -- on every closed bar the rule fires on, whether or not `exit_trend_mode` is
