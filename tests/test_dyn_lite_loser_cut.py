@@ -1,7 +1,7 @@
 """STACK-1 commit 2 (DYN-LITE): the loser cut and the stop dial, at the ladder and in the config.
 
-The operator, 13 Oct 2026: no hard +50% target, no hard clock, "everything dynamic", a stop of
-minus 20 or 25 percent, "do it intelligently". What the replay
+The operator, 13 Oct 2026, early morning: not to wait for 50 percent either way because it can be
+dynamic, a stop of minus 20 or 25 percent, and "Do it intelligently." What the replay
 (``docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md``) allows is smaller: the only
 component with a consistent sign is an EARLY CUT of a lot that never got into profit, and a
 tighter stop only together with it. So this ships two dials and one exit reason, **all at the
@@ -225,7 +225,7 @@ def test_a_bare_exit_rules_carried_the_loser_cut():
     assert r.loser_cut_enabled is False
     assert (r.loser_cut_minutes, r.loser_cut_reach_dollars) == (10.0, 5.0)
     assert r.stop_fraction == 0.50
-    # CHANGED 13 Oct 2026 (PROFIT-TURN, the operator's "not 50%, but 20% or 25%"): the PAPER
+    # CHANGED 13 Oct 2026 (PROFIT-TURN, the operator's stop of minus 20 or 25 percent): the PAPER
     # configuration's stop default is now 0.25; the cut stays OFF (the lead's decision after the
     # replay of the live code: -$22 / -$18). The dataclass defaults above are untouched, which is
     # what keeps every bare ``ExitRules()`` the old ladder. Prod is pinned back to 0.50 / off

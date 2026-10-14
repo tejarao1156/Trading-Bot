@@ -137,31 +137,49 @@ request conflicts with one, say so before building.
   of nine real entries were struck at 95-97% a day, on a two-hour hold). A
   hypothesis acted on by decision, with its sample still below the floor. Every
   other rule in this section stands.
-  *Profit turn, 2026-10-13 (PROFIT-TURN), paper account only:* the operator, in
-  words: "no hard +50% target and no hard clock, everything dynamic ... if you
-  see some money ... hold, otherwise just sell; doesn't matter if it's 10% or 5%
-  profit; we don't have to lose money", "you can put stop loss for minus 20%. So
-  not 50%, but 20% or 25%. Do it intelligently.", "Whenever you see profits and
-  whenever you think it goes down, you have to exit it. Whatever gains you got.",
-  and "look at the graphs ... if you think that it's going down you have to sell
-  it". What changes, each switch on paper and pinned to the old value on a prod
-  profile (`PROD_PINNED`, whatever a row or a line says): (1) a **give-back
-  rung** (`ExitReason.GIVEBACK`, `giveback_enabled`, `giveback_gate_dollars` 5,
-  `giveback_fraction` 0.25): once a fresh printed bid has been $5 a contract above
-  the price paid, the lot is sold when the fresh bid is at least `max(two ticks,
-  0.25 x the peak gain)` below the highest one since the fill and still at or
-  above the price paid -- defined on the PEAK, not on the previous reading, so a
-  book read every second does not sell every gain on a one-cent flicker; the
-  D7P5 shadow arm stays as it was defined and now measures the more sensitive
-  alternative; (2) `stop_fraction` 0.50 to 0.25; (3) the chart-reading exit
-  (`exit_trend_mode` "act": a lot IN PROFIT is sold when the closed 1-minute
-  bars break their own 10-bar channel against it, never a loss) now has a
-  producer -- until today "act" was a silent no-op, because nothing set the mode
-  and nothing built the verdict; (4) the decay rung charges an unreadable theta
-  (0.0, NaN) at the assumed worst case as it always did a missing one; (5) a
-  TARGET, GIVEBACK or TREND sale in profit joins the 15-trading-minute re-buy
-  cool-off, a sale at a loss does not (the loss cooling-off holds it; the TARGET
-  part reaches prod too, as an entry-side re-buy suppression only). **The
+  *Profit turn, 2026-10-13 (PROFIT-TURN), paper account only:* the operator's
+  words, each as he wrote them on 13 Oct 2026 (Eastern time). Early morning: "You
+  don't have to wait for 50% minus, or you have don't have to wait for 50% plus,
+  because it can be dynamic, right?", "Doesn't matter if it is 10% or 5% profit.
+  We don't have to lose money. That's our main goal. Don't put hard stops on
+  anything.", "But you can put stop loss for minus 20%. So not 50%, but 20% or
+  25%." and "Do it intelligently." About 01:45: "Where if you see some profits
+  and if it's going down or something, if you doubt it's going down, you have to
+  sell it." About 13:16: "Whenever you think that, whenever you see profits and
+  or whenever you think it goes down, you have to exit it. Whatever gains you
+  got." About 13:20: "It has to look into the graphs it has to look into graphs
+  and everything before it makes trade that is what I'm trying to say and it
+  doesn't have to be a hard 50% we will never reach 50 percent so whenever you
+  think it is going up and if you think that it's going down you have to sell
+  it". One earlier message put the exit at the moment it might go up where every
+  later message said down; it was read, together with the later ones, as
+  meaning down. What changes, each switch on paper and pinned to the old value
+  on a prod profile (`PROD_PINNED`, whatever a row or a line says): (1) a
+  **give-back rung** (`ExitReason.GIVEBACK`, `giveback_enabled`,
+  `giveback_gate_dollars` 5, `giveback_fraction` 0.25): once a fresh printed bid
+  has been $5 a contract above the price paid, the lot is sold when the fresh
+  bid is at least `max(two ticks, 0.25 x the peak gain)` below the highest one
+  since the fill and still at or above the price paid -- defined on the PEAK, not
+  on the previous reading, so a one-cent flicker does not sell a gain (it is
+  not invariant to how often the book is read: a faster read sees more peaks
+  and sells more often -- 600 against 429 sales of 800 same-path, no-edge hours
+  read every second against every minute in the verifier's run -- and the live
+  cycle is 60 s); the D7P5 shadow arm stays as it was defined and now measures
+  the more sensitive alternative; (2) `stop_fraction` 0.50 to 0.25; (3) the
+  chart-reading exit (`exit_trend_mode` "act": a lot IN PROFIT is sold when the
+  closed 1-minute bars break their own 10-bar channel against it, never a loss)
+  now has a producer -- until today "act" was a silent no-op, because nothing
+  set the mode and nothing built the verdict; (4) the decay rung charges an
+  unreadable theta (0.0, NaN, infinite) at the assumed worst case as it always
+  did a missing one; (5) a TARGET, GIVEBACK or TREND sale in profit joins the
+  15-trading-minute re-buy cool-off, a sale at a loss does not (the loss
+  cooling-off holds it). **Two of these reach a prod profile**, so prod is not
+  byte for byte the old ladder: the THETA charge (on its two-hour clock an
+  unreadable theta can now sell at about 1.09 hours what held to two, and an
+  infinite theta no longer sells at once) and the TARGET re-buy suppression
+  (entry-side only, no exit changes); they were the only differences the
+  independent verifier's differential found with the new switches at their old
+  values (its run on c8f4e8e, 13 Oct 2026). **The
   10-minute loser cut stays OFF**, exactly as at 9e5245d (its dial, bounds, boot
   line, prod pin and rollback row stay; one row, `loser_cut_enabled` true, turns
   it on): it was not in the operator's words, and the replay of the live code
@@ -178,7 +196,9 @@ request conflicts with one, say so before building.
   of the four lots that differ (+$8 and -$4) and the give-back the other two;
   the chart-reading exit changed no decision. Every total is negative. No design
   in `docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md` made money (the
-  best -$24 / -$18 / -$92 against about -$100); the repository's 2,014-session
+  best -$24 / -$18 / -$92 against -$88 / -$100 / -$167 for the ladder as it ran
+  then, that study's BASE arm at the 50% stop, on its sets A / A20 / B); the
+  repository's 2,014-session
   study found reversal exits worse than a plain hold and the replay found no
   MACD or RSI exit robust; a give-back sells on noise and cuts some winners, and
   each round trip pays the spread plus about $0.12. No replay exists at a 2 to

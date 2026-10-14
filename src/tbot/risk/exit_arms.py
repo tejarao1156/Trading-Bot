@@ -58,9 +58,12 @@ not have. They are new arms and are graded from their own first row.
 a bid has touched paid + $5 -- designed and replayed on one reading a minute. The live rung is
 :func:`giveback_fraction_trigger`: once the gate has latched, sell when the fresh bid is at least
 ``max(two ticks, giveback_fraction x the peak gain)`` below the HIGHEST readable fresh bid since
-the fill. It does not depend on how often the book is read: a previous-reading rule sells every
-gain at the first one-cent flicker the instant the gate latches once readings arrive every two or
-three seconds. The arm stays exactly as defined -- it is the evidence stream and must keep
+the fill. A one-cent flicker does not trip it at any read rate: a previous-reading rule sells
+every gain at the first one-cent flicker the instant the gate latches once readings arrive every
+two or three seconds. It is NOT invariant to the read rate -- it is judged on the peak the reads
+have SEEN, so a faster read sees more peaks and sells more often (600 against 429 sales of 800
+same-path hours read every second against every minute, in the independent verifier's run; the
+live cycle is 60 s). The arm stays exactly as defined -- it is the evidence stream and must keep
 meaning what it meant -- so it now measures the more sensitive alternative against the real
 exit; the live rule has no shadow twin (an arm identical to the live exit is preempted by it and
 would read "no difference" for ever), and its evidence is the real round trips.
@@ -585,10 +588,11 @@ def giveback_fraction_trigger(
 ) -> tuple[ArmState, bool | None, float | None]:
     """The live GIVEBACK rule: latched at paid + the gate, sold ``fraction`` of the gain below the peak.
 
-    PROFIT-TURN. Interval-free by construction: the verdict is a function of the highest
-    readable fresh bid since the fill and the current fresh bid, never of the previous reading,
-    so a book read every second and a book read every minute give the same answer on the same
-    price path. Returns ``(state, fired, sell_at)``:
+    PROFIT-TURN. The verdict is a function of the highest readable fresh bid since the fill and
+    the current fresh bid, never of the previous reading, so a one-cent flicker is not a sale at
+    any read rate. It is NOT invariant to the read rate: the peak is the peak the reads have
+    SEEN, so a faster read sees more peaks and sells more often (the live cycle is 60 s).
+    Returns ``(state, fired, sell_at)``:
 
     * the state's ``high`` is the raw, monotone maximum of every readable fresh bid since the fill
       (seeded at the first), the same memory :func:`loser_cut_trigger` keeps; a restart's
@@ -643,7 +647,10 @@ def giveback_step(
     * the bid is one the book printed -- :func:`tbot.risk.exits.fresh_printed_bid`, the lower of
       the corrected and the PRINTED bid, withheld on a stale or unknown age and on a non-finite
       price. A freshmark-shifted number the book never printed can neither arm the gate nor be
-      the reading that turns. Deliberately NOT rounded to the tick (``quick_profit_bid``'s last
+      the reading that turns UPWARD; a corrected bid that sits BELOW the printed one is the one
+      used (the lower of the two) and so CAN fire a sale -- unreachable on the Webull real-time
+      chain, where the mark is the mid and ``sellable`` is the bid, and reachable only with a
+      corrected mark. Deliberately NOT rounded to the tick (``quick_profit_bid``'s last
       step): a rung that compares a bid with its own peak must not have 4.03 and 4.02 both read
       as 4.00;
     * eligibility is :func:`eligibility`'s: a lot opened before this process started has no bid

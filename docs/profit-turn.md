@@ -13,16 +13,40 @@ the row **SHIPS** in section 6.
 
 ## 1. What the operator said
 
-> "no hard +50% target and no hard clock, everything dynamic ... if you see some money ... hold,
-> otherwise just sell; doesn't matter if it's 10% or 5% profit; we don't have to lose money"
+Each quotation below is one of his own sentences, copied from the transcript, with the date and
+the time (Eastern) it was written. Nothing is stitched across sentences.
+
+13 Oct 2026, early morning:
+
+> "You don't have to wait for 50% minus, or you have don't have to wait for 50% plus, because it
+> can be dynamic, right?"
 >
-> "you can put stop loss for minus 20%. So not 50%, but 20% or 25%. Do it intelligently."
+> "Doesn't matter if it is 10% or 5% profit. We don't have to lose money. That's our main goal.
+> Don't put hard stops on anything."
 >
-> "Whenever you see profits and whenever you think it goes down, you have to exit it. Whatever
-> gains you got."
+> "But you can put stop loss for minus 20%. So not 50%, but 20% or 25%."
 >
-> "look at the graphs ... whenever you think it is going up and if you think that it's going down
-> you have to sell it" (the chart-reading exit)
+> "Do it intelligently."
+
+13 Oct 2026, about 01:45:
+
+> "Where if you see some profits and if it's going down or something, if you doubt it's going
+> down, you have to sell it."
+
+13 Oct 2026, about 13:16:
+
+> "Whenever you think that, whenever you see profits and or whenever you think it goes down, you
+> have to exit it. Whatever gains you got."
+
+13 Oct 2026, about 13:20 (the chart-reading exit):
+
+> "It has to look into the graphs it has to look into graphs and everything before it makes trade
+> that is what I'm trying to say and it doesn't have to be a hard 50% we will never reach 50
+> percent so whenever you think it is going up and if you think that it's going down you have to
+> sell it"
+
+One earlier message put the exit at the moment it might go up, where every later message said
+down. It was read, together with the later ones, as meaning down; it is not quoted here.
 
 ## 2. What changed, in the order the ladder decides
 
@@ -35,8 +59,8 @@ fresh printed bid), STOP, **GIVEBACK (new)**, TRAIL, **TREND (now fed)**, LOSER_
 | `stop_fraction` | 0.50 | 0.25 (bounds 0.10 to 0.50 unchanged) | 0.50, pinned |
 | `loser_cut_enabled` | off | **off** (unchanged; 10 trading minutes, reach $5 when turned on) | off, pinned (as before) |
 | `exit_trend_mode` | no key; `trend_mode` never set; no verdict producer: a silent no-op | "act" | "off", pinned |
-| THETA, unreadable theta | only `None` was charged at the assumed worst case; 0.0 and NaN read as "no decay" | 0.0, NaN, inf, positive: charged as `None` is | same code (it is a bug fix) |
-| re-buy cool-off (15 trading minutes) | QUICK_PROFIT only | + TARGET, GIVEBACK, TREND, when the round trip did not realise a loss | same code |
+| THETA, unreadable theta | only `None` was charged at the assumed worst case; 0.0 and NaN read as "no decay" | 0.0, NaN, inf, positive: charged as `None` is | same code: **reaches prod** (a bug fix, not a switch) |
+| re-buy cool-off (15 trading minutes) | QUICK_PROFIT only | + TARGET, GIVEBACK, TREND, when the round trip did not realise a loss | same code: the TARGET part **reaches prod** (entry-side only) |
 
 ### 2.1 The give-back rule (live)
 
@@ -45,7 +69,13 @@ Per held long position, once a cycle, before `should_exit`, whichever rung then 
 
 * a reading is **usable** only if it is a fresh (30 s) PRINTED bid: the lower of the corrected and
   the printed bid, finite, positive, with a known age. Anything else is "unknown" (`fired=None`),
-  never a sale, and does not become the memory the next reading is compared with;
+  never a sale, and does not become the memory the next reading is compared with. **Said
+  truthfully:** taking the lower of the two means a freshmark-shifted number can neither trigger
+  NOR ARM anything upward, but a corrected bid that sits BELOW the printed one can fire a sale (the
+  independent verifier's oracle: 187 of 800 one-second paths sold on a modelled-lower bid, 4% of
+  readings contaminated). On the Webull real-time chain the mark is the mid and `sellable` is the
+  bid, so that case is unreachable there; it needs a corrected mark (the delayed standby). It
+  sells early at a bid the venue would still pay, not at a price nobody offers;
 * the **peak** is the highest usable bid since the fill (this process measured), raw and monotone;
 * the gate is **latched** once `peak - paid >= $5 a contract` (whole hundredths of a cent, so
   1.12 - 1.07 is $5 and not $4.9999999);
@@ -66,8 +96,15 @@ Per held long position, once a cycle, before `should_exit`, whichever rung then 
 **Why a peak and not "the first reading below the previous one".** That was the D7P5 shadow arm's
 definition, designed and replayed on one reading a minute. At one reading every second or two a bid
 that flickers by a cent trips it the moment the gate latches and it sells every gain at the first
-tick. The live rule's answer does not depend on how often the book is read (tested at 1, 2, 3, 15
-and 60 seconds on one price path: `test_the_giveback_rule_depended_on_how_often_the_book_was_read`).
+tick. The live rule does not sell a gain on a one-cent flicker at any read rate (tested at 1, 2, 3,
+15 and 60 seconds on one price path:
+`test_the_giveback_rule_depended_on_how_often_the_book_was_read`, whose name is the mistake, not
+the claim). **It is not invariant to the read rate**, and the earlier wording of this paragraph
+overstated that: a faster read sees more peaks and arms the gate more often, so it sells more
+often. The independent verifier measured 600 against 429 sales of 800 same-path, zero-drift hours
+read every second against every minute (at 1 to 5 s about 72% of no-edge lots were sold at a mean
+of about +$4.3, at 60 s about 52% at about +$3.7). The live cycle is 60 s, which is the rate the
+replay numbers describe; the 5 s held-position watch is a separate group and will re-test this.
 
 **The D7P5 shadow arm stays exactly as defined** (it is the evidence stream and must keep meaning
 what it meant; held to base by `test_the_giveback_shadow_arm_was_redefined_to_match_the_live_rule`,
@@ -110,6 +147,11 @@ stays unwired.
   `assumed_daily_decay` exactly as `None` is. A readable theta is charged by the unchanged
   arithmetic. The old test that asserted "a published zero is data" was superseded and says so.
   On the paper one-hour clock THETA is nearly vestigial (the assumed charge reaches 20% at 1.09 h).
+  **This one DOES reach a prod profile** (it is code, not a switch): on prod's two-hour clock an
+  unreadable theta (0.0, NaN) can now sell at about 1.09 h what the old ladder held to two hours,
+  and an infinite theta no longer sells at once (the old code read it as "decay has taken inf% of
+  the premium"). The independent verifier's differential found 566 such differences in 45,010
+  `should_exit` cases, all of them this charge and none with a missing or a finite negative theta.
 * **Re-buy cool-off**: decided as follows. A contract sold in PROFIT by TARGET, GIVEBACK or TREND
   joins the 15-trading-minute memory the quick-profit sale already used (same session only; the
   operator wants more trades, not the same contract churned at the bid). A sale that REALISED a loss
@@ -119,6 +161,13 @@ stays unwired.
   are a loss. `TARGET` joining also changes PROD (the tier is off there, so TARGET is its profit
   rung): a 15-trading-minute refusal to RE-BUY the same contract after a +50% sale; entry-side
   only, no exit changes; one line to drop (`COOLOFF_AFTER_PROFIT`). TRAIL was not added.
+
+**So a prod profile is not byte for byte the old ladder.** The two items above, the THETA charge
+and the TARGET re-buy suppression, reach it, and they were the only differences the independent
+verifier found with the new switches at their old values (its run on c8f4e8e, 13 Oct 2026: in the
+engine's exit step 98 of 600 scenarios differed only in the cool-off memory after a TARGET sale,
+orders, lines and quantities identical, and 1 by the THETA charge). Every other
+change is behind a key that a prod profile pins to its old value.
 
 ## 3. Writer, reader, restart, venue (CLAUDE.md "upstream and downstream")
 
@@ -286,9 +335,10 @@ Per lot, set A (S1 net; `reason@minutes held`):
   carry spot, not bars); the earlier exits replay (`EXITS-V2-REPLAY.md`) likewise found TR-DON(10)
   profit-only identical to the old ladder on 21 trips.
 * **No cadence replay exists.** The recorded option book stores one row per cycle (about a minute).
-  The give-back rule is built not to depend on the cadence and is tested at 1, 2, 3, 15 and 60
-  seconds on a synthetic price path; no recorded data at a 2 to 3 second cadence exists to replay.
-  Do not read the table as a measurement of the rung at that cadence.
+  The give-back rule is built so that a one-cent flicker does not sell a gain at any read rate (it
+  is tested at 1, 2, 3, 15 and 60 seconds on a synthetic price path), and it is NOT invariant to
+  the read rate (section 2.1: a faster read sells more often); no recorded data at a 2 to 3 second
+  cadence exists to replay. Do not read the table as a measurement of the rung at that cadence.
 * **Totals are negative everywhere**: an exit cannot create an expectancy the entries lack. Nothing
   here is "we do not lose money".
 
