@@ -45,8 +45,12 @@ def _qp2_tip_rules(config) -> ExitRules:
 
 
 ROLLBACK_ENV = {"TBOT_GIVEBACK_ENABLED": "false", "TBOT_STOP_FRACTION": "0.5",
-                "TBOT_LOSER_CUT_ENABLED": "false", "TBOT_EXIT_TREND_MODE": "off"}
-"""PROFIT-TURN's documented way back, as environment lines."""
+                "TBOT_LOSER_CUT_ENABLED": "false", "TBOT_EXIT_TREND_MODE": "off",
+                # EXIT-FILL (13 Oct 2026): how an exit is OFFERED, not what the ladder decides.
+                # The two counts are fields of the rules the build constructs, so the way back
+                # to QUICK-PROFIT-2's build includes them (docs/exit-fill.md, section 6).
+                "TBOT_EXIT_FIRST_CONCESSION_TICKS": "0", "TBOT_EXIT_RETRY_MAX_IN_CYCLE": "0"}
+"""PROFIT-TURN's documented way back, plus EXIT-FILL's, as environment lines."""
 
 
 def _built_rules(env=None):

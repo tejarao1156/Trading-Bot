@@ -4778,8 +4778,8 @@ class Engine:
                     # just declined, and it is re-proposed next cycle from a new book.
                     return
                 # The first offer's own intent, repriced -- never a second construction of a
-                # SELL leg (`test_a_quick_profit_exit_took_a_second_sell_path` holds the engine
-                # to one): same contract, same side, same size, a new quote, limit and meta.
+                # SELL leg (a test holds the engine to exactly one): same contract, same side,
+                # same size, a new quote, limit and meta.
                 intent = replace(
                     first,
                     legs=[replace(first.legs[0], quote=use)],
