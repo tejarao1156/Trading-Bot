@@ -158,9 +158,12 @@ not rewind it).
 |---|---|---|---|
 | input bars | `WebullBarBook.refresh(at)` once a cycle (`_BarStage.refresh`), recorded to `bars/webull-<date>.jsonl` | `_BarStage.chart_input` -> `chart_agreement` | the book seeds the last 5 sessions from disk at the first cycle |
 | the verdict | `chart_agreement`, called by `read_drive` inside `_opening_drive_intents` each in-window cycle the move clears the threshold | the chip (`/api/opening_drive` `why`; `DriveReading.chart` for python readers); the shadow line `webull_drive_shadow` | recomputed every cycle from the book |
-| a **veto / unreadable** | `result.errors` -> `Application._record_refusals` -> `rejection` table (rule code `NO_CANDIDATE`, detail begins `opening drive ... chart gate`) | `/api/refusals` `recent[].detail` | the ledger row |
-| a **pass** | `meta.drive.chart` on the order; `OpeningDriveLog.record(chart=)` | `/api/trades` `why_bought.drive.chart`; `opening_drive.json` row | ledger + the drive log row |
-| the boot line | `_report_chart_gate` (INFO, one line: ON/OFF, value and SOURCE of the nine numbers, a prod pin said as a pin) | the log | every boot |
+| a **veto / unreadable in `veto` mode** | `result.errors` -> `Application._record_refusals` -> `rejection` table (rule code `NO_CANDIDATE`, detail begins `opening drive ... chart gate`) | `/api/refusals` `recent[].detail` | the ledger row |
+| **any verdict in `record` mode** (pass, would-have-vetoed, unreadable) | the same `chart_agreement`; the reading carries it, `_log_chart_verdict` writes one INFO line (`chart_gate: mode=record state=... fires=...`) per read, **including a blocked re-fire**; a fire's order carries it | the chip (`why`: "chart gate (record only, not enforced) would have vetoed ... the drive goes ahead"), the log, and below | every cycle; the order and the row on disk |
+| a verdict on an **order** (any mode) | `meta.drive.chart` (with `mode` and `enforced`); `OpeningDriveLog.record(chart=)` | `/api/trades` `why_bought.drive.chart`; `opening_drive.json` row | ledger + the drive log row |
+| a record-mode read the drive then **did not act on** (no contract, budget, risk) | the refusal line is built from `reading.why`, which carries the chart sentence | `/api/refusals` | the ledger row |
+| the boot line | `_report_chart_gate` (INFO, one line: `chart gate RECORD/VETO/OFF`, value and SOURCE of the ten numbers, a prod pin said as a pin) | the log | every boot |
+| the effective mode | `chart_gate_mode(config)` (the one reader of the switch and the mode) | the Switches page's `chart_gate_enabled` row (`detail`), the boot line | every request / boot |
 
 Proven end to end by `test_the_veto_reached_the_refusal_writer_the_chip_and_the_ledger` and
 `test_the_pass_was_recorded_with_the_order_and_survived_the_fill` (TestClient over the real
@@ -168,7 +171,11 @@ proposer, the ledger write and `/api/opening_drive`, `/api/refusals`).
 
 ### Grading a vetoed entry later (not built; how it would be)
 
-Each veto is a `rejection` row: `as_of` is the cycle clock, the detail carries the direction, the
+**In `record` mode (paper's default since 14 Oct 2026) a would-have-vetoed fire is an ORDER**, so
+the grading is the plain one: split the real entries by `meta.drive.chart.state` (`pass` /
+`veto` / `unreadable`), same sessions, same fills, same ledger -- no option book needed. It needs
+30 independent windows before it means anything. In `veto` mode:
+each veto is a `rejection` row: `as_of` is the cycle clock, the detail carries the direction, the
 bar source and every number. To grade: take `as_of` and the direction, run the drive's own
 `select_contract` on the option book recorded at that clock (`storage/option_book`,
 `research/option_book_replay`), follow the picked contract's recorded bid path under the exit
