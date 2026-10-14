@@ -2,10 +2,12 @@
 
 From 09:31 Eastern (``opening_drive_first_entry_min``, default 1.0 minutes after
 the **official** session open; 16.0 restores the old 09:46) to the window's end
-(09:58 in prod, 15:00 on paper), if TSLA has moved at least +/-0.30% from the
-official open, buy the nearest expiry inside the days-to-expiry cap in the
+(09:58 in prod, 15:00 on paper), if TSLA has moved at least ``opening_drive_move_threshold``
+from the official open (+/-0.15% on paper since 13 Oct 2026, +/-0.30% on a prod profile and
+before that), buy the nearest expiry inside the days-to-expiry cap in the
 direction of the move, once a day, and let the existing exit rules manage it
-out. That is the whole strategy. What follows is why it is in the lab.
+out. That is the whole strategy. What follows is why it is in the lab. (The 0.30% in the
+history below is the number as it stood when each thing was measured.)
 
 **The 09:31 start was asked for, not found.** The operator asked for it five
 times between 28 Sep and 3 Oct 2026 and approved it on paper (one contract, all
@@ -146,10 +148,11 @@ import logging
 import math
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from tbot.compute.drive_next_best import drive_rich_band
 from tbot.compute.indicators import ema, macd, rsi
 from tbot.compute.regime import MAX_MISSED_BARS, MIN_BARS
 from tbot.compute.volatility import FAIR_BAND, Richness, VolReading
@@ -261,7 +264,7 @@ without this floor the strategy would propose all year and never place anything.
 _MOVE_EPS = 1e-9
 """Slack on the threshold comparison, so a move of exactly the threshold fires.
 
-The rule is "at least +/-0.30%", and in binary floating point
+The rule is "at least the trigger" (0.30% when this was written), and in binary floating point
 ``(401.20 - 400.00) / 400.00`` is ``0.0029999999999999714``, not ``0.0030``. A
 bare ``>=`` therefore refuses the exact boundary the rule is written to include,
 and refuses it for reasons that have nothing to do with the market. The slack is
@@ -300,6 +303,7 @@ settings table and by the environment's check."""
 CHART_REFIRE_GAP_KEY = "drive_refire_gap_chart_agrees_min"
 MOVE_CHANGE_KEY = "drive_refire_min_move_change"
 MOVE_CHANGE_AGREES_KEY = "drive_refire_min_move_change_when_chart_agrees"
+TRIGGER_KEY = "opening_drive_move_threshold"
 DIRECTIONAL_KEY = "drive_refire_directional"
 _RSI_CEILING_KEY = "chart_gate_rsi_ceiling"
 _RSI_FLOOR_KEY = "chart_gate_rsi_floor"
@@ -441,6 +445,28 @@ def chart_gate_mode(config: dict) -> str:
                   "mode, rather than as whichever mode it resembles", CHART_MODE_KEY, mode,
                   list(CHART_MODES))
     return "veto"
+
+
+def _trigger(config: dict) -> float:
+    """The move from the official open that arms the drive (``opening_drive_move_threshold``).
+
+    The configured value, else the SHIPPED default read from :data:`tbot.config.DEFAULTS` -- never
+    a literal copy of it. The reader used to say ``config.get(key, 0.0030)`` in four places, and
+    a copy of a number is what is left behind when the number moves (DRIVE-TRIGGER, 13 Oct 2026:
+    ``test_a_hard_coded_point_three_percent_survived_the_key_change``).
+    """
+    return float(config.get(TRIGGER_KEY, DEFAULTS[TRIGGER_KEY]))
+
+
+def _refire_change(config: dict) -> float:
+    """The change in the move a re-entry needs (``drive_refire_min_move_change``), declared.
+
+    The configured value, else the SHIPPED default of THAT key. It does not fall back to the
+    trigger, as it did until the key was declared: a re-fire's move condition is its own number
+    and moves with the trigger only when somebody says so
+    (``test_the_refire_rule_moved_with_the_trigger_without_being_declared``).
+    """
+    return float(config.get(MOVE_CHANGE_KEY, DEFAULTS[MOVE_CHANGE_KEY]))
 
 
 def _chart_number(config: dict, key: str) -> float:
@@ -1190,10 +1216,13 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     * ``off``: this argument is not looked at and the function is what it was.
 
     The ONE thing the gate adds besides the veto is the re-entry speed-up: after a fire the drive
-    waits ``drive_refire_gap_chart_agrees_min`` (10) instead of ``drive_refire_min_gap_min`` (30)
-    and a ``drive_refire_min_move_change_when_chart_agrees`` change -- only when the chart was
-    read and AGREES with this move, in ``veto`` and ``record`` alike. A chart that does not agree
-    leaves the standing numbers; the speed-up is never a refusal. The move-change condition and
+    waits ``drive_refire_gap_chart_agrees_min`` (10) instead of ``drive_refire_min_gap_min`` and
+    a ``drive_refire_min_move_change_when_chart_agrees`` change -- only when the chart was read
+    and AGREES with this move, in ``veto`` and ``record`` alike, and NEVER longer than the base
+    gap or the standing change (the smaller of the two is taken). A chart that does not agree
+    leaves the standing numbers; the speed-up is never a refusal. The base gap is 30 on a prod
+    profile and 1.0 on paper since 13 Oct 2026 (DRIVE-TRIGGER), where the chart-agrees number is
+    moot and the re-entry is bounded by the move change instead. The move-change condition and
     the daily cap are the ones they were.
     """
     if now.tzinfo is None:
@@ -1306,7 +1335,7 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     refire_change: float | None = None
     gate_mode = chart_gate_mode(config)
     if gate_mode != "off":
-        cleared = float(config.get("opening_drive_move_threshold", 0.0030))
+        cleared = _trigger(config)
         if abs(move) + _MOVE_EPS >= cleared:
             asked = chart if chart is not None else ChartInput(
                 None, source, "the caller supplied no chart input")
@@ -1318,10 +1347,8 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
                 # shortens a wait for a chart that agrees, it does not lengthen one.
                 refire_gap = min(float(config.get("drive_refire_min_gap_min", 120.0)),
                                  _chart_number(config, CHART_REFIRE_GAP_KEY))
-                refire_change = min(
-                    float(config.get(MOVE_CHANGE_KEY, config.get(
-                        "opening_drive_move_threshold", 0.003))),
-                    _chart_number(config, MOVE_CHANGE_AGREES_KEY))
+                refire_change = min(_refire_change(config),
+                                    _chart_number(config, MOVE_CHANGE_AGREES_KEY))
 
     # Asked AFTER the move is known, because a re-fire is permitted only on a
     # move that differs from the one already traded -- see `blocked`. The gate
@@ -1334,14 +1361,12 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
             min_gap_min=(refire_gap if refire_gap is not None
                          else float(config.get("drive_refire_min_gap_min", 120.0))),
             min_move_change=(refire_change if refire_change is not None
-                             else float(config.get(
-                                 MOVE_CHANGE_KEY,
-                                 config.get("opening_drive_move_threshold", 0.003)))),
+                             else _refire_change(config)),
             directional=config.get(DIRECTIONAL_KEY, False) is True)
         if blocked is not None:
             return no(blocked, in_window=True, move=move, session_open=open_px,
                       last=last, bar_age_s=bar_age, verdict=verdict)
-    threshold = float(config.get("opening_drive_move_threshold", 0.0030))
+    threshold = _trigger(config)
     if abs(move) + _MOVE_EPS < threshold:
         return no(f"{move:+.2%} is inside the +/-{threshold:.2%} threshold",
                   in_window=True, move=move, session_open=open_px, last=last,
@@ -1366,7 +1391,8 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     )
 
 
-def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
+def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date,
+             band: float = FAIR_BAND) -> bool:
     """Does the surface say this expiry is priced above how the stock moves?
 
     ``False`` for an expiry with no reading, and that is the same answer
@@ -1375,11 +1401,27 @@ def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
     an absent reading would stop this strategy on every session the surface is
     thin -- which is a property of the book, not a measurement of the option --
     and the whole point of a clock-fired path is that it fires on a clock.
+
+    ``band`` is the drive's own line (:func:`tbot.compute.drive_next_best.drive_rich_band`,
+    DRIVE-NEXT-BEST): the premium, in fractions of volatility, above which THIS path skips an
+    expiry. At the shared :data:`~tbot.compute.volatility.FAIR_BAND` it is exactly the old
+    answer (``richness is RICH``, which is ``premium > FAIR_BAND``). Above it, an expiry is
+    still skipped only when the surface calls it RICH **and** its premium is over the band: the
+    band can only RELAX the skip, never tighten it, and a RICH reading whose premium cannot be
+    read is still skipped (unknown is not the permissive answer).
     """
     reading = vols.get(expiry) if vols else None
     if reading is None:
         return False
-    return getattr(reading, "richness", None) is Richness.RICH
+    if getattr(reading, "richness", None) is not Richness.RICH:
+        return False
+    if not band > FAIR_BAND:
+        return True
+    premium = getattr(reading, "premium", None)
+    if (isinstance(premium, bool) or not isinstance(premium, (int, float))
+            or not math.isfinite(premium)):
+        return True
+    return premium > band
 
 
 def _a_row_carries_the_books_own_stamp(snapshot: ChainSnapshot) -> bool:
@@ -1524,14 +1566,20 @@ def _row_predates_open(quote: OptionQuote, opened: dt.datetime) -> bool:
 
 
 STAGES: tuple[str, ...] = ("window", "rich", "decay", "side", "open", "delta",
-                           "liquidity", "budget", "offered", "cost")
+                           "liquidity", "budget", "offered", "cost", "held")
 """The hard constraints ``select_contract`` applies to every contract, **in the order it
 applies them**, by name.
 
 Nearest expiry first is how a contract is *chosen*; these are how a contract is
 *admitted*, and the order is part of the contract: the funnel in :func:`drive_funnel`
 counts survivors in this order, and ``offered`` (the caller's pricing function) is
-asked only of a contract that survived every stage before ``offered``."""
+asked only of a contract that survived every stage before ``offered``.
+
+``held`` is LAST on purpose (DRIVE-NEXT-BEST): a contract the book already holds is removed
+from the candidate set, and it is the last stage so that "removed by ``held``" means exactly
+"a contract that passed every other rule and was not bought because it is already held" --
+which is the sentence the page prints when the only candidate is a lot the book carries. With
+nothing held it removes nothing and the funnel's text is the text it always was."""
 
 RULE_OF: dict[str, str] = {"offered": "budget"}
 """Stages that are one RULE applied twice. The lab budget is tested against the recorded ask
@@ -1592,12 +1640,23 @@ class DriveFilter:
     config: dict
     budget: float
     offered: Callable[[OptionQuote], float | None] | None
+    held: frozenset[str] = frozenset()
+    """OCC symbols of the contracts the book already holds (DRIVE-NEXT-BEST): the last stage
+    removes them from the candidate set. Empty by default, which is the selection as it was."""
+    rich_band: float = FAIR_BAND
+    """How many volatility points over realised an expiry may be priced before it is skipped as
+    rich: the drive's own line (``drive_rich_band``), the shared :data:`FAIR_BAND` by default."""
 
     @classmethod
     def build(cls, reading: DriveReading, *, asof: dt.date, config: dict,
               vols: dict[dt.date, VolReading] | None, budget: float | None,
-              offered: Callable[[OptionQuote], float | None] | None) -> DriveFilter:
-        """The constants of one selection. ``reading`` must be a firing reading."""
+              offered: Callable[[OptionQuote], float | None] | None,
+              held: Collection[str] | None = None) -> DriveFilter:
+        """The constants of one selection. ``reading`` must be a firing reading.
+
+        ``held`` is the set of OCC symbols the book already holds
+        (:func:`tbot.compute.drive_next_best.held_contracts`); ``None`` and empty are the same
+        selection as before the argument existed."""
         opened = session_for(reading.at.astimezone(ET).date()).open  # type: ignore[union-attr]
         right = "C" if reading.direction == "up" else "P"
         # `lab_budget` FIRST: `min` keeps its first argument unless a later one is
@@ -1646,14 +1705,17 @@ class DriveFilter:
             assumed_decay=rules.assumed_daily_decay, opened=opened,
             delta_lo=float(config["single_leg_delta_min"]),
             delta_hi=float(config["single_leg_delta_max"]),
-            config=config, budget=budget, offered=offered)
+            config=config, budget=budget, offered=offered,
+            held=frozenset(held or ()), rich_band=drive_rich_band(config))
 
     # ------------------------------------------------------------- the stages
     def in_window(self, q: OptionQuote) -> bool:
         return MIN_DTE <= (q.expiry - self.asof).days <= self.max_dte
 
     def not_rich(self, q: OptionQuote) -> bool:
-        return not _is_rich(self.vols, q.expiry)
+        # The drive's own band, NOT the shared FAIR_BAND the desk and the page read: at its
+        # default the two are the same number and this is `richness is RICH` exactly.
+        return not _is_rich(self.vols, q.expiry, self.rich_band)
 
     def decay_per_day(self, q: OptionQuote) -> float:
         """Fraction of its premium this contract loses to time in a day.
@@ -1719,6 +1781,18 @@ class DriveFilter:
         return price is None or (math.isfinite(price)
                                  and not price * 100.0 > self.budget)
 
+    def not_held(self, q: OptionQuote) -> bool:
+        # A contract the book already holds is not a candidate for a SECOND lot (DRIVE-NEXT-BEST).
+        # R2 caps a POSITION (held + new), the drive re-nominated the same top-delta contract
+        # after every fill and R2 then refused it: four times on 13 Oct, three of them a re-buy
+        # of a lot already held at a loss, each spending the one nomination on a certain
+        # refusal while the second-best contract that passed everything went unexamined.
+        # "Rank only what you can buy" is applied here, before anything is ranked, and it goes
+        # further than R2 on purpose: a second lot of one OCC is the same bet in double size
+        # (the 15 Sep stacking defect), so a held contract is excluded whether or not a second
+        # lot would fit the cap. R2 itself is untouched and still the authority.
+        return q.occ_symbol not in self.held
+
     def clears_cost_gate(self, q: OptionQuote, price: float | None) -> bool:
         # R6's friction line, a HARD constraint like every one above, applied before
         # anything is ranked (QUICK-PROFIT-2, F3; CLAUDE.md "rank only what you can buy").
@@ -1775,7 +1849,11 @@ class DriveFilter:
         price = self.price_of(q)
         if failed("offered", self.fits_at_offer(price)):
             return out
-        failed("cost", self.clears_cost_gate(q, price))
+        if failed("cost", self.clears_cost_gate(q, price)):
+            return out
+        # Last, so a contract removed here passed every other rule (see STAGES). It was priced
+        # first, which is why the caller's `priced` record leaves a held contract out.
+        failed("held", self.not_held(q))
         return out
 
 
@@ -1784,8 +1862,17 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
                     vols: dict[dt.date, VolReading] | None = None,
                     budget: float | None = None,
                     offered: Callable[[OptionQuote], float | None] | None = None,
+                    held: Collection[str] | None = None,
                     ) -> OptionQuote | None:
     """The one contract the lab may buy on this drive, or ``None``.
+
+    ``held`` (DRIVE-NEXT-BEST) is the OCC symbols the book already holds. A held contract is
+    not a candidate for a second lot: it is removed from the candidate set before the highest
+    delta is taken, so the drive proposes the best of the REST (the same expiry's next contract,
+    or the next expiry's) and returns ``None`` when nothing else passes. It is a hard
+    constraint applied before ranking, like every other: R2 would refuse ``held + new`` over
+    the cap, and nominating it spent the drive's one proposal on a certain refusal while a
+    contract it could add went unexamined. ``None`` and empty are the selection as it was.
 
     ``offered`` returns the per-share limit a contract would ACTUALLY be offered
     at -- the corrected limit, which on a shifted mark is above the recorded
@@ -1901,7 +1988,7 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         log.info("opening drive: no contract selected, %s", stale)
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered)
+                            budget=budget, offered=offered, held=held)
 
     affordable: dict[dt.date, list[OptionQuote]] = {}
     for q in snapshot.quotes:
@@ -1933,6 +2020,7 @@ _STAGE_LABEL = {
     "budget": "the lab budget",
     "offered": "the offered-price budget",
     "cost": "the cost gate",
+    "held": "the already-held exclusion",
 }
 """How the stage that EMPTIED the funnel is named. A stage is named here only when it is the
 one that took the count to zero, so "the delta band" or "the liquidity gate" in a refusal
@@ -1941,7 +2029,7 @@ means that stage was the binding one, never that it is merely on a list."""
 _STAGE_SHORT = {
     "window": "window", "rich": "not rich", "decay": "decay", "open": "fresh",
     "delta": "delta", "liquidity": "liquid", "budget": "budget",
-    "offered": "offer", "cost": "cost",
+    "offered": "offer", "cost": "cost", "held": "not held",
 }
 """The survivor list's terse names, each followed by how many were LEFT after that stage. None
 of them reads as an accusation: a stage with survivors is named by what passed it, and the
@@ -1951,6 +2039,7 @@ _ALONE_NAME = {
     "window": "expiry window", "rich": "rich-expiry skip", "decay": "decay ceiling",
     "open": "quote-after-open check", "delta": "delta limits", "budget": "lab budget",
     "offered": "offered price", "cost": "cost gate",
+    "held": "already-held exclusion",
 }
 _SHORTFALL_NAME = {
     "no two-sided quote": "missing two-sided quote",
@@ -2026,6 +2115,16 @@ class DriveFunnel:
         if zero == "side":
             return (f"no contract: {st.reached} in the window and none is a "
                     f"standard {'call' if self.right == 'C' else 'put'}")
+        if zero == "held":
+            # Every contract that passed all ten other rules is one the book already holds
+            # (DRIVE-NEXT-BEST). Said as that and not as a rule that bound, because nothing
+            # is wrong with the contract: the drive does not buy a second lot of a contract
+            # it carries, and there is no other candidate.
+            which = f" ({st.detail})" if st.detail else ""
+            only = ("the only candidate is already held" if st.removed == 1 else
+                    f"all {st.removed} candidates are contracts the book already holds")
+            return (f"no candidate: {only}{which}; the drive does not buy a second lot "
+                    f"of a contract it holds, and nothing else passes its filters")
         inner = f"{st.reached} reached it"
         if st.detail:
             inner += f"; {st.detail}"
@@ -2041,6 +2140,10 @@ class DriveFunnel:
     def _counts(self, *, skip_noops: bool) -> str:
         parts = []
         for s in self.stages:
+            if s.stage == "held" and s.removed == 0:
+                # The stage exists only when the book holds something it could have removed;
+                # with nothing held the counts are the counts they always were.
+                continue
             if skip_noops and s.removed == 0 and s.stage != "window":
                 continue
             short = (("calls" if self.right == "C" else "puts") if s.stage == "side"
@@ -2101,11 +2204,28 @@ def _nearest_miss(flt: DriveFilter, stage: str, group: list[OptionQuote]) -> str
     if stage == "window":
         return f"{len(group)} outside {MIN_DTE}-{flt.max_dte} DTE"
     if stage == "rich":
-        premiums = [p for q in group if flt.vols and q.expiry in flt.vols
-                    for p in (flt.vols[q.expiry].premium,) if _finite(p)]
-        if not premiums:
+        # The least rich expiry among those skipped, against the DRIVE's own band (never the
+        # shared FAIR_BAND: with the band widened the page would otherwise print a line the
+        # drive is not applying). One expiry reads as the sentence the operator asked for --
+        # "16 Oct is +7.8 pts over realised, the band is +5" -- and several say which is
+        # the nearest to passing.
+        rated = [(flt.vols[q.expiry].premium, q.expiry) for q in group
+                 if flt.vols and q.expiry in flt.vols
+                 and _finite(flt.vols[q.expiry].premium)]
+        if not rated:
             return None
-        return f"least rich +{min(premiums) * 100:.1f} pts vs +{FAIR_BAND * 100:.0f}"
+        premium, expiry = min(rated, key=lambda t: (t[0], t[1]))
+        expiries = {e for _, e in rated}
+        band = f"{flt.rich_band * 100:g}"
+        head = "least rich: " if len(expiries) > 1 else ""
+        return (f"{head}{expiry:%d %b} is +{premium * 100:.1f} pts over realised, "
+                f"the band is +{band}")
+    if stage == "held":
+        occs = sorted({q.occ_symbol for q in group})
+        if not occs:
+            return None
+        shown = ", ".join(occs[:3]) + (f" and {len(occs) - 3} more" if len(occs) > 3 else "")
+        return f"{shown} held"
     if stage == "decay":
         rated = [(flt.decay_per_day(q), q) for q in group
                  if _finite(flt.decay_per_day(q))]
@@ -2211,6 +2331,7 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
                  vols: dict[dt.date, VolReading] | None = None,
                  budget: float | None = None,
                  offered: Callable[[OptionQuote], float | None] | None = None,
+                 held: Collection[str] | None = None,
                  ) -> DriveFunnel | None:
     """Why :func:`select_contract` found nothing on this book: its own stages, counted.
 
@@ -2233,7 +2354,7 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
     if book_refusal(snapshot, reading) is not None:
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered)
+                            budget=budget, offered=offered, held=held)
 
     removed: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
     alone: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}

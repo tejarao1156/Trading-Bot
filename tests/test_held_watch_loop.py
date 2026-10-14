@@ -21,6 +21,7 @@ import pytest
 
 from tbot.app import (
     WATCH_MAX_FAILURES_IN_A_ROW,
+    WATCH_REQUEST_WORST_S,
     WATCH_STOP_BEFORE_CYCLE_S,
     Application,
     HeldWatch,
@@ -53,14 +54,15 @@ WALL0 = dt.datetime(2026, 10, 13, 14, 0, 0, tzinfo=dt.UTC)
 # ---------------------------------------------------------------- the fakes
 class Clock:
     """Both clocks, moved only by a wait. ``hidden`` is time the wall clock sees and the
-    monotonic one does not: a host asleep."""
+    monotonic one does not: a host asleep. ``base`` is the wall clock at ``t = 0``."""
 
-    def __init__(self) -> None:
+    def __init__(self, base: dt.datetime = WALL0) -> None:
         self.t = 0.0
         self.hidden = 0.0
+        self.base = base
 
     def host_clock(self):
-        return WALL0 + dt.timedelta(seconds=self.t + self.hidden), self.t
+        return self.base + dt.timedelta(seconds=self.t + self.hidden), self.t
 
 
 class Wake:
@@ -142,12 +144,14 @@ class Builder:
         self.answers = answers
         self.skipped = skipped
         self.calls: list[tuple] = []
+        self.kwargs: list[dict] = []
 
     def hold_reason(self):
         return self.hold
 
-    def refresh(self, symbols, wall_now, *, purpose="held", with_stock=True):
+    def refresh(self, symbols, wall_now, *, purpose="held", with_stock=True, **kw):
         self.calls.append((list(symbols), wall_now, purpose))
+        self.kwargs.append(kw)
         if self.raises is not None:
             raise self.raises
         if self.skipped is not None:
@@ -294,11 +298,15 @@ def test_the_gap_was_not_the_cycle_s_to_spend(tmp_path: Path):
     app._watch_until(60.0)
     assert clock.t == pytest.approx(60.0), "the next cycle would have started off its time"
     n_ticks = len(builder.calls)
-    assert n_ticks == 9, f"expected a tick every 5 s from 15 to 55, got {n_ticks}"
+    assert n_ticks == 8, f"expected a tick every 5 s from 15 to 50, got {n_ticks}"
     # No wait asked for longer than the tick interval except the last, plain one.
     assert all(w <= 5.0 + 1e-9 for w in wake.waits[:-1])
     assert wake.waits[-1] <= WATCH_STOP_BEFORE_CYCLE_S + 1e-9
     assert app.dashboard.watch is not None and app.dashboard.watch.ticks == n_ticks
+    # Every tick was told the budget it had and the worst one request can take.
+    assert WATCH_STOP_BEFORE_CYCLE_S == WATCH_REQUEST_WORST_S + 0.5 == 5.5
+    assert all(k["request_worst_s"] == WATCH_REQUEST_WORST_S for k in builder.kwargs)
+    assert [round(k["budget_s"]) for k in builder.kwargs][:3] == [45, 40, 35]
 
 
 def test_a_stop_asked_in_the_gap_woke_the_watch_at_once():
@@ -525,6 +533,202 @@ def test_the_watch_spot_was_read_and_published():
     assert app._watch_tick() is True
     assert app.dashboard.watch.spot == 351.25
     assert app.dashboard.watch.spot_at == WALL0 - dt.timedelta(seconds=2)
+
+
+# ===================================== a tick never outlives the gap it was given (N1)
+def _slow_world(tmp_path: Path, *, option_s: float, stock_s: float, answers: bool):
+    """The REAL builder and sub-loop over a fake reader whose requests take ``option_s`` and
+    ``stock_s`` of one shared timeline (the clock, the wake and the venue are one): the worst
+    case of the verifier's N1 is 5 s each."""
+    from tests.test_held_watch_data_plane import ROOMY, WatchReader, _book, _builder
+    from tests.test_webull_chain_production_cap import Timeline
+
+    rows, quotes = _book(**ROOMY)
+    held = sorted(quotes)[100:102]
+    tl = Timeline()
+    started: list[tuple[str, float]] = []
+
+    class Slow(WatchReader):
+        def watch_snapshot(self, symbols):
+            started.append(("option", tl.t))
+            tl.t += option_s
+            return self._answers(symbols) if answers else {}
+
+        def watch_stock_snapshot(self, symbol):
+            started.append(("stock", tl.t))
+            tl.t += stock_s
+            return self._print()
+
+    reader = Slow(tl, quotes, rows)
+    builder = _builder(tmp_path, reader, tl, held)
+    assert builder.fetch(tl.wall()) is not None
+    app = _app(Clock(), builder, held=held)
+    app.held_watch.host_clock = lambda: (tl.wall(), tl.t)
+    app._wake = Wake(tl)                              # type: ignore[arg-type]
+    return app, tl, started
+
+
+def test_a_tick_extended_the_gap_it_was_given(tmp_path: Path):
+    """The verifier's N1, reproduced: gap start 50.75 s, a venue that takes its five-second
+    timeout on both endpoints. The old four-second margin started a tick with 4.25 s left and
+    the next cycle began 5.75 s late. Swept across start offsets: the gap ends at its deadline
+    and no request is STARTED with less than its worst case left."""
+    for start in (20.0, 30.0, 41.5, 44.0, 47.25, 50.0, 50.75, 51.5, 53.0, 54.4, 55.75, 58.0):
+        app, tl, started = _slow_world(tmp_path / f"s{start}", option_s=5.0, stock_s=5.0,
+                                       answers=True)
+        tl.t = start
+        app._watch_until(60.0)
+        assert tl.t == pytest.approx(60.0), (
+            f"start {start}: the next cycle begins at {tl.t:.2f} against a deadline of 60")
+        late = [(k, t) for k, t in started if t + WATCH_REQUEST_WORST_S > 60.0 + 1e-9]
+        assert not late, f"start {start}: requests begun too late to finish: {late}"
+
+
+def test_a_failed_option_request_was_followed_by_a_stock_request(tmp_path: Path):
+    """Every option request times out (five seconds, nothing back): the stock print is not asked
+    on that tick, so a tick costs one timeout and not two, and the gap still ends on time."""
+    app, tl, started = _slow_world(tmp_path, option_s=5.0, stock_s=5.0, answers=False)
+    tl.t = 10.0
+    app._watch_until(60.0)
+    assert tl.t == pytest.approx(60.0)
+    kinds = [k for k, _ in started]
+    assert kinds and set(kinds) == {"option"}, f"a stock print was asked after a timeout: {kinds}"
+    assert "returned nothing" in (app.dashboard.watch.skipped or "")
+
+
+# =============================== the exchange session, not the book alone (N3)
+def _at(y: int, m: int, d: int, hh: int, mm: int = 0, ss: int = 0) -> dt.datetime:
+    """An Eastern wall-clock reading, as the host clock would give it (aware UTC)."""
+    return dt.datetime(y, m, d, hh, mm, ss, tzinfo=ET).astimezone(dt.UTC)
+
+
+@pytest.mark.parametrize("label,wall,words", [
+    ("a Friday evening", _at(2026, 10, 16, 20, 0), "after the close"),
+    ("a Saturday", _at(2026, 10, 17, 11, 0), "weekend"),
+    ("July 3 2026, a full closure", _at(2026, 7, 3, 11, 0), "holiday"),
+    ("Thanksgiving", _at(2026, 11, 26, 11, 0), "holiday"),
+    ("before the open", _at(2026, 10, 13, 9, 15), "before the open"),
+    ("the day after Thanksgiving, past its 13:00 close", _at(2026, 11, 27, 14, 0),
+     "after the close"),
+])
+def test_a_lot_held_past_the_bell_was_polled_all_night(label, wall, words):
+    """The verifier's N3: the gate was the book alone, so a lot still held after the bell was read
+    every five seconds all night and all weekend (about 14 MB a night, 52 MB a weekend, for a
+    market that is not moving). Gated on the exchange calendar: never a hard-coded time, never
+    UTC, and an early close is the calendar's own 13:00. The page is told, not left silent."""
+    clock = Clock(base=wall)
+    builder = Builder(clock)
+    wake = Wake(clock)
+    app = _app(clock, builder, wake=wake)
+    app._watch_until(60.0)
+    assert builder.calls == [], f"{label}: the closed exchange was read"
+    assert wake.waits == [60.0], "the gap is the plain wait, in one piece"
+    reading = app.dashboard.watch
+    assert reading is not None and reading.state == "idle", reading
+    assert "exchange is closed" in reading.reason and words in reading.reason, reading.reason
+    # And the dashboard says so where the operator reads sources.
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import create_app
+
+    row = {h["source"]: h for h in
+           TestClient(create_app(app.dashboard)).get("/api/health").json()}["held_watch"]
+    assert row["status"] == "unknown" and "exchange is closed" in row["detail"]
+
+
+def test_the_watch_read_the_exchange_inside_the_session_and_the_early_close():
+    """The gate is not a blanket refusal: inside the session, and inside an early-close day's
+    shortened one, it ticks."""
+    for wall in (_at(2026, 10, 13, 10, 0), _at(2026, 10, 16, 15, 58), _at(2026, 11, 27, 12, 30)):
+        clock = Clock(base=wall)
+        builder = Builder(clock)
+        app = _app(clock, builder)
+        app._watch_until(60.0)
+        assert len(builder.calls) >= 5, wall
+
+
+def test_the_watch_kept_reading_through_the_closing_bell(tmp_path: Path):
+    """The bell rings mid-gap (15:59:10 ET, a 60 s gap): the ticks before 16:00:00 are read, the
+    ones after are not, and the reading says the exchange is closed."""
+    clock = Clock(base=_at(2026, 10, 13, 15, 59, 10))
+    builder = Builder(clock)
+    app = _app(clock, builder)
+    app._watch_until(60.0)
+    walls = [w for _s, w, _p in builder.calls]
+    assert walls and all(w < _at(2026, 10, 13, 16, 0) for w in walls), walls
+    assert len(walls) == 9, f"ticks at 5 s from 15:59:15 to 15:59:55, got {len(walls)}"
+    assert app.dashboard.watch.state == "idle"
+    assert "after the close" in app.dashboard.watch.reason
+
+
+# ===================== a quote's own stamp, end to end through the loop and the page (B2)
+def test_a_quote_stamped_three_hours_ago_was_drawn_live_zero_seconds(tmp_path: Path):
+    """The verifier's B2, through the real tick and the real endpoint: a two-sided quote the venue
+    last changed THREE HOURS ago is not a mark. The position keeps the cycle's, labelled the
+    cycle's with its own age; nothing is drawn "live 0 s"."""
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import create_app
+
+    now = dt.datetime.now(dt.UTC)
+    clock = Clock(base=now)
+    old = {OCC: Answer(_quote(OCC, 1.00, 1.10), now - dt.timedelta(hours=3))}
+    builder = Builder(clock, answers=old)
+    rec = HeldWatchRecorder(tmp_path)
+    app = _app(clock, builder, recorder=rec)
+    state = app.dashboard
+    cycle_at = now - dt.timedelta(seconds=21)
+    state.publish_cycle(CycleResult(at=cycle_at, level=Level.L4_FULL, market_open=True,
+                                    news_items=0, clusters=0, candidates=0),
+                        marks={OCC: 0.50}, snapshot=None, clusters=[])
+    assert app._watch_tick() is True
+
+    reading = state.watch
+    assert dict(reading.marks) == {}, "a three-hour-old quote was published as a mark"
+    assert "10800s old" in (reading.skipped or "") and "30s" in reading.skipped
+    row = TestClient(create_app(state)).get("/api/positions").json()[0]
+    assert row["mark"] == pytest.approx(0.50), "the stale quote replaced the cycle's mark"
+    assert row["mark_source"] == "cycle" and 15.0 <= row["mark_age_s"] <= 40.0
+    (tick,) = rec.ticks(now.astimezone(ET).date())
+    c = tick["contracts"][0]
+    assert c["mark"] is None and c["quote_age_s"] == 10800.0 and "10800s old" in c["mark_gap"]
+    assert c["stamp"] == "stamped"
+
+
+def test_a_fresh_quote_was_drawn_with_the_age_of_its_receipt_alone(tmp_path: Path):
+    """The other half: a quote stamped 4 s before it was received is a mark, dated by the venue's
+    stamp (so its age is the receipt age plus 4 s), with the stamp state beside it; a quote with
+    no stamp is published with the receipt age and says it is not stamped; one stamped in the
+    future says so and is not called "did not stamp"."""
+    from fastapi.testclient import TestClient
+
+    from tbot.web.api import create_app
+
+    now = dt.datetime.now(dt.UTC)
+    occ3 = "TSLA261016C00370000"
+    answers = {
+        OCC: Answer(_quote(OCC, 1.00, 1.10), now - dt.timedelta(seconds=4)),
+        OCC2: Answer(_quote(OCC2, 2.00, 2.10), None),
+        occ3: Answer(_quote(occ3, 3.00, 3.10), now + dt.timedelta(minutes=10)),
+    }
+    clock = Clock(base=now)
+    app = _app(clock, Builder(clock, answers=answers), held=(OCC, OCC2, occ3))
+    app.dashboard.publish_cycle(
+        CycleResult(at=now - dt.timedelta(seconds=30), level=Level.L4_FULL, market_open=True,
+                    news_items=0, clusters=0, candidates=0),
+        marks={OCC: 0.5, OCC2: 0.5, occ3: 0.5}, snapshot=None, clusters=[])
+    assert app._watch_tick() is True
+    rows = {r["symbol"]: r for r in
+            TestClient(create_app(app.dashboard)).get("/api/positions").json()}
+    fresh, unstamped, future = rows[OCC], rows[OCC2], rows[occ3]
+    assert fresh["mark_source"] == "watch" and fresh["quote_stamp"] == "stamped"
+    assert 4.0 <= fresh["quote_age_s"] <= 8.0 and fresh["mark_age_s"] >= fresh["quote_age_s"]
+    assert fresh["mark_stale"] is False
+    assert unstamped["mark_source"] == "watch" and unstamped["quote_stamp"] == "unstamped"
+    assert unstamped["quote_age_s"] is None and unstamped["mark_age_s"] < 5.0
+    assert "did not stamp" in unstamped["mark_basis"]
+    assert future["quote_stamp"] == "future" and future["quote_age_s"] is None
+    assert "FUTURE" in future["mark_basis"] and "did not stamp" not in future["mark_basis"]
 
 
 # ================================================== the real builder, end to end

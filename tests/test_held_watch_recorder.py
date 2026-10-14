@@ -82,7 +82,8 @@ def test_an_absent_field_was_written_as_zero(tmp_path: Path):
     assert by[OCC]["quote_time"] is None and by[OCC]["mark"] is None
     assert by["ASKED_NO_ANSWER"] == {"occ": "ASKED_NO_ANSWER", "bid": None, "ask": None,
                                      "bid_size": None, "ask_size": None, "quote_time": None,
-                                     "mark": None}
+                                     "stamp": None, "quote_age_s": None, "mark": None,
+                                     "mark_gap": None}
     assert by["ZERO_BID"]["bid"] == 0.0 and by["ZERO_BID"]["mark"] is None
     assert row["spot"] is None and row["latency_ms"] is None
     assert row["window"] == {"used": None, "cap": 48, "k_last": None, "share": None,
@@ -140,3 +141,20 @@ def test_nothing_in_the_trading_path_reads_the_held_watch_record():
         if re.search(r"storage\.held_watch|storage import held_watch|HeldWatchRecorder", text):
             offenders.append(str(path.relative_to(root)))
     assert not offenders, f"read or wrote the watch's record outside the loop: {offenders}"
+
+
+def test_a_gap_was_recorded_without_its_reason(tmp_path: Path):
+    """The row says WHY a contract has no mark and how old its own stamp was: the later group that
+    replays at this cadence must be able to tell a one-sided blink from a quote that was simply
+    too old, and the skipped stock print is as visible as the skipped option request."""
+    rec = HeldWatchRecorder(tmp_path)
+    assert rec.record_tick(**_kw(
+        contracts={OCC: {"bid": 1.0, "ask": 1.1, "quote_time": TS - dt.timedelta(hours=3),
+                         "stamp": "stamped", "quote_age_s": 10800.0, "mark": None,
+                         "mark_gap": "the quote's own stamp is 10800s old"}},
+        stock_skipped="the option request returned nothing, so the stock print is not asked"))
+    (row,) = rec.ticks(dt.date(2026, 10, 13))
+    c = row["contracts"][0]
+    assert c["mark"] is None and c["quote_age_s"] == 10800.0 and c["stamp"] == "stamped"
+    assert "10800s old" in c["mark_gap"]
+    assert "stock print is not asked" in row["stock_skipped"]

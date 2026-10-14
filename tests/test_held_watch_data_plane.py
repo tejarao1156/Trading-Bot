@@ -24,10 +24,14 @@ import pytest
 from tbot.data.chain import OptionQuote
 from tbot.data.webull_chain import (
     SNAPSHOT_REQUESTS_PER_60S,
+    STAMPED,
+    STAMPED_IN_THE_FUTURE,
+    UNSTAMPED,
     StockPrint,
     WebullChainBuilder,
-    held_marks,
+    judge_held_quote,
     usable_quote_stamp,
+    watch_share,
 )
 from tbot.data.webull_quotes import (
     BREAKER_COOLDOWN_S,
@@ -78,6 +82,9 @@ def _book(expiries: int, strikes: int, lo: int, width: float):
 # the design note's live scan is p50 28 and p99 43.
 ROOMY = dict(expiries=6, strikes=160, lo=270, width=25.0)
 TIGHT = dict(expiries=10, strikes=200, lo=250, width=60.0)
+# A scan that wants 44 of the 48 in steady state (found by sweeping book shapes; the test below
+# asserts the 44 itself, so a shape that drifts fails loudly rather than testing nothing).
+BIG = dict(expiries=11, strikes=180, lo=250, width=45.0)
 
 
 class WatchReader(TimedReader):
@@ -139,9 +146,9 @@ def _builder(tmp_path: Path, reader, tl: Timeline, held, *, rate: Path | None = 
 
 def _run(tmp_path: Path, shape: dict, *, cycles: int = 8, watch: bool = True,
          suspend_warm: bool = False, held: int = 3, tick_s: float = TICK_S,
-         watch_cap: int = 12):
-    """Run ``cycles`` one-minute cycles on one timeline: a scan at each cycle's start, then a
-    watch tick every ``tick_s`` until four seconds before the next one. Returns what the vendor
+         watch_cap: int = 12, period_s: float = CYCLE_S):
+    """Run ``cycles`` cycles ``period_s`` apart on one timeline: a scan at each cycle's start, then
+    a watch tick every ``tick_s`` until four seconds before the next one. Returns what the vendor
     saw (per-cycle scan request counts, every request's instant) and the watch's own results."""
     rows, quotes = _book(**shape)
     held_syms = sorted(quotes)[100:100 + held]
@@ -153,7 +160,7 @@ def _run(tmp_path: Path, shape: dict, *, cycles: int = 8, watch: bool = True,
     scan_counts: list[int] = []
     results = []
     for n in range(cycles):
-        start = n * CYCLE_S
+        start = n * period_s
         tl.t = start
         before = len(reader.snapshot_at)
         assert builder.fetch(tl.wall()) is not None, builder.last_refusal
@@ -161,7 +168,7 @@ def _run(tmp_path: Path, shape: dict, *, cycles: int = 8, watch: bool = True,
         if not watch:
             continue
         t = start + tick_s
-        while t <= start + CYCLE_S - 4.0 - 1e-9:
+        while t <= start + period_s - 4.0 - 1e-9:
             tl.t = t
             results.append(builder.refresh(held_syms, tl.wall(), purpose="held"))
             t += tick_s
@@ -193,6 +200,35 @@ def test_the_watch_took_the_scan_s_request_budget(tmp_path: Path):
             assert r.option_requests == 0 or r.watch_in_window <= max(0, r.share), (
                 f"{name}: {r.watch_in_window} watch requests in a window against a share of "
                 f"{r.share} (scan K={r.k_last})")
+            # THE headline rule, written out here and not read from the code under test:
+            # share = max(0, min(12, 48 - K - 8)) for the K the scan itself asked.
+            assert r.k_last is not None
+            assert r.share == max(0, min(12, 48 - r.k_last - 8)), (
+                f"{name}: share {r.share} for a scan of {r.k_last} (want "
+                f"{max(0, min(12, 48 - r.k_last - 8))})")
+
+    # The documented table, at the shipped numbers (ceiling 12, cap 48, reserve 8): the share
+    # follows the scan's own count down to nothing. 41 and up is zero by THIS rule, not only by
+    # the shared window's.
+    for k, want in ((21, 12), (27, 12), (29, 11), (34, 6), (41, 0), (44, 0), (48, 0)):
+        assert watch_share(k, 12, 48, 8) == want, (k, want, watch_share(k, 12, 48, 8))
+    assert watch_share(10, 12, 48, 8) == 12, "the ceiling is the watch's own"
+    assert watch_share(10, 6, 48, 8) == 6
+    assert watch_share(40, 12, 48, 0) == 8, "the reserve is part of the share"
+    # The scan is what sets it, on a real run: the roomy book's scan asks 21 and leaves the whole
+    # ceiling; every share the tight book's scan leaves is the formula's (checked per result
+    # above), and in steady state it is nothing.
+    roomy_run = _run(tmp_path / "roomy-k", ROOMY, cycles=4)
+    assert max(roomy_run["scan_counts"]) == 21
+    assert {r.share for r in roomy_run["results"] if r.share is not None} == {12}
+
+    # The stock endpoint's own ceiling: twelve a minute at a two-second tick, with the 30-request
+    # window nowhere near binding. Without the ceiling the watch reads TSLA every tick.
+    fast = _run(tmp_path / "fast", ROOMY, cycles=4, tick_s=2.0)
+    stock_at = fast["reader"].watch_stock_at
+    assert len(stock_at) >= 20, "the watch barely read TSLA, so the ceiling was not exercised"
+    assert _max_in_any_window(stock_at) <= 12, (
+        f"{_max_in_any_window(stock_at)} stock prints in a minute against a ceiling of 12")
 
     # The tight scan (41 of 48) leaves the watch NOTHING in steady state, and it says why.
     steady = _run(tmp_path / "t2", TIGHT, cycles=6)["results"][-8:]
@@ -201,6 +237,39 @@ def test_the_watch_took_the_scan_s_request_budget(tmp_path: Path):
     roomy = _run(tmp_path / "r2", ROOMY, cycles=6)
     assert len(roomy["reader"].watch_at) >= 30
     assert max(r.share for r in roomy["results"] if r.share is not None) == 12
+
+
+def test_the_watch_took_a_batch_from_a_scan_that_needed_all_forty_four(tmp_path: Path):
+    """The verifier's M01 (the scan's own count ignored): behind a 90 s period the previous scan
+    has aged out of the window, so only the share term (``48 - K - 8`` is negative at K=44) stands
+    between the watch and the 44 requests the next scan is about to need. The scan must send
+    every one of them, every cycle, with the watch running, and the watch must send none."""
+    base = _run(tmp_path / "base", BIG, cycles=8, watch=False, period_s=90.0)
+    full = _run(tmp_path / "watch", BIG, cycles=8, period_s=90.0)
+    assert base["scan_counts"][-4:] == [44] * 4, base["scan_counts"]    # the premise: K = 44
+    assert full["scan_counts"] == base["scan_counts"], (
+        f"the watch took part of the scan's window: {full['scan_counts']}")
+    # Once the scan has asked 41 or more the watch has no share at all: the cold cycles (38, 43)
+    # leave it 2 and then 0, which is the rule working, so the premise is "from K >= 41 on".
+    big = [r for r in full["results"] if r.k_last is not None and r.k_last >= 41]
+    assert len(big) >= 30, "the premise: most of the gaps were behind a scan of 41 or more"
+    assert all(r.share == 0 and r.option_requests == 0 for r in big), (
+        "the watch asked beside a scan that wanted 44 of 48")
+    steady_from = 2 * 90.0
+    assert [t for t in full["reader"].watch_at if t >= steady_from] == []
+
+
+def test_the_watch_read_tsla_every_tick_beside_a_ceiling_of_twelve(tmp_path: Path):
+    """The watch's own ceiling is on the stock endpoint too (the verifier's M11): at a two-second
+    tick the 30-request stock window is not what holds it to twelve a minute."""
+    out = _run(tmp_path, ROOMY, cycles=5, tick_s=2.0)
+    stock_at = out["reader"].watch_stock_at
+    assert len(stock_at) >= 24
+    assert _max_in_any_window(stock_at) == 12
+    assert any("stock ceiling" in (r.stock_skipped or "") for r in out["results"])
+    # And a lower ceiling is obeyed, not only the shipped one.
+    out = _run(tmp_path / "six", ROOMY, cycles=4, tick_s=2.0, watch_cap=6)
+    assert _max_in_any_window(out["reader"].watch_stock_at) <= 6
 
 
 def test_the_warm_sweep_yielded_nothing_to_the_watch_while_a_lot_was_held(tmp_path: Path):
@@ -459,7 +528,7 @@ def _quote(bid: float, ask: float) -> OptionQuote:
 
 
 def test_the_watch_acted_on_a_missing_or_one_sided_quote_in_the_data_plane():
-    """``held_marks`` is the one function that turns a row into a published number. A zero
+    """``judge_held_quote`` is the one function that turns a row into a published number. A zero
     bid, a crossed market and a NaN have no mid, and must be GAPS, never the ask, the bid or 0."""
     nan = float("nan")
     answers = {
@@ -469,7 +538,9 @@ def test_the_watch_acted_on_a_missing_or_one_sided_quote_in_the_data_plane():
         "CROSSED": VendorAnswer(_quote(2.00, 1.00), None),
         "NAN": VendorAnswer(_quote(nan, 1.0), None),
     }
-    assert held_marks(answers) == {"GOOD": pytest.approx(1.05)}
+    marks = {sym: judge_held_quote(a, NOW, 30.0).mark for sym, a in answers.items()}
+    assert marks == {"GOOD": pytest.approx(1.05), "ZERO_BID": None, "ZERO_ASK": None,
+                     "CROSSED": None, "NAN": None}
 
 
 def test_every_watch_row_was_stamped_with_the_venue_s_own_quote_time():
@@ -484,6 +555,125 @@ def test_every_watch_row_was_stamped_with_the_venue_s_own_quote_time():
     assert usable_quote_stamp(ahead, received) is None
     assert usable_quote_stamp(naive, received) is None
     assert usable_quote_stamp(none, received) is None
+
+
+# ===================================================== a quote's own age is not its receipt
+def test_a_quote_stamped_three_hours_ago_was_published_as_a_mark():
+    """The verifier's B2: a two-sided quote whose own stamp was three HOURS old was published and
+    drawn "live 0 s", because the age on the row was the receipt time. The exits' fresh-bid bound
+    (30 s) is the line: older is a gap, newer a mark that carries its own age."""
+    old = VendorAnswer(_quote(1.0, 1.1), NOW - dt.timedelta(hours=3))
+    v = judge_held_quote(old, NOW, 30.0)
+    assert v.mark is None and v.stamp == STAMPED and v.age_s == 10800.0
+    assert "10800s old" in v.gap and "30s" in v.gap
+
+    edge = VendorAnswer(_quote(1.0, 1.1), NOW - dt.timedelta(seconds=30))
+    assert judge_held_quote(edge, NOW, 30.0).mark == pytest.approx(1.05), "30 s is accepted"
+    over = VendorAnswer(_quote(1.0, 1.1), NOW - dt.timedelta(seconds=30.5))
+    assert judge_held_quote(over, NOW, 30.0).mark is None
+
+    fresh = VendorAnswer(_quote(1.0, 1.1), NOW - dt.timedelta(seconds=3))
+    v = judge_held_quote(fresh, NOW, 30.0)
+    assert v.mark == pytest.approx(1.05) and v.age_s == 3.0 and v.gap is None
+    # A bound that is not a number refuses everything: a missing bound is not an infinite one.
+    assert judge_held_quote(fresh, NOW, float("nan")).mark is None
+
+
+def test_a_quote_stamped_in_the_future_was_read_as_unstamped():
+    """A stamp ahead of the clock by more than the skew bound is a WRONG stamp and says so; one
+    the venue did not give is a different statement. Neither has an age of its own, neither is
+    read as fresh (age zero is a measurement), and both are published with the receipt age and
+    the reason, never silently."""
+    future = VendorAnswer(_quote(1.0, 1.1), NOW + dt.timedelta(minutes=10))
+    v = judge_held_quote(future, NOW, 30.0)
+    assert v.stamp == STAMPED_IN_THE_FUTURE and v.stamp_at is None and v.age_s is None
+    assert v.mark == pytest.approx(1.05)
+    skew = VendorAnswer(_quote(1.0, 1.1), NOW + dt.timedelta(seconds=5))
+    v = judge_held_quote(skew, NOW, 30.0)
+    assert v.stamp == STAMPED and v.age_s == 0.0, "ordinary skew is clamped, not a wrong stamp"
+    none = VendorAnswer(_quote(1.0, 1.1), None)
+    v = judge_held_quote(none, NOW, 30.0)
+    assert v.stamp == UNSTAMPED and v.age_s is None and v.mark == pytest.approx(1.05)
+    naive = VendorAnswer(_quote(1.0, 1.1), dt.datetime(2026, 9, 24, 13, 59, 57))
+    assert judge_held_quote(naive, NOW, 30.0).stamp == UNSTAMPED
+    # A one-sided quote is a gap whatever its stamp says.
+    one_sided = VendorAnswer(_quote(0.0, 1.1), NOW - dt.timedelta(seconds=1))
+    assert judge_held_quote(one_sided, NOW, 30.0).mark is None
+
+
+def test_the_venue_returned_a_contract_nobody_holds_and_it_was_published(tmp_path: Path):
+    """The watch asked for its held contracts; a venue that answers with others does not get them
+    published (the verifier's note: harmless, and trivial to close)."""
+    rows, quotes = _book(**ROOMY)
+    tl = Timeline()
+    held = sorted(quotes)[:2]
+    stranger = sorted(quotes)[200]
+
+    class Chatty(WatchReader):
+        def watch_snapshot(self, symbols):
+            out = super().watch_snapshot(symbols)
+            out.update(self._answers([stranger]))
+            return out
+
+    builder = _builder(tmp_path, Chatty(tl, quotes, rows), tl, held)
+    assert builder.fetch(tl.wall()) is not None
+    r = builder.refresh(held, tl.wall())
+    assert set(r.answers) == set(held), sorted(r.answers)
+
+
+# ============================================== a tick never outlives the gap it was given
+def test_the_stock_print_was_asked_after_an_option_request_that_ate_the_gap(tmp_path: Path):
+    """The verifier's N1: a tick is up to ten seconds (an option request and a stock request, each
+    to its five-second timeout) against a four-second margin, and the next cycle started 5.75 s
+    late. Given a budget, no request is STARTED unless its worst case still fits."""
+    rows, quotes = _book(**ROOMY)
+    held = sorted(quotes)[:2]
+    tl = Timeline()
+    reader = WatchReader(tl, quotes, rows)
+    builder = _builder(tmp_path, reader, tl, held)
+    assert builder.fetch(tl.wall()) is not None
+
+    # An option request that takes 4 s of a 7 s budget leaves 3 s: no room for the stock print.
+    reader.tick_s = 4.0
+    tl.t = 100.0
+    r = builder.refresh(held, tl.wall(), budget_s=7.0, request_worst_s=5.0)
+    assert r.option_requests == 1 and r.stock_requests == 0
+    assert "worst case (5s)" in r.stock_skipped, r.stock_skipped
+    assert reader.watch_stock_at == []
+
+    # With less than one worst case in hand to begin with, nothing is asked at all.
+    tl.t = 200.0
+    r = builder.refresh(held, tl.wall(), budget_s=4.0, request_worst_s=5.0)
+    assert r.option_requests == 0 and r.stock_requests == 0
+    assert "worst case (5s)" in r.skipped, r.skipped
+
+    # Enough room: both go, as before.
+    reader.tick_s = 0.3
+    tl.t = 300.0
+    r = builder.refresh(held, tl.wall(), budget_s=30.0, request_worst_s=5.0)
+    assert r.option_requests == 1 and r.stock_requests == 1 and r.stock_skipped is None
+
+    # No budget given: unbounded, as it always was.
+    tl.t = 400.0
+    r = builder.refresh(held, tl.wall())
+    assert r.option_requests == 1 and r.stock_requests == 1
+
+
+def test_the_stock_print_was_asked_after_an_option_request_that_returned_nothing(tmp_path: Path):
+    """A tick whose option request came back with nothing has already paid for a timeout; asking
+    the second endpoint on the same tick would pay for another. The next tick tries."""
+    rows, quotes = _book(**ROOMY)
+    held = sorted(quotes)[:2]
+    tl = Timeline()
+    reader = WatchReader(tl, quotes, rows)
+    builder = _builder(tmp_path, reader, tl, held)
+    assert builder.fetch(tl.wall()) is not None
+    reader.quotes = {}                                  # the venue answers nothing
+    tl.t = 100.0
+    r = builder.refresh(held, tl.wall())
+    assert r.option_requests == 1 and r.answers == {}
+    assert r.stock_requests == 0 and "returned nothing" in r.stock_skipped
+    assert reader.watch_stock_at == []
 
 
 # ================================================ the shared breaker, unchanged
@@ -669,3 +859,49 @@ def test_the_watch_reader_defines_no_way_to_place_an_order():
              if isinstance(n, ast.FunctionDef)}
     assert {"watch_snapshot", "watch_stock_snapshot", "watch_hold_reason"} <= names
     assert not names & {"submit", "place", "place_order", "cancel", "cancel_order", "preview"}
+
+
+def test_three_option_timeouts_left_the_watch_breaker_shut_open_while_the_stock_answered():
+    """The verifier's N2: the watch's failure counter was shared by both of its endpoints, so a
+    stock print that answered between three option timeouts reset it and the watch's own breaker
+    never opened. Each endpoint keeps its own count, and the climb."""
+    clock = _Clock(t=0.0)
+
+    class Split:
+        """The option endpoint times out, the stock endpoint answers."""
+
+        def __init__(self) -> None:
+            self.option_calls = 0
+            self.stock_calls = 0
+
+        def get_option_snapshot(self, symbols, category):
+            self.option_calls += 1
+            clock.t += 2.0
+            raise _timeout()
+
+        def get_snapshot(self, symbols, category, **kw):
+            self.stock_calls += 1
+            return [{"symbol": "TSLA", "price": "350.00", "bid": "349.95", "ask": "350.05",
+                     "quote_time": 1789761599000}]
+
+    api = Split()
+    q = _reader(api, clock)
+    for i in range(BREAKER_THRESHOLD):
+        assert q.watch_snapshot(_symbols(5)) == {}
+        if i < BREAKER_THRESHOLD - 1:
+            # The stock print answers between the timeouts, as it does on a tick where the
+            # option request was merely slow. Under a shared counter each answer reset it.
+            assert q.watch_stock_snapshot("TSLA") is not None, "the stock print answers"
+        clock.t += 5.0
+    assert q.watch_hold_reason() is not None, (
+        "three option timeouts did not open the watch's breaker: the stock success reset the count")
+    assert q.breaker_reason() is None and q._failures == 0, "the scan's reader was touched"
+    # Held back as one: the watch is paused, both endpoints, until the cooldown ends.
+    calls = (api.option_calls, api.stock_calls)
+    assert q.watch_snapshot(_symbols(5)) == {} and q.watch_stock_snapshot("TSLA") is None
+    assert (api.option_calls, api.stock_calls) == calls
+    # Past the cooldown it probes; a failed probe re-opens at once (the count was kept).
+    clock.t += 31.0
+    assert q.watch_hold_reason() is None
+    assert q.watch_snapshot(_symbols(5)) == {}
+    assert q.watch_hold_reason() is not None

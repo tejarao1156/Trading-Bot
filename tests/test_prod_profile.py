@@ -203,6 +203,9 @@ def test_every_prod_ceiling_is_a_key_where_lower_is_safer():
         "opening_drive_max_fires_per_day",  # fewer entries from the lab strategy
         "opening_drive_end_min",            # a shorter window, less time exposed
         "max_position_fraction",            # a smaller share of the base in one position
+        # DRIVE-NEXT-BEST: a LOWER band skips more expiries as rich; 0.05 is the shared line
+        # and the key's own floor, so the min can only ever hold a prod host at the line.
+        "opening_drive_rich_premium_max",
     }
     assert set(PROD_CEILINGS) <= lower_is_safer, (
         f"{sorted(set(PROD_CEILINGS) - lower_is_safer)}: added to PROD_CEILINGS "

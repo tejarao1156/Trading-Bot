@@ -16,14 +16,17 @@ tick is one request and its rows are one observation of one instant:
 * ``ts`` / ``ts_ms`` -- when the option request was dispatched (the wall clock, aware), the
   natural key;
 * ``contracts`` -- every symbol that was asked, in the order asked: ``bid``, ``ask``, ``bid_size``,
-  ``ask_size``, the venue's own ``quote_time``, and ``mark`` (the mid, ``None`` for a one-sided or
-  crossed quote). A symbol the venue did not answer is present with every field ``null``: "asked
-  and nothing came back" is a fact and must not read as "not asked";
+  ``ask_size``, the venue's own ``quote_time``, ``stamp`` (``stamped``, ``unstamped`` or
+  ``future``), ``quote_age_s`` (received minus the venue's stamp; ``null`` unless stamped),
+  ``mark`` (the mid, ``null`` for a gap) and ``mark_gap`` (why there is no mark). A symbol the
+  venue did not answer is present with every field ``null``: "asked and nothing came back" is a
+  fact and must not read as "not asked";
 * ``spot`` -- TSLA's print and its venue stamp, ``null`` when none was read;
 * ``requests`` / ``window`` -- the option and stock requests sent, the shared option window's count
   after the tick, its cap, the scan's own request count the reservation used, the watch's share and
   its own count: the cadence and the budget can be audited from the file alone;
-* ``skipped`` -- the reason nothing was asked, or ``null``.
+* ``skipped`` -- the reason an option request was not sent, or ``null``; ``stock_skipped`` the
+  same for TSLA's print.
 
 **Unknown stays unknown.** A field the venue did not publish is ``null`` and a non-finite number is
 written as ``null``, never as zero: a size of zero is a statement about a book, and an absent one is
@@ -99,7 +102,8 @@ def tick_row(*, ts: dt.datetime, mode: str, symbols: Sequence[str],
              spot: Mapping[str, Any] | None, option_requests: int, stock_requests: int,
              window_used: int | None, window_cap: int | None, k_last: int | None,
              share: int | None, watch_in_window: int | None, skipped: str | None,
-             latency_ms: float | None, interval_s: float | None = None) -> dict[str, Any]:
+             latency_ms: float | None, interval_s: float | None = None,
+             stock_skipped: str | None = None) -> dict[str, Any]:
     """One tick as a row. Pure: no clock, no file. Raises ``ValueError`` for a naive ``ts``.
 
     ``contracts`` maps an OCC symbol to whatever of ``bid``, ``ask``, ``bid_size``,
@@ -115,7 +119,10 @@ def tick_row(*, ts: dt.datetime, mode: str, symbols: Sequence[str],
             "bid": _num(c.get("bid")), "ask": _num(c.get("ask")),
             "bid_size": _num(c.get("bid_size")), "ask_size": _num(c.get("ask_size")),
             "quote_time": _iso(c.get("quote_time"), "quote_time"),
+            "stamp": None if c.get("stamp") is None else str(c.get("stamp")),
+            "quote_age_s": _num(c.get("quote_age_s")),
             "mark": _num(c.get("mark")),
+            "mark_gap": None if c.get("mark_gap") is None else str(c.get("mark_gap"))[:200],
         })
     spot_row = None
     if spot:
@@ -135,6 +142,7 @@ def tick_row(*, ts: dt.datetime, mode: str, symbols: Sequence[str],
                    "k_last": _int(k_last), "share": _int(share),
                    "watch_in_window": _int(watch_in_window)},
         "skipped": None if skipped is None else str(skipped)[:300],
+        "stock_skipped": None if stock_skipped is None else str(stock_skipped)[:300],
         "latency_ms": _num(latency_ms),
     }
 

@@ -57,10 +57,28 @@ its last three scans that asked anything; a scan is 23 hot + 6 warm on 13 Oct, s
 While a lot is held and `held_watch_suspend_warm` is on, the scan's six warm batches (wings and GEX
 only; no exit reads them) yield, so K is the hot band alone (23 on 13 Oct) and S is the ceiling.
 
-The idle gap is the cycle's slack, not 60 s: a cycle takes 12 to 25 s and the watch stops 4 s before
-the next one, so at 5 s there are about 7 to 9 ticks a minute, not 12. The stock print is a separate
-endpoint with its own 60 per 60 s and its own ledger file (`stock_snapshot.json`, cap 30, and the
-watch's own ceiling); the scan's once-a-cycle print is not in that ledger, which the 30 covers.
+The idle gap is the cycle's slack, not 60 s: a cycle takes 12 to 25 s and the watch starts nothing in
+the last 5.5 s before the next one, so at 5 s there are about 7 to 9 ticks a minute, not 12. The stock
+print is a separate endpoint with its own 60 per 60 s and its own ledger file (`stock_snapshot.json`,
+cap 30) and the watch's own ceiling of twelve a minute (pinned by
+`test_the_watch_took_the_scan_s_request_budget` at a two-second tick); the scan's once-a-cycle print is
+not in that ledger, which the 30 covers.
+
+**A tick never outlives the gap it was given.** One request is at most its connect plus read timeout,
+5 s (`WATCH_REQUEST_WORST_S`). The sub-loop starts no tick in the last 5.5 s (that plus half a second
+of bookkeeping), and the builder is told the seconds left and the worst case: a request is STARTED only
+if its worst case still fits, and the stock print is not asked on a tick whose option request returned
+nothing (it has already paid one timeout). Swept across start offsets with a venue that takes its full
+timeout on both endpoints, the gap ends at its deadline
+(`test_a_tick_extended_the_gap_it_was_given`); the first build, with a 4 s margin and no accounting,
+began the next cycle 5.75 s late. The timeouts are per socket operation, not a wall-clock total: a
+venue that trickles bytes could still overrun them, which is the SDK's and was not measured.
+
+**Only the exchange session.** The watch ticks only while the exchange calendar says the session is
+open (`session_for`, Eastern, half-open `[open, close)`, the calendar's own 13:00 on an early close).
+A lot held past the bell, over a weekend or on a holiday is not read every five seconds (about 14 MB
+of record a night, 52 MB a weekend); the dashboard says "the exchange is closed" with the reason and
+the last marks keep their true, growing age.
 
 **Breakers.** The watch has its OWN transient breaker (3 consecutive timeouts or connection errors,
 then the same 30 s ladder), so a watch that times out can never put the scan's reader into a
@@ -77,11 +95,17 @@ that much younger than it is (`test_the_watch_stamped_a_request_with_the_cycle_s
 
 ## What the page is told, and what it is not
 
-A held contract's mark is the **mid of the venue's two-sided quote, as received** (`marked_at` is
-this machine's receipt time; the venue's own stamp of the last change is in `mark_basis`). A
-one-sided, crossed, NaN or missing quote is **a gap, never a price**: the position keeps the cycle's
-mark, labelled the cycle's, with its own age. A watch mark older than 15 s (a stopped watch) is
-`mark_stale`. The overlay applies only where the watch's reading is newer than the cycle the view
+A held contract's mark is the **mid of the venue's two-sided quote, as received**, dated by the
+**older** of the receipt and the venue's own stamp of the last change: `marked_at` is that instant,
+`mark_age_s` is now minus it, `received_at` and `quote_age_s` are served beside it and
+`quote_stamp` says `stamped`, `unstamped` (the venue gave none: the receipt age is shown, labelled
+"not stamped") or `future` (ahead of this machine's clock by more than the skew bound: "stamped in the
+future", its age unknown). A one-sided, crossed, NaN or missing quote is **a gap, never a price**, and
+so is a quote whose own stamp is older than the exits' fresh-bid bound
+(`ExitRules.trail_max_quote_age_s`, 30 s, the number `quick_profit_bid` refuses a bid older than,
+read off the rules the engine is exiting on): the position keeps the cycle's mark, labelled the
+cycle's, with its own age. A quote the exits would not sell off is never drawn "live". A watch mark
+older than 15 s (a ticking watch over a slow quote, or a stopped one) is `mark_stale`. The overlay applies only where the watch's reading is newer than the cycle the view
 describes; the cycle's snapshot, marks, history and view are never written by the watch. With the
 watch off (or before its first tick) every payload is exactly what it was.
 
@@ -125,7 +149,11 @@ with the watch off against base_tsla `527ef28` (byte-identical but one added row
 (a 2 to 3 s poll could return identical rows); the venue's quote update rate below 60 s; the real
 overlap noise (modelled p99 14); whether the vendor's window is rolling or fixed; the paper venue's
 behaviour under the watch; the sleep guard on a real sleeping Mac; any benefit to expectancy
-(none is claimed: the watch changes WHEN a mark is shown, not what any rule decides).
+(none is claimed: the watch changes WHEN a mark is shown, not what any rule decides). Also not
+measured: how often the 30 s stamp bound turns a held contract's watch mark into a gap. The note's
+own recorded book had no quote update at all inside 60 s for 7% of the low-delta pairs, so a quiet
+contract may sit on the cycle's mark more often than a fast one; the recorder's `quote_age_s` and
+`mark_gap` fields are what will say, after the first session that runs the watch.
 
 ## Not built here (part B and later, named so nobody mistakes the key for it)
 
@@ -144,7 +172,11 @@ section 5 is roughly four weeks away.
   contracts and TSLA and publishing the marks. It counts on the scan's own rolling ledger and sends
   only inside `min(12, 48 - the scan's own requests - 8)`; a request the rule refuses is skipped,
   never waited for, and a 429 on it opens the shared breaker for 900 s exactly as the scan's would.
-  A one-sided quote is a gap, not a mark. `act` is reserved and refused ("act is not built yet"):
+  A one-sided quote is a gap, not a mark, and so is a quote whose own stamp is older than the
+  exits' fresh-bid bound: a mark is dated by the older of its receipt and the venue's stamp, never
+  by the receipt alone ("a measurement makes the book look older, never younger"). It reads only
+  while the exchange is in session, and no request starts that could not finish before the next
+  cycle is due. `act` is reserved and refused ("act is not built yet"):
   a mode that exists as a spelling and not in the code is a setting that works and does nothing.
   Rollback is one row to SET (`held_watch_mode` off), then a restart; with it off the loop is
   base_tsla's, byte for byte. Paper and prod both run `publish`; prod may switch it off and never
