@@ -369,9 +369,10 @@ class ExitRules:
 
     0.2%. Below this a reading is noise, and extending a hold on noise is how a
     time limit becomes decorative. Deliberately larger than a tick and smaller
-    than `opening_drive_move_threshold` (0.3%), which is a signal to open on --
-    a weaker condition is right for continuing to hold something already owned
-    than for taking a new position.
+    than `opening_drive_move_threshold` (0.3% when this was written; 0.15% on paper since
+    13 Oct 2026, so the two are now independent and nothing compares them), which is a
+    signal to open on -- a weaker condition is right for continuing to hold something
+    already owned than for taking a new position.
     """
 
     theta_budget: float = 0.20

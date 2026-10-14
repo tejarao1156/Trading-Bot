@@ -27,6 +27,7 @@ from tbot.storage.roundtrips import RoundTrip
 from tests._entry_arms_support import CALL, DAY, OPEN_PX, S, full_day, write_book
 from tests._entry_arms_support import at as _at
 from tests._entry_timing_support import bars_from_closes, drive_prints, write_minute_bars
+from tests.legacy_drive_trigger import legacy_drive_trigger  # noqa: F401
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "replay_entry_arms.py"
 _NIGHTLY = Path(__file__).resolve().parents[1] / "scripts" / "nightly_learning.py"

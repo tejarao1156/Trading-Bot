@@ -1,7 +1,8 @@
 # Open basis: the vendor's open, recorded beside the bar open
 
 **Status: record only.** Nothing that decides reads it. The opening drive still
-measures its +/-0.30% move from the open of the Webull 09:30 one-minute bar.
+measures its move (`opening_drive_move_threshold`: +/-0.15% on paper since 13 Oct 2026,
++/-0.30% before that and on prod) from the open of the Webull 09:30 one-minute bar.
 
 ## Why
 

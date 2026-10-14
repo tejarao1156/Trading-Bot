@@ -33,6 +33,11 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "DEFAULTS",
+    "DRIVE_PROD_FLOORS",
+    "DRIVE_REFIRE_GAP_PROD",
+    "DRIVE_TRIGGER_PROD",
+    "DRIVE_TRIGGER_RANGES",
+    "DRIVE_TRIGGER_ROLLBACK",
     "DYN_LITE_RANGES",
     "ENTRY_DECAY_PROD_HOURS",
     "ENTRY_DECAY_RANGES",
@@ -466,6 +471,27 @@ DEFAULTS: dict[str, Any] = {
     # --apply`. A configuration that names no horizon at all (a registered research protocol's
     # pinned picker, a hand-built config) reads 2.0, the horizon these filters were derived on.
     "entry_decay_horizon_hours": 1.0,
+    # --- the opening drive's rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026) ---
+    #
+    # How many volatility points over the stock's realised volatility an expiry may be priced
+    # before the OPENING DRIVE skips it as RICH. 0.05 is the shared `volatility.FAIR_BAND`, the
+    # line the drive has always used, so this default changes no decision: with it the drive
+    # reads exactly what `VolReading.richness` says. The dial exists because on 13 Oct 2026's
+    # recorded books the nearest legal expiry for the next session (Fri 16 Oct) read RICH on
+    # all 353 cycles (+7.0 to +12.7 points, +7.8 median at 09:31 to 10:00 against the +5 line)
+    # and the skip drops a whole expiry with no fallback: the drive buys NOTHING
+    # (docs/audit/research/funnel-replay-2026-10-13.md section 4.2). **The operator has not
+    # decided whether to buy through a rich expiry**, so only the dial is built. Setting it to
+    # 0.09 or 0.13 is one settings row (or `TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX`) and a
+    # restart; the boot line says what it then pays for. It is read ONLY by the drive
+    # (`tbot.compute.drive_next_best.drive_rich_band`): the signal desk, the scoring and R10
+    # keep `FAIR_BAND`. Bounds 0.05 to 0.25 (`RICH_BAND_RANGES`): below 0.05 there is no
+    # "rich" left to skip for, and 25 points is a surface the drive should not be buying.
+    # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials,
+    # keeps 0.05 whatever a row or a line says (`PROD_CEILINGS`: lower is the safer side, so
+    # the clamp is a `min`). Way back: clear the row or set it to 0.05, then restart; the
+    # built-in default is the old behaviour, so deleting the row IS the rollback.
+    "opening_drive_rich_premium_max": 0.05,
     # --- the stop dial and the loser cut (STACK-1 / DYN-LITE, 13 Oct 2026) ---
     #
     # The operator, 13 Oct 2026, early morning: not to wait for 50% either way, because it can
@@ -1152,7 +1178,31 @@ DEFAULTS: dict[str, Any] = {
     # hour averages 35.8 bp per five-minute bar against 11.4 bp at 14:00, so
     # 30 bp is under one opening bar of movement: this selects the direction of
     # an ordinary opening, it does not identify an unusual one.
-    "opening_drive_move_threshold": 0.0030,
+    #
+    # DRIVE-TRIGGER (13 Oct 2026): 0.0015 (0.15%) on paper, 0.0030 on prod. The operator, on the
+    # trigger: "That 0.3% is too much, right? That will make you a lot of money. You have to
+    # understand where will that move. Before it moves, you have to buy." and "I don't want it to
+    # move after it moved." What was measured (docs/drive-trigger.md): on 13 Oct the 0.30%
+    # trigger was crossed by the first five-minute bar and the first order came at 12:59 because
+    # the contract funnel found no contract, so an earlier trigger moves a fire by minutes at
+    # most, and it may add noise entries. NO EDGE IS CLAIMED; this is the operator's decision on
+    # paper money, built so it can be measured.
+    #
+    # **Paper only, and enforced**: `DRIVE_PROD_FLOORS` holds a prod profile (or any real-money
+    # venue's credentials) at no lower than 0.0030 whatever a row or a line says. The way back
+    # is ONE row to SET -- `opening_drive_move_threshold` 0.0030, or `TBOT_OPENING_DRIVE_MOVE_
+    # THRESHOLD=0.003` -- then a restart; `DRIVE_TRIGGER_ROLLBACK` keeps that row from a bare
+    # `config_sync --apply`. The key is OLD: every settings table seeded before this change holds
+    # a row of 0.003, which outranks this default, so the boot names it and the command that
+    # clears it by name (`tbot.app._report_drive_trigger`); a value cannot tell that seeded copy
+    # from a deliberate rollback, and the boot line says so.
+    #
+    # Where else the number is read, and what moved with it (declared, not accidental): the
+    # re-fire's move change is its own key below (`drive_refire_min_move_change`, 0.003) and does
+    # NOT follow this one; the entry-arm shadow reads this key through the shipped defaults, so
+    # its registry hash is a new registry; the pre-market predictor's `GAP_MIN` is a separate,
+    # pre-registered constant and stays 0.0030.
+    "opening_drive_move_threshold": 0.0015,
     # The drive's share of the desk's per-contract cap (R2's 25% of the float,
     # bounded by `max_cost_per_contract`): 1.0, i.e. up to R2's cap and never
     # more. It was half (`opening_drive_max_cost_fraction`, 0.50) until
@@ -1270,7 +1320,39 @@ DEFAULTS: dict[str, Any] = {
     # the clamp there is `min`, which would shorten it. Prod does not need it --
     # `opening_drive_max_fires_per_day` is clamped to 1 there, so there is never
     # a second fire for a gap to gate.
-    "drive_refire_min_gap_min": 30.0,
+    #
+    # DRIVE-TRIGGER (13 Oct 2026): 1.0 on paper, 30 on prod. The operator asked on 13 Oct that
+    # the 30-minute gap between one fire and the next be removed (the transcript is speech to
+    # text, and the word for gap came out as another word). **1.0, the floor of
+    # `config_table.BOUNDS`, and never 0**: a
+    # zero deletes the time half of the guard outright (`OpeningDriveLog.blocked` tests
+    # `min_gap_min > 0` before it measures anything) and re-opens the 15 Sep 2026 defect, one-
+    # minute cycles firing on one reading, the first trade in double size. One minute is one
+    # fresh one-minute bar. The MOVE half stands exactly as it was: a re-entry needs the move
+    # from the open to have changed by `drive_refire_min_move_change` (0.15% when the chart
+    # agrees, `drive_refire_min_move_change_when_chart_agrees`) since the fire on record, in
+    # the direction the fire was taken once `drive_refire_directional` is on.
+    #
+    # What the removed gap lets happen: a second, third and later lot may be bought on each new
+    # 0.15% extension of the move, in the SAME direction as the first, in a steady rally -- a
+    # pyramid into strength, the same shape as buying after the move that the operator asked the
+    # trigger to avoid. The clock no longer bounds it. What does: five position slots (R15),
+    # the per-position share (R2, 0.40 on paper), the total exposure cap, R7's daily friction
+    # budget (about five round trips a day on a $304 float) and R16's 15 trades a day.
+    #
+    # **Paper only, and enforced**: `DRIVE_PROD_FLOORS` holds a prod profile at no less than 30
+    # whatever a row or a line says (a LONGER gap is the safer one, so it is a floor, not a pin).
+    # The chart-agrees gap below can only SHORTEN this one (`read_drive` takes the smaller), so
+    # it is moot at 1.0. The signal desk used to read THIS key; it reads
+    # `signal_desk_refire_min_gap_min` now, because the desk has no move half to lean on.
+    # Rollback is ONE row to SET: `drive_refire_min_gap_min` 30.0 (`DRIVE_TRIGGER_ROLLBACK`).
+    "drive_refire_min_gap_min": 1.0,
+    # The signal desk's own re-fire gap (DRIVE-TRIGGER, 13 Oct 2026): how long after a fill a
+    # same-direction re-entry on ONE tag's reading waits (`signal_desk._refire_held`). It read
+    # `drive_refire_min_gap_min` until the operator asked for that gap to go; the desk has no
+    # move-change half, so at one minute a tag whose reading stays up would be bought again on
+    # every cycle, the 15 Sep defect on a path nobody asked to loosen. 30 is what it was.
+    "signal_desk_refire_min_gap_min": 30.0,
     # --- CHART-GATE (13 Oct 2026): the drive reads the five-minute chart before it buys ---
     # The operator: "It has to look into the graphs ... before it makes trade", "whenever you
     # think it is going up and if you think that it's going down you have to sell it", "We can
@@ -1767,6 +1849,34 @@ ON) but may never exceed ``publish``. Applied by :func:`enforce_profile` after t
 the settings table. Paper is bounded only by :data:`HELD_WATCH_RANGES`.
 """
 
+RICH_BAND_KEY: str = "opening_drive_rich_premium_max"
+"""The configuration key that sets how rich an expiry the opening drive may buy (DRIVE-NEXT-BEST)."""
+
+RICH_BAND_RANGES: dict[str, tuple[float, float]] = {
+    RICH_BAND_KEY: (0.05, 0.25),
+}
+"""The closed range the drive's rich-expiry band may take, from ANY source (DRIVE-NEXT-BEST).
+
+Declared once and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+The floor is the shared ``volatility.FAIR_BAND`` (0.05, the line the drive has always used), so
+the shipped default and the way back are inside it and nothing below it exists: an expiry is
+RICH only above 0.05, so a lower band could not skip anything more. The ceiling is 25 points of
+implied volatility over realised, past which the contract is not one a premium buyer should be
+paying for under any reading of "fair". 0.09 and 0.13 -- the values the funnel replay
+(``docs/audit/research/funnel-replay-2026-10-13.md``) named, 9 points clearing every 09:31 to 10:00
+cycle of 13 Oct and 13 the whole day -- are inside.
+"""
+
+RICH_BAND_PROD: float = 0.05
+"""The band a prod profile runs: the shared line, whatever any source says.
+
+A literal on purpose (the pin must not move if the shipped default one day does); a test holds it
+equal to ``volatility.FAIR_BAND`` and to ``DEFAULTS[RICH_BAND_KEY]``. It is the ceiling in
+:data:`PROD_CEILINGS`: a LOWER band skips more expiries, which is the safer side, so the clamp is
+a ``min`` exactly as for the drive's other limits.
+"""
+
 PROD_CEILINGS: dict[str, float] = {
     "drawdown_halt_fraction": 0.30,
     "kill_switch_daily_loss_fraction": 0.30,
@@ -1774,6 +1884,9 @@ PROD_CEILINGS: dict[str, float] = {
     "max_total_exposure_fraction": 0.60,
     "opening_drive_max_fires_per_day": 1,
     "opening_drive_end_min": 28.0,
+    # DRIVE-NEXT-BEST: paper may buy through an expiry 9 or 13 points over realised; a prod
+    # profile keeps the shared 0.05 line (a LOWER band skips more, so the min is the safe side).
+    RICH_BAND_KEY: RICH_BAND_PROD,
     # The operator's 13 Oct 2026 "buying cap" increase (0.25 -> 0.40) is paper money. The prod
     # ceiling is the value it had, taken from PREVIOUS_CAPS so the two cannot differ.
     "max_position_fraction": PREVIOUS_CAPS["max_position_fraction"],
@@ -1978,9 +2091,25 @@ DRIVE_REFIRE_MOVE_CHANGE_PROD: float = 0.003
 back to before the key was declared. A literal on purpose: the pin must not move if the shipped
 default one day does."""
 
+DRIVE_REFIRE_GAP_PROD: float = 30.0
+"""The re-entry gap a prod profile runs, in minutes: the thirty it always had.
+
+A literal on purpose, and it is why :data:`CHART_GATE_PINNED` no longer reads
+``DEFAULTS["drive_refire_min_gap_min"]``: that line was a copy of the shipped default made at
+import time, correct only while the default was thirty. The operator's 13 Oct 2026 request moved
+the shipped default to one minute, and a pin that follows its default is a pin that moves with
+it (``test_the_prod_chart_agrees_gap_followed_the_shipped_base_gap``).
+"""
+
+DRIVE_TRIGGER_PROD: float = 0.0030
+"""The opening drive's trigger a prod profile may not go below: 0.30% of the open (DRIVE-TRIGGER).
+
+A literal, for the same reason as :data:`DRIVE_REFIRE_GAP_PROD`: the shipped paper default is 0.0015
+and a floor that read it would be no floor."""
+
 CHART_GATE_PINNED: dict[str, Any] = {
     "chart_gate_enabled": False,
-    "drive_refire_gap_chart_agrees_min": DEFAULTS["drive_refire_min_gap_min"],
+    "drive_refire_gap_chart_agrees_min": DRIVE_REFIRE_GAP_PROD,
     "drive_refire_min_move_change": DRIVE_REFIRE_MOVE_CHANGE_PROD,
     "drive_refire_min_move_change_when_chart_agrees": DRIVE_REFIRE_MOVE_CHANGE_PROD,
     "drive_refire_directional": False,
@@ -2046,6 +2175,62 @@ defaults (3 and 1) ARE the paper decision, so deleting a 0 row re-seeds them and
 the rollback. Both keys are NEW, so no old default can have seeded a stale 0 and a row at this
 value is always the operator going back. :func:`standing_rollback_rows` names them so
 :mod:`tbot.storage.config_sync` leaves them.
+"""
+
+DRIVE_TRIGGER_RANGES: dict[str, tuple[float, float]] = {
+    "opening_drive_move_threshold": (0.0005, 0.05),
+    "drive_refire_min_gap_min": (1.0, 375.0),
+    "signal_desk_refire_min_gap_min": (1.0, 375.0),
+}
+"""The closed range the drive's trigger and the two re-entry gaps may take, from ANY source.
+
+Declared once and read by both doors, as :data:`CHART_GATE_RANGES` is: ``config_table.BOUNDS`` (a
+shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` line). The environment had none for
+these three, so ``TBOT_DRIVE_REFIRE_MIN_GAP_MIN=0`` loaded as written and deleted the time half
+of the re-fire guard (``OpeningDriveLog.blocked`` tests ``min_gap_min > 0``), the 15 Sep 2026
+defect (``test_the_refire_gap_was_set_to_zero_and_deleted_the_double_size_guard``).
+
+The trigger's 0.05% to 5%: 0.0005 is about $0.18 on a $360 underlying, below the tick-level noise
+it exists to reject, and 0.0015 and 0.0030 (the way back) are both inside. The gaps' floor is one
+minute, one fresh one-minute bar, and **zero is outside on purpose**: it is not "no gap", it is no
+guard. 375 is the widest window the bounds once permitted, and 1.0 and 30.0 are inside.
+"""
+
+DRIVE_PROD_FLOORS: dict[str, float] = {
+    "opening_drive_move_threshold": DRIVE_TRIGGER_PROD,
+    "drive_refire_min_gap_min": DRIVE_REFIRE_GAP_PROD,
+    "signal_desk_refire_min_gap_min": DRIVE_REFIRE_GAP_PROD,
+}
+"""The least a PROD profile may run the trigger and the re-entry gaps at (DRIVE-TRIGGER).
+
+A floor, because for all three HIGHER is the safer direction: a later trigger fires less, a longer
+gap re-enters less. A separate dict from :data:`PROD_FLOORS` for the reason :data:`CHART_GATE_PINNED`
+is separate from :data:`PROD_PINNED`: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback`` and its warning names the cost
+gate. :func:`enforce_profile` applies this after the environment AND after the settings table, with
+``max``, and a non-finite number reads as the floor.
+"""
+
+DRIVE_TRIGGER_ROLLBACK: dict[str, float] = {
+    "opening_drive_move_threshold": DRIVE_TRIGGER_PROD,
+    "drive_refire_min_gap_min": DRIVE_REFIRE_GAP_PROD,
+}
+"""The two rows that put the drive's trigger and re-entry gap back as they were (DRIVE-TRIGGER).
+
+One row per key, to **set**: the built-in defaults (0.0015 and 1.0) ARE the paper decision, so
+deleting a row re-seeds them. :func:`standing_rollback_rows` keeps both through a bare
+``config_sync --apply``, as it does the other documented rollbacks.
+
+**These two are not like the others, and the difference is stated, not hidden.** The entry decay
+horizon's and the chart gate's rollback keys are NEW, so no old default can have seeded a stale
+copy and a row at the rollback value is always the operator going back. These two keys are OLD:
+every settings table seeded before this change holds ``opening_drive_move_threshold`` 0.003 and
+``drive_refire_min_gap_min`` 30.0, which outrank the new defaults, and a value cannot say whether
+such a row was seeded or chosen. (``PREVIOUS_CAPS`` is the same situation and was resolved the
+other way: not kept, named for clearing.) So a row at one of these values is KEPT by a bare
+``--apply`` (a bulk clear must never undo a rollback) and is NEVER described as "kept on purpose,
+nothing to clear": the boot names it every start with the command that clears it by name, and
+:func:`tbot.storage.config_sync.describe` says the same. Naming it on the command line clears it.
 """
 
 PROD_FLOORS: dict[str, float] = {
@@ -2140,6 +2325,7 @@ ENV_RANGES: dict[str, tuple[float, float]] = {
     **DYN_LITE_RANGES,
     **GIVEBACK_RANGES,
     **ENTRY_DECAY_RANGES,
+    **RICH_BAND_RANGES,
     **HELD_WATCH_RANGES,
     # A limit that `0` or `1e9` would silently switch off is not a limit: the
     # sleep guard's own range, the same one the settings table enforces.
@@ -2167,6 +2353,9 @@ ENV_RANGES.update(CHART_GATE_RANGES)
 
 ENV_RANGES.update(EXIT_FILL_RANGES)
 """EXIT-FILL's two counts bound a ``TBOT_*`` line exactly as they bound a settings row."""
+
+ENV_RANGES.update(DRIVE_TRIGGER_RANGES)
+"""DRIVE-TRIGGER's three bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 
 def _in_range(env_name: str, key: str, value: Any) -> Any:
@@ -2488,6 +2677,12 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # quick-profit switch for the same reason: a new key, no stale seeded copy to confuse it with.
     kept |= frozenset(k for k, v in CHART_GATE_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # DRIVE-TRIGGER (13 Oct 2026): the trigger's and the re-entry gap's way back is one row each.
+    # Kept through a bare `--apply` like the others, but these two keys are OLD, so a row at the
+    # value is also what an earlier seeding wrote: see :data:`DRIVE_TRIGGER_ROLLBACK`. It is kept,
+    # and `config_sync.describe` and the boot line never call it "kept on purpose".
+    kept |= frozenset(k for k, v in DRIVE_TRIGGER_ROLLBACK.items()
+                      if k in rows and rows[k] == v)
     master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
     switch = rows.get(master, config.get(master))
     if switch is QUICK_PROFIT_ROLLBACK[master]:
@@ -2757,6 +2952,19 @@ def enforce_profile(cfg: dict[str, Any],
                     "tick concession and its in-cycle retry are paper-only", key, cfg[key],
                     pinned)
                 cfg[key] = pinned
+        # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the
+        # paper account's own decision. A FLOOR, because for both a higher number is the safer
+        # one; applied here, after the environment and after the table, with a non-finite number
+        # read as the floor (every comparison with NaN is False, which is how a NaN would pass).
+        for key, floor in DRIVE_PROD_FLOORS.items():
+            asked = cfg.get(key)
+            if isinstance(asked, bool) or not isinstance(asked, (int, float)):
+                continue
+            if not math.isfinite(asked) or asked < floor:
+                log.warning(
+                    "prod: %s=%s is below the prod floor %s; using %s. The earlier trigger "
+                    "and the one-minute re-entry gap are paper-only", key, asked, floor, floor)
+                cfg[key] = floor
     except Exception as exc:                        # pragma: no cover - guard
         log.error("could not enforce the profile (%s); the configuration in "
                   "hand stands", type(exc).__name__)

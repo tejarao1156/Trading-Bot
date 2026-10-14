@@ -132,14 +132,15 @@ def _report_part_a(trades: list) -> None:
          "never pooled.")
 
 
-def _report_part_b(trades: list, claim, detail: dict) -> None:
+def _report_part_b(trades: list, claim, detail: dict, *,
+                   threshold: float = DEFAULTS["opening_drive_move_threshold"]) -> None:
     print()
     print("=" * 78)
     print("PART 2b -- 10-YEAR DAILY-BAR REPLAY  (provenance: "
          f"{bf.MODELED})")
     print("=" * 78)
     print(f"sessions replayed: {detail['total_days']}")
-    print(f"sessions the +/-0.30% threshold fired on: {detail['n']} "
+    print(f"sessions the +/-{threshold:.2%} threshold fired on: {detail['n']} "
          f"({detail['n'] / max(detail['total_days'], 1):.1%})")
     print(f"independent n (non-overlapping -- entry and exit never cross a "
          f"day, see module docstring): {detail['independent_n']}")
@@ -245,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("Part 2a skipped (--no-real-ledger or no local ledger found)")
 
-    _report_part_b(b_trades, claim, detail)
+    _report_part_b(b_trades, claim, detail, threshold=args.threshold)
     return 0
 
 

@@ -465,8 +465,11 @@ def test_the_official_open_the_snapshot_carries_reaches_the_drive_log(tmp_path, 
     assert "bar_open=356.1200" in line, line
     assert "vendor_open=356.8100" in line, line
     assert "diff=-0.6900" in line, line
-    assert "share=-64.6%" in line, line
-    assert "trigger=1.0684" in line, line
+    # the trigger the drive ACTUALLY uses (the shipped key times the bar open), never a typed
+    # 0.30%: 0.0030 x 356.12 = 1.0684 (share -64.6%) until DRIVE-TRIGGER moved the key.
+    trigger = load_config({})["opening_drive_move_threshold"] * 356.12
+    assert f"trigger={trigger:.4f}" in line, line
+    assert f"share={-0.69 / trigger:.1%}" in line, line
     assert 'bar_src="webull 1m bar' in line, line
     assert "vendor_last_regular_trade=09:48:57" in line, line
     assert "drive_reference=bar_open" in line, line

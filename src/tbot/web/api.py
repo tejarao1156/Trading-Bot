@@ -880,6 +880,10 @@ class WatchedQuote:
     quoted_at: dt.datetime | None = None
     """The VENUE's own stamp of the last change to this quote (aware), or ``None`` when it did
     not stamp it or stamped it ahead of this machine's clock. Never the receipt time."""
+    stamp: str = "stamped"
+    """How that stamp reads: ``stamped`` (``quoted_at`` is the venue's), ``unstamped`` (the venue
+    gave none, or a naive one) or ``future`` (ahead of this machine's clock by more than the
+    skew bound: a wrong stamp). The last two have no age of their own; the row says so."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -6709,6 +6713,7 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
             CAP_KEYS,
             COST_GATE_KEYS,
             ENTRY_DECAY_KEYS,
+            RICH_BAND_KEYS,
             cost_gate_reading,
         )
         from tbot.storage.config_sync import remedy_for
@@ -6718,8 +6723,9 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
         # The cost gate's four and, beside them, the operator's three caps of 13 Oct 2026
         # (STACK-1): one reading, one panel, so a stale row for any of the seven is said once.
         # And the entry decay horizon (DECAY-HORIZON, 13 Oct 2026), whose ceiling in percent of
-        # premium a day is part of the same reading the boot logs.
-        for key in (*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS):
+        # premium a day is part of the same reading the boot logs. And the opening drive's
+        # rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026), the same reading again.
+        for key in (*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS):
             built_in = DEFAULTS.get(key)
             if key in pinned:
                 sources[key] = "environment"
@@ -7263,29 +7269,52 @@ def _marks_with_watch(state: DashboardState, view: CycleView, now: dt.datetime):
 
         def meta(symbol: str) -> dict[str, Any]:
             if symbol in taken:
-                age = max(0.0, (now - watch.at).total_seconds())
                 q = taken[symbol]
+                received_age = max(0.0, (now - watch.at).total_seconds())
+                # The mark is dated by the OLDER of when this machine received the quote and
+                # when the venue says it last changed: the receipt time says when we ASKED, the
+                # venue's stamp is the only measured evidence of the content's age, and "a
+                # measurement makes the book look older, never younger" (CLAUDE.md sections 2,
+                # 7). A quote whose own stamp is older than the exits' fresh-bid bound never
+                # arrives here (`judge_held_quote` makes it a gap).
+                stamp = q.stamp if q is not None else "unstamped"
+                quote_age = (max(0.0, (now - q.quoted_at).total_seconds())
+                             if q is not None and q.quoted_at is not None else None)
+                age = received_age if quote_age is None else max(received_age, quote_age)
+                dated = (watch.at if quote_age is None or q is None or q.quoted_at is None
+                         else min(watch.at, q.quoted_at))
                 basis = (f"the venue's snapshot, received {watch.at.astimezone(ET):%H:%M:%S} ET "
                          f"between cycles")
                 if q is not None:
                     basis += f", bid {q.bid:.2f} / ask {q.ask:.2f}"
-                    if q.quoted_at is not None:
-                        changed = max(0.0, (watch.at - q.quoted_at).total_seconds())
-                        basis += f"; the quote last changed {changed:.0f}s before that"
-                    else:
-                        basis += "; the venue did not stamp when it last changed"
-                return {"marked_at": watch.at.isoformat(), "mark_age_s": round(age, 1),
-                        "mark_source": "watch", "mark_stale": age > WATCH_MARK_STALE_S,
+                if stamp == "stamped" and q is not None and q.quoted_at is not None:
+                    changed = max(0.0, (watch.at - q.quoted_at).total_seconds())
+                    basis += (f"; the venue stamped the quote's last change {changed:.0f}s "
+                              f"before that, so the mark is dated by that stamp")
+                elif stamp == "future":
+                    basis += ("; the venue stamped this quote in the FUTURE of this machine's "
+                              "clock, a wrong stamp: its age is unknown and the age shown is "
+                              "only when it was received")
+                else:
+                    basis += ("; the venue did not stamp it, so its age is unknown and the age "
+                              "shown is only when it was received")
+                return {"marked_at": dated.isoformat(), "received_at": watch.at.isoformat(),
+                        "mark_age_s": round(age, 1), "mark_source": "watch",
+                        "mark_stale": age > WATCH_MARK_STALE_S, "quote_stamp": stamp,
+                        "quote_age_s": None if quote_age is None else round(quote_age, 1),
                         "mark_basis": basis}
             if cycle_at is None:
-                return {"marked_at": None, "mark_age_s": None, "mark_source": "cycle",
-                        "mark_stale": None,
+                return {"marked_at": None, "received_at": None, "mark_age_s": None,
+                        "mark_source": "cycle", "mark_stale": None, "quote_stamp": None,
+                        "quote_age_s": None,
                         "mark_basis": "no cycle has published a mark yet"}
             age = max(0.0, (now - cycle_at).total_seconds())
-            return {"marked_at": cycle_at.isoformat(), "mark_age_s": round(age, 1),
-                    "mark_source": "cycle", "mark_stale": age > cycle_stale_s,
+            return {"marked_at": cycle_at.isoformat(), "received_at": None,
+                    "mark_age_s": round(age, 1), "mark_source": "cycle",
+                    "mark_stale": age > cycle_stale_s, "quote_stamp": None,
+                    "quote_age_s": None,
                     "mark_basis": (f"the cycle of {cycle_at.astimezone(ET):%H:%M:%S} ET; the "
-                                   f"watch has no newer reading of this contract")}
+                                   f"watch has no publishable newer reading of this contract")}
 
         return marks, meta
     except Exception:                      # the overlay is display; it never takes a panel down
