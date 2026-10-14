@@ -1785,6 +1785,12 @@ def test_the_doc_did_not_carry_the_reviewers_conditions():
             "webull_data_streaming_sdk.log",    # (h)
             "--allow-cleartext"):
         assert needle in text, needle
+    # the ENTITLED verdict itself carries the delay caveat and the instruction,
+    # not just some other paragraph of the doc
+    section = text.split("### `ENTITLED_AND_STREAMING`")[1].split("\n### ")[0]
+    for needle in ("does not mean the data is real time", "NOT judged",
+                   "legs.*.lag_ms.median", "15 minutes", "lag_judged"):
+        assert needle in section, needle
     # the sample contract that expires today is not the one in the command
     assert "TSLA261014C00380000" not in text
     # and the closure is described as the review found it
