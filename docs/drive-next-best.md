@@ -187,10 +187,10 @@ sits on a 15-trading-minute window (`reentry_after_profit_cooloff_minutes`), aft
 cooling-off (`_cooldown_hours`, the hold limit). The drive excluded HELD contracts and not these: it
 nominated the top-ranked cooled-off contract, the engine refused it ("no entry in ...: it was sold
 for a profit 4 trading minutes ago") and the cycle ended, 7 to 14 cycles an hour on the recorded
-mornings. Now `Engine.tick` publishes `CycleResult.cooled_off` (`{occ: CoolOff(kind, until, detail)}`)
+mornings. Now `Engine.tick` publishes `CycleResult.cooled_off` (`{occ: CoolOff(kind, free_at, detail)}`)
 once, AFTER the exits and BEFORE the proposer, from `Engine.cooled_off(now)`, which calls the very
 two functions the entry loop asks per candidate (`_cooling_off`, `_profit_cooloff`) at the same
-clock: never looser. A contract on both is free when the later ends; `until` is capped at the
+clock: never looser. A contract on both is free when the later ends; `free_at` is capped at the
 session's close. `DriveFilter` takes it as `cooled_off`, as the stage `cooloff` after `held`
 (`STAGES` gains one; the funnel's stage counts add up, and the stage says nothing when it removed
 nothing). The refusal reads `no candidate: the only candidate is on its re-buy cool-off until

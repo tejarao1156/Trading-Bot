@@ -972,7 +972,7 @@ def test_the_drive_nominated_a_contract_the_engine_refused_for_its_cool_off(kind
     eng, seen, occ, other = _cooloff_scene(kind, exclude=True)
     r = eng.tick(MIDDAY)
     assert occ in seen["cooled_off"] and seen["cooled_off"][occ].kind == kind, seen
-    assert seen["cooled_off"][occ].until is not None and seen["cooled_off"][occ].until > MIDDAY
+    assert seen["cooled_off"][occ].free_at is not None and seen["cooled_off"][occ].free_at > MIDDAY
     assert seen["pick"] == other, seen
     assert [o.intent.legs[0].quote.occ_symbol for o in r.orders] == [other], (r.orders, r.errors)
     assert not [e for e in r.errors if e.startswith(f"no entry in {occ}")], r.errors
@@ -1054,9 +1054,9 @@ def test_the_cool_off_exclusion_was_looser_than_the_engines_refusal():
                 if not config:      # paper: nothing else in the way, so the free contract is bought
                     assert bought == [occ], (offset, bought, r.errors)
             else:
-                assert r.cooled_off[occ].until is not None
-                assert r.cooled_off[occ].until > at
-                assert r.cooled_off[occ].until <= sold_at + dt.timedelta(minutes=15, seconds=1)
+                assert r.cooled_off[occ].free_at is not None
+                assert r.cooled_off[occ].free_at > at
+                assert r.cooled_off[occ].free_at <= sold_at + dt.timedelta(minutes=15, seconds=1)
     # a sale yesterday does not hold today's open (the engine's same-session rule, followed)
     yesterday = dt.datetime(2026, 9, 3, 15, 55, tzinfo=ET)
     eng, _seen, occ, _other = _cooloff_scene("profit", exclude=False, at=MIDDAY,

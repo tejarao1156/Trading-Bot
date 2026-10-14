@@ -2280,7 +2280,7 @@ def _nearest_miss(flt: DriveFilter, stage: str, group: list[OptionQuote]) -> str
         entries = []
         for q in group:
             c = flt.cooled.get(q.occ_symbol)
-            until = getattr(c, "until", None)
+            until = getattr(c, "free_at", None)
             kind = {"profit": "sold for a profit", "loss": "closed at a loss"}.get(
                 getattr(c, "kind", None), "just closed")
             entries.append((until, q.occ_symbol, kind))

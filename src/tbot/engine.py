@@ -519,7 +519,7 @@ class CoolOff:
 
     kind: str
     """``"profit"`` (sold flat for a reason in ``COOLOFF_AFTER_PROFIT``) or ``"loss"``."""
-    until: dt.datetime | None
+    free_at: dt.datetime | None
     """When the contract is free again, an aware wall-clock time capped at the session's close,
     or ``None`` when it cannot be said (no session on the date)."""
     detail: str = ""
@@ -7021,8 +7021,8 @@ class Engine:
             for occ, minutes in self._profit_cooloff(now).items():
                 until = self._free_again_at(now, max(window_m - minutes, 0.0))
                 prior = out.get(occ)
-                if prior is not None and prior.until is not None and (
-                        until is None or prior.until >= until):
+                if prior is not None and prior.free_at is not None and (
+                        until is None or prior.free_at >= until):
                     continue                    # the loss window ends later: it governs
                 out[occ] = CoolOff(
                     "profit", until,
