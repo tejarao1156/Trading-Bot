@@ -212,6 +212,11 @@ def _recorded_at(value: object) -> dt.datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 __all__ = [
+    "ARMS",
+    "ARM_COST_GATE",
+    "ARM_NONE",
+    "ARM_RICH_SKIP",
+    "ARM_SPREAD",
     "ASSUMED_BOOK_DELAY_S",
     "CHART_GATE_KEY",
     "CHART_MODES",
@@ -225,6 +230,9 @@ __all__ = [
     "RULE_OF",
     "STAGES",
     "STRATEGY",
+    "ArmCandidate",
+    "ArmPick",
+    "ArmResult",
     "ChartInput",
     "ChartVerdict",
     "DriveFilter",
@@ -232,6 +240,7 @@ __all__ = [
     "DriveReading",
     "FunnelStage",
     "OpeningDriveLog",
+    "arm_picks",
     "book_captured_at",
     "book_refusal",
     "chart_agreement",
@@ -242,6 +251,7 @@ __all__ = [
     "latest_print",
     "liquidity_shortfall",
     "official_open_price",
+    "rank_like_the_drive",
     "read_drive",
     "select_contract",
 ]
@@ -2127,6 +2137,12 @@ class DriveFunnel:
     alone_items: tuple[tuple[str, int, str | None], ...]
     """``(rule, contracts, nearest miss)``, most contracts first: each is a rule whose
     removal ALONE would have left that many candidates."""
+    rich_alone: tuple[OptionQuote, ...] = ()
+    """The contracts of the drive's side that the rich-expiry skip refused **and no other
+    rule did** (LEARN-RICH-SHADOW), in book order: exactly the quotes counted under ``rich`` in
+    ``alone``. These are what the drive would have proposed with that one rule lifted. A
+    record, not a decision: nothing on a trading path reads it, and it is empty by default,
+    which is the funnel as it was. Rank them with :func:`rank_like_the_drive`."""
 
     @property
     def first_zero(self) -> str | None:
@@ -2473,4 +2489,136 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
     return DriveFunnel(
         right=flt.right, rows=len(snapshot.quotes), unreadable=unreadable,
         max_dte=flt.max_dte, budget=flt.budget, stages=tuple(stages),
-        survivors=tuple(survivors), alone_items=tuple(items))
+        survivors=tuple(survivors), alone_items=tuple(items),
+        rich_alone=tuple(alone["rich"]))
+
+
+def rank_like_the_drive(quotes: Collection[OptionQuote]) -> list[OptionQuote]:
+    """``quotes`` in the order :func:`select_contract` would take them: its own ranking, whole.
+
+    Nearest expiry first, then the highest ``|delta|``, ties broken on the symbol the way
+    ``max(..., key=(abs(delta), occ_symbol))`` breaks them -- the LAST symbol wins -- so the
+    first element is exactly the contract ``select_contract`` returns from the same set
+    (``tests/test_learn_rich_shadow.py::test_the_lifted_rank_one_was_not_what_the_drive_would_pick``
+    holds the two together over a grid). Pure: nothing is mutated and nothing is priced.
+    """
+    by_symbol = sorted(quotes, key=lambda q: q.occ_symbol, reverse=True)
+    return sorted(by_symbol, key=lambda q: (q.expiry, -abs(q.delta)))
+
+
+# ------------------------------------------------------------------ the arms (LEARN-RICH-SHADOW 2)
+ARMS: tuple[tuple[str, int, int | None], ...] = (
+    ("N0", 1, None), ("L1", 5, 9), ("L2", 10, None))
+"""``(arm, min DTE, max DTE)``. N0: the nearest legal expiry, whatever it is (the window stage
+already holds DTE to 1..``max_dte``). L1: the nearest expiry with 5-9 DTE. L2: the nearest with
+10 or more. Measured 14 Oct 2026 (a read-only replay of 12 recorded fire sessions): under the
+$3.00 friction ceiling a 5-9 DTE contract was eligible in 2 of 12 fire sessions and a 10+ DTE one
+in 0 of 12, so the drive only ever saw far-OTM 1-2 DTE tickets."""
+
+ARM_COST_GATE = "COST_GATE"
+ARM_SPREAD = "SPREAD"
+ARM_RICH_SKIP = "RICH_SKIP"
+ARM_NONE = "NONE"
+
+
+@dataclass(frozen=True, slots=True)
+class ArmCandidate:
+    """A contract that passes every kept stage, with the lifted stages it would have failed."""
+
+    quote: OptionQuote
+    price: float
+    """The limit the drive would have offered (the caller's pricing function), finite and > 0."""
+    failed: tuple[str, ...]
+    """Among :data:`ARM_COST_GATE`, :data:`ARM_SPREAD`, :data:`ARM_RICH_SKIP`, in that order;
+    empty when the contract passes everything (then it is the drive's own kind of pick)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ArmPick:
+    arm: str
+    candidate: ArmCandidate
+    eligible: int
+    """How many contracts of this arm's DTE range passed the kept stages (a pick is one of N)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ArmResult:
+    picks: tuple[ArmPick, ...]
+    candidates: int
+    """Contracts that passed every kept stage and could be priced, over every arm's range."""
+    unpriced: int
+    """Contracts that passed every kept stage and that the drive could not have priced."""
+    unreadable: int
+
+
+def arm_picks(snapshot: ChainSnapshot, reading: DriveReading, *, asof: dt.date, config: dict,
+              vols: dict[dt.date, VolReading] | None = None,
+              budget: float | None = None,
+              priced: Callable[[OptionQuote], float | None] | None = None,
+              held: Collection[str] | None = None,
+              cooled_off: Mapping[str, object] | None = None) -> ArmResult | None:
+    """The contract each arm would take on this book, with the cost gate, the spread rule and
+    the rich-expiry skip LIFTED and every other stage kept.
+
+    Kept, by the :class:`DriveFilter`'s own named tests: the expiry window, the decay ceiling,
+    the side, the quote-after-open check, the delta band, liquidity (R3's own predicate
+    ``passes_liquidity`` with ONLY its spread term removed: a two-sided quote, the premium floor
+    and the open-interest floor still bind), the budget at the ask and at the offered price,
+    the held exclusion and the re-buy cool-off. Lifted, and recorded when the contract would
+    have failed them: the cost gate (R6's friction line), the spread rule and the rich skip.
+
+    ``priced`` is the drive's final pricing step (``reprice`` then ``entry_limit`` under the
+    drive's budget): a contract it prices ``None``, non-finite or non-positive is one the drive
+    could not have bought and is counted, never given a number.
+
+    Each arm takes, among its DTE range's candidates, the NEAREST expiry that has one, and in it
+    the highest ``|delta|`` (ties on the symbol, the last wins), the drive's own walk. ``None``
+    when the drive did not fire or the book was refused whole (:func:`book_refusal`).
+    Pure and read-only: nothing is mutated and no order is built.
+    """
+    if not reading.fires or reading.direction not in ("up", "down"):
+        return None
+    if book_refusal(snapshot, reading) is not None:
+        return None
+    flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols, budget=budget,
+                            offered=priced, held=held, cooled_off=cooled_off)
+    spread_lifted = {**config, "max_spread_fraction": math.inf}
+    found: list[ArmCandidate] = []
+    unpriced = unreadable = 0
+    for q in snapshot.quotes:
+        try:
+            if not (flt.in_window(q) and flt.right_side(q) and flt.quoted_since_open(q)
+                    and flt.in_delta_band(q) and flt.slow_enough(q) and flt.fits_at_ask(q)
+                    and flt.not_held(q) and flt.not_cooled_off(q)
+                    and passes_liquidity(q, spread_lifted)):
+                continue
+            price = flt.price_of(q)
+            if (price is None or isinstance(price, bool) or not math.isfinite(price)
+                    or price <= 0.0):
+                unpriced += 1
+                continue
+            if not flt.fits_at_offer(price):
+                continue
+            failed = []
+            if not flt.clears_cost_gate(q, price):
+                failed.append(ARM_COST_GATE)
+            if not flt.liquid(q):
+                failed.append(ARM_SPREAD)
+            if not flt.not_rich(q):
+                failed.append(ARM_RICH_SKIP)
+            found.append(ArmCandidate(quote=q, price=float(price), failed=tuple(failed)))
+        except Exception:
+            unreadable += 1
+    picks: list[ArmPick] = []
+    for arm, lo, hi in ARMS:
+        pool = [c for c in found
+                if (c.quote.expiry - asof).days >= lo
+                and (hi is None or (c.quote.expiry - asof).days <= hi)]
+        if not pool:
+            continue
+        nearest = min(c.quote.expiry for c in pool)
+        best = max((c for c in pool if c.quote.expiry == nearest),
+                   key=lambda c: (abs(c.quote.delta), c.quote.occ_symbol))
+        picks.append(ArmPick(arm=arm, candidate=best, eligible=len(pool)))
+    return ArmResult(picks=tuple(picks), candidates=len(found), unpriced=unpriced,
+                     unreadable=unreadable)

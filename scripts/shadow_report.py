@@ -12,6 +12,7 @@ live database read-only and writes nothing.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import os
 import sys
 from pathlib import Path
@@ -20,7 +21,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tbot.learning.evidence import MIN_INDEPENDENT
 from tbot.learning.shadow import stats_for
-from tbot.storage.shadow import DETECTS, degraded_windows, load_shadow_predictions
+from tbot.storage.shadow import (
+    ARM_SIGNALS,
+    DETECTS,
+    RICH_LIFTED_SIGNAL,
+    degraded_windows,
+    load_arm_sessions,
+    load_context,
+    load_shadow_predictions,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,6 +58,10 @@ def main(argv: list[str] | None = None) -> int:
         # tested and never called from here, which let a resolved-during-
         # outage row count as evidence about a strategy.
         windows = degraded_windows(conn)
+        # What the counterfactual rows were measured on (the sibling table; empty on a ledger
+        # no build with it has written to, which is not an error).
+        context = load_context(conn, RICH_LIFTED_SIGNAL)
+        arm_context = load_arm_sessions(conn)
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc):
             print("no shadow_prediction table yet -- the running process has "
@@ -97,6 +110,52 @@ def main(argv: list[str] | None = None) -> int:
         stats = stats_for(subset)
         print()
         print(f"signal: {sig or '(unlabelled)'}")
+        if sig == RICH_LIFTED_SIGNAL:
+            # A counterfactual: never proposed, never ordered, and refused by the opening
+            # drive's rich-expiry skip -- not by a risk rule (LEARN-RICH-SHADOW). Read apart
+            # from `opening_drive` above, which this block is never summed into.
+            print("  COUNTERFACTUAL -- contracts the opening drive would have proposed with its "
+                 "rich-expiry skip lifted; modelled from the recorded chain, before fees, not "
+                 "fills. Refused by the skip (RICH_SKIP), not by a risk rule. Not part of the "
+                 "opening_drive record above or below.")
+            pts = sorted(
+                100.0 * c["rich_premium"] for r in subset
+                if (c := context.get((r.cycle_at.astimezone(dt.UTC).isoformat(),
+                                      r.occ_symbol))) is not None
+                and c["rich_premium"] is not None)
+            if pts:
+                print(f"  premium over realised of the expiries skipped, in vol points: "
+                     f"min {pts[0]:+.1f}, median {pts[len(pts) // 2]:+.1f}, "
+                     f"max {pts[-1]:+.1f} over {len(pts)} of {len(subset)} rows "
+                     f"(the rest carry no reading)")
+        if sig in ARM_SIGNALS:
+            # An ARM (LEARN-RICH-SHADOW 2): the contract the drive would have taken on the
+            # first cycle it fired in a session, with the cost gate, the spread rule and the
+            # rich skip lifted. One row per session per direction, so the independent unit is
+            # the SESSION; never part of the opening_drive record.
+            print("  ARM / COUNTERFACTUAL -- the contract the opening drive would have taken on "
+                 "the first cycle it fired in a session, with the cost gate, the spread rule "
+                 "and the rich-expiry skip lifted; modelled from the recorded chain, before "
+                 "fees, not fills. One row per session per direction. Not part of the "
+                 "opening_drive record, and no finding about which contract type is better.")
+            for r in subset:
+                c = arm_context.get((r.cycle_at.astimezone(dt.UTC).isoformat(), r.occ_symbol))
+                if c is None:
+                    continue
+                print(f"    {c['market_date']} {c['right']} {r.occ_symbol} dte={c['dte']} "
+                     f"|delta|={c['abs_delta']:.3f} cost=${c['cost']:.2f} "
+                     f"spread=${c['spread_dollars']:.2f} ({c['spread_fraction']:.1%}) "
+                     f"friction=${c['friction']:.2f} failed={c['stages_failed']}"
+                     + (f" same_as={c['same_as']}" if c["same_as"] else "")
+                     if None not in (c["abs_delta"], c["cost"], c["spread_dollars"],
+                                     c["spread_fraction"], c["friction"]) else
+                     f"    {c['market_date']} {c['right']} {r.occ_symbol} dte={c['dte']} "
+                     f"failed={c['stages_failed']} (some measurements unreadable)")
+        per_date: dict[str, int] = {}
+        for r in subset:
+            per_date[r.market_date.isoformat()] = per_date.get(
+                r.market_date.isoformat(), 0) + 1
+        print(f"  rows per market date: {dict(sorted(per_date.items()))}")
         print(f"  candidates recorded: {len(subset)} "
              f"(risk allowed {len(allowed)}, refused {len(refused)}); "
              f"excluded as degraded: {len(excluded)}")

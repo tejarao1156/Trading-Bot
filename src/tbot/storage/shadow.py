@@ -22,6 +22,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from tbot.storage.db import utcnow_iso, write_lock
@@ -29,24 +30,63 @@ from tbot.storage.db import utcnow_iso, write_lock
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "ARM_SIGNALS",
+    "COUNTERFACTUAL_SIGNALS",
     "DEGRADED_JOIN_S",
     "DESK_BLOCKED_MARKERS",
     "DETECTS",
+    "RICH_LIFTED_SIGNAL",
+    "RICH_SKIP_RULE",
     "DegradedWindow",
     "GradedShadowRecord",
     "PredictionRow",
     "SignalRecord",
     "TimestampRepair",
     "UnresolvedRows",
+    "arm_rows_by_market_date",
+    "arm_slot_taken",
+    "candidate_columns",
+    "count_arm_rows",
+    "count_signal_rows",
     "degraded_windows",
     "graded_by_signal",
+    "has_prediction",
+    "load_arm_sessions",
+    "load_context",
     "load_shadow_predictions",
     "normalise_prediction_timestamps",
     "pending_predictions",
     "record_shadow_candidate",
     "resolve_prediction",
+    "rows_by_market_date",
     "unresolved_due_times",
 ]
+
+RICH_LIFTED_SIGNAL = "opening_drive_rich_lifted"
+"""The ``signal`` of a counterfactual row: a contract the opening drive WOULD have proposed with
+its rich-expiry skip lifted (LEARN-RICH-SHADOW).
+
+It is its own signal name and never ``opening_drive``, so :func:`graded_by_signal`, the report
+and every other per-signal reader keeps it apart from the strategy's own record by construction.
+A reader that must NOT see it (a count of what the risk rules refused, the age of the newest
+real candidate) excludes it by this name; ``tests/test_learn_rich_shadow.py`` lists every
+reader of ``shadow_prediction`` and holds each to one of the two."""
+
+RICH_SKIP_RULE = "RICH_SKIP"
+"""The ``refusing_rule`` of a counterfactual row. Not a risk rule's code: nothing in
+``tbot.risk`` can emit it, so a row carrying it can never be mistaken for a candidate a risk rule
+refused."""
+
+ARM_SIGNALS = ("opening_drive_arm_N0", "opening_drive_arm_L1", "opening_drive_arm_L2")
+"""The ``signal`` of an ARM row (LEARN-RICH-SHADOW 2): the contract the opening drive WOULD have
+taken, on the cycle it first fired in a session, with the cost gate, the spread rule and the
+rich-expiry skip lifted. One row per arm per session per direction. Never ``opening_drive``;
+every reader that must not see them excludes them by these names."""
+
+COUNTERFACTUAL_SIGNALS = (RICH_LIFTED_SIGNAL, *ARM_SIGNALS)
+"""Every signal that is a counterfactual: written, graded and read apart from the bot's own
+record. A reader of ``shadow_prediction`` that computes a statement about what the bot proposed
+excludes exactly these."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,12 +195,30 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                             signal: str | None, confidence: float | None,
                             hold_hours: float, risk_allowed: bool,
                             refusing_rule: str | None, quantity: int,
-                            resolve_after: dt.datetime) -> bool:
+                            resolve_after: dt.datetime,
+                            context: Mapping[str, object] | None = None,
+                            arm_context: Mapping[str, object] | None = None) -> bool:
     """Write one ranked candidate. Idempotent on ``(cycle_at, occ_symbol)``.
 
     ``False`` when the key is already held by a DIFFERENT ``signal``: the
     first strategy to claim a contract in a cycle keeps it (see the comment
     at the write).
+
+    ``context`` (LEARN-RICH-SHADOW) is what the row's own reason to exist was
+    measured on -- ``rich_premium``, ``rich_band``, ``richness``,
+    ``limit_basis``, ``limit_shift`` -- written to the sibling
+    ``shadow_prediction_context`` in the same lock and only when this
+    prediction was itself written. ``None`` (every caller before it existed)
+    writes nothing there and the statement above is the statement it always
+    was. A failure to write the context is logged and does NOT cost the
+    prediction: the row is the evidence, the context is its annotation.
+
+    ``arm_context`` (LEARN-RICH-SHADOW 2) marks an ARM row and is the opposite: the session
+    slot in ``shadow_arm_session`` -- unique on ``(market_date, signal, right)`` -- is claimed
+    FIRST, in the same lock, and a slot already held means the session already has this arm
+    for this direction: nothing is written and ``False`` is returned, so a restart on the same
+    session, or a loop that fires every minute, writes one row. The slot is released again if
+    the prediction itself is then declined.
 
     ``ON CONFLICT ... DO UPDATE`` rather than ``DO NOTHING``: a cycle retried
     before this row's own resolution touches nothing new, but the columns
@@ -194,8 +252,18 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
         return False
     cycle_at = cycle_at.astimezone(dt.UTC)
     resolve_after = resolve_after.astimezone(dt.UTC)
+    claimed = False
     try:
         with write_lock():
+            if arm_context is not None:
+                claimed = _claim_arm_slot(
+                    conn, cycle_at=cycle_at, occ_symbol=occ_symbol, right=right,
+                    signal=signal, market_date=market_date, dte=dte, context=arm_context,
+                    now=now)
+                if not claimed:
+                    log.info("arm %s for %s %s not recorded: the session already has it",
+                             signal, market_date.isoformat(), right)
+                    return False
             cur = conn.execute(
                 """INSERT INTO shadow_prediction
                      (cycle_at, market_date, rank, occ_symbol, root, right,
@@ -239,11 +307,251 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                 log.info("shadow prediction %s at %s not recorded for %r: "
                          "already recorded this cycle for another strategy",
                          occ_symbol, cycle_at.isoformat(), signal)
+                if claimed:
+                    _release_arm_slot(conn, market_date=market_date, signal=signal,
+                                      right=right)
                 return False
+            if context is not None:
+                _write_context(conn, cycle_at=cycle_at, occ_symbol=occ_symbol,
+                               signal=signal, market_date=market_date,
+                               context=context, now=now)
         return True
     except sqlite3.Error as exc:
         log.warning("shadow prediction not recorded: %s", exc)
+        if claimed:
+            try:
+                with write_lock():
+                    _release_arm_slot(conn, market_date=market_date, signal=signal,
+                                      right=right)
+            except sqlite3.Error:
+                pass
         return False
+
+
+def _claim_arm_slot(conn: sqlite3.Connection, *, cycle_at: dt.datetime, occ_symbol: str,
+                    right: str, signal: str | None, market_date: dt.date, dte: int | None,
+                    context: Mapping[str, object], now: str) -> bool:
+    """Claim the ``(market_date, signal, right)`` slot with the arm's measurements.
+
+    ``True`` when this call wrote the slot, ``False`` when it was already held. Called under the
+    write lock. ``cycle_at`` is the key instant the prediction is stored under; the true cycle
+    instant is ``context["cycle_at"]``. A number nobody could read is NULL, never 0.0.
+    """
+    true_at = context.get("cycle_at")
+    true_iso = (true_at.astimezone(dt.UTC).isoformat()
+                if isinstance(true_at, dt.datetime) and true_at.tzinfo is not None
+                else cycle_at.isoformat())
+    text = context.get("same_as")
+    basis = context.get("limit_basis")
+    cur = conn.execute(
+        """INSERT INTO shadow_arm_session
+             (market_date, signal, right, arm, cycle_at, key_cycle_at, occ_symbol, dte,
+              abs_delta, cost, spread_dollars, spread_fraction, friction, rich_premium,
+              rich_band, stages_failed, same_as, fire_move, limit_basis, recorded_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(market_date, signal, right) DO NOTHING""",
+        (market_date.isoformat(), signal or "", right, str(context.get("arm") or ""),
+         true_iso, cycle_at.isoformat(), occ_symbol, dte,
+         _number(context.get("abs_delta")), _number(context.get("cost")),
+         _number(context.get("spread_dollars")), _number(context.get("spread_fraction")),
+         _number(context.get("friction")), _number(context.get("rich_premium")),
+         _number(context.get("rich_band")), str(context.get("stages_failed") or "NONE"),
+         None if text is None else str(text), _number(context.get("fire_move")),
+         None if basis is None else str(basis), now))
+    return cur.rowcount > 0
+
+
+def _release_arm_slot(conn: sqlite3.Connection, *, market_date: dt.date,
+                      signal: str | None, right: str) -> None:
+    conn.execute("DELETE FROM shadow_arm_session WHERE market_date = ? AND signal = ? "
+                 "AND right = ?", (market_date.isoformat(), signal or "", right))
+
+
+def arm_slot_taken(conn: sqlite3.Connection, *, market_date: dt.date, signal: str,
+                   right: str) -> bool:
+    """Does this session already hold this arm for this direction? ``False`` on any error."""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM shadow_arm_session WHERE market_date = ? AND signal = ? "
+            "AND right = ?", (market_date.isoformat(), signal, right)).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def count_arm_rows(conn: sqlite3.Connection, market_date: dt.date) -> int | None:
+    """Arm rows on one Eastern market date, all arms and both directions; ``None`` if unreadable."""
+    try:
+        row = conn.execute("SELECT count(*) FROM shadow_arm_session WHERE market_date = ?",
+                           (market_date.isoformat(),)).fetchone()
+    except sqlite3.Error:
+        return None
+    return int(row[0]) if row is not None else None
+
+
+def arm_rows_by_market_date(conn: sqlite3.Connection, signal: str) -> dict[str, int]:
+    """``{market_date: rows}`` for one arm, oldest first (at most two a date: C and P)."""
+    try:
+        rows = conn.execute(
+            "SELECT market_date, count(*) FROM shadow_arm_session WHERE signal = ? "
+            "GROUP BY market_date ORDER BY market_date", (signal,)).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {str(r[0]): int(r[1]) for r in rows}
+
+
+def load_arm_sessions(conn: sqlite3.Connection,
+                      signal: str | None = None) -> dict[tuple[str, str], dict]:
+    """``{(key_cycle_at, occ_symbol): measurements}`` for the arm rows, keyed like the
+    prediction they annotate. ``{}`` on a ledger without the table."""
+    sql = ("SELECT market_date, signal, right, arm, cycle_at, key_cycle_at, occ_symbol, dte, "
+           "abs_delta, cost, spread_dollars, spread_fraction, friction, rich_premium, "
+           "rich_band, stages_failed, same_as, fire_move, limit_basis "
+           "FROM shadow_arm_session")
+    params: tuple = ()
+    if signal is not None:
+        sql += " WHERE signal = ?"
+        params = (signal,)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return {}
+    names = ("market_date", "signal", "right", "arm", "cycle_at", "key_cycle_at",
+             "occ_symbol", "dte", "abs_delta", "cost", "spread_dollars", "spread_fraction",
+             "friction", "rich_premium", "rich_band", "stages_failed", "same_as",
+             "fire_move", "limit_basis")
+    return {(r[5], r[6]): dict(zip(names, tuple(r), strict=True)) for r in rows}
+
+
+def _number(raw: object) -> float | None:
+    """A finite float, or ``None``. Unknown is not zero, and NaN is not a number."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    value = float(raw)
+    return value if value == value and value not in (float("inf"), float("-inf")) else None
+
+
+def _write_context(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
+                   occ_symbol: str, signal: str | None, market_date: dt.date,
+                   context: Mapping[str, object], now: str) -> None:
+    """Annotate the prediction just written. Never raises; called under the write lock.
+
+    ``cycle_at`` is the UTC instant the prediction was stored under, so the two rows join on
+    the prediction's own natural key. A row of another signal in the context is not
+    overwritten (the same ``WHERE ... IS`` the prediction's own upsert carries).
+    """
+    basis = context.get("limit_basis")
+    richness = context.get("richness")
+    try:
+        conn.execute(
+            """INSERT INTO shadow_prediction_context
+                 (cycle_at, occ_symbol, signal, market_date, rich_premium,
+                  rich_band, richness, limit_basis, limit_shift, recorded_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(cycle_at, occ_symbol) DO UPDATE SET
+                 rich_premium=excluded.rich_premium,
+                 rich_band=excluded.rich_band, richness=excluded.richness,
+                 limit_basis=excluded.limit_basis,
+                 limit_shift=excluded.limit_shift
+               WHERE shadow_prediction_context.signal IS excluded.signal""",
+            (cycle_at.isoformat(), occ_symbol, signal or "",
+             market_date.isoformat(), _number(context.get("rich_premium")),
+             _number(context.get("rich_band")),
+             None if richness is None else str(richness),
+             None if basis is None else str(basis),
+             _number(context.get("limit_shift")), now))
+    except sqlite3.Error as exc:
+        log.warning("shadow prediction context for %s not recorded: %s",
+                    occ_symbol, exc)
+
+
+def candidate_columns(q, asof: dt.date) -> dict[str, object]:
+    """The contract-describing arguments of :func:`record_shadow_candidate` for one quote.
+
+    The mapping :func:`tbot.learning.shadow.record_forward_cycle` spells out inline, kept as one
+    function for the counterfactual writer (LEARN-RICH-SHADOW) rather than copied into a second
+    long call: ``vega`` and ``iv`` are written only when the solve behind them is known
+    (``vega_known`` / ``iv_known``), because a placeholder 0.0 in those nullable columns is
+    indistinguishable from a market that priced no volatility, and NULL is the only way to say
+    "nobody computed this". ``tests/test_learn_rich_shadow.py`` holds the two writers to the
+    same value for every column they share.
+    """
+    return dict(
+        root=q.root, right=q.right, strike=q.strike, expiry=q.expiry, dte=q.dte(asof),
+        bid=q.bid, ask=q.ask, mid=q.mid, delta=q.delta, gamma=q.gamma, theta=q.theta,
+        vega=q.vega if q.vega_known else None,
+        iv=q.iv if q.iv_known else None)
+
+
+def has_prediction(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
+                   occ_symbol: str, signal: str) -> bool:
+    """Is this very row already on disk? A READ, on the writer's own normalised key.
+
+    Used by the daily ceiling so a replay of a cycle that is already recorded is an update of
+    that row and is not counted against the day (idempotent on ``(cycle_at, occ_symbol,
+    signal)``). ``False`` for a naive stamp and on any database error: the caller then treats
+    the row as new, which can only make the ceiling stricter, never looser.
+    """
+    if cycle_at.tzinfo is None:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ? "
+            "AND signal IS ?",
+            (cycle_at.astimezone(dt.UTC).isoformat(), occ_symbol, signal)).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def count_signal_rows(conn: sqlite3.Connection, signal: str,
+                      market_date: dt.date) -> int | None:
+    """How many rows ``signal`` has on one Eastern market date, or ``None`` if unreadable.
+
+    ``None`` is not zero: a ceiling that read an unreadable table as an empty day would be no
+    ceiling at all, so the caller records nothing for the cycle on ``None``.
+    """
+    try:
+        row = conn.execute(
+            "SELECT count(*) FROM shadow_prediction WHERE signal = ? AND market_date = ?",
+            (signal, market_date.isoformat())).fetchone()
+    except sqlite3.Error:
+        return None
+    return int(row[0]) if row is not None else None
+
+
+def rows_by_market_date(conn: sqlite3.Connection,
+                        signal: str) -> dict[str, int]:
+    """``{market_date: rows}`` for one signal, oldest first. ``{}`` when unreadable."""
+    try:
+        rows = conn.execute(
+            "SELECT market_date, count(*) FROM shadow_prediction WHERE signal = ? "
+            "GROUP BY market_date ORDER BY market_date", (signal,)).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {str(r[0]): int(r[1]) for r in rows}
+
+
+def load_context(conn: sqlite3.Connection,
+                 signal: str | None = None) -> dict[tuple[str, str], dict]:
+    """``{(cycle_at, occ_symbol): context}`` for the rows that carry one.
+
+    ``{}`` -- not an error -- on a ledger that has no such table yet: a reader opened on a
+    store the running process has not migrated onto this build.
+    """
+    sql = ("SELECT cycle_at, occ_symbol, signal, market_date, rich_premium, rich_band, "
+           "richness, limit_basis, limit_shift FROM shadow_prediction_context")
+    params: tuple = ()
+    if signal is not None:
+        sql += " WHERE signal = ?"
+        params = (signal,)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {(r[0], r[1]): {"signal": r[2], "market_date": r[3], "rich_premium": r[4],
+                           "rich_band": r[5], "richness": r[6], "limit_basis": r[7],
+                           "limit_shift": r[8]} for r in rows}
 
 
 def pending_predictions(conn: sqlite3.Connection, now: dt.datetime,

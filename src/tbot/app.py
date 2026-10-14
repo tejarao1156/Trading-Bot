@@ -13,6 +13,7 @@ Safety defaults, all of which must be turned off explicitly:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as dt
 import json
@@ -64,7 +65,7 @@ from tbot.compute.decision import (
 from tbot.compute.decision import (
     sized_for_level as _sized_for_level,
 )
-from tbot.compute.drive_next_best import held_contracts
+from tbot.compute.drive_next_best import drive_rich_band, held_contracts
 from tbot.compute.forecast import forecast_from_bars
 from tbot.compute.freshmark import (
     Mark,
@@ -84,11 +85,13 @@ from tbot.compute.opening_drive import (
     ChartInput,
     DriveFunnel,
     OpeningDriveLog,
+    arm_picks,
     book_captured_at,
     book_refusal,
     chart_gate_mode,
     drive_budget,
     drive_funnel,
+    rank_like_the_drive,
     read_drive,
     select_contract,
 )
@@ -2849,6 +2852,49 @@ class Application:
                              written, result.at)
             except Exception:
                 log.exception("shadow loop: recording failed; cycle unaffected")
+        # LEARN-RICH-SHADOW: the counterfactual rows the drive path staged on THIS cycle (the
+        # drive fired and its rich-expiry skip left it nothing). After the real candidates, so a
+        # contract another strategy proposed keeps its row; independent of
+        # `result.priced_candidates`, which is empty on exactly this cycle. Its own guard so a
+        # failure here cannot silence the resolution below.
+        try:
+            dash = getattr(self, "dashboard", None)
+            batch = getattr(dash, "rich_lifted", None)
+            if (result is not None and batch is not None
+                    and batch.cycle_at == result.at):
+                stats = getattr(dash, "rich_lifted_stats", None)
+                if stats is None:
+                    stats = shadow_loop.RichLiftedStats()
+                    # a counter nobody can read costs no row
+                    with contextlib.suppress(Exception):
+                        dash.rich_lifted_stats = stats
+                written = shadow_loop.record_rich_lifted(
+                    self.conn, batch, config=config, stats=stats)
+                if written:
+                    log.debug("shadow loop: %d rich-lifted candidate(s) recorded for %s",
+                              written, result.at)
+        except Exception:
+            log.exception("shadow loop: rich-lifted recording failed; cycle unaffected")
+        # LEARN-RICH-SHADOW 2: the arms staged on THIS cycle (the first the drive fired in this
+        # session and direction). After the real candidates and the rich-lifted rows; its own
+        # guard so a failure cannot silence the resolution below.
+        try:
+            dash = getattr(self, "dashboard", None)
+            arms = getattr(dash, "arms", None)
+            if (result is not None and arms is not None
+                    and arms.cycle_at == result.at):
+                arm_stats = getattr(dash, "arms_stats", None)
+                if arm_stats is None:
+                    arm_stats = shadow_loop.ArmStats()
+                    with contextlib.suppress(Exception):
+                        dash.arms_stats = arm_stats
+                written = shadow_loop.record_arm_batch(
+                    self.conn, arms, config=config, stats=arm_stats)
+                if written:
+                    log.debug("shadow loop: %d arm row(s) recorded for %s", written,
+                              result.at)
+        except Exception:
+            log.exception("shadow loop: arm recording failed; cycle unaffected")
         try:
             root = config.get("parquet_dir") or ""
             if root:
@@ -4599,6 +4645,124 @@ def _log_chart_verdict(reading) -> None:
         log.debug("chart verdict line not written", exc_info=True)
 
 
+def _stage_rich_lifted(
+    state: DashboardState, *, funnel: DriveFunnel | None, result: CycleResult,
+    snapshot: ChainSnapshot, config: dict, vols, surface, view, asof: dt.date,
+    now: dt.datetime, budget: float, confidence: float,
+) -> None:
+    """RECORD-ONLY: stage the contracts the rich-expiry skip alone kept the drive out of.
+
+    LEARN-RICH-SHADOW (14 Oct 2026). The forward shadow loop records the intents the proposer
+    produced, so on a cycle where the drive fired and the skip removed every contract it
+    recorded nothing, and the question "do contracts that read rich lose more on a one-hour
+    scalp" could not be answered while the filter hid them. This takes the funnel's own
+    ``rich_alone`` set (the contracts that passed every other stage), ranks it as the drive
+    ranks, prices each at the limit the drive would have offered (``reprice`` then
+    ``entry_limit`` under the drive's own budget, the lines the real pick goes through just
+    below), and parks the top few on ``state.rich_lifted`` for ``Application.
+    _record_shadow_loop`` to write after the tick.
+
+    It builds no ``OrderIntent``, returns nothing the proposer reads, and never raises: it is
+    called after the refusal sentence and the chip are already built, and the only thing it
+    touches is the one record-only attribute it sets. A drive that did NOT fire, a book that
+    was refused whole (no funnel) and a selection that did return a contract never reach it.
+    """
+    try:
+        if not bool(config.get("shadow_rich_lifted_enabled", True)):
+            return
+        # The selection returned nothing, so the funnel must agree that nothing survived. If it
+        # did not, the two were handed different inputs and this is not a book to count.
+        if funnel is None or funnel.survivors or not funnel.rich_alone:
+            return
+        qty = _sized_for_level(1, result.level)
+        if qty <= 0:
+            # The ladder sizes the order to nothing: the drive would not have proposed with the
+            # skip lifted either, so there is no counterfactual to record.
+            return
+
+        def price_of(q: OptionQuote):
+            rp = reprice(q, surface=surface, live_spot=snapshot.spot, asof=asof,
+                         staleness_s=snapshot.data_age_s, now=now)
+            if rp is None:
+                return None
+            return entry_limit(
+                rp, view.mark(q.occ_symbol) if view is not None else None,
+                max_cost=budget)
+
+        state.rich_lifted = shadow_loop.stage_rich_lifted(
+            rank_like_the_drive(funnel.rich_alone), price_of=price_of, vols=vols,
+            band=drive_rich_band(config), quantity=qty, cycle_at=result.at,
+            spot=snapshot.spot, spot_source=snapshot.source, confidence=confidence,
+            top_n=int(config.get("shadow_loop_top_n", 5)))
+    except Exception:
+        log.warning("shadow loop: could not stage the rich-lifted candidates; the cycle is "
+                    "unaffected", exc_info=True)
+
+
+def _stage_arms(
+    state: DashboardState, *, reading, snapshot: ChainSnapshot, result: CycleResult,
+    config: dict, vols, surface, view, asof: dt.date, now: dt.datetime, budget: float,
+    held, cooled, confidence: float, drive_occ: str | None,
+) -> None:
+    """RECORD-ONLY: stage the contract each ARM would take on the cycle the drive first fires.
+
+    LEARN-RICH-SHADOW 2 (14 Oct 2026). The cost gate and the spread rule, not the dollar cap,
+    decide what the drive buys; under them a 5-9 DTE contract was eligible in 2 of 12 recorded
+    fire sessions and a 10+ DTE one in 0 of 12. Changing the ceiling is the operator's
+    decision and has not been made, so the evidence is collected without it: three arms (N0
+    the nearest legal expiry, L1 the nearest 5-9 DTE, L2 the nearest 10+ DTE), each the
+    highest-|delta| contract inside the delta band within the drive's budget, with the cost
+    gate, the spread rule and the rich skip lifted and every other stage kept, priced by the
+    drive's own ``reprice`` then ``entry_limit`` under its own budget.
+
+    Once per session and direction (``state.arm_sessions_done``; the table's key makes a
+    restart write once too): the independent unit is the SESSION, and a 75-cycle day must not
+    look like 75 observations. Called right after ``select_contract`` whether or not it found
+    anything, and builds no ``OrderIntent``: the only thing it touches is the one record-only
+    attribute it sets. Never raises.
+    """
+    try:
+        if not bool(config.get("shadow_arms_enabled", True)):
+            return
+        right = "C" if reading.direction == "up" else "P"
+        day = market_date(result.at)
+        done = getattr(state, "arm_sessions_done", None)
+        if done is None or (day, right) in done:
+            return
+        qty = _sized_for_level(1, result.level)
+        if qty <= 0:
+            return
+        limits: dict = {}
+
+        def priced(q: OptionQuote):
+            rp = reprice(q, surface=surface, live_spot=snapshot.spot, asof=asof,
+                         staleness_s=snapshot.data_age_s, now=now)
+            if rp is None:
+                return None
+            el = entry_limit(
+                rp, view.mark(q.occ_symbol) if view is not None else None,
+                max_cost=budget)
+            if el is None:
+                return None
+            limits[q.occ_symbol] = el
+            return el.price
+
+        res = arm_picks(snapshot, reading, asof=asof, config=config, vols=vols,
+                        budget=budget, priced=priced, held=held, cooled_off=cooled)
+        if res is None:
+            return                      # not firing, or the book was refused whole: not a look
+        batch = shadow_loop.build_arm_batch(
+            res, limits=limits, vols=vols, band=drive_rich_band(config), quantity=qty,
+            cycle_at=result.at, right=right, direction=reading.direction,
+            fire_move=reading.move, spot=snapshot.spot, spot_source=snapshot.source,
+            confidence=confidence, drive_occ=drive_occ)
+        done.add((day, right))
+        state.arms = batch
+    except Exception:
+        log.warning("shadow loop: could not stage the arms; the cycle is unaffected",
+                    exc_info=True)
+
+
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
@@ -4674,6 +4838,11 @@ def _opening_drive_intents(
         reading = replace(reading, why=(
             f"no Webull 1-minute bars ({bar_stage.reason('1m', result.at)})"))
     state.opening_drive = reading
+    # LEARN-RICH-SHADOW: a batch is for ONE cycle. Cleared here, before any early return, so a
+    # cycle that did not fire (or did buy) can never hand the writer the previous cycle's rows;
+    # the writer also refuses a batch whose `cycle_at` is not this cycle's clock.
+    state.rich_lifted = None
+    state.arms = None
     if reading.chart is not None:
         _log_chart_verdict(reading)
     if bar_stage is not None:
@@ -4880,6 +5049,13 @@ def _opening_drive_intents(
     quote = select_contract(snapshot, reading, asof=asof, config=config,
                             vols=vols, budget=budget, offered=_offered, held=held,
                             cooled_off=cooled)
+    # LEARN-RICH-SHADOW 2: RECORD-ONLY, once per session and direction, whether or not the
+    # selection found anything. It prices with its own function (`_offered` above records
+    # what the refusal sentences read) and builds no intent; see `_stage_arms`.
+    _stage_arms(state, reading=reading, snapshot=snapshot, result=result, config=config,
+                vols=vols, surface=surface, view=view, asof=asof, now=now, budget=budget,
+                held=held, cooled=cooled, confidence=confidence,
+                drive_occ=quote.occ_symbol if quote is not None else None)
     if quote is None:
         # The stages the selection just ran, counted over the same book: which one took the
         # survivors to zero, and which single rule alone would have left candidates. Built
@@ -4901,6 +5077,12 @@ def _opening_drive_intents(
         # The chip the operator reads said why the drive FIRED and nothing of why it then
         # bought nothing; the reading is rebuilt every cycle, so this cannot go stale.
         state.opening_drive = replace(reading, why=_why_with_cause(reading, line))
+        # LEARN-RICH-SHADOW: RECORD-ONLY, after the sentence and the chip are built and before
+        # the empty return, which stays empty. See `_stage_rich_lifted`: it builds no intent
+        # and the proposer reads nothing back from it.
+        _stage_rich_lifted(state, funnel=funnel, result=result, snapshot=snapshot,
+                           config=config, vols=vols, surface=surface, view=view,
+                           asof=asof, now=now, budget=budget, confidence=confidence)
         return []
 
     rp = reprice(quote, surface=surface, live_spot=snapshot.spot, asof=asof,

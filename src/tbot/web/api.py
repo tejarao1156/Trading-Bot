@@ -1062,6 +1062,35 @@ class DashboardState:
     opening_drive_log: object | None = None
     """The persisted once-daily log, so the drive cannot fire twice in a day."""
 
+    rich_lifted: object | None = None
+    """This cycle's :class:`tbot.learning.shadow.RichLiftedBatch`, or ``None`` (LEARN-RICH-SHADOW).
+
+    Written by the drive path (``app._stage_rich_lifted``) on a cycle where the drive fired and
+    its rich-expiry skip left it no contract; read by ``Application._record_shadow_loop``, which
+    writes the rows after the tick. Record-only: nothing that trades reads it, and it is cleared
+    at the top of every drive read. Declared here because an undeclared attribute is fine to
+    write and an AttributeError to read."""
+
+    rich_lifted_stats: object | None = None
+    """The recorder's in-process counters (:class:`tbot.learning.shadow.RichLiftedStats`),
+    served on ``/api/shadow``. Reset by a restart, and said so there; ``None`` until the first
+    cycle that staged a batch."""
+
+    arms: object | None = None
+    """This cycle's :class:`tbot.learning.shadow.ArmBatch`, or ``None`` (LEARN-RICH-SHADOW 2).
+    Written by ``app._stage_arms`` on the first cycle the drive fires in a session and
+    direction, read by ``Application._record_shadow_loop``; cleared at the top of every drive
+    read. Record-only: nothing that trades reads it."""
+
+    arms_stats: object | None = None
+    """The arm recorder's in-process counters (:class:`tbot.learning.shadow.ArmStats`), served
+    on ``/api/shadow``; reset by a restart, and said so there."""
+
+    arm_sessions_done: set = field(default_factory=set)
+    """``{(market_date, right)}`` this process has already taken its look at: the drive fires
+    every cycle, and one session is one observation. Process-local; the table's own primary
+    key is what makes a restart write once."""
+
     intraday: object | None = None
     """The five-minute series, as the chart reader last saw it.
 
@@ -5404,6 +5433,13 @@ _SIGNAL_LABELS: dict[str, str] = {
     "mean_reversion": "Pull-back (RSI)",
     "macd_cross": "MACD crossover",
     "negative_gamma": "Negative gamma",
+    # Not a desk signal: the opening drive's counterfactual with its rich-expiry skip lifted
+    # (LEARN-RICH-SHADOW). Never proposed, so named as what it is.
+    "opening_drive_rich_lifted": "Rich expiries the opening drive skipped (what-if)",
+    # The arms (LEARN-RICH-SHADOW 2): never proposed, so named as what they are.
+    "opening_drive_arm_N0": "Arm N0: nearest expiry, cost gate and spread rule lifted (what-if)",
+    "opening_drive_arm_L1": "Arm L1: 5-9 DTE, cost gate and spread rule lifted (what-if)",
+    "opening_drive_arm_L2": "Arm L2: 10+ DTE, cost gate and spread rule lifted (what-if)",
 }
 """A plain name for each of ``signal_desk.LIVE_SIGNALS``. Guarded by
 ``test_every_signal_the_desk_reads_has_a_plain_name``, which iterates the live
@@ -5522,20 +5558,50 @@ def _read_shadow_facts(ro: sqlite3.Connection) -> dict[str, Any]:
     cached per published view; every age and every waiting/due/overdue split
     is computed per request from it.
     """
-    from tbot.storage.shadow import graded_by_signal, unresolved_due_times
+    from tbot.storage.shadow import (
+        ARM_SIGNALS,
+        COUNTERFACTUAL_SIGNALS,
+        RICH_LIFTED_SIGNAL,
+        arm_rows_by_market_date,
+        graded_by_signal,
+        rows_by_market_date,
+        unresolved_due_times,
+    )
 
     record = graded_by_signal(ro)
     unresolved = unresolved_due_times(ro)
-    newest = None
-    for row in ro.execute("SELECT cycle_at FROM shadow_prediction").fetchall():
+    # "Last recorded" and "refused by the risk rules" are statements about the bot's REAL
+    # candidates. The rich-expiry-lifted counterfactual rows (LEARN-RICH-SHADOW) are neither:
+    # they were never proposed, and the skip that kept them out is not a risk rule. Counting
+    # them here would have made the page say the loop recorded a candidate a minute ago on a
+    # day it recorded none, and call a skip a risk refusal. They are served beside, below.
+    # The ARM rows (LEARN-RICH-SHADOW 2) are counterfactuals of the same kind and are kept out of
+    # both for the same reasons, by name; each arm has its own newest instant below.
+    newest = lifted_newest = None
+    arms_newest: dict[str, dt.datetime] = {}
+    for row in ro.execute("SELECT cycle_at, signal FROM shadow_prediction").fetchall():
         when = _parse_instant(row["cycle_at"])
-        if when is not None and (newest is None or when > newest):
+        if when is None:
+            continue
+        sig = row["signal"]
+        if sig == RICH_LIFTED_SIGNAL:
+            if lifted_newest is None or when > lifted_newest:
+                lifted_newest = when
+        elif sig in ARM_SIGNALS:
+            if sig not in arms_newest or when > arms_newest[sig]:
+                arms_newest[sig] = when
+        elif newest is None or when > newest:
             newest = when
     refused = ro.execute(
         "SELECT count(*) FROM shadow_prediction WHERE risk_allowed = 0 "
-        "AND resolution IN ('WIN', 'LOSS')").fetchone()[0]
+        "AND resolution IN ('WIN', 'LOSS') AND (signal IS NULL OR signal NOT IN ("
+        + ",".join("?" for _ in COUNTERFACTUAL_SIGNALS) + "))",
+        COUNTERFACTUAL_SIGNALS).fetchone()[0]
     return {"record": record, "unresolved": unresolved, "newest": newest,
-            "refused": int(refused or 0)}
+            "refused": int(refused or 0), "lifted_newest": lifted_newest,
+            "lifted_by_date": rows_by_market_date(ro, RICH_LIFTED_SIGNAL),
+            "arms_newest": arms_newest,
+            "arms_by_date": {sig: arm_rows_by_market_date(ro, sig) for sig in ARM_SIGNALS}}
 
 
 def _shadow_payload(state: DashboardState, view: CycleView,
@@ -5543,7 +5609,12 @@ def _shadow_payload(state: DashboardState, view: CycleView,
     """The body of `GET /api/shadow`. Never raises."""
     from tbot.learning.evidence import MIN_INDEPENDENT
     from tbot.learning.shadow import LATE_BOOK_GRACE_S, hold_hours, wilson_interval
-    from tbot.storage.shadow import DETECTS
+    from tbot.storage.shadow import (
+        ARM_SIGNALS,
+        COUNTERFACTUAL_SIGNALS,
+        DETECTS,
+        RICH_LIFTED_SIGNAL,
+    )
 
     day = market_date(now)
     ok, facts = _ledger_cached(
@@ -5574,11 +5645,10 @@ def _shadow_payload(state: DashboardState, view: CycleView,
         else:
             overdue += 1
 
-    by_signal = []
-    for r in record.by_signal:
+    def _entry(r) -> dict[str, Any]:
         enough = r.effective_n >= MIN_INDEPENDENT
         last = r.resolved_to
-        entry: dict[str, Any] = {
+        return {
             "signal": r.signal, "label": _signal_label(r.signal),
             "n": r.n, "effective_n": r.effective_n, "sessions": r.sessions,
             "verdict": "measured" if enough else "insufficient",
@@ -5596,7 +5666,108 @@ def _shadow_payload(state: DashboardState, view: CycleView,
             "last_graded_age_s": (round(max(0.0, (now - last).total_seconds()), 1)
                                   if last is not None else None),
         }
-        by_signal.append(entry)
+
+    # The rich-expiry-lifted counterfactual (LEARN-RICH-SHADOW) is read SEPARATELY and is not a
+    # row of `by_signal`: it was never proposed, it is graded on the same book by the same
+    # resolver, and it must not be read as part of what the bot's own picks did. `by_signal`,
+    # `refused_by_risk`, `excluded_rows` and `last_recorded_*` are exactly what they were.
+    lifted_rec = next((r for r in record.by_signal if r.signal == RICH_LIFTED_SIGNAL), None)
+    own = [r for r in record.by_signal if r.signal not in COUNTERFACTUAL_SIGNALS]
+    arm_recs = {r.signal: r for r in record.by_signal if r.signal in ARM_SIGNALS}
+    by_signal = [_entry(r) for r in own]
+    lifted_newest = facts.get("lifted_newest")
+    by_date = facts.get("lifted_by_date") or {}
+    ceiling = cfg.get("shadow_rich_lifted_max_rows_per_day", 600)
+    stats = getattr(state, "rich_lifted_stats", None)
+    lifted: dict[str, Any] = {
+        "signal": RICH_LIFTED_SIGNAL, "label": _signal_label(RICH_LIFTED_SIGNAL),
+        "enabled": bool(cfg.get("shadow_rich_lifted_enabled", True)),
+        "definition": (
+            "On a check where the opening drive fired and its rich-expiry skip left it no "
+            f"contract: the top {top_n} contracts that passed every OTHER rule, at the limit "
+            "the drive would have offered, sold at the bid when the hold ends. A "
+            "counterfactual: never proposed, never ordered, and refused by the skip, not by "
+            "a risk rule. Read apart from the bot's own picks above."),
+        "provenance": ("modelled from the recorded option chain, before fees; not fills, "
+                       "and not any venue's"),
+        "floor": MIN_INDEPENDENT,
+        "rows": sum(by_date.values()),
+        "rows_by_market_date": dict(list(by_date.items())[-10:]),
+        "market_dates": len(by_date),
+        "per_day_ceiling": ceiling if isinstance(ceiling, int) else None,
+        "last_recorded_at": (lifted_newest.isoformat()
+                             if lifted_newest is not None else None),
+        "last_recorded_age_s": (round(max(0.0, (now - lifted_newest).total_seconds()), 1)
+                                if lifted_newest is not None else None),
+        # Never a conclusion below the floor: an absent record is "insufficient" with no
+        # win/loss split on the wire, the same way `by_signal` serves it.
+        "result": (_entry(lifted_rec) if lifted_rec is not None else
+                   {"signal": RICH_LIFTED_SIGNAL, "label": _signal_label(RICH_LIFTED_SIGNAL),
+                    "n": 0, "effective_n": 0, "sessions": 0, "verdict": "insufficient",
+                    "independent_wins": None, "win_rate": None, "interval": None,
+                    "unknown": 0, "excluded_degraded": 0, "undated": 0,
+                    "last_graded_at": None, "last_graded_age_s": None}),
+        "recorder": stats.as_dict() if hasattr(stats, "as_dict") else None,
+        "recorder_note": ("counters since this process started; the rows above are the "
+                          "durable record"),
+    }
+
+    # The ARMS (LEARN-RICH-SHADOW 2): the contract the drive would have taken on the cycle it
+    # first fired, with the cost gate, the spread rule and the rich skip lifted. One row per arm
+    # per session per direction, so the independent unit is the SESSION and the floor is read
+    # against sessions (and non-overlapping windows), never rows. Below it: `insufficient`, no
+    # win/loss split on the wire.
+    def _arm_result(sig: str) -> dict[str, Any]:
+        r = arm_recs.get(sig)
+        if r is None:
+            return {"signal": sig, "label": _signal_label(sig), "n": 0, "effective_n": 0,
+                    "sessions": 0, "verdict": "insufficient", "independent_wins": None,
+                    "win_rate": None, "interval": None, "unknown": 0,
+                    "excluded_degraded": 0, "undated": 0, "last_graded_at": None,
+                    "last_graded_age_s": None}
+        out = _entry(r)
+        enough = min(r.sessions, r.effective_n) >= MIN_INDEPENDENT
+        if not enough:
+            out.update({"verdict": "insufficient", "independent_wins": None,
+                        "win_rate": None, "interval": None})
+        return out
+
+    arms_by_date = facts.get("arms_by_date") or {}
+    arms_newest = facts.get("arms_newest") or {}
+    arm_ceiling = cfg.get("shadow_arms_max_rows_per_day", 6)
+    arm_stats = getattr(state, "arms_stats", None)
+    arm_list = []
+    for sig in ARM_SIGNALS:
+        by_d = arms_by_date.get(sig) or {}
+        seen = arms_newest.get(sig)
+        arm_list.append({
+            "arm": sig.rsplit("_", 1)[-1], "signal": sig, "label": _signal_label(sig),
+            "rows": sum(by_d.values()), "market_dates": len(by_d),
+            "rows_by_market_date": dict(list(by_d.items())[-10:]),
+            "last_recorded_at": seen.isoformat() if seen is not None else None,
+            "last_recorded_age_s": (round(max(0.0, (now - seen).total_seconds()), 1)
+                                    if seen is not None else None),
+            "result": _arm_result(sig),
+        })
+    arms: dict[str, Any] = {
+        "enabled": bool(cfg.get("shadow_arms_enabled", True)),
+        "definition": (
+            "On the first check the opening drive fires in a session, for each direction: the "
+            "contract each of three arms would have taken with the cost gate, the spread rule "
+            "and the rich-expiry skip lifted and every other rule kept (N0 the nearest "
+            "expiry, L1 the nearest 5-9 DTE, L2 the nearest 10 or more DTE), at the limit "
+            "the drive would have offered, sold at the bid when the hold ends. Counterfactuals: "
+            "never proposed, never ordered. One observation per arm per session; below "
+            f"{MIN_INDEPENDENT} sessions an arm reads insufficient."),
+        "provenance": ("modelled from the recorded option chain, before fees; not fills, "
+                       "and not any venue's"),
+        "floor": MIN_INDEPENDENT, "unit": "sessions",
+        "per_day_ceiling": arm_ceiling if isinstance(arm_ceiling, int) else None,
+        "arms": arm_list,
+        "recorder": arm_stats.as_dict() if hasattr(arm_stats, "as_dict") else None,
+        "recorder_note": ("counters since this process started; the rows are the durable "
+                          "record"),
+    }
 
     exit_clause = (f"or at {flatten_at} if that comes first, because the bot "
                    f"never holds into the close"
@@ -5624,10 +5795,12 @@ def _shadow_payload(state: DashboardState, view: CycleView,
         "undatable": unresolved.undatable,
         "grace_hours": LATE_BOOK_GRACE_S / 3600.0,
         "refused_by_risk": facts["refused"],
-        "excluded_rows": record.excluded_degraded,
+        "excluded_rows": sum(r.excluded_degraded for r in own),
         "excluded_windows": len(record.windows),
         "searched_for": DETECTS,
         "by_signal": by_signal,
+        "rich_lifted": lifted,
+        "arms": arms,
     }
 
 
@@ -6554,6 +6727,20 @@ _SWITCH_WHAT: dict[str, str] = {
     "shadow_loop_enabled": (
         "Shadow loop: records what the bot would have bought and grades it after "
         "the hold."),
+    "shadow_rich_lifted_enabled": (
+        "Rich-skip what-if: when the opening drive fired and its rich-expiry skip left it "
+        "nothing, records the top few contracts that passed every other rule as shadow "
+        "rows (signal opening_drive_rich_lifted) and grades them after the hold. Places "
+        "no order and moves no decision; rows are never mixed into the drive's own record. "
+        "On unless this is switched off; the per-day ceiling is "
+        "shadow_rich_lifted_max_rows_per_day."),
+    "shadow_arms_enabled": (
+        "Arms: on the first check the opening drive fires in a session, per direction, "
+        "records the contract each of three arms (nearest expiry, 5-9 DTE, 10+ DTE) would "
+        "have taken with the cost gate, the spread rule and the rich skip lifted, as shadow "
+        "rows (signals opening_drive_arm_N0 / _L1 / _L2) graded after the hold. Places no "
+        "order and moves no decision; evidence for the friction-ceiling decision, which has "
+        "not been made. On unless this is switched off."),
     "trade_postmortem_enabled": (
         "Trade post-mortem: explains each closed trade as move, volatility, decay, "
         "spread and fees."),
