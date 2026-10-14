@@ -703,7 +703,21 @@ def _synthetic_morning(root: pathlib.Path, *, bar_step: float = 0.5) -> tuple[pa
         conn = connect(fx / "ledger-copy.sqlite3")
         migrate(conn, parquet_dir=root / "unused-parquet")
         conn.close()
-        (fx / "config_cache.copy.json").write_text("{}")
+        # The rehearsal composes the live configuration from a COPY of the settings cache and
+        # never reads os.environ. This morning's fixtures hand the drive a one-session tape, not
+        # the five sessions of five-minute history the chart gate (13 Oct 2026) refuses to act
+        # without, so the cache says what the operator's own rollback says: gate off, symmetric
+        # re-fire -- the drive as the rehearsed chain was written against. What the gate does on
+        # a morning is `tests/test_chart_gate.py`'s subject, not this file's.
+        #
+        # And the same for the trigger (13 Oct 2026, DRIVE-TRIGGER): this morning's readings
+        # (+0.19% then +0.31%) and its golden order were written around the 0.30% trigger and
+        # the thirty-minute gap, so the cache carries those two rollback rows. The shipped
+        # 0.15% / one minute are `tests/test_drive_trigger.py`'s subject.
+        (fx / "config_cache.copy.json").write_text(
+            json.dumps({"chart_gate_enabled": False, "drive_refire_directional": False,
+                        "opening_drive_move_threshold": 0.003,
+                        "drive_refire_min_gap_min": 30.0}))
         closes = [{"t": (day - dt.timedelta(days=30 - i)).isoformat(), "c": 400.0 * (1.0 + 0.02 * (-1) ** i)}
                   for i in range(30)]
         (fx / "stockanalysis_tsla_daily_10y.json").write_text(json.dumps({"data": closes}))

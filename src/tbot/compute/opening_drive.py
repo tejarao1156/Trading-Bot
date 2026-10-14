@@ -2,10 +2,12 @@
 
 From 09:31 Eastern (``opening_drive_first_entry_min``, default 1.0 minutes after
 the **official** session open; 16.0 restores the old 09:46) to the window's end
-(09:58 in prod, 15:00 on paper), if TSLA has moved at least +/-0.30% from the
-official open, buy the nearest expiry inside the days-to-expiry cap in the
+(09:58 in prod, 15:00 on paper), if TSLA has moved at least ``opening_drive_move_threshold``
+from the official open (+/-0.15% on paper since 13 Oct 2026, +/-0.30% on a prod profile and
+before that), buy the nearest expiry inside the days-to-expiry cap in the
 direction of the move, once a day, and let the existing exit rules manage it
-out. That is the whole strategy. What follows is why it is in the lab.
+out. That is the whole strategy. What follows is why it is in the lab. (The 0.30% in the
+history below is the number as it stood when each thing was measured.)
 
 **The 09:31 start was asked for, not found.** The operator asked for it five
 times between 28 Sep and 3 Oct 2026 and approved it on paper (one contract, all
@@ -140,17 +142,21 @@ be attributed to this path rather than averaged into the others.
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import json
 import logging
 import math
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from tbot.compute.drive_next_best import drive_rich_band
+from tbot.compute.indicators import ema, macd, rsi
+from tbot.compute.regime import MAX_MISSED_BARS, MIN_BARS
 from tbot.compute.volatility import FAIR_BAND, Richness, VolReading
-from tbot.config import PROD
+from tbot.config import CHART_GATE_MODES, CHART_GATE_RANGES, DEFAULTS, PROD
 from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.nasdaq_chain import ASSUMED_DELAY_S as ASSUMED_BOOK_DELAY_S
@@ -207,11 +213,20 @@ def _recorded_at(value: object) -> dt.datetime | None:
 
 __all__ = [
     "ASSUMED_BOOK_DELAY_S",
+    "CHART_GATE_KEY",
+    "CHART_MODES",
+    "CHART_MODE_KEY",
+    "CHART_REFIRE_GAP_KEY",
+    "DIRECTIONAL_KEY",
     "MIN_DTE",
+    "MOVE_CHANGE_AGREES_KEY",
+    "MOVE_CHANGE_KEY",
     "OPENING_DRIVE_CONFIDENCE",
     "RULE_OF",
     "STAGES",
     "STRATEGY",
+    "ChartInput",
+    "ChartVerdict",
     "DriveFilter",
     "DriveFunnel",
     "DriveReading",
@@ -219,6 +234,8 @@ __all__ = [
     "OpeningDriveLog",
     "book_captured_at",
     "book_refusal",
+    "chart_agreement",
+    "chart_gate_mode",
     "drive_budget",
     "drive_funnel",
     "lab_budget",
@@ -247,7 +264,7 @@ without this floor the strategy would propose all year and never place anything.
 _MOVE_EPS = 1e-9
 """Slack on the threshold comparison, so a move of exactly the threshold fires.
 
-The rule is "at least +/-0.30%", and in binary floating point
+The rule is "at least the trigger" (0.30% when this was written), and in binary floating point
 ``(401.20 - 400.00) / 400.00`` is ``0.0029999999999999714``, not ``0.0030``. A
 bare ``>=`` therefore refuses the exact boundary the rule is written to include,
 and refuses it for reasons that have nothing to do with the market. The slack is
@@ -277,6 +294,356 @@ the desk is acting at, which is what this paragraph always claimed.
 """
 
 
+# ----------------------------------------------------------------------- the chart gate
+CHART_GATE_KEY = "chart_gate_enabled"
+CHART_MODE_KEY = "chart_gate_mode"
+CHART_MODES = CHART_GATE_MODES
+"""``("off", "record", "veto")``: declared once in :mod:`tbot.config` and read here, by the
+settings table and by the environment's check."""
+CHART_REFIRE_GAP_KEY = "drive_refire_gap_chart_agrees_min"
+MOVE_CHANGE_KEY = "drive_refire_min_move_change"
+MOVE_CHANGE_AGREES_KEY = "drive_refire_min_move_change_when_chart_agrees"
+TRIGGER_KEY = "opening_drive_move_threshold"
+DIRECTIONAL_KEY = "drive_refire_directional"
+_RSI_CEILING_KEY = "chart_gate_rsi_ceiling"
+_RSI_FLOOR_KEY = "chart_gate_rsi_floor"
+_EMA_PERIOD_KEY = "chart_gate_ema_period"
+
+CHART_INTERVAL = "5m"
+CHART_BAR_S = 300.0
+CHART_PASS, CHART_VETO, CHART_UNREADABLE = "pass", "veto", "unreadable"
+
+_RSI_PERIOD = 14
+"""MACD(12, 26, 9) is :func:`tbot.compute.indicators.macd`'s own default and RSI(14) its Wilder
+smoothing; neither is a key. The three numbers that ARE keys are the ones the brief names as
+thresholds (the EMA length and the two RSI limits), at their pre-registered values, and nothing
+here was fitted to a trade."""
+
+_REPORTED_CHART_NUMBERS: set[tuple[str, str]] = set()
+"""Unusable chart-gate numbers already said once, so a bad key is one line, not one a cycle."""
+
+
+@dataclass(frozen=True, slots=True)
+class ChartInput:
+    """What the caller hands :func:`read_drive` to read the chart from.
+
+    ``series`` is the five-minute series of THE SAME SOURCE the drive's move was measured on
+    (CLAUDE.md section 2: never mix sources inside one snapshot): the Webull book's five-minute
+    aggregate of the very tape the one-minute move came from, or, when the stockanalysis feed
+    is the drive's source, that feed's five-minute series. ``None`` is a chart that is not there
+    and ``missing`` says why in the feed's own words. ``source`` names the feed.
+    """
+
+    series: BarSeries | None
+    source: str | None = None
+    missing: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChartVerdict:
+    """What the five-minute chart said about a drive's direction, and what it was read from.
+
+    ``state`` is ``pass`` (all three terms agree), ``veto`` (it was read and at least one term
+    disagrees; ``failed`` names them) or ``unreadable`` (it could not be read, so nothing is
+    known; ``failed`` is empty and ``why`` names the cause). An unreadable chart is never a pass
+    and never a neutral value.
+
+    ``mode`` is what the drive was going to DO with it: ``veto`` (a ``veto`` or ``unreadable``
+    verdict refuses the fire) or ``record`` (the same verdict is recorded and refuses nothing; the
+    sentence says "not enforced"). A verdict is the same words and numbers in both; only whether
+    it bound differs, and ``enforced`` says which, so a vetoed fire that went ahead can be graded
+    against one that was refused.
+
+    The numbers are the ones the terms were judged on, so a vetoed entry can be graded against
+    the recorded option book later and a pass can be audited against the bars: ``bars`` closed
+    five-minute bars from ``first_ts`` to ``newest_ts`` (bar OPEN stamps, the repository's
+    convention), ``closed_age_s`` the seconds since the newest bar closed, the histogram and the
+    one before it, the EMA with its period, the RSI with the limit it was held to, and the newest
+    close.
+    """
+
+    state: str
+    direction: str
+    why: str
+    source: str | None = None
+    interval: str = CHART_INTERVAL
+    bars: int = 0
+    first_ts: dt.datetime | None = None
+    newest_ts: dt.datetime | None = None
+    closed_age_s: float | None = None
+    close: float | None = None
+    macd_hist: float | None = None
+    macd_hist_prev: float | None = None
+    ema: float | None = None
+    ema_period: int | None = None
+    rsi: float | None = None
+    rsi_limit: float | None = None
+    failed: tuple[str, ...] = ()
+    mode: str = "veto"
+
+    @property
+    def passed(self) -> bool:
+        return self.state == CHART_PASS
+
+    @property
+    def enforced(self) -> bool:
+        """Whether a non-passing verdict refuses the fire (``veto`` mode)."""
+        return self.mode == "veto"
+
+    def record(self) -> dict:
+        """The verdict as plain JSON values: for the order's meta and the drive's log row."""
+        def num(value: float | None) -> float | None:
+            return value if isinstance(value, float) and math.isfinite(value) else None
+
+        def when(value: dt.datetime | None) -> str | None:
+            return None if value is None else value.astimezone(ET).isoformat()
+
+        return {
+            "state": self.state, "direction": self.direction, "interval": self.interval,
+            "source": self.source, "bars": self.bars, "first_bar_ts": when(self.first_ts),
+            "newest_bar_ts": when(self.newest_ts), "closed_age_s": num(self.closed_age_s),
+            "close": num(self.close), "macd_hist": num(self.macd_hist),
+            "macd_hist_prev": num(self.macd_hist_prev), "ema": num(self.ema),
+            "ema_period": self.ema_period, "rsi": num(self.rsi),
+            "rsi_limit": num(self.rsi_limit), "failed": list(self.failed), "why": self.why,
+            "mode": self.mode, "enforced": self.enforced,
+        }
+
+
+def chart_gate_mode(config: dict) -> str:
+    """What the drive does with the chart, for this configuration: ``off``, ``record`` or ``veto``.
+
+    **The one reader of the two keys, so they can never disagree.** ``chart_gate_enabled`` is the
+    master switch and stays what it was at 4453217: only a real ``True`` is on, a string is not a
+    switch, and a configuration that names no gate runs none (a hand-built configuration is the
+    drive it always was). A profile that is prod, or is not named, is ``off`` here as well as in
+    :data:`tbot.config.CHART_GATE_PINNED` -- the drive itself refuses prod before it gets here, and
+    this is the second lock on the same door. So a settings row ``chart_gate_enabled`` false still
+    switches the gate off, in every mode.
+
+    With the switch on, ``chart_gate_mode`` decides: ``record`` reads the chart, records the
+    verdict and refuses nothing; ``veto`` is the gate that refuses a vetoed or unreadable chart;
+    ``off`` reads nothing. **A configuration that names the switch and no mode is the gate as it was
+    before the mode existed -- ``veto`` --** and so is a value that is not a mode (both doors
+    already refuse one; this is the reader's own lock for a hand-built dict): nothing was shown
+    about what was meant, so the strictest known reading stands. The shipped paper default,
+    ``record``, is a value the configuration carries, never one this function invents.
+    """
+    if config.get(CHART_GATE_KEY, False) is not True:
+        return "off"
+    profile = str(config.get("profile", PROD)).strip().lower() or PROD
+    if profile == PROD:
+        return "off"
+    mode = config.get(CHART_MODE_KEY)
+    if mode is None:
+        return "veto"
+    if isinstance(mode, str) and mode in CHART_MODES:
+        return mode
+    if (CHART_MODE_KEY, repr(mode)) not in _REPORTED_CHART_NUMBERS:
+        _REPORTED_CHART_NUMBERS.add((CHART_MODE_KEY, repr(mode)))
+        log.error("%s=%r is not one of %s; the chart gate reads it as 'veto', the strictest "
+                  "mode, rather than as whichever mode it resembles", CHART_MODE_KEY, mode,
+                  list(CHART_MODES))
+    return "veto"
+
+
+def _trigger(config: dict) -> float:
+    """The move from the official open that arms the drive (``opening_drive_move_threshold``).
+
+    The configured value, else the SHIPPED default read from :data:`tbot.config.DEFAULTS` -- never
+    a literal copy of it. The reader used to say ``config.get(key, 0.0030)`` in four places, and
+    a copy of a number is what is left behind when the number moves (DRIVE-TRIGGER, 13 Oct 2026:
+    ``test_a_hard_coded_point_three_percent_survived_the_key_change``).
+    """
+    return float(config.get(TRIGGER_KEY, DEFAULTS[TRIGGER_KEY]))
+
+
+def _refire_change(config: dict) -> float:
+    """The change in the move a re-entry needs (``drive_refire_min_move_change``), declared.
+
+    The configured value, else the SHIPPED default of THAT key. It does not fall back to the
+    trigger, as it did until the key was declared: a re-fire's move condition is its own number
+    and moves with the trigger only when somebody says so
+    (``test_the_refire_rule_moved_with_the_trigger_without_being_declared``).
+    """
+    return float(config.get(MOVE_CHANGE_KEY, DEFAULTS[MOVE_CHANGE_KEY]))
+
+
+def _chart_number(config: dict, key: str) -> float:
+    """One of the gate's four numbers: the configured value, or the shipped default -- said at
+    ERROR once -- when it is not a finite number inside :data:`CHART_GATE_RANGES`.
+
+    Both doors (the environment and a settings row) already refuse these; this is the reader's
+    own lock for a configuration built by hand, and it falls back to the pre-registered value
+    rather than to whatever the bad one would have meant (a ceiling of 100 ends term (c)).
+    """
+    low, high = CHART_GATE_RANGES[key]
+    default = float(DEFAULTS[key])
+    raw = config.get(key, default)
+    if (isinstance(raw, bool) or not isinstance(raw, (int, float))
+            or not math.isfinite(raw) or not low <= raw <= high):
+        if (key, repr(raw)) not in _REPORTED_CHART_NUMBERS:
+            _REPORTED_CHART_NUMBERS.add((key, repr(raw)))
+            log.error("%s=%r is not a number from %s to %s; the chart gate uses the "
+                      "pre-registered %s instead", key, raw, low, high, default)
+        return default
+    return float(raw)
+
+
+def chart_agreement(series: BarSeries | None, direction: str, *, now: dt.datetime,
+                    config: dict, source: str | None = None,
+                    missing: str | None = None, mode: str = "veto") -> ChartVerdict:
+    """Whether the five-minute chart agrees with a drive in ``direction``, from CLOSED bars.
+
+    Written for the operator's instruction of 13 Oct 2026 -- "it has to look into the graphs
+    ... before it makes trade" -- and held to the rules this repository has paid for:
+
+    * **Closed bars only.** The bar still forming at ``now`` and every bar stamped after it are
+      removed before anything is computed (``closed_only``); a signal fires on a bar's close and
+      fills on the next. The newest bar read is the last one that had ended.
+    * **The chart is the bot's own chart.** Regular session, closed bars, the overnight move
+      differenced out (``gap_adjusted``, because both indicators are recursive and one overnight
+      jump propagates through every later reading), ``MIN_BARS`` and ``MAX_MISSED_BARS`` taken
+      from :mod:`tbot.compute.regime` -- the same constants ``read_regime`` refuses on, so "the
+      chart" is one thing. History is the prior sessions the feed holds: at 09:31 the newest
+      CLOSED bar is yesterday's 15:55, and that is what the chart shows then.
+    * **Unknown is not agreement.** A missing, short, stale, non-numeric (a close at or under
+      zero is not a price), mis-ordered or holed chart is ``unreadable``; nothing is estimated
+      and no term is skipped. Whether the caller REFUSES on it is the ``mode``: ``veto`` does,
+      ``record`` records it and goes ahead, and the sentence says which.
+
+    The terms, for an up move (mirrored for down): (a) the MACD(12,26,9) histogram is above zero
+    and not below the previous closed bar's; (b) the last closed close is above its EMA of
+    ``chart_gate_ema_period`` bars; (c) RSI(14) is under ``chart_gate_rsi_ceiling``. All three
+    must hold.
+
+    Pure: it reads nothing but its arguments and the clock it is given.
+    """
+    if now.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    if mode not in ("record", "veto"):
+        raise ValueError(f"a chart verdict is read under 'record' or 'veto', not {mode!r}")
+    label = f"{CHART_INTERVAL} {source}" if source else CHART_INTERVAL
+    enforced = mode == "veto"
+
+    def unreadable(cause: str, **kw) -> ChartVerdict:
+        if enforced:
+            said = f"chart gate: the {label} chart could not be read ({cause}), so no entry is made"
+        else:
+            said = (f"chart gate (record only, not enforced): the {label} chart could not be "
+                    f"read ({cause}); the drive goes ahead")
+        return ChartVerdict(state=CHART_UNREADABLE, direction=direction, source=source,
+                            why=said, mode=mode, **kw)
+
+    if direction not in ("up", "down"):
+        return unreadable("the drive has no direction to check the chart against")
+    if series is None or not getattr(series, "bars", None):
+        return unreadable(missing or "no five-minute bars")
+    bars = list(series.bars)
+    # BEFORE `interval_s()`, which differences the stamps when the label is not `<n>m`: a naive
+    # stamp among aware ones raised TypeError out of a function whose contract is to refuse (F1).
+    if any(getattr(b.ts, "tzinfo", None) is None for b in bars):
+        return unreadable("a bar carries a timestamp with no timezone")
+    if series.interval_s() != CHART_BAR_S:
+        return unreadable(f"the series is {series.interval!r}, not five-minute bars")
+    if any(b.ts <= a.ts for a, b in itertools.pairwise(bars)):
+        return unreadable("the bars are not in strictly increasing time order (a duplicate "
+                          "or an out-of-order bar)")
+
+    regular = series.regular_session().closed_only(now)
+    if not regular.bars:
+        return unreadable("no closed five-minute bar yet")
+    # A price is above zero: a 0.0 or a -5.0 close is not a number to difference (F2).
+    unusable = sum(1 for b in regular.bars if not (math.isfinite(b.close) and b.close > 0))
+    if unusable:
+        return unreadable(f"{unusable} closed bar(s) carry no usable close")
+    newest = regular.bars[-1]
+    first = regular.bars[0]
+    missed = regular.missed_bars(now)
+    if missed > MAX_MISSED_BARS:
+        return unreadable(
+            f"{missed} five-minute bars have not printed since the newest "
+            f"({newest.ts.astimezone(ET):%a %H:%M} ET), past the {MAX_MISSED_BARS} the "
+            f"chart allows")
+    if len(regular.bars) >= 2:
+        prev = regular.bars[-2]
+        newest_day = newest.ts.astimezone(ET).date()
+        if prev.ts.astimezone(ET).date() == newest_day:
+            adjacent = newest.ts - prev.ts == dt.timedelta(seconds=CHART_BAR_S)
+        else:
+            session = session_for(newest_day)
+            adjacent = session is not None and newest.ts == session.open
+        if not adjacent:
+            return unreadable(
+                f"the previous closed bar is missing (the two newest are "
+                f"{prev.ts.astimezone(ET):%a %H:%M} then {newest.ts.astimezone(ET):%a %H:%M} "
+                f"ET), so a bar-to-bar change cannot be read")
+    closes = regular.gap_adjusted().closes()
+    if len(closes) < MIN_BARS:
+        return unreadable(f"only {len(closes)} closed five-minute bars; the chart needs "
+                          f"{MIN_BARS} for MACD and RSI to converge")
+
+    period = round(_chart_number(config, _EMA_PERIOD_KEY))
+    ceiling = _chart_number(config, _RSI_CEILING_KEY)
+    floor = _chart_number(config, _RSI_FLOOR_KEY)
+    hist = macd(closes).histogram
+    h1, h0 = hist[-1], hist[-2]
+    e = ema(closes, period)[-1]
+    r = rsi(closes, _RSI_PERIOD)[-1]
+    if any(v is None or not math.isfinite(v) for v in (h1, h0, e, r)):
+        return unreadable("an indicator did not come out as a number")
+    close = newest.close              # the adjustment is anchored on the newest bar: the real one
+    up = direction == "up"
+    limit = ceiling if up else floor
+    a_ok = (h1 > 0 and h1 >= h0) if up else (h1 < 0 and h1 <= h0)
+    b_ok = close > e if up else close < e
+    c_ok = r < limit if up else r > limit
+    failed = tuple(t for t, ok in (("a", a_ok), ("b", b_ok), ("c", c_ok)) if not ok)
+
+    age = (now - (newest.ts + dt.timedelta(seconds=CHART_BAR_S))).total_seconds()
+    if newest.ts.astimezone(ET).date() == now.astimezone(ET).date():
+        newest_said = f"{newest.ts.astimezone(ET):%H:%M} closed {age / 60:.1f} min ago"
+    else:
+        # Before the session's first bar has closed (09:31 to 09:35) the newest closed bar is
+        # the previous session's last: said as that, not as "3931 minutes ago".
+        newest_said = f"{newest.ts.astimezone(ET):%a %H:%M}, the previous session's last bar"
+    read = f"{label}, {len(closes)} closed bars, newest {newest_said}"
+    numbers = dict(
+        direction=direction, source=source, bars=len(closes), first_ts=first.ts,
+        newest_ts=newest.ts, closed_age_s=age, close=close, macd_hist=float(h1),
+        macd_hist_prev=float(h0), ema=float(e), ema_period=period, rsi=float(r),
+        rsi_limit=limit, failed=failed, mode=mode)
+    if not failed:
+        side = "above" if up else "below"
+        return ChartVerdict(
+            state=CHART_PASS,
+            why=(f"chart agrees ({read}): MACD histogram {h1:+.3f} (previous {h0:+.3f}), "
+                 f"close {close:.2f} {side} its {period}-bar EMA {e:.2f}, "
+                 f"RSI {r:.1f} {'under' if up else 'over'} {limit:g}"),
+            **numbers)
+
+    said: list[str] = []
+    if not a_ok:
+        want = "above" if up else "below"
+        if (h1 > 0) == up and h1 != 0:
+            said.append(f"(a) the MACD histogram {h1:+.3f} has shrunk from {h0:+.3f}: "
+                        f"momentum is fading")
+        else:
+            said.append(f"(a) the MACD histogram is {h1:+.3f} (previous {h0:+.3f}), "
+                        f"not {want} zero")
+    if not b_ok:
+        said.append(f"(b) the last closed close {close:.2f} is "
+                    f"{'under' if up else 'over'} its {period}-bar EMA {e:.2f}")
+    if not c_ok:
+        said.append(f"(c) RSI {r:.1f} is {'at or over' if up else 'at or under'} {limit:g}: "
+                    f"the move is exhausted")
+    lead = (f"chart gate vetoed this {direction} move" if enforced else
+            f"chart gate (record only, not enforced) would have vetoed this {direction} move; "
+            f"the drive goes ahead")
+    return ChartVerdict(
+        state=CHART_VETO, why=f"{lead} ({read}): " + "; ".join(said), **numbers)
+
+
 @dataclass(frozen=True, slots=True)
 class DriveReading:
     """What the clock and the tape said this cycle, and why it did or did not fire."""
@@ -297,6 +664,11 @@ class DriveReading:
     on an eleven-minute-old print is working differently from one that fires on
     a three-minute-old print, and a pass/fail threshold hides that completely.
     """
+    chart: ChartVerdict | None = None
+    """What the five-minute chart said about this move (CHART-GATE), or ``None`` when the gate
+    was off or the move did not clear the threshold so the chart was never asked. Carried on the
+    reading so ``state.opening_drive`` and the order's meta hold the numbers, not only the words
+    in ``why``."""
 
     def describe(self) -> str:
         if self.move is None:
@@ -374,8 +746,19 @@ class OpeningDriveLog:
     def blocked(self, day: dt.date, *, limit: int = 1,
                 move: float | None = None, now: dt.datetime | None = None,
                 min_gap_min: float = 0.0,
-                min_move_change: float = 0.0) -> str | None:
+                min_move_change: float = 0.0,
+                directional: bool = False) -> str | None:
         """Why the drive may not fire again today, or ``None`` if it may.
+
+        ``directional`` (``drive_refire_directional``, paper only; CHART-GATE) makes the move
+        condition one-sided on the side the last fire was taken: a re-entry on the same side
+        of the open is a new signal only if the move has EXTENDED away from the open by
+        ``min_move_change`` since that fire. A move that has faded toward the open is momentum
+        draining, not a new bullish (or bearish) signal -- 13 Oct 2026, the first call fired at
+        +1.04%, the move faded to +0.64%, ``abs(0.64 - 1.04)`` cleared 0.30% and a second call
+        was bought into a falling stock. A move on the OTHER side of the open is a reversal and
+        stays a new signal on the symmetric test. Off (the default here, and on prod), the
+        condition is the symmetric one it always was.
 
         ``limit`` is ``opening_drive_max_fires_per_day``: one in prod, which is
         the strategy as designed and measured, and twenty on paper, where the
@@ -453,15 +836,35 @@ class OpeningDriveLog:
                 # PERMITTED the re-fire. Unknown is not the favourable value.
                 return (f"the last fire's recorded move ({prior!r}) will not "
                         "parse, so it cannot be shown this is a new signal")
-            if abs(move - prior_move) < min_move_change:
+            if directional and move * prior_move > 0:
+                # Same side of the open as the fire on record. Positive `gained` is distance
+                # travelled AWAY from the open since then, in either direction of trade.
+                gained = (move - prior_move) if prior_move > 0 else (prior_move - move)
+                if gained + _MOVE_EPS < min_move_change:
+                    if gained < 0:
+                        return (f"the move has faded to {move:+.2%} from {prior_move:+.2%} "
+                                f"when it fired -- momentum draining toward the open, not "
+                                f"a new signal (it must extend {min_move_change:.2%} beyond "
+                                f"{prior_move:+.2%})")
+                    return (f"the move is {move:+.2%} against {prior_move:+.2%} when it "
+                            f"fired -- extended by only {gained:.2%}, short of the "
+                            f"{min_move_change:.2%} a new signal needs")
+            elif abs(move - prior_move) < min_move_change:
                 return (f"the move is {move:+.2%} against {prior_move:+.2%} "
                         f"when it fired -- the same signal, not a new one "
                         f"({min_move_change:.2%} of change is needed)")
         return None
 
     def record(self, day: dt.date, *, occ_symbol: str, direction: str,
-               move: float | None, at: dt.datetime) -> bool:
+               move: float | None, at: dt.datetime,
+               chart: dict | None = None) -> bool:
         """Mark the day as fired. Idempotent on the trading date.
+
+        ``chart`` (CHART-GATE) is the five-minute chart's verdict for THIS fire, as
+        :meth:`ChartVerdict.record` writes it. It travels with ``at`` and ``move``: the row is
+        one a day and keeps the latest fire's, so a fill discovered late and dated earlier does
+        not overwrite a later fire's chart. ``None`` -- the gate off -- writes the row exactly
+        as it always was.
 
         Called after a submission succeeds rather than when a proposal is made.
         A risk rejection is not a fire: burning the day on one would let a
@@ -502,6 +905,7 @@ class OpeningDriveLog:
             "direction": direction,
             "move": move,
             "at": at.astimezone(ET).isoformat(),
+            **({"chart": chart} if chart is not None else {}),
         } if supersedes else prior)
         # Not idempotent on the date any more -- the date is no longer the
         # whole key, the count is. `record` is called once per *submission*
@@ -636,10 +1040,16 @@ def drive_budget(config: dict, live_cap: float | None = None) -> float:
 
 def official_open_price(series: BarSeries | None,
                         session: Session | None) -> float | None:
-    """The opening print, from the bar stamped exactly at the session open.
+    """The open of the bar stamped exactly at the session open.
+
+    That is the **first print of the 09:30 bar's interval**, not the vendor's
+    published daily open: on the four sessions where both are known they differ
+    by $0.11 to $0.69 against a trigger of about $1.10, with no stable sign
+    (``docs/open-basis.md``). The vendor's open is recorded beside it on every
+    drive read (``open_basis:`` in the log) and does not decide anything yet.
 
     Exactly, not approximately. A bar's timestamp is its **open** by vendor
-    convention, so the 09:30 bar's open is the opening auction print. Falling
+    convention, so this is the first print of that bar. Falling
     back to the earliest bar available would silently measure from 09:35 or
     later on any morning the feed missed a bar, and on TSLA that is not a
     rounding error: the opening half hour averages 35.8 bp per five-minute bar,
@@ -751,7 +1161,8 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
                drive_log: OpeningDriveLog | None = None,
                venue_is_remote: bool | None = None,
                final_only: bool = False,
-               source: str | None = None) -> DriveReading:
+               source: str | None = None,
+               chart: ChartInput | None = None) -> DriveReading:
     """Whether the opening drive fires this cycle, and why not when it does not.
 
     A ladder of gates rather than a blended score, checked cheapest and most
@@ -789,6 +1200,30 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     bar included, exactly as before. See :func:`latest_print`. ``source`` is
     carried into ``why`` -- "on a webull 1m bar 1.5 minutes old" -- so a reading
     says which feed it was priced from.
+
+    ``chart`` (CHART-GATE, 13 Oct 2026) is the five-minute series the chart is read from,
+    of the same source as the move. It is read when :func:`chart_gate_mode` is not ``off``: once
+    the move has cleared the threshold, :func:`chart_agreement` is asked whether the chart
+    agrees with the move's direction, and the verdict is recorded on the reading.
+
+    * ``veto``: the drive fires only when it does. A veto or an unreadable chart is a refusal
+      whose ``why`` says which term failed, or what could not be read, with the numbers -- it can
+      never turn a refusal into a fire. Omitted with the gate on is an unreadable chart (the
+      caller said nothing, and unknown is not agreement).
+    * ``record`` (the paper default since 14 Oct 2026): the verdict is the same and is recorded
+      the same, and it NEVER turns a fire into a refusal -- not a veto, not an unreadable chart.
+      The ``why`` says "not enforced".
+    * ``off``: this argument is not looked at and the function is what it was.
+
+    The ONE thing the gate adds besides the veto is the re-entry speed-up: after a fire the drive
+    waits ``drive_refire_gap_chart_agrees_min`` (10) instead of ``drive_refire_min_gap_min`` and
+    a ``drive_refire_min_move_change_when_chart_agrees`` change -- only when the chart was read
+    and AGREES with this move, in ``veto`` and ``record`` alike, and NEVER longer than the base
+    gap or the standing change (the smaller of the two is taken). A chart that does not agree
+    leaves the standing numbers; the speed-up is never a refusal. The base gap is 30 on a prod
+    profile and 1.0 on paper since 13 Oct 2026 (DRIVE-TRIGGER), where the chart-agrees number is
+    moot and the re-entry is bounded by the move change instead. The move-change condition and
+    the daily cap are the ones they were.
     """
     if now.tzinfo is None:
         raise ValueError("timestamp must be timezone-aware")
@@ -796,11 +1231,12 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
 
     def no(why: str, *, in_window: bool = False, move: float | None = None,
            session_open: float | None = None, last: float | None = None,
-           bar_age_s: float | None = None) -> DriveReading:
+           bar_age_s: float | None = None,
+           verdict: ChartVerdict | None = None) -> DriveReading:
         return DriveReading(at=local, fires=False, in_window=in_window,
                             direction="none", move=move,
                             session_open=session_open, last=last, why=why,
-                            bar_age_s=bar_age_s)
+                            bar_age_s=bar_age_s, chart=verdict)
 
     # Read off `config`, which `load_config`/`enforce_profile` set from the
     # environment on every construction -- never passed in, so no caller can
@@ -888,6 +1324,32 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     # stands still would fire every time on a move it took no part in.
     move = (last - open_px) / open_px
 
+    # CHART-GATE (13 Oct 2026). Once the move has cleared the threshold its direction
+    # is known, and the five-minute chart is asked whether it agrees -- from CLOSED bars, of
+    # the source the move was measured on. Asked BEFORE the re-fire gap below, because the
+    # gap that applies depends on the answer: ten minutes when the chart agrees with this
+    # move, the old thirty otherwise. Off, none of this runs and the path below is the one
+    # that has always run (`test_a_decision_changed_when_the_chart_gate_was_added`).
+    verdict: ChartVerdict | None = None
+    refire_gap: float | None = None
+    refire_change: float | None = None
+    gate_mode = chart_gate_mode(config)
+    if gate_mode != "off":
+        cleared = _trigger(config)
+        if abs(move) + _MOVE_EPS >= cleared:
+            asked = chart if chart is not None else ChartInput(
+                None, source, "the caller supplied no chart input")
+            verdict = chart_agreement(
+                asked.series, "up" if move > 0 else "down", now=now, config=config,
+                source=asked.source or source, missing=asked.missing, mode=gate_mode)
+            if verdict.passed:
+                # Never LONGER than the gap and the change the drive already needed: the gate
+                # shortens a wait for a chart that agrees, it does not lengthen one.
+                refire_gap = min(float(config.get("drive_refire_min_gap_min", 120.0)),
+                                 _chart_number(config, CHART_REFIRE_GAP_KEY))
+                refire_change = min(_refire_change(config),
+                                    _chart_number(config, MOVE_CHANGE_AGREES_KEY))
+
     # Asked AFTER the move is known, because a re-fire is permitted only on a
     # move that differs from the one already traded -- see `blocked`. The gate
     # used to sit above this and could only ever count fires.
@@ -896,29 +1358,41 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
             local.date(),
             limit=int(config.get("opening_drive_max_fires_per_day", 1) or 1),
             move=move, now=local,
-            min_gap_min=float(config.get("drive_refire_min_gap_min", 120.0)),
-            min_move_change=float(config.get("drive_refire_min_move_change",
-                                             config.get("opening_drive_move_threshold", 0.003))))
+            min_gap_min=(refire_gap if refire_gap is not None
+                         else float(config.get("drive_refire_min_gap_min", 120.0))),
+            min_move_change=(refire_change if refire_change is not None
+                             else _refire_change(config)),
+            directional=config.get(DIRECTIONAL_KEY, False) is True)
         if blocked is not None:
             return no(blocked, in_window=True, move=move, session_open=open_px,
-                      last=last, bar_age_s=bar_age)
-    threshold = float(config.get("opening_drive_move_threshold", 0.0030))
+                      last=last, bar_age_s=bar_age, verdict=verdict)
+    threshold = _trigger(config)
     if abs(move) + _MOVE_EPS < threshold:
         return no(f"{move:+.2%} is inside the +/-{threshold:.2%} threshold",
                   in_window=True, move=move, session_open=open_px, last=last,
                   bar_age_s=bar_age)
 
+    # A veto, or a chart that could not be read: in `veto` mode a refusal, with the term that
+    # failed (or the cause) and its numbers. This is the only thing the gate does to a fire -- it
+    # removes it, and in `record` mode it does not even do that.
+    if verdict is not None and not verdict.passed and verdict.enforced:
+        return no(verdict.why, in_window=True, move=move, session_open=open_px,
+                  last=last, bar_age_s=bar_age, verdict=verdict)
+
     direction = "up" if move > 0 else "down"
+    why = (f"{move:+.2%} from the {open_px:.2f} open clears "
+           f"+/-{threshold:.2%} on a {_bar_noun(series, source)} "
+           f"{(bar_age or 0.0) / 60:.1f} minutes old")
+    if verdict is not None:
+        why = f"{why}; {verdict.why}"
     return DriveReading(
         at=local, fires=True, in_window=True, direction=direction, move=move,
-        session_open=open_px, last=last, bar_age_s=bar_age,
-        why=(f"{move:+.2%} from the {open_px:.2f} open clears "
-             f"+/-{threshold:.2%} on a {_bar_noun(series, source)} "
-             f"{(bar_age or 0.0) / 60:.1f} minutes old"),
+        session_open=open_px, last=last, bar_age_s=bar_age, why=why, chart=verdict,
     )
 
 
-def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
+def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date,
+             band: float = FAIR_BAND) -> bool:
     """Does the surface say this expiry is priced above how the stock moves?
 
     ``False`` for an expiry with no reading, and that is the same answer
@@ -927,11 +1401,27 @@ def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
     an absent reading would stop this strategy on every session the surface is
     thin -- which is a property of the book, not a measurement of the option --
     and the whole point of a clock-fired path is that it fires on a clock.
+
+    ``band`` is the drive's own line (:func:`tbot.compute.drive_next_best.drive_rich_band`,
+    DRIVE-NEXT-BEST): the premium, in fractions of volatility, above which THIS path skips an
+    expiry. At the shared :data:`~tbot.compute.volatility.FAIR_BAND` it is exactly the old
+    answer (``richness is RICH``, which is ``premium > FAIR_BAND``). Above it, an expiry is
+    still skipped only when the surface calls it RICH **and** its premium is over the band: the
+    band can only RELAX the skip, never tighten it, and a RICH reading whose premium cannot be
+    read is still skipped (unknown is not the permissive answer).
     """
     reading = vols.get(expiry) if vols else None
     if reading is None:
         return False
-    return getattr(reading, "richness", None) is Richness.RICH
+    if getattr(reading, "richness", None) is not Richness.RICH:
+        return False
+    if not band > FAIR_BAND:
+        return True
+    premium = getattr(reading, "premium", None)
+    if (isinstance(premium, bool) or not isinstance(premium, (int, float))
+            or not math.isfinite(premium)):
+        return True
+    return premium > band
 
 
 def _a_row_carries_the_books_own_stamp(snapshot: ChainSnapshot) -> bool:
@@ -1076,14 +1566,27 @@ def _row_predates_open(quote: OptionQuote, opened: dt.datetime) -> bool:
 
 
 STAGES: tuple[str, ...] = ("window", "rich", "decay", "side", "open", "delta",
-                           "liquidity", "budget", "offered", "cost")
+                           "liquidity", "budget", "offered", "cost", "held", "cooloff")
 """The hard constraints ``select_contract`` applies to every contract, **in the order it
 applies them**, by name.
 
 Nearest expiry first is how a contract is *chosen*; these are how a contract is
 *admitted*, and the order is part of the contract: the funnel in :func:`drive_funnel`
 counts survivors in this order, and ``offered`` (the caller's pricing function) is
-asked only of a contract that survived every stage before ``offered``."""
+asked only of a contract that survived every stage before ``offered``.
+
+``held`` is LAST on purpose (DRIVE-NEXT-BEST): a contract the book already holds is removed
+from the candidate set, and it is the last stage so that "removed by ``held``" means exactly
+"a contract that passed every other rule and was not bought because it is already held" --
+which is the sentence the page prints when the only candidate is a lot the book carries. With
+nothing held it removes nothing and the funnel's text is the text it always was.
+
+``cooloff`` is after it for the same reason (DRIVE-NEXT-BEST, round 2): a contract the engine
+will refuse this tick because it was just sold -- for a profit (a 15-trading-minute re-buy
+window) or at a loss (the cooling-off window) -- is not a candidate. It is the same arithmetic as
+the engine's own (``Engine.cooled_off`` calls ``_cooling_off`` and ``_profit_cooloff``), applied
+before ranking: the drive nominated the top-ranked cooled-off contract, the engine refused it,
+and the cycle ended (7 to 14 cycles an hour on the recorded mornings)."""
 
 RULE_OF: dict[str, str] = {"offered": "budget"}
 """Stages that are one RULE applied twice. The lab budget is tested against the recorded ask
@@ -1144,12 +1647,31 @@ class DriveFilter:
     config: dict
     budget: float
     offered: Callable[[OptionQuote], float | None] | None
+    held: frozenset[str] = frozenset()
+    """OCC symbols of the contracts the book already holds (DRIVE-NEXT-BEST): the last stage
+    removes them from the candidate set. Empty by default, which is the selection as it was."""
+    cooled: Mapping[str, object] = field(default_factory=dict)
+    """``{occ: CoolOff}`` for the contracts the engine will refuse this tick for a re-buy
+    cool-off (``CycleResult.cooled_off``, the engine's own reading at the cycle's clock). Values
+    are read by attribute (``until``, ``kind``). Empty by default: the selection as it was."""
+    rich_band: float = FAIR_BAND
+    """How many volatility points over realised an expiry may be priced before it is skipped as
+    rich: the drive's own line (``drive_rich_band``), the shared :data:`FAIR_BAND` by default."""
 
     @classmethod
     def build(cls, reading: DriveReading, *, asof: dt.date, config: dict,
               vols: dict[dt.date, VolReading] | None, budget: float | None,
-              offered: Callable[[OptionQuote], float | None] | None) -> DriveFilter:
-        """The constants of one selection. ``reading`` must be a firing reading."""
+              offered: Callable[[OptionQuote], float | None] | None,
+              held: Collection[str] | None = None,
+              cooled_off: Mapping[str, object] | None = None) -> DriveFilter:
+        """The constants of one selection. ``reading`` must be a firing reading.
+
+        ``cooled_off`` is the engine's ``{occ: CoolOff}`` for this cycle; ``None`` and empty are
+        the selection as before the argument existed.
+
+        ``held`` is the set of OCC symbols the book already holds
+        (:func:`tbot.compute.drive_next_best.held_contracts`); ``None`` and empty are the same
+        selection as before the argument existed."""
         opened = session_for(reading.at.astimezone(ET).date()).open  # type: ignore[union-attr]
         right = "C" if reading.direction == "up" else "P"
         # `lab_budget` FIRST: `min` keeps its first argument unless a later one is
@@ -1198,14 +1720,18 @@ class DriveFilter:
             assumed_decay=rules.assumed_daily_decay, opened=opened,
             delta_lo=float(config["single_leg_delta_min"]),
             delta_hi=float(config["single_leg_delta_max"]),
-            config=config, budget=budget, offered=offered)
+            config=config, budget=budget, offered=offered,
+            held=frozenset(held or ()), rich_band=drive_rich_band(config),
+            cooled=dict(cooled_off or {}))
 
     # ------------------------------------------------------------- the stages
     def in_window(self, q: OptionQuote) -> bool:
         return MIN_DTE <= (q.expiry - self.asof).days <= self.max_dte
 
     def not_rich(self, q: OptionQuote) -> bool:
-        return not _is_rich(self.vols, q.expiry)
+        # The drive's own band, NOT the shared FAIR_BAND the desk and the page read: at its
+        # default the two are the same number and this is `richness is RICH` exactly.
+        return not _is_rich(self.vols, q.expiry, self.rich_band)
 
     def decay_per_day(self, q: OptionQuote) -> float:
         """Fraction of its premium this contract loses to time in a day.
@@ -1271,6 +1797,29 @@ class DriveFilter:
         return price is None or (math.isfinite(price)
                                  and not price * 100.0 > self.budget)
 
+    def not_held(self, q: OptionQuote) -> bool:
+        # A contract the book already holds is not a candidate for a SECOND lot (DRIVE-NEXT-BEST).
+        # R2 caps a POSITION (held + new), the drive re-nominated the same top-delta contract
+        # after every fill and R2 then refused it: four times on 13 Oct, three of them a re-buy
+        # of a lot already held at a loss, each spending the one nomination on a certain
+        # refusal while the second-best contract that passed everything went unexamined.
+        # "Rank only what you can buy" is applied here, before anything is ranked, and it goes
+        # further than R2 on purpose: a second lot of one OCC is the same bet in double size
+        # (the 15 Sep stacking defect), so a held contract is excluded whether or not a second
+        # lot would fit the cap. R2 itself is untouched and still the authority.
+        return q.occ_symbol not in self.held
+
+    def not_cooled_off(self, q: OptionQuote) -> bool:
+        # A contract the ENGINE will refuse this tick is not a candidate (DRIVE-NEXT-BEST round
+        # 2). After a profitable sale a contract sits on a 15-trading-minute re-buy window, after
+        # a loss on the cooling-off window; the drive excluded held contracts and not these, so
+        # it nominated the top-ranked cooled-off contract, the engine refused it ("no entry in
+        # ...: it was sold for a profit 4 trading minutes ago") and the cycle ended with a
+        # second-best contract that passed everything unexamined. The set is the engine's own
+        # answer at the cycle's clock (`Engine.cooled_off`, built from the very functions the
+        # entry loop asks), so this is never looser than the refusal it anticipates.
+        return q.occ_symbol not in self.cooled
+
     def clears_cost_gate(self, q: OptionQuote, price: float | None) -> bool:
         # R6's friction line, a HARD constraint like every one above, applied before
         # anything is ranked (QUICK-PROFIT-2, F3; CLAUDE.md "rank only what you can buy").
@@ -1327,7 +1876,13 @@ class DriveFilter:
         price = self.price_of(q)
         if failed("offered", self.fits_at_offer(price)):
             return out
-        failed("cost", self.clears_cost_gate(q, price))
+        if failed("cost", self.clears_cost_gate(q, price)):
+            return out
+        # Last, so a contract removed here passed every other rule (see STAGES). It was priced
+        # first, which is why the caller's `priced` record leaves a held contract out.
+        if failed("held", self.not_held(q)):
+            return out
+        failed("cooloff", self.not_cooled_off(q))
         return out
 
 
@@ -1336,8 +1891,23 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
                     vols: dict[dt.date, VolReading] | None = None,
                     budget: float | None = None,
                     offered: Callable[[OptionQuote], float | None] | None = None,
+                    held: Collection[str] | None = None,
+                    cooled_off: Mapping[str, object] | None = None,
                     ) -> OptionQuote | None:
     """The one contract the lab may buy on this drive, or ``None``.
+
+    ``held`` (DRIVE-NEXT-BEST) is the OCC symbols the book already holds. A held contract is
+    not a candidate for a second lot: it is removed from the candidate set before the highest
+    delta is taken, so the drive proposes the best of the REST (the same expiry's next contract,
+    or the next expiry's) and returns ``None`` when nothing else passes. It is a hard
+    constraint applied before ranking, like every other: R2 would refuse ``held + new`` over
+    the cap, and nominating it spent the drive's one proposal on a certain refusal while a
+    contract it could add went unexamined. ``None`` and empty are the selection as it was.
+
+    ``cooled_off`` (DRIVE-NEXT-BEST round 2) is the engine's ``{occ: CoolOff}`` for this cycle:
+    the contracts it will refuse for a re-buy cool-off (sold for a profit inside the window, or
+    closed at a loss inside the cooling-off). They are excluded the same way, as the stage after
+    ``held``, so the drive proposes the best contract the engine will not turn away.
 
     ``offered`` returns the per-share limit a contract would ACTUALLY be offered
     at -- the corrected limit, which on a shifted mark is above the recorded
@@ -1453,7 +2023,7 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         log.info("opening drive: no contract selected, %s", stale)
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered)
+                            budget=budget, offered=offered, held=held, cooled_off=cooled_off)
 
     affordable: dict[dt.date, list[OptionQuote]] = {}
     for q in snapshot.quotes:
@@ -1485,6 +2055,8 @@ _STAGE_LABEL = {
     "budget": "the lab budget",
     "offered": "the offered-price budget",
     "cost": "the cost gate",
+    "held": "the already-held exclusion",
+    "cooloff": "the re-buy cool-off exclusion",
 }
 """How the stage that EMPTIED the funnel is named. A stage is named here only when it is the
 one that took the count to zero, so "the delta band" or "the liquidity gate" in a refusal
@@ -1493,7 +2065,8 @@ means that stage was the binding one, never that it is merely on a list."""
 _STAGE_SHORT = {
     "window": "window", "rich": "not rich", "decay": "decay", "open": "fresh",
     "delta": "delta", "liquidity": "liquid", "budget": "budget",
-    "offered": "offer", "cost": "cost",
+    "offered": "offer", "cost": "cost", "held": "not held",
+    "cooloff": "not cooling off",
 }
 """The survivor list's terse names, each followed by how many were LEFT after that stage. None
 of them reads as an accusation: a stage with survivors is named by what passed it, and the
@@ -1503,6 +2076,8 @@ _ALONE_NAME = {
     "window": "expiry window", "rich": "rich-expiry skip", "decay": "decay ceiling",
     "open": "quote-after-open check", "delta": "delta limits", "budget": "lab budget",
     "offered": "offered price", "cost": "cost gate",
+    "held": "already-held exclusion",
+    "cooloff": "re-buy cool-off",
 }
 _SHORTFALL_NAME = {
     "no two-sided quote": "missing two-sided quote",
@@ -1578,6 +2153,25 @@ class DriveFunnel:
         if zero == "side":
             return (f"no contract: {st.reached} in the window and none is a "
                     f"standard {'call' if self.right == 'C' else 'put'}")
+        if zero == "held":
+            # Every contract that passed all ten other rules is one the book already holds
+            # (DRIVE-NEXT-BEST). Said as that and not as a rule that bound, because nothing
+            # is wrong with the contract: the drive does not buy a second lot of a contract
+            # it carries, and there is no other candidate.
+            which = f" ({st.detail})" if st.detail else ""
+            only = ("the only candidate is already held" if st.removed == 1 else
+                    f"all {st.removed} candidates are contracts the book already holds")
+            return (f"no candidate: {only}{which}; the drive does not buy a second lot "
+                    f"of a contract it holds, and nothing else passes its filters")
+        if zero == "cooloff":
+            # Every contract that passed all the other rules is one the engine will refuse this
+            # tick because it was just sold (DRIVE-NEXT-BEST round 2): named with the time it
+            # is free again, so the operator does not read a refusal as a broken filter.
+            which = f" {st.detail}" if st.detail else ""
+            only = ("the only candidate is" if st.removed == 1 else
+                    f"all {st.removed} candidates are")
+            return (f"no candidate: {only} on its re-buy cool-off{which}; the engine refuses "
+                    f"a contract inside it, and nothing else passes the drive's filters")
         inner = f"{st.reached} reached it"
         if st.detail:
             inner += f"; {st.detail}"
@@ -1593,6 +2187,10 @@ class DriveFunnel:
     def _counts(self, *, skip_noops: bool) -> str:
         parts = []
         for s in self.stages:
+            if s.stage in ("held", "cooloff") and s.removed == 0:
+                # The stage exists only when the book holds something it could have removed;
+                # with nothing held the counts are the counts they always were.
+                continue
             if skip_noops and s.removed == 0 and s.stage != "window":
                 continue
             short = (("calls" if self.right == "C" else "puts") if s.stage == "side"
@@ -1653,11 +2251,49 @@ def _nearest_miss(flt: DriveFilter, stage: str, group: list[OptionQuote]) -> str
     if stage == "window":
         return f"{len(group)} outside {MIN_DTE}-{flt.max_dte} DTE"
     if stage == "rich":
-        premiums = [p for q in group if flt.vols and q.expiry in flt.vols
-                    for p in (flt.vols[q.expiry].premium,) if _finite(p)]
-        if not premiums:
+        # The least rich expiry among those skipped, against the DRIVE's own band (never the
+        # shared FAIR_BAND: with the band widened the page would otherwise print a line the
+        # drive is not applying). One expiry reads as the sentence the operator asked for --
+        # "16 Oct is +7.8 pts over realised, the band is +5" -- and several say which is
+        # the nearest to passing.
+        rated = [(flt.vols[q.expiry].premium, q.expiry) for q in group
+                 if flt.vols and q.expiry in flt.vols
+                 and _finite(flt.vols[q.expiry].premium)]
+        if not rated:
             return None
-        return f"least rich +{min(premiums) * 100:.1f} pts vs +{FAIR_BAND * 100:.0f}"
+        premium, expiry = min(rated, key=lambda t: (t[0], t[1]))
+        expiries = {e for _, e in rated}
+        band = f"{flt.rich_band * 100:g}"
+        head = "least rich: " if len(expiries) > 1 else ""
+        return (f"{head}{expiry:%d %b} is +{premium * 100:.1f} pts over realised, "
+                f"the band is +{band}")
+    if stage == "held":
+        occs = sorted({q.occ_symbol for q in group})
+        if not occs:
+            return None
+        shown = ", ".join(occs[:3]) + (f" and {len(occs) - 3} more" if len(occs) > 3 else "")
+        return f"{shown} held"
+    if stage == "cooloff":
+        # Each contract with the reason and the time it is free again, the earliest first:
+        # "until 10:41 ET (TSLA261014C00382500, sold for a profit)". `until` is the engine's
+        # own wall-clock answer; absent, the sentence says only that it is cooling off.
+        entries = []
+        for q in group:
+            c = flt.cooled.get(q.occ_symbol)
+            until = getattr(c, "free_at", None)
+            kind = {"profit": "sold for a profit", "loss": "closed at a loss"}.get(
+                getattr(c, "kind", None), "just closed")
+            entries.append((until, q.occ_symbol, kind))
+        far = dt.datetime.max.replace(tzinfo=dt.UTC)
+        entries.sort(key=lambda e: (not isinstance(e[0], dt.datetime),
+                                    e[0] if isinstance(e[0], dt.datetime) else far, e[1]))
+        until = entries[0][0]
+        shown = ", ".join(f"{o}, {k}" for _, o, k in entries[:2])
+        if len(entries) > 2:
+            shown += f" and {len(entries) - 2} more"
+        stamp = (f"until {until.astimezone(ET):%H:%M} ET "
+                 if isinstance(until, dt.datetime) else "")
+        return f"{stamp}({shown})"
     if stage == "decay":
         rated = [(flt.decay_per_day(q), q) for q in group
                  if _finite(flt.decay_per_day(q))]
@@ -1763,6 +2399,8 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
                  vols: dict[dt.date, VolReading] | None = None,
                  budget: float | None = None,
                  offered: Callable[[OptionQuote], float | None] | None = None,
+                 held: Collection[str] | None = None,
+                 cooled_off: Mapping[str, object] | None = None,
                  ) -> DriveFunnel | None:
     """Why :func:`select_contract` found nothing on this book: its own stages, counted.
 
@@ -1785,7 +2423,7 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
     if book_refusal(snapshot, reading) is not None:
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered)
+                            budget=budget, offered=offered, held=held, cooled_off=cooled_off)
 
     removed: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
     alone: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}

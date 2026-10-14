@@ -106,10 +106,15 @@ def test_the_funnel_disagreed_with_select_contract():
             n_picked += 1
     assert n == 1200 and 300 <= n_picked < 1200
 
-    # a stage that never binds anywhere in the grid is a stage this test cannot see drift in
-    assert first_zeros >= set(STAGES), (
-        f"no scenario had {sorted(set(STAGES) - first_zeros)} as the stage that emptied "
-        f"the funnel, so a funnel that forgot it would pass")
+    # a stage that never binds anywhere in the grid is a stage this test cannot see drift in.
+    # `held` and `cooloff` (DRIVE-NEXT-BEST) cannot bind here: nothing in these books is held
+    # or cooling off. `held` has its own grid, with a held contract, in
+    # `tests/test_drive_next_best.py` (`test_the_funnel_counted_a_held_contract_the_selection_
+    # did_not_rank`), and `cooloff` its own tests there.
+    never_here = {"held", "cooloff"}
+    assert first_zeros >= set(STAGES) - never_here, (
+        f"no scenario had {sorted(set(STAGES) - never_here - first_zeros)} as the stage that "
+        f"emptied the funnel, so a funnel that forgot it would pass")
 
 
 def test_the_funnel_priced_more_contracts_than_it_may():

@@ -93,6 +93,7 @@ four fields differently, :func:`_listing_kept` is the one place that changes.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import datetime as dt
 import fcntl
@@ -129,17 +130,28 @@ __all__ = [
     "LISTING_REQUESTS_PER_60S",
     "SNAPSHOT_REQUESTS_PER_60S",
     "SOURCE_NAME",
+    "STAMPED",
+    "STAMPED_IN_THE_FUTURE",
+    "STOCK_SNAPSHOT_REQUESTS_PER_60S",
     "SYMBOLS_PER_REQUEST",
+    "UNSTAMPED",
     "WARM_MAX_AGE_S",
     "WARM_REQUESTS_PER_CYCLE",
+    "WATCH_NOISE_RESERVE",
+    "WATCH_SCANS_REMEMBERED",
     "ChainReader",
+    "HeldQuoteVerdict",
     "ListingRow",
     "SelectionBand",
     "StockPrint",
     "Universe",
     "VendorQuote",
+    "WatchRefresh",
     "WebullChainBuilder",
+    "judge_held_quote",
     "select_universe",
+    "usable_quote_stamp",
+    "watch_share",
 ]
 
 SOURCE_NAME = "webull_chain"
@@ -239,6 +251,25 @@ call order :meth:`WebullChainBuilder._fetch_uncached` already asks them in --
 so the hot band, asked first every cycle, always gets first claim on
 whatever this window allows, and warm gets only what is left, never the
 other way around."""
+
+STOCK_SNAPSHOT_REQUESTS_PER_60S = 30
+"""Requests to the STOCK-snapshot endpoint the held-position watch may send in any rolling 60 s
+(HELD-WATCH-A), tracked in its own ledger file beside the option one.
+
+The endpoint is separate and has its own confirmed 60 per 60 s per ``app_key``. The scan's own
+once-a-cycle print does not pass through any limiter and so is not in this ledger; 30 is half the
+vendor's figure, which leaves that print, a second process on the key, and the watch's own twelve a
+minute (its ceiling) inside it with room to spare."""
+
+WATCH_NOISE_RESERVE = 8
+"""Requests of the option window the held-position watch leaves free beyond the scan's own
+(HELD-WATCH-A): the overlap of one cycle's tail with the next one's head, which the design note
+measured at about 14 at the 99th percentile and 8 comfortably covers once the warm sweep yields."""
+
+WATCH_SCANS_REMEMBERED = 3
+"""How many of the scan's last request counts the watch's reservation reads the LARGEST of. One
+short cycle (a breaker, a timeout, a cut batch) says little about what the next full one will ask,
+so a single small count must not open the door to the watch."""
 
 LISTING_REQUESTS_PER_60S = 48
 """The same cap, tracked independently, for the option-contract-LIST
@@ -718,10 +749,11 @@ class StockPrint:
     kept here, next to that protocol, so the two are read together.
     """
 
-    __slots__ = ("ask", "bid", "price", "quote_time")
+    __slots__ = ("ask", "bid", "open", "price", "quote_time", "regular_trade_at")
 
     def __init__(self, *, price: float, bid: float | None, ask: float | None,
-                 quote_time: dt.datetime | None) -> None:
+                 quote_time: dt.datetime | None, open: float | None = None,
+                 regular_trade_at: dt.datetime | None = None) -> None:
         if quote_time is not None and quote_time.tzinfo is None:
             # A naive datetime is an error here, not a default to UTC --
             # guessing a zone is how a session ends up an hour wrong, and nothing
@@ -729,10 +761,23 @@ class StockPrint:
             raise ValueError(
                 "webull chain: a stock print's quote_time must be "
                 "timezone-aware")
+        if regular_trade_at is not None and regular_trade_at.tzinfo is None:
+            raise ValueError(
+                "webull chain: a stock print's regular_trade_at must be "
+                "timezone-aware")
         self.price = price
         self.bid = bid
         self.ask = ask
         self.quote_time = quote_time
+        # Carried by the hand-off and read by nothing in this module: the
+        # snapshot's `open` and the time of the last regular-session trade it
+        # came with, kept so the print has the same shape as the reader's own
+        # (the credentialed reader's module is never named here: its safety
+        # test greps `src/` for that name). The book is built from `price` and
+        # `quote_time` alone (`test_the_chain_book_changed_when_the_print_
+        # carried_an_open`); the open is judged by `vendor_open_reading`.
+        self.open = open
+        self.regular_trade_at = regular_trade_at
 
 
 class VendorQuote(Protocol):
@@ -1135,6 +1180,143 @@ def _stamped(answer: VendorQuote,
     return replace(answer.quote, quoted_at=stamp)
 
 
+# ------------------------------------------------------- the held-position watch
+@dataclass(frozen=True, slots=True)
+class WatchRefresh:
+    """What one :meth:`WebullChainBuilder.refresh` did and what it read (HELD-WATCH-A).
+
+    ``skipped`` is ``None`` when every request went out; otherwise it is the reason the first one
+    that did not was held back, in words (with ``option_requests`` 0 and ``answers`` empty when
+    nothing was asked at all). A skip is never an error and never a wait: the watch skips and the
+    next tick tries. Every number a later reader audits the cadence and the budget from is
+    here, so the recorder writes a fact and not an inference.
+    """
+
+    asked_at: dt.datetime
+    """Wall clock: the instant the first option request was dispatched (the caller's own)."""
+    received_at: dt.datetime | None
+    """Wall clock: when the last option answer was in hand. ``None`` when none was asked."""
+    answers: Mapping[str, VendorQuote]
+    """The held rows the venue answered (only contracts that were asked), two-sided or not; read
+    them with :func:`judge_held_quote`."""
+    stock: StockPrint | None
+    option_requests: int
+    stock_requests: int
+    skipped: str | None
+    window_used: int
+    """Requests in the shared option-snapshot window after this call, every process on the key
+    (the cap minus the limiter's ``remaining``). ``-1`` when it was never read."""
+    window_cap: int
+    k_last: int | None
+    """The scan's own option-request count the reservation used: the largest of its last
+    :data:`WATCH_SCANS_REMEMBERED` scans that asked anything. ``None`` before the first scan."""
+    watch_in_window: int
+    """This process's watch requests in the last 60 s, counting this call's."""
+    share: int | None
+    """The most the watch may have in a window right now:
+    ``max(0, min(ceiling, cap - k_last - reserve))`` (:func:`watch_share`). ``None`` when no scan
+    has run."""
+    purpose: str = "held"
+    stock_skipped: str | None = None
+    """Why TSLA's print was not asked on a tick that otherwise went out (the option request
+    returned nothing, a request's worst case no longer fit, the stock window was spent), or
+    ``None`` when it was asked or was not wanted."""
+
+
+def watch_share(k_last: int, ceiling: int, cap: int, reserve: int) -> int:
+    """The most option requests the watch may have in any rolling 60 s: the headline rule.
+
+    ``max(0, min(ceiling, cap - k_last - reserve))``. ``k_last`` is the scan's own count, so the
+    watch is sized from what the scan needs and never the reverse; ``reserve`` is the overlap
+    noise left free. Pure, and pinned by ``test_the_watch_took_the_scan_s_request_budget``: K 21,
+    27, 29, 34 and 41 at the shipped numbers give 12, 12, 11, 6 and 0. A negative figure is a
+    scan that wants more than the window leaves: nothing, never "minus one".
+    """
+    return max(0, min(int(ceiling), int(cap) - int(k_last) - int(reserve)))
+
+
+def usable_quote_stamp(answer: VendorQuote, received_at: dt.datetime) -> dt.datetime | None:
+    """The venue's own stamp of ``answer``, or ``None`` when it cannot be a statement about the
+    past: absent, naive, or ahead of ``received_at`` by more than the repo's skew bound
+    (:data:`~tbot.data.quote.MAX_CLOCK_AHEAD_S`). The same rule the scan applies to a row, so
+    the watch and the book cannot disagree about which stamp counts. ``None`` is *unknown*,
+    never "just now"."""
+    return _usable_stamp(answer.quote_time, received_at)
+
+
+STAMPED = "stamped"
+UNSTAMPED = "unstamped"
+STAMPED_IN_THE_FUTURE = "future"
+"""How a held quote's own stamp reads (:attr:`HeldQuoteVerdict.stamp`): the venue dated the last
+change to it, it did not (absent or naive), or it dated it ahead of this machine's clock by more
+than the repo's skew bound (:data:`~tbot.data.quote.MAX_CLOCK_AHEAD_S`) -- a wrong stamp, whose
+age is unknown, never "now"."""
+
+
+@dataclass(frozen=True, slots=True)
+class HeldQuoteVerdict:
+    """What the watch may say about one held contract's answer (HELD-WATCH-A)."""
+
+    mark: float | None
+    """The mid to publish, or ``None``: a GAP, never a price."""
+    stamp: str
+    stamp_at: dt.datetime | None
+    """The venue's stamp of the last change to the quote, aware; ``None`` unless ``stamped``."""
+    age_s: float | None
+    """``received_at - stamp_at``, never negative; ``None`` unless ``stamped``."""
+    gap: str | None
+    """Why there is no mark, in words, or ``None`` when there is one."""
+
+
+def judge_held_quote(answer: VendorQuote, received_at: dt.datetime,
+                     max_age_s: float) -> HeldQuoteVerdict:
+    """Turn one answered held contract into what may be published, by the one rule.
+
+    **A one-sided or crossed quote is not a mark.** :attr:`OptionQuote.mid` is ``None`` for a zero
+    or missing bid, a zero ask, a crossed market and a NaN; such a row is a gap rather than the
+    ask, the bid or zero. The watch only publishes, but a published number is read by a person
+    deciding whether to sell, and ``UNPRICEABLE`` sells a lot outright the day an engine acts on
+    one: a blink must be a gap, never a price.
+
+    **A quote whose own stamp is older than ``max_age_s`` is not a mark either.** The caller
+    passes the exits' own fresh-bid bound (``ExitRules.trail_max_quote_age_s``, the one number
+    ``quick_profit_bid`` refuses a bid older than): what the exit rules would not sell off is not
+    shown as live. The snapshot's receipt time says when this machine ASKED, not when the market
+    was last true; the venue's stamp of the last change is the only measured evidence of the
+    content's age, and "a measurement makes the book look older, never younger". ``max_age_s``
+    that is not a number refuses everything (a missing bound must never be an infinite one).
+
+    An unstamped quote, and one stamped in the future, are published with the receipt age and
+    SAID to be what they are (:attr:`stamp`): their age is unknown, which is not the same as zero.
+
+    It is the recorded mid, with no correction toward the underlying: a book seconds old has no
+    age to correct, and a modelled number on a fresh book would be invention.
+    """
+    raw = getattr(answer, "quote_time", None)
+    if raw is None or getattr(raw, "tzinfo", None) is None:
+        stamp, stamp_at = UNSTAMPED, None
+    elif (raw - received_at).total_seconds() > MAX_CLOCK_AHEAD_S:
+        stamp, stamp_at = STAMPED_IN_THE_FUTURE, None
+    else:
+        stamp, stamp_at = STAMPED, raw
+    age_s = (None if stamp_at is None
+             else max(0.0, (received_at - stamp_at).total_seconds()))
+    try:
+        mid = answer.quote.mid
+    except Exception:
+        mid = None
+    if mid is None or mid != mid or not mid > 0:
+        return HeldQuoteVerdict(None, stamp, stamp_at, age_s,
+                                "no two-sided quote (a zero or missing bid or ask, crossed, "
+                                "or not a number)")
+    if age_s is not None and not age_s <= max_age_s:
+        return HeldQuoteVerdict(
+            None, stamp, stamp_at, age_s,
+            f"the quote's own stamp is {age_s:.0f}s old, past the {max_age_s:.0f}s the exits "
+            f"accept for a fresh bid")
+    return HeldQuoteVerdict(float(mid), stamp, stamp_at, age_s, None)
+
+
 # ------------------------------------------------------------------ builder
 class WebullChainBuilder:
     """Builds one :class:`~tbot.data.chain.ChainSnapshot` per cycle from a
@@ -1163,6 +1345,10 @@ class WebullChainBuilder:
         rate_ledger_dir: str | Path | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+        suspend_warm_while_held: bool = False,
+        watch_max_requests_per_60s: int = 12,
+        watch_noise_reserve: int = WATCH_NOISE_RESERVE,
+        stock_requests_per_60s: int = STOCK_SNAPSHOT_REQUESTS_PER_60S,
     ) -> None:
         self._reader = reader
         self._data_dir = Path(data_dir)
@@ -1189,6 +1375,31 @@ class WebullChainBuilder:
         self._listing_limiter = _RollingRequestLimiter(
             listing_requests_per_60s,
             None if ledger_dir is None else ledger_dir / "option_list.json")
+
+        # -- the held-position watch (HELD-WATCH-A). The watch reads between cycles through the
+        # SAME `_snapshot_limiter` and so the same ledger file the scan counts on (a restart or a
+        # blue-green candidate sees one window), and through a stock limiter of its own on the
+        # separate stock endpoint. Everything below is memory the watch can lose: after a restart
+        # the shared ledger still carries the window, the first scan re-teaches the reservation
+        # its request count, and until then the watch is not asked to guess. --
+        self._snapshot_cap = int(snapshot_requests_per_60s)
+        self._stock_limiter = _RollingRequestLimiter(
+            stock_requests_per_60s,
+            None if ledger_dir is None else ledger_dir / "stock_snapshot.json")
+        self._suspend_warm_while_held = bool(suspend_warm_while_held)
+        self._watch_cap = int(watch_max_requests_per_60s)
+        self._watch_noise = int(watch_noise_reserve)
+        self._watch_sends: list[dt.datetime] = []
+        self._watch_stock_sends: list[dt.datetime] = []
+        # Option requests THIS scan has recorded on `_snapshot_limiter`, reset with
+        # `_cycle_requests` but counting only that endpoint (the stock print and the listing are
+        # other endpoints, other windows); `_scan_seq` says which scan the count belongs to.
+        self._cycle_option_requests = 0
+        self._scan_seq = 0
+        self._k_seen_seq = 0
+        self._scan_requests: collections.deque[int] = collections.deque(
+            maxlen=WATCH_SCANS_REMEMBERED)
+        self._warm_suspended = False
 
         # -- listing state, in memory; the file on disk is the restart path --
         self._listing_rows: list[ListingRow] | None = None
@@ -1282,6 +1493,8 @@ class WebullChainBuilder:
             return self._memo_result
         self.last_cycle_stats = None
         self._cycle_requests = 0
+        self._cycle_option_requests = 0
+        self._scan_seq += 1
         try:
             result = self._fetch_uncached(now)
         except SourceNotDue as exc:
@@ -1442,11 +1655,24 @@ class WebullChainBuilder:
         warm_targets = self._stalest_first(
             [r.occ_symbol for r in universe.warm
              if r.occ_symbol not in hot_answers], now)
-        warm_to_ask = warm_targets[
-            : self._warm_requests_per_cycle * SYMBOLS_PER_REQUEST]
+        # HELD-WATCH-A: while a lot is held the warm sweep (wings and GEX only; no exit reads it)
+        # yields its batches to the watch, which reads that lot between cycles from the same
+        # window. Off by default in the constructor, so every other construction -- the tests, the
+        # research replays -- sweeps exactly as before.
+        warm_cap = self._warm_requests_per_cycle
+        if self._suspend_warm_while_held:
+            suspended = bool(held)
+            if suspended:
+                warm_cap = 0
+            if suspended != self._warm_suspended:
+                self._warm_suspended = suspended
+                log.info("webull_chain: warm sweep %s (held_watch_suspend_warm): the held "
+                         "position is read between cycles from the same request window",
+                         "suspended while a lot is held" if suspended else "resumed, the book is flat")
+        warm_to_ask = warm_targets[: warm_cap * SYMBOLS_PER_REQUEST]
         warm_answers, warm_asked = self._ask(
             warm_to_ask, budget_left, now,
-            request_cap=self._warm_requests_per_cycle)
+            request_cap=warm_cap)
         # Only the symbols that were actually inside a batch this cycle
         # dispatched to the reader are "just asked" -- `warm_to_ask` is the
         # slice this cycle *intended* to reach, and `_ask` can stop short of
@@ -1699,6 +1925,218 @@ class WebullChainBuilder:
             greeks_source="vendor",
         )
 
+    # --------------------------------------------------- the held-position watch
+    def hold_reason(self) -> str | None:
+        """Why the watch must not ask right now, per the reader's breakers, or ``None``.
+
+        ``None`` too when the reader has no watch path at all: that is reported by
+        :meth:`refresh` as its own skip, not as a breaker. Never raises.
+        """
+        try:
+            # Presence is asked by name and the call is a plain attribute call, so the
+            # call graph sees the reader's method called (a `getattr`ed alias hid all three
+            # from `validate_requirements --dead` and the build said so).
+            if not callable(getattr(self._reader, "watch_hold_reason", None)):
+                return None
+            return self._reader.watch_hold_reason()
+        except Exception:
+            return "the reader's breaker state could not be read"
+
+    def _scan_reserve(self) -> int | None:
+        """The option requests the scan will want next: the largest of its last few counts that
+        asked anything, or ``None`` before the first scan has asked.
+
+        Taken lazily, when the watch looks, from the count the finished scan left on
+        :attr:`_cycle_option_requests` -- so :meth:`fetch` carries no new branch -- and only
+        once per scan (:attr:`_scan_seq`). A scan that asked nothing (a breaker, a cold listing
+        out of budget) says nothing about the next one and is not remembered.
+        """
+        if self._k_seen_seq != self._scan_seq:
+            self._k_seen_seq = self._scan_seq
+            if self._cycle_option_requests > 0:
+                self._scan_requests.append(self._cycle_option_requests)
+        return max(self._scan_requests) if self._scan_requests else None
+
+    @staticmethod
+    def _in_window(sends: list[dt.datetime], at: dt.datetime) -> int:
+        t = at.timestamp()
+        # Up to `_LEDGER_MAX_FUTURE_S` ahead still counts (a send stamped by a clock a little
+        # ahead is held against the window, the safe direction); beyond that it is a stepped
+        # clock, not a send, and the limiter ignores it for the same reason.
+        return sum(1 for s in sends
+                   if t - 60.0 < s.timestamp() <= t + _LEDGER_MAX_FUTURE_S)
+
+    def refresh(self, symbols: Sequence[str], wall_now: dt.datetime, *,
+                purpose: str = "held", with_stock: bool = True,
+                budget_s: float | None = None,
+                request_worst_s: float = 0.0) -> WatchRefresh:
+        """Read these held contracts, and TSLA's print, between two cycles. Never waits.
+
+        **What it is.** The data plane of the held-position watch: one batched option request for
+        every symbol (at most :data:`SYMBOLS_PER_REQUEST` each; the paper account's cap of five
+        positions is one request) and one stock print on its own endpoint. It reads, and returns
+        what it read; it decides nothing and places nothing.
+
+        **The budget it spends is the scan's.** It counts on the SAME :attr:`_snapshot_limiter`
+        and so the same ledger file, which is what makes a restart or a blue-green candidate see
+        one window. A request goes out only if BOTH hold:
+
+        * the watch's own sends in the last 60 s, with this one, stay within
+          ``min(ceiling, cap - K - reserve)``, where ``K`` is the scan's own request count
+          (:meth:`_scan_reserve`): the scan asks first every cycle, so the watch is sized from
+          what the scan needs, never the reverse;
+        * the shared window, every process on the key, still has ``1 + reserve`` free after it,
+          which is the same rule seen from the whole window and the one a foreign writer trips.
+
+        A request the rule refuses is SKIPPED -- the next tick tries -- never waited for
+        (CLAUDE.md: honour a limit by not asking). It is also skipped, with the reader's own
+        words, while any breaker the reader holds is open.
+
+        **Stamps are the wall clock of THIS call.** ``wall_now`` is the caller's real clock and
+        later requests in one call are stamped ``wall_now`` plus the monotonic seconds spent in
+        THIS call. :meth:`_dispatch_instant` is not used: it adds the seconds since the scan's
+        :attr:`_cycle_started`, which :meth:`_fetch_uncached` sets and nothing resets, so
+        between cycles it over-stamps by the seconds since the last scan and the window would
+        count a send as many seconds younger than it is (``test_the_watch_stamped_a_request_
+        with_the_cycle_s_start``).
+
+        **A tick never outlives the gap it was given.** ``budget_s`` is the seconds the caller has
+        before its next cycle is due and ``request_worst_s`` the longest one request can take
+        (connect plus read timeout). A request is STARTED only if its worst case still fits in
+        what is left of the budget; and the stock print is not asked at all on a tick whose
+        option request returned nothing (a timeout the tick has already paid for once). With no
+        budget the call is unbounded, as it always was.
+
+        Only ``purpose="held"`` exists; any other is a skip, so the entry-ask refresh of the
+        design note cannot be reached by accident. A naive ``wall_now`` is a caller bug and
+        raises ``ValueError``, as :meth:`fetch` does for its own.
+        """
+        if wall_now.tzinfo is None:
+            raise ValueError("webull chain: wall_now must be timezone-aware")
+        t0 = self._clock()
+        wanted = list(dict.fromkeys(str(s) for s in symbols if s))
+
+        def result(**kw: Any) -> WatchRefresh:
+            base: dict[str, Any] = {
+                "asked_at": wall_now, "received_at": None, "answers": {}, "stock": None,
+                "option_requests": 0, "stock_requests": 0, "skipped": None,
+                "window_used": -1, "window_cap": self._snapshot_cap, "k_last": None,
+                "watch_in_window": 0, "share": None, "purpose": purpose}
+            base.update(kw)
+            return WatchRefresh(**base)
+
+        def elapsed_at() -> dt.datetime:
+            return wall_now + dt.timedelta(seconds=max(0.0, self._clock() - t0))
+
+        def no_room() -> str | None:
+            """Why one more request's worst case does not fit the caller's gap, or ``None``."""
+            if budget_s is None:
+                return None
+            left_s = budget_s - max(0.0, self._clock() - t0)
+            if left_s >= request_worst_s:
+                return None
+            return (f"less than one request's worst case ({request_worst_s:g}s) is left before "
+                    f"the next cycle is due ({max(0.0, left_s):.1f}s)")
+
+        if purpose != "held":
+            return result(skipped=f"purpose {purpose!r} is not built; only 'held' is")
+        if not callable(getattr(self._reader, "watch_snapshot", None)):
+            return result(skipped="the reader has no watch path")
+        if not wanted:
+            return result(skipped="nothing is held")
+        why = self.hold_reason()
+        if why is not None:
+            return result(skipped=why)
+        k_last = self._scan_reserve()
+        if k_last is None:
+            return result(skipped="no scan has asked yet, so the scan's own request count, "
+                                  "which the reservation is sized from, is unknown")
+        share = watch_share(k_last, self._watch_cap, self._snapshot_cap, self._watch_noise)
+        batches = [wanted[i:i + SYMBOLS_PER_REQUEST]
+                   for i in range(0, len(wanted), SYMBOLS_PER_REQUEST)]
+        answers: dict[str, VendorQuote] = {}
+        skipped: str | None = None
+        sent = 0
+        received_at: dt.datetime | None = None
+        batch_asked: set[str] = set()
+        for batch in batches:
+            late = no_room()
+            if late is not None:
+                skipped = late
+                break
+            at = elapsed_at()
+            own = self._in_window(self._watch_sends, at)
+            if own + 1 > share:
+                skipped = (f"the watch's share of the option window is spent ({own} of {share}: "
+                           f"cap {self._snapshot_cap} - the scan's {k_last} - reserve "
+                           f"{self._watch_noise}, ceiling {self._watch_cap})")
+                break
+            left = self._snapshot_limiter.remaining(at)
+            if left < 1 + self._watch_noise:
+                skipped = (f"the shared option window has {left} of {self._snapshot_cap} left, "
+                           f"under the {1 + self._watch_noise} the watch needs to leave the "
+                           f"scan its jitter")
+                break
+            # Counted BEFORE the request, in memory first, exactly as `_ask` does: nothing
+            # below may fail in a way that forgets this send.
+            self._snapshot_limiter.record(at)
+            self._watch_sends.append(at)
+            sent += 1
+            try:
+                got = self._reader.watch_snapshot(batch)
+            except Exception as exc:            # the reader never raises; a fake might
+                log.exception("webull_chain: the watch's reader raised")
+                skipped = f"the reader raised {type(exc).__name__}"
+                break
+            # Only what was asked: a venue that returns a contract nobody holds does not get it
+            # published (it would sit in the reading's marks, unfiltered and unasked-for).
+            batch_asked.update(batch)
+            answers.update({sym: ans for sym, ans in got.items() if sym in batch_asked})
+            received_at = elapsed_at()
+            if self.hold_reason() is not None:
+                break                           # that answer failed and shut a breaker: stop
+        self._watch_sends = [s for s in self._watch_sends
+                             if s.timestamp() > wall_now.timestamp() - 120.0]
+
+        stock: StockPrint | None = None
+        stock_sent = 0
+        stock_skipped: str | None = None
+        if (with_stock and callable(getattr(self._reader, "watch_stock_snapshot", None))
+                and self.hold_reason() is None):
+            at = elapsed_at()
+            own_stock = self._in_window(self._watch_stock_sends, at)
+            if sent and not answers:
+                # A tick whose option request came back with nothing has paid for a timeout (or
+                # met a venue that is not answering well): the stock print waits for the next one.
+                stock_skipped = ("the option request returned nothing, so the stock print is "
+                                 "not asked on this tick")
+            elif no_room() is not None:
+                stock_skipped = no_room()
+            elif own_stock + 1 > self._watch_cap:
+                stock_skipped = (f"the watch's own stock ceiling is spent ({own_stock} of "
+                                 f"{self._watch_cap})")
+            elif self._stock_limiter.remaining(at) < 1:
+                stock_skipped = "the stock endpoint's window is spent"
+            else:
+                self._stock_limiter.record(at)
+                self._watch_stock_sends.append(at)
+                stock_sent = 1
+                try:
+                    stock = self._reader.watch_stock_snapshot(self._underlying)
+                except Exception:
+                    log.exception("webull_chain: the watch's stock read raised")
+                    stock = None
+            self._watch_stock_sends = [s for s in self._watch_stock_sends
+                                       if s.timestamp() > wall_now.timestamp() - 120.0]
+        end = elapsed_at()
+        return result(
+            received_at=received_at, answers=answers, stock=stock,
+            option_requests=sent, stock_requests=stock_sent,
+            skipped=skipped,
+            window_used=self._snapshot_cap - self._snapshot_limiter.remaining(end),
+            k_last=k_last, share=share, stock_skipped=stock_skipped,
+            watch_in_window=self._in_window(self._watch_sends, end))
+
     # ------------------------------------------------------------- asking
     def _dispatch_instant(self, now: dt.datetime) -> dt.datetime:
         """The instant a request made right now leaves, for the rate limiters.
@@ -1755,6 +2193,7 @@ class WebullChainBuilder:
             asked.extend(batch)
             self._snapshot_limiter.record(at)
             self._cycle_requests += 1
+            self._cycle_option_requests += 1
             answered = self._reader.snapshot(batch)
             for sym, ans in answered.items():
                 out[sym] = ans

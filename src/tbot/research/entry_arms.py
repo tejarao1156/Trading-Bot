@@ -3,7 +3,8 @@
 **Pure functions, no I/O, no order.** This module is the whole of the question
 ``docs/audit/research/next-paper-strategies.md`` sections 4.3, 5.2 and 5.3 ask,
 and it asks it of the bot's own recorded Webull option book and nothing else.
-When the opening drive fires (a move of 0.30% from the official open), the
+When the opening drive fires (a move of ``opening_drive_move_threshold`` from the official
+open: 0.30% when this was written, 0.15% on paper from 13 Oct 2026), the
 control arm ``W0`` buys the drive's contract at that snapshot's ask. The
 candidate arms ``W10`` and ``W15`` do nothing for ten or fifteen minutes, buy
 only if the same-direction reading still holds on the snapshot then held, choose
@@ -50,8 +51,8 @@ rule is the defect this repository keeps paying for.
   ``source='webull_chain'``; a row of any other source is rejected, never blended.
 
 **Replay, and what it does not replay.** A fire is a *signal*: the first snapshot
-held in the drive's window whose own real-time print is 0.30% from the official
-open, then the drive's re-fire rule. The live drive records a fire only after an
+held in the drive's window whose own real-time print is the configured threshold from the
+official open, then the drive's re-fire rule. The live drive records a fire only after an
 order fills, so on a minute where it found no contract it would try again a
 minute later; this replay consumes the fire anyway. The volatility surface's
 RICH-expiry skip, the repriced limit, the later risk-engine gates and the exit
@@ -412,7 +413,7 @@ def protocol(config: Mapping[str, Any]) -> dict[str, Any]:
     with earlier output. So are the numbers that choose the contract
     (:func:`selection_rule`): a changed selection rule is a new registry.
     """
-    threshold = float(config.get("opening_drive_move_threshold", 0.003))
+    threshold = od._trigger(config)
     return {
         "schema": SCHEMA_VERSION,
         "arms": [dataclasses.asdict(a) for a in ARMS],
@@ -438,7 +439,7 @@ def protocol(config: Mapping[str, Any]) -> dict[str, Any]:
             "end_min": float(config.get("opening_drive_end_min", 28.0)),
             "max_fires": int(config.get("opening_drive_max_fires_per_day", 1) or 1),
             "refire_gap_min": float(config.get("drive_refire_min_gap_min", 120.0)),
-            "refire_move_change": float(config.get("drive_refire_min_move_change", threshold)),
+            "refire_move_change": od._refire_change(config),
         },
     }
 
@@ -632,13 +633,13 @@ def detect_fires(timeline: Timeline, official_open: float | None,
     session = session_for(day)
     if session is None:
         return []
-    threshold = float(config.get("opening_drive_move_threshold", 0.0030))
+    threshold = od._trigger(config)
     start = session.open + dt.timedelta(
         minutes=DRIVE_START_MIN if start_min is None else float(start_min))
     end = session.open + dt.timedelta(minutes=float(config.get("opening_drive_end_min", 28.0)))
     limit = int(config.get("opening_drive_max_fires_per_day", 1) or 1)
     gap = float(config.get("drive_refire_min_gap_min", 120.0))
-    change = float(config.get("drive_refire_min_move_change", threshold))
+    change = od._refire_change(config)
     drive_log = OpeningDriveLog()          # no path: in memory, nothing on disk
     out: list[Fire] = []
     for snap in timeline.snaps:
@@ -740,7 +741,7 @@ def decide_arm(fire: Fire, arm: Arm, timeline: Timeline,
                            persistence_move=None, right=control.right, symbol=control.symbol)
     move: float | None = None
     if arm.persistence:
-        threshold = float(config.get("opening_drive_move_threshold", 0.0030))
+        threshold = od._trigger(config)
         held = persistence_ok(snap, fire, threshold)
         move = held.move
         if not held.ok:
@@ -1607,7 +1608,7 @@ def timing_protocol(config: Mapping[str, Any]) -> dict[str, Any]:
     window). Nothing here is shared with :func:`protocol`: a change to either registry can
     never invalidate the other.
     """
-    threshold = float(config.get("opening_drive_move_threshold", 0.003))
+    threshold = od._trigger(config)
     return {
         "schema": TIMING_SCHEMA_VERSION,
         "arms": [dataclasses.asdict(a) for a in TIMING_ARMS],
@@ -1630,7 +1631,7 @@ def timing_protocol(config: Mapping[str, Any]) -> dict[str, Any]:
             "end_min": float(config.get("opening_drive_end_min", 28.0)),
             "max_fires": int(config.get("opening_drive_max_fires_per_day", 1) or 1),
             "refire_gap_min": float(config.get("drive_refire_min_gap_min", 120.0)),
-            "refire_move_change": float(config.get("drive_refire_min_move_change", threshold)),
+            "refire_move_change": od._refire_change(config),
         },
         "wait_pullback": {
             "pullback_fraction": WAIT_PULLBACK_FRACTION,

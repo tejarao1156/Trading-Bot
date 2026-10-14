@@ -55,8 +55,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tbot.config import (
+    CHART_GATE_MODES,
+    CHART_GATE_RANGES,
+    DRIVE_TRIGGER_RANGES,
+    DYN_LITE_RANGES,
+    ENTRY_DECAY_RANGES,
+    EXIT_FILL_RANGES,
+    GIVEBACK_RANGES,
+    HELD_WATCH_ACT_REFUSAL,
+    HELD_WATCH_MODES,
+    HELD_WATCH_RANGES,
+    QUICK_PROFIT_RANGES,
+    RICH_BAND_RANGES,
+)
 from tbot.config import DEFAULTS as BUILT_IN
-from tbot.config import DYN_LITE_RANGES, ENTRY_DECAY_RANGES, QUICK_PROFIT_RANGES
 from tbot.storage.db import declare_cycle_seconds
 
 log = logging.getLogger(__name__)
@@ -206,6 +219,19 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # has spoken, so a row cannot change it; the format only keeps a row from
     # holding something no build has ever meant.
     "profile": (lambda v: v in {"paper", "prod"}, '"paper" or "prod"'),
+    # PROFIT-TURN: the chart-reading exit's mode. Anything else is an unreadable mode, refused
+    # rather than guessed; "off" is the documented way back and is a legal row.
+    "exit_trend_mode": (lambda v: v in {"off", "shadow", "act"}, '"off", "shadow" or "act"'),
+    # CHART-GATE (14 Oct 2026): what the drive does with the chart's verdict. A row of any other
+    # spelling ("VETO", "observe") is refused, never read as the nearest mode.
+    "chart_gate_mode": (lambda v: v in CHART_GATE_MODES, '"off", "record" or "veto"'),
+    # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
+    # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
+    # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.
+    "held_watch_mode": (
+        lambda v: v in HELD_WATCH_MODES,
+        f'"off" or "publish" -- {HELD_WATCH_ACT_REFUSAL}: "act" is reserved for the engine acting '
+        f"on a tick (part B) and is refused here rather than read as publish"),
 }
 """What a text setting may hold, since its type alone says nothing.
 
@@ -404,11 +430,46 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "stop_fraction": DYN_LITE_RANGES["stop_fraction"],
     "loser_cut_minutes": DYN_LITE_RANGES["loser_cut_minutes"],
     "loser_cut_reach_dollars": DYN_LITE_RANGES["loser_cut_reach_dollars"],
+    # PROFIT-TURN (13 Oct 2026): the give-back rung's gate, declared ONCE in
+    # `config.GIVEBACK_RANGES` and read by both doors. Under $3 the contract's own spread noise
+    # arms the rung; above $12 the quick-profit tier has already sold the lot. $5, the D7P5
+    # arm's frozen value, is inside.
+    "giveback_gate_dollars": GIVEBACK_RANGES["giveback_gate_dollars"],
+    # The share of the peak gain a bid must give back to be sold, declared in the same place.
+    "giveback_fraction": GIVEBACK_RANGES["giveback_fraction"],
+    # EXIT-FILL (13 Oct 2026): how an exit is OFFERED, declared ONCE in `config.EXIT_FILL_RANGES`
+    # and read by both doors. Zero is inside both (the limit at the printed bid, no retry: the
+    # rollback and what a prod profile runs). Ten ticks is $0.10, 15% of a $0.67 contract, where
+    # the 85% floor starts to bind; two retries because each spends up to 8 s of a 30 s cycle.
+    "exit_first_concession_ticks": EXIT_FILL_RANGES["exit_first_concession_ticks"],
+    "exit_retry_max_in_cycle": EXIT_FILL_RANGES["exit_retry_max_in_cycle"],
     # DECAY-HORIZON (13 Oct 2026): the hold the two entry decay filters price a contract
     # against, declared ONCE in `config.ENTRY_DECAY_RANGES` and read by both doors. 0.5 to 4.0
     # is a ceiling of 260% down to 32.5% of premium a day. 2.0 (the prod value and the way
     # back) is inside, so writing it into a row is a legal rollback.
     "entry_decay_horizon_hours": ENTRY_DECAY_RANGES["entry_decay_horizon_hours"],
+    # DRIVE-NEXT-BEST (13 Oct 2026): how many volatility points over realised an expiry may be
+    # before the opening drive skips it as rich, declared ONCE in `config.RICH_BAND_RANGES` and
+    # read by both doors. 0.05 (the shared FAIR_BAND, the way back and what prod runs) to
+    # 0.25; the paper default is 0.09. Refused, not clamped, outside it: a row of 0.30 would be
+    # a surface the drive should not be buying, and a row below 0.05 would read as the shared
+    # line anyway.
+    "opening_drive_rich_premium_max": RICH_BAND_RANGES["opening_drive_rich_premium_max"],
+    # CHART-GATE (13 Oct 2026): the four numbers of the drive's chart-agreement gate, declared
+    # ONCE in `config.CHART_GATE_RANGES` and read by both doors. The RSI ends are not "off"
+    # switches (a ceiling of 100 would end term (c) silently; `chart_gate_enabled` is the
+    # switch), the EMA period is 5 to 60 five-minute bars, and the faster re-entry gap is 5 to
+    # 60 minutes with 30 (the old gap, what prod runs) inside so the way back is legal.
+    "chart_gate_rsi_ceiling": CHART_GATE_RANGES["chart_gate_rsi_ceiling"],
+    "chart_gate_rsi_floor": CHART_GATE_RANGES["chart_gate_rsi_floor"],
+    "chart_gate_ema_period": CHART_GATE_RANGES["chart_gate_ema_period"],
+    "drive_refire_gap_chart_agrees_min": CHART_GATE_RANGES["drive_refire_gap_chart_agrees_min"],
+    # The re-fire's second condition, declared at last (it was read since 15 Sep and reachable
+    # by no row), and its paper-only chart-agrees value. Fractions of the open, like
+    # `opening_drive_move_threshold` above: 0.0005 is 0.05%.
+    "drive_refire_min_move_change": CHART_GATE_RANGES["drive_refire_min_move_change"],
+    "drive_refire_min_move_change_when_chart_agrees": CHART_GATE_RANGES[
+        "drive_refire_min_move_change_when_chart_agrees"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on
@@ -495,7 +556,7 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # 0.0005 is about $0.18 on a $360 underlying -- below the tick-level noise
     # the threshold exists to reject -- and 0.05 is a 5% gap, past which the
     # day is a news event and not an opening-range breakout.
-    "opening_drive_move_threshold": (0.0005, 0.05),
+    "opening_drive_move_threshold": DRIVE_TRIGGER_RANGES["opening_drive_move_threshold"],
     # The TIME half of the re-fire guard (`opening_drive.py:656` into
     # `OpeningDriveLog.blocked`), and **zero switches it off rather than
     # loosening it**. `blocked` tests `min_gap_min > 0` before it measures
@@ -522,11 +583,19 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # deliberately left where it was: a longer gap is the safer direction, so it
     # guards meaning rather than money, and a bound is not widened because a
     # neighbour moved.
-    "drive_refire_min_gap_min": (1.0, 375.0),
+    "drive_refire_min_gap_min": DRIVE_TRIGGER_RANGES["drive_refire_min_gap_min"],
+    # The signal desk's own re-fire gap (DRIVE-TRIGGER): the same floor, for the same reason.
+    "signal_desk_refire_min_gap_min": DRIVE_TRIGGER_RANGES["signal_desk_refire_min_gap_min"],
     # Freshness. Beyond these the data is not what the gates assume it is.
     "max_chain_staleness_s": (30, 7_200),
     "max_underlying_staleness_s": (5, 3_600),
     "cycle_seconds": (5, 3_600),
+    # HELD-WATCH-A (13 Oct 2026): the held-position watch's cadence and its own request ceiling,
+    # declared ONCE in `config.HELD_WATCH_RANGES` and read by both doors. The mode is a text key and
+    # lives in FORMATS. A row cannot make the watch ask faster than two seconds or spend more than
+    # 24 of the endpoint's 48-request window; the reservation rule is tighter than either.
+    "held_watch_seconds": HELD_WATCH_RANGES["held_watch_seconds"],
+    "held_watch_max_requests_per_60s": HELD_WATCH_RANGES["held_watch_max_requests_per_60s"],
     # The news stage's share of ingest. The upper bound is arithmetic, not
     # taste: ingest is budgeted at 15s (`Engine.ingest_deadline_s`) and the
     # chain is fetched first, so a row setting this above 15 would be obeyed

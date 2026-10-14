@@ -1,6 +1,7 @@
 """STACK-1 commit 2 (DYN-LITE): three more pre-registered exit arms, SHADOW ONLY: CUT5, CUT10, D7P5.
 
-The operator asked for "everything dynamic". What the replay allows is a dial and an early cut
+The operator asked, early on 13 Oct 2026, for an exit that is dynamic rather than fixed at 50
+percent either way. What the replay allows is a dial and an early cut
 that default to the old ladder, plus the evidence stream that decides whether to turn them on.
 These arms record, beside every real lot, what the loser cut at 5 and at 10 trading minutes (the
 live reach of $5, no indicator) and a price-only profit exit (once a readable bid has been at or

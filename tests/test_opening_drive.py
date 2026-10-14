@@ -25,6 +25,8 @@ from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.market_calendar import ET, session_for
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
+from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 # A normal Tuesday. 09:30-16:00 Eastern.
@@ -96,7 +98,14 @@ def config():
                               # decay-ceiling tests below quote contracts at 97%
                               # a day against a 65% one. What ships is covered by
                               # `tests/test_entry_decay_horizon.py`.
-                              **LEGACY_ENTRY_HORIZON}
+                              **LEGACY_ENTRY_HORIZON,
+                              # Pinned to the 0.30% trigger and thirty-minute gap these
+                              # tests were written against, ON PURPOSE (13 Oct 2026): the
+                              # boundary tests below are arithmetic at +/-0.30% (401.20 on
+                              # a 400.00 open, 29 bp that does not fire). The shipped paper
+                              # trigger is 0.15% and the gap one minute; what ships is
+                              # covered by `tests/test_drive_trigger.py`.
+                              **LEGACY_DRIVE_TRIGGER}
 
 
 @pytest.fixture()
@@ -1639,8 +1648,9 @@ def test_prod_keeps_one_entry_in_a_twelve_minute_window():
 
     paper = load_config({})
     # 8 until the operator's 13 Oct 2026 "Max trades per day make it 15": the drive's own count
-    # is set to the day's ceiling. The 30-minute re-fire gap below allows 12 fires at most, so
-    # this is a cap the clock never reaches; prod is still clamped to one (asserted above).
+    # is set to the day's ceiling. The 30-minute re-fire gap allowed 12 fires at most, so this
+    # was a cap the clock never reached (the gap is one minute on paper since 13 Oct 2026, so
+    # the cap and the move change are what bound it now); prod is still clamped to one.
     assert paper["opening_drive_max_fires_per_day"] == 15
     # 360.0 (15:30 ET), ten minutes inside the 15:40 flatten. It was 240 (13:30)
     # so the last entry could complete a full 2-hour hold -- the clean boundary
@@ -1650,11 +1660,13 @@ def test_prod_keeps_one_entry_in_a_twelve_minute_window():
     # excluded.
     assert paper["opening_drive_end_min"] == 360.0
     # The gap no longer has to cover a hold: five concurrent slots mean
-    # positions do not queue. The move-change condition is the real guard.
-    assert paper["drive_refire_min_gap_min"] == 30.0
+    # positions do not queue. The move-change condition is the real guard. 30.0 until the
+    # operator's 13 Oct 2026 request to remove the gap (DRIVE-TRIGGER): one minute, the floor and
+    # never zero, on paper; prod keeps thirty as a FLOOR (`DRIVE_PROD_FLOORS`).
+    assert paper["drive_refire_min_gap_min"] == 1.0
     assert prod["drive_refire_min_gap_min"] == 30.0, (
         "a re-fire gap cannot be a PROD_CEILING -- longer is safer and the "
-        "clamp is min(); prod is protected by its 1-fire cap instead")
+        "clamp is min(); prod is protected by its 1-fire cap and by DRIVE_PROD_FLOORS")
 
 
 def test_no_entry_is_opened_that_the_session_cannot_close():

@@ -1,7 +1,7 @@
 """STACK-1 commit 2 (DYN-LITE): the loser cut and the stop dial, at the ladder and in the config.
 
-The operator, 13 Oct 2026: no hard +50% target, no hard clock, "everything dynamic", a stop of
-minus 20 or 25 percent, "do it intelligently". What the replay
+The operator, 13 Oct 2026, early morning: not to wait for 50 percent either way because it can be
+dynamic, a stop of minus 20 or 25 percent, and "Do it intelligently." What the replay
 (``docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md``) allows is smaller: the only
 component with a consistent sign is an EARLY CUT of a lot that never got into profit, and a
 tighter stop only together with it. So this ships two dials and one exit reason, **all at the
@@ -225,9 +225,14 @@ def test_a_bare_exit_rules_carried_the_loser_cut():
     assert r.loser_cut_enabled is False
     assert (r.loser_cut_minutes, r.loser_cut_reach_dollars) == (10.0, 5.0)
     assert r.stop_fraction == 0.50
+    # CHANGED 13 Oct 2026 (PROFIT-TURN, the operator's stop of minus 20 or 25 percent): the PAPER
+    # configuration's stop default is now 0.25; the cut stays OFF (the lead's decision after the
+    # replay of the live code: -$22 / -$18). The dataclass defaults above are untouched, which is
+    # what keeps every bare ``ExitRules()`` the old ladder. Prod is pinned back to 0.50 / off
+    # (``test_a_prod_host_ran_the_loser_cut`` and tests/test_profit_turn.py).
     assert (DEFAULTS["loser_cut_enabled"], DEFAULTS["loser_cut_minutes"],
             DEFAULTS["loser_cut_reach_dollars"], DEFAULTS["stop_fraction"]) == (
-        False, 10.0, 5.0, 0.50)
+        False, 10.0, 5.0, 0.25)
 
 
 # -------------------------------------------------------------- the stop dial
@@ -257,9 +262,15 @@ def test_the_stop_fraction_row_was_ignored_by_the_ladder():
                  expiry=EXPIRY, theta=-0.05, sellable=0.65, quote_age_s=2.0, printed_bid=0.65)
     hit = should_exit(**probe, rules=rules)
     assert hit.reason is ExitReason.STOP and "-30% stop" in hit.detail, hit
+    # the paper default is 0.25 since 13 Oct 2026 (PROFIT-TURN): the same -35% is a stop there too,
+    # named for ITS number; and a row of 0.50 -- the documented way back -- holds the lot.
     default_rules, _, default_config = _boot_rules()
-    assert default_config["stop_fraction"] == 0.50 and default_rules.stop_fraction == 0.50
-    assert should_exit(**probe, rules=default_rules).reason is not ExitReason.STOP
+    assert default_config["stop_fraction"] == 0.25 and default_rules.stop_fraction == 0.25
+    got = should_exit(**probe, rules=default_rules)
+    assert got.reason is ExitReason.STOP and "-25% stop" in got.detail, got
+    back, _, back_config = _boot_rules(rows={"stop_fraction": 0.50})
+    assert back_config["stop_fraction"] == 0.50 and back.stop_fraction == 0.50
+    assert should_exit(**probe, rules=back).reason is not ExitReason.STOP
 
 
 def test_the_standing_sell_priced_its_stop_at_the_ladders_old_fifty_percent():
@@ -316,28 +327,38 @@ def test_a_tighter_stop_was_set_without_the_loser_cut_and_boot_said_nothing():
     """The replay found no robust tighter stop WITHOUT the early cut (-$171 / -$104 against no
     stop on two sets of real lots). Nothing in code pairs the two, so the boot says it, in
     words, where the operator will read it: WARNING, naming the numbers and the way out. With the
-    cut on, or the stop at its default, there is no warning -- and a line that always says what
-    the dials are and where they came from."""
-    quiet = _boot_records()
-    assert not [r for r in quiet if r.levelno >= logging.WARNING
-                and "loser cut is" in r.getMessage()]
-    info = [r.getMessage() for r in quiet if r.getMessage().startswith("exit dials:")]
-    assert len(info) == 1 and "stop_fraction=0.5 [default]" in info[0], info
-    assert "loser cut OFF" in info[0]
-
-    loud = _boot_records(rows={"stop_fraction": 0.25})
-    warned = [r.getMessage() for r in loud if r.levelno == logging.WARNING
+    cut on, or the stop at 0.50, there is no warning -- and a line that always says what the dials
+    are and where they came from."""
+    # PROFIT-TURN (13 Oct 2026): the paper defaults ARE the loud pair now -- stop 0.25 with the cut
+    # OFF (the lead's decision after the replay of the live code) -- so the default boot says so,
+    # in words, and the quiet boots are the cut turned on and the stop put back.
+    default = _boot_records()
+    warned = [r.getMessage() for r in default if r.levelno == logging.WARNING
               and "the loser cut is OFF" in r.getMessage()]
-    assert len(warned) == 1, [r.getMessage() for r in loud if "stop" in r.getMessage()]
+    assert len(warned) == 1, [r.getMessage() for r in default if "stop" in r.getMessage()]
     assert "-$171 / -$104" in warned[0] and "TBOT_LOSER_CUT_ENABLED" in warned[0]
-    assert "stop_fraction=0.25 [settings row" in next(
-        r.getMessage() for r in loud if r.getMessage().startswith("exit dials:"))
+    assert "-$22 / -$18" in warned[0] and "decision, not a finding" in warned[0]
+    info = [r.getMessage() for r in default if r.getMessage().startswith("exit dials:")]
+    assert len(info) == 1 and "stop_fraction=0.25 [default]" in info[0], info
+    assert "loser cut OFF" in info[0]
+    # and the ladder line says WHY it is off and that one row turns it on
+    ladder = next(r.getMessage() for r in default
+                  if r.getMessage().startswith("exit ladder (PROFIT-TURN): give-back"))
+    assert "loser cut OFF [default]" in ladder and "shipped OFF on 13 Oct 2026" in ladder, ladder
+    assert "-$22 / -$18" in ladder and "TBOT_LOSER_CUT_ENABLED=true" in ladder, ladder
 
-    paired = _boot_records(rows={"stop_fraction": 0.25}, env={"TBOT_LOSER_CUT_ENABLED": "true"})
+    paired = _boot_records(rows={"stop_fraction": 0.20}, env={"TBOT_LOSER_CUT_ENABLED": "true"})
     assert not [r for r in paired if r.levelno >= logging.WARNING
                 and "the loser cut is OFF" in r.getMessage()]
-    assert "loser cut ON" in next(
-        r.getMessage() for r in paired if r.getMessage().startswith("exit dials:"))
+    line = next(r.getMessage() for r in paired if r.getMessage().startswith("exit dials:"))
+    assert "loser cut ON" in line and "stop_fraction=0.2 [settings row" in line
+    on = next(r.getMessage() for r in paired
+              if r.getMessage().startswith("exit ladder (PROFIT-TURN): give-back"))
+    assert "loser cut ON" in on and "shipped OFF" not in on, on
+
+    back = _boot_records(rows={"stop_fraction": 0.50})
+    assert not [r for r in back if r.levelno >= logging.WARNING
+                and "the loser cut is OFF" in r.getMessage()]
 
 
 @pytest.mark.parametrize("value", [0.0, 0.05, 0.09, 0.51, 0.8, 1.0, -0.2, float("nan")])
@@ -406,9 +427,12 @@ def test_a_prod_host_ran_the_loser_cut():
     assert merged["loser_cut_enabled"] is False
     # paper obeys it
     assert load_config(env={"TBOT_LOSER_CUT_ENABLED": "true"})["loser_cut_enabled"] is True
-    # prod keeps a tighter stop it was asked for: a pin is not needed and is not there
-    assert load_config(env={"TBOT_PROFILE": "prod", "TBOT_STOP_FRACTION": "0.25"}
-                       )["stop_fraction"] == 0.25
+    # CHANGED 13 Oct 2026 (PROFIT-TURN): this said "prod keeps a tighter stop it was asked for: a
+    # pin is not needed". The paper default is 0.25 now, so prod needs the pin to keep today's
+    # behaviour: it runs 0.50 whatever a row or a line says (tests/test_profit_turn.py has the
+    # one-test-per-door cases).
+    assert load_config(env={"TBOT_PROFILE": "prod", "TBOT_STOP_FRACTION": "0.2"}
+                       )["stop_fraction"] == 0.50
     assert load_config(env={"TBOT_PROFILE": "prod"})["stop_fraction"] == 0.50
 
 

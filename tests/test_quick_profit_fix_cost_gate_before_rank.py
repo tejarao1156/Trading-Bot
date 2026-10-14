@@ -39,6 +39,7 @@ from tbot.risk.cost_gate import passes_cost_gate
 from tbot.risk.rules import passes_liquidity, r6_profit_target
 from tbot.web.api import DashboardState, create_app
 from tbot.web.buystate import buy_state
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 from tests.test_an_unknown_was_served_as_a_definite_answer import (

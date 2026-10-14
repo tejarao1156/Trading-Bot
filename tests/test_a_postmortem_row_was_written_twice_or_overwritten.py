@@ -28,6 +28,7 @@ from tbot.storage.db import connect, migrate
 from tbot.storage.postgres import LEDGER_TABLES
 from tbot.storage.roundtrips import read_round_trips
 from tbot.storage.trades import record_order
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.postmortem_support import golden, later_row, when, write_book
 from tests.test_a_venue_discovered_fill_has_no_limit_so_its_residual_is_not_zero import order
 from tests.test_exit_shadow_was_not_mirrored import FakePg, _columns_and_keys, _connected

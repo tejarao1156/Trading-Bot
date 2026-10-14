@@ -211,3 +211,36 @@ def build_session(
     conn.close()
     s.log.write_text("\n".join(lines) + "\n")
     return s
+
+
+OCC = "TSLA260930C00370000"
+BUY_CYCLE = 20
+SELL_CYCLE = 40
+
+
+def seed_one_round_trip(conn: sqlite3.Connection) -> None:
+    """A `ledger_hook` for `build_session`: one contract, a buy decision at cycle
+    `BUY_CYCLE` (limit 0.90), a sell at `SELL_CYCLE`, a hold after it, and the two
+    fills (a buy of 1 and a sell of 1, signed quantity as the real ledger stores it).
+    The real DDL's shapes: `decision.action` and `limit_price`, `fill.qty` signed."""
+    conn.execute(
+        "INSERT INTO option_contract (contract_id, occ_symbol, underlying, expiry, strike, right, "
+        "root_symbol, first_seen, last_seen) VALUES (7,?,'TSLA','2026-09-30',370,'C','TSLA','x','y')",
+        (OCC,),
+    )
+    for decision_id, action, cycle in (
+        ("buy-1", "buy", BUY_CYCLE), ("sell-1", "sell", SELL_CYCLE), ("hold-1", "hold", 41),
+    ):
+        stamp = iso(cycle_clock(cycle))
+        conn.execute(
+            "INSERT INTO decision (decision_id, as_of, action, contract_id, qty, limit_price, "
+            "capability_level, recorded_at) VALUES (?,?,?,7,1,0.9,'L3',?)",
+            (decision_id, stamp, action, stamp),
+        )
+    for key, qty, cycle in (("f-buy", 1, BUY_CYCLE), ("f-sell", -1, SELL_CYCLE)):
+        stamp = iso(cycle_clock(cycle) + dt.timedelta(seconds=9))
+        conn.execute(
+            "INSERT INTO fill (order_id, contract_id, qty, price, fees, filled_at, "
+            "idempotency_key, venue) VALUES (?,7,?,0.9,0.07,?,?,'webull')",
+            (key, qty, stamp, key),
+        )

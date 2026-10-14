@@ -212,4 +212,47 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
                   "move": None, "move_tradeable": None, "band": None, "open_print": None,
                   "end_print": None, "result": None, "excluded_reason": None},
         "report": None, "read_error": None, "rule": {}}
+    # RESEARCH-RUNNER: a run written after yesterday's close, with one step of each kind a
+    # reader has to tell apart. Synthetic, in the shape ``served_view`` serves it; long
+    # sentences on purpose, because this is the panel most likely to overflow a phone.
+    r["/api/research_daily"] = research_daily_payload()
     return r
+
+
+def research_daily_payload() -> dict:
+    step = {"exit_code": 0, "seconds": 41.2, "ran": True, "nice": 19, "facts": {},
+            "input_span": {}, "venue": "webull", "source": "webull_chain",
+            "tier": "recorded quotes from the bot's own option book, replayed; not live fills"}
+    return {
+        "available": True, "status": "ok", "why": None, "path": "2026-10-12.json",
+        "generated_at": now_et(hours=17.0), "generated_age_s": 61200.0,
+        "stale": False, "stale_reasons": [],
+        "market_date": "2026-10-12", "input_dates": ["2026-10-09", "2026-10-12"],
+        "overall": "incomplete", "counts": {"insufficient": 1, "no_data": 1, "refused": 1},
+        "forced_inside_market_hours": False,
+        "ledger": {"copied": True, "error": None, "closed_entries": 72,
+                   "first_entry_date": "2026-09-28", "last_entry_date": "2026-10-12",
+                   "entries_in_input_dates": 9},
+        "steps": [
+            {**step, "name": "entry_arms", "status": "refused", "exit_code": 3, "seconds": 2.5,
+             "command": "replay_entry_arms.py --parquet parquet --sqlite ledger.sqlite3 "
+                        "--data-dir .trading-bot --out entry_arms.json",
+             "why": "REFUSED: Mon 12 Oct 11:35 ET is inside the trading day (09:30 to 16:05). "
+                    "This replay runs after the close on a trading day; nothing was read or "
+                    "written."},
+            {**step, "name": "entry_track", "status": "no_data", "seconds": 3.1,
+             "command": "entry_track.py --entries entries.json --book-dir parquet --out 2026-10-12",
+             "why": "9 entries fed, none with a recorded quote in the minutes after its fill "
+                    "(9 with no quote, 0 refused): nothing was measured",
+             "facts": {"entries_fed": 9, "entries_with_quotes": 0},
+             "input_span": {"dates": ["2026-10-09", "2026-10-12"]}},
+            {**step, "name": "exit_arms", "status": "insufficient", "exit_code": 4,
+             "command": "replay_exit_arms.py --parquet parquet --sqlite ledger.sqlite3",
+             "why": "11 closed lot(s) over 5 trading day(s), below the floor: a description of "
+                    "the recorded paths, not a finding",
+             "facts": {"closed_lots": 11, "trading_days": 5, "independent_windows": 6},
+             "input_span": {"from": "2026-09-28", "to": "2026-10-12"}}],
+        "not_run": "scripts/replay_tier.py (TRAIN-FF) is not run here: it needs a registry a "
+                   "person has registered",
+        "not_a_recommendation": "measured on recorded quotes; nothing here promotes, demotes "
+                                "or sizes anything"}

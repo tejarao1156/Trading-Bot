@@ -33,21 +33,38 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "DEFAULTS",
+    "DRIVE_PROD_FLOORS",
+    "DRIVE_REFIRE_GAP_PROD",
+    "DRIVE_TRIGGER_PROD",
+    "DRIVE_TRIGGER_RANGES",
+    "DRIVE_TRIGGER_ROLLBACK",
     "DYN_LITE_RANGES",
     "ENTRY_DECAY_PROD_HOURS",
     "ENTRY_DECAY_RANGES",
     "ENTRY_DECAY_ROLLBACK",
     "ENV_OVERRIDES",
+    "EXIT_FILL_PINNED",
+    "EXIT_FILL_RANGES",
+    "EXIT_FILL_ROLLBACK",
+    "GIVEBACK_RANGES",
+    "HELD_WATCH_ACT_REFUSAL",
+    "HELD_WATCH_MODES",
+    "HELD_WATCH_RANGES",
+    "HELD_WATCH_ROLLBACK",
     "NAN_REFUSED_DOWNSTREAM",
     "PAPER",
     "PREVIOUS_CAPS",
     "PROD",
     "PROD_CEILINGS",
     "PROD_FLOORS",
+    "PROD_HELD_WATCH",
     "PROD_PINNED",
+    "PROFIT_TURN_ROLLBACK",
     "QUICK_PROFIT_RANGES",
     "QUICK_PROFIT_ROLLBACK",
     "REAL_MONEY_VENUES",
+    "TREND_MODES",
+    "TREND_ROLLBACK",
     "ConfigError",
     "active_profile",
     "enforce_profile",
@@ -454,13 +471,51 @@ DEFAULTS: dict[str, Any] = {
     # --apply`. A configuration that names no horizon at all (a registered research protocol's
     # pinned picker, a hand-built config) reads 2.0, the horizon these filters were derived on.
     "entry_decay_horizon_hours": 1.0,
+    # --- the opening drive's rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026) ---
+    #
+    # How many volatility points over the stock's realised volatility an expiry may be priced
+    # before the OPENING DRIVE skips it as RICH. The shared `volatility.FAIR_BAND` is 0.05 and was
+    # the drive's line until this key; **PAPER now buys through up to +9** (0.09), PROD stays at
+    # the shared +5 whatever a row or a line says (`PROD_CEILINGS`, a `min`).
+    #
+    # Why: on the recorded 13 Oct books read as the next session (the 14 Oct expiry is 0-DTE and
+    # refused; the only legal front is Fri 16 Oct) that expiry read RICH on 353 of 353 cycles
+    # (+7.0 to +12.7 points, +7.8 median at 09:31 to 10:00 on the bot's displayed 28.7% realised
+    # baseline; +6.0 to +7.0 on the reconstructed 29.9%) and the skip drops a whole expiry with no
+    # fallback: with +5 the drive buys NOTHING 09:31 to 10:30 (55 of 55 firing cycles on the
+    # rehearsal, "0 left after the rich-expiry skip (466 reached it; least rich: 16 Oct is +6.1 pts
+    # over realised, the band is +5)"). At +9 the same hour buys four lots (first 09:32:47, C397.5
+    # at 0.63); +8 buys the same four, +7 buys nothing: the headroom is 0.7 to 1.8 points.
+    # (docs/audit/research/funnel-replay-2026-10-13.md section 4.2; docs/drive-next-best.md.)
+    #
+    # **A decision, not a measurement.** The operator, 13 Oct 2026: "If it is not able to buy,
+    # then there's an issue with your thing, right?" The lead decided that paper pays the extra
+    # four points rather than sit out. It is NOT a measured gain: the RICH-FREQUENCY study put the
+    # part above the +5 line at about $10 to $16 of a $100 ask, a cost the drive now accepts, and
+    # nothing here says the trade wins. The boot line says so (a WARNING), and so does the
+    # Switches page. It is read ONLY by the drive (`tbot.compute.drive_next_best.drive_rich_band`):
+    # the signal desk, the scoring and R10 keep `FAIR_BAND`. Bounds 0.05 to 0.25
+    # (`RICH_BAND_RANGES`): below 0.05 there is no "rich" left to skip for, and 25 points is a
+    # surface the drive should not be buying.
+    #
+    # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials, keeps
+    # 0.05 whatever a row or a line says (`PROD_CEILINGS`). Rollback needs no deploy: SET the row
+    # (or `TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX`) to 0.05 and restart. It is a row to **set**, not
+    # clear: the built-in default is the decision, so deleting the row re-seeds 0.09, and
+    # `standing_rollback_rows` (`RICH_BAND_ROLLBACK`) keeps the 0.05 row from a bare
+    # `config_sync --apply`. The key is new (13 Oct), so no old default can have seeded a stale
+    # 0.05: a row at 0.05 is the operator going back, and the boot says so.
+    "opening_drive_rich_premium_max": 0.09,
     # --- the stop dial and the loser cut (STACK-1 / DYN-LITE, 13 Oct 2026) ---
     #
-    # The operator, 13 Oct 2026: no hard +50% target, no hard clock, "everything dynamic", a
-    # stop of minus 20 or 25 percent, "do it intelligently". What the replay allows
+    # The operator, 13 Oct 2026, early morning: not to wait for 50% either way, because it can
+    # be dynamic; "But you can put stop loss for minus 20%. So not 50%, but 20% or 25%." and
+    # "Do it intelligently." What the replay allows
     # (docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md) is smaller, and these four keys
-    # are exactly that and no more -- **all four at the values the ladder has always had**, so a
-    # merge changes no exit decision on any path (tests/test_dyn_lite_equivalence.py):
+    # are exactly that and no more -- **as STACK-1 shipped them, all four at the values the
+    # ladder has always had**, so that merge changed no exit decision on any path
+    # (tests/test_dyn_lite_equivalence.py). **PROFIT-TURN, below, moved one of them on paper
+    # (`stop_fraction`) and left the loser cut off.**
     #
     #   stop_fraction              0.50 = the ladder's own stop (ExitRules.stop_fraction, which
     #       had no key: its dataclass default reached the engine). 0.10 to 0.50 as a row AND as
@@ -488,10 +543,105 @@ DEFAULTS: dict[str, Any] = {
     # R17D-A lesson), and a key nobody has seen has no stale row to hold it off. The first boot
     # of this build seeds the defaults as rows; arming is `TBOT_LOSER_CUT_ENABLED=true` or an
     # edit of the row, never a flip of the default in this file.
-    "stop_fraction": 0.50,
+    #
+    # --- PROFIT-TURN (operator, 13 Oct 2026, PAPER ONLY) -- the defaults above that moved.
+    # His words, as written (13 Oct, ET; the full set with dates is docs/profit-turn.md section
+    # 1 and CLAUDE.md section 4): early morning, "Doesn't matter if it is 10% or 5% profit. We
+    # don't have to lose money. That's our main goal. Don't put hard stops on anything." and
+    # "But you can put stop loss for minus 20%. So not 50%, but 20% or 25%."; about 13:16,
+    # "Whenever you think that, whenever you see profits and or whenever you think it goes down,
+    # you have to exit it. Whatever gains you got." Four decisions, one paragraph:
+    #
+    #   stop_fraction          0.50 -> 0.25. Prod: 0.50 pinned. **It ships WITHOUT the loser cut**
+    #       (below), which the research's replay paired it with: a 20% stop alone was worth
+    #       -$171 / -$104 against no stop on its two sets of real lots (the whipsawed ones). On
+    #       the 11 / 14 lots of tests/profit_turn_replay.py the stop at 0.25 alone is +$4.00 (A)
+    #       and -$5.00 (B) against the old ladder (next-bid pricing): a wash, below the 30-window
+    #       floor. The boot says the stop is tighter than the ladder's own and the cut is off.
+    #   loser_cut_enabled      **stays False**, as at 9e5245d (the lead's decision, 13 Oct, after
+    #       the replay of the LIVE code). The 10-minute cut was the costly part: -$22.00 (A) and
+    #       -$18.00 (B) against the old ladder, because three lots under their price at minute 11
+    #       went on to +$12 to +$15 and were sold at a loss instead. The research's sets found the
+    #       opposite sign on THEIR lots; both are below the floor, so neither is a finding. It was
+    #       the lead's addition, not the operator's words. The dial, its bounds, the boot line,
+    #       the prod pin and the rollback row all stay; turning it on is one row
+    #       (`loser_cut_enabled` true) or `TBOT_LOSER_CUT_ENABLED=true`, then a restart; the
+    #       shadow arms CUT5 and CUT10 keep collecting the evidence.
+    #   giveback_enabled       NEW, True on paper: the GIVEBACK rung (see ExitRules). Prod: off,
+    #       pinned. NOT the D7P5 shadow arm's "first reading below the previous one": that rule
+    #       sells every gain at the first one-cent flicker once the book is read every second or
+    #       two, so the live rung is a drawdown from the PEAK, which a one-cent flicker does not
+    #       trip at any read rate. It is NOT invariant to the read rate: a faster read sees more
+    #       peaks and sells more often (600 against 429 sales of 800 same-path hours read every
+    #       second against every minute); the live cycle is 60 s.
+    #   giveback_gate_dollars  NEW, 5.0, 3 to 12: the printed bid must have been this many dollars
+    #       a contract above the price paid before the rung can sell.
+    #   giveback_fraction      NEW, 0.25, 0.10 to 0.50: sold once the fresh printed bid is at
+    #       least max(two ticks, this x the peak gain) below the highest one since the fill (a
+    #       $8 peak gain sells at +$6 or lower, a $20 peak at +$15 or lower).
+    #
+    # **What this does NOT claim.** No design in the replay made money: the best was -$24 / -$18 /
+    # -$92 against -$88 / -$100 / -$167 for the ladder as it ran then (that study's BASE arm at
+    # the 50% stop) on its three sets of 20 to 26 real lots, in-sample, each below the
+    # 30-independent-window floor (11 to 17). A give-back sells on noise and cuts
+    # some winners that would have run; each round trip pays the spread plus about $0.12. On the
+    # 11 / 14 recorded lots of tests/profit_turn_replay.py the ladder as it ships (give-back +
+    # stop 0.25 + the chart-reading exit, cut OFF) is -$21.32 against the old -$29.32 (set A,
+    # priced on the next bid) and -$53.68 against -$63.68 (set B); priced on the firing row's own
+    # bid it is -$24.32 against -$22.32 on A (WORSE by $2.00) and -$55.68 against -$58.68 on B.
+    # Every total is negative, the sets are 8 and 10 independent windows against a floor of 30,
+    # and four lots (A) / six (B) differ from the old ladder at all. A hypothesis acted on by
+    # the operator's decision, built to be measured (the shadow arms CUT5, CUT10 and D7P5 keep
+    # collecting the evidence; D7P5 stays as defined and now measures the more sensitive
+    # first-down-tick alternative), not a finding.
+    #
+    # **Rollback needs no deploy, and is rows to SET, not rows to clear:** `giveback_enabled`
+    # false, `stop_fraction` 0.5 and `exit_trend_mode` off (`loser_cut_enabled` false is the
+    # default already; its row is kept in the set so a stale `true` is one place to put back), or
+    # the TBOT_* lines, then a restart. They are in `PROFIT_TURN_ROLLBACK` / `TREND_ROLLBACK` /
+    # `standing_rollback_rows`, so a bare `config_sync --apply` leaves them. **Deployment
+    # order:** a settings row seeded from an OLD default (`stop_fraction` 0.5 -- the STACK-1
+    # first boot wrote it) outranks the new default, so: merge, clear `stop_fraction` by name
+    # (`python -m tbot.storage.config_sync --apply stop_fraction`), then start. The boot names
+    # the row and that command. (`loser_cut_enabled`'s seeded false IS the default now.)
+    "stop_fraction": 0.25,
     "loser_cut_enabled": False,
     "loser_cut_minutes": 10.0,
     "loser_cut_reach_dollars": 5.0,
+    "giveback_enabled": True,
+    "giveback_gate_dollars": 5.0,
+    "giveback_fraction": 0.25,
+    # EXIT-FILL (13 Oct 2026), paper account only: how an exit the rules have ALREADY decided is
+    # offered to the venue. The operator, 13 Oct 2026: "didn't exit in the right time as well when it
+    # go profit". The +$12 tier fired twice on lot TSLA261014C00380000 on a fresh printed bid
+    # ($1.40, then $1.38); both sells were struck AT that bid and were cancelled at the 5.5 s
+    # deadline; the lot was sold at $1.12 by the clock, -$14. Of the 37 real-time Webull exit
+    # orders in the ledger 11 were cancelled unfilled; a limit at the printed bid filled 20 of 28.
+    # docs/exit-fill.md has the tables, the rule and what it does NOT claim.
+    #
+    #   exit_first_concession_ticks  3, 0 to 10: the FIRST offer of an exit is placed this many
+    #       ticks under the printed bid (a must-fill rung -- stop, trail, session end, expiry,
+    #       unpriceable -- twice that), never under 85% of the bid and never above it. A marketable
+    #       sell executes at the venue's best bid, not at its limit, so this changes what is refused
+    #       and not what comes back: on the paper venue 13 of 13 sells that filled with a limit
+    #       under the printed bid filled ABOVE the limit. Zero is the limit at the printed bid.
+    #   exit_retry_max_in_cycle      1, 0 to 2: when the venue declines an exit at the deadline and
+    #       the cycle has at least `EXIT_RETRY_MIN_LEFT_S` left, re-read the freshest printed bid
+    #       where a reader exists and offer it once more, `first_concession_ticks` further down,
+    #       instead of waiting a 60 s cycle. Only after the previous order is CONFIRMED terminal and
+    #       the venue says nothing rests on the contract (never two live sells on one lot). Zero is
+    #       the cycle as it was.
+    #
+    # Both are NEW keys on purpose (a settings row outranks a changed default, and a key nobody has
+    # seen has no stale row). **Paper only, and enforced:** a prod profile, or any real-money
+    # venue's credentials, runs both at 0 whatever an environment line or a settings row says
+    # (`EXIT_FILL_PINNED`). Rollback needs no deploy and is rows to SET, not rows to clear: both at
+    # 0 (or `TBOT_EXIT_FIRST_CONCESSION_TICKS=0`, `TBOT_EXIT_RETRY_MAX_IN_CYCLE=0`), then a restart;
+    # `standing_rollback_rows` keeps them from a bare `config_sync --apply`. A hypothesis acted on
+    # by decision: it raises the chance a SELL the rules decided executes; it does not make the
+    # exit a good one, and the sample (11 real-time declines) is below the 30-observation floor.
+    "exit_first_concession_ticks": 3,
+    "exit_retry_max_in_cycle": 1,
     # 5.0%, which is the ceiling `tests/test_config.py` calls churn, and at a
     # $500 float it is also the floor -- the two have met, and that is stated
     # rather than left to be discovered. It was 1%, then 2.5% against a
@@ -560,6 +710,36 @@ DEFAULTS: dict[str, Any] = {
     "commission_per_contract": 0.0,
     # --- cadence ---
     "cycle_seconds": 60,
+    # --- the held-position watch (HELD-WATCH-A, 13 Oct 2026): the data plane and the publish half ---
+    #
+    # The operator, 13 Oct 2026: "the data is getting updated every one minute ... it has to update
+    # every one or two seconds ... because in one minute, everything might change" and "I want
+    # something real-time". The one gap in the loop is the idle wait after a cycle, so while a lot is
+    # held that wait is spent reading the held contracts (one batched option request) and TSLA's print
+    # (one stock request) every `held_watch_seconds`, and PUBLISHING the fresh marks to the dashboard.
+    # It places no order and changes no exit decision (docs/held-watch.md): the engine still decides
+    # once a cycle, on the cycle's own book. Part B (the engine acting on a tick) is a later group
+    # behind `act`, which is RESERVED here and refused with "act is not built yet".
+    #
+    #   held_watch_mode                  "publish": read, publish, record. "off": the loop is the loop
+    #       it was, byte for byte. Rows and TBOT_HELD_WATCH_MODE accept these two only. Rollback is ONE
+    #       row to SET (not to clear: the default is `publish`), then a restart -- `config_sync` keeps
+    #       it (`HELD_WATCH_ROLLBACK`). A prod profile never runs beyond `publish` (`PROD_HELD_WATCH`).
+    #   held_watch_seconds               5.0. The idle sub-loop's cadence, 2 to 30. REST polling cannot
+    #       fund 1 to 2 s without starving the chain scan (docs/audit/research/held-watch-2026-10-13.md:
+    #       the scan alone is p50 28, p99 43 of the 48 cap); 1 to 2 s needs the push transport. A prod
+    #       profile may not poll faster than this default (`PROD_HELD_WATCH`).
+    #   held_watch_max_requests_per_60s  12, 6 to 24. The watch's OWN ceiling, beside the reservation
+    #       that keeps it under `cap - the scan's own requests - 8`. Prod is held to 12.
+    #   held_watch_suspend_warm          True. While a lot is held the scan's warm sweep (wings and GEX
+    #       only; no exit reads it) yields its six batches so the scan and the watch fit one window.
+    #
+    # NEW keys on purpose: a settings row outranks a changed default, and a key nobody has seen has no
+    # stale row to hold it off.
+    "held_watch_mode": "publish",
+    "held_watch_seconds": 5.0,
+    "held_watch_max_requests_per_60s": 12,
+    "held_watch_suspend_warm": True,
     "chain_poll_seconds": 120,
     "news_poll_seconds": 60,
     # How many news feeds may be in flight at once, and the wall clock for the
@@ -666,6 +846,35 @@ DEFAULTS: dict[str, Any] = {
     # into the `ExitRules` the engine is built with; see
     # `test_exit_trailing_enabled_config.py`.
     "exit_trailing_enabled": True,
+    # The CHART-READING exit (PROFIT-TURN, operator 13 Oct 2026, PAPER ONLY). About 13:20 ET he
+    # wrote: "It has to look into the graphs it has to look into graphs and everything before it
+    # makes trade that is what I'm trying to say and it doesn't have to be a hard 50% we will
+    # never reach 50 percent so whenever you think it is going up and if you think that it's
+    # going down you have to sell it". (One early message put the exit at the moment it might
+    # go up, where every later message said down; it was read as down.)
+    # `ExitReason.TREND` sells a lot that is IN PROFIT (net of its sale; never a loss, design D2)
+    # when TSLA's closed 1-minute bars break their own 10-bar channel against the position (a
+    # call: a new 10-bar low; a put: a new 10-bar high) and the break still holds on the newest
+    # closed bar. "off" | "shadow" | "act". Until 13 Oct 2026 this was a switch with NO
+    # PRODUCER: `ExitRules.trend_mode` was never set by production code and the engine never
+    # built a verdict, so "act" would have been a silent no-op (the wiring audit's DEAD item 1).
+    # It is wired now -- the engine reads the closed 1-minute bars the opening drive already
+    # reads (the Webull bar book, mode `on`; no new provider, no new request), builds
+    # `donchian_trend_verdict` for each held position every cycle and hands it to `should_exit`
+    # -- and "act" on paper. "shadow" computes and SHOWS the verdict (the exit look) and sells
+    # nothing. A bar that is not closed and 60 s old, a stale or missing bar book, and fewer than
+    # eleven bars since the entry fire nothing and raise nothing. **Paper only and enforced:** a
+    # prod profile runs "off" whatever a row or a line says (`PROD_PINNED`).
+    #
+    # **What this does NOT claim.** The repository's 2,014-session study found reversal exits
+    # WORSE than a plain hold (-4.77 bp, t -1.68), the exit replay found no MACD or RSI exit
+    # robust (the sign differed between sets in 4 of 7 contrasts), and the recorded real lots
+    # are 11 to 26 against a floor of 30. Design D2 asked for 30 resolved SHADOW observations
+    # before "act"; the operator decided otherwise for paper money. A hypothesis acted on by
+    # decision and built to be measured, not a finding. Rollback needs no deploy: SET the row
+    # (or `TBOT_EXIT_TREND_MODE=off`) and restart; `standing_rollback_rows` keeps that row from
+    # a bare `config_sync --apply`.
+    "exit_trend_mode": "act",
     # The exit-arms SHADOW (docs/audit/research/exits-replay.md sections 4.2 and
     # 5; build group EA-2). For every real lot, each cycle, four pre-registered
     # exit rules (HOLD60, HOLD30, GB30C, MOM3) are evaluated on the very snapshot
@@ -983,7 +1192,31 @@ DEFAULTS: dict[str, Any] = {
     # hour averages 35.8 bp per five-minute bar against 11.4 bp at 14:00, so
     # 30 bp is under one opening bar of movement: this selects the direction of
     # an ordinary opening, it does not identify an unusual one.
-    "opening_drive_move_threshold": 0.0030,
+    #
+    # DRIVE-TRIGGER (13 Oct 2026): 0.0015 (0.15%) on paper, 0.0030 on prod. The operator, on the
+    # trigger: "That 0.3% is too much, right? That will make you a lot of money. You have to
+    # understand where will that move. Before it moves, you have to buy." and "I don't want it to
+    # move after it moved." What was measured (docs/drive-trigger.md): on 13 Oct the 0.30%
+    # trigger was crossed by the first five-minute bar and the first order came at 12:59 because
+    # the contract funnel found no contract, so an earlier trigger moves a fire by minutes at
+    # most, and it may add noise entries. NO EDGE IS CLAIMED; this is the operator's decision on
+    # paper money, built so it can be measured.
+    #
+    # **Paper only, and enforced**: `DRIVE_PROD_FLOORS` holds a prod profile (or any real-money
+    # venue's credentials) at no lower than 0.0030 whatever a row or a line says. The way back
+    # is ONE row to SET -- `opening_drive_move_threshold` 0.0030, or `TBOT_OPENING_DRIVE_MOVE_
+    # THRESHOLD=0.003` -- then a restart; `DRIVE_TRIGGER_ROLLBACK` keeps that row from a bare
+    # `config_sync --apply`. The key is OLD: every settings table seeded before this change holds
+    # a row of 0.003, which outranks this default, so the boot names it and the command that
+    # clears it by name (`tbot.app._report_drive_trigger`); a value cannot tell that seeded copy
+    # from a deliberate rollback, and the boot line says so.
+    #
+    # Where else the number is read, and what moved with it (declared, not accidental): the
+    # re-fire's move change is its own key below (`drive_refire_min_move_change`, 0.003) and does
+    # NOT follow this one; the entry-arm shadow reads this key through the shipped defaults, so
+    # its registry hash is a new registry; the pre-market predictor's `GAP_MIN` is a separate,
+    # pre-registered constant and stays 0.0030.
+    "opening_drive_move_threshold": 0.0015,
     # The drive's share of the desk's per-contract cap (R2's 25% of the float,
     # bounded by `max_cost_per_contract`): 1.0, i.e. up to R2's cap and never
     # more. It was half (`opening_drive_max_cost_fraction`, 0.50) until
@@ -1101,7 +1334,113 @@ DEFAULTS: dict[str, Any] = {
     # the clamp there is `min`, which would shorten it. Prod does not need it --
     # `opening_drive_max_fires_per_day` is clamped to 1 there, so there is never
     # a second fire for a gap to gate.
-    "drive_refire_min_gap_min": 30.0,
+    #
+    # DRIVE-TRIGGER (13 Oct 2026): 1.0 on paper, 30 on prod. The operator asked on 13 Oct that
+    # the 30-minute gap between one fire and the next be removed (the transcript is speech to
+    # text, and the word for gap came out as another word). **1.0, the floor of
+    # `config_table.BOUNDS`, and never 0**: a
+    # zero deletes the time half of the guard outright (`OpeningDriveLog.blocked` tests
+    # `min_gap_min > 0` before it measures anything) and re-opens the 15 Sep 2026 defect, one-
+    # minute cycles firing on one reading, the first trade in double size. One minute is one
+    # fresh one-minute bar. The MOVE half stands exactly as it was: a re-entry needs the move
+    # from the open to have changed by `drive_refire_min_move_change` (0.15% when the chart
+    # agrees, `drive_refire_min_move_change_when_chart_agrees`) since the fire on record, in
+    # the direction the fire was taken once `drive_refire_directional` is on.
+    #
+    # What the removed gap lets happen: a second, third and later lot may be bought on each new
+    # 0.15% extension of the move, in the SAME direction as the first, in a steady rally -- a
+    # pyramid into strength, the same shape as buying after the move that the operator asked the
+    # trigger to avoid. The clock no longer bounds it. What does: five position slots (R15),
+    # the per-position share (R2, 0.40 on paper), the total exposure cap, R7's daily friction
+    # budget (about five round trips a day on a $304 float) and R16's 15 trades a day.
+    #
+    # **Paper only, and enforced**: `DRIVE_PROD_FLOORS` holds a prod profile at no less than 30
+    # whatever a row or a line says (a LONGER gap is the safer one, so it is a floor, not a pin).
+    # The chart-agrees gap below can only SHORTEN this one (`read_drive` takes the smaller), so
+    # it is moot at 1.0. The signal desk used to read THIS key; it reads
+    # `signal_desk_refire_min_gap_min` now, because the desk has no move half to lean on.
+    # Rollback is ONE row to SET: `drive_refire_min_gap_min` 30.0 (`DRIVE_TRIGGER_ROLLBACK`).
+    "drive_refire_min_gap_min": 1.0,
+    # The signal desk's own re-fire gap (DRIVE-TRIGGER, 13 Oct 2026): how long after a fill a
+    # same-direction re-entry on ONE tag's reading waits (`signal_desk._refire_held`). It read
+    # `drive_refire_min_gap_min` until the operator asked for that gap to go; the desk has no
+    # move-change half, so at one minute a tag whose reading stays up would be bought again on
+    # every cycle, the 15 Sep defect on a path nobody asked to loosen. 30 is what it was.
+    "signal_desk_refire_min_gap_min": 30.0,
+    # --- CHART-GATE (13 Oct 2026): the drive reads the five-minute chart before it buys ---
+    # The operator: "It has to look into the graphs ... before it makes trade", "whenever you
+    # think it is going up and if you think that it's going down you have to sell it", "We can
+    # increase number of trades, right?". The drive fired on ONE input, the move from the open
+    # clearing +/-0.30%; it read no indicator. With this on, after the move clears and before a
+    # contract is chosen it reads the five-minute chart from CLOSED bars only and buys only when
+    # the chart agrees with the move: (a) the MACD(12,26,9) histogram has the move's sign and
+    # has not shrunk against the previous closed bar, (b) the last closed close is on the move's
+    # side of its `chart_gate_ema_period`-bar EMA, (c) RSI(14) is not exhausted (under
+    # `chart_gate_rsi_ceiling` going up, over `chart_gate_rsi_floor` going down). A chart that
+    # cannot be read refuses, with the reason named. A veto never creates a trade.
+    #
+    # **No chart indicator has been shown to have an edge on this bot's trades** (the
+    # repository's own 60-session opening-range study had t=1.58; its 2,014-session study found
+    # reversal exits worse than a plain hold). This is the operator's decision, built so that it
+    # can be measured, and it claims nothing. Paper account only: `CHART_GATE_PINNED` holds a
+    # prod profile (or any real-money venue's credentials) at OFF and the gap at 30 whatever a
+    # row or a line says. Rollback needs no deploy: SET the row `chart_gate_enabled` false (a
+    # row to keep, not to clear: `standing_rollback_rows`), then restart.
+    "chart_gate_enabled": True,
+    # WHAT THE GATE DOES WITH ITS VERDICT (14 Oct 2026; the paragraph above describes `veto`).
+    # `off`: the chart is not read. `record`: it is read on every drive read, the verdict is
+    # recorded on the reading, the order, the drive log and the page, and it NEVER turns a fire
+    # into a refusal -- an unreadable chart included. `veto`: a vetoed or unreadable chart
+    # refuses, as it did at 4453217. Paper ships `record`, on the operator's words ("If it is not
+    # able to buy, then there's an issue with your thing, right?", "Before it moves, you have to
+    # buy"): the measured replay said the veto proposed 36% to 51% fewer entries, refused 70% of
+    # the readable ones and passed the entries that did worse. A decision, not a finding. The one
+    # row back is `chart_gate_mode` veto. `chart_gate_enabled` stays the master switch: False is
+    # `off` whatever this says (`tbot.compute.opening_drive.chart_gate_mode` is the one reader).
+    # A prod profile keeps `veto` here (`CHART_GATE_PINNED`) and is `off` through the switch.
+    "chart_gate_mode": "record",
+    # The pre-registered numbers, not fitted to anything (bounds: `CHART_GATE_RANGES`).
+    "chart_gate_rsi_ceiling": 75.0,
+    "chart_gate_rsi_floor": 25.0,
+    # A number of five-minute bars, held as a float so that a typo such as `20.5` in a line or a
+    # row is read (and rounded to a whole bar count) rather than raising at boot; the reader
+    # rounds it.
+    "chart_gate_ema_period": 20.0,
+    # The ONE place this change adds trades: the re-entry gap after a fire, used only when the
+    # gate is on and has just passed. 30 (`drive_refire_min_gap_min`) otherwise, and always on
+    # prod. The daily cap and every other gate are untouched. The signal desk keeps reading
+    # `drive_refire_min_gap_min`: it is not chart-gated and its hold is not shortened.
+    "drive_refire_gap_chart_agrees_min": 10.0,
+    # The SECOND condition on a re-fire, which is what actually stops one in the same direction:
+    # the move from the open must have changed by this much since the fire on record ("the move
+    # is +0.77% against +1.04% when it fired -- the same signal, not a new one"). A fraction of
+    # the open, like `opening_drive_move_threshold`: 0.003 is 0.30%. It was READ by
+    # `read_drive` and the entry-arm shadow since 15 Sep but never DECLARED here, so no
+    # `TBOT_*` line and no settings row could reach it (a wiring audit, 13 Oct 2026); the reader
+    # fell back to the move threshold, which is the same 0.003 on every shipped configuration.
+    # Declared now, at 0.003, with bounds 0.05% to 0.60% (`CHART_GATE_RANGES`) and pinned at
+    # 0.003 on a prod profile (`CHART_GATE_PINNED`). One consequence: a row that moves the
+    # threshold alone no longer moves this with it.
+    "drive_refire_min_move_change": 0.003,
+    # PAPER ONLY, and used only when `chart_gate_enabled` is on and the chart has just agreed
+    # with this move: the smaller change that makes a re-entry "a new signal". 0.0015 is 0.15%,
+    # half of the above (bounds 0.05% to 0.30%). Never larger than `drive_refire_min_move_change`
+    # (the reader takes the smaller of the two, so this can only shorten the wait), and 0.003
+    # again on prod. It is the operator's request for more trades ("We can increase number of
+    # trades, right?") and it adds none by itself: the daily cap, R7's friction budget, the cost
+    # gate, the cool-off after a profitable sale and one position per contract all still apply.
+    "drive_refire_min_move_change_when_chart_agrees": 0.0015,
+    # Whether the re-fire's move condition is ONE-SIDED. The rule was symmetric by design
+    # ("covers both continuation and reversal"): any change of 0.30% from the fire on record is
+    # "a new signal". 13 Oct 2026: the first call fired at +1.04%, the move FADED to +0.64%,
+    # |0.64 - 1.04| = 0.40% cleared the bar and a second call was bought while the first was
+    # down $26 and the stock was sliding. A fade toward the open is momentum draining, not a new
+    # bullish signal. True (paper): on the side the last fire was taken, a re-entry needs the
+    # move to have EXTENDED by the change; a fade is refused and said so; a move across the
+    # open is a reversal and stays a new signal. False is the symmetric rule exactly as it was
+    # and is what a prod profile runs, whatever a row or a line says (`CHART_GATE_PINNED`):
+    # the way back is one row, `drive_refire_directional` false. Independent of the chart gate.
+    "drive_refire_directional": True,
     # --- the live signal desk (tbot.compute.signal_desk) ---
     # `tbot.research.lab_signals` has six direction generators -- conviction,
     # momentum, mean_reversion, macd_cross, negative_gamma, clock -- and until
@@ -1484,6 +1823,88 @@ these cannot be told from a stale seeded one, so naming it for clearing is the r
 the way back is to set them again after clearing.
 """
 
+HELD_WATCH_MODES: tuple[str, ...] = ("off", "publish")
+"""The values ``held_watch_mode`` may hold, from ANY source (HELD-WATCH-A).
+
+``act`` is deliberately NOT here. It is the name part B will give the engine acting on a tick, it is
+not built, and a mode that exists in a spelling but not in the code is how a setting "works" and does
+nothing (the failure :data:`tbot.storage.config_table.NOT_YET_READ` exists for). So it is refused, by
+name, at every door (a settings row, ``TBOT_HELD_WATCH_MODE``, a prod profile) with
+:data:`HELD_WATCH_ACT_REFUSAL`, and is never read as ``publish``:
+``test_held_watch_mode_act_was_accepted_before_it_was_built``.
+"""
+
+HELD_WATCH_ACT_REFUSAL = "act is not built yet"
+"""The words every refusal of ``held_watch_mode: act`` carries."""
+
+HELD_WATCH_RANGES: dict[str, tuple[float, float]] = {
+    "held_watch_seconds": (2.0, 30.0),
+    "held_watch_max_requests_per_60s": (6, 24),
+}
+"""The closed range each of the watch's numbers may take, from ANY source.
+
+Declared once and read by both doors, as :data:`QUICK_PROFIT_RANGES` is: ``config_table.BOUNDS``
+(a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable). Two seconds is the floor
+because the venue's own quote moves no faster than this poll can read and a request a second is 60 of
+the endpoint's 60; 30 s is where a "watch" is just a second cycle. Six to 24 a minute: below six the
+watch reads a held lot less often than every ten seconds, which is a cadence no operator asked for;
+above 24 it would spend half the 48-request window by itself (the reservation would refuse most of it
+anyway). 5.0 and 12 are inside, so the way back is a legal value.
+"""
+
+HELD_WATCH_ROLLBACK: dict[str, str] = {"held_watch_mode": "off"}
+"""The one row that puts the loop back exactly as it was (HELD-WATCH-A).
+
+A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
+default is ``publish``, so deleting the ``off`` row re-seeds it and silently undoes the rollback.
+:func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
+"""
+
+PROD_HELD_WATCH: dict[str, Any] = {
+    "mode_ceiling": "publish",
+    "seconds_floor": 5.0,
+    "max_requests_ceiling": 12,
+}
+"""What a PROD profile may run of the held-position watch, whatever any source says.
+
+Not in :data:`PROD_CEILINGS`, :data:`PROD_FLOORS` or :data:`PROD_PINNED` on purpose: those three are
+pinned by exact-set tests, and the watch needs all three SHAPES at once -- a ceiling on the request
+count (lower is safer), a floor on the cadence (higher is safer), and an ORDERED mode where prod may
+choose ``off`` (a rollback must work on prod too, so a plain pin to ``publish`` would force the watch
+ON) but may never exceed ``publish``. Applied by :func:`enforce_profile` after the environment AND
+the settings table. Paper is bounded only by :data:`HELD_WATCH_RANGES`.
+"""
+
+RICH_BAND_KEY: str = "opening_drive_rich_premium_max"
+"""The configuration key that sets how rich an expiry the opening drive may buy (DRIVE-NEXT-BEST)."""
+
+RICH_BAND_RANGES: dict[str, tuple[float, float]] = {
+    RICH_BAND_KEY: (0.05, 0.25),
+}
+"""The closed range the drive's rich-expiry band may take, from ANY source (DRIVE-NEXT-BEST).
+
+Declared once and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+The floor is the shared ``volatility.FAIR_BAND`` (0.05, the line the drive has always used), so
+the paper default (0.09) and the way back (0.05, also prod's value) are inside and nothing below
+the floor exists: an expiry is
+RICH only above 0.05, so a lower band could not skip anything more. The ceiling is 25 points of
+implied volatility over realised, past which the contract is not one a premium buyer should be
+paying for under any reading of "fair". 0.09 and 0.13 -- the values the funnel replay
+(``docs/audit/research/funnel-replay-2026-10-13.md``) named, 9 points clearing every 09:31 to 10:00
+cycle of 13 Oct and 13 the whole day -- are inside.
+"""
+
+RICH_BAND_PROD: float = 0.05
+"""The band a prod profile runs, and the paper rollback: the shared line, whatever any source says.
+
+A literal on purpose (the pin must not move if the shipped default one day does); a test holds it
+equal to ``volatility.FAIR_BAND`` and to the key's own floor. The paper default (0.09) is above it
+by decision. It is the ceiling in
+:data:`PROD_CEILINGS`: a LOWER band skips more expiries, which is the safer side, so the clamp is
+a ``min`` exactly as for the drive's other limits.
+"""
+
 PROD_CEILINGS: dict[str, float] = {
     "drawdown_halt_fraction": 0.30,
     "kill_switch_daily_loss_fraction": 0.30,
@@ -1491,6 +1912,9 @@ PROD_CEILINGS: dict[str, float] = {
     "max_total_exposure_fraction": 0.60,
     "opening_drive_max_fires_per_day": 1,
     "opening_drive_end_min": 28.0,
+    # DRIVE-NEXT-BEST: paper may buy through an expiry 9 or 13 points over realised; a prod
+    # profile keeps the shared 0.05 line (a LOWER band skips more, so the min is the safe side).
+    RICH_BAND_KEY: RICH_BAND_PROD,
     # The operator's 13 Oct 2026 "buying cap" increase (0.25 -> 0.40) is paper money. The prod
     # ceiling is the value it had, taken from PREVIOUS_CAPS so the two cannot differ.
     "max_position_fraction": PREVIOUS_CAPS["max_position_fraction"],
@@ -1577,6 +2001,73 @@ ladder's own clock has already sold it. ``loser_cut_reach_dollars`` 1 to 20: und
 protects a lot from the cut, over $20 it is the $12 tier's job, not this rule's.
 """
 
+GIVEBACK_RANGES: dict[str, tuple[float, float]] = {
+    "giveback_gate_dollars": (3.0, 12.0),
+    "giveback_fraction": (0.10, 0.50),
+}
+"""The closed range the give-back rung's gate may take, from ANY source (PROFIT-TURN).
+
+Declared once and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+Under $3 a contract's own spread noise arms the rung and it sells on every tick of a lot that is
+up a few cents (the measured round trip is $2.57 of spread plus $0.12 of fees); above $12 it is
+the quick-profit tier's job, which sells at +$12 first. $5 -- the D7P5 arm's frozen value and the
+loser cut's reach -- is inside.
+
+``giveback_fraction`` 0.10 to 0.50: under a tenth of the peak gain the threshold is the two-tick
+floor again (the one-cent flicker the fraction exists to ignore); over a half it is a stop, not a
+profit lock. 0.25 is inside.
+"""
+
+PROFIT_TURN_ROLLBACK: dict[str, Any] = {
+    "giveback_enabled": False,
+    "stop_fraction": 0.50,
+    "loser_cut_enabled": False,
+}
+"""The three values that put the exit ladder back as it was on 12 Oct 2026 (PROFIT-TURN).
+
+The operator's paper-money decision of 13 Oct 2026 (give-back on, stop 0.25; the loser cut is
+OFF, as at 9e5245d) is undone by SETTING these keys -- as settings rows or ``TBOT_*`` variables --
+and restarting. **Rows to keep, not rows to clear:** the built-in defaults ARE the decision, so a
+row equal to one of these is a deliberate rollback and :mod:`tbot.storage.config_sync` must not
+tell the operator to delete it (a delete re-seeds the new defaults and silently undoes the
+rollback). It is also what a PROD profile runs (:data:`PROD_PINNED`).
+
+``loser_cut_enabled`` False is in the set although it is the default again (13 Oct, the lead's
+decision after the replay of the live code: the 10-minute cut cost -$22 / -$18 against the old
+ladder): the key, its bounds, its boot line and its prod pin stay, so a row of false is the one
+place the cut is held OFF if a future default turns it on, and a stale ``true`` has a documented
+way back.
+
+The master is ``giveback_enabled``: these rows are the rollback only while it is False (the
+rollback is a set, and a lone ``stop_fraction`` 0.5 under a live give-back is far more likely the
+first boot of STACK-1's seeded copy of the old default, which must be named for clearing). See
+:func:`standing_rollback_rows`.
+"""
+
+TREND_MODES: tuple[str, ...] = ("off", "shadow", "act")
+"""What ``exit_trend_mode`` may hold, from ANY source. Declared once: the settings table's format
+check and the environment's meaningless-value check both read it (PROFIT-TURN)."""
+
+TREND_ROLLBACK: dict[str, str] = {"exit_trend_mode": "off"}
+"""The one row that switches the chart-reading exit off again (PROFIT-TURN).
+
+A row to **keep**, not to clear, for the reason :data:`ENTRY_DECAY_ROLLBACK` is: the built-in
+default ("act") IS the paper decision, so deleting the "off" row re-seeds it and silently undoes
+the rollback. The key is NEW, so no old default can have seeded a stale "off": a row at this
+value is always the operator going back. :func:`standing_rollback_rows` names it.
+"""
+
+RICH_BAND_ROLLBACK: dict[str, float] = {RICH_BAND_KEY: RICH_BAND_PROD}
+"""The one row that puts the drive's rich-expiry skip back at the shared +5 line (DRIVE-NEXT-BEST).
+
+A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
+paper default (0.09) IS the decision, so deleting the 0.05 row re-seeds 0.09 and silently undoes
+the rollback. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
+The key is NEW, so no old default can have seeded a stale 0.05 and a row at it is always the
+operator going back (and the boot line says that this host is running the rollback).
+"""
+
 ENTRY_DECAY_RANGES: dict[str, tuple[float, float]] = {
     "entry_decay_horizon_hours": (0.5, 4.0),
 }
@@ -1609,6 +2100,190 @@ undoes the rollback. :func:`standing_rollback_rows` names it so :mod:`tbot.stora
 leaves it. Not part of :data:`QUICK_PROFIT_ROLLBACK`, whose three keys are pinned as a set.
 """
 
+CHART_GATE_RANGES: dict[str, tuple[float, float]] = {
+    "chart_gate_rsi_ceiling": (60.0, 90.0),
+    "chart_gate_rsi_floor": (10.0, 40.0),
+    "chart_gate_ema_period": (5.0, 60.0),
+    "drive_refire_gap_chart_agrees_min": (5.0, 60.0),
+    "drive_refire_min_move_change": (0.0005, 0.006),
+    "drive_refire_min_move_change_when_chart_agrees": (0.0005, 0.003),
+}
+"""The closed range each chart-gate number may take, from ANY source (CHART-GATE).
+
+Declared once, here, and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+The RSI ceiling's top (90) and floor's bottom (10) are not "off" switches: a ceiling of 100 or a
+floor of 0 would silently end term (c), and ``chart_gate_enabled`` is the switch. The two ranges
+cannot cross (a floor of at most 40 against a ceiling of at least 60). The EMA period is five to
+sixty bars (25 minutes to 5 hours). The re-entry gap is five to sixty minutes: under five the
+same bar is re-read, over sixty the faster gap is no faster than a one-hour hold; thirty, what
+prod runs and the way back, is inside. The two move-change keys are fractions of the open (the
+unit ``opening_drive_move_threshold`` is in): 0.05% to 0.60% for the standing one, 0.05% to 0.30%
+for the chart-agrees one -- under 0.05% a re-entry is the same print read again (TSLA's
+five-minute bar moves 11 to 36 basis points), and 0.30% is the standing value, so the way back
+is inside both.
+"""
+
+DRIVE_REFIRE_MOVE_CHANGE_PROD: float = 0.003
+"""The move change a re-entry needs on a prod profile: 0.30% of the open, what the reader fell
+back to before the key was declared. A literal on purpose: the pin must not move if the shipped
+default one day does."""
+
+CHART_GATE_MODES: tuple[str, ...] = ("off", "record", "veto")
+"""What ``chart_gate_mode`` may hold, from ANY source (CHART-GATE, 14 Oct 2026). Declared once:
+the settings table's format check, the environment's meaningless-value check and the reader
+(``tbot.compute.opening_drive.chart_gate_mode``) all read it. ``off`` reads no chart; ``record``
+reads it and records the verdict and refuses nothing; ``veto`` refuses on a vetoed or unreadable
+chart. Ordered by strictness: a prod profile holds the key at the strictest."""
+
+DRIVE_REFIRE_GAP_PROD: float = 30.0
+"""The re-entry gap a prod profile runs, in minutes: the thirty it always had.
+
+A literal on purpose, and it is why :data:`CHART_GATE_PINNED` no longer reads
+``DEFAULTS["drive_refire_min_gap_min"]``: that line was a copy of the shipped default made at
+import time, correct only while the default was thirty. The operator's 13 Oct 2026 request moved
+the shipped default to one minute, and a pin that follows its default is a pin that moves with
+it (``test_the_prod_chart_agrees_gap_followed_the_shipped_base_gap``).
+"""
+
+DRIVE_TRIGGER_PROD: float = 0.0030
+"""The opening drive's trigger a prod profile may not go below: 0.30% of the open (DRIVE-TRIGGER).
+
+A literal, for the same reason as :data:`DRIVE_REFIRE_GAP_PROD`: the shipped paper default is 0.0015
+and a floor that read it would be no floor."""
+
+CHART_GATE_PINNED: dict[str, Any] = {
+    "chart_gate_enabled": False,
+    # The mode is held at the STRICT end on prod so that no door can make it `record` or `off`
+    # there; the gate itself stays off through the switch above exactly as at 4453217 (and the
+    # drive does not run on prod at all). The effective prod mode is therefore `off`, unchanged.
+    "chart_gate_mode": "veto",
+    "drive_refire_gap_chart_agrees_min": DRIVE_REFIRE_GAP_PROD,
+    "drive_refire_min_move_change": DRIVE_REFIRE_MOVE_CHANGE_PROD,
+    "drive_refire_min_move_change_when_chart_agrees": DRIVE_REFIRE_MOVE_CHANGE_PROD,
+    "drive_refire_directional": False,
+}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (CHART-GATE).
+
+The chart gate is the paper account's own decision (the operator's, 13 Oct 2026) and the faster
+re-entry it permits is paper-only: prod keeps the thirty minutes it had, and the gate itself is
+OFF there. A separate dict from :data:`PROD_PINNED` on purpose: that one is held to an exact
+equality by ``test_the_prod_pins_and_floors_come_from_the_documented_rollback``, and these are
+not part of the quick-profit rollback. :func:`enforce_profile` applies both after the
+environment AND after the settings table.
+"""
+
+CHART_GATE_ROLLBACK: dict[str, Any] = {"chart_gate_enabled": False,
+                                       "drive_refire_directional": False}
+"""The two rows that put the drive back as it was (CHART-GATE): the chart gate off and the
+re-fire's move condition symmetric again.
+
+Rows to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
+defaults (ON, one-sided) ARE the paper decision, so deleting a False row re-seeds the default
+and silently undoes the rollback. :func:`standing_rollback_rows` names them so
+:mod:`tbot.storage.config_sync` leaves them. A ``chart_gate_mode`` row at any legal mode is kept
+the same way (the key is new: no old default can have seeded a stale one), so the one row to the
+veto -- ``chart_gate_mode`` ``veto`` -- survives a bare ``--apply``.
+"""
+
+EXIT_FILL_RANGES: dict[str, tuple[int, int]] = {
+    "exit_first_concession_ticks": (0, 10),
+    "exit_retry_max_in_cycle": (0, 2),
+}
+"""The closed range each of the exit-fill dials may take, from ANY source (EXIT-FILL).
+
+Declared once and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+Zero is INSIDE both ranges and is the rollback: the limit at the printed bid, no retry. Ten
+ticks is the ceiling: $0.10, which is 15% of a $0.67 contract -- where
+``tbot.risk.exits.EXIT_CONCESSION_FLOOR_FRACTION`` starts to bind -- and a must-fill rung doubles
+it, so beyond ten the dial is only the floor. Two retries is the ceiling because each one spends
+up to 8 s of a 30 s cycle deadline, and a third would be a second cycle."""
+
+EXIT_FILL_PINNED: dict[str, int] = {
+    "exit_first_concession_ticks": 0,
+    "exit_retry_max_in_cycle": 0,
+}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (EXIT-FILL).
+
+The concession and the in-cycle retry are the paper account's own decision on 13 Oct 2026 and
+change what the venue is asked on every exit: on a real-money venue a limit under the bid is a
+looser floor under the proceeds and a second order in a cycle is a second chance to be wrong
+about the first. Prod keeps the one offer at the printed bid it was run and measured with.
+A separate dict from :data:`PROD_PINNED` on purpose: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``.
+:func:`enforce_profile` applies it after the environment AND after the settings table.
+"""
+
+EXIT_FILL_ROLLBACK: dict[str, int] = {
+    "exit_first_concession_ticks": 0,
+    "exit_retry_max_in_cycle": 0,
+}
+"""The rows that put the exit back as it was: the limit at the printed bid and one offer a cycle.
+
+Rows to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
+defaults (3 and 1) ARE the paper decision, so deleting a 0 row re-seeds them and silently undoes
+the rollback. Both keys are NEW, so no old default can have seeded a stale 0 and a row at this
+value is always the operator going back. :func:`standing_rollback_rows` names them so
+:mod:`tbot.storage.config_sync` leaves them.
+"""
+
+DRIVE_TRIGGER_RANGES: dict[str, tuple[float, float]] = {
+    "opening_drive_move_threshold": (0.0005, 0.05),
+    "drive_refire_min_gap_min": (1.0, 375.0),
+    "signal_desk_refire_min_gap_min": (1.0, 375.0),
+}
+"""The closed range the drive's trigger and the two re-entry gaps may take, from ANY source.
+
+Declared once and read by both doors, as :data:`CHART_GATE_RANGES` is: ``config_table.BOUNDS`` (a
+shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` line). The environment had none for
+these three, so ``TBOT_DRIVE_REFIRE_MIN_GAP_MIN=0`` loaded as written and deleted the time half
+of the re-fire guard (``OpeningDriveLog.blocked`` tests ``min_gap_min > 0``), the 15 Sep 2026
+defect (``test_the_refire_gap_was_set_to_zero_and_deleted_the_double_size_guard``).
+
+The trigger's 0.05% to 5%: 0.0005 is about $0.18 on a $360 underlying, below the tick-level noise
+it exists to reject, and 0.0015 and 0.0030 (the way back) are both inside. The gaps' floor is one
+minute, one fresh one-minute bar, and **zero is outside on purpose**: it is not "no gap", it is no
+guard. 375 is the widest window the bounds once permitted, and 1.0 and 30.0 are inside.
+"""
+
+DRIVE_PROD_FLOORS: dict[str, float] = {
+    "opening_drive_move_threshold": DRIVE_TRIGGER_PROD,
+    "drive_refire_min_gap_min": DRIVE_REFIRE_GAP_PROD,
+    "signal_desk_refire_min_gap_min": DRIVE_REFIRE_GAP_PROD,
+}
+"""The least a PROD profile may run the trigger and the re-entry gaps at (DRIVE-TRIGGER).
+
+A floor, because for all three HIGHER is the safer direction: a later trigger fires less, a longer
+gap re-enters less. A separate dict from :data:`PROD_FLOORS` for the reason :data:`CHART_GATE_PINNED`
+is separate from :data:`PROD_PINNED`: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback`` and its warning names the cost
+gate. :func:`enforce_profile` applies this after the environment AND after the settings table, with
+``max``, and a non-finite number reads as the floor.
+"""
+
+DRIVE_TRIGGER_ROLLBACK: dict[str, float] = {
+    "opening_drive_move_threshold": DRIVE_TRIGGER_PROD,
+    "drive_refire_min_gap_min": DRIVE_REFIRE_GAP_PROD,
+}
+"""The two rows that put the drive's trigger and re-entry gap back as they were (DRIVE-TRIGGER).
+
+One row per key, to **set**: the built-in defaults (0.0015 and 1.0) ARE the paper decision, so
+deleting a row re-seeds them. :func:`standing_rollback_rows` keeps both through a bare
+``config_sync --apply``, as it does the other documented rollbacks.
+
+**These two are not like the others, and the difference is stated, not hidden.** The entry decay
+horizon's and the chart gate's rollback keys are NEW, so no old default can have seeded a stale
+copy and a row at the rollback value is always the operator going back. These two keys are OLD:
+every settings table seeded before this change holds ``opening_drive_move_threshold`` 0.003 and
+``drive_refire_min_gap_min`` 30.0, which outrank the new defaults, and a value cannot say whether
+such a row was seeded or chosen. (``PREVIOUS_CAPS`` is the same situation and was resolved the
+other way: not kept, named for clearing.) So a row at one of these values is KEPT by a bare
+``--apply`` (a bulk clear must never undo a rollback) and is NEVER described as "kept on purpose,
+nothing to clear": the boot names it every start with the command that clears it by name, and
+:func:`tbot.storage.config_sync.describe` says the same. Naming it on the command line clears it.
+"""
+
 PROD_FLOORS: dict[str, float] = {
     "target_friction_multiple": QUICK_PROFIT_ROLLBACK["target_friction_multiple"],
 }
@@ -1629,6 +2304,17 @@ PROD_PINNED: dict[str, Any] = {
     # real money, which is the QUICK-PROFIT-2 F7 mistake in a new place. The stop dial has no
     # pin: a tighter stop only sells sooner, and its range ends at the ladder's own 0.50.
     "loser_cut_enabled": False,
+    # PROFIT-TURN (13 Oct 2026): the give-back rung and the 25% stop are the paper account's own
+    # decision (his words are quoted whole in the block above and in docs/profit-turn.md
+    # section 1). Prod runs the ladder it was measured on: no give-back, the ladder's own 0.50 stop,
+    # whatever a row or a line says. The stop is pinned rather than clamped to a ceiling (as
+    # `max_position_fraction` is) because the instruction for prod is TODAY'S behaviour, and a
+    # tighter prod stop would be a change to real-money exits nobody asked for.
+    "giveback_enabled": PROFIT_TURN_ROLLBACK["giveback_enabled"],
+    "stop_fraction": PROFIT_TURN_ROLLBACK["stop_fraction"],
+    # The chart-reading exit is the same decision (his 13:20 message, quoted whole at the
+    # `exit_trend_mode` default above), paper only: prod's rung stays "off", as it always was.
+    "exit_trend_mode": TREND_ROLLBACK["exit_trend_mode"],
     # DECAY-HORIZON (13 Oct 2026): the shorter entry decay horizon is the paper account's own
     # decision (a one-hour horizon doubles the ceiling from 65% to 130% of premium a day, which
     # admits the contracts the drive was measured to lose on). Prod keeps the two hours the
@@ -1652,6 +2338,12 @@ off on prod whatever a row or a line says (``test_a_prod_host_ran_the_loser_cut`
 one-hour horizon through the entry decay filters (a 130% a day ceiling), prod keeps the two
 hours (65% a day) whatever a row or a line says, through ``load_config``, the settings-row
 path and the environment alike (``test_a_prod_host_ran_the_papers_decay_horizon``).
+
+``giveback_enabled`` and ``stop_fraction`` joined on 13 Oct 2026 (PROFIT-TURN): paper runs the
+give-back rung and a 25% stop (the loser cut stays off, as it was), prod keeps the ladder it was
+measured on -- no give-back and the ladder's own 0.50 stop, and the cut off above -- whatever a
+row or a line says, at every door (``test_a_prod_host_ran_the_papers_ladder_through_the_environment``,
+``..._through_a_settings_row`` and ``test_a_prod_host_booted_with_the_papers_ladder``).
 """
 
 _PROD_BRAKES = frozenset({"drawdown_halt_fraction",
@@ -1682,7 +2374,10 @@ ENV_RANGES: dict[str, tuple[float, float]] = {
     "drawdown_halt_fraction": (0.0, 1.0),
     **QUICK_PROFIT_RANGES,
     **DYN_LITE_RANGES,
+    **GIVEBACK_RANGES,
     **ENTRY_DECAY_RANGES,
+    **RICH_BAND_RANGES,
+    **HELD_WATCH_RANGES,
     # A limit that `0` or `1e9` would silently switch off is not a limit: the
     # sleep guard's own range, the same one the settings table enforces.
     "host_sleep_gap_s": (5.0, 300.0),
@@ -1702,6 +2397,16 @@ The three QUICK-PROFIT numbers (:data:`QUICK_PROFIT_RANGES`) are here too, and t
 very same ranges a settings row is held to (``config_table.BOUNDS`` reads them from there):
 an environment line was the other way in and had none.
 """
+
+
+ENV_RANGES.update(CHART_GATE_RANGES)
+"""CHART-GATE's four numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
+
+ENV_RANGES.update(EXIT_FILL_RANGES)
+"""EXIT-FILL's two counts bound a ``TBOT_*`` line exactly as they bound a settings row."""
+
+ENV_RANGES.update(DRIVE_TRIGGER_RANGES)
+"""DRIVE-TRIGGER's three bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 
 def _in_range(env_name: str, key: str, value: Any) -> Any:
@@ -1955,6 +2660,33 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
         if _CLOCK.match(str(value)):
             return value
         why = "is not a 24-hour HH:MM clock time"
+    elif key == "exit_trend_mode":
+        normal = str(value).strip().lower()
+        if normal in TREND_MODES:
+            return normal
+        why = f"is not one of {list(TREND_MODES)}"
+        # The reading that can only SELL less: an unreadable mode is the rung switched off.
+        replacement = "off"
+    elif key == "chart_gate_mode":
+        # An unreadable mode is NEVER read as the nearest real one (CHART-GATE): it is refused at
+        # ERROR and the shipped default stands. (A prod profile pins `veto` after this.)
+        normal = str(value).strip().lower()
+        if normal in CHART_GATE_MODES:
+            return normal
+        why = f"is not one of {list(CHART_GATE_MODES)}"
+        replacement = DEFAULTS["chart_gate_mode"]
+    elif key == "held_watch_mode":
+        # Two spellings are real and `act` is not one of them (HELD-WATCH-A). An unreadable mode
+        # is read as OFF -- the loop as it was -- never as `publish`: a value the operator typed
+        # that this build cannot honour must not quietly become the nearest thing it can.
+        normal = str(value).strip().lower()
+        if normal in HELD_WATCH_MODES:
+            return normal
+        replacement = "off"
+        why = (f"is not one of {list(HELD_WATCH_MODES)}"
+               if normal != "act" else
+               f"is `act`, and {HELD_WATCH_ACT_REFUSAL}: it is reserved for the engine acting on "
+               f"a tick (part B), so it is refused and the watch is OFF, never read as `publish`")
     else:
         return value
     log.error("%s=%r %s; using %r. Repair the environment -- this value was "
@@ -1981,19 +2713,57 @@ def standing_rollback_rows(config: Mapping[str, Any],
 
     The entry decay horizon's own row (:data:`ENTRY_DECAY_ROLLBACK`, 2.0) is deliberate in
     either state of the switch: it is a different, newer key with no stale seeded copy.
+
+    The PROFIT-TURN rollback (:data:`PROFIT_TURN_ROLLBACK`: ``giveback_enabled`` false,
+    ``stop_fraction`` 0.5, ``loser_cut_enabled`` false) follows the same rule as the 5 Oct
+    override's three: its rows are the documented rollback only while its master switch
+    (``giveback_enabled``) is OFF, by its own row or by the environment. With the give-back ON, a
+    row of ``stop_fraction`` 0.5 or ``loser_cut_enabled`` false is far more likely the STACK-1
+    first boot's seeded copy of the OLD default, which outranks the new one and must be named for
+    clearing -- so nothing is deliberate and the ordinary remedy applies.
     """
+    # HELD-WATCH-A: the watch's way back is one row too (`held_watch_mode` off), deliberate in
+    # either state of the tier for the same reason -- a NEW key, no stale seeded copy -- and a bare
+    # `--apply` would delete it and re-seed `publish` under the operator's rollback.
+    watch = frozenset(k for k, v in HELD_WATCH_ROLLBACK.items() if k in rows and rows[k] == v)
     # The entry decay horizon's way back is one row, and it is deliberate whatever the tier's
     # state is: the key is NEW (no old default can have seeded a stale 2.0), so a row at the
     # prod value is the operator going back, and a bare `--apply` would re-seed 1.0 under it
     # (``test_the_horizon_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints``).
-    horizon = frozenset(k for k, v in ENTRY_DECAY_ROLLBACK.items()
-                        if k in rows and rows[k] == v)
+    kept = frozenset(k for k, v in {**ENTRY_DECAY_ROLLBACK, **TREND_ROLLBACK,
+                                    **RICH_BAND_ROLLBACK}.items()
+                     if k in rows and rows[k] == v)
+    # The chart gate's way back is one row too (CHART-GATE), deliberate in either state of the
+    # quick-profit switch for the same reason: a new key, no stale seeded copy to confuse it with.
+    kept |= frozenset(k for k, v in CHART_GATE_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
+    # ...and so is a mode row at any legal mode: `veto` is the one row back to the refusing gate.
+    if rows.get("chart_gate_mode") in CHART_GATE_MODES:
+        kept |= frozenset({"chart_gate_mode"})
+    # DRIVE-TRIGGER (13 Oct 2026): the trigger's and the re-entry gap's way back is one row each.
+    # Kept through a bare `--apply` like the others, but these two keys are OLD, so a row at the
+    # value is also what an earlier seeding wrote: see :data:`DRIVE_TRIGGER_ROLLBACK`. It is kept,
+    # and `config_sync.describe` and the boot line never call it "kept on purpose".
+    kept |= frozenset(k for k, v in DRIVE_TRIGGER_ROLLBACK.items()
+                      if k in rows and rows[k] == v)
     master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
     switch = rows.get(master, config.get(master))
-    if switch is not QUICK_PROFIT_ROLLBACK[master]:
-        return horizon
-    return horizon | frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
-                               if k in rows and rows[k] == v)
+    if switch is QUICK_PROFIT_ROLLBACK[master]:
+        kept |= frozenset(k for k, v in QUICK_PROFIT_ROLLBACK.items()
+                          if k in rows and rows[k] == v)
+    # PROFIT-TURN (13 Oct 2026): the ladder's three, judged by their own master.
+    master = next(k for k, v in PROFIT_TURN_ROLLBACK.items() if isinstance(v, bool))
+    switch = rows.get(master, config.get(master))
+    if switch is PROFIT_TURN_ROLLBACK[master]:
+        kept |= frozenset(k for k, v in PROFIT_TURN_ROLLBACK.items()
+                          if k in rows and rows[k] == v)
+    # EXIT-FILL (13 Oct 2026): the way back is two rows at 0, deliberate in either state of every
+    # switch above for the reason the watch's is: both keys are NEW, no old default can have
+    # seeded a stale 0, and a bare `--apply` would delete the row and re-seed 3 and 1 under the
+    # operator's rollback. An int only: `False == 0` is not the operator going back.
+    exit_fill = frozenset(k for k, v in EXIT_FILL_ROLLBACK.items()
+                          if k in rows and type(rows[k]) is int and rows[k] == v)
+    return kept | watch | exit_fill
 
 
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
@@ -2116,6 +2886,36 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
     return enforce_profile(cfg, source)
 
 
+def _hold_the_watch_on_prod(cfg: dict[str, Any]) -> None:
+    """Apply :data:`PROD_HELD_WATCH` to a prod configuration, in place. Never raises.
+
+    The mode is ORDERED (``off`` < ``publish``): ``off`` stands on prod (a rollback must work
+    there), ``publish`` stands, and anything else -- ``act`` included, which is not built -- is
+    ``off``, said at WARNING. The cadence is a floor and the request count a ceiling, and a
+    non-finite number reads as the shipped, tighter value.
+    """
+    mode = cfg.get("held_watch_mode")
+    if "held_watch_mode" in cfg and mode not in HELD_WATCH_MODES:
+        log.warning("prod: held_watch_mode=%r is not one of %s (%s); using 'off'. Prod never runs "
+                    "beyond 'publish'", mode, list(HELD_WATCH_MODES), HELD_WATCH_ACT_REFUSAL)
+        cfg["held_watch_mode"] = "off"
+    seconds = cfg.get("held_watch_seconds")
+    floor = PROD_HELD_WATCH["seconds_floor"]
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and not (
+            math.isfinite(seconds) and seconds >= floor):
+        log.warning("prod: held_watch_seconds=%s is faster than the prod floor %s; using %s. A "
+                    "real-money host does not poll the venue faster than the paper default",
+                    seconds, floor, floor)
+        cfg["held_watch_seconds"] = floor
+    asked = cfg.get("held_watch_max_requests_per_60s")
+    ceiling = PROD_HELD_WATCH["max_requests_ceiling"]
+    if isinstance(asked, (int, float)) and not isinstance(asked, bool) and not (
+            math.isfinite(asked) and asked <= ceiling):
+        log.warning("prod: held_watch_max_requests_per_60s=%s is above the prod ceiling %s; using "
+                    "%s", asked, ceiling, ceiling)
+        cfg["held_watch_max_requests_per_60s"] = ceiling
+
+
 def enforce_profile(cfg: dict[str, Any],
                     env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Decide the profile from the environment and clamp prod's ceilings.
@@ -2146,6 +2946,10 @@ def enforce_profile(cfg: dict[str, Any],
         cfg["profile"] = profile = active_profile(env)
         if profile != PROD:
             return cfg
+        # HELD-WATCH-A: the watch's three limits (an ordered mode, a cadence floor, a request
+        # ceiling); see :data:`PROD_HELD_WATCH`. Applied here, after the environment and the
+        # settings table have both had their say, like every clamp below.
+        _hold_the_watch_on_prod(cfg)
         for key, ceiling in PROD_CEILINGS.items():
             asked = cfg.get(key)
             if not isinstance(asked, (int, float)):
@@ -2187,10 +2991,43 @@ def enforce_profile(cfg: dict[str, Any],
             if key in cfg and cfg[key] != pinned:
                 log.warning(
                     "prod: %s=%r is the paper override; using %r. The quick-profit "
-                    "tier, the one-hour hold, the loser cut and the one-hour entry "
-                    "decay horizon are paper-only",
+                    "tier, the one-hour hold, the loser cut, the give-back rung, the "
+                    "25%% stop and the one-hour entry decay horizon are paper-only",
                     key, cfg[key], pinned)
                 cfg[key] = pinned
+        # CHART-GATE (13 Oct 2026): the gate is the paper account's own decision and the
+        # faster re-entry is paper-only. Pinned here, after the environment and the table.
+        for key, pinned in CHART_GATE_PINNED.items():
+            if key in cfg and cfg[key] != pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's chart gate; using %r. The chart "
+                    "gate and its ten-minute re-entry are paper-only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # EXIT-FILL (13 Oct 2026): the exit's tick concession and its in-cycle retry are the
+        # paper account's own decision. A prod profile offers every exit once, at the printed
+        # bid, whatever a line or a row says -- a value that is not the pin, of any type, is
+        # replaced (so a NaN, a string or a True does not slip by `!=`).
+        for key, pinned in EXIT_FILL_PINNED.items():
+            if key in cfg and (cfg[key] != pinned or isinstance(cfg[key], bool)
+                               or not isinstance(cfg[key], int)):
+                log.warning(
+                    "prod: %s=%r is the paper account's exit-fill dial; using %r. The exit's "
+                    "tick concession and its in-cycle retry are paper-only", key, cfg[key],
+                    pinned)
+                cfg[key] = pinned
+        # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the
+        # paper account's own decision. A FLOOR, because for both a higher number is the safer
+        # one; applied here, after the environment and after the table, with a non-finite number
+        # read as the floor (every comparison with NaN is False, which is how a NaN would pass).
+        for key, floor in DRIVE_PROD_FLOORS.items():
+            asked = cfg.get(key)
+            if isinstance(asked, bool) or not isinstance(asked, (int, float)):
+                continue
+            if not math.isfinite(asked) or asked < floor:
+                log.warning(
+                    "prod: %s=%s is below the prod floor %s; using %s. The earlier trigger "
+                    "and the one-minute re-entry gap are paper-only", key, asked, floor, floor)
+                cfg[key] = floor
     except Exception as exc:                        # pragma: no cover - guard
         log.error("could not enforce the profile (%s); the configuration in "
                   "hand stands", type(exc).__name__)

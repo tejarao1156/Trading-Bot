@@ -26,6 +26,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from tbot.agents.panel import AgentPanel
@@ -63,6 +64,7 @@ from tbot.compute.decision import (
 from tbot.compute.decision import (
     sized_for_level as _sized_for_level,
 )
+from tbot.compute.drive_next_best import held_contracts
 from tbot.compute.forecast import forecast_from_bars
 from tbot.compute.freshmark import (
     Mark,
@@ -79,10 +81,12 @@ from tbot.compute.marketview import (
 )
 from tbot.compute.opening_drive import (
     OPENING_DRIVE_CONFIDENCE,
+    ChartInput,
     DriveFunnel,
     OpeningDriveLog,
     book_captured_at,
     book_refusal,
+    chart_gate_mode,
     drive_budget,
     drive_funnel,
     read_drive,
@@ -95,7 +99,7 @@ from tbot.compute.repricer import reprice
 from tbot.compute.shock import read_shock
 from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.compute.timeto import market_date
-from tbot.config import load_config
+from tbot.config import DEFAULTS, DRIVE_TRIGGER_ROLLBACK, load_config
 from tbot.data.bars import (
     BarSeries,
     StockAnalysisBarClient,
@@ -123,17 +127,31 @@ from tbot.data.spot import (
 )
 from tbot.data.webull_bars import WebullBarBook
 from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
-from tbot.data.webull_chain import WebullChainBuilder
+from tbot.data.webull_chain import (
+    WATCH_NOISE_RESERVE,
+    WebullChainBuilder,
+    judge_held_quote,
+    usable_quote_stamp,
+)
 from tbot.data.webull_quotes import (
+    CONNECT_TIMEOUT_S,
     MAX_SYMBOLS_PER_REQUEST,
+    READ_TIMEOUT_S,
     TBOT_WEBULL_BARS,
     TBOT_WEBULL_CHAIN,
     WebullQuotes,
+    open_basis_from_reader,
 )
 from tbot.data.webull_quotes import (
     armed_for as webull_armed_for,
 )
-from tbot.engine import ROUTINE_CYCLE_NOTES, CycleResult, DiscoveredBooking, Engine
+from tbot.engine import (
+    ROUTINE_CYCLE_NOTES,
+    CycleResult,
+    DiscoveredBooking,
+    Engine,
+    ExitRequote,
+)
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
@@ -146,6 +164,7 @@ from tbot.llm.quota import QuotaLedger
 from tbot.llm.router import DEFAULT_MODELS, DEFAULT_QUOTAS, FreeFirstRouter
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import CapabilityLadder, SourceRegistry
+from tbot.ops.hostclock import HostClock, gap_threshold_s, hidden_seconds, real_host_clock
 from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
 from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
 from tbot.ops.notify import Notifier, build_notifier
@@ -156,6 +175,7 @@ from tbot.risk.cost_gate import (
     CAP_KEYS,
     COST_GATE_KEYS,
     ENTRY_DECAY_KEYS,
+    RICH_BAND_KEYS,
     cost_gate,
     cost_gate_reading,
     passes_cost_gate,
@@ -187,6 +207,7 @@ from tbot.risk.portfolio import (
     affordable_cap,
     real_venues_named,
     venue_parts,
+    venues_disagree,
 )
 from tbot.risk.rules import passes_liquidity
 from tbot.storage import news_store, signal_reading
@@ -216,6 +237,7 @@ from tbot.storage.health_log import (
     record_capability_event,
     record_source_health,
 )
+from tbot.storage.held_watch import HeldWatchRecorder
 from tbot.storage.history import record_snapshot
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
@@ -234,7 +256,7 @@ from tbot.storage.trades import (
     record_order,
     record_rejection,
 )
-from tbot.web.api import DashboardState, VenueStatus
+from tbot.web.api import DashboardState, VenueStatus, WatchedQuote, WatchReading
 
 __all__ = ["Application", "build", "main"]
 
@@ -1027,6 +1049,85 @@ def _desk_broker(portfolio: object, *, corrected_marks,
                               no_venue=stranded.no_venue)
 
 
+WATCH_REQUEST_WORST_S = CONNECT_TIMEOUT_S + READ_TIMEOUT_S
+"""The longest one watch request can take: the reader's connect plus read timeout, 5 s. The watch
+starts a request only if this still fits before the next cycle is due (N1 of the verifier's note:
+a tick of an option and a stock request against a 4 s margin ran the next cycle 5.75 s late)."""
+
+WATCH_STOP_BEFORE_CYCLE_S = WATCH_REQUEST_WORST_S + 0.5
+"""The sub-loop starts no tick in the last 5.5 s before the next cycle is due: one request's worst
+case plus half a second of bookkeeping. The builder's :meth:`refresh` holds the same line for each
+request inside a tick (it is told the budget and the worst case), so a tick never outlives its
+gap even when both requests run to their timeouts. The reader's timeouts are per socket
+operation, not a wall-clock total; a venue that trickles bytes can still exceed them, which is
+the SDK's, not measured here."""
+
+WATCH_MAX_FAILURES_IN_A_ROW = 3
+"""Consecutive ticks that RAISED before the watch stops for the rest of the idle period and
+leaves the wait to the plain wait the loop always had. A tick that merely read nothing is not a
+failure; this counts bugs and broken seams."""
+
+WATCH_WARN_EVERY_S = 60.0
+"""A watch failure is logged at WARNING at most this often; the rest go to DEBUG (the 56,669
+warnings pattern CLAUDE.md records, at twelve ticks a minute)."""
+
+
+def _watch_exchange_note(wall: dt.datetime) -> str | None:
+    """Why the exchange is not in session at ``wall`` (aware), or ``None`` when it is.
+
+    From the exchange calendar (``session_for``), the Eastern date and the session's own bounds:
+    never a hard-coded time, never UTC, and an early close is the calendar's own 13:00
+    (CLAUDE.md section 1). Half-open ``[open, close)``, as an order is. Never raises: a calendar
+    that cannot be read says so and the watch waits (the plain wait the loop always had).
+    """
+    try:
+        local = wall.astimezone(ET)
+        session = session_for(local.date())
+        if session is None:
+            what = "a weekend" if local.weekday() >= 5 else "an exchange holiday"
+            return (f"the exchange is closed ({local:%A %d %b %Y} is {what}); the watch reads "
+                    f"nothing outside the session")
+        if session.contains(wall):
+            return None
+        side = "before the open" if wall < session.open else "after the close"
+        return (f"the exchange is closed ({side}; today's session is "
+                f"{session.open.astimezone(ET):%H:%M}-{session.close.astimezone(ET):%H:%M} ET); "
+                f"the watch reads nothing outside the session")
+    except Exception as exc:
+        return f"the exchange calendar could not be read ({type(exc).__name__})"
+
+
+@dataclass
+class HeldWatch:
+    """The held-position watch's wiring and the memory it may lose (HELD-WATCH-A).
+
+    **Nothing in memory is relied on.** Every field below the settings is a counter or a log
+    throttle; a restart zeroes them and the watch behaves the same: the shared rate ledger still
+    carries the window, the first scan re-teaches the reservation its request count, and the
+    recorder reads its own file back for its keys. The settings are read once at build, from the
+    same post-overlay ``config`` every other consumer reads.
+
+    ``mode`` is ``publish`` or the object is never built (``off`` builds nothing: the loop is
+    then the loop it was), and ``act`` does not exist (``config.HELD_WATCH_MODES``).
+    """
+
+    builder: WebullChainBuilder
+    mode: str
+    seconds: float
+    max_requests_per_60s: int
+    suspend_warm: bool
+    recorder: HeldWatchRecorder | None = None
+    stop_before_cycle_s: float = WATCH_STOP_BEFORE_CYCLE_S
+    host_clock: HostClock = real_host_clock
+    """Wall clock (aware) and monotonic seconds, read together: the same pair the engine's own
+    sleep guard reads, so a test puts a machine to sleep without sleeping."""
+    ticks: int = 0
+    failures_in_a_row: int = 0
+    warned_at: float | None = None
+    last_status: tuple | None = None
+    period: dict = field(default_factory=dict)
+
+
 @dataclass
 class Application:
     config: dict
@@ -1251,6 +1352,22 @@ class Application:
     snapshot in place, and a lab that re-ran on it would open a second position
     against the same instant: two entries the market never offered twice.
     """
+
+    held_watch: HeldWatch | None = None
+    """The held-position watch (HELD-WATCH-A), or ``None``.
+
+    ``None`` is ``held_watch_mode: off``, a build with no Webull reader, and a reporting process
+    (``read_only``): in every one the idle wait is the plain ``self._wake.wait`` it always was.
+    **Writer:** :func:`build`, once. **Reader:** :meth:`run`, at the end of every cycle, through
+    :meth:`_watch_until`. **Visible:** the published readings on ``/api/positions``,
+    ``/api/account`` and ``/api/health``, the per-period INFO line, and the recorder's file.
+    **Across a restart:** nothing in it is relied on (see :class:`HeldWatch`).
+    """
+    _cycle_running: bool = False
+    """True from the moment :meth:`run` hands control to :meth:`run_once` until it returns or
+    raises. The watch reads it and asks nothing while it is set: a tick is the idle gap's, and a
+    tick inside a cycle would race the engine for the venue's request window and its own state
+    (``test_the_watch_ran_while_a_cycle_was_running``)."""
 
     # ------------------------------------------------------------ persistence
     def save_checkpoint(self) -> None:
@@ -1663,6 +1780,7 @@ class Application:
             if max_cycles is not None and done >= max_cycles:
                 break
             started = time.monotonic()
+            self._cycle_running = True
             try:
                 result = self.run_once()
                 done += 1
@@ -1677,9 +1795,16 @@ class Application:
                 # A cycle must never take the process down. The next tick retries.
                 log.exception("cycle raised; continuing")
             finally:
+                self._cycle_running = False
                 self._iterations += 1
             if self._stop or self._restart_loop:
                 break
+            if self._watch_wanted(max_cycles):
+                # HELD-WATCH-A: the idle gap, spent reading the held contracts. It returns only
+                # at the deadline, on a stop or a restart request, and after waiting out whatever
+                # is left if it stopped early -- so the cadence is the loop's, exactly.
+                self._watch_until(started + interval)
+                continue
             # Interruptible: a stop asked for between cycles ends the wait now,
             # rather than a full cadence later. See `_wake`.
             self._wake.wait(max(0.0, interval - (time.monotonic() - started)))
@@ -1692,6 +1817,297 @@ class Application:
                 self._wake.clear()
             log.warning("loop restart requested; handing back to the supervisor")
         return results
+
+    # ------------------------------------------------------ the held-position watch
+    # HELD-WATCH-A (docs/held-watch.md). The ONE gap in the loop is the wait after a cycle; while
+    # a lot is held it is spent reading the held contracts and TSLA every `held_watch_seconds`
+    # and PUBLISHING what was read. It is single-threaded (no thread is added: the engine's
+    # SQLite connection stays on the one thread that owns it), it places no order, it calls no
+    # engine method and it changes no exit decision: the engine still decides once a cycle on
+    # the cycle's own book. Any failure degrades to the plain wait this loop always had.
+    def _watch_wanted(self, max_cycles: int | None) -> bool:
+        """Should the idle gap be spent watching? ``False`` is the loop as it was.
+
+        Never for a finite run (``--once``, ``--cycles N``, a test): those callers asked for a
+        count and read what came back, and a sub-loop that reads the venue between their cycles
+        would change both.
+        """
+        hw = self.held_watch
+        return (hw is not None and hw.mode == "publish" and max_cycles is None
+                and not self._stop and not self._restart_loop)
+
+    def _watch_symbols(self) -> list[str]:
+        """The open LONG positions this process's broker is the venue for, sorted.
+
+        A short is a ledger inconsistency this bot never manages, and a lot at another venue is
+        one this broker cannot sell (the venue interlock names it every cycle); neither is read.
+        Unknown is not a mismatch (:func:`~tbot.risk.portfolio.venues_disagree`).
+        """
+        portfolio = getattr(self.engine, "portfolio", None)
+        mine = getattr(getattr(self.engine, "broker", None), "venue", None)
+        out: set[str] = set()
+        for pos in getattr(portfolio, "open_positions", ()) or ():
+            if pos.quantity > 0 and not venues_disagree(pos.venue, mine):
+                out.add(pos.occ_symbol)
+        return sorted(out)
+
+    def _watch_status(self, state: str, reason: str | None, *, skipped: str | None = None,
+                      failures: int | None = None) -> None:
+        """Publish a status-only reading, carrying the last marks forward, if it changed.
+
+        A mark keeps its true and growing age rather than vanishing when the watch stops, and
+        the page says why it stopped. Never raises.
+        """
+        hw = self.held_watch
+        dash = self.dashboard
+        if hw is None or dash is None:
+            return
+        try:
+            key = (state, reason, skipped, failures)
+            if hw.last_status == key:
+                return
+            hw.last_status = key
+            wall = hw.host_clock()[0]
+            prev = getattr(dash, "watch", None)
+            fields: dict[str, Any] = {}
+            if prev is not None:
+                fields = {"at": prev.at, "marks": prev.marks, "quotes": prev.quotes,
+                          "spot": prev.spot, "spot_at": prev.spot_at,
+                          "window_used": prev.window_used, "window_cap": prev.window_cap}
+            dash.publish_watch(WatchReading(
+                state=state, reason=reason, status_at=wall, interval_s=hw.seconds,
+                ticks=hw.ticks, skipped=skipped,
+                failures=hw.failures_in_a_row if failures is None else failures, **fields))
+        except Exception:
+            log.exception("held watch: the status could not be published")
+
+    def _watch_gate(self) -> str | None:
+        """Why the watch must not tick right now, or ``None``. Publishes the status it implies.
+
+        Checked before every wait and again inside the tick: a flat book and any open breaker
+        stop it AT ONCE, which is the whole of "it never asks a venue that is saying no".
+        """
+        hw = self.held_watch
+        if hw is None or hw.mode != "publish":
+            return "off"
+        if self._cycle_running:
+            return "a cycle is running"
+        closed = _watch_exchange_note(hw.host_clock()[0])
+        if closed is not None:
+            # A lot held past the bell is not polled every five seconds all night and weekend
+            # (about 14 MB of record a night, 52 MB a weekend, for a market that is not moving).
+            self._watch_status("idle", closed)
+            return "exchange closed"
+        if not self._watch_symbols():
+            self._watch_status("idle", "no open long position at this venue")
+            return "book flat"
+        why = hw.builder.hold_reason()
+        if why is not None:
+            self._watch_status("stopped", why)
+            return why
+        if hw.failures_in_a_row >= WATCH_MAX_FAILURES_IN_A_ROW:
+            self._watch_status("stopped", f"{hw.failures_in_a_row} ticks in a row raised; "
+                                          f"the plain wait until the next cycle",
+                               failures=hw.failures_in_a_row)
+            return "repeated failures"
+        return None
+
+    def _watch_until(self, deadline: float) -> None:
+        """Spend the idle gap until ``deadline`` (a ``host_clock`` monotonic reading) watching.
+
+        Returns at the deadline, on a stop or restart request (it wakes at once, like the wait it
+        replaces), and after waiting out whatever is left when it stopped early. **A cycle is
+        never started early, and never started late by a tick:** no tick starts in the last
+        :data:`WATCH_STOP_BEFORE_CYCLE_S`, and no request inside one is started unless its worst
+        case (:data:`WATCH_REQUEST_WORST_S`) fits in what is left (the builder is told). Never
+        raises: anything that goes wrong is logged and the remainder is the plain wait.
+        """
+        hw = self.held_watch
+        assert hw is not None
+        hw.failures_in_a_row = 0
+        hw.period = {"ticks": 0, "skipped": 0, "option": 0, "stock": 0, "last": None,
+                     "deadline": deadline}
+        try:
+            self._watch_period(deadline)
+        except Exception:
+            log.exception("held watch: the idle sub-loop raised; the rest of the gap is the "
+                          "plain wait")
+        finally:
+            self._watch_log_period()
+        remaining = deadline - hw.host_clock()[1]
+        if remaining > 0.0 and not (self._stop or self._restart_loop):
+            self._wake.wait(remaining)
+
+    def _watch_period(self, deadline: float) -> None:
+        hw = self.held_watch
+        assert hw is not None
+        last_wall, last_mono = hw.host_clock()
+        while not (self._stop or self._restart_loop):
+            _wall, mono = hw.host_clock()
+            remaining = deadline - mono
+            if remaining <= hw.stop_before_cycle_s:
+                return                      # the last seconds are the plain wait's
+            if self._watch_gate() is not None:
+                return
+            if self._wake.wait(min(hw.seconds, remaining - hw.stop_before_cycle_s)):
+                return                      # a stop or a restart: `run` reads the flag
+            wall, mono = hw.host_clock()
+            hidden = hidden_seconds(last_wall, last_mono, wall, mono)
+            if hidden > gap_threshold_s(self.config):
+                # The host slept between two ticks. The cycle reconciles with the venue before it
+                # decides; a tick on a clock and a book it has just learned are stale would only
+                # publish a number from before the sleep as though it were from now.
+                self._watch_status("stopped", f"the host slept {hidden:.0f}s; the cycle "
+                                              f"reconciles first")
+                return
+            last_wall, last_mono = wall, mono
+            if deadline - mono <= hw.stop_before_cycle_s:
+                return
+            if self._watch_gate() is not None:
+                # The bell, a breaker or a closed book may have come DURING the wait: the gate
+                # at the top of the loop judged the instant before it.
+                return
+            if not self._watch_tick():
+                return
+
+    def _watch_tick(self) -> bool:
+        """One tick: read the held contracts and TSLA, publish, record. ``False`` stops the
+        watch for the rest of this idle period. Never raises.
+
+        It calls the builder's :meth:`~tbot.data.webull_chain.WebullChainBuilder.refresh` and
+        nothing on the engine, the broker or the ledger. What it publishes goes to
+        :meth:`DashboardState.publish_watch` and never to ``latest["chain"]``, the engine's
+        snapshot or the recent history: a three-row book written there would blank every panel
+        and the proposer that reads a whole one.
+        """
+        hw = self.held_watch
+        if hw is None or hw.mode != "publish":
+            return False
+        if self._cycle_running:
+            # The structural guard. The sub-loop only runs between cycles, so this fires only
+            # for a caller that reached the watch from inside one.
+            return False
+        try:
+            symbols = self._watch_symbols()
+            if not symbols:
+                self._watch_status("idle", "no open long position at this venue")
+                return False
+            wall0, mono0 = hw.host_clock()
+            deadline = hw.period.get("deadline")
+            refresh = hw.builder.refresh(
+                symbols, wall0, purpose="held",
+                budget_s=None if deadline is None else max(0.0, deadline - mono0),
+                request_worst_s=WATCH_REQUEST_WORST_S)
+            latency_ms = max(0.0, (hw.host_clock()[1] - mono0) * 1000.0)
+            asked = refresh.option_requests > 0
+            period = hw.period
+            period["option"] = period.get("option", 0) + refresh.option_requests
+            period["stock"] = period.get("stock", 0) + refresh.stock_requests
+            if refresh.skipped is not None and not asked:
+                period["skipped"] = period.get("skipped", 0) + 1
+            received = refresh.received_at or wall0
+            # The exits' own fresh-bid bound (`quick_profit_bid`'s), read off the rules the
+            # engine is exiting on when it has published them: never a number of the watch's own.
+            bound_s = float((getattr(self.dashboard, "exit_rules", None)
+                             or ExitRules()).trail_max_quote_age_s)
+            verdicts = {sym: judge_held_quote(answer, received, bound_s)
+                        for sym, answer in refresh.answers.items()}
+            marks = {sym: v.mark for sym, v in verdicts.items() if v.mark is not None}
+            # A tick that asked and read no price is not a healthy tick: said on the reading, so
+            # the health row calls it degraded instead of ticking green over a venue that failed,
+            # answered one-sidedly, or answered with quotes the exits would not accept.
+            note = refresh.skipped
+            if note is None and not marks:
+                note = ("the request returned nothing" if not refresh.answers else
+                        "no held contract had a publishable mark: "
+                        + "; ".join(sorted({v.gap for v in verdicts.values() if v.gap})))
+            quotes: dict[str, WatchedQuote] = {}
+            contracts: dict[str, dict[str, Any]] = {}
+            for sym, answer in refresh.answers.items():
+                q, v = answer.quote, verdicts[sym]
+                contracts[sym] = {"bid": q.bid, "ask": q.ask, "bid_size": q.bid_size,
+                                  "ask_size": q.ask_size, "quote_time": v.stamp_at,
+                                  "mark": v.mark, "stamp": v.stamp, "quote_age_s": v.age_s,
+                                  "mark_gap": v.gap}
+                if v.mark is not None:
+                    quotes[sym] = WatchedQuote(bid=q.bid, ask=q.ask, bid_size=q.bid_size,
+                                               ask_size=q.ask_size, quoted_at=v.stamp_at,
+                                               stamp=v.stamp)
+            stock = refresh.stock
+            dash = self.dashboard
+            if asked:
+                hw.ticks += 1
+                period["ticks"] = period.get("ticks", 0) + 1
+                period["last"] = (received, len(marks), len(symbols))
+                if dash is not None:
+                    hw.last_status = ("on", None, note, 0)
+                    dash.publish_watch(WatchReading(
+                        state="on", reason=None, status_at=received, at=received,
+                        marks=marks, quotes=quotes,
+                        spot=None if stock is None else stock.price,
+                        spot_at=None if stock is None else usable_quote_stamp(stock, received),
+                        interval_s=hw.seconds, ticks=hw.ticks, failures=0,
+                        window_used=refresh.window_used, window_cap=refresh.window_cap,
+                        skipped=note))
+            else:
+                self._watch_status("on", None, skipped=refresh.skipped, failures=0)
+            if hw.recorder is not None:
+                hw.recorder.record_tick(
+                    ts=wall0, mode=hw.mode, symbols=symbols, contracts=contracts,
+                    spot=(None if stock is None else {
+                        "price": stock.price, "bid": stock.bid, "ask": stock.ask,
+                        "quote_time": usable_quote_stamp(stock, received)}),
+                    option_requests=refresh.option_requests,
+                    stock_requests=refresh.stock_requests,
+                    window_used=refresh.window_used if refresh.window_used >= 0 else None,
+                    window_cap=refresh.window_cap, k_last=refresh.k_last, share=refresh.share,
+                    watch_in_window=refresh.watch_in_window, skipped=refresh.skipped,
+                    stock_skipped=refresh.stock_skipped,
+                    latency_ms=latency_ms if asked else None, interval_s=hw.seconds)
+            hw.failures_in_a_row = 0
+            return True
+        except Exception as exc:
+            hw.failures_in_a_row += 1
+            mono_now = hw.host_clock()[1]
+            if hw.warned_at is None or mono_now - hw.warned_at >= WATCH_WARN_EVERY_S:
+                hw.warned_at = mono_now
+                log.exception("held watch: a tick raised (%d in a row); the cycle is "
+                              "unaffected", hw.failures_in_a_row)
+            else:
+                log.debug("held watch: a tick raised again: %s", type(exc).__name__)
+            # `_watch_status` never raises (it is its own guard).
+            if hw.failures_in_a_row >= WATCH_MAX_FAILURES_IN_A_ROW:
+                self._watch_status(
+                    "stopped", f"{hw.failures_in_a_row} ticks in a row raised "
+                               f"({type(exc).__name__}); the plain wait until the next cycle",
+                    failures=hw.failures_in_a_row)
+                return False
+            self._watch_status("on", None, skipped=f"a tick raised {type(exc).__name__}",
+                               failures=hw.failures_in_a_row)
+            return True
+
+    def _watch_log_period(self) -> None:
+        """One INFO line per idle period, and nothing at all when the watch did nothing."""
+        hw = self.held_watch
+        if hw is None:
+            return
+        try:
+            p = hw.period or {}
+            if not (p.get("ticks") or p.get("skipped")):
+                return
+            last = p.get("last")
+            reading = getattr(self.dashboard, "watch", None) if self.dashboard else None
+            log.info(
+                "held watch: %d tick(s), %d skipped, %d option + %d stock request(s) this gap; "
+                "last read %s of %s held mark(s); option window %s/%s%s",
+                p.get("ticks", 0), p.get("skipped", 0), p.get("option", 0), p.get("stock", 0),
+                "-" if last is None else last[1], "-" if last is None else last[2],
+                "-" if reading is None or reading.window_used is None else reading.window_used,
+                "-" if reading is None or reading.window_cap is None else reading.window_cap,
+                "" if reading is None or not reading.skipped
+                else f"; last tick skipped: {reading.skipped}")
+        except Exception:
+            log.debug("held watch: the period line could not be written", exc_info=True)
 
     def _record_refusals(self, now: dt.datetime, result) -> None:
         """Write down what the bot considered and what stopped it.
@@ -3094,6 +3510,24 @@ class _BarStage:
             return self.trading_series("1m", at), "webull", True
         return fallback, self.vendor_label, False
 
+    def chart_input(self, fallback, at: dt.datetime) -> ChartInput:
+        """The five-minute chart ``read_drive`` reads (CHART-GATE), of the SAME source as the move.
+
+        ``on``: the book's five-minute aggregate of the very one-minute tape the drive measured
+        its move on -- no other provider, no network call. ``off`` and ``shadow``: the
+        stockanalysis five-minute series the drive itself reads (``fallback``), labelled as
+        :meth:`drive_input` labels it. One source for the move and for the chart, never two
+        inside one snapshot (CLAUDE.md section 2). ``series`` is ``None`` with the feed's own
+        words when there is none, and the drive then refuses with them.
+        """
+        if self.mode == "on":
+            series = self.trading_series("5m", at)
+            return ChartInput(series, "webull",
+                              None if series is not None else self.reason("5m", at))
+        return ChartInput(fallback, self.vendor_label,
+                          None if fallback is not None
+                          else "no five-minute bars this cycle")
+
     def reason(self, interval: str, now: dt.datetime) -> str:
         """Words for 'no series': the breaker text, 'delayed N min', or the problem."""
         if self.book is None:
@@ -3126,6 +3560,28 @@ class _BarStage:
             log.exception("webull bars: the vendor comparison rows were not "
                           "recorded")
 
+    def _log_open_basis(self, live, at: dt.datetime, config: dict) -> None:
+        """One ``open_basis:`` line per drive read: the open the drive measured
+        from beside the vendor's open, the gap, and its share of the trigger.
+
+        **Record only.** ``live`` was read before this, from the bar open, and
+        nothing here is read back by anything that decides: the next switch (the
+        drive measuring from the vendor open) waits on ~10 sessions of these
+        lines (``docs/open-basis.md``). The vendor side is the print the chain
+        build's ``stock_snapshot`` kept on the shared reader this cycle; a reader
+        without one is ``unreadable`` with that reason, never zero. Never raises
+        and never stops the lines beside it.
+        """
+        try:
+            record = open_basis_from_reader(
+                self._reader, self.symbol, at=at, bar_open=live.session_open,
+                bar_source="webull 1m bar" if self.mode == "on" else "stockanalysis bar",
+                threshold=float(config.get(
+                    "opening_drive_move_threshold", DEFAULTS["opening_drive_move_threshold"])))
+            log.info("open_basis: %s", record.line())
+        except Exception:
+            log.exception("webull bars: the open record line failed")
+
     def observe_drive(self, live, at: dt.datetime, *, config: dict,
                       venue_is_remote: bool | None,
                       chain_print: float | None) -> None:
@@ -3141,6 +3597,7 @@ class _BarStage:
         """
         if self.mode == "off" or self.book is None or not live.in_window:
             return
+        self._log_open_basis(live, at, config)
         try:
             series = self.trading_series("1m", at)
             if series is not None and series.bars:
@@ -3156,9 +3613,16 @@ class _BarStage:
                          newest.close, f"{newest.ts.astimezone(ET):%H:%M}",
                          printed, delta_s, age)
             if self.mode == "shadow":
+                # The chart of the same Webull tape (CHART-GATE): without it the gate would
+                # read "no chart supplied" and this line would say the drive does not fire
+                # on Webull's bars when it would.
+                five = self.trading_series("5m", at)
                 cf = read_drive(now=at, series=series, config=config,
                                 drive_log=None, venue_is_remote=venue_is_remote,
-                                final_only=True, source="webull")
+                                final_only=True, source="webull",
+                                chart=ChartInput(
+                                    five, "webull",
+                                    None if five is not None else self.reason("5m", at)))
                 log.info("webull_drive_shadow: fires=%d move=%s bar_age_s=%s | "
                          "live: fires=%d move=%s bar_age_s=%s",
                          int(cf.fires), _fmt_move(cf.move), _fmt_age(cf.bar_age_s),
@@ -4098,10 +4562,41 @@ def _why_with_cause(reading, line: str) -> str:
     """
     prefix = f"{reading.describe()}, and "
     cause = line[len(prefix):] if line.startswith(prefix) else line
-    why = f"{reading.why}; {cause}"
+    # The CAUSE FIRST (DRIVE-NEXT-BEST round 2). `reading.why` carries the chart sentence, which
+    # is long on a fire the chart gate read, and the chip is clipped at the ledger's 400: with
+    # the reading first, 30 of 55 firing cycles on the recorded morning ended `; no contract:`
+    # and lost the one thing the operator opened the page to read. The cause is built to fit
+    # (`_no_contract_reason`), so what the clip takes is the tail of the reading.
+    why = f"{cause}; {reading.why}"
     if len(why) <= _REFUSAL_DETAIL_CHARS:
         return why
     return why[:_REFUSAL_DETAIL_CHARS - 1] + "…"
+
+
+def _log_chart_verdict(reading) -> None:
+    """One INFO line for a drive read that asked the five-minute chart (CHART-GATE).
+
+    Written whatever the mode: in ``record`` mode this line, the order's ``meta.drive.chart`` and
+    the drive log row are how the verdict is graded afterwards, so a read the drive then did not
+    act on (a blocked re-fire, a refusal further down) leaves a trace too. Never raises: it runs
+    on the proposer's path and a logging fault must not cost the cycle.
+    """
+    try:
+        v = reading.chart
+
+        def fmt(x, spec: str) -> str:
+            return "-" if x is None else format(x, spec)
+
+        newest = "-" if v.newest_ts is None else f"{v.newest_ts.astimezone(ET):%a-%H:%M}"
+        log.info(
+            "chart_gate: mode=%s state=%s dir=%s failed=%s source=%s interval=%s bars=%d "
+            "newest=%s closed_age_s=%s hist=%s prev=%s close=%s ema=%s rsi=%s fires=%d at=%s",
+            v.mode, v.state, v.direction, ",".join(v.failed) or "-", v.source or "-", v.interval,
+            v.bars, newest, fmt(v.closed_age_s, ".0f"), fmt(v.macd_hist, "+.4f"),
+            fmt(v.macd_hist_prev, "+.4f"), fmt(v.close, ".2f"), fmt(v.ema, ".2f"),
+            fmt(v.rsi, ".1f"), int(bool(reading.fires)), f"{reading.at:%H:%M:%S}")
+    except Exception:
+        log.debug("chart verdict line not written", exc_info=True)
 
 
 def _opening_drive_intents(
@@ -4161,10 +4656,17 @@ def _opening_drive_intents(
         series, source, final_only = bar_stage.drive_input(state.intraday,
                                                            result.at)
     venue_is_remote = None if venue is None else bool(venue.remote)
+    # The five-minute chart the drive reads before it buys (CHART-GATE): of the SAME source as
+    # the move above -- the Webull book's aggregate of the one-minute tape in `on`, the
+    # stockanalysis series in `off`/`shadow`. Never a second provider, never a request here.
+    chart = (bar_stage.chart_input(state.intraday, result.at) if bar_stage is not None
+             else ChartInput(state.intraday, None,
+                             None if state.intraday is not None
+                             else "no five-minute bars this cycle"))
     reading = read_drive(now=result.at, series=series,
                          config=config, drive_log=drive_log,
                          venue_is_remote=venue_is_remote,
-                         final_only=final_only, source=source)
+                         final_only=final_only, source=source, chart=chart)
     if (bar_stage is not None and bar_stage.mode == "on" and series is None
             and reading.in_window):
         # `read_drive` with no series says "no bar stamped at the official
@@ -4172,6 +4674,8 @@ def _opening_drive_intents(
         reading = replace(reading, why=(
             f"no Webull 1-minute bars ({bar_stage.reason('1m', result.at)})"))
     state.opening_drive = reading
+    if reading.chart is not None:
+        _log_chart_verdict(reading)
     if bar_stage is not None:
         # Log-only (agreement with the chain's live print; in shadow, what the
         # drive would have read on Webull's bars). Never acts, never raises.
@@ -4337,6 +4841,22 @@ def _opening_drive_intents(
                         exc_info=True)
             return None
 
+    # DRIVE-NEXT-BEST (13 Oct 2026): what the book already holds, read from the very portfolio
+    # R2's `held_cost_by_occ` is built from, BEFORE anything is ranked. After a fill the drive
+    # re-nominated the same top-delta contract and R2 refused `held + new > cap` (four times
+    # on 13 Oct, three of them a re-buy of a lot held at a loss) while the second-best contract
+    # that passed everything sat unexamined: "rank only what you can buy". A held contract is
+    # not a candidate for a SECOND lot of the same OCC (the same bet in double size); the drive
+    # proposes the best of the rest, and when there is none the refusal says the only
+    # candidate is already held. An unreadable book is no exclusion and R2 still refuses.
+    held = held_contracts(getattr(state, "portfolio", None))
+    # And the contracts the ENGINE will refuse this very tick for a re-buy cool-off (a profit
+    # sale inside its 15 trading minutes, a loss inside the cooling-off), published on the cycle's
+    # result by `Engine.tick` after the exits and before this proposer runs. They are excluded
+    # the same way, before ranking: the drive nominated the top-ranked cooled-off contract, the
+    # engine refused it and the cycle ended, 7 to 14 cycles an hour on the recorded mornings.
+    cooled = dict(getattr(result, "cooled_off", None) or {})
+
     # Every contract `select_contract` asks the price of is one that passed each
     # other hard constraint, so this list is, when the selection comes back
     # empty, exactly the set the offered price (and only it) refused. Recorded
@@ -4350,11 +4870,16 @@ def _opening_drive_intents(
         return None if el is None else el.price
 
     def _offered(q: OptionQuote) -> float | None:
-        priced.append(q)
+        # A held contract is priced like any other (the exclusion is the LAST stage, so that
+        # it names a contract that passed everything else) but it is not a contract the offered
+        # price refused: left out of the record the refusal sentences are built from.
+        if q.occ_symbol not in held and q.occ_symbol not in cooled:
+            priced.append(q)
         return _offered_price(q)
 
     quote = select_contract(snapshot, reading, asof=asof, config=config,
-                            vols=vols, budget=budget, offered=_offered)
+                            vols=vols, budget=budget, offered=_offered, held=held,
+                            cooled_off=cooled)
     if quote is None:
         # The stages the selection just ran, counted over the same book: which one took the
         # survivors to zero, and which single rule alone would have left candidates. Built
@@ -4365,7 +4890,8 @@ def _opening_drive_intents(
         funnel = None
         try:
             funnel = drive_funnel(snapshot, reading, asof=asof, config=config,
-                                  vols=vols, budget=budget, offered=_offered_price)
+                                  vols=vols, budget=budget, offered=_offered_price,
+                                  held=held, cooled_off=cooled)
         except Exception:
             log.warning("drive: could not count the selection funnel", exc_info=True)
         line = _no_contract_reason(
@@ -4503,7 +5029,13 @@ def _opening_drive_intents(
                          "iv": quote.iv if quote.iv_known else None},
               "drive": {"direction": reading.direction, "move": reading.move,
                         "session_open": reading.session_open,
-                        "last": reading.last},
+                        "last": reading.last,
+                        # The chart the entry was made against (CHART-GATE): the numbers, the
+                        # bars' source and the newest bar's stamp, so a pass can be audited and
+                        # a veto compared with it. Absent -- not None -- with the gate off, so a
+                        # gate-off order's meta is the meta it always was.
+                        **({"chart": reading.chart.record()}
+                           if reading.chart is not None else {})},
               "factors": {"opening_drive": confidence}},
     )]
 
@@ -4698,6 +5230,8 @@ def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
         direction=str(drive.get("direction", "unknown")),
         move=drive.get("move"),
         at=at,
+        # The chart verdict this fire was made on (CHART-GATE), when the gate was on.
+        chart=drive.get("chart") if isinstance(drive.get("chart"), dict) else None,
     )
 
 
@@ -4870,7 +5404,7 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
     function existed, and says so. Never raises.
     """
     try:
-        from tbot.risk.exits import COOLOFF_AFTER_PROFIT
+        from tbot.risk.exits import COOLOFF_AFTER_PROFIT, COOLOFF_NEEDS_A_GAIN
         from tbot.storage.roundtrips import read_round_trips
 
         read = read_round_trips(conn)
@@ -4879,10 +5413,15 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
             return
         today = market_date(now)
         reasons = {str(r) for r in COOLOFF_AFTER_PROFIT}
+        needs_gain = {str(r) for r in COOLOFF_NEEDS_A_GAIN}
         sold = {}
         for trip in read[0]:
             reason = (trip.why_sold or {}).get("reason")
             closed = trip.closed_at
+            # A reason that is a gain only when the trip was one (a give-back that gapped under
+            # the price paid) is not a profit sale: the loss cooling-off holds it.
+            if reason in needs_gain and trip.exit_price < trip.entry_price:
+                continue
             if (reason in reasons and closed is not None and closed.tzinfo is not None
                     and market_date(closed) == today):
                 prior = sold.get(trip.occ_symbol)
@@ -5407,8 +5946,12 @@ def _make_proposer(config: dict, state: DashboardState,
                 # re-read" the opening drive enforces: a same-direction
                 # re-fire of one tag waits this long after its last fill.
                 last_fired=desk_fires,
+                # Its OWN key since 13 Oct 2026 (DRIVE-TRIGGER): the drive's gap went to one
+                # minute at the operator's request, and this desk has no move-change half to
+                # lean on, so it keeps the thirty minutes it always ran.
                 refire_min_gap_min=float(
-                    config.get("drive_refire_min_gap_min", 30.0)))
+                    config.get("signal_desk_refire_min_gap_min",
+                               DEFAULTS["signal_desk_refire_min_gap_min"])))
 
         except Exception as exc:
             log.exception("signal desk: propose_signal_desk raised; treated "
@@ -6217,6 +6760,80 @@ def _premarket_ms(value: object) -> str:
     return "-" if value is None else f"{float(value):.1f}"
 
 
+HELD_WATCH_KEYS: tuple[str, ...] = ("held_watch_mode", "held_watch_seconds",
+                                    "held_watch_max_requests_per_60s", "held_watch_suspend_warm")
+"""The watch's four keys, in the order the boot line shows them."""
+
+
+def _build_held_watch(config: dict, builder: WebullChainBuilder | None, *,
+                      read_only: bool) -> HeldWatch | None:
+    """The watch, or ``None`` -- which is the loop exactly as it was (HELD-WATCH-A).
+
+    ``None`` for ``off``, for any mode this build does not have (``act`` is refused long before
+    here, and is not read as ``publish`` if it ever arrived), for a reporting process beside a
+    live service (it must not read a venue the service is rate-limited on), and for a build with
+    no Webull chain builder (nothing to ask with). Never raises.
+    """
+    try:
+        if str(config.get("held_watch_mode")) != "publish" or read_only or builder is None:
+            return None
+        return HeldWatch(
+            builder=builder, mode="publish",
+            seconds=float(config["held_watch_seconds"]),
+            max_requests_per_60s=int(config["held_watch_max_requests_per_60s"]),
+            suspend_warm=bool(config["held_watch_suspend_warm"]),
+            recorder=HeldWatchRecorder(config["data_dir"]))
+    except Exception:
+        log.exception("could not build the held-position watch; the idle wait is the plain wait")
+        return None
+
+
+def _report_held_watch(config: dict, built_in: dict, rows: dict, env,
+                       watch: HeldWatch | None, *, builder_present: bool,
+                       read_only: bool) -> None:
+    """Say, at every boot, whether the watch runs, with what, and where each value came from.
+
+    The value and the SOURCE of each of the four keys (default, settings row, environment, or the
+    prod profile that clamped it), the way ``_report_exit_dials`` does; and why it is NOT running
+    when it is not, because a feature that is silently absent is the defect. Never raises.
+    """
+    try:
+        sources = value_sources(HELD_WATCH_KEYS, built_in, rows, env=env)
+        for key in HELD_WATCH_KEYS:
+            asked = rows[key] if str(sources[key]).startswith("settings row") else built_in.get(key)
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, held to {config[key]!r} by the "
+                                f"{config.get('profile', '?')} profile")
+        values = "; ".join(f"{k}={config[k]!r} [{sources[k]}]" for k in HELD_WATCH_KEYS)
+        if watch is not None:
+            log.info("held watch: ON, publish only (it places no order and changes no exit "
+                     "decision). Every %.1fs between cycles while a lot is held and the exchange "
+                     "is in session, at most %d option requests per 60 s inside the scan's "
+                     "window and a reserve of %d; a request starts only if its worst case "
+                     "(%.0fs) still fits before the next cycle is due, and a quote whose own "
+                     "stamp is older than the exits' fresh-bid bound is a gap, not a mark; the "
+                     "warm sweep %s while a lot is held. Values and where they came from: "
+                     "%s. Rollback: set held_watch_mode to off, then restart.",
+                     watch.seconds, watch.max_requests_per_60s,
+                     WATCH_NOISE_RESERVE, WATCH_REQUEST_WORST_S,
+                     "yields" if watch.suspend_warm else "keeps sweeping", values)
+            return
+        mode = config.get("held_watch_mode")
+        if mode == "off":
+            why = "held_watch_mode is off"
+        elif read_only:
+            why = "this is a reporting process, which must not read a venue the service is limited on"
+        elif not builder_present:
+            why = ("held_watch_mode is publish but there is no Webull chain builder in this "
+                   "process, so there is nothing to ask with")
+        else:
+            why = f"held_watch_mode {mode!r} is not a mode this build has"
+        log.info("held watch: OFF (%s); the idle wait is the plain wait. Values and where they "
+                 "came from: %s", why, values)
+    except Exception:
+        log.exception("could not report the held-position watch; trading is unaffected")
+
+
 def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     """Say, at every boot, what the cost gate will actually refuse and where each number came from.
 
@@ -6241,8 +6858,8 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     Never raises: this runs in ``build``, and a reporting fault must not stop the bot.
     """
     try:
-        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS), built_in, rows,
-                                env=env)
+        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS),
+                                built_in, rows, env=env)
         for key in (*COST_GATE_KEYS, *CAP_KEYS):
             # The value the source asked for, against the one the bot will run with: the prod
             # profile's floor and pin are applied after both, and a source that says
@@ -6270,6 +6887,15 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
                            for k in ENTRY_DECAY_KEYS))
         if decay["problem"]:
             log.error("%s", decay["problem"])
+        # DRIVE-NEXT-BEST (13 Oct 2026): how rich an expiry the opening drive may buy, its source,
+        # and -- above the shared +5 line -- plainly what buying through it pays. The reading
+        # names a prod profile's pin itself, so a row that asked for more is never read as obeyed.
+        band = reading["rich_band"]
+        (log.warning if band["widened"] else log.info)(
+            "opening drive rich-expiry band: %s. Values and where they came from: %s", band["text"],
+            "; ".join(f"{k}={band['values'][k]!r} [{band['sources'][k]}]" for k in RICH_BAND_KEYS))
+        if band["problem"]:
+            log.error("%s", band["problem"])
         return reading
     except Exception:
         log.exception("could not report the effective cost gate; trading is unaffected")
@@ -6277,12 +6903,21 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
 
 
 EXIT_DIAL_KEYS: tuple[str, ...] = ("stop_fraction", "loser_cut_enabled", "loser_cut_minutes",
-                                   "loser_cut_reach_dollars")
-"""The stop dial and the loser cut's three keys, in the order the boot line shows them."""
+                                   "loser_cut_reach_dollars", "giveback_enabled",
+                                   "giveback_gate_dollars", "giveback_fraction",
+                                   "exit_trend_mode")
+"""The stop dial, the loser cut's three keys, the give-back's two and the chart-reading exit's
+mode, in the boot line's order."""
 
 
-def _report_exit_dials(config: dict, built_in: dict, rows: dict, env) -> None:
+def _report_exit_dials(config: dict, built_in: dict, rows: dict, env,
+                       bar_stage_mode: str = "off") -> None:
     """Say, at every boot, what the stop and the early cut are and where each came from.
+
+    PROFIT-TURN (13 Oct 2026) extends the same line to the give-back rung and the
+    chart-reading exit (``exit_trend_mode``), with each value's SOURCE, and says -- at ERROR --
+    when the chart-reading exit is "act" and the Webull bar book it reads is not ``on``: a rung
+    switched on that cannot fire. ``bar_stage_mode`` is the bar stage's mode.
 
     STACK-1 / DYN-LITE. The dials ship at the ladder's own values, so the line is INFO and says
     so. A WARNING when the stop has been tightened and the cut is OFF: the replay
@@ -6301,16 +6936,360 @@ def _report_exit_dials(config: dict, built_in: dict, rows: dict, env) -> None:
                  sources["loser_cut_enabled"], config["loser_cut_minutes"],
                  sources["loser_cut_minutes"], config["loser_cut_reach_dollars"],
                  sources["loser_cut_reach_dollars"])
+        gb_on = bool(config["giveback_enabled"])
+        # The cut ships OFF (13 Oct 2026, the lead's decision after the replay of the LIVE code:
+        # the 10-minute cut was the costly part of the new ladder). Said plainly where the
+        # operator reads it, with what the replay showed and the one row that turns it on.
+        cut_note = ("" if cut_on else
+                    "; shipped OFF on 13 Oct 2026: on the 11 / 14 recorded real lots the "
+                    "10-minute cut cost -$22 / -$18 against the old ladder (three lots under "
+                    "their price at minute 11 went on to +$12 to +$15 and were sold at a loss), "
+                    "below the 30-window floor so not a finding either way; "
+                    "loser_cut_enabled true (or TBOT_LOSER_CUT_ENABLED=true) turns it on, then "
+                    "a restart")
+        log.info("exit ladder (PROFIT-TURN): give-back %s (giveback_enabled=%r [%s]; once a "
+                 "fresh printed bid has been +$%r a contract above the price paid [%s], a "
+                 "fresh printed bid %.0f%% of that peak gain (at least two ticks) below the "
+                 "highest one since the fill is a sale [%s]); stop %.0f%% "
+                 "[%s]; loser cut %s [%s]%s. Paper only: a prod profile runs the old ladder",
+                 "ON" if gb_on else "OFF", gb_on, sources["giveback_enabled"],
+                 config["giveback_gate_dollars"], sources["giveback_gate_dollars"],
+                 float(config["giveback_fraction"]) * 100.0, sources["giveback_fraction"],
+                 stop * 100.0, sources["stop_fraction"], "ON" if cut_on else "OFF",
+                 sources["loser_cut_enabled"], cut_note)
+        trend_mode = str(config["exit_trend_mode"])
+        bars_on = bar_stage_mode == "on"
+        log.info("exit ladder (PROFIT-TURN): chart-reading exit %s (exit_trend_mode=%r [%s]; "
+                 "a lot IN PROFIT is sold when the closed 1-minute bars break their own "
+                 "10-bar channel against it, never a loss, bars closed and 60 s old). Bars: "
+                 "the Webull bar book, mode %s%s. Paper only: a prod profile runs it off",
+                 {"act": "ON", "shadow": "SHADOW (shown, never acted on)",
+                  "off": "OFF"}.get(trend_mode, trend_mode),
+                 trend_mode, sources["exit_trend_mode"], bar_stage_mode,
+                 "" if bars_on or trend_mode == "off" else
+                 " -- NOT ON: the rung has no chart to read and will fire nothing; "
+                 "set TBOT_WEBULL_BARS=on or switch exit_trend_mode off")
+        if trend_mode == "act" and not bars_on:
+            log.error("exit_trend_mode is 'act' but the Webull bar book is %r, not 'on': the "
+                      "chart-reading exit will fire NOTHING. A rung that is switched on and "
+                      "cannot fire is a false promise; turn the bars on or the mode off",
+                      bar_stage_mode)
+        # A row seeded from the OLD default (STACK-1's first boot wrote stop_fraction 0.5)
+        # outranks the new one, so the merge alone changes nothing: said here, with the one
+        # command that clears exactly that row by name. Only while the give-back master is ON --
+        # with it OFF the rows are the documented rollback. `loser_cut_enabled` is not in the
+        # list: its seeded false IS the default again (the cut ships OFF), and a row of true
+        # was chosen by somebody, not seeded.
+        # Only a row that holds the OLD default itself: a row of 0.20 was chosen by somebody.
+        old_defaults = {"stop_fraction": 0.50}
+        stale = [k for k, old in old_defaults.items()
+                 if str(sources[k]).startswith("settings row (the built-in default is")
+                 and config.get(k) == old and config.get("profile") != "prod"]
+        if stale and gb_on:
+            log.warning("a settings row holds a value other than the built-in default for %s, "
+                        "and the row wins: if it was seeded from the old default rather than "
+                        "chosen, the PROFIT-TURN ladder is NOT what this process runs. Clear "
+                        "it by name: %s", ", ".join(stale), remedy_for(*stale))
         if stop < 0.50 and not cut_on:
             log.warning(
                 "the stop is %.0f%%, tighter than the ladder's own 50%%, and the loser cut is "
-                "OFF. The replay priced a tighter stop WITHOUT the early cut at -$171 / -$104 "
-                "against no stop on two sets of real lots (the whipsawed ones: "
-                "docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md section 4.8); with the "
-                "cut it was never worse. Tighten the stop together with "
-                "TBOT_LOSER_CUT_ENABLED=true, or put stop_fraction back to 0.5", stop * 100.0)
+                "OFF. The research replay priced a tighter stop WITHOUT the early cut at "
+                "-$171 / -$104 against no stop on two sets of real lots (the whipsawed ones: "
+                "docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md section 4.8), and "
+                "with the cut it was never worse; the replay of the LIVE code "
+                "(docs/profit-turn.md) found the 10-minute cut the costly part (-$22 / -$18) and "
+                "the stop alone level (+$4 / -$5), all below the 30-window floor. The cut ships "
+                "OFF and the stop at this value: a decision, not a finding. TBOT_LOSER_CUT_"
+                "ENABLED=true turns the cut on; stop_fraction 0.5 puts the stop back",
+                stop * 100.0)
     except Exception:
         log.exception("could not report the exit dials; trading is unaffected")
+
+
+EXIT_FILL_KEYS: tuple[str, ...] = ("exit_first_concession_ticks", "exit_retry_max_in_cycle")
+"""The two keys that say how an exit is offered, in the boot line's order (EXIT-FILL)."""
+
+
+def _make_exit_requote(builder: WebullChainBuilder | None, *, read_only: bool):
+    """The engine's reader of ONE held contract's freshest quote, or ``None`` (EXIT-FILL).
+
+    A closure over the Webull chain builder's :meth:`~tbot.data.webull_chain.WebullChainBuilder.
+    refresh`: one batched option request for the one symbol, no stock print, counted on the same
+    shared rate ledger the scan and the watch use, skipped (never waited for) when that window or
+    any breaker says no. ``None`` for a build with no builder, a reporting process, and a
+    configuration with the retry off, so the engine then has no reader and prices a retry off the
+    cycle's own book. The closure never raises into the engine. It returns the bid, ask, sizes
+    and the VENUE's stamp (:func:`usable_quote_stamp`, which refuses a stamp from the future); a
+    row the venue answered one-sidedly or without a stamp is the engine's to refuse
+    (:meth:`Engine._requoted`).
+    """
+    if builder is None or read_only:
+        return None
+
+    def requote(occ: str) -> ExitRequote | None:
+        wall = dt.datetime.now(dt.UTC)
+        refresh = builder.refresh([occ], wall, purpose="held", with_stock=False)
+        answer = refresh.answers.get(occ)
+        if answer is None:
+            return None
+        q = answer.quote
+        return ExitRequote(
+            bid=q.bid, ask=q.ask, bid_size=q.bid_size, ask_size=q.ask_size,
+            quoted_at=usable_quote_stamp(answer, refresh.received_at or wall))
+
+    return requote
+
+
+def _report_exit_fill(config: dict, built_in: dict, rows: dict, env) -> str:
+    """Say, at every boot, how an exit is offered and where each number came from (EXIT-FILL).
+
+    A refused or conceded order is silent -- one row of the exits page -- and the two counts
+    change the price every exit is offered at and whether one is sent twice in a cycle, so the
+    value and the SOURCE (default, settings row, environment, or the prod profile that pinned it)
+    of each is logged at INFO. A source that asked for a value the prod profile replaced is said
+    so, never shown as obeyed. Never raises: this runs in ``build``.
+    """
+    try:
+        sources = value_sources(EXIT_FILL_KEYS, built_in, rows, env=env)
+        for key in EXIT_FILL_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                try:
+                    asked = int(str(raw).strip())
+                except (TypeError, ValueError):
+                    asked = raw
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
+                                f"by the {config.get('profile', '?')} profile")
+        ticks = int(config["exit_first_concession_ticks"])
+        retries = int(config["exit_retry_max_in_cycle"])
+        if ticks > 0:
+            offer = (f"the first offer of an exit is placed {ticks} tick(s) under the printed bid "
+                     f"({2 * ticks} on a stop, trail, session end, expiry or unpriceable lot), "
+                     f"never under 85% of it and never above it")
+        else:
+            offer = "the first offer of an exit is placed AT the printed bid"
+        if retries > 0:
+            again = (f"a declined exit is offered again up to {retries} more time(s) inside the "
+                     f"same cycle, {ticks} tick(s) further down each, only once the previous "
+                     f"order is confirmed terminal and the venue says nothing rests on the "
+                     f"contract")
+        else:
+            again = "a declined exit waits for the next cycle"
+        line = (f"exit fill ({config.get('profile', '?')}): {offer}; {again}. Values and where "
+                f"they came from: " + "; ".join(f"{k}={config[k]!r} [{sources[k]}]"
+                                                for k in EXIT_FILL_KEYS)
+                + ". Paper only: a prod profile offers every exit once, at the printed bid. "
+                  "Rollback: set both to 0, then restart")
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report the exit-fill dials; trading is unaffected")
+        return ""
+
+
+CHART_GATE_BOOT_KEYS: tuple[str, ...] = (
+    "chart_gate_enabled", "chart_gate_mode", "chart_gate_rsi_ceiling", "chart_gate_rsi_floor",
+    "chart_gate_ema_period", "drive_refire_min_gap_min", "drive_refire_gap_chart_agrees_min",
+    "drive_refire_min_move_change", "drive_refire_min_move_change_when_chart_agrees",
+    "drive_refire_directional")
+"""The keys the chart gate and the drive's re-fire rule are made of, in the order the boot line
+shows them."""
+
+
+def _report_chart_gate(config: dict, built_in: dict, rows: dict, env) -> str:
+    """Say, at every boot, what the drive's chart gate and re-fire rule are and where each number
+    came from (CHART-GATE, 13 Oct 2026).
+
+    A refusal is silent -- one row of the refusals page -- and the gate changes which entries the
+    drive may take, so the value and the SOURCE (default, settings row, environment, or the
+    profile that pinned it) of every number it is made of is logged at INFO: the gate's switch,
+    its three thresholds, the standing re-entry gap and move change and the two numbers that
+    apply only when the chart agrees, and whether the move condition is one-sided. A source that
+    asked for a value the prod profile replaced is said so, never shown as obeyed. Never raises:
+    this runs in ``build``.
+    """
+    try:
+        sources = value_sources(CHART_GATE_BOOT_KEYS, built_in, rows, env=env)
+        for key in CHART_GATE_BOOT_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                # The line's own value, parsed as its key's type: `built_in` is the
+                # configuration AFTER the profile's pin, so a line that asked for the paper
+                # value on a prod host would otherwise show as obeyed.
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                shipped = DEFAULTS.get(key)
+                try:
+                    if isinstance(shipped, bool):
+                        asked = str(raw).strip().lower() in ("1", "true", "yes", "on")
+                    elif isinstance(shipped, (int, float)):
+                        asked = float(raw)
+                    elif isinstance(shipped, str):
+                        asked = str(raw).strip().lower()
+                    else:
+                        asked = raw
+                except (TypeError, ValueError):
+                    asked = raw
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
+                                f"by the {config.get('profile', '?')} profile")
+        mode = chart_gate_mode(config)
+        # The gap that APPLIES when the chart agrees is the smaller of the two (`read_drive`):
+        # at one minute on paper the chart-agrees number is moot, and printing its 10 would say
+        # the drive waits longer than it does.
+        agree_gap = config.get("drive_refire_gap_chart_agrees_min")
+        base_gap = config.get("drive_refire_min_gap_min")
+        if isinstance(agree_gap, (int, float)) and isinstance(base_gap, (int, float)):
+            agree_gap = min(agree_gap, base_gap)
+        agree_change = config.get("drive_refire_min_move_change_when_chart_agrees")
+        change = config.get("drive_refire_min_move_change")
+        shape = ("one-sided: a re-entry on the same side needs the move to EXTEND, a fade is "
+                 "refused" if config.get("drive_refire_directional") is True
+                 else "symmetric (any change of the move counts as a new signal)")
+        terms = (f"MACD(12,26,9) histogram with the move and not shrinking, last close on its "
+                 f"side of the {config.get('chart_gate_ema_period')}-bar EMA, RSI(14) under "
+                 f"{config.get('chart_gate_rsi_ceiling')} going up / over "
+                 f"{config.get('chart_gate_rsi_floor')} going down")
+        speed = (f"When it agrees a re-entry waits {agree_gap}m and a "
+                 f"{(agree_change or 0.0):.2%} change (otherwise "
+                 f"{config.get('drive_refire_min_gap_min')}m and {(change or 0.0):.2%})")
+        if mode == "veto":
+            text = (f"the drive reads the five-minute chart (closed bars) before it buys and "
+                    f"REFUSES when it disagrees: {terms}; an unreadable chart refuses too. "
+                    f"{speed}")
+        elif mode == "record":
+            text = (f"the drive reads the five-minute chart (closed bars) on every drive read "
+                    f"and RECORDS the verdict, and refuses NOTHING (an unreadable chart "
+                    f"included): {terms}. {speed}. One row to the veto: chart_gate_mode veto")
+        else:
+            text = (f"the drive does NOT read the chart; a re-entry waits "
+                    f"{config.get('drive_refire_min_gap_min')}m and a {(change or 0.0):.2%} change")
+        line = (f"chart gate {mode.upper()}: {text}; the re-fire's move condition is "
+                f"{shape}. Values and where they came from: "
+                + "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]"
+                            for k in CHART_GATE_BOOT_KEYS))
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report the chart gate; trading is unaffected")
+        return ""
+
+
+DRIVE_TRIGGER_BOOT_KEYS: tuple[str, ...] = (
+    "opening_drive_move_threshold", "drive_refire_min_gap_min", "drive_refire_min_move_change",
+    "drive_refire_min_move_change_when_chart_agrees", "drive_refire_gap_chart_agrees_min",
+    "signal_desk_refire_min_gap_min")
+"""The keys the drive's trigger and re-entry gap are made of, in the order the boot line shows
+them (DRIVE-TRIGGER, 13 Oct 2026)."""
+
+DRIVE_TRIGGER_OLD_VALUES: dict[str, float] = dict(DRIVE_TRIGGER_ROLLBACK)
+"""The two values these keys held before DRIVE-TRIGGER: the value an earlier seeding wrote into
+every settings table, and the documented rollback. Read from :data:`tbot.config.
+DRIVE_TRIGGER_ROLLBACK`, which holds them as literals; a second copy here would be the defect
+this change exists to end."""
+
+
+def _report_drive_trigger(config: dict, built_in: dict, rows: dict, env) -> str:
+    """Say, at every boot, what the opening drive's trigger and re-entry gap are, where each came
+    from, and when a settings row is holding the old value (DRIVE-TRIGGER, 13 Oct 2026).
+
+    The line names the trigger in percent with its SOURCE (default, settings row, environment, or
+    the prod profile that floored it), the re-entry gap and move change with theirs, and what the
+    change is and is not: the operator asked for an earlier trigger on 13 Oct, the measured fact
+    is that on 13 Oct the trigger was crossed by the first five-minute bar and the first order
+    came at 12:59 because the contract funnel found no contract, an earlier trigger moves a fire
+    by minutes and may add noise entries, and no edge is claimed. With the gap under thirty
+    minutes it also says what the removed gap lets happen and what bounds it.
+
+    A row that outranks the new default is said at WARNING with the one command that clears it
+    BY NAME. A row at the old value cannot be told from an earlier seeding by its value (these
+    two keys are old, so every table seeded before this change holds one), so the line says both
+    readings and never calls it a deliberate rollback that needs nothing. Never raises: this
+    runs in ``build``.
+    """
+    try:
+        sources = value_sources(DRIVE_TRIGGER_BOOT_KEYS, built_in, rows, env=env)
+        for key in DRIVE_TRIGGER_BOOT_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                try:
+                    asked = float(raw)
+                except (TypeError, ValueError):
+                    asked = raw
+            if key in config and isinstance(asked, (int, float)) and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, running {config[key]!r}: "
+                                f"held by the {config.get('profile', '?')} profile's floor or "
+                                f"by the key's range")
+        trigger = float(config["opening_drive_move_threshold"])
+        gap = float(config["drive_refire_min_gap_min"])
+        change = float(config["drive_refire_min_move_change"])
+        agree_change = float(config["drive_refire_min_move_change_when_chart_agrees"])
+        agree_gap = min(float(config["drive_refire_gap_chart_agrees_min"]), gap)
+        chart_on = config.get("chart_gate_enabled") is True
+        if gap < DRIVE_TRIGGER_OLD_VALUES["drive_refire_min_gap_min"]:
+            gap_text = (
+                f"the re-entry gap is {gap:g} minute(s), the floor and never zero (zero would "
+                f"delete the time half of the guard against one reading bought twice). What "
+                f"that lets happen: a second, third or later lot can be bought on each new "
+                f"{(min(change, agree_change) if chart_on else change):.2%} change in the move, "
+                f"in the SAME direction as the first, in a steady rally (pyramiding into "
+                f"strength: the same buys-after-it-moved shape as two lots in one rally). The "
+                f"clock is no longer the limit; these are: "
+                f"{config.get('max_concurrent_positions')} position slots (R15), a "
+                f"{float(config.get('max_position_fraction', 0)):.0%} share per position (R2), "
+                f"the total exposure cap, R7's daily friction budget and "
+                f"{config.get('max_trades_per_day')} trades a day (R16)")
+        else:
+            gap_text = (f"the re-entry gap is the standing {gap:g} minutes, so a previous lot "
+                        f"has had its hold before another is bought on the same move")
+        when_agrees = (f" ({agree_change:.2%} when the chart agrees, after {agree_gap:g} "
+                       f"minute(s))" if chart_on else "")
+        line = (
+            f"drive trigger: the opening drive fires on a move of {trigger:.2%} from the open "
+            f"[{sources['opening_drive_move_threshold']}]; {gap_text} "
+            f"[{sources['drive_refire_min_gap_min']}]. The operator asked for an earlier "
+            f"trigger on 13 Oct; the measured fact is that on 13 Oct the trigger was crossed by "
+            f"the first 5-minute bar and the first order came at 12:59 because the contract "
+            f"funnel found no contract; an earlier trigger moves a fire by minutes and may add "
+            f"noise entries; no edge is claimed. Paper only: a prod profile keeps "
+            f"{DRIVE_TRIGGER_OLD_VALUES['opening_drive_move_threshold']:.2%} and "
+            f"{DRIVE_TRIGGER_OLD_VALUES['drive_refire_min_gap_min']:g} minutes, whatever a row "
+            f"or a line says. A re-entry needs the move to have changed by {change:.2%}"
+            f"{when_agrees}. Values and where they came from: "
+            + "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]"
+                        for k in DRIVE_TRIGGER_BOOT_KEYS))
+        log.info("%s", line)
+        # A settings row outranks a default. These two keys are OLD: a row at the old value is
+        # also what an earlier boot seeded, and the value cannot say which it is.
+        if config.get("profile") != "prod":
+            for key, old in DRIVE_TRIGGER_OLD_VALUES.items():
+                if not str(sources[key]).startswith("settings row"):
+                    continue
+                row = rows.get(key)
+                if row == old:
+                    log.warning(
+                        "settings row %s holds %r, the value before 13 Oct 2026, and the row "
+                        "outranks the new built-in default %r. If the operator set it to go back, "
+                        "this is the documented rollback and nothing needs doing; if it was "
+                        "seeded by an earlier boot, this process is NOT running the new value. "
+                        "A value cannot say which, so the boot says it every start. Clear it by "
+                        "name: %s", key, row, DEFAULTS.get(key), remedy_for(key))
+                elif row != DEFAULTS.get(key):
+                    log.warning(
+                        "settings row %s holds %r and outranks the built-in default %r. Clear "
+                        "it by name: %s", key, row, DEFAULTS.get(key), remedy_for(key))
+        return line
+    except Exception:
+        log.exception("could not report the drive trigger; trading is unaffected")
+        return ""
 
 
 def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
@@ -7098,6 +8077,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                     [p.occ_symbol for p in dashboard.portfolio.open_positions]
                     if dashboard is not None and dashboard.portfolio is not None
                     else []),
+                # HELD-WATCH-A: while a lot is held the warm sweep yields its batches to the
+                # watch that reads that lot between cycles. Only when the watch will actually run
+                # (mode `publish`, not a reporting process); with `off` both stay the builder's
+                # own defaults and the scan asks exactly what it always did.
+                suspend_warm_while_held=(config["held_watch_mode"] == "publish"
+                                         and bool(config["held_watch_suspend_warm"])
+                                         and not read_only),
+                watch_max_requests_per_60s=int(config["held_watch_max_requests_per_60s"]),
             )
         else:
             log.error("%s is set, but the shared Webull reader could not be "
@@ -7584,8 +8571,30 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         stop_fraction=float(config["stop_fraction"]),
         loser_cut_enabled=bool(config["loser_cut_enabled"]),
         loser_cut_minutes=float(config["loser_cut_minutes"]),
-        loser_cut_reach_dollars=float(config["loser_cut_reach_dollars"]))
-    _report_exit_dials(config, _built_in, _settings_rows, _merged_env)
+        loser_cut_reach_dollars=float(config["loser_cut_reach_dollars"]),
+        # PROFIT-TURN (13 Oct 2026): the give-back rung, the same place and the same
+        # post-`apply_overlay` `config`. ON on paper, pinned OFF on prod (`PROD_PINNED`); the
+        # field's dataclass default is OFF, so every other `ExitRules` is unaffected.
+        giveback_enabled=bool(config["giveback_enabled"]),
+        giveback_gate_dollars=float(config["giveback_gate_dollars"]),
+        giveback_fraction=float(config["giveback_fraction"]),
+        # PROFIT-TURN: the chart-reading exit's mode. This field was set by NOBODY before
+        # 13 Oct 2026 (its dataclass default "off" reached the engine, and no key existed), so
+        # "act" would have been a silent no-op; the verdict's producer is
+        # `Engine._trend_verdict`, fed by `fetch_bars` below. "act" on paper, "off" pinned on
+        # prod (`PROD_PINNED`).
+        trend_mode=str(config["exit_trend_mode"]),
+        # EXIT-FILL (13 Oct 2026): how an exit is OFFERED, the one place the two counts reach
+        # the engine, off the same post-`apply_overlay` `config`. Paper: 3 ticks and one retry;
+        # a prod profile is pinned at 0 and 0 (`EXIT_FILL_PINNED`). The fields' dataclass
+        # defaults are 0, so every other `ExitRules` is unaffected.
+        first_concession_ticks=int(config["exit_first_concession_ticks"]),
+        retry_max_in_cycle=int(config["exit_retry_max_in_cycle"]))
+    _report_exit_dials(config, _built_in, _settings_rows, _merged_env,
+                       bar_stage_mode=bar_stage.mode)
+    _report_exit_fill(config, _built_in, _settings_rows, _merged_env)
+    _report_chart_gate(config, _built_in, _settings_rows, _merged_env)
+    _report_drive_trigger(config, _built_in, _settings_rows, _merged_env)
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,
@@ -7622,7 +8631,21 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         known_order_key=_known_order_key,
         marks=get_marks,
         held_quotes=get_held_quotes,
+        # PROFIT-TURN: the closed 1-minute bars the chart-reading exit reads -- the Webull bar
+        # book the opening drive already reads (`drive_input`), asked at the exit stage's own
+        # clock, and only while that book is the one that DECIDES (mode `on`): in `shadow` it
+        # is "fetched, recorded and measured" and a decision does not rest on it. No new
+        # provider and no new request: `trading_series` reads what `_BarStage.refresh` already
+        # fetched this cycle, and it never raises.
+        fetch_bars=(lambda at: bar_stage.trading_series("1m", at)
+                    if bar_stage.mode == "on" else None),
         dry_run=bool(config["dry_run"]),
+        # EXIT-FILL: the freshest printed bid of one held contract, for an in-cycle exit retry.
+        # Built only while the retry is on and this is not a reporting process; `None` leaves
+        # the retry pricing off the cycle's own book.
+        exit_requote=_make_exit_requote(
+            webull_chain_builder if int(config["exit_retry_max_in_cycle"]) > 0 else None,
+            read_only=read_only),
         # EA-2: the exit-arms shadow. On unless `exit_arms_shadow_enabled` is
         # false (EA-2-FOLLOW-1, ship-on); the ledger connection is where the
         # `exit_shadow` rows go and nothing else.
@@ -7702,7 +8725,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         registry=registry, bar_stage=bar_stage, quote_reader=quote_reader,
         read_only=read_only)
 
+    # The held-position watch (HELD-WATCH-A). `None` in `off`, in a reporting build and with no
+    # Webull chain builder: the idle wait is then the plain wait, byte for byte.
+    held_watch = _build_held_watch(config, webull_chain_builder, read_only=read_only)
+    _report_held_watch(config, _built_in, _settings_rows, _merged_env, held_watch,
+                       builder_present=webull_chain_builder is not None, read_only=read_only)
+
     return Application(
+        held_watch=held_watch,
         watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),
         read_only=read_only,
         discovered_entries=discovered_entries,

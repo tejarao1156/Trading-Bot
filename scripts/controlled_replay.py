@@ -4,6 +4,12 @@ arms' recorded per-cycle JSONL (design §6.1, `research.controlled_replay
 .report.RTHCycleRecord`) into the OLD-vs-NEW report §6 describes, and exit
 with the code §6.5's table names.
 
+    python scripts/controlled_replay.py validate \\
+        --session 2026-09-25 --arm OLD.jsonl \\
+        --book-root ~/.trading-bot/parquet --ledger-copy LEDGER_COPY.sqlite3 \\
+        --log logs/tbot.err.log [--book-visibility ingest_ts|ingesting_cycle] \\
+        [--tolerances TOLERANCES.json] [--out validation.json]
+
     python scripts/controlled_replay.py compare \\
         --old OLD.jsonl --new NEW.jsonl --out report.json \\
         [--repo-root . --old-sha 1ff0438 --new-sha 20b69fe \\
@@ -20,16 +26,26 @@ against ever doing that against the *live* bot or ledger from an
 unsupervised script). Producing `OLD.jsonl`/`NEW.jsonl` in the first place
 means actually driving both arms through `orchestrate.drive_segment`
 against a real recorded session -- an operational run this repository does
-not yet have a recorded dataset to perform (design §0, §9 D1/D3), so this
-CLI's own job starts one step later, at "two JSONL files already exist".
+not yet have a recorded dataset to perform (design §0, §9 D1/D3), so both
+subcommands start one step later, at "an arm's JSONL already exists".
 
-`--validation-report` is likewise not produced here: it is a
-`research.controlled_replay.validate.write_validation_report` artifact from
-a separate, real V1-V9 run (§7) against the live ledger and per-cycle log --
-inputs this script never reads either. Without one, `sessions_valid` fails
-closed to `False` (CLAUDE.md §2 "unknown is not zero"): this harness has not
-been shown to reproduce reality, so the verdict can never exceed INVALID,
-regardless of how good OLD-vs-NEW looks on paper.
+`validate` is the one place this script reads a recorded day: it loads the
+option-book parquet, the bot's log and a `mode=ro` COPY of the ledger through
+`research.controlled_replay.inputs.load_session` (the live ledger's own path is
+refused; nothing here reaches the network or loads `.env`), judges one arm's
+JSONL against it with the checks a recorded day and one arm can answer (V1, V2,
+V3 and V5), and writes the `validate.write_validation_report` artifact that
+`compare --validation-report` reads. It names every check it did NOT run (V4,
+V6, V7, V8, V9) and why, and V4 and V7 are gating, so for now no session it
+judges can be called valid: the exit code is INVALID (2) however well V1-V5
+did. A recording the loader refuses (a gap beyond tolerance, the live ledger)
+exits 2 with the cause and writes no report.
+
+`--validation-report` is therefore produced by `validate`, not here in
+`compare`. Without one, `sessions_valid` fails closed to `False` (CLAUDE.md §2
+"unknown is not zero"): this harness has not been shown to reproduce reality,
+so the verdict can never exceed INVALID, regardless of how good OLD-vs-NEW
+looks on paper.
 
 **The exit code is the verdict, not a banner** (§6.5's own table): 0 only
 when the harness validated, both arms cleared the sample floor and NEW is
@@ -45,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime as dt
 import json
 import sys
 from collections.abc import Mapping
@@ -53,10 +70,30 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from research.controlled_replay import compare, report, validate
+from research.controlled_replay import compare, inputs, report, validate
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TOLERANCES_PATH = REPO_ROOT / "research" / "controlled_replay" / "tolerances.json"
+
+#: Checks `validate` cannot run from a recorded day and one arm's JSONL, and why. Named
+#: in its output so an absence is never left for the reader to infer (design §7: a
+#: gating check that was never run counts as a failure, not as a pass).
+NOT_RUN: dict[str, str] = {
+    "V4_refusal_counts": (
+        "the live side (ledger `rejection` rows) has no verified mapping onto the arm's "
+        "priced-candidate failures and error strings; a count on a guessed mapping can "
+        "pass vacuously"
+    ),
+    "V6_fill_realism": "reported, not gating, and not wired into this subcommand yet",
+    "V7_drive_match": (
+        "the arm's own drive reading is not in its per-cycle JSONL (RTHCycleRecord has no "
+        "drive field); recomputing it from the loader's bars would measure the input "
+        "tier, not the arm, and is not recorded as V7"
+    ),
+    "V8_isolation": "needs the run's writes-outside-scratch and foreign-tbot counters, "
+    "which a per-cycle JSONL does not carry",
+    "V9_determinism": "needs two runs of the same segment",
+}
 
 
 def _default_merge_ledger(path: str | None) -> dict[str, str]:
@@ -416,6 +453,73 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return result["verdict_exit_code"]
 
 
+def _cmd_validate(args: argparse.Namespace) -> int:
+    """Load one recorded day, judge one arm against it, write the evidence `compare`
+    reads. The one caller of `inputs.load_session` outside its own `main()`.
+
+    Every refusal is an exit, not a traceback, and none of them leaves a report: a
+    stale `--out` from an earlier run must never be mistaken for this run's evidence,
+    so a run that cannot judge writes nothing.
+    """
+    tolerances = validate.load_tolerances(args.tolerances)
+    try:
+        session = inputs.load_session(
+            args.session,
+            book_root=args.book_root,
+            ledger_copy=args.ledger_copy,
+            log_path=args.log,
+            book_visibility=args.book_visibility,
+        )
+    except (inputs.SessionRecordingGap, inputs.LiveLedgerRefused, FileNotFoundError) as exc:
+        print(f"controlled_replay validate: REFUSED {args.session}: {exc}")
+        return int(report.VerdictExit.INVALID)
+
+    records = report.read_jsonl(Path(args.arm))
+    results = (
+        validate.check_v1_level_match(records, session.summaries, tolerances=tolerances),
+        validate.check_v2_candidate_count(records, session.summaries, tolerances=tolerances),
+        validate.check_v3_buy_match(
+            records, session.live_buy_decisions(), tolerances=tolerances
+        ),
+        validate.check_v5_exit_match(
+            records, session.live_sell_fills(), tolerances=tolerances
+        ),
+    )
+    # `seam_missing=False`: an arm that produced per-cycle records booted, and
+    # `ArmRunner.boot` raises the instant a seam probe fails (design §4.2), so there is
+    # no record from an arm with a missing seam.
+    verdict = validate.SessionValidation(
+        session=args.session.isoformat(),
+        checks={r.check_id: r for r in results},
+        seam_missing=False,
+    )
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    validate.write_validation_report([verdict], tolerances, out_path)
+
+    valid = validate.session_is_valid(verdict, tolerances)
+    exit_code = report.VerdictExit.VALIDATED if valid else report.VerdictExit.INVALID
+    not_run = [
+        check_id
+        for check_id in (*tolerances.gating_checks, *NOT_RUN)
+        if check_id not in verdict.checks
+    ]
+    book = session.provenance["book"]
+    print(f"controlled_replay validate: session={args.session} {exit_code.name} "
+          f"(exit {int(exit_code)})")
+    for result in results:
+        print(f"  {result.check_id}: {'PASS' if result.passed else 'FAIL'} -- {result.detail}")
+    for check_id in dict.fromkeys(not_run):
+        gating = " (gating)" if check_id in tolerances.gating_checks else ""
+        print(f"  not run: {check_id}{gating} -- "
+              f"{NOT_RUN.get(check_id, 'not computed by this subcommand')}")
+    print(f"  book: sources={book['sources']} tiers={book['tier_by_snapshot']} "
+          f"mixed_sources={book['mixed_sources']} visibility={book['visibility']}")
+    print(f"  fills: venues={session.provenance['ledger']['fill_venues']}")
+    print(f"  validation report written to {out_path}")
+    return int(exit_code)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -444,6 +548,37 @@ def main(argv: list[str] | None = None) -> int:
         help="tolerances.json to check --validation-report's recorded hash against",
     )
     compare_ap.set_defaults(func=_cmd_compare)
+
+    validate_ap = sub.add_parser(
+        "validate",
+        help="judge one arm's JSONL against one recorded day and write the validation report",
+    )
+    validate_ap.add_argument(
+        "--session", required=True, type=dt.date.fromisoformat, help="the recorded day, YYYY-MM-DD"
+    )
+    validate_ap.add_argument("--arm", required=True, help="the arm's per-cycle JSONL for that day")
+    validate_ap.add_argument(
+        "--book-root", required=True, help="the option-book parquet root (holds option_book/)"
+    )
+    validate_ap.add_argument(
+        "--ledger-copy",
+        required=True,
+        help="a mode=ro COPY of the ledger (the live ledger's own path is refused)",
+    )
+    validate_ap.add_argument("--log", required=True, help="the bot's log (tbot.err.log)")
+    validate_ap.add_argument(
+        "--book-visibility",
+        choices=(inputs.BOOK_VISIBILITY_STRICT, inputs.BOOK_VISIBILITY_CYCLE),
+        default=inputs.BOOK_VISIBILITY_STRICT,
+        help="how a book read becomes visible to a cycle (see inputs.load_session)",
+    )
+    validate_ap.add_argument("--out", default="controlled_replay_validation.json")
+    validate_ap.add_argument(
+        "--tolerances",
+        default=str(DEFAULT_TOLERANCES_PATH),
+        help="tolerances.json; its hash is written into the report",
+    )
+    validate_ap.set_defaults(func=_cmd_validate)
 
     args = ap.parse_args(argv)
     return args.func(args)

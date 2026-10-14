@@ -55,6 +55,7 @@ from tbot.data.webull_chain import SOURCE_NAME as CHAIN_SOURCE
 from tbot.learning.premarket import PremarketRecorder
 from tbot.market_calendar import session_for
 from tbot.storage import premarket_call as store
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 
 ROOT = pathlib.Path(app_mod.__file__).resolve().parents[2]
 BASELINE = ROOT / "scripts" / "dead_symbols_baseline.txt"

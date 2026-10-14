@@ -37,6 +37,7 @@ from tbot.engine import CycleResult
 from tbot.market_calendar import ET
 from tbot.ops.health import Level, SourceRegistry
 from tbot.storage.bar_book import BarBook
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.test_opening_drive import EXPIRY, _quote, _series, _snapshot
 
 DAY = dt.date(2026, 9, 8)                       # a normal Tuesday

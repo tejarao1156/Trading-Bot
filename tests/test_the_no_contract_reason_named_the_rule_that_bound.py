@@ -46,6 +46,7 @@ from tbot.market_calendar import ET, session_for
 from tbot.ops.health import Level
 from tbot.web.api import create_app
 from tests._recorded_drive_chains import BASE, VARIANTS, recorded_chains, vols_for
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 LIVE_CAP = 137.95
@@ -354,12 +355,15 @@ def test_the_no_contract_reason_reached_the_ledger_the_panel_and_the_chip(
               and r["detail"].startswith("opening drive")]
     assert [r["detail"] for r in stored] == [line]
 
-    # the chip: the drive's own reason it fired, then why it bought nothing
+    # the chip: why it bought nothing FIRST (DRIVE-NEXT-BEST round 2: the chip is clipped at the
+    # ledger's 400 and the reading sentence is long on a fire the chart gate read, so a
+    # reading-first chip lost the cause), then the drive's own reason it fired
     drive = client.get("/api/opening_drive").json()
     reading = app.dashboard.opening_drive
     assert drive["why"] == reading.why
-    assert drive["why"].startswith("+0.50% from the 400.00 open clears"), drive["why"]
-    assert words in drive["why"] and len(drive["why"]) <= 400, drive["why"]
+    assert drive["why"].startswith("no contract: " + words), drive["why"]
+    assert "+0.50% from the 400.00 open clears" in drive["why"], drive["why"]
+    assert len(drive["why"]) <= 400, drive["why"]
     assert drive["fires"] is True and drive["direction"] == "up"
 
 

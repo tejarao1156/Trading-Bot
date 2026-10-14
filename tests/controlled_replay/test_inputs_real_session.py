@@ -11,6 +11,13 @@ with the reason -- anywhere else. 2026-09-25 (Friday) is pinned because it is a
 closed, complete session; the counts below were taken from the stores directly
 (SQL, `grep`, pyarrow) and are re-derived independently inside each test, never
 read back from the loader.
+
+They also skip, with the reason, once a pinned day has left the stores (a rotated
+log, a pruned partition, a replaced ledger): that is history leaving, not a loader
+regression, and a merge gate must not fail on it (CR-6-FOLLOW; the guard is
+`_real_store_support.py`, its tests `test_inputs_real_store_guard.py`). The live
+ledger is copied only after the log and the book have shown the day is there. A day
+the stores DO hold as recorded is still judged strictly: loader against store.
 """
 
 from __future__ import annotations
@@ -19,23 +26,33 @@ import dataclasses
 import datetime as dt
 import os
 import re
-import shutil
 import sqlite3
-import tempfile
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import pyarrow.parquet as pq
 import pytest
 
 from research.controlled_replay import inputs as m
 from research.controlled_replay import report, validate
+from tests.controlled_replay import _real_store_support as support
+from tests.controlled_replay import _session_fixture as fx
 
 ET = ZoneInfo("America/New_York")
 ROOT = Path(__file__).resolve().parents[2]
 TOLERANCES = ROOT / "research" / "controlled_replay" / "tolerances.json"
 FRIDAY = dt.date(2026, 9, 25)
 MONDAY = dt.date(2026, 9, 28)
+
+# What the stores held for each pinned day when it was recorded, taken from the raw
+# stores (grep, pyarrow, SQL) and never from the loader. The guard that decides a SKIP
+# and the assertions that decide a FAIL read these same names: a pinned figure exists
+# once (`test_a_pinned_count_was_asserted_by_one_number_and_skipped_on_another`).
+FRIDAY_SUMMARIES = 388  # cycle-summary lines in the log, and so cycles
+FRIDAY_BOOK_READS = 274  # distinct (snapshot_key, ingest_ts) inside the session
+FRIDAY_BUYS = 5
+FRIDAY_FILLS = 12
+FRIDAY_SELLS = 6
+MONDAY_SUMMARIES = 389  # counted from the log on 13 Oct 2026
 
 
 def _find_log() -> Path | None:
@@ -59,12 +76,16 @@ def real_stores():
             "the recorded stores (~/.trading-bot parquet + ledger, and the bot's log) are not "
             "on this machine; CR-6's real-data proof runs only where they are"
         )
-    scratch = Path(tempfile.mkdtemp(prefix="cr6-ledger-"))
+    # The copy of the live ledger is NOT taken here: `stores["ledger"]` takes it the first
+    # time something asks, which is after a day's guard has shown the day is in the
+    # stores. A run on a machine whose log has been rotated never opens the ledger.
+    stores = support.RecordedStores(
+        book_root=book_root, log=log, copy_live_ledger=m.copy_live_ledger_readonly
+    )
     try:
-        copy = m.copy_live_ledger_readonly(scratch / "ledger_copy.sqlite3")
-        yield {"book_root": book_root, "ledger": copy, "log": log}
+        yield stores
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        stores.cleanup()
 
 
 def _load(stores, day):
@@ -75,11 +96,18 @@ def _load(stores, day):
 
 @pytest.fixture(scope="session")
 def friday(real_stores):
+    support.require_recorded_day(
+        real_stores, FRIDAY, summaries=FRIDAY_SUMMARIES, book_reads=FRIDAY_BOOK_READS
+    )
+    support.require_ledger_counts(
+        real_stores, FRIDAY, buys=FRIDAY_BUYS, fills=FRIDAY_FILLS, sells=FRIDAY_SELLS
+    )
     return _load(real_stores, FRIDAY)
 
 
 @pytest.fixture(scope="session")
 def monday(real_stores):
+    support.require_recorded_day(real_stores, MONDAY, summaries=MONDAY_SUMMARIES)
     return m.load_session(
         MONDAY, book_root=real_stores["book_root"], ledger_copy=real_stores["ledger"],
         log_path=real_stores["log"], book_visibility="ingesting_cycle",
@@ -198,55 +226,39 @@ def test_the_replay_harness_only_ever_saw_synthetic_data(friday, real_stores, to
     replay of Friday 2026-09-25, loaded from the real stores, must validate --
     with the live side measured against counts taken from the stores DIRECTLY."""
     # -- what the stores hold, counted without the loader --------------------
-    log_lines = [
-        ln for ln in Path(real_stores["log"]).read_text(errors="replace").splitlines()
-        if ln.startswith("2026-09-25 ")
-    ]
-    summary_re = re.compile(r"ET INFO\s+\d\d:\d\d:\d\d L\d\s+news \d+/\d+\s+chain \d+\s+cand \d+")
-    log_summaries = sum(1 for ln in log_lines if summary_re.search(ln))
-    conn = sqlite3.connect(f"file:{real_stores['ledger']}?mode=ro", uri=True)
-    buys = conn.execute(
-        "SELECT COUNT(*) FROM decision WHERE action='buy' AND as_of >= '2026-09-25T04:00:00' "
-        "AND as_of < '2026-09-26T04:00:00'"
-    ).fetchone()[0]
-    fills = conn.execute(
-        "SELECT COUNT(*), SUM(qty < 0) FROM fill WHERE filled_at >= '2026-09-25T04:00:00' "
-        "AND filled_at < '2026-09-26T04:00:00'"
-    ).fetchone()
-    conn.close()
-    book_reads = set()
-    day = real_stores["book_root"] / "option_book" / "date=2026-09-25"
+    log_summaries = support.count_log_summaries(real_stores["log"], [FRIDAY])[FRIDAY]
+    buys, fills, sells = support.ledger_counts(real_stores["ledger"], FRIDAY)
+    book_reads = support.book_reads_in_window(real_stores["book_root"], FRIDAY)
     open_, close = friday.window_open, friday.window_close
-    for path in sorted(day.glob("*.parquet")):
-        for key, ingest in zip(
-            *(pq.read_table(path, columns=["snapshot_key", "ingest_ts"]).column(c).to_pylist()
-              for c in ("snapshot_key", "ingest_ts")),
-            strict=True,
-        ):
-            if open_ <= ingest.astimezone(ET) <= close:
-                book_reads.add((key, ingest))
 
     # -- the loader agrees with the stores -----------------------------------
-    assert log_summaries == 388 == len(friday.summaries)
-    assert buys == 5 == len(friday.live_buy_decisions())
-    assert fills == (12, 6) and len(friday.rows("fill")) == 12 and len(friday.live_sell_fills()) == 6
-    assert len([r for r in friday.book if open_ <= r.ingest_ts <= close]) == len(book_reads) == 274
-    assert len(friday.cycle_stamps) == 388
+    assert log_summaries == FRIDAY_SUMMARIES == len(friday.summaries)
+    assert buys == FRIDAY_BUYS == len(friday.live_buy_decisions())
+    assert (fills, sells) == (FRIDAY_FILLS, FRIDAY_SELLS)
+    assert len(friday.rows("fill")) == FRIDAY_FILLS and len(friday.live_sell_fills()) == FRIDAY_SELLS
+    assert (
+        len([r for r in friday.book if open_ <= r.ingest_ts <= close])
+        == book_reads == FRIDAY_BOOK_READS
+    )
+    assert len(friday.cycle_stamps) == FRIDAY_SUMMARIES
 
     # -- CR-5 reproduces its known result on the real session ----------------
     # The replay judged is built from the raw stores by a route that shares no code
     # with the loader (see `_independent_records`), so V1/V2/V3/V5 compare two
     # separate readings of the recording, not the loader with itself.
     independent = _independent_records(real_stores, FRIDAY, friday.cycle_stamps)
-    assert len(independent) == 388 == len(friday.summaries)
-    assert sum(len(r.orders) for r in independent) == 5
-    assert sum(len(r.exits) for r in independent) == 6
+    assert len(independent) == FRIDAY_SUMMARIES == len(friday.summaries)
+    assert sum(len(r.orders) for r in independent) == FRIDAY_BUYS
+    assert sum(len(r.exits) for r in independent) == FRIDAY_SELLS
     checks = _v_checks(independent, friday, tolerances)
     assert {k: v.passed for k, v in checks.items()} == dict.fromkeys(("V1", "V2", "V3", "V5"), True)
-    assert checks["V1"].measured["total"] == checks["V2"].measured["total"] == 388
-    assert checks["V3"].measured["live_total"] == checks["V3"].measured["replay_total"] == 5
-    assert checks["V3"].measured["matched"] == 5
-    assert checks["V5"].measured["live_total"] == 6 and checks["V5"].measured["matched"] == 6
+    assert checks["V1"].measured["total"] == checks["V2"].measured["total"] == FRIDAY_SUMMARIES
+    assert (
+        checks["V3"].measured["live_total"] == checks["V3"].measured["replay_total"] == FRIDAY_BUYS
+    )
+    assert checks["V3"].measured["matched"] == FRIDAY_BUYS
+    assert checks["V5"].measured["live_total"] == FRIDAY_SELLS
+    assert checks["V5"].measured["matched"] == FRIDAY_SELLS
     # ... and the two routes agree cycle by cycle, not just in the totals
     by_at = {r.at: r for r in independent}
     for reading in friday.summaries:
@@ -288,13 +300,14 @@ def test_a_broken_replay_passed_validation_on_the_real_session(friday, tolerance
 
 def test_the_real_session_is_a_single_source_recorded_delayed_book(friday):
     book = friday.provenance["book"]
-    assert book["sources"] == {"cboe_delayed": 274} and book["mixed_sources"] is False
-    assert book["tier_by_snapshot"] == {"recorded_delayed": 274}
+    assert book["sources"] == {"cboe_delayed": FRIDAY_BOOK_READS}
+    assert book["mixed_sources"] is False
+    assert book["tier_by_snapshot"] == {"recorded_delayed": FRIDAY_BOOK_READS}
     assert book["ingest_clock"]["cboe_delayed"]["is_cycle_clock"] is True  # F1 holds for Cboe
     assert friday.provenance["bars"]["tier"] == "reconstructed_from_log"
-    assert friday.provenance["ledger"]["fill_venues"] == {"webull": 12}
+    assert friday.provenance["ledger"]["fill_venues"] == {"webull": FRIDAY_FILLS}
     cycles = friday.provenance["cycles"]  # the 60 s cadence the gap tolerance is built on
-    assert cycles["n"] == 388 and 55 <= cycles["median_spacing_s"] <= 65
+    assert cycles["n"] == FRIDAY_SUMMARIES and 55 <= cycles["median_spacing_s"] <= 65
     assert friday.solved_rate is None  # `solved_rate` is null on every recorded row: unknown, not zero
     assert friday.provenance["log"]["unattached_in_window"] >= 0
 
@@ -318,16 +331,25 @@ def test_the_strict_rule_refused_a_session_whose_book_was_recorded(real_stores):
     09:30:55. Under the design's strict rule that cycle has no book and the session
     is refused -- with the cause named -- until the caller opts in to
     `ingesting_cycle`."""
+    support.require_recorded_day(real_stores, MONDAY, summaries=MONDAY_SUMMARIES)
     with pytest.raises(m.SessionRecordingGap) as caught:
         _load(real_stores, MONDAY)
     assert any("ingesting_cycle" in g.detail for g in caught.value.gaps)
 
 
-def test_a_session_with_no_recorded_book_was_loaded(real_stores):
+def test_a_session_with_no_recorded_book_was_loaded(real_stores, tmp_path):
     """There is no `date=2026-09-23` partition on disk at all. A replay of that day
-    must be refused, not served an empty book."""
+    must be refused, not served an empty book. The refusal is about the BOOK, so the
+    ledger it is handed is an empty one in the real DDL, not a 177 MB copy of the
+    live one: the property needs no ledger rows, and a run should not read the live
+    ledger to prove a partition is absent."""
+    empty_ledger = tmp_path / "empty_ledger.sqlite3"
+    fx.make_ledger(empty_ledger).close()
     with pytest.raises(m.SessionRecordingGap) as caught:
-        _load(real_stores, dt.date(2026, 9, 23))
+        m.load_session(
+            dt.date(2026, 9, 23), book_root=real_stores["book_root"],
+            ledger_copy=empty_ledger, log_path=real_stores["log"],
+        )
     assert caught.value.gaps[0].kind == "book_partition_missing"
 
 
@@ -337,6 +359,7 @@ def test_a_session_whose_log_could_not_be_read_loaded_with_the_book_check_off(re
     mixed nasdaq/cboe book. It is refused, and the cause is named. The premise is
     re-derived from the store: the ledger holds no health event on or before that
     day (F9), which is why the session's health tier is `unrecorded`."""
+    support.require_partition(real_stores, dt.date(2026, 9, 18))
     with pytest.raises(m.SessionRecordingGap) as caught:
         _load(real_stores, dt.date(2026, 9, 18))
     assert [g.kind for g in caught.value.gaps] == ["log_summary_missing"]

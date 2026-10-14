@@ -45,6 +45,7 @@ from tbot.ops.health import Level
 from tbot.risk.portfolio import Portfolio, affordable_cap
 from tbot.storage.config_table import BOUNDS, RELATIONS, validate_overlay
 from tests.legacy_caps import LEGACY_CAPS
+from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 
 NEW = "opening_drive_first_entry_min"
 OLD = "opening_drive_start_min"

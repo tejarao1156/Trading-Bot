@@ -33,6 +33,7 @@ from tbot.research.metrics import MIN_SAMPLE
 from tbot.research.option_book_replay import BookQuote
 from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tests.legacy_caps import LEGACY_CAPS
+from tests.legacy_drive_trigger import legacy_drive_trigger  # noqa: F401
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "replay_open_clocks.py"

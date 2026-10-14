@@ -106,6 +106,40 @@ PANELS = [
     ("Premarket state",     "premarket-asof", False),
     ("Bars block",          "bars",         False),
     ("Drive chip",          "c-drive",      False),
+    # PANEL-COVERAGE. Painted by the page and never listed here, so a blank one would have
+    # gone unnoticed: the existing guard only ran PANELS -> page (every row here exists on
+    # the page), never page -> PANELS. Each of these draws an honest sentence when its
+    # endpoint did not answer or has nothing to say, so none may be blank; the ones that can
+    # legitimately be empty are marked and say why. A new painted id that is not listed here
+    # or excused in the guard fails
+    # tests/test_a_dashboard_panel_was_added_and_the_browser_check_never_looked_at_it.py.
+    ("Forecast note",       "fcastnote",    False),   # the reason, or the horizon text
+    ("News to trade",       "n2t",          False),   # cards, "did not answer" or the note
+    ("Ranked signals",      "signals",      False),   # rows, or one row saying why none
+    ("What happened last time", "precedent", False),  # rows, or one row saying why none
+    ("Model layer",         "router",       False),   # "off"/"denied" or the enabled rows
+    ("Book freshness",      "freshness",    False),   # "no chain this cycle" or nine rows
+    ("Strategy grading",    "learnpaths",   False),   # rows, "no path graded yet" or "did not answer"
+    ("Readiness summary",   "readysummary", False),   # the verdict sentence, or "no verdict yet"
+    ("Daily research run", "researchdaily", False),  # the panel, on every path (RESEARCH-RUNNER, merged beside PANEL-COVERAGE)
+    ("Daily research run state", "researchdaily-asof", False),  # the as-of caption, written on every path
+    # The four captions that carry the option chain's age under the market-context panels
+    # (ctxCaption). A blank one is a chain with no age on it, which is stale data not
+    # visibly stale.
+    ("Put/call caption",    "cap-pc",       False),
+    ("Contracts caption",   "cap-week",     False),
+    ("Expiry caption",      "cap-fwd",      False),
+    ("Traded caption",      "cap-fwdc",     False),
+    # Empty is legitimate here: calendarBlock draws a block only for a calendar that has
+    # lapsed or is pencilled in. Covered, confirmed calendars draw nothing, which is the
+    # healthy state.
+    ("Calendar warnings",   "calendar",     True),
+    # Header chips drawn through `draw()`. Their text is set unconditionally (chip()), so a
+    # blank one is the chip failing. c-ext, c-cal, c-view and the global strip are hidden
+    # by design and are excused in the guard with their reasons instead.
+    ("Orders chip",         "c-mode",       False),
+    ("Chain chip",          "c-chain",      False),
+    ("Open positions chip", "c-open",       False),
 ]
 
 # UI-3. Every figure the Home tab shows and every container a chart is drawn
