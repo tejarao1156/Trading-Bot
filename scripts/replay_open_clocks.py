@@ -21,7 +21,8 @@ the design; this file implements it and nothing else.
 
 **The frozen protocol.**
 
-* Signal: ``|last - official open| / open >= 0.30%`` at the clock, on the
+* Signal: ``|last - official open| / open >= opening_drive_move_threshold`` (0.30% when this
+  protocol was frozen; the shipped value is read, and printed in the report header) at the clock, on the
   snapshot's *own* real-time ``underlying_last``. One official open per date:
   the first value read after the 09:30 bar is final and is never revised in
   the run. A second value for the same date produces a sensitivity line, not a

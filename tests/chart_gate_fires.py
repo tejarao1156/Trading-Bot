@@ -154,6 +154,9 @@ def print_fades(entries) -> None:
 def _config(rule_set: str) -> dict:
     cfg = load_config({}) | {"opening_drive_max_fires_per_day": 15,
                              "opening_drive_end_min": 360.0,
+                             # pinned: this tool's rule sets are "the drive as 9e5245d ran" at
+                             # 0.30%; the shipped trigger is 0.15% since 13 Oct (DRIVE-TRIGGER)
+                             "opening_drive_move_threshold": 0.0030,
                              "drive_refire_min_gap_min": 30.0,
                              "drive_refire_min_move_change": 0.003,
                              "learning_mode": True}

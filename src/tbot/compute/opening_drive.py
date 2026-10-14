@@ -2,10 +2,12 @@
 
 From 09:31 Eastern (``opening_drive_first_entry_min``, default 1.0 minutes after
 the **official** session open; 16.0 restores the old 09:46) to the window's end
-(09:58 in prod, 15:00 on paper), if TSLA has moved at least +/-0.30% from the
-official open, buy the nearest expiry inside the days-to-expiry cap in the
+(09:58 in prod, 15:00 on paper), if TSLA has moved at least ``opening_drive_move_threshold``
+from the official open (+/-0.15% on paper since 13 Oct 2026, +/-0.30% on a prod profile and
+before that), buy the nearest expiry inside the days-to-expiry cap in the
 direction of the move, once a day, and let the existing exit rules manage it
-out. That is the whole strategy. What follows is why it is in the lab.
+out. That is the whole strategy. What follows is why it is in the lab. (The 0.30% in the
+history below is the number as it stood when each thing was measured.)
 
 **The 09:31 start was asked for, not found.** The operator asked for it five
 times between 28 Sep and 3 Oct 2026 and approved it on paper (one contract, all
@@ -259,7 +261,7 @@ without this floor the strategy would propose all year and never place anything.
 _MOVE_EPS = 1e-9
 """Slack on the threshold comparison, so a move of exactly the threshold fires.
 
-The rule is "at least +/-0.30%", and in binary floating point
+The rule is "at least the trigger" (0.30% when this was written), and in binary floating point
 ``(401.20 - 400.00) / 400.00`` is ``0.0029999999999999714``, not ``0.0030``. A
 bare ``>=`` therefore refuses the exact boundary the rule is written to include,
 and refuses it for reasons that have nothing to do with the market. The slack is
@@ -294,6 +296,7 @@ CHART_GATE_KEY = "chart_gate_enabled"
 CHART_REFIRE_GAP_KEY = "drive_refire_gap_chart_agrees_min"
 MOVE_CHANGE_KEY = "drive_refire_min_move_change"
 MOVE_CHANGE_AGREES_KEY = "drive_refire_min_move_change_when_chart_agrees"
+TRIGGER_KEY = "opening_drive_move_threshold"
 DIRECTIONAL_KEY = "drive_refire_directional"
 _RSI_CEILING_KEY = "chart_gate_rsi_ceiling"
 _RSI_FLOOR_KEY = "chart_gate_rsi_floor"
@@ -399,6 +402,28 @@ def chart_gate_enabled(config: dict) -> bool:
         return False
     profile = str(config.get("profile", PROD)).strip().lower() or PROD
     return profile != PROD
+
+
+def _trigger(config: dict) -> float:
+    """The move from the official open that arms the drive (``opening_drive_move_threshold``).
+
+    The configured value, else the SHIPPED default read from :data:`tbot.config.DEFAULTS` -- never
+    a literal copy of it. The reader used to say ``config.get(key, 0.0030)`` in four places, and
+    a copy of a number is what is left behind when the number moves (DRIVE-TRIGGER, 13 Oct 2026:
+    ``test_a_hard_coded_point_three_percent_survived_the_key_change``).
+    """
+    return float(config.get(TRIGGER_KEY, DEFAULTS[TRIGGER_KEY]))
+
+
+def _refire_change(config: dict) -> float:
+    """The change in the move a re-entry needs (``drive_refire_min_move_change``), declared.
+
+    The configured value, else the SHIPPED default of THAT key. It does not fall back to the
+    trigger, as it did until the key was declared: a re-fire's move condition is its own number
+    and moves with the trigger only when somebody says so
+    (``test_the_refire_rule_moved_with_the_trigger_without_being_declared``).
+    """
+    return float(config.get(MOVE_CHANGE_KEY, DEFAULTS[MOVE_CHANGE_KEY]))
 
 
 def _chart_number(config: dict, key: str) -> float:
@@ -1133,8 +1158,11 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
 
     The ONE thing the gate adds besides the veto is the re-entry gap: after a fire the drive
     waits ``drive_refire_gap_chart_agrees_min`` (10) instead of ``drive_refire_min_gap_min``
-    (30) -- only when the gate is on and the chart agrees with this move. The move-change
-    condition and the daily cap are the ones they were.
+    -- only when the gate is on and the chart agrees with this move, and NEVER longer than the
+    base gap (the smaller of the two is taken). The base gap is 30 on a prod profile and 1.0 on
+    paper since 13 Oct 2026 (DRIVE-TRIGGER), where the chart-agrees number is moot and the
+    re-entry is bounded by the move change instead. The move-change condition and the daily cap
+    are the ones they were.
     """
     if now.tzinfo is None:
         raise ValueError("timestamp must be timezone-aware")
@@ -1245,7 +1273,7 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     refire_gap: float | None = None
     refire_change: float | None = None
     if chart_gate_enabled(config):
-        cleared = float(config.get("opening_drive_move_threshold", 0.0030))
+        cleared = _trigger(config)
         if abs(move) + _MOVE_EPS >= cleared:
             asked = chart if chart is not None else ChartInput(
                 None, source, "the caller supplied no chart input")
@@ -1257,10 +1285,8 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
                 # shortens a wait for a chart that agrees, it does not lengthen one.
                 refire_gap = min(float(config.get("drive_refire_min_gap_min", 120.0)),
                                  _chart_number(config, CHART_REFIRE_GAP_KEY))
-                refire_change = min(
-                    float(config.get(MOVE_CHANGE_KEY, config.get(
-                        "opening_drive_move_threshold", 0.003))),
-                    _chart_number(config, MOVE_CHANGE_AGREES_KEY))
+                refire_change = min(_refire_change(config),
+                                    _chart_number(config, MOVE_CHANGE_AGREES_KEY))
 
     # Asked AFTER the move is known, because a re-fire is permitted only on a
     # move that differs from the one already traded -- see `blocked`. The gate
@@ -1273,14 +1299,12 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
             min_gap_min=(refire_gap if refire_gap is not None
                          else float(config.get("drive_refire_min_gap_min", 120.0))),
             min_move_change=(refire_change if refire_change is not None
-                             else float(config.get(
-                                 MOVE_CHANGE_KEY,
-                                 config.get("opening_drive_move_threshold", 0.003)))),
+                             else _refire_change(config)),
             directional=config.get(DIRECTIONAL_KEY, False) is True)
         if blocked is not None:
             return no(blocked, in_window=True, move=move, session_open=open_px,
                       last=last, bar_age_s=bar_age, verdict=verdict)
-    threshold = float(config.get("opening_drive_move_threshold", 0.0030))
+    threshold = _trigger(config)
     if abs(move) + _MOVE_EPS < threshold:
         return no(f"{move:+.2%} is inside the +/-{threshold:.2%} threshold",
                   in_window=True, move=move, session_open=open_px, last=last,

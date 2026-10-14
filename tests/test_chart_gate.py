@@ -66,6 +66,7 @@ from tbot.storage.config_table import BOUNDS, validate_overlay
 from tests.chart_gate_replay import BOOK_SESSIONS, five_minute_series, verdict_at
 from tests.chart_gate_tape import NOW, find_cut, spec, tape, wave
 from tests.legacy_cost_gate import LEGACY_COST_GATE
+from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 from tests.test_quick_profit_fix_rollback import _Rows, _Table
 
@@ -115,8 +116,12 @@ def _drive_bars(*, open_px: float = 400.0, last_px: float = 402.0,
 @pytest.fixture()
 def cfg():
     """The shipped paper configuration, one fire a day and the drive's own two-hour horizon."""
+    # Pinned to the 0.30% trigger and thirty-minute base gap this file was written on, ON
+    # PURPOSE (13 Oct 2026, DRIVE-TRIGGER): its figures are "+0.50% clears 0.30%" and a chart-
+    # agrees gap of ten SHORTENING a base of thirty. What ships is `tests/test_drive_trigger.py`.
     return load_config({}) | {"opening_drive_max_fires_per_day": 1,
-                              "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON}
+                              "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON,
+                              **LEGACY_DRIVE_TRIGGER}
 
 
 def _read(cfg, chart, *, series=None, now=NOW, log=None, config_over=None):
@@ -601,9 +606,10 @@ def test_a_drive_caller_never_passed_the_chart():
 
 def test_the_new_keys_are_read_by_one_module_only():
     """``drive_refire_gap_chart_agrees_min`` and the gate switch are read in the drive and
-    nowhere else (``app.py`` only NAMES them, in the boot line). The signal desk reads
-    ``drive_refire_min_gap_min`` for its own re-fire hold and must keep reading THAT key: the desk
-    is not a chart-gated path and its gap is not shortened."""
+    nowhere else (``app.py`` only NAMES them, in the boot lines). The signal desk reads its OWN
+    re-fire key (``signal_desk_refire_min_gap_min``: it read ``drive_refire_min_gap_min`` until
+    DRIVE-TRIGGER, 13 Oct 2026, took the drive's gap to one minute) and must never read the
+    chart-agrees key: the desk is not a chart-gated path and its gap is not shortened."""
     allowed = {"config.py", "storage/config_table.py", "compute/opening_drive.py", "app.py"}
     for key in KEYS:
         found = sorted(str(p.relative_to(SRC)) for p in SRC.rglob("*.py")
@@ -611,7 +617,8 @@ def test_the_new_keys_are_read_by_one_module_only():
         assert set(found) <= allowed, (key, found)
         assert "compute/opening_drive.py" in found or "config.py" in found
     text = (SRC / "app.py").read_text()
-    assert 'config.get("drive_refire_min_gap_min", 30.0)' in text
+    assert 'config.get("signal_desk_refire_min_gap_min"' in text
+    assert 'config.get("drive_refire_min_gap_min", 30.0)' not in text
     # every mention of the new keys in app.py is the boot report's, never a decision's
     tree = ast.parse(text)
     for top in tree.body:
@@ -623,7 +630,8 @@ def test_the_new_keys_are_read_by_one_module_only():
         mentions = [n for n in ast.walk(top) if isinstance(n, ast.Constant)
                     and n.value in KEYS]
         if mentions:
-            assert name in {"CHART_GATE_BOOT_KEYS", "_report_chart_gate"}, (name, mentions)
+            assert name in {"CHART_GATE_BOOT_KEYS", "_report_chart_gate",
+                            "DRIVE_TRIGGER_BOOT_KEYS", "_report_drive_trigger"}, (name, mentions)
 
 
 # =========================================================================================
@@ -871,7 +879,9 @@ def test_the_pass_was_recorded_with_the_order_and_survived_the_fill(drive_app, s
     # the chip says so, in the drive's own `why`
     chip = TestClient(create_app(app.dashboard)).get("/api/opening_drive").json()
     assert chip["fires"] is True and chip["why"] == reading.why
-    assert "chart agrees" in chip["why"] and "clears +/-0.30%" in chip["why"]
+    # the trigger the app RUNS, never a typed 0.30% (it is 0.15% on paper since 13 Oct 2026)
+    trigger = app.config["opening_drive_move_threshold"]
+    assert "chart agrees" in chip["why"] and f"clears +/-{trigger:.2%}" in chip["why"]
     # the trades list passes the drive's meta through whole
     assert _why_bought(intents[0].meta)["drive"]["chart"] == drive["chart"]
 

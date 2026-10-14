@@ -429,7 +429,7 @@ def replay_drive_history(bars: list[DailyBar], *,
     Point-in-time: each day's signal and outcome use only that day's own open
     and close (see the module docstring for exactly what "close" stands in
     for, and why). ``threshold`` should be
-    ``config.get("opening_drive_move_threshold", 0.0030)`` and
+    ``config.get("opening_drive_move_threshold", DEFAULTS["opening_drive_move_threshold"])`` and
     :data:`tbot.compute.opening_drive._MOVE_EPS` is applied exactly as the live
     ``read_drive`` applies it, imported rather than retyped so the two cannot
     drift apart.

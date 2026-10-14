@@ -101,5 +101,7 @@ def test_the_chart_keys_changed_a_decision_with_the_gate_off():
 
 def test_the_declared_move_change_is_what_the_reader_fell_back_to():
     """On a shipped configuration the declared default IS the old fallback (the move threshold's
-    own default), so declaring it changed no number."""
-    assert DEFAULTS[MOVE_CHANGE_KEY] == DEFAULTS["opening_drive_move_threshold"]
+    own default, 0.003 then), so declaring it changed no number. The trigger has since moved to
+    0.0015 on paper by decision (DRIVE-TRIGGER); the declared re-fire number did not follow it."""
+    from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
+    assert DEFAULTS[MOVE_CHANGE_KEY] == LEGACY_DRIVE_TRIGGER["opening_drive_move_threshold"]

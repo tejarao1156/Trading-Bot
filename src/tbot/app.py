@@ -97,7 +97,7 @@ from tbot.compute.repricer import reprice
 from tbot.compute.shock import read_shock
 from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.compute.timeto import market_date
-from tbot.config import DEFAULTS, load_config
+from tbot.config import DEFAULTS, DRIVE_TRIGGER_ROLLBACK, load_config
 from tbot.data.bars import (
     BarSeries,
     StockAnalysisBarClient,
@@ -3567,7 +3567,8 @@ class _BarStage:
             record = open_basis_from_reader(
                 self._reader, self.symbol, at=at, bar_open=live.session_open,
                 bar_source="webull 1m bar" if self.mode == "on" else "stockanalysis bar",
-                threshold=float(config.get("opening_drive_move_threshold", 0.0030)))
+                threshold=float(config.get(
+                    "opening_drive_move_threshold", DEFAULTS["opening_drive_move_threshold"])))
             log.info("open_basis: %s", record.line())
         except Exception:
             log.exception("webull bars: the open record line failed")
@@ -5881,8 +5882,12 @@ def _make_proposer(config: dict, state: DashboardState,
                 # re-read" the opening drive enforces: a same-direction
                 # re-fire of one tag waits this long after its last fill.
                 last_fired=desk_fires,
+                # Its OWN key since 13 Oct 2026 (DRIVE-TRIGGER): the drive's gap went to one
+                # minute at the operator's request, and this desk has no move-change half to
+                # lean on, so it keeps the thirty minutes it always ran.
                 refire_min_gap_min=float(
-                    config.get("drive_refire_min_gap_min", 30.0)))
+                    config.get("signal_desk_refire_min_gap_min",
+                               DEFAULTS["signal_desk_refire_min_gap_min"])))
 
         except Exception as exc:
             log.exception("signal desk: propose_signal_desk raised; treated "
@@ -6974,7 +6979,13 @@ def _report_chart_gate(config: dict, built_in: dict, rows: dict, env) -> str:
                 sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
                                 f"by the {config.get('profile', '?')} profile")
         on = config.get("chart_gate_enabled") is True
+        # The gap that APPLIES when the chart agrees is the smaller of the two (`read_drive`):
+        # at one minute on paper the chart-agrees number is moot, and printing its 10 would say
+        # the drive waits longer than it does.
         agree_gap = config.get("drive_refire_gap_chart_agrees_min")
+        base_gap = config.get("drive_refire_min_gap_min")
+        if isinstance(agree_gap, (int, float)) and isinstance(base_gap, (int, float)):
+            agree_gap = min(agree_gap, base_gap)
         agree_change = config.get("drive_refire_min_move_change_when_chart_agrees")
         change = config.get("drive_refire_min_move_change")
         shape = ("one-sided: a re-entry on the same side needs the move to EXTEND, a fade is "
@@ -7001,6 +7012,118 @@ def _report_chart_gate(config: dict, built_in: dict, rows: dict, env) -> str:
         return line
     except Exception:
         log.exception("could not report the chart gate; trading is unaffected")
+        return ""
+
+
+DRIVE_TRIGGER_BOOT_KEYS: tuple[str, ...] = (
+    "opening_drive_move_threshold", "drive_refire_min_gap_min", "drive_refire_min_move_change",
+    "drive_refire_min_move_change_when_chart_agrees", "drive_refire_gap_chart_agrees_min",
+    "signal_desk_refire_min_gap_min")
+"""The keys the drive's trigger and re-entry gap are made of, in the order the boot line shows
+them (DRIVE-TRIGGER, 13 Oct 2026)."""
+
+DRIVE_TRIGGER_OLD_VALUES: dict[str, float] = dict(DRIVE_TRIGGER_ROLLBACK)
+"""The two values these keys held before DRIVE-TRIGGER: the value an earlier seeding wrote into
+every settings table, and the documented rollback. Read from :data:`tbot.config.
+DRIVE_TRIGGER_ROLLBACK`, which holds them as literals; a second copy here would be the defect
+this change exists to end."""
+
+
+def _report_drive_trigger(config: dict, built_in: dict, rows: dict, env) -> str:
+    """Say, at every boot, what the opening drive's trigger and re-entry gap are, where each came
+    from, and when a settings row is holding the old value (DRIVE-TRIGGER, 13 Oct 2026).
+
+    The line names the trigger in percent with its SOURCE (default, settings row, environment, or
+    the prod profile that floored it), the re-entry gap and move change with theirs, and what the
+    change is and is not: the operator asked for an earlier trigger on 13 Oct, the measured fact
+    is that on 13 Oct the trigger was crossed by the first five-minute bar and the first order
+    came at 12:59 because the contract funnel found no contract, an earlier trigger moves a fire
+    by minutes and may add noise entries, and no edge is claimed. With the gap under thirty
+    minutes it also says what the removed gap lets happen and what bounds it.
+
+    A row that outranks the new default is said at WARNING with the one command that clears it
+    BY NAME. A row at the old value cannot be told from an earlier seeding by its value (these
+    two keys are old, so every table seeded before this change holds one), so the line says both
+    readings and never calls it a deliberate rollback that needs nothing. Never raises: this
+    runs in ``build``.
+    """
+    try:
+        sources = value_sources(DRIVE_TRIGGER_BOOT_KEYS, built_in, rows, env=env)
+        for key in DRIVE_TRIGGER_BOOT_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                try:
+                    asked = float(raw)
+                except (TypeError, ValueError):
+                    asked = raw
+            if key in config and isinstance(asked, (int, float)) and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, running {config[key]!r}: "
+                                f"held by the {config.get('profile', '?')} profile's floor or "
+                                f"by the key's range")
+        trigger = float(config["opening_drive_move_threshold"])
+        gap = float(config["drive_refire_min_gap_min"])
+        change = float(config["drive_refire_min_move_change"])
+        agree_change = float(config["drive_refire_min_move_change_when_chart_agrees"])
+        agree_gap = min(float(config["drive_refire_gap_chart_agrees_min"]), gap)
+        chart_on = config.get("chart_gate_enabled") is True
+        if gap < DRIVE_TRIGGER_OLD_VALUES["drive_refire_min_gap_min"]:
+            gap_text = (
+                f"the re-entry gap is {gap:g} minute(s), the floor and never zero (zero would "
+                f"delete the time half of the guard against one reading bought twice). What "
+                f"that lets happen: a second, third or later lot can be bought on each new "
+                f"{(min(change, agree_change) if chart_on else change):.2%} change in the move, "
+                f"in the SAME direction as the first, in a steady rally (pyramiding into "
+                f"strength: the same buys-after-it-moved shape as two lots in one rally). The "
+                f"clock is no longer the limit; these are: "
+                f"{config.get('max_concurrent_positions')} position slots (R15), a "
+                f"{float(config.get('max_position_fraction', 0)):.0%} share per position (R2), "
+                f"the total exposure cap, R7's daily friction budget and "
+                f"{config.get('max_trades_per_day')} trades a day (R16)")
+        else:
+            gap_text = (f"the re-entry gap is the standing {gap:g} minutes, so a previous lot "
+                        f"has had its hold before another is bought on the same move")
+        when_agrees = (f" ({agree_change:.2%} when the chart agrees, after {agree_gap:g} "
+                       f"minute(s))" if chart_on else "")
+        line = (
+            f"drive trigger: the opening drive fires on a move of {trigger:.2%} from the open "
+            f"[{sources['opening_drive_move_threshold']}]; {gap_text} "
+            f"[{sources['drive_refire_min_gap_min']}]. The operator asked for an earlier "
+            f"trigger on 13 Oct; the measured fact is that on 13 Oct the trigger was crossed by "
+            f"the first 5-minute bar and the first order came at 12:59 because the contract "
+            f"funnel found no contract; an earlier trigger moves a fire by minutes and may add "
+            f"noise entries; no edge is claimed. Paper only: a prod profile keeps "
+            f"{DRIVE_TRIGGER_OLD_VALUES['opening_drive_move_threshold']:.2%} and "
+            f"{DRIVE_TRIGGER_OLD_VALUES['drive_refire_min_gap_min']:g} minutes, whatever a row "
+            f"or a line says. A re-entry needs the move to have changed by {change:.2%}"
+            f"{when_agrees}. Values and where they came from: "
+            + "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]"
+                        for k in DRIVE_TRIGGER_BOOT_KEYS))
+        log.info("%s", line)
+        # A settings row outranks a default. These two keys are OLD: a row at the old value is
+        # also what an earlier boot seeded, and the value cannot say which it is.
+        if config.get("profile") != "prod":
+            for key, old in DRIVE_TRIGGER_OLD_VALUES.items():
+                if not str(sources[key]).startswith("settings row"):
+                    continue
+                row = rows.get(key)
+                if row == old:
+                    log.warning(
+                        "settings row %s holds %r, the value before 13 Oct 2026, and the row "
+                        "outranks the new built-in default %r. If the operator set it to go back, "
+                        "this is the documented rollback and nothing needs doing; if it was "
+                        "seeded by an earlier boot, this process is NOT running the new value. "
+                        "A value cannot say which, so the boot says it every start. Clear it by "
+                        "name: %s", key, row, DEFAULTS.get(key), remedy_for(key))
+                elif row != DEFAULTS.get(key):
+                    log.warning(
+                        "settings row %s holds %r and outranks the built-in default %r. Clear "
+                        "it by name: %s", key, row, DEFAULTS.get(key), remedy_for(key))
+        return line
+    except Exception:
+        log.exception("could not report the drive trigger; trading is unaffected")
         return ""
 
 
@@ -8299,6 +8422,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_exit_dials(config, _built_in, _settings_rows, _merged_env,
                        bar_stage_mode=bar_stage.mode)
     _report_chart_gate(config, _built_in, _settings_rows, _merged_env)
+    _report_drive_trigger(config, _built_in, _settings_rows, _merged_env)
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,
