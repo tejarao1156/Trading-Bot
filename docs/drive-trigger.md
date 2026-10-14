@@ -46,6 +46,15 @@ On 13 Oct the 0.30% trigger was crossed by the first five-minute bar and the fir
 An earlier trigger moves a fire by minutes at most, and may add noise entries. The boot line says
 so, in these words.
 
+**A nuance, recorded because the sentence is read loosely.** On the recorded Webull one-minute
+tape for 13 Oct (open 372.17), the first five-minute bar's *range* crossed 0.30% (its high was
++0.40%, reached in the 09:31 minute) but its *close* was +0.05%. The drive reads prints, not
+ranges: the first one-minute close at +0.30% was the 09:37 minute and the 0.30% drive's first
+reading was 09:38. So "crossed by the first five-minute bar" is true of the bar's range and not of
+its close or of the drive's reading. At 0.15% the drive would first have read +0.17% at 09:31
+(seven minutes earlier; the chart vetoed it), and with the chart gate on the first fire was a
+DOWN fire at 09:33 on the 0.15% trigger and an UP fire at 09:40 on the 0.30% one.
+
 ## 4. Evidence: a description, below the floor, in-sample
 
 **A description, not a finding.** Every sample here is under the 30-window floor (11 and 14
