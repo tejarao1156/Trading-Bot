@@ -1,9 +1,14 @@
 #!/usr/bin/env python
 """Read-only probe of Webull's PUSH market-data stream, run by the operator.
 
-    ./.venv/bin/python scripts/webull_stream_probe.py --option TSLA261014C00380000
-    ./.venv/bin/python scripts/webull_stream_probe.py --option TSLA261014C00380000 \\
-        --seconds 120 --out /tmp/stream-probe.json
+    env -u WEBULL_API_DEBUG ./.venv/bin/python scripts/webull_stream_probe.py --dry-run \\
+        --option <a live contract>
+    env -u WEBULL_API_DEBUG ./.venv/bin/python scripts/webull_stream_probe.py \\
+        --option <a live contract> --seconds 60 --out logs/webull-stream-probe.json
+
+(``<a live contract>`` is compact OCC form, for example ``TSLA261120C00400000``:
+pick one near the money with at least a week to expiry. It has NEVER run against
+a venue; the first run is the first measurement.)
 
 **The question it answers, and nothing else.** The bot polls the venue's REST
 snapshot every few seconds, which is the most the account's request budget can
@@ -31,15 +36,22 @@ stock symbol and (if given) one option contract, and prints one JSON object.
 4. Prints ONE JSON summary to stdout. Everything human-readable goes to stderr.
 
 **What it never does.** Places no order and imports no order client: the file's
-own imports name nothing of the order side, and no module it can reach imports
-the SDK's trade package or defines a concrete broker. (The bot's own ``.env``
-loader sits in a module that imports the bot's abstract order MODEL, so that is
-reachable and unused; ``tests/test_webull_stream_probe.py`` pins exactly what is
-reachable.) Writes nothing but stdout and the optional ``--out`` file. Is
-imported by nothing under ``src/``. Prints no key, secret, token or any part of one: only the NAMES of the
+own imports name nothing of the order side, no module it can reach imports the
+SDK's trade package, and none defines a concrete broker. Exactly what is
+reachable: at run time the real path imports ``tbot.storage.postgres`` (the
+bot's own ``.env`` loader), ``tbot.storage.db`` and ``tbot.config`` at module
+level, and nothing else of the bot's; the bot's broker, risk and engine modules
+sit behind function-level imports that the loader never runs. The static test (``tests/test_webull_stream_probe.py``) counts
+function-level imports as well, so it over-approximates, and pins that even so no
+concrete broker, registry or app module is reachable. Writes nothing but stdout
+and the optional ``--out`` file (mode 0600). Is imported by nothing under
+``src/``. Prints no key, secret, token or any part of one: only the NAMES of the
 variables that were present or missing. Builds no header, no user agent and no
 URL of its own: the SDK's own request headers go out, which carry the app key
-and a signature and are never logged here.
+and a signature and are never logged here. The SDK's HTTP debug switch
+(``WEBULL_API_DEBUG``) would print those headers and the token response past
+every scrub, so the script removes it from its own environment first and
+silences every logger the SDK owns.
 
 **MARKET HOURS.** It refuses to run while the regular session is open, or while
 the run's worst-case window would touch it, unless ``--allow-market-hours`` is
@@ -47,12 +59,20 @@ given. The bot is trading then, it shares this key's request quota, and a second
 streaming session on the same key could displace another consumer. Pass the flag
 only knowing that.
 
-**One side effect that is not this script's.** The SDK's stream client creates
-(or reuses) an access token and writes it to ``conf/token.txt`` under the
-working directory, the same file the bot's quotes reader and the other Webull
-scripts use (``conf/`` is git-ignored). ``--token-dir DIR`` points it elsewhere.
-Logging is switched off (``logger_enable=False``): the SDK's own thread helper
-would attach a stdout handler and a ``webull_data_streaming_sdk.log`` file.
+**One side effect that is not this script's, and it is the one that can reach
+the live bot.** Before the stream is dialled the SDK asks the venue for its token
+configuration and, when token checking is on, ALWAYS creates a token: it reads
+``conf/token.txt`` under the working directory, sends the token in it when the
+file exists, and writes the answer back there, even when the answer is PENDING a
+two-factor approval. That is the file the bot's quotes reader uses, so a run
+from the bot's own directory behaves like a bot restart and can leave a PENDING
+token the bot's next start will send. ``--token-dir DIR`` points the SDK at
+another directory (for the run against the host the bot does NOT use). Logging
+is switched off (``logger_enable=False``): the SDK's own thread helper would
+attach a stdout handler and a ``webull_data_streaming_sdk.log`` file.
+
+``--no-tls`` puts the app key (the MQTT username) on the wire in clear, so it is
+refused unless ``--allow-cleartext`` is also given.
 
 **Pre-registered criteria, version stream-probe-criteria/1.** The verdict is a
 function of what was measured and nothing else (``judge``):
@@ -70,7 +90,11 @@ function of what was measured and nothing else (``judge``):
   messages, and the regular session was closed for the whole run. Not a failure
   and not a finding about entitlement.
 * ``ENTITLED_AND_STREAMING``: every requested leg was accepted and delivered at
-  least 3 data messages, not delayed.
+  least 3 data messages, not delayed. **After the close the delay test is not
+  run** (a stamp is the last print, hours old by nature), so a 15-minute-delayed
+  stream carries this same verdict then. The output says so in fields of its own:
+  ``lag_judged`` (false), each leg's ``lag_note``, and a ``verdict_note``; read
+  ``legs.*.lag_ms.median`` yourself (seconds is real time, minutes is delayed).
 * ``ERROR``: anything else, with the cause: a connect that timed out, a DNS or
   TLS failure, ``connection limit exceeded`` (the session limit), a refusal that
   is not an auth or entitlement answer, messages that could not be attributed to
@@ -232,7 +256,9 @@ _LIMIT_MARKERS = ("LIMIT", "TOO_MANY", "EXCEED")
 def scrub_text(text: object, secrets: Sequence[str], *, limit: int = _TEXT_MAX) -> str:
     """``text`` with every known secret and any bearer token removed, collapsed
     to one line and cut to ``limit`` characters."""
-    out = " ".join(str(text).split())
+    # Cut BEFORE the patterns run: a venue-controlled string is not bounded, and
+    # the masked-token pattern is quadratic on a long unbroken alphanumeric run.
+    out = " ".join(str(text)[: limit * 8 + 256].split())
     for secret in secrets:
         if secret and len(secret) >= _MIN_SECRET_LEN:
             out = out.replace(secret, "<redacted>")
@@ -736,7 +762,20 @@ def judge_leg(sub: Mapping[str, Any], stats: Mapping[str, Any], *, market_closed
             return NOT_ENTITLED, (
                 f"the data is delayed: median lag {median / 1000.0:.0f} s against the "
                 f"payload's own timestamp, so this key reads delayed data only")
-        return ENTITLED, f"{n} data messages received"
+        # Streaming, and delay was either judged and passed, or NOT judged: say
+        # which, in the cause itself, so a verdict read alone cannot overclaim.
+        if market_closed:
+            if median is None:
+                lag = "no payload timestamp was readable, delay NOT judged"
+            else:
+                lag = (f"median lag {median / 1000.0:.0f} s, NOT judged after the close "
+                       "(a delayed stream would read the same verdict: read "
+                       "lag_ms.median yourself)")
+        elif median is None:
+            lag = "no payload timestamp was readable, so delay could NOT be judged"
+        else:
+            lag = f"median lag {median / 1000.0:.1f} s, judged against {DELAYED_LAG_S:.0f} s"
+        return ENTITLED, f"{n} data messages received; {lag}"
     if unmatched > 0:
         return ERROR, (f"{unmatched} message(s) arrived that could not be attributed "
                        f"to a subscribed symbol; this leg got {n}")
@@ -765,9 +804,53 @@ def combine_legs(per_leg: Mapping[str, tuple[str, str]]) -> tuple[str, str]:
     return ERROR, "no verdict"
 
 
-def judge(result: Mapping[str, Any], *, market_closed: bool) -> tuple[str, str]:
+def _lag_judgement(category: str, leg: Mapping[str, Any], market_closed: bool
+                   ) -> tuple[bool, str]:
+    """``(lag_judged, lag_note)`` for one leg.
+
+    Delay is judged only while the regular session was open the whole run: after
+    the close the newest stamp can be the venue's last print, hours old by
+    nature. So the 60 s test is skipped then, and a stream delayed by 15 minutes
+    would carry the same verdict as a real-time one. The leg says so in a field
+    of its own, with the number to read, so that nobody has to infer it from a
+    criteria table."""
+    median = (leg.get("lag_ms") or {}).get("median")
+    if market_closed:
+        seen = (f"median lag {median / 1000.0:.0f} s" if median is not None
+                else "no readable payload timestamp")
+        return False, (
+            f"NOT judged: the regular session was closed, so delay was not tested "
+            f"({seen}). Read legs.{category}.lag_ms.median yourself: a real-time "
+            f"extended-hours quote is seconds old, a delayed stream minutes old "
+            f"(900000 ms is 15 minutes)")
+    if median is None:
+        return False, "NOT judged: no payload timestamp was readable"
+    return True, f"judged against {DELAYED_LAG_S:.0f} s: median lag {median / 1000.0:.1f} s"
+
+
+def _verdict_note(legs: Mapping[str, Mapping[str, Any]],
+                  per_leg: Mapping[str, tuple[str, str]]) -> str | None:
+    """A caveat to carry with the verdict, or ``None`` when there is none: set
+    when a leg streamed and its delay was not judged."""
+    streamed = [c for c, (v, _) in per_leg.items() if v == ENTITLED
+                and not legs[c].get("lag_judged")]
+    if not streamed:
+        return None
+    medians = {c: (legs[c].get("lag_ms") or {}).get("median") for c in streamed}
+    shown = ", ".join(f"{c} {m:.0f} ms" if m is not None else f"{c} none"
+                      for c, m in medians.items())
+    return (f"Delay was NOT judged for {', '.join(streamed)} (market closed, or no "
+            f"readable payload timestamp). A stream delayed by 15 minutes would read "
+            f"the same verdict. Median lag: {shown}. Read legs.*.lag_ms.median yourself.")
+
+
+def judge(result: dict[str, Any], *, market_closed: bool) -> tuple[str, str]:
     """The probe's verdict from a run's measurements. Pure, and exercised
-    directly by the tests."""
+    directly by the tests. It also writes ``lag_judged`` and ``verdict_note``
+    into ``result`` and ``verdict``, ``cause``, ``lag_judged`` and ``lag_note``
+    into each leg."""
+    result["lag_judged"] = None
+    result["verdict_note"] = None
     if result.get("interrupted"):
         return ERROR, "interrupted before the run finished"
     connect = result["connect"]
@@ -794,7 +877,11 @@ def judge(result: Mapping[str, Any], *, market_closed: bool) -> tuple[str, str]:
             result["subscribe"].get(category, {"status": "not_attempted"}), leg,
             market_closed=market_closed, unmatched=totals["unmatched_messages"])
         leg["verdict"], leg["cause"] = verdict, cause
+        leg["lag_judged"], leg["lag_note"] = _lag_judgement(category, leg, market_closed)
         per_leg[category] = (verdict, cause)
+    result["lag_judged"] = bool(per_leg) and all(
+        result["legs"][c]["lag_judged"] for c in per_leg)
+    result["verdict_note"] = _verdict_note(result["legs"], per_leg)
     if totals["notices"]["preempted"]:
         # The legs above stay in the summary as what was seen before the permission
         # was taken; the run itself cannot be judged complete.
@@ -840,13 +927,41 @@ class ProbeConfig:
 ClientFactory = Callable[..., Any]
 
 
+SDK_DEBUG_ENV = "WEBULL_API_DEBUG"
+"""The SDK's HTTP debug switch. With the value ``sdk`` in the environment,
+``webull.core.http.response`` logs every request header (the app key, the
+signature, the access token) and every response body (the create-token answer
+carries the token) to its OWN stderr handler, which is attached at import and
+which ignores the parent logger's level. A variable exported in the operator's
+shell would therefore bypass every scrub in this file."""
+
+
+def neutralise_sdk_debug() -> bool:
+    """Remove the SDK's HTTP debug switch from this process. True when it was
+    set. The SDK reads ``os.environ`` at every request, so this is the first
+    thing the script does and the client factory does it again."""
+    return os.environ.pop(SDK_DEBUG_ENV, None) is not None
+
+
 def _silence_sdk_logging() -> None:
-    """Detach the SDK's loggers from the root so no request, header or token is
-    written anywhere. Handlers are never attached either: the stream is started
-    with ``logger_enable=False``."""
-    sdk = logging.getLogger("webull")
-    sdk.setLevel(logging.CRITICAL)
-    sdk.propagate = False
+    """Silence every logger the SDK owns, whatever its own level or handlers.
+
+    Setting the ``webull`` parent to CRITICAL is not enough: a child that sets
+    its own level ignores it, and ``webull.core.http.response`` does (DEBUG, with
+    ``propagate = False`` and a stderr ``StreamHandler``). Every logger under
+    ``webull`` is therefore set to CRITICAL, cut off from the root and stripped
+    of its handlers. The stream itself is started with ``logger_enable=False``,
+    so the SDK attaches nothing of its own after this."""
+    import webull.core.http.response  # noqa: F401  (create the logger before silencing it)
+
+    names = [n for n in list(logging.root.manager.loggerDict)
+             if n == "webull" or n.startswith("webull.")]
+    for name in {"webull", "webull.core.http.response", *names}:
+        sdk_logger = logging.getLogger(name)
+        sdk_logger.setLevel(logging.CRITICAL)
+        sdk_logger.propagate = False
+        for handler in list(sdk_logger.handlers):
+            sdk_logger.removeHandler(handler)
 
 
 def sdk_client_factory(**kw: Any) -> Any:
@@ -859,6 +974,7 @@ def sdk_client_factory(**kw: Any) -> Any:
     guarantee. The token poll is cut for the reason the bot's reader cuts it: the
     SDK default waits up to five minutes for a two-factor approval.
     """
+    neutralise_sdk_debug()
     from webull.core.retry.retry_policy import NO_RETRY_POLICY
     from webull.data.data_streaming_client import DataStreamingClient
 
@@ -974,14 +1090,40 @@ def _stream_end(state: _State, secrets: Sequence[str]) -> dict[str, Any] | None:
     }
 
 
+def _read_token_into(client: Any, secrets: list[str], collector: Collector) -> None:
+    """Add the SDK client's live access token to the scrub list once it is known.
+
+    The token lives inside the SDK client, not in anything the probe is given, so
+    a venue error body that echoed it without a ``token:`` or ``Bearer`` label
+    would otherwise pass every pattern. Never printed and never kept anywhere but
+    the list the scrubs read."""
+    getter = getattr(getattr(client, "api_client", None), "get_token", None)
+    if not callable(getter):
+        return
+    try:
+        token = getter()
+    except Exception:
+        return
+    if isinstance(token, str) and len(token) >= _MIN_SECRET_LEN and token not in secrets:
+        secrets.append(token)
+        collector.set_secrets(secrets)
+
+
 def run_stream_probe(
         cfg: ProbeConfig, *, client_factory: ClientFactory,
         monotonic: Callable[[], float] = time.monotonic,
-        wall: Callable[[], float] = time.time) -> dict[str, Any]:
+        wall: Callable[[], float] = time.time,
+        learned_secrets: list[str] | None = None) -> dict[str, Any]:
     """Connect, subscribe, listen, tear down. Returns the measurements; the
     verdict is :func:`judge` over them. Never raises on a venue answer: every
-    failure is recorded, and the teardown always runs."""
-    secrets = cfg.secrets()
+    failure is recorded, and the teardown always runs.
+
+    ``learned_secrets``, when given, receives any secret learned during the run
+    (the live access token) so the caller's own final scrub can use it. It is
+    never part of the returned measurements."""
+    # A list, so a secret learned later (the live access token, which lives inside
+    # the SDK client) is scrubbed from everything printed after it is known.
+    secrets: list[str] = list(cfg.secrets())
     legs = cfg.legs()
     collector = Collector(legs)
     collector.set_secrets(secrets)
@@ -1013,10 +1155,13 @@ def run_stream_probe(
             confirmed["flag"] = True
 
         def on_connect(_client: Any, _api: Any, _session: Any) -> None:
-            if state.subscribe_started:
+            # A CONNACK that lands after the teardown began must not subscribe:
+            # nothing would unsubscribe it, and the session would outlive the run.
+            if state.closing or state.subscribe_started:
                 return
             state.subscribe_started = True
             state.connected_mono = monotonic()
+            _read_token_into(client, secrets, collector)
             state.progress.set()
             for category, symbol in legs.items():
                 confirmed["flag"] = False
@@ -1097,6 +1242,12 @@ def run_stream_probe(
         collector.freeze()
         state.closing = True
         if client is not None:
+            # read again here, so an error text that echoes the token is scrubbed
+            # in the teardown too
+            _read_token_into(client, secrets, collector)
+            if learned_secrets is not None:
+                learned_secrets.extend(s for s in secrets[len(cfg.secrets()):]
+                                       if s not in learned_secrets)
             if state.subscribe_started:
                 try:
                     client.unsubscribe(unsubscribe_all=True)
@@ -1303,7 +1454,12 @@ def _parser() -> argparse.ArgumentParser:
                    help="the stream host; default is the SDK's own for the region")
     p.add_argument("--mqtt-port", type=_port, default=1883, metavar="PORT",
                    help="the stream port (SDK default 1883)")
-    p.add_argument("--no-tls", action="store_true", help="plain MQTT (SDK default is TLS)")
+    p.add_argument("--no-tls", action="store_true",
+                   help="plain MQTT (SDK default is TLS). Refused unless --allow-cleartext "
+                        "is also given: the app key is the MQTT username and would cross "
+                        "the network in clear")
+    p.add_argument("--allow-cleartext", action="store_true",
+                   help="permit --no-tls, knowing the app key goes out in clear")
     p.add_argument("--token-dir", default=None, metavar="DIR",
                    help="where the SDK keeps its access token; default is the SDK's own "
                         "(conf/ under the working directory, shared with the bot)")
@@ -1340,7 +1496,13 @@ def write_out(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        # 0600, created exclusively and never through a symlink: the file is
+        # owner-only from the moment it exists, not after a chmod, and a name
+        # pre-created in a shared directory fails the write rather than being
+        # followed. The default (0644) would make a result file world-readable.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                     0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.write("\n")
             fh.flush()
@@ -1390,7 +1552,7 @@ def _refusal(summary: dict[str, Any], cause: str, finished: dt.datetime,
 def _run(args: argparse.Namespace, *, environ: MutableMapping[str, str],
          clock: Callable[[], dt.datetime], client_factory: ClientFactory,
          env_loader: Callable[[Path], object] | None, stdout: TextIO, stderr: TextIO,
-         secrets_box: list[str]) -> int:
+         secrets_box: list[str], sdk_debug_removed: bool = False) -> int:
     try:
         now = _require_aware(clock(), "the clock")
     except ValueError as exc:
@@ -1408,10 +1570,13 @@ def _run(args: argparse.Namespace, *, environ: MutableMapping[str, str],
               "worst_case_window_s": round(worst_case, 1)}
     summary["market"] = market
 
+    cleartext_refused = bool(args.no_tls and not args.allow_cleartext)
     if args.dry_run:
         summary.update(
             dry_run=True, network_used=False, verdict=None,
-            would_refuse=bool(touches and not args.allow_market_hours),
+            would_refuse=bool((touches and not args.allow_market_hours) or cleartext_refused),
+            cleartext_refused=cleartext_refused,
+            sdk_debug_variable_removed=sdk_debug_removed,
             finished_at_et=_iso(_require_aware(clock(), "the clock")), exit_code=EXIT_JUDGED,
             plan=("connect the SDK stream client, subscribe the requested legs, listen, "
                   "unsubscribe, disconnect; no credential is read in a dry run"))
@@ -1427,6 +1592,17 @@ def _run(args: argparse.Namespace, *, environ: MutableMapping[str, str],
         _emit(_refusal(summary, cause, now), [], stdout)
         return EXIT_REFUSED
 
+    if cleartext_refused:
+        cause = ("refused: --no-tls sends the app key, which is the MQTT username, over "
+                 "the network in clear. Add --allow-cleartext only knowing that, and never "
+                 "on a shared network.")
+        print(cause + " Nothing was sent.", file=stderr)
+        _emit(_refusal(summary, cause, now), [], stdout)
+        return EXIT_REFUSED
+    if args.no_tls:
+        print("warning: --allow-cleartext: MQTT without TLS sends the app key as the "
+              "username in clear.", file=stderr)
+
     out_path = Path(args.out) if args.out else None
     if out_path is not None:
         problem = _check_out_target(out_path)
@@ -1439,7 +1615,8 @@ def _run(args: argparse.Namespace, *, environ: MutableMapping[str, str],
     present = [n for n in DATA_ENV_NAMES if n in env]
     missing = [n for n in DATA_ENV_NAMES if n not in env]
     names = {"env_names_present": present, "env_names_missing": missing,
-             "env_names_optional": ["WEBULL_DATA_ENDPOINT", "WEBULL_DATA_REGION"]}
+             "env_names_optional": ["WEBULL_DATA_ENDPOINT", "WEBULL_DATA_REGION"],
+             "sdk_debug_variable_removed": sdk_debug_removed}
     cfg, why = build_config(env, args)
     if cfg is None:
         print(f"refused: {why}. Nothing was sent.", file=stderr)
@@ -1447,7 +1624,10 @@ def _run(args: argparse.Namespace, *, environ: MutableMapping[str, str],
         return EXIT_REFUSED
     secrets_box.extend(cfg.secrets())
 
-    result = run_stream_probe(cfg, client_factory=client_factory)
+    # The live access token, once the SDK client knows it, is appended to
+    # `secrets_box` by the run, so the final scrub below knows it too.
+    result = run_stream_probe(cfg, client_factory=client_factory,
+                              learned_secrets=secrets_box)
     finished = _require_aware(clock(), "the clock")
     closed_throughout = not market["open_at_start"] and not market_open_at(finished)
     verdict, cause = judge(result, market_closed=closed_throughout)
@@ -1463,21 +1643,25 @@ def _run(args: argparse.Namespace, *, environ: MutableMapping[str, str],
                 "mqtt_host": cfg.mqtt_host or "sdk default for the region",
                 "mqtt_host_sdk_default": mqtt_default, "mqtt_port": cfg.mqtt_port,
                 "tls": cfg.tls, "transport": cfg.transport,
-                "token_location": "custom" if cfg.token_dir else "sdk default (conf/)"},
+                # not named "token_...": a key like that is blanked by name
+                "auth_file_location": "custom" if cfg.token_dir else "sdk default (conf/)"},
+        lag_judged=result["lag_judged"], verdict_note=result["verdict_note"],
         connect=result["connect"], subscribe=result["subscribe"], legs=result["legs"],
         messages=result["totals"], listened_s=result["listened_s"],
         connection_lost_after_s=result["connection_lost_after_s"],
         interrupted=result["interrupted"], teardown=result["teardown"],
         stream_end=result["stream_end"],
         exit_code=exit_code)
-    text = _emit(summary, cfg.secrets(), stdout)
+    text = _emit(summary, secrets_box, stdout)
     print(f"verdict: {verdict}", file=stderr)
+    if result["verdict_note"]:
+        print(f"note: {result['verdict_note']}", file=stderr)
     if out_path is not None:
         try:
             write_out(out_path, text)
         except Exception as exc:
             print(f"could not write {out_path}: {type(exc).__name__}: "
-                  f"{scrub_text(exc, cfg.secrets())}", file=stderr)
+                  f"{scrub_text(exc, secrets_box)}", file=stderr)
             return EXIT_WRITE_FAILED
     return exit_code
 
@@ -1489,6 +1673,9 @@ def main(argv: Sequence[str] | None = None, *, environ: MutableMapping[str, str]
          stdout: TextIO | None = None, stderr: TextIO | None = None) -> int:
     stdout = stdout if stdout is not None else sys.stdout
     stderr = stderr if stderr is not None else sys.stderr
+    # First, before the SDK exists in this process: its HTTP debug switch would
+    # print every header and the token response past every scrub in this file.
+    sdk_debug_removed = neutralise_sdk_debug()
     try:
         args = _parser().parse_args(argv)
     except _UsageError as exc:
@@ -1505,7 +1692,8 @@ def main(argv: Sequence[str] | None = None, *, environ: MutableMapping[str, str]
         return _run(
             args, environ=env, clock=clock or (lambda: dt.datetime.now(ET)),
             client_factory=client_factory or sdk_client_factory, env_loader=loader,
-            stdout=stdout, stderr=stderr, secrets_box=secrets_box)
+            stdout=stdout, stderr=stderr, secrets_box=secrets_box,
+            sdk_debug_removed=sdk_debug_removed)
     except Exception as exc:
         text = scrub_text(f"{type(exc).__name__}: {exc}", secrets_box)
         print(f"probe aborted: {text}", file=stderr)

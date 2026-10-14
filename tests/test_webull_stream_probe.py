@@ -15,6 +15,7 @@ fixture talking to itself. The real decoders are driven by
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
 import datetime as dt
 import importlib.util
@@ -24,6 +25,7 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -161,6 +163,8 @@ class Script:
     end_with: BaseException | None = None
     reconnect: bool = False
     on_subscribe: Callable[[], None] | None = None
+    token: str | None = None                  # what the client's get_token() returns
+    late_connack: bool = False                # the CONNACK lands after the disconnect
 
 
 class _FakeDecoder:
@@ -188,7 +192,8 @@ class FakeStream:
         self.logger_enable_seen: Any = "never called"
         self.api_client = SimpleNamespace(
             _connect_timeout=None, _read_timeout=None,
-            _token_check_duration_seconds=300, _token_check_interval_seconds=5)
+            _token_check_duration_seconds=300, _token_check_interval_seconds=5,
+            get_token=lambda: script.token)
         self._quotes_decoder = _FakeDecoder()
         self._on_connect = None
         self._on_message = None
@@ -246,6 +251,8 @@ class FakeStream:
             connect = self.script.connect
             if connect == "hang":
                 self._stop.wait()
+                if self.script.late_connack:
+                    self._on_connect(self, self.api_client, "session")
                 return
             if isinstance(connect, BaseException):
                 raise connect
@@ -519,9 +526,22 @@ def test_the_probe_wrote_a_file_it_was_not_asked_to(tmp_path, monkeypatch):
     result = run(["--out", str(out)], script=streaming())
     assert sorted(os.listdir(tmp_path)) == ["result.json"]
     assert json.loads(out.read_text()) == result.summary
-    opens = [n for n in ast.walk(ast.parse(SCRIPT.read_text()))
-             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "open"]
-    assert len(opens) == 1, "one write path, and it is write_out"
+    writers: set[str] = set()
+    for fn in ast.walk(ast.parse(SCRIPT.read_text())):
+        if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        for call in ast.walk(fn):
+            if not isinstance(call, ast.Call):
+                continue
+            target = call.func
+            name = target.id if isinstance(target, ast.Name) else getattr(target, "attr", "")
+            os_call = (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+                       and target.value.id == "os")           # os.replace, os.rename, os.open
+            if (name in {"open", "fdopen", "write_text", "write_bytes", "mkdir", "unlink",
+                         "symlink_to", "touch"}
+                    or (os_call and name in {"replace", "rename", "remove", "chmod"})):
+                writers.add(fn.name)
+    assert writers == {"write_out"}, f"one write path, and it is write_out: {writers}"
 
 
 # =================================================================== credentials
@@ -1321,6 +1341,9 @@ def test_the_fake_client_drifted_from_the_sdk():
     for name in ("on_connect_success", "on_quotes_message", "on_subscribe_success",
                  "set_token_dir", "api_client"):
         assert hasattr(cls, name), name
+    # the live token is read through the client's ApiClient
+    from webull.core.client import ApiClient
+    assert hasattr(ApiClient, "get_token")
     # and the keywords the real factory passes to the constructor exist there
     tree = ast.parse(SCRIPT.read_text())
     used: set[str] = set()
@@ -1415,6 +1438,317 @@ def test_a_write_failure_hid_the_verdict(tmp_path):
     assert result.summary["verdict"] == probe.ENTITLED, "the verdict was lost with the file"
 
 
+# ============================================ round 2: the independent review's findings
+@contextlib.contextmanager
+def sdk_loggers_restored():
+    """Every logger the SDK owns, put back as it was: the probe silences them,
+    and a silenced logger must not leak into the next test in this process."""
+    names = [n for n in list(logging.root.manager.loggerDict)
+             if n == "webull" or n.startswith("webull.")]
+    saved = {}
+    for name in names:
+        lg = logging.getLogger(name)
+        saved[name] = (lg.level, lg.propagate, list(lg.handlers), lg.disabled)
+    try:
+        yield
+    finally:
+        for name, (level, propagate, handlers, disabled) in saved.items():
+            lg = logging.getLogger(name)
+            lg.setLevel(level)
+            lg.propagate = propagate
+            lg.disabled = disabled
+            for handler in list(lg.handlers):
+                lg.removeHandler(handler)
+            for handler in handlers:
+                lg.addHandler(handler)
+        for name in list(logging.root.manager.loggerDict):
+            if (name == "webull" or name.startswith("webull.")) and name not in saved:
+                lg = logging.getLogger(name)         # created inside the block
+                lg.setLevel(logging.NOTSET)
+                lg.propagate = True
+                lg.disabled = False
+
+
+def test_a_debug_variable_made_the_sdk_print_the_headers(monkeypatch):
+    """``WEBULL_API_DEBUG=sdk`` in the operator's shell makes the SDK's own
+    response logger, which has its OWN level (DEBUG) and its own stderr handler,
+    print every request header (app key, signature, access token) and every
+    response body (the create-token answer is the token) past every scrub in the
+    probe. The variable is removed before the SDK is used, and every logger the
+    SDK owns is silenced and stripped of handlers, so that even a variable set
+    again afterwards prints nothing."""
+    pytest.importorskip("webull.core.http.response")
+    import requests
+    from webull.core.http import protocol_type as pt
+    from webull.core.http import response as sdk_response
+
+    token_body = "tok-body-sentinel-9f8e7d6c5b4a"
+    sink = io.StringIO()
+    with sdk_loggers_restored():
+        # where the SDK's own handler writes: if it is still attached it lands here
+        monkeypatch.setattr(sdk_response.ch, "stream", sink)
+        monkeypatch.setenv("WEBULL_API_DEBUG", "sdk")
+        # 1. the script as run: gone before anything else happens
+        result = run(script=streaming())
+        assert "WEBULL_API_DEBUG" not in os.environ
+        assert result.summary["config"]["sdk_debug_variable_removed"] is True
+        # 2. the real client factory removes it too, whatever called it
+        monkeypatch.setenv("WEBULL_API_DEBUG", "sdk")
+        probe.sdk_client_factory(
+            app_key=KEY, app_secret=SECRET, region_id="us", session_id="b" * 32,
+            http_host="api.sandbox.webull.com", mqtt_host=None, mqtt_port=1883,
+            tls_enable=True, transport="tcp", token_dir=None)
+        assert "WEBULL_API_DEBUG" not in os.environ
+        # 3. the worst case: something sets it again, and the SDK sends a request
+        monkeypatch.setenv("WEBULL_API_DEBUG", "sdk")
+        reply = requests.Response()
+        reply.status_code = 200
+        reply.encoding = "utf-8"
+        reply._content = json.dumps({"token": token_body, "status": "NORMAL"}).encode()
+        reply.headers["x-request-id"] = "request-id-sentinel"
+        monkeypatch.setattr(requests.Session, "send", lambda self, prepped, **kw: reply)
+        sent = sdk_response.Response(
+            host="api.example.invalid", url="/auth/tokens/create", method="POST",
+            headers={"x-app-key": KEY, "x-signature": "signature-sentinel-0123456789",
+                     "x-access-token": token_body},
+            protocol=pt.HTTPS, content="{}", port=443, read_timeout=1, connect_timeout=1)
+        assert sent.get_response_object()[0] == 200
+        assert sink.getvalue() == "", sink.getvalue()[:200]
+        lg = logging.getLogger("webull.core.http.response")
+        assert not lg.isEnabledFor(logging.DEBUG)
+        assert lg.handlers == [] and lg.propagate is False
+
+
+def test_a_connack_after_the_teardown_began_subscribed():
+    """A CONNACK that lands after the teardown began must not subscribe: nothing
+    would unsubscribe it, and the session would outlive the run."""
+    result = run(script=Script(connect="hang", late_connack=True))
+    stream = result.stream
+    assert stream.loop_finished.wait(2.0)
+    assert stream.subscribe_calls == []
+    assert stream.unsubscribe_calls == []
+    assert result.summary["connect"]["result"] == "timeout"
+    assert result.summary["teardown"]["stream_thread_stopped"] is True
+
+
+def test_the_live_access_token_was_not_in_the_scrub_list():
+    """The token lives inside the SDK client, not in anything the probe is given.
+    A venue error that echoes it with no ``token:`` or ``Bearer`` label passed
+    every pattern; it is read from the client once it is known and scrubbed."""
+    raw = "rawtok-5d4c3b2a1f0e9d8c7b6a"
+    for script in (
+            Script(subscribe_errors={"US_STOCK": SdkServerError(
+                "SERVER_BUSY", f"echo {raw} end", 503)}, token=raw),
+            Script(connect=RuntimeError(f"dns failed for {raw}"), token=raw)):
+        result = run(script=script)
+        assert raw not in result.stdout + result.stderr
+        assert result.summary is not None
+
+
+def test_the_cleartext_flag_sent_the_app_key_in_clear_without_asking():
+    refused = run(["--no-tls"], script=streaming())
+    assert refused.code == probe.EXIT_REFUSED
+    assert refused.factory.made == []
+    assert "in clear" in refused.summary["cause"]
+    plan = run(["--no-tls", "--dry-run"])
+    assert plan.summary["cleartext_refused"] is True and plan.summary["would_refuse"] is True
+    allowed = run(["--no-tls", "--allow-cleartext"], script=streaming())
+    assert allowed.code == 0
+    assert allowed.stream.kw["tls_enable"] is False
+    assert "in clear" in allowed.stderr
+    assert run(script=streaming()).stream.kw["tls_enable"] is True
+
+
+def test_the_out_file_was_world_readable(tmp_path):
+    out = tmp_path / "result.json"
+    run(["--out", str(out)], script=streaming())
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    # replaced in place: an earlier 0644 result does not keep its mode
+    out.write_text(json.dumps({"verdict": "ERROR"}))
+    out.chmod(0o644)
+    run(["--out", str(out)], script=streaming())
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    assert json.loads(out.read_text())["verdict"] == probe.ENTITLED
+
+
+def test_the_out_file_followed_a_name_somebody_else_made(tmp_path):
+    """The temporary name is predictable. A symlink put there must fail the
+    write, not be followed to wherever it points."""
+    out = tmp_path / "result.json"
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep")
+    (tmp_path / f".result.json.tmp-{os.getpid()}").symlink_to(victim)
+    result = run(["--out", str(out)], script=streaming())
+    assert result.code == probe.EXIT_WRITE_FAILED
+    assert victim.read_text() == "keep"
+    assert not out.exists()
+
+
+def test_a_credential_shaped_key_hid_the_token_location():
+    result = run(["--token-dir", "/scratch/tokens"], script=streaming())
+    assert result.summary["config"]["auth_file_location"] == "custom"
+    plain = run(script=streaming())
+    assert plain.summary["config"]["auth_file_location"] == "sdk default (conf/)"
+    assert "<redacted>" not in plain.stdout, "a field of the summary was blanked by its name"
+
+
+def test_a_long_unbroken_string_made_the_scrub_quadratic():
+    """A venue-controlled string is not bounded, and the masked-token pattern is
+    quadratic on a long unbroken alphanumeric run: the text is cut first."""
+    started = time.perf_counter()
+    out = probe.scrub_text("a" * 40_000, [KEY])
+    assert time.perf_counter() - started < 1.0
+    assert len(out) <= probe._TEXT_MAX
+
+
+def test_the_listener_thread_kept_a_hung_sdk_alive():
+    """A hung SDK thread must not keep the process alive: the listener is a
+    daemon thread. Held at run time (a fake whose disconnect does nothing, so
+    the thread is still there after the join) and in the source."""
+    class Stuck(FakeStream):
+        def disconnect(self, reasoncode=None, properties=None):
+            self.events.append("disconnect")
+            self.disconnect_calls += 1                 # and does NOT release the loop
+
+    factory = Factory(Script(connect="hang"))
+    stuck: list[Stuck] = []
+
+    def make(**kw):
+        stream = Stuck(factory.script, **kw)
+        stuck.append(stream)
+        factory.made.append(stream)
+        return stream
+
+    original = probe.TEARDOWN_JOIN_S
+    probe.TEARDOWN_JOIN_S = 0.2
+    try:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = probe.main(["--seconds", "0.05", "--connect-timeout", "1"], environ=dict(ENV),
+                          clock=lambda: AFTER_CLOSE, client_factory=make,
+                          stdout=stdout, stderr=stderr)
+        threads = [t for t in threading.enumerate() if t.name == "webull-stream-probe"]
+        try:
+            assert code == probe.EXIT_ERROR
+            assert threads, "the listener thread was gone: the fake did not hang it"
+            assert all(t.daemon for t in threads), "a hung SDK thread would keep the process"
+            assert json.loads(stdout.getvalue())["teardown"]["stream_thread_stopped"] is False
+        finally:
+            for s in stuck:
+                s._stop.set()                           # let the thread end
+    finally:
+        probe.TEARDOWN_JOIN_S = original
+    spawned = [n for n in ast.walk(ast.parse(SCRIPT.read_text()))
+               if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "Thread"]
+    assert spawned
+    assert all(any(k.arg == "daemon" and isinstance(k.value, ast.Constant)
+                   and k.value.value is True for k in n.keywords) for n in spawned)
+
+
+@pytest.mark.parametrize(("when", "seconds"), [
+    (dt.datetime(2026, 10, 14, 9, 25, tzinfo=ET), "300"),        # listens through the bell
+    (dt.datetime(2026, 10, 14, 9, 28, 30, tzinfo=ET), "60"),     # 56 s of overhead, 60 of listen
+])
+def test_the_listen_window_was_left_out_of_the_worst_case(when, seconds):
+    """The worst-case window is connect deadline + subscribe wait + LISTEN +
+    teardown. Without the listen term a 300 s run started at 09:25 passes (it is
+    over by 09:30:00 in the overhead alone) and listens through the open."""
+    result = run(now=when, listen=seconds, script=streaming())
+    assert result.code == probe.EXIT_REFUSED, result.summary["market"]
+    assert result.factory.made == []
+    assert result.summary["market"]["window_touches_session"] is True
+    short = run(now=when, listen="0.05", script=streaming())
+    assert short.summary["market"]["window_touches_session"] is False
+
+
+def test_a_delayed_stream_after_the_close_was_read_as_real_time_without_a_word():
+    """After the close the 60 s delay test is not run (a stamp is the last
+    print), so a stream delayed 15 minutes carries ENTITLED_AND_STREAMING. The
+    name is kept; what must not be silent is that the delay was not judged."""
+    delayed = Script(messages=[*stock_msgs(age_s=900.0), *option_msgs(age_s=900.0)])
+    result = run(["--option", OPTION], script=delayed)
+    summary = result.summary
+    assert summary["verdict"] == probe.ENTITLED
+    assert summary["lag_judged"] is False
+    for leg in summary["legs"].values():
+        assert leg["lag_judged"] is False
+        assert "NOT judged" in leg["lag_note"]
+        assert "lag_ms.median" in leg["lag_note"]
+        assert 890_000 <= leg["lag_ms"]["median"] <= 960_000
+    assert "NOT judged after the close" in summary["cause"]
+    assert "15 minutes" in summary["verdict_note"]
+    assert "legs.*.lag_ms.median" in summary["verdict_note"]
+    assert "note:" in result.stderr
+
+
+def test_a_leg_with_no_readable_timestamp_passed_the_delay_test():
+    """Unknown is not fine: no timestamp means delay could not be tested, in the
+    session as well as after it."""
+    unstamped = Script(messages=[("quote", quote("TSLA", 400 + i * 0.01, 401, stamp=False))
+                                 for i in range(5)])
+    result = run(["--allow-market-hours"], now=OPEN, script=unstamped)
+    assert result.summary["verdict"] == probe.ENTITLED
+    assert result.summary["lag_judged"] is False
+    leg = result.summary["legs"]["US_STOCK"]
+    assert leg["lag_judged"] is False and "NOT judged" in leg["lag_note"]
+    assert "could NOT be judged" in result.summary["cause"]
+    assert result.summary["verdict_note"]
+
+
+def test_a_judged_delay_was_called_unjudged():
+    """The other half: in the session, with stamps, the delay was judged and the
+    verdict carries no caveat."""
+    result = run(["--option", OPTION, "--allow-market-hours"], now=OPEN, script=streaming())
+    assert result.summary["verdict"] == probe.ENTITLED
+    assert result.summary["lag_judged"] is True
+    assert result.summary["verdict_note"] is None
+    assert result.summary["legs"]["US_STOCK"]["lag_judged"] is True
+
+
+def test_the_modules_the_real_path_imports_at_import_time_held_the_order_model():
+    """What the real run imports when it starts: the script's own imports (at any
+    level), then for every ``tbot`` module reached only the imports that run when
+    that module is imported. That is 16 modules and none of the bot's broker,
+    risk, engine or app. (The static test above counts function-level imports as
+    well and so over-approximates; this is the stricter, runtime-shaped one.)"""
+    def import_time_imports(path: Path) -> list[str]:
+        out: list[str] = []
+
+        def visit(nodes):
+            for node in nodes:
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+                    continue
+                if isinstance(node, ast.Import):
+                    out.extend(a.name for a in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    out.append(node.module)
+                    out.extend(f"{node.module}.{a.name}" for a in node.names)
+                else:
+                    for field in ("body", "orelse", "finalbody", "handlers"):
+                        child = getattr(node, field, None)
+                        if isinstance(child, list):
+                            visit(child)
+        visit(ast.parse(path.read_text()).body)
+        return out
+
+    seen: dict[str, Path] = {}
+    todo = [m for m in _imports(SCRIPT) if m.split(".")[0] == "tbot"]
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        path = _module_file(SRC, name)
+        if path is None:
+            continue
+        seen[name] = path
+        parts = name.split(".")
+        todo += [".".join(parts[:i]) for i in range(1, len(parts))]
+        todo += [m for m in import_time_imports(path) if m.split(".")[0] == "tbot"]
+    assert "tbot.storage.postgres" in seen and "tbot.storage.db" in seen, sorted(seen)
+    reached = sorted(n for n in seen if n.startswith(
+        ("tbot.broker", "tbot.risk", "tbot.engine", "tbot.app")))
+    assert reached == [], reached
+
+
 # ==================================================================== the doc
 def test_the_doc_did_not_name_every_verdict_and_the_command():
     text = DOC.read_text()
@@ -1427,3 +1761,31 @@ def test_the_doc_did_not_name_every_verdict_and_the_command():
         assert flag in text, flag
     assert not re.search(r"aiteam|wybe|tejarao", text, re.I)
     assert "ENTITLED_AND_STREAMING" in probe.__doc__
+
+
+def test_the_doc_did_not_carry_the_reviewers_conditions():
+    """The operator's command, as the independent review wrote it, and the
+    things it said must be in front of him."""
+    text = DOC.read_text()
+    top = "\n".join(text.splitlines()[:30]).lower()
+    assert "never run against a venue" in top or "has never run" in top
+    for needle in (
+            "env -u WEBULL_API_DEBUG",          # (a) and (b)
+            "logs/webull-stream-probe.json",    # (b)
+            "--token-dir conf/probe",           # (c)
+            "WEBULL_DATA_ENDPOINT=",            # (c)
+            "token_failed",                     # (d)
+            "rc 104",                           # (e)
+            "--mqtt-port 8883",                 # (e)
+            "09:20",                            # (f)
+            "conf/token.txt",                   # (g)
+            "PENDING",                          # (g)
+            "legs.*.lag_ms.median",             # D1
+            "at least a week",                  # a live contract
+            "webull_data_streaming_sdk.log",    # (h)
+            "--allow-cleartext"):
+        assert needle in text, needle
+    # the sample contract that expires today is not the one in the command
+    assert "TSLA261014C00380000" not in text
+    # and the closure is described as the review found it
+    assert "function-level" in text
