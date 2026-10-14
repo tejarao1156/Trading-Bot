@@ -1152,3 +1152,28 @@ def test_the_proposer_read_the_cool_off_the_engine_published_on_the_result(app, 
     assert "no candidate: the only candidate is on its re-buy cool-off until 09:35 ET" in lines[0]
     assert top_occ in lines[0] and "lab budget" not in lines[0], lines
     assert "re-buy cool-off" in app.dashboard.opening_drive.why
+
+
+def test_a_cooled_off_contract_was_named_as_what_the_budget_refused(app, snapshot, monkeypatch):
+    """The refusal that names "the contract the drive would have taken had the price not refused
+    it" must not name a contract the engine would have refused anyway: a cooled-off contract
+    reaches the offered price like any other and is left out of the record the sentence reads."""
+    from tbot.engine import CoolOff
+
+    with monkeypatch.context() as mp:
+        mp.setattr(MarketView, "mark", _shifted_to(1.40))
+        intents, errors = _propose_cooled(app, snapshot, {})
+    assert intents == []
+    named = [e for e in _drive_lines(errors) if "is over the drive's" in e]
+    assert len(named) == 1, errors
+    top_occ = next(q.occ_symbol for q in snapshot.quotes if q.occ_symbol in named[0])
+
+    app.dashboard.opening_drive_log.days.clear()
+    cooled = {top_occ: CoolOff("profit", AT + dt.timedelta(minutes=4), "sold for a profit")}
+    with monkeypatch.context() as mp:
+        mp.setattr(MarketView, "mark", _shifted_to(1.40))
+        intents2, errors2 = _propose_cooled(app, snapshot, cooled)
+    assert intents2 == []
+    named2 = [e for e in _drive_lines(errors2) if "is over the drive's" in e]
+    assert len(named2) == 1, errors2
+    assert top_occ not in named2[0], named2[0]
