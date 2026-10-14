@@ -307,6 +307,8 @@ def test_the_page_drew_a_three_hour_old_quote_as_live_zero_seconds(tmp_path):
 
     assert re.search(r"live [4-7] s", fresh), fresh[-400:]
     assert "live 0 s" not in old and "live 3 h old" in old, old[-400:]
+    assert "own stamp is 3 h old" in old, "the quote's own age is in the cell's tooltip"
+    assert "own stamp" in fresh and "stamp is 3 h" not in fresh
     assert "not stamped" in drawn("TSLA261016C00370000")
     assert "stamped in the future" in drawn("TSLA261016C00380000")
     assert json.dumps(sorted(rows[OCC2])) != "", "the row carries the new keys"
