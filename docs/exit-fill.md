@@ -22,7 +22,7 @@ not make the exit a good one.
 | | |
 |---|---|
 | **Writer, and its cycle** | `app.build` reads `exit_first_concession_ticks` and `exit_retry_max_in_cycle` from the post-overlay config into `ExitRules.first_concession_ticks` and `.retry_max_in_cycle`, once per process; `Engine._run_exits` reads them per position, per cycle (60 s). The in-cycle re-read of one contract's bid is `Engine.exit_requote`, built in `app.build` over `WebullChainBuilder.refresh` only while the retry is on and the process is not a reporting one. |
-| **Reader, and where it is visible** | The order itself (`order_events.payload_json.meta` now carries `printed_bid`, `concession_ticks`, and on a retry `retry_in_cycle` and `requoted`, so the NEXT study of unfilled exits has the bid each limit was struck from, which this one had to reconstruct); `CycleResult.exits` / the log line of every offer (`RETRY 1 of 1 at $1.33 (6 ticks under the cycle bid $1.40): closed`); `exit_findings`; the boot line `exit fill (paper): ...` with each value and its source. |
+| **Reader, and where it is visible** | The order itself (`order_events.payload_json.meta` now carries `printed_bid`, `concession_ticks`, and on a retry `retry_in_cycle` and `requoted`, so the NEXT study of unfilled exits has the bid each limit was struck from, which this one had to reconstruct); `CycleResult.exits` / the log line of every offer (`RETRY 1 of 1 at $1.33 against the cycle bid $1.40 (tick term 6, the offer declined was $1.37): closed`); `exit_findings`; the boot line `exit fill (paper): ...` with each value and its source. |
 | **Across a restart** | Nothing in memory is relied on. The two numbers are configuration. A retry that was in flight when the process died is a lost order like any other: the adapter's register and `reconcile` settle it, and `_exit_outcome_unknown` / `_sell_leg_unresolved` hold the next cycle's exit until the venue says nothing rests on the contract. |
 | **Which venue** | An exit is only sent by the process wired to the venue that holds the lot (`_venue_refusal`, unchanged); the retry repeats that gate through `_release_before_exit`. The dials are per process, not per venue; a prod profile (or any real-money venue's credentials) pins both at 0. |
 
@@ -33,10 +33,11 @@ not make the exit a good one.
 recorded option book (`~/.trading-bot/parquet/option_book`, one full-chain row set per cycle) on
 contract and cycle clock. The Webull venue only (107 exit orders, 15 Sep to 13 Oct 2026; the
 simulator's 4 are excluded). The book that priced an order was found as the first recorded snapshot
-of that contract whose `ingest_ts` falls within 30 s after the cycle clock, and every match was
-checked by the arithmetic: the order's limit equals `exit_limit(printed bid, unfilled)` for some
-whole count of declines, on 86 of 107 orders (the 21 without a row are 19 of the delayed era and 2
-real-time, no book recorded). Two regimes, reported separately and never pooled: the **delayed book**
+of that contract whose `ingest_ts` falls within 30 s after the cycle clock (86 of the 107 orders;
+the 21 without a row are 19 of the delayed era and 2 real-time, no book recorded), and every match
+was checked by the arithmetic: the order's limit equals `exit_limit(printed bid, unfilled)` for some
+whole count of declines on 80 of the 86 -- all 35 real-time and 45 of the 51 delayed; the other six
+are delayed-era limits struck from a corrected, lower mark, which this table does not use. Two regimes, reported separately and never pooled: the **delayed book**
 (to 25 Sep, `cboe_delayed` / `nasdaq_chain`, a 15-minute-old print) and the **real-time chain**
 (`webull_chain`, from 28 Sep; the regime the bot runs in).
 
@@ -78,7 +79,7 @@ minus printed bid" in dollars a share):
 
 | era | filled with the limit UNDER the printed bid | filled above the limit | fill minus printed bid |
 |---|---|---|---|
-| delayed | 7 | 7 of 7 (+$0.01 to +$0.40) | -$0.05 to -$0.73 (the print was 15 minutes old) |
+| delayed | 7 | 7 of 7 (+$0.01 to +$0.40) | -$0.73 to $0.00 (the print was 15 minutes old) |
 | real-time | 6 | **6 of 6** (+$0.03 to +$0.10) | +$0.02, +$0.02, +$0.02, 0.00, -$0.01, -$0.01 |
 
 Across both eras, 13 of 13 sells that filled with a limit under the printed bid filled ABOVE that
@@ -182,7 +183,8 @@ bid; six session-end exits, five filled): it is a decision, and it is the only p
 is anything but the first offer plus the ladder.
 
 **The retry** (`Engine._retry_exit_in_cycle`, one function, called from the one place an exit is
-submitted; the 5 s watch tick of HELD-WATCH-B reaches the same function through `_exit_one`):
+submitted -- today the per-position body of `_run_exits`; when HELD-WATCH-B's `_exit_one` lands the
+call moves with it and passes `watch_tick=` for a 5 s tick):
 
 1. the previous order came back from `submit` **terminal, CANCELLED, no fill, no venue refusal**.
    `submit` never returns a non-terminal order; it cancels and polls until the venue says terminal,
@@ -202,15 +204,45 @@ submitted; the 5 s watch tick of HELD-WATCH-B reaches the same function through 
    order says so (`requoted: false`);
 7. a rung that sells a GAIN (`GAIN_REASONS`) is not retried into a bid under the price paid (the
    give-back's own condition); a loss or clock rung has no such condition;
-8. the retry's limit is **strictly under** the declined one (an offer is never repeated), which gives
-   it its own idempotency key; each retry concedes `N` ticks more than the one before and the ladder
-   deepens per declined offer; the retry's order is a separate row in `order_events`.
+8. the retry's limit is **at most one tick under the declined one** (`exit_retry_limit`): an offer
+   is never repeated, and a bid that ROSE since the first offer cannot make the retry a higher
+   limit than the one refused (two of the eight recorded declines were limits at or under the next
+   book's bid). That gives it its own idempotency key. Each retry concedes `N` ticks more than the
+   one before and the ladder deepens per declined offer; the tick term's 85% floor holds against
+   the book the retry is priced on unless the ladder itself went deeper; a declined offer already at
+   the minimum tick is not re-sent. The retry's order is a separate row in `order_events`;
+9. a held-position watch tick (`watch_tick=True`) does not retry in-tick: it has its own attempt
+   budget and send path and is re-run five seconds later, so the in-cycle retry is the 60 s cycle's.
 
 Exits are not cost-gated (closing is how risk is reduced), so there is no cost gate to re-run; the
 retry takes every gate the first offer took (venue refusal, release, the lost-order block, the
 host-clock guard in `_offer_budget`). A retry that fills is booked exactly as the first attempt's
 would be and joins the same cool-off; one that does not leaves the unfilled-cycle count at one for
 the cycle (the alarm counts cycles, not offers).
+
+**Why three, and what the data does and does not say.** The same eight declines priced at every
+dial (repository `exit_limit`, the printed bid of the cycle's own book, one uniform count; no rung
+doubling), asked whether the FIRST offer would have been marketable:
+
+| ticks | marketable at the next-minute bid (60 s later) | at the bid interpolated to the cancel time (MODELLED) | most a share under the printed bid |
+|---|---|---|---|
+| 0 | 2 of 8 | 2 of 8 | $0.00 |
+| 1 | 2 of 8 | 7 of 8 | $0.01 |
+| 2 | 3 of 8 | 8 of 8 | $0.02 |
+| **3** | **4 of 8** | **8 of 8** | **$0.03** |
+| 4 | 4 of 8 | 8 of 8 | $0.04 |
+| 5 | 6 of 8 | 8 of 8 | $0.05 |
+| 6 | 8 of 8 | 8 of 8 | $0.06 |
+
+Under the interpolation two ticks already cover all eight; under the harsher next-minute proxy the
+count keeps rising to six. The conceded offers the ladder placed after a decline (3 to 8 ticks) were
+filled 6 of 7 at prices within two cents of the printed bid, and a random-walk model of the minute
+moves of held-like contracts (60,168 consecutive-book pairs, MODELLED, one pooled sd of 5.1 ticks
+a minute; the moves have fat tails, a median absolute move of 2 ticks, so a normal approximation
+overstates the middle of the range) puts a drop of three ticks or more inside a 12 s window at
+about 14% and two ticks or more at about 26%. **Three is a decision inside the range the data supports (two to six), not a
+measured optimum**; the in-cycle retry, a further dial down, covers the rest, and the cost of a
+tick that turns out unnecessary is none in every recorded fill (the venue sells at its bid).
 
 ## 4. The replay (a DESCRIPTION, below any floor)
 
@@ -282,8 +314,11 @@ source of each (default, settings row, environment, or the profile that pinned i
 Verified by test (fakes, no network): the pricing on the grid and its floor; the per-rung ticks
 through the engine; the 13 Oct replay with the old and the new rules; the retry in the same cycle;
 every refusal of a second sell (resting, unreadable, unresolved register, raised first submit,
-partial fill, raised retry); the clock budget; the requote's refusals; every prod door; the
-rollback rows against the sync tool; the boot line.
+partial fill, raised retry); the clock budget, before the requote and after a slow one; the
+requote's refusals (unstamped, older, one-sided, crossed, NaN, naive) and the closure the build
+hands the engine; a retry that is never above the declined offer; the watch tick's guard; every
+prod door; the rollback rows against the sync tool; the boot line. Every named test was
+mutation-proven: the defect reinstated, the named test fails, the file restored, `git diff` clean.
 
 **Not verified:** any behaviour on the live venue; whether a retry at 5.5 s plus a requote fits a
 real cycle at the p99 (the budget is checked, not measured); the snapshot endpoint's real latency
