@@ -1584,6 +1584,19 @@ DEFAULTS: dict[str, Any] = {
     # to a short ranked list before this point, and this mirrors that -- wide
     # enough to see what the risk rules refused beside what they allowed.
     "shadow_loop_top_n": 5,
+    # LEARN-RICH-SHADOW (14 Oct 2026): on a cycle where the opening drive FIRED and its
+    # rich-expiry skip left it no contract, record the top `shadow_loop_top_n` contracts that
+    # passed every OTHER stage, as shadow rows of the signal `opening_drive_rich_lifted`
+    # (`refusing_rule` RICH_SKIP), so the loop is not silent on the days the bot refuses most
+    # and the question "do contracts that read rich lose more on a one-hour scalp" can ever
+    # be answered. RECORD-ONLY and ON (record-only features ship ON): it places no order,
+    # builds no intent, adds no request to any venue, and moves no decision, price, size or
+    # refusal. A NEW key on purpose (a settings row outranks a changed default). Rollback is
+    # this set to false plus a restart; rows already written stay and are still graded.
+    "shadow_rich_lifted_enabled": True,
+    # A ceiling on NEW lifted rows per Eastern market date (a long refused day cannot flood
+    # the table). Read from the table, so a restart does not reset it.
+    "shadow_rich_lifted_max_rows_per_day": 600,
     # --- the trade post-mortem (tbot.storage.postmortem, PM-2) ---
     # Why each closed round trip won or lost, split into the move, volatility,
     # time decay, spread and fees, from the option book already on disk. On by

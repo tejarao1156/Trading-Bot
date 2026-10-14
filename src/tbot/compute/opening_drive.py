@@ -242,6 +242,7 @@ __all__ = [
     "latest_print",
     "liquidity_shortfall",
     "official_open_price",
+    "rank_like_the_drive",
     "read_drive",
     "select_contract",
 ]
@@ -2127,6 +2128,12 @@ class DriveFunnel:
     alone_items: tuple[tuple[str, int, str | None], ...]
     """``(rule, contracts, nearest miss)``, most contracts first: each is a rule whose
     removal ALONE would have left that many candidates."""
+    rich_alone: tuple[OptionQuote, ...] = ()
+    """The contracts of the drive's side that the rich-expiry skip refused **and no other
+    rule did** (LEARN-RICH-SHADOW), in book order: exactly the quotes counted under ``rich`` in
+    ``alone``. These are what the drive would have proposed with that one rule lifted. A
+    record, not a decision: nothing on a trading path reads it, and it is empty by default,
+    which is the funnel as it was. Rank them with :func:`rank_like_the_drive`."""
 
     @property
     def first_zero(self) -> str | None:
@@ -2473,4 +2480,18 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
     return DriveFunnel(
         right=flt.right, rows=len(snapshot.quotes), unreadable=unreadable,
         max_dte=flt.max_dte, budget=flt.budget, stages=tuple(stages),
-        survivors=tuple(survivors), alone_items=tuple(items))
+        survivors=tuple(survivors), alone_items=tuple(items),
+        rich_alone=tuple(alone["rich"]))
+
+
+def rank_like_the_drive(quotes: Collection[OptionQuote]) -> list[OptionQuote]:
+    """``quotes`` in the order :func:`select_contract` would take them: its own ranking, whole.
+
+    Nearest expiry first, then the highest ``|delta|``, ties broken on the symbol the way
+    ``max(..., key=(abs(delta), occ_symbol))`` breaks them -- the LAST symbol wins -- so the
+    first element is exactly the contract ``select_contract`` returns from the same set
+    (``tests/test_learn_rich_shadow.py::test_the_lifted_rank_one_was_not_what_the_drive_would_pick``
+    holds the two together over a grid). Pure: nothing is mutated and nothing is priced.
+    """
+    by_symbol = sorted(quotes, key=lambda q: q.occ_symbol, reverse=True)
+    return sorted(by_symbol, key=lambda q: (q.expiry, -abs(q.delta)))

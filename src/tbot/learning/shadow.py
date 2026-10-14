@@ -23,6 +23,14 @@ the desk's decision. What is missing upstream is a strategy with a view, which
 is ``docs/gaps.md`` section 11.1 and 11.7. Recorded here so that a reader does
 not take an empty table as evidence that nothing was happening.
 
+**One narrow exception, added 14 Oct 2026 (LEARN-RICH-SHADOW):** when the opening
+drive FIRED -- so a direction exists, the drive's own -- and its rich-expiry skip
+removed every contract, the drive's funnel already holds the contracts that
+passed every other stage. :func:`record_rich_lifted` writes the top few of those
+as rows of their own signal, so the loop is no longer silent on exactly the days
+the bot refuses most. It is a counterfactual and says so in its signal name and
+its refusing rule; see ``docs/learn-rich-shadow.md``.
+
 Once a candidate's hold has elapsed (:attr:`tbot.risk.exits.ExitRules.max_hold_hours`),
 :func:`resolve_due` scores it against the option-book recorder
 (:mod:`tbot.storage.option_book`) at a MARKETABLE exit price -- the bid, which
@@ -49,6 +57,7 @@ import sqlite3
 from dataclasses import dataclass
 
 from tbot.compute.timeto import market_date
+from tbot.data.chain import OptionQuote
 from tbot.engine import CycleResult
 from tbot.market_calendar import session_for
 from tbot.risk.exits import ExitRules
@@ -60,13 +69,20 @@ log = logging.getLogger(__name__)
 __all__ = [
     "DEFAULT_EXIT_TOLERANCE_S",
     "LATE_BOOK_GRACE_S",
+    "LIFTED_DAILY_CEILING_KEY",
+    "LIFTED_ENABLED_KEY",
     "ResolveSummary",
+    "RichLiftedBatch",
+    "RichLiftedRow",
+    "RichLiftedStats",
     "ShadowStats",
     "exit_instant",
     "independent_n",
     "independent_rows",
     "record_forward_cycle",
+    "record_rich_lifted",
     "resolve_due",
+    "stage_rich_lifted",
     "stats_for",
     "wilson_interval",
 ]
@@ -242,6 +258,231 @@ def record_forward_cycle(conn: sqlite3.Connection, result: CycleResult, *,
         if ok:
             written += 1
     return written
+
+
+# =========================================================================
+# The rich-expiry-lifted counterfactual (LEARN-RICH-SHADOW)
+# =========================================================================
+#
+# `record_forward_cycle` records `result.priced_candidates`, which `Engine.tick` appends to inside
+# its loop over the intents the proposer PRODUCED. On a day the opening drive fires and the
+# rich-expiry skip removes every contract, the proposer returns no intent, so nothing was
+# recorded: the learning loop sat downstream of the very filter that refuses, and on the days the
+# bot refused most it learned least. 14 Oct 2026: 75+ consecutive firing cycles, about 1,060
+# contracts reaching that stage, `shadow_prediction` newest market date 13 Oct.
+#
+# What follows is RECORD-ONLY. It places no order, builds no intent, imports no broker and moves
+# no decision, price, size or refusal: it takes the contracts the drive's own funnel found
+# refused by the rich skip ALONE (`DriveFunnel.rich_alone`), ranks them as the drive ranks, prices
+# each at the limit the drive would have offered, and writes them as shadow rows of their own
+# signal so the existing resolver grades them with no new grading code.
+
+LIFTED_ENABLED_KEY = "shadow_rich_lifted_enabled"
+LIFTED_DAILY_CEILING_KEY = "shadow_rich_lifted_max_rows_per_day"
+LIFTED_DEFAULT_DAILY_CEILING = 600
+
+
+@dataclass(frozen=True, slots=True)
+class RichLiftedRow:
+    """One contract the drive would have proposed with its rich-expiry skip lifted."""
+
+    quote: OptionQuote
+    rank: int
+    """1-based position among the PRICEABLE lifted contracts, in the drive's own order."""
+    limit_price: float
+    """The limit the drive would have offered: its own ``entry_limit``, never a second model."""
+    limit_basis: str | None
+    limit_shift: float | None
+    premium: float | None
+    """The expiry's premium over the 21-day realised baseline, a fraction of vol. ``None`` when
+    the surface gave none -- unknown is not zero."""
+    richness: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RichLiftedBatch:
+    """One cycle's counterfactual rows, staged by the drive path and written after the tick."""
+
+    cycle_at: dt.datetime
+    rows: tuple[RichLiftedRow, ...]
+    quantity: int
+    band: float
+    """The drive's own rich line at that cycle (``drive_rich_band``), a fraction of vol."""
+    confidence: float | None
+    spot: float | None
+    spot_source: str | None
+    candidates: int
+    """How many contracts passed every stage but the skip (before top-N and pricing)."""
+    unpriced: int
+    """Of those examined, how many the drive could not have priced and so would not have bought.
+    Skipped, never recorded with an invented price."""
+
+
+@dataclass(slots=True)
+class RichLiftedStats:
+    """What the recorder did since this process started: the page's counters.
+
+    In-process and reset by a restart, said so on the page; the durable counts are the rows.
+    """
+
+    cycles_staged: int = 0
+    cycles_written: int = 0
+    rows_written: int = 0
+    rows_collided: int = 0
+    """Declined because another strategy already holds that ``(cycle_at, occ_symbol)``."""
+    rows_over_ceiling: int = 0
+    unpriced: int = 0
+    failures: int = 0
+    last_failure: str | None = None
+    last_written_at: dt.datetime | None = None
+
+    def as_dict(self) -> dict:
+        return {
+            "cycles_staged": self.cycles_staged, "cycles_written": self.cycles_written,
+            "rows_written": self.rows_written, "rows_collided": self.rows_collided,
+            "rows_over_ceiling": self.rows_over_ceiling, "unpriced": self.unpriced,
+            "failures": self.failures, "last_failure": self.last_failure,
+            "last_written_at": (self.last_written_at.isoformat()
+                                if self.last_written_at is not None else None),
+        }
+
+
+_logged_causes: set[str] = set()
+"""Failure causes already logged at WARNING: one line per cause, then DEBUG (a recorder that
+fails every 60 seconds must not become the log)."""
+
+
+def _finite_or_none(x: object) -> float | None:
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    return float(x) if math.isfinite(x) else None
+
+
+def stage_rich_lifted(ranked, *, price_of, vols, band: float, quantity: int,
+                      cycle_at: dt.datetime, spot: float | None,
+                      spot_source: str | None, confidence: float | None,
+                      top_n: int) -> RichLiftedBatch:
+    """Price the top ``top_n`` of ``ranked`` the way the drive would, and say what was left out.
+
+    ``ranked`` is :func:`tbot.compute.opening_drive.rank_like_the_drive` over
+    ``DriveFunnel.rich_alone``. ``price_of(quote)`` is the drive's own final pricing step
+    (``reprice`` then ``entry_limit`` under the drive's budget) and returns its ``EntryLimit``
+    or ``None``; a contract it prices ``None`` is one the drive would have refused, so it is
+    counted in ``unpriced`` and never written with a number it was not offered at. Pure: no
+    I/O, and ``price_of`` is the only thing it calls.
+    """
+    rows: list[RichLiftedRow] = []
+    unpriced = 0
+    n = max(0, int(top_n))
+    for q in ranked:
+        if len(rows) >= n:
+            break
+        try:
+            el = price_of(q)
+        except Exception:
+            el = None
+        price = _finite_or_none(getattr(el, "price", None))
+        if el is None or price is None or price <= 0.0:
+            unpriced += 1
+            continue
+        vr = vols.get(q.expiry) if vols else None
+        richness = getattr(vr, "richness", None)
+        rows.append(RichLiftedRow(
+            quote=q, rank=len(rows) + 1, limit_price=price,
+            limit_basis=getattr(el, "basis", None),
+            limit_shift=_finite_or_none(getattr(el, "shift", None)),
+            premium=_finite_or_none(getattr(vr, "premium", None)) if vr is not None else None,
+            richness=(None if richness is None
+                      else str(getattr(richness, "name", richness)))))
+    return RichLiftedBatch(
+        cycle_at=cycle_at, rows=tuple(rows), quantity=int(quantity), band=float(band),
+        confidence=_finite_or_none(confidence), spot=spot, spot_source=spot_source,
+        candidates=len(ranked), unpriced=unpriced)
+
+
+def record_rich_lifted(conn: sqlite3.Connection, batch: RichLiftedBatch, *,
+                       config: dict, stats: RichLiftedStats | None = None) -> int:
+    """Write one cycle's counterfactual rows. Never raises. Returns rows written.
+
+    Bounded two ways, both durable across a restart because both are read from the table: at
+    most ``shadow_loop_top_n`` rows a cycle, and at most
+    ``shadow_rich_lifted_max_rows_per_day`` NEW rows per Eastern market date (a replay of a row
+    already on disk is an update of it and is not counted). Idempotent on ``(cycle_at,
+    occ_symbol)`` under the one signal, by the writer's own upsert. A row whose key another
+    strategy already holds is declined by the writer and counted as ``rows_collided``: the real
+    candidate keeps its attribution. Written through
+    :func:`tbot.storage.shadow.record_shadow_candidate`, the same writer
+    :func:`record_forward_cycle` uses, so :func:`resolve_due` grades them unchanged.
+    """
+    stats = stats if stats is not None else RichLiftedStats()
+    try:
+        if not bool(config.get(LIFTED_ENABLED_KEY, True)):
+            return 0
+        stats.cycles_staged += 1
+        stats.unpriced += batch.unpriced
+        top_n = int(config.get("shadow_loop_top_n", 5))
+        ceiling = int(config.get(LIFTED_DAILY_CEILING_KEY, LIFTED_DEFAULT_DAILY_CEILING))
+        if top_n <= 0 or ceiling <= 0 or not batch.rows:
+            return 0
+        asof = market_date(batch.cycle_at)
+        used = shadow_db.count_signal_rows(conn, shadow_db.RICH_LIFTED_SIGNAL, asof)
+        if used is None:
+            # A ceiling that read an unreadable day as empty would be no ceiling. Nothing is
+            # recorded this cycle, and it is said.
+            raise RuntimeError("the day's lifted-row count could not be read")
+        hold = hold_hours(config)
+        resolve_after = exit_instant(batch.cycle_at, config)
+        written = 0
+        for row in batch.rows[:top_n]:
+            q = row.quote
+            is_update = shadow_db.has_prediction(
+                conn, cycle_at=batch.cycle_at, occ_symbol=q.occ_symbol,
+                signal=shadow_db.RICH_LIFTED_SIGNAL)
+            if not is_update and used >= ceiling:
+                stats.rows_over_ceiling += 1
+                continue
+            ok = shadow_db.record_shadow_candidate(
+                conn,
+                cycle_at=batch.cycle_at, market_date=asof, rank=row.rank,
+                occ_symbol=q.occ_symbol,
+                # the contract's columns, with `vega_known` / `iv_known` applied exactly as
+                # `record_forward_cycle` applies them (a placeholder zero is not a measurement)
+                **shadow_db.candidate_columns(q, asof),
+                entry_price=row.limit_price,
+                spot=batch.spot, spot_source=batch.spot_source,
+                signal=shadow_db.RICH_LIFTED_SIGNAL,
+                confidence=batch.confidence, hold_hours=hold,
+                # Never confusable with a candidate a risk rule refused: `risk_allowed` is
+                # false and the rule is a name nothing in tbot.risk can emit.
+                risk_allowed=False, refusing_rule=shadow_db.RICH_SKIP_RULE,
+                quantity=batch.quantity, resolve_after=resolve_after,
+                context={"rich_premium": row.premium, "rich_band": batch.band,
+                         "richness": row.richness, "limit_basis": row.limit_basis,
+                         "limit_shift": row.limit_shift})
+            if ok:
+                written += 1
+                if not is_update:
+                    used += 1
+            else:
+                stats.rows_collided += 1
+        if written:
+            stats.cycles_written += 1
+            stats.rows_written += written
+            stats.last_written_at = batch.cycle_at
+        return written
+    except Exception as exc:
+        cause = f"{type(exc).__name__}: {exc}"
+        stats.failures += 1
+        stats.last_failure = cause[:200]
+        key = type(exc).__name__
+        if key not in _logged_causes:
+            _logged_causes.add(key)
+            log.warning("shadow loop: the rich-lifted recorder failed (%s); the cycle is "
+                        "unaffected and this cause is not logged again at this level", cause,
+                        exc_info=True)
+        else:
+            log.debug("shadow loop: the rich-lifted recorder failed again: %s", cause)
+        return 0
 
 
 @dataclass(frozen=True, slots=True)
