@@ -105,8 +105,11 @@ __all__ = [
     "COOLOFF_NEEDS_A_GAIN",
     "ENTRY_DECAY_HORIZON_HOURS",
     "EXIT_CONCESSION_CAP",
+    "EXIT_CONCESSION_FLOOR_FRACTION",
     "EXIT_CONCESSION_PER_UNFILLED",
+    "GAIN_REASONS",
     "MIN_TICK",
+    "MUST_FILL_REASONS",
     "THETA_BUDGET_DEFAULT",
     "ExitDecision",
     "ExitReason",
@@ -119,7 +122,9 @@ __all__ = [
     "donchian_trend_verdict",
     "entry_decay_ceiling",
     "entry_decay_horizon_hours",
+    "exit_concession_ticks",
     "exit_limit",
+    "exit_retry_limit",
     "fresh_printed_bid",
     "giveback_look_text",
     "quick_profit_bid",
@@ -822,6 +827,32 @@ class ExitRules:
     setting: under a tenth it is the one-cent flicker again, over a half it is a stop, not a
     profit lock.
     """
+
+    # EXIT-FILL (13 Oct 2026): how an exit the rules have already decided is OFFERED to the venue.
+    # Not a rung and not a threshold: no decision of `should_exit` reads either field. They are
+    # read by `Engine._run_exits` only (the first offer's limit and the in-cycle retry), and each
+    # default is 0 -- the limit at the printed bid, no retry -- so every bare `ExitRules()` (the
+    # tests, the research replays, the Strategy Lab) prices and sends exactly as before.
+    # `app.build` reads the two keys from configuration, where the paper default is on and a prod
+    # profile is pinned at 0 (`config.EXIT_FILL_PINNED`). See docs/exit-fill.md.
+
+    first_concession_ticks: int = 0
+    """Ticks UNDER the printed bid the first offer of an exit is placed, on a profit or clock rung.
+
+    A must-fill rung (:data:`MUST_FILL_REASONS`) is offered twice this, and the in-cycle retry
+    adds this much again per attempt (:func:`exit_concession_ticks`). Never under
+    :data:`EXIT_CONCESSION_FLOOR_FRACTION` of the bid and never above it: the concession is the
+    margin by which a bid that ticked down between the book and the venue still sees a marketable
+    order. It does not lower the price the lot sells at -- on the paper venue a limit under the
+    bid filled at the venue's own bid in every recorded case (docs/exit-fill.md)."""
+
+    retry_max_in_cycle: int = 0
+    """Extra offers of an exit the venue declined at the deadline, inside the same cycle (0 to 2).
+
+    Each one waits for the previous order to be CONFIRMED terminal and for the venue to say
+    nothing rests on the contract, re-reads the freshest printed bid where a reader exists, and
+    is priced a further concession down. Zero is the cycle as it was: one offer, and the next
+    cycle re-proposes it a minute later."""
 
 
 ENTRY_DECAY_HORIZON_HOURS: float = next(
@@ -2558,9 +2589,72 @@ staleness explains, and that is the ``EXIT NOT FILLING`` alarm's to report, not
 a reason to offer the contract for whatever is bid.
 """
 
+EXIT_CONCESSION_FLOOR_FRACTION = 0.85
+"""The least a TICK concession ever leaves of the printed bid: 85%.
+
+The first offer's concession (:func:`exit_concession_ticks`) is counted in ticks, and a tick is a
+very different share of a $0.15 contract than of a $1.40 one -- three ticks is 20% of the first
+and 2% of the second. The floor is what keeps the dial from becoming a discount on a cheap
+contract: the tick term is raised to 85% of the printed bid (rounded UP to the grid) and never
+below. It binds the tick term only. The per-unfilled ladder above
+(:data:`EXIT_CONCESSION_PER_UNFILLED`, capped at :data:`EXIT_CONCESSION_CAP`) is the venue's
+evidence of a falling contract and keeps its own, deeper cap.
+"""
+
+MUST_FILL_REASONS: frozenset[ExitReason] = frozenset(
+    {ExitReason.STOP, ExitReason.TRAIL, ExitReason.SESSION_END, ExitReason.EXPIRY,
+     ExitReason.UNPRICEABLE})
+"""The rungs whose offer is conceded twice as far: the ones that exist to be out.
+
+A stop fires because the contract is falling, so the bid at the venue is more likely a tick or
+two under the printed one than on any other rung; the session-end flatten, an expiry and an
+unpriceable lot have no later cycle that is better. They are offered twice
+``first_concession_ticks``. The profit rungs and the clock rungs are offered once that. Whether
+two is the right factor is not measured (three real-time stops and six session-end exits is not a
+sample); it is a decision, said so in docs/exit-fill.md.
+"""
+
+GAIN_REASONS: frozenset[ExitReason] = COOLOFF_AFTER_PROFIT
+"""The rungs that sell a GAIN (target, quick profit, give-back, chart-reading exit).
+
+One definition, :data:`COOLOFF_AFTER_PROFIT`'s: a retry of one of these is made only while the
+fresh printed bid is still at or above the price paid (the give-back's own condition), so a
+re-offer into a falling book never turns a gain rung into a loss sale."""
+
+
+def _one_tick_below(price: float) -> float:
+    """The next price DOWN the option tick grid ($0.01 under $3.00, $0.05 from it), never under the
+    minimum tick. ``3.00`` steps to ``2.99`` and ``3.05`` to ``3.00``: the grid is read at the price
+    the step lands on, not the one it leaves."""
+    from tbot.compute.repricer import round_to_tick, tick_size
+
+    step = tick_size(max(price - 1e-6, MIN_TICK))
+    return max(MIN_TICK, round_to_tick(price - step, "down"))
+
+
+def exit_concession_ticks(reason, first_ticks: int, attempt: int = 0) -> int:
+    """Ticks under the printed bid an offer of this rung and attempt is placed.
+
+    ``first_ticks`` is the configured ``exit_first_concession_ticks``. ``attempt`` is 0 for the
+    first offer of a cycle and 1, 2 for the in-cycle retries: each attempt concedes
+    ``first_ticks`` more than the one before (the retry is what the next cycle would send, sent
+    now, and the venue has just declined the last). A must-fill rung is doubled. A count that is
+    not a positive whole number -- ``None``, a bool, a float, a negative -- is **zero**: no
+    concession is the safe reading of a value that cannot be read, and unknown is never a
+    discount.
+    """
+    if (isinstance(first_ticks, bool) or not isinstance(first_ticks, int)
+            or first_ticks <= 0):
+        return 0
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+        attempt = 0
+    multiple = 2 if reason in MUST_FILL_REASONS else 1
+    return first_ticks * multiple * (attempt + 1)
+
 
 def exit_limit(quote, urgency: str = "normal", *,
-               sellable: float | None = None, unfilled: int = 0) -> float:
+               sellable: float | None = None, unfilled: int = 0,
+               concession_ticks: int = 0) -> float:
     """A sell limit that actually fills.
 
     **Three numbers, two clocks, and the exit fell into the gap.** This
@@ -2634,6 +2728,23 @@ def exit_limit(quote, urgency: str = "normal", *,
     Zero -- the default, and what the Strategy Lab passes -- is the limit above,
     unchanged.
 
+    **A bid that ticked down is not a reason to be refused (EXIT-FILL, 13 Oct 2026).**
+    ``concession_ticks`` places the offer that many ticks under the printed bid from the FIRST
+    attempt, not only after the venue has declined one. On 13 Oct the +$12 tier fired twice on a
+    fresh printed bid ($1.40, then $1.38), both sells were struck AT that bid and both were
+    cancelled at the 5.5 s deadline; the lot was sold at $1.12 by the clock, $14 under what it
+    cost. The bid the order is priced from is 10 to 20 s old at the venue (a vendor quote a median
+    7 s old when the chain lands, 5 to 10 s after the cycle began, plus the stages before the
+    order; on 13 Oct at least 15 s and 9 s), and a limit AT a bid that has ticked down one tick
+    rests above the best bid and is not marketable. A limit under the bid is: a
+    marketable sell executes at the venue's best bid, so the tick term changes what is
+    *refused*, not what comes back -- on the paper venue 13 of 13 sells that filled with a limit
+    under the printed bid filled above that limit, and 6 of 6 (real-time book) within two cents
+    of the printed bid. The result is the LOWER of the per-unfilled ladder and the tick term, so
+    the ladder still deepens a run of declines exactly as it did; the tick term is raised to
+    :data:`EXIT_CONCESSION_FLOOR_FRACTION` of the printed bid and is never above it. A count
+    that is not a positive whole number is no concession. Docs: ``docs/exit-fill.md``.
+
     **A bid that cannot be read is not a reason to stay in.** A non-finite bid
     is exactly what makes ``mid`` None, and ``mid`` being None is what fires
     ``UNPRICEABLE`` -- so the one decision written for a quote this bad handed
@@ -2672,10 +2783,60 @@ def exit_limit(quote, urgency: str = "normal", *,
     # Nothing is conceded before the venue has declined anything, so every
     # exit that fills first time is priced exactly as it always was. A count
     # that is not a positive whole number is no history, never a discount.
-    if isinstance(unfilled, bool) or not isinstance(unfilled, int) or unfilled <= 0:
-        return base
-    concession = min(unfilled * EXIT_CONCESSION_PER_UNFILLED, EXIT_CONCESSION_CAP)
-    return max(MIN_TICK, round_to_tick(base * (1.0 - concession), "down"))
+    #
+    # EXIT-FILL: unless the caller asked for a TICK concession (`concession_ticks`, zero by
+    # default and for the lab), which is the only thing that moves a first offer. It is applied
+    # AFTER the ladder and takes the lower of the two, so a run of declines still deepens exactly
+    # as it did and the tick term only ever adds to it.
+    ladder = base
+    if isinstance(unfilled, int) and not isinstance(unfilled, bool) and unfilled > 0:
+        concession = min(unfilled * EXIT_CONCESSION_PER_UNFILLED, EXIT_CONCESSION_CAP)
+        ladder = max(MIN_TICK, round_to_tick(base * (1.0 - concession), "down"))
+    if (not isinstance(concession_ticks, int) or isinstance(concession_ticks, bool)
+            or concession_ticks <= 0):
+        return ladder
+    stepped = base
+    for _ in range(concession_ticks):
+        stepped = _one_tick_below(stepped)
+        if stepped <= MIN_TICK:
+            break
+    # Raised to the floor, rounded UP so the floor is never undershot. Never above the base, and
+    # that needs no `min`: the walk above only goes down from it and the floor, 85% of a base that
+    # is already on the grid, rounds up to at most that base.
+    floor = round_to_tick(base * EXIT_CONCESSION_FLOOR_FRACTION, "up")
+    stepped = max(stepped, floor, MIN_TICK)
+    return min(ladder, stepped)
+
+
+def exit_retry_limit(quote, urgency: str = "normal", *, declined: float,
+                     sellable: float | None = None, unfilled: int = 0,
+                     concession_ticks: int = 0) -> float | None:
+    """The offer that follows a DECLINED one inside the same cycle, or ``None`` (EXIT-FILL).
+
+    :func:`exit_limit` on the freshest book, and then never the offer the venue just declined and
+    never above it: the result is at most one tick under ``declined``, so a bid that has risen
+    since the first offer cannot turn the retry into a HIGHER limit than the one that was
+    refused (two of the eight recorded real-time declines were limits at or under the next
+    book's bid, which no concession explains; a re-offer one tick deeper is the only move left
+    that is different and at least as marketable). The tick term's 85% floor still holds against
+    the book the retry is priced on, unless the per-unfilled ladder itself went deeper.
+
+    ``None`` when there is nothing lower to offer (``declined`` is already at the minimum tick or
+    is not a price) or the bid cannot be read: the exit then waits for the next cycle's book,
+    exactly as it always did.
+    """
+    from tbot.compute.repricer import round_to_tick
+
+    if not (isinstance(declined, (int, float)) and math.isfinite(declined) and declined > 0.0):
+        return None
+    if not math.isfinite(quote.bid):
+        return None
+    computed = exit_limit(quote, urgency, sellable=sellable, unfilled=unfilled,
+                          concession_ticks=concession_ticks)
+    printed = round_to_tick(max(quote.bid, MIN_TICK), "down")
+    lowest = min(computed, round_to_tick(printed * EXIT_CONCESSION_FLOOR_FRACTION, "up"))
+    limit = max(min(computed, _one_tick_below(declined)), lowest, MIN_TICK)
+    return limit if limit < declined - 1e-9 else None
 
 
 def sellable_mark(mark: float | None, quote) -> float | None:

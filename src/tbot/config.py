@@ -43,6 +43,9 @@ __all__ = [
     "ENTRY_DECAY_RANGES",
     "ENTRY_DECAY_ROLLBACK",
     "ENV_OVERRIDES",
+    "EXIT_FILL_PINNED",
+    "EXIT_FILL_RANGES",
+    "EXIT_FILL_ROLLBACK",
     "GIVEBACK_RANGES",
     "HELD_WATCH_ACT_REFUSAL",
     "HELD_WATCH_MODES",
@@ -594,6 +597,37 @@ DEFAULTS: dict[str, Any] = {
     "giveback_enabled": True,
     "giveback_gate_dollars": 5.0,
     "giveback_fraction": 0.25,
+    # EXIT-FILL (13 Oct 2026), paper account only: how an exit the rules have ALREADY decided is
+    # offered to the venue. The operator, 13 Oct 2026: "didn't exit in the right time as well when it
+    # go profit". The +$12 tier fired twice on lot TSLA261014C00380000 on a fresh printed bid
+    # ($1.40, then $1.38); both sells were struck AT that bid and were cancelled at the 5.5 s
+    # deadline; the lot was sold at $1.12 by the clock, -$14. Of the 37 real-time Webull exit
+    # orders in the ledger 11 were cancelled unfilled; a limit at the printed bid filled 20 of 28.
+    # docs/exit-fill.md has the tables, the rule and what it does NOT claim.
+    #
+    #   exit_first_concession_ticks  3, 0 to 10: the FIRST offer of an exit is placed this many
+    #       ticks under the printed bid (a must-fill rung -- stop, trail, session end, expiry,
+    #       unpriceable -- twice that), never under 85% of the bid and never above it. A marketable
+    #       sell executes at the venue's best bid, not at its limit, so this changes what is refused
+    #       and not what comes back: on the paper venue 13 of 13 sells that filled with a limit
+    #       under the printed bid filled ABOVE the limit. Zero is the limit at the printed bid.
+    #   exit_retry_max_in_cycle      1, 0 to 2: when the venue declines an exit at the deadline and
+    #       the cycle has at least `EXIT_RETRY_MIN_LEFT_S` left, re-read the freshest printed bid
+    #       where a reader exists and offer it once more, `first_concession_ticks` further down,
+    #       instead of waiting a 60 s cycle. Only after the previous order is CONFIRMED terminal and
+    #       the venue says nothing rests on the contract (never two live sells on one lot). Zero is
+    #       the cycle as it was.
+    #
+    # Both are NEW keys on purpose (a settings row outranks a changed default, and a key nobody has
+    # seen has no stale row). **Paper only, and enforced:** a prod profile, or any real-money
+    # venue's credentials, runs both at 0 whatever an environment line or a settings row says
+    # (`EXIT_FILL_PINNED`). Rollback needs no deploy and is rows to SET, not rows to clear: both at
+    # 0 (or `TBOT_EXIT_FIRST_CONCESSION_TICKS=0`, `TBOT_EXIT_RETRY_MAX_IN_CYCLE=0`), then a restart;
+    # `standing_rollback_rows` keeps them from a bare `config_sync --apply`. A hypothesis acted on
+    # by decision: it raises the chance a SELL the rules decided executes; it does not make the
+    # exit a good one, and the sample (11 real-time declines) is below the 30-observation floor.
+    "exit_first_concession_ticks": 3,
+    "exit_retry_max_in_cycle": 1,
     # 5.0%, which is the ceiling `tests/test_config.py` calls churn, and at a
     # $500 float it is also the floor -- the two have met, and that is stated
     # rather than left to be discovered. It was 1%, then 2.5% against a
@@ -2101,6 +2135,48 @@ and silently undoes the rollback. :func:`standing_rollback_rows` names them so
 :mod:`tbot.storage.config_sync` leaves them.
 """
 
+EXIT_FILL_RANGES: dict[str, tuple[int, int]] = {
+    "exit_first_concession_ticks": (0, 10),
+    "exit_retry_max_in_cycle": (0, 2),
+}
+"""The closed range each of the exit-fill dials may take, from ANY source (EXIT-FILL).
+
+Declared once and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+Zero is INSIDE both ranges and is the rollback: the limit at the printed bid, no retry. Ten
+ticks is the ceiling: $0.10, which is 15% of a $0.67 contract -- where
+``tbot.risk.exits.EXIT_CONCESSION_FLOOR_FRACTION`` starts to bind -- and a must-fill rung doubles
+it, so beyond ten the dial is only the floor. Two retries is the ceiling because each one spends
+up to 8 s of a 30 s cycle deadline, and a third would be a second cycle."""
+
+EXIT_FILL_PINNED: dict[str, int] = {
+    "exit_first_concession_ticks": 0,
+    "exit_retry_max_in_cycle": 0,
+}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (EXIT-FILL).
+
+The concession and the in-cycle retry are the paper account's own decision on 13 Oct 2026 and
+change what the venue is asked on every exit: on a real-money venue a limit under the bid is a
+looser floor under the proceeds and a second order in a cycle is a second chance to be wrong
+about the first. Prod keeps the one offer at the printed bid it was run and measured with.
+A separate dict from :data:`PROD_PINNED` on purpose: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``.
+:func:`enforce_profile` applies it after the environment AND after the settings table.
+"""
+
+EXIT_FILL_ROLLBACK: dict[str, int] = {
+    "exit_first_concession_ticks": 0,
+    "exit_retry_max_in_cycle": 0,
+}
+"""The rows that put the exit back as it was: the limit at the printed bid and one offer a cycle.
+
+Rows to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
+defaults (3 and 1) ARE the paper decision, so deleting a 0 row re-seeds them and silently undoes
+the rollback. Both keys are NEW, so no old default can have seeded a stale 0 and a row at this
+value is always the operator going back. :func:`standing_rollback_rows` names them so
+:mod:`tbot.storage.config_sync` leaves them.
+"""
+
 DRIVE_TRIGGER_RANGES: dict[str, tuple[float, float]] = {
     "opening_drive_move_threshold": (0.0005, 0.05),
     "drive_refire_min_gap_min": (1.0, 375.0),
@@ -2274,6 +2350,9 @@ an environment line was the other way in and had none.
 
 ENV_RANGES.update(CHART_GATE_RANGES)
 """CHART-GATE's four numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
+
+ENV_RANGES.update(EXIT_FILL_RANGES)
+"""EXIT-FILL's two counts bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 ENV_RANGES.update(DRIVE_TRIGGER_RANGES)
 """DRIVE-TRIGGER's three bound a ``TBOT_*`` line exactly as they bound a settings row."""
@@ -2615,7 +2694,13 @@ def standing_rollback_rows(config: Mapping[str, Any],
     if switch is PROFIT_TURN_ROLLBACK[master]:
         kept |= frozenset(k for k, v in PROFIT_TURN_ROLLBACK.items()
                           if k in rows and rows[k] == v)
-    return kept | watch
+    # EXIT-FILL (13 Oct 2026): the way back is two rows at 0, deliberate in either state of every
+    # switch above for the reason the watch's is: both keys are NEW, no old default can have
+    # seeded a stale 0, and a bare `--apply` would delete the row and re-seed 3 and 1 under the
+    # operator's rollback. An int only: `False == 0` is not the operator going back.
+    exit_fill = frozenset(k for k, v in EXIT_FILL_ROLLBACK.items()
+                          if k in rows and type(rows[k]) is int and rows[k] == v)
+    return kept | watch | exit_fill
 
 
 def env_set_keys(env: dict[str, str] | None = None) -> frozenset[str]:
@@ -2854,6 +2939,18 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's chart gate; using %r. The chart "
                     "gate and its ten-minute re-entry are paper-only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # EXIT-FILL (13 Oct 2026): the exit's tick concession and its in-cycle retry are the
+        # paper account's own decision. A prod profile offers every exit once, at the printed
+        # bid, whatever a line or a row says -- a value that is not the pin, of any type, is
+        # replaced (so a NaN, a string or a True does not slip by `!=`).
+        for key, pinned in EXIT_FILL_PINNED.items():
+            if key in cfg and (cfg[key] != pinned or isinstance(cfg[key], bool)
+                               or not isinstance(cfg[key], int)):
+                log.warning(
+                    "prod: %s=%r is the paper account's exit-fill dial; using %r. The exit's "
+                    "tick concession and its in-cycle retry are paper-only", key, cfg[key],
+                    pinned)
                 cfg[key] = pinned
         # DRIVE-TRIGGER (13 Oct 2026): the earlier trigger and the one-minute re-entry gap are the
         # paper account's own decision. A FLOOR, because for both a higher number is the safer

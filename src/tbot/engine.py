@@ -38,6 +38,7 @@ from tbot.broker.base import (
     Broker,
     BrokerError,
     Fill,
+    OrderStatus,
     PlacedOrder,
     Protection,
     ProtectionState,
@@ -78,6 +79,7 @@ from tbot.risk.exit_arms import (
 from tbot.risk.exits import (
     COOLOFF_AFTER_PROFIT,
     COOLOFF_NEEDS_A_GAIN,
+    GAIN_REASONS,
     MIN_TICK,
     ExitReason,
     ExitRules,
@@ -87,7 +89,9 @@ from tbot.risk.exits import (
     desired_stop,
     donchian_trend_verdict,
     event_aware_rules,
+    exit_concession_ticks,
     exit_limit,
+    exit_retry_limit,
     giveback_look_text,
     sellable_mark,
     should_exit,
@@ -125,6 +129,8 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "EXIT_BUDGET_FLOOR_S",
+    "EXIT_RETRY_BUDGET_MAX_S",
+    "EXIT_RETRY_MIN_LEFT_S",
     "PROTECTIVE_LIMIT_SLIP_FRACTION",
     "PROTECTIVE_ORDERS_KEY",
     "ROUTINE_CYCLE_NOTES",
@@ -132,8 +138,28 @@ __all__ = [
     "VENUE_FILL_KEY_PREFIX",
     "CycleResult",
     "Engine",
+    "ExitRequote",
     "HostSleptError",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class ExitRequote:
+    """One held contract's two-sided quote, read between an exit's first offer and its retry.
+
+    What :attr:`Engine.exit_requote` returns. Four numbers and a stamp, because that is all an
+    exit's price is made of (``exit_limit`` reads the bid); everything else about the contract
+    -- its greeks, its expiry -- stays the cycle's own, so a requote moves the bid and nothing
+    it was not asked to. ``quoted_at`` is the VENUE's stamp of the quote, timezone-aware, or
+    ``None`` when the venue gave none: an unstamped answer is not known to be newer than the
+    one it would replace, and is not used (unknown is not fresh).
+    """
+
+    bid: float
+    ask: float
+    bid_size: float | None
+    ask_size: float | None
+    quoted_at: dt.datetime | None
 
 
 class HostSleptError(BrokerError):
@@ -360,6 +386,29 @@ Sized from what the adapter needs rather than picked: ``MIN_SUBMIT_BUDGET_S``
 plus half a second of slack. Deliberately small -- it is a floor for an
 overrunning cycle, not an allowance -- and an exit that runs the cycle four
 seconds long is strictly better than a stop that is never sent.
+"""
+
+EXIT_RETRY_MIN_LEFT_S = 6.0
+"""The least of the cycle's deadline that must remain for an in-cycle exit retry (EXIT-FILL).
+
+A retry is never allowed to be the thing that overruns a cycle. It needs the adapter's
+``EXIT_BUDGET_FLOOR_S`` (4.0 s: place, cancel, confirm) and two seconds of poll on top, because
+a marketable order on the paper venue fills about 1 to 2.5 s after it is placed (an estimate: the
+ledger holds no placement time; ``docs/exit-fill.md`` and ``entry-fill-rate-2026-10-13``): with
+less than this the poll window is shorter than a fill takes and the order would be placed only to
+be cancelled. Checked before the requote and again after it, so a slow read cannot spend the time
+the order needed. Under it the exit waits for the next cycle, as it always did.
+"""
+
+EXIT_RETRY_BUDGET_MAX_S = 8.0
+"""The longest a retry's submit may run: the adapter's own ceiling (``SUBMIT_BUDGET_S``, 8 s).
+
+Held equal to it by ``test_the_retry_budget_ceiling_is_the_adapters`` (the engine may not import an
+adapter). A retry is given the largest of 8, 6, 5 and 4 seconds (the floor, ``EXIT_BUDGET_FLOOR_S``)
+whose WORST-CASE order-detail calls fit in the room the adapter says the venue's window has left
+(``order_query_state``: 30 calls per 60 s on the sandbox, 2 per 2 s in production); with none that
+fits there is no retry. A rejected call is a 429, and a 429 on the poll is an order whose fate is
+unknown: the retry must never be the thing that exhausts the window.
 """
 
 VENUE_FILL_KEY_PREFIX = "venue-fill"
@@ -824,6 +873,17 @@ class Engine:
     re-applies what a trading reader must: regular session only, a bar closed only once its
     whole minute has passed, and a book more than one bar behind is no book
     (:meth:`_trend_closes`).
+    """
+    exit_requote: Callable[[str], ExitRequote | None] | None = None
+    """Re-read ONE held contract's quote for an in-cycle exit retry, or ``None``.
+
+    EXIT-FILL (13 Oct 2026). ``app.build`` hands in a closure over the Webull chain builder's
+    ``refresh`` (one batched option request, on the scan's own rate ledger, never waited for) and
+    only while ``exit_retry_max_in_cycle`` is above zero and this is not a reporting process.
+    ``None`` -- the default, and every construction that does not name it: the tests, the lab, a
+    replay, a prod profile -- means a retry is priced off the cycle's own book. It never raises
+    into the engine (a raise is caught and the cycle's book is used), and an answer that is one
+    sided, crossed, unstamped or OLDER than the quote already in hand is not used.
     """
     deadline_s: float = 30.0
     closed_chain_poll_s: float = 900.0
@@ -4248,18 +4308,29 @@ class Engine:
                     # filled 10c lower (PREMORTEM 2026-09-23 #3). Zero until
                     # the venue has declined one, so a first offer is priced
                     # exactly as it always was.
+                    # EXIT-FILL: `concession_ticks` is the FIRST offer's margin under the
+                    # printed bid (zero unless the rules carry a count: a bare `ExitRules()`
+                    # and a prod profile are 0). See `exit_concession_ticks`.
                     limit_price=exit_limit(
                         quote, decision.urgency, sellable=sellable,
                         unfilled=self._unfilled_exit_cycles.get(
-                            pos.occ_symbol, 0)),
+                            pos.occ_symbol, 0),
+                        concession_ticks=exit_concession_ticks(
+                            decision.reason, self.exit_rules.first_concession_ticks)),
                     submitted_at=now,
                     # `exit_book` rides on the recorded order (`record_order`
                     # writes `intent.meta` whole into
                     # `order_events.payload_json`) so the same provenance the
                     # log line carries survives a restart and a ledger replay,
                     # not only this cycle's stdout.
+                    # `printed_bid` and `concession_ticks` are the two facts a later study of
+                    # unfilled exits was missing (the ledger kept the limit and not the bid it
+                    # was struck from): with them every order says how far under the book it was.
                     meta={"exit": True, "reason": str(decision.reason),
-                          "detail": decision.detail, "book": exit_book},
+                          "detail": decision.detail, "book": exit_book,
+                          "printed_bid": getattr(quote, "bid", None),
+                          "concession_ticks": exit_concession_ticks(
+                              decision.reason, self.exit_rules.first_concession_ticks)},
                 )
                 if self.dry_run:
                     self._log_exit(closed, pos, decision, "dry run",
@@ -4464,6 +4535,12 @@ class Engine:
                                     and (after.last_round_trip or 0.0) < 0.0)
                             if not lost:
                                 self._profit_taken_at[pos.occ_symbol] = now
+                    # EXIT-FILL: the venue declined this offer at the deadline. Offer it again,
+                    # once, inside this cycle, rather than wait a minute. Never raises.
+                    self._retry_exit_in_cycle(
+                        pos, decision=decision, first=intent, order=order, quote=quote,
+                        sellable=sellable, started=started, now=now, closed=closed,
+                        exit_book=exit_book)
                 except VenueMismatch as exc:
                     # The third gate, and the only one that can fire after an
                     # order has actually been placed. `broker.venue` passed the
@@ -4567,6 +4644,285 @@ class Engine:
             self._unfilled_exit_cycles.pop(occ, None)
             return
         self._unfilled_exit_cycles[occ] = self._unfilled_exit_cycles.get(occ, 0) + 1
+
+    def _requoted(self, occ: str, quote):
+        """``(quote, True)`` with the freshest usable bid and ask, else ``(quote, False)``.
+
+        Asks :attr:`exit_requote` for ONE contract and takes the answer only if it is a real
+        two-sided market (finite, positive bid, ask at or above it) the venue STAMPED, and the
+        stamp is not older than the quote already in hand: an answer that cannot be shown to be
+        newer is the same book again, and a bid read from an older book must never price an order
+        the cycle's own, newer book would have priced higher or lower. Everything else about the
+        contract stays the cycle's (`dataclasses.replace`). Never raises. Not called without the
+        time for it: the caller has checked `EXIT_RETRY_MIN_LEFT_S`.
+        """
+        ask = self.exit_requote
+        if ask is None:
+            return quote, False
+        try:
+            got = ask(occ)
+        except Exception:
+            log.exception("the exit requote for %s raised; the retry is priced off this "
+                          "cycle's own book", occ)
+            return quote, False
+        try:
+            if got is None:
+                return quote, False
+            bid, offer = float(got.bid), float(got.ask)
+            if not (math.isfinite(bid) and math.isfinite(offer) and bid > 0.0 and offer >= bid):
+                return quote, False
+            stamp = got.quoted_at
+            if stamp is None or stamp.tzinfo is None:
+                return quote, False
+            held = getattr(quote, "quoted_at", None)
+            if held is not None and held.tzinfo is not None and stamp < held:
+                return quote, False
+            return replace(quote, bid=bid, ask=offer, bid_size=got.bid_size,
+                           ask_size=got.ask_size, quoted_at=stamp), True
+        except Exception:
+            log.exception("the exit requote for %s could not be read; the retry is priced "
+                          "off this cycle's own book", occ)
+            return quote, False
+
+    def _retry_submit_budget(self, left: float) -> tuple[bool, float | None, str]:
+        """``(go, budget_s, why)``: the submit budget a retry may be given, or that it may not go.
+
+        The venue's order endpoints are metered (30 detail reads per 60 s on the sandbox, 2 per 2
+        s in production) and a held-position watch tick refuses to send unless the adapter says
+        its worst case fits. A retry spends the same window, so it asks the same question of the
+        same reading (``order_query_state``, duck-typed: the simulator has no window and the
+        question is skipped, as it was for the first offer). The budget is the largest of
+        :data:`EXIT_RETRY_BUDGET_MAX_S`, 6, 5 and :data:`EXIT_BUDGET_FLOOR_S` seconds, no more than
+        the cycle has left, whose worst case fits; an adapter that cannot answer is not room.
+        """
+        # Asked by ATTRIBUTE after a presence test, not by `getattr(.., "name")`: the dead-symbol
+        # guard sees an attribute reference and cannot see a string.
+        if not callable(getattr(self.broker, "order_query_state", None)):
+            return True, None, ""
+        top = min(float(left), EXIT_RETRY_BUDGET_MAX_S)
+        smallest_worst = None
+        room = 0
+        for candidate in sorted({top, 6.0, 5.0, EXIT_BUDGET_FLOOR_S}, reverse=True):
+            if candidate > top or candidate < EXIT_BUDGET_FLOOR_S:
+                continue
+            try:
+                room, worst = self.broker.order_query_state(candidate)
+            except Exception:
+                log.exception("the adapter could not say how much of the order-detail window is "
+                              "left; no in-cycle retry")
+                return False, None, "the venue's order-detail window could not be read"
+            smallest_worst = worst
+            if room >= worst:
+                return True, candidate, ""
+        return (False, None,
+                f"the venue's order-detail window has room for {room} more calls and the "
+                f"smallest retry can make {smallest_worst}")
+
+    def _retry_exit_in_cycle(self, pos, *, decision, first: OrderIntent, order: PlacedOrder,
+                             quote, sellable: float | None, started: float | None,
+                             now: dt.datetime, closed: list[str],
+                             exit_book: str | None, watch_tick: bool = False) -> None:
+        """Offer an exit the venue declined at the deadline once more, inside this cycle.
+
+        EXIT-FILL (13 Oct 2026). On 13 Oct the +$12 tier fired twice on a fresh printed bid,
+        both sells were struck at that bid and cancelled at the 5.5 s deadline, and the next
+        offer was a cycle -- a minute -- later, when the bid had fallen $0.05 to $0.30: the lot
+        was sold at $1.12, -$14. This is the retry that does not wait the minute. At most
+        :attr:`ExitRules.retry_max_in_cycle` (0 to 2, prod 0) extra offers per position per
+        cycle; it is a no-op at 0, in dry run and when the cycle's clock was not given.
+
+        **``watch_tick`` is the 60-second cycle's retry and not the watch's.** A held-position
+        watch tick (HELD-WATCH-B) has its own attempt budget and send path and is itself
+        re-run five seconds later, so it passes ``watch_tick=True`` and nothing is retried inside
+        it: a second offer from the same tick would be an attempt that budget never counted.
+
+        **Never two live sells on one lot.** A retry is only made after ALL of these, asked in
+        this order, each refusal ending it (the exit then waits for the next cycle, exactly as
+        it always did):
+
+        1. the previous order came back from ``submit`` TERMINAL, CANCELLED, with no fill and no
+           venue refusal. ``submit`` never returns a non-terminal order: it cancels and polls
+           until the venue says terminal, and RAISES when it cannot (that raise is the
+           first attempt's handler -- ``_exit_outcome_unknown`` -- and never reaches here);
+        2. the lot is still open in this book;
+        3. the cycle has :data:`EXIT_RETRY_MIN_LEFT_S` of its deadline left, before the requote
+           and after it, and the venue's order-detail window has room for the retry's worst case
+           (:meth:`_retry_submit_budget`, the reading a held-position watch tick is gated on):
+           the retry is given the largest submit budget that fits, never a whole 8 s it cannot
+           afford;
+        4. :meth:`_release_before_exit` is asked AGAIN (the standing protective sell, the clock
+           guard, and the contract-level "nothing else rests" read);
+        5. nothing of ours is unresolved on this contract's SELL side
+           (:meth:`_sell_leg_unresolved`), and the venue says -- positively, ``False``, not
+           ``None`` -- that no sell rests on it (:meth:`_resting_on_contract`). The keying is
+           the contract and the side, the lost-order block's own.
+
+        **A retry is a different decision.** Its limit is strictly under the declined one (an
+        offer is never repeated), so :meth:`_idempotency_key` gives it its own key; it is
+        recorded as its own order with ``retry_in_cycle`` and ``concession_ticks`` in its meta.
+        The offer is the freshest printed bid where a reader exists (:meth:`_requoted`) and the
+        cycle's own book otherwise, ``first_concession_ticks`` further down per attempt and
+        never lower than the per-unfilled ladder's. A rung that sells a GAIN is not retried
+        into a fresh bid under the price paid (the give-back rung's own condition): that sale
+        would be a loss the rung did not decide, and the next cycle re-decides. A retry that
+        fills is booked exactly as the first attempt's would be; one that does not leaves the
+        unfilled-cycle count where the cycle put it (a cycle is one count, however many offers).
+        Exits are not cost-gated (closing is how risk is reduced), so there is no gate to re-run.
+        Never raises.
+        """
+        occ = pos.occ_symbol
+        rules = self.exit_rules
+        try:
+            wanted = getattr(rules, "retry_max_in_cycle", 0)
+            if (rules is None or self.dry_run or started is None or watch_tick
+                    or isinstance(wanted, bool) or not isinstance(wanted, int) or wanted <= 0):
+                return
+            wanted = min(wanted, 2)
+            previous = order
+            for attempt in range(1, wanted + 1):
+                if (not previous.is_terminal or previous.fills
+                        or previous.status is not OrderStatus.CANCELLED
+                        or previous.reject_reason):
+                    return
+                held = self.portfolio.positions.get(occ)
+                if held is None or not held.is_open:
+                    return
+                left = self.deadline_s - (time.monotonic() - started)
+                if left < EXIT_RETRY_MIN_LEFT_S:
+                    log.info("exit retry for %s skipped: %.1fs of the %.0fs cycle left, under "
+                             "the %.1fs it needs", occ, left, self.deadline_s,
+                             EXIT_RETRY_MIN_LEFT_S)
+                    return
+                use, fresh = self._requoted(occ, quote)
+                left = self.deadline_s - (time.monotonic() - started)
+                if left < EXIT_RETRY_MIN_LEFT_S:
+                    log.info("exit retry for %s skipped: the requote left %.1fs of the cycle, "
+                             "under the %.1fs it needs", occ, left, EXIT_RETRY_MIN_LEFT_S)
+                    return
+                if decision.reason in GAIN_REASONS:
+                    bid = getattr(use, "bid", None)
+                    readable = bid is not None and math.isfinite(bid)
+                    if not readable or round(bid, 4) < round(pos.avg_cost, 4):
+                        seen = f"${bid:.2f}" if readable else "unreadable"
+                        self._log_exit(
+                            closed, pos, decision,
+                            f"RETRY {attempt} not sent: the freshest printed bid ({seen}) is "
+                            f"not at or above the ${pos.avg_cost:.2f} paid, and a "
+                            f"{decision.reason} sells a gain; the next cycle re-decides",
+                            book=exit_book)
+                        return
+                ticks = exit_concession_ticks(decision.reason, rules.first_concession_ticks,
+                                              attempt)
+                # The cycle's count already holds this cycle's first decline; a second retry has
+                # been declined once more than that. The ladder deepens per DECLINED OFFER, the
+                # cycle counter (the alarm's) per cycle.
+                limit = exit_retry_limit(
+                    use, decision.urgency, declined=previous.intent.limit_price,
+                    sellable=None if fresh else sellable,
+                    unfilled=self._unfilled_exit_cycles.get(occ, 0) + (attempt - 1),
+                    concession_ticks=ticks)
+                if limit is None:
+                    # Nothing lower to offer (the declined offer is already at the minimum
+                    # tick, or no bid is readable): the same offer again is the one the venue
+                    # just declined, and it is re-proposed next cycle from a new book.
+                    return
+                # The first offer's own intent, repriced -- never a second construction of a
+                # SELL leg (a test holds the engine to exactly one): same contract, same side,
+                # same size, a new quote, limit and meta.
+                intent = replace(
+                    first,
+                    legs=[replace(first.legs[0], quote=use)],
+                    limit_price=limit,
+                    meta={**dict(first.meta or {}),
+                          "printed_bid": getattr(use, "bid", None),
+                          "concession_ticks": ticks, "retry_in_cycle": attempt,
+                          "requoted": fresh,
+                          "requote_quoted_at": (use.quoted_at.isoformat() if fresh else None)},
+                )
+                go, budget, why_not = self._retry_submit_budget(left)
+                if not go:
+                    self._log_exit(closed, pos, decision,
+                                   f"RETRY {attempt} not sent: {why_not}", book=exit_book)
+                    return
+                blocked = self._release_before_exit(pos, now)
+                if blocked is not None:
+                    self._log_exit(closed, pos, decision,
+                                   f"RETRY {attempt} not sent: {blocked}", book=exit_book)
+                    return
+                if occ in self._exit_outcome_unknown:
+                    return
+                resting = self._resting_on_contract(self.broker, occ)
+                if resting is not False or self._sell_leg_unresolved(self.broker, occ):
+                    why = ("the venue's open orders could not be read" if resting is None
+                           else "a sell still rests on the contract, or the adapter's own "
+                                "register of unresolved decisions names it")
+                    self._log_exit(
+                        closed, pos, decision,
+                        f"RETRY {attempt} not sent: {why}; no second sell is sent beside one "
+                        f"that may still be live", book=exit_book)
+                    return
+                key = self._idempotency_key(intent, now, kind="exit", round_trip=pos.opened_at)
+                try:
+                    self._offer_budget(started, floor=EXIT_BUDGET_FLOOR_S)
+                    if budget is not None:
+                        # The size the window was checked for: `_offer_budget` has just handed
+                        # the adapter the whole of what the cycle has left (its ceiling, 8 s).
+                        self.broker.set_cycle_budget(budget)
+                    sent = self.broker.submit(intent, key)
+                    sent = self._cancel_remainder(sent)
+                    self._attempt_settled(key, sent)
+                    already_held = bool(sent.fills) and all(
+                        self.portfolio.booked_under(f"{sent.idempotency_key}:{i}")
+                        for i in range(len(sent.fills)))
+                    booked = self.portfolio.apply_order(sent)
+                    self._record(sent)
+                    if already_held and not booked:
+                        self._retire_attempt(key)
+                        self._log_exit(
+                            closed, pos, decision,
+                            f"RETRY {attempt} NOT SENT: the venue returned an order this book "
+                            f"already holds ({sent.order_id})", venue=sent.venue, book=exit_book)
+                        return
+                except VenueMismatch as exc:
+                    self._late_venue_findings.append(f"VENUE MISMATCH: {exc}")
+                    self.last_exit_look[occ] = ("VENUE MISMATCH", str(exc))
+                    log.error("%s", exc)
+                    self._log_exit(closed, pos, decision,
+                                   f"RETRY {attempt} submitted and NOT booked: the fill named "
+                                   f"{exc.fill_venue} and the position is held at "
+                                   f"{exc.held_at}", venue=getattr(self.broker, "venue", None),
+                                   book=exit_book)
+                    return
+                except Exception as exc:
+                    failed = f"submit failed: {type(exc).__name__}: {exc}"
+                    self._exit_outcome_unknown.add(occ)
+                    unsent = self._unsent_exit_cycles.get(occ, (0, ""))[0]
+                    self._unsent_exit_cycles[occ] = (unsent + 1, failed)
+                    self._log_exit(closed, pos, decision, f"RETRY {attempt} {failed}",
+                                   venue=getattr(self.broker, "venue", None), book=exit_book)
+                    return
+                if sent.fills:
+                    # Sold, wholly or partly: the run of declines is over.
+                    self._unfilled_exit_cycles.pop(occ, None)
+                self._log_exit(
+                    closed, pos, decision,
+                    f"RETRY {attempt} of {wanted} at ${limit:.2f} against the "
+                    f"{'freshly read' if fresh else 'cycle'} bid ${use.bid:.2f} "
+                    f"(tick term {ticks}, the offer declined was ${previous.intent.limit_price:.2f}): "
+                    f"{self._exit_outcome(sent)}", venue=sent.venue, book=exit_book)
+                if sent.fills:
+                    if decision.reason in COOLOFF_AFTER_PROFIT:
+                        after = self.portfolio.positions.get(occ)
+                        if after is not None and not after.is_open:
+                            lost = (decision.reason in COOLOFF_NEEDS_A_GAIN
+                                    and (after.last_round_trip or 0.0) < 0.0)
+                            if not lost:
+                                self._profit_taken_at[occ] = now
+                    return
+                previous = sent
+        except Exception:
+            log.exception("the in-cycle exit retry for %s failed; the exit is re-proposed "
+                          "next cycle", occ)
 
     def exit_findings(self) -> list[str]:
         """What the exit stage found that ``result.exits`` cannot carry.

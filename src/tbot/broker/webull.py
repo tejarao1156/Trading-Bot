@@ -898,6 +898,18 @@ class _VenueBudget:
             return 0.0
         return len(self._prune(endpoint)) / self._limit
 
+    def remaining(self, endpoint: str) -> int:
+        """Calls this endpoint's rolling window still has room for. Never negative.
+
+        The counterpart of :meth:`used_fraction` in whole calls, for a caller that must know
+        whether one more operation of a KNOWN worst-case size fits (the held-position watch's
+        sale: ``WebullBroker.order_query_state``). Zero for a limit that is not a positive
+        number, because a budget of zero has no room.
+        """
+        if self._limit <= 0:
+            return 0
+        return max(self._limit - len(self._prune(endpoint)), 0)
+
     def record(self, endpoint: str) -> None:
         """One more call against ``endpoint``, counted from now."""
         self._prune(endpoint).append(self._monotonic())
@@ -2331,6 +2343,27 @@ class WebullBroker(Broker):
     # -------------------------------------------------------------- plumbing
     def now(self) -> dt.datetime:
         return self._clock() if self._clock is not None else dt.datetime.now(dt.UTC)
+
+    def order_query_state(self, budget_s: float) -> tuple[int, int]:
+        """``(calls the order-detail window has left, the most one exit can make)``.
+
+        For the held-position watch (HELD-WATCH-B), which sends an exit between cycles and must
+        not start one the venue's own limit cannot hold: 30 per 60 s on the sandbox and 2 per
+        2 s in production (``PROTECTIVE_VENUE_BUDGET_LIMIT_60S``,
+        ``LIVE_PROTECTIVE_VENUE_BUDGET_LIMIT``). The second number is the arithmetic of
+        :meth:`submit` for a budget of ``budget_s`` seconds: a poll every ``POLL_INTERVAL_S`` until
+        the cancel reserve, the cancel's confirming reads, and three more for the standing-sell
+        release and its re-arm. It is an upper bound, not an expectation: an exit that fills on
+        the first poll makes one.
+
+        Read from this adapter's own count of what it has sent, shared with every other optional
+        and risk-reducing call it makes; another process on the same key is invisible to it.
+        """
+        window = max(float(budget_s) - self._cancel_reserve_s, 0.0)
+        polls = math.ceil(window / self._poll_interval_s)
+        confirms = math.ceil(self._cancel_reserve_s / self._poll_interval_s) + 1
+        worst = polls + confirms + 3
+        return self._venue_budget.remaining("detail"), worst
 
     def set_cycle_budget(self, seconds: float) -> None:
         """How long the caller has left. Overrides the constructed ceiling.
