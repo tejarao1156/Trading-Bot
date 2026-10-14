@@ -141,7 +141,13 @@ from tbot.data.webull_quotes import (
 from tbot.data.webull_quotes import (
     armed_for as webull_armed_for,
 )
-from tbot.engine import ROUTINE_CYCLE_NOTES, CycleResult, DiscoveredBooking, Engine
+from tbot.engine import (
+    ROUTINE_CYCLE_NOTES,
+    CycleResult,
+    DiscoveredBooking,
+    Engine,
+    ExitRequote,
+)
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
@@ -6867,6 +6873,91 @@ def _report_exit_dials(config: dict, built_in: dict, rows: dict, env,
         log.exception("could not report the exit dials; trading is unaffected")
 
 
+EXIT_FILL_KEYS: tuple[str, ...] = ("exit_first_concession_ticks", "exit_retry_max_in_cycle")
+"""The two keys that say how an exit is offered, in the boot line's order (EXIT-FILL)."""
+
+
+def _make_exit_requote(builder: WebullChainBuilder | None, *, read_only: bool):
+    """The engine's reader of ONE held contract's freshest quote, or ``None`` (EXIT-FILL).
+
+    A closure over the Webull chain builder's :meth:`~tbot.data.webull_chain.WebullChainBuilder.
+    refresh`: one batched option request for the one symbol, no stock print, counted on the same
+    shared rate ledger the scan and the watch use, skipped (never waited for) when that window or
+    any breaker says no. ``None`` for a build with no builder, a reporting process, and a
+    configuration with the retry off, so the engine then has no reader and prices a retry off the
+    cycle's own book. The closure never raises into the engine. It returns the bid, ask, sizes
+    and the VENUE's stamp (:func:`usable_quote_stamp`, which refuses a stamp from the future); a
+    row the venue answered one-sidedly or without a stamp is the engine's to refuse
+    (:meth:`Engine._requoted`).
+    """
+    if builder is None or read_only:
+        return None
+
+    def requote(occ: str) -> ExitRequote | None:
+        wall = dt.datetime.now(dt.UTC)
+        refresh = builder.refresh([occ], wall, purpose="held", with_stock=False)
+        answer = refresh.answers.get(occ)
+        if answer is None:
+            return None
+        q = answer.quote
+        return ExitRequote(
+            bid=q.bid, ask=q.ask, bid_size=q.bid_size, ask_size=q.ask_size,
+            quoted_at=usable_quote_stamp(answer, refresh.received_at or wall))
+
+    return requote
+
+
+def _report_exit_fill(config: dict, built_in: dict, rows: dict, env) -> str:
+    """Say, at every boot, how an exit is offered and where each number came from (EXIT-FILL).
+
+    A refused or conceded order is silent -- one row of the exits page -- and the two counts
+    change the price every exit is offered at and whether one is sent twice in a cycle, so the
+    value and the SOURCE (default, settings row, environment, or the prod profile that pinned it)
+    of each is logged at INFO. A source that asked for a value the prod profile replaced is said
+    so, never shown as obeyed. Never raises: this runs in ``build``.
+    """
+    try:
+        sources = value_sources(EXIT_FILL_KEYS, built_in, rows, env=env)
+        for key in EXIT_FILL_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                try:
+                    asked = int(str(raw).strip())
+                except (TypeError, ValueError):
+                    asked = raw
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
+                                f"by the {config.get('profile', '?')} profile")
+        ticks = int(config["exit_first_concession_ticks"])
+        retries = int(config["exit_retry_max_in_cycle"])
+        if ticks > 0:
+            offer = (f"the first offer of an exit is placed {ticks} tick(s) under the printed bid "
+                     f"({2 * ticks} on a stop, trail, session end, expiry or unpriceable lot), "
+                     f"never under 85% of it and never above it")
+        else:
+            offer = "the first offer of an exit is placed AT the printed bid"
+        if retries > 0:
+            again = (f"a declined exit is offered again up to {retries} more time(s) inside the "
+                     f"same cycle, {ticks} tick(s) further down each, only once the previous "
+                     f"order is confirmed terminal and the venue says nothing rests on the "
+                     f"contract")
+        else:
+            again = "a declined exit waits for the next cycle"
+        line = (f"exit fill ({config.get('profile', '?')}): {offer}; {again}. Values and where "
+                f"they came from: " + "; ".join(f"{k}={config[k]!r} [{sources[k]}]"
+                                                for k in EXIT_FILL_KEYS)
+                + ". Paper only: a prod profile offers every exit once, at the printed bid. "
+                  "Rollback: set both to 0, then restart")
+        log.info("%s", line)
+        return line
+    except Exception:
+        log.exception("could not report the exit-fill dials; trading is unaffected")
+        return ""
+
+
 CHART_GATE_BOOT_KEYS: tuple[str, ...] = (
     "chart_gate_enabled", "chart_gate_rsi_ceiling", "chart_gate_rsi_floor",
     "chart_gate_ema_period", "drive_refire_min_gap_min", "drive_refire_gap_chart_agrees_min",
@@ -8234,9 +8325,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # "act" would have been a silent no-op; the verdict's producer is
         # `Engine._trend_verdict`, fed by `fetch_bars` below. "act" on paper, "off" pinned on
         # prod (`PROD_PINNED`).
-        trend_mode=str(config["exit_trend_mode"]))
+        trend_mode=str(config["exit_trend_mode"]),
+        # EXIT-FILL (13 Oct 2026): how an exit is OFFERED, the one place the two counts reach
+        # the engine, off the same post-`apply_overlay` `config`. Paper: 3 ticks and one retry;
+        # a prod profile is pinned at 0 and 0 (`EXIT_FILL_PINNED`). The fields' dataclass
+        # defaults are 0, so every other `ExitRules` is unaffected.
+        first_concession_ticks=int(config["exit_first_concession_ticks"]),
+        retry_max_in_cycle=int(config["exit_retry_max_in_cycle"]))
     _report_exit_dials(config, _built_in, _settings_rows, _merged_env,
                        bar_stage_mode=bar_stage.mode)
+    _report_exit_fill(config, _built_in, _settings_rows, _merged_env)
     _report_chart_gate(config, _built_in, _settings_rows, _merged_env)
     engine = Engine(
         ladder=CapabilityLadder(registry),
@@ -8283,6 +8381,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         fetch_bars=(lambda at: bar_stage.trading_series("1m", at)
                     if bar_stage.mode == "on" else None),
         dry_run=bool(config["dry_run"]),
+        # EXIT-FILL: the freshest printed bid of one held contract, for an in-cycle exit retry.
+        # Built only while the retry is on and this is not a reporting process; `None` leaves
+        # the retry pricing off the cycle's own book.
+        exit_requote=_make_exit_requote(
+            webull_chain_builder if int(config["exit_retry_max_in_cycle"]) > 0 else None,
+            read_only=read_only),
         # EA-2: the exit-arms shadow. On unless `exit_arms_shadow_enabled` is
         # false (EA-2-FOLLOW-1, ship-on); the ledger connection is where the
         # `exit_shadow` rows go and nothing else.
