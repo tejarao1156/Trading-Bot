@@ -383,6 +383,83 @@ def test_a_faster_reentry_was_refused_in_record_mode(paper):
     assert slow.fires is False and "0.30%" in slow.why, slow.why
 
 
+def test_the_recorded_agreement_did_not_speed_up_the_reentry_at_the_shipped_numbers():
+    """The merge of two decisions: DRIVE-TRIGGER (13 Oct) took the paper trigger to 0.15% and the
+    base re-entry gap to one minute; this round made the gate ``record``. Together, on the SHIPPED
+    paper numbers and nothing pinned: the base gap is one minute (so the chart-agrees gap of ten
+    can only be moot, never longer), and what the recorded agreement still buys is the SMALLER
+    move change -- a re-entry on an extension between the two numbers fires when the chart agrees
+    and waits for the standing change when it does not (or cannot be read), in ``record`` mode.
+
+    A mutant that takes the chart-agrees gap instead of the smaller of the two, or that gives the
+    speed-up only to ``veto`` mode, fails here and in the DRIVE-TRIGGER test of the same gap.
+    """
+    cfg = load_config({}) | {"opening_drive_max_fires_per_day": 15,
+                             "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON}
+    base_gap = cfg["drive_refire_min_gap_min"]
+    standing = cfg[od.MOVE_CHANGE_KEY]
+    agrees = cfg[od.MOVE_CHANGE_AGREES_KEY]
+    if not agrees < standing:
+        pytest.fail("the shipped paper numbers have no move-change speed-up any more "
+                    f"({agrees} vs {standing}): this test has no subject; say so, do not skip")
+    assert cfg[CHART_MODE_KEY] == "record" and cfg[CHART_GATE_KEY] is True
+    assert base_gap < cfg[od.CHART_REFIRE_GAP_KEY], "the chart-agrees gap is no longer moot"
+
+    first = 0.0030                                    # on record: a call, at +0.30% of the open
+    extension = (standing + agrees) / 2                # between the two numbers
+    series = _drive_bars(last_px=400.0 * (1.0 + first + extension))
+    agree = find_cut("up", ())
+    veto = find_cut("up", ("a", "b"))
+
+    def fired(minutes_ago: float) -> OpeningDriveLog:
+        log = OpeningDriveLog(path=None)
+        log.record(DAY, occ_symbol="TSLA260909C00400000", direction="up", move=first,
+                   at=NOW - dt.timedelta(minutes=minutes_ago))
+        return log
+
+    # five minutes after the first fire: past the one-minute gap, short of the chart-agrees ten
+    on = _read(cfg, _chart(agree), series=series, log=fired(base_gap + 4))
+    assert on.fires is True and on.chart.state == "pass" and on.chart.mode == "record", on.why
+    for chart in (_chart(veto), _chart(agree[:150]), None):
+        slow = _read(cfg, chart, series=series, log=fired(base_gap + 4))
+        assert slow.fires is False, ("an extension under the standing change fired without the "
+                                     "chart's agreement: " + slow.why)
+        assert f"{standing:.2%}" in slow.why, slow.why
+        # ...and it is the re-fire rule that waits, never the chart: record refuses nothing
+        assert "chart gate" not in slow.why.split("re-entry")[0]
+    # at the standing change it fires whatever the chart said, which is what record means
+    wide_px = 400.0 * (1.0 + first + standing + 0.0005)
+    wide = _read(cfg, _chart(veto), series=_drive_bars(last_px=wide_px), log=fired(base_gap + 4))
+    assert wide.fires is True and wide.chart.state == "veto", wide.why
+
+
+def test_the_chart_was_not_asked_on_a_move_between_the_new_trigger_and_the_old_one():
+    """The chart is read on every move that clears the SHIPPED trigger, not the 0.30% it used to
+    be: at 0.15% a +0.20% move is a fire, and a fire is what the gate reads the chart for.
+
+    A reader that cleared the chart read against a literal 0.30% would let exactly these moves
+    through in ``veto`` mode WITHOUT the gate ever looking (and record nothing in ``record``).
+    """
+    cfg = load_config({}) | {"opening_drive_max_fires_per_day": 15,
+                             "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON}
+    trigger = cfg["opening_drive_move_threshold"]
+    if not trigger < 0.0030:
+        pytest.fail(f"the shipped trigger ({trigger}) is not under the old 0.30% any more: this "
+                    "test has no subject; say so, do not skip")
+    move = (trigger + 0.0030) / 2                       # above the new trigger, below the old
+    series = _drive_bars(last_px=400.0 * (1.0 + move))
+    falling = _chart(find_cut("up", ("a", "b")))
+
+    rec = _read(cfg, falling, series=series)
+    assert rec.fires is True and rec.chart is not None, rec.why
+    assert rec.chart.state == "veto" and rec.chart.mode == "record" and "not enforced" in rec.why
+    strict = _read(cfg | VETO, falling, series=series)
+    assert strict.fires is False and strict.chart is not None and strict.chart.state == "veto", (
+        f"a {move:+.2%} move fired in veto mode without the chart being asked: {strict.why}")
+    nothing = _read(cfg | VETO, None, series=series)
+    assert nothing.fires is False and nothing.chart.state == "unreadable", nothing.why
+
+
 # =========================================================================================
 # the mode, at its doors
 # =========================================================================================

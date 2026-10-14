@@ -65,6 +65,38 @@ the record is a plain split of real entries by verdict: pass against would-have-
 unreadable, on the same sessions, on the same fills. That split is the experiment; it needs 30
 independent windows before it says anything.
 
+## 0a. Merged with DRIVE-TRIGGER-015 and DRIVE-NEXT-BEST (13 Oct 2026)
+
+Two other decisions landed on the integration branch beside this one. Both are kept; this is
+what each does to the gate and what the gate does to each. Sections 1 to 5 below were measured
+at the **0.30% trigger and thirty-minute base gap**; they have not been re-measured at the
+shipped numbers (see "Not verified").
+
+| from | what | effect on the gate |
+|---|---|---|
+| DRIVE-TRIGGER-015 | paper `opening_drive_move_threshold` 0.30% to **0.15%**, `drive_refire_min_gap_min` 30 to **1.0** (prod floors 0.30% / 30) | the chart is read on every move that clears the SHIPPED trigger (`_trigger(config)`, the one reader), so a +0.20% move now has a verdict: `test_the_chart_was_not_asked_on_a_move_between_the_new_trigger_and_the_old_one` |
+| DRIVE-TRIGGER-015 | the signal desk keeps its OWN thirty-minute key, `signal_desk_refire_min_gap_min` | the desk never reads `drive_refire_gap_chart_agrees_min` (`test_the_new_keys_are_read_by_one_module_only`) |
+| DRIVE-TRIGGER-015 | `CHART_GATE_PINNED` no longer copies the shipped default | prod's chart-agrees gap is the literal 30 (`DRIVE_REFIRE_GAP_PROD`) |
+| DRIVE-NEXT-BEST | a held contract is excluded BEFORE ranking, and a drive-only rich band | downstream of the gate: a verdict is recorded before a contract is chosen and nothing in the selection reads it |
+
+**The re-entry speed-up, on the shipped paper numbers.** The drive takes the SMALLER of the base
+gap and the chart-agrees gap, and the smaller of the standing move change and the chart-agrees
+one. With the base gap at one minute the ten-minute chart-agrees gap is **moot** (it can never
+lengthen the wait: `test_the_chart_agrees_gap_lengthened_the_base_gap`), and what a RECORDED
+agreement still buys on paper is the move change: 0.15% instead of 0.30%
+(`test_the_recorded_agreement_did_not_speed_up_the_reentry_at_the_shipped_numbers`). In `record`
+mode that is a speed-up on a recorded verdict and never a refusal, as before.
+
+**Test posture.** The gate's own test files and `tests/chart_gate_fires.py` pin the 0.30% / 30
+minute trigger (`tests.legacy_drive_trigger.LEGACY_DRIVE_TRIGGER`) and `chart_gate_mode` `veto`
+ON PURPOSE, so they keep their subject; what ships is `tests/test_drive_trigger.py` and
+`tests/test_chart_gate_record_mode.py`.
+
+**Not verified.** The measured table in section 0 and the replay in section 4 are at 0.30% / 30
+minutes. At 0.15% the drive fires on smaller moves, the gate would read the chart on more of
+them, and how often it would say veto there has not been run. `record` makes no claim that
+either answer is good.
+
 ## 1. What the drive does with the chart (veto mode; paper ships `record`, section 0)
 
 After the move from the official open clears +/-0.30% and **before** a contract is chosen
