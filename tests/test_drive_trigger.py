@@ -217,9 +217,6 @@ DECLARED_POINT_THREE = {
         "DEFAULTS drive_refire_min_move_change (its own key), CHART_GATE_RANGES' upper bound of "
         "the chart-agrees change, DRIVE_REFIRE_MOVE_CHANGE_PROD and DRIVE_TRIGGER_PROD (prod's "
         "literals, deliberately not read from the shipped default)"),
-    ("src/tbot/app.py", 1): (
-        "DRIVE_TRIGGER_OLD_VALUES: the value an earlier seeding wrote, which the boot compares "
-        "a row against"),
     ("src/tbot/compute/premarket.py", 1): (
         "GAP_MIN: the pre-market predictor's own pre-registered gap threshold, declared "
         "independent of the drive's key in its docstring"),
@@ -479,6 +476,41 @@ def test_the_boot_line_said_the_value_its_source_and_what_was_measured(cfg):
     assert "pyramiding into strength" in line and "SAME direction" in line, line
     assert "position slots (R15)" in line and "trades a day (R16)" in line, line
     assert "each new 0.15% change in the move" in line, line
+
+
+def test_the_replay_tool_fired_at_the_minute_the_move_crossed():
+    """The evidence tool describes the REAL drive, so on a tape with a known answer it must fire
+    where the arithmetic says: a minute close rising 0.05% a minute from a 400.00 open is 0.15%
+    from the open once the 09:32 minute is final (09:33:10) and 0.30% at 09:36:10."""
+    from tbot.data.bars import Bar
+    from tbot.market_calendar import session_for
+    from tests import drive_trigger_replay as rep
+
+    session = session_for(DAY)
+    minutes = [Bar(ts=session.open + dt.timedelta(minutes=i), open=400.0 * (1 + 0.0005 * i),
+                   high=400.0 * (1 + 0.0005 * (i + 1)), low=400.0 * (1 + 0.0005 * i),
+                   close=400.0 * (1 + 0.0005 * (i + 1)), volume=1e5) for i in range(30)]
+
+    def first(trigger: float) -> list[str]:
+        cfg = rep.config_for(trigger=trigger, gap=30.0, change=0.003, gate=False,
+                             directional=False, fires_per_day=1)
+        return [f"{f['at']:%H:%M}" for f in rep.simulate(DAY, minutes, cfg, chart_cache={})]
+
+    assert first(0.0015) == ["09:33"]
+    assert first(0.0030) == ["09:36"]
+
+
+def test_a_prod_boot_said_the_papers_trigger_was_obeyed():
+    """A prod host with the paper rows in its table runs 0.30% and thirty minutes, and the boot
+    line says what was asked and what is running, never the asked value as obeyed."""
+    built_in = load_config(env=dict(PROD))
+    rows = {TRIGGER: 0.0015, GAP: 1.0}
+    merged = apply_overlay(built_in, rows, env=dict(PROD))
+    assert merged[TRIGGER] == 0.0030 and merged[GAP] == 30.0
+    line = _report_drive_trigger(merged, built_in, rows, dict(PROD))
+    assert "fires on a move of 0.30% from the open" in line, line
+    assert "asked 0.0015, running 0.003" in line and "asked 1.0, running 30.0" in line, line
+    assert "the re-entry gap is the standing 30 minutes" in line, line
 
 
 def test_the_trigger_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints(capsys):

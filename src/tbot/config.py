@@ -1268,7 +1268,8 @@ DEFAULTS: dict[str, Any] = {
     #
     # DRIVE-TRIGGER (13 Oct 2026): 1.0 on paper, 30 on prod. The operator asked on 13 Oct that
     # the 30-minute gap between one fire and the next be removed (the transcript is speech to
-    # text and says "file gap"). **1.0, the floor of `config_table.BOUNDS`, and never 0**: a
+    # text, and the word for gap came out as another word). **1.0, the floor of
+    # `config_table.BOUNDS`, and never 0**: a
     # zero deletes the time half of the guard outright (`OpeningDriveLog.blocked` tests
     # `min_gap_min > 0` before it measures anything) and re-opens the 15 Sep 2026 defect, one-
     # minute cycles firing on one reading, the first trade in double size. One minute is one

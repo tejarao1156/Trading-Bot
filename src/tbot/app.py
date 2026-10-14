@@ -97,7 +97,7 @@ from tbot.compute.repricer import reprice
 from tbot.compute.shock import read_shock
 from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.compute.timeto import market_date
-from tbot.config import DEFAULTS, load_config
+from tbot.config import DEFAULTS, DRIVE_TRIGGER_ROLLBACK, load_config
 from tbot.data.bars import (
     BarSeries,
     StockAnalysisBarClient,
@@ -6961,10 +6961,11 @@ DRIVE_TRIGGER_BOOT_KEYS: tuple[str, ...] = (
 """The keys the drive's trigger and re-entry gap are made of, in the order the boot line shows
 them (DRIVE-TRIGGER, 13 Oct 2026)."""
 
-DRIVE_TRIGGER_OLD_VALUES: dict[str, float] = {
-    "opening_drive_move_threshold": 0.0030, "drive_refire_min_gap_min": 30.0}
-"""The two values these keys held before DRIVE-TRIGGER. A literal on purpose: it is the value an
-earlier seeding wrote into every settings table, and it must not move when a default does."""
+DRIVE_TRIGGER_OLD_VALUES: dict[str, float] = dict(DRIVE_TRIGGER_ROLLBACK)
+"""The two values these keys held before DRIVE-TRIGGER: the value an earlier seeding wrote into
+every settings table, and the documented rollback. Read from :data:`tbot.config.
+DRIVE_TRIGGER_ROLLBACK`, which holds them as literals; a second copy here would be the defect
+this change exists to end."""
 
 
 def _report_drive_trigger(config: dict, built_in: dict, rows: dict, env) -> str:
