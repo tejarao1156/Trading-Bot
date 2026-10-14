@@ -6944,7 +6944,6 @@ def _report_chart_gate(config: dict, built_in: dict, rows: dict, env) -> str:
                 sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
                                 f"by the {config.get('profile', '?')} profile")
         mode = chart_gate_mode(config)
-        on = mode != "off"
         agree_gap = config.get("drive_refire_gap_chart_agrees_min")
         agree_change = config.get("drive_refire_min_move_change_when_chart_agrees")
         change = config.get("drive_refire_min_move_change")
