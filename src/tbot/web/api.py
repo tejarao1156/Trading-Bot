@@ -6713,6 +6713,7 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
             CAP_KEYS,
             COST_GATE_KEYS,
             ENTRY_DECAY_KEYS,
+            RICH_BAND_KEYS,
             cost_gate_reading,
         )
         from tbot.storage.config_sync import remedy_for
@@ -6722,8 +6723,9 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
         # The cost gate's four and, beside them, the operator's three caps of 13 Oct 2026
         # (STACK-1): one reading, one panel, so a stale row for any of the seven is said once.
         # And the entry decay horizon (DECAY-HORIZON, 13 Oct 2026), whose ceiling in percent of
-        # premium a day is part of the same reading the boot logs.
-        for key in (*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS):
+        # premium a day is part of the same reading the boot logs. And the opening drive's
+        # rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026), the same reading again.
+        for key in (*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS):
             built_in = DEFAULTS.get(key)
             if key in pinned:
                 sources[key] = "environment"

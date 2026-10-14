@@ -64,6 +64,7 @@ from tbot.compute.decision import (
 from tbot.compute.decision import (
     sized_for_level as _sized_for_level,
 )
+from tbot.compute.drive_next_best import held_contracts
 from tbot.compute.forecast import forecast_from_bars
 from tbot.compute.freshmark import (
     Mark,
@@ -167,6 +168,7 @@ from tbot.risk.cost_gate import (
     CAP_KEYS,
     COST_GATE_KEYS,
     ENTRY_DECAY_KEYS,
+    RICH_BAND_KEYS,
     cost_gate,
     cost_gate_reading,
     passes_cost_gate,
@@ -4799,6 +4801,16 @@ def _opening_drive_intents(
                         exc_info=True)
             return None
 
+    # DRIVE-NEXT-BEST (13 Oct 2026): what the book already holds, read from the very portfolio
+    # R2's `held_cost_by_occ` is built from, BEFORE anything is ranked. After a fill the drive
+    # re-nominated the same top-delta contract and R2 refused `held + new > cap` (four times
+    # on 13 Oct, three of them a re-buy of a lot held at a loss) while the second-best contract
+    # that passed everything sat unexamined: "rank only what you can buy". A held contract is
+    # not a candidate for a SECOND lot of the same OCC (the same bet in double size); the drive
+    # proposes the best of the rest, and when there is none the refusal says the only
+    # candidate is already held. An unreadable book is no exclusion and R2 still refuses.
+    held = held_contracts(getattr(state, "portfolio", None))
+
     # Every contract `select_contract` asks the price of is one that passed each
     # other hard constraint, so this list is, when the selection comes back
     # empty, exactly the set the offered price (and only it) refused. Recorded
@@ -4812,11 +4824,15 @@ def _opening_drive_intents(
         return None if el is None else el.price
 
     def _offered(q: OptionQuote) -> float | None:
-        priced.append(q)
+        # A held contract is priced like any other (the exclusion is the LAST stage, so that
+        # it names a contract that passed everything else) but it is not a contract the offered
+        # price refused: left out of the record the refusal sentences are built from.
+        if q.occ_symbol not in held:
+            priced.append(q)
         return _offered_price(q)
 
     quote = select_contract(snapshot, reading, asof=asof, config=config,
-                            vols=vols, budget=budget, offered=_offered)
+                            vols=vols, budget=budget, offered=_offered, held=held)
     if quote is None:
         # The stages the selection just ran, counted over the same book: which one took the
         # survivors to zero, and which single rule alone would have left candidates. Built
@@ -4827,7 +4843,8 @@ def _opening_drive_intents(
         funnel = None
         try:
             funnel = drive_funnel(snapshot, reading, asof=asof, config=config,
-                                  vols=vols, budget=budget, offered=_offered_price)
+                                  vols=vols, budget=budget, offered=_offered_price,
+                                  held=held)
         except Exception:
             log.warning("drive: could not count the selection funnel", exc_info=True)
         line = _no_contract_reason(
@@ -6794,8 +6811,8 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     Never raises: this runs in ``build``, and a reporting fault must not stop the bot.
     """
     try:
-        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS), built_in, rows,
-                                env=env)
+        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS),
+                                built_in, rows, env=env)
         for key in (*COST_GATE_KEYS, *CAP_KEYS):
             # The value the source asked for, against the one the bot will run with: the prod
             # profile's floor and pin are applied after both, and a source that says
@@ -6823,6 +6840,15 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
                            for k in ENTRY_DECAY_KEYS))
         if decay["problem"]:
             log.error("%s", decay["problem"])
+        # DRIVE-NEXT-BEST (13 Oct 2026): how rich an expiry the opening drive may buy, its source,
+        # and -- above the shared +5 line -- plainly what buying through it pays. The reading
+        # names a prod profile's pin itself, so a row that asked for more is never read as obeyed.
+        band = reading["rich_band"]
+        (log.warning if band["widened"] else log.info)(
+            "opening drive rich-expiry band: %s. Values and where they came from: %s", band["text"],
+            "; ".join(f"{k}={band['values'][k]!r} [{band['sources'][k]}]" for k in RICH_BAND_KEYS))
+        if band["problem"]:
+            log.error("%s", band["problem"])
         return reading
     except Exception:
         log.exception("could not report the effective cost gate; trading is unaffected")
