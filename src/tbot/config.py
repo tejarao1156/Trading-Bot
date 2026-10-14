@@ -474,24 +474,38 @@ DEFAULTS: dict[str, Any] = {
     # --- the opening drive's rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026) ---
     #
     # How many volatility points over the stock's realised volatility an expiry may be priced
-    # before the OPENING DRIVE skips it as RICH. 0.05 is the shared `volatility.FAIR_BAND`, the
-    # line the drive has always used, so this default changes no decision: with it the drive
-    # reads exactly what `VolReading.richness` says. The dial exists because on 13 Oct 2026's
-    # recorded books the nearest legal expiry for the next session (Fri 16 Oct) read RICH on
-    # all 353 cycles (+7.0 to +12.7 points, +7.8 median at 09:31 to 10:00 against the +5 line)
-    # and the skip drops a whole expiry with no fallback: the drive buys NOTHING
-    # (docs/audit/research/funnel-replay-2026-10-13.md section 4.2). **The operator has not
-    # decided whether to buy through a rich expiry**, so only the dial is built. Setting it to
-    # 0.09 or 0.13 is one settings row (or `TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX`) and a
-    # restart; the boot line says what it then pays for. It is read ONLY by the drive
-    # (`tbot.compute.drive_next_best.drive_rich_band`): the signal desk, the scoring and R10
-    # keep `FAIR_BAND`. Bounds 0.05 to 0.25 (`RICH_BAND_RANGES`): below 0.05 there is no
-    # "rich" left to skip for, and 25 points is a surface the drive should not be buying.
-    # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials,
-    # keeps 0.05 whatever a row or a line says (`PROD_CEILINGS`: lower is the safer side, so
-    # the clamp is a `min`). Way back: clear the row or set it to 0.05, then restart; the
-    # built-in default is the old behaviour, so deleting the row IS the rollback.
-    "opening_drive_rich_premium_max": 0.05,
+    # before the OPENING DRIVE skips it as RICH. The shared `volatility.FAIR_BAND` is 0.05 and was
+    # the drive's line until this key; **PAPER now buys through up to +9** (0.09), PROD stays at
+    # the shared +5 whatever a row or a line says (`PROD_CEILINGS`, a `min`).
+    #
+    # Why: on the recorded 13 Oct books read as the next session (the 14 Oct expiry is 0-DTE and
+    # refused; the only legal front is Fri 16 Oct) that expiry read RICH on 353 of 353 cycles
+    # (+7.0 to +12.7 points, +7.8 median at 09:31 to 10:00 on the bot's displayed 28.7% realised
+    # baseline; +6.0 to +7.0 on the reconstructed 29.9%) and the skip drops a whole expiry with no
+    # fallback: with +5 the drive buys NOTHING 09:31 to 10:30 (55 of 55 firing cycles on the
+    # rehearsal, "0 left after the rich-expiry skip (466 reached it; least rich: 16 Oct is +6.1 pts
+    # over realised, the band is +5)"). At +9 the same hour buys four lots (first 09:32:47, C397.5
+    # at 0.63); +8 buys the same four, +7 buys nothing: the headroom is 0.7 to 1.8 points.
+    # (docs/audit/research/funnel-replay-2026-10-13.md section 4.2; docs/drive-next-best.md.)
+    #
+    # **A decision, not a measurement.** The operator, 13 Oct 2026: "If it is not able to buy,
+    # then there's an issue with your thing, right?" The lead decided that paper pays the extra
+    # four points rather than sit out. It is NOT a measured gain: the RICH-FREQUENCY study put the
+    # part above the +5 line at about $10 to $16 of a $100 ask, a cost the drive now accepts, and
+    # nothing here says the trade wins. The boot line says so (a WARNING), and so does the
+    # Switches page. It is read ONLY by the drive (`tbot.compute.drive_next_best.drive_rich_band`):
+    # the signal desk, the scoring and R10 keep `FAIR_BAND`. Bounds 0.05 to 0.25
+    # (`RICH_BAND_RANGES`): below 0.05 there is no "rich" left to skip for, and 25 points is a
+    # surface the drive should not be buying.
+    #
+    # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials, keeps
+    # 0.05 whatever a row or a line says (`PROD_CEILINGS`). Rollback needs no deploy: SET the row
+    # (or `TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX`) to 0.05 and restart. It is a row to **set**, not
+    # clear: the built-in default is the decision, so deleting the row re-seeds 0.09, and
+    # `standing_rollback_rows` (`RICH_BAND_ROLLBACK`) keeps the 0.05 row from a bare
+    # `config_sync --apply`. The key is new (13 Oct), so no old default can have seeded a stale
+    # 0.05: a row at 0.05 is the operator going back, and the boot says so.
+    "opening_drive_rich_premium_max": 0.09,
     # --- the stop dial and the loser cut (STACK-1 / DYN-LITE, 13 Oct 2026) ---
     #
     # The operator, 13 Oct 2026, early morning: not to wait for 50% either way, because it can
@@ -1872,7 +1886,8 @@ RICH_BAND_RANGES: dict[str, tuple[float, float]] = {
 Declared once and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
 ``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
 The floor is the shared ``volatility.FAIR_BAND`` (0.05, the line the drive has always used), so
-the shipped default and the way back are inside it and nothing below it exists: an expiry is
+the paper default (0.09) and the way back (0.05, also prod's value) are inside and nothing below
+the floor exists: an expiry is
 RICH only above 0.05, so a lower band could not skip anything more. The ceiling is 25 points of
 implied volatility over realised, past which the contract is not one a premium buyer should be
 paying for under any reading of "fair". 0.09 and 0.13 -- the values the funnel replay
@@ -1881,10 +1896,11 @@ cycle of 13 Oct and 13 the whole day -- are inside.
 """
 
 RICH_BAND_PROD: float = 0.05
-"""The band a prod profile runs: the shared line, whatever any source says.
+"""The band a prod profile runs, and the paper rollback: the shared line, whatever any source says.
 
 A literal on purpose (the pin must not move if the shipped default one day does); a test holds it
-equal to ``volatility.FAIR_BAND`` and to ``DEFAULTS[RICH_BAND_KEY]``. It is the ceiling in
+equal to ``volatility.FAIR_BAND`` and to the key's own floor. The paper default (0.09) is above it
+by decision. It is the ceiling in
 :data:`PROD_CEILINGS`: a LOWER band skips more expiries, which is the safer side, so the clamp is
 a ``min`` exactly as for the drive's other limits.
 """
@@ -2040,6 +2056,16 @@ A row to **keep**, not to clear, for the reason :data:`ENTRY_DECAY_ROLLBACK` is:
 default ("act") IS the paper decision, so deleting the "off" row re-seeds it and silently undoes
 the rollback. The key is NEW, so no old default can have seeded a stale "off": a row at this
 value is always the operator going back. :func:`standing_rollback_rows` names it.
+"""
+
+RICH_BAND_ROLLBACK: dict[str, float] = {RICH_BAND_KEY: RICH_BAND_PROD}
+"""The one row that puts the drive's rich-expiry skip back at the shared +5 line (DRIVE-NEXT-BEST).
+
+A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
+paper default (0.09) IS the decision, so deleting the 0.05 row re-seeds 0.09 and silently undoes
+the rollback. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
+The key is NEW, so no old default can have seeded a stale 0.05 and a row at it is always the
+operator going back (and the boot line says that this host is running the rollback).
 """
 
 ENTRY_DECAY_RANGES: dict[str, tuple[float, float]] = {
@@ -2704,7 +2730,8 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # state is: the key is NEW (no old default can have seeded a stale 2.0), so a row at the
     # prod value is the operator going back, and a bare `--apply` would re-seed 1.0 under it
     # (``test_the_horizon_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints``).
-    kept = frozenset(k for k, v in {**ENTRY_DECAY_ROLLBACK, **TREND_ROLLBACK}.items()
+    kept = frozenset(k for k, v in {**ENTRY_DECAY_ROLLBACK, **TREND_ROLLBACK,
+                                    **RICH_BAND_ROLLBACK}.items()
                      if k in rows and rows[k] == v)
     # The chart gate's way back is one row too (CHART-GATE), deliberate in either state of the
     # quick-profit switch for the same reason: a new key, no stale seeded copy to confuse it with.

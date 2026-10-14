@@ -1,6 +1,6 @@
 # The drive buys the best contract it can ADD, and its rich band is a dial (13 Oct 2026, DRIVE-NEXT-BEST)
 
-**Two changes, neither moves a decision at its default.** The evidence is
+**Two changes (round 1), and three more in round 2 (section 7).** The evidence is
 `docs/audit/research/funnel-replay-2026-10-13.md` (section 5, rows 1 and 3); this page is the
 semantics, the doors, the four things CLAUDE.md asks to be named, and what is NOT claimed.
 
@@ -61,18 +61,19 @@ attribute failed would be the larger harm. A cycle never raises.
 median at 09:31 to 10:00, against the +5 line. The skip drops a whole expiry with no fallback,
 so on those books the drive buys nothing.
 
-**The operator has not decided whether to buy through a rich expiry.** So only the dial is built:
+**Round 1 built only the dial** (default 0.05); **round 2 made paper's default 0.09** by the
+lead's decision (section 7). The table is the dial as it now stands:
 
 | | |
 |---|---|
 | key | `opening_drive_rich_premium_max` (a fraction: 0.05 is "+5 points") |
-| default | **0.05**, the shared `volatility.FAIR_BAND`: every decision byte-identical at the default |
+| default | **0.09 on paper** (a decision, section 7); **0.05 on prod**, the shared `volatility.FAIR_BAND`. At 0.05 every decision is byte-identical to d9185e5 / fab3a02 |
 | bounds | 0.05 to 0.25, both doors (`config.RICH_BAND_RANGES`: `config_table.BOUNDS` for a row, `config.ENV_RANGES` for a `TBOT_*` line); outside is refused, not clamped |
 | read by | the drive only (`drive_rich_band`, `DriveFilter.not_rich`, the funnel's nearest-miss text). `FAIR_BAND` is **not moved**: the desk, the scoring, R10 and the page read it |
 | paper | one row (or `TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX`) and a restart: 0.09 clears every 09:31 to 10:00 cycle of 13 Oct (max +8.3), 0.13 the whole day |
 | prod | **pinned at 0.05 through every door**: `PROD_CEILINGS` (a `min`: a LOWER band skips more, which is the safe side), applied after the environment AND after the settings table; a real-money venue's credentials force prod; the reader also refuses a hand-built `profile: prod` configuration. One test per door |
-| rollback | clear the row or set it to 0.05, then restart. The built-in default **is** the old behaviour, so unlike the keys whose default is the decision, deleting the row IS the rollback and a bare `config_sync --apply` returning a stale 0.09 to 0.05 is the safe failure. It is therefore not a standing rollback row |
-| boot | one line per boot, INFO at the default and WARNING above it: the value, its source, and above 0.05 *plainly* that the drive WILL BUY an expiry the surface calls rich, with one worked example and no promise (section 3) |
+| rollback | **set** the row (or `TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX`) to 0.05, then restart. The built-in default is now the decision, so deleting the row re-seeds 0.09: the 0.05 row is a standing rollback row (`config.RICH_BAND_ROLLBACK`, `standing_rollback_rows`) that a bare `config_sync --apply` leaves. The key is new, so no old default can have seeded a stale 0.05; the boot line says when a host is running the rollback |
+| boot | one line per boot: WARNING above +5 (paper's default), INFO at +5. The value, its source, and above 0.05 *plainly* that the drive WILL BUY an expiry the surface calls rich, with one worked example, the decision framing and no promise (section 3); at +5 on paper it says this host is running the ROLLBACK |
 | page | the Switches panel's cost-gate block carries the same reading (`/api/switches` `cost_gate.rich_band`), and the refusal text prints the drive's own band |
 | registry | **not** in the entry-arms registry hash, on purpose: the shadow passes no surface, so its picks cannot depend on it (`test_the_entry_arms_registry_cannot_see_the_rich_band`); if the shadow ever replays the surface that test fails until the key joins |
 
@@ -135,8 +136,8 @@ only by the exclusion.
 * The exclusion is **stricter than R2**: a second lot that R2 would have allowed is no longer
   proposed (section 1). A reader who wants R2's arithmetic instead has the signal desk's filter
   (c) as the model.
-* The band's default is the old line. Buying through a rich expiry is a decision the operator has
-  not taken; this build makes it one row, not a deploy.
+* The band's paper default is a DECISION to pay for a richer expiry rather than sit out, not a
+  measured gain (section 7). Prod stays at the old line.
 * On a book where the second-best contract is of a different expiry, the walk is nearest-first,
   so the drive can move from a near expiry to a farther one because the near one's only
   candidate is held.
@@ -153,11 +154,59 @@ Under section 4, after the DECAY-HORIZON note:
 > contract it can ADD; when only the held one passes, the refusal says "the only candidate is
 > already held". It is stricter than R2 (a second lot of one OCC is the same bet in double size);
 > R2 is untouched. The rich-expiry skip has its own band, `opening_drive_rich_premium_max`
-> (default 0.05 = the shared `FAIR_BAND`, bounds 0.05 to 0.25, read by the drive only, paper
-> only and pinned at 0.05 on prod through every door): 13 Oct's recorded books, read as the
+> (paper 0.09 by decision, prod 0.05 = the shared `FAIR_BAND`, bounds 0.05 to 0.25, read by the
+> drive only, pinned at 0.05 on prod through every door): 13 Oct's recorded books, read as the
 > next session's date, put the nearest legal expiry (16 Oct) over the line on 353 of 353 cycles
 > (+7.0 to +12.7 points) and the skip has no fallback, so with the default the drive buys nothing
 > there. Widening it is the operator's decision, not a measured improvement: at +9 points about
 > $71 of a $109 wing contract is the volatility premium over realised (one worked example,
 > Black-Scholes, no forecast). Rollback: clear the row, then restart. Detail:
 > `docs/drive-next-best.md`.
+
+## 7. Round 2 (13 Oct 2026, 23:00 ET): the rehearsal of tomorrow's open
+
+Three changes, each from the rehearsal on f7b8c84 (the 13 Oct recorded books read as 14 Oct).
+
+**(1) Paper's default is 0.09.** Tomorrow the 14 Oct expiry is 0-DTE and refused; the only legal
+front is Fri 16 Oct, +6.0 to +7.0 points rich on the reconstructed 29.9% baseline and +7.2 to +8.3
+on the bot's displayed 28.7%. At +5 the drive bought NOTHING 09:31 to 10:30: 55 of 55 firing cycles
+said "no contract: 0 left after the rich-expiry skip (466 reached it; least rich: 16 Oct is +6.1 pts
+over realised, the band is +5)". At 0.09 the hour buys four lots (first 09:32:47, C397.5 at $0.63);
+0.08 buys the same four; 0.07 buys nothing: the headroom is 0.7 to 1.8 points. The operator, 13 Oct:
+"If it is not able to buy, then there's an issue with your thing, right?" The lead decided that
+paper pays the extra +4 points rather than sit out. **It is a decision, not a measured gain:** the
+RICH-FREQUENCY study (as reported by the lead; not re-measured here) puts the part above the +5 line
+at about $10 to $16 of a $100 ask. Prod is unchanged at 0.05 at every door
+(`test_a_prod_profile_ran_the_paper_rich_band`, now with a door that asks for nothing). The boot is
+a WARNING with the "WILL BUY" sentence, the worked example and this framing; the Switches panel
+draws the same reading. Rollback: one row, `opening_drive_rich_premium_max` 0.05, and a bare
+`config_sync --apply` keeps it (standing rollback row).
+
+**(2) A contract on its re-buy cool-off is not a candidate.** After a profitable sale a contract
+sits on a 15-trading-minute window (`reentry_after_profit_cooloff_minutes`), after a loss on the
+cooling-off (`_cooldown_hours`, the hold limit). The drive excluded HELD contracts and not these: it
+nominated the top-ranked cooled-off contract, the engine refused it ("no entry in ...: it was sold
+for a profit 4 trading minutes ago") and the cycle ended, 7 to 14 cycles an hour on the recorded
+mornings. Now `Engine.tick` publishes `CycleResult.cooled_off` (`{occ: CoolOff(kind, free_at, detail)}`)
+once, AFTER the exits and BEFORE the proposer, from `Engine.cooled_off(now)`, which calls the very
+two functions the entry loop asks per candidate (`_cooling_off`, `_profit_cooloff`) at the same
+clock: never looser. A contract on both is free when the later ends; `free_at` is capped at the
+session's close. `DriveFilter` takes it as `cooled_off`, as the stage `cooloff` after `held`
+(`STAGES` gains one; the funnel's stage counts add up, and the stage says nothing when it removed
+nothing). The refusal reads `no candidate: the only candidate is on its re-buy cool-off until
+10:41 ET (OCC, sold for a profit); the engine refuses a contract inside it ...`. The refused
+contract is also left out of `priced` (as a held one is). Prod parity: the cool-off exists on prod
+(engine rule), the exclusion follows it exactly (tested on a prod configuration). The signal desk
+and the news path are not changed. Writer: `Engine.tick`; reader: `app._opening_drive_intents`;
+visible: the refusal line and the chip; restart: the engine's own memory behind it is seeded from the
+ledger (`_seed_profit_cooloff`), the loss side from the portfolio replay.
+
+**(3) The chip keeps the cause.** `state.opening_drive.why` is clipped at 400 characters and was
+built reading-first; on a fire the chart gate read, the reading's sentence is long, and 30 of 55
+firing cycles of the recorded morning ended `; no contract: ...` with the cause cut. It is
+cause-first now (`_why_with_cause`), so the clip takes the tail of the reading; the log line and
+the refusal row are unchanged.
+
+Still not claimed: no profit. Paying the extra four points is a decision about which contracts to
+buy, the cool-off exclusion changes which contract is nominated and never whether the engine
+accepts it, and the exclusions are stricter than R2 by design.

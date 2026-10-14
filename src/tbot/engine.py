@@ -505,6 +505,26 @@ def _is_routine_cycle_note(entry: str) -> bool:
     return any(pattern in entry for pattern in ROUTINE_CYCLE_NOTES)
 
 
+@dataclass(frozen=True, slots=True)
+class CoolOff:
+    """A contract the entry loop will refuse on this tick because it was just closed.
+
+    DRIVE-NEXT-BEST, round 2 (13 Oct 2026). After a profitable sale a contract sits on a
+    ``reentry_after_profit_cooloff_minutes`` re-buy window, after a loss on the cooling-off
+    window; the entry loop refuses it ("no entry in ...") and the cycle ends. A proposer that
+    nominated it anyway spent its one nomination on a certain refusal while the next-best
+    contract sat unexamined, so the engine publishes the answer BEFORE the proposer runs
+    (:attr:`CycleResult.cooled_off`), computed by the very functions the entry loop asks.
+    """
+
+    kind: str
+    """``"profit"`` (sold flat for a reason in ``COOLOFF_AFTER_PROFIT``) or ``"loss"``."""
+    free_at: dt.datetime | None
+    """When the contract is free again, an aware wall-clock time capped at the session's close,
+    or ``None`` when it cannot be said (no session on the date)."""
+    detail: str = ""
+
+
 @dataclass(slots=True)
 class CycleResult:
     """What one tick did. Everything is recorded, including doing nothing."""
@@ -634,6 +654,17 @@ class CycleResult:
 
     Both stop entries and neither stops exits. See
     :mod:`tbot.risk.losing_streak`.
+    """
+    cooled_off: dict[str, CoolOff] = field(default_factory=dict)
+    """``{occ: CoolOff}``: the contracts this cycle's entry loop will refuse for a re-buy
+    cool-off (DRIVE-NEXT-BEST, round 2).
+
+    *Writer:* :meth:`Engine.tick`, once, after the exits have run (a contract sold in this very
+    tick is in it) and before ``propose``, from :meth:`Engine.cooled_off` at the tick's own
+    clock. *Reader:* the opening drive's selection (``app._opening_drive_intents``), which
+    removes these contracts from its candidate set BEFORE ranking. Not persisted: the engine's
+    own memory behind it is seeded from the ledger at boot. Empty on a cycle that returns
+    before the proposer, and for every proposer that does not read it.
     """
 
     @property
@@ -2023,6 +2054,12 @@ class Engine:
                 "inside the session-end flatten window; no new positions")
             result.elapsed_s = time.monotonic() - started
             return result
+
+        # What the entry loop below WILL refuse for a re-buy cool-off, said before anything is
+        # proposed (DRIVE-NEXT-BEST, round 2): exits have run, so a contract sold in this very
+        # tick is in it, and the answer is the loop's own (`_cooling_off`, `_profit_cooloff`) at
+        # this tick's clock. A proposer that ranks only what the engine will take reads it.
+        result.cooled_off = self.cooled_off(now)
 
         # 6. Propose, gate, and only then submit.
         try:
@@ -6959,6 +6996,56 @@ class Engine:
             log.exception("the profit cooling-off check failed; no contract is held back "
                           "this cycle")
             return {}
+
+    def cooled_off(self, now: dt.datetime) -> dict[str, CoolOff]:
+        """The contracts the entry loop refuses at ``now`` for a re-buy cool-off, with when each
+        is free again. Never raises (a failing check holds nothing back, as the two it wraps).
+
+        **Exactly the loop's own rule, never looser.** It is built from
+        :meth:`_cooling_off` (a close at a loss inside ``_cooldown_hours`` of the same session)
+        and :meth:`_profit_cooloff` (a sale for a reason in ``COOLOFF_AFTER_PROFIT`` inside
+        ``reentry_after_profit_cooloff_minutes``), the same two calls the entry loop makes per
+        candidate, at the same clock. A contract on both is free when the LATER of the two ends.
+        Both are same-session only, so a contract is never held back past the close, and the
+        free-again time is capped there.
+        """
+        out: dict[str, CoolOff] = {}
+        try:
+            window_h = self._cooldown_hours()
+            for occ, (held_h, pnl) in self._cooling_off(now).items():
+                out[occ] = CoolOff(
+                    "loss", self._free_again_at(now, max(window_h - held_h, 0.0) * 60.0),
+                    f"closed down ${abs(pnl):,.2f} {held_h:.2f} trading hours ago, inside the "
+                    f"{window_h:.1f}-hour cooling-off window")
+            window_m = self._profit_cooloff_minutes()
+            for occ, minutes in self._profit_cooloff(now).items():
+                until = self._free_again_at(now, max(window_m - minutes, 0.0))
+                prior = out.get(occ)
+                if prior is not None and prior.free_at is not None and (
+                        until is None or prior.free_at >= until):
+                    continue                    # the loss window ends later: it governs
+                out[occ] = CoolOff(
+                    "profit", until,
+                    f"sold for a profit {minutes:.0f} trading minutes ago, inside the "
+                    f"{window_m:.0f}-minute re-buy window")
+        except Exception:
+            log.exception("could not list the contracts on a re-buy cool-off; none is "
+                          "held back from the proposer this cycle (the entry loop still is)")
+            return {}
+        return out
+
+    @staticmethod
+    def _free_again_at(now: dt.datetime, minutes: float) -> dt.datetime | None:
+        """``now`` plus ``minutes`` of trading time, capped at the session's close.
+
+        Inside one session the trading clock is the wall clock (there is no mid-session break),
+        so this is a plain addition; the cap is the bell, past which the same-session rule has
+        already released the contract. ``None`` when ``now`` has no session to be capped by.
+        """
+        session = session_for(market_date(now))
+        if session is None:
+            return None
+        return min(now + dt.timedelta(minutes=max(minutes, 0.0)), session.close)
 
     def seed_profit_taken(self, sold: dict[str, dt.datetime]) -> None:
         """Tell the engine which contracts an earlier process sold for a profit, and when.

@@ -14,9 +14,13 @@ candidate set, and the drive proposes the best of the REST.
 
 **2. How rich an expiry the drive may buy** (:func:`drive_rich_band`). The shared line
 ``volatility.FAIR_BAND`` (0.05) decides what the desk, the scoring and R10 call RICH and is not
-moved. The drive reads its OWN band, a key of its own whose default is that same 0.05, so with the
-default every decision is byte-identical. The operator has not decided whether to buy through a
-rich expiry; this is the dial and nothing else.
+moved. The drive reads its OWN band, a key of its own: **0.09 on paper by default** (a decision to
+buy through a richer expiry rather than sit out, round 2), 0.05 on prod whatever a row says, and
+at 0.05 every decision is byte-identical to the drive before the key existed.
+
+**3. What the engine will refuse** (round 2). ``CycleResult.cooled_off`` carries the contracts the
+entry loop will turn away this tick for a re-buy cool-off; the selection excludes them before
+ranking, exactly as it excludes a held contract (see ``DriveFilter.not_cooled_off``).
 """
 
 from __future__ import annotations

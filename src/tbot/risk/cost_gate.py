@@ -428,9 +428,10 @@ module's reading says once, at boot and on the Switches page, with the source of
 
 _RICH_BAND_WHAT = (
     "How many volatility points over the stock's realised volatility an expiry may be priced "
-    "before the OPENING DRIVE skips it as rich. 5 (the shared fair-value line, the drive's own "
-    "since it was built) on paper by default and always on a prod profile; up to 25 on paper. "
-    "Only the drive reads it: the signal desk and the scoring keep +5.")
+    "before the OPENING DRIVE skips it as rich. 9 on paper by default (a decision to buy a "
+    "richer expiry rather than sit out, not a measured gain); 5 (the shared fair-value line, "
+    "the drive's own until 13 Oct 2026) on a prod profile and as the paper rollback; up to 25 "
+    "on paper. Only the drive reads it: the signal desk and the scoring keep +5.")
 
 
 def _rich_band_reading(config: Mapping[str, Any],
@@ -467,6 +468,25 @@ def _rich_band_reading(config: Mapping[str, Any],
             f"allowed range for this profile, so the opening drive runs +{points:g} points, "
             f"the shared fair-value line. Fix the value where it is set ({src[key]}).")
     example = None
+    default_points = float(DEFAULTS[key]) * 100.0
+    decision_note = ""
+    rollback_note = ""
+    if widened and not prod and abs(points - default_points) < 1e-9:
+        # The paper default is a DECISION, said where it is read (the lead, 13 Oct 2026, after
+        # the operator's "If it is not able to buy, then there's an issue with your thing,
+        # right?"): paying the extra points rather than sitting out, not a measured gain.
+        decision_note = (
+            f". This is paper's default since 13 Oct 2026: with the shared +{FAIR_BAND * 100:g} "
+            f"line the drive bought nothing on the recorded books (the nearest legal expiry read "
+            f"over it on every cycle), so paper pays the extra points rather than sit out. A "
+            f"decision to buy a richer expiry, not a measured gain: the RICH-FREQUENCY study put "
+            f"the part above the +{FAIR_BAND * 100:g} line at about $10 to $16 of a $100 ask. "
+            f"Rollback: set {key} to {RICH_BAND_PROD:g} and restart")
+    if not prod and not widened and default_points > FAIR_BAND * 100.0:
+        rollback_note = (
+            f". This host is running the ROLLBACK: paper's default is +{default_points:g} "
+            f"(a decision to buy a richer expiry rather than sit out), and +{points:g} comes "
+            f"from {src[key]}")
     if widened:
         model, at_realised = example_reprice(band)
         example = {
@@ -487,13 +507,14 @@ def _rich_band_reading(config: Mapping[str, Any],
             f"({points / EXAMPLE_CLOCK:.0f} points of published implied volatility: the premium "
             f"is struck on the {EXAMPLE_CLOCK:g} session clock), so about "
             f"${(model - at_realised) * 100.0:.0f} a contract of what it costs is that "
-            f"difference. A relative-value reading, not a forecast of profit or loss")
+            f"difference. A relative-value reading, not a forecast of profit or loss"
+            f"{decision_note}")
     else:
         text = (
             f"the opening drive skips an expiry priced more than +{points:g} points over the "
             f"stock's realised volatility (the shared fair-value line) and falls through to the "
             f"next; when every legal expiry reads over it the drive buys nothing"
-            f"{'' if not prod else ' (the prod value)'}")
+            f"{' (the prod value)' if prod else ''}{rollback_note}")
     return {
         "keys": list(RICH_BAND_KEYS),
         "values": {key: configured},

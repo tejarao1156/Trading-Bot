@@ -279,8 +279,8 @@ def test_the_funnel_counted_a_held_contract_the_selection_did_not_rank():
         assert funnel is not None and before is not None, s.key
         assert [q.occ_symbol for q in funnel.survivors] == [
             q.occ_symbol for q in before.survivors if q.occ_symbol != old.occ_symbol], s.key
-        held_stage = funnel.stages[-1]
-        assert held_stage.stage == "held", s.key
+        held_stage = next(st for st in funnel.stages if st.stage == "held")
+        assert funnel.stages[-1].stage == "cooloff" and funnel.stages[-1].removed == 0, s.key
         assert held_stage.removed == 1 and held_stage.reached == len(before.survivors), s.key
         assert held_stage.left == len(funnel.survivors), s.key
         assert (sum(st.removed for st in funnel.stages) + len(funnel.survivors)
@@ -292,7 +292,7 @@ def test_the_funnel_counted_a_held_contract_the_selection_did_not_rank():
             assert funnel.sentence().startswith("no candidate:"), s.key
             n_bound += 1
         # nothing held: the stage is in the funnel and removes nothing, and says nothing
-        assert before.stages[-1].stage == "held" and before.stages[-1].removed == 0, s.key
+        assert [st.removed for st in before.stages[-2:]] == [0, 0], s.key
     assert n_bound > 0, "no recorded book was left with a held contract as its only candidate"
 
 
@@ -475,10 +475,12 @@ def test_the_held_set_was_read_from_a_different_book_than_r2s():
 
 # ====================================================================== the rich-expiry band
 def test_the_rich_band_default_changed_a_decision_at_its_default():
-    """Nothing moves at the default. Across premiums straddling the shared line, with the key
-    absent, at its default and at the shared constant itself, the drive skips exactly the expiries
-    ``richness is RICH`` says (premium over 0.05), and picks exactly what it picked before the
-    dial existed. The oracle is the surface's own verdict, not a copy of the comparison."""
+    """Re-aimed at round 2. The paper default moved to 0.09 BY DECISION (see
+    ``test_the_rich_skip_emptied_the_whole_front_at_the_shipped_band``), so "nothing moves at the
+    default" now holds at the SHARED LINE: with the key absent, at 0.05 explicitly and at the
+    constant itself, the drive skips exactly the expiries ``richness is RICH`` says (premium over
+    0.05) and picks exactly what it picked before the dial existed (byte-identical to d9185e5 and
+    fab3a02). The oracle is the surface's own verdict, not a copy of the comparison."""
     for premium in (-0.20, 0.0, 0.04, 0.0499, 0.05, 0.0501, 0.0600, 0.0833, 0.13, 0.30):
         reading = _vol(EXPIRY, premium)
         rich = reading.richness is Richness.RICH
@@ -487,14 +489,68 @@ def test_the_rich_band_default_changed_a_decision_at_its_default():
         book = _book(near, far)
         vols = {EXPIRY: reading, LATER: _vol(LATER, -0.02)}
         expected = far.occ_symbol if rich else near.occ_symbol
-        for cfg in (_cfg(),
-                    {k: v for k, v in _cfg().items() if k != KEY},
-                    _cfg(**{KEY: DEFAULTS[KEY]}),
+        for cfg in ({k: v for k, v in _cfg().items() if k != KEY},
+                    _cfg(**{KEY: RICH_BAND_PROD}),
                     _cfg(**{KEY: FAIR_BAND})):
             got = _pick(book, cfg, vols=vols)
             assert got is not None and got.occ_symbol == expected, (premium, cfg.get(KEY))
         # and the 0.05 line is the shared constant, not a second copy of it
-        assert drive_rich_band(_cfg()) == FAIR_BAND == DEFAULTS[KEY] == RICH_BAND_PROD
+        assert drive_rich_band({k: v for k, v in _cfg().items() if k != KEY}) == FAIR_BAND
+        assert drive_rich_band(_cfg(**{KEY: 0.05})) == FAIR_BAND == RICH_BAND_PROD
+
+
+def test_the_paper_default_is_the_wider_band_and_prod_keeps_the_shared_line():
+    """The round-2 decision, pinned: paper 0.09, prod 0.05, the shared line unmoved."""
+    assert DEFAULTS[KEY] == 0.09 and load_config(env={})[KEY] == 0.09
+    assert drive_rich_band(load_config(env={})) == 0.09
+    prod = load_config(env=dict(PROD))
+    assert prod[KEY] == 0.05 and drive_rich_band(prod) == FAIR_BAND == 0.05
+    assert RICH_BAND_PROD == 0.05 == FAIR_BAND < DEFAULTS[KEY] <= RICH_BAND_RANGES[KEY][1]
+
+
+def test_the_rich_skip_emptied_the_whole_front_at_the_shipped_band():
+    """Tomorrow's structure, on every recorded chain (13 Oct 2026 rehearsal): the only legal front
+    reads +6.1 over realised and every later expiry is richer. At the shared +5 line the skip
+    drops the front and then everything behind it and the drive buys NOTHING (55 of 55 firing
+    cycles, "0 left after the rich-expiry skip"); at the paper default the pick is the pick it
+    would be if the front read FAIR. The mistake: a skip with no fallback, applied to the only
+    expiry there is."""
+    from tests._recorded_drive_chains import BASE, recorded_chains
+
+    n_bought = 0
+    for rec in recorded_chains():
+        expiries = sorted({q.expiry for q in rec.snapshot.quotes
+                           if (q.expiry - rec.asof).days >= 1})
+        front = expiries[0]
+        shape = {e: _vol_on(e, rec.asof, 0.061 if e == front else 0.10) for e in expiries}
+        fair = {e: _vol_on(e, rec.asof, 0.01 if e == front else 0.10) for e in expiries}
+        for right in ("C", "P"):
+            reading = rec.reading(right)
+            kw = dict(asof=rec.asof, budget=137.95)
+            at_default = select_contract(rec.snapshot, reading, config=dict(BASE), vols=shape,
+                                         **kw)
+            at_old = select_contract(rec.snapshot, reading, config={**BASE, KEY: 0.05},
+                                     vols=shape, **kw)
+            if_fair = select_contract(rec.snapshot, reading, config={**BASE, KEY: 0.05},
+                                      vols=fair, **kw)
+            assert at_old is None or at_old.expiry != front, (rec.name, right)
+            if if_fair is not None and if_fair.expiry == front:
+                # the front is the only expiry that can be bought: nothing behind it is
+                assert at_old is None, (rec.name, right)
+                assert at_default is not None, (rec.name, right)
+                assert at_default.occ_symbol == if_fair.occ_symbol, (rec.name, right)
+                n_bought += 1
+            funnel = drive_funnel(rec.snapshot, reading, config={**BASE, KEY: 0.05}, vols=shape,
+                                  **kw)
+            if funnel is not None and at_old is None and if_fair is not None:
+                assert funnel.first_zero == "rich", (rec.name, right)
+                assert "is +6.1 pts over realised, the band is +5" in funnel.sentence()
+    assert n_bought >= 10, n_bought
+
+
+def _vol_on(expiry: dt.date, asof: dt.date, premium: float) -> VolReading:
+    return VolReading(expiry=expiry, dte=(expiry - asof).days, implied=0.287 + premium,
+                      realised=0.287, contracts=40)
 
 
 def test_a_widened_band_bought_through_a_rich_expiry_only_up_to_its_own_line():
@@ -524,18 +580,23 @@ def test_a_widened_band_bought_through_a_rich_expiry_only_up_to_its_own_line():
     # a RICH expiry with every other expiry rich too: bought through at the wide band, nothing
     # at the shared one (the 14 Oct case, 353 of 353 cycles)
     vols = {EXPIRY: _vol(EXPIRY, 0.078), LATER: _vol(LATER, 0.20)}
-    assert _pick(book, _cfg(), vols=vols) is None
+    assert _pick(book, _cfg(**{KEY: 0.05}), vols=vols) is None
     assert _pick(book, _cfg(**{KEY: 0.09}), vols=vols).occ_symbol == near.occ_symbol
+    assert _pick(book, _cfg(), vols=vols).occ_symbol == near.occ_symbol    # the paper default
 
 
-@pytest.mark.parametrize("door", ["environment", "venue-credentials", "settings-row",
-                                  "enforce-profile", "hand-built-config", "boot"])
-def test_a_prod_profile_ran_the_widened_rich_band(door, tmp_path):
-    """Prod keeps the shared 0.05 line whatever a row or a line says, at every door: the
-    environment, a real-money venue's credentials (which force prod whatever TBOT_PROFILE
-    says), a settings row applied after the environment, ``enforce_profile`` on a paper
-    configuration, a hand-built configuration that carries ``profile: prod``, and the boot."""
-    if door == "environment":
+@pytest.mark.parametrize("door", ["profile-alone", "environment", "venue-credentials",
+                                  "settings-row", "enforce-profile", "hand-built-config", "boot"])
+def test_a_prod_profile_ran_the_paper_rich_band(door, tmp_path):
+    """Prod keeps the shared 0.05 line whatever a row or a line says, at every door -- and now
+    that PAPER's default is 0.09 (round 2), also with nothing asked at all: the profile alone, the
+    environment, a real-money venue's credentials (which force prod whatever TBOT_PROFILE says),
+    a settings row applied after the environment, ``enforce_profile`` on a paper configuration, a
+    hand-built configuration that carries ``profile: prod``, and the boot."""
+    if door == "profile-alone":
+        cfg = load_config(env=dict(PROD))
+        assert DEFAULTS[KEY] == 0.09, "the premise: paper's default is the wider band"
+    elif door == "environment":
         cfg = load_config(env={**PROD, "TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX": "0.13"})
     elif door == "venue-credentials":
         cfg = load_config(env={"TBOT_PROFILE": "paper", "HOOD_USERNAME": "set",
@@ -557,7 +618,7 @@ def test_a_prod_profile_ran_the_widened_rich_band(door, tmp_path):
         finally:
             booted.close()
     assert cfg[KEY] == RICH_BAND_PROD == 0.05 or door == "hand-built-config"
-    assert drive_rich_band(cfg) == FAIR_BAND
+    assert drive_rich_band(cfg) == FAIR_BAND == 0.05
     # and the decision, not just the number: a +8.3 expiry is skipped on that host
     near = _call(402.0, 0.30)
     far = _call(402.0, 0.30, expiry=LATER)
@@ -568,10 +629,11 @@ def test_a_prod_profile_ran_the_widened_rich_band(door, tmp_path):
 
 def test_the_paper_account_kept_the_band_it_was_given():
     """The counter-case: the clamp is prod's. Paper obeys a row and a line inside the bounds, and
-    the shipped default is the old behaviour."""
+    the shipped default is the wider band (0.09, a decision)."""
     paper = load_config(env={})
-    assert paper[KEY] == 0.05 and paper["profile"] == "paper"
-    assert apply_overlay(paper, {KEY: 0.09}, env={})[KEY] == 0.09
+    assert paper[KEY] == 0.09 and paper["profile"] == "paper"
+    assert apply_overlay(paper, {KEY: 0.05}, env={})[KEY] == 0.05      # the rollback row
+    assert apply_overlay(paper, {KEY: 0.13}, env={})[KEY] == 0.13
     assert load_config(env={"TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX": "0.13"})[KEY] == 0.13
     assert drive_rich_band(_cfg(**{KEY: 0.13})) == 0.13
     # a prod ceiling is a `min`: lower is the safe side, and 0.05 is the bound's own floor
@@ -640,7 +702,7 @@ def test_the_rich_band_row_and_line_were_unbounded():
     shipped default stands, said at ERROR) and by a settings row (refused with a complaint). The
     ends and the values the funnel note named are inside."""
     assert ENV_RANGES[KEY] == BOUNDS[KEY] == RICH_BAND_RANGES[KEY] == (0.05, 0.25)
-    assert DEFAULTS[KEY] == RICH_BAND_RANGES[KEY][0]
+    assert RICH_BAND_RANGES[KEY][0] == RICH_BAND_PROD <= DEFAULTS[KEY]
     # the reader names the key by its literal (the scan in tests/test_config.py looks for the
     # string), so the constant the doors use must be that same spelling
     assert KEY == "opening_drive_rich_premium_max"
@@ -683,33 +745,42 @@ def _band_line(records) -> str:
 def test_the_boot_said_nothing_about_buying_through_a_rich_expiry():
     """A refusal is silent and a widened band changes which contracts the drive buys, so the boot
     logs the value and its SOURCE, and above the shared line says PLAINLY that the drive will buy
-    an expiry the surface calls rich, with one worked example and no promise."""
-    default = _band_line(_boot())
-    assert "skips an expiry priced more than +5 points" in default, default
-    assert f"{KEY}=0.05 [default]" in default, default
-    assert "WILL BUY" not in default
-
-    rows = _boot(rows={KEY: 0.09})
-    wide = _band_line(rows)
-    assert "WILL BUY an expiry the volatility surface calls rich" in wide, wide
-    assert "up to +9 points" in wide and "+5" in wide, wide
-    assert f"{KEY}=0.09 [settings row (the built-in default is 0.05)]" in wide, wide
-    assert "not a forecast of profit or loss" in wide, wide
+    an expiry the surface calls rich, with one worked example and no promise. Paper's default is
+    that wider band since round 2, so the shipped boot IS the warning; the rollback and prod are
+    the quiet ones."""
+    shipped = _boot()
+    default = _band_line(shipped)
+    assert "WILL BUY an expiry the volatility surface calls rich" in default, default
+    assert "up to +9 points" in default and "+5" in default, default
+    assert f"{KEY}=0.09 [default]" in default, default
+    assert "paper's default since 13 Oct 2026" in default, default
+    assert "A decision to buy a richer expiry, not a measured gain" in default, default
+    assert "not a forecast of profit or loss" in default, default
+    assert f"set {KEY} to 0.05 and restart" in default, default
     # one example, with the arithmetic that can be checked
     model, lower = example_reprice(0.09)
-    assert f"${model:.2f} a share in Black-Scholes" in wide, wide
-    assert f"${lower:.2f}" in wide and f"${(model - lower) * 100:.0f} a contract" in wide, wide
-    assert [r for r in rows if r.levelno == logging.WARNING
+    assert f"${model:.2f} a share in Black-Scholes" in default, default
+    assert f"${lower:.2f}" in default and f"${(model - lower) * 100:.0f} a contract" in default
+    assert [r for r in shipped if r.levelno == logging.WARNING
             and r.getMessage().startswith("opening drive rich-expiry band:")], (
         "a widened band is a WARNING, so it is read")
 
+    rollback = _boot(rows={KEY: 0.05})
+    back = _band_line(rollback)
+    assert "skips an expiry priced more than +5 points" in back, back
+    assert f"{KEY}=0.05 [settings row (the built-in default is 0.09)]" in back, back
+    assert "ROLLBACK" in back and "WILL BUY" not in back, back
+    assert not [r for r in rollback if r.levelno >= logging.WARNING
+                and r.getMessage().startswith("opening drive rich-expiry band:")]
+
     env = _band_line(_boot(env={"TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX": "0.13"}))
     assert "up to +13 points" in env and f"{KEY}=0.13 [environment]" in env, env
+    assert "paper's default since" not in env, env
 
     prod = _band_line(_boot(env=dict(PROD), rows={KEY: 0.13}))
     assert "skips an expiry priced more than +5 points" in prod, prod
     assert "pinned at +5 points by the prod profile" in prod, prod
-    assert "WILL BUY" not in prod
+    assert "WILL BUY" not in prod and "ROLLBACK" not in prod
 
 
 def test_the_boot_example_was_not_the_worked_arithmetic():
@@ -744,16 +815,17 @@ def test_the_cost_gate_reading_and_the_switches_page_said_two_bands(tmp_path):
     cfg = {**load_config({}), "data_dir": str(tmp_path)}
     body = api_mod._switches_payload(DashboardState(config=cfg), NOW)
     rb = body["cost_gate"]["rich_band"]
-    assert rb["band_points"] == pytest.approx(5.0) and rb["widened"] is False
+    assert rb["band_points"] == pytest.approx(9.0) and rb["widened"] is True
     assert rb["sources"][KEY] == "default" and rb["problem"] is None
+    assert "WILL BUY" in rb["text"] and "not a measured gain" in rb["text"]
     assert rb == cost_gate_reading(cfg, None)["rich_band"] | {"sources": rb["sources"]}
 
     out = run_page(f"""
       renderSwitches({js(body)});
       __out={{html:__els['costgate'].innerHTML, cls:__els['costgate'].className}};
     """, tmp_path=tmp_path)
-    assert "Drive rich-expiry band:" in out["html"] and "+5 points" in out["html"], out
-    assert f"{KEY} = 0.05 (default)" in out["html"], out["html"]
+    assert "Drive rich-expiry band:" in out["html"] and "WILL BUY" in out["html"], out
+    assert f"{KEY} = 0.09 (default)" in out["html"], out["html"]
 
     wide_cfg = {**load_config({}), KEY: 0.13, "data_dir": str(tmp_path)}
     wide = api_mod._switches_payload(DashboardState(config=wide_cfg), NOW)["cost_gate"]["rich_band"]
@@ -764,6 +836,9 @@ def test_the_cost_gate_reading_and_the_switches_page_said_two_bands(tmp_path):
     prod = api_mod._switches_payload(DashboardState(config=prod_cfg), NOW)["cost_gate"]["rich_band"]
     assert prod["band_points"] == pytest.approx(5.0) and prod["widened"] is False
     assert "pinned at +5 points by the prod profile" in prod["sources"][KEY]
+    back_cfg = {**load_config({}), KEY: 0.05, "data_dir": str(tmp_path)}
+    back = cost_gate_reading(back_cfg, {KEY: "settings row"})["rich_band"]
+    assert back["band_points"] == pytest.approx(5.0) and "ROLLBACK" in back["text"]
 
     # a value the drive REFUSES to read is a sentence in the reading, not a silent +5
     bad = {**load_config(env={}), KEY: 99.0}
@@ -772,17 +847,29 @@ def test_the_cost_gate_reading_and_the_switches_page_said_two_bands(tmp_path):
     assert reading["problem"] and "99" in reading["problem"] and "settings row" in reading["problem"]
 
 
-def test_the_rich_band_row_was_not_the_rollback_the_sync_tool_deleted(capsys):
-    """The built-in default (0.05) IS the old behaviour, so unlike the keys whose default is the
-    decision the way back is to CLEAR the row (or set 0.05). The sync tool must therefore name a
-    row of 0.09 as drift to clear by name, and must not call it a standing rollback to keep."""
+def test_the_rich_band_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints(capsys):
+    """Round 2: the built-in paper default (0.09) IS the decision, so the documented way back is
+    a ROW at 0.05 -- and ``config_sync``'s bare ``--apply`` deleted every disagreeing row, which
+    re-seeds 0.09 and silently undoes the rollback (the QUICK-PROFIT-2 F9 mistake in a new key).
+    The key is new, so no old default can have seeded a stale 0.05: a row at it is the operator
+    going back, and the tool must leave it."""
+    from tests.test_quick_profit_fix_rollback import _Rows, _Table
+
+    rows = {KEY: 0.05}
     config = load_config(env={})
-    rows = {KEY: 0.09}
-    assert standing_rollback_rows(config, rows) == frozenset()
-    lines = config_sync.describe(config_sync.drift(config, rows))
+    assert standing_rollback_rows(config, rows) == {KEY}
+    mirror = _Rows(dict(rows))
+    code = config_sync.main(["--apply"], table=_Table(mirror=mirror), overlay=dict(rows))
+    text = capsys.readouterr().out
+    assert mirror.deleted == [] and code == 0, (mirror.deleted, text)
+    assert "kept on purpose" in text and "Clear it with" not in text, text
+    # a row that is NOT the way back is ordinary drift, cleared by name as ever
+    other = {KEY: 0.13}
+    assert standing_rollback_rows(config, other) == frozenset()
+    lines = config_sync.describe(config_sync.drift(config, other))
     assert lines and remedy_for(KEY) in lines[0], lines
-    # a row at the default is not drift at all
-    assert not config_sync.describe(config_sync.drift(config, {KEY: 0.05}))
+    # a row at the paper default is not drift at all
+    assert not config_sync.describe(config_sync.drift(config, {KEY: 0.09}))
 
 
 def test_the_entry_arms_registry_cannot_see_the_rich_band():
@@ -803,6 +890,290 @@ def test_every_stage_the_funnel_counts_has_its_own_words():
     ``held`` joined ``STAGES``; every table that is keyed by stage names it."""
     from tbot.compute import opening_drive as od
 
-    assert STAGES[-1] == "held"
+    assert STAGES[-2:] == ("held", "cooloff")
     for table in (od._STAGE_LABEL, od._STAGE_SHORT, od._ALONE_NAME):
-        assert "held" in table, sorted(table)
+        assert "held" in table and "cooloff" in table, sorted(table)
+
+
+# ===================================================== a contract on its cool-off (round 2)
+def _cooloff_scene(kind, *, exclude, config=None, at=None, seed_sold=None):
+    """The real engine, a lot of the top-delta contract that is sold in the first tick, and a
+    proposer that runs the drive's own selection over the book it is handed.
+
+    ``kind`` is how the lot closes: ``"profit"`` (a +$12 quick-profit sale: the 15-minute re-buy
+    window) or ``"loss"`` (a stop: the cooling-off). ``exclude`` says whether the proposer passes
+    ``result.cooled_off`` to the selection (the fix) or not (the mistake). Returns the engine and
+    a dict the proposer fills with what it saw and picked.
+    """
+    from tbot.compute.opening_drive import DriveReading
+    from tbot.risk.exits import ExitRules
+    from tests.test_blind_w1_engine import (
+        MIDDAY,
+        OCC,
+        buy_intent,
+        engine,
+        held,
+        ladder_confirmed_up,
+        snapshot_of,
+    )
+    from tests.test_quick_profit_fix_cooloff import OTHER, Recorder
+    from tests.test_risk_rules import quote
+
+    now = at or MIDDAY
+    fresh = now - dt.timedelta(seconds=5)
+    top_bid, top_ask = (1.32, 1.34) if kind == "profit" else (0.50, 0.52)
+    top = quote(occ_symbol=OCC, expiry=dt.date(2026, 9, 18), bid=top_bid, ask=top_ask,
+                last=(top_bid + top_ask) / 2, quoted_at=fresh, delta=0.12)
+    other = quote(occ_symbol=OTHER, expiry=dt.date(2026, 9, 18), bid=1.32, ask=1.34, last=1.33,
+                  quoted_at=fresh, delta=0.10)
+    snap = snapshot_of(top, other, at=now)
+    book = Portfolio(starting_cash=2000.0)
+    if seed_sold is None:
+        held(book, OCC, 1.20 if kind == "profit" else 1.60, now - dt.timedelta(minutes=30))
+    reading = DriveReading(at=now, fires=True, in_window=True, direction="up", move=0.004,
+                           session_open=372.0, last=372.8, why="fired")
+    cfg = {**load_config(env={}), **(config or {})}
+    seen: dict = {}
+
+    def propose(snapshot, clusters, result):
+        seen["cooled_off"] = dict(result.cooled_off)
+        pick = select_contract(snapshot, reading, asof=now.date(), config=cfg,
+                               cooled_off=result.cooled_off if exclude else None)
+        seen["pick"] = pick.occ_symbol if pick else None
+        return [buy_intent(pick, now)] if pick else []
+
+    eng = engine(ladder_confirmed_up(now), snap, pf=book, broker=Recorder(clock=now),
+                 exit_rules=ExitRules(quick_profit_enabled=True, quick_profit_dollars=12.0),
+                 propose=propose, now=now, marks=lambda: {OCC: top.mid}, config=cfg)
+    if seed_sold is not None:
+        eng._profit_taken_at[OCC] = seed_sold
+    return eng, seen, OCC, OTHER
+
+
+@pytest.mark.parametrize("kind", ["profit", "loss"])
+def test_the_drive_nominated_a_contract_the_engine_refused_for_its_cool_off(kind):
+    """The reproduction, through ``Engine.tick``: the lot of the top-delta contract is sold in
+    this tick (for a profit, or at a loss), the drive's selection names the SAME contract as its
+    one nomination, and the entry loop refuses it ("no entry in ...") -- no order, the cycle
+    ended, while the second-best contract that passed every rule sat unexamined (7 to 14 cycles
+    an hour on the recorded mornings). With the engine's own answer handed to the selection the
+    second-best is bought."""
+    from tests.test_blind_w1_engine import MIDDAY
+
+    # the mistake: the selection is not told what the engine will refuse
+    eng, seen, occ, other = _cooloff_scene(kind, exclude=False)
+    r = eng.tick(MIDDAY)
+    assert r.exits, "the premise: the lot was sold in this tick"
+    assert seen["pick"] == occ, "the premise: the drive names the contract it just sold"
+    assert r.orders == [], r.orders
+    assert [e for e in r.errors if e.startswith(f"no entry in {occ}")], r.errors
+
+    # the fix: the engine published the cool-off before the proposer ran
+    eng, seen, occ, other = _cooloff_scene(kind, exclude=True)
+    r = eng.tick(MIDDAY)
+    assert occ in seen["cooled_off"] and seen["cooled_off"][occ].kind == kind, seen
+    assert seen["cooled_off"][occ].free_at is not None and seen["cooled_off"][occ].free_at > MIDDAY
+    assert seen["pick"] == other, seen
+    assert [o.intent.legs[0].quote.occ_symbol for o in r.orders] == [other], (r.orders, r.errors)
+    assert not [e for e in r.errors if e.startswith(f"no entry in {occ}")], r.errors
+
+
+def test_a_cooled_off_contract_on_another_strike_excluded_the_top_candidate():
+    """The counter-case: it is THIS contract that waits. A cool-off on some other contract (or an
+    empty answer) leaves the pick on the top candidate, and a cooled-off top falls to the next."""
+    from tbot.engine import CoolOff
+
+    top = _call(402.0, 0.30)
+    second = _call(405.0, 0.22)
+    third = _call(410.0, 0.15)
+    book = _book(top, second, third)
+    cfg = _cfg()
+    free = CoolOff("profit", None, "")
+    for cooled in ({third.occ_symbol: free}, {second.occ_symbol: free},
+                   {"TSLA261231C00500000": free}, {}, None):
+        got = select_contract(book, _read("up"), asof=DAY, config=cfg, cooled_off=cooled)
+        assert got is not None and got.occ_symbol == top.occ_symbol, cooled
+    got = select_contract(book, _read("up"), asof=DAY, config=cfg,
+                         cooled_off={top.occ_symbol: free})
+    assert got is not None and got.occ_symbol == second.occ_symbol
+    # held and cooled off together: the third is what is left
+    got = select_contract(book, _read("up"), asof=DAY, config=cfg, held={top.occ_symbol},
+                         cooled_off={second.occ_symbol: free})
+    assert got is not None and got.occ_symbol == third.occ_symbol
+
+
+def test_the_only_candidate_on_its_cool_off_was_filed_as_nothing_in_the_band():
+    """When the only contract that passes every rule is on its re-buy cool-off the refusal says
+    so, with the time it is free again -- not "the lab budget" -- and the funnel's counts add up
+    (every stage's removed + the survivors = the rows)."""
+    from tbot.engine import CoolOff
+    from tbot.market_calendar import ET
+
+    only = _call(402.0, 0.30)
+    book = _book(only)
+    cfg = _cfg()
+    until = dt.datetime(2026, 9, 8, 10, 41, tzinfo=ET)
+    cooled = {only.occ_symbol: CoolOff("profit", until, "sold for a profit 4 trading minutes ago")}
+    funnel = drive_funnel(book, _read("up"), asof=DAY, config=cfg, cooled_off=cooled)
+    assert funnel is not None and not funnel.survivors and funnel.first_zero == "cooloff"
+    sentence = funnel.sentence()
+    assert sentence.startswith("no candidate: the only candidate is on its re-buy cool-off until "
+                               "10:41 ET"), sentence
+    assert only.occ_symbol in sentence and "sold for a profit" in sentence, sentence
+    assert (sum(st.removed for st in funnel.stages) + len(funnel.survivors)
+            + funnel.unreadable) == funnel.rows == 1
+    stage = next(st for st in funnel.stages if st.stage == "cooloff")
+    assert (stage.reached, stage.removed, stage.left) == (1, 1, 0)
+    # nothing cooling off: the stage exists and says nothing
+    free = drive_funnel(book, _read("up"), asof=DAY, config=cfg)
+    assert free is not None and "cooling off" not in free._counts(skip_noops=False)
+
+
+def test_the_cool_off_exclusion_was_looser_than_the_engines_refusal():
+    """The exclusion is the engine's own answer at the cycle's clock, never looser: for each
+    offset after a profit sale, a contract is in ``cooled_off`` exactly when the entry loop
+    refuses it -- inside the window, at its edge and after it (the cool-off expiring in the same
+    cycle frees the contract and the engine buys it) -- and the same on a prod profile."""
+    from tbot.market_calendar import ET
+    from tests.test_blind_w1_engine import MIDDAY
+
+    sold_at = MIDDAY
+    for config in ({}, dict(load_config(env=dict(PROD)))):
+        for offset in (dt.timedelta(minutes=4), dt.timedelta(minutes=14, seconds=59),
+                       dt.timedelta(minutes=15), dt.timedelta(minutes=15, seconds=1),
+                       dt.timedelta(minutes=40)):
+            at = sold_at + offset
+            eng, _seen, occ, _other = _cooloff_scene("profit", exclude=False, config=config,
+                                                    at=at, seed_sold=sold_at)
+            r = eng.tick(at)
+            refused = any(e.startswith(f"no entry in {occ}") for e in r.errors)
+            listed = occ in r.cooled_off
+            assert listed == refused, (offset, config.get("profile"), listed, refused, r.errors)
+            if not refused:
+                bought = [o.intent.legs[0].quote.occ_symbol for o in r.orders]
+                if not config:      # paper: nothing else in the way, so the free contract is bought
+                    assert bought == [occ], (offset, bought, r.errors)
+            else:
+                assert r.cooled_off[occ].free_at is not None
+                assert r.cooled_off[occ].free_at > at
+                assert r.cooled_off[occ].free_at <= sold_at + dt.timedelta(minutes=15, seconds=1)
+    # a sale yesterday does not hold today's open (the engine's same-session rule, followed)
+    yesterday = dt.datetime(2026, 9, 3, 15, 55, tzinfo=ET)
+    eng, _seen, occ, _other = _cooloff_scene("profit", exclude=False, at=MIDDAY,
+                                             seed_sold=yesterday)
+    assert occ not in eng.cooled_off(MIDDAY)
+
+
+def test_the_page_chip_lost_the_refusal_cause_to_the_clip():
+    """The chip text (``state.opening_drive.why``) is clipped at the ledger's 400 characters, and
+    it was built reading-first: when the chart gate had read the fire, the reading's sentence is
+    long, and on 30 of 55 firing cycles of the recorded morning the clipped chip ended
+    ``; no contract:`` with the cause cut off. It is built cause-first now; the full line (the
+    log, the refusal row) is unchanged."""
+    import dataclasses
+
+    from tbot.app import _REFUSAL_DETAIL_CHARS, _why_with_cause
+
+    chart = ("chart agrees on the 12 closed five-minute bars of the webull series: MACD(12,26,9) "
+             "histogram +0.4210 and rising over the last three bars, last close 373.40 above its "
+             "20-bar EMA 372.18, RSI(14) 61.3 under the 80 ceiling; the re-entry waits 10 "
+             "minutes and a 0.15% change on this agreement, otherwise 30 minutes and 0.30%")
+    reading = dataclasses.replace(
+        _read("up"),
+        why=f"+0.34% from the 372.17 open clears +/-0.30% on a webull 1m bar 1.5 minutes old; "
+            f"{chart}")
+    assert len(reading.describe()) > 330, "the premise: a long reading"
+    only = _call(402.0, 0.30)
+    book = _book(only)
+    cfg = _cfg(**{KEY: 0.05})
+    funnel = drive_funnel(book, reading, asof=DAY, config=cfg, vols={EXPIRY: _vol(EXPIRY, 0.061)})
+    line = _no_contract_reason(reading, book, priced=[], offer=lambda q: None, budget=250.0,
+                               config=cfg, funnel=funnel)
+    # the log line is complete, whatever the chip does
+    assert "rich-expiry skip" in line and "the band is +5" in line, line
+
+    chip = _why_with_cause(reading, line)
+    assert len(chip) <= _REFUSAL_DETAIL_CHARS, len(chip)
+    assert chip.startswith("no contract: 0 left after the rich-expiry skip"), chip
+    assert "rich-expiry skip" in chip and "is +6.1 pts over realised, the band is +5" in chip, chip
+    # and what the clip took is the tail of the reading, not the cause
+    assert "+0.34% from the 372.17 open" in chip, chip
+
+
+def _propose_cooled(app, snapshot, cooled_off, *, ingest=FRESH):
+    """The real proposer on the recorded 3 Sep chain, handed ``cooled_off`` on the cycle's
+    result exactly as ``Engine.tick`` hands it (``_propose`` builds its own result and cannot)."""
+    from tbot.app import _make_proposer
+    from tbot.compute.opening_drive import STRATEGY
+    from tbot.data.bars import Bar, BarSeries
+    from tbot.engine import CycleResult
+    from tbot.market_calendar import session_for
+    from tbot.ops.health import Level
+
+    session = session_for(AT.date())
+    bars = [Bar(ts=session.open, open=400.0, high=402.0, low=400.0, close=402.0, volume=500_000)]
+    app.dashboard.intraday = BarSeries("TSLA", "5m", bars)
+    app.dashboard.regime = None
+    snap = dataclasses.replace(snapshot, ingest_ts=ingest.astimezone(dt.UTC))
+    propose = _make_proposer(app.config, app.dashboard, app.dashboard.opening_drive_log)
+    result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True, cooled_off=cooled_off)
+    out = [i for i in propose(snap, [], result) if (i.meta or {}).get("strategy") == STRATEGY]
+    return out, result.errors
+
+
+def test_the_proposer_read_the_cool_off_the_engine_published_on_the_result(app, snapshot):
+    """The reader, through the real proposer: the engine's ``CycleResult.cooled_off`` reaches the
+    selection. With the pick on a cool-off the drive proposes the next-best; with it the ONLY
+    candidate it proposes nothing and the refusal and the chip name the cool-off and the time."""
+    from tbot.engine import CoolOff
+
+    intents, errors = _propose_cooled(app, snapshot, {})
+    assert intents, errors
+    top_occ = intents[0].legs[0].quote.occ_symbol
+    q = intents[0].legs[0].quote
+    until = AT + dt.timedelta(minutes=4)
+    cooled = {top_occ: CoolOff("profit", until, "sold for a profit 11 trading minutes ago")}
+
+    app.dashboard.opening_drive_log.days.clear()
+    intents2, errors2 = _propose_cooled(app, snapshot, cooled)
+    assert intents2 and intents2[0].legs[0].quote.occ_symbol != top_occ, errors2
+
+    app.config["single_leg_delta_min"] = abs(q.delta) - 1e-6
+    app.config["single_leg_delta_max"] = abs(q.delta) + 1e-6
+    app.dashboard.opening_drive_log.days.clear()
+    again, _ = _propose_cooled(app, snapshot, {})
+    assert [i.legs[0].quote.occ_symbol for i in again] == [top_occ], "the band did not isolate it"
+
+    app.dashboard.opening_drive_log.days.clear()
+    intents3, errors3 = _propose_cooled(app, snapshot, cooled)
+    assert intents3 == []
+    lines = _drive_lines(errors3)
+    assert len(lines) == 1, errors3
+    assert "no candidate: the only candidate is on its re-buy cool-off until 09:35 ET" in lines[0]
+    assert top_occ in lines[0] and "lab budget" not in lines[0], lines
+    assert "re-buy cool-off" in app.dashboard.opening_drive.why
+
+
+def test_a_cooled_off_contract_was_named_as_what_the_budget_refused(app, snapshot, monkeypatch):
+    """The refusal that names "the contract the drive would have taken had the price not refused
+    it" must not name a contract the engine would have refused anyway: a cooled-off contract
+    reaches the offered price like any other and is left out of the record the sentence reads."""
+    from tbot.engine import CoolOff
+
+    with monkeypatch.context() as mp:
+        mp.setattr(MarketView, "mark", _shifted_to(1.40))
+        intents, errors = _propose_cooled(app, snapshot, {})
+    assert intents == []
+    named = [e for e in _drive_lines(errors) if "is over the drive's" in e]
+    assert len(named) == 1, errors
+    top_occ = next(q.occ_symbol for q in snapshot.quotes if q.occ_symbol in named[0])
+
+    app.dashboard.opening_drive_log.days.clear()
+    cooled = {top_occ: CoolOff("profit", AT + dt.timedelta(minutes=4), "sold for a profit")}
+    with monkeypatch.context() as mp:
+        mp.setattr(MarketView, "mark", _shifted_to(1.40))
+        intents2, errors2 = _propose_cooled(app, snapshot, cooled)
+    assert intents2 == []
+    named2 = [e for e in _drive_lines(errors2) if "is over the drive's" in e]
+    assert len(named2) == 1, errors2
+    assert top_occ not in named2[0], named2[0]

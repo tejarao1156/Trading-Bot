@@ -148,7 +148,7 @@ import logging
 import math
 import os
 import tempfile
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1566,7 +1566,7 @@ def _row_predates_open(quote: OptionQuote, opened: dt.datetime) -> bool:
 
 
 STAGES: tuple[str, ...] = ("window", "rich", "decay", "side", "open", "delta",
-                           "liquidity", "budget", "offered", "cost", "held")
+                           "liquidity", "budget", "offered", "cost", "held", "cooloff")
 """The hard constraints ``select_contract`` applies to every contract, **in the order it
 applies them**, by name.
 
@@ -1579,7 +1579,14 @@ asked only of a contract that survived every stage before ``offered``.
 from the candidate set, and it is the last stage so that "removed by ``held``" means exactly
 "a contract that passed every other rule and was not bought because it is already held" --
 which is the sentence the page prints when the only candidate is a lot the book carries. With
-nothing held it removes nothing and the funnel's text is the text it always was."""
+nothing held it removes nothing and the funnel's text is the text it always was.
+
+``cooloff`` is after it for the same reason (DRIVE-NEXT-BEST, round 2): a contract the engine
+will refuse this tick because it was just sold -- for a profit (a 15-trading-minute re-buy
+window) or at a loss (the cooling-off window) -- is not a candidate. It is the same arithmetic as
+the engine's own (``Engine.cooled_off`` calls ``_cooling_off`` and ``_profit_cooloff``), applied
+before ranking: the drive nominated the top-ranked cooled-off contract, the engine refused it,
+and the cycle ended (7 to 14 cycles an hour on the recorded mornings)."""
 
 RULE_OF: dict[str, str] = {"offered": "budget"}
 """Stages that are one RULE applied twice. The lab budget is tested against the recorded ask
@@ -1643,6 +1650,10 @@ class DriveFilter:
     held: frozenset[str] = frozenset()
     """OCC symbols of the contracts the book already holds (DRIVE-NEXT-BEST): the last stage
     removes them from the candidate set. Empty by default, which is the selection as it was."""
+    cooled: Mapping[str, object] = field(default_factory=dict)
+    """``{occ: CoolOff}`` for the contracts the engine will refuse this tick for a re-buy
+    cool-off (``CycleResult.cooled_off``, the engine's own reading at the cycle's clock). Values
+    are read by attribute (``until``, ``kind``). Empty by default: the selection as it was."""
     rich_band: float = FAIR_BAND
     """How many volatility points over realised an expiry may be priced before it is skipped as
     rich: the drive's own line (``drive_rich_band``), the shared :data:`FAIR_BAND` by default."""
@@ -1651,8 +1662,12 @@ class DriveFilter:
     def build(cls, reading: DriveReading, *, asof: dt.date, config: dict,
               vols: dict[dt.date, VolReading] | None, budget: float | None,
               offered: Callable[[OptionQuote], float | None] | None,
-              held: Collection[str] | None = None) -> DriveFilter:
+              held: Collection[str] | None = None,
+              cooled_off: Mapping[str, object] | None = None) -> DriveFilter:
         """The constants of one selection. ``reading`` must be a firing reading.
+
+        ``cooled_off`` is the engine's ``{occ: CoolOff}`` for this cycle; ``None`` and empty are
+        the selection as before the argument existed.
 
         ``held`` is the set of OCC symbols the book already holds
         (:func:`tbot.compute.drive_next_best.held_contracts`); ``None`` and empty are the same
@@ -1706,7 +1721,8 @@ class DriveFilter:
             delta_lo=float(config["single_leg_delta_min"]),
             delta_hi=float(config["single_leg_delta_max"]),
             config=config, budget=budget, offered=offered,
-            held=frozenset(held or ()), rich_band=drive_rich_band(config))
+            held=frozenset(held or ()), rich_band=drive_rich_band(config),
+            cooled=dict(cooled_off or {}))
 
     # ------------------------------------------------------------- the stages
     def in_window(self, q: OptionQuote) -> bool:
@@ -1793,6 +1809,17 @@ class DriveFilter:
         # lot would fit the cap. R2 itself is untouched and still the authority.
         return q.occ_symbol not in self.held
 
+    def not_cooled_off(self, q: OptionQuote) -> bool:
+        # A contract the ENGINE will refuse this tick is not a candidate (DRIVE-NEXT-BEST round
+        # 2). After a profitable sale a contract sits on a 15-trading-minute re-buy window, after
+        # a loss on the cooling-off window; the drive excluded held contracts and not these, so
+        # it nominated the top-ranked cooled-off contract, the engine refused it ("no entry in
+        # ...: it was sold for a profit 4 trading minutes ago") and the cycle ended with a
+        # second-best contract that passed everything unexamined. The set is the engine's own
+        # answer at the cycle's clock (`Engine.cooled_off`, built from the very functions the
+        # entry loop asks), so this is never looser than the refusal it anticipates.
+        return q.occ_symbol not in self.cooled
+
     def clears_cost_gate(self, q: OptionQuote, price: float | None) -> bool:
         # R6's friction line, a HARD constraint like every one above, applied before
         # anything is ranked (QUICK-PROFIT-2, F3; CLAUDE.md "rank only what you can buy").
@@ -1853,7 +1880,9 @@ class DriveFilter:
             return out
         # Last, so a contract removed here passed every other rule (see STAGES). It was priced
         # first, which is why the caller's `priced` record leaves a held contract out.
-        failed("held", self.not_held(q))
+        if failed("held", self.not_held(q)):
+            return out
+        failed("cooloff", self.not_cooled_off(q))
         return out
 
 
@@ -1863,6 +1892,7 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
                     budget: float | None = None,
                     offered: Callable[[OptionQuote], float | None] | None = None,
                     held: Collection[str] | None = None,
+                    cooled_off: Mapping[str, object] | None = None,
                     ) -> OptionQuote | None:
     """The one contract the lab may buy on this drive, or ``None``.
 
@@ -1873,6 +1903,11 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
     constraint applied before ranking, like every other: R2 would refuse ``held + new`` over
     the cap, and nominating it spent the drive's one proposal on a certain refusal while a
     contract it could add went unexamined. ``None`` and empty are the selection as it was.
+
+    ``cooled_off`` (DRIVE-NEXT-BEST round 2) is the engine's ``{occ: CoolOff}`` for this cycle:
+    the contracts it will refuse for a re-buy cool-off (sold for a profit inside the window, or
+    closed at a loss inside the cooling-off). They are excluded the same way, as the stage after
+    ``held``, so the drive proposes the best contract the engine will not turn away.
 
     ``offered`` returns the per-share limit a contract would ACTUALLY be offered
     at -- the corrected limit, which on a shifted mark is above the recorded
@@ -1988,7 +2023,7 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         log.info("opening drive: no contract selected, %s", stale)
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered, held=held)
+                            budget=budget, offered=offered, held=held, cooled_off=cooled_off)
 
     affordable: dict[dt.date, list[OptionQuote]] = {}
     for q in snapshot.quotes:
@@ -2021,6 +2056,7 @@ _STAGE_LABEL = {
     "offered": "the offered-price budget",
     "cost": "the cost gate",
     "held": "the already-held exclusion",
+    "cooloff": "the re-buy cool-off exclusion",
 }
 """How the stage that EMPTIED the funnel is named. A stage is named here only when it is the
 one that took the count to zero, so "the delta band" or "the liquidity gate" in a refusal
@@ -2030,6 +2066,7 @@ _STAGE_SHORT = {
     "window": "window", "rich": "not rich", "decay": "decay", "open": "fresh",
     "delta": "delta", "liquidity": "liquid", "budget": "budget",
     "offered": "offer", "cost": "cost", "held": "not held",
+    "cooloff": "not cooling off",
 }
 """The survivor list's terse names, each followed by how many were LEFT after that stage. None
 of them reads as an accusation: a stage with survivors is named by what passed it, and the
@@ -2040,6 +2077,7 @@ _ALONE_NAME = {
     "open": "quote-after-open check", "delta": "delta limits", "budget": "lab budget",
     "offered": "offered price", "cost": "cost gate",
     "held": "already-held exclusion",
+    "cooloff": "re-buy cool-off",
 }
 _SHORTFALL_NAME = {
     "no two-sided quote": "missing two-sided quote",
@@ -2125,6 +2163,15 @@ class DriveFunnel:
                     f"all {st.removed} candidates are contracts the book already holds")
             return (f"no candidate: {only}{which}; the drive does not buy a second lot "
                     f"of a contract it holds, and nothing else passes its filters")
+        if zero == "cooloff":
+            # Every contract that passed all the other rules is one the engine will refuse this
+            # tick because it was just sold (DRIVE-NEXT-BEST round 2): named with the time it
+            # is free again, so the operator does not read a refusal as a broken filter.
+            which = f" {st.detail}" if st.detail else ""
+            only = ("the only candidate is" if st.removed == 1 else
+                    f"all {st.removed} candidates are")
+            return (f"no candidate: {only} on its re-buy cool-off{which}; the engine refuses "
+                    f"a contract inside it, and nothing else passes the drive's filters")
         inner = f"{st.reached} reached it"
         if st.detail:
             inner += f"; {st.detail}"
@@ -2140,7 +2187,7 @@ class DriveFunnel:
     def _counts(self, *, skip_noops: bool) -> str:
         parts = []
         for s in self.stages:
-            if s.stage == "held" and s.removed == 0:
+            if s.stage in ("held", "cooloff") and s.removed == 0:
                 # The stage exists only when the book holds something it could have removed;
                 # with nothing held the counts are the counts they always were.
                 continue
@@ -2226,6 +2273,27 @@ def _nearest_miss(flt: DriveFilter, stage: str, group: list[OptionQuote]) -> str
             return None
         shown = ", ".join(occs[:3]) + (f" and {len(occs) - 3} more" if len(occs) > 3 else "")
         return f"{shown} held"
+    if stage == "cooloff":
+        # Each contract with the reason and the time it is free again, the earliest first:
+        # "until 10:41 ET (TSLA261014C00382500, sold for a profit)". `until` is the engine's
+        # own wall-clock answer; absent, the sentence says only that it is cooling off.
+        entries = []
+        for q in group:
+            c = flt.cooled.get(q.occ_symbol)
+            until = getattr(c, "free_at", None)
+            kind = {"profit": "sold for a profit", "loss": "closed at a loss"}.get(
+                getattr(c, "kind", None), "just closed")
+            entries.append((until, q.occ_symbol, kind))
+        far = dt.datetime.max.replace(tzinfo=dt.UTC)
+        entries.sort(key=lambda e: (not isinstance(e[0], dt.datetime),
+                                    e[0] if isinstance(e[0], dt.datetime) else far, e[1]))
+        until = entries[0][0]
+        shown = ", ".join(f"{o}, {k}" for _, o, k in entries[:2])
+        if len(entries) > 2:
+            shown += f" and {len(entries) - 2} more"
+        stamp = (f"until {until.astimezone(ET):%H:%M} ET "
+                 if isinstance(until, dt.datetime) else "")
+        return f"{stamp}({shown})"
     if stage == "decay":
         rated = [(flt.decay_per_day(q), q) for q in group
                  if _finite(flt.decay_per_day(q))]
@@ -2332,6 +2400,7 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
                  budget: float | None = None,
                  offered: Callable[[OptionQuote], float | None] | None = None,
                  held: Collection[str] | None = None,
+                 cooled_off: Mapping[str, object] | None = None,
                  ) -> DriveFunnel | None:
     """Why :func:`select_contract` found nothing on this book: its own stages, counted.
 
@@ -2354,7 +2423,7 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
     if book_refusal(snapshot, reading) is not None:
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered, held=held)
+                            budget=budget, offered=offered, held=held, cooled_off=cooled_off)
 
     removed: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
     alone: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}

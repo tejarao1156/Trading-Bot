@@ -450,9 +450,10 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "entry_decay_horizon_hours": ENTRY_DECAY_RANGES["entry_decay_horizon_hours"],
     # DRIVE-NEXT-BEST (13 Oct 2026): how many volatility points over realised an expiry may be
     # before the opening drive skips it as rich, declared ONCE in `config.RICH_BAND_RANGES` and
-    # read by both doors. 0.05 (the shared FAIR_BAND, the shipped default and the way back) to
-    # 0.25. Refused, not clamped, outside it: a row of 0.30 would be a surface the drive should
-    # not be buying, and a row below 0.05 would read as the shared line anyway.
+    # read by both doors. 0.05 (the shared FAIR_BAND, the way back and what prod runs) to
+    # 0.25; the paper default is 0.09. Refused, not clamped, outside it: a row of 0.30 would be
+    # a surface the drive should not be buying, and a row below 0.05 would read as the shared
+    # line anyway.
     "opening_drive_rich_premium_max": RICH_BAND_RANGES["opening_drive_rich_premium_max"],
     # CHART-GATE (13 Oct 2026): the four numbers of the drive's chart-agreement gate, declared
     # ONCE in `config.CHART_GATE_RANGES` and read by both doors. The RSI ends are not "off"

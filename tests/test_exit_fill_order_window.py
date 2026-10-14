@@ -171,8 +171,15 @@ def test_a_wide_open_window_gave_the_retry_the_adapters_ceiling():
     eng, wb, venue, q, _pf = _scene(ON)
     _cycle(eng, q)
     assert len(venue.placed) == 2
-    # whichever of 8 / 6 / 5 / 4 s fit after the first offer, never more than the ceiling
-    assert 4.0 <= wb._cycle_budget_s <= EXIT_RETRY_BUDGET_MAX_S
+    # Ask the chooser itself. The adapter floors a cycle budget at 4 s and clamps it at 8 s, so a
+    # range test on ``wb._cycle_budget_s`` held whatever the chooser returned (a verifier reinstated
+    # "the cap is what is left, 8 s never a candidate" and it still passed): with the window wide
+    # open the retry gets what the cycle has left, up to the adapter's ceiling and never more.
+    wb.order_query_state = lambda budget: (30, 10)
+    for left, want in [(6.5, 6.5), (7.9, 7.9), (12.0, EXIT_RETRY_BUDGET_MAX_S), (5.0, 5.0)]:
+        go, budget, _why = eng._retry_submit_budget(left)
+        assert go, (left, _why)
+        assert budget == pytest.approx(want), (left, budget, want)
 
 
 # ===================================================== a tick never retries in-cycle
