@@ -68,6 +68,14 @@ from tests.test_quick_profit_fix_rollback import _Rows, _Table
 
 PROD = {"TBOT_PROFILE": "prod"}
 VETO = {CHART_MODE_KEY: "veto"}
+THE_NUMBERS_THIS_FILE_WAS_WRITTEN_ON = {
+    "opening_drive_move_threshold": 0.003, "drive_refire_min_gap_min": 30.0,
+    "drive_refire_min_move_change": 0.003}
+"""A 0.30% trigger, a thirty-minute base gap and a 0.30% change, stated rather than inherited.
+
+Its figures are "+0.50% clears 0.30%" and a chart-agrees gap of ten SHORTENING a base of thirty. A
+change to the shipped trigger or base gap (another group's decision, e.g. DRIVE-TRIGGER's) must not
+silently turn these into tests of nothing; what ships is that group's own tests."""
 
 
 @pytest.fixture(autouse=True)
@@ -82,7 +90,8 @@ def _no_tbot_environment(monkeypatch):
 def paper():
     """The shipped paper configuration: mode ``record``, the drive's own two-hour horizon."""
     cfg = load_config({}) | {"opening_drive_max_fires_per_day": 15,
-                             "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON}
+                             "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON,
+                             **THE_NUMBERS_THIS_FILE_WAS_WRITTEN_ON}
     assert cfg[CHART_MODE_KEY] == "record" and cfg[CHART_GATE_KEY] is True
     return cfg
 
@@ -245,7 +254,8 @@ def test_the_gate_stopped_recording_in_record_mode(record_app, snapshot, caplog,
     assert any("mode=record state=unreadable" in r.getMessage() for r in caplog.records)
 
     # a re-fire blocked by the standing gap still leaves its verdict on the reading
-    paper = load_config({}) | {"opening_drive_max_fires_per_day": 15, **LEGACY_ENTRY_HORIZON}
+    paper = load_config({}) | {"opening_drive_max_fires_per_day": 15, **LEGACY_ENTRY_HORIZON,
+                               **THE_NUMBERS_THIS_FILE_WAS_WRITTEN_ON}
     log = OpeningDriveLog(path=None)
     log.record(DAY, occ_symbol="TSLA260909P00400000", direction="down", move=-0.0045,
                at=NOW - dt.timedelta(minutes=4))
