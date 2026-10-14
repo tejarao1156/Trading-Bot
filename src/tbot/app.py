@@ -85,6 +85,7 @@ from tbot.compute.opening_drive import (
     OpeningDriveLog,
     book_captured_at,
     book_refusal,
+    chart_gate_mode,
     drive_budget,
     drive_funnel,
     read_drive,
@@ -4500,6 +4501,32 @@ def _why_with_cause(reading, line: str) -> str:
     return why[:_REFUSAL_DETAIL_CHARS - 1] + "…"
 
 
+def _log_chart_verdict(reading) -> None:
+    """One INFO line for a drive read that asked the five-minute chart (CHART-GATE).
+
+    Written whatever the mode: in ``record`` mode this line, the order's ``meta.drive.chart`` and
+    the drive log row are how the verdict is graded afterwards, so a read the drive then did not
+    act on (a blocked re-fire, a refusal further down) leaves a trace too. Never raises: it runs
+    on the proposer's path and a logging fault must not cost the cycle.
+    """
+    try:
+        v = reading.chart
+
+        def fmt(x, spec: str) -> str:
+            return "-" if x is None else format(x, spec)
+
+        newest = "-" if v.newest_ts is None else f"{v.newest_ts.astimezone(ET):%a-%H:%M}"
+        log.info(
+            "chart_gate: mode=%s state=%s dir=%s failed=%s source=%s interval=%s bars=%d "
+            "newest=%s closed_age_s=%s hist=%s prev=%s close=%s ema=%s rsi=%s fires=%d at=%s",
+            v.mode, v.state, v.direction, ",".join(v.failed) or "-", v.source or "-", v.interval,
+            v.bars, newest, fmt(v.closed_age_s, ".0f"), fmt(v.macd_hist, "+.4f"),
+            fmt(v.macd_hist_prev, "+.4f"), fmt(v.close, ".2f"), fmt(v.ema, ".2f"),
+            fmt(v.rsi, ".1f"), int(bool(reading.fires)), f"{reading.at:%H:%M:%S}")
+    except Exception:
+        log.debug("chart verdict line not written", exc_info=True)
+
+
 def _opening_drive_intents(
     snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
     state: DashboardState, drive_log: OpeningDriveLog, surface, asof: dt.date,
@@ -4575,6 +4602,8 @@ def _opening_drive_intents(
         reading = replace(reading, why=(
             f"no Webull 1-minute bars ({bar_stage.reason('1m', result.at)})"))
     state.opening_drive = reading
+    if reading.chart is not None:
+        _log_chart_verdict(reading)
     if bar_stage is not None:
         # Log-only (agreement with the chain's live print; in shadow, what the
         # drive would have read on Webull's bars). Never acts, never raises.
@@ -6868,7 +6897,7 @@ def _report_exit_dials(config: dict, built_in: dict, rows: dict, env,
 
 
 CHART_GATE_BOOT_KEYS: tuple[str, ...] = (
-    "chart_gate_enabled", "chart_gate_rsi_ceiling", "chart_gate_rsi_floor",
+    "chart_gate_enabled", "chart_gate_mode", "chart_gate_rsi_ceiling", "chart_gate_rsi_floor",
     "chart_gate_ema_period", "drive_refire_min_gap_min", "drive_refire_gap_chart_agrees_min",
     "drive_refire_min_move_change", "drive_refire_min_move_change_when_chart_agrees",
     "drive_refire_directional")
@@ -6905,6 +6934,8 @@ def _report_chart_gate(config: dict, built_in: dict, rows: dict, env) -> str:
                         asked = str(raw).strip().lower() in ("1", "true", "yes", "on")
                     elif isinstance(shipped, (int, float)):
                         asked = float(raw)
+                    elif isinstance(shipped, str):
+                        asked = str(raw).strip().lower()
                     else:
                         asked = raw
                 except (TypeError, ValueError):
@@ -6912,27 +6943,33 @@ def _report_chart_gate(config: dict, built_in: dict, rows: dict, env) -> str:
             if key in config and asked is not None and config[key] != asked:
                 sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
                                 f"by the {config.get('profile', '?')} profile")
-        on = config.get("chart_gate_enabled") is True
+        mode = chart_gate_mode(config)
+        on = mode != "off"
         agree_gap = config.get("drive_refire_gap_chart_agrees_min")
         agree_change = config.get("drive_refire_min_move_change_when_chart_agrees")
         change = config.get("drive_refire_min_move_change")
         shape = ("one-sided: a re-entry on the same side needs the move to EXTEND, a fade is "
                  "refused" if config.get("drive_refire_directional") is True
                  else "symmetric (any change of the move counts as a new signal)")
-        if on:
-            text = (f"the drive reads the five-minute chart (closed bars) before it buys: "
-                    f"MACD(12,26,9) histogram with the move and not shrinking, last close on its "
-                    f"side of the {config.get('chart_gate_ema_period')}-bar EMA, RSI(14) under "
-                    f"{config.get('chart_gate_rsi_ceiling')} going up / over "
-                    f"{config.get('chart_gate_rsi_floor')} going down; an unreadable chart "
-                    f"refuses. When it agrees a re-entry waits {agree_gap}m and a "
-                    f"{(agree_change or 0.0):.2%} change (otherwise "
-                    f"{config.get('drive_refire_min_gap_min')}m and "
-                    f"{(change or 0.0):.2%})")
+        terms = (f"MACD(12,26,9) histogram with the move and not shrinking, last close on its "
+                 f"side of the {config.get('chart_gate_ema_period')}-bar EMA, RSI(14) under "
+                 f"{config.get('chart_gate_rsi_ceiling')} going up / over "
+                 f"{config.get('chart_gate_rsi_floor')} going down")
+        speed = (f"When it agrees a re-entry waits {agree_gap}m and a "
+                 f"{(agree_change or 0.0):.2%} change (otherwise "
+                 f"{config.get('drive_refire_min_gap_min')}m and {(change or 0.0):.2%})")
+        if mode == "veto":
+            text = (f"the drive reads the five-minute chart (closed bars) before it buys and "
+                    f"REFUSES when it disagrees: {terms}; an unreadable chart refuses too. "
+                    f"{speed}")
+        elif mode == "record":
+            text = (f"the drive reads the five-minute chart (closed bars) on every drive read "
+                    f"and RECORDS the verdict, and refuses NOTHING (an unreadable chart "
+                    f"included): {terms}. {speed}. One row to the veto: chart_gate_mode veto")
         else:
             text = (f"the drive does NOT read the chart; a re-entry waits "
                     f"{config.get('drive_refire_min_gap_min')}m and a {(change or 0.0):.2%} change")
-        line = (f"chart gate {'ON' if on else 'OFF'}: {text}; the re-fire's move condition is "
+        line = (f"chart gate {mode.upper()}: {text}; the re-fire's move condition is "
                 f"{shape}. Values and where they came from: "
                 + "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]"
                             for k in CHART_GATE_BOOT_KEYS))

@@ -74,8 +74,8 @@ SRC = ROOT / "src" / "tbot"
 PROD = {"TBOT_PROFILE": "prod"}
 DAY = NOW.date()
 
-KEYS = ("chart_gate_enabled", "chart_gate_rsi_ceiling", "chart_gate_rsi_floor",
-        "chart_gate_ema_period", "drive_refire_gap_chart_agrees_min")
+KEYS = ("chart_gate_enabled", "chart_gate_mode", "chart_gate_rsi_ceiling",
+        "chart_gate_rsi_floor", "chart_gate_ema_period", "drive_refire_gap_chart_agrees_min")
 
 
 @pytest.fixture(autouse=True)
@@ -114,9 +114,15 @@ def _drive_bars(*, open_px: float = 400.0, last_px: float = 402.0,
 
 @pytest.fixture()
 def cfg():
-    """The shipped paper configuration, one fire a day and the drive's own two-hour horizon."""
+    """The shipped paper configuration, one fire a day and the drive's own two-hour horizon.
+
+    ``chart_gate_mode`` is ``veto`` here ON PURPOSE: this file is about the gate that refuses,
+    the behaviour of 4453217 and of the one row back (the paper default is ``record``; what that
+    does is ``tests/test_chart_gate_record_mode.py``'s subject).
+    """
     return load_config({}) | {"opening_drive_max_fires_per_day": 1,
-                              "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON}
+                              "opening_drive_end_min": 360.0, "chart_gate_mode": "veto",
+                              **LEGACY_ENTRY_HORIZON}
 
 
 def _read(cfg, chart, *, series=None, now=NOW, log=None, config_over=None):
@@ -604,7 +610,10 @@ def test_the_new_keys_are_read_by_one_module_only():
     nowhere else (``app.py`` only NAMES them, in the boot line). The signal desk reads
     ``drive_refire_min_gap_min`` for its own re-fire hold and must keep reading THAT key: the desk
     is not a chart-gated path and its gap is not shortened."""
-    allowed = {"config.py", "storage/config_table.py", "compute/opening_drive.py", "app.py"}
+    # `web/api.py` only DESCRIBES the effective mode on the Switches page (it calls the drive's
+    # own `chart_gate_mode`); it makes no decision.
+    allowed = {"config.py", "storage/config_table.py", "compute/opening_drive.py", "app.py",
+               "web/api.py"}
     for key in KEYS:
         found = sorted(str(p.relative_to(SRC)) for p in SRC.rglob("*.py")
                        if f'"{key}"' in p.read_text())
@@ -768,6 +777,7 @@ def drive_app(tmp_path):
     a.config["opening_drive_budget_share"] = 0.5
     a.config.update(LEGACY_COST_GATE)
     a.config.update(LEGACY_ENTRY_HORIZON)
+    a.config["chart_gate_mode"] = "veto"      # this file's subject is the gate that refuses
     yield a
     a.close()
 

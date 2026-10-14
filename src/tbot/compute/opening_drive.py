@@ -153,7 +153,7 @@ from pathlib import Path
 from tbot.compute.indicators import ema, macd, rsi
 from tbot.compute.regime import MAX_MISSED_BARS, MIN_BARS
 from tbot.compute.volatility import FAIR_BAND, Richness, VolReading
-from tbot.config import CHART_GATE_RANGES, DEFAULTS, PROD
+from tbot.config import CHART_GATE_MODES, CHART_GATE_RANGES, DEFAULTS, PROD
 from tbot.data.bars import BarSeries
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.nasdaq_chain import ASSUMED_DELAY_S as ASSUMED_BOOK_DELAY_S
@@ -211,6 +211,8 @@ def _recorded_at(value: object) -> dt.datetime | None:
 __all__ = [
     "ASSUMED_BOOK_DELAY_S",
     "CHART_GATE_KEY",
+    "CHART_MODES",
+    "CHART_MODE_KEY",
     "CHART_REFIRE_GAP_KEY",
     "DIRECTIONAL_KEY",
     "MIN_DTE",
@@ -231,6 +233,7 @@ __all__ = [
     "book_refusal",
     "chart_agreement",
     "chart_gate_enabled",
+    "chart_gate_mode",
     "drive_budget",
     "drive_funnel",
     "lab_budget",
@@ -291,6 +294,10 @@ the desk is acting at, which is what this paragraph always claimed.
 
 # ----------------------------------------------------------------------- the chart gate
 CHART_GATE_KEY = "chart_gate_enabled"
+CHART_MODE_KEY = "chart_gate_mode"
+CHART_MODES = CHART_GATE_MODES
+"""``("off", "record", "veto")``: declared once in :mod:`tbot.config` and read here, by the
+settings table and by the environment's check."""
 CHART_REFIRE_GAP_KEY = "drive_refire_gap_chart_agrees_min"
 MOVE_CHANGE_KEY = "drive_refire_min_move_change"
 MOVE_CHANGE_AGREES_KEY = "drive_refire_min_move_change_when_chart_agrees"
@@ -335,8 +342,14 @@ class ChartVerdict:
 
     ``state`` is ``pass`` (all three terms agree), ``veto`` (it was read and at least one term
     disagrees; ``failed`` names them) or ``unreadable`` (it could not be read, so nothing is
-    known; ``failed`` is empty and ``why`` names the cause). An unreadable chart is a refusal,
-    never a pass and never a neutral value.
+    known; ``failed`` is empty and ``why`` names the cause). An unreadable chart is never a pass
+    and never a neutral value.
+
+    ``mode`` is what the drive was going to DO with it: ``veto`` (a ``veto`` or ``unreadable``
+    verdict refuses the fire) or ``record`` (the same verdict is recorded and refuses nothing; the
+    sentence says "not enforced"). A verdict is the same words and numbers in both; only whether
+    it bound differs, and ``enforced`` says which, so a vetoed fire that went ahead can be graded
+    against one that was refused.
 
     The numbers are the ones the terms were judged on, so a vetoed entry can be graded against
     the recorded option book later and a pass can be audited against the bars: ``bars`` closed
@@ -363,10 +376,16 @@ class ChartVerdict:
     rsi: float | None = None
     rsi_limit: float | None = None
     failed: tuple[str, ...] = ()
+    mode: str = "veto"
 
     @property
     def passed(self) -> bool:
         return self.state == CHART_PASS
+
+    @property
+    def enforced(self) -> bool:
+        """Whether a non-passing verdict refuses the fire (``veto`` mode)."""
+        return self.mode == "veto"
 
     def record(self) -> dict:
         """The verdict as plain JSON values: for the order's meta and the drive's log row."""
@@ -384,21 +403,53 @@ class ChartVerdict:
             "macd_hist_prev": num(self.macd_hist_prev), "ema": num(self.ema),
             "ema_period": self.ema_period, "rsi": num(self.rsi),
             "rsi_limit": num(self.rsi_limit), "failed": list(self.failed), "why": self.why,
+            "mode": self.mode, "enforced": self.enforced,
         }
 
 
-def chart_gate_enabled(config: dict) -> bool:
-    """Whether the drive reads the chart before it buys, for this configuration.
+def chart_gate_mode(config: dict) -> str:
+    """What the drive does with the chart, for this configuration: ``off``, ``record`` or ``veto``.
 
-    Only a real ``True`` is on: a configuration that names no gate runs none (so a hand-built
-    configuration is the drive it always was), and a string is not a switch. A profile that is
-    prod, or is not named, is off here as well as in :data:`tbot.config.CHART_GATE_PINNED` -- the
-    drive itself refuses prod before it gets here, and this is the second lock on the same door.
+    **The one reader of the two keys, so they can never disagree.** ``chart_gate_enabled`` is the
+    master switch and stays what it was at 4453217: only a real ``True`` is on, a string is not a
+    switch, and a configuration that names no gate runs none (a hand-built configuration is the
+    drive it always was). A profile that is prod, or is not named, is ``off`` here as well as in
+    :data:`tbot.config.CHART_GATE_PINNED` -- the drive itself refuses prod before it gets here, and
+    this is the second lock on the same door. So a settings row ``chart_gate_enabled`` false still
+    switches the gate off, in every mode.
+
+    With the switch on, ``chart_gate_mode`` decides: ``record`` reads the chart, records the
+    verdict and refuses nothing; ``veto`` is the gate that refuses a vetoed or unreadable chart;
+    ``off`` reads nothing. **A configuration that names the switch and no mode is the gate as it was
+    before the mode existed -- ``veto`` --** and so is a value that is not a mode (both doors
+    already refuse one; this is the reader's own lock for a hand-built dict): nothing was shown
+    about what was meant, so the strictest known reading stands. The shipped paper default,
+    ``record``, is a value the configuration carries, never one this function invents.
     """
     if config.get(CHART_GATE_KEY, False) is not True:
-        return False
+        return "off"
     profile = str(config.get("profile", PROD)).strip().lower() or PROD
-    return profile != PROD
+    if profile == PROD:
+        return "off"
+    mode = config.get(CHART_MODE_KEY)
+    if mode is None:
+        return "veto"
+    if isinstance(mode, str) and mode in CHART_MODES:
+        return mode
+    if (CHART_MODE_KEY, repr(mode)) not in _REPORTED_CHART_NUMBERS:
+        _REPORTED_CHART_NUMBERS.add((CHART_MODE_KEY, repr(mode)))
+        log.error("%s=%r is not one of %s; the chart gate reads it as 'veto', the strictest "
+                  "mode, rather than as whichever mode it resembles", CHART_MODE_KEY, mode,
+                  list(CHART_MODES))
+    return "veto"
+
+
+def chart_gate_enabled(config: dict) -> bool:
+    """Whether the drive reads the chart at all for this configuration (``record`` or ``veto``).
+
+    ``chart_gate_mode(config) != "off"``; kept as a name because callers ask the yes/no question.
+    """
+    return chart_gate_mode(config) != "off"
 
 
 def _chart_number(config: dict, key: str) -> float:
@@ -424,7 +475,7 @@ def _chart_number(config: dict, key: str) -> float:
 
 def chart_agreement(series: BarSeries | None, direction: str, *, now: dt.datetime,
                     config: dict, source: str | None = None,
-                    missing: str | None = None) -> ChartVerdict:
+                    missing: str | None = None, mode: str = "veto") -> ChartVerdict:
     """Whether the five-minute chart agrees with a drive in ``direction``, from CLOSED bars.
 
     Written for the operator's instruction of 13 Oct 2026 -- "it has to look into the graphs
@@ -439,9 +490,10 @@ def chart_agreement(series: BarSeries | None, direction: str, *, now: dt.datetim
       from :mod:`tbot.compute.regime` -- the same constants ``read_regime`` refuses on, so "the
       chart" is one thing. History is the prior sessions the feed holds: at 09:31 the newest
       CLOSED bar is yesterday's 15:55, and that is what the chart shows then.
-    * **Unknown is not agreement.** A missing, short, stale, non-numeric, mis-ordered or holed
-      chart is ``unreadable`` and the caller refuses; nothing is estimated and no term is
-      skipped.
+    * **Unknown is not agreement.** A missing, short, stale, non-numeric (a close at or under
+      zero is not a price), mis-ordered or holed chart is ``unreadable``; nothing is estimated
+      and no term is skipped. Whether the caller REFUSES on it is the ``mode``: ``veto`` does,
+      ``record`` records it and goes ahead, and the sentence says which.
 
     The terms, for an up move (mirrored for down): (a) the MACD(12,26,9) histogram is above zero
     and not below the previous closed bar's; (b) the last closed close is above its EMA of
@@ -452,23 +504,31 @@ def chart_agreement(series: BarSeries | None, direction: str, *, now: dt.datetim
     """
     if now.tzinfo is None:
         raise ValueError("timestamp must be timezone-aware")
+    if mode not in ("record", "veto"):
+        raise ValueError(f"a chart verdict is read under 'record' or 'veto', not {mode!r}")
     label = f"{CHART_INTERVAL} {source}" if source else CHART_INTERVAL
+    enforced = mode == "veto"
 
     def unreadable(cause: str, **kw) -> ChartVerdict:
-        return ChartVerdict(
-            state=CHART_UNREADABLE, direction=direction, source=source,
-            why=(f"chart gate: the {label} chart could not be read ({cause}), so no entry "
-                 f"is made"), **kw)
+        if enforced:
+            said = f"chart gate: the {label} chart could not be read ({cause}), so no entry is made"
+        else:
+            said = (f"chart gate (record only, not enforced): the {label} chart could not be "
+                    f"read ({cause}); the drive goes ahead")
+        return ChartVerdict(state=CHART_UNREADABLE, direction=direction, source=source,
+                            why=said, mode=mode, **kw)
 
     if direction not in ("up", "down"):
         return unreadable("the drive has no direction to check the chart against")
     if series is None or not getattr(series, "bars", None):
         return unreadable(missing or "no five-minute bars")
+    bars = list(series.bars)
+    # BEFORE `interval_s()`, which differences the stamps when the label is not `<n>m`: a naive
+    # stamp among aware ones raised TypeError out of a function whose contract is to refuse (F1).
+    if any(getattr(b.ts, "tzinfo", None) is None for b in bars):
+        return unreadable("a bar carries a timestamp with no timezone")
     if series.interval_s() != CHART_BAR_S:
         return unreadable(f"the series is {series.interval!r}, not five-minute bars")
-    bars = list(series.bars)
-    if any(b.ts.tzinfo is None for b in bars):
-        return unreadable("a bar carries a timestamp with no timezone")
     if any(b.ts <= a.ts for a, b in itertools.pairwise(bars)):
         return unreadable("the bars are not in strictly increasing time order (a duplicate "
                           "or an out-of-order bar)")
@@ -476,7 +536,8 @@ def chart_agreement(series: BarSeries | None, direction: str, *, now: dt.datetim
     regular = series.regular_session().closed_only(now)
     if not regular.bars:
         return unreadable("no closed five-minute bar yet")
-    unusable = sum(1 for b in regular.bars if not math.isfinite(b.close))
+    # A price is above zero: a 0.0 or a -5.0 close is not a number to difference (F2).
+    unusable = sum(1 for b in regular.bars if not (math.isfinite(b.close) and b.close > 0))
     if unusable:
         return unreadable(f"{unusable} closed bar(s) carry no usable close")
     newest = regular.bars[-1]
@@ -534,7 +595,7 @@ def chart_agreement(series: BarSeries | None, direction: str, *, now: dt.datetim
         direction=direction, source=source, bars=len(closes), first_ts=first.ts,
         newest_ts=newest.ts, closed_age_s=age, close=close, macd_hist=float(h1),
         macd_hist_prev=float(h0), ema=float(e), ema_period=period, rsi=float(r),
-        rsi_limit=limit, failed=failed)
+        rsi_limit=limit, failed=failed, mode=mode)
     if not failed:
         side = "above" if up else "below"
         return ChartVerdict(
@@ -559,10 +620,11 @@ def chart_agreement(series: BarSeries | None, direction: str, *, now: dt.datetim
     if not c_ok:
         said.append(f"(c) RSI {r:.1f} is {'at or over' if up else 'at or under'} {limit:g}: "
                     f"the move is exhausted")
+    lead = (f"chart gate vetoed this {direction} move" if enforced else
+            f"chart gate (record only, not enforced) would have vetoed this {direction} move; "
+            f"the drive goes ahead")
     return ChartVerdict(
-        state=CHART_VETO,
-        why=(f"chart gate vetoed this {direction} move ({read}): " + "; ".join(said)),
-        **numbers)
+        state=CHART_VETO, why=f"{lead} ({read}): " + "; ".join(said), **numbers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1123,18 +1185,25 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     says which feed it was priced from.
 
     ``chart`` (CHART-GATE, 13 Oct 2026) is the five-minute series the chart is read from,
-    of the same source as the move. It is read only when ``chart_gate_enabled(config)``: then,
-    once the move has cleared the threshold, :func:`chart_agreement` is asked whether the
-    chart agrees with the move's direction, and the drive fires only when it does. A veto or an
-    unreadable chart is a refusal whose ``why`` says which term failed, or what could not be
-    read, with the numbers -- it can never turn a refusal into a fire. Omitted with the gate on
-    is an unreadable chart (the caller said nothing, and unknown is not agreement). With the
-    gate off this argument is not looked at and the function is what it was.
+    of the same source as the move. It is read when :func:`chart_gate_mode` is not ``off``: once
+    the move has cleared the threshold, :func:`chart_agreement` is asked whether the chart
+    agrees with the move's direction, and the verdict is recorded on the reading.
 
-    The ONE thing the gate adds besides the veto is the re-entry gap: after a fire the drive
-    waits ``drive_refire_gap_chart_agrees_min`` (10) instead of ``drive_refire_min_gap_min``
-    (30) -- only when the gate is on and the chart agrees with this move. The move-change
-    condition and the daily cap are the ones they were.
+    * ``veto``: the drive fires only when it does. A veto or an unreadable chart is a refusal
+      whose ``why`` says which term failed, or what could not be read, with the numbers -- it can
+      never turn a refusal into a fire. Omitted with the gate on is an unreadable chart (the
+      caller said nothing, and unknown is not agreement).
+    * ``record`` (the paper default since 14 Oct 2026): the verdict is the same and is recorded
+      the same, and it NEVER turns a fire into a refusal -- not a veto, not an unreadable chart.
+      The ``why`` says "not enforced".
+    * ``off``: this argument is not looked at and the function is what it was.
+
+    The ONE thing the gate adds besides the veto is the re-entry speed-up: after a fire the drive
+    waits ``drive_refire_gap_chart_agrees_min`` (10) instead of ``drive_refire_min_gap_min`` (30)
+    and a ``drive_refire_min_move_change_when_chart_agrees`` change -- only when the chart was
+    read and AGREES with this move, in ``veto`` and ``record`` alike. A chart that does not agree
+    leaves the standing numbers; the speed-up is never a refusal. The move-change condition and
+    the daily cap are the ones they were.
     """
     if now.tzinfo is None:
         raise ValueError("timestamp must be timezone-aware")
@@ -1244,14 +1313,15 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     verdict: ChartVerdict | None = None
     refire_gap: float | None = None
     refire_change: float | None = None
-    if chart_gate_enabled(config):
+    gate_mode = chart_gate_mode(config)
+    if gate_mode != "off":
         cleared = float(config.get("opening_drive_move_threshold", 0.0030))
         if abs(move) + _MOVE_EPS >= cleared:
             asked = chart if chart is not None else ChartInput(
                 None, source, "the caller supplied no chart input")
             verdict = chart_agreement(
                 asked.series, "up" if move > 0 else "down", now=now, config=config,
-                source=asked.source or source, missing=asked.missing)
+                source=asked.source or source, missing=asked.missing, mode=gate_mode)
             if verdict.passed:
                 # Never LONGER than the gap and the change the drive already needed: the gate
                 # shortens a wait for a chart that agrees, it does not lengthen one.
@@ -1286,9 +1356,10 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
                   in_window=True, move=move, session_open=open_px, last=last,
                   bar_age_s=bar_age)
 
-    # A veto, or a chart that could not be read: a refusal, with the term that failed (or the
-    # cause) and its numbers. This is the only thing the gate does to a fire -- it removes it.
-    if verdict is not None and not verdict.passed:
+    # A veto, or a chart that could not be read: in `veto` mode a refusal, with the term that
+    # failed (or the cause) and its numbers. This is the only thing the gate does to a fire -- it
+    # removes it, and in `record` mode it does not even do that.
+    if verdict is not None and not verdict.passed and verdict.enforced:
         return no(verdict.why, in_window=True, move=move, session_open=open_px,
                   last=last, bar_age_s=bar_age, verdict=verdict)
 

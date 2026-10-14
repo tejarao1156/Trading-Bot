@@ -6516,6 +6516,18 @@ _SWITCH_WHAT: dict[str, str] = {
         "outcomes; risks no extra money."),
     "opening_drive_enabled": (
         "Opening drive: the one live strategy, which buys on a move from the open."),
+    "chart_gate_enabled": (
+        "Chart gate (master switch): the opening drive reads the five-minute chart (closed bars: "
+        "MACD histogram with the move and not shrinking, close on its side of the 20-bar EMA, RSI "
+        "not exhausted) on every drive read and records the verdict. What it does with it is "
+        "chart_gate_mode: record (paper default: records and refuses nothing, an unreadable "
+        "chart included), veto (refuses a disagreeing or unreadable chart) or off. OFF here "
+        "means no chart is read, in every mode; a prod profile runs it off whatever a row says. "
+        "A decision on the operator's words, not a measured edge."),
+    "drive_refire_directional": (
+        "One-sided re-fire: a re-entry on the side the last fire was taken needs the move to have "
+        "EXTENDED; a fade toward the open is momentum draining and is refused. Off puts back the "
+        "symmetric rule (any change of the move counts as new). Paper only; prod runs it off."),
     "deliveries_blackout_intraday": (
         "Deliveries blackout: refuses new positions only for the 30 minutes after a "
         "deliveries release, not for days around it."),
@@ -6740,6 +6752,26 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
                 "note": f"the cost gate could not be read ({type(exc).__name__})"}
 
 
+def _chart_gate_mode_detail(cfg: Mapping[str, Any]) -> str:
+    """The chart gate's EFFECTIVE mode, for the Switches page: the switch and ``chart_gate_mode``
+    are two keys and the page must not show one without the other (CHART-GATE). Read by the
+    drive's own function, so the page and the trading path cannot say two things. Never raises."""
+    try:
+        from tbot.compute.opening_drive import chart_gate_mode
+
+        mode = chart_gate_mode(dict(cfg))
+        asked = cfg.get("chart_gate_mode")
+        words = {
+            "record": "reads the chart and RECORDS the verdict; refuses nothing",
+            "veto": "refuses a vetoed or unreadable chart",
+            "off": "reads no chart",
+        }[mode]
+        return (f"effective mode: {mode.upper()} ({words}); chart_gate_mode={asked!r}. "
+                f"The row back to the veto: chart_gate_mode veto.")
+    except Exception as exc:                          # a panel never raises
+        return f"the effective mode could not be read: {type(exc).__name__}"
+
+
 def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     """The body of ``GET /api/switches``. Never raises.
 
@@ -6789,6 +6821,9 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
             source = "unknown"
         label = _switch_label(value if known else None)
         on_line, off_line = f"{line_name}=true", f"{line_name}=false"
+        detail: str | None = None
+        if key == "chart_gate_enabled":
+            detail = _chart_gate_mode_detail(cfg)
         rows.append({
             "name": key, "env": env_name, "kind": "config", "state": label,
             "source": source, "default": _switch_label(default),
@@ -6800,7 +6835,7 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
             "change_line": (off_line if label == "ON" else on_line if label == "OFF"
                             else f"{on_line} or {off_line}"),
             "mirror_of": real,
-            "detail": None})
+            "detail": detail})
     env_rows: list[dict[str, Any]] = []
     for env_name, what, on_line, off_line in _ENV_SWITCHES:
         value, detail = _env_switch_value(env_name, env)

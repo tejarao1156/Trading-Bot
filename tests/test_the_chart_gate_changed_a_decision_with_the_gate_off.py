@@ -28,9 +28,11 @@ from __future__ import annotations
 
 from tbot.compute.opening_drive import (
     CHART_GATE_KEY,
+    CHART_MODE_KEY,
     DIRECTIONAL_KEY,
     MOVE_CHANGE_AGREES_KEY,
     MOVE_CHANGE_KEY,
+    ChartInput,
     read_drive,
 )
 from tbot.config import DEFAULTS
@@ -103,3 +105,54 @@ def test_the_declared_move_change_is_what_the_reader_fell_back_to():
     """On a shipped configuration the declared default IS the old fallback (the move threshold's
     own default), so declaring it changed no number."""
     assert DEFAULTS[MOVE_CHANGE_KEY] == DEFAULTS["opening_drive_move_threshold"]
+
+
+def test_a_decision_changed_when_the_mode_was_off_or_the_switch_was_false():
+    """The mode key, off, is the gate off: the same 3,686 decisions as 9e5245d, with the switch
+    ON and ``chart_gate_mode`` ``off`` -- and with the switch False and the mode ``veto``."""
+    for over in ({CHART_GATE_KEY: True, CHART_MODE_KEY: "off"},
+                 {CHART_GATE_KEY: False, CHART_MODE_KEY: "veto"}):
+        n, _fired, differ, _golden = _run(lambda c, over=over: {**_as_9e5245d(c), **over})
+        assert n == 3686
+        assert not differ, f"{over}: {len(differ)} of {n} decisions changed: {differ[:3]}"
+
+
+def test_record_mode_changed_a_decision():
+    """``record`` reads the chart on every drive read the move clears the threshold on and
+    refuses NOTHING: over the same 3,686 scenarios, with the recorded tape itself handed in as
+    the chart (so most reads are readable and many are vetoes), every decision field is what
+    9e5245d returned -- fires, direction, move, open, last, bar age, window. Only ``why`` may
+    differ, and only on a fire, by the chart's sentence appended to the drive's own.
+
+    The chart-agrees speed-up keys are set to the standing values here (a speed-up is a
+    DIFFERENT decision by design and has its own test); nothing else is relaxed.
+    """
+    golden = load_golden()
+    differ = []
+    fired = vetoed_fires = recorded = 0
+    for key, kwargs in scenarios():
+        kwargs = dict(kwargs)
+        c = _as_9e5245d(dict(kwargs["config"]))
+        c.update({CHART_GATE_KEY: True, CHART_MODE_KEY: "record",
+                  "drive_refire_gap_chart_agrees_min": c["drive_refire_min_gap_min"],
+                  MOVE_CHANGE_AGREES_KEY: c["opening_drive_move_threshold"]})
+        kwargs["config"] = c
+        kwargs["chart"] = ChartInput(kwargs["series"], kwargs.get("source"))
+        r = read_drive(**kwargs)
+        want = golden[key]
+        got = outcome(r)
+        decision_fields = [i for i in range(len(got)) if i != 6]            # 6 is `why`
+        same = all(got[i] == want[i] for i in decision_fields)
+        if want[0]:                                                          # a fire
+            same = same and got[6].startswith(want[6])
+            fired += 1
+            recorded += r.chart is not None
+            vetoed_fires += r.chart is not None and r.chart.state != "pass"
+        else:
+            same = same and got[6] == want[6]
+        if not same:
+            differ.append((key, want, got))
+    assert not differ, f"{len(differ)} decisions changed in record mode: {differ[:3]}"
+    assert fired == sum(1 for v in golden.values() if v[0]) >= 1000
+    assert recorded == fired, "a fire went unrecorded"
+    assert vetoed_fires >= 50, "the scenarios never had a vetoed or unreadable chart on a fire"

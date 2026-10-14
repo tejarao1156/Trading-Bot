@@ -67,9 +67,14 @@ def _no_tbot_environment(monkeypatch):
 
 @pytest.fixture()
 def cfg():
-    """The shipped paper configuration with fifteen fires a day and the drive's own horizon."""
+    """The shipped paper configuration with fifteen fires a day and the drive's own horizon.
+
+    ``chart_gate_mode`` is ``veto`` ON PURPOSE (the paper default is ``record``): these tests are
+    about the re-fire rule beside the gate that refuses; ``test_chart_gate_record_mode.py`` holds
+    what ``record`` does to the same re-entries."""
     return load_config({}) | {"opening_drive_max_fires_per_day": 15,
-                              "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON}
+                              "opening_drive_end_min": 360.0, "chart_gate_mode": "veto",
+                              **LEGACY_ENTRY_HORIZON}
 
 
 def _fired(move: float, minutes_ago: float, *, fires: int = 1) -> OpeningDriveLog:
@@ -443,7 +448,8 @@ def test_the_boot_said_nothing_about_the_chart_gate():
     got = lines(env={"TBOT_DRIVE_REFIRE_MIN_MOVE_CHANGE_WHEN_CHART_AGREES": "0.002"})
     assert len(got) == 1, got
     line = got[0]
-    assert "chart gate ON" in line and "one-sided" in line
+    assert line.startswith("chart gate RECORD") and "one-sided" in line
+    assert "refuses NOTHING" in line and "chart_gate_mode=" in line
     assert "drive_refire_min_move_change_when_chart_agrees=0.002 [environment" in line
     assert "chart_gate_enabled=True [default" in line
     assert "drive_refire_gap_chart_agrees_min=10.0 [default" in line
@@ -455,7 +461,9 @@ def test_the_boot_said_nothing_about_the_chart_gate():
 
     prod = lines(env={**PROD, "TBOT_CHART_GATE_ENABLED": "true"})
     assert len(prod) == 1, prod
-    assert "chart gate OFF" in prod[0] and "pinned to False by the prod profile" in prod[0], prod
+    assert prod[0].startswith("chart gate OFF"), prod
+    assert "pinned to False by the prod profile" in prod[0], prod
+    assert "chart_gate_mode='veto'" in prod[0], prod
     assert "symmetric" in prod[0], prod
 
 
