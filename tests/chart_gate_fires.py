@@ -51,6 +51,7 @@ from tbot.config import load_config
 from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET, session_for
 from tests.chart_gate_replay import BOOK_SESSIONS, five_minute_series, load_minutes
+from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 
 OFFSET = dt.timedelta(seconds=10)
 """Cycle clocks sit 10 s after the minute: the newest one-minute bar has been final for 5 s."""
@@ -155,10 +156,17 @@ def _config(rule_set: str) -> dict:
     cfg = load_config({}) | {"opening_drive_max_fires_per_day": 15,
                              "opening_drive_end_min": 360.0,
                              # pinned: this tool's rule sets are "the drive as 9e5245d ran" at
-                             # 0.30%; the shipped trigger is 0.15% since 13 Oct (DRIVE-TRIGGER)
-                             "opening_drive_move_threshold": 0.0030,
-                             "drive_refire_min_gap_min": 30.0,
+                             # 0.30% and a thirty-minute gap; the shipped trigger is 0.15% and
+                             # one minute since 13 Oct (DRIVE-TRIGGER). One definition, shared
+                             # with the tests that pin the same two numbers.
+                             **LEGACY_DRIVE_TRIGGER,
                              "drive_refire_min_move_change": 0.003,
+                             # pinned: the "gate" and "shipped" rule sets are the gate that
+                             # REFUSES (`veto`, the behaviour of 4453217). The paper default
+                             # since 14 Oct is `record`, which refuses nothing and would make
+                             # both columns the same as their gate-off twins. What `record`
+                             # fires is `base` / `directional` plus a recorded verdict.
+                             "chart_gate_mode": "veto",
                              "learning_mode": True}
     cfg["profile"] = "paper"
     standing = {"drive_refire_gap_chart_agrees_min": 30.0,

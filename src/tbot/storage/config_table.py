@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from tbot.config import (
+    CHART_GATE_MODES,
     CHART_GATE_RANGES,
     DRIVE_TRIGGER_RANGES,
     DYN_LITE_RANGES,
@@ -221,6 +222,9 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # PROFIT-TURN: the chart-reading exit's mode. Anything else is an unreadable mode, refused
     # rather than guessed; "off" is the documented way back and is a legal row.
     "exit_trend_mode": (lambda v: v in {"off", "shadow", "act"}, '"off", "shadow" or "act"'),
+    # CHART-GATE (14 Oct 2026): what the drive does with the chart's verdict. A row of any other
+    # spelling ("VETO", "observe") is refused, never read as the nearest mode.
+    "chart_gate_mode": (lambda v: v in CHART_GATE_MODES, '"off", "record" or "veto"'),
     # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
     # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
     # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.

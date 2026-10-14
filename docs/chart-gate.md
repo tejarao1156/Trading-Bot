@@ -1,6 +1,7 @@
 # CHART-GATE: the opening drive reads the chart before it buys (13 Oct 2026)
 
-**Status** built on base_tsla 9e5245d, paper account only, **off on prod**. A decision, not a
+**Status (14 Oct 2026)** built on base_tsla 9e5245d, paper account only, **off on prod**, and
+since 14 Oct 2026 **recording, not refusing, on paper** (section 0). A decision, not a
 finding: no chart indicator has been shown to have an edge on this bot's trades (the repository's
 own 60-session opening-range study had t=1.58, not significant; its 2,014-session study found
 reversal exits worse than a plain hold). It is built so that it can be measured, and it claims
@@ -11,7 +12,92 @@ and everything before it makes trade that is what I'm trying to say"*; *"wheneve
 going up and if you think that it's going down you have to sell it"*; *"We can increase number of
 trades, right?"*.
 
-## 1. What the drive does now
+## 0. The decision of 14 Oct 2026: the gate RECORDS on paper and refuses nothing
+
+**What changed, and why.** The operator, 13 Oct 2026, verbatim: *"If it is not able to buy,
+then there's an issue with your thing, right?"* and *"I don't want it to move after it moved ...
+Before it moves, you have to buy."* The measured record behind the shipped gate (this document's
+section 4, re-derived by the independent verifier to the cent; in-sample, below the 30-window
+floor, so a description and not a finding):
+
+| | shipped veto gate |
+|---|---|
+| entries the drive proposes per session | **36% fewer** on the derived tier (6.65 to 4.25 a session, 20 sessions), **51% fewer** on the recorded Webull tier (5.89 to 2.89, 9 sessions) |
+| readable entries vetoed | **70%** |
+| an unreadable chart | refuses every one (the recorded book reaches the 200 bars it needs only on 1 Oct) |
+| the entries it would have PASSED vs vetoed | passed did worse: derived tier pass 14 / -$399.56 / 1 win, veto 35 / -$270.04 / 7 wins; recorded tier pass 5 / -$195.60 / 0 wins, veto 6 / -$163.72 / 0 wins |
+
+MACD "not shrinking" is a **lagging confirmation**: it removes exactly the early entries the
+operator asked for. So the lead decided, on his words and not on a finding: the gate stays built
+and keeps RECORDING its verdict on every drive read, and on paper it no longer REFUSES.
+
+**The mode.** `chart_gate_mode`: `off` (no chart read) | `record` (**paper default**: the
+verdict is computed and recorded on the reading, the order's meta, the drive log row, the page, and
+one INFO line `chart_gate: mode=record state=... fires=...` per read; it NEVER turns a fire into a
+refusal, an unreadable chart included) | `veto` (the behaviour of 4453217: a disagreeing or
+unreadable chart refuses). **The one row back to the veto: `chart_gate_mode` veto** (or
+`TBOT_CHART_GATE_MODE=veto`), then a restart. A row to keep, not to clear
+(`standing_rollback_rows`).
+
+**`chart_gate_enabled` stays the master switch**, so no two keys can disagree: one function,
+`opening_drive.chart_gate_mode`, resolves them. `chart_gate_enabled` False is `off` in every mode
+(the old rollback row still works), a prod profile is `off`, a configuration that names the
+switch and no mode is `veto` (the gate as it was), and an unusable mode is `veto` at ERROR. The
+boot line says `chart gate RECORD|VETO|OFF` with the value and source of every number, and the
+Switches page shows the effective mode on the `chart_gate_enabled` row.
+
+**Prod, stated exactly.** At 4453217 `CHART_GATE_PINNED` held `chart_gate_enabled` **False** on
+prod, so prod's effective mode was `off`, not `veto` -- and the drive does not run on prod at all
+(`read_drive` refuses a prod profile first). That is unchanged. The new key is pinned `veto` there
+so that no door (loader, a real-money credential, an environment line, a settings row, the boot)
+can make prod `record` or `off`; the effective prod mode stays `off`. One test per door.
+
+**The faster re-entry survives, as a speed-up.** In `record` and `veto` alike the ten-minute gap
+and the 0.15% change apply when the chart was read and AGREES with this move; when it does not
+agree (or cannot be read) the standing 30 minutes and 0.30% apply -- a speed-up is never a refusal
+(`test_a_faster_reentry_was_refused_in_record_mode`). **This is a decision on the operator's words,
+not a finding**: nothing here shows that either mode has an edge, and `record` exists so that the
+verdict can be measured against the entries it did not refuse.
+
+**Grading, now that nothing is refused.** Every entry carries `meta.drive.chart` (mode, state,
+failed terms, indicator values, bars, newest bar, age) in the ledger and its drive log row, so
+the record is a plain split of real entries by verdict: pass against would-have-vetoed against
+unreadable, on the same sessions, on the same fills. That split is the experiment; it needs 30
+independent windows before it says anything.
+
+## 0a. Merged with DRIVE-TRIGGER-015 and DRIVE-NEXT-BEST (13 Oct 2026)
+
+Two other decisions landed on the integration branch beside this one. Both are kept; this is
+what each does to the gate and what the gate does to each. Sections 1 to 5 below were measured
+at the **0.30% trigger and thirty-minute base gap**; they have not been re-measured at the
+shipped numbers (see "Not verified").
+
+| from | what | effect on the gate |
+|---|---|---|
+| DRIVE-TRIGGER-015 | paper `opening_drive_move_threshold` 0.30% to **0.15%**, `drive_refire_min_gap_min` 30 to **1.0** (prod floors 0.30% / 30) | the chart is read on every move that clears the SHIPPED trigger (`_trigger(config)`, the one reader), so a +0.20% move now has a verdict: `test_the_chart_was_not_asked_on_a_move_between_the_new_trigger_and_the_old_one` |
+| DRIVE-TRIGGER-015 | the signal desk keeps its OWN thirty-minute key, `signal_desk_refire_min_gap_min` | the desk never reads `drive_refire_gap_chart_agrees_min` (`test_the_new_keys_are_read_by_one_module_only`) |
+| DRIVE-TRIGGER-015 | `CHART_GATE_PINNED` no longer copies the shipped default | prod's chart-agrees gap is the literal 30 (`DRIVE_REFIRE_GAP_PROD`) |
+| DRIVE-NEXT-BEST | a held contract is excluded BEFORE ranking, and a drive-only rich band | downstream of the gate: a verdict is recorded before a contract is chosen and nothing in the selection reads it |
+
+**The re-entry speed-up, on the shipped paper numbers.** The drive takes the SMALLER of the base
+gap and the chart-agrees gap, and the smaller of the standing move change and the chart-agrees
+one. With the base gap at one minute the ten-minute chart-agrees gap is **moot** (it can never
+lengthen the wait: `test_the_chart_agrees_gap_lengthened_the_base_gap`), and what a RECORDED
+agreement still buys on paper is the move change: 0.15% instead of 0.30%
+(`test_the_recorded_agreement_did_not_speed_up_the_reentry_at_the_shipped_numbers`). In `record`
+mode that is a speed-up on a recorded verdict and never a refusal, as before.
+
+**Test posture.** The gate's own test files and `tests/chart_gate_fires.py` pin the 0.30% / 30
+minute trigger (`tests.legacy_drive_trigger.LEGACY_DRIVE_TRIGGER`) and `chart_gate_mode` `veto`
+ON PURPOSE, so they keep their subject; what ships is `tests/test_drive_trigger.py` and
+`tests/test_chart_gate_record_mode.py`.
+
+**Not verified.** The measured table in section 0 and the replay in section 4 are at 0.30% / 30
+minutes. At 0.15% the drive fires on smaller moves, the gate would read the chart on more of
+them, and how often it would say veto there has not been run. `record` makes no claim that
+either answer is good.
+
+## 1. What the drive does with the chart (veto mode; paper ships `record`, section 0)
 
 After the move from the official open clears +/-0.30% and **before** a contract is chosen
 (`compute/opening_drive.py::read_drive`), the drive asks the five-minute chart whether it agrees
@@ -104,9 +190,12 @@ not rewind it).
 |---|---|---|---|
 | input bars | `WebullBarBook.refresh(at)` once a cycle (`_BarStage.refresh`), recorded to `bars/webull-<date>.jsonl` | `_BarStage.chart_input` -> `chart_agreement` | the book seeds the last 5 sessions from disk at the first cycle |
 | the verdict | `chart_agreement`, called by `read_drive` inside `_opening_drive_intents` each in-window cycle the move clears the threshold | the chip (`/api/opening_drive` `why`; `DriveReading.chart` for python readers); the shadow line `webull_drive_shadow` | recomputed every cycle from the book |
-| a **veto / unreadable** | `result.errors` -> `Application._record_refusals` -> `rejection` table (rule code `NO_CANDIDATE`, detail begins `opening drive ... chart gate`) | `/api/refusals` `recent[].detail` | the ledger row |
-| a **pass** | `meta.drive.chart` on the order; `OpeningDriveLog.record(chart=)` | `/api/trades` `why_bought.drive.chart`; `opening_drive.json` row | ledger + the drive log row |
-| the boot line | `_report_chart_gate` (INFO, one line: ON/OFF, value and SOURCE of the nine numbers, a prod pin said as a pin) | the log | every boot |
+| a **veto / unreadable in `veto` mode** | `result.errors` -> `Application._record_refusals` -> `rejection` table (rule code `NO_CANDIDATE`, detail begins `opening drive ... chart gate`) | `/api/refusals` `recent[].detail` | the ledger row |
+| **any verdict in `record` mode** (pass, would-have-vetoed, unreadable) | the same `chart_agreement`; the reading carries it, `_log_chart_verdict` writes one INFO line (`chart_gate: mode=record state=... fires=...`) per read, **including a blocked re-fire**; a fire's order carries it | the chip (`why`: "chart gate (record only, not enforced) would have vetoed ... the drive goes ahead"), the log, and below | every cycle; the order and the row on disk |
+| a verdict on an **order** (any mode) | `meta.drive.chart` (with `mode` and `enforced`); `OpeningDriveLog.record(chart=)` | `/api/trades` `why_bought.drive.chart`; `opening_drive.json` row | ledger + the drive log row |
+| a record-mode read the drive then **did not act on** (no contract, budget, risk) | the refusal line is built from `reading.why`, which carries the chart sentence | `/api/refusals` | the ledger row |
+| the boot line | `_report_chart_gate` (INFO, one line: `chart gate RECORD/VETO/OFF`, value and SOURCE of the ten numbers, a prod pin said as a pin) | the log | every boot |
+| the effective mode | `chart_gate_mode(config)` (the one reader of the switch and the mode) | the Switches page's `chart_gate_enabled` row (`detail`), the boot line | every request / boot |
 
 Proven end to end by `test_the_veto_reached_the_refusal_writer_the_chip_and_the_ledger` and
 `test_the_pass_was_recorded_with_the_order_and_survived_the_fill` (TestClient over the real
@@ -114,7 +203,11 @@ proposer, the ledger write and `/api/opening_drive`, `/api/refusals`).
 
 ### Grading a vetoed entry later (not built; how it would be)
 
-Each veto is a `rejection` row: `as_of` is the cycle clock, the detail carries the direction, the
+**In `record` mode (paper's default since 14 Oct 2026) a would-have-vetoed fire is an ORDER**, so
+the grading is the plain one: split the real entries by `meta.drive.chart.state` (`pass` /
+`veto` / `unreadable`), same sessions, same fills, same ledger -- no option book needed. It needs
+30 independent windows before it means anything. In `veto` mode:
+each veto is a `rejection` row: `as_of` is the cycle clock, the detail carries the direction, the
 bar source and every number. To grade: take `as_of` and the direction, run the drive's own
 `select_contract` on the option book recorded at that clock (`storage/option_book`,
 `research/option_book_replay`), follow the picked contract's recorded bid path under the exit
@@ -206,7 +299,8 @@ the downside, and none of them was touched.
 
 | key | paper | prod | bounds |
 |---|---|---|---|
-| `chart_gate_enabled` | True | **False** (pinned) | bool |
+| `chart_gate_enabled` | True | **False** (pinned) | bool; the master switch: False is `off` in every mode |
+| `chart_gate_mode` | **`record`** | **`veto`** (pinned; effective mode `off` through the switch) | `off` / `record` / `veto` |
 | `chart_gate_rsi_ceiling` | 75 | (inert, gate off) | 60 - 90 |
 | `chart_gate_rsi_floor` | 25 | (inert) | 10 - 40 |
 | `chart_gate_ema_period` | 20 | (inert) | 5 - 60 bars |
@@ -224,32 +318,42 @@ rather than `PROD_PINNED` because `test_the_prod_pins_and_floors_come_from_the_d
 rollback` holds `PROD_PINNED` to an exact equality and another group is editing the same file;
 moving them is a one-line change.
 
-**Rollback, no deploy:** SET (never clear) the rows `chart_gate_enabled` false and/or
+**To the veto, no deploy:** SET the row `chart_gate_mode` veto (or `TBOT_CHART_GATE_MODE=veto`),
+then restart. **Rollback, no deploy:** SET (never clear) the rows `chart_gate_enabled` false and/or
 `drive_refire_directional` false, then restart. They are rows to keep: the built-in defaults ARE
 the paper decision, so a bare `config_sync --apply` would otherwise delete them as drift and
 re-seed ON (`standing_rollback_rows` names them). Deployment order: there are no stale rows (the
 keys are new); merge, restart.
 
-## 6. Proposed CLAUDE.md paragraph (section 4, for the lead to place)
+## 6. Proposed CLAUDE.md paragraph (section 4, for the lead to place; CLAUDE.md is not edited here)
 
-> - **The drive reads the five-minute chart before it buys, and a fade is not a new signal.**
->   *Operator, 13 Oct 2026, paper account only:* after the move clears +/-0.30% and before a
->   contract is chosen, the opening drive buys only when the closed five-minute chart agrees with
->   the move -- MACD(12,26,9) histogram with the move and not shrinking, last close on its side of
->   its 20-bar EMA, RSI(14) under 75 (up) or over 25 (down) -- from the SAME Webull book the move
->   was measured on. An unreadable chart (missing, stale, under 200 bars, not a number) refuses
->   with the reason named; **a veto never creates a trade.** A re-entry is a new signal only if
->   the move EXTENDED on the side already traded (a fade toward the open is momentum draining:
->   13 Oct, fired at +1.04%, faded to +0.64%, a second call bought into a falling stock); a
->   reversal across the open stays a new signal. When, and only when, the chart agrees a re-entry
->   waits 10 minutes and a 0.15% extension instead of 30 and 0.30%. The 15-fire cap, R7, the
+> - **The drive reads the five-minute chart and RECORDS what it says; on paper it refuses
+>   nothing, and a fade is not a new signal.** *Operator, 13 Oct 2026, paper account only:* "It
+>   has to look into the graphs ... before it makes trade" built a gate that, after the move
+>   clears +/-0.30%, read the closed five-minute chart from the SAME Webull book the move was
+>   measured on -- MACD(12,26,9) histogram with the move and not shrinking, last close on its side
+>   of its 20-bar EMA, RSI(14) under 75 (up) or over 25 (down). **Measured, in-sample and below
+>   the 30-window floor (a description, not a finding):** as a veto it proposed 36% fewer
+>   entries (derived tier, 6.65 to 4.25 a session) and 51% fewer (recorded Webull tier, 5.89 to
+>   2.89), vetoed 70% of the readable entries, refused every unreadable chart, and the entries it
+>   would have passed did worse than the ones it would have vetoed. The operator, 13 Oct 2026:
+>   "If it is not able to buy, then there's an issue with your thing, right?", "Before it moves,
+>   you have to buy." **So `chart_gate_mode` is `off | record | veto` and paper ships `record`:**
+>   the verdict is computed and recorded on the reading, the order's meta (`why_bought.drive.
+>   chart`), the drive log row, the page and one log line per read, and it NEVER refuses (an
+>   unreadable chart included). The one row to the veto is `chart_gate_mode` veto, and
+>   `chart_gate_enabled` stays the master switch (False is off in every mode). A re-entry may be
+>   faster (10 minutes and a 0.15% extension instead of 30 and 0.30%) only when the chart was read
+>   and agrees; that is a speed-up and never a refusal. A re-entry on the side already traded is a
+>   new signal only if the move EXTENDED (13 Oct: fired at +1.04%, faded to +0.64%, a second call
+>   bought into a falling stock); a reversal across the open stays new. The 15-fire cap, R7, the
 >   cost gate and the cool-off are untouched. **No chart indicator has been shown to have an edge
->   here** (60-session ORB t=1.58; reversal exits worse than a hold over 2,014 sessions); the
->   replay on the 54 real entries is in-sample and below the 30-window floor, refused 70% of the
->   readable drive entries, and passed the entries that lost more. The gate is the operator's
->   decision, built to be measured. Prod runs it OFF, the symmetric rule, 30 minutes and 0.30%,
->   whatever a row or a line says (`CHART_GATE_PINNED`). Rollback is two rows to SET:
->   `chart_gate_enabled` false and `drive_refire_directional` false. Spec and replay:
+>   here** (60-session ORB t=1.58; reversal exits worse than a hold over 2,014 sessions): this is
+>   a decision on the operator's words, built so it can be measured against the entries it did
+>   not refuse. A prod profile keeps the mode `veto`, the gate switch OFF, the symmetric rule, 30
+>   minutes and 0.30%, whatever a row or a line says (`CHART_GATE_PINNED`); its effective mode is
+>   off, as it was. Rollback needs no deploy: SET `chart_gate_enabled` false, `drive_refire_
+>   directional` false, or `chart_gate_mode` veto, then restart. Spec and replay:
 >   `docs/chart-gate.md`.
 
 ## 7. What was not verified

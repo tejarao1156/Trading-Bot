@@ -75,8 +75,8 @@ SRC = ROOT / "src" / "tbot"
 PROD = {"TBOT_PROFILE": "prod"}
 DAY = NOW.date()
 
-KEYS = ("chart_gate_enabled", "chart_gate_rsi_ceiling", "chart_gate_rsi_floor",
-        "chart_gate_ema_period", "drive_refire_gap_chart_agrees_min")
+KEYS = ("chart_gate_enabled", "chart_gate_mode", "chart_gate_rsi_ceiling",
+        "chart_gate_rsi_floor", "chart_gate_ema_period", "drive_refire_gap_chart_agrees_min")
 
 
 @pytest.fixture(autouse=True)
@@ -115,13 +115,18 @@ def _drive_bars(*, open_px: float = 400.0, last_px: float = 402.0,
 
 @pytest.fixture()
 def cfg():
-    """The shipped paper configuration, one fire a day and the drive's own two-hour horizon."""
+    """The shipped paper configuration, one fire a day and the drive's own two-hour horizon.
+
+    ``chart_gate_mode`` is ``veto`` here ON PURPOSE: this file is about the gate that refuses,
+    the behaviour of 4453217 and of the one row back (the paper default is ``record``; what that
+    does is ``tests/test_chart_gate_record_mode.py``'s subject).
+    """
     # Pinned to the 0.30% trigger and thirty-minute base gap this file was written on, ON
     # PURPOSE (13 Oct 2026, DRIVE-TRIGGER): its figures are "+0.50% clears 0.30%" and a chart-
     # agrees gap of ten SHORTENING a base of thirty. What ships is `tests/test_drive_trigger.py`.
     return load_config({}) | {"opening_drive_max_fires_per_day": 1,
-                              "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON,
-                              **LEGACY_DRIVE_TRIGGER}
+                              "opening_drive_end_min": 360.0, "chart_gate_mode": "veto",
+                              **LEGACY_ENTRY_HORIZON, **LEGACY_DRIVE_TRIGGER}
 
 
 def _read(cfg, chart, *, series=None, now=NOW, log=None, config_over=None):
@@ -610,7 +615,10 @@ def test_the_new_keys_are_read_by_one_module_only():
     re-fire key (``signal_desk_refire_min_gap_min``: it read ``drive_refire_min_gap_min`` until
     DRIVE-TRIGGER, 13 Oct 2026, took the drive's gap to one minute) and must never read the
     chart-agrees key: the desk is not a chart-gated path and its gap is not shortened."""
-    allowed = {"config.py", "storage/config_table.py", "compute/opening_drive.py", "app.py"}
+    # `web/api.py` only DESCRIBES the effective mode on the Switches page (it calls the drive's
+    # own `chart_gate_mode`); it makes no decision.
+    allowed = {"config.py", "storage/config_table.py", "compute/opening_drive.py", "app.py",
+               "web/api.py"}
     for key in KEYS:
         found = sorted(str(p.relative_to(SRC)) for p in SRC.rglob("*.py")
                        if f'"{key}"' in p.read_text())
@@ -672,7 +680,7 @@ def test_a_prod_host_booted_with_the_papers_chart_gate(tmp_path):
     try:
         assert app.config[CHART_GATE_KEY] is False
         assert app.config[CHART_REFIRE_GAP_KEY] == 30.0
-        assert od.chart_gate_enabled(app.config) is False
+        assert od.chart_gate_mode(app.config) == "off"
     finally:
         app.close()
 
@@ -685,8 +693,9 @@ def test_the_paper_account_kept_the_chart_gate_it_was_given():
     assert apply_overlay(paper, {CHART_GATE_KEY: False}, env={})[CHART_GATE_KEY] is False
     assert apply_overlay(paper, {CHART_REFIRE_GAP_KEY: 20.0}, env={})[CHART_REFIRE_GAP_KEY] == 20.0
     assert load_config(env={"TBOT_CHART_GATE_ENABLED": "false"})[CHART_GATE_KEY] is False
-    assert od.chart_gate_enabled({}) is False, "a configuration that names no gate runs none"
-    assert od.chart_gate_enabled({CHART_GATE_KEY: "yes"}) is False, "only a real True is on"
+    assert od.chart_gate_mode({}) == "off", "a configuration that names no gate runs none"
+    assert od.chart_gate_mode({CHART_GATE_KEY: "yes", "profile": "paper"}) == "off", (
+        "only a real True is on")
 
 
 # =========================================================================================
@@ -776,6 +785,7 @@ def drive_app(tmp_path):
     a.config["opening_drive_budget_share"] = 0.5
     a.config.update(LEGACY_COST_GATE)
     a.config.update(LEGACY_ENTRY_HORIZON)
+    a.config["chart_gate_mode"] = "veto"      # this file's subject is the gate that refuses
     yield a
     a.close()
 

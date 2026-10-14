@@ -1373,6 +1373,18 @@ DEFAULTS: dict[str, Any] = {
     # row or a line says. Rollback needs no deploy: SET the row `chart_gate_enabled` false (a
     # row to keep, not to clear: `standing_rollback_rows`), then restart.
     "chart_gate_enabled": True,
+    # WHAT THE GATE DOES WITH ITS VERDICT (14 Oct 2026; the paragraph above describes `veto`).
+    # `off`: the chart is not read. `record`: it is read on every drive read, the verdict is
+    # recorded on the reading, the order, the drive log and the page, and it NEVER turns a fire
+    # into a refusal -- an unreadable chart included. `veto`: a vetoed or unreadable chart
+    # refuses, as it did at 4453217. Paper ships `record`, on the operator's words ("If it is not
+    # able to buy, then there's an issue with your thing, right?", "Before it moves, you have to
+    # buy"): the measured replay said the veto proposed 36% to 51% fewer entries, refused 70% of
+    # the readable ones and passed the entries that did worse. A decision, not a finding. The one
+    # row back is `chart_gate_mode` veto. `chart_gate_enabled` stays the master switch: False is
+    # `off` whatever this says (`tbot.compute.opening_drive.chart_gate_mode` is the one reader).
+    # A prod profile keeps `veto` here (`CHART_GATE_PINNED`) and is `off` through the switch.
+    "chart_gate_mode": "record",
     # The pre-registered numbers, not fitted to anything (bounds: `CHART_GATE_RANGES`).
     "chart_gate_rsi_ceiling": 75.0,
     "chart_gate_rsi_floor": 25.0,
@@ -2091,6 +2103,13 @@ DRIVE_REFIRE_MOVE_CHANGE_PROD: float = 0.003
 back to before the key was declared. A literal on purpose: the pin must not move if the shipped
 default one day does."""
 
+CHART_GATE_MODES: tuple[str, ...] = ("off", "record", "veto")
+"""What ``chart_gate_mode`` may hold, from ANY source (CHART-GATE, 14 Oct 2026). Declared once:
+the settings table's format check, the environment's meaningless-value check and the reader
+(``tbot.compute.opening_drive.chart_gate_mode``) all read it. ``off`` reads no chart; ``record``
+reads it and records the verdict and refuses nothing; ``veto`` refuses on a vetoed or unreadable
+chart. Ordered by strictness: a prod profile holds the key at the strictest."""
+
 DRIVE_REFIRE_GAP_PROD: float = 30.0
 """The re-entry gap a prod profile runs, in minutes: the thirty it always had.
 
@@ -2109,6 +2128,10 @@ and a floor that read it would be no floor."""
 
 CHART_GATE_PINNED: dict[str, Any] = {
     "chart_gate_enabled": False,
+    # The mode is held at the STRICT end on prod so that no door can make it `record` or `off`
+    # there; the gate itself stays off through the switch above exactly as at 4453217 (and the
+    # drive does not run on prod at all). The effective prod mode is therefore `off`, unchanged.
+    "chart_gate_mode": "veto",
     "drive_refire_gap_chart_agrees_min": DRIVE_REFIRE_GAP_PROD,
     "drive_refire_min_move_change": DRIVE_REFIRE_MOVE_CHANGE_PROD,
     "drive_refire_min_move_change_when_chart_agrees": DRIVE_REFIRE_MOVE_CHANGE_PROD,
@@ -2132,7 +2155,9 @@ re-fire's move condition symmetric again.
 Rows to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
 defaults (ON, one-sided) ARE the paper decision, so deleting a False row re-seeds the default
 and silently undoes the rollback. :func:`standing_rollback_rows` names them so
-:mod:`tbot.storage.config_sync` leaves them.
+:mod:`tbot.storage.config_sync` leaves them. A ``chart_gate_mode`` row at any legal mode is kept
+the same way (the key is new: no old default can have seeded a stale one), so the one row to the
+veto -- ``chart_gate_mode`` ``veto`` -- survives a bare ``--apply``.
 """
 
 EXIT_FILL_RANGES: dict[str, tuple[int, int]] = {
@@ -2616,6 +2641,14 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
         why = f"is not one of {list(TREND_MODES)}"
         # The reading that can only SELL less: an unreadable mode is the rung switched off.
         replacement = "off"
+    elif key == "chart_gate_mode":
+        # An unreadable mode is NEVER read as the nearest real one (CHART-GATE): it is refused at
+        # ERROR and the shipped default stands. (A prod profile pins `veto` after this.)
+        normal = str(value).strip().lower()
+        if normal in CHART_GATE_MODES:
+            return normal
+        why = f"is not one of {list(CHART_GATE_MODES)}"
+        replacement = DEFAULTS["chart_gate_mode"]
     elif key == "held_watch_mode":
         # Two spellings are real and `act` is not one of them (HELD-WATCH-A). An unreadable mode
         # is read as OFF -- the loop as it was -- never as `publish`: a value the operator typed
@@ -2677,6 +2710,9 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # quick-profit switch for the same reason: a new key, no stale seeded copy to confuse it with.
     kept |= frozenset(k for k, v in CHART_GATE_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # ...and so is a mode row at any legal mode: `veto` is the one row back to the refusing gate.
+    if rows.get("chart_gate_mode") in CHART_GATE_MODES:
+        kept |= frozenset({"chart_gate_mode"})
     # DRIVE-TRIGGER (13 Oct 2026): the trigger's and the re-entry gap's way back is one row each.
     # Kept through a bare `--apply` like the others, but these two keys are OLD, so a row at the
     # value is also what an earlier seeding wrote: see :data:`DRIVE_TRIGGER_ROLLBACK`. It is kept,
