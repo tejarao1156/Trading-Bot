@@ -129,6 +129,7 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "EXIT_BUDGET_FLOOR_S",
+    "EXIT_RETRY_BUDGET_MAX_S",
     "EXIT_RETRY_MIN_LEFT_S",
     "PROTECTIVE_LIMIT_SLIP_FRACTION",
     "PROTECTIVE_ORDERS_KEY",
@@ -397,6 +398,17 @@ ledger holds no placement time; ``docs/exit-fill.md`` and ``entry-fill-rate-2026
 less than this the poll window is shorter than a fill takes and the order would be placed only to
 be cancelled. Checked before the requote and again after it, so a slow read cannot spend the time
 the order needed. Under it the exit waits for the next cycle, as it always did.
+"""
+
+EXIT_RETRY_BUDGET_MAX_S = 8.0
+"""The longest a retry's submit may run: the adapter's own ceiling (``SUBMIT_BUDGET_S``, 8 s).
+
+Held equal to it by ``test_the_retry_budget_ceiling_is_the_adapters`` (the engine may not import an
+adapter). A retry is given the largest of 8, 6, 5 and 4 seconds (the floor, ``EXIT_BUDGET_FLOOR_S``)
+whose WORST-CASE order-detail calls fit in the room the adapter says the venue's window has left
+(``order_query_state``: 30 calls per 60 s on the sandbox, 2 per 2 s in production); with none that
+fits there is no retry. A rejected call is a 429, and a 429 on the poll is an order whose fate is
+unknown: the retry must never be the thing that exhausts the window.
 """
 
 VENUE_FILL_KEY_PREFIX = "venue-fill"
@@ -4672,6 +4684,39 @@ class Engine:
                           "off this cycle's own book", occ)
             return quote, False
 
+    def _retry_submit_budget(self, left: float) -> tuple[bool, float | None, str]:
+        """``(go, budget_s, why)``: the submit budget a retry may be given, or that it may not go.
+
+        The venue's order endpoints are metered (30 detail reads per 60 s on the sandbox, 2 per 2
+        s in production) and a held-position watch tick refuses to send unless the adapter says
+        its worst case fits. A retry spends the same window, so it asks the same question of the
+        same reading (``order_query_state``, duck-typed: the simulator has no window and the
+        question is skipped, as it was for the first offer). The budget is the largest of
+        :data:`EXIT_RETRY_BUDGET_MAX_S`, 6, 5 and :data:`EXIT_BUDGET_FLOOR_S` seconds, no more than
+        the cycle has left, whose worst case fits; an adapter that cannot answer is not room.
+        """
+        ask = getattr(self.broker, "order_query_state", None)
+        if not callable(ask):
+            return True, None, ""
+        top = min(float(left), EXIT_RETRY_BUDGET_MAX_S)
+        smallest_worst = None
+        room = 0
+        for candidate in sorted({top, 6.0, 5.0, EXIT_BUDGET_FLOOR_S}, reverse=True):
+            if candidate > top or candidate < EXIT_BUDGET_FLOOR_S:
+                continue
+            try:
+                room, worst = ask(candidate)
+            except Exception:
+                log.exception("the adapter could not say how much of the order-detail window is "
+                              "left; no in-cycle retry")
+                return False, None, "the venue's order-detail window could not be read"
+            smallest_worst = worst
+            if room >= worst:
+                return True, candidate, ""
+        return (False, None,
+                f"the venue's order-detail window has room for {room} more calls and the "
+                f"smallest retry can make {smallest_worst}")
+
     def _retry_exit_in_cycle(self, pos, *, decision, first: OrderIntent, order: PlacedOrder,
                              quote, sellable: float | None, started: float | None,
                              now: dt.datetime, closed: list[str],
@@ -4700,7 +4745,10 @@ class Engine:
            first attempt's handler -- ``_exit_outcome_unknown`` -- and never reaches here);
         2. the lot is still open in this book;
         3. the cycle has :data:`EXIT_RETRY_MIN_LEFT_S` of its deadline left, before the requote
-           and after it;
+           and after it, and the venue's order-detail window has room for the retry's worst case
+           (:meth:`_retry_submit_budget`, the reading a held-position watch tick is gated on):
+           the retry is given the largest submit budget that fits, never a whole 8 s it cannot
+           afford;
         4. :meth:`_release_before_exit` is asked AGAIN (the standing protective sell, the clock
            guard, and the contract-level "nothing else rests" read);
         5. nothing of ours is unresolved on this contract's SELL side
@@ -4790,6 +4838,11 @@ class Engine:
                           "requoted": fresh,
                           "requote_quoted_at": (use.quoted_at.isoformat() if fresh else None)},
                 )
+                go, budget, why_not = self._retry_submit_budget(left)
+                if not go:
+                    self._log_exit(closed, pos, decision,
+                                   f"RETRY {attempt} not sent: {why_not}", book=exit_book)
+                    return
                 blocked = self._release_before_exit(pos, now)
                 if blocked is not None:
                     self._log_exit(closed, pos, decision,
@@ -4810,6 +4863,10 @@ class Engine:
                 key = self._idempotency_key(intent, now, kind="exit", round_trip=pos.opened_at)
                 try:
                     self._offer_budget(started, floor=EXIT_BUDGET_FLOOR_S)
+                    if budget is not None:
+                        # The size the window was checked for: `_offer_budget` has just handed
+                        # the adapter the whole of what the cycle has left (its ceiling, 8 s).
+                        self.broker.set_cycle_budget(budget)
                     sent = self.broker.submit(intent, key)
                     sent = self._cancel_remainder(sent)
                     self._attempt_settled(key, sent)
