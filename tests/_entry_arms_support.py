@@ -153,7 +153,11 @@ def config() -> dict:
     """
     from tbot.config import load_config
     from tests.legacy_cost_gate import LEGACY_COST_GATE
-    return {**load_config({}), **LEGACY_COST_GATE}
+    from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
+    # The worlds' moves (+0.29%, +0.40%, a refire "thirty minutes on") were written against the
+    # 0.30% trigger and the thirty-minute gap; the shipped paper numbers are 0.15% and one minute
+    # since 13 Oct 2026 (DRIVE-TRIGGER) and are covered by `tests/test_drive_trigger.py`.
+    return {**load_config({}), **LEGACY_COST_GATE, **LEGACY_DRIVE_TRIGGER}
 
 
 def fires_and_pricing(world: World, official_open: float = OPEN_PX, *, day: dt.date = DAY,

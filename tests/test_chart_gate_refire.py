@@ -49,6 +49,7 @@ from tbot.storage import config_sync
 from tbot.storage.config_sync import apply_overlay, remedy_for
 from tbot.storage.config_table import BOUNDS, validate_overlay
 from tests.chart_gate_tape import NOW, find_cut
+from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
 from tests.test_chart_gate import DAY, _chart, _drive_bars, _read
 from tests.test_quick_profit_fix_rollback import _Rows, _Table
@@ -68,8 +69,13 @@ def _no_tbot_environment(monkeypatch):
 @pytest.fixture()
 def cfg():
     """The shipped paper configuration with fifteen fires a day and the drive's own horizon."""
+    # Pinned to the thirty-minute base gap (and the 0.30% trigger) this file was written on, ON
+    # PURPOSE (13 Oct 2026, DRIVE-TRIGGER): its subject is the chart-agrees gap of ten SHORTENING
+    # the base and the sentences that name each condition. The one-minute base gap, where the
+    # chart-agrees number is moot, is `tests/test_drive_trigger.py`.
     return load_config({}) | {"opening_drive_max_fires_per_day": 15,
-                              "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON}
+                              "opening_drive_end_min": 360.0, **LEGACY_ENTRY_HORIZON,
+                              **LEGACY_DRIVE_TRIGGER}
 
 
 def _fired(move: float, minutes_ago: float, *, fires: int = 1) -> OpeningDriveLog:
@@ -198,9 +204,11 @@ def test_a_restart_forgot_the_move_the_last_fire_was_taken_at(tmp_path):
 def test_the_refire_move_change_was_read_by_the_drive_and_reachable_by_nothing():
     """A wiring audit (13 Oct 2026): ``drive_refire_min_move_change`` was read by ``read_drive``
     and ``research.entry_arms`` and was not a declared key, so no ``TBOT_*`` line and no
-    settings row could reach it. It is declared, at the value the reader fell back to."""
+    settings row could reach it. It is declared, at the value the reader fell back to (the
+    trigger's, 0.003, then). It is its own number now: the trigger moved to 0.0015 on paper by the
+    operator's decision (DRIVE-TRIGGER) and this one stayed, declared, at 0.003."""
     assert MOVE_CHANGE_KEY in DEFAULTS
-    assert DEFAULTS[MOVE_CHANGE_KEY] == DEFAULTS["opening_drive_move_threshold"] == 0.003
+    assert DEFAULTS[MOVE_CHANGE_KEY] == LEGACY_DRIVE_TRIGGER["opening_drive_move_threshold"] == 0.003
     assert load_config(env={"TBOT_DRIVE_REFIRE_MIN_MOVE_CHANGE": "0.004"})[MOVE_CHANGE_KEY] == 0.004
     accepted, complaints = validate_overlay({MOVE_CHANGE_KEY: 0.004}, dict(DEFAULTS))
     assert accepted == {MOVE_CHANGE_KEY: 0.004} and not complaints
