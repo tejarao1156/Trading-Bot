@@ -100,7 +100,12 @@ GAP_MAX_AGE_S = 600.0
 print; TSLA trades heavily at 09:25 so this should be loose."""
 
 GAP_MIN = 0.0030
-"""The same 30 bp the opening drive treats as a move. Not tuned on outcomes."""
+"""The 30 bp the opening drive treated as a move when this was pre-registered. Not tuned on
+outcomes. **Deliberately NOT ``opening_drive_move_threshold``** (DRIVE-TRIGGER, 13 Oct 2026: that
+key is 0.15% on paper now): the call's gap threshold is part of the registered predictor and of
+every recorded call's provenance (``gap_min`` below), and a number that followed a trading key
+would make the predictor's record change meaning with a trading decision. It is declared
+independent by ``test_a_hard_coded_point_three_percent_survived_the_key_change``."""
 
 NEWS_MIN_CONF = 0.20
 """Pre-ceiling. Measured rare: 50 of 3,912 clusters since 14 Sep."""
