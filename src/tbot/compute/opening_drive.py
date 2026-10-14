@@ -232,7 +232,6 @@ __all__ = [
     "book_captured_at",
     "book_refusal",
     "chart_agreement",
-    "chart_gate_enabled",
     "chart_gate_mode",
     "drive_budget",
     "drive_funnel",
@@ -442,14 +441,6 @@ def chart_gate_mode(config: dict) -> str:
                   "mode, rather than as whichever mode it resembles", CHART_MODE_KEY, mode,
                   list(CHART_MODES))
     return "veto"
-
-
-def chart_gate_enabled(config: dict) -> bool:
-    """Whether the drive reads the chart at all for this configuration (``record`` or ``veto``).
-
-    ``chart_gate_mode(config) != "off"``; kept as a name because callers ask the yes/no question.
-    """
-    return chart_gate_mode(config) != "off"
 
 
 def _chart_number(config: dict, key: str) -> float:

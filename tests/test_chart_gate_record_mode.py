@@ -417,8 +417,9 @@ def test_an_unreadable_chart_gate_mode_was_read_as_a_mode(caplog):
     assert chart_gate_mode(base | {CHART_GATE_KEY: "yes"}) == "off"
     assert chart_gate_mode({CHART_GATE_KEY: True, CHART_MODE_KEY: "record"}) == "off", (
         "no profile named is prod, which never runs the gate")
-    assert od.chart_gate_enabled(base | {CHART_MODE_KEY: "record"}) is True
-    assert od.chart_gate_enabled(base | {CHART_MODE_KEY: "off"}) is False
+    assert chart_gate_mode(base | {CHART_MODE_KEY: "off"}) == "off"
+    assert not hasattr(od, "chart_gate_enabled"), (
+        "a second reader of the same two keys has no caller and can say something else")
 
 
 def test_the_switches_page_showed_one_key_of_two(tmp_path):

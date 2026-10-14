@@ -673,7 +673,7 @@ def test_a_prod_host_booted_with_the_papers_chart_gate(tmp_path):
     try:
         assert app.config[CHART_GATE_KEY] is False
         assert app.config[CHART_REFIRE_GAP_KEY] == 30.0
-        assert od.chart_gate_enabled(app.config) is False
+        assert od.chart_gate_mode(app.config) == "off"
     finally:
         app.close()
 
@@ -686,8 +686,9 @@ def test_the_paper_account_kept_the_chart_gate_it_was_given():
     assert apply_overlay(paper, {CHART_GATE_KEY: False}, env={})[CHART_GATE_KEY] is False
     assert apply_overlay(paper, {CHART_REFIRE_GAP_KEY: 20.0}, env={})[CHART_REFIRE_GAP_KEY] == 20.0
     assert load_config(env={"TBOT_CHART_GATE_ENABLED": "false"})[CHART_GATE_KEY] is False
-    assert od.chart_gate_enabled({}) is False, "a configuration that names no gate runs none"
-    assert od.chart_gate_enabled({CHART_GATE_KEY: "yes"}) is False, "only a real True is on"
+    assert od.chart_gate_mode({}) == "off", "a configuration that names no gate runs none"
+    assert od.chart_gate_mode({CHART_GATE_KEY: "yes", "profile": "paper"}) == "off", (
+        "only a real True is on")
 
 
 # =========================================================================================
