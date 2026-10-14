@@ -28,7 +28,26 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from typing import Any
 
-from tbot.config import DEFAULTS, ENTRY_DECAY_PROD_HOURS, PREVIOUS_CAPS, PROD, PROD_CEILINGS
+from tbot.compute.drive_next_best import (
+    EXAMPLE_ASK,
+    EXAMPLE_CALENDAR_DAYS,
+    EXAMPLE_CLOCK,
+    EXAMPLE_IMPLIED,
+    EXAMPLE_SPOT,
+    EXAMPLE_STRIKE,
+    drive_rich_band,
+    example_reprice,
+)
+from tbot.compute.volatility import FAIR_BAND
+from tbot.config import (
+    DEFAULTS,
+    ENTRY_DECAY_PROD_HOURS,
+    PREVIOUS_CAPS,
+    PROD,
+    PROD_CEILINGS,
+    RICH_BAND_KEY,
+    RICH_BAND_PROD,
+)
 from tbot.risk.exits import (
     SESSION_HOURS,
     THETA_BUDGET_DEFAULT,
@@ -43,6 +62,7 @@ __all__ = [
     "COST_GATE_KEYS",
     "ENTRY_DECAY_KEYS",
     "LADDER_TARGET_FRACTION",
+    "RICH_BAND_KEYS",
     "CostGate",
     "FrictionCeiling",
     "cost_gate",
@@ -400,6 +420,97 @@ def _entry_decay_reading(config: Mapping[str, Any],
     }
 
 
+RICH_BAND_KEYS: tuple[str, ...] = (RICH_BAND_KEY,)
+"""The configuration key that sets how rich an expiry the opening drive may buy (DRIVE-NEXT-BEST).
+
+Not in :data:`COST_GATE_KEYS` (a test pins that set) and not a cap: the fourth thing this
+module's reading says once, at boot and on the Switches page, with the source of its value."""
+
+_RICH_BAND_WHAT = (
+    "How many volatility points over the stock's realised volatility an expiry may be priced "
+    "before the OPENING DRIVE skips it as rich. 5 (the shared fair-value line, the drive's own "
+    "since it was built) on paper by default and always on a prod profile; up to 25 on paper. "
+    "Only the drive reads it: the signal desk and the scoring keep +5.")
+
+
+def _rich_band_reading(config: Mapping[str, Any],
+                       sources: Mapping[str, str] | None) -> dict[str, Any]:
+    """The drive's rich-expiry band in points, where it came from, and what buying through it pays.
+
+    The sentence the boot logs and ``/api/switches`` serves, from the SAME function the selection
+    applies (:func:`tbot.compute.drive_next_best.drive_rich_band`), so a page and a log cannot
+    state a band the drive does not run. Above the shared +5 line it says PLAINLY that the drive
+    buys an expiry the volatility surface calls rich, with one worked example of the arithmetic
+    (the funnel note's 390 call: a model price at the example's implied volatility and the same
+    option re-priced that many points lower). The example is arithmetic on one contract, not a
+    measurement of anything the bot will buy, and no profit or loss is promised.
+
+    ``problem`` is a sentence only when the configuration holds a value the drive REFUSES to read
+    (outside the bounds, not a number, or a prod profile asking for more than the line): the doors
+    keep the default for such a value, so this is a hand-built configuration; said anyway because
+    an unread setting is how this key would go wrong in silence.
+    """
+    key = RICH_BAND_KEY
+    src = {k: (sources or {}).get(k, "unknown") for k in RICH_BAND_KEYS}
+    prod = config.get("profile") == PROD
+    if prod:
+        src = {k: f"{v}; pinned at +{RICH_BAND_PROD * 100:g} points by the prod profile"
+               for k, v in src.items()}
+    configured = config.get(key)
+    band = drive_rich_band(config)
+    points = band * 100.0
+    widened = band > FAIR_BAND
+    problem = None
+    if configured is not None and not _same_number(configured, band):
+        problem = (
+            f"RICH BAND NOT OBEYED: {key}={configured!r} ({src[key]}) is not a number from the "
+            f"allowed range for this profile, so the opening drive runs +{points:g} points, "
+            f"the shared fair-value line. Fix the value where it is set ({src[key]}).")
+    example = None
+    if widened:
+        model, at_realised = example_reprice(band)
+        example = {
+            "spot": EXAMPLE_SPOT, "strike": EXAMPLE_STRIKE, "calendar_days": EXAMPLE_CALENDAR_DAYS,
+            "implied": EXAMPLE_IMPLIED, "ask": EXAMPLE_ASK, "model_price": round(model, 4),
+            "price_at_realised": round(at_realised, 4),
+            "over_realised_dollars": round((model - at_realised) * 100.0, 2),
+        }
+        text = (
+            f"the opening drive WILL BUY an expiry the volatility surface calls rich: up to "
+            f"+{points:g} points of volatility over the stock's realised (the shared fair-value "
+            f"line, which the signal desk and the scoring keep, is +{FAIR_BAND * 100:g}). That "
+            f"is paying roughly that many points over realised. Worked on one contract, not a "
+            f"measurement: a {EXAMPLE_STRIKE:g} call on a ${EXAMPLE_SPOT:g} spot, "
+            f"{EXAMPLE_CALENDAR_DAYS:g} calendar days out, at {EXAMPLE_IMPLIED:.0%} implied "
+            f"(ask ${EXAMPLE_ASK:.2f}) is worth ${model:.2f} a share in Black-Scholes and "
+            f"${at_realised:.2f} with +{points:g} points of premium taken out "
+            f"({points / EXAMPLE_CLOCK:.0f} points of published implied volatility: the premium "
+            f"is struck on the {EXAMPLE_CLOCK:g} session clock), so about "
+            f"${(model - at_realised) * 100.0:.0f} a contract of what it costs is that "
+            f"difference. A relative-value reading, not a forecast of profit or loss")
+    else:
+        text = (
+            f"the opening drive skips an expiry priced more than +{points:g} points over the "
+            f"stock's realised volatility (the shared fair-value line) and falls through to the "
+            f"next; when every legal expiry reads over it the drive buys nothing"
+            f"{'' if not prod else ' (the prod value)'}")
+    return {
+        "keys": list(RICH_BAND_KEYS),
+        "values": {key: configured},
+        "defaults": {key: DEFAULTS[key]},
+        "prod_value": RICH_BAND_PROD,
+        "sources": src,
+        "band": band,
+        "band_points": round(points, 4),
+        "shared_line_points": round(FAIR_BAND * 100.0, 4),
+        "widened": widened,
+        "example": example,
+        "text": text,
+        "problem": problem,
+        "what": {key: _RICH_BAND_WHAT},
+    }
+
+
 def _same_number(a: Any, b: float) -> bool:
     return (not isinstance(a, bool) and isinstance(a, (int, float))
             and math.isfinite(a) and abs(float(a) - b) < 1e-12)
@@ -493,6 +604,10 @@ def cost_gate_reading(config: Mapping[str, Any],
 
     ``entry_decay`` is the entry decay ceiling (:func:`_entry_decay_reading`): the horizon, the
     ceiling in percent of premium a day, and the source of the horizon's value.
+
+    ``rich_band`` is the opening drive's rich-expiry band (:func:`_rich_band_reading`): the
+    points over realised an expiry may be priced before the drive skips it, the source of the
+    value, and -- above the shared +5 line -- a plain sentence and one worked example.
     """
     ceiling = friction_ceiling(config)
     src = {k: (sources or {}).get(k, "unknown") for k in COST_GATE_KEYS}
@@ -535,4 +650,5 @@ def cost_gate_reading(config: Mapping[str, Any],
         "what": dict(_WHAT),
         "caps": _caps_reading(config, sources, remedy),
         "entry_decay": _entry_decay_reading(config, sources),
+        "rich_band": _rich_band_reading(config, sources),
     }
