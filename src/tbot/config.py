@@ -463,6 +463,27 @@ DEFAULTS: dict[str, Any] = {
     # --apply`. A configuration that names no horizon at all (a registered research protocol's
     # pinned picker, a hand-built config) reads 2.0, the horizon these filters were derived on.
     "entry_decay_horizon_hours": 1.0,
+    # --- the opening drive's rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026) ---
+    #
+    # How many volatility points over the stock's realised volatility an expiry may be priced
+    # before the OPENING DRIVE skips it as RICH. 0.05 is the shared `volatility.FAIR_BAND`, the
+    # line the drive has always used, so this default changes no decision: with it the drive
+    # reads exactly what `VolReading.richness` says. The dial exists because on 13 Oct 2026's
+    # recorded books the nearest legal expiry for the next session (Fri 16 Oct) read RICH on
+    # all 353 cycles (+7.0 to +12.7 points, +7.8 median at 09:31 to 10:00 against the +5 line)
+    # and the skip drops a whole expiry with no fallback: the drive buys NOTHING
+    # (docs/audit/research/funnel-replay-2026-10-13.md section 4.2). **The operator has not
+    # decided whether to buy through a rich expiry**, so only the dial is built. Setting it to
+    # 0.09 or 0.13 is one settings row (or `TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX`) and a
+    # restart; the boot line says what it then pays for. It is read ONLY by the drive
+    # (`tbot.compute.drive_next_best.drive_rich_band`): the signal desk, the scoring and R10
+    # keep `FAIR_BAND`. Bounds 0.05 to 0.25 (`RICH_BAND_RANGES`): below 0.05 there is no
+    # "rich" left to skip for, and 25 points is a surface the drive should not be buying.
+    # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials,
+    # keeps 0.05 whatever a row or a line says (`PROD_CEILINGS`: lower is the safer side, so
+    # the clamp is a `min`). Way back: clear the row or set it to 0.05, then restart; the
+    # built-in default is the old behaviour, so deleting the row IS the rollback.
+    "opening_drive_rich_premium_max": 0.05,
     # --- the stop dial and the loser cut (STACK-1 / DYN-LITE, 13 Oct 2026) ---
     #
     # The operator, 13 Oct 2026, early morning: not to wait for 50% either way, because it can
@@ -1733,6 +1754,34 @@ ON) but may never exceed ``publish``. Applied by :func:`enforce_profile` after t
 the settings table. Paper is bounded only by :data:`HELD_WATCH_RANGES`.
 """
 
+RICH_BAND_KEY: str = "opening_drive_rich_premium_max"
+"""The configuration key that sets how rich an expiry the opening drive may buy (DRIVE-NEXT-BEST)."""
+
+RICH_BAND_RANGES: dict[str, tuple[float, float]] = {
+    RICH_BAND_KEY: (0.05, 0.25),
+}
+"""The closed range the drive's rich-expiry band may take, from ANY source (DRIVE-NEXT-BEST).
+
+Declared once and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
+The floor is the shared ``volatility.FAIR_BAND`` (0.05, the line the drive has always used), so
+the shipped default and the way back are inside it and nothing below it exists: an expiry is
+RICH only above 0.05, so a lower band could not skip anything more. The ceiling is 25 points of
+implied volatility over realised, past which the contract is not one a premium buyer should be
+paying for under any reading of "fair". 0.09 and 0.13 -- the values the funnel replay
+(``docs/audit/research/funnel-replay-2026-10-13.md``) named, 9 points clearing every 09:31 to 10:00
+cycle of 13 Oct and 13 the whole day -- are inside.
+"""
+
+RICH_BAND_PROD: float = 0.05
+"""The band a prod profile runs: the shared line, whatever any source says.
+
+A literal on purpose (the pin must not move if the shipped default one day does); a test holds it
+equal to ``volatility.FAIR_BAND`` and to ``DEFAULTS[RICH_BAND_KEY]``. It is the ceiling in
+:data:`PROD_CEILINGS`: a LOWER band skips more expiries, which is the safer side, so the clamp is
+a ``min`` exactly as for the drive's other limits.
+"""
+
 PROD_CEILINGS: dict[str, float] = {
     "drawdown_halt_fraction": 0.30,
     "kill_switch_daily_loss_fraction": 0.30,
@@ -1740,6 +1789,9 @@ PROD_CEILINGS: dict[str, float] = {
     "max_total_exposure_fraction": 0.60,
     "opening_drive_max_fires_per_day": 1,
     "opening_drive_end_min": 28.0,
+    # DRIVE-NEXT-BEST: paper may buy through an expiry 9 or 13 points over realised; a prod
+    # profile keeps the shared 0.05 line (a LOWER band skips more, so the min is the safe side).
+    RICH_BAND_KEY: RICH_BAND_PROD,
     # The operator's 13 Oct 2026 "buying cap" increase (0.25 -> 0.40) is paper money. The prod
     # ceiling is the value it had, taken from PREVIOUS_CAPS so the two cannot differ.
     "max_position_fraction": PREVIOUS_CAPS["max_position_fraction"],
@@ -2064,6 +2116,7 @@ ENV_RANGES: dict[str, tuple[float, float]] = {
     **DYN_LITE_RANGES,
     **GIVEBACK_RANGES,
     **ENTRY_DECAY_RANGES,
+    **RICH_BAND_RANGES,
     **HELD_WATCH_RANGES,
     # A limit that `0` or `1e9` would silently switch off is not a limit: the
     # sleep guard's own range, the same one the settings table enforces.

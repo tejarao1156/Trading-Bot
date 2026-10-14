@@ -64,6 +64,7 @@ from tbot.config import (
     HELD_WATCH_MODES,
     HELD_WATCH_RANGES,
     QUICK_PROFIT_RANGES,
+    RICH_BAND_RANGES,
 )
 from tbot.config import DEFAULTS as BUILT_IN
 from tbot.storage.db import declare_cycle_seconds
@@ -435,6 +436,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # is a ceiling of 260% down to 32.5% of premium a day. 2.0 (the prod value and the way
     # back) is inside, so writing it into a row is a legal rollback.
     "entry_decay_horizon_hours": ENTRY_DECAY_RANGES["entry_decay_horizon_hours"],
+    # DRIVE-NEXT-BEST (13 Oct 2026): how many volatility points over realised an expiry may be
+    # before the opening drive skips it as rich, declared ONCE in `config.RICH_BAND_RANGES` and
+    # read by both doors. 0.05 (the shared FAIR_BAND, the shipped default and the way back) to
+    # 0.25. Refused, not clamped, outside it: a row of 0.30 would be a surface the drive should
+    # not be buying, and a row below 0.05 would read as the shared line anyway.
+    "opening_drive_rich_premium_max": RICH_BAND_RANGES["opening_drive_rich_premium_max"],
     # CHART-GATE (13 Oct 2026): the four numbers of the drive's chart-agreement gate, declared
     # ONCE in `config.CHART_GATE_RANGES` and read by both doors. The RSI ends are not "off"
     # switches (a ceiling of 100 would end term (c) silently; `chart_gate_enabled` is the
