@@ -4695,8 +4695,9 @@ class Engine:
         :data:`EXIT_RETRY_BUDGET_MAX_S`, 6, 5 and :data:`EXIT_BUDGET_FLOOR_S` seconds, no more than
         the cycle has left, whose worst case fits; an adapter that cannot answer is not room.
         """
-        ask = getattr(self.broker, "order_query_state", None)
-        if not callable(ask):
+        # Asked by ATTRIBUTE after a presence test, not by `getattr(.., "name")`: the dead-symbol
+        # guard sees an attribute reference and cannot see a string.
+        if not callable(getattr(self.broker, "order_query_state", None)):
             return True, None, ""
         top = min(float(left), EXIT_RETRY_BUDGET_MAX_S)
         smallest_worst = None
@@ -4705,7 +4706,7 @@ class Engine:
             if candidate > top or candidate < EXIT_BUDGET_FLOOR_S:
                 continue
             try:
-                room, worst = ask(candidate)
+                room, worst = self.broker.order_query_state(candidate)
             except Exception:
                 log.exception("the adapter could not say how much of the order-detail window is "
                               "left; no in-cycle retry")
