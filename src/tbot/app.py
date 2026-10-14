@@ -128,11 +128,13 @@ from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
 from tbot.data.webull_chain import (
     WATCH_NOISE_RESERVE,
     WebullChainBuilder,
-    held_marks,
+    judge_held_quote,
     usable_quote_stamp,
 )
 from tbot.data.webull_quotes import (
+    CONNECT_TIMEOUT_S,
     MAX_SYMBOLS_PER_REQUEST,
+    READ_TIMEOUT_S,
     TBOT_WEBULL_BARS,
     TBOT_WEBULL_CHAIN,
     WebullQuotes,
@@ -1038,13 +1040,18 @@ def _desk_broker(portfolio: object, *, corrected_marks,
                               no_venue=stranded.no_venue)
 
 
-WATCH_STOP_BEFORE_CYCLE_S = 4.0
-"""The held-position watch asks nothing in the last seconds before the next cycle is due.
+WATCH_REQUEST_WORST_S = CONNECT_TIMEOUT_S + READ_TIMEOUT_S
+"""The longest one watch request can take: the reader's connect plus read timeout, 5 s. The watch
+starts a request only if this still fits before the next cycle is due (N1 of the verifier's note:
+a tick of an option and a stock request against a 4 s margin ran the next cycle 5.75 s late)."""
 
-One tick is at most an option request and a stock request, each bounded by the reader's 2 s connect
-and 3 s read timeouts; the watch stops starting ticks this far from the deadline so that a slow
-venue delays a cycle by a few seconds at the worst and never by a whole tick. (The design note's
-``held_watch_stop_before_cycle_s``, a constant in this group: the group ships four keys.)"""
+WATCH_STOP_BEFORE_CYCLE_S = WATCH_REQUEST_WORST_S + 0.5
+"""The sub-loop starts no tick in the last 5.5 s before the next cycle is due: one request's worst
+case plus half a second of bookkeeping. The builder's :meth:`refresh` holds the same line for each
+request inside a tick (it is told the budget and the worst case), so a tick never outlives its
+gap even when both requests run to their timeouts. The reader's timeouts are per socket
+operation, not a wall-clock total; a venue that trickles bytes can still exceed them, which is
+the SDK's, not measured here."""
 
 WATCH_MAX_FAILURES_IN_A_ROW = 3
 """Consecutive ticks that RAISED before the watch stops for the rest of the idle period and
@@ -1054,6 +1061,31 @@ failure; this counts bugs and broken seams."""
 WATCH_WARN_EVERY_S = 60.0
 """A watch failure is logged at WARNING at most this often; the rest go to DEBUG (the 56,669
 warnings pattern CLAUDE.md records, at twelve ticks a minute)."""
+
+
+def _watch_exchange_note(wall: dt.datetime) -> str | None:
+    """Why the exchange is not in session at ``wall`` (aware), or ``None`` when it is.
+
+    From the exchange calendar (``session_for``), the Eastern date and the session's own bounds:
+    never a hard-coded time, never UTC, and an early close is the calendar's own 13:00
+    (CLAUDE.md section 1). Half-open ``[open, close)``, as an order is. Never raises: a calendar
+    that cannot be read says so and the watch waits (the plain wait the loop always had).
+    """
+    try:
+        local = wall.astimezone(ET)
+        session = session_for(local.date())
+        if session is None:
+            what = "a weekend" if local.weekday() >= 5 else "an exchange holiday"
+            return (f"the exchange is closed ({local:%A %d %b %Y} is {what}); the watch reads "
+                    f"nothing outside the session")
+        if session.contains(wall):
+            return None
+        side = "before the open" if wall < session.open else "after the close"
+        return (f"the exchange is closed ({side}; today's session is "
+                f"{session.open.astimezone(ET):%H:%M}-{session.close.astimezone(ET):%H:%M} ET); "
+                f"the watch reads nothing outside the session")
+    except Exception as exc:
+        return f"the exchange calendar could not be read ({type(exc).__name__})"
 
 
 @dataclass
@@ -1851,6 +1883,12 @@ class Application:
             return "off"
         if self._cycle_running:
             return "a cycle is running"
+        closed = _watch_exchange_note(hw.host_clock()[0])
+        if closed is not None:
+            # A lot held past the bell is not polled every five seconds all night and weekend
+            # (about 14 MB of record a night, 52 MB a weekend, for a market that is not moving).
+            self._watch_status("idle", closed)
+            return "exchange closed"
         if not self._watch_symbols():
             self._watch_status("idle", "no open long position at this venue")
             return "book flat"
@@ -1869,14 +1907,17 @@ class Application:
         """Spend the idle gap until ``deadline`` (a ``host_clock`` monotonic reading) watching.
 
         Returns at the deadline, on a stop or restart request (it wakes at once, like the wait it
-        replaces), and after waiting out whatever is left when it stopped early: **a cycle is
-        never started early and never started late by this**. Never raises: anything that goes
-        wrong is logged and the remainder is the plain wait.
+        replaces), and after waiting out whatever is left when it stopped early. **A cycle is
+        never started early, and never started late by a tick:** no tick starts in the last
+        :data:`WATCH_STOP_BEFORE_CYCLE_S`, and no request inside one is started unless its worst
+        case (:data:`WATCH_REQUEST_WORST_S`) fits in what is left (the builder is told). Never
+        raises: anything that goes wrong is logged and the remainder is the plain wait.
         """
         hw = self.held_watch
         assert hw is not None
         hw.failures_in_a_row = 0
-        hw.period = {"ticks": 0, "skipped": 0, "option": 0, "stock": 0, "last": None}
+        hw.period = {"ticks": 0, "skipped": 0, "option": 0, "stock": 0, "last": None,
+                     "deadline": deadline}
         try:
             self._watch_period(deadline)
         except Exception:
@@ -1913,6 +1954,10 @@ class Application:
             last_wall, last_mono = wall, mono
             if deadline - mono <= hw.stop_before_cycle_s:
                 return
+            if self._watch_gate() is not None:
+                # The bell, a breaker or a closed book may have come DURING the wait: the gate
+                # at the top of the loop judged the instant before it.
+                return
             if not self._watch_tick():
                 return
 
@@ -1939,7 +1984,11 @@ class Application:
                 self._watch_status("idle", "no open long position at this venue")
                 return False
             wall0, mono0 = hw.host_clock()
-            refresh = hw.builder.refresh(symbols, wall0, purpose="held")
+            deadline = hw.period.get("deadline")
+            refresh = hw.builder.refresh(
+                symbols, wall0, purpose="held",
+                budget_s=None if deadline is None else max(0.0, deadline - mono0),
+                request_worst_s=WATCH_REQUEST_WORST_S)
             latency_ms = max(0.0, (hw.host_clock()[1] - mono0) * 1000.0)
             asked = refresh.option_requests > 0
             period = hw.period
@@ -1948,25 +1997,33 @@ class Application:
             if refresh.skipped is not None and not asked:
                 period["skipped"] = period.get("skipped", 0) + 1
             received = refresh.received_at or wall0
-            marks = held_marks(refresh.answers)
+            # The exits' own fresh-bid bound (`quick_profit_bid`'s), read off the rules the
+            # engine is exiting on when it has published them: never a number of the watch's own.
+            bound_s = float((getattr(self.dashboard, "exit_rules", None)
+                             or ExitRules()).trail_max_quote_age_s)
+            verdicts = {sym: judge_held_quote(answer, received, bound_s)
+                        for sym, answer in refresh.answers.items()}
+            marks = {sym: v.mark for sym, v in verdicts.items() if v.mark is not None}
             # A tick that asked and read no price is not a healthy tick: said on the reading, so
-            # the health row calls it degraded instead of ticking green over a venue that failed
-            # or answered one-sidedly.
+            # the health row calls it degraded instead of ticking green over a venue that failed,
+            # answered one-sidedly, or answered with quotes the exits would not accept.
             note = refresh.skipped
             if note is None and not marks:
                 note = ("the request returned nothing" if not refresh.answers else
-                        "the venue answered no two-sided quote for any held contract")
+                        "no held contract had a publishable mark: "
+                        + "; ".join(sorted({v.gap for v in verdicts.values() if v.gap})))
             quotes: dict[str, WatchedQuote] = {}
             contracts: dict[str, dict[str, Any]] = {}
             for sym, answer in refresh.answers.items():
-                q = answer.quote
-                stamp = usable_quote_stamp(answer, received)
+                q, v = answer.quote, verdicts[sym]
                 contracts[sym] = {"bid": q.bid, "ask": q.ask, "bid_size": q.bid_size,
-                                  "ask_size": q.ask_size, "quote_time": stamp,
-                                  "mark": marks.get(sym)}
-                if sym in marks:
+                                  "ask_size": q.ask_size, "quote_time": v.stamp_at,
+                                  "mark": v.mark, "stamp": v.stamp, "quote_age_s": v.age_s,
+                                  "mark_gap": v.gap}
+                if v.mark is not None:
                     quotes[sym] = WatchedQuote(bid=q.bid, ask=q.ask, bid_size=q.bid_size,
-                                               ask_size=q.ask_size, quoted_at=stamp)
+                                               ask_size=q.ask_size, quoted_at=v.stamp_at,
+                                               stamp=v.stamp)
             stock = refresh.stock
             dash = self.dashboard
             if asked:
@@ -1996,6 +2053,7 @@ class Application:
                     window_used=refresh.window_used if refresh.window_used >= 0 else None,
                     window_cap=refresh.window_cap, k_last=refresh.k_last, share=refresh.share,
                     watch_in_window=refresh.watch_in_window, skipped=refresh.skipped,
+                    stock_skipped=refresh.stock_skipped,
                     latency_ms=latency_ms if asked else None, interval_s=hw.seconds)
             hw.failures_in_a_row = 0
             return True
@@ -6680,12 +6738,15 @@ def _report_held_watch(config: dict, built_in: dict, rows: dict, env,
         values = "; ".join(f"{k}={config[k]!r} [{sources[k]}]" for k in HELD_WATCH_KEYS)
         if watch is not None:
             log.info("held watch: ON, publish only (it places no order and changes no exit "
-                     "decision). Every %.1fs between cycles while a lot is held, at most %d "
-                     "option requests per 60 s inside the scan's window and a reserve of %d; "
-                     "the warm sweep %s while a lot is held. Values and where they came from: "
+                     "decision). Every %.1fs between cycles while a lot is held and the exchange "
+                     "is in session, at most %d option requests per 60 s inside the scan's "
+                     "window and a reserve of %d; a request starts only if its worst case "
+                     "(%.0fs) still fits before the next cycle is due, and a quote whose own "
+                     "stamp is older than the exits' fresh-bid bound is a gap, not a mark; the "
+                     "warm sweep %s while a lot is held. Values and where they came from: "
                      "%s. Rollback: set held_watch_mode to off, then restart.",
                      watch.seconds, watch.max_requests_per_60s,
-                     WATCH_NOISE_RESERVE,
+                     WATCH_NOISE_RESERVE, WATCH_REQUEST_WORST_S,
                      "yields" if watch.suspend_warm else "keeps sweeping", values)
             return
         mode = config.get("held_watch_mode")
