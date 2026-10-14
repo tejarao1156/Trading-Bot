@@ -914,32 +914,84 @@ def test_a_probe_that_raised_left_the_stream_open():
     assert "interrupted" in cause
 
 
-def test_the_real_client_was_built_with_retries_or_logging_on():
+def _build_the_real_client():
+    """The factory the real run uses, called with credentials that are not
+    credentials, offline."""
+    return probe.sdk_client_factory(
+        app_key=KEY, app_secret=SECRET, region_id="us", session_id="a" * 32,
+        http_host="api.sandbox.webull.com", mqtt_host=None, mqtt_port=1883,
+        tls_enable=True, transport="tcp", token_dir=None)
+
+
+def _assert_the_sdk_loggers_are_silent(before: dict[str, set[int]]) -> None:
+    """What the factory did to the SDK's loggers, as a delta: it added no handler
+    of its own to any of them, and it left every one of them silent and cut from
+    the root. Nothing here depends on the state they were in before."""
+    names = sdk_logger_names()
+    assert "webull" in names and "webull.core.http.response" in names
+    parent = logging.getLogger("webull")
+    assert parent.level == logging.CRITICAL and parent.propagate is False
+    for name in names:
+        lg = logging.getLogger(name)
+        added = {id(h) for h in lg.handlers} - before.get(name, set())
+        assert not added, f"the factory attached a handler to {name}"
+        assert lg.handlers == [], f"{name} still has a handler: {lg.handlers}"
+        assert lg.getEffectiveLevel() >= logging.CRITICAL, f"{name} can still log an error"
+        assert not reaches_the_root(lg), f"{name} still propagates to the root logger"
+
+
+def test_the_real_client_was_built_with_retries_or_logging_on(sdk_loggers):
     """The factory the real run uses builds the REAL SDK client, offline: no
     retry loop that could hold a session open, bounded HTTP timeouts, the token
-    poll cut to one second, and nothing attached to the SDK's loggers."""
+    poll cut to one second, and nothing attached to the SDK's loggers.
+
+    Independent of whatever an earlier test left on the SDK's loggers: the
+    ``sdk_loggers`` fixture snapshots every ``webull`` logger on the way in and
+    puts it back on the way out, and the assertions are about what the factory
+    CHANGED, never about the list that was there before. An earlier version
+    compared the handler list with the one it had read first, and failed after a
+    test file that left the ``webull`` logger non-propagating: pytest attaches its
+    capture handlers to every non-propagating logger at the start of each phase,
+    so the list it had read held two of them, and the factory strips handlers."""
     pytest.importorskip("webull.data.data_streaming_client")
     from webull.core.retry.retry_policy import NO_RETRY_POLICY
 
-    sdk_logger = logging.getLogger("webull")
-    before = (sdk_logger.level, sdk_logger.propagate, list(sdk_logger.handlers))
-    try:
-        client = probe.sdk_client_factory(
-            app_key=KEY, app_secret=SECRET, region_id="us", session_id="a" * 32,
-            http_host="api.sandbox.webull.com", mqtt_host=None, mqtt_port=1883,
-            tls_enable=True, transport="tcp", token_dir=None)
-        assert type(client).__name__ == "DataStreamingClient"
-        assert client._retry_policy is NO_RETRY_POLICY
-        api = client.api_client
-        assert api._connect_timeout == probe.HTTP_CONNECT_TIMEOUT_S
-        assert api._read_timeout == probe.HTTP_READ_TIMEOUT_S
-        assert api._token_check_duration_seconds == 1
-        assert api._token_check_interval_seconds == 1
-        assert sdk_logger.propagate is False
-        assert list(sdk_logger.handlers) == before[2]
-    finally:
-        sdk_logger.setLevel(before[0])
-        sdk_logger.propagate = before[1]
+    before = {name: {id(h) for h in state.handlers} for name, state in sdk_loggers.items()}
+    client = _build_the_real_client()
+    assert type(client).__name__ == "DataStreamingClient"
+    assert client._retry_policy is NO_RETRY_POLICY
+    api = client.api_client
+    assert api._connect_timeout == probe.HTTP_CONNECT_TIMEOUT_S
+    assert api._read_timeout == probe.HTTP_READ_TIMEOUT_S
+    assert api._token_check_duration_seconds == 1
+    assert api._token_check_interval_seconds == 1
+    _assert_the_sdk_loggers_are_silent(before)
+
+
+def test_the_real_client_logger_test_assumed_a_pristine_sdk_logger(sdk_loggers):
+    """The order-dependence itself, pinned. Start from the state an earlier test
+    in the same process can leave: the ``webull`` logger non-propagating (the
+    bot's own quote reader does that, and a test that builds one does not put it
+    back), with capture handlers on it, which pytest attaches to every
+    non-propagating logger. The invariants must hold from there exactly as they
+    do from a pristine logger, and the fixture must put the dirty state back."""
+    pytest.importorskip("webull.data.data_streaming_client")
+
+    class Foreign(logging.NullHandler):
+        """Stands in for pytest's capture handlers."""
+
+    lg = logging.getLogger("webull")
+    dirty = (lg.level, lg.propagate, [Foreign(), Foreign()])
+    lg.setLevel(logging.CRITICAL)
+    lg.propagate = False
+    for handler in dirty[2]:
+        lg.addHandler(handler)
+    before = {name: {id(h) for h in logging.getLogger(name).handlers}
+              for name in sdk_logger_names()}
+    assert len(before["webull"]) >= 2
+    _build_the_real_client()
+    _assert_the_sdk_loggers_are_silent(before)
+    assert not set(dirty[2]) & set(lg.handlers)          # stripped, not kept
 
 
 def test_the_probe_gave_the_sdk_a_token_dir_it_was_not_given():
@@ -1439,34 +1491,87 @@ def test_a_write_failure_hid_the_verdict(tmp_path):
 
 
 # ============================================ round 2: the independent review's findings
+def sdk_logger_names() -> list[str]:
+    """``webull`` and every ``webull.*`` logger that exists now."""
+    names = {"webull"}
+    names.update(n for n in list(logging.root.manager.loggerDict)
+                 if n == "webull" or n.startswith("webull."))
+    return sorted(names)
+
+
+def reaches_the_root(lg: logging.Logger) -> bool:
+    """Whether a record logged on ``lg`` would travel up to the root logger."""
+    node: logging.Logger | None = lg
+    while node is not None and node is not logging.root:
+        if not node.propagate:
+            return False
+        node = node.parent
+    return True
+
+
+@dataclasses.dataclass
+class _LoggerState:
+    level: int
+    propagate: bool
+    disabled: bool
+    handlers: list
+
+
+def _pytest_owns(handler: logging.Handler) -> bool:
+    """pytest's own capture handlers. Since pytest 8 it attaches its handler to
+    EVERY non-propagating logger at the start of each phase of each test and
+    removes it again at the end of that phase, so a handler of this kind found on
+    an SDK logger is pytest's, not the SDK's, and restoring one from a snapshot
+    taken in an earlier phase would leave a stale capture handler on the logger
+    for every test after this one."""
+    return type(handler).__module__.startswith("_pytest")
+
+
 @contextlib.contextmanager
 def sdk_loggers_restored():
-    """Every logger the SDK owns, put back as it was: the probe silences them,
-    and a silenced logger must not leak into the next test in this process."""
-    names = [n for n in list(logging.root.manager.loggerDict)
-             if n == "webull" or n.startswith("webull.")]
+    """Every logger the SDK owns, snapshotted now and put back as it was: the
+    probe silences them (and strips their handlers, pytest's capture handlers
+    included), and a silenced logger must not leak into the next test in this
+    process. Yields the snapshot, ``{name: _LoggerState}``.
+
+    Level, propagation and ``disabled`` are restored exactly. Handlers are
+    restored for the SDK's own (the ``StreamHandler`` its response module
+    attaches at import, a ``NullHandler``) and anything a test added; pytest's
+    capture handlers are left to pytest, which removes its own at the end of each
+    phase."""
     saved = {}
-    for name in names:
+    for name in sdk_logger_names():
         lg = logging.getLogger(name)
-        saved[name] = (lg.level, lg.propagate, list(lg.handlers), lg.disabled)
+        saved[name] = _LoggerState(lg.level, lg.propagate, lg.disabled, list(lg.handlers))
     try:
-        yield
+        yield saved
     finally:
-        for name, (level, propagate, handlers, disabled) in saved.items():
+        for name, state in saved.items():
             lg = logging.getLogger(name)
-            lg.setLevel(level)
-            lg.propagate = propagate
-            lg.disabled = disabled
+            lg.setLevel(state.level)
+            lg.propagate = state.propagate
+            lg.disabled = state.disabled
+            kept = [h for h in state.handlers if not _pytest_owns(h)]
             for handler in list(lg.handlers):
-                lg.removeHandler(handler)
-            for handler in handlers:
-                lg.addHandler(handler)
-        for name in list(logging.root.manager.loggerDict):
-            if (name == "webull" or name.startswith("webull.")) and name not in saved:
+                if handler not in kept and not _pytest_owns(handler):
+                    lg.removeHandler(handler)
+            for handler in kept:
+                if handler not in lg.handlers:
+                    lg.addHandler(handler)
+        for name in sdk_logger_names():
+            if name not in saved:
                 lg = logging.getLogger(name)         # created inside the block
                 lg.setLevel(logging.NOTSET)
                 lg.propagate = True
                 lg.disabled = False
+
+
+@pytest.fixture
+def sdk_loggers():
+    """The explicit snapshot of the SDK's loggers, taken before the test body and
+    restored after it, whatever the test or an earlier test did to them."""
+    with sdk_loggers_restored() as saved:
+        yield saved
 
 
 def test_a_debug_variable_made_the_sdk_print_the_headers(monkeypatch):
