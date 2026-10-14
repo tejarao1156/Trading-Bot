@@ -41,10 +41,12 @@ from tbot.engine import EXIT_RETRY_MIN_LEFT_S, ExitRequote
 from tbot.risk.exits import (
     EXIT_CONCESSION_FLOOR_FRACTION,
     MUST_FILL_REASONS,
+    ExitDecision,
     ExitReason,
     ExitRules,
     exit_concession_ticks,
     exit_limit,
+    exit_retry_limit,
 )
 from tbot.risk.order import Side
 from tbot.storage import config_sync
@@ -286,6 +288,7 @@ def test_the_retry_waited_a_full_cycle_after_the_deadline_cancel():
     retry = venue.intents[1]
     assert retry.meta["retry_in_cycle"] == 1 and retry.meta["requoted"] is True
     assert retry.meta["printed_bid"] == pytest.approx(1.34)
+    assert retry.meta["requote_quoted_at"] == (NOW + dt.timedelta(seconds=15)).isoformat()
     assert retry.meta["concession_ticks"] == 6          # 3 x 2: one further dial down
     assert venue.keys[0] != venue.keys[1], "a retry at a different limit is a different decision"
     assert any("RETRY 1 of 1" in ln and ": closed]" in ln for ln in lines), lines
@@ -388,10 +391,12 @@ def test_the_retry_overran_the_cycle():
     """A retry is never the thing that overruns a cycle: with under ``EXIT_RETRY_MIN_LEFT_S`` of
     the deadline left the exit waits for the next cycle, as it always did."""
     assert EXIT_RETRY_MIN_LEFT_S >= 6.0
-    eng, venue, q, snap, _pf = _scene([1.30])
+    calls: list[str] = []
+    eng, venue, q, snap, _pf = _scene([1.30], requote=_requote(1.34, 1.35, calls=calls))
     started = time.monotonic() - (eng.deadline_s - (EXIT_RETRY_MIN_LEFT_S - 1.0))
     _cycle(eng, q, snap, started=started)
     assert len(venue.offers) == 1, "the cycle had 5 s left and a second order went out"
+    assert calls == [], "a read was spent on a retry that had no time to go out"
     # with the time, the same scene retries
     eng, venue, q, snap, _pf = _scene([1.30])
     _cycle(eng, q, snap, started=time.monotonic() - 5.0)
@@ -400,6 +405,65 @@ def test_the_retry_overran_the_cycle():
     eng, venue, q, snap, _pf = _scene([1.30])
     eng._run_exits(NOW, marks={OCC: q.mid}, snapshot=snap)
     assert len(venue.offers) == 1
+
+
+def test_a_slow_requote_spent_the_time_the_retry_needed(monkeypatch):
+    """The read itself is on the clock: a requote that takes the cycle under the retry's minimum
+    ends the retry. Nothing was placed, so nothing is left to cancel."""
+    import tbot.engine as engine_mod
+
+    real = time.monotonic
+    skew = {"s": 0.0}
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: real() + skew["s"])
+
+    def slow_reader(occ):
+        skew["s"] += 25.0            # the venue took twenty-five seconds to answer
+        return ExitRequote(1.34, 1.35, 5.0, 5.0, NOW + dt.timedelta(seconds=15))
+
+    eng, venue, q, snap, _pf = _scene([1.30], requote=slow_reader)
+    _cycle(eng, q, snap)
+    assert len(venue.offers) == 1, "a retry went out with the cycle's time already spent"
+    assert skew["s"] == 25.0
+
+
+def test_a_retry_repeated_the_declined_offer_when_the_bid_rose():
+    """The venue declined 1.37 against a printed 1.40; the freshest bid is 1.50. Priced from that
+    book alone the retry would be 1.42 -- a HIGHER limit than the one just refused. It is the
+    declined offer less one tick, and still a different decision."""
+    eng, venue, q, snap, pf = _scene([1.30, 1.36], requote=_requote(1.50, 1.52))
+    _cycle(eng, q, snap)
+    assert venue.offers[0] == pytest.approx(1.37)
+    assert venue.offers[1] == pytest.approx(1.36), venue.offers
+    assert pf.positions[OCC].quantity == 0
+    assert venue.keys[0] != venue.keys[1]
+
+
+def test_a_retry_below_the_minimum_tick_was_sent():
+    """Nothing under one cent exists to offer: a declined offer at the minimum tick is not
+    re-sent; the exit waits for the next cycle's book."""
+    eng, venue, q, snap, pf = _scene([0.0], rules=ExitRules(
+        first_concession_ticks=3, retry_max_in_cycle=1), bid=0.01, ask=0.02, paid=1.00)
+    _cycle(eng, q, snap)
+    assert venue.offers == [pytest.approx(0.01)], venue.offers
+    assert pf.positions[OCC].quantity == 1
+
+
+def test_the_retry_limit_is_the_declined_offer_less_a_tick_at_most():
+    """The pure function the engine prices a retry with."""
+    q = _q()
+    assert exit_retry_limit(q, declined=1.37, concession_ticks=6, unfilled=1) == pytest.approx(
+        1.33)                                      # the ladder (5%) is the deeper of the two
+    assert exit_retry_limit(q, declined=1.37, concession_ticks=1) == pytest.approx(1.36)
+    rising = _q(bid=1.50, ask=1.52)
+    assert exit_retry_limit(rising, declined=1.37, concession_ticks=3) == pytest.approx(1.36)
+    assert exit_retry_limit(q, declined=0.01, concession_ticks=3) is None
+    assert exit_retry_limit(q, declined=float("nan")) is None
+    assert exit_retry_limit(_q(bid=float("nan"), ask=1.0), declined=1.37) is None
+    # on the $0.05 grid the step crosses $3.00 correctly
+    assert exit_retry_limit(_q(bid=3.10, ask=3.15), declined=3.05, concession_ticks=1
+                            ) == pytest.approx(3.00)
+    assert exit_retry_limit(_q(bid=3.10, ask=3.15), declined=3.00, concession_ticks=1
+                            ) == pytest.approx(2.99)
 
 
 def test_a_requote_that_was_not_newer_priced_the_retry():
@@ -585,11 +649,14 @@ def test_the_paper_build_carried_the_dials_to_the_engine(tmp_path):
     the paper boot hands both counts to the rules the engine decides with."""
     from tbot import app as app_mod
 
+    (tmp_path / "config_cache.json").write_text(json.dumps({RETRY: 2}))
     app = app_mod.build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true",
                          "TBOT_EXIT_FIRST_CONCESSION_TICKS": "4"})
     try:
         rules = app.engine.exit_rules
-        assert (rules.first_concession_ticks, rules.retry_max_in_cycle) == (4, 1)
+        assert rules.first_concession_ticks == 4, "the environment line did not arrive"
+        assert rules.retry_max_in_cycle == 2, "the settings row did not arrive"
+        assert app.engine.exit_requote is None, "no Webull chain builder is armed in a test build"
     finally:
         app.close()
 
@@ -650,3 +717,55 @@ def test_a_prod_pin_is_a_pin_not_a_ceiling_and_prod_keeps_the_old_lab():
 
     src = inspect.getsource(lab_mod)
     assert "concession_ticks" not in src and "retry_max_in_cycle" not in src
+
+
+# ======================================================= the watch tick and the reader seam
+def test_a_watch_tick_retried_inside_its_own_attempt_budget():
+    """HELD-WATCH-B's 5 s tick has its own attempt budget and send path, and its next tick IS the
+    retry five seconds later. The in-cycle retry is the 60 s cycle's: called with
+    ``watch_tick=True`` it does nothing, whatever the venue answered; the same call without it
+    does retry."""
+    eng, venue, q, snap, _pf = _scene([1.30])
+    eng._run_exits(NOW, marks={OCC: q.mid}, snapshot=snap)      # no clock: one offer, no retry
+    assert len(venue.offers) == 1
+    first = venue.intents[0]
+    declined = PlacedOrder(order_id="declined", idempotency_key="k", status=OrderStatus.CANCELLED,
+                           intent=first, submitted_at=NOW, venue=venue.venue, fills=[])
+    decision = ExitDecision(ExitReason.QUICK_PROFIT, "the bid is $14 over what was paid")
+    pos = eng.portfolio.positions[OCC]
+    kw = dict(decision=decision, first=first, order=declined, quote=q, sellable=None,
+              started=time.monotonic(), now=NOW, closed=[], exit_book=None)
+    eng._retry_exit_in_cycle(pos, watch_tick=True, **kw)
+    assert len(venue.offers) == 1, "a watch tick sent an in-cycle retry"
+    eng._retry_exit_in_cycle(pos, **kw)
+    assert len(venue.offers) == 2, "the same call from the 60 s cycle does retry"
+
+
+def test_the_requote_reader_the_build_hands_the_engine_dropped_the_venues_stamp():
+    """``app._make_exit_requote``: the closure over the chain builder's ``refresh``. One symbol,
+    no stock print, and it carries the VENUE's stamp, not this machine's."""
+    from types import SimpleNamespace
+
+    from tbot.app import _make_exit_requote
+
+    stamp = dt.datetime(2026, 10, 13, 18, 8, 0, tzinfo=dt.UTC)
+    asked: list = []
+
+    class Builder:
+        def refresh(self, symbols, wall_now, *, purpose, with_stock):
+            asked.append((list(symbols), purpose, with_stock))
+            q = SimpleNamespace(bid=1.34, ask=1.36, bid_size=12.0, ask_size=9.0)
+            ans = SimpleNamespace(quote=q, quote_time=stamp)
+            return SimpleNamespace(answers={OCC: ans}, received_at=wall_now)
+
+    assert _make_exit_requote(None, read_only=False) is None
+    assert _make_exit_requote(Builder(), read_only=True) is None
+    got = _make_exit_requote(Builder(), read_only=False)(OCC)
+    assert asked == [([OCC], "held", False)], "one contract, the held purpose, no stock read"
+    assert got == ExitRequote(bid=1.34, ask=1.36, bid_size=12.0, ask_size=9.0, quoted_at=stamp)
+
+    class Silent:
+        def refresh(self, symbols, wall_now, *, purpose, with_stock):
+            return SimpleNamespace(answers={}, received_at=None)
+
+    assert _make_exit_requote(Silent(), read_only=False)(OCC) is None

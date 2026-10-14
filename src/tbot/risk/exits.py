@@ -124,6 +124,7 @@ __all__ = [
     "entry_decay_horizon_hours",
     "exit_concession_ticks",
     "exit_limit",
+    "exit_retry_limit",
     "fresh_printed_bid",
     "giveback_look_text",
     "quick_profit_bid",
@@ -2731,9 +2732,10 @@ def exit_limit(quote, urgency: str = "normal", *,
     attempt, not only after the venue has declined one. On 13 Oct the +$12 tier fired twice on a
     fresh printed bid ($1.40, then $1.38), both sells were struck AT that bid and both were
     cancelled at the 5.5 s deadline; the lot was sold at $1.12 by the clock, $14 under what it
-    cost. The bid the order is priced from is 8 to 15 s old at the venue (a quote about 8 s old
-    when the chain lands, plus the stages before the order), and a limit AT a bid that has ticked
-    down one tick rests above the best bid and is not marketable. A limit under the bid is: a
+    cost. The bid the order is priced from is 10 to 20 s old at the venue (a vendor quote a median
+    7 s old when the chain lands, 5 to 10 s after the cycle began, plus the stages before the
+    order; on 13 Oct at least 15 s and 9 s), and a limit AT a bid that has ticked down one tick
+    rests above the best bid and is not marketable. A limit under the bid is: a
     marketable sell executes at the venue's best bid, so the tick term changes what is
     *refused*, not what comes back -- on the paper venue 13 of 13 sells that filled with a limit
     under the printed bid filled above that limit, and 6 of 6 (real-time book) within two cents
@@ -2797,10 +2799,43 @@ def exit_limit(quote, urgency: str = "normal", *,
         stepped = _one_tick_below(stepped)
         if stepped <= MIN_TICK:
             break
-    # Raised to the floor (rounded UP, so the floor is never undershot) and never above the base.
+    # Raised to the floor, rounded UP so the floor is never undershot. Never above the base, and
+    # that needs no `min`: the walk above only goes down from it and the floor, 85% of a base that
+    # is already on the grid, rounds up to at most that base.
     floor = round_to_tick(base * EXIT_CONCESSION_FLOOR_FRACTION, "up")
-    stepped = min(base, max(stepped, floor, MIN_TICK))
+    stepped = max(stepped, floor, MIN_TICK)
     return min(ladder, stepped)
+
+
+def exit_retry_limit(quote, urgency: str = "normal", *, declined: float,
+                     sellable: float | None = None, unfilled: int = 0,
+                     concession_ticks: int = 0) -> float | None:
+    """The offer that follows a DECLINED one inside the same cycle, or ``None`` (EXIT-FILL).
+
+    :func:`exit_limit` on the freshest book, and then never the offer the venue just declined and
+    never above it: the result is at most one tick under ``declined``, so a bid that has risen
+    since the first offer cannot turn the retry into a HIGHER limit than the one that was
+    refused (two of the eight recorded real-time declines were limits at or under the next
+    book's bid, which no concession explains; a re-offer one tick deeper is the only move left
+    that is different and at least as marketable). The tick term's 85% floor still holds against
+    the book the retry is priced on, unless the per-unfilled ladder itself went deeper.
+
+    ``None`` when there is nothing lower to offer (``declined`` is already at the minimum tick or
+    is not a price) or the bid cannot be read: the exit then waits for the next cycle's book,
+    exactly as it always did.
+    """
+    from tbot.compute.repricer import round_to_tick
+
+    if not (isinstance(declined, (int, float)) and math.isfinite(declined) and declined > 0.0):
+        return None
+    if not math.isfinite(quote.bid):
+        return None
+    computed = exit_limit(quote, urgency, sellable=sellable, unfilled=unfilled,
+                          concession_ticks=concession_ticks)
+    printed = round_to_tick(max(quote.bid, MIN_TICK), "down")
+    lowest = min(computed, round_to_tick(printed * EXIT_CONCESSION_FLOOR_FRACTION, "up"))
+    limit = max(min(computed, _one_tick_below(declined)), lowest, MIN_TICK)
+    return limit if limit < declined - 1e-9 else None
 
 
 def sellable_mark(mark: float | None, quote) -> float | None:

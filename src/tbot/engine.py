@@ -91,6 +91,7 @@ from tbot.risk.exits import (
     event_aware_rules,
     exit_concession_ticks,
     exit_limit,
+    exit_retry_limit,
     giveback_look_text,
     sellable_mark,
     should_exit,
@@ -391,11 +392,11 @@ EXIT_RETRY_MIN_LEFT_S = 6.0
 
 A retry is never allowed to be the thing that overruns a cycle. It needs the adapter's
 ``EXIT_BUDGET_FLOOR_S`` (4.0 s: place, cancel, confirm) and two seconds of poll on top, because
-a marketable order on the paper venue was recorded filling 1 to 2.5 s after it was placed
-(``docs/exit-fill.md``): with less than this the poll window is shorter than a fill takes and the
-order would be placed only to be cancelled. Checked before the requote and again after it, so a
-slow read cannot spend the time the order needed. Under it the exit waits for the next cycle, as
-it always did.
+a marketable order on the paper venue fills about 1 to 2.5 s after it is placed (an estimate: the
+ledger holds no placement time; ``docs/exit-fill.md`` and ``entry-fill-rate-2026-10-13``): with
+less than this the poll window is shorter than a fill takes and the order would be placed only to
+be cancelled. Checked before the requote and again after it, so a slow read cannot spend the time
+the order needed. Under it the exit waits for the next cycle, as it always did.
 """
 
 VENUE_FILL_KEY_PREFIX = "venue-fill"
@@ -4674,7 +4675,7 @@ class Engine:
     def _retry_exit_in_cycle(self, pos, *, decision, first: OrderIntent, order: PlacedOrder,
                              quote, sellable: float | None, started: float | None,
                              now: dt.datetime, closed: list[str],
-                             exit_book: str | None) -> None:
+                             exit_book: str | None, watch_tick: bool = False) -> None:
         """Offer an exit the venue declined at the deadline once more, inside this cycle.
 
         EXIT-FILL (13 Oct 2026). On 13 Oct the +$12 tier fired twice on a fresh printed bid,
@@ -4683,6 +4684,11 @@ class Engine:
         was sold at $1.12, -$14. This is the retry that does not wait the minute. At most
         :attr:`ExitRules.retry_max_in_cycle` (0 to 2, prod 0) extra offers per position per
         cycle; it is a no-op at 0, in dry run and when the cycle's clock was not given.
+
+        **``watch_tick`` is the 60-second cycle's retry and not the watch's.** A held-position
+        watch tick (HELD-WATCH-B) has its own attempt budget and send path and is itself
+        re-run five seconds later, so it passes ``watch_tick=True`` and nothing is retried inside
+        it: a second offer from the same tick would be an attempt that budget never counted.
 
         **Never two live sells on one lot.** A retry is only made after ALL of these, asked in
         this order, each refusal ending it (the exit then waits for the next cycle, exactly as
@@ -4719,7 +4725,7 @@ class Engine:
         rules = self.exit_rules
         try:
             wanted = getattr(rules, "retry_max_in_cycle", 0)
-            if (rules is None or self.dry_run or started is None
+            if (rules is None or self.dry_run or started is None or watch_tick
                     or isinstance(wanted, bool) or not isinstance(wanted, int) or wanted <= 0):
                 return
             wanted = min(wanted, 2)
@@ -4761,13 +4767,15 @@ class Engine:
                 # The cycle's count already holds this cycle's first decline; a second retry has
                 # been declined once more than that. The ladder deepens per DECLINED OFFER, the
                 # cycle counter (the alarm's) per cycle.
-                limit = exit_limit(
-                    use, decision.urgency, sellable=None if fresh else sellable,
+                limit = exit_retry_limit(
+                    use, decision.urgency, declined=previous.intent.limit_price,
+                    sellable=None if fresh else sellable,
                     unfilled=self._unfilled_exit_cycles.get(occ, 0) + (attempt - 1),
                     concession_ticks=ticks)
-                if limit >= previous.intent.limit_price - 1e-9:
-                    # Nothing left to concede: the same offer again is the one the venue just
-                    # declined, and it is re-proposed next cycle from a new book.
+                if limit is None:
+                    # Nothing lower to offer (the declined offer is already at the minimum
+                    # tick, or no bid is readable): the same offer again is the one the venue
+                    # just declined, and it is re-proposed next cycle from a new book.
                     return
                 # The first offer's own intent, repriced -- never a second construction of a
                 # SELL leg (`test_a_quick_profit_exit_took_a_second_sell_path` holds the engine
@@ -4779,7 +4787,8 @@ class Engine:
                     meta={**dict(first.meta or {}),
                           "printed_bid": getattr(use, "bid", None),
                           "concession_ticks": ticks, "retry_in_cycle": attempt,
-                          "requoted": fresh},
+                          "requoted": fresh,
+                          "requote_quoted_at": (use.quoted_at.isoformat() if fresh else None)},
                 )
                 blocked = self._release_before_exit(pos, now)
                 if blocked is not None:
@@ -4839,8 +4848,9 @@ class Engine:
                     self._unfilled_exit_cycles.pop(occ, None)
                 self._log_exit(
                     closed, pos, decision,
-                    f"RETRY {attempt} of {wanted} at ${limit:.2f} ({ticks} ticks under the "
-                    f"{'freshly read' if fresh else 'cycle'} bid ${use.bid:.2f}): "
+                    f"RETRY {attempt} of {wanted} at ${limit:.2f} against the "
+                    f"{'freshly read' if fresh else 'cycle'} bid ${use.bid:.2f} "
+                    f"(tick term {ticks}, the offer declined was ${previous.intent.limit_price:.2f}): "
                     f"{self._exit_outcome(sent)}", venue=sent.venue, book=exit_book)
                 if sent.fills:
                     if decision.reason in COOLOFF_AFTER_PROFIT:
