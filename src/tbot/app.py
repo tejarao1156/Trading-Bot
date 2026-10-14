@@ -4562,7 +4562,12 @@ def _why_with_cause(reading, line: str) -> str:
     """
     prefix = f"{reading.describe()}, and "
     cause = line[len(prefix):] if line.startswith(prefix) else line
-    why = f"{reading.why}; {cause}"
+    # The CAUSE FIRST (DRIVE-NEXT-BEST round 2). `reading.why` carries the chart sentence, which
+    # is long on a fire the chart gate read, and the chip is clipped at the ledger's 400: with
+    # the reading first, 30 of 55 firing cycles on the recorded morning ended `; no contract:`
+    # and lost the one thing the operator opened the page to read. The cause is built to fit
+    # (`_no_contract_reason`), so what the clip takes is the tail of the reading.
+    why = f"{cause}; {reading.why}"
     if len(why) <= _REFUSAL_DETAIL_CHARS:
         return why
     return why[:_REFUSAL_DETAIL_CHARS - 1] + "…"
@@ -4845,6 +4850,12 @@ def _opening_drive_intents(
     # proposes the best of the rest, and when there is none the refusal says the only
     # candidate is already held. An unreadable book is no exclusion and R2 still refuses.
     held = held_contracts(getattr(state, "portfolio", None))
+    # And the contracts the ENGINE will refuse this very tick for a re-buy cool-off (a profit
+    # sale inside its 15 trading minutes, a loss inside the cooling-off), published on the cycle's
+    # result by `Engine.tick` after the exits and before this proposer runs. They are excluded
+    # the same way, before ranking: the drive nominated the top-ranked cooled-off contract, the
+    # engine refused it and the cycle ended, 7 to 14 cycles an hour on the recorded mornings.
+    cooled = dict(getattr(result, "cooled_off", None) or {})
 
     # Every contract `select_contract` asks the price of is one that passed each
     # other hard constraint, so this list is, when the selection comes back
@@ -4862,12 +4873,13 @@ def _opening_drive_intents(
         # A held contract is priced like any other (the exclusion is the LAST stage, so that
         # it names a contract that passed everything else) but it is not a contract the offered
         # price refused: left out of the record the refusal sentences are built from.
-        if q.occ_symbol not in held:
+        if q.occ_symbol not in held and q.occ_symbol not in cooled:
             priced.append(q)
         return _offered_price(q)
 
     quote = select_contract(snapshot, reading, asof=asof, config=config,
-                            vols=vols, budget=budget, offered=_offered, held=held)
+                            vols=vols, budget=budget, offered=_offered, held=held,
+                            cooled_off=cooled)
     if quote is None:
         # The stages the selection just ran, counted over the same book: which one took the
         # survivors to zero, and which single rule alone would have left candidates. Built
@@ -4879,7 +4891,7 @@ def _opening_drive_intents(
         try:
             funnel = drive_funnel(snapshot, reading, asof=asof, config=config,
                                   vols=vols, budget=budget, offered=_offered_price,
-                                  held=held)
+                                  held=held, cooled_off=cooled)
         except Exception:
             log.warning("drive: could not count the selection funnel", exc_info=True)
         line = _no_contract_reason(
