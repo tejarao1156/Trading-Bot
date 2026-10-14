@@ -160,7 +160,7 @@ def test_the_retry_was_given_a_whole_eight_seconds_it_could_not_afford():
     used_by_the_first_offer = probe_venue.detail_calls
     assert 1 <= used_by_the_first_offer <= 20, used_by_the_first_offer
     spent = 30 - used_by_the_first_offer - 18
-    eng, wb, venue, q, pf = _scene(ON, spent=spent)
+    eng, wb, venue, q, _pf = _scene(ON, spent=spent)
     _cycle(eng, q)
     assert len(venue.placed) == 2, venue.calls()
     assert wb._cycle_budget_s == pytest.approx(4.0), wb._cycle_budget_s
