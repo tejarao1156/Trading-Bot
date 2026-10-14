@@ -737,8 +737,9 @@ class ExitRules:
     """
 
     # ----------------------------------------------------------------- loser cut
-    # STACK-1 / DYN-LITE (operator, 13 Oct 2026: "everything dynamic", a stop of minus 20 or
-    # 25 percent, "do it intelligently"). The switch's own dataclass default is OFF and its
+    # STACK-1 / DYN-LITE (operator, 13 Oct 2026: not to wait for 50% either way, a stop of
+    # minus 20 or 25 percent, and to do it intelligently; his words are quoted whole in
+    # docs/profit-turn.md section 1). The switch's own dataclass default is OFF and its
     # numbers are the shipped ones, so every bare ``ExitRules()`` -- every test, the research
     # replays, the Strategy Lab -- decides exactly as before; the live engine reads the three
     # keys from configuration in ``app.build``'s one ``ExitRules(...)`` construction. The stop
@@ -773,8 +774,9 @@ class ExitRules:
     """
 
     # ------------------------------------------------------------------- give-back
-    # PROFIT-TURN (operator, 13 Oct 2026: "Whenever you see profits and whenever you think it
-    # goes down, you have to exit it. Whatever gains you got."). The switch's own dataclass
+    # PROFIT-TURN (operator, 13 Oct 2026, about 13:16 ET: "Whenever you think that, whenever
+    # you see profits and or whenever you think it goes down, you have to exit it. Whatever
+    # gains you got."). The switch's own dataclass
     # default is OFF, so every bare ``ExitRules()`` -- every test, the research replays, the
     # Strategy Lab -- decides exactly as before; ``app.build`` reads the two keys from
     # configuration, where the paper default is ON and a prod profile is pinned OFF.
@@ -787,14 +789,18 @@ class ExitRules:
     highest fresh printed bid since the fill: the price turned, and the gain is taken as it
     stands. The rule is :func:`tbot.risk.exit_arms.giveback_fraction_trigger`, reached by the
     live step :func:`tbot.risk.exit_arms.giveback_step`; this module only applies the verdict, in
-    its place in the precedence. It does not depend on how often the book is read (a rule on
+    its place in the precedence. A one-cent flicker does not trip it at any read rate (a rule on
     "the previous reading" sells every gain at the first one-cent flicker once readings come
-    every second or two) and it is NOT the D7P5 shadow arm, which keeps its own definition as
-    the evidence stream. **A hypothesis acted on by the operator's decision, not a finding:** no
-    exit design in ``docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md`` made money (the
-    best, -$24 / -$18 / -$92 against about -$100 for the old ladder, is in-sample on 20-26 lots
-    and below the 30-window floor), and a give-back sells on noise and cuts some winners that
-    would have run, each round trip costing the spread plus about $0.12 in fees.
+    every second or two); it is NOT invariant to the read rate -- a faster read sees more peaks
+    and sells more often (600 against 429 sales of 800 same-path hours read every second against
+    every minute) and the live cycle is 60 s -- and it is NOT the D7P5 shadow arm, which keeps
+    its own definition as the evidence stream. **A hypothesis acted on by the operator's
+    decision, not a finding:** no exit design in
+    ``docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md`` made money (the best, -$24 /
+    -$18 / -$92 against -$88 / -$100 / -$167 for the ladder as it ran then, that study's BASE arm
+    at the 50% stop, is in-sample on 20-26 lots and below the 30-window floor), and a give-back
+    sells on noise and cuts some winners that would have run, each round trip costing the
+    spread plus about $0.12 in fees.
     """
 
     giveback_gate_dollars: float = 5.0
@@ -1841,7 +1847,12 @@ def fresh_printed_bid(sellable: float | None, printed_bid: float | None,
     The three conditions of :func:`quick_profit_bid` and nothing else (that function is this one
     followed by the tick rounding): a readable bid, a FRESH quote, a PRINTED bid -- the lower of
     ``sellable`` and the printed bid, so a freshmark-shifted number the book never printed can
-    neither trigger nor arm anything. Split out for the give-back rung (PROFIT-TURN), which
+    neither trigger nor arm anything UPWARD. **The other direction is real:** a corrected bid
+    that sits BELOW the printed one is the one returned, so it can fire a sale (the independent
+    verifier's oracle sold 187 of 800 one-second paths on a modelled-lower bid). On the Webull
+    real-time chain the mark is the mid and ``sellable`` is the bid, so that case is unreachable
+    there; it needs a corrected mark. It sells early at a bid the venue would still pay, never
+    at a price nobody offers. Split out for the give-back rung (PROFIT-TURN), which
     compares a bid with its own peak and must not have the tick rounding invent or hide a fall:
     rounding 4.03 and 4.02 both to 4.00 reads a falling bid as flat. On a real print (already
     on its tick) the two functions agree to the cent.
@@ -2231,8 +2242,9 @@ def should_exit(
             detail += f" (the mark shows {change:+.0%})"
         return ExitDecision(ExitReason.STOP, detail)
 
-    # 5b. GIVEBACK (PROFIT-TURN, 13 Oct 2026). The operator: "Whenever you see profits and
-    #     whenever you think it goes down, you have to exit it. Whatever gains you got."
+    # 5b. GIVEBACK (PROFIT-TURN, 13 Oct 2026). The operator, about 13:16 ET: "Whenever you
+    #     think that, whenever you see profits and or whenever you think it goes down, you have
+    #     to exit it. Whatever gains you got."
     #
     #     Placed after TARGET, QUICK_PROFIT and STOP -- every rule that already sells keeps its
     #     own name and its own price -- and before TRAIL, TREND and LOSER_CUT, so it only
@@ -2248,7 +2260,8 @@ def should_exit(
     #     the hour) is the entire difference this made in the replay: one lot, a description.
     #
     #     No copy of the rule lives here. ``giveback`` is the verdict of
-    #     `exit_arms.giveback_step`, which does not depend on how often the book is read; what
+    #     `exit_arms.giveback_step`, which a one-cent flicker does not trip at any read rate
+    #     (it is not invariant to the read rate: a faster read sells more often); what
     #     this block adds is the gate that the rung is on, a long lot, and -- the same defence
     #     in depth TREND applies to its bar -- that the bid it sells at is STILL fresh and
     #     printed on this call. An optional rung that can only sell early is withheld on doubt

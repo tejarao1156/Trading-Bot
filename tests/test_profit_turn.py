@@ -1,22 +1,26 @@
 """PROFIT-TURN (13 Oct 2026): a gain that turns is sold, the stop is a quarter, the cut stays off.
 
-The operator, 13 Oct 2026: "no hard +50% target and no hard clock, everything dynamic ... if you
-see some money ... hold, otherwise just sell; doesn't matter if it's 10% or 5% profit; we don't
-have to lose money", "you can put stop loss for minus 20%. So not 50%, but 20% or 25%. Do it
-intelligently.", and "Whenever you see profits and whenever you think it goes down, you have to
-exit it. Whatever gains you got." Paper account only.
+The operator, 13 Oct 2026, early morning (Eastern), in his own words: "Doesn't matter if it is 10%
+or 5% profit. We don't have to lose money. That's our main goal. Don't put hard stops on
+anything." and "But you can put stop loss for minus 20%. So not 50%, but 20% or 25%." and "Do it
+intelligently."; at about 13:16: "Whenever you think that, whenever you see profits and or
+whenever you think it goes down, you have to exit it. Whatever gains you got." Paper account
+only.
 
 What is built: a live ``ExitReason.GIVEBACK`` rung -- once a fresh printed bid has been +$5 above
 the price paid, sold when the bid is at least ``max(two ticks, 0.25 x the peak gain)`` below the
-highest one since the fill (:func:`tbot.risk.exit_arms.giveback_fraction_trigger`; independent of
-how often the book is read, and NOT the D7P5 shadow arm, which stays as defined) -- the paper
-default ``stop_fraction`` 0.25, the 10-minute loser cut left OFF (the replay of the live code
-lost on it: -$22 / -$18), a chart-reading exit with a producer (``exit_trend_mode`` "act" on
-paper, fed by the closed 1-minute bars the drive reads), and prod pinned to the old values at
-every door. What is NOT claimed: no design in the replay made money
-(the best was -$24 / -$18 / -$92 against about -$100 for the old ladder, in-sample, each set below
-the 30-window floor); a give-back sells on noise and cuts some winners that would have run, and
-the repository's own 2,014-session study found reversal exits worse than a plain hold.
+highest one since the fill (:func:`tbot.risk.exit_arms.giveback_fraction_trigger`; a one-cent
+flicker is not a sale at any read rate, but the rung is NOT invariant to the read rate: a faster
+read sees more peaks and sells more often; and it is NOT the D7P5 shadow arm, which stays as
+defined) -- the paper default ``stop_fraction`` 0.25, the 10-minute loser cut left OFF (the
+replay of the live code lost on it: -$22 / -$18), a chart-reading exit with a producer
+(``exit_trend_mode`` "act" on paper, fed by the closed 1-minute bars the drive reads), and prod
+pinned to the old values at every door (the TARGET cool-off and the THETA unreadable-theta charge
+excepted: those two reach a prod profile). What is NOT claimed: no design in the replay made
+money (the best was -$24 / -$18 / -$92 against -$88 / -$100 / -$167 for the old ladder as the
+research ran it on its sets A / A20 / B, in-sample, each set below the 30-window floor); a
+give-back sells on noise and cuts some winners that would have run, and the repository's own
+2,014-session study found reversal exits worse than a plain hold.
 
 Every test is named after the mistake it prevents.
 """
@@ -180,7 +184,8 @@ def test_a_gain_that_turned_was_held_to_the_clock():
 
 
 def test_a_stop_at_half_the_premium_was_the_only_floor_under_a_losing_lot(tmp_path):
-    """The other half of the operator's words: "not 50%, but 20% or 25%". Through the rules the
+    """The other half of the operator's words, a stop of minus 20 or 25 percent and not 50.
+    Through the rules the
     paper build ACTUALLY constructs from the shipped configuration (not a hand-built object): a
     lot down 26% on its bid is stopped; the old ladder held the same lot.
 
@@ -343,9 +348,12 @@ def test_a_one_cent_flicker_at_a_two_second_cadence_sold_every_gain():
 @pytest.mark.parametrize("step_s", [1, 2, 3, 15, 60])
 def test_the_giveback_rule_depended_on_how_often_the_book_was_read(step_s):
     """One price path (a piecewise-linear climb to +$8 and a fall), sampled every ``step_s``
-    seconds: whatever the cadence, the rung is armed on the same peak and sells on the first
-    reading at or under the same level. The sale price is a property of the path, not of the
-    polling interval."""
+    seconds: on THIS path the rung is armed on the same peak at every read rate and sells on the
+    first reading at or under the same level, and the one-cent flicker at 1.075 is never a sale.
+    What this pins is the flicker, not a general invariance: the rung is NOT invariant to the
+    read rate -- a faster read sees more peaks and sells more often (600 against 429 sales of 800
+    same-path hours read every second against every minute, in the independent verifier's run on
+    c8f4e8e). The live cycle is 60 s."""
     # knots in (seconds, bid): up to 1.08 over 10 minutes, a flicker, then down to 0.95
     knots = [(0, 1.00), (600, 1.08), (700, 1.075), (800, 1.08), (1500, 0.95)]
 
@@ -1250,16 +1258,70 @@ def test_a_ledger_giveback_loss_was_recovered_as_a_profit_sale_after_a_restart(m
 # ====================================================================== the replay table
 def test_the_replay_table_in_the_doc_was_not_the_one_the_code_printed():
     """``docs/profit-turn.md`` prints the old ladder and the new one on the same recorded real
-    lots. Pinned here so the doc and ``tests/profit_turn_replay.py`` cannot drift: the totals are
-    S1 (priced on the next recorded bid, net of $0.12 a round trip), eleven full-session lots
-    (set A) and fourteen (set B). A description of 11 to 14 real lots on 8 to 10 independent
-    windows against a floor of 30 -- not a finding."""
+    lots. This test READS the doc's two tables and the CLAUDE.md section 4 paragraph and compares
+    every published total with the replay (``tests/profit_turn_replay.py``) as it runs here, so
+    the doc, the section and the code cannot drift: one cent edited in the doc's table, or in the
+    section's prose, fails it. (An earlier version pinned the same totals as literals inside the
+    test and never opened the doc; the verifier edited a cent in the table and it stayed green.)
+    The totals are S1 (priced on the next recorded bid, net of $0.12 a round trip) and S0 (the
+    firing row's own bid), eleven full-session lots (set A) and fourteen (set B). A description of
+    11 to 14 real lots on 8 to 10 independent windows against a floor of 30 -- not a finding."""
     from tests import profit_turn_replay as rp
 
     full, every = rp.load_lots(full_paths_only=True), rp.load_lots()
     assert (len(full), len(every)) == (11, 14)
     a = {n: rp.summary(o) for n, o in rp.table(full).items()}
     b = {n: rp.summary(o) for n, o in rp.table(every).items()}
+
+    # --- the doc's two tables, read from the file, row for row against the replay just run
+    doc = (ROOT / "docs" / "profit-turn.md").read_text()
+
+    def doc_rows(heading):
+        """(wins, losses, total S1, total S0) of each row of the table that follows ``heading``."""
+        table = doc.split(heading, 1)[1].split("\n\n")[1]
+        out = []
+        for line in table.splitlines():
+            cells = [c.strip().strip("*") for c in line.strip().strip("|").split("|")]
+            if len(cells) >= 6 and cells[3].startswith(("-$", "+$", "$")):
+                out.append((int(cells[1]), int(cells[2]),
+                            float(cells[3].replace("$", "")), float(cells[4].replace("$", ""))))
+        return out
+
+    for heading, got in (("**Set A**", a), ("**Set B**", b)):
+        want = [(s["wins"], s["losses"], s["total_s1"], s["total_s0"]) for s in got.values()]
+        assert len(want) == 9, (heading, list(got))
+        assert doc_rows(heading) == want, (heading, doc_rows(heading), want)
+
+    # --- the prose that quotes the totals: the doc's "said in words" paragraph and CLAUDE.md
+    def money(x):
+        return f"-${abs(x):.2f}" if x < 0 else f"${x:.2f}"
+
+    def gap(x):
+        return f"{'+' if x >= 0 else '-'}${abs(x):.2f}"
+
+    def flat(text):
+        return " ".join(text.split())
+
+    sa1, oa1, sa0, oa0 = (a["SHIPS"]["total_s1"], a["OLD"]["total_s1"],
+                          a["SHIPS"]["total_s0"], a["OLD"]["total_s0"])
+    sb1, ob1, sb0, ob0 = (b["SHIPS"]["total_s1"], b["OLD"]["total_s1"],
+                          b["SHIPS"]["total_s0"], b["OLD"]["total_s0"])
+    assert sa0 < oa0, "the prose below says WORSE on set A priced on the firing row's bid"
+    said_in_words = flat(
+        f"{money(sa1)} against {money(oa1)} ({gap(sa1 - oa1)}) on A and {money(sb1)} against "
+        f"{money(ob1)} ({gap(sb1 - ob1)}) on B. **Priced on the firing row's own bid (S0) it is "
+        f"WORSE than the old ladder on set A**: {money(sa0)} against {money(oa0)} "
+        f"({gap(sa0 - oa0)}); on B it is better, {money(sb0)} against {money(ob0)} "
+        f"({gap(sb0 - ob0)}).")
+    assert said_in_words in flat(doc), said_in_words
+    section_4 = flat((ROOT / "CLAUDE.md").read_text())
+    want = (f"totals {money(sa1)} against the old ladder's {money(oa1)} ({money(sb1)} against "
+            f"{money(ob1)}) priced on the next recorded bid, and {money(sa0)} against "
+            f"{money(oa0)} (WORSE by ${abs(sa0 - oa0):.2f} on the first set; {money(sb0)} "
+            f"against {money(ob0)} on the second) priced on the firing row's own bid")
+    assert want in section_4, want
+
+    # --- and the same totals, pinned in the test, so a replay that moved is read before a doc is
     assert {n: s["total_s1"] for n, s in a.items()} == {
         "OLD": -29.32, "STOP25": -25.32, "CUT10": -51.32, "GB-D7P5": -44.32, "GB-LIVE": -25.32,
         "GB-LIVE+STOP25": -21.32, "SHIPS": -21.32, "SHIPS+CUT": -47.32, "OLD+TREND": -29.32}

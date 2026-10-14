@@ -465,8 +465,9 @@ DEFAULTS: dict[str, Any] = {
     "entry_decay_horizon_hours": 1.0,
     # --- the stop dial and the loser cut (STACK-1 / DYN-LITE, 13 Oct 2026) ---
     #
-    # The operator, 13 Oct 2026: no hard +50% target, no hard clock, "everything dynamic", a
-    # stop of minus 20 or 25 percent, "do it intelligently". What the replay allows
+    # The operator, 13 Oct 2026, early morning: not to wait for 50% either way, because it can
+    # be dynamic; "But you can put stop loss for minus 20%. So not 50%, but 20% or 25%." and
+    # "Do it intelligently." What the replay allows
     # (docs/audit/research/wk-dynamic-exit-replay-2026-10-13.md) is smaller, and these four keys
     # are exactly that and no more -- **as STACK-1 shipped them, all four at the values the
     # ladder has always had**, so that merge changed no exit decision on any path
@@ -500,12 +501,13 @@ DEFAULTS: dict[str, Any] = {
     # of this build seeds the defaults as rows; arming is `TBOT_LOSER_CUT_ENABLED=true` or an
     # edit of the row, never a flip of the default in this file.
     #
-    # --- PROFIT-TURN (operator, 13 Oct 2026, PAPER ONLY) -- the defaults above that moved:
-    # "no hard +50% target and no hard clock, everything dynamic ... if you see some money ...
-    # hold, otherwise just sell; doesn't matter if it's 10% or 5% profit; we don't have to lose
-    # money", "you can put stop loss for minus 20%. So not 50%, but 20% or 25%. Do it
-    # intelligently.", and "Whenever you see profits and whenever you think it goes down, you
-    # have to exit it. Whatever gains you got." Four decisions, one paragraph:
+    # --- PROFIT-TURN (operator, 13 Oct 2026, PAPER ONLY) -- the defaults above that moved.
+    # His words, as written (13 Oct, ET; the full set with dates is docs/profit-turn.md section
+    # 1 and CLAUDE.md section 4): early morning, "Doesn't matter if it is 10% or 5% profit. We
+    # don't have to lose money. That's our main goal. Don't put hard stops on anything." and
+    # "But you can put stop loss for minus 20%. So not 50%, but 20% or 25%."; about 13:16,
+    # "Whenever you think that, whenever you see profits and or whenever you think it goes down,
+    # you have to exit it. Whatever gains you got." Four decisions, one paragraph:
     #
     #   stop_fraction          0.50 -> 0.25. Prod: 0.50 pinned. **It ships WITHOUT the loser cut**
     #       (below), which the research's replay paired it with: a 20% stop alone was worth
@@ -525,7 +527,10 @@ DEFAULTS: dict[str, Any] = {
     #   giveback_enabled       NEW, True on paper: the GIVEBACK rung (see ExitRules). Prod: off,
     #       pinned. NOT the D7P5 shadow arm's "first reading below the previous one": that rule
     #       sells every gain at the first one-cent flicker once the book is read every second or
-    #       two, so the live rung is a drawdown from the PEAK, independent of the cadence.
+    #       two, so the live rung is a drawdown from the PEAK, which a one-cent flicker does not
+    #       trip at any read rate. It is NOT invariant to the read rate: a faster read sees more
+    #       peaks and sells more often (600 against 429 sales of 800 same-path hours read every
+    #       second against every minute); the live cycle is 60 s.
     #   giveback_gate_dollars  NEW, 5.0, 3 to 12: the printed bid must have been this many dollars
     #       a contract above the price paid before the rung can sell.
     #   giveback_fraction      NEW, 0.25, 0.10 to 0.50: sold once the fresh printed bid is at
@@ -533,8 +538,9 @@ DEFAULTS: dict[str, Any] = {
     #       $8 peak gain sells at +$6 or lower, a $20 peak at +$15 or lower).
     #
     # **What this does NOT claim.** No design in the replay made money: the best was -$24 / -$18 /
-    # -$92 against about -$100 for the old ladder on three sets of 20 to 26 real lots, in-sample,
-    # each below the 30-independent-window floor (11 to 17). A give-back sells on noise and cuts
+    # -$92 against -$88 / -$100 / -$167 for the ladder as it ran then (that study's BASE arm at
+    # the 50% stop) on its three sets of 20 to 26 real lots, in-sample, each below the
+    # 30-independent-window floor (11 to 17). A give-back sells on noise and cuts
     # some winners that would have run; each round trip pays the spread plus about $0.12. On the
     # 11 / 14 recorded lots of tests/profit_turn_replay.py the ladder as it ships (give-back +
     # stop 0.25 + the chart-reading exit, cut OFF) is -$21.32 against the old -$29.32 (set A,
@@ -766,8 +772,12 @@ DEFAULTS: dict[str, Any] = {
     # into the `ExitRules` the engine is built with; see
     # `test_exit_trailing_enabled_config.py`.
     "exit_trailing_enabled": True,
-    # The CHART-READING exit (PROFIT-TURN, operator 13 Oct 2026, PAPER ONLY): "whenever you
-    # think it is going up ... and if you think that it's going down you have to sell it".
+    # The CHART-READING exit (PROFIT-TURN, operator 13 Oct 2026, PAPER ONLY). About 13:20 ET he
+    # wrote: "It has to look into the graphs it has to look into graphs and everything before it
+    # makes trade that is what I'm trying to say and it doesn't have to be a hard 50% we will
+    # never reach 50 percent so whenever you think it is going up and if you think that it's
+    # going down you have to sell it". (One early message put the exit at the moment it might
+    # go up, where every later message said down; it was read as down.)
     # `ExitReason.TREND` sells a lot that is IN PROFIT (net of its sale; never a loss, design D2)
     # when TSLA's closed 1-minute bars break their own 10-bar channel against the position (a
     # call: a new 10-bar low; a put: a new 10-bar high) and the break still holds on the newest
@@ -1983,15 +1993,15 @@ PROD_PINNED: dict[str, Any] = {
     # pin: a tighter stop only sells sooner, and its range ends at the ladder's own 0.50.
     "loser_cut_enabled": False,
     # PROFIT-TURN (13 Oct 2026): the give-back rung and the 25% stop are the paper account's own
-    # decision (the operator's "Whatever gains you got" and "minus 20%. So not 50%, but 20% or
-    # 25%"). Prod runs the ladder it was measured on: no give-back, the ladder's own 0.50 stop,
+    # decision (his words are quoted whole in the block above and in docs/profit-turn.md
+    # section 1). Prod runs the ladder it was measured on: no give-back, the ladder's own 0.50 stop,
     # whatever a row or a line says. The stop is pinned rather than clamped to a ceiling (as
     # `max_position_fraction` is) because the instruction for prod is TODAY'S behaviour, and a
     # tighter prod stop would be a change to real-money exits nobody asked for.
     "giveback_enabled": PROFIT_TURN_ROLLBACK["giveback_enabled"],
     "stop_fraction": PROFIT_TURN_ROLLBACK["stop_fraction"],
-    # The chart-reading exit is the same decision (the operator's "if you think that it's going
-    # down you have to sell it"), paper only: prod's rung stays "off", as it always was.
+    # The chart-reading exit is the same decision (his 13:20 message, quoted whole at the
+    # `exit_trend_mode` default above), paper only: prod's rung stays "off", as it always was.
     "exit_trend_mode": TREND_ROLLBACK["exit_trend_mode"],
     # DECAY-HORIZON (13 Oct 2026): the shorter entry decay horizon is the paper account's own
     # decision (a one-hour horizon doubles the ceiling from 65% to 130% of premium a day, which

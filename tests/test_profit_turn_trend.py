@@ -1,7 +1,11 @@
 """PROFIT-TURN, the chart-reading exit: a rung that is switched on has to be able to fire.
 
-The operator, 13 Oct 2026: "look at the graphs ... whenever you think it is going up ... if you think
-that it's going down you have to sell it". ``ExitReason.TREND`` and ``donchian_trend_verdict`` were
+The operator, 13 Oct 2026, about 13:20 ET, in his own words: "It has to look into the graphs it has
+to look into graphs and everything before it makes trade that is what I'm trying to say and it
+doesn't have to be a hard 50% we will never reach 50 percent so whenever you think it is going up
+and if you think that it's going down you have to sell it". (One early message put the exit at
+the moment it might go up, where every later message said down; it was read as down.)
+``ExitReason.TREND`` and ``donchian_trend_verdict`` were
 written, tested and switched off on 24 Sep; the wiring audit of 13 Oct found that switching
 ``ExitRules.trend_mode`` to "act" alone was a SILENT NO-OP on base_tsla 9e5245d: no production code set
 the mode, no key existed, the engine never built a verdict and never passed ``trend_verdict=``, and
