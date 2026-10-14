@@ -552,6 +552,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # so in `opening_drive_enabled`, where it is visible as a switch rather
     # than as an arithmetic accident.
     "opening_drive_max_fires_per_day": (1, 20),
+    # How many ranked candidates a cycle records as shadow rows (`learning.shadow`), and how many
+    # contracts the record-only counterfactual recorder stages when the drive fires and buys
+    # nothing (LEARN-RICH-SHADOW). Read on the proposer's path (app.py), so it has a bound like
+    # every other number there: a row of 10 ** 6 would stage a million rows a cycle. Zero is
+    # inside the range on purpose, because the recorders already read n <= 0 as "record nothing".
+    "shadow_loop_top_n": (0, 20),
     # The move that counts as a drive, as a fraction of the official open.
     # 0.0005 is about $0.18 on a $360 underlying -- below the tick-level noise
     # the threshold exists to reject -- and 0.05 is a 5% gap, past which the
