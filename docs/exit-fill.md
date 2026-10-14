@@ -192,7 +192,8 @@ call moves with it and passes `watch_tick=` for a 5 s tick):
    cycle: no retry);
 2. the lot is still open in this book;
 3. the cycle has `EXIT_RETRY_MIN_LEFT_S` (6 s: the adapter's 4 s floor plus a 2 s poll) of its 30 s
-   deadline left, before the requote and after it. With no `started` clock (a direct drive) there is
+   deadline left, before the requote and after it, **and the venue's order-detail window has room
+   for the retry's worst case** (section 3.1). With no `started` clock (a direct drive) there is
    no budget and no retry;
 4. `_release_before_exit` is asked AGAIN (clock guard, standing protective sell, and "nothing else
    rests on the contract");
@@ -243,6 +244,55 @@ overstates the middle of the range) puts a drop of three ticks or more inside a 
 about 14% and two ticks or more at about 26%. **Three is a decision inside the range the data supports (two to six), not a
 measured optimum**; the in-cycle retry, a further dial down, covers the rest, and the cost of a
 tick that turns out unnecessary is none in every recorded fill (the venue sells at its bid).
+
+### 3.1 The venue's order window, and the 5 s tick (what a sale attempt can cost)
+
+The venue meters its order endpoints (order detail, open orders, history): 30 calls per 60 s on the
+sandbox and 2 per 2 s in production, and a call over the limit is a 429 -- on an order's poll, an
+order whose fate is unknown. HELD-WATCH-B's tick sells through the same exit function under an
+attempt budget (two a minute, one per contract per cycle, a 5 s submit) and refuses to start unless
+`WebullBroker.order_query_state(budget)` says the detail window has room for the attempt's worst
+case. The retry spends the same window, so it asks the same question of the same reading, and a
+tick never retries.
+
+Worst case per `submit` of budget `b` seconds (the adapter's own arithmetic: a detail poll every
+0.35 s until the 2.5 s cancel reserve, the cancel's confirming reads, and three more for the
+standing-sell release and re-arm): **4 s: 17, 5 s (a tick): 20, 6 s: 22, 8 s (the cycle's ceiling):
+28 detail calls**, one place, one cancel, and one open-orders read for the release.
+
+| attempt | place | cancel | detail (worst case) | open-orders reads |
+|---|---|---|---|---|
+| a tick's sale (first offer only; the tick's own 5 s budget) | 1 | 1 | 20 (HELD-WATCH-B's number, unchanged) | 1 |
+| the same with `exit_first_concession_ticks` 3 | 1 | 1 | 20 | 1 |
+| the 60 s cycle's first offer | 1 | 1 | up to 28 | 1 |
+| the 60 s cycle with the retry | 2 | 2 | up to 28 + the largest retry budget that fits the window | 3 |
+| a tick, in-cycle retry | **0** | **0** | **0** | **0** |
+
+* **The concession changes no count.** It is a price; `test_the_first_offer_made_more_venue_calls_
+  with_a_concession_than_without` counts place, cancel, detail and open-orders reads of a declined
+  first offer against the real adapter at dial 3 and at 0 and they are equal (1, 1, 2, 1 under the
+  test's fake clock; the worst-case arithmetic above is the bound, not these).
+* **A tick never retries in-cycle.** The call is `_retry_exit_in_cycle(..., watch_tick=True)`, which
+  returns before anything is read or sent; `test_a_tick_retried_in_cycle_and_spent_the_attempts_the_
+  watch_budget_counted` hands it a declined order and the real adapter's counters do not move, while
+  the same call from the 60 s cycle goes. The next tick, five seconds later, is the tick's retry, and
+  it is the watch's own attempt (counted by its budget).
+* **The cycle's retry cannot exhaust the window.** `Engine._retry_submit_budget` takes the largest
+  of 8, 6, 5 and 4 seconds, no more than the cycle has left, whose worst case fits in the room the
+  adapter reports; with none that fits there is no retry and the line says how much room there was
+  (`test_a_retry_started_with_the_order_detail_window_spent`: 6 left, 17 needed, one place). The
+  chosen budget is handed to the adapter (`test_the_retry_was_given_a_whole_eight_seconds_it_could_
+  not_afford`: 18 left after the first offer, so a 4 s retry). The whole cycle with a never-filling
+  venue stays inside 30 detail calls (`test_the_retry_left_a_cycle_with_more_order_calls_than_the_
+  window_holds`: 2 places, 2 cancels, 3 open-order reads, at most 30 detail).
+* **The retry makes the tick's gate refuse more often, in the safe direction.** The detail calls a
+  retry spends are in the window the tick's gate reads, so a minute that had a retry has less room
+  for a tick and the tick waits. It is the adapter's own count and does not see another process on
+  the key.
+* **A shorter retry has a shorter poll.** A 4 s budget is a 1.5 s poll window against the first
+  offer's 5.5 s: a fill that takes 2 s to land is cancelled first. That is the price of staying
+  inside the venue's limit, and the reason the retry is not sized at 8 s unconditionally. NOT
+  measured: how often a real retry gets the full 8 s.
 
 ## 4. The replay (a DESCRIPTION, below any floor)
 
@@ -320,7 +370,8 @@ hands the engine; a retry that is never above the declined offer; the watch tick
 prod door; the rollback rows against the sync tool; the boot line. Every named test was
 mutation-proven: the defect reinstated, the named test fails, the file restored, `git diff` clean.
 
-**Not verified:** any behaviour on the live venue; whether a retry at 5.5 s plus a requote fits a
+**Not verified:** any behaviour on the live venue; how many detail reads a real declined order
+takes (the counts above are the adapter's worst-case arithmetic and a scripted venue's fake clock); whether a retry at 5.5 s plus a requote fits a
 real cycle at the p99 (the budget is checked, not measured); the snapshot endpoint's real latency
 for one contract inside a cycle; whether `refresh` is allowed a request when the held watch has
 spent its share (it is skipped, never waited for, and the retry falls back to the cycle's book);
@@ -341,7 +392,9 @@ the factor of two; anything about an entry.
   first offer under the printed bid, and `exit_retry_max_in_cycle` (1) re-offers a declined exit
   inside the same cycle, a dial further down, only after the previous order is CONFIRMED terminal
   and the venue positively says nothing rests on the contract (never two live sells on one lot),
-  with 6 s of the cycle left, off the freshest stamped bid where one can be read. A rung that sells
+  with 6 s of the cycle left and the venue's order-detail window holding the retry's worst case,
+  off the freshest stamped bid where one can be read; a held-position watch tick never retries in
+  the cycle. A rung that sells
   a gain is not retried into a bid under the price paid. **Paper only, and enforced:** a prod
   profile or any real-money venue's credentials runs both at 0 at every door
   (`EXIT_FILL_PINNED`). Rollback needs no deploy and is two rows to **set**, not clear (both 0,
