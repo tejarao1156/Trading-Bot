@@ -59,6 +59,7 @@ from tbot.config import (
     CHART_GATE_RANGES,
     DYN_LITE_RANGES,
     ENTRY_DECAY_RANGES,
+    EXIT_FILL_RANGES,
     GIVEBACK_RANGES,
     HELD_WATCH_ACT_REFUSAL,
     HELD_WATCH_MODES,
@@ -430,6 +431,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "giveback_gate_dollars": GIVEBACK_RANGES["giveback_gate_dollars"],
     # The share of the peak gain a bid must give back to be sold, declared in the same place.
     "giveback_fraction": GIVEBACK_RANGES["giveback_fraction"],
+    # EXIT-FILL (13 Oct 2026): how an exit is OFFERED, declared ONCE in `config.EXIT_FILL_RANGES`
+    # and read by both doors. Zero is inside both (the limit at the printed bid, no retry: the
+    # rollback and what a prod profile runs). Ten ticks is $0.10, 15% of a $0.67 contract, where
+    # the 85% floor starts to bind; two retries because each spends up to 8 s of a 30 s cycle.
+    "exit_first_concession_ticks": EXIT_FILL_RANGES["exit_first_concession_ticks"],
+    "exit_retry_max_in_cycle": EXIT_FILL_RANGES["exit_retry_max_in_cycle"],
     # DECAY-HORIZON (13 Oct 2026): the hold the two entry decay filters price a contract
     # against, declared ONCE in `config.ENTRY_DECAY_RANGES` and read by both doors. 0.5 to 4.0
     # is a ceiling of 260% down to 32.5% of premium a day. 2.0 (the prod value and the way
