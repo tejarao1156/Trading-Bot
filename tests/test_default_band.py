@@ -408,7 +408,15 @@ def test_the_boot_named_a_band_row_below_the_default_as_a_rollback_or_a_seeded_c
     assert len(stale) == 1, seeded
     text = stale[0].getMessage()
     assert SEEDED_OR_ROLLBACK_WORDS in text and CLEAR_BY_NAME in text, text
+    # the words by LITERAL too, so a change to the shared constant cannot pass by agreeing with
+    # itself: both readings, and the statement that the new default is not what is running
+    assert "EITHER the operator's rollback" in text and "OR a copy an earlier boot seeded" in text
+    assert "then the new value is NOT running" in text and "cannot say which" in text, text
     assert f"skips an expiry more than +{seeded * 100:g} points" in text, text
+    # and the settings-table line (config_sync's) is a WARNING too, not an INFO that is never read
+    sync = [r for r in records if r.levelno == logging.WARNING
+            and r.getMessage().startswith(f"{KEY}: the settings table says {seeded!r}")]
+    assert len(sync) == 1 and CLEAR_BY_NAME in sync[0].getMessage(), seeded
     band_line = [r.getMessage() for r in records
                  if r.getMessage().startswith("opening drive rich-expiry band:")]
     assert len(band_line) == 1
