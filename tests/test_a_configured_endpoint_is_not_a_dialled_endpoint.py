@@ -64,6 +64,61 @@ ARMED = {
 }
 
 
+# --------------------------------------- the SDK's loggers leave this file as they came
+def _sdk_logger_names() -> list[str]:
+    """``webull`` and every ``webull.*`` logger that exists now."""
+    return sorted({"webull", *(n for n in list(logging.root.manager.loggerDict)
+                               if n.startswith("webull."))})
+
+
+def _sdk_logger_state() -> dict:
+    out = {}
+    for name in _sdk_logger_names():
+        lg = logging.getLogger(name)
+        out[name] = (lg.level, lg.propagate, lg.disabled, list(lg.handlers))
+    return out
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _what_the_sdk_loggers_were_when_this_file_began():
+    """The state of the SDK's loggers when this file's first test starts, for the witness at
+    the end of the file. Module scope: it is taken before any function-scoped fixture runs."""
+    return _sdk_logger_state()
+
+
+@pytest.fixture(autouse=True)
+def _the_sdk_loggers_leave_each_test_as_they_came():
+    """``test_a_clean_endpoint_is_dialled_exactly_as_it_was_configured`` builds the reader's
+    client, and the reader's ``_silence_sdk_logging`` sets the ``webull`` logger to CRITICAL with
+    ``propagate = False`` -- process-global state, never put back. Measured by the
+    FINAL-INTEGRATION verifier (14 Oct 2026): run before
+    ``test_webull_stream_probe.py::test_the_real_client_was_built_with_retries_or_logging_on``
+    it left that test comparing a handler list that pytest's own capture handlers (attached to
+    every non-propagating logger) had changed. The probe test was made order-independent; the
+    leak itself stayed. This puts the SDK's loggers back after EVERY test of this file: level,
+    propagation, ``disabled`` and the handlers that are not pytest's own (pytest attaches and
+    removes its capture handlers itself at each phase). A logger created inside the test goes
+    back to the defaults a new logger has."""
+    before = _sdk_logger_state()
+    yield
+    for name in _sdk_logger_names():
+        lg = logging.getLogger(name)
+        level, propagate, disabled, handlers = before.get(
+            name, (logging.NOTSET, True, False, None))
+        lg.setLevel(level)
+        lg.propagate = propagate
+        lg.disabled = disabled
+        if handlers is None:
+            continue
+        mine = [h for h in handlers if not type(h).__module__.startswith("_pytest")]
+        for handler in list(lg.handlers):
+            if handler not in mine and not type(handler).__module__.startswith("_pytest"):
+                lg.removeHandler(handler)
+        for handler in mine:
+            if handler not in lg.handlers:
+                lg.addHandler(handler)
+
+
 # --------------------------------------------------------------- the trap
 def test_a_dotenv_inline_comment_is_refused_as_an_endpoint_not_dialled(caplog):
     """The exact live value, refused, with the operator told why and how."""
@@ -261,3 +316,29 @@ def test_a_dotenv_value_containing_a_hash_is_never_truncated(tmp_path):
     finally:
         for k in keys:
             os.environ.pop(k, None)
+
+
+# ------------------------------------------------ the witness: nothing leaves this file
+def test_the_clean_endpoint_test_left_the_webull_logger_silenced_for_every_later_test(
+        _what_the_sdk_loggers_were_when_this_file_began):
+    """The named mistake: ``test_a_clean_endpoint_is_dialled_exactly_as_it_was_configured`` set
+    the ``webull`` logger to CRITICAL and cut it off from the root, and nothing put it back, so
+    every test file that sorts after this one met a silenced SDK logger.
+
+    Defined LAST, so by the file's own order it runs after the test above. It compares the SDK's
+    loggers with what they were when this file's first test began (not with a hard-coded
+    default: another file may have left them in a state of its own, and that is not this
+    file's to judge). Run alone it passes trivially; run as a file it fails the day the
+    restore fixture above stops restoring."""
+    began = _what_the_sdk_loggers_were_when_this_file_began
+    now = _sdk_logger_state()
+
+    def own(handlers):
+        return [h for h in handlers if not type(h).__module__.startswith("_pytest")]
+
+    for name, (level, propagate, disabled, handlers) in now.items():
+        was = began.get(name, (logging.NOTSET, True, False, []))
+        assert (level, propagate, disabled) == was[:3], (
+            f"{name}: level/propagate/disabled are {(level, propagate, disabled)}, "
+            f"this file found {was[:3]}")
+        assert own(handlers) == own(was[3]), f"{name}: handlers differ from what this file found"
