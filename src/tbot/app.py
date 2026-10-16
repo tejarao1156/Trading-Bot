@@ -7078,6 +7078,12 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
             "; ".join(f"{k}={band['values'][k]!r} [{band['sources'][k]}]" for k in RICH_BAND_KEYS))
         if band["problem"]:
             log.error("%s", band["problem"])
+        # DEFAULT-BAND (16 Oct 2026): the key is OLD, so a settings row below the new default is
+        # EITHER the operator's rollback OR a copy an earlier boot seeded from round 2's 0.09,
+        # and a value cannot say which. A WARNING every start, with the one command that clears
+        # it by name -- the same words and shape as the drive trigger's rows below.
+        if band.get("stale_row"):
+            log.warning("%s", band["stale_row"])
         return reading
     except Exception:
         log.exception("could not report the effective cost gate; trading is unaffected")

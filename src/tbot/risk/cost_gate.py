@@ -46,7 +46,11 @@ from tbot.config import (
     PROD,
     PROD_CEILINGS,
     RICH_BAND_KEY,
+    RICH_BAND_PREVIOUS,
     RICH_BAND_PROD,
+    RICH_BAND_ROLLBACK,
+    SEEDED_OR_ROLLBACK_WORDS,
+    rich_band_row_is_below_default,
 )
 from tbot.risk.exits import (
     SESSION_HOURS,
@@ -428,14 +432,21 @@ module's reading says once, at boot and on the Switches page, with the source of
 
 _RICH_BAND_WHAT = (
     "How many volatility points over the stock's realised volatility an expiry may be priced "
-    "before the OPENING DRIVE skips it as rich. 9 on paper by default (a decision to buy a "
-    "richer expiry rather than sit out, not a measured gain); 5 (the shared fair-value line, "
-    "the drive's own until 13 Oct 2026) on a prod profile and as the paper rollback; up to 25 "
-    "on paper. Only the drive reads it: the signal desk and the scoring keep +5.")
+    "before the OPENING DRIVE skips it as rich. 25 on paper by default (a decision to buy a "
+    "richer expiry rather than sit out, not a measured gain; the top of the range); 5 (the "
+    "shared fair-value line, the drive's own until 13 Oct 2026) on a prod profile and as the "
+    "shortest paper rollback, 9 the paper default of 13 to 16 Oct 2026. Only the drive reads "
+    "it: the signal desk and the scoring keep +5.")
+
+
+def _rollback_values_text() -> str:
+    """The documented rollback values as the boot and the page say them: ``0.09 or 0.05``."""
+    return " or ".join(f"{v:g}" for v in RICH_BAND_ROLLBACK)
 
 
 def _rich_band_reading(config: Mapping[str, Any],
-                       sources: Mapping[str, str] | None) -> dict[str, Any]:
+                       sources: Mapping[str, str] | None,
+                       remedy: Callable[..., str] | None = None) -> dict[str, Any]:
     """The drive's rich-expiry band in points, where it came from, and what buying through it pays.
 
     The sentence the boot logs and ``/api/switches`` serves, from the SAME function the selection
@@ -450,9 +461,18 @@ def _rich_band_reading(config: Mapping[str, Any],
     (outside the bounds, not a number, or a prod profile asking for more than the line): the doors
     keep the default for such a value, so this is a hand-built configuration; said anyway because
     an unread setting is how this key would go wrong in silence.
+
+    ``stale_row`` (DEFAULT-BAND) is a sentence only on a paper host whose SETTINGS ROW holds a legal
+    band below the built-in default. The key is OLD: every table seeded before the default moved
+    from 0.09 to 0.25 holds a copy of 0.09, a row outranks a default, and a value cannot say
+    whether the row was chosen or seeded. So the sentence says both readings, in the words the
+    drive trigger's rows use (:data:`tbot.config.SEEDED_OR_ROLLBACK_WORDS`), what the running band
+    is while it stands, and the command that clears it by name (``remedy``, when given). The caller
+    logs it at WARNING and the page draws it; it is not an error, because it may be the operator.
     """
     key = RICH_BAND_KEY
-    src = {k: (sources or {}).get(k, "unknown") for k in RICH_BAND_KEYS}
+    raw_src = {k: str((sources or {}).get(k, "unknown")) for k in RICH_BAND_KEYS}
+    src = dict(raw_src)
     prod = config.get("profile") == PROD
     if prod:
         src = {k: f"{v}; pinned at +{RICH_BAND_PROD * 100:g} points by the prod profile"
@@ -469,24 +489,52 @@ def _rich_band_reading(config: Mapping[str, Any],
             f"the shared fair-value line. Fix the value where it is set ({src[key]}).")
     example = None
     default_points = float(DEFAULTS[key]) * 100.0
+    below_default = (not prod and configured is not None and _same_number(configured, band)
+                     and rich_band_row_is_below_default(band))
     decision_note = ""
     rollback_note = ""
+    below_note = ""
+    stale_row = None
     if widened and not prod and abs(points - default_points) < 1e-9:
-        # The paper default is a DECISION, said where it is read (the lead, 13 Oct 2026, after
-        # the operator's "If it is not able to buy, then there's an issue with your thing,
-        # right?"): paying the extra points rather than sitting out, not a measured gain.
+        # The paper default is a DECISION, said where it is read (the operator, 13 and 14 Oct
+        # 2026: "If it is not able to buy, then there's an issue with your thing, right?" and
+        # "...so that we find all the different dogs [deals]."): paying up to this many points
+        # rather than sitting out, not a measured gain, and a cost per point that is the
+        # RICH-FREQUENCY study's figure and was not re-measured for twenty-five.
         decision_note = (
-            f". This is paper's default since 13 Oct 2026: with the shared +{FAIR_BAND * 100:g} "
-            f"line the drive bought nothing on the recorded books (the nearest legal expiry read "
-            f"over it on every cycle), so paper pays the extra points rather than sit out. A "
-            f"decision to buy a richer expiry, not a measured gain: the RICH-FREQUENCY study put "
-            f"the part above the +{FAIR_BAND * 100:g} line at about $10 to $16 of a $100 ask. "
-            f"Rollback: set {key} to {RICH_BAND_PROD:g} and restart")
+            f". This is paper's default since the operator's 14 Oct 2026 decision: with the "
+            f"shared +{FAIR_BAND * 100:g} line the drive bought nothing on the recorded books "
+            f"(the nearest legal expiry read over it on every cycle), and with round 2's "
+            f"+{RICH_BAND_PREVIOUS * 100:g} it bought nothing on 14 Oct (75+ cycles, no order; "
+            f"the least rich expiry read +9.3 to +11.5) or on 16 Oct (least rich +14.5), so "
+            f"paper pays up to +{default_points:g} points rather than sit out. A decision to buy "
+            f"a richer expiry, not a measured gain: the RICH-FREQUENCY study put the part above "
+            f"the +{FAIR_BAND * 100:g} line at about $10 to $16 of a $100 ask, a figure "
+            f"taken from that study and not re-measured for +{default_points:g}, and a "
+            f"read-only replay found richer contracts did not lose more over an hour (confounded "
+            f"with days to expiry and delta, seven clusters, below the thirty-observation "
+            f"floor), which is not evidence that they win. "
+            f"Rollback: set {key} to {_rollback_values_text()} and restart")
     if not prod and not widened and default_points > FAIR_BAND * 100.0:
         rollback_note = (
             f". This host is running the ROLLBACK: paper's default is +{default_points:g} "
             f"(a decision to buy a richer expiry rather than sit out), and +{points:g} comes "
             f"from {src[key]}")
+    if below_default and widened:
+        # Between the shared line and the default: a rollback to round 2's +9, an intermediate
+        # row, or a copy an earlier boot seeded. Said in the reading whatever its source is.
+        below_note = (
+            f". This host is running +{points:g}, BELOW paper's default of +{default_points:g} "
+            f"(the operator's 14 Oct 2026 decision), and +{points:g} comes from {src[key]}")
+    if below_default and raw_src[key].startswith("settings row"):
+        fix = f" Clear it by name: {remedy(key)}. Then restart." if remedy is not None else ""
+        stale_row = (
+            f"RICH BAND ROW BELOW THE NEW DEFAULT: settings row {key} holds {configured!r} "
+            f"(+{points:g} points) and the built-in paper default is {DEFAULTS[key]!r} "
+            f"(+{default_points:g} points); a settings row outranks a default. This row is "
+            f"{SEEDED_OR_ROLLBACK_WORDS}. While it stands this process skips an expiry more than "
+            f"+{points:g} points over realised, where +{default_points:g} was decided. A bare "
+            f"--apply keeps it.{fix}")
     if widened:
         model, at_realised = example_reprice(band)
         example = {
@@ -508,7 +556,7 @@ def _rich_band_reading(config: Mapping[str, Any],
             f"is struck on the {EXAMPLE_CLOCK:g} session clock), so about "
             f"${(model - at_realised) * 100.0:.0f} a contract of what it costs is that "
             f"difference. A relative-value reading, not a forecast of profit or loss"
-            f"{decision_note}")
+            f"{decision_note}{below_note}")
     else:
         text = (
             f"the opening drive skips an expiry priced more than +{points:g} points over the "
@@ -520,14 +568,18 @@ def _rich_band_reading(config: Mapping[str, Any],
         "values": {key: configured},
         "defaults": {key: DEFAULTS[key]},
         "prod_value": RICH_BAND_PROD,
+        "previous_default": RICH_BAND_PREVIOUS,
         "sources": src,
         "band": band,
         "band_points": round(points, 4),
+        "default_points": round(default_points, 4),
         "shared_line_points": round(FAIR_BAND * 100.0, 4),
         "widened": widened,
+        "below_default": below_default,
         "example": example,
         "text": text,
         "problem": problem,
+        "stale_row": stale_row,
         "what": {key: _RICH_BAND_WHAT},
     }
 
@@ -671,5 +723,5 @@ def cost_gate_reading(config: Mapping[str, Any],
         "what": dict(_WHAT),
         "caps": _caps_reading(config, sources, remedy),
         "entry_decay": _entry_decay_reading(config, sources),
-        "rich_band": _rich_band_reading(config, sources),
+        "rich_band": _rich_band_reading(config, sources, remedy),
     }
