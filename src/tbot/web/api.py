@@ -256,6 +256,32 @@ def _cycle_seconds(config: Mapping[str, Any] | None) -> float:
     return value if math.isfinite(value) and value > 0 else 60.0
 
 
+def _cadence_payload(state: Any) -> dict[str, Any] | None:
+    """The ``cadence`` object ``/api/status`` serves, or ``None`` with no monitor.
+
+    ``None`` means this process was built without the guard (a hand-made state), and
+    the page then draws nothing about it. A monitor that raises is not allowed to
+    take the route with it, and is not allowed to read as calm either: it is served
+    as ``unknown`` with a sentence, which the page draws as a warning. Display only.
+    """
+    monitor = getattr(state, "cadence", None)
+    if monitor is None:
+        return None
+    try:
+        portfolio = getattr(state, "portfolio", None)
+        held = None
+        if portfolio is not None:
+            held = sum(1 for p in (getattr(portfolio, "open_positions", None) or ())
+                       if getattr(p, "quantity", 0))
+        return monitor.snapshot(open_positions=held).as_json()
+    except Exception:
+        log.exception("the cadence snapshot could not be built")
+        return {"state": "unknown", "in_session": None,
+                "message": ("the bot's cycle cadence could not be read, so this page "
+                            "cannot say whether the loop is running on time"),
+                "power": {"state": "unknown"}, "last_gap": None}
+
+
 def _liveness_bound_s(config: Mapping[str, Any] | None) -> float:
     """How old the heartbeat may be before the bot reads as not running."""
     return max(_STALE_AFTER_S, 3.0 * _cycle_seconds(config))
@@ -1026,6 +1052,17 @@ class DashboardState:
     and does not need a model. Nothing in the API writes to it."""
 
     last_heartbeat: dt.datetime | None = None
+    cadence: object | None = None
+    """The loop's own rhythm (:class:`tbot.ops.cadence.CadenceMonitor`), or ``None``.
+
+    Written once by ``app._build_cadence`` and fed by the loop; read by
+    ``/api/status`` (the ``cadence`` object, and the ``live``/``run_state`` fields
+    that must not read healthy while the loop is asleep). It is the only reading
+    here that can say a loop is stalled to a page served by the very process whose
+    loop is not turning: ``last_heartbeat`` goes stale too, but it says only that,
+    while the monitor says how many cycles ran, the longest gap, and what the host's
+    power state is. Nothing in the API writes to it.
+    """
     # ``router_status`` used to live here, and ``/api/router`` served it.
     # Nothing in src or tests ever assigned it, so the endpoint answered
     # ``{"available": false}`` to every request the process ever received --
@@ -5844,13 +5881,15 @@ def _read_exit_arm_facts(ro: sqlite3.Connection) -> dict[str, Any]:
     "no rows" would tell the reader that nothing was graded.
     """
     from tbot.storage.exit_shadow import load_exit_shadow
-    from tbot.storage.shadow import degraded_windows
+    from tbot.storage.shadow import all_degraded_windows
 
     rows = load_exit_shadow(ro)
     read = read_round_trips(ro)
     if read is None:
         raise sqlite3.OperationalError("the trade ledger could not be read")
-    windows = [(w.start, w.end) for w in degraded_windows(ro)]
+    # The union: the desk could not exit, and the host ran no cycle for part of
+    # a session. One exclusion rule (CLAUDE.md 5) with two detectors.
+    windows = [(w.start, w.end) for w in all_degraded_windows(ro)]
     return {"rows": rows, "trips": read[0], "degraded": windows}
 
 
@@ -7617,10 +7656,27 @@ def create_app(state: DashboardState) -> FastAPI:
         session = session_for(now.astimezone(ET).date())
         view = state.view
         last = view.cycle
+        # A fresh heartbeat says the loop ran a cycle a moment ago. It does not say it
+        # has been running: on 16 Oct 2026 a host that slept for six hours woke, ran one
+        # cycle, and this route read `live: true` over a session in which it had run
+        # five. `live` is therefore the heartbeat AND the cadence not being `asleep`,
+        # and `run_state` says `asleep` in the same case (the page draws the cadence
+        # banner for it, not "BOT NOT RUNNING": the loop is turning again, it just was
+        # not). A stale heartbeat keeps its own, harsher word.
+        cad = _cadence_payload(state)
+        asleep = cad is not None and cad.get("state") == "asleep"
+        run_state = state.run_state
+        if asleep and run_state in ("live", "starting"):
+            run_state = "asleep"
         return {
-            "live": state.is_live,
+            "live": state.is_live and not asleep,
             "heartbeat_age_s": _age(state.last_heartbeat),
-            "run_state": state.run_state,
+            "run_state": run_state,
+            # The loop's own rhythm: cycles in the last 30 minutes against the number
+            # expected, the longest gap, the age of the last cycle, the state and since
+            # when, the thresholds it was judged against, the host's power state and the
+            # last gap it closed. Absent only when no guard is wired.
+            "cadence": cad,
             "level": str(last.level) if last else None,
             # None before any cycle has looked: "nobody has checked" is not a
             # measured "closed" (BLIND-RUN-BCD-W5, survivor 61).

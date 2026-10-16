@@ -24,8 +24,9 @@ from tbot.learning.shadow import stats_for
 from tbot.storage.shadow import (
     ARM_SIGNALS,
     DETECTS,
+    HOST_GAP_DETECTS,
     RICH_LIFTED_SIGNAL,
-    degraded_windows,
+    all_degraded_windows,
     load_arm_sessions,
     load_context,
     load_shadow_predictions,
@@ -57,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
         # ``graded_by_signal`` already computes and tests -- it was built,
         # tested and never called from here, which let a resolved-during-
         # outage row count as evidence about a strategy.
-        windows = degraded_windows(conn)
+        windows = all_degraded_windows(conn)
         # What the counterfactual rows were measured on (the sibling table; empty on a ledger
         # no build with it has written to, which is not an error).
         context = load_context(conn, RICH_LIFTED_SIGNAL)
@@ -96,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     print(f"degraded window(s) found: {len(windows)} "
-         f"(searched for: {DETECTS})")
+         f"(searched for: {DETECTS}; and {HOST_GAP_DETECTS})")
     for w in windows:
         print(f"  {w.describe()}")
 

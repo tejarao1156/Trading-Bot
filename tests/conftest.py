@@ -1028,3 +1028,25 @@ def _unstamped_commission():
     fees._commission_per_contract = None
     yield
     fees._commission_per_contract = None
+
+
+@pytest.fixture(autouse=True)
+def _no_test_spawns_pmset():
+    """No test starts a ``pmset`` process, and none reads this machine's power.
+
+    ``tbot.ops.cadence.run_pmset`` and ``run_ioreg`` are the only subprocesses the
+    host-cadence guard starts (read-only, 2 s timeout, off the cycle). ``build()``
+    reads them once at boot and ``/api/status`` asks for them on every poll, so
+    without this every test that builds an application or hits the status route
+    would run them on the developer's Mac and be a statement about whether the
+    laptop was plugged in and its lid open. A test that cares injects its own
+    runners into ``PowerReader``; this only replaces the module's defaults, looked
+    up at call time.
+    """
+    import tbot.ops.cadence as cadence
+
+    original = cadence.run_pmset, cadence.run_ioreg
+    cadence.run_pmset = lambda timeout_s=2.0: None
+    cadence.run_ioreg = lambda timeout_s=2.0: None
+    yield original          # a test that checks the real runners asks for this fixture by name
+    cadence.run_pmset, cadence.run_ioreg = original

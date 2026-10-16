@@ -1770,6 +1770,21 @@ DEFAULTS: dict[str, Any] = {
     # above, it is the watchdog's timeout and guards nothing. See
     # `tbot.ops.hostclock`.
     "host_sleep_gap_s": 20.0,
+    # --- host cadence (CADENCE-GUARD) ---
+    # The loop's own rhythm, judged on the in-session part of the gap between
+    # cycle starts (`tbot.ops.cadence`). MEASURED (logs/tbot.err.log and the 16 Oct
+    # cadence audit): on healthy sessions since 21 Sep, 5,425 gaps with p50 60 s, p99
+    # 61 s, p99.9 63.6 s, MAX 72 s, none over 90 s. A gap over `cadence_late_factor`
+    # periods (1.5: 90 s) is `late` (the ladder reads the pseudo-source degraded:
+    # half size); at `cadence_act_factor` periods (2: 120 s) the ladder reads it dead
+    # (critical: L2, no new entries that cycle); at `cadence_asleep_s` (180 s, three
+    # periods, the OPS-D1 between-cycle wake line) the page says `asleep`.
+    # Visibility and recording only: it adds no entry rule, no exit rule and no
+    # price. Applies on every profile, prod included, because it places nothing.
+    # Bounded 1.5 to 10 periods and 120 to 3600 s.
+    "cadence_late_factor": 1.5,
+    "cadence_act_factor": 2.0,
+    "cadence_asleep_s": 180.0,
     # --- the gated shadow model layer ---
     # Every key below is read by `tbot.llm.budget.LlmSettings.from_config` and by
     # nothing else, is a HOST decision (all are in `NEVER_SHARED`: a settings row
@@ -2407,6 +2422,12 @@ ENV_RANGES: dict[str, tuple[float, float]] = {
     # A limit that `0` or `1e9` would silently switch off is not a limit: the
     # sleep guard's own range, the same one the settings table enforces.
     "host_sleep_gap_s": (5.0, 300.0),
+    # The host-cadence guard's two thresholds (`ops/cadence.py`): the same ranges
+    # the settings table enforces, for the same reason -- a limit a typo can
+    # switch off is not a limit.
+    "cadence_late_factor": (1.5, 10.0),
+    "cadence_act_factor": (1.5, 10.0),
+    "cadence_asleep_s": (120.0, 3_600.0),
 }
 """The values an environment override may take at all, closed at both ends.
 

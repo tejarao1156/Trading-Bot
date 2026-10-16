@@ -166,7 +166,14 @@ from tbot.llm.client import OpenRouterClient
 from tbot.llm.quota import QuotaLedger
 from tbot.llm.router import DEFAULT_MODELS, DEFAULT_QUOTAS, FreeFirstRouter
 from tbot.market_calendar import ET, session_for
-from tbot.ops.health import CapabilityLadder, SourceRegistry
+from tbot.ops.cadence import (
+    HOST_CADENCE_SOURCE_NAME,
+    CadenceMonitor,
+    WakeSeen,
+    WakeWatcher,
+    span_text,
+)
+from tbot.ops.health import CadenceSource, CapabilityLadder, SourceRegistry
 from tbot.ops.hostclock import HostClock, gap_threshold_s, hidden_seconds, real_host_clock
 from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
 from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
@@ -242,6 +249,12 @@ from tbot.storage.health_log import (
 )
 from tbot.storage.held_watch import HeldWatchRecorder
 from tbot.storage.history import record_snapshot
+from tbot.storage.host_gap import (
+    host_gaps,
+    last_cycle_instant,
+    note_cycle_instant,
+    record_host_gap,
+)
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
@@ -1366,6 +1379,25 @@ class Application:
     ``/api/account`` and ``/api/health``, the per-period INFO line, and the recorder's file.
     **Across a restart:** nothing in it is relied on (see :class:`HeldWatch`).
     """
+    cadence: CadenceMonitor | None = None
+    """The loop's own rhythm (CADENCE-GUARD, ``docs/host-cadence.md``), or ``None``.
+
+    **Writer:** :meth:`_observe_cadence`, once per cycle on the loop thread, right
+    after ``Engine.begin_cycle`` and before ``Engine.tick``. **Readers:** the
+    capability ladder through the critical ``host_cadence`` source (the status the
+    cycle's start fixed), ``/api/status`` ``cadence`` and the dashboard's global
+    strip (the open gap, which keeps growing while the loop is silent), the
+    ``session_gap`` WARNING, and the degraded windows the shadow record excludes.
+    **Across a restart:** the instants are memory; the latest is also on disk
+    (``heartbeat``) and every closed gap is a ``host_gap`` row, so the first cycle
+    of a new process is measured against the previous process's last. ``None`` is a
+    hand-built ``Application``: the loop is then the loop it was.
+    """
+    _wake_watcher: object | None = field(default=None, repr=False)
+    """The poll thread that notices a host wake within seconds (:class:`WakeWatcher`)."""
+    _woke_early: bool = False
+    """The wake poll cut the loop's idle wait short; ``run`` clears ``_wake`` for it so the
+    shared stop event is not left set (which would make every later wait return at once)."""
     _cycle_running: bool = False
     """True from the moment :meth:`run` hands control to :meth:`run_once` until it returns or
     raises. The watch reads it and asks nothing while it is set: a tick is the idle gap's, and a
@@ -1447,6 +1479,9 @@ class Application:
         begin_cycle = getattr(self.engine, "begin_cycle", None)
         if callable(begin_cycle):
             begin_cycle(at)
+        # The loop's own rhythm: this cycle's start, measured against the last one.
+        # Before the tick, so the ladder this cycle evaluates already reads it.
+        self._observe_cadence()
         # The bar clock, FIRST, before anything that can raise (WB-D, design
         # 4.4): every read of the Webull book this cycle is made at this one
         # instant, so a failing rate refresh or bar refresh cannot leave a stale
@@ -1772,6 +1807,7 @@ class Application:
             signal.signal(signal.SIGTERM, self.request_stop)
 
         interval = float(self.config["cycle_seconds"])
+        self._start_wake_watcher(max_cycles)
         # Kept only for a FINITE run, whose caller asked for a count and reads
         # what came back. An indefinite run is the service: `_supervised`
         # discards the list, and appending every CycleResult -- decisions,
@@ -1782,6 +1818,12 @@ class Application:
         while not self._stop and not self._restart_loop:
             if max_cycles is not None and done >= max_cycles:
                 break
+            if self._woke_early:
+                # The wake poll ended the idle wait so this cycle starts now. `_wake` is the
+                # stop event too: leave it set and every later wait returns at once.
+                self._woke_early = False
+                if not (self._stop or self._restart_loop):
+                    self._wake.clear()
             started = time.monotonic()
             self._cycle_running = True
             try:
@@ -2527,6 +2569,126 @@ class Application:
         except Exception:
             log.exception("account snapshot not recorded; cycle unaffected")
 
+    def _start_wake_watcher(self, max_cycles: int | None) -> None:
+        """Start the host-wake poll for an indefinite run. Never raises.
+
+        Not for a finite run (``--once``, ``--cycles N``, a test): those callers asked
+        for a count and read what came back. One thread for the life of the process;
+        a supervisor restart of the loop finds it alive and does nothing. It ends by
+        itself when the process is told to stop.
+        """
+        if max_cycles is not None or self.cadence is None:
+            return
+        try:
+            watcher = self._wake_watcher
+            if watcher is None:
+                clock = getattr(self.engine, "host_clock", None) or real_host_clock
+                watcher = WakeWatcher(
+                    clock, threshold_s=gap_threshold_s(self.config),
+                    on_wake=self._on_host_wake, should_stop=lambda: self._stop)
+                self._wake_watcher = watcher
+            watcher.start()
+        except Exception:
+            log.exception("the host wake poll could not be started; a wake is noticed "
+                          "by the cycle that follows it instead")
+
+    def _on_host_wake(self, seen: WakeSeen) -> None:
+        """The host came back from sleep (called on the poll thread). Never raises.
+
+        Tells the monitor (the next gap's evidence, a fresh lid and power read) and, when
+        the loop is idling between cycles, cuts the rest of that wait so the first cycle
+        starts at once: the loop's wait runs on the monotonic clock, which did not advance
+        while the host slept, so without this a 45-second dark wake is spent finishing a
+        wait and the cycle gets the seconds that are left. A cycle already running is left
+        alone (the in-cycle guard handles it). It places nothing and decides nothing.
+        """
+        try:
+            monitor = self.cadence
+            if monitor is not None:
+                monitor.note_wake(seen)
+            idle = not self._cycle_running and not (self._stop or self._restart_loop)
+            log.warning(
+                "host_wake: the host slept; its wall clock ran %s ahead of its monotonic "
+                "clock (seen at %s ET). %s", span_text(seen.hidden_s),
+                seen.at.astimezone(ET).strftime("%H:%M:%S"),
+                "The idle wait is cut short so the first cycle starts now; it reconciles "
+                "with the venue before it decides, and the capability ladder reads the "
+                "gap." if idle else "A cycle is running; it is left alone.")
+            if idle:
+                self._woke_early = True
+                self._wake.set()
+        except Exception:
+            log.exception("the host wake could not be handled")
+
+    def _observe_cadence(self) -> None:
+        """Record that a cycle is beginning, and write down any gap it closes.
+
+        The host-cadence guard's writer (``tbot.ops.cadence``). Reads the same
+        ``(wall, monotonic)`` pair the engine's own sleep guard reads, so one fake
+        clock steers both in a test. For the cycle that ends a gap it (1) updates
+        the ``host_cadence`` health row the ladder judges, (2) writes the gap as a
+        degraded window -- the learning exclusion CLAUDE.md 5 already requires --
+        and (3) says ``session_gap`` once at WARNING: the sentence names the minutes
+        in which no exit was evaluated and every open position.
+
+        **Visibility and recording only.** It places nothing, sizes nothing and
+        reads no price; the one thing it feeds the trading path is the status of a
+        registry row. Never raises: a failing guard is logged and the cycle goes on.
+        """
+        monitor = self.cadence
+        if monitor is None:
+            return
+        try:
+            clock = getattr(self.engine, "host_clock", None) or real_host_clock
+            wall, _ = clock()
+            gap = monitor.observe(wall)
+            row = self.registry.sources.get(HOST_CADENCE_SOURCE_NAME)
+            if isinstance(row, CadenceSource):
+                row.update(monitor.ladder_state(), monitor.last_cycle() or wall,
+                           gap.message() if gap is not None else "")
+            persist = self.conn is not None and not self.read_only
+            if persist:
+                note_cycle_instant(self.conn, wall)
+            if gap is not None:
+                self._report_session_gap(monitor, gap, persist=persist)
+        except Exception:
+            log.exception("the cadence guard failed; the cycle goes on without it")
+
+    def _report_session_gap(self, monitor: CadenceMonitor, gap, *, persist: bool) -> None:
+        """The record and the WARNING for one closed gap. Never raises."""
+        try:
+            portfolio = getattr(self.engine, "portfolio", None)
+            held = sorted(str(p.occ_symbol)
+                          for p in (getattr(portfolio, "open_positions", None) or ())
+                          if getattr(p, "quantity", 0))
+            power = monitor.power.read()
+            if persist:
+                record_host_gap(self.conn, gap, {
+                    "thresholds": monitor.th.as_json(),
+                    "power": power.as_json(),
+                    "open_positions": held,
+                    "state": gap.state,
+                    "entries_blocked": gap.entries_blocked,
+                    "host_slept_s": gap.slept_s,
+                    "wall_s": round(gap.wall_s, 1),
+                    "in_session_s": round(gap.in_session_s, 1),
+                    "after_restart": gap.after_restart,
+                })
+            at_stake = (f"open position(s) left unwatched: {', '.join(held)}" if held
+                        else "no position was open")
+            source = ("the previous process's last cycle" if gap.after_restart
+                      else "the previous cycle")
+            log.warning(
+                "session_gap: %s. Exits were not evaluated for %s; %s. Measured from "
+                "%s; power: %s%s. This cycle is judged %s, so the capability ladder "
+                "reads the host_cadence source %s and no new entry is proposed until "
+                "it recovers; exits run first.",
+                gap.message(), span_text(gap.in_session_s), at_stake, source,
+                power.state, "" if power.charge_pct is None else f" {power.charge_pct}%",
+                gap.state.upper(), "dead" if gap.entries_blocked else "degraded")
+        except Exception:
+            log.exception("the session gap could not be reported")
+
     def _record_capability(self, now: dt.datetime) -> None:
         """One ``capability_event`` row per change of the ladder's reading.
 
@@ -3214,6 +3376,14 @@ class Application:
         # temp data dir: a second `main(['--status'])` wrote lessons.json, its
         # .bak and trials.json. The clients below are still closed.
         writers = not self.read_only
+        # The host-wake poll ends with the process (it is a daemon, and also stops on its own
+        # when `_stop` is set; this makes it prompt).
+        watcher = self._wake_watcher
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:
+                log.exception("the host wake poll could not be stopped")
         if writers and self.learning is not None:
             self.learning.save()
         # The lab's heartbeat is written when a five-minute bucket closes, so
@@ -3993,6 +4163,60 @@ def _register_sources(registry: SourceRegistry, env: Mapping[str, str] | None = 
     registry.register(WEBULL_CHAIN_SOURCE_NAME, critical=True,
                       expected_gap_s=WEBULL_CHAIN_EXPECTED_GAP_S, sparse=False,
                       group=CHAIN_GROUP)
+
+
+def _build_cadence(config: dict, registry: SourceRegistry, dashboard, conn, *,
+                   read_only: bool) -> CadenceMonitor:
+    """The host-cadence monitor, its ladder row and its boot lines (CADENCE-GUARD).
+
+    The row is critical: a loop that is not turning is the one failure every other
+    source's freshness check is blind to. Its status is the class of the gap each
+    cycle's start closes (``CadenceSource``), so the ladder reads it exactly as it
+    reads a feed. The monitor is seeded from the ledger -- the previous process's
+    last cycle instant and its recent gaps -- so a restart in the middle of a
+    session is a recorded gap and the page's notice survives it.
+
+    The power read at boot is one synchronous ``pmset`` with a 2 s timeout, skipped
+    for a reporting process; on battery it is logged once at WARNING, with the
+    reason it matters. Never raises.
+    """
+    monitor = CadenceMonitor(config)
+    registry.sources[HOST_CADENCE_SOURCE_NAME] = CadenceSource(
+        name=HOST_CADENCE_SOURCE_NAME, critical=True,
+        expected_gap_s=monitor.th.period_s, sparse=False, group=None,
+        monitor=monitor)
+    dashboard.cadence = monitor
+    try:
+        if conn is not None:
+            monitor.seed(last_cycle_instant(conn), host_gaps(conn, limit=5))
+    except Exception:
+        log.exception("the previous process's cadence could not be read; the first "
+                      "cycle is measured against nothing")
+    th = monitor.th
+    log.info("host cadence guard: a cycle is expected every %.0fs; a gap over %.0fs "
+             "is LATE (the ladder reads the host_cadence source degraded), %.0fs or more "
+             "stops new entries for that cycle (dead, critical) and %.0fs or more inside "
+             "the session is ASLEEP. Visibility and recording only; it changes no entry "
+             "rule, no exit rule and no price.",
+             th.period_s, th.late_after_s, th.act_after_s, th.asleep_after_s)
+    if not read_only:
+        try:
+            power = monitor.power.refresh_now()
+            if power.on_battery:
+                charge = "" if power.charge_pct is None else f" at {power.charge_pct}%"
+                if power.lid == "closed":
+                    charge += ", lid closed"
+                log.warning(
+                    "host power: ON BATTERY%s. A closed lid on battery puts this Mac to "
+                    "sleep whatever caffeinate is running, and a sleeping host runs no "
+                    "cycle (6 of the 10 sessions to 16 Oct 2026). Plug in, or keep the "
+                    "lid open; the bot cannot override this.", charge)
+            else:
+                log.info("host power: %s%s", power.state,
+                         "" if power.charge_pct is None else f" ({power.charge_pct}%)")
+        except Exception:
+            log.exception("the host power state could not be read at boot")
+    return monitor
 
 
 def publish_view(state, snapshot, clusters, *, config: dict,
@@ -8555,6 +8779,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # by test, because an interface that can act on the bot is a second
     # path into the market that bypasses the risk engine.
     dashboard.conn = conn
+    # The loop's own rhythm, registered as one more critical source for the ladder and
+    # attached to the page. Built after the ledger so the previous process's last
+    # cycle and its recorded gaps are known before the first cycle of this one.
+    cadence = _build_cadence(config, registry, dashboard, conn, read_only=read_only)
     # How many configurations this project has ever evaluated. The readiness
     # gate widens its interval by it, so a result selected from many attempts is
     # not read as though it were the only one tried.
@@ -8920,7 +9148,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         discovered_entries=discovered_entries,
         notifier=notifier,
         webull_chain_armed=webull_chain_armed,
-        bar_stage=bar_stage,
+        bar_stage=bar_stage, cadence=cadence,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         option_book=option_book,
         premarket=premarket, _premarket_feed=premarket_feed,

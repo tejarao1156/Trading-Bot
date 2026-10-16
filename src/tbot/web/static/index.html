@@ -5381,9 +5381,36 @@ function globalAlerts(D){
     const rsx=st.run_state||(st.live?"live":"stale");
     if(rsx==="starting")
       out.push({head:"STARTING UP",cls:"warn",text:"the first cycle has not finished."});
-    else if(rsx!=="live")
+    else if(rsx==="asleep"){
+      // The loop is turning again (or never stopped being served) but was not turning:
+      // the cadence item below says how long, in words. Not "BOT NOT RUNNING", which
+      // would be false the moment after a wake.
+    }else if(rsx!=="live")
       out.push({head:"BOT NOT RUNNING",cls:"dead",
         text:st.heartbeat_age_s!=null?`last heartbeat ${ago(st.heartbeat_age_s)} ago.`:"no heartbeat."});
+    // The loop's own rhythm. A host that sleeps leaves a heartbeat that is fresh after
+    // every wake, so "live" alone cannot say the session was lost (6 of the 10 sessions
+    // to 16 Oct 2026). The sentence is the one /api/status serves; this only draws it.
+    // `asleep` is red, `late` and a gap already closed today are amber, and an answer
+    // the server could not give is amber too: never calm.
+    const cad=st.cadence;
+    if(cad){
+      const words=String(cad.message||"");
+      if(cad.state==="asleep"||rsx==="asleep")
+        out.push({head:"HOST ASLEEP",cls:"dead",
+          text:words||"the bot has not run a cycle for a long time; it is not watching the market or any position."});
+      else if(cad.state==="late")
+        out.push({head:"LOOP LATE",cls:"warn",
+          text:words||"the bot's cycles are running late; its reading of the market is that old."});
+      else if(cad.state==="unknown")
+        out.push({head:"CADENCE UNKNOWN",cls:"warn",
+          text:words||"the bot's cycle cadence could not be read."});
+      else if(cad.last_gap&&cad.last_gap.notice)
+        out.push({head:"MISSED CYCLES",cls:"warn",text:String(cad.last_gap.notice)});
+    }else if(rsx==="asleep"){
+      out.push({head:"HOST ASLEEP",cls:"dead",
+        text:"the bot has not run a cycle for a long time; it is not watching the market or any position."});
+    }
   }
   if(!dd||!dd.available){
     out.push({head:"HALT STATE UNKNOWN",cls:"warn",link:"home",
@@ -6441,11 +6468,15 @@ function paint(D){
   // served script with node so this cannot ship again.
   const runState=st.run_state||(st.live?"live":"stale");
   const age=st.heartbeat_age_s;
+  // `live` over a loop that is running late is amber, not green; over one that was
+  // asleep it is "asleep", not "live" (the same heartbeat reads fresh after a wake).
+  const cadLate=!!(st.cadence&&st.cadence.state==="late");
   chip($("c-live"),
-       runState==="live" ? "live"
+       runState==="live" ? (cadLate ? "live · late" : "live")
      : runState==="starting" ? "starting up"
+     : runState==="asleep" ? "asleep"
      : (age!=null ? `stale ${Math.round(age)}s` : "bot not running"),
-       runState==="live" ? "live" : runState==="starting" ? "warn" : "dead");
+       runState==="live" ? (cadLate ? "warn" : "live") : runState==="starting" ? "warn" : "dead");
   chip($("c-level"),st.level||"—",st.level==="L4"?"live":st.level==="L0"?"dead":"warn");
   draw("c-view",()=>renderViewChip(st.view));
   const sess=sessionChip(st.session,st.market_open);
