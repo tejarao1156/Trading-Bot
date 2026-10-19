@@ -6982,10 +6982,11 @@ _SWITCH_WHAT: dict[str, str] = {
         "this rule. This is NOT a measured edge. The 8-year study of this repository found "
         "+0.58 bp at 30 minutes (t +0.25) for a similar entry. The same study found -4.77 bp "
         "(t -1.68) for a sell-on-reversal exit. Rule R17 guards the Tesla report of 21 Oct 2026, "
-        "which comes after the close. In full mode it refuses every order from Mon 19 to Thu 22 "
-        "Oct. In same-day mode, the paper default since 19 Oct, it refuses only from 14:00 ET on "
-        "21 Oct until the report, and the session-end flatten closes every lot the same day. The "
-        "R17 row of this page shows the mode in force. To stop this strategy, set the settings row macd_rsi_enabled "
+        "after the close. In full mode, R17 refuses every order from Mon 19 to Thu 22 Oct, so "
+        "the first possible order is Fri 23 Oct. In same-day mode, the paper default since 19 "
+        "Oct, R17 refuses only from 14:00 ET on 21 Oct until the report. In that mode the "
+        "session-end flatten closes every lot the same day. The R17 row of this page shows the "
+        "mode in force. To stop this strategy, set the settings row macd_rsi_enabled "
         "to false, and then restart."),
     "macd_rsi_indicator_exit_enabled": (
         "MACD/RSI indicator exit. This switch controls one sell rule. This rule runs on paper "
