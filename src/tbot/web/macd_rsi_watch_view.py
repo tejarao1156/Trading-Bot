@@ -347,3 +347,18 @@ def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbo
     except Exception as exc:                          # a panel never raises
         return json_safe({**base, "available": False, "symbol": sym,
                           "note": f"the page data could not be read: {type(exc).__name__}"})
+
+
+def payload_all(config: Mapping[str, Any] | None, data_dir: str | Path | None, now: dt.datetime,
+                *, traded_provider: Callable[[str, dt.date], Mapping[str, Any]] | None = None,
+                traded_live: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The three pages in one answer, so the dashboard makes ONE extra read a refresh and not
+    three: ``{"available": ..., "symbols": {"TSLA": payload, "SPY": payload, "QQQ": payload}}``.
+    Each entry is exactly what :func:`payload` gives for that symbol, so one symbol that cannot be
+    read is ``available: false`` in its own entry and never takes the others with it.
+    """
+    out = {sym: payload(config, data_dir, sym, now, traded_provider=traded_provider,
+                        traded_live=traded_live if sym == "TSLA" else None)
+           for sym in WATCHED_SYMBOLS}
+    return {"available": any(p.get("available") for p in out.values()),
+            "paper_experiment": PAPER_EXPERIMENT_LINE, "symbols": out}

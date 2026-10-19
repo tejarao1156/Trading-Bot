@@ -6450,9 +6450,8 @@ function renderMacdWatch(mr){
   const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
   note.textContent="Read only: this tab has no control. Every figure is served by /api/watch_macd_rsi from files the "
     +"record-only watcher writes. Evidence: docs/audit/research/macd-rsi-2026-10-18.md.";
-  const list=Array.isArray(mr)?mr:[];
+  const by=(mr&&typeof mr==="object"&&mr.symbols&&typeof mr.symbols==="object")?mr.symbols:{};
   const sel=mwSymbolFromHash();
-  const by={}; for(const q of list) if(q&&q.symbol) by[q.symbol]=q;
   strip.innerHTML=MW_SYMBOLS.map(s=>{
     const q=by[s], st=q&&q.live?q.live.state:"no answer";
     return `<a class="symtab${s===sel?" on":""}" data-sym="${esc(s)}" href="#mwatch/${esc(s.toLowerCase())}">${esc(s)}`
@@ -6520,9 +6519,8 @@ async function refresh(){
   const D={st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
     sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,at:Date.now()};
   D.rd=rd;
-  // The MACD/RSI tab: three small reads (one per symbol), drawn only on that tab.
-  D.mw=await Promise.all([get("/api/watch_macd_rsi?symbol=TSLA"),
-    get("/api/watch_macd_rsi?symbol=SPY"),get("/api/watch_macd_rsi?symbol=QQQ")]);
+  // The MACD/RSI tab: ONE read that answers for all three symbols, drawn only on that tab.
+  D.mw=await get("/api/watch_macd_rsi?symbol=all");
   lastD=D;
   paint(D);
 }

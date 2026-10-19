@@ -292,6 +292,12 @@ def test_the_macd_rsi_endpoint_is_get_only_and_never_raises(tmp_path, monkeypatc
     assert client.get("/api/watch_macd_rsi", params={"symbol": "NOPE"}).json()["available"] is False
     assert client.get("/api/watch_macd_rsi").json()["symbol"] == "SPY"      # the default
 
+    every = client.get("/api/watch_macd_rsi", params={"symbol": "all"}).json()
+    assert set(every["symbols"]) == {"TSLA", "SPY", "QQQ"} and every["available"] is True
+    assert every["symbols"]["SPY"]["trades"] and every["symbols"]["TSLA"]["trades"] is None
+    assert every["paper_experiment"] == PAPER_EXPERIMENT_LINE
+    assert every["symbols"]["QQQ"]["live"]["state"] == "NO DATA"   # one silent symbol, not all
+
     def boom(*a, **k):
         raise RuntimeError("the view raised")
 
@@ -324,6 +330,9 @@ def test_the_endpoint_served_a_nan_or_a_field_a_trading_path_could_act_on(tmp_pa
 
 
 def _draw(payloads, tmp_path, hash_="#mwatch/spy"):
+    if isinstance(payloads, list):                      # [TSLA, SPY, QQQ] as the page is served
+        payloads = {"available": True, "symbols": {
+            s: p for s, p in zip(("TSLA", "SPY", "QQQ"), payloads, strict=True) if p is not None}}
     return run_page(f"""
       window.location={{hash:{js(hash_)}}};
       renderMacdWatch({js(payloads)});
@@ -407,15 +416,15 @@ def test_the_page_called_the_rule_profitable_on_the_drawn_panel(tmp_path):
 
 
 def test_the_macd_rsi_panel_is_drawn_from_the_page_refresh():
-    """Upstream and downstream: the page fetches the endpoint for each symbol in refresh(), keeps
-    the answers on D, and paint() draws them on the MACD/RSI tab."""
+    """Upstream and downstream: the page makes ONE read for all three symbols in refresh() (every
+    extra read is one more request a refresh and one more route a stub server must serve), keeps
+    the answer on D, and paint() draws it on the MACD/RSI tab."""
     from tests.test_dashboard_render import script_code
 
     code = script_code()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
-    for sym in ("TSLA", "SPY", "QQQ"):
-        assert f'get("/api/watch_macd_rsi?symbol={sym}")' in refresh, sym
-    assert "D.mw=await Promise.all" in refresh
+    assert refresh.count("/api/watch_macd_rsi") == 1
+    assert 'D.mw=await get("/api/watch_macd_rsi?symbol=all")' in refresh
     paint = code.split("function paint(")[1]
     assert re.search(r'dr\("mwatch","mw-body",\(\)=>renderMacdWatch\(D\.mw\)\)', paint)
     assert 'const TABS=["home","trades","graphs","news","market","mwatch","learning","system"]' in code

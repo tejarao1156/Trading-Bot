@@ -10189,15 +10189,18 @@ def create_app(state: DashboardState) -> FastAPI:
         The writer is ``MacdRsiWatcher`` (once a cycle, after the tick; record only); this reads the
         files it writes under ``<data_dir>/macd_rsi_watch/`` and the clock, nothing else. A symbol
         with no file is ``NO DATA``, a stale bar is ``STALE``, and a tally below 30 sessions is
-        ``INSUFFICIENT``. Carries the paper-experiment line: the rule has shown no measured edge.
+        ``INSUFFICIENT``. ``symbol=all`` answers for the three symbols at once (the dashboard's one
+        read a refresh). Carries the paper-experiment line: the rule has shown no measured edge.
         Read-only: one GET, no write path, and no field a trading path could act on.
         """
         try:
             from tbot.web import macd_rsi_watch_view
 
             cfg = state.config or {}
-            return macd_rsi_watch_view.payload(cfg, cfg.get("data_dir"), symbol,
-                                               dt.datetime.now(dt.UTC))
+            now = dt.datetime.now(dt.UTC)
+            if str(symbol).strip().lower() == "all":
+                return macd_rsi_watch_view.payload_all(cfg, cfg.get("data_dir"), now)
+            return macd_rsi_watch_view.payload(cfg, cfg.get("data_dir"), symbol, now)
         except Exception as exc:                    # a panel never raises
             log.exception("the MACD/RSI page is not readable")
             return {"available": False,
