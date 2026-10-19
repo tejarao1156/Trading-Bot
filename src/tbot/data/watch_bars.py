@@ -121,6 +121,14 @@ class RequestGate:
     ``WebullChainBuilder.hold_reason`` (the chain's breaker) and ``tsla_bars_hold`` is the TSLA
     bars reader's ``bar_breaker_reason``; both default to "nothing held". A callback that raises
     is read as HELD (an unknown state is not a licence to ask).
+
+    ``clock`` (WATCH-GATE-CLOCK, 19 Oct 2026) is the wall clock the windows are judged at. The
+    watcher runs AFTER the tick but is handed the cycle's START instant; the chain stamps each
+    send with the wall clock 15 to 22 s later, so judged at the start, this cycle's scan counted
+    as 'future' (inside the limiter's skew allowance) and last cycle's as 'past': two scans, 0 of
+    48 free, and the watcher asked nothing all session. The windows are judged at the LATER of the
+    caller's instant and ``clock()``. A clock that is absent, raises, is naive or runs behind the
+    caller is not used, which can only count more of the chain's sends, never fewer.
     """
 
     def __init__(self, ledger_dir: str | Path | None = None, *,
@@ -128,7 +136,8 @@ class RequestGate:
                  tsla_bars_hold: Callable[[], str | None] | None = None,
                  min_option_room: int = MIN_OPTION_ROOM,
                  own_cap: int = OWN_CAP_PER_60S,
-                 option_cap: int = SNAPSHOT_REQUESTS_PER_60S) -> None:
+                 option_cap: int = SNAPSHOT_REQUESTS_PER_60S,
+                 clock: Callable[[], dt.datetime] | None = None) -> None:
         directory = Path(ledger_dir) if ledger_dir is not None else _default_rate_ledger_dir()
         # Two limiter OBJECTS on two files. The chain's file is only ever read here
         # (`remaining`); `record` is never called on it, so the watcher cannot spend the
@@ -141,6 +150,19 @@ class RequestGate:
         self._tsla_bars_hold = tsla_bars_hold
         self._min_room = max(int(min_option_room), int(WATCH_NOISE_RESERVE))
         self.option_cap = int(option_cap)
+        self._clock = clock
+
+    def _instant(self, now: dt.datetime) -> dt.datetime:
+        """The instant a window is judged at: the later of ``now`` and the wall clock."""
+        if self._clock is None:
+            return now
+        try:
+            wall = self._clock()
+        except Exception:
+            return now
+        if not isinstance(wall, dt.datetime) or wall.tzinfo is None:
+            return now
+        return max(now, wall)
 
     @staticmethod
     def _held(callback: Callable[[], str | None] | None, what: str) -> str | None:
@@ -159,21 +181,22 @@ class RequestGate:
                 or self._held(self._tsla_bars_hold, "the TSLA bars reader"))
         if held:
             return held
-        room = self._chain.remaining(now)
+        at = self._instant(now)
+        room = self._chain.remaining(at)
         if room < self._min_room:
             return (f"the TSLA chain's request window has {room} of {self.option_cap} free "
                     f"(the watcher needs {self._min_room}); the chain and a held lot come first")
-        if self._own.remaining(now) <= 0:
+        if self._own.remaining(at) <= 0:
             return "the watcher's own request window is spent"
         return None
 
     def sent(self, now: dt.datetime) -> None:
         """Count one send in the watcher's OWN ledger. Never the chain's."""
-        self._own.record(now)
+        self._own.record(self._instant(now))
 
     def chain_room(self, now: dt.datetime) -> int:
         """Free requests in the chain's window, for the record. Read-only."""
-        return self._chain.remaining(now)
+        return self._chain.remaining(self._instant(now))
 
 
 def build_book(symbol: str, quotes: Any, data_dir: str | Path, *,
