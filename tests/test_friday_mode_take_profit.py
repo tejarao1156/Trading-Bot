@@ -131,11 +131,14 @@ def test_a_cheap_contract_lost_its_twelve_dollar_take_profit_to_the_fraction():
 
 def test_the_bid_not_the_mark_still_sets_the_scaled_take_profit():
     """The fresh-printed-bid rule stays: a mark $60 up on a bid $40 up is a hold."""
-    held = should_exit(
-        now=NOW, entry_price=15.00, mark=15.65, sellable=15.40, printed_bid=15.40,
-        opened_at=NOW - dt.timedelta(minutes=20), expiry=EXPIRY, theta=-0.01,
-        rules=PAPER_RULES, quote_age_s=5.0)
-    assert held.reason is ExitReason.HOLD, held
+    # a mark $65 up on a bid $40 up holds, whether or not a printed bid was supplied (with none, the
+    # BID is `sellable` itself: the rung must read the bid and never the mark)
+    for printed in (15.40, None):
+        held = should_exit(
+            now=NOW, entry_price=15.00, mark=15.65, sellable=15.40, printed_bid=printed,
+            opened_at=NOW - dt.timedelta(minutes=20), expiry=EXPIRY, theta=-0.01,
+            rules=PAPER_RULES, quote_age_s=5.0)
+        assert held.reason is ExitReason.HOLD, (printed, held)
     stale = should_exit(
         now=NOW, entry_price=15.00, mark=15.70, sellable=15.70, printed_bid=15.70,
         opened_at=NOW - dt.timedelta(minutes=20), expiry=EXPIRY, theta=-0.01,
