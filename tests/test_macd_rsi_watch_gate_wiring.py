@@ -82,8 +82,10 @@ def _chain_ledger(rate_dir, stamps):
 
 
 def _two_scans(cycle, *, current=30):
-    """The live shape: one chain scan a minute, about 15 to 22 s into each cycle, every send
-    stamped by the wall clock. ``previous`` is last cycle's scan, ``current`` this cycle's."""
+    """A model, not a measurement: one chain scan a minute, 30 sends 0.25 s apart, stamped
+    after the cycle start. The first 30 stamps are last cycle's scan, the rest this cycle's.
+    (The live stamps are the cycle start plus the seconds inside the scan, 0 to about 9 s,
+    and about 1.2 to 1.6 s behind the wall clock: independent verifier, 19 Oct 2026.)"""
     c = cycle.timestamp()
     return ([c - 45 + i * 0.25 for i in range(30)]
             + [c + 15 + i * 0.25 for i in range(current)])
@@ -93,10 +95,11 @@ def test_the_watcher_judged_the_chains_window_at_the_cycle_start_and_never_asked
         tmp_path):
     """The mistake, live on 19 Oct 2026: 55 of 56 session cycles said "0 of 48 free" while the
     chain used 24 to 31 requests a minute. The watcher runs after the tick but judged the window
-    at the cycle's START clock, so this cycle's scan (stamped 15 to 22 s later) counted as
-    'future' inside the limiter's skew allowance and last cycle's scan still counted as 'past':
-    30 + 30 = 60 > 48. Judged at the wall clock after the scan (cycle + 25 s), the window holds
-    only this scan: 48 - 30 = 18 free, at least the 12 the watcher needs, so it asks."""
+    at the cycle's START clock, so this cycle's scan (stamped after that instant) counted as
+    'future' inside the limiter's skew allowance and last cycle's scan still counted as 'past'
+    (the cycle period is 60.2 s, so the window lost only 0.2 s of it): 30 + 30 = 60 > 48. Judged
+    at the wall clock after the scan (cycle + 25 s in this model), the window holds only this
+    scan: 48 - 30 = 18 free, at least the 12 the watcher needs, so it asks."""
     cycle = et(MON, 10, 26, 0)
     _chain_ledger(tmp_path / "rate", _two_scans(cycle))
     wall = cycle + dt.timedelta(seconds=25)
@@ -161,3 +164,63 @@ def test_the_watcher_stamped_its_own_sends_with_the_cycle_start_not_the_send_tim
     gate.sent(cycle)
     stamps = [e[0] for e in json.loads((tmp_path / "rate" / "shadow_bars.json").read_text())]
     assert stamps == [wall.timestamp()]
+
+
+# --------------------------------------------------------------------------------------------
+# FOLLOWUPS-1019 (N3 of the independent verifier of WATCH-GATE-CLOCK): three mutants survived
+# every test above. V3 and V7 judged the watcher's OWN cap window at the caller's instant, and
+# V4 let a clock that returns something other than a datetime through.
+def test_the_watcher_judged_its_own_cap_at_the_cycle_start_not_the_wall_clock(tmp_path):
+    """Both windows are judged at the same instant. The watcher's own two sends were made 50 s
+    before the cycle start; the wall clock is 25 s after it, so at the wall they are 75 s old
+    and outside the 60 s window. Judged at the caller's instant they are 10 s old, the own cap
+    of 2 reads as spent, and the watcher yields for no reason. Mutants V3 and V7."""
+    cycle = et(MON, 10, 26, 0)
+    wall = {"t": cycle - dt.timedelta(seconds=50)}
+    gate = RequestGate(tmp_path / "rate", own_cap=2, clock=lambda: wall["t"])
+    gate.sent(cycle - dt.timedelta(seconds=60))
+    gate.sent(cycle - dt.timedelta(seconds=60))
+    wall["t"] = cycle + dt.timedelta(seconds=25)
+    assert gate.check(cycle) is None
+
+
+def test_the_watcher_own_cap_still_bound_when_its_sends_were_inside_the_wall_window(tmp_path):
+    """The other direction, so the test above cannot be passed by an own cap that never binds:
+    two sends 5 s and 10 s before the wall clock are inside its 60 s window, and the cap of 2
+    is spent."""
+    cycle = et(MON, 10, 26, 0)
+    wall = {"t": cycle + dt.timedelta(seconds=15)}
+    gate = RequestGate(tmp_path / "rate", own_cap=2, clock=lambda: wall["t"])
+    gate.sent(cycle)
+    wall["t"] = cycle + dt.timedelta(seconds=20)
+    gate.sent(cycle)
+    wall["t"] = cycle + dt.timedelta(seconds=25)
+    assert gate.check(cycle) == "the watcher's own request window is spent"
+
+
+def test_a_gate_clock_that_returned_a_non_datetime_was_not_screened(tmp_path):
+    """A clock that returns None, an epoch float, a string, a date, a bare time or an object is
+    not used: the caller's instant is, which can only count more of the chain's sends. The
+    mistake was screening the zone but not the type, so each of these raised out of the gate
+    (an AttributeError on `.tzinfo`, or a TypeError comparing it with a datetime) and the
+    watcher's cycle with it. Mutant V4. The chain is busy, so a clock that WAS used (the wall,
+    25 s on) would show 8 free and a clock ignored would show none."""
+    cycle = et(MON, 10, 26, 0)
+    wall = cycle + dt.timedelta(seconds=25)
+    clocks = {
+        "none": lambda: None,
+        "epoch float": lambda: wall.timestamp(),
+        "string": lambda: wall.isoformat(),
+        "date": lambda: wall.date(),
+        "bare time with a zone": lambda: dt.time(10, 26, 25, tzinfo=dt.UTC),
+        "object": lambda: object(),
+    }
+    for name, clock in clocks.items():
+        rate = tmp_path / name.replace(" ", "-")
+        _chain_ledger(rate, _two_scans(cycle, current=40))
+        gate = RequestGate(rate, clock=clock)
+        assert gate.chain_room(cycle) == 0, name
+        assert "0 of 48 free" in (gate.check(cycle) or ""), name
+        gate.sent(cycle)                                   # stamped at the caller's instant
+        stamps = [e[0] for e in json.loads((rate / "shadow_bars.json").read_text())]
+        assert stamps == [cycle.timestamp()], name
