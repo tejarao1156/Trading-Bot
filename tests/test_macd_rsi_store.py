@@ -208,11 +208,16 @@ def test_an_outcome_for_a_bar_never_recorded_made_a_row(conn):
 # --------------------------------------------------------------------------- timezone-aware stamps
 @pytest.mark.parametrize("naive", ["bar_ts", "closes_at", "cycle_at"])
 def test_a_naive_timestamp_was_stored(conn, naive):
-    """A naive datetime is an error, not a default-to-UTC. Nothing is written and False is returned."""
-    clock = dt.datetime(2026, 10, 16, 10, 5)
+    """A naive datetime is an error, not a default-to-UTC. Nothing is written and False is returned.
+
+    The naive stamp is the aware one's wall clock on THIS host (``astimezone()`` then drop the zone),
+    the value a guessed-local-zone reading would turn straight back into the right instant: a store
+    that accepted it would write a perfectly plausible row, which is why it must refuse it.
+    """
     stamps = {"bar_ts": BAR, "closes_at": BAR + dt.timedelta(minutes=5),
               "cycle_at": BAR + dt.timedelta(minutes=5, seconds=30)}
-    stamps[naive] = clock
+    stamps[naive] = stamps[naive].astimezone().replace(tzinfo=None)
+    assert stamps[naive].tzinfo is None
     assert record_bar(conn, day=DAY, status="signal", side="call", reason="r", **stamps) is False
     assert count(conn) == 0, f"a bar with a naive {naive} was stored"
 
@@ -220,14 +225,16 @@ def test_a_naive_timestamp_was_stored(conn, naive):
 def test_a_naive_timestamp_was_stored_by_the_grader_and_the_outcome_writer(conn):
     assert put(conn, BAR, status="signal", side="call") is True
     assert outcome(conn, occ_symbol=OCC, outcome="proposed") is True
-    naive = dt.datetime(2026, 10, 16, 10, 40)
+    horizon_end = BAR + dt.timedelta(minutes=35)
+    naive_end = horizon_end.astimezone().replace(tzinfo=None)
+    naive_bar = BAR.astimezone().replace(tzinfo=None)
 
-    assert bid(conn, BAR, 30, 1.10, at=naive) is False
+    assert bid(conn, BAR, 30, 1.10, at=naive_end) is False
     row = stored(conn)
     assert row["bid_30m"] is None and row["bid_30m_at"] is None, (
         "a bid stamped with a naive time was stored")
-    assert outcome(conn, bar=naive, outcome="filled") is False
-    assert stored(conn)["outcome"] == "proposed"
+    assert outcome(conn, bar=naive_bar, outcome="filled") is False
+    assert stored(conn)["outcome"] == "proposed", "an outcome keyed by a naive time was stored"
 
     # The control: the same call with an aware time is written, in UTC.
     assert bid(conn, BAR, 30, 1.10, at=BAR + dt.timedelta(minutes=35)) is True
