@@ -7665,7 +7665,9 @@ def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, r
     ``None`` when the switch is off, on a prod profile or with real-money credentials (the pin,
     :func:`tbot.research.macd_rsi_watcher.watcher_allowed`), in a reporting process beside a live
     service (it must not ask a venue the service is rate-limited on) and with no Webull data
-    reader (nothing to ask with). The reason is logged at every boot, because a watcher that is
+    reader (nothing to ask with), with the host's bar switch off (``TBOT_WEBULL_BARS``: off means
+    no bars request, from anyone) or with a reader that lacks the record-only lane. The reason is
+    logged at every boot, because a watcher that is
     silently absent is the defect. It adds NO request path of its own: it reads through the shared
     reader's record-only lane and yields to the chain (``MacdRsiWatchGate``). Never raises.
     """
@@ -7680,6 +7682,17 @@ def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, r
             log.warning("macd_rsi watcher: ON in the configuration but no Webull data reader was "
                         "built (no data credentials, or the venue is not armed), so it has nothing "
                         "to ask: the SPY and QQQ pages will say NO DATA")
+            return None
+        if getattr(bar_stage, "mode", "off") == "off":
+            # The host's bar switch is the one place that says "ask the venue for bars". Off means
+            # no bars request, no bar file and no bar directory, whoever asks; the watcher is a bar
+            # consumer, so it is absent too (the TSLA rule says the same at boot).
+            log.info("macd_rsi watcher: OFF (the Webull bar switch TBOT_WEBULL_BARS is off, and "
+                     "off means no bars request at all; set it to shadow or on to watch)")
+            return None
+        if not callable(getattr(quotes, "shadow_bars_fetch", None)):
+            log.warning("macd_rsi watcher: OFF (the Webull data reader has no record-only bars "
+                        "lane, so the watcher has nothing to ask with)")
             return None
         gate = MacdRsiWatchGate(
             chain_hold=getattr(chain_builder, "hold_reason", None),

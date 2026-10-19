@@ -40,7 +40,9 @@ class Reader(FakeQuotes):
 
 
 def _build(tmp_path, env=None, **kw):
-    return build({"TBOT_DATA_DIR": str(tmp_path), **PAPER, **(env or {})}, **kw)
+    # the host's bar switch is armed unless a test says otherwise: off means no bars request at all
+    return build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_WEBULL_BARS": "on", **PAPER,
+                  **(env or {})}, **kw)
 
 
 def _src(fn) -> ast.AST:
@@ -98,6 +100,55 @@ def test_the_watcher_was_built_on_paper_with_a_reader_and_only_then(tmp_path):
             assert other.macd_rsi_watcher is None, label
         finally:
             other.close()
+
+
+@pytest.mark.parametrize("spelling", [None, "", "0", "false", "off", "no", " OFF "])
+def test_the_watcher_ran_with_the_bar_switch_off(tmp_path, spelling):
+    """The host's bar switch is the one place that says "ask the venue for bars". With it off the
+    watcher was still built: a Webull bars request stood ready, and an empty ``bars`` directory
+    appeared on disk. Off means no watcher, no request and nothing on disk."""
+    env = {} if spelling is None else {"TBOT_WEBULL_BARS": spelling}
+    reader = Reader()
+    app = build({"TBOT_DATA_DIR": str(tmp_path), **PAPER, **env}, quotes_source=reader)
+    try:
+        assert app.macd_rsi_watcher is None
+        assert app.bar_stage.mode == "off"
+        assert reader.calls == []
+        assert not (tmp_path / "bars").exists()
+        assert not (tmp_path / "macd_rsi_watch").exists()
+    finally:
+        app.close()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_the_watcher_was_absent_in_a_bar_mode_that_asks_the_venue(tmp_path, mode):
+    """The converse: shadow and on both fetch and record bars, so both carry the watcher."""
+    app = _build(tmp_path, {"TBOT_WEBULL_BARS": mode}, quotes_source=Reader())
+    try:
+        assert isinstance(app.macd_rsi_watcher, MacdRsiWatcher)
+    finally:
+        app.close()
+
+
+def test_the_watcher_was_built_on_a_reader_without_its_lane(tmp_path):
+    """A reader that cannot serve the record-only lane made every SPY and QQQ cycle log a stack
+    trace. No lane, no watcher, and one boot line that says so."""
+
+    class NoLane:
+        def overlays(self, symbols):
+            return {}
+
+        def stock_bars_fetch(self, symbol, count=200, *, now, end_time=None):
+            return None
+
+        def bar_breaker_reason(self):
+            return None
+
+    app = _build(tmp_path, quotes_source=NoLane())
+    try:
+        assert app.macd_rsi_watcher is None
+    finally:
+        app.close()
 
 
 def test_the_watcher_read_a_tsla_tape_that_was_not_the_applications_own(tmp_path):

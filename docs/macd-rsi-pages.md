@@ -161,7 +161,7 @@ The age of the newest bar decides LIVE or STALE. The age of the cycle does not d
 1. Merge the core (`worktree-macd-rsi`) first, or merge this branch, which contains it.
 2. Clear no settings row. All keys are new.
 3. Make sure the Webull data reader is armed on the host (`TBOT_WEBULL_QUOTES` or the bars switch). Without a reader the boot logs a WARNING and the watcher stays off.
-4. Make sure `TBOT_WEBULL_BARS=on`. The learned profile reads the TSLA bar book.
+4. Make sure `TBOT_WEBULL_BARS=on`. The learned profile reads the TSLA bar book. The value `shadow` also builds the watcher. The value `off` (the default) means no bars request from any part of the bot, so the watcher stays off. The boot line says so.
 5. Start the new process. The watcher records only, so a start while a lot is open is safe.
 6. Read the boot line `macd_rsi watcher: ON, record only`. If it says OFF, the line names the reason.
 7. Open the three tabs at 08:00 ET. The pre-market look should appear within 6 minutes.
@@ -188,6 +188,8 @@ Each test below fails when the defect returns. A mutant is a one-line change tha
 | `test_the_watcher_ran_with_real_money_credentials` | The real-money check is removed |
 | `test_the_page_called_the_rule_profitable` | The experiment line loses its caveat or calls the rule profitable |
 | `test_the_watcher_was_built_and_never_called` | The call in `run_once` becomes `pass` |
+| `test_the_watcher_ran_with_the_bar_switch_off` | The bar-switch check in `_build_macd_rsi_watcher` is removed |
+| `test_the_watcher_was_built_on_a_reader_without_its_lane` | The reader-lane check in `_build_macd_rsi_watcher` is removed |
 | `test_the_learned_exit_stopped_a_trade_the_study_never_stopped` | The learned profile gets a stop |
 | `test_the_tsla_page_showed_a_fill_the_strategy_did_not_open` | The strategy filter on the TSLA fills is removed |
 
