@@ -1000,8 +1000,33 @@ def _budget_share(config: dict) -> float:
     return min(1.0, float(config.get(BUDGET_SHARE_KEY, DEFAULT_BUDGET_SHARE)))
 
 
-def lab_budget(config: dict) -> float:
+def _sizing_capital(config: dict, float_in_force: float | None) -> float:
+    """The capital the drive's declared desk cap is taken of: the larger of the configured
+    ``capital`` and the float in force.
+
+    **Never lower than the configured capital**, and a float that is not a finite positive number
+    is no float: a drawn-down book is the live cap's business (``affordable_cap``, R2's own number,
+    which :func:`drive_budget` takes the smaller of), not a second, lower declared budget. FRIDAY-
+    MODE item 4 (19 Oct 2026): the drive and MACD/RSI sized from the CONFIGURED capital, so a
+    deposit that put R2's cap at $1,500 left their budget at 0.40 x $1,000 = $400
+    (``test_a_deposit_raised_r2s_cap_and_left_the_drives_budget_at_the_declared_float``).
+    """
+    capital = float(config["capital"])
+    if (float_in_force is not None and not isinstance(float_in_force, bool)
+            and isinstance(float_in_force, (int, float)) and math.isfinite(float_in_force)
+            and float_in_force > capital):
+        return float(float_in_force)
+    return capital
+
+
+def lab_budget(config: dict, float_in_force: float | None = None) -> float:
     """The most the drive may spend on one contract.
+
+    ``float_in_force`` is the mandate the book is running on (``Portfolio.float_amount``: the
+    configured capital plus the capital ledger's events). Given, the declared desk cap is taken of
+    the larger of it and ``capital`` (:func:`_sizing_capital`); ``None`` is the declared capital
+    alone, byte for byte what this returned before the argument existed. The live call sites pass it
+    (FRIDAY-MODE item 4); research tools that replay a recorded day do not, on purpose.
 
     ``opening_drive_budget_share`` of the desk's per-contract cap: **100% by
     default** (operator-approved 2026-09-30), so $250 on the declared $1,000
@@ -1013,12 +1038,13 @@ def lab_budget(config: dict) -> float:
     loosened.** R2 still refuses any order above 25% of the float, and
     :func:`_budget_share` never lets the share exceed 1.0.
     """
-    desk = min(float(config["capital"]) * float(config["max_position_fraction"]),
+    desk = min(_sizing_capital(config, float_in_force) * float(config["max_position_fraction"]),
                float(config.get("max_cost_per_contract", 1e9)))
     return desk * _budget_share(config)
 
 
-def drive_budget(config: dict, live_cap: float | None = None) -> float:
+def drive_budget(config: dict, live_cap: float | None = None,
+                 float_in_force: float | None = None) -> float:
     """The drive's budget against what THIS account can pay: the same share.
 
     ``live_cap`` is the desk's per-contract cap measured on live float equity
@@ -1042,7 +1068,7 @@ def drive_budget(config: dict, live_cap: float | None = None) -> float:
     less, and nothing is strictly less than NaN. At the declared float the two
     agree and this is ``lab_budget`` exactly.
     """
-    lab = lab_budget(config)
+    lab = lab_budget(config, float_in_force)
     if live_cap is None:
         return lab
     return min(lab, float(live_cap) * _budget_share(config))
@@ -1401,16 +1427,34 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     )
 
 
+def _is_unmeasured(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
+    """Is there a surface, and does it hold NO reading for this expiry?
+
+    ``vols`` is ``None`` when the caller supplied no surface at all (a replay or a research
+    tool, which ask for no volatility judgement); that is not unmeasured. A mapping, ``{}``
+    included, is the live cycle's surface: an expiry missing from it was not measured.
+
+    **Unknown is not zero** (CLAUDE.md section 2). Until FRIDAY-MODE (19 Oct 2026) the
+    answer to "is this expiry rich" for an expiry with no reading was No, so an expiry past
+    the surface's 45-day window passed the skip *because nobody had measured it*, not because
+    it was fair (``test_an_expiry_past_45_days_had_no_volatility_reading_and_passed_as_not_rich``).
+    The surface is now read to the traded window (``volatility.reading_dte``), so the readings
+    exist; the expiry that still has none is refused, by name.
+    """
+    return vols is not None and expiry not in vols
+
+
 def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date,
              band: float = FAIR_BAND) -> bool:
     """Does the surface say this expiry is priced above how the stock moves?
 
-    ``False`` for an expiry with no reading, and that is the same answer
-    :attr:`VolReading.buyer_factor` gives: ``UNKNOWN`` returns the neutral 1.0
-    "because an absent reading is not evidence against the trade". Refusing on
-    an absent reading would stop this strategy on every session the surface is
-    thin -- which is a property of the book, not a measurement of the option --
-    and the whole point of a clock-fired path is that it fires on a clock.
+    ``False`` for an expiry with no reading: this function answers only "is a measured expiry
+    rich", and :attr:`VolReading.buyer_factor` answers an ``UNKNOWN`` reading the same way (the
+    neutral 1.0, "because an absent reading is not evidence against the trade"). **Whether an
+    expiry with no reading may be bought is not decided here.** It used to be, by this False,
+    and a far expiry passed unmeasured; :func:`_is_unmeasured` and :meth:`DriveFilter.not_rich`
+    now refuse it by name. A reading that exists but has no realised baseline is still UNKNOWN
+    richness and is still not refused: that is a missing baseline, not a missing expiry.
 
     ``band`` is the drive's own line (:func:`tbot.compute.drive_next_best.drive_rich_band`,
     DRIVE-NEXT-BEST): the premium, in fractions of volatility, above which THIS path skips an
@@ -1673,8 +1717,13 @@ class DriveFilter:
               vols: dict[dt.date, VolReading] | None, budget: float | None,
               offered: Callable[[OptionQuote], float | None] | None,
               held: Collection[str] | None = None,
-              cooled_off: Mapping[str, object] | None = None) -> DriveFilter:
+              cooled_off: Mapping[str, object] | None = None,
+              float_in_force: float | None = None) -> DriveFilter:
         """The constants of one selection. ``reading`` must be a firing reading.
+
+        ``float_in_force`` (FRIDAY-MODE item 4) is the book's mandate, handed to
+        :func:`lab_budget` so the budget the caller computed with it
+        (:func:`drive_budget`) is not clamped back to the declared capital here.
 
         ``cooled_off`` is the engine's ``{occ: CoolOff}`` for this cycle; ``None`` and empty are
         the selection as before the argument existed.
@@ -1687,8 +1736,8 @@ class DriveFilter:
         # `lab_budget` FIRST: `min` keeps its first argument unless a later one is
         # strictly less, so a NaN from a broken equity read falls back to the lab
         # budget rather than admitting every ask (`ask * 100 > nan` is False).
-        budget = (lab_budget(config) if budget is None
-                  else min(lab_budget(config), float(budget)))
+        budget = (lab_budget(config, float_in_force) if budget is None
+                  else min(lab_budget(config, float_in_force), float(budget)))
 
         # The decay ceiling the desk path already enforces, derived from the exit
         # ladder rather than chosen: a position held the full `max_hold_hours`
@@ -1739,6 +1788,9 @@ class DriveFilter:
         return MIN_DTE <= (q.expiry - self.asof).days <= self.max_dte
 
     def not_rich(self, q: OptionQuote) -> bool:
+        # An expiry the surface has no reading for is refused, by name (FRIDAY-MODE item 6).
+        if _is_unmeasured(self.vols, q.expiry):
+            return False
         # The drive's own band, NOT the shared FAIR_BAND the desk and the page read: at its
         # default the two are the same number and this is `richness is RICH` exactly.
         return not _is_rich(self.vols, q.expiry, self.rich_band)
@@ -1903,8 +1955,13 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
                     offered: Callable[[OptionQuote], float | None] | None = None,
                     held: Collection[str] | None = None,
                     cooled_off: Mapping[str, object] | None = None,
+                    float_in_force: float | None = None,
                     ) -> OptionQuote | None:
     """The one contract the lab may buy on this drive, or ``None``.
+
+    ``float_in_force`` (FRIDAY-MODE item 4) is the book's mandate; see :func:`lab_budget`. The
+    funnel and the arms take the same argument, so the sentence the operator reads is the
+    decision's own arithmetic. ``None`` is the declared capital, as before.
 
     ``held`` (DRIVE-NEXT-BEST) is the OCC symbols the book already holds. A held contract is
     not a candidate for a second lot: it is removed from the candidate set before the highest
@@ -2033,7 +2090,8 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         log.info("opening drive: no contract selected, %s", stale)
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered, held=held, cooled_off=cooled_off)
+                            budget=budget, offered=offered, held=held, cooled_off=cooled_off,
+                            float_in_force=float_in_force)
 
     affordable: dict[dt.date, list[OptionQuote]] = {}
     for q in snapshot.quotes:
@@ -2275,14 +2333,24 @@ def _nearest_miss(flt: DriveFilter, stage: str, group: list[OptionQuote]) -> str
         rated = [(flt.vols[q.expiry].premium, q.expiry) for q in group
                  if flt.vols and q.expiry in flt.vols
                  and _finite(flt.vols[q.expiry].premium)]
+        # An expiry the surface has NO reading for is refused by this stage too (FRIDAY-MODE
+        # item 6), and it is said by name and apart from the rich ones: "no volatility reading
+        # for 18 Dec" is a thin surface, not a price over the band, and the operator must be able
+        # to tell the two apart.
+        unmeasured = sorted({q.expiry for q in group if _is_unmeasured(flt.vols, q.expiry)})
+        unread = (f"no volatility reading for "
+                  f"{', '.join(f'{e:%d %b}' for e in unmeasured[:3])}"
+                  + (f" and {len(unmeasured) - 3} more" if len(unmeasured) > 3 else "")
+                  if unmeasured else None)
         if not rated:
-            return None
+            return unread
         premium, expiry = min(rated, key=lambda t: (t[0], t[1]))
         expiries = {e for _, e in rated}
         band = f"{flt.rich_band * 100:g}"
         head = "least rich: " if len(expiries) > 1 else ""
-        return (f"{head}{expiry:%d %b} is +{premium * 100:.1f} pts over realised, "
-                f"the band is +{band}")
+        sentence = (f"{head}{expiry:%d %b} is +{premium * 100:.1f} pts over realised, "
+                    f"the band is +{band}")
+        return f"{sentence}; {unread}" if unread else sentence
     if stage == "held":
         occs = sorted({q.occ_symbol for q in group})
         if not occs:
@@ -2417,6 +2485,7 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
                  offered: Callable[[OptionQuote], float | None] | None = None,
                  held: Collection[str] | None = None,
                  cooled_off: Mapping[str, object] | None = None,
+                 float_in_force: float | None = None,
                  ) -> DriveFunnel | None:
     """Why :func:`select_contract` found nothing on this book: its own stages, counted.
 
@@ -2439,7 +2508,8 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
     if book_refusal(snapshot, reading) is not None:
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered, held=held, cooled_off=cooled_off)
+                            budget=budget, offered=offered, held=held, cooled_off=cooled_off,
+                            float_in_force=float_in_force)
 
     removed: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
     alone: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
@@ -2556,7 +2626,8 @@ def arm_picks(snapshot: ChainSnapshot, reading: DriveReading, *, asof: dt.date, 
               budget: float | None = None,
               priced: Callable[[OptionQuote], float | None] | None = None,
               held: Collection[str] | None = None,
-              cooled_off: Mapping[str, object] | None = None) -> ArmResult | None:
+              cooled_off: Mapping[str, object] | None = None,
+              float_in_force: float | None = None) -> ArmResult | None:
     """The contract each arm would take on this book, with the cost gate, the spread rule and
     the rich-expiry skip LIFTED and every other stage kept.
 
@@ -2581,7 +2652,8 @@ def arm_picks(snapshot: ChainSnapshot, reading: DriveReading, *, asof: dt.date, 
     if book_refusal(snapshot, reading) is not None:
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols, budget=budget,
-                            offered=priced, held=held, cooled_off=cooled_off)
+                            offered=priced, held=held, cooled_off=cooled_off,
+                            float_in_force=float_in_force)
     spread_lifted = {**config, "max_spread_fraction": math.inf}
     found: list[ArmCandidate] = []
     unpriced = unreadable = 0

@@ -69,6 +69,7 @@ from tests._recorded_drive_chains import scenarios, select_kwargs
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.page_harness import js, run_page
 from tests.test_opening_drive import DAY, _quote, _snapshot
 from tests.test_opening_drive import _reading as _read
@@ -313,6 +314,9 @@ def app(tmp_path):
     a.config["opening_drive_budget_share"] = 0.5
     a.config.update(LEGACY_COST_GATE)
     a.config.update(LEGACY_ENTRY_HORIZON)
+    # And at the $250 cap / one-contract-a-day-of-15 these wording tests were measured under
+    # (FRIDAY-MODE moved them on 19 Oct 2026); the subject is the wording, not the cap.
+    a.config.update(LEGACY_FRIDAY)
     yield a
     a.close()
 
@@ -945,7 +949,9 @@ def _cooloff_scene(kind, *, exclude, config=None, at=None, seed_sold=None):
         held(book, OCC, 1.20 if kind == "profit" else 1.60, now - dt.timedelta(minutes=30))
     reading = DriveReading(at=now, fires=True, in_window=True, direction="up", move=0.004,
                            session_open=372.0, last=372.8, why="fired")
-    cfg = {**load_config(env={}), **(config or {})}
+    # the one-trade-a-day of FRIDAY-MODE would refuse the second-best contract bought after the
+    # sale (the sold lot was opened today); this scene is about the cool-off, not the count
+    cfg = {**load_config(env={}), **LEGACY_FRIDAY, **(config or {})}
     seen: dict = {}
 
     def propose(snapshot, clusters, result):

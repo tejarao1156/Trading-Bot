@@ -206,6 +206,14 @@ def test_every_prod_ceiling_is_a_key_where_lower_is_safer():
         # DRIVE-NEXT-BEST: a LOWER band skips more expiries as rich; 0.05 is the shared line
         # and the key's own floor, so the min can only ever hold a prod host at the line.
         "opening_drive_rich_premium_max",
+        # FRIDAY-MODE (19 Oct 2026): a SMALLER contract and day budget, a SHORTER expiry window, a
+        # NARROWER chain fetch and a SHORTER recorded band are all the safe direction. (Zero on the
+        # first two is NO limit in R16, so `config._PROD_ZERO_IS_NO_LIMIT` treats it as loose.)
+        "max_cost_per_contract",
+        "daily_trading_budget",
+        "max_dte",
+        "chain_warm_max_dte",
+        "option_book_max_dte",
     }
     assert set(PROD_CEILINGS) <= lower_is_safer, (
         f"{sorted(set(PROD_CEILINGS) - lower_is_safer)}: added to PROD_CEILINGS "

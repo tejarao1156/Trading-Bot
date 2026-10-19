@@ -54,6 +54,7 @@ def run_cli(tmp_path: Path, *argv: str, now: dt.datetime,
     """``python -m tbot.capital`` in-process: ``(exit code, everything it printed)``."""
     from tbot import capital
     from tests.legacy_caps import LEGACY_CAPS
+    from tests.legacy_friday import LEGACY_FRIDAY
 
     buf = io.StringIO()
     # The per-trade cap in these tests' figures ($172.2698 on $689.08, $249.9998, "$150.00 held
@@ -61,7 +62,10 @@ def run_cli(tmp_path: Path, *argv: str, now: dt.datetime,
     # 0.40 on 13 Oct 2026 (paper only), so the share is an INPUT of every command run here, the
     # same way ``TBOT_DATA_DIR`` is. tests/legacy_caps.py; a test that means another share passes
     # ``env={"TBOT_MAX_POSITION_FRACTION": ...}``.
-    pinned = {f"TBOT_{key.upper()}": str(value) for key, value in LEGACY_CAPS.items()}
+    # FRIDAY-MODE (19 Oct 2026) moved the contract cap ($250 -> $1,500) the same way: the figures
+    # here are measured at $250, so the nine settings are an INPUT too (tests/legacy_friday.py).
+    pinned = {f"TBOT_{key.upper()}": str(value)
+              for key, value in {**LEGACY_CAPS, **LEGACY_FRIDAY}.items()}
     code = capital.main(list(argv), now=now, out=buf,
                         environ={"TBOT_DATA_DIR": str(tmp_path), **pinned, **(env or {})})
     return code, buf.getvalue()

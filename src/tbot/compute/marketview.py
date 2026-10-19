@@ -111,6 +111,7 @@ from tbot.compute.volatility import (
     Richness,
     VolReading,
     assess_volatility,
+    reading_dte,
     realised_vol,
 )
 from tbot.data.chain import ChainSnapshot, OptionQuote
@@ -868,7 +869,11 @@ def build_view(
             now=clock) is not None:
         gamma_spot = snapshot.spot
     gamma = read_gamma_regime(snapshot, asof, spot=gamma_spot)
-    vols = assess_volatility(snapshot, asof, daily_closes=daily_closes)
+    # Read to the window the bot may BUY in (`reading_dte`): an expiry past the old 45-day
+    # default had no reading, and the drive's rich-expiry skip took an absent reading for
+    # "not rich" (FRIDAY-MODE item 6).
+    vols = assess_volatility(snapshot, asof, daily_closes=daily_closes,
+                             max_dte=reading_dte(max_dte))
     # A CHEAP verdict that does not survive removing the single most extreme
     # day of the window is not a CHEAP verdict. The check runs here, on the one
     # dictionary every consumer shares, rather than inside `structural_reading`

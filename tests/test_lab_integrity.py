@@ -23,6 +23,7 @@ from test_strategy_lab import chain, lab, view  # noqa: F401  (pytest fixtures)
 from tbot.compute.marketview import build_view
 from tbot.config import load_config
 from tbot.research.lab import BOOKS, BookSpec, LabBook, LabTrade
+from tests.legacy_friday import LEGACY_FRIDAY
 
 NOW = dt.datetime(2026, 9, 8, 14, 30, tzinfo=dt.UTC)      # 10:30 ET
 SNAP_ASOF = dt.date(2026, 9, 3)
@@ -45,7 +46,10 @@ def _live() -> dict:
     cap and the position limit stay equal. So the ceiling is what is pinned,
     and the float is read.
     """
-    cfg = load_config()
+    # Pinned to the $250 desk ceiling every number below was measured against, ON PURPOSE
+    # (FRIDAY-MODE, 19 Oct 2026, took the paper cap to $1,500: at the declared $1,000 float the
+    # ceiling is $400 and the guard below rightly fires). tests/legacy_friday.py.
+    cfg = load_config() | LEGACY_FRIDAY
     ceiling = min(cfg["max_cost_per_contract"],
                   cfg["capital"] * cfg["max_position_fraction"])
     assert ceiling == 250.0, (

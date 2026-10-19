@@ -7290,9 +7290,12 @@ class Engine:
         if snapshot is None:
             return None, None, None
         try:
-            from tbot.compute.volatility import assess_volatility
+            from tbot.compute.volatility import assess_volatility, reading_dte
 
-            readings = assess_volatility(snapshot, asof)
+            # The same window the market view reads (`reading_dte`), so R10 judges a candidate
+            # on the expiry's own reading when the traded window is past 45 days.
+            readings = assess_volatility(
+                snapshot, asof, max_dte=reading_dte(self.config.get("max_dte")))
             usable = [(e, r.implied) for e, r in sorted(readings.items())
                       if r.implied is not None and math.isfinite(r.implied)
                       and r.implied > 0]

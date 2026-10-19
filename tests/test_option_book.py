@@ -263,14 +263,21 @@ def test_the_switch_turns_it_off_without_touching_anything_else(tmp_path):
 
 
 def test_it_is_on_by_default_because_the_data_is_already_paid_for():
-    from tbot.config import DEFAULTS
+    from tbot.config import DEFAULTS, load_config
 
     assert DEFAULTS["option_book_enabled"] is True
     rec = OptionBookRecorder.from_config(DEFAULTS)
     assert rec.enabled is True
     assert rec.min_abs_delta == DEFAULT_MIN_ABS_DELTA
     assert rec.max_abs_delta == DEFAULT_MAX_ABS_DELTA
-    assert rec.max_dte == DEFAULT_MAX_DTE
+    # The module's own default is the 60 days the recorder always kept (and what a prod profile
+    # still records); the shipped PAPER configuration records the traded window of 90 plus the same
+    # 15 days of margin since FRIDAY-MODE (19 Oct 2026), so it is the configuration's number the
+    # recorder built from it must carry, and the two are asserted separately.
+    assert DEFAULT_MAX_DTE == 60
+    assert rec.max_dte == DEFAULTS["option_book_max_dte"] == 105
+    prod = OptionBookRecorder.from_config(load_config(env={"TBOT_PROFILE": "prod"}))
+    assert prod.max_dte == DEFAULT_MAX_DTE
 
 
 def test_the_recorded_band_contains_the_band_the_engine_can_trade():

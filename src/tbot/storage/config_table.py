@@ -63,6 +63,7 @@ from tbot.config import (
     EARNINGS_BLACKOUT_MODES,
     ENTRY_DECAY_RANGES,
     EXIT_FILL_RANGES,
+    FRIDAY_RANGES,
     GIVEBACK_RANGES,
     HELD_WATCH_ACT_REFUSAL,
     HELD_WATCH_MODES,
@@ -418,6 +419,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # contract this account can afford (median entry cost $98), and the switch for
     # that is `quick_profit_enabled`, not a larger number.
     "quick_profit_dollars": QUICK_PROFIT_RANGES["quick_profit_dollars"],
+    # FRIDAY-MODE (19 Oct 2026): the share of the price paid that sets the take-profit above its
+    # $12 floor, and the chain fetch's warm band. Declared once, in `config.FRIDAY_RANGES`, and the
+    # same ranges bound a `TBOT_*` line. Zero is INSIDE the fraction's range and is the rollback;
+    # a tenth is the most (above it the "quick" profit is a slow target on every contract).
+    "quick_profit_fraction": FRIDAY_RANGES["quick_profit_fraction"],
+    "chain_warm_max_dte": FRIDAY_RANGES["chain_warm_max_dte"],
     # The ladder's TIME rung, in trading hours. 2.0 was the shipped value until
     # 2026-10-05 and must stay inside the range, because writing 2.0 into a row is the
     # rollback. 4.0 is `ExitRules.max_hold_hours_ceiling`: a TIME limit above the

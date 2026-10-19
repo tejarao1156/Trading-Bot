@@ -21,6 +21,7 @@ from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.risk.exits import ExitRules
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_risk_rules import quote
 
 #: The cycle of 6 Oct that froze across a sleep and flattened after the bell.
@@ -170,7 +171,9 @@ def build_engine(host: FakeHost | None, venue: SpyVenue, *, at: dt.datetime,
         ladder=healthy_ladder(at),
         portfolio=portfolio if portfolio is not None else book_holding(at=at),
         broker=venue,
-        config=load_config(env={}),
+        # the nine FRIDAY-MODE settings at their 18 Oct values (tests/legacy_friday.py): these
+        # scenes are about the sleep guard, and one trade a day would refuse the entry they watch
+        config=load_config(env={}) | LEGACY_FRIDAY,
         fetch_news=lambda now: [],
         fetch_chain=fetch_chain or (lambda now: snap),
         propose=propose or (lambda *_: []),

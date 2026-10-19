@@ -130,6 +130,7 @@ __all__ = [
     "giveback_look_text",
     "profit_target_rules",
     "quick_profit_bid",
+    "quick_profit_target",
     "sellable_mark",
     "should_exit",
     "too_late_to_open",
@@ -743,6 +744,21 @@ class ExitRules:
     Webull trades only 5 reached the +50% target, and on the 11 lots with a recorded bid
     path a take-profit of +$8 to +$15 turned -$56 into +$10 to +$24. In sample, five
     independent windows, puts only; a hypothesis and an operator decision, not a finding.
+    """
+
+    quick_profit_fraction: float = 0.0
+    """The share of the price paid that sets the take-profit when it is more than the flat dollars.
+
+    FRIDAY-MODE (the operator, 19 Oct 2026, on paper money: "Take-profit scales with price"). The
+    take-profit of a lot is :func:`quick_profit_target`: the larger of ``quick_profit_dollars``
+    and this fraction of the price paid, in dollars a contract. A $1,500 contract at 0.04 sells at
+    +$60, a contract under $300 keeps the flat $12. **Zero here, by construction:** every bare
+    ``ExitRules()`` (every test, the research replays, the Strategy Lab) takes the flat tier
+    exactly as before; the paper default (0.04) reaches the engine through ``app.build``'s one
+    ``ExitRules(...)`` construction, and a prod profile is pinned to 0.0
+    (``config.PROD_PINNED``). The cost gate (:func:`tbot.risk.cost_gate.cost_gate`) reads the
+    SAME function with the same two numbers, so R6 compares the figure this rung sells at
+    (``test_the_cost_gate_and_the_exit_read_two_different_take_profits``).
     """
 
     # ----------------------------------------------------------------- loser cut
@@ -2001,6 +2017,35 @@ def quick_profit_bid(sellable: float | None, printed_bid: float | None,
     return bid if bid > 0.0 else None
 
 
+def quick_profit_target(dollars: float, fraction: float, price_paid: float | None) -> float:
+    """A lot's take-profit in dollars a contract: ``max(dollars, fraction x price paid x 100)``.
+
+    **The ONE function** (FRIDAY-MODE, 19 Oct 2026). The exit ladder's quick-profit rung
+    (:func:`should_exit`) sells a lot once its fresh printed bid is this far above the price paid,
+    and R6, the opening drive, the signal desk, the candidate funnel and the page
+    (:mod:`tbot.risk.cost_gate`) ask whether a contract's friction clears one quarter of THIS
+    number. Two copies of it is exactly the parallel predicate this repository has been bitten by
+    (``test_the_cost_gate_line_was_computed_in_two_places``): R6 would compare a target the exit
+    never sells at.
+
+    ``price_paid`` is the per-share price (the fill for the exit, the buy limit for the gate).
+    **Unknown is not zero, and here the conservative answer is the flat floor:** a price that is
+    missing, not a number, not finite or not positive, and a fraction that is not a finite
+    positive number, return ``dollars`` unchanged -- the pre-FRIDAY-MODE tier. The fraction can
+    only RAISE the target, never lower it below the floor. Rounded to a hundredth of a cent so a
+    product like 0.04 x 15.00 x 100 is 60.0 and not 60.00000000000001. Never raises.
+    """
+    floor = float(dollars)
+    if (price_paid is None or isinstance(price_paid, bool)
+            or not isinstance(price_paid, (int, float)) or not math.isfinite(price_paid)
+            or price_paid <= 0.0):
+        return floor
+    if (isinstance(fraction, bool) or not isinstance(fraction, (int, float))
+            or not math.isfinite(fraction) or fraction <= 0.0):
+        return floor
+    return round(max(floor, float(fraction) * float(price_paid) * 100.0), 4)
+
+
 def profit_target_rules(rules: ExitRules, target: Any, ask: Any) -> ExitRules:
     """``rules`` for ONE lot that has a profit target of its own, in dollars a contract.
 
@@ -2362,11 +2407,15 @@ def should_exit(
         if qp_bid is not None:
             # Whole hundredths of a cent, not raw floats: 1.07 - 0.95 is not exactly 0.12.
             gain = round((qp_bid - entry_price) * 100.0, 4)
-            if gain >= r.quick_profit_dollars:
+            # The lot's take-profit: the larger of the flat dollars and `quick_profit_fraction`
+            # of the price paid (FRIDAY-MODE). The very function R6 compares friction against.
+            qp_target = quick_profit_target(
+                r.quick_profit_dollars, r.quick_profit_fraction, entry_price)
+            if gain >= qp_target:
                 return ExitDecision(
                     ExitReason.QUICK_PROFIT,
                     f"the bid ${qp_bid:.2f} is ${gain:.2f} a contract above the "
-                    f"${entry_price:.2f} paid, against a ${r.quick_profit_dollars:.2f} "
+                    f"${entry_price:.2f} paid, against a ${qp_target:.2f} "
                     f"quick profit")
     # Unknown is not zero: with no readable spread the stop falls back to the
     # mark, which is exactly the behaviour that stood before. What must never

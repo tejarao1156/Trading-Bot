@@ -91,7 +91,9 @@ def test_the_keys_this_change_declared_are_the_ones_the_tests_below_cover():
     for key in NUMERIC:
         if key not in INTEGERS:
             assert type(DEFAULTS[key]) is float, key
-    assert DEFAULTS["macd_rsi_max_fires_per_day"] == 10 and DEFAULTS["macd_rsi_min_dte"] == 5
+    # 10 until FRIDAY-MODE (19 Oct 2026, "max 1 new trade per day"); the guard that a fire cap is
+    # never above the day's trade cap (tests/test_the_operator_caps.py) holds at one.
+    assert DEFAULTS["macd_rsi_max_fires_per_day"] == 1 and DEFAULTS["macd_rsi_min_dte"] == 5
 
 
 # ---------------------------------------------------------------------------------------------
@@ -223,11 +225,12 @@ def test_an_unreadable_macd_rsi_fire_count_loaded_ten_entries_not_zero(monkeypat
     * Unreadable, so 0 entries: -3 (negative), NaN, +inf, -inf (not finite), 2.5 (not whole),
       ``True`` and ``False`` (a bool is not a count), ``"10"`` and ``""`` (text), ``None``, a list.
     * Readable: 0 stays 0, 7 stays 7, 3.0 is 3, 15 stays 15, 16 and 10**9 are held at 15.
-    * The key absent from the mapping is NOT unreadable: it is the shipped ten.
+    * The key absent from the mapping is NOT unreadable: it is the shipped count (ten until
+      FRIDAY-MODE of 19 Oct 2026, one since).
     """
     key = "macd_rsi_max_fires_per_day"
     assert rule._FIRES_BOUND == BOUNDS[key][1] == 15, "the reader's ceiling and the row bound differ"
-    assert DEFAULTS[key] == 10
+    assert DEFAULTS[key] == 1
     unreadable = (-3, float("nan"), float("inf"), float("-inf"), 2.5, True, False, "10", "",
                   None, [10])
     for raw in unreadable:
@@ -242,7 +245,7 @@ def test_an_unreadable_macd_rsi_fire_count_loaded_ten_entries_not_zero(monkeypat
                    for r in caplog.records), f"{raw!r} was refused without a word"
     for raw, expected in ((0, 0), (7, 7), (3.0, 3), (15, 15), (16, 15), (10**9, 15)):
         assert rule.profile_from_config({key: raw}, "TSLA").max_fires_per_day == expected, raw
-    assert rule.profile_from_config({}, "TSLA").max_fires_per_day == DEFAULTS[key] == 10
+    assert rule.profile_from_config({}, "TSLA").max_fires_per_day == DEFAULTS[key] == 1
 
 
 def test_the_signal_window_did_not_start_at_the_first_closed_bar():
