@@ -1,157 +1,285 @@
-# MACD/RSI: the operator's reversal rule, on PAPER (MACD-RSI, built 18-19 Oct 2026)
+# MACD/RSI: the operator's reversal rule on PAPER
 
-**A decision to run the operator's rule on paper money. Not a measured edge. Profit is not claimed.**
+This document uses Simplified Technical English. Code names, numbers and file names do not change.
 
-The operator, 18 Oct 2026, overriding his own "70% hold" for THIS strategy only: "can you do a
-detailed research on just use macd rsi to buy a sell the options you can make money out of it.
-beacuse when macd and rsi at lowest and buy it will go up and sell max money and when macd and rsi
-in top it iwll come down you can buy puts you can make money. detect when flat and ignore." Then:
-"dont implement all just implement this macd and rsi end to end to make money" and "make existing
-stable and make sure macd adn rsi works for tmw".
+**This is a decision to run the operator's rule on paper money. It is NOT a measured edge. The document does not promise profit.**
 
-## 1. What it is
+## 1. The operator's words
 
-An isolated proposer beside the opening drive. Each cycle, in the window 09:50 to 15:00 ET, it reads
-the newest CLOSED five-minute TSLA bar (built from the Webull 1-minute tape the drive already
-reads) and:
+The operator wrote these words on 18 Oct 2026. He overrode his own "70% hold" for this strategy only.
 
-| side | rule (all on the newest closed five-minute bar `t`) |
+> "can you do a detailed research on just use macd rsi to buy a sell the options you can make money out of it. beacuse when macd and rsi at lowest and buy it will go up and sell max money and when macd and rsi in top it iwll come down you can buy puts you can make money. detect when flat and ignore."
+
+He then wrote: "dont implement all just implement this macd and rsi end to end to make money". He also wrote: "make existing stable and make sure macd adn rsi works for tmw".
+
+Later in the session he gave these decisions:
+
+| Decision | Result in the build |
 |---|---|
-| CALL | RSI(14) <= `macd_rsi_rsi_low` (30) AND MACD(12,26,9) histogram < 0 AND it has just turned up (`h[t] > h[t-1]` and `h[t-1] <= h[t-2]`) |
-| PUT | RSI(14) >= `macd_rsi_rsi_high` (70) AND histogram > 0 AND just turned down (`h[t] < h[t-1]` and `h[t-1] >= h[t-2]`) |
-| flat | ADX(14) on the same bars < `macd_rsi_adx_flat` (20): a raw signal is IGNORED and recorded `flat-ignored` |
+| Start the signal window at 09:35 ET | `macd_rsi_first_signal_min` is 5 |
+| Keep R17 for this strategy | The strategy has no R17 exemption |
+| Make more trades | `macd_rsi_max_fires_per_day` is 10 |
+| Use longer-dated contracts | `macd_rsi_min_dte` is 5 |
+| Sell at $30 to $40 per trade | `macd_rsi_take_profit_dollars` is 30 |
+| Look at the 5-minute graph for a sudden pump or dump | The table records the bar move (record only) |
 
-The order is proposed on a cycle AFTER the signal bar closed (never the same bar); a signal more
-than one bar (300 s) old is dropped. The contract is the opening drive's own selection
-(`select_contract` / `DriveFilter`: delta band, cost gate, spread rule, decay ceiling, rich-expiry
-skip, budget, held and cool-off stages) with the side the signal gives. There is no second picker.
-Every order goes through `risk.rules.evaluate` unchanged (R1-R19, including R17 and R18).
+## 2. What the evidence says
 
-**The exit.** The existing ladder (quick-profit tier, give-back, stop, chart-reading exit, hold
-limit, 15:40 flatten) applies to its lots unchanged. One NEW rung, `ExitReason.MACD_RSI`
-(`macd_rsi_exit`), applies ONLY to lots this strategy opened: a CALL lot IN PROFIT (a fresh, PRINTED
-bid strictly above the price paid) is sold when RSI has just crossed up through `macd_rsi_rsi_exit`
-(50) or the histogram turned down on a five-minute bar that closed after the fill; a PUT lot the
-mirror. It never sells at or under the price paid (the stop handles losses). Switch:
-`macd_rsi_indicator_exit_enabled`.
+The repository has its own evidence. The evidence says the rule shows no edge.
 
-## 2. The evidence says it has shown no edge (read this before the rest)
+| Source | Result |
+|---|---|
+| `docs/audit/research/entry-timing.md`, first study, 5 Oct 2026 | 2,014 sessions, 1,526 signals |
+| Hold 30 minutes | +0.58 bp, t +0.25 |
+| Hold 60 minutes | -1.88 bp, t -0.59 |
+| Exit when RSI and MACD reverse | -4.77 bp, t -1.68 (hold-out since 2024: -9.23 bp, t -2.07) |
+| `signal_desk`, RSI mean reversion | 40.0% against a 50.2% base |
 
-* `docs/audit/research/entry-timing.md`, "RESULT of the first study" (run 5 Oct 2026, pre-
-  registered, 2,014 sessions of TSLA 1-minute bars, 5-minute RSI(14)/MACD(12,26,9), first reversal
-  signal per session 09:50 to 15:00, fill at the next bar's open): 1,526 signals; **+0.58 bp at 30
-  minutes (t +0.25)**, -1.88 bp at 60 minutes (t -0.59); the operator's "sell when RSI/MACD
-  reverse" exit **-4.77 bp (t -1.68; hold-out 2024 on -9.23 bp, t -2.07)**, worse than a plain
-  hold. Nothing cleared |t| 2.4 or the 4.6 bp economic floor. The study ignored option decay and
-  spreads, which can only make every number worse.
-* `tbot.compute.signal_desk`: RSI mean reversion measured 40.0% against a 50.2% base (n=140).
-* **That study's signal is a near cousin, not this rule.** It fired after RSI crossed back out of
-  30/70 within three bars; the operator's literal rule fires while RSI is still at or under the
-  line. The literal rule has NOT been measured on a long history. The replay on the four recorded
-  sessions of 13 to 16 Oct (`scripts/macd_rsi_replay.py`) shows what it would have signalled; four
-  sessions are 4 independent windows against a floor of 30, so nothing it prints is a finding.
-* Why it is built anyway: the operator decided to run it on PAPER. Every boot line, this document
-  and the page say so. A hypothesis acted on by decision, with its sample far below the floor.
+The study had a pass bar of |t| 2.4 and 4.6 bp. No result passed the bar. The study ignored option decay and spread. These costs make each number worse.
 
-## 3. Design decisions, each checked against the code
+The study used a near rule. It fired after RSI crossed back out of the 30/70 line. The operator's rule fires while RSI is still at or under the line. Nobody measured the literal rule on a long history.
 
-**(a) An isolated proposer, not a signal-desk tag.** `propose_signal_desk` clears a reading only
-when its ACTABLE confidence reaches `learning_act_threshold`, and `_actable` holds a chart-carried
-reading at `chart_cap` (at most 0.8 of the bar with live money). A rule dressed as a desk reading
-would silently never act, and an `earned_confidence` that falls with losses would silently switch
-the operator's rule off. So the strategy has its own proposer (`tbot.app._macd_rsi_intents`) beside
-`_opening_drive_intents`, under its own `strategy`/`carried_by`/`event_class` tag `macd_rsi`. It is
-held under the capability ladder's ceiling (a lower level cannot open at all) and records a constant
-belief (0.55, the lowest at which this bot acts; not a forecast) in `meta`.
+The replay in `scripts/macd_rsi_replay.py` shows what the rule does on four recorded sessions. Four sessions are four independent windows. The floor is 30. The replay output is not a finding.
 
-**(b) Bars.** The Webull bar book's FINAL 1-minute series (`_BarStage.trading_series("1m", at)`,
-mode `on` only; any other mode is `no-bars`, loud, never a fallback to another provider: CLAUDE.md
-section 2). Five-minute bars are built by `bar_aggregate.aggregate_bars`: all five minutes present
-and final, the bucket ended at least 5 s before the clock. The forming bar is never read. The
-indicators are the repository's own `rsi(values, 14)` and `macd(values, 12, 26, 9)`, unchanged,
-with their 180-bar warm-up, on `BarSeries.gap_adjusted()` (the overnight jump differenced out, as
-the chart gate reads it). The book holds five sessions and boots from a 1,200-minute fetch plus the
-disk seed, so a morning has the previous sessions' bars: Monday 09:50 has about 234 five-minute
-bars against the 181 needed. No warm-up gives `warming`, recorded. The newest served bar older than
-two bar periods, or the just-closed slot not served, gives `stale`; three non-consecutive newest
-bars, or more than 3 missing buckets in the newest session's worth, give `gap`.
+## 3. What the strategy does
 
-**(c) Signal and flat filter.** As the table in section 1. ADX is the only new indicator
-(`compute.macd_rsi.adx`, Wilder; hand-computed test). The window is on the bar's CLOSE:
-`open + macd_rsi_first_signal_min` (20) to `open + macd_rsi_last_signal_min` (330), never later
-than the session close (an early-close day ends at 13:00). Eastern dates throughout (`session_for`
-on `now.astimezone(ET).date()`).
+The strategy is an isolated proposer. It runs beside the opening drive. It runs once each cycle.
 
-**(d) Contract.** `select_contract` with a `DriveReading(fires=True, direction="up"|"down")` built
-from the signal; the drive's budget (`drive_budget(config, affordable_cap(...))`), held and cool-off
-sets, `reprice` then `entry_limit`, and the cost gate on the offered limit, exactly as
-`_opening_drive_intents` does. The rich-expiry skip applies as for the drive.
+1. Read the newest closed five-minute bar.
+2. Compute RSI(14), MACD(12,26,9) and ADX(14) on closed bars.
+3. Decide if the bar gives a signal.
+4. Pick a contract with the selection of the opening drive.
+5. Send the order through the risk rules.
 
-**(e) Caps.** `macd_rsi_max_fires_per_day` (4), at most ONE open macd_rsi position, a
-`macd_rsi_cooloff_min` (15) cool-off after any macd_rsi sale. The account-wide caps (15 trades a
-day, concurrent exposure, buying power) are unchanged and still apply through `evaluate`.
+### 3.1 The signal
 
-**(f) Exit** as in section 1. Origin is the ledger: `order_events.payload_json` carries the
-intent's `meta` whole, and a buy fill with `meta.carried_by == "macd_rsi"` is a macd_rsi lot
-(`MacdRsiLog.lot_side`, seeded from the ledger at boot and updated by the same `_on_order` hook as
-the drive's log). A position is read only if EVERY one of its lots is a macd_rsi lot.
+All values come from the newest closed five-minute bar `t`.
 
-**(g) Switch.** `macd_rsi_enabled` is True on paper and pinned False on a prod profile (any
-real-money credentials) whatever a row or a `TBOT_` line says. Rollback is one settings row to SET:
-`macd_rsi_enabled` false, then a restart.
+| Side | Rule |
+|---|---|
+| CALL | RSI(14) is at or under `macd_rsi_rsi_low` (30). The histogram is under zero. The histogram turned up: `h[t] > h[t-1]` and `h[t-1] <= h[t-2]`. |
+| PUT | RSI(14) is at or over `macd_rsi_rsi_high` (70). The histogram is over zero. The histogram turned down: `h[t] < h[t-1]` and `h[t-1] >= h[t-2]`. |
+| Flat | ADX(14) is under `macd_rsi_adx_flat` (20). The strategy ignores the signal. The record says `flat-ignored`. |
 
-**(h) Recording.** One row per evaluated closed five-minute bar in the window in `macd_rsi_bar`
-(status, indicators, decision, reason, outcome), and every raw signal (`signal` and `flat-ignored`)
-graded later at 30 and 60 minutes on the underlying and, when a contract was picked, on its recorded
-bid, in `shadow_prediction` under `macd_rsi_call` / `macd_rsi_put`.
+The window uses the bar close time. The first bar close is 09:35 ET. The last bar close is 15:00 ET. On an early-close day the window ends at the close.
 
-**(i) Visible.** A read-only block on the dashboard backed by `GET /api/macd_rsi`, and a boot line.
+The strategy proposes the order on a cycle after the signal bar closed. A signal older than one bar (300 s) is dropped.
 
-## 4. R17 and the days to come
+### 3.2 The decision statuses
 
-R17 refuses ALL new premium from two days before TSLA's earnings to one day after. With earnings on
-Wed 21 Oct after the close, **Mon 19 to Thu 22 Oct 2026 refuse every order; the first possible
-order is Fri 23 Oct.** The strategy is NOT exempted. During those days it still runs: it evaluates
-every closed bar, picks a contract, builds the order, lets `evaluate` refuse it, and RECORDS the
-signal and the refusal ("refused-by-R17"), so the operator can see it working without a position.
+| Status | Meaning |
+|---|---|
+| `signal` | The rule holds. This status can lead to an order. |
+| `flat-ignored` | The rule holds. ADX is under the flat line. |
+| `no-signal` | The bar was read. The rule does not hold. |
+| `warming` | RSI or MACD has too few bars. |
+| `stale` | The bar that just closed is not served. Or the newest bar is over two bar periods old. |
+| `gap` | The newest three bars are not consecutive. Or more than 3 buckets are missing. |
+| `no-bars` | No closed five-minute bar exists. |
+| `out-of-window` | The bar close is outside the window. |
 
-## 5. The four-point sync (writer, reader, restart, venue) for each new value
+### 3.3 The bars
 
-| value | writer (cycle) | reader (visible) | across a restart | venue |
+The strategy reads the final one-minute bars of the Webull bar book. The book must be in mode `on` (`TBOT_WEBULL_BARS=on`). The strategy reads no other provider.
+
+`aggregate_bars` builds each five-minute bar. A bar needs all five minutes. The bucket must end at least 5 seconds before the clock. The strategy never reads the forming bar.
+
+The indicators are `rsi(values, 14)` and `macd(values, 12, 26, 9)` of the repository. They are not changed. Their warm-up is 180 bars. The series removes the overnight gap (`BarSeries.gap_adjusted`).
+
+The bar book keeps five sessions. A boot also fetches 1,200 minutes. So the morning has the bars of earlier sessions. At 09:35 the series has about 240 bars. The rule needs 181.
+
+### 3.4 The contract
+
+The strategy calls `select_contract` with a reading that has the direction of the signal. The stages are the same as for the drive:
+
+1. the expiry window
+2. the rich-expiry skip
+3. the decay ceiling
+4. the delta band
+5. the liquidity gate
+6. the budget
+7. the cost gate
+8. the held and cool-off exclusions
+
+The strategy adds one filter before these stages. It removes expiries under `macd_rsi_min_dte` (5) calendar days. If no expiry qualifies, the row says `no-contract` and `min_dte`. The strategy does not use a shorter expiry.
+
+The strategy prices the order like the drive. It uses `reprice` and then `entry_limit`. It uses limit orders only.
+
+### 3.5 The caps
+
+| Cap | Value |
+|---|---|
+| Entries each day | `macd_rsi_max_fires_per_day` (10) |
+| Open positions of this strategy | 1 |
+| Wait after a sale of this strategy | `macd_rsi_cooloff_min` (15) minutes |
+| Account-wide caps | Unchanged. Rules R1 to R19 still apply. |
+
+### 3.6 The exits
+
+The exit ladder of the repository applies to each lot. It has the stop, the give-back rung, the chart-reading exit, the hold limit and the 15:40 flatten.
+
+The strategy changes two things. Both apply only to lots that this strategy opened.
+
+| Change | Rule |
+|---|---|
+| Profit target | The strategy sells when a fresh printed bid is `macd_rsi_take_profit_dollars` (30) above the price paid. This target replaces the global $12 quick-profit tier for these lots. The reason name stays `quick_profit`. |
+| Indicator exit | The strategy sells a lot in profit when RSI crosses `macd_rsi_rsi_exit` (50) or the histogram turns against the lot. A PUT lot uses the mirror. The reason name is `macd_rsi_exit`. |
+
+The indicator exit never sells at or under the price paid. It needs a fresh printed bid. Switch: `macd_rsi_indicator_exit_enabled`.
+
+The cost gate (R6) is not changed. It keeps the global $12 tier. This is the stricter reading.
+
+## 4. Why the strategy is not a signal-desk tag
+
+The signal desk holds a chart reading under the chart cap. The desk acts only when the reading reaches `learning_act_threshold`. A desk tag would never act. A learned confidence could also stop the rule without notice.
+
+So the strategy has its own proposer: `tbot.app._macd_rsi_intents`. It records the belief 0.55. It compares the belief with nothing. The ladder ceiling still caps it.
+
+The strategy is not in `ALL_PATHS` of the promotion registry. So `admits("macd_rsi")` is false. This is correct: the strategy must never trade real money.
+
+## 5. The entry point for other symbols
+
+The rule has no symbol in its code. One frozen dataclass holds everything that can change between symbols.
+
+```python
+@dataclass(frozen=True, slots=True)
+class MacdRsiProfile:
+    symbol: str
+    rsi_low: float
+    rsi_high: float
+    rsi_exit: float
+    adx_flat: float
+    window_start_min: float      # minutes after the open of the first bar close (5 = 09:35)
+    window_end_min: float        # minutes after the open of the last bar close (330 = 15:00)
+    take_profit_dollars: float
+    max_fires_per_day: int
+    min_dte: int
+    rsi_period: int = 14
+    adx_period: int = 14
+```
+
+The pure module `src/tbot/compute/macd_rsi.py` has one entry point:
+
+```python
+def evaluate_bars(one_minute: Sequence[Bar], profile: MacdRsiProfile,
+                  now: dt.datetime) -> Decision
+```
+
+| Item | Description |
+|---|---|
+| `one_minute` | Final one-minute `Bar` objects, oldest first |
+| `profile` | The numbers for one symbol |
+| `now` | The clock of the cycle. It must have a time zone. |
+| Result | A frozen `Decision` |
+
+`Decision` has these fields and properties:
+
+| Name | Meaning |
+|---|---|
+| `status` | One of the statuses in section 3.2 |
+| `reason` | The rule's own words |
+| `side` | `call`, `put` or `None` |
+| `is_signal` | True only for `status == "signal"` |
+| `slot_ts` | The open time of the bar slot that just closed |
+| `reading` | A `BarReading` with RSI, MACD, signal, histogram, ADX, close, `move_pct` and `move_mult` |
+| `record()` | The columns of one `macd_rsi_bar` row |
+
+The function `exit_reading(side, one_minute, *, opened_at, now, profile)` reads the exit. The function `profile_from_config(config, symbol)` builds the profile from the configuration. A later watcher for SPY or QQQ builds its own profile and calls `evaluate_bars` without change. This build trades TSLA only.
+
+## 6. The record
+
+The table `macd_rsi_bar` holds one row for each evaluated closed bar in the window. The key is `(day, bar_ts)`. A repeated cycle writes the same row.
+
+| Column group | Content |
+|---|---|
+| Reading | status, side, reason, RSI, MACD, signal, histogram, previous histogram, ADX, close |
+| Pump or dump (record only) | `move_pct` and `move_mult` (the move as a multiple of the 20-bar median absolute move) |
+| Outcome | `blocked:<why>`, `no-contract`, `proposed`, `refused-by-<rules>` or `filled` |
+| Grade, underlying | The open of the one-minute bar after the signal bar. Then the open 30 and 60 minutes later. The return is in bp in the signal direction. |
+| Grade, contract | The recorded ask at the proposal. Then the recorded bid in the live book after each horizon. |
+
+A real reading is never overwritten by a weaker status. A `filled` outcome is final. A horizon past the close is `NA`. A horizon with no bars is `UNKNOWN`. No grade is zero.
+
+The strategy does not use `shadow_prediction`. That table needs a contract for each row. It has one horizon. It has no column for the underlying.
+
+## 7. R17 and the coming days
+
+Rule R17 refuses all new premium from 2 days before TSLA earnings to 1 day after. The earnings date is Wed 21 Oct 2026 after the close.
+
+| Day | Result |
+|---|---|
+| Mon 19 Oct to Thu 22 Oct 2026 | R17 refuses every order |
+| Fri 23 Oct 2026 | The first possible order |
+
+The strategy has no R17 exemption. It still runs on the blackout days. It reads each bar. It picks a contract. It builds the order. The risk rules refuse the order. The record shows `refused-by-R17`.
+
+## 8. The four things for each value
+
+| Value | Writer and cycle | Reader | After a restart | Venue |
 |---|---|---|---|---|
-| the bar decision (`macd_rsi_bar` row) | `Application._record_macd_rsi`, once a cycle after the tick, from the proposer's cycle record and `result.priced_candidates` | `GET /api/macd_rsi` -> the dashboard block | the table is on disk; the row's key is `(day, bar_ts)` so a replayed cycle writes nothing twice | the underlying's bars: one series |
-| fires today, last sale, signals taken | `MacdRsiLog` (JSON in the data dir), on the fill (`_on_order`), idempotent on the Eastern date and the signal key | `_macd_rsi_intents` (the caps), the block | on disk, atomic write; an unreadable file is "already fired" (the drive's rule) | per process; the lot map carries the fill's venue |
-| lot origin | the ledger (`order_events` meta) at boot, `_on_order` after | the exit producer `_macd_rsi_exit_hook` -> `Engine._macd_rsi_verdict` -> `should_exit` | rebuilt from the ledger | the lot's venue is read from the position |
-| graded predictions | `Application._record_macd_rsi` -> `shadow_prediction` | the existing shadow readers | on disk; resolved by the existing `resolve_due` | per source |
-| config keys | `app.build` from the post-overlay config | `params_from_config`, the Switches page, the boot line | rows and lines are read at every start | pins apply at every door |
+| Bar row | `Application._record_macd_rsi`, after the tick, each cycle | `GET /api/macd_rsi` and the dashboard block | The table is on disk. The key stops a second row. | One underlying, one bar series |
+| Fires, lots, last sale | `MacdRsiLog` (`macd_rsi.json`), on each fill | The proposer caps and the exit hooks | The file is on disk. The ledger re-seeds it at boot. | The lot carries the venue of the fill |
+| Lot origin | The ledger (`order_events` meta `carried_by`) | `_macd_rsi_hooks` for the engine | The ledger rebuilds it | The position carries the venue |
+| Exit reading | The closed bars, each cycle | `Engine._macd_rsi_verdict` and `should_exit` | The bars rebuild it. Nothing else is kept. | Not applicable |
+| Configuration keys | `app.build` from the final configuration | `profile_from_config`, the Switches page, the boot line | Rows and lines are read at each start | The prod pin applies at each door |
 
-## 6. Configuration
+## 9. Configuration
 
-| key | default (paper) | prod | bounds | note |
-|---|---|---|---|---|
-| `macd_rsi_enabled` | true | false (pinned) | bool | the operator's instruction |
-| `macd_rsi_indicator_exit_enabled` | true | false (pinned) | bool | the new exit rung |
-| `macd_rsi_rsi_low` | 30 | | 10 to 45 | |
-| `macd_rsi_rsi_high` | 70 | | 55 to 90 | |
-| `macd_rsi_rsi_exit` | 50 | | 40 to 60 | PUT lots use `100 - this` |
-| `macd_rsi_adx_flat` | 20 | | 5 to 40 | |
-| `macd_rsi_first_signal_min` | 20 | | 5 to 120 | minutes after the open; 09:50 |
-| `macd_rsi_last_signal_min` | 330 | | 60 to 385 | 15:00 |
-| `macd_rsi_max_fires_per_day` | 4 | | 1 to 10 | |
-| `macd_rsi_cooloff_min` | 15 | | 0 to 120 | after any macd_rsi sale |
+| Key | Default | Bounds | Note |
+|---|---|---|---|
+| `macd_rsi_enabled` | true | bool | Prod profile pins it to false |
+| `macd_rsi_indicator_exit_enabled` | true | bool | Prod profile pins it to false |
+| `macd_rsi_rsi_low` | 30 | 10 to 45 | |
+| `macd_rsi_rsi_high` | 70 | 55 to 90 | |
+| `macd_rsi_rsi_exit` | 50 | 40 to 60 | A PUT lot uses 100 minus this value |
+| `macd_rsi_adx_flat` | 20 | 5 to 40 | |
+| `macd_rsi_first_signal_min` | 5 | 5 to 90 | Minutes after the open. 5 is 09:35. |
+| `macd_rsi_last_signal_min` | 330 | 60 to 385 | 330 is 15:00 |
+| `macd_rsi_max_fires_per_day` | 10 | 1 to 15 | A value that is not a whole number gives 0 entries |
+| `macd_rsi_cooloff_min` | 15 | 0 to 120 | |
+| `macd_rsi_take_profit_dollars` | 30 | 20 to 40 | |
+| `macd_rsi_min_dte` | 5 | 0 to 30 | Calendar days to expiry |
 
-Rollback needs no deploy: SET `macd_rsi_enabled` false (settings row or `TBOT_MACD_RSI_ENABLED=false`),
-then a restart. A bare `config_sync --apply` leaves it (`standing_rollback_rows`). Every key is NEW,
-so no stale row can outrank a new default.
+All keys are new. No old settings row can hide a new default.
 
-## 7. Restart behaviour and deployment
+## 10. Rollback and deployment
 
-The proposer holds no state of its own beyond the log on disk. The exit reading is recomputed from
-the bars every cycle, so a restart loses nothing. **Deployment order:** merge, then (nothing to
-clear: every key is new), then start the new process ONLY WHILE FLAT. The Webull bar book must be
-in mode `on` (`TBOT_WEBULL_BARS=on`); the boot says so at ERROR if it is not.
+To stop the strategy without a deploy:
 
-## 8. What was NOT verified
+1. Set the settings row `macd_rsi_enabled` to false. Or set `TBOT_MACD_RSI_ENABLED=false`.
+2. Restart the bot.
 
-Stated in the build report: the live bars mode could not be read (the host `.env` is off limits);
-no live cycle ran; the replay is four sessions of one symbol.
+A bare `config_sync --apply` keeps this row.
+
+To deploy the strategy:
+
+1. Merge the branch.
+2. Check the settings table. No row needs a clear, because all keys are new.
+3. Check that `TBOT_WEBULL_BARS` is `on` in the host environment.
+4. Restart the bot only while the book is flat.
+5. Find the boot line that starts with `macd_rsi ON`.
+6. Check that the line shows the values and their sources.
+
+The boot line shows an ERROR when the strategy is on and the bar book is not `on`.
+
+## 11. The files
+
+| File | Role |
+|---|---|
+| `src/tbot/compute/macd_rsi.py` | The pure rule. No input or output. |
+| `src/tbot/storage/macd_rsi.py` | The table writer, grader and reader |
+| `src/tbot/storage/macd_rsi_log.py` | The durable day log and the lot origin |
+| `src/tbot/storage/schema.sql` | The table `macd_rsi_bar` |
+| `src/tbot/app.py` | The proposer, the recorder, the hooks and the boot line |
+| `src/tbot/risk/exits.py` | `ExitReason.MACD_RSI` and `MacdRsiExitVerdict` |
+| `src/tbot/engine.py` | The hooks `macd_rsi_exit` and `macd_rsi_take_profit` |
+| `src/tbot/config.py`, `src/tbot/storage/config_table.py` | Keys, bounds, ranges and the prod pins |
+| `src/tbot/web/api.py`, `src/tbot/web/static/index.html` | The read-only endpoint and the dashboard block |
+| `scripts/macd_rsi_replay.py` | The read-only replay of recorded sessions |
+
+## 12. What this build does not show
+
+1. The build does not show that the rule earns money.
+2. The build did not run on the live bot. The host `.env` was not read. The live bar-book mode is not verified.
+3. The replay covers four sessions of one symbol.
+4. The suite for the merge gate was not run. The build ran focused tests only.
