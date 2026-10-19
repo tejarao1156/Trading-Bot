@@ -168,6 +168,9 @@ _PRODUCERS = {
     ExitReason.TREND: ("trend_mode", ("trend_verdict",)),
     ExitReason.LOSER_CUT: ("loser_cut_enabled", ("peak_bid",)),
     ExitReason.GIVEBACK: ("giveback_enabled", ("giveback",)),
+    # MACD-RSI (18 Oct 2026): the switch is set by app.build from a configuration key and the
+    # engine's one should_exit call passes the verdict its `_macd_rsi_verdict` producer built.
+    ExitReason.MACD_RSI: ("macd_rsi_exit_enabled", ("macd_rsi_exit",)),
 }
 
 

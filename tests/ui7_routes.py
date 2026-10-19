@@ -216,7 +216,40 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     # reader has to tell apart. Synthetic, in the shape ``served_view`` serves it; long
     # sentences on purpose, because this is the panel most likely to overflow a phone.
     r["/api/research_daily"] = research_daily_payload()
+    # MACD-RSI: the operator's reversal rule on paper. Synthetic, in the shape
+    # ``_macd_rsi_payload`` serves it: a fresh state and two bars of today, one of them a signal
+    # the risk rules refused. The block is on Home, so every page test sees it drawn.
+    r["/api/macd_rsi"] = macd_rsi_payload()
     return r
+
+
+def macd_rsi_payload() -> dict:
+    bar = {"day": "2026-10-23", "side": None, "reason": "RSI 52.0 is between 30 and 70",
+           "rsi": 52.0, "hist": 0.05, "hist_prev": 0.04, "adx": 25.0, "outcome": "none",
+           "outcome_detail": None, "occ_symbol": None, "grade_30m": None, "grade_60m": None,
+           "ret_30m_bp": None, "ret_60m_bp": None, "bid_30m": None, "bid_60m": None,
+           "move_pct": None, "move_mult": None}
+    return {
+        "available": True, "why": "", "day": "2026-10-23", "rows_error": None,
+        "age_s": 20.0, "stale": False, "stale_why": None, "market_closed": False,
+        "cycle_seconds": 60.0, "computed_at": now_et(seconds=1),
+        "state": {
+            "as_of": now_et(seconds=20), "enabled": True, "switch_why": None, "bars_mode": "on",
+            "params": {"rsi_low": 30.0, "rsi_high": 70.0, "rsi_exit": 50.0, "adx_flat": 20.0,
+                       "window": "09:35-15:00", "max_fires": 10, "cooloff_min": 15.0,
+                       "indicator_exit": True, "take_profit_dollars": 30.0},
+            "last": {"bar_ts": now_et(minutes=10), "closes_at": now_et(minutes=5),
+                     "status": "signal", "side": "call", "reason": "RSI 27.0 <= 30",
+                     "rsi": 27.0, "macd": -0.5, "signal": -0.6, "hist": -0.09,
+                     "hist_prev": -0.12, "adx": 24.0, "close": 345.1, "age_s": 12.0},
+            "fires_today": 1, "fires_cap": 10, "open_position": None, "cooloff_until": None,
+            "note": ""},
+        "rows": [
+            {**bar, "bar_ts": now_et(minutes=15), "closes_at": now_et(minutes=10),
+             "status": "no-signal"},
+            {**bar, "bar_ts": now_et(minutes=10), "closes_at": now_et(minutes=5),
+             "status": "signal", "side": "call", "reason": "RSI 27.0 <= 30", "rsi": 27.0,
+             "outcome": "refused-by-R17", "outcome_detail": "R17: earnings blackout"}]}
 
 
 def research_daily_payload() -> dict:
