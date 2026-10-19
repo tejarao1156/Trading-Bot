@@ -71,8 +71,12 @@ LIFTED = shadow_db.RICH_LIFTED_SIGNAL
 
 
 # ============================================================================ the book
-def _rich_vols(rec, premium_pts: float = 20.0) -> dict:
-    """Every tradeable expiry priced ``premium_pts`` over realised: RICH at every band."""
+def _rich_vols(rec, premium_pts: float = 30.0) -> dict:
+    """Every tradeable expiry priced ``premium_pts`` over realised: RICH at every band.
+
+    Re-aimed at DEFAULT-BAND (16 Oct 2026): 20 points was over the old paper band of 0.09 and
+    under the new paper default of 0.25, so the skip stopped removing these contracts at the
+    shipped configuration; 30 is over the widest band the key allows."""
     expiries = sorted({q.expiry for q in rec.snapshot.quotes
                        if (q.expiry - rec.asof).days >= 1})
     return {e: VolReading(expiry=e, dte=(e - rec.asof).days, implied=0.30 + premium_pts / 100,
@@ -498,7 +502,9 @@ def test_an_unpriced_lifted_contract_was_recorded_at_an_invented_price(conn):
         if row.quote.expiry == ranked[3].expiry:
             assert premiums[row.quote.occ_symbol] is None, "an absent reading became a number"
         else:
-            assert premiums[row.quote.occ_symbol] == pytest.approx(0.20)
+            # the fixture's premium: _rich_vols prices every expiry +30 points (re-aimed at
+            # DEFAULT-BAND from +20, which is under the new paper band of +25)
+            assert premiums[row.quote.occ_symbol] == pytest.approx(0.30)
 
 
 def test_a_lifted_row_priced_a_contract_differently_from_the_candidate_writer(conn):

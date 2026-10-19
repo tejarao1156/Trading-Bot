@@ -4569,9 +4569,10 @@ function renderCostGate(cg){
       +(rb.keys||Object.keys(rb.values)).map(k=>
         `<span title="${esc(String(rw[k]||""))}">${esc(k)} = ${esc(String(rb.values[k]))} `
         +`(${esc(String(rs[k]||"unknown"))})</span>`).join(" · ")
-      +(rb.problem?`<br><b>${esc(rb.problem)}</b>`:"");
+      +(rb.problem?`<br><b>${esc(rb.problem)}</b>`:"")
+      +(rb.stale_row?`<br><b>${esc(rb.stale_row)}</b>`:"");
   }
-  el.className="cap"+((cg.problem||(cp&&cp.problem)||(ed&&ed.problem)||(rb&&rb.problem))?" warn":"");
+  el.className="cap"+((cg.problem||(cp&&cp.problem)||(ed&&ed.problem)||(rb&&(rb.problem||rb.stale_row)))?" warn":"");
   el.innerHTML=esc(head)+esc(cg.text||"")+".<br>"+parts.join(" · ")
     +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+capsLine+decayLine+richLine;
 }

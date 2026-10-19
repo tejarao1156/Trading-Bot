@@ -61,8 +61,13 @@ attribute failed would be the larger harm. A cycle never raises.
 median at 09:31 to 10:00, against the +5 line. The skip drops a whole expiry with no fallback,
 so on those books the drive buys nothing.
 
+> **Superseded on the default (DEFAULT-BAND, 16 Oct 2026): paper's default is now 0.25, not 0.09,
+> and a settings row below it is named at every boot as EITHER a rollback OR a copy round 2 seeded.
+> The table below describes round 2; read `docs/default-band.md` for what is in force, the stale-row
+> hazard and the deployment order (merge, clear `opening_drive_rich_premium_max` by name, start).**
+
 **Round 1 built only the dial** (default 0.05); **round 2 made paper's default 0.09** by the
-lead's decision (section 7). The table is the dial as it now stands:
+lead's decision (section 7). The table is the dial as it stood after round 2:
 
 | | |
 |---|---|
