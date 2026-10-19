@@ -81,14 +81,30 @@ def test_the_flatten_lead_was_unchanged_when_no_release_was_near():
 
 
 def test_the_earnings_release_got_the_same_lead_as_the_deliveries_one():
-    """Earnings Wed 21 Oct 16:05: Mon 19 and Tue 20 are the two days before."""
+    """Earnings Wed 21 Oct 16:05: Mon 19 and Tue 20 are the two days before, and Wed 21 itself is
+    the last session before an after-the-close report, so it gets the lead too (19 Oct 2026)."""
     base = ExitRules()
-    for day in (19, 20):
+    for day in (19, 20, 21):
         now = dt.datetime(2026, 10, day, 15, 35, tzinfo=ET)
         assert event_aware_rules(now, base).close_before_end_min == 30.0, day
-    for day in (16, 21, 22):
+    for day in (16, 22):
         now = dt.datetime(2026, 10, day, 15, 35, tzinfo=ET)
         assert event_aware_rules(now, base) is base, day
+
+
+def test_a_release_inside_or_before_the_session_got_the_report_day_lead():
+    """Only a release at or after its own day's close is still ahead at the bell. A release at
+    09:00 (before the open) or at 12:00 (inside the session) is already out when the flatten
+    starts, so its own day keeps the normal lead."""
+    base = ExitRules()
+    day = dt.datetime(2026, 10, 21, 15, 35, tzinfo=ET)
+    for hour in (9, 12):
+        ev = ScheduledEvent("synthetic earnings", dt.datetime(2026, 10, 21, hour, 0, tzinfo=ET),
+                            "earnings", source="test fixture", confirmed=True)
+        assert event_aware_rules(day, base, [ev]) is base, hour
+    after = ScheduledEvent("synthetic earnings", dt.datetime(2026, 10, 21, 16, 0, tzinfo=ET),
+                           "earnings", source="test fixture", confirmed=True)
+    assert event_aware_rules(day, base, [after]).close_before_end_min == 30.0
 
 
 def test_the_lead_counted_trading_days_not_calendar_days_before_a_release():

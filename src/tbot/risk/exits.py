@@ -1192,10 +1192,14 @@ def event_aware_rules(now: dt.datetime, rules: ExitRules,
     On a market date one or two calendar days before a deliveries or earnings
     release, ``close_before_end_min`` is lengthened by
     ``pre_release_extra_flatten_min`` so a slow or partial fill still closes the
-    position before the bell and nothing is carried through the release. On every
-    other day -- including the release day itself, three or more days out, and
-    after it -- ``rules`` is returned *unchanged* (the same object), so the
-    default is provably today's behaviour.
+    position before the bell and nothing is carried through the release. The
+    release day itself gets the same lead when the release comes at or after that
+    day's close (an after-the-close earnings report): it is the last session before
+    the release, the one evening a lot carried past the bell is held through it
+    (19 Oct 2026: it had 20 one-minute tries where the day before had 30). On every
+    other day -- a release day whose release is before the open or inside the
+    session, three or more days out, and after it -- ``rules`` is returned
+    *unchanged* (the same object), so the default is provably today's behaviour.
 
     The date is the market's (Eastern), never UTC, and a naive clock is an
     error. Only the entries in ``schedule`` of kind ``deliveries`` or
@@ -1212,12 +1216,22 @@ def event_aware_rules(now: dt.datetime, rules: ExitRules,
     for event in schedule:
         if event.kind not in _RELEASE_KINDS:
             continue
-        if (event.when.astimezone(ET).date() - today).days in PRE_RELEASE_DAYS:
+        days = (event.when.astimezone(ET).date() - today).days
+        if days in PRE_RELEASE_DAYS or (days == 0 and _released_after_the_close(event.when)):
             return replace(
                 rules,
                 close_before_end_min=(rules.close_before_end_min
                                       + rules.pre_release_extra_flatten_min))
     return rules
+
+
+def _released_after_the_close(when: dt.datetime) -> bool:
+    """Is a release at ``when`` at or after its own Eastern day's close (so still ahead at the bell)?
+
+    The close is the exchange calendar's (a half day closes at 13:00), never a literal 16:00. A
+    day with no session has no bell to flatten before, so it is False."""
+    session = session_for(when.astimezone(ET).date())
+    return session is not None and when >= session.close
 
 
 def _hours_until_close(now: dt.datetime) -> float | None:

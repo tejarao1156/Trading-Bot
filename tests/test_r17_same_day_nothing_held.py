@@ -122,24 +122,25 @@ def decide(now: dt.datetime, *, opened: dt.datetime, occ: str = CALL, trend: flo
 
 
 # ============================================================= 1. the clock rule
-def test_a_lot_opened_at_13_59_on_the_report_day_was_carried_past_15_40_by_the_trend_extension():
-    """The hold limit is one hour; the trend extends it to four. At 15:39 the extension is
-    earning the lot more time (the premise: the test is not vacuous), and at 15:40 the flatten
-    sells it however favourable the trend, every minute until the bell and after it."""
+def test_a_lot_opened_at_13_59_on_the_report_day_was_carried_past_the_flatten_by_the_trend_extension():
+    """The hold limit is one hour; the trend extends it to four. At 15:29 the extension is
+    earning the lot more time (the premise: the test is not vacuous), and from 15:30 (the report
+    day's lead, as the day before) the flatten sells it however favourable the trend, every minute
+    until the bell and after it."""
     opened = at(13, 59)
-    held = decide(at(15, 39), opened=opened, trend=+0.02)
+    held = decide(at(15, 29), opened=opened, trend=+0.02)
     assert held.reason is ExitReason.HOLD and "still moving this position's way" in held.detail, (
-        "fixture error: the trend extension must be in play at 15:39")
-    for minute in range(40, 60):
+        "fixture error: the trend extension must be in play at 15:29")
+    for minute in range(30, 60):
         d = decide(at(15, minute), opened=opened, trend=+0.02)
         assert d.reason is ExitReason.SESSION_END, (minute, d)
         assert d.urgency == "immediate"
     for after in (at(16, 0), at(16, 4), at(16, 30)):
         assert decide(after, opened=opened, trend=+0.02).reason is ExitReason.SESSION_END
     # a put on a falling underlying is extended the same way and flattened the same way
-    held_put = decide(at(15, 39), opened=opened, occ=PUT, trend=-0.02)
+    held_put = decide(at(15, 29), opened=opened, occ=PUT, trend=-0.02)
     assert held_put.reason is ExitReason.HOLD
-    assert decide(at(15, 40), opened=opened, occ=PUT, trend=-0.02).reason is ExitReason.SESSION_END
+    assert decide(at(15, 30), opened=opened, occ=PUT, trend=-0.02).reason is ExitReason.SESSION_END
 
 
 def test_the_flatten_waited_for_a_quiet_trend_or_a_missing_one():
@@ -189,29 +190,30 @@ def test_the_flatten_was_outranked_by_a_profit_rung_a_stop_or_a_hook():
         assert d.reason is ExitReason.SESSION_END, (mark, d)
 
 
-def test_the_flatten_started_at_the_normal_time_on_the_day_before_the_report():
-    """Tue 20 Oct is one calendar day before the report: the release-aware flatten (R17D-B) starts
-    at 15:30, ten minutes early. Wed, the report day itself, keeps 15:40 -- stated here so the
-    margin is known and a change to it is a decision, not an accident (see the recommendation in
-    docs/r17-same-day.md)."""
+def test_the_report_day_had_a_shorter_flatten_lead_than_the_day_before():
+    """The mistake: Tue 20 Oct, the day BEFORE the report, flattened from 15:30, but Wed 21 Oct, the
+    report day itself -- the one evening a lot carried past the bell is held through the report --
+    flattened only from 15:40: 20 one-minute tries to fill before the bell instead of 30. Both
+    verifiers named it. The report day of an after-the-close report now gets the same 15:30 lead;
+    Thursday (after the report) keeps 15:40."""
     base = ExitRules()
     tue, wed, thu = (at(15, 30, day=20), at(15, 30, day=21), at(15, 30, day=22))
     assert event_aware_rules(tue, base).close_before_end_min == 30.0
-    assert event_aware_rules(wed, base) is base and base.close_before_end_min == 20.0
-    assert event_aware_rules(thu, base) is base
-    opened = at(13, 59, day=20)
-    assert decide(tue, opened=opened).reason is ExitReason.SESSION_END
-    assert decide(wed, opened=at(13, 59)).reason is not ExitReason.SESSION_END
-    assert decide(at(15, 40), opened=at(13, 59)).reason is ExitReason.SESSION_END
+    assert event_aware_rules(wed, base).close_before_end_min == 30.0
+    assert event_aware_rules(thu, base) is base and base.close_before_end_min == 20.0
+    assert decide(tue, opened=at(13, 59, day=20)).reason is ExitReason.SESSION_END
+    assert decide(wed, opened=at(13, 59)).reason is ExitReason.SESSION_END
+    assert decide(at(15, 29), opened=at(13, 59)).reason is not ExitReason.SESSION_END
 
 
 def test_an_entry_was_opened_inside_the_flatten_window_on_the_report_day():
-    """Nothing is bought after the flatten starts: a lot opened at 15:39:30 would be sold a minute
-    later for the clock's sake. The cycle counts as part of the window."""
+    """Nothing is bought after the flatten starts: a lot opened at 15:29:30 would be sold a minute
+    later for the clock's sake. The cycle counts as part of the window. The report day flattens
+    from 15:30, as the day before does."""
     rules = event_aware_rules(at(15, 0), ExitRules(cycle_seconds=60.0))
-    assert too_late_to_open(at(15, 39, 30), rules)
-    assert too_late_to_open(at(15, 40), rules)
-    assert not too_late_to_open(at(15, 30), rules)
+    assert too_late_to_open(at(15, 29, 30), rules)
+    assert too_late_to_open(at(15, 30), rules)
+    assert not too_late_to_open(at(15, 20), rules)
     tue_rules = event_aware_rules(at(15, 0, day=20), ExitRules(cycle_seconds=60.0))
     assert too_late_to_open(at(15, 29, 30, day=20), tue_rules)
     assert not too_late_to_open(at(15, 20, day=20), tue_rules)
@@ -274,7 +276,7 @@ def test_a_prod_profile_opened_an_entry_inside_the_window_through_the_engine():
 
 def test_a_lot_opened_at_13_59_on_the_report_day_was_still_open_after_the_flatten():
     """The whole flow, through the real engine and the real risk rules: R17 admits the entry at
-    13:59:30, the lot is held at 15:39, and at 15:40 the flatten sends the sell and the book is
+    13:59:30, the lot is held at 15:29, and at 15:30 the flatten sends the sell and the book is
     flat -- before the bell, with the trend extension asked to hold it and the hold limit long
     gone. The same portfolio is carried across three engines, as a restart would carry it."""
     pf = Portfolio(starting_cash=5000.0)
@@ -284,7 +286,7 @@ def test_a_lot_opened_at_13_59_on_the_report_day_was_still_open_after_the_flatte
                           propose=lambda *_: [entry(opened)]).tick(opened)
     assert len(entered.orders) == 1 and pf.open_positions, entered.errors
 
-    held_at = at(15, 39)
+    held_at = at(15, 29)
     venue = SpyVenue(clock=held_at)
     held_engine = make_engine(held_at, pf, venue, quotes=(new_quote(),),
                               rules=ExitRules(max_hold_hours=1.0))
@@ -292,16 +294,16 @@ def test_a_lot_opened_at_13_59_on_the_report_day_was_still_open_after_the_flatte
     held = held_engine.tick(held_at)
     assert held_engine.spot_trail.trend(held_at) >= 0.01, "fixture error: the trend is not rising"
     assert venue.sent == [] and pf.open_positions, (
-        "fixture error: the extension must be holding the lot at 15:39", held.errors, held.exits)
+        "fixture error: the extension must be holding the lot at 15:29", held.errors, held.exits)
 
-    flat_at = at(15, 40, 5)
+    flat_at = at(15, 30, 5)
     venue = SpyVenue(clock=flat_at)
     sold_engine = make_engine(flat_at, pf, venue, quotes=(new_quote(),),
                               rules=ExitRules(max_hold_hours=1.0))
     rising_trail(sold_engine, flat_at)
     sold = sold_engine.tick(flat_at)
     assert len(venue.sent) == 1 and venue.sent[0].legs[0].side is Side.SELL, sold.errors
-    assert not pf.open_positions, "the lot was still open after the 15:40 flatten"
+    assert not pf.open_positions, "the lot was still open after the report day's 15:30 flatten"
     assert any("session_end" in str(line).lower() or "min to close" in str(line)
                for line in sold.exits), sold.exits
 
