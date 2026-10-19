@@ -71,6 +71,7 @@ __all__ = [
     "REAL_MONEY_VENUES",
     "TREND_MODES",
     "TREND_ROLLBACK",
+    "ZERO_MEANS_TSLA_DIAL",
     "ConfigError",
     "active_profile",
     "enforce_profile",
@@ -2717,6 +2718,18 @@ worth $1.30 a round trip on a $0.65 account. ``broker.fees._cost`` refuses a
 non-finite cost with ``ValueError`` where a fee is priced, which is the
 decision survivor 31 made and this keeps. Test-guarded: any float key whose
 default is zero must be listed here.
+"""
+
+ZERO_MEANS_TSLA_DIAL: frozenset[str] = frozenset(
+    f"macd_rsi_{sym}_{dial}" for sym in ("spy", "qqq") for dial in _MACD_RSI_WATCH_DIALS)
+"""Float keys whose default 0.0 is a sentinel, not a cost (MACD-RSI pages, 19 Oct 2026).
+
+The twelve SPY/QQQ per-symbol dials: 0.0 means "use TSLA's ``macd_rsi_<dial>``"
+(:func:`tbot.compute.macd_rsi_watch.profile_for` skips a zero or non-finite value).
+So the NaN fallback to the default here gives TSLA's dial, never a value assumed
+free, and these keys are not in :data:`NAN_REFUSED_DOWNSTREAM`. The zero-cost guard
+accepts a zero default only from that set or this one, and a test proves this
+meaning for every key here.
 """
 
 

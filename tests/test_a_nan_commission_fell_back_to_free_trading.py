@@ -20,6 +20,7 @@ survivor 31 decided. ``load_config`` still never raises.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import logging
 import math
@@ -27,7 +28,13 @@ import math
 import pytest
 
 from tbot.broker import fees
-from tbot.config import DEFAULTS, NAN_REFUSED_DOWNSTREAM, load_config
+from tbot.config import (
+    DEFAULTS,
+    MACD_RSI_RANGES,
+    NAN_REFUSED_DOWNSTREAM,
+    ZERO_MEANS_TSLA_DIAL,
+    load_config,
+)
 
 ENV = "TBOT_COMMISSION_PER_CONTRACT"
 DAY = dt.date(2026, 9, 23)
@@ -61,12 +68,47 @@ def test_a_nan_commission_is_refused_where_it_is_priced(monkeypatch):
 def test_every_zero_cost_default_is_refused_rather_than_assumed():
     """The structural guard: a float key whose default is 0.0 is a key where
     "fall back to the default" means "assume it is free". Any such key must be
-    left for its consumer to refuse, not quietly zeroed."""
+    left for its consumer to refuse, not quietly zeroed -- unless 0.0 is a
+    declared sentinel whose meaning a test proves (``ZERO_MEANS_TSLA_DIAL``,
+    below)."""
     zero_defaults = {k for k, v in DEFAULTS.items()
                      if isinstance(v, float) and v == 0.0}
-    assert zero_defaults <= NAN_REFUSED_DOWNSTREAM, (
-        f"NaN in {sorted(zero_defaults - NAN_REFUSED_DOWNSTREAM)} would fall "
+    allowed = NAN_REFUSED_DOWNSTREAM | ZERO_MEANS_TSLA_DIAL
+    assert zero_defaults <= allowed, (
+        f"NaN in {sorted(zero_defaults - allowed)} would fall "
         "back to a default of zero")
+
+
+def _without_symbol(profile) -> dict:
+    out = dataclasses.asdict(profile)
+    out.pop("symbol")
+    return out
+
+
+def test_a_per_symbol_dial_whose_zero_means_tslas_value_was_called_a_free_cost():
+    """The mistake (19 Oct 2026): twelve SPY/QQQ dials shipped with a default of
+    0.0, which MEANS "use TSLA's dial", and the guard above failed the full suite
+    because nothing declared that meaning. They are declared in
+    ``ZERO_MEANS_TSLA_DIAL``; this proves the meaning. At a NaN (which falls back
+    to the 0.0 default) each symbol's profile equals TSLA's, so no number is
+    assumed free; a real value inside the TSLA dial's range is taken, so the key
+    is read at all. None of them is a cost, and none is in the refused set."""
+    from tbot.compute.macd_rsi_watch import SYMBOL_DIAL_KEYS, profile_for
+
+    declared = {k for keys in SYMBOL_DIAL_KEYS.values() for k in keys.values()}
+    assert declared == ZERO_MEANS_TSLA_DIAL
+    assert not ZERO_MEANS_TSLA_DIAL & NAN_REFUSED_DOWNSTREAM
+    assert all(DEFAULTS[k] == 0.0 for k in ZERO_MEANS_TSLA_DIAL)
+    tsla = _without_symbol(profile_for("TSLA", load_config({})))
+    for sym, keys in SYMBOL_DIAL_KEYS.items():
+        for base_key, key in keys.items():
+            cfg = load_config({"TBOT_" + key.upper(): "nan"})
+            assert cfg[key] == 0.0, key
+            assert _without_symbol(profile_for(sym, cfg)) == tsla, key
+            low, high = MACD_RSI_RANGES[base_key]
+            real = low if DEFAULTS[base_key] != low else high
+            cfg = load_config({"TBOT_" + key.upper(): str(real)})
+            assert _without_symbol(profile_for(sym, cfg)) != tsla, key
 
 
 # ------------------------------------------------ requirement zero: no harm
