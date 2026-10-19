@@ -30,7 +30,6 @@ from tbot.ops.health import Level
 from tbot.risk.portfolio import Lot, Position
 from tbot.storage import macd_rsi as store
 from tests.macd_rsi_support import (
-    SIGNAL_DAY,
     Tape,
     bucket_close,
     now_after_close,
@@ -43,8 +42,14 @@ from tests.macd_rsi_support import (
 from tests.test_opening_drive import _quote
 
 FIVE = dt.timedelta(minutes=5)
-EXPIRY = dt.date(2026, 10, 23)               # a week out from Friday 16 Oct: clears min_dte 5
-NEAR_EXPIRY = dt.date(2026, 10, 19)          # three days out
+# A quiet fortnight: no earnings, no deliveries, no macro release near the signal bar. R17 also
+# refuses a contract whose life SPANS the next earnings (21 Oct), so a signal in October would be
+# refused for that reason; these tests start from a day R17 passes and test the blackout apart.
+QUIET_DAYS = [dt.date(2026, 11, 16), dt.date(2026, 11, 17), dt.date(2026, 11, 18),
+              dt.date(2026, 11, 19)]
+DAY = QUIET_DAYS[-1]
+EXPIRY = dt.date(2026, 11, 25)               # six days out from Thursday 19 Nov: clears min_dte 5
+NEAR_EXPIRY = dt.date(2026, 11, 23)          # four days out: under min_dte 5
 BLACKOUT_DAYS = [dt.date(2026, 10, 15), dt.date(2026, 10, 16), dt.date(2026, 10, 19),
                  dt.date(2026, 10, 20)]       # the signal day is Tue 20 Oct: inside R17's blackout
 
@@ -62,7 +67,7 @@ def _chain(at: dt.datetime, expiry: dt.date = EXPIRY) -> ChainSnapshot:
 
 
 def _app(tmp_path, tape: Tape, *, env=None, expiry: dt.date = EXPIRY, drive: bool = False,
-         bars_on: bool = True, warm: bool = True):
+         bars_on: bool = True, warm: bool = True, warm_from: dt.datetime | None = None):
     """A whole application, network replaced, the Webull bar book replaced by the synthetic tape."""
     from tbot.app import build
 
@@ -71,7 +76,7 @@ def _app(tmp_path, tape: Tape, *, env=None, expiry: dt.date = EXPIRY, drive: boo
         base["TBOT_OPENING_DRIVE_ENABLED"] = "false"
     app = build({**base, **(env or {})})
     bars = one_minute(tape.sessions)
-    static = _chain(dt.datetime(2026, 10, 16, 11, 0, tzinfo=ET), expiry)
+    static = _chain(dt.datetime(2026, 11, 19, 11, 0, tzinfo=ET), expiry)
     app.engine.fetch_chain = lambda now: _chain(now, expiry)
     app.engine.fetch_news = lambda now: []
     app.engine.marks = lambda: {q.occ_symbol: q.mid for q in static.quotable()}
@@ -91,7 +96,7 @@ def _app(tmp_path, tape: Tape, *, env=None, expiry: dt.date = EXPIRY, drive: boo
         stage.reason = lambda interval, now: "the synthetic tape"
     if warm:
         day, _ = tape.sessions[-1]
-        first = bucket_close(day, 3)
+        first = warm_from or bucket_close(day, 3)
         for i in range(3):                       # the ladder starts halted and needs healthy ticks
             app.engine.tick((first + dt.timedelta(minutes=i)).astimezone(dt.UTC))
     return app
@@ -105,13 +110,13 @@ def _macd_orders(result):
     return [o for o in result.orders if (o.intent.meta or {}).get("strategy") == STRATEGY]
 
 
-def _rows(app, day=SIGNAL_DAY):
+def _rows(app, day=DAY):
     return store.read_day(app.conn, day)
 
 
 @pytest.fixture()
 def call_tape():
-    return signal_tape("call")
+    return retarget(signal_tape("call"), QUIET_DAYS)
 
 
 # ---------------------------------------------------------------------------- the whole path
@@ -119,7 +124,7 @@ def test_the_strategy_never_reached_the_venue_on_a_signal(tmp_path, call_tape):
     app = _app(tmp_path, call_tape)
     try:
         k = call_tape.fires_at
-        result = app.run_once(_utc(now_after_close(SIGNAL_DAY, k, 30)))
+        result = app.run_once(_utc(now_after_close(DAY, k, 30)))
         orders = _macd_orders(result)
         assert orders, f"no MACD/RSI order; the cycle said {result.errors}"
         order = orders[0]
@@ -138,7 +143,7 @@ def test_the_strategy_never_reached_the_venue_on_a_signal(tmp_path, call_tape):
         assert row["occ_symbol"] == order.intent.legs[0].quote.occ_symbol
         assert row["rsi"] <= 30 and row["hist"] < 0 and row["adx"] > 20
         # the durable log: the fire is counted, and the lot is the strategy's own
-        assert app.macd_rsi.log.fires_on(SIGNAL_DAY) == 1
+        assert app.macd_rsi.log.fires_on(DAY) == 1
         assert app.macd_rsi.log.open_position(app.engine.portfolio) is not None
         # the dashboard's live half
         state = app.dashboard.macd_rsi
@@ -152,7 +157,7 @@ def test_the_order_filled_on_the_bar_that_gave_the_signal(tmp_path, call_tape):
     app = _app(tmp_path, call_tape)
     try:
         k = call_tape.fires_at
-        close_k = bucket_close(SIGNAL_DAY, k)
+        close_k = bucket_close(DAY, k)
         before = app.run_once(_utc(close_k - dt.timedelta(seconds=20)))
         assert not _macd_orders(before), "an order went out before the signal bar had closed"
         assert not [r for r in _rows(app) if r["status"] == "signal"]
@@ -173,7 +178,7 @@ def test_a_second_macd_rsi_position_opened_while_one_was_held(tmp_path, call_tap
     app = _app(tmp_path, call_tape)
     try:
         k = call_tape.fires_at
-        first = app.run_once(_utc(now_after_close(SIGNAL_DAY, k, 30)))
+        first = app.run_once(_utc(now_after_close(DAY, k, 30)))
         assert _macd_orders(first)
         real = app_module.macd_rsi_evaluate
 
@@ -184,7 +189,7 @@ def test_a_second_macd_rsi_position_opened_while_one_was_held(tmp_path, call_tap
             return d
 
         monkeypatch.setattr(app_module, "macd_rsi_evaluate", another_signal)
-        second = app.run_once(_utc(now_after_close(SIGNAL_DAY, k, 90)))
+        second = app.run_once(_utc(now_after_close(DAY, k, 90)))
         assert not _macd_orders(second), "a second MACD/RSI position opened while one was held"
         assert any("one MACD/RSI position at a time" in e for e in second.errors), second.errors
     finally:
@@ -196,7 +201,7 @@ def test_the_fires_cap_did_not_survive_a_restart(tmp_path, call_tape, monkeypatc
     app = _app(tmp_path, call_tape, env=env)
     k = call_tape.fires_at
     try:
-        assert _macd_orders(app.run_once(_utc(now_after_close(SIGNAL_DAY, k, 30))))
+        assert _macd_orders(app.run_once(_utc(now_after_close(DAY, k, 30))))
     finally:
         app.close()
     real = app_module.macd_rsi_evaluate
@@ -214,8 +219,8 @@ def test_the_fires_cap_did_not_survive_a_restart(tmp_path, call_tape, monkeypatc
             (tmp_path / "macd_rsi.json").unlink()
         again = _app(tmp_path, call_tape, env=env)
         try:
-            assert again.macd_rsi.log.fires_on(SIGNAL_DAY) == 1, f"lost the fire (file lost: {lose_the_file})"
-            result = again.run_once(_utc(now_after_close(SIGNAL_DAY, k, 90)))
+            assert again.macd_rsi.log.fires_on(DAY) == 1, f"lost the fire (file lost: {lose_the_file})"
+            result = again.run_once(_utc(now_after_close(DAY, k, 90)))
             assert not _macd_orders(result)
             assert any("fires cap (1 of 1 today)" in e for e in result.errors), result.errors
         finally:
@@ -227,7 +232,7 @@ def test_the_strategy_proposed_with_real_money_credentials():
     config = {"macd_rsi_enabled": True, "profile": "prod", "dry_run": False}
     bar_stage = SimpleNamespace(mode="on", trading_series=lambda i, t: None, reason=lambda i, t: "")
     state = SimpleNamespace(venue_status=SimpleNamespace(remote=True))
-    at = now_after_close(SIGNAL_DAY, 20, 30)
+    at = now_after_close(DAY, 20, 30)
     cyc = app_module._macd_rsi_read(config, state, bar_stage, at)
     assert cyc.decision is None and "money gate" in cyc.note and "prod" in cyc.note
     paper = {**config, "profile": "paper"}
@@ -238,10 +243,10 @@ def test_the_switch_off_still_proposed_or_recorded_a_trade(tmp_path, call_tape):
     app = _app(tmp_path, call_tape, env={"TBOT_MACD_RSI_ENABLED": "false"})
     try:
         k = call_tape.fires_at
-        result = app.run_once(_utc(now_after_close(SIGNAL_DAY, k, 30)))
+        result = app.run_once(_utc(now_after_close(DAY, k, 30)))
         assert not _macd_orders(result)
         assert _rows(app) == [], "a switched-off strategy wrote a bar row"
-        assert app.macd_rsi.log.fires_on(SIGNAL_DAY) == 0
+        assert app.macd_rsi.log.fires_on(DAY) == 0
         state = app.dashboard.macd_rsi
         assert state["enabled"] is False and "macd_rsi_enabled" in state["switch_why"]
         assert app.engine.macd_rsi_exit is None and app.engine.macd_rsi_take_profit is None
@@ -254,7 +259,7 @@ def test_the_bars_were_not_the_webull_book_and_the_rule_read_another_provider(tm
     app = _app(tmp_path, call_tape, bars_on=False)
     try:
         k = call_tape.fires_at
-        result = app.run_once(_utc(now_after_close(SIGNAL_DAY, k, 30)))
+        result = app.run_once(_utc(now_after_close(DAY, k, 30)))
         assert not _macd_orders(result) and _rows(app) == []
         assert "not 'on'" in app.dashboard.macd_rsi["switch_why"]
     finally:
@@ -265,14 +270,14 @@ def test_a_macd_rsi_cooloff_was_not_held_after_its_own_sale(tmp_path, call_tape)
     app = _app(tmp_path, call_tape)
     try:
         k = call_tape.fires_at
-        at = now_after_close(SIGNAL_DAY, k, 30)
+        at = now_after_close(DAY, k, 30)
         occ = "TSLA261023C00402000"
-        app.macd_rsi.log.note_entry(SIGNAL_DAY, signal_key="x|call", occ=occ,
+        app.macd_rsi.log.note_entry(DAY, signal_key="x|call", occ=occ,
                                     filled_at=at - dt.timedelta(minutes=40), side="call", qty=1)
         # a sale of a lot of ANOTHER contract starts no cool-off
-        assert not app.macd_rsi.log.note_sale(SIGNAL_DAY, "TSLA261023P00398000",
+        assert not app.macd_rsi.log.note_sale(DAY, "TSLA261023P00398000",
                                               at - dt.timedelta(minutes=5))
-        assert app.macd_rsi.log.note_sale(SIGNAL_DAY, occ, at - dt.timedelta(minutes=5))
+        assert app.macd_rsi.log.note_sale(DAY, occ, at - dt.timedelta(minutes=5))
         result = app.run_once(_utc(at))
         assert not _macd_orders(result)
         assert any("cool-off" in e for e in result.errors), result.errors
@@ -300,7 +305,7 @@ def test_a_cycle_the_proposer_never_reached_left_no_row(tmp_path, call_tape):
     app = _app(tmp_path, call_tape, warm=False)          # the ladder is still halted: no proposer
     try:
         k = call_tape.fires_at
-        app.run_once(_utc(now_after_close(SIGNAL_DAY, k, 30)))
+        app.run_once(_utc(now_after_close(DAY, k, 30)))
         row = next(r for r in _rows(app) if r["status"] == "signal")
         assert row["outcome"].startswith("blocked:the desk did not reach the proposer"), row
     finally:
@@ -312,7 +317,7 @@ def test_a_macd_rsi_order_bought_an_expiry_shorter_than_its_minimum(tmp_path, ca
     app = _app(tmp_path, call_tape, expiry=NEAR_EXPIRY)         # only a 3-day expiry is listed
     try:
         k = call_tape.fires_at
-        result = app.run_once(_utc(now_after_close(SIGNAL_DAY, k, 30)))
+        result = app.run_once(_utc(now_after_close(DAY, k, 30)))
         assert not _macd_orders(result), "bought an expiry under macd_rsi_min_dte"
         row = next(r for r in _rows(app) if r["status"] == "signal")
         assert row["outcome"] == "no-contract" and "min_dte 5" in row["outcome_detail"], row
@@ -328,13 +333,15 @@ def test_the_min_dte_filter_changed_the_drives_pick(tmp_path, call_tape):
     for env in ({"TBOT_MACD_RSI_ENABLED": "false"},
                 {"TBOT_MACD_RSI_ENABLED": "true", "TBOT_MACD_RSI_MIN_DTE": "30"}):
         app = _app(tmp_path / str(len(picks)), call_tape, env=env, expiry=NEAR_EXPIRY,
-                   drive=True, bars_on=False)
+                   drive=True, bars_on=False,
+                   warm_from=app_module.session_for(DAY).open.astimezone(ET)
+                   + dt.timedelta(minutes=1))
         try:
-            session = app_module.session_for(SIGNAL_DAY)
+            session = app_module.session_for(DAY)
             from tbot.data.bars import Bar
             app.dashboard.intraday = BarSeries("TSLA", "5m", [
                 Bar(ts=session.open, open=400.0, high=403.0, low=400.0, close=403.0, volume=1e6)])
-            result = app.run_once(_utc(now_after_close(SIGNAL_DAY, 6, 30)))
+            result = app.run_once(_utc(now_after_close(DAY, 0, 30)))      # 09:35:30
             picks.append(sorted((o.intent.meta["strategy"], o.intent.legs[0].quote.occ_symbol)
                                 for o in result.orders))
         finally:
@@ -419,7 +426,7 @@ def test_the_macd_rsi_proposer_raised_into_the_cycle(tmp_path, call_tape, monkey
 
         monkeypatch.setattr(app_module, "_macd_rsi_intents", boom)
         k = call_tape.fires_at
-        result = app.run_once(_utc(now_after_close(SIGNAL_DAY, k, 30)))
+        result = app.run_once(_utc(now_after_close(DAY, k, 30)))
         assert result is not None
         assert any("macd_rsi: RuntimeError" in e for e in result.errors), result.errors
     finally:
@@ -431,9 +438,9 @@ def test_a_signal_was_graded_on_the_signal_bar_instead_of_the_next(tmp_path, cal
     app = _app(tmp_path, call_tape, warm=False)
     try:
         k = call_tape.fires_at
-        close_k = bucket_close(SIGNAL_DAY, k)
+        close_k = bucket_close(DAY, k)
         bar_ts = close_k - FIVE
-        store.record_bar(app.conn, day=SIGNAL_DAY, bar_ts=bar_ts, closes_at=close_k,
+        store.record_bar(app.conn, day=DAY, bar_ts=bar_ts, closes_at=close_k,
                          status="signal", side="put", reason="r", cycle_at=close_k)
         # The tape the app reads must run on past the signal bar, to the horizon.
         full = one_minute(tape_through(call_tape, len(call_tape.full_today) - 1))
@@ -449,8 +456,8 @@ def test_a_signal_was_graded_on_the_signal_bar_instead_of_the_next(tmp_path, cal
         assert row["ret_30m_bp"] == pytest.approx(-(later.open / fill.open - 1.0) * 1e4)  # a put
         assert row["grade_30m"] == "done" and row["grade_60m"] is None   # 60 m not yet due
         # the horizon past the close is NA, never zero
-        late_bar = bucket_close(SIGNAL_DAY, 75) - FIVE
-        store.record_bar(app.conn, day=SIGNAL_DAY, bar_ts=late_bar,
+        late_bar = bucket_close(DAY, 75) - FIVE
+        store.record_bar(app.conn, day=DAY, bar_ts=late_bar,
                          closes_at=late_bar + FIVE, status="signal", side="call", reason="r",
                          cycle_at=late_bar)
         app._grade_macd_rsi(_utc(late_bar + dt.timedelta(hours=2)))
@@ -469,10 +476,10 @@ def _position(occ: str, filled_at: dt.datetime, qty: int = 1) -> Position:
 def test_the_indicator_exit_sold_a_lot_another_strategy_opened(tmp_path, call_tape):
     app = _app(tmp_path, call_tape, warm=False)
     try:
-        at = now_after_close(SIGNAL_DAY, call_tape.fires_at, 30)
+        at = now_after_close(DAY, call_tape.fires_at, 30)
         mine = _position("TSLA261023C00402000", at - dt.timedelta(minutes=2))
         drive_lot = _position("TSLA261023P00398000", at - dt.timedelta(minutes=2))
-        app.macd_rsi.log.note_entry(SIGNAL_DAY, signal_key="k|call", occ=mine.occ_symbol,
+        app.macd_rsi.log.note_entry(DAY, signal_key="k|call", occ=mine.occ_symbol,
                                     filled_at=mine.opened_at, side="call", qty=1)
         exit_hook = app.engine.macd_rsi_exit
         tp_hook = app.engine.macd_rsi_take_profit
@@ -514,9 +521,28 @@ def test_the_signal_window_started_at_the_wrong_bar(tmp_path, call_tape):
     # from the previous sessions), and runs to 15:00.
     app = _app(tmp_path, call_tape, warm=False)
     try:
-        at = now_after_close(SIGNAL_DAY, 0, 30)
+        at = now_after_close(DAY, 0, 30)
         app.run_once(_utc(at))
         state = app.dashboard.macd_rsi
         assert state["params"]["window"] == "09:35-15:00 ET", state["params"]
     finally:
         app.close()
+
+
+def test_an_old_unreachable_signal_starved_the_new_ones(tmp_path):
+    from tbot.storage import db
+
+    conn = db.connect(tmp_path / "t.sqlite3")
+    db.migrate(conn)
+    now = dt.datetime(2026, 11, 19, 11, 30, tzinfo=ET)
+    old_bar = now - dt.timedelta(days=3)
+    new_bar = now - dt.timedelta(minutes=40)
+    for bar in (old_bar, new_bar):
+        store.record_bar(conn, day=bar.date(), bar_ts=bar, closes_at=bar + FIVE, status="signal",
+                         side="call", reason="r", cycle_at=bar + FIVE)
+        store.set_outcome(conn, day=bar.date(), bar_ts=bar, outcome="proposed",
+                          occ_symbol="TSLA261125C00402000", entry_ask=2.02)
+    # the old row's contract bid was never caught inside its ten-minute window: it can never be graded
+    kept = store.ungraded_signals(conn, since=now - dt.timedelta(days=2))
+    assert [r["bar_ts"] for r in kept] == [new_bar.astimezone(dt.UTC).isoformat()]
+    assert len(store.ungraded_signals(conn)) == 2         # without a bound both would be listed
