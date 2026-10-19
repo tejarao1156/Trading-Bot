@@ -236,7 +236,7 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
     assert not unread, f"served and read by nothing that draws it: {unread}"
 
 
-def test_the_page_makes_forty_one_reads_per_refresh(tmp_path):
+def test_the_page_makes_forty_two_reads_per_refresh(tmp_path):
     routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []}}
     fetches = run_page(f"""
 __responses={js(routes)};
@@ -248,11 +248,13 @@ __out=made;""", tmp_path=tmp_path)
     # 32 + /api/money_confidence (MC-1) + /api/intraday (UI-3: the Graphs tab's
     # TSLA chart) + /api/exit_arms, /api/cost_alternatives and /api/switches
     # (UI-2b) + /api/event_study (EV-2) + /api/premarket (PM-B) + /api/research_daily
-    # (RESEARCH-RUNNER) + /api/macd_rsi (MACD-RSI, the operator's rule on paper). Navigation adds
+    # (RESEARCH-RUNNER) + /api/macd_rsi (MACD-RSI, the operator's rule on paper) +
+    # /api/watch_macd_rsi (the MACD/RSI pages: ONE read for the three symbols). Navigation adds
     # none: every tab draws from these same reads.
-    assert sum(fetches.values()) == 41, sorted(fetches.items())
+    assert sum(fetches.values()) == 42, sorted(fetches.items())
     for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
-                 "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi"):
+                 "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
+                 "/api/watch_macd_rsi"):
         assert fetches[path] == 1, path
     assert fetches["/api/intraday"] == 1
     assert fetches["/api/money_confidence"] == 1

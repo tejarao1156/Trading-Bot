@@ -43,7 +43,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 INDEX = ROOT / "src" / "tbot" / "web" / "static" / "index.html"
 VERIFY_UI = ROOT / "scripts" / "verify_ui.py"
-TABS = ("home", "trades", "graphs", "news", "market", "learning", "system")
+TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
+        "system")
 SCRIPT_RE = re.compile(r"<script[^>]*>(.*?)</script>", re.S)
 
 # Painted through the page's own helpers and deliberately NOT a row, with the reason. Every

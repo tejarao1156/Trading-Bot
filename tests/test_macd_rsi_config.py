@@ -51,7 +51,10 @@ SRC = ROOT / "src" / "tbot"
 PROD = {"TBOT_PROFILE": "prod"}
 
 SWITCHES = ("macd_rsi_enabled", "macd_rsi_indicator_exit_enabled")
-KEYS = sorted(k for k in DEFAULTS if k.startswith("macd_rsi_"))
+# The record-only watcher's keys (MACD/RSI pages, docs/macd-rsi-pages.md) share the prefix and have
+# their own tests (tests/test_macd_rsi_watch_config.py); this file covers the strategy's twelve.
+KEYS = sorted(k for k in DEFAULTS if k.startswith("macd_rsi_")
+              and not k.startswith(("macd_rsi_watch_", "macd_rsi_spy_", "macd_rsi_qqq_")))
 NUMERIC = sorted(k for k in KEYS if not isinstance(DEFAULTS[k], bool))
 INTEGERS = ("macd_rsi_max_fires_per_day", "macd_rsi_min_dte")
 """The two whole-number keys: an environment line for one of them is an integer, or it is refused

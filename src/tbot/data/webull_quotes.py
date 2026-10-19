@@ -1838,6 +1838,46 @@ def _series_from_rows(symbol: str, rows: list[dict],
     return closed if closed.bars else None
 
 
+def _series_with_pre_from_rows(symbol: str, rows: list[dict],
+                               now: dt.datetime) -> BarSeries | None:
+    """``rows`` as an oldest-first, closed-only series of the minutes the venue tags ``PRE`` or
+    ``RTH``, or ``None`` when nothing survives. For the pre-market analysis only.
+
+    A row survives when its ``trading_session`` tag is ``PRE`` and its stamp lies BEFORE that
+    day's open on a trading day, or ``RTH`` (or untagged, then by the exchange calendar) and
+    inside the session. Any other tag (after hours, overnight) and any ``PRE`` row stamped at or
+    after the bell is dropped: a tag the clock contradicts is a bad row, not a bar. Same floor
+    and same closed-only rule as :func:`_series_from_rows`. May raise ``ValueError`` or
+    ``OverflowError`` only from the floor, which the caller reads as an unreadable answer.
+    """
+    floor = _earliest_plausible_stamp(now)
+    bars = []
+    for row in rows:
+        bar = _bar_from_row(row)
+        if bar is None or bar.ts < floor:
+            continue
+        tag = str(row.get("trading_session") or "").strip().upper()
+        try:
+            if tag == "PRE":
+                session = session_for(bar.ts.astimezone(ET).date())
+                if session is None or bar.ts >= session.open:
+                    continue
+            elif tag == "RTH" or tag == "":
+                if not _regular_session_bar(row, bar):
+                    continue
+            else:
+                continue
+        except (OverflowError, ValueError, OSError):
+            continue
+        bars.append(bar)
+    bars.sort(key=lambda b: b.ts)
+    try:
+        closed = BarSeries(symbol, "1m", bars).closed_only(now)
+    except (OverflowError, ValueError):
+        return None
+    return closed if closed.bars else None
+
+
 def _rows_from_body(body: Any, keys: tuple[str, ...]) -> list[dict]:
     """Every record in an SDK response body, whatever it is wrapped in.
 
@@ -1867,6 +1907,23 @@ BAR_COUNT_MAX = 1200
 is 1200"; Webull's raw reference says 1200 "(M1 supports up to 1650)". The two
 sources disagree (design F4), so the LOWER one is used until a read-only probe
 settles it (CLAUDE.md section 8)."""
+
+SHADOW_BARS_CATEGORIES = ("US_STOCK", "US_ETF")
+"""The venue categories the record-only bars lane may ask for. ``US_ETF`` is SPY and QQQ
+(`docs/audit/webull-premarket-probe-2026-10-05.json`: HTTP 200, ``delay_minutes`` 0, 200 rows
+each); ``US_STOCK`` is TSLA. Anything else is not asked."""
+
+SHADOW_BARS_SESSIONS = ("RTH", "PRE,RTH")
+"""``RTH`` sends exactly the request the TSLA bars book sends (no session field). ``PRE,RTH``
+adds the venue's ``trading_sessions`` parameter (the 5 Oct probe sent it and the venue tagged
+the extended-hours rows ``PRE``), for the pre-market analysis alone."""
+
+SHADOW_BARS_FAILURES = 3
+SHADOW_BARS_FAILURE_HOLD_S = 300.0
+SHADOW_BARS_RATE_LIMIT_HOLD_S = 900.0
+"""The record-only lane's OWN breaker: three failures in a row shut it for five minutes, and a
+single HTTP 429 for fifteen. It is not the TSLA bars breaker (``_bar_*``) and not the shared pair
+(``_failures``): see :meth:`WebullQuotes.shadow_bars_fetch`."""
 
 DEFAULT_BAR_COUNT = 200
 """The SDK's own default, used when a caller's count is not a usable number."""
@@ -2043,6 +2100,13 @@ class WebullQuotes:
         # lives at the vendor and is re-read by the first chain build after a
         # restart. Written by `stock_snapshot`, read by `vendor_open`.
         self._stock_prints: dict[str, tuple[StockPrint, dt.datetime]] = {}
+        # The record-only bars lane (MACD-RSI watcher: SPY, QQQ and TSLA's pre-market) gets its
+        # OWN breaker, apart from `_bar_*` (the TSLA bars book) and `_failures` (the chain). A 429
+        # sent for a symbol nobody trades must never silence the bars the TSLA exits and the
+        # MACD/RSI rule read: `test_a_watcher_429_opened_the_tsla_breaker` guards this.
+        self._shadow_bars_failures = 0
+        self._shadow_bars_open_until: float | None = None
+        self._shadow_bars_open_reason: str | None = None
 
     # ------------------------------------------------------------------ arming
     @classmethod
@@ -2954,6 +3018,108 @@ class WebullQuotes:
             symbol, count,
             now=now if now is not None else self._wall_clock())
         return fetch.series if fetch is not None else None
+
+    # ------------------------------------------------- the record-only bars lane
+    def _shadow_bars_breaker_open(self) -> bool:
+        return (self._shadow_bars_open_until is not None
+                and self._clock() < self._shadow_bars_open_until)
+
+    def shadow_bars_breaker_reason(self) -> str | None:
+        """Why the record-only bars lane is shut and until when, or ``None`` if it is open.
+
+        Read-only. This is the lane's breaker and no other: ``bar_breaker_reason`` (the TSLA
+        bars book's) and ``breaker_reason`` (the chain's) are untouched by it.
+        """
+        if not self._shadow_bars_breaker_open() or self._shadow_bars_open_until is None:
+            return None
+        remaining = max(0.0, self._shadow_bars_open_until - self._clock())
+        reopen = (self._wall_clock().astimezone(dt.UTC)
+                  + dt.timedelta(seconds=remaining)).astimezone(ET)
+        cause = self._shadow_bars_open_reason or "breaker open"
+        return (f"watcher bars: {cause}; not asking again until "
+                f"{reopen.strftime('%H:%M:%S')} ET")
+
+    def _shadow_bars_failed(self, exc: BaseException) -> None:
+        kind = classify_failure(exc)
+        self._shadow_bars_failures += 1
+        log.warning("webull quotes: watcher bars fetch failed (%s: %s)",
+                    type(exc).__name__, self._redacted(exc))
+        if kind == FAILURE_RATE_LIMIT:
+            hold, cause = SHADOW_BARS_RATE_LIMIT_HOLD_S, "rate limited (HTTP 429)"
+        elif self._shadow_bars_failures >= SHADOW_BARS_FAILURES:
+            hold = SHADOW_BARS_FAILURE_HOLD_S
+            cause = f"{self._shadow_bars_failures} failures in a row ({kind})"
+        else:
+            return
+        self._shadow_bars_open_until = self._clock() + hold
+        self._shadow_bars_open_reason = cause
+        log.warning("webull quotes: watcher bars %s against %s; not asking again for %.0fs. "
+                    "The TSLA bars, the chain and the exits are unaffected -- they have their "
+                    "own breakers.", cause, self._endpoint, hold)
+
+    def _shadow_bars_answered(self) -> None:
+        if self._shadow_bars_open_until is not None:
+            log.info("webull quotes: watcher bars answered again; its breaker closed")
+        self._shadow_bars_failures = 0
+        self._shadow_bars_open_until = None
+        self._shadow_bars_open_reason = None
+
+    def shadow_bars_fetch(self, symbol: str, count: int = 200, *,
+                          now: dt.datetime, category: str = "US_STOCK",
+                          sessions: str = "RTH") -> BarFetch | None:
+        """One 1-minute bars request for the RECORD-ONLY watcher: any symbol, its own breaker.
+
+        **Why a method of its own and not ``stock_bars_fetch``.** ``stock_bars_fetch`` is the
+        TSLA bars book's reader, with the TSLA bars breaker: one HTTP 429 on it shuts the bars
+        the exits and the MACD/RSI rule read for 900 s. The watcher asks about SPY and QQQ,
+        which nothing trades, so it must be able to fail without ever touching that breaker.
+        This method shares the credentialed client, the host and the body parser (one HTTP
+        client, no new host) and shares NO failure state:
+        ``test_a_watcher_429_opened_the_tsla_breaker``.
+
+        ``category`` is the venue's (``US_ETF`` for SPY and QQQ); anything outside
+        :data:`SHADOW_BARS_CATEGORIES` is not asked. ``sessions`` ``RTH`` is the request the TSLA
+        book sends; ``PRE,RTH`` adds the venue's ``trading_sessions`` and keeps the rows the
+        venue tags ``PRE`` as well (the pre-market analysis; the series then holds extended-hours
+        minutes, which the rule itself never reads). ``None`` when nothing was read: an empty
+        symbol, an unknown category or session, the lane's breaker, a failed request or an
+        unreadable body. A naive ``now`` raises ``ValueError`` (a caller's error). Never sleeps,
+        never retries.
+        """
+        _require_aware(now, "now")
+        if not symbol or category not in SHADOW_BARS_CATEGORIES \
+                or sessions not in SHADOW_BARS_SESSIONS:
+            return None
+        if self._shadow_bars_breaker_open():
+            return None
+        sent = _clamp_bar_count(count)
+        kwargs: dict[str, Any] = {"count": str(sent)}
+        if sessions != "RTH":
+            kwargs["trading_sessions"] = sessions
+        requested_at = self._wall_clock().astimezone(dt.UTC)
+        try:
+            resp = self._market_client().get_batch_history_bar(
+                [symbol], category, _BAR_TIMESPAN_1M, **kwargs)
+        except Exception as exc:
+            self._shadow_bars_failed(exc)
+            return None
+        self._shadow_bars_answered()
+        try:
+            body = resp.json() if hasattr(resp, "json") else resp
+        except Exception:
+            log.warning("webull quotes: watcher bars body for %r was not readable JSON", symbol)
+            return None
+        try:
+            group, rows = _bar_group_for_symbol(body, symbol)
+            delay = _delay_minutes_from_group(group)
+            series = (_series_from_rows(symbol, rows, now) if sessions == "RTH"
+                      else _series_with_pre_from_rows(symbol, rows, now))
+        except Exception as exc:
+            log.warning("webull quotes: watcher bars body for %r could not be read (%s)",
+                        symbol, type(exc).__name__)
+            return None
+        return BarFetch(series=series, delay_minutes=delay, endpoint=self._endpoint,
+                        requested_at=requested_at, count=sent)
 
     def overlays(self, symbols: list[str]) -> dict[str, Overlay]:
         """:meth:`snapshot`, translated into what the chain layer can use.

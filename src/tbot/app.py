@@ -136,6 +136,7 @@ from tbot.data.spot import (
     RotatingSpot,
     pyth_source,
 )
+from tbot.data.watch_bars import RequestGate as MacdRsiWatchGate
 from tbot.data.webull_bars import WebullBarBook
 from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
 from tbot.data.webull_chain import (
@@ -188,6 +189,7 @@ from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
 from tbot.ops.notify import Notifier, build_notifier
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
 from tbot.research.lab import StrategyLab
+from tbot.research.macd_rsi_watcher import MacdRsiWatcher, watcher_allowed
 from tbot.research.trials import TrialRegistry
 from tbot.risk.cost_gate import (
     CAP_KEYS,
@@ -1224,6 +1226,15 @@ class Application:
     macd_rsi: MacdRsiRuntime | None = None
     """The MACD/RSI strategy's wiring (:class:`MacdRsiRuntime`), or ``None`` for a hand-built
     ``Application``: ``_record_macd_rsi`` then does nothing."""
+    macd_rsi_watcher: MacdRsiWatcher | None = None
+    """The RECORD-ONLY MACD/RSI watcher (SPY and QQQ shadow trades, every symbol's pre-market look,
+    TSLA's second shadow profile), or ``None``: switched off, a prod profile, real-money
+    credentials, a reporting process or no Webull data reader.
+    **Writer:** :func:`build`, once (:func:`_build_macd_rsi_watcher`). **Reader:**
+    :meth:`_run_macd_rsi_watcher`, once a cycle after the tick, inside its own ``try``. **Visible:**
+    ``GET /api/watch_macd_rsi`` and the MACD/RSI tab. **Across a restart:** nothing in it is relied
+    on; the day's file under ``macd_rsi_watch/`` is the state. Places no order; see
+    ``docs/macd-rsi-pages.md``."""
     """The per-contract Parquet record, written in ``_record_history``.
 
     Independent of :attr:`conn` on purpose. The two stores answer different
@@ -1656,6 +1667,15 @@ class Application:
         except Exception:
             log.exception("MACD/RSI recorder failed; cycle unaffected")
 
+        # The record-only MACD/RSI watcher (SPY/QQQ shadow trades, the pre-market look): AFTER the
+        # tick and after the strategy's own record, so the TSLA exits and entries have already run
+        # and it can never delay them. At most one bars request per symbol, yielding to the chain.
+        # In its own try so a failing watcher is logged and the cycle continues.
+        try:
+            self._run_macd_rsi_watcher(at)
+        except Exception:
+            log.exception("MACD/RSI watcher failed; cycle unaffected")
+
         # Why each closed trade won or lost. After the history write, because
         # the option book for this cycle is on disk by then, and before the
         # observability writes. Display only: nothing that trades reads what it
@@ -1758,6 +1778,13 @@ class Application:
         return result
 
     # ------------------------------------------------------------- MACD/RSI (paper)
+    def _run_macd_rsi_watcher(self, at: dt.datetime) -> None:
+        """One watcher cycle at the cycle clock, or nothing when there is no watcher. The watcher
+        never raises (it catches its own stages); the caller's ``try`` is the second line."""
+        watcher = self.macd_rsi_watcher
+        if watcher is not None:
+            watcher.run_cycle(at)
+
     def _record_macd_rsi(self, result) -> None:
         """The MACD/RSI strategy's record for this cycle: the bar's row, the signal's outcome, the
         grades that have come due, and the dashboard block.
@@ -7843,6 +7870,74 @@ HELD_WATCH_KEYS: tuple[str, ...] = ("held_watch_mode", "held_watch_seconds",
 """The watch's four keys, in the order the boot line shows them."""
 
 
+def _watch_tsla_bars(bar_stage, at: dt.datetime) -> list:
+    """TSLA's final one-minute bars from the application's own bar book, for the learned shadow
+    profile: the very tape the TSLA exits read, no second copy and no request. ``[]`` when the book
+    holds none. Never raises."""
+    try:
+        series = bar_stage.trading_series("1m", at) if bar_stage is not None else None
+        return list(series.bars) if series is not None else []
+    except Exception:
+        log.exception("macd_rsi watcher: TSLA's bars could not be read")
+        return []
+
+
+def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, read_only: bool,
+                            env) -> MacdRsiWatcher | None:
+    """The record-only MACD/RSI watcher, or ``None`` -- which is the loop exactly as it was.
+
+    ``None`` when the switch is off, on a prod profile or with real-money credentials (the pin,
+    :func:`tbot.research.macd_rsi_watcher.watcher_allowed`), in a reporting process beside a live
+    service (it must not ask a venue the service is rate-limited on) and with no Webull data
+    reader (nothing to ask with), with the host's bar switch off (``TBOT_WEBULL_BARS``: off means
+    no bars request, from anyone) or with a reader that lacks the record-only lane. The reason is
+    logged at every boot, because a watcher that is
+    silently absent is the defect. It adds NO request path of its own: it reads through the shared
+    reader's record-only lane and yields to the chain (``MacdRsiWatchGate``). Never raises.
+    """
+    try:
+        allowed, why = watcher_allowed(config, env)
+        if read_only:
+            allowed, why = False, "a reporting process never asks the venue"
+        if not allowed:
+            log.info("macd_rsi watcher: OFF (%s)", why)
+            return None
+        if quotes is None:
+            log.warning("macd_rsi watcher: ON in the configuration but no Webull data reader was "
+                        "built (no data credentials, or the venue is not armed), so it has nothing "
+                        "to ask: the SPY and QQQ pages will say NO DATA")
+            return None
+        if getattr(bar_stage, "mode", "off") == "off":
+            # The host's bar switch is the one place that says "ask the venue for bars". Off means
+            # no bars request, no bar file and no bar directory, whoever asks; the watcher is a bar
+            # consumer, so it is absent too (the TSLA rule says the same at boot).
+            log.info("macd_rsi watcher: OFF (the Webull bar switch TBOT_WEBULL_BARS is off, and "
+                     "off means no bars request at all; set it to shadow or on to watch)")
+            return None
+        if not callable(getattr(quotes, "shadow_bars_fetch", None)):
+            log.warning("macd_rsi watcher: OFF (the Webull data reader has no record-only bars "
+                        "lane, so the watcher has nothing to ask with)")
+            return None
+        gate = MacdRsiWatchGate(
+            chain_hold=getattr(chain_builder, "hold_reason", None),
+            tsla_bars_hold=getattr(quotes, "bar_breaker_reason", None))
+        watcher = MacdRsiWatcher(
+            quotes=quotes, data_dir=config["data_dir"], config=config, env=env, gate=gate,
+            tsla_bars=lambda at: _watch_tsla_bars(bar_stage, at))
+        log.info("macd_rsi watcher: ON, record only (it places no order). SPY and QQQ shadow "
+                 "trades graded on the underlying in basis points (target %s bp, stop %s bp, "
+                 "cool-off %s min), a pre-market look for TSLA, SPY and QQQ from 08:00 ET, and "
+                 "TSLA's second shadow profile (learned_15m). At most one bars request per "
+                 "symbol per cycle, yielding to the TSLA chain. NOT a measured edge: "
+                 "docs/macd-rsi-pages.md",
+                 config.get("macd_rsi_watch_target_bp"), config.get("macd_rsi_watch_stop_bp"),
+                 config.get("macd_rsi_watch_cooloff_min"))
+        return watcher
+    except Exception:
+        log.exception("could not build the MACD/RSI watcher; the loop runs without it")
+        return None
+
+
 def _build_held_watch(config: dict, builder: WebullChainBuilder | None, *,
                       read_only: bool) -> HeldWatch | None:
     """The watch, or ``None`` -- which is the loop exactly as it was (HELD-WATCH-A).
@@ -9836,8 +9931,15 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_held_watch(config, _built_in, _settings_rows, _merged_env, held_watch,
                        builder_present=webull_chain_builder is not None, read_only=read_only)
 
+    # The record-only MACD/RSI watcher (docs/macd-rsi-pages.md): `None` when off, pinned off, in a
+    # reporting build or with no Webull data reader; the reason is logged either way.
+    macd_rsi_watcher = _build_macd_rsi_watcher(
+        config, measured_quotes, webull_chain_builder, bar_stage, read_only=read_only,
+        env=_merged_env)
+
     return Application(
         held_watch=held_watch,
+        macd_rsi_watcher=macd_rsi_watcher,
         watchdog=Watchdog(timeout_s=watchdog_timeout_s(config)),
         read_only=read_only,
         discovered_entries=discovered_entries,
