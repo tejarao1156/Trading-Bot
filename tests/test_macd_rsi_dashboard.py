@@ -293,6 +293,20 @@ def test_the_macd_rsi_rows_round_trip_through_a_real_ledger(tmp_path):
     json.dumps(body, allow_nan=False)
 
 
+def test_a_locked_read_dropped_the_days_rows_and_the_day_looked_empty(tmp_path, monkeypatch):
+    """``read_day`` answers a locked database with an empty list, like a missing table. The count
+    asked first says rows exist, so the page is told that rows were recorded and could not be
+    read: it is never drawn as a day with no bars."""
+    conn = migrated(tmp_path)
+    record(conn, FRIDAY, 9, 35)
+    record(conn, FRIDAY, 9, 40)
+    monkeypatch.setattr(store, "read_day", lambda _conn, _day: [])
+    body = api_mod._macd_rsi_payload(state_for(conn, published(NOW)), NOW)
+    assert body["rows"] == []
+    assert body["rows_error"] and "2 bar rows are recorded" in body["rows_error"]
+    assert "could be read" in body["rows_error"]
+
+
 def test_the_macd_rsi_endpoint_could_write(tmp_path):
     """The dashboard is read-only (CLAUDE.md section 7). GET is the only verb; the handler never
     writes (its private connection is opened read-only, the ledger is byte-identical after a
