@@ -6705,6 +6705,30 @@ _SWITCH_WHAT: dict[str, str] = {
         "One-sided re-fire: a re-entry on the side the last fire was taken needs the move to have "
         "EXTENDED; a fade toward the open is momentum draining and is refused. Off puts back the "
         "symmetric rule (any change of the move counts as new). Paper only; prod runs it off."),
+    "macd_rsi_enabled": (
+        "MACD/RSI (master switch): the operator's reversal rule, run on PAPER money. Each check "
+        "from 09:35 to 15:00 ET it reads the newest closed five-minute TSLA bar and buys a CALL "
+        "when RSI(14) is at or under macd_rsi_rsi_low and the MACD histogram is under zero and "
+        "has just turned up, a PUT on the mirror, and ignores a reading when ADX(14) is under "
+        "macd_rsi_adx_flat (recorded as flat-ignored). A MACD/RSI lot is sold when a fresh "
+        "printed bid reaches the price paid plus macd_rsi_take_profit_dollars ($30 by default, "
+        "the operator's $30 to $40 target; it replaces the $12 quick-profit tier for these "
+        "lots). Paper only: a prod profile runs it off whatever a row says. The operator's "
+        "decision to run his own rule, NOT a measured edge: this repository's own 8-year study "
+        "found +0.58 bp at 30 minutes (t +0.25) for a near cousin of the entry and -4.77 bp "
+        "(t -1.68) for a sell-on-reversal exit. Rule R17 still refuses every order from Mon 19 "
+        "to Thu 22 Oct 2026 (TSLA earnings 21 Oct after the close), so the first possible "
+        "order is Fri 23 Oct. Rollback is one settings row set false (macd_rsi_enabled), then "
+        "a restart."),
+    "macd_rsi_indicator_exit_enabled": (
+        "MACD/RSI indicator exit: sells a lot the MACD/RSI strategy opened, only while it is in "
+        "profit (a fresh printed bid above the price paid), when RSI has just crossed up "
+        "through macd_rsi_rsi_exit or the MACD histogram has turned down on a bar that closed "
+        "after the fill (the mirror for a put). It never sells at or under the price paid. "
+        "Paper only: a prod profile runs it off whatever a row says. The operator's decision, "
+        "NOT a measured edge: this repository's own study found a sell-on-reversal exit at "
+        "-4.77 bp (t -1.68), worse than a plain hold. Rollback is one settings row set false "
+        "(macd_rsi_indicator_exit_enabled), then a restart."),
     "deliveries_blackout_intraday": (
         "Deliveries blackout: refuses new positions only for the 30 minutes after a "
         "deliveries release, not for days around it."),
