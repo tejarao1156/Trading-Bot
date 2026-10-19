@@ -150,16 +150,24 @@ def set_outcome(conn: sqlite3.Connection, *, day: dt.date, bar_ts: dt.datetime, 
         return False
 
 
-def ungraded_signals(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Signal rows (``side`` set) with a horizon still to grade, oldest first. Never raises."""
+def ungraded_signals(conn: sqlite3.Connection, since: dt.datetime | None = None
+                     ) -> list[dict[str, Any]]:
+    """Signal rows (``side`` set) with a horizon still to grade, oldest first. Never raises.
+
+    ``since`` bounds the look-back (rows whose bar is at or after it). The contract's bid is graded
+    only within minutes of each horizon, so a row whose bid was never caught stays "ungraded" for
+    ever; without a bound those rows would fill the 200-row page and starve the new signals.
+    """
+    cutoff = "" if since is None else _utc(since, "since")
     try:
         with write_lock():
             rows = conn.execute(
                 "SELECT day, bar_ts, closes_at, side, occ_symbol, entry_ask, fill_px, grade_30m,"
                 " grade_60m, bid_30m, bid_60m FROM macd_rsi_bar WHERE side IS NOT NULL AND"
+                " bar_ts >= ? AND"
                 " (grade_30m IS NULL OR grade_60m IS NULL OR"
                 " (occ_symbol IS NOT NULL AND (bid_30m IS NULL OR bid_60m IS NULL)))"
-                " ORDER BY bar_ts LIMIT 200").fetchall()
+                " ORDER BY bar_ts LIMIT 200", (cutoff,)).fetchall()
         return [dict(r) for r in rows]
     except sqlite3.Error as exc:
         log.warning("macd_rsi_bar: the ungraded rows could not be read: %s", exc)

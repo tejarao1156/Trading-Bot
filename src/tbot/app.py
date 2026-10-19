@@ -1824,7 +1824,7 @@ class Application:
         graded by its recorded bid in the live book at the first cycle after each horizon (within ten
         minutes of it), never a modelled price. Each horizon is written once.
         """
-        rows = macd_rsi_store.ungraded_signals(self.conn)
+        rows = macd_rsi_store.ungraded_signals(self.conn, since=at - dt.timedelta(days=2))
         if not rows:
             return
         stage = self.bar_stage
@@ -1921,7 +1921,8 @@ class Application:
             "fires_cap": profile.max_fires_per_day,
             "open_position": rt.log.open_position(getattr(dash, "portfolio", None)),
             "cooloff_until": until,
-            "note": ("A decision to run the operator's rule on paper, not a measured edge."),
+            "note": ("This is a decision to run the operator's rule on paper. "
+                     "It is not a measured edge."),
         }
 
     def _venue_status(self, at: dt.datetime) -> VenueStatus | None:
@@ -6021,37 +6022,50 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
         on = config.get("macd_rsi_enabled") is True
         values = "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]" for k in MACD_RSI_BOOT_KEYS)
         if on:
-            text = (f"ON: the operator's MACD/RSI rule runs on PAPER money, in the "
-                    f"{config.get('macd_rsi_first_signal_min')}-"
-                    f"{config.get('macd_rsi_last_signal_min')} minute window after the open "
-                    f"(09:35-15:00 ET by default): a CALL when RSI(14) is at or under "
-                    f"{config.get('macd_rsi_rsi_low')} and the MACD histogram is under zero and "
-                    f"has just turned up on the newest CLOSED five-minute bar, a PUT at or over "
-                    f"{config.get('macd_rsi_rsi_high')} with the histogram over zero and just "
-                    f"turned down; ADX under {config.get('macd_rsi_adx_flat')} is flat and "
-                    f"ignored; the opening drive's contract selection, every order through the "
-                    f"risk rules, at most {config.get('macd_rsi_max_fires_per_day')} entries a "
-                    f"day and one open position; exit at a fresh printed bid "
-                    f"${config.get('macd_rsi_take_profit_dollars')} a contract above the price "
-                    f"paid, or in profit when RSI crosses {config.get('macd_rsi_rsi_exit')} or "
-                    f"the histogram turns "
-                    f"({'on' if config.get('macd_rsi_indicator_exit_enabled') is True else 'OFF'}"
-                    f"). A DECISION to run the operator's rule on paper, NOT a measured edge: "
-                    f"the repository's own 8-year study of a near cousin found none (+0.58 bp at "
-                    f"30 minutes, t +0.25; the sell-on-reversal exit -4.77 bp, t -1.68). R17 "
-                    f"still refuses every order on 19-22 Oct 2026 (TSLA earnings 21 Oct after "
-                    f"the close): it records its signals and the refusals, and the first possible "
-                    f"order is Fri 23 Oct. Rollback: set macd_rsi_enabled false, then a restart")
+            exit_state = "ON" if config.get("macd_rsi_indicator_exit_enabled") is True else "OFF"
+            text = (
+                "ON. The bot runs the operator's MACD/RSI rule on PAPER money. "
+                "The rule reads the newest closed five-minute bar. "
+                f"It makes a CALL when RSI(14) is at or under {config.get('macd_rsi_rsi_low')}. "
+                "The MACD histogram must be under zero and must have just turned up. "
+                f"It makes a PUT when RSI(14) is at or over {config.get('macd_rsi_rsi_high')}. "
+                "The histogram must be over zero and must have just turned down. "
+                f"The bot ignores a signal when ADX(14) is under {config.get('macd_rsi_adx_flat')}. "
+                f"The window runs from {config.get('macd_rsi_first_signal_min')} to "
+                f"{config.get('macd_rsi_last_signal_min')} minutes after the open "
+                "(09:35 to 15:00 ET by default). "
+                "The bot uses the contract selection of the opening drive. "
+                f"It skips expiries under {config.get('macd_rsi_min_dte')} days. "
+                "Every order goes through the risk rules. "
+                f"The limit is {config.get('macd_rsi_max_fires_per_day')} entries a day "
+                "and one open position. "
+                "The bot sells a lot at a fresh printed bid "
+                f"${config.get('macd_rsi_take_profit_dollars')} a contract above the price paid. "
+                f"The indicator exit is {exit_state}. "
+                "It sells a lot in profit when RSI crosses "
+                f"{config.get('macd_rsi_rsi_exit')} or the histogram turns. "
+                "This is a decision to run the operator's rule on paper. "
+                "It is NOT a measured edge. "
+                "The repository study of a near rule found no edge. "
+                "That study gave +0.58 bp at 30 minutes (t +0.25). "
+                "Its exit on reversal gave -4.77 bp (t -1.68). "
+                "Rule R17 refuses all orders from 19 to 22 Oct 2026. "
+                "TSLA reports earnings on 21 Oct after the close. "
+                "The bot still records the signals and the refusals. "
+                "The first possible order is Friday 23 Oct. "
+                "To stop the rule, set macd_rsi_enabled to false and restart")
         else:
-            text = ("OFF: the strategy proposes nothing, records nothing and its exit hooks are "
-                    "not built (paper only; pinned off on a prod profile; one settings row, "
-                    "macd_rsi_enabled true, turns it on)")
-        line = f"macd_rsi {text}. Values and where they came from: {values}"
+            text = ("OFF. The bot makes no proposal and no record. "
+                    "The exit hooks do not exist. "
+                    "The rule runs on paper only. "
+                    "A prod profile keeps it off. "
+                    "To start the rule, set macd_rsi_enabled to true and restart")
+        line = f"macd_rsi {text}. Values and sources: {values}"
         log.info("%s", line)
         if on and bar_stage_mode != "on":
-            log.error("macd_rsi is ON but the Webull bar book is %r, not 'on': the rule has no "
-                      "bars it may read and will signal NOTHING (set TBOT_WEBULL_BARS=on)",
-                      bar_stage_mode)
+            log.error("macd_rsi is ON but the Webull bar book is %r, not 'on'. "
+                      "The rule has no bars to read. It will signal nothing. "
+                      "Set TBOT_WEBULL_BARS=on", bar_stage_mode)
         return line
     except Exception:
         log.exception("could not report the MACD/RSI strategy; trading is unaffected")
