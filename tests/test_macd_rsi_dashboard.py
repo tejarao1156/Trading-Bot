@@ -178,7 +178,7 @@ def test_the_macd_rsi_endpoint_said_available_before_any_cycle_published():
     """No state is not an empty state: the endpoint says so in words, and the rows still come."""
     body = api_mod._macd_rsi_payload(state_for(None, None), NOW)
     assert body["available"] is False and body["state"] is None
-    assert "no cycle has published" in body["why"]
+    assert "no cycle has published" in body["why"].lower()
     assert body["stale"] is False and body["age_s"] is None
     odd = api_mod._macd_rsi_payload(state_for(None, ["not", "a", "table"]), NOW)
     assert odd["available"] is False and "not a table" in odd["why"]
@@ -207,20 +207,24 @@ def test_the_macd_rsi_endpoint_raised_when_the_table_was_missing(tmp_path):
     assert none["rows"] == [] and "no ledger" in none["rows_error"]
 
 
-def test_a_nan_in_the_published_macd_rsi_state_made_the_endpoint_a_500():
-    """The response layer refuses NaN (``allow_nan=False``). One non-finite indicator in the state
-    must be an unknown (``None``), not a 500 that turns the whole panel into "did not answer"."""
+def test_a_nan_in_the_published_macd_rsi_state_reached_the_wire():
+    """One non-finite indicator in the state must be an unknown (``None``) in the body, never a NaN
+    on the wire. The body is built to be strict JSON (``allow_nan=False``) for ANY encoder: this
+    FastAPI turns a NaN into null on its own, an older one answers 500, and the page must not
+    depend on which."""
     nan, inf = float("nan"), float("inf")
     pub = published(NOW - dt.timedelta(seconds=10))
-    pub["last"] = {**pub["last"], "rsi": nan, "hist": inf, "adx": -inf if False else inf}
+    pub["last"] = {**pub["last"], "rsi": nan, "hist": inf, "adx": -inf}
     pub["params"] = {**pub["params"], "adx_flat": nan}
+    built = api_mod._macd_rsi_payload(state_for(None, pub), NOW)
+    json.dumps(built, allow_nan=False)                  # raises on any NaN or infinity left in
+    assert built["state"]["last"]["rsi"] is None and built["state"]["last"]["hist"] is None
+    assert built["state"]["last"]["adx"] is None and built["state"]["params"]["adx_flat"] is None
+    assert built["state"]["last"]["macd"] == -0.512, "a real number is left alone"
     client = TestClient(create_app(state_for(None, pub)), raise_server_exceptions=False)
     resp = client.get("/api/macd_rsi")
     assert resp.status_code == 200, resp.text
-    last = resp.json()["state"]["last"]
-    assert last["rsi"] is None and last["hist"] is None and last["adx"] is None
-    assert last["macd"] == -0.512, "a real number is left alone"
-    assert resp.json()["state"]["params"]["adx_flat"] is None
+    assert resp.json()["state"]["last"]["rsi"] is None
 
 
 def test_the_macd_rsi_endpoint_raised_when_the_payload_builder_did(monkeypatch):
@@ -303,8 +307,8 @@ def test_a_locked_read_dropped_the_days_rows_and_the_day_looked_empty(tmp_path, 
     monkeypatch.setattr(store, "read_day", lambda _conn, _day: [])
     body = api_mod._macd_rsi_payload(state_for(conn, published(NOW)), NOW)
     assert body["rows"] == []
-    assert body["rows_error"] and "2 bar rows are recorded" in body["rows_error"]
-    assert "could be read" in body["rows_error"]
+    assert body["rows_error"] and "holds 2 bar rows" in body["rows_error"]
+    assert "could read only 0" in body["rows_error"]
 
 
 def test_the_macd_rsi_endpoint_could_write(tmp_path):
@@ -377,7 +381,8 @@ def test_the_macd_rsi_panel_had_no_reader_in_the_page(tmp_path):
     assert section, "the panel's section is not on the page"
     for ident in ("macdrsi", "macdrsi-asof", "t-macdrsi", "macdrsi-rows", "macdrsi-note"):
         assert f'id="{ident}"' in section.group(0), ident
-    assert "A decision to run the operator's rule on paper, not a measured edge." in section.group(0)
+    assert ("The operator decided to run this rule on paper money. This is not a measured edge."
+            in section.group(0))
     from tests.test_a_dashboard_panel_was_added_and_the_browser_check_never_looked_at_it import (
         verify_ui_rows,
     )
@@ -429,7 +434,20 @@ def test_the_macd_rsi_panel_drew_server_text_as_markup(tmp_path):
     for raw in ("<script>", "<img", "<b>cap", "<i>pinned", "<u>note"):
         assert raw not in both, raw
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out["rows"]
-    assert "OFF — &lt;i&gt;pinned off&lt;/i&gt;" in out["block"]
+    assert "OFF. &lt;i&gt;pinned off&lt;/i&gt;" in out["block"]
+
+
+def test_an_unknown_macd_rsi_indicator_was_drawn_as_a_number(tmp_path):
+    """An indicator the rule could not compute is NULL in the state. The block draws a dash for it,
+    never ``+0``, ``0.0`` or ``$0.00``: unknown is not zero."""
+    pub = published(NOW)
+    pub["last"] = {**pub["last"], "rsi": None, "macd": None, "signal": None, "hist": None,
+                   "hist_prev": None, "adx": None, "close": None, "age_s": None}
+    out = drawn(tmp_path, api_mod._macd_rsi_payload(state_for(None, pub), NOW))
+    block = out["block"]
+    assert ("RSI — · MACD — · signal line — · histogram — (prev —) · ADX — · close —") in block
+    for zero in ("+0", "0.0", "$0.00", "RSI 0"):
+        assert zero not in block, zero
 
 
 def test_a_stale_macd_rsi_panel_was_drawn_as_current(tmp_path):
@@ -441,7 +459,7 @@ def test_a_stale_macd_rsi_panel_was_drawn_as_current(tmp_path):
     (tmp_path / "c").mkdir()
     stale = drawn(tmp_path / "a", served_body(tmp_path / "a", as_of=at(FRIDAY, 10, 50)))
     assert stale["cls"] == "cap dead"
-    assert stale["asof"].startswith("STALE — as of 10:50:00 ET")
+    assert stale["asof"].startswith("STALE. As of 10:50:00 ET")
     assert "Nothing below is current" in stale["asof"] and "cycles" in stale["asof"]
     assert stale["tag"].startswith("STALE · ")
     closed_now = at(dt.date(2026, 10, 24), 12, 0)
@@ -473,8 +491,8 @@ def test_the_macd_rsi_panel_said_nothing_when_it_could_not_say_anything(tmp_path
                       "reason": "the newest closed bar closed 11 minutes ago"}
     out = drawn(tmp_path / "e", api_mod._macd_rsi_payload(state_for(None, shadow), NOW))
     block = out["block"]
-    assert "OFF — pinned off on a prod profile" in block
-    assert "shadow — the rule cannot read bars" in block
+    assert "OFF. pinned off on a prod profile" in block
+    assert "shadow. The rule cannot read bars" in block
     assert "closed 11 minutes ago" in block and '<dd class="warn">stale' in block
     assert "No closed five-minute bar" not in out["rows"], "the ledger error is not an empty day"
 
@@ -505,7 +523,7 @@ def test_the_macd_rsi_panel_hid_the_window_the_state_published(tmp_path):
     pub["fires_today"], pub["fires_cap"] = 10, 10
     out = drawn(tmp_path, api_mod._macd_rsi_payload(state_for(None, pub), NOW))
     block = out["block"]
-    assert "10:00-14:00" in block and "at or under 25" in block and "at or over 75" in block
+    assert "10:00-14:00" in block and "at or below 25" in block and "at or above 75" in block
     assert "10 of 10" in block and '<dd class="warn">10 of 10' in block, "the cap is reached"
     assert "$30 a contract" in block
     script = script_code()
