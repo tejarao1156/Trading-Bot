@@ -329,10 +329,12 @@ def test_a_lot_of_one_proposer_was_left_open_by_the_flatten(origin):
         kw = macd_hooks()
         rules = replace(rules, macd_rsi_exit_enabled=True)
     engine = make_engine(flat_at, pf, venue, rules=rules, **kw)
-    engine.spot_trail.note(353.0, flat_at - dt.timedelta(minutes=10))       # a trail exists
+    rising_trail(engine, flat_at)       # the trend extension is earned: only the flatten sells it
     result = engine.tick(flat_at)
     assert len(venue.sent) == 1, (origin, result.errors)
     assert not pf.open_positions, f"a {origin} lot was left open by the 15:40 flatten"
+    assert any("min to close" in str(line) for line in result.exits), (
+        f"the {origin} lot was sold by something other than the flatten: {result.exits}")
 
 
 def test_the_macd_rsi_target_changed_the_flatten():
@@ -409,6 +411,7 @@ def test_an_unconfirmed_flatten_was_not_offered_again_on_the_next_cycle():
         now = at(15, minute, 5)
         venue = DecliningVenue(declines=0 if minute == 42 else 99, clock=now)
         engine = make_engine(now, pf, venue, rules=ExitRules(max_hold_hours=1.0))
+        rising_trail(engine, now)
         engine._unfilled_exit_cycles[CALL] = cycle      # the process's own count of declined offers
         engine.tick(now)
         limits += venue.limits
@@ -429,6 +432,7 @@ def test_a_flatten_the_venue_never_confirmed_was_reported_as_closed():
         now = at(15, 40 + i, 5)
         venue = DecliningVenue(declines=99, clock=now)
         engine = make_engine(now, pf, venue, rules=ExitRules(max_hold_hours=1.0))
+        rising_trail(engine, now)
         engine._unfilled_exit_cycles[CALL] = i
         last = engine.tick(now)
     assert pf.open_positions
@@ -466,11 +470,13 @@ def test_a_flatten_with_an_unknown_outcome_was_never_sent_again():
     first = at(15, 40, 5)
     venue = AskableVenue(raise_first=True, answer=False, clock=first)
     engine = make_engine(first, pf, venue, rules=ExitRules(max_hold_hours=1.0))
+    rising_trail(engine, first)
     engine.tick(first)
     assert pf.open_positions and CALL in engine._exit_outcome_unknown
     second = at(15, 41, 5)
     venue._clock = second
     engine.fetch_chain = lambda t: snap(t, held_quote())
+    rising_trail(engine, second)
     result = engine.tick(second)
     assert not pf.open_positions, ("the retry was not sent", result.errors, result.exits)
     assert len(venue.sent) == 2
@@ -488,6 +494,7 @@ def test_a_flatten_the_venue_could_not_be_asked_about_was_reported_as_sent():
     for minute in range(40, 45):
         now = at(15, minute, 5)
         engine.fetch_chain = lambda t: snap(t, held_quote())
+        rising_trail(engine, now)
         last = engine.tick(now)
     assert pf.open_positions, "no second sell was sent beside one that may be live"
     assert len(venue.sent) == 1
