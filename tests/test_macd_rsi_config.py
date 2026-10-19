@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -317,8 +318,8 @@ def test_the_switch_page_had_no_words_for_the_macd_rsi_switches():
         what = row["what"].lower()
         assert "no description" not in what, f"{key} is undescribed"
         assert row["state"] == "ON" and row["env"] == f"TBOT_{key.upper()}"
-        for phrase in ("paper only", "not a measured edge", "-4.77", "set false", f"({key})",
-                       "restart"):
+        for phrase in ("paper money only", "not a measured edge", "-4.77", f"{key} to false",
+                       "restart", "prod profile always sets this switch to off"):
             assert phrase in what, (key, phrase)
     master = rows["macd_rsi_enabled"]["what"]
     for phrase in ("+0.58 bp", "t +0.25", "r17", "mon 19", "thu 22 oct", "fri 23 oct", "09:35",
@@ -328,6 +329,30 @@ def test_the_switch_page_had_no_words_for_the_macd_rsi_switches():
     # on a prod profile both read OFF, so the page cannot show the strategy running with real money
     prod = _switch_rows({**load_config(env=dict(PROD)), "data_dir": "/nonexistent-for-the-test"})
     assert [prod[k]["state"] for k in SWITCHES] == ["OFF", "OFF"]
+
+
+def _sentences(text: str) -> list[str]:
+    return re.split(r"(?<=\.)\s+(?=[A-Z])", text.strip())
+
+
+def test_the_macd_rsi_switch_words_were_not_simple_technical_english():
+    """The operator asked for every text meant for people in ASD-STE100 Simplified Technical
+    English: one topic per sentence, at most 25 words in a descriptive sentence and 20 in an
+    instruction, no semicolon or dash that joins two topics, and no phrasal verb from the list of
+    ones the first draft used. Code names, numbers and file names stay as they are."""
+    phrasal = ("turned up", "turn up", "turned down", "turn off", "turns off", "falls back",
+               "fall back", "go through", "goes through", "crossed up", "cross up", "set up",
+               "picks", "pick up", "look at", "find out", "carry out", "run out")
+    for key in SWITCHES:
+        text = api_mod._SWITCH_WHAT[key]
+        assert ";" not in text and " — " not in text and "—" not in text, key
+        for bad in phrasal:
+            assert bad not in text.lower(), (key, bad)
+        for sentence in _sentences(text):
+            words = len(sentence.split())
+            limit = 20 if sentence.startswith("To ") else 25
+            assert words <= limit, (key, words, limit, sentence)
+        assert len(_sentences(text)) >= 8, "the sentences were not split on full stops"
 
 
 # ---------------------------------------------------------------------------------------------

@@ -4985,8 +4985,8 @@ def _macd_rsi_rows(ro: sqlite3.Connection,
                          (day.isoformat(),)).fetchone()[0]
     rows = read_day(ro, day)
     if len(rows) < counted:
-        return rows, (f"{counted} bar rows are recorded for {day.isoformat()} and only "
-                      f"{len(rows)} could be read")
+        return rows, (f"The ledger holds {counted} bar rows for {day.isoformat()}. "
+                      f"The bot could read only {len(rows)}.")
     return rows, None
 
 
@@ -5013,7 +5013,7 @@ def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     published = getattr(state, "macd_rsi", None)
     open_now = _regular_session_open(now)
     out: dict[str, Any] = {
-        "available": False, "why": "no cycle has published a MACD/RSI reading yet",
+        "available": False, "why": "No cycle has published a MACD/RSI reading yet.",
         "state": None, "day": day.isoformat(), "rows": [], "rows_error": None,
         "age_s": None, "stale": False, "stale_why": None, "market_closed": not open_now,
         "cycle_seconds": cycle_s, "computed_at": now.isoformat()}
@@ -5027,8 +5027,8 @@ def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
 
     if not isinstance(published, Mapping):
         if published is not None:
-            out["why"] = ("the published MACD/RSI reading is not a table of fields, so it is "
-                          "not shown")
+            out["why"] = ("The published MACD/RSI reading is not a table of fields. "
+                          "The page does not show it.")
         return out
     out["available"] = True
     out["why"] = ""
@@ -6829,31 +6829,37 @@ _SWITCH_WHAT: dict[str, str] = {
         "EXTENDED; a fade toward the open is momentum draining and is refused. Off puts back the "
         "symmetric rule (any change of the move counts as new). Paper only; prod runs it off."),
     "macd_rsi_enabled": (
-        "MACD/RSI (master switch): the operator's reversal rule, run on PAPER money. Each check "
-        "from 09:35 to 15:00 ET it reads the newest closed five-minute TSLA bar and buys a CALL "
-        "when RSI(14) is at or under macd_rsi_rsi_low and the MACD histogram is under zero and "
-        "has just turned up, a PUT on the mirror, and ignores a reading when ADX(14) is under "
-        "macd_rsi_adx_flat (recorded as flat-ignored). It picks contracts with at least "
-        "macd_rsi_min_dte (5) calendar days to expiry, up to macd_rsi_max_fires_per_day (10) "
-        "entries a day. A MACD/RSI lot is sold when a fresh "
-        "printed bid reaches the price paid plus macd_rsi_take_profit_dollars ($30 by default, "
-        "the operator's $30 to $40 target; it replaces the $12 quick-profit tier for these "
-        "lots). Paper only: a prod profile runs it off whatever a row says. The operator's "
-        "decision to run his own rule, NOT a measured edge: this repository's own 8-year study "
-        "found +0.58 bp at 30 minutes (t +0.25) for a near cousin of the entry and -4.77 bp "
-        "(t -1.68) for a sell-on-reversal exit. Rule R17 still refuses every order from Mon 19 "
-        "to Thu 22 Oct 2026 (TSLA earnings 21 Oct after the close), so the first possible "
-        "order is Fri 23 Oct. Rollback is one settings row set false (macd_rsi_enabled), then "
-        "a restart."),
+        "MACD/RSI master switch. It runs the operator's reversal rule on paper money only. "
+        "From 09:35 to 15:00 ET, the rule reads the newest closed five-minute TSLA bar. The "
+        "rule buys a CALL when RSI(14) is at or below macd_rsi_rsi_low. For a CALL, the MACD "
+        "histogram must also be below zero and must have just started to rise. The rule buys "
+        "a PUT when the opposite is true. The rule ignores a reading when ADX(14) is below "
+        "macd_rsi_adx_flat. It records that reading as flat-ignored. The rule chooses a "
+        "contract with at least macd_rsi_min_dte (5) calendar days to expiry. It makes at "
+        "most macd_rsi_max_fires_per_day (10) entries each day. The bot sells a MACD/RSI lot "
+        "when a fresh, printed bid reaches the price paid plus macd_rsi_take_profit_dollars. "
+        "The default target is $30, which is in the operator's range of $30 to $40. For these "
+        "lots, this target replaces the $12 quick-profit tier. A prod profile always sets "
+        "this switch to OFF. A settings row cannot change this. The operator decided to run "
+        "this rule. This is NOT a measured edge. The 8-year study of this repository found "
+        "+0.58 bp at 30 minutes (t +0.25) for a similar entry. The same study found -4.77 bp "
+        "(t -1.68) for a sell-on-reversal exit. Rule R17 refuses every order from Mon 19 to "
+        "Thu 22 Oct 2026. TSLA reports earnings on 21 Oct after the close. The first possible "
+        "order is on Fri 23 Oct. To stop this strategy, set the settings row macd_rsi_enabled "
+        "to false, and then restart."),
     "macd_rsi_indicator_exit_enabled": (
-        "MACD/RSI indicator exit: sells a lot the MACD/RSI strategy opened, only while it is in "
-        "profit (a fresh printed bid above the price paid), when RSI has just crossed up "
-        "through macd_rsi_rsi_exit or the MACD histogram has turned down on a bar that closed "
-        "after the fill (the mirror for a put). It never sells at or under the price paid. "
-        "Paper only: a prod profile runs it off whatever a row says. The operator's decision, "
-        "NOT a measured edge: this repository's own study found a sell-on-reversal exit at "
-        "-4.77 bp (t -1.68), worse than a plain hold. Rollback is one settings row set false "
-        "(macd_rsi_indicator_exit_enabled), then a restart."),
+        "MACD/RSI indicator exit. This switch controls one sell rule. This rule runs on paper "
+        "money only. The rule applies only to lots that the MACD/RSI strategy opened. The "
+        "rule sells a lot only while it is in profit. A lot is in profit when a fresh, "
+        "printed bid is above the price paid. For a CALL lot, the rule sells when RSI has "
+        "just risen above macd_rsi_rsi_exit. The rule also sells a CALL lot when the MACD "
+        "histogram has started to fall on a bar that closed after the fill. For a PUT lot, "
+        "the two conditions are the opposite. The rule never sells at or below the price "
+        "paid. A prod profile always sets this switch to OFF. A settings row cannot change "
+        "this. The operator decided to use this rule. This is NOT a measured edge. The study "
+        "of this repository found -4.77 bp (t -1.68) for a sell-on-reversal exit. This result "
+        "is worse than a plain hold. To stop this rule, set the settings row "
+        "macd_rsi_indicator_exit_enabled to false, and then restart."),
     "deliveries_blackout_intraday": (
         "Deliveries blackout: refuses new positions only for the 30 minutes after a "
         "deliveries release, not for days around it."),
@@ -10144,11 +10150,11 @@ def create_app(state: DashboardState) -> FastAPI:
             return _macd_rsi_payload(state, dt.datetime.now(dt.UTC))
         except Exception as exc:                    # a panel never raises
             log.exception("the MACD/RSI reading is not readable")
+            built = f"The bot could not build the MACD/RSI reading: {type(exc).__name__}."
             return {"available": False, "state": None, "rows": [], "day": None,
-                    "rows_error": f"the MACD/RSI reading could not be built: {type(exc).__name__}",
-                    "why": f"the MACD/RSI reading could not be built: {type(exc).__name__}",
+                    "rows_error": built, "why": built,
                     "age_s": None, "stale": True,
-                    "stale_why": "the endpoint failed, so nothing here is current",
+                    "stale_why": "The endpoint failed. Nothing here is current.",
                     "market_closed": None, "cycle_seconds": _cycle_seconds(state.config)}
 
     @app.get("/api/cycles")
