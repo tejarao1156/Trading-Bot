@@ -213,6 +213,21 @@ Rule R17 refuses all new premium from 2 days before TSLA earnings to 1 day after
 
 The strategy has no R17 exemption. It still runs on the blackout days. It reads each bar. It picks a contract. It builds the order. The risk rules refuse the order. The record shows `refused-by-R17`.
 
+R17 has a second test. It refuses a contract whose life spans the next earnings date. So before Fri 23 Oct, a contract that expires after Wed 21 Oct is also refused. The dial `macd_rsi_min_dte` (5) makes this refusal certain on Fri 16 Oct. The record shows the same `refused-by-R17`.
+
+## 7.1 The replay on four recorded sessions
+
+The command is `python scripts/macd_rsi_replay.py --verify`. It reads the recorded Webull bars of 13 to 16 Oct 2026. It runs the same pure module as the bot. It assumes a cycle 30 seconds after each five-minute close.
+
+| Session | Signals | Detail |
+|---|---|---|
+| Tue 13 Oct | 1 | PUT at the 11:30 close. RSI 73.0, histogram +0.152 (previous +0.158, before that +0.144), ADX 29.8. The underlying moved +21.1 bp at 30 minutes and +18.7 bp at 60 minutes. |
+| Wed 14 Oct | 0 | 66 bars read, no signal |
+| Thu 15 Oct | 0 | 66 bars read, no signal |
+| Fri 16 Oct | 3 | CALL at 11:30 (RSI 29.8, ADX 44.1): -9.5 bp, -41.3 bp. CALL at 13:15 (RSI 24.4, ADX 53.5): +40.4 bp, -0.3 bp. CALL at 13:25 (RSI 24.6, ADX 56.5): +44.9 bp, +5.7 bp. |
+
+The returns use the open of the next one-minute bar as the entry. They show the underlying, not the option. Four signals are far below the floor of 30. The script recomputes RSI and the histogram with plain loops for each signal. The two results agree to six decimals on all four signals.
+
 ## 8. The four things for each value
 
 | Value | Writer and cycle | Reader | After a restart | Venue |
@@ -271,8 +286,9 @@ The boot line shows an ERROR when the strategy is on and the bar book is not `on
 | `src/tbot/storage/macd_rsi_log.py` | The durable day log and the lot origin |
 | `src/tbot/storage/schema.sql` | The table `macd_rsi_bar` |
 | `src/tbot/app.py` | The proposer, the recorder, the hooks and the boot line |
-| `src/tbot/risk/exits.py` | `ExitReason.MACD_RSI` and `MacdRsiExitVerdict` |
+| `src/tbot/risk/exits.py` | `ExitReason.MACD_RSI`, `MacdRsiExitVerdict` and `profit_target_rules` (the $30 target) |
 | `src/tbot/engine.py` | The hooks `macd_rsi_exit` and `macd_rsi_take_profit` |
+| `src/tbot/research/lab.py` | One keyword (`macd_rsi_exit=None`) so the lab and the desk close on the same predicate |
 | `src/tbot/config.py`, `src/tbot/storage/config_table.py` | Keys, bounds, ranges and the prod pins |
 | `src/tbot/web/api.py`, `src/tbot/web/static/index.html` | The read-only endpoint and the dashboard block |
 | `scripts/macd_rsi_replay.py` | The read-only replay of recorded sessions |
@@ -280,6 +296,10 @@ The boot line shows an ERROR when the strategy is on and the bar book is not `on
 ## 12. What this build does not show
 
 1. The build does not show that the rule earns money.
-2. The build did not run on the live bot. The host `.env` was not read. The live bar-book mode is not verified.
+2. The build did not run on the live bot. The host `.env` was not read. The live bar-book mode is not verified now. The boot check of 14 Oct in `docs/BUILD-STATUS.md` says "bar book on".
 3. The replay covers four sessions of one symbol.
 4. The suite for the merge gate was not run. The build ran focused tests only.
+5. The build has no test on real option prices. The wiring tests use a constructed chain.
+6. The dial `macd_rsi_min_dte` (5) and the cost gate (friction at most $3.00 a contract) can leave no contract on most days. The record then shows `no-contract` with the stage that emptied the list. The build did not measure how often this happens.
+7. The row bounds allow `macd_rsi_first_signal_min` up to 90 and `macd_rsi_last_signal_min` down to 60. A settings row can make an empty window. The page then shows `out-of-window` with a reason.
+8. The text on the Switches page names the R17 dates of Oct 2026. The text is old after Fri 23 Oct.

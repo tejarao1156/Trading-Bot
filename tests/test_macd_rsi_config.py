@@ -202,13 +202,13 @@ def test_the_macd_rsi_fire_count_was_not_held_like_the_drives():
 def test_the_signal_window_did_not_start_at_the_first_closed_bar():
     """The operator's decision (18 Oct 2026): the rule reads from the FIRST closed five-minute bar,
     09:35 ET, to 15:00 ET. The shipped default had been 20 minutes (09:50). Read through the rule's
-    own ``params_from_config`` and ``window_bounds`` on a real session, in Eastern time."""
+    own ``profile_from_config`` and ``window_bounds`` on a real session, in Eastern time."""
     from tbot.market_calendar import ET, session_for
 
-    params = rule.params_from_config(load_config(env={}))
+    profile = rule.profile_from_config(load_config(env={}), "TSLA")
     session = session_for(dt.date(2026, 10, 23))
     assert session is not None
-    first, last = rule.window_bounds(session, params)
+    first, last = rule.window_bounds(session, profile)
     assert first.astimezone(ET).strftime("%H:%M") == "09:35", first
     assert last.astimezone(ET).strftime("%H:%M") == "15:00", last
     assert DEFAULTS["macd_rsi_first_signal_min"] == 5.0
