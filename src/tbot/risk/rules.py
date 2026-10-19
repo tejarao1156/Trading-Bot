@@ -18,7 +18,12 @@ import statistics
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from tbot.data.events import earnings_coverage, is_in_event_window
+from tbot.data.events import (
+    earnings_blackout_mode,
+    earnings_coverage,
+    is_in_event_window,
+    same_day_cutoff,
+)
 from tbot.market_calendar import ET, can_submit_order, session_for
 from tbot.risk import jev_hook
 from tbot.risk.cost_gate import LADDER_TARGET_FRACTION, cost_gate
@@ -1084,10 +1089,30 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     # `deliveries_blackout_intraday` is the rollback: False restores the old
     # two-days-before, one-day-after deliveries window. A config that does not
     # carry the key reads as the default (True).
+    #
+    # **R17-SAME-DAY (19 Oct 2026).** `earnings_blackout_mode` is "full" (everything above) or
+    # "same_day" (the paper default; the operator: "Open R17 on paper, same-day only"). In
+    # same_day mode an EARNINGS window refuses a new position only on the report's own Eastern
+    # trading day, from 14:00 ET until the report -- and the rest of the window is open because
+    # the session-end flatten closes every lot the same day, so nothing is held through the
+    # report. That also means the contract's own life is not the position's life: the spanning
+    # half below is lifted for the entries the window now admits, and for those only, or the
+    # window would open and every contract that could be bought would still be refused (one
+    # that lives through the report is all there is, and 0DTE is R18's). Deliveries, macro and
+    # a calendar that cannot answer are untouched by the mode. The mode is read from the one
+    # reader, which returns "full" for anything it cannot prove is paper and same_day.
+    mode = earnings_blackout_mode(ctx.config)
     event = is_in_event_window(
         ctx.now,
-        deliveries_intraday=bool(ctx.config.get("deliveries_blackout_intraday", True)))
+        deliveries_intraday=bool(ctx.config.get("deliveries_blackout_intraday", True)),
+        earnings_mode=mode)
     if event is not None and event.kind in ("earnings", "deliveries"):
+        cutoff = same_day_cutoff(event) if mode == "same_day" else None
+        if cutoff is not None:
+            return Verdict.fail(
+                "R17", f"no new position after {cutoff:%H:%M} ET on the day of {event.name} "
+                       f"(same-day mode; nothing is held through the report)"
+            )
         return Verdict.fail(
             "R17", f"inside the blackout for {event.name}: buying premium into a "
                    f"scheduled announcement measured -11% at t=19.55"
@@ -1150,6 +1175,13 @@ def r17_no_premium_across_earnings(intent: OrderIntent, ctx: RuleContext) -> Ver
     # contract expiring on the announcement day itself through.
     ev = coverage.event
     announced_on = ev.when.astimezone(ET).date()
+    # R17-SAME-DAY: inside the window the mode has opened, the position is closed today whatever
+    # the contract's expiry, so "lives through the report" is a statement about the contract and
+    # not about the lot. Only here: before the window opens the spanning half applies as ever.
+    if (mode == "same_day" and ev.contains(ctx.now) and same_day_cutoff(ev) is not None):
+        return Verdict.ok(
+            "R17", f"same-day mode: the position is closed today, so the contract's life through "
+                   f"{ev.name} on {announced_on} is not the position's")
     if any(leg.quote.expiry >= announced_on for leg in intent.legs):
         unconfirmed = "" if ev.confirmed else " (that date is unconfirmed)"
         return Verdict.fail(

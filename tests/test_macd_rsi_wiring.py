@@ -287,9 +287,12 @@ def test_a_macd_rsi_cooloff_was_not_held_after_its_own_sale(tmp_path, call_tape)
 
 # ---------------------------------------------------------------------------- R17 stays
 def test_the_r17_blackout_refusal_was_not_recorded(tmp_path, call_tape):
+    # `full`: the refusal is recorded when R17 refuses. The paper default is now `same_day`
+    # (R17-SAME-DAY, 19 Oct 2026), which admits this order; the twin below holds that mode.
     tape = retarget(call_tape, BLACKOUT_DAYS)
     day = BLACKOUT_DAYS[-1]
-    app = _app(tmp_path, tape, expiry=dt.date(2026, 10, 30))
+    app = _app(tmp_path, tape, expiry=dt.date(2026, 10, 30),
+               env={"TBOT_EARNINGS_BLACKOUT_MODE": "full"})
     try:
         result = app.run_once(_utc(now_after_close(day, tape.fires_at, 30)))
         assert not _macd_orders(result), "the earnings blackout let a MACD/RSI order through"
@@ -297,6 +300,33 @@ def test_the_r17_blackout_refusal_was_not_recorded(tmp_path, call_tape):
         assert row["outcome"].startswith("refused-by-") and "R17" in row["outcome"], row["outcome"]
         assert row["occ_symbol"] and "R17" in (row["outcome_detail"] or "")
         assert app.macd_rsi.log.fires_on(day) == 0
+    finally:
+        app.close()
+
+
+def test_the_macd_rsi_lot_opened_in_the_blackout_was_still_open_after_the_flatten(
+        tmp_path, call_tape):
+    """R17-SAME-DAY, through ``build()``: on Tue 20 Oct (inside the earnings blackout) the paper
+    default admits the MACD/RSI order, the row says it filled, and the lot is flat after the
+    session-end flatten (15:30 ET on the day before a release) -- so it is never held through
+    Wednesday's report. The contract expires after the report (30 Oct), which the spanning half
+    would have refused had it not been lifted for the same-day window."""
+    tape = retarget(call_tape, BLACKOUT_DAYS)
+    day = BLACKOUT_DAYS[-1]
+    app = _app(tmp_path, tape, expiry=dt.date(2026, 10, 30))
+    try:
+        result = app.run_once(_utc(now_after_close(day, tape.fires_at, 30)))
+        assert _macd_orders(result), f"the same-day window did not admit the order: {result.errors}"
+        row = next(r for r in store.read_day(app.conn, day) if r["status"] == "signal")
+        assert row["outcome"] == "filled", row
+        assert app.engine.portfolio.open_positions, "the fixture bought nothing"
+        # The one-hour hold limit sells it long before the flatten when the trend is not with it
+        # (here at 15:29, "held 4.2 trading hours against a 1.0h limit"); the flatten is the
+        # backstop, and 15:31 is after it starts on this day. Either way it is flat by then.
+        for hh, mm in ((15, 29), (15, 31)):
+            app.run_once(_utc(dt.datetime.combine(day, dt.time(hh, mm), tzinfo=ET)))
+        assert not app.engine.portfolio.open_positions, (
+            "the MACD/RSI lot was still open after the 15:30 flatten the day before the report")
     finally:
         app.close()
 

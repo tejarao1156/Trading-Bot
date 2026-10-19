@@ -25,17 +25,21 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from typing import Any
 
+from tbot.config import EARNINGS_BLACKOUT_MODES, PAPER
 from tbot.data.news import EventClass, NewsCluster
-from tbot.market_calendar import ET, is_trading_day
+from tbot.market_calendar import ET, is_trading_day, session_for
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "MACRO_NOTE",
     "MACRO_SCHEDULE",
+    "SAME_DAY_ENTRY_CUTOFF",
     "SCHEDULED_CLASSES",
     "TSLA_SCHEDULE",
     "UNSCHEDULED_CLASSES",
@@ -44,10 +48,12 @@ __all__ = [
     "Timing",
     "classify_timing",
     "deliveries_coverage",
+    "earnings_blackout_mode",
     "earnings_coverage",
     "is_in_event_window",
     "macro_schedule_coverage",
     "next_scheduled",
+    "same_day_cutoff",
     "upcoming_events",
 ]
 
@@ -870,9 +876,66 @@ def macro_schedule_coverage(now: dt.datetime,
                               quiet=quiet)
 
 
+SAME_DAY_ENTRY_CUTOFF = dt.time(14, 0)
+"""R17-SAME-DAY: from this Eastern wall-clock time on the report's own trading day, until the
+report, no new position is opened (the operator, 19 Oct 2026: "Tue and Wed until 14:00").
+
+It is a margin, not the guard: the guard is the session-end flatten, which closes every lot the
+same day (15:40, and 15:30 on the two calendar days before a release). The cut-off leaves that
+flatten at least an hour and a half of cycles to complete before the bell, on the one evening
+where a lot carried past the bell would be held through the report. Not a dial: one more key is
+one more door that has to be pinned on a prod profile."""
+
+
+def earnings_blackout_mode(config: Mapping[str, Any] | None) -> str:
+    """The EFFECTIVE earnings-blackout mode of ``config``: ``"same_day"`` or ``"full"``.
+
+    The one reader of ``earnings_blackout_mode`` (R17-SAME-DAY, 19 Oct 2026). ``same_day`` is
+    returned only when ``config`` names the PAPER profile AND carries the exact string
+    ``same_day``; everything else is ``full`` -- a missing key, a missing profile (a prod profile
+    and a configuration that names none are the same thing here), a prod profile, a ``Same_Day``,
+    a ``True``, ``None``. Unknown is not permission: a reader that cannot tell reads the wider
+    blackout, which can only refuse more. ``enforce_profile`` pins a prod profile's KEY to
+    ``full`` as well, so there are two locks on the same door. Never raises.
+    """
+    try:
+        if config is None:
+            return "full"
+        if config.get("profile") != PAPER:
+            return "full"
+        mode = config.get("earnings_blackout_mode")
+        if type(mode) is str and mode == "same_day" and mode in EARNINGS_BLACKOUT_MODES:
+            return "same_day"
+    except Exception:                                  # a reader of a mapping never raises
+        log.exception("could not read earnings_blackout_mode; the full blackout applies")
+    return "full"
+
+
+def same_day_cutoff(event: ScheduledEvent) -> dt.datetime | None:
+    """The moment from which ``same_day`` mode refuses new positions for ``event``, or ``None``.
+
+    ``None`` when the mode has no cut-off to offer, and ``None`` means *the full blackout
+    applies*, not "nothing is refused": only an **earnings** report that lands at or after the
+    close of its own day is a report that a session-end flatten has already beaten. A report
+    inside the session (``event.when`` before that day's close) would be passed by a lot opened
+    in the morning, and no cut-off at 14:00 describes it; so it gets none and the window stays
+    shut. A report on a day with no session (a weekend) lands after the last flatten there is,
+    so it has a cut-off like any other. Eastern throughout, and the close is the exchange
+    calendar's, never a literal 16:00.
+    """
+    if event.kind != "earnings":
+        return None
+    local = event.when.astimezone(ET)
+    session = session_for(local.date())
+    if session is not None and event.when < session.close:
+        return None
+    return dt.datetime.combine(local.date(), SAME_DAY_ENTRY_CUTOFF, tzinfo=ET)
+
+
 def is_in_event_window(now: dt.datetime,
                        schedule: list[ScheduledEvent] | None = None, *,
-                       deliveries_intraday: bool = True
+                       deliveries_intraday: bool = True,
+                       earnings_mode: str = "full"
                        ) -> ScheduledEvent | None:
     """The scheduled event whose blackout window contains ``now``, if any.
 
@@ -881,6 +944,15 @@ def is_in_event_window(now: dt.datetime,
     deliveries window, ``False`` restores the two-days-before, one-day-after
     window. A caller that holds the configuration passes it, so no reader can
     disagree with R17 about whether a day is blacked out.
+
+    ``earnings_mode`` is the effective ``earnings_blackout_mode`` of the caller's
+    configuration (:func:`earnings_blackout_mode`; R17-SAME-DAY). ``"full"`` -- the
+    default, so a caller that passes nothing sees today's window -- returns an earnings
+    event for the whole of its window. ``"same_day"`` returns it only from
+    :func:`same_day_cutoff` until the report: the rest of the window is open to a position
+    the session-end flatten closes the same day, and the search goes on to the next event,
+    so a deliveries or macro window that overlaps still answers. Anything but the exact
+    string ``same_day`` is ``full``. Deliveries and macro events are never affected.
     """
     # Both calendars: the company's own events and the macro releases are
     # different risks refused by different rules, but "is now inside some
@@ -888,7 +960,13 @@ def is_in_event_window(now: dt.datetime,
     schedule = _legacy_deliveries(
         (TSLA_SCHEDULE + MACRO_SCHEDULE) if schedule is None else schedule,
         deliveries_intraday)
+    same_day = earnings_mode == "same_day"
     for event in schedule:
-        if event.contains(now):
-            return event
+        if not event.contains(now):
+            continue
+        if same_day and event.kind == "earnings":
+            cutoff = same_day_cutoff(event)
+            if cutoff is not None and not (cutoff <= now <= event.when):
+                continue
+        return event
     return None

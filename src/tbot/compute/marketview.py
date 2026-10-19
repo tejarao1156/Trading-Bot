@@ -788,8 +788,14 @@ def build_view(
     spot_disagreement: float | None = None,
     correction_now: dt.datetime | None = None,
     band: TradeableBand | None = None,
+    earnings_mode: str = "full",
 ) -> MarketView:
     """Read one snapshot completely, once.
+
+    ``earnings_mode`` is the caller's EFFECTIVE ``earnings_blackout_mode``
+    (``tbot.data.events.earnings_blackout_mode``; R17-SAME-DAY). It is passed to
+    the one window reader so the thesis paths see the same earnings blackout R17
+    does; the default ``"full"`` is the wide window every caller saw before.
 
     ``now`` defaults to the snapshot's own ingest time rather than the wall
     clock, deliberately: the proposer clocks off ``ingest_ts`` because news
@@ -917,7 +923,7 @@ def build_view(
         spot_disagreement=spot_disagreement, only=None,
         live_spot_age_s=live_age if live_age is not None else float("nan"))
 
-    window = is_in_event_window(at)
+    window = is_in_event_window(at, earnings_mode=earnings_mode)
     best: ConfidenceReading | None = None
     best_cluster: NewsCluster | None = None
     for cluster in clusters or []:
