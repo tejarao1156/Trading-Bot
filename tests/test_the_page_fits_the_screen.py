@@ -159,7 +159,8 @@ def test_the_page_fits_the_screen(browser, width, height):
     assert re.fullmatch(r"\d+px", m["pairTopVar"]), m["pairTopVar"]
 
 
-TABS = ("home", "trades", "graphs", "news", "market", "learning", "system")
+TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
+        "system")
 
 
 def _every_tab(page):

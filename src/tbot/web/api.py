@@ -5050,6 +5050,104 @@ def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     return out
 
 
+_MACD_RSI_BAR_STALE_S = 600.0
+"""A newest closed five-minute bar that closed longer ago than this, in session, is STALE on the
+TSLA page: two bar periods, the rule's own limit (``compute.macd_rsi.STALE_BAR_PERIODS``)."""
+
+
+def _macd_rsi_fills(ro: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
+    """The REAL paper round trips the MACD/RSI strategy opened or closed on ``day``, from the
+    ledger on the private read-only connection. A lot is the strategy's only if the order that
+    opened it carries ``carried_by == "macd_rsi"`` in its recorded meta. Raises when the ledger
+    cannot be read (the caller says so; an unreadable ledger is not "no trade today")."""
+    from tbot.data.chain import parse_occ_symbol
+
+    read = read_round_trips(ro)
+    if read is None:
+        raise RuntimeError("the trade ledger could not be read")
+    out: list[dict[str, Any]] = []
+    for t in sorted(read[0], key=lambda trip: trip.closed_at):
+        if (t.why_bought or {}).get("carried_by") != "macd_rsi":
+            continue
+        if day not in (t.opened_on, t.closed_on):
+            continue
+        try:
+            right = parse_occ_symbol(t.occ_symbol)[2].upper()
+        except ValueError:
+            right = ""
+        out.append({
+            "contract": t.occ_symbol, "side": {"C": "call", "P": "put"}.get(right),
+            "qty": t.quantity, "entry": round(t.entry_price, 4), "exit": round(t.exit_price, 4),
+            "pnl": round(t.net, 2), "opened_at": t.opened_at.astimezone(ET).isoformat(),
+            "closed_at": t.closed_at.astimezone(ET).isoformat(),
+            "exit_reason": (t.why_sold or {}).get("reason"), "venue": t.venue})
+    return out
+
+
+def _macd_rsi_tsla_view(state: DashboardState, day: dt.date, now: dt.datetime) -> dict[str, Any]:
+    """TSLA's MACD/RSI page data from the TRADING path's own record: the published state and
+    ``macd_rsi_bar`` rows of ``GET /api/macd_rsi`` and the real paper fills in the ledger. Read-only;
+    never raises. The record-only watcher writes none of this and reads none of it."""
+    core = _macd_rsi_payload(state, now)
+    published = core.get("state") if isinstance(core.get("state"), Mapping) else None
+    rows = [r for r in (core.get("rows") or []) if isinstance(r, Mapping)]
+    out: dict[str, Any] = {"available": bool(core.get("available")),
+                           "note": core.get("why") or "", "rows": None}
+    if published is not None:
+        last = published.get("last") if isinstance(published.get("last"), Mapping) else {}
+        closes = last.get("closes_at")
+        closes_at = (dt.datetime.fromisoformat(closes) if isinstance(closes, str) else None)
+        if closes_at is not None and closes_at.tzinfo is None:
+            closes_at = None
+        five_age = None if closes_at is None else max(0.0, (now - closes_at).total_seconds())
+        closed = core.get("market_closed") is True
+        if closed:
+            name, why = "CLOSED", "the market is closed; the figures are as of the last bar"
+        elif core.get("stale"):
+            name, why = "STALE", str(core.get("stale_why") or "the published reading is stale")
+        elif published.get("enabled") is False:
+            name, why = "NO DATA", str(published.get("switch_why") or "the strategy is switched off")
+        elif five_age is None or five_age > _MACD_RSI_BAR_STALE_S:
+            name = "STALE"
+            why = ("no closed five-minute bar has been read yet" if five_age is None else
+                   f"the newest closed five-minute bar closed {five_age:.0f} s ago "
+                   f"(limit {_MACD_RSI_BAR_STALE_S:.0f} s)")
+        else:
+            name, why = "LIVE", "the trading path's reading of the newest closed five-minute bar"
+        out["live"] = {
+            "state": name, "live": name == "LIVE", "why": why, "cycle_at": published.get("as_of"),
+            "cycle_age_s": core.get("age_s"), "five_minute_bar_closes_at": closes,
+            "five_minute_age_s": five_age, "status": last.get("status"), "side": last.get("side"),
+            "reason": last.get("reason"), "in_window": last.get("status") != "out-of-window",
+            "reading": {k: last.get(k) for k in
+                        ("bar_ts", "closes_at", "rsi", "macd", "signal", "hist", "adx", "close",
+                         "age_s", "hist_prev")} | {"state": "ok" if last.get("rsi") is not None
+                                                   else "none", "why": last.get("reason")},
+            "phase": "session"}
+        out["fires_today"] = published.get("fires_today")
+        out["fires_cap"] = published.get("fires_cap")
+        out["open_position"] = published.get("open_position")
+        out["cooloff_until"] = published.get("cooloff_until")
+        out["params"] = published.get("params")
+    out["signals"] = [{
+        "signal_key": f"{r.get('bar_ts')}|{r.get('side')}", "bar_ts": r.get("bar_ts"),
+        "side": r.get("side"), "status": r.get("status"), "rsi": r.get("rsi"),
+        "hist": r.get("hist"), "adx": r.get("adx"), "close": r.get("close"),
+        "reason": r.get("reason"),
+        "outcome": (str(r.get("outcome") or "none")
+                    + (f": {r['outcome_detail']}" if r.get("outcome_detail") else ""))}
+        for r in rows if r.get("status") in ("signal", "flat-ignored")]
+    out["recent_bars"] = [{k: r.get(k) for k in
+                           ("bar_ts", "status", "side", "rsi", "macd", "hist", "adx", "close",
+                            "reason")} for r in rows[-12:]]
+    ok, got = _ro_read(state, lambda ro: _macd_rsi_fills(ro, day))
+    if ok:
+        out["rows"] = got
+    else:
+        out["note"] = f"{out['note']} The paper fills could not be read: {got}".strip()
+    return out
+
+
 def _ledger_cached(state: DashboardState, name: str, view: CycleView,
                    day: dt.date, compute) -> tuple[bool, Any]:
     """``compute()`` once per (published view, Eastern date), however many tabs.
@@ -6860,6 +6958,17 @@ _SWITCH_WHAT: dict[str, str] = {
         "of this repository found -4.77 bp (t -1.68) for a sell-on-reversal exit. This result "
         "is worse than a plain hold. To stop this rule, set the settings row "
         "macd_rsi_indicator_exit_enabled to false, and then restart."),
+    "macd_rsi_watch_enabled": (
+        "MACD/RSI pages and SPY/QQQ watcher. This switch controls one record-only watcher. The "
+        "watcher places no order. It reads SPY and QQQ one-minute bars on the Webull bars path. "
+        "It asks the MACD/RSI rule about each closed five-minute bar. It records a shadow trade "
+        "for each signal. The shadow trade is graded on the underlying, in basis points. From "
+        "08:00 ET it also records a pre-market look for TSLA, SPY and QQQ. The MACD/RSI tab "
+        "shows all of this. The watcher uses at most one bars request for each symbol in each "
+        "cycle. It yields when the TSLA chain needs the request window. A prod profile always "
+        "sets this switch to OFF. A settings row cannot change this. The operator decided to "
+        "run this rule. This is NOT a measured edge. To stop the watcher, set the settings row "
+        "macd_rsi_watch_enabled to false, and then restart."),
     "deliveries_blackout_intraday": (
         "Deliveries blackout: refuses new positions only for the 30 minutes after a "
         "deliveries release, not for days around it."),
@@ -10377,9 +10486,16 @@ def create_app(state: DashboardState) -> FastAPI:
 
             cfg = state.config or {}
             now = dt.datetime.now(dt.UTC)
+
+            def traded(_symbol: str, day: dt.date) -> dict[str, Any]:
+                # Asked for TSLA only: the trading path's own record. SPY and QQQ never reach it.
+                return _macd_rsi_tsla_view(state, day, now)
+
             if str(symbol).strip().lower() == "all":
-                return macd_rsi_watch_view.payload_all(cfg, cfg.get("data_dir"), now)
-            return macd_rsi_watch_view.payload(cfg, cfg.get("data_dir"), symbol, now)
+                return macd_rsi_watch_view.payload_all(cfg, cfg.get("data_dir"), now,
+                                                       traded_provider=traded)
+            return macd_rsi_watch_view.payload(cfg, cfg.get("data_dir"), symbol, now,
+                                               traded_provider=traded)
         except Exception as exc:                    # a panel never raises
             log.exception("the MACD/RSI page is not readable")
             return {"available": False,

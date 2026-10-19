@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -49,21 +50,33 @@ from typing import Any
 from tbot.data.bars import Bar
 from tbot.market_calendar import ET, session_for
 
+log = logging.getLogger(__name__)
+
 __all__ = [
     "DEFAULT_COOLOFF_MIN",
     "DEFAULT_STOP_BP",
     "DEFAULT_TARGET_BP",
     "EVIDENCE_DOC",
     "FLATTEN_BEFORE_CLOSE",
+    "LEARNED_LABEL",
+    "LEARNED_NAME",
     "PAPER_EXPERIMENT_LINE",
     "SHADOW_HORIZONS_MIN",
     "SHADOW_SYMBOLS",
+    "SYMBOL_DIAL_KEYS",
     "WATCHED_SYMBOLS",
+    "ExitSpec",
     "ShadowParams",
+    "base_spec",
     "check_caps",
+    "closed_bars",
     "core",
     "entry_for",
     "grade_horizon",
+    "learned_decision",
+    "learned_reading",
+    "learned_signal_row",
+    "learned_spec",
     "look_for",
     "params_from_config",
     "premarket_analysis",
@@ -158,19 +171,52 @@ def params_from_config(config: Mapping) -> ShadowParams:
                              DEFAULT_COOLOFF_MIN))
 
 
+SYMBOL_DIAL_KEYS: dict[str, dict[str, str]] = {
+    "SPY": {"macd_rsi_rsi_low": "macd_rsi_spy_rsi_low",
+            "macd_rsi_rsi_high": "macd_rsi_spy_rsi_high",
+            "macd_rsi_rsi_exit": "macd_rsi_spy_rsi_exit",
+            "macd_rsi_adx_flat": "macd_rsi_spy_adx_flat",
+            "macd_rsi_first_signal_min": "macd_rsi_spy_first_signal_min",
+            "macd_rsi_last_signal_min": "macd_rsi_spy_last_signal_min"},
+    "QQQ": {"macd_rsi_rsi_low": "macd_rsi_qqq_rsi_low",
+            "macd_rsi_rsi_high": "macd_rsi_qqq_rsi_high",
+            "macd_rsi_rsi_exit": "macd_rsi_qqq_rsi_exit",
+            "macd_rsi_adx_flat": "macd_rsi_qqq_adx_flat",
+            "macd_rsi_first_signal_min": "macd_rsi_qqq_first_signal_min",
+            "macd_rsi_last_signal_min": "macd_rsi_qqq_last_signal_min"},
+}
+"""For each watched symbol that may differ from TSLA: the TSLA dial a per-symbol key overrides.
+Literal strings (not an f-string) so the config-key tests find each key as a constant in the AST;
+TSLA has no entry because its profile IS the base dials."""
+
+_SYMBOL_DIAL_REPORTED: set[tuple[str, float]] = set()
+
+
 def profile_for(symbol: str, config: Mapping, *, core_module: Any = None) -> Any:
-    """The core's profile for ``symbol``: the per-symbol key ``macd_rsi_<symbol>_<name>`` where
-    ``config`` has one, else the base ``macd_rsi_<name>`` (so SPY and QQQ equal TSLA until a
-    per-symbol key says otherwise: "tweak it for each stock"). Validation, bounds and the
-    fall-back-to-shipped-default are the core's own (``profile_from_config``)."""
+    """The core's profile for ``symbol``: the per-symbol key (``SYMBOL_DIAL_KEYS``) where
+    ``config`` has one that is NOT zero and lies inside the TSLA dial's own range
+    (``tbot.config.MACD_RSI_RANGES``), else the base ``macd_rsi_<dial>`` (so SPY and QQQ equal
+    TSLA until a per-symbol key says otherwise: "tweak it for each stock"). A value outside the
+    range is ignored and said once, never taken. Validation, bounds and the fall-back-to-shipped
+    default of the base dials are the core's own (``profile_from_config``)."""
+    from tbot.config import MACD_RSI_RANGES
+
     c = core_module or core()
-    sym = symbol.strip().lower()
+    sym = symbol.strip().upper()
     derived = dict(config)
-    prefix = f"macd_rsi_{sym}_"
-    for key, value in config.items():
-        if key.startswith(prefix):
-            derived["macd_rsi_" + key[len(prefix):]] = value
-    return c.profile_from_config(derived, symbol.strip().upper())
+    for base_key, key in SYMBOL_DIAL_KEYS.get(sym, {}).items():
+        value = config.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value) or value == 0.0:
+            continue                                     # absent, unreadable or "same as TSLA"
+        low, high = MACD_RSI_RANGES[base_key]
+        if low <= value <= high:
+            derived[base_key] = value
+        elif (key, float(value)) not in _SYMBOL_DIAL_REPORTED:
+            _SYMBOL_DIAL_REPORTED.add((key, float(value)))
+            log.error("%s=%r is outside %s to %s, the range of %s; %s uses TSLA's value instead",
+                      key, value, low, high, base_key, sym)
+    return c.profile_from_config(derived, sym)
 
 
 def profile_view(profile: Any) -> dict[str, Any]:
@@ -399,31 +445,62 @@ def check_caps(opens: Sequence[Mapping[str, Any]], exits: Mapping[str, Mapping[s
     return None
 
 
-def _boundary(b: Bar, session_open: dt.datetime) -> bool:
-    """Whether minute ``b`` is the last minute of a five-minute bar."""
+def _boundary(b: Bar, session_open: dt.datetime, every_min: int = 5) -> bool:
+    """Whether minute ``b`` is the last minute of a bar of ``every_min`` minutes (anchored on the
+    session open)."""
     minutes = (b.ts - session_open).total_seconds() / 60.0 + 1.0
-    return minutes > 0 and abs(minutes % 5.0) < 1e-9
+    return minutes > 0 and abs(minutes % float(every_min)) < 1e-9
+
+
+@dataclass(frozen=True, slots=True)
+class ExitSpec:
+    """How one shadow profile leaves a trade, apart from the flatten (which every profile has).
+
+    ``stop_bp`` ``None`` means no stop. ``indicator`` is asked only on a closed bar of its own
+    interval (``indicator_every_min`` minutes, anchored on the session open) and returns ``True``
+    (leave), ``False`` (stay) or ``None`` (unreadable: stay). ``indicator_in_profit_only`` is the
+    core's rule for its own exit (it never sells at or under the entry); the learned profile's exit
+    is the study's, with no such condition. ``max_hold_min`` ``None`` means no time limit.
+    """
+
+    target_bp: float
+    stop_bp: float | None
+    indicator: Any = None
+    indicator_every_min: int = 5
+    indicator_in_profit_only: bool = True
+    max_hold_min: float | None = None
+
+
+def base_spec(side: str, profile: Any, params: ShadowParams, c: Any) -> ExitSpec:
+    """The core profile's exit: the stop, the target and the core's own indicator exit."""
+
+    def indicator(upto: Sequence[Bar], opened_at: dt.datetime, now: dt.datetime) -> bool | None:
+        return c.exit_reading(side, upto, opened_at=opened_at, now=now, profile=profile).fired
+
+    return ExitSpec(target_bp=params.target_bp, stop_bp=params.stop_bp, indicator=indicator,
+                    indicator_every_min=5, indicator_in_profit_only=True, max_hold_min=None)
 
 
 def scan_exit(trade: Mapping[str, Any], one_minute: Sequence[Bar], profile: Any,
-              params: ShadowParams, now: dt.datetime, *, core_module: Any = None
-              ) -> dict[str, Any] | None:
+              params: ShadowParams, now: dt.datetime, *, core_module: Any = None,
+              spec: ExitSpec | None = None) -> dict[str, Any] | None:
     """The exit of one open shadow trade if it has been decided and filled, else ``None``.
 
     Bars are the served FINAL minutes. Walking them from the entry minute: at the first minute
-    stamped at or after 15:40 the trade is flattened at that minute's open; otherwise, on each
-    CLOSED minute, in order: the stop (the side-adjusted close is ``stop_bp`` or more under the
-    entry), the target (``target_bp`` or more over it), then, only while in profit and only on a
-    five-minute boundary, the core's ``exit_reading``. The fill is the NEXT minute's open (the
-    decision was made on the close); with no next minute served the trade stays open (the flatten,
-    twenty minutes before the bell, always comes first). Best and worst excursions are
-    kept for offline re-grading. Pure: the same bars give the same exit after any restart.
+    stamped at or after the flatten (twenty minutes before the bell) the trade is flattened at that
+    minute's open; otherwise, on each CLOSED minute, in order: the stop (the side-adjusted close is
+    ``stop_bp`` or more under the entry), the target (``target_bp`` or more over it), the profile's
+    indicator exit on a bar boundary of its own interval, and the time limit. The fill is the NEXT
+    minute's open (the decision was made on the close); with no next minute served the trade stays
+    open (the flatten always comes first). Best and worst excursions are kept for offline
+    re-grading. Pure: the same bars give the same exit after any restart.
     """
-    c = core_module or core()
     entry_ts, entry_px = _parse(trade.get("entry_ts")), trade.get("entry_px")
     side = trade.get("side")
     if entry_ts is None or side not in ("call", "put") or not _finite(entry_px) or entry_px <= 0:
         return None
+    if spec is None:
+        spec = base_spec(side, profile, params, core_module or core())
     sign = _sign(side)
     session = session_for(entry_ts.astimezone(ET).date())
     if session is None:
@@ -457,16 +534,18 @@ def scan_exit(trade: Mapping[str, Any], one_minute: Sequence[Bar], profile: Any,
             mae = min(mae, _bp(sign, adverse, entry_px))
         move = _bp(sign, b.close, entry_px)
         reason = None
-        if move <= -params.stop_bp:
+        if spec.stop_bp is not None and move <= -spec.stop_bp:
             reason = "stop"
-        elif move >= params.target_bp:
+        elif move >= spec.target_bp:
             reason = "target"
-        elif move > 0.0 and _boundary(b, session.open):
+        elif (spec.indicator is not None and (move > 0.0 or not spec.indicator_in_profit_only)
+              and _boundary(b, session.open, spec.indicator_every_min)):
             upto = [x for x in bars if x.ts <= b.ts]
-            fired = c.exit_reading(side, upto, opened_at=entry_ts,
-                                   now=b.ts + _ONE_MIN + _FINAL_GRACE, profile=profile)
-            if fired.fired is True:
+            if spec.indicator(upto, entry_ts, b.ts + _ONE_MIN + _FINAL_GRACE) is True:
                 reason = "indicator"
+        if reason is None and spec.max_hold_min is not None \
+                and (b.ts + _ONE_MIN - entry_ts).total_seconds() >= spec.max_hold_min * 60.0:
+            reason = "max-hold"
         if reason is None:
             continue
         nxt = after[i + 1] if i + 1 < len(after) else None
@@ -502,3 +581,184 @@ def grade_horizon(trade: Mapping[str, Any], horizon_min: int, one_minute: Sequen
         return {"grade": "UNKNOWN", "horizon_min": horizon_min, "px": None, "ret_bp": None}
     return {"grade": "done", "horizon_min": horizon_min, "px": float(last.close),
             "ret_bp": _bp(_sign(side), last.close, entry_px)}
+
+
+LEARNED_NAME = "learned_15m"
+LEARNED_BAR_MIN = 15
+LEARNED_RSI_ENTER = 20.0
+LEARNED_ADX_MIN = 20.0
+LEARNED_RSI_EXIT = 50.0
+LEARNED_MAX_HOLD_MIN = 120.0
+LEARNED_WARMUP_BARS = 70
+"""15-minute bars before RSI and the MACD histogram are published. The repository's own default
+(``RSI_WARMUP``, 180) is sized for five-minute bars; on 15-minute bars it would need seven sessions,
+and the bar book holds five (130 bars), so the learned profile would never publish. Seventy bars is
+2.7 sessions, which the first day's 1,200-minute fetch (about 78 bars) and every later day supply.
+Measured on 400 random walks against a 700-bar run (``test_the_learned_warmup_...`` repeats it):
+the RSI error is median 0.18, 95th percentile 0.61 and worst 1.06 points at 61 bars, worst 0.30 at
+78 bars and 0.006 at 130 bars, so at 70 bars it is well under one RSI point. The line is 20."""
+LEARNED_LABEL = (
+    "Learned profile, shadow only. Out of sample 2020 to 2025: +16.3 bp a trade (135 trades, "
+    "interval -17.2 to +57.3, so it spans zero). It loses since 2023 (-38 bp). Nothing here is "
+    "traded. Source: docs/audit/research/macd-rsi-learned-2026-10-18.md."
+)
+
+
+def closed_bars(one_minute: Sequence[Bar], minutes_per_bar: int, now: dt.datetime
+                ) -> list[Bar]:
+    """Closed ``minutes_per_bar``-minute bars from FINAL one-minute bars, oldest first.
+
+    Same rules as ``tbot.data.bar_aggregate`` (which serves only 3, 5 and 10 minutes): buckets are
+    anchored on the session open; a bucket is served only when every one of its minutes is
+    present and finite, it ends inside the session, and it ended at least ``FINAL_GRACE_S`` before
+    ``now``. A missing minute is a hole, never an interpolation. Pure.
+    """
+    from tbot.data.bar_aggregate import FINAL_GRACE_S
+
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    per_day: dict[dt.date, dict[dt.datetime, Bar]] = {}
+    for b in one_minute:
+        if b.ts.tzinfo is None or not _finite(b.close):
+            continue
+        per_day.setdefault(b.ts.astimezone(ET).date(), {})[b.ts] = b
+    out: list[Bar] = []
+    step = dt.timedelta(minutes=minutes_per_bar)
+    for day in sorted(per_day):
+        session = session_for(day)
+        if session is None:
+            continue
+        minute_bars = per_day[day]
+        start = session.open
+        while start + step <= session.close:
+            end = start + step
+            if now >= end + dt.timedelta(seconds=FINAL_GRACE_S):
+                parts = [minute_bars.get(start + dt.timedelta(minutes=i))
+                         for i in range(minutes_per_bar)]
+                if all(p is not None for p in parts):
+                    highs = [p.high for p in parts]
+                    lows = [p.low for p in parts]
+                    out.append(Bar(
+                        ts=start, open=parts[0].open,
+                        high=max(highs) if all(_finite(h) for h in highs) else math.nan,
+                        low=min(lows) if all(_finite(x) for x in lows) else math.nan,
+                        close=parts[-1].close,
+                        volume=math.fsum(p.volume for p in parts) if all(
+                            _finite(p.volume) for p in parts) else math.nan))
+            start = end
+    return out
+
+
+def learned_reading(one_minute: Sequence[Bar], now: dt.datetime, *, core_module: Any = None
+                    ) -> dict[str, Any]:
+    """RSI(14), the MACD histogram and ADX(14) on the newest closed 15-minute bar.
+
+    ``state`` is ``ok`` only when every number is real; ``warming`` (not enough bars), ``stale``
+    (the newest closed bar is more than two bar periods old) and ``no-bars`` are said as such,
+    never as a neutral reading. Indicators run on the series with the overnight gap differenced
+    out, like the core's.
+    """
+    from tbot.compute.indicators import macd, rsi
+    from tbot.data.bars import BarSeries
+
+    c = core_module or core()
+    bars = closed_bars(one_minute, LEARNED_BAR_MIN, now)
+    if not bars:
+        return {"state": "no-bars", "why": "no closed 15-minute bar has been served"}
+    newest = bars[-1]
+    closes_at = newest.ts + dt.timedelta(minutes=LEARNED_BAR_MIN)
+    age = (now - closes_at).total_seconds()
+    base = {"bar_ts": newest.ts, "closes_at": closes_at, "age_s": age, "n_bars": len(bars)}
+    if age > 2 * LEARNED_BAR_MIN * 60:
+        return {"state": "stale", "why": f"the newest closed 15-minute bar closed {age / 60:.0f} "
+                                         "minutes ago", **base}
+    series = BarSeries("", "15m", list(bars)).regular_session().gap_adjusted()
+    adj = series.bars
+    closes = [b.close for b in adj]
+    r = rsi(closes, 14, warmup=LEARNED_WARMUP_BARS)
+    m = macd(closes, warmup=LEARNED_WARMUP_BARS)
+    a = c.adx([b.high for b in adj], [b.low for b in adj], closes, 14)
+    values = (r[-1], r[-2], m.histogram[-1], a[-1])
+    if not _finite(*values):
+        return {"state": "warming", "why": f"{len(adj)} closed 15-minute bars; the indicators "
+                                           "publish nothing before their warm-up", **base}
+    return {"state": "ok", "why": "", "close": float(adj[-1].close), "rsi": float(r[-1]),
+            "rsi_prev": float(r[-2]), "hist": float(m.histogram[-1]), "adx": float(a[-1]), **base}
+
+
+def learned_decision(one_minute: Sequence[Bar], now: dt.datetime, *, profile: Any = None,
+                     core_module: Any = None) -> dict[str, Any]:
+    """The learned profile's entry reading for the newest closed 15-minute bar.
+
+    CALL only: RSI(14) at or under :data:`LEARNED_RSI_ENTER` (20), the MACD histogram under zero
+    (no turn is asked for), ADX(14) at or over :data:`LEARNED_ADX_MIN` (20). A signal is acted on
+    (recorded) within ONE 15-minute bar's first five minutes after its close, never later and
+    never on the bar that made it; the entry is the next minute's open, as for every shadow trade.
+    With a ``profile`` the bar must close inside the core's own signal window (``window_bounds``).
+    """
+    c = core_module or core()
+    r = learned_reading(one_minute, now, core_module=c)
+    out: dict[str, Any] = {"profile": LEARNED_NAME, "reading": r, "side": None,
+                           "status": r["state"], "reason": r.get("why", "")}
+    if r["state"] != "ok":
+        return out
+    closes_at = r["closes_at"]
+    out["slot_ts"], out["closes_at"] = r["bar_ts"], closes_at
+    session = session_for(closes_at.astimezone(ET).date())
+    if profile is not None and session is not None:
+        first, last = c.window_bounds(session, profile)
+        if not first <= closes_at <= last:
+            out["status"] = "out-of-window"
+            out["reason"] = (f"the bar closed at {closes_at.astimezone(ET):%H:%M}, outside the "
+                             f"{first.astimezone(ET):%H:%M}-{last.astimezone(ET):%H:%M} ET window")
+            return out
+    if not (r["rsi"] <= LEARNED_RSI_ENTER and r["hist"] < 0.0):
+        out["status"], out["reason"] = "no-signal", (
+            f"RSI {r['rsi']:.1f} against the {LEARNED_RSI_ENTER:g} line, histogram {r['hist']:+.3f}")
+        return out
+    if r["adx"] < LEARNED_ADX_MIN:
+        out["status"], out["side"] = "flat-ignored", "call"
+        out["reason"] = f"ADX {r['adx']:.1f} is under {LEARNED_ADX_MIN:g}"
+        return out
+    age = (now - closes_at).total_seconds()
+    if age > 300.0:
+        out["status"], out["side"] = "stale", "call"
+        out["reason"] = "the signal bar closed more than five minutes ago"
+        return out
+    out["status"], out["side"] = "signal", "call"
+    out["reason"] = (f"RSI {r['rsi']:.1f} is at or under {LEARNED_RSI_ENTER:g}, the histogram "
+                     f"{r['hist']:+.3f} is under zero and ADX {r['adx']:.1f} is over "
+                     f"{LEARNED_ADX_MIN:g}")
+    out["signal_key"] = f"{LEARNED_NAME}|{_iso(r['bar_ts'])}|call"
+    return out
+
+
+def learned_signal_row(decision: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The ``shadow_signal`` payload of a learned-profile decision that is a signal, else None."""
+    if decision.get("status") != "signal" or not decision.get("signal_key"):
+        return None
+    r = decision["reading"]
+    return {"signal_key": decision["signal_key"], "side": "call",
+            "slot_ts": _iso(decision["slot_ts"]), "closes_at": _iso(decision["closes_at"]),
+            "reason": decision["reason"], "rsi": r["rsi"], "hist": r["hist"], "adx": r["adx"],
+            "close": r["close"]}
+
+
+def learned_spec(params: ShadowParams, *, core_module: Any = None) -> ExitSpec:
+    """The learned profile's exit: RSI(14) on 15-minute bars crossing back above 50 (asked on a
+    15-minute boundary, in profit or not, as the study had it), the shadow target, a time limit of
+    two hours and the flatten. NO stop: the study had none, so the record keeps the worst excursion
+    instead and a stop can be graded offline."""
+    c = core_module or core()
+
+    def indicator(upto: Sequence[Bar], opened_at: dt.datetime, now: dt.datetime) -> bool | None:
+        r = learned_reading(upto, now, core_module=c)
+        if r["state"] != "ok":
+            return None
+        if r["closes_at"] <= opened_at:
+            return False
+        return bool(r["rsi_prev"] <= LEARNED_RSI_EXIT < r["rsi"])
+
+    return ExitSpec(target_bp=params.target_bp, stop_bp=None, indicator=indicator,
+                    indicator_every_min=LEARNED_BAR_MIN, indicator_in_profit_only=False,
+                    max_hold_min=LEARNED_MAX_HOLD_MIN)

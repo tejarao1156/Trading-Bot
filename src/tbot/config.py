@@ -54,6 +54,9 @@ __all__ = [
     "MACD_RSI_PINNED",
     "MACD_RSI_RANGES",
     "MACD_RSI_ROLLBACK",
+    "MACD_RSI_WATCH_PINNED",
+    "MACD_RSI_WATCH_RANGES",
+    "MACD_RSI_WATCH_ROLLBACK",
     "NAN_REFUSED_DOWNSTREAM",
     "PAPER",
     "PREVIOUS_CAPS",
@@ -1521,6 +1524,42 @@ DEFAULTS: dict[str, Any] = {
     # its own and is moot there. Not a measured edge; longer-dated contracts cost more premium
     # for the same delta, so fewer clear the cost gate and the budget, which is the trade made.
     "macd_rsi_min_dte": 5,
+    # --- the MACD/RSI pages and the SPY/QQQ watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
+    # The operator, 19 Oct 2026: "for each Tesla uh, QQQ and that, just create a page with these
+    # things. And what all trades they are doing, just like the Tesla doing"; "just have a basic
+    # ... main logic and use it for all the different things ... tweak it for each stock"; "In a
+    # market opens, start from the pre-market, do an analysis on MACD, RSI, and what need to be
+    # buying"; "Things should be real-time data." What is built: a RECORD-ONLY watcher that reads
+    # SPY and QQQ one-minute bars through the Webull bars path (its own breaker and files, gated
+    # on the shared request window), asks the core's rule about each closed five-minute bar,
+    # records a SHADOW trade (no order exists) graded on the underlying in basis points, and
+    # records every symbol's pre-market look from 08:00 ET. **NOT A MEASURED EDGE**: the 18 Oct
+    # study found none on TSLA and the 19 Oct note found none on SPY or QQQ; it runs because the
+    # operator decided to run it. Paper only and enforced (`MACD_RSI_WATCH_PINNED`); rollback is
+    # ONE row to SET: `macd_rsi_watch_enabled` false, then a restart. All keys are NEW.
+    "macd_rsi_watch_enabled": True,
+    # The shadow trade's own dials, in basis points of the UNDERLYING (model choices, not fitted):
+    # the move at which a shadow trade takes its profit or is stopped, and the minutes after a
+    # sale before the next entry (the core's own cool-off is 15).
+    "macd_rsi_watch_target_bp": 15.0,
+    "macd_rsi_watch_stop_bp": 15.0,
+    "macd_rsi_watch_cooloff_min": 15.0,
+    # Per-symbol dials for the six numbers a profile may differ in. 0.0 means "the same as TSLA's
+    # `macd_rsi_<dial>`" -- the default, because the 19 Oct SPY/QQQ research note found no
+    # per-symbol profile with evidence. A value other than 0.0 must lie inside the TSLA dial's own
+    # range (`MACD_RSI_RANGES`) or it is ignored and said once.
+    "macd_rsi_spy_rsi_low": 0.0,
+    "macd_rsi_spy_rsi_high": 0.0,
+    "macd_rsi_spy_rsi_exit": 0.0,
+    "macd_rsi_spy_adx_flat": 0.0,
+    "macd_rsi_spy_first_signal_min": 0.0,
+    "macd_rsi_spy_last_signal_min": 0.0,
+    "macd_rsi_qqq_rsi_low": 0.0,
+    "macd_rsi_qqq_rsi_high": 0.0,
+    "macd_rsi_qqq_rsi_exit": 0.0,
+    "macd_rsi_qqq_adx_flat": 0.0,
+    "macd_rsi_qqq_first_signal_min": 0.0,
+    "macd_rsi_qqq_last_signal_min": 0.0,
     # --- the live signal desk (tbot.compute.signal_desk) ---
     # `tbot.research.lab_signals` has six direction generators -- conviction,
     # momentum, mean_reversion, macd_cross, negative_gamma, clock -- and until
@@ -2355,6 +2394,42 @@ row at this value is always the operator going back. :func:`standing_rollback_ro
 stops a new entry is ``macd_rsi_enabled`` false, then a restart.
 """
 
+_MACD_RSI_WATCH_DIALS = ("rsi_low", "rsi_high", "rsi_exit", "adx_flat", "first_signal_min",
+                         "last_signal_min")
+
+MACD_RSI_WATCH_RANGES: dict[str, tuple[float, float]] = {
+    "macd_rsi_watch_target_bp": (5.0, 100.0),
+    "macd_rsi_watch_stop_bp": (5.0, 100.0),
+    "macd_rsi_watch_cooloff_min": (0.0, 120.0),
+    **{f"macd_rsi_{sym}_{dial}": (0.0, MACD_RSI_RANGES[f"macd_rsi_{dial}"][1])
+       for sym in ("spy", "qqq") for dial in _MACD_RSI_WATCH_DIALS},
+}
+"""The closed range each watcher number may take, from ANY source (MACD-RSI pages, 19 Oct 2026).
+
+Read by both doors, exactly as :data:`MACD_RSI_RANGES` is: ``config_table.BOUNDS`` and
+:data:`ENV_RANGES`. The shadow target and stop are 5 to 100 basis points of the underlying; the
+cool-off is 0 (none) to 120 minutes. A per-symbol dial runs from 0.0, which MEANS "use TSLA's
+dial" and is the default, up to the top of the TSLA dial's own range. A value between 0 and the
+bottom of that range is legal to store and is ignored by the reader (said once), because the
+settings-row door has one closed interval per key and 0 is the "inherit" sentinel.
+"""
+
+MACD_RSI_WATCH_PINNED: dict[str, Any] = {"macd_rsi_watch_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (MACD-RSI pages).
+
+The watcher only records, but it sends requests on the data key of an account that may hold real
+money, and the rule has shown no edge, so a prod profile (or any real-money venue's credentials)
+runs it OFF at every door. A separate dict from :data:`MACD_RSI_PINNED` on purpose: that one is
+held by the strategy's own tests. :func:`enforce_profile` applies it after the environment AND the
+settings table, judged with ``is not`` so a ``0`` or a string is replaced.
+"""
+
+MACD_RSI_WATCH_ROLLBACK: dict[str, Any] = {"macd_rsi_watch_enabled": False}
+"""The row that stops the watcher: a row to **keep**, not to clear, because the shipped default
+(ON) is the decision and deleting a False row would re-seed it
+(:func:`standing_rollback_rows`). The key is NEW, so a row at this value is always the operator
+going back. Then restart."""
+
 EXIT_FILL_RANGES: dict[str, tuple[int, int]] = {
     "exit_first_concession_ticks": (0, 10),
     "exit_retry_max_in_cycle": (0, 2),
@@ -2579,6 +2654,9 @@ ENV_RANGES.update(DRIVE_TRIGGER_RANGES)
 
 ENV_RANGES.update(MACD_RSI_RANGES)
 """MACD-RSI's eight numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
+
+ENV_RANGES.update(MACD_RSI_WATCH_RANGES)
+"""The MACD/RSI watcher's numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 
 def _in_range(env_name: str, key: str, value: Any) -> Any:
@@ -2919,6 +2997,9 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # delete the row and re-seed ON under the operator's rollback. A bool only, judged with `is`.
     kept |= frozenset(k for k, v in MACD_RSI_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # The MACD/RSI pages' watcher (19 Oct 2026): the same reasoning, one row, a NEW key.
+    kept |= frozenset(k for k, v in MACD_RSI_WATCH_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     # DRIVE-TRIGGER (13 Oct 2026): the trigger's and the re-entry gap's way back is one row each.
     # Kept through a bare `--apply` like the others, but these two keys are OLD, so a row at the
     # value is also what an earlier seeding wrote: see :data:`DRIVE_TRIGGER_ROLLBACK`. It is kept,
@@ -3190,6 +3271,14 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's MACD/RSI strategy; using %r. The "
                     "operator's MACD/RSI rule runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # The MACD/RSI pages' watcher (19 Oct 2026): record only, but it sends requests on the data
+        # key, and the rule has shown no edge. OFF on prod at every door, judged with `is not`.
+        for key, pinned in MACD_RSI_WATCH_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's MACD/RSI watcher; using %r. The "
+                    "watcher runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # EXIT-FILL (13 Oct 2026): the exit's tick concession and its in-cycle retry are the
         # paper account's own decision. A prod profile offers every exit once, at the printed

@@ -465,6 +465,9 @@ def test_the_watcher_ran_with_real_money_credentials(tmp_path):
         assert out["ran"] is False and "pinned off" in out["why"], (env, out)
         assert quotes.calls == []
         assert not (tmp_path / "pinned" / "macd_rsi_watch").exists()
+        if "IBKR_ACCOUNT" in env or "HOOD_USERNAME" in env:
+            # the credentials themselves are named as the reason, not merely "a prod profile"
+            assert "credentials for" in out["why"], out
     for value in (False, "true", 1, None):
         watcher, quotes = _watcher(tmp_path / "off", bars, config={"macd_rsi_watch_enabled": value})
         assert watcher.run_cycle(et(MON, 10, 5, 10))["ran"] is False
@@ -503,6 +506,15 @@ def test_a_watcher_exception_escaped_the_cycle(tmp_path):
     broken.run_cycle(et(MON, 8, 30))
     naive = broken.run_cycle(dt.datetime(2026, 10, 19, 10, 5))
     assert naive["ran"] is False and "timezone" in naive["why"]
+
+    class Hostile(dict):
+        def get(self, *a, **k):
+            raise RuntimeError("the configuration blew up")
+
+    # a failure OUTSIDE the per-symbol guards (the switch check itself) is caught by the cycle's own
+    broken._config = Hostile()
+    out = broken.run_cycle(et(MON, 10, 5, 10))
+    assert out["ran"] is False and "failed" in out["why"] and broken.last_problem
     assert watcher.run_cycle(et(dt.date(2026, 10, 18), 10, 0))["why"] == "the market is closed today"
 
 

@@ -67,6 +67,7 @@ from tbot.config import (
     HELD_WATCH_MODES,
     HELD_WATCH_RANGES,
     MACD_RSI_RANGES,
+    MACD_RSI_WATCH_RANGES,
     QUICK_PROFIT_RANGES,
     RICH_BAND_RANGES,
 )
@@ -489,6 +490,24 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "macd_rsi_take_profit_dollars": MACD_RSI_RANGES["macd_rsi_take_profit_dollars"],
     "macd_rsi_min_dte": MACD_RSI_RANGES["macd_rsi_min_dte"],
     "macd_rsi_max_fires_per_day": (1, 15),
+    # MACD/RSI pages (19 Oct 2026): the record-only watcher's numbers, declared once in
+    # `config.MACD_RSI_WATCH_RANGES` and read by both doors. A per-symbol dial of 0 means "use
+    # TSLA's"; see that dict's docstring.
+    "macd_rsi_watch_target_bp": MACD_RSI_WATCH_RANGES["macd_rsi_watch_target_bp"],
+    "macd_rsi_watch_stop_bp": MACD_RSI_WATCH_RANGES["macd_rsi_watch_stop_bp"],
+    "macd_rsi_watch_cooloff_min": MACD_RSI_WATCH_RANGES["macd_rsi_watch_cooloff_min"],
+    "macd_rsi_spy_rsi_low": MACD_RSI_WATCH_RANGES["macd_rsi_spy_rsi_low"],
+    "macd_rsi_spy_rsi_high": MACD_RSI_WATCH_RANGES["macd_rsi_spy_rsi_high"],
+    "macd_rsi_spy_rsi_exit": MACD_RSI_WATCH_RANGES["macd_rsi_spy_rsi_exit"],
+    "macd_rsi_spy_adx_flat": MACD_RSI_WATCH_RANGES["macd_rsi_spy_adx_flat"],
+    "macd_rsi_spy_first_signal_min": MACD_RSI_WATCH_RANGES["macd_rsi_spy_first_signal_min"],
+    "macd_rsi_spy_last_signal_min": MACD_RSI_WATCH_RANGES["macd_rsi_spy_last_signal_min"],
+    "macd_rsi_qqq_rsi_low": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_rsi_low"],
+    "macd_rsi_qqq_rsi_high": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_rsi_high"],
+    "macd_rsi_qqq_rsi_exit": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_rsi_exit"],
+    "macd_rsi_qqq_adx_flat": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_adx_flat"],
+    "macd_rsi_qqq_first_signal_min": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_first_signal_min"],
+    "macd_rsi_qqq_last_signal_min": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_last_signal_min"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on

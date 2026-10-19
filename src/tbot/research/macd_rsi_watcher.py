@@ -39,11 +39,12 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from tbot.compute.macd_rsi_watch import (
+    LEARNED_NAME,
     SHADOW_HORIZONS_MIN,
     SHADOW_SYMBOLS,
     WATCHED_SYMBOLS,
@@ -51,6 +52,9 @@ from tbot.compute.macd_rsi_watch import (
     core,
     entry_for,
     grade_horizon,
+    learned_decision,
+    learned_signal_row,
+    learned_spec,
     params_from_config,
     premarket_analysis,
     profile_for,
@@ -59,6 +63,7 @@ from tbot.compute.macd_rsi_watch import (
     signal_row,
 )
 from tbot.compute.timeto import market_date
+from tbot.data.bars import Bar
 from tbot.data.watch_bars import (
     HISTORY_COUNT,
     PREMARKET_EVERY_S,
@@ -121,7 +126,12 @@ class MacdRsiWatcher:
     def __init__(self, *, quotes: Any, data_dir: str | Path, config: Mapping[str, Any],
                  env: Mapping[str, str] | None = None, gate: RequestGate | None = None,
                  watch_log: WatchLog | None = None, bar_recorder: BarBook | None = None,
-                 core_module: Any = None) -> None:
+                 core_module: Any = None,
+                 tsla_bars: Callable[[dt.datetime], Sequence[Bar] | None] | None = None) -> None:
+        """``tsla_bars(now)`` returns TSLA's final one-minute bars from the application's own
+        bar book (``None`` or an empty list when it has none). It adds NO request: the learned
+        shadow profile reads the very tape the TSLA exits read, never a second copy."""
+        self._tsla_bars = tsla_bars
         self._quotes = quotes
         self._config = dict(config)
         self._env = env
@@ -173,6 +183,9 @@ class MacdRsiWatcher:
                 for symbol in SHADOW_SYMBOLS:
                     summary["symbols"][symbol] = self._guarded(
                         symbol, lambda s=symbol: self._session_cycle(s, now, day, session))
+                if self._tsla_bars is not None:
+                    summary["symbols"]["TSLA"] = self._guarded(
+                        "TSLA", lambda: self._learned_cycle("TSLA", now, day))
                 for symbol in WATCHED_SYMBOLS:
                     self._guarded(symbol, lambda s=symbol: self._record_premarket(s, day, now))
         except Exception as exc:                      # a cycle never raises
@@ -241,8 +254,35 @@ class MacdRsiWatcher:
             "breaker": self._quotes.shadow_bars_breaker_reason()})
         return {"asked": cycle["asked"], "skipped": cycle["skipped"], "status": decision.status}
 
+    def _learned_cycle(self, symbol: str, now: dt.datetime, day: dt.date) -> dict[str, Any]:
+        """TSLA's SECOND, record-only profile (``learned_15m``), beside the live one.
+
+        Reads the application's own TSLA bar tape (no request), asks the learned rule about the
+        newest closed 15-minute bar and keeps its shadow trades under profile ``learned_15m`` in
+        the same day file. It places no order and changes nothing the live profile does.
+        """
+        c = self._c()
+        bars = list(self._tsla_bars(now) or [])
+        profile = profile_for(symbol, self._config, core_module=c)
+        decision = learned_decision(bars, now, profile=profile, core_module=c)
+        r = decision["reading"]
+        if decision.get("slot_ts") is not None:
+            slot = decision["slot_ts"].astimezone(ET).isoformat()
+            self.log.append(symbol, day, "bar", f"bar|{LEARNED_NAME}|{slot}|{decision['status']}", {
+                "bar_ts": decision["slot_ts"], "closes_at": decision["closes_at"],
+                "status": decision["status"], "side": decision["side"],
+                "reason": decision["reason"], "rsi": r.get("rsi"), "hist": r.get("hist"),
+                "adx": r.get("adx"), "close": r.get("close"), "profile": LEARNED_NAME})
+        sig = learned_signal_row(decision)
+        if sig is not None:
+            self.log.append(symbol, day, "shadow_signal", f"sig|{sig['signal_key']}",
+                            {**sig, "profile": LEARNED_NAME})
+        self._advance_shadow(symbol, day, now, bars, profile, c, name=LEARNED_NAME,
+                             spec=learned_spec(self._params, core_module=c))
+        return {"status": decision["status"], "profile": LEARNED_NAME}
+
     def _advance_shadow(self, symbol: str, day: dt.date, now: dt.datetime, bars: list,
-                        profile: Any, c: Any, *, name: str = "base") -> None:
+                        profile: Any, c: Any, *, name: str = "base", spec: Any = None) -> None:
         """Move this profile's shadow state forward: settle the open trades, resolve the pending
         signals, settle again. Everything is read from the day's file, so a restart loses nothing.
 
@@ -260,7 +300,8 @@ class MacdRsiWatcher:
                 if trade.get("status") != "opened":
                     continue
                 if key not in exits:
-                    done = scan_exit(trade, bars, profile, self._params, now, core_module=c)
+                    done = scan_exit(trade, bars, profile, self._params, now, core_module=c,
+                                     spec=spec)
                     if done is not None:
                         row = {"signal_key": key, "side": trade["side"], "profile": name,
                                "entry_px": trade["entry_px"], "entry_ts": trade["entry_ts"],
@@ -299,11 +340,12 @@ class MacdRsiWatcher:
                        if blocked else
                        {**base, "status": "opened", "reason": None, **fields,
                         "option_estimate": None,
-                        "option_note": "no option quote is read for this symbol (a SPY or QQQ "
+                        "option_note": "no option quote is read for a shadow trade (a SPY or QQQ "
                                        "chain would cost 193-247 requests a minute against a "
                                        "window of 48), so there is no option price; the grade is "
                                        "the underlying's",
-                        "target_bp": self._params.target_bp, "stop_bp": self._params.stop_bp})
+                        "target_bp": self._params.target_bp,
+                        "stop_bp": (spec.stop_bp if spec is not None else self._params.stop_bp)})
             self.log.append(symbol, day, "shadow_open", f"open|{key}", row)
             opens[key] = row
             settle()               # a catch-up may already know how this trade ended

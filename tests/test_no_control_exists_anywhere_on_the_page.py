@@ -42,7 +42,8 @@ def _split(html: str) -> tuple[str, str]:
     return markup, strip_comments("\n".join(scripts))
 
 
-TAB_NAMES = ("home", "trades", "graphs", "news", "market", "learning", "system")
+TAB_NAMES = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq",
+             "learning", "system")      # the MACD/RSI pages sit after Market: one tab each
 
 
 def _nav_violations(tag: str, attrs: str, template: bool = False) -> list[str]:

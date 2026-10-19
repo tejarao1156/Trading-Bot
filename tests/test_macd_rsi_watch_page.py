@@ -17,6 +17,7 @@ import re
 
 import pytest
 from fastapi.testclient import TestClient
+from freezegun import freeze_time
 from macd_rsi_watch_support import MON, et
 
 from tbot.compute.macd_rsi_watch import EVIDENCE_DOC, PAPER_EXPERIMENT_LINE
@@ -148,8 +149,17 @@ def test_the_tsla_page_drew_a_premarket_reading_as_its_session_reading(tmp_path)
     out = _payload(tmp_path, "TSLA")
     assert out["mode"] == "traded"
     assert out["live"]["state"] == "NO DATA" and "trading path" in out["live"]["why"]
-    attached = _payload(tmp_path, "TSLA", traded_live={"state": "LIVE", "live": True, "why": "core"})
+    own = {"available": True, "rows": [], "live": {"state": "LIVE", "live": True, "why": "core"},
+           "signals": [{"signal_key": "k", "side": "call", "status": "signal", "outcome": "filled"}],
+           "recent_bars": [{"bar_ts": "t", "status": "signal"}]}
+    attached = _payload(tmp_path, "TSLA", traded_provider=lambda sym, day: own)
     assert attached["live"]["state"] == "LIVE"
+    assert attached["signals"][0]["outcome"] == "filled"          # the trading path's own record
+    assert attached["recent_bars"] == [{"bar_ts": "t", "status": "signal"}]
+    assert "live" not in attached["traded"] and attached["traded"]["rows"] == []
+    broken = _payload(tmp_path, "TSLA", traded_provider=lambda sym, day: 1 / 0)
+    assert broken["available"] is True and broken["live"]["state"] == "NO DATA"
+    assert "ZeroDivisionError" in broken["traded"]["note"]
     early = _payload(tmp_path, "TSLA", now=et(MON, 9, 26))
     assert early["live"]["state"] == "PRE-MARKET"
 
@@ -235,15 +245,19 @@ def test_the_page_markup_carries_the_experiment_line_before_any_data():
     from tests.test_dashboard_render import INDEX
 
     page = INDEX.read_text(encoding="utf-8")
-    sec = re.search(r'<section class="s12" id="mw-sec">.*?</section>', page, re.S).group(0)
-    text = " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", sec)).split())
-    assert "PAPER EXPERIMENT, NOT A MEASURED EDGE" in text
-    assert "No profit is promised" in text and "none of 12 pre-registered forms" in text
-    assert not _FORBIDDEN.search(text)
-    assert not re.search(r"<(button|form|input|select)\b|onclick", sec, re.I), \
-        "the MACD/RSI tab carries a control"
-    for ident in ("mw-body", "mw-symbols", "mw-asof", "t-mw", "mw-note"):
-        assert f'id="{ident}"' in sec, ident
+    for low in ("tsla", "spy", "qqq"):                  # one tab, one pane, one section each
+        sec = re.search(rf'<section class="s12" id="mw-sec-{low}">.*?</section>', page,
+                        re.S).group(0)
+        text = " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", sec)).split())
+        assert "PAPER EXPERIMENT, NOT A MEASURED EDGE" in text, low
+        assert "No profit is promised" in text and "none of 12 pre-registered forms" in text
+        assert not _FORBIDDEN.search(text)
+        assert not re.search(r"<(button|form|input|select)\b|onclick", sec, re.I), \
+            "the MACD/RSI tab carries a control"
+        for ident in ("mw-body", "mw-asof", "t-mw", "mw-note"):
+            assert f'id="{ident}-{low}"' in sec, (low, ident)
+        assert f'<a class="tab" data-tab="mw{low}" href="#mw{low}">' in page
+        assert f'id="pane-mw{low}" data-pane="mw{low}"' in page
 
 
 # ----------------------------------------------------------------------- the sample floor
@@ -287,23 +301,25 @@ def test_the_macd_rsi_endpoint_is_get_only_and_never_raises(tmp_path, monkeypatc
     assert client.post("/api/watch_macd_rsi").status_code == 405
 
     _put(tmp_path, "SPY", _latest(), _trade_rows())
-    got = client.get("/api/watch_macd_rsi", params={"symbol": "SPY"})
-    assert got.status_code == 200 and got.json()["symbol"] == "SPY"
-    assert client.get("/api/watch_macd_rsi", params={"symbol": "NOPE"}).json()["available"] is False
-    assert client.get("/api/watch_macd_rsi").json()["symbol"] == "SPY"      # the default
+    # the route reads the clock itself: freeze it inside the session the rows belong to
+    with freeze_time(NOW.astimezone(dt.UTC)):
+        got = client.get("/api/watch_macd_rsi", params={"symbol": "SPY"})
+        assert got.status_code == 200 and got.json()["symbol"] == "SPY"
+        assert client.get("/api/watch_macd_rsi", params={"symbol": "NOPE"}).json()["available"] is False
+        assert client.get("/api/watch_macd_rsi").json()["symbol"] == "SPY"      # the default
 
-    every = client.get("/api/watch_macd_rsi", params={"symbol": "all"}).json()
-    assert set(every["symbols"]) == {"TSLA", "SPY", "QQQ"} and every["available"] is True
-    assert every["symbols"]["SPY"]["trades"] and every["symbols"]["TSLA"]["trades"] is None
-    assert every["paper_experiment"] == PAPER_EXPERIMENT_LINE
-    assert every["symbols"]["QQQ"]["live"]["state"] == "NO DATA"   # one silent symbol, not all
+        every = client.get("/api/watch_macd_rsi", params={"symbol": "all"}).json()
+        assert set(every["symbols"]) == {"TSLA", "SPY", "QQQ"} and every["available"] is True
+        assert every["symbols"]["SPY"]["trades"] and every["symbols"]["TSLA"]["trades"] is None
+        assert every["paper_experiment"] == PAPER_EXPERIMENT_LINE
+        assert every["symbols"]["QQQ"]["live"]["state"] == "NO DATA"   # one silent symbol, not all
 
-    def boom(*a, **k):
-        raise RuntimeError("the view raised")
+        def boom(*a, **k):
+            raise RuntimeError("the view raised")
 
-    monkeypatch.setattr(view, "payload", boom)
-    r = client.get("/api/watch_macd_rsi", params={"symbol": "SPY"})
-    assert r.status_code == 200 and r.json()["available"] is False and "RuntimeError" in r.json()["note"]
+        monkeypatch.setattr(view, "payload", boom)
+        r = client.get("/api/watch_macd_rsi", params={"symbol": "SPY"})
+        assert r.status_code == 200 and r.json()["available"] is False and "RuntimeError" in r.json()["note"]
 
 
 def test_the_endpoint_served_a_nan_or_a_field_a_trading_path_could_act_on(tmp_path):
@@ -329,16 +345,16 @@ def test_the_endpoint_served_a_nan_or_a_field_a_trading_path_could_act_on(tmp_pa
     assert not bad, bad
 
 
-def _draw(payloads, tmp_path, hash_="#mwatch/spy"):
+def _draw(payloads, tmp_path, sym="SPY"):
+    """The REAL ``renderMacdWatch`` for ``sym``'s own pane, on the answer the endpoint serves."""
     if isinstance(payloads, list):                      # [TSLA, SPY, QQQ] as the page is served
         payloads = {"available": True, "symbols": {
             s: p for s, p in zip(("TSLA", "SPY", "QQQ"), payloads, strict=True) if p is not None}}
+    low = sym.lower()
     return run_page(f"""
-      window.location={{hash:{js(hash_)}}};
-      renderMacdWatch({js(payloads)});
-      __out = {{html: __els['mw-body'].innerHTML, asof: __els['mw-asof'].textContent,
-                tag: __els['t-mw'].textContent, strip: __els['mw-symbols'].innerHTML,
-                note: __els['mw-note'].textContent}};
+      renderMacdWatch({js(payloads)}, {js(sym)});
+      __out = {{html: __els['mw-body-{low}'].innerHTML, asof: __els['mw-asof-{low}'].textContent,
+                tag: __els['t-mw-{low}'].textContent, note: __els['mw-note-{low}'].textContent}};
     """, tmp_path=tmp_path)
 
 
@@ -354,7 +370,8 @@ def test_the_macd_rsi_panel_drew_a_stale_bar_as_stale(tmp_path):
     text = _text(drawn["html"])
     assert re.search(r"STALE\b", text) and "NOT LIVE" in drawn["asof"]
     assert "Live data" not in drawn["asof"]
-    assert "STALE" in _text(drawn["strip"]) and "NO DATA" in _text(drawn["strip"])
+    quiet = _draw(stale, tmp_path, "QQQ")                 # QQQ wrote nothing: NO DATA, not zeros
+    assert "NO DATA" in _text(quiet["html"]) and "NOT LIVE" in quiet["asof"]
 
     _put(tmp_path / "ok", "SPY", _latest())
     live = _draw([None, _payload(tmp_path / "ok", "SPY"), None], tmp_path)
@@ -370,20 +387,20 @@ def test_the_macd_rsi_panel_drew_a_dead_endpoint_as_an_empty_one(tmp_path):
 
 
 def test_the_macd_rsi_panel_showed_another_symbols_trades(tmp_path):
-    """Hash #mwatch/spy draws SPY; TSLA's fills are drawn only on TSLA's page."""
+    """Each symbol's pane draws that symbol; TSLA's fills are drawn only on TSLA's pane."""
     _put(tmp_path, "SPY", _latest(), _trade_rows(500.30))
     _put(tmp_path, "TSLA", _latest("TSLA"))
     ledger = _Ledger()
     both = [_payload(tmp_path, "TSLA", traded_provider=ledger), _payload(tmp_path, "SPY"),
             _payload(tmp_path, "QQQ")]
-    spy = _draw(both, tmp_path, "#mwatch/spy")
+    spy = _draw(both, tmp_path, "SPY")
     assert "TSLA261023C00450000" not in spy["html"] and "Shadow trades today" in spy["html"]
     assert "500.30" in spy["html"] and "no order exists" in spy["html"]
-    tsla = _draw(both, tmp_path, "#mwatch/tsla")
+    tsla = _draw(both, tmp_path, "TSLA")
     assert "TSLA261023C00450000" in tsla["html"] and "real paper fills" in tsla["html"]
     assert "Shadow trades today" not in tsla["html"]
-    default = _draw(both, tmp_path, "#mwatch")
-    assert "real paper fills" in default["html"]
+    qqq = _draw(both, tmp_path, "QQQ")
+    assert "TSLA261023C00450000" not in qqq["html"] and "500.30" not in qqq["html"]
 
 
 def test_the_macd_rsi_panel_showed_a_rate_below_the_floor(tmp_path):
@@ -426,5 +443,8 @@ def test_the_macd_rsi_panel_is_drawn_from_the_page_refresh():
     assert refresh.count("/api/watch_macd_rsi") == 1
     assert 'D.mw=await get("/api/watch_macd_rsi?symbol=all")' in refresh
     paint = code.split("function paint(")[1]
-    assert re.search(r'dr\("mwatch","mw-body",\(\)=>renderMacdWatch\(D\.mw\)\)', paint)
-    assert 'const TABS=["home","trades","graphs","news","market","mwatch","learning","system"]' in code
+    for low in ("tsla", "spy", "qqq"):
+        assert re.search(rf'dr\("mw{low}","mw-body-{low}",\(\)=>renderMacdWatch\(D\.mw,"{low.upper()}"\)\)',
+                         paint), low
+    assert ('const TABS=["home","trades","graphs","news","market","mwtsla","mwspy","mwqqq",'
+            '"learning","system"]') in code

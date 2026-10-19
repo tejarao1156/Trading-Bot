@@ -45,16 +45,14 @@
   .tab:hover{color:var(--fg);border-left-color:var(--accent2)}
   .tab.on{color:var(--accent);border-color:var(--accent2);border-left-color:var(--accent);
     background:rgba(255,122,24,.08)}
-  .symtab{display:inline-block;margin:0 6px 6px 0;padding:5px 10px;border:1px solid var(--line);
-    color:var(--dim);text-decoration:none;font-size:11px;letter-spacing:.1em;background:var(--panel)}
-  .symtab.on{color:var(--accent);border-color:var(--accent2)}
   .content{min-width:0}
   .pane{display:none;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px;padding:12px 18px 40px}
   body:not([data-tab]) #pane-home,
   body[data-tab="home"] #pane-home,body[data-tab="trades"] #pane-trades,
   body[data-tab="graphs"] #pane-graphs,body[data-tab="news"] #pane-news,
   body[data-tab="market"] #pane-market,body[data-tab="learning"] #pane-learning,
-  body[data-tab="system"] #pane-system,body[data-tab="mwatch"] #pane-mwatch{display:grid}
+  body[data-tab="system"] #pane-system,body[data-tab="mwtsla"] #pane-mwtsla,
+  body[data-tab="mwspy"] #pane-mwspy,body[data-tab="mwqqq"] #pane-mwqqq{display:grid}
   .pane .mcwrap{padding:0}
   /* The global strip: under the header on every tab. */
   .gstrip{position:sticky;top:var(--hdr-h,56px);z-index:19;padding:8px 18px;
@@ -453,7 +451,9 @@
     <a class="tab" data-tab="graphs" href="#graphs">Graphs</a>
     <a class="tab" data-tab="news" href="#news">News</a>
     <a class="tab" data-tab="market" href="#market">Market</a>
-    <a class="tab" data-tab="mwatch" href="#mwatch">MACD/RSI pages</a>
+    <a class="tab" data-tab="mwtsla" href="#mwtsla">TSLA MACD/RSI</a>
+    <a class="tab" data-tab="mwspy" href="#mwspy">SPY MACD/RSI</a>
+    <a class="tab" data-tab="mwqqq" href="#mwqqq">QQQ MACD/RSI</a>
     <a class="tab" data-tab="learning" href="#learning">Learning</a>
     <a class="tab" data-tab="system" href="#system">System</a>
   </nav>
@@ -935,19 +935,46 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="researchdaily-note"></div>
   </section>
   </div>
-  <div class="pane" id="pane-mwatch" data-pane="mwatch" role="region" aria-label="MACD/RSI pages">
+  <div class="pane" id="pane-mwtsla" data-pane="mwtsla" role="region" aria-label="TSLA MACD/RSI">
   <!-- One page per symbol (TSLA, SPY, QQQ) for the operator's MACD + RSI reversal rule. A WINDOW,
        NOT A CONSOLE: nothing here acts on the bot. The rule is a PAPER EXPERIMENT with no measured
        edge, and the first thing on the page says so, in the markup, before any data has loaded. -->
-  <section class="s12" id="mw-sec">
-    <h2>MACD / RSI pages, one per symbol <span class="tag" id="t-mw"></span></h2>
-    <div class="cap warn" id="mw-static"><b>PAPER EXPERIMENT, NOT A MEASURED EDGE.</b> The operator decided to run this
+  <section class="s12" id="mw-sec-tsla">
+    <h2>TSLA: MACD / RSI <span class="tag" id="t-mw-tsla"></span></h2>
+    <div class="cap warn" id="mw-static-tsla"><b>PAPER EXPERIMENT, NOT A MEASURED EDGE.</b> The operator decided to run this
       rule on the paper account. On 8 years of TSLA bars none of 12 pre-registered forms of it made money net of costs.
       A research note of 19 Oct found no form of it that survives modelled costs on SPY and QQQ either. SPY and QQQ are shadow only: no order exists for them. No profit is promised.</div>
-    <div id="mw-symbols"></div>
-    <div class="cap" id="mw-asof">No reading yet</div>
-    <div id="mw-body"></div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="mw-note"></div>
+    <div class="cap" id="mw-asof-tsla">No reading yet</div>
+    <div id="mw-body-tsla"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="mw-note-tsla"></div>
+  </section>
+  </div>
+  <div class="pane" id="pane-mwspy" data-pane="mwspy" role="region" aria-label="SPY MACD/RSI">
+  <!-- One page per symbol (TSLA, SPY, QQQ) for the operator's MACD + RSI reversal rule. A WINDOW,
+       NOT A CONSOLE: nothing here acts on the bot. The rule is a PAPER EXPERIMENT with no measured
+       edge, and the first thing on the page says so, in the markup, before any data has loaded. -->
+  <section class="s12" id="mw-sec-spy">
+    <h2>SPY: MACD / RSI <span class="tag" id="t-mw-spy"></span></h2>
+    <div class="cap warn" id="mw-static-spy"><b>PAPER EXPERIMENT, NOT A MEASURED EDGE.</b> The operator decided to run this
+      rule on the paper account. On 8 years of TSLA bars none of 12 pre-registered forms of it made money net of costs.
+      A research note of 19 Oct found no form of it that survives modelled costs on SPY and QQQ either. SPY and QQQ are shadow only: no order exists for them. No profit is promised.</div>
+    <div class="cap" id="mw-asof-spy">No reading yet</div>
+    <div id="mw-body-spy"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="mw-note-spy"></div>
+  </section>
+  </div>
+  <div class="pane" id="pane-mwqqq" data-pane="mwqqq" role="region" aria-label="QQQ MACD/RSI">
+  <!-- One page per symbol (TSLA, SPY, QQQ) for the operator's MACD + RSI reversal rule. A WINDOW,
+       NOT A CONSOLE: nothing here acts on the bot. The rule is a PAPER EXPERIMENT with no measured
+       edge, and the first thing on the page says so, in the markup, before any data has loaded. -->
+  <section class="s12" id="mw-sec-qqq">
+    <h2>QQQ: MACD / RSI <span class="tag" id="t-mw-qqq"></span></h2>
+    <div class="cap warn" id="mw-static-qqq"><b>PAPER EXPERIMENT, NOT A MEASURED EDGE.</b> The operator decided to run this
+      rule on the paper account. On 8 years of TSLA bars none of 12 pre-registered forms of it made money net of costs.
+      A research note of 19 Oct found no form of it that survives modelled costs on SPY and QQQ either. SPY and QQQ are shadow only: no order exists for them. No profit is promised.</div>
+    <div class="cap" id="mw-asof-qqq">No reading yet</div>
+    <div id="mw-body-qqq"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="mw-note-qqq"></div>
   </section>
   </div>
   <div class="pane" id="pane-system" data-pane="system" role="region" aria-label="System">
@@ -5514,7 +5541,7 @@ function renderForecast(fc){
 // `window.location`: the fake DOM the node tests run in). A page that cannot
 // tell draws EVERY pane, which is also the safe answer.
 // ============================================================================
-const TABS=["home","trades","graphs","news","market","mwatch","learning","system"];
+const TABS=["home","trades","graphs","news","market","mwtsla","mwspy","mwqqq","learning","system"];
 const TAB_KEY="tbot.tab";
 let currentTab=null;
 let lastD=null;           // the reads of the last refresh, redrawn when a tab opens
@@ -6518,15 +6545,7 @@ function renderNewsFeed(nw){
 // nothing. The symbol shown is chosen by the URL hash (#mwatch/spy), the same navigation the tabs
 // use: a link changes which symbol is drawn and nothing else. The rule is a PAPER EXPERIMENT with
 // no measured edge, and this panel says so first, in the markup and in every payload.
-const MW_SYMBOLS=["TSLA","SPY","QQQ"];
 const MW_STATE_CLS={LIVE:"pos",STALE:"neg",CLOSED:"muted","PRE-MARKET":"","NO DATA":"neg"};
-function mwSymbolFromHash(){
-  try{
-    const h=String((window.location&&window.location.hash)||"");
-    const s=(h.replace(/^#\/?/,"").split("/")[1]||"").toUpperCase();
-    return MW_SYMBOLS.indexOf(s)>=0?s:"TSLA";
-  }catch(e){ return "TSLA"; }
-}
 const mwNum=(v,d=2)=>(v==null||!isFinite(Number(v)))?"—":Number(v).toFixed(d);
 const mwBp=v=>(v==null||!isFinite(Number(v)))?"—":(Number(v)>=0?"+":"")+Number(v).toFixed(1)+" bp";
 const mwClock=v=>v?etTime(v):"—";
@@ -6579,15 +6598,31 @@ function mwTradesHtml(p){
         t.rows.map(x=>[esc(x.contract||"—"),esc(x.side||"—"),esc(String(x.qty??"—")),mwNum(x.entry,2),mwNum(x.exit,2),
           x.pnl==null?"—":money(x.pnl),esc(x.exit_reason||"open")]),"No MACD/RSI fill today.");
   }
-  const rows=(p.trades||[]).map(t=>{
+  return `<h3 style="font-size:11px;margin:10px 0 4px">Shadow trades today (no order exists)</h3>`
+    +mwShadowTable(p.trades,"No shadow trade today.");
+}
+function mwShadowTable(trades,empty){
+  const rows=(trades||[]).map(t=>{
     const g=t.grades||{};
     const gc=h=>g[h]?(g[h].grade==="done"?mwBp(g[h].ret_bp):esc(g[h].grade)):"not due";
     return [mwClock(t.entry_ts),esc(t.side||"—"),mwNum(t.entry_px,2),esc(t.state),
       t.exit_reason?esc(t.exit_reason)+" "+mwClock(t.exit_ts):"—",t.ret_bp==null?"—":mwBp(t.ret_bp),
       t.mfe_bp==null?"—":mwBp(t.mfe_bp)+" / "+mwBp(t.mae_bp),gc("30"),gc("60")];
   });
-  return `<h3 style="font-size:11px;margin:10px 0 4px">Shadow trades today (no order exists)</h3>`
-    +mwRows(["Entry","Side","Entry price","State","Exit","Result","Best / worst","30 min","60 min"],rows,"No shadow trade today.");
+  return mwRows(["Entry","Side","Entry price","State","Exit","Result","Best / worst","30 min","60 min"],rows,empty);
+}
+// TSLA's second, record-only profile, shown as its own labelled line beside the live one.
+function mwLearnedHtml(p){
+  const L=p.learned; if(!L) return "";
+  const lb=L.latest_bar;
+  const last=lb?`Newest 15-minute bar: opened ${mwClock(lb.bar_ts)}, the rule says <b>${esc(lb.status||"—")}</b>`
+      +` (RSI ${mwNum(lb.rsi,1)}, histogram ${mwNum(lb.hist,3)}, ADX ${mwNum(lb.adx,1)}).`
+    :"No 15-minute bar has been read today.";
+  const sig=(L.signals||[]).map(s=>[mwClock(s.bar_ts),esc(s.side||"—"),esc(s.status),mwNum(s.rsi,1),mwNum(s.hist,3),mwNum(s.adx,1),esc(s.outcome)]);
+  return `<h3 style="font-size:11px;margin:12px 0 4px" id="mw-learned">${esc(L.label)}</h3>`
+    +`<div class="cap">${esc(L.rule)} ${last} Closed shadow trades ${Number(L.n_closed||0)}. ${esc(L.tally_note||"")}</div>`
+    +mwRows(["Bar opened","Side","Status","RSI","Histogram","ADX","What happened"],sig,"No learned-profile signal today.")
+    +mwShadowTable(L.trades,"No learned-profile shadow trade today.");
 }
 function mwTotalsHtml(p){
   const t=p.totals; if(!t) return "";
@@ -6621,22 +6656,17 @@ function mwRecentHtml(p){
   return `<h3 style="font-size:11px;margin:10px 0 4px">Recent closed 5-minute bars</h3>`
     +mwRows(["Bar opened","Rule says","RSI","Histogram","ADX","Close"],rows,"No closed bar has been read today.");
 }
-function renderMacdWatch(mr){
-  const el=$("mw-body"); if(!el) return;
-  const tag=$("t-mw"), asof=$("mw-asof"), note=$("mw-note"), strip=$("mw-symbols");
+function renderMacdWatch(mr,sym){
+  const low=String(sym).toLowerCase();
+  const el=$("mw-body-"+low); if(!el) return;
+  const tag=$("t-mw-"+low), asof=$("mw-asof-"+low), note=$("mw-note-"+low);
   const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
   note.textContent="Read only: this tab has no control. Every figure is served by /api/watch_macd_rsi from files the "
     +"record-only watcher writes. Evidence: docs/audit/research/macd-rsi-2026-10-18.md.";
   const by=(mr&&typeof mr==="object"&&mr.symbols&&typeof mr.symbols==="object")?mr.symbols:{};
-  const sel=mwSymbolFromHash();
-  strip.innerHTML=MW_SYMBOLS.map(s=>{
-    const q=by[s], st=q&&q.live?q.live.state:"no answer";
-    return `<a class="symtab${s===sel?" on":""}" data-sym="${esc(s)}" href="#mwatch/${esc(s.toLowerCase())}">${esc(s)}`
-      +` <span class="${MW_STATE_CLS[st]||""}">${esc(st)}</span></a>`;
-  }).join("");
-  const p=by[sel];
+  const p=by[sym];
   if(!p){
-    el.innerHTML=`<div class="empty" style="color:var(--warn)">/api/watch_macd_rsi did not answer for ${esc(sel)} — nothing here is current</div>`;
+    el.innerHTML=`<div class="empty" style="color:var(--warn)">/api/watch_macd_rsi did not answer for ${esc(sym)} — nothing here is current</div>`;
     tag.textContent="no reading"; cap("No reading: /api/watch_macd_rsi did not answer.","dead"); return;
   }
   if(p.available===false){
@@ -6644,14 +6674,14 @@ function renderMacdWatch(mr){
       +` This is not a day with no signals.</div>`;
     tag.textContent="could not be read"; cap("The MACD/RSI page could not be read.","warn"); return;
   }
-  tag.textContent=`${sel} · ${p.mode==="traded"?"traded on the paper account":"shadow, record only"}`;
+  tag.textContent=`${sym} · ${p.mode==="traded"?"traded on the paper account":"shadow, record only"}`;
   const L=p.live||{};
   const liveWord=L.state==="LIVE"?"Live data.":"NOT LIVE: "+String(L.state||"no data")+".";
   cap("Read "+etTime(p.now)+" for market date "+String(p.session_date)+". "+liveWord,
       L.state==="LIVE"?"":"warn");
-  el.innerHTML=`<div class="cap warn" id="mw-experiment"><b>${esc(p.paper_experiment||"PAPER EXPERIMENT, NOT A MEASURED EDGE.")}</b></div>`
+  el.innerHTML=`<div class="cap warn" id="mw-experiment-${low}"><b>${esc(p.paper_experiment||"PAPER EXPERIMENT, NOT A MEASURED EDGE.")}</b></div>`
     +`<div class="cap">${esc(p.mode_note||"")}</div>`
-    +mwLiveHtml(p)+mwSignalsHtml(p)+mwTradesHtml(p)+mwTotalsHtml(p)+mwPremarketHtml(p)+mwRecentHtml(p)+mwProfileHtml(p)
+    +mwLiveHtml(p)+mwSignalsHtml(p)+mwTradesHtml(p)+mwLearnedHtml(p)+mwTotalsHtml(p)+mwPremarketHtml(p)+mwRecentHtml(p)+mwProfileHtml(p)
     +`<div class="cap" style="margin-top:8px">Requests today: ${Number((p.requests||{}).asked_today||0)} asked, `
     +`${Number((p.requests||{}).skipped_today||0)} skipped`
     +((p.requests||{}).last_skip?` (last: ${esc(p.requests.last_skip)})`:"")+`. ${esc((p.requests||{}).budget||"")}.</div>`
@@ -6746,7 +6776,9 @@ function paint(D){
   dr("learning","evstudy",()=>renderEventStudy(evs));
   dr("learning","premarket",()=>renderPremarket(pm));
   dr("learning","researchdaily",()=>renderResearchDaily(D.rd));
-  dr("mwatch","mw-body",()=>renderMacdWatch(D.mw));
+  dr("mwtsla","mw-body-tsla",()=>renderMacdWatch(D.mw,"TSLA"));
+  dr("mwspy","mw-body-spy",()=>renderMacdWatch(D.mw,"SPY"));
+  dr("mwqqq","mw-body-qqq",()=>renderMacdWatch(D.mw,"QQQ"));
   dr("market","bars",()=>renderBars(rg));
   dr("system","switches",()=>renderSwitches(sw),"row");
   dr("system","router",()=>renderRouter(rt)); draw("c-drive",()=>renderDrive(od));

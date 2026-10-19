@@ -29,6 +29,8 @@ from typing import Any
 
 from tbot.compute.macd_rsi_watch import (
     EVIDENCE_DOC,
+    LEARNED_LABEL,
+    LEARNED_NAME,
     PAPER_EXPERIMENT_LINE,
     SHADOW_HORIZONS_MIN,
     SHADOW_SYMBOLS,
@@ -145,9 +147,13 @@ def _live(latest: Mapping[str, Any] | None, now: dt.datetime, config: Mapping[st
     }
 
 
-def _outcomes(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """``(signals, trades)`` for one day's rows: each raw signal with what happened to it, and
-    each shadow trade with its exit and grades."""
+def _outcomes(rows: list[dict[str, Any]], profile: str = "base"
+              ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """``(signals, trades)`` for one day's rows of ONE profile: each raw signal with what happened
+    to it, and each shadow trade with its exit and grades. A row with no ``profile`` is ``base``
+    (the core's rule); the learned profile's rows are never mixed into it."""
+    rows = [r for r in rows if r.get("profile", "base") == profile]
+    prefix = "" if profile == "base" else f"{profile}|"
     opens = {r["signal_key"]: r for r in rows if r["kind"] == "shadow_open"}
     exits = {r["signal_key"]: r for r in rows if r["kind"] == "shadow_exit"}
     grades: dict[str, dict[int, dict[str, Any]]] = {}
@@ -158,7 +164,7 @@ def _outcomes(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[di
     for r in rows:
         if r["kind"] != "bar" or r.get("status") not in ("signal", "flat-ignored"):
             continue
-        key = f"{r.get('bar_ts')}|{r.get('side')}"
+        key = f"{prefix}{r.get('bar_ts')}|{r.get('side')}"
         opened = opens.get(key)
         if r["status"] == "flat-ignored":
             outcome = "ignored (ADX under the flat line)"
@@ -202,7 +208,7 @@ def _totals(log: WatchLog, symbol: str, today: dt.date) -> dict[str, Any]:
     horizon: dict[int, list[float]] = {h: [] for h in SHADOW_HORIZONS_MIN}
     for back in range(_HISTORY_DAYS + 1):
         day = today - dt.timedelta(days=back)
-        rows = log.read_day(symbol, day)
+        rows = [r for r in log.read_day(symbol, day) if r.get("profile", "base") == "base"]
         if not rows:
             continue
         opens = [r for r in rows if r["kind"] == "shadow_open"]
@@ -243,6 +249,28 @@ def _totals(log: WatchLog, symbol: str, today: dt.date) -> dict[str, Any]:
     return out
 
 
+def _learned_block(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """TSLA's second, record-only profile (``learned_15m``), shown as its own labelled line.
+
+    Signals, shadow trades and the newest 15-minute reading, from the rows tagged with that
+    profile; nothing here is a trade and the label says what the study found.
+    """
+    signals, trades = _outcomes(rows, LEARNED_NAME)
+    bars = [r for r in rows if r["kind"] == "bar" and r.get("profile") == LEARNED_NAME]
+    latest = ({k: bars[-1].get(k) for k in
+               ("bar_ts", "closes_at", "status", "side", "rsi", "hist", "adx", "close", "reason")}
+              if bars else None)
+    closed = [t for t in trades if t["state"] == "closed"]
+    return {"name": LEARNED_NAME, "label": LEARNED_LABEL, "shadow_only": True,
+            "rule": ("CALL only, on closed 15-minute bars: RSI(14) at or under 20, the MACD "
+                     "histogram under zero (no turn is asked for), ADX(14) at or over 20. Exit: "
+                     "RSI crosses back above 50, the shadow target, two hours, or the flatten."),
+            "signals": signals, "trades": trades, "latest_bar": latest,
+            "n_signals": len(signals), "n_closed": len(closed),
+            "tally_note": ("Below 30 sessions these are counts, not findings."
+                           if len(closed) < SAMPLE_FLOOR_SESSIONS else "")}
+
+
 def _requests(rows: list[dict[str, Any]]) -> dict[str, Any]:
     cycles = [r for r in rows if r["kind"] == "cycle"]
     asked = sum(1 for r in cycles if r.get("asked"))
@@ -255,9 +283,15 @@ def _requests(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbol: Any,
             now: dt.datetime, *,
-            traded_provider: Callable[[str, dt.date], Mapping[str, Any]] | None = None,
-            traded_live: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """The page data for ``symbol`` at ``now`` (aware). Never raises; JSON-safe (no NaN)."""
+            traded_provider: Callable[[str, dt.date], Mapping[str, Any]] | None = None
+            ) -> dict[str, Any]:
+    """The page data for ``symbol`` at ``now`` (aware). Never raises; JSON-safe (no NaN).
+
+    ``traded_provider(symbol, day)`` is the trading path's own view of a symbol that TRADES (TSLA):
+    a mapping with ``rows`` (its real paper fills), and optionally ``live``, ``signals`` and
+    ``recent_bars`` from its own tables. It is asked for no other symbol, and a symbol that is not
+    traded never reads a trading table.
+    """
     sym = clean_symbol(symbol)
     base: dict[str, Any] = {
         "paper_experiment": PAPER_EXPERIMENT_LINE,
@@ -306,15 +340,24 @@ def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbo
         if other_day:
             live = {**live, "why": f"the newest reading is from {latest_day}, not {day.isoformat()}"
                                    + ("" if watching else f" ({live['why']})")}
-        if not is_shadow and in_session and not pre_open and traded_live is None:
+        traded: dict[str, Any] | None = None
+        if not is_shadow and traded_provider is not None:
+            try:
+                traded = dict(traded_provider(sym, day))
+            except Exception as exc:                  # the trading path's view may fail alone
+                traded = {"available": False,
+                          "note": f"the trading path's view could not be read: {type(exc).__name__}"}
+        if not is_shadow and in_session and not pre_open:
             # TSLA trades: its live reading belongs to the trading path, not to this watcher.
-            live = {"state": "NO DATA", "live": False,
-                    "why": "the TSLA live reading is published by the trading path, which is not "
-                           "attached to this page build"}
-        elif not is_shadow and traded_live is not None and in_session and not pre_open:
-            live = dict(traded_live)
+            if traded is not None and isinstance(traded.get("live"), Mapping):
+                live = dict(traded["live"])
+            else:
+                live = {"state": "NO DATA", "live": False,
+                        "why": "the TSLA live reading is published by the trading path, which is "
+                               "not attached to this page build"}
         signals, trades = _outcomes(rows)
-        recent = [r for r in rows if r["kind"] == "bar"][-_RECENT_BARS:]
+        recent = [r for r in rows if r["kind"] == "bar"
+                  and r.get("profile", "base") == "base"][-_RECENT_BARS:]
         premarket = None
         for r in reversed(rows):
             if r["kind"] == "premarket":
@@ -340,9 +383,19 @@ def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbo
             "watch_log_problem": log.last_error,
         }
         if not is_shadow:
-            out["traded"] = ({"available": False,
-                              "note": "the TSLA ledger view is not attached to this build"}
-                             if traded_provider is None else dict(traded_provider(sym, day)))
+            if traded is None:
+                out["traded"] = {"available": False,
+                                 "note": "the TSLA ledger view is not attached to this build"}
+            else:
+                # The trading path's own record of the day: the rows and the signals come from
+                # its tables (`macd_rsi_bar`, the ledger), not from the watcher's files.
+                out["traded"] = {k: v for k, v in traded.items()
+                                 if k not in ("live", "signals", "recent_bars")}
+                if isinstance(traded.get("signals"), list):
+                    out["signals"] = traded["signals"]
+                if isinstance(traded.get("recent_bars"), list):
+                    out["recent_bars"] = traded["recent_bars"]
+            out["learned"] = _learned_block(rows)
         return json_safe(out)
     except Exception as exc:                          # a panel never raises
         return json_safe({**base, "available": False, "symbol": sym,
@@ -350,15 +403,14 @@ def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbo
 
 
 def payload_all(config: Mapping[str, Any] | None, data_dir: str | Path | None, now: dt.datetime,
-                *, traded_provider: Callable[[str, dt.date], Mapping[str, Any]] | None = None,
-                traded_live: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                *, traded_provider: Callable[[str, dt.date], Mapping[str, Any]] | None = None
+                ) -> dict[str, Any]:
     """The three pages in one answer, so the dashboard makes ONE extra read a refresh and not
     three: ``{"available": ..., "symbols": {"TSLA": payload, "SPY": payload, "QQQ": payload}}``.
     Each entry is exactly what :func:`payload` gives for that symbol, so one symbol that cannot be
     read is ``available: false`` in its own entry and never takes the others with it.
     """
-    out = {sym: payload(config, data_dir, sym, now, traded_provider=traded_provider,
-                        traded_live=traded_live if sym == "TSLA" else None)
+    out = {sym: payload(config, data_dir, sym, now, traded_provider=traded_provider)
            for sym in WATCHED_SYMBOLS}
     return {"available": any(p.get("available") for p in out.values()),
             "paper_experiment": PAPER_EXPERIMENT_LINE, "symbols": out}
