@@ -79,8 +79,14 @@ def test_the_paper_account_ran_the_full_blackout_by_default():
 
 # --------------------------------------------------------------------- paper: every door
 @pytest.mark.parametrize("mode", EARNINGS_BLACKOUT_MODES)
-def test_a_legal_mode_was_refused_at_a_door(mode):
-    assert load_config(env={"TBOT_EARNINGS_BLACKOUT_MODE": mode})[KEY] == mode
+def test_a_legal_mode_was_refused_at_a_door(mode, caplog):
+    """A legal word reads as itself at every door, and the env door says nothing at ERROR about
+    it: an ERROR line on the rollback word ``full`` would call the operator's rollback a fault
+    (verifier mutant C15)."""
+    with caplog.at_level(logging.ERROR, logger="tbot.config"):
+        assert load_config(env={"TBOT_EARNINGS_BLACKOUT_MODE": mode})[KEY] == mode
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR
+                and "TBOT_EARNINGS_BLACKOUT_MODE" in r.getMessage()], mode
     accepted, complaints = validate_overlay({KEY: mode}, dict(DEFAULTS))
     assert accepted == {KEY: mode} and not complaints, complaints
     assert apply_overlay(load_config(env={}), {KEY: mode}, env={})[KEY] == mode
@@ -294,6 +300,16 @@ def test_the_boot_line_raised_on_a_config_it_could_not_read():
     """A cycle never raises, and neither does the sentence about it."""
     r = earnings_blackout_reading(None, DEFAULTS, {}, {})                 # type: ignore[arg-type]
     assert r["mode"] is None and "could not be read" in r["text"]
+
+
+def test_the_boot_report_raised_when_the_blackout_reading_failed(caplog):
+    """The verifier found it: the failure branch of the reading carries no ``value``, and the
+    boot REPORT read ``reading['value']``, so a failed reading raised ``KeyError`` inside
+    ``build()``. The report must say the reading failed and return, never raise."""
+    with caplog.at_level(logging.INFO, logger="tbot.risk.r17_report"):
+        r = report_earnings_blackout(None, DEFAULTS, {}, {})               # type: ignore[arg-type]
+    assert r["mode"] is None
+    assert any("could not be read" in rec.getMessage() for rec in caplog.records)
 
 
 # ---------------------------------------------------------------------------- the dashboard

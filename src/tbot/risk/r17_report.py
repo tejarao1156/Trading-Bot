@@ -124,7 +124,7 @@ def report_earnings_blackout(config: Mapping[str, Any], built_in: Mapping[str, A
     reading = earnings_blackout_reading(config, built_in, rows, env, now=now)
     detail = "; ".join(reading["notes"])
     line = (f"R17 earnings blackout: {reading['text']}. Value and where it came from: "
-            f"{KEY}={reading['value']!r} [{reading['source']}{', ' + detail if detail else ''}]")
+            f"{KEY}={reading.get('value')!r} [{reading['source']}{', ' + detail if detail else ''}]")
     open_window = reading["mode"] == "same_day"
     (log.warning if (open_window or reading["notes"]) else log.info)("%s", line)
     return reading

@@ -39,6 +39,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "MACRO_NOTE",
     "MACRO_SCHEDULE",
+    "SAME_DAY_AUTHORISED_THROUGH",
     "SAME_DAY_ENTRY_CUTOFF",
     "SCHEDULED_CLASSES",
     "TSLA_SCHEDULE",
@@ -886,6 +887,16 @@ flatten at least an hour and a half of cycles to complete before the bell, on th
 where a lot carried past the bell would be held through the report. Not a dial: one more key is
 one more door that has to be pinned on a prod profile."""
 
+SAME_DAY_AUTHORISED_THROUGH = dt.date(2026, 10, 22)
+"""The last Eastern date of the one report the same-day allowance was approved for.
+
+The operator approved it for Tesla's Q3 2026 report (Wed 21 Oct 2026) on 19 Oct 2026: "New
+trades allowed Tue and Wed until 14:00 and Thu". An earnings report dated after this day gets no
+cut-off from :func:`same_day_cutoff`, so the FULL blackout applies to it, on paper too, until the
+operator renews the allowance (move this date, with his words, through the usual pipeline). The
+independent verifier found the allowance had no end date: on paper it also opened the next
+report's window (Tue 26 Jan 2027 10:00 passed)."""
+
 
 def earnings_blackout_mode(config: Mapping[str, Any] | None) -> str:
     """The EFFECTIVE earnings-blackout mode of ``config``: ``"same_day"`` or ``"full"``.
@@ -926,6 +937,8 @@ def same_day_cutoff(event: ScheduledEvent) -> dt.datetime | None:
     if event.kind != "earnings":
         return None
     local = event.when.astimezone(ET)
+    if local.date() > SAME_DAY_AUTHORISED_THROUGH:
+        return None                                  # not approved for this report: full blackout
     session = session_for(local.date())
     if session is not None and event.when < session.close:
         return None
