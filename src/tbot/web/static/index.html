@@ -370,6 +370,12 @@
   .cap{font-size:10.5px;color:var(--dim);margin:0 0 8px;line-height:1.5}
   .cap.warn{color:var(--warn)}
   .cap.dead{color:var(--bad);font-weight:700}
+  /* MACD/RSI (paper): a raw signal and a signal the flat filter ignored stand out of a day of
+     "no-signal" rows. The tint is behind the text, never the only carrier of the meaning. */
+  tr.mr-signal td{background:rgba(56,208,122,.12);font-weight:700}
+  tr.mr-flat td{background:rgba(255,176,32,.12)}
+  .mrstale{color:var(--bad);font-weight:700;border:1px solid var(--bad);padding:0 5px;
+    margin-right:6px}
   /* The first column of the tables that scroll sideways stays in view. It
      paints a LAYERED background -- the state tint over the panel colour -- so
      rows scrolling underneath it cannot show through the semi-transparent
@@ -517,6 +523,24 @@
   <section class="s12" id="home-blockers">
     <h2>What is stopping a trade right now <span class="tag" id="t-block"></span></h2>
     <div id="blockers"></div>
+  </section>
+
+  <!-- MACD/RSI (paper): the operator's own reversal rule (18 Oct 2026), one row per closed
+       five-minute bar. A window onto /api/macd_rsi: no control, no recommendation, and nothing
+       here can reach a trade. A DECISION to run the rule on paper, not a measured edge. -->
+  <section class="s12" id="macdrsi-sec">
+    <h2>MACD/RSI (paper) <span class="tag" id="t-macdrsi"></span></h2>
+    <div class="cap" id="macdrsi-head">A decision to run the operator's rule on paper, not a measured edge.</div>
+    <div class="cap" id="macdrsi-asof">No reading yet</div>
+    <dl class="kv" id="macdrsi"></dl>
+    <div class="scroll" style="max-height:340px;margin-top:8px">
+      <table><thead><tr><th>Bar (ET)</th><th>Status</th><th>Side</th><th>RSI</th><th>Histogram</th>
+        <th>ADX</th><th>Move %</th><th>x20 median</th><th>Outcome</th>
+        <th>Underlying 30 min</th><th>Underlying 60 min</th>
+        <th>Contract bid 30 min</th><th>Contract bid 60 min</th></tr></thead>
+        <tbody id="macdrsi-rows"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="macdrsi-note"></div>
   </section>
   </div>
   <div class="pane" id="pane-trades" data-pane="trades" role="region" aria-label="Trades">
@@ -4473,6 +4497,153 @@ function renderResearchDaily(d){
   if(d.not_run) note.textContent+=" "+d.not_run+".";
 }
 
+// ---- MACD/RSI (paper). The operator's own reversal rule (18 Oct 2026), drawn from
+// /api/macd_rsi: the last cycle's state, then one row per closed five-minute bar today. A DECISION
+// to run the rule on paper, NOT a measured edge: this repository's own study found none. Display
+// only: there is nothing to press and nothing here can reach a trade. An unknown is a dash, never a
+// zero, and a state the server calls stale is drawn as STALE where it is read.
+function mrNum(v,d){
+  if(v==null||v==="") return "—";
+  const x=Number(v); return isFinite(x)?x.toFixed(d):"—";
+}
+function mrSigned(v,d){
+  if(v==null||v==="") return "—";
+  const x=Number(v); return isFinite(x)?(x>0?"+":"")+x.toFixed(d):"—";
+}
+function mrG(v){
+  if(v==null||v==="") return "?";
+  const x=Number(v); return isFinite(x)?String(x):"?";
+}
+function mrHM(v){
+  const g=ET_PARTS(v,{hour:"2-digit",minute:"2-digit"});
+  return g?g("hour")+":"+g("minute"):"—";
+}
+// 30 / 60 minute grade on the UNDERLYING: a number only when the grader finished it. UNKNOWN and
+// "past the close" are said in words; a signal not yet graded is "pending"; a bar with no signal
+// is never graded, so it has nothing to say.
+function mrGrade(r,which){
+  const g=r["grade_"+which];
+  if(g==="done") return mrSigned(r["ret_"+which+"_bp"],1)+" bp";
+  if(g==="UNKNOWN") return "unknown";
+  if(g==="NA") return "past the close";
+  return r.side?"pending":"—";
+}
+function mrBid(r,which){
+  const v=r["bid_"+which];
+  if(v==null) return r.occ_symbol?"pending":"—";
+  return money(v);
+}
+function mrRow(r){
+  const st=String(r.status==null?"":r.status);
+  const cls=st==="signal"?"mr-signal":(st==="flat-ignored"?"mr-flat":"");
+  const side=r.side?String(r.side).toUpperCase():"—";
+  const outcome=String(r.outcome==null?"none":r.outcome)
+    +(r.outcome_detail?" — "+String(r.outcome_detail):"");
+  const hist=r.hist==null?"—":mrSigned(r.hist,3)
+    +(r.hist_prev==null?"":" (prev "+mrSigned(r.hist_prev,3)+")");
+  const move=r.move_pct==null?"—":mrSigned(r.move_pct,2)+"%";
+  const mult=r.move_mult==null?"—":mrSigned(r.move_mult,1)+"x";
+  const tip=esc(r.reason||"");
+  return `<tr class="${cls}" title="${tip}"><td>${esc(mrHM(r.bar_ts))}</td><td>${esc(st)}</td>`
+    +`<td>${esc(side)}</td><td>${esc(mrNum(r.rsi,1))}</td><td>${esc(hist)}</td>`
+    +`<td>${esc(mrNum(r.adx,1))}</td><td>${esc(move)}</td><td>${esc(mult)}</td>`
+    +`<td>${esc(outcome)}</td><td>${esc(mrGrade(r,"30m"))}</td><td>${esc(mrGrade(r,"60m"))}</td>`
+    +`<td>${esc(mrBid(r,"30m"))}</td><td>${esc(mrBid(r,"60m"))}</td></tr>`;
+}
+function renderMacdRsiRows(d){
+  const tb=$("macdrsi-rows"); if(!tb) return;
+  const row=(msg,style)=>`<tr><td colspan="13" class="empty"${style?` style="${style}"`:""}>${esc(msg)}</td></tr>`;
+  if(d==null){
+    tb.innerHTML=row("/api/macd_rsi did not answer — nothing here is current","color:var(--warn)");
+    return;
+  }
+  const rows=Array.isArray(d.rows)?d.rows:[];
+  // Newest first: a reader at 11:00 wants the bar that just closed, not the 09:35 one.
+  const drawn=rows.slice().reverse().map(mrRow).join("");
+  if(d.rows_error){
+    tb.innerHTML=row("The bar rows could not be read ("+String(d.rows_error)
+      +"). That is not a day with no bars.","color:var(--warn)")+drawn;
+    return;
+  }
+  tb.innerHTML=rows.length?drawn
+    :row("No closed five-minute bar has been evaluated on "+String(d.day||"this date")+" yet");
+}
+function renderMacdRsi(d){
+  const el=$("macdrsi"); if(!el) return;
+  const tag=$("t-macdrsi"), asof=$("macdrsi-asof"), note=$("macdrsi-note");
+  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
+  note.textContent="Read-only: this block draws what /api/macd_rsi serves and has nothing to press. "
+    +"Each row is the rule's reading of one CLOSED five-minute bar; a signal is acted on one bar later, "
+    +"never on the bar that made it, and every order still goes through every risk rule (a refusal is "
+    +"shown as the outcome, verbatim). The 30 and 60 minute columns grade the signal on the underlying "
+    +"and on the picked contract's recorded bid; they are not fills. Move % is that bar's own move and "
+    +"x20 median is it as a multiple of the median absolute move of the 20 bars before it; both are "
+    +"recorded only and change no decision. This repository's own study found no edge for this rule "
+    +"(+0.58 bp at 30 minutes, t +0.25); it runs because the operator decided to run it on paper.";
+  if(d==null){
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">/api/macd_rsi did not answer — nothing here is current</dt>';
+    tag.textContent="no reading"; cap("No reading: /api/macd_rsi did not answer.","dead"); return;
+  }
+  if(d.available===false||d.state==null||typeof d.state!=="object"){
+    const closed=d.market_closed===true;
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">'
+      +esc(d.why||"no cycle has published a MACD/RSI reading yet")
+      +'. The bar rows below are the record; the live reading appears after the first cycle.</dt>';
+    tag.textContent="no reading yet";
+    cap(closed?"Market closed, and no cycle has published a reading since this process started."
+              :"No reading: no cycle has published a MACD/RSI reading yet.", closed?"":"warn");
+    return;
+  }
+  const S=d.state, P=S.params||{}, L=S.last||null;
+  const on=S.enabled===true, off=S.enabled===false, stale=d.stale===true;
+  tag.textContent=(stale?"STALE · ":"")+"switch "+(on?"ON":off?"OFF":"unknown")
+    +" · bars "+(S.bars_mode==null?"unknown":String(S.bars_mode))+" · "+String(d.day||"");
+  const when=S.as_of?etTime(S.as_of):"a time that was not served";
+  if(stale) cap("STALE — as of "+when+": "+String(d.stale_why||"older than three cycles")
+                +". Nothing below is current.","dead");
+  else if(d.market_closed===true) cap("As of "+when+". The market is closed, so this is the last "
+                +"reading of the session.","");
+  else cap("As of "+when+(d.age_s==null?"":" ("+durText(d.age_s)+" ago)")+".","");
+  const R=[];
+  const add=(a,b,c)=>R.push(`<dt>${esc(a)}</dt><dd${c?` class="${c}"`:""}>${b}</dd>`);
+  add("Switch (paper only)", esc((on?"ON":off?"OFF":"unknown")+(S.switch_why?" — "+S.switch_why:"")),
+      off?"warn":"");
+  add("Indicator exit", esc(P.indicator_exit===true?"ON":P.indicator_exit===false?"OFF":"unknown"),
+      P.indicator_exit===false?"warn":"");
+  const mode=S.bars_mode==null?null:String(S.bars_mode);
+  add("Bars", esc(mode===null?"unknown — the rule cannot read bars"
+      :mode==="on"?"on"
+      :mode+" — the rule cannot read bars; it never falls back to another provider"),
+      mode==="on"?"":"warn");
+  add("Rule", esc("CALL: RSI(14) at or under "+mrG(P.rsi_low)+" with the MACD histogram under zero and "
+      +"just turned up. PUT: RSI at or over "+mrG(P.rsi_high)+" with the histogram over zero and just "
+      +"turned down. Ignored as flat when ADX(14) is under "+mrG(P.adx_flat)
+      +". Exit watches RSI crossing "+mrG(P.rsi_exit)+"."));
+  add("Signal window (ET)", esc(P.window==null?"unknown":String(P.window)));
+  if(P.take_profit_dollars!=null) add("Take-profit target",
+      esc("$"+mrG(P.take_profit_dollars)+" a contract"));
+  const used=S.fires_today, cap0=S.fires_cap;
+  add("Entries today", esc((used==null?"—":String(used))+" of "+(cap0==null?"—":String(cap0))),
+      (used!=null&&cap0!=null&&Number(used)>=Number(cap0))?"warn":"");
+  add("Open MACD/RSI position", esc(S.open_position?String(S.open_position):"none"));
+  add("Cool-off", esc(S.cooloff_until?"until "+etTime(S.cooloff_until):"none"));
+  if(L){
+    add("Newest closed bar", esc(mrHM(L.bar_ts)+" ET bar, closed "+etTime(L.closes_at)
+        +(L.age_s==null?"":" ("+durText(L.age_s)+" ago)")));
+    const readable=["signal","no-signal","flat-ignored"].includes(String(L.status));
+    add("What the rule read", esc(String(L.status==null?"unknown":L.status)
+        +(L.side?" ("+String(L.side)+")":"")+(L.reason?": "+String(L.reason):"")),
+        readable?"":"warn");
+    add("Its indicators", esc("RSI "+mrNum(L.rsi,1)+" · MACD "+mrSigned(L.macd,3)+" · signal line "
+        +mrSigned(L.signal,3)+" · histogram "+mrSigned(L.hist,3)+" (prev "+mrSigned(L.hist_prev,3)
+        +") · ADX "+mrNum(L.adx,1)+" · close "+(L.close==null?"—":money(L.close))));
+  }else{
+    add("Newest closed bar", esc("none has been read this session yet"));
+  }
+  if(S.note) add("Note", esc(String(S.note)));
+  el.innerHTML=R.join("");
+}
+
 // ---- Switches (UI-2b). Every on/off setting, as /api/switches reads it off the live
 // configuration: ON, OFF or UNKNOWN (never OFF for a value that could not be read),
 // where it was set, what it does, and the .env line that would change it. The page
@@ -6322,10 +6493,11 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 40 GETs per refresh (/api/money_confidence, then /api/intraday for
+  // times. 41 GETs per refresh (/api/money_confidence, then /api/intraday for
   // the Graphs tab's TSLA chart, then UI-2b's /api/exit_arms,
   // /api/cost_alternatives and /api/switches, then EV-2's /api/event_study,
-  // then PM-B's /api/premarket, then the daily research run's /api/research_daily).
+  // then PM-B's /api/premarket, then the daily research run's /api/research_daily, then the MACD/RSI
+  // block's /api/macd_rsi).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -6338,6 +6510,9 @@ async function refresh(){
   // The daily research run (scripts/research_daily.py's report): one more read, started
   // with the third batch and awaited after it, drawn from D.rd by its own panel.
   const rdRead=get("/api/research_daily");
+  // MACD/RSI (paper): the operator's reversal rule, one more read started with the third batch and
+  // awaited after it, drawn from D.mr by its own block on Home.
+  const mrRead=get("/api/macd_rsi");
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
@@ -6349,12 +6524,14 @@ async function refresh(){
     get("/api/exit_arms"),get("/api/cost_alternatives"),get("/api/switches"),
     get("/api/event_study"),get("/api/premarket")]);
   const rd=await rdRead;
+  const mr=await mrRead;
   // Everything this refresh read, held together with the instant it finished:
   // opening a tab redraws from THIS, and the header's clock and the charts'
   // "read at" are this instant, never the instant of the redraw.
   const D={st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
     sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,at:Date.now()};
   D.rd=rd;
+  D.mr=mr;
   lastD=D;
   paint(D);
 }
@@ -6380,6 +6557,8 @@ function paint(D){
   dr("system","protection",()=>renderProtection(pv),"row");
   dr("home","ddkv",()=>renderDrawdown(dd));
   dr("home","blockers",()=>renderBlockers(bl)); dr("system","resilience",()=>renderResilience(rs));
+  dr("home","macdrsi",()=>renderMacdRsi(D.mr));
+  dr("home","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("market","watchlist",()=>renderWatchlist(wl),"row"); dr("system","features",()=>renderFeatures(ft),"row");
   dr("learning","lab",()=>renderLab(lb),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("trades","trades",()=>renderTrades(tr,pl),"row");
