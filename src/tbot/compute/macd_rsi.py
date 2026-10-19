@@ -110,7 +110,7 @@ nothing; the capability ladder's ceiling still holds it down (``min`` with the l
 
 SIGNAL_CALL = "macd_rsi_call"
 SIGNAL_PUT = "macd_rsi_put"
-"""The two graded signal names (``shadow_prediction``/``macd_rsi_bar``)."""
+"""The two graded signal names, written into the order's meta (``meta["macd_rsi"]["signal"]``)."""
 
 BAR_S = 300.0
 RSI_PERIOD = 14

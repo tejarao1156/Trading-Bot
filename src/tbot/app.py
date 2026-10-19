@@ -5901,7 +5901,7 @@ def _macd_rsi_intents(
                          "vega": quote.vega if quote.vega_known else None,
                          "iv": quote.iv if quote.iv_known else None},
               "macd_rsi": {
-                  "side": decision.side, "signal_key": key,
+                  "side": decision.side, "signal": decision.signal_name, "signal_key": key,
                   "bar_ts": r.bar_ts.astimezone(ET).isoformat(),
                   "closes_at": r.closes_at.astimezone(ET).isoformat(),
                   "rsi": r.rsi, "hist": r.hist, "hist_prev": r.hist_prev, "adx": r.adx,
