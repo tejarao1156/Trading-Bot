@@ -26,6 +26,7 @@ from tbot.data.watch_bars import (
 from tbot.data.webull_bars import WebullBarBook
 from tbot.data.webull_chain import _RollingRequestLimiter
 from tbot.data.webull_quotes import WebullQuotes
+from tbot.market_calendar import ET
 from tbot.storage.bar_book import BarBook
 
 _NOW = dt.datetime.now(dt.UTC).replace(microsecond=0) + dt.timedelta(hours=6)
@@ -329,3 +330,58 @@ def test_the_request_budget_is_one_per_symbol_per_cycle(tmp_path):
     assert max(per_cycle) <= 2 and sum(per_cycle) <= 2 * cycles
     assert sum(per_cycle) >= cycles, "the watcher asked less than once a cycle: it is not live"
     assert {c["category"] for c in quotes.calls} == {"US_ETF"}
+
+
+# ------------------------------------------------------------- a REAL recorded venue answer
+def test_a_recorded_venue_answer_with_pre_market_rows_was_read_wrongly():
+    """The one real answer in the repository for SPY and QQQ with ``trading_sessions`` set to
+    ``PRE,RTH`` (the 5 Oct read-only probe, 08:46 ET, category ``US_ETF``, count 200). At that
+    hour the last 200 minutes are ALL pre-market rows, newest first: the answer holds no regular
+    session minute at all, which is why the pre-market look asks for the regular history in a
+    request of its own. Parsed, every row keeps its own stamp, the pre-market rows come back oldest
+    first, the declared delay is 0, and the plain (RTH) path reads none of them."""
+    from pathlib import Path
+
+    fixture = json.loads((Path(__file__).parent / "fixtures"
+                          / "webull_etf_bars_pre_rth_recorded_2026-10-05.json").read_text())
+    body = fixture["body"]["result"]
+    assert [g["symbol"] for g in body] == ["SPY", "QQQ"] and fixture["category"] == "US_ETF"
+    now = et(dt.date(2026, 10, 5), 8, 50)                   # five minutes after the answer
+
+    class Market:
+        def get_batch_history_bar(self, symbols, category, timespan, count="200",
+                                  real_time_required=None, trading_sessions=None,
+                                  start_time=None, end_time=None):
+            assert category == "US_ETF" and trading_sessions in (None, "PRE,RTH")
+            return {"result": [g for g in body if g["symbol"] in symbols]}
+
+    q = WebullQuotes(app_key="k", app_secret="s")
+    q._market_api = Market()
+    got = q.shadow_bars_fetch("SPY", 200, now=now, category="US_ETF", sessions="PRE,RTH")
+    assert got is not None and got.delay_minutes == 0.0 and got.series is not None
+    rows = next(g for g in body if g["symbol"] == "SPY")["result"]
+    bars = got.series.bars
+    assert len(bars) == len(rows) == 200
+    assert [b.ts for b in bars] == sorted(b.ts for b in bars), "the bars are not oldest first"
+    open_day = et(dt.date(2026, 10, 5), 9, 30)
+    assert all(b.ts < open_day for b in bars), "a pre-market row was read as a regular minute"
+    by_et = {r["time_et"]: r for r in rows}
+    for b in bars[:5] + bars[-5:]:
+        row = by_et[b.ts.astimezone(ET).isoformat()]
+        assert b.close == float(row["close"]) and b.open == float(row["open"])
+    plain = q.shadow_bars_fetch("SPY", 200, now=now, category="US_ETF")
+    assert plain is not None and plain.series is None, "the RTH path read pre-market rows"
+    # the other symbol in the same answer is not SPY's
+    qqq = q.shadow_bars_fetch("QQQ", 200, now=now, category="US_ETF", sessions="PRE,RTH")
+    assert qqq.series.bars[-1].close != bars[-1].close
+    # and the pre-market look over the real rows: nothing from a previous session was served, so it
+    # says so rather than inventing indicators, and it summarises the real pre-market minutes
+    from macd_rsi_watch_support import FakeCore, FProfile
+
+    from tbot.compute import macd_rsi_watch as mw
+
+    look = mw.premarket_analysis("SPY", bars, FProfile("SPY"), now, core_module=FakeCore())
+    assert look["status"] == "no-history" and look["indicators"] is None
+    pm = look["premarket"]
+    assert pm["served"] is True and pm["n"] == 200 and pm["last_close"] == bars[-1].close
+    assert pm["high"] >= pm["last_close"] >= pm["low"] and pm["volume"] > 0

@@ -199,6 +199,54 @@ def _outcomes(rows: list[dict[str, Any]], profile: str = "base"
     return signals, trades
 
 
+_TALLY_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_TALLY_CACHE_MAX = 512
+"""One day's tally, remembered by the file's own identity (path, modification time, size): a
+finished day's file never changes, so after the first request the 60-day history costs 60 stat
+calls and not 60 JSON parses, and a file that DOES change (today's, or a late write) is read
+again because its identity changed."""
+
+
+def _day_tally(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The counts and results of one day's rows of the base profile."""
+    opens = [r for r in rows if r["kind"] == "shadow_open"]
+    exits = {r["signal_key"]: r for r in rows if r["kind"] == "shadow_exit"}
+    opened = [r for r in opens if r.get("status") == "opened"]
+    closed = [exits[r["signal_key"]] for r in opened if r["signal_key"] in exits]
+    horizon: dict[int, list[float]] = {h: [] for h in SHADOW_HORIZONS_MIN}
+    for r in rows:
+        if r["kind"] == "shadow_grade" and r.get("grade") == "done" \
+                and isinstance(r.get("ret_bp"), (int, float)) \
+                and int(r.get("horizon_min", 0)) in horizon:
+            horizon[int(r["horizon_min"])].append(float(r["ret_bp"]))
+    return {
+        "blocked": sum(1 for r in opens if r.get("status") == "blocked"),
+        "void": sum(1 for r in opens if r.get("status") == "void"),
+        "open": sum(1 for r in opened if r["signal_key"] not in exits),
+        "rets": [float(x["ret_bp"]) for x in closed
+                 if isinstance(x.get("ret_bp"), (int, float)) and math.isfinite(x["ret_bp"])],
+        "n_closed": len(closed), "horizon": horizon}
+
+
+def _tally_for(log: WatchLog, symbol: str, day: dt.date) -> dict[str, Any] | None:
+    """The day's tally, or ``None`` when the symbol has no file for it."""
+    path = log.path_for(symbol, day)
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    hit = _TALLY_CACHE.get(key)
+    if hit is not None:
+        return hit
+    rows = [r for r in log.read_day(symbol, day) if r.get("profile", "base") == "base"]
+    tally = _day_tally(rows)
+    if len(_TALLY_CACHE) >= _TALLY_CACHE_MAX:
+        _TALLY_CACHE.pop(next(iter(_TALLY_CACHE)))
+    _TALLY_CACHE[key] = tally
+    return tally
+
+
 def _totals(log: WatchLog, symbol: str, today: dt.date) -> dict[str, Any]:
     """Tallies over the last :data:`_HISTORY_DAYS` days of this symbol's files."""
     n_trades = n_blocked = n_void = n_open = 0
@@ -207,30 +255,20 @@ def _totals(log: WatchLog, symbol: str, today: dt.date) -> dict[str, Any]:
     wins = 0
     horizon: dict[int, list[float]] = {h: [] for h in SHADOW_HORIZONS_MIN}
     for back in range(_HISTORY_DAYS + 1):
-        day = today - dt.timedelta(days=back)
-        rows = [r for r in log.read_day(symbol, day) if r.get("profile", "base") == "base"]
-        if not rows:
+        t = _tally_for(log, symbol, today - dt.timedelta(days=back))
+        if t is None:
             continue
-        opens = [r for r in rows if r["kind"] == "shadow_open"]
-        exits = {r["signal_key"]: r for r in rows if r["kind"] == "shadow_exit"}
-        n_blocked += sum(1 for r in opens if r.get("status") == "blocked")
-        n_void += sum(1 for r in opens if r.get("status") == "void")
-        opened = [r for r in opens if r.get("status") == "opened"]
-        n_open += sum(1 for r in opened if r["signal_key"] not in exits)
-        closed = [exits[r["signal_key"]] for r in opened if r["signal_key"] in exits]
-        if closed:
+        n_blocked += t["blocked"]
+        n_void += t["void"]
+        n_open += t["open"]
+        n_trades += t["n_closed"]
+        if t["n_closed"]:
             sessions += 1
-        for x in closed:
-            n_trades += 1
-            ret = x.get("ret_bp")
-            if isinstance(ret, (int, float)) and math.isfinite(ret):
-                ret_sum += ret
-                wins += 1 if ret > 0 else 0
-        for r in rows:
-            if r["kind"] == "shadow_grade" and r.get("grade") == "done" \
-                    and isinstance(r.get("ret_bp"), (int, float)) \
-                    and int(r.get("horizon_min", 0)) in horizon:
-                horizon[int(r["horizon_min"])].append(float(r["ret_bp"]))
+        for ret in t["rets"]:
+            ret_sum += ret
+            wins += 1 if ret > 0 else 0
+        for h, values in t["horizon"].items():
+            horizon[h].extend(values)
     insufficient = sessions < SAMPLE_FLOOR_SESSIONS
     out: dict[str, Any] = {
         "n_closed_trades": n_trades, "n_open": n_open, "n_blocked": n_blocked, "n_void": n_void,

@@ -291,6 +291,35 @@ def test_a_total_below_the_floor_showed_an_average(tmp_path):
     assert "not a measured edge" in t2["label"]
 
 
+def test_a_finished_days_file_was_parsed_again_on_every_request(tmp_path, monkeypatch):
+    """The 60-day tally costs one stat call a finished day, not one JSON parse: the page is read
+    every few seconds and the history grows every day. A file that changes IS read again."""
+    view._TALLY_CACHE.clear()
+    _sessions(tmp_path, 12)
+    reads: list[dt.date] = []
+    real = WatchLog.read_day
+
+    def counting(self, symbol, day):
+        reads.append(day)
+        return real(self, symbol, day)
+
+    monkeypatch.setattr(WatchLog, "read_day", counting)
+    today = dt.date(2026, 9, 14)
+    first = view._totals(WatchLog(tmp_path), "SPY", today)
+    parsed = len(reads)
+    assert parsed == 12 and first["n_sessions"] == 12
+    second = view._totals(WatchLog(tmp_path), "SPY", today)
+    assert len(reads) == parsed, "a finished day was parsed a second time"
+    assert second == first
+    # a late write to a past day changes its identity, so it is read again and counted
+    key = "2026-09-03T09:55:00-04:00|call-late"
+    assert WatchLog(tmp_path).append(
+        "SPY", dt.date(2026, 9, 3), "shadow_open", f"open|{key}",
+        {"signal_key": key, "side": "call", "status": "opened", "entry_ts": "x", "entry_px": 1.0})
+    third = view._totals(WatchLog(tmp_path), "SPY", today)
+    assert len(reads) == parsed + 1 and third["n_open"] == first["n_open"] + 1
+
+
 # ------------------------------------------------------------ the endpoint and the page code
 def test_the_macd_rsi_endpoint_is_get_only_and_never_raises(tmp_path, monkeypatch):
     app = create_app(DashboardState(config={"data_dir": str(tmp_path)}))
