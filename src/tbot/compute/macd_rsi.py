@@ -435,6 +435,18 @@ class Decision:
             return None
         return f"{self.reading.bar_ts.astimezone(ET).isoformat()}|{self.side}"
 
+    def record(self) -> dict:
+        """The columns of one ``macd_rsi_bar`` row (``storage.macd_rsi.record_bar`` keywords).
+
+        ``None`` for a decision with no bar (nothing is recorded for it)."""
+        r = self.reading
+        if r.bar_ts is None or r.closes_at is None:
+            return {}
+        return {"bar_ts": r.bar_ts, "closes_at": r.closes_at, "status": self.status,
+                "side": self.side, "reason": self.reason, "rsi": r.rsi, "macd": r.macd,
+                "signal": r.signal, "hist": r.hist, "hist_prev": r.hist_prev, "adx": r.adx,
+                "close": r.close, "n_bars": r.n_bars, "holes": r.holes}
+
     def line(self) -> str:
         r = self.reading
         if r.state != "ok":
