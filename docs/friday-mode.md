@@ -207,7 +207,10 @@ defaults are the mode, so a deleted row re-seeds it.
 ## 10. Tests
 
 `tests/test_friday_mode_blind_spot.py`, `tests/test_friday_mode_take_profit.py`,
-`tests/test_friday_mode_capital.py`. Premise changes (equal or stronger assertions, each says why) in
+`tests/test_friday_mode_capital.py`, `tests/test_friday_mode_one_trade.py` (the real `Engine.tick`, two
+proposers, a closed lot, a restart) and `tests/test_friday_mode_float_live.py` (the proposer's own
+function on a $5,000 book and a $1,000 book). Every new test fails when its defect is put back (63
+mutants, each file restored and checked by sha256). Premise changes (equal or stronger assertions, each says why) in
 `test_config.py`, `test_the_operator_caps.py`, `test_prod_profile.py`, `test_opening_drive.py`,
 `test_risk_rules.py`, `test_macd_rsi_config.py`, `test_macd_rsi_wiring.py`,
 `test_quick_profit_fix_config.py`. `tests/legacy_friday.py` pins the nine old values for tests whose
