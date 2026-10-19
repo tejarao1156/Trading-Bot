@@ -95,6 +95,7 @@ from tbot.risk.exits import (
     exit_limit,
     exit_retry_limit,
     giveback_look_text,
+    profit_target_rules,
     sellable_mark,
     should_exit,
     too_late_to_open,
@@ -931,9 +932,9 @@ class Engine:
     things CLAUDE.md asks be named. *Writer:* the app's closure over the same lot map as
     :attr:`macd_rsi_exit` (``tbot.app``), read once per held position per cycle in the exit stage.
     *Reader:* :meth:`_rules_for_position`, which gives THAT position's ``should_exit`` the existing
-    quick-profit tier at this many dollars -- replacing the global tier for that lot only, with all
-    its safeguards (a fresh quote, a PRINTED bid, the tick rounding; its reason stays
-    ``quick_profit`` and its detail names the dollars). *Across a restart:* nothing is kept; the
+    quick-profit tier at this many dollars (``exits.profit_target_rules``) -- replacing the global
+    tier for that lot only, with all its safeguards (a fresh quote, a PRINTED bid, the tick
+    rounding; the reason is that tier's own and its detail names the dollars). *Across a restart:* nothing is kept; the
     app's map is rebuilt from the ledger and the target re-read every cycle. *Which venue:* the
     hook is handed the position, which carries its venue. ``None`` (the default, and every
     construction that does not name it) leaves every lot's rules exactly as they were; a hook
@@ -3569,15 +3570,16 @@ class Engine:
         MACD/RSI strategy's own lot only, with its profit target in place of the global tier.
 
         MACD-RSI take-profit (see :attr:`macd_rsi_take_profit`). The hook answers a dollar target
-        for the strategy's lots and ``None`` for every other, and then:
+        for the strategy's lots and ``None`` for every other, and
+        :func:`~tbot.risk.exits.profit_target_rules` applies it:
 
         * ``None`` (no hook, a lot that is not the strategy's, a hook that raised, an answer that
           is not a finite positive number, a prod profile): the rules are EXACTLY
           :meth:`_rules_at`'s -- the same object, byte for byte the engine that existed before;
         * a target on a TWO-SIDED quote: the existing quick-profit tier switched on at that many
-          dollars for this lot only (``quick_profit_enabled=True``, ``quick_profit_dollars``), so
-          the lot sells at the price paid + the target through ``quick_profit_bid`` and every
-          safeguard that tier carries; the global $12 tier does not apply to it;
+          dollars for this lot only, so the lot sells at the price paid + the target through the
+          tier's own bid function and every safeguard it carries; the global tier does not apply
+          to it;
         * a target on a quote with no ask (missing, non-finite or not positive): the tier is
           switched OFF for this lot this cycle -- no target sale on a one-sided book, and the
           global tier must not sell a lot whose target is higher. The stop, the flatten, the hold
@@ -3597,13 +3599,7 @@ class Engine:
                           "ordinary rules this cycle and every exit rule still runs",
                           getattr(pos, "occ_symbol", "?"))
             return rules
-        if (target is None or isinstance(target, bool) or not isinstance(target, (int, float))
-                or not math.isfinite(target) or target <= 0.0):
-            return rules
-        ask = None if quote is None else getattr(quote, "ask", None)
-        if ask is None or not isinstance(ask, (int, float)) or not math.isfinite(ask) or ask <= 0.0:
-            return replace(rules, quick_profit_enabled=False)
-        return replace(rules, quick_profit_enabled=True, quick_profit_dollars=float(target))
+        return profit_target_rules(rules, target, None if quote is None else getattr(quote, "ask", None))
 
     def _rules_at(self, now: dt.datetime) -> ExitRules | None:
         """``exit_rules`` with the release-aware session-end flatten (R17D-B).

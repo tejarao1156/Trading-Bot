@@ -128,6 +128,7 @@ __all__ = [
     "exit_retry_limit",
     "fresh_printed_bid",
     "giveback_look_text",
+    "profit_target_rules",
     "quick_profit_bid",
     "sellable_mark",
     "should_exit",
@@ -1998,6 +1999,38 @@ def quick_profit_bid(sellable: float | None, printed_bid: float | None,
 
     bid = round_to_tick(bid, "down")
     return bid if bid > 0.0 else None
+
+
+def profit_target_rules(rules: ExitRules, target: Any, ask: Any) -> ExitRules:
+    """``rules`` for ONE lot that has a profit target of its own, in dollars a contract.
+
+    MACD-RSI (18 Oct 2026; the operator, about the MACD/RSI strategy's lots only: "if it sees $30 or
+    $40, it has to sell it"). The existing quick-profit tier (:func:`quick_profit_bid`, with every
+    safeguard it carries: a fresh quote, a PRINTED bid, the tick rounding) is the one rung that
+    sells a gain at paid + N dollars, so a lot with a target of its own is given THAT tier at ITS
+    number, in place of the global one -- no new rung, no new reason. Pure; never raises. The engine
+    (``Engine._rules_for_position``) calls it with the answer of the app's hook and the lot's quote:
+
+    * ``target`` that is not a finite number over zero (``None``, zero, a negative, NaN, infinity, a
+      bool, a string): the lot has no target of its own and ``rules`` is returned UNCHANGED -- the
+      same object, so a lot the hook did not name is decided on exactly the rules it always was;
+    * a target on a TWO-SIDED book (``ask`` a finite number over zero): the tier switched ON at
+      ``target`` dollars (the global tier's own number, and whether it was on, are replaced for
+      this lot only);
+    * a target on a book with no ask (missing, NaN, zero, negative): the tier switched OFF for this
+      lot -- no target sale on a one-sided book, and the global tier must not sell a lot whose
+      target is higher. (The tier already withholds on a quote with no mid, because the engine's
+      ``sellable`` is then ``None``; this says it here as well, where the target is applied.)
+
+    See ``test_the_twelve_dollar_tier_sold_a_macd_rsi_lot_before_its_thirty_dollar_target``.
+    """
+    if (target is None or isinstance(target, bool) or not isinstance(target, (int, float))
+            or not math.isfinite(target) or target <= 0.0):
+        return rules
+    if (ask is None or isinstance(ask, bool) or not isinstance(ask, (int, float))
+            or not math.isfinite(ask) or ask <= 0.0):
+        return replace(rules, quick_profit_enabled=False)
+    return replace(rules, quick_profit_enabled=True, quick_profit_dollars=float(target))
 
 
 def should_exit(

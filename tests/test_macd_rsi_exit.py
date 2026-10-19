@@ -18,8 +18,9 @@ the rung is built to be measured. What these tests hold it to:
 Every test is named after the mistake it prevents.
 
 MUTATION RECIPES (each applied to ``src/tbot/risk/exits.py`` or ``src/tbot/engine.py``, the named
-test run, the file restored and its sha256 compared with the one taken before; the results are in
-the builder's report, one line per mutant):
+test run, the file restored and its sha256 compared with the one taken before). On the builder's
+run every mutant below FAILED the test named (35 of 35) and every file came back with the same
+sha256. The first line of a mutant is the defect reinstated:
 
 * M1  ``mr_gain > 0.0`` -> ``mr_gain >= 0.0``      -> test_the_indicator_exit_sold_at_a_loss
 * M2  delete the ``mr_gain > 0.0`` test (always sell) -> test_the_indicator_exit_sold_at_a_loss
@@ -44,6 +45,25 @@ the builder's report, one line per mutant):
 * M20 remove MACD_RSI from COOLOFF_NEEDS_A_GAIN     -> test_an_indicator_sale_that_realised_a_loss_was_filed_as_a_profit
 * M21 ``GAIN_REASONS`` without MACD_RSI              -> test_a_retry_into_a_bid_under_the_price_paid_turned_the_indicator_exit_into_a_loss
 * M22 delete ``MacdRsiExitVerdict.__post_init__``'s check -> test_a_naive_indicator_bar_stamp_was_accepted
+* M11b ``fired is True`` -> ``fired is not False``, the differential alone -> the same test
+* M11d delete ``r.macd_rsi_exit_enabled and``, the differential alone    -> the same test
+* M18b engine: leave ``macd_rsi_verdict is not None`` out of the exit-look condition
+      -> test_the_indicator_verdict_was_invisible_on_the_exit_look
+
+The $30 target (engine.py, ``_rules_for_position``):
+
+* T1  ``target = hook(pos)`` -> ``target = None`` (the hook ignored)
+      -> test_the_twelve_dollar_tier_sold_a_macd_rsi_lot_before_its_thirty_dollar_target
+* T2  the override does not switch the tier on (a prod-shaped ladder) -> same test
+* T3  the override keeps the global $12 instead of the target       -> same test
+* T4  a quote with no ask leaves the override standing   -> test_the_take_profit_sold_a_macd_rsi_lot_on_a_one_sided_book
+* T5  drop the finite-and-positive check on the answer   -> test_a_take_profit_answer_that_was_not_a_target_moved_the_rules
+* T10 let a bool through as a target                     -> same test
+* T6  let a hook exception out                           -> test_a_failing_take_profit_hook_stopped_the_exit_stage
+* T7  drop the prod-profile guard                        -> test_a_prod_profile_consulted_the_take_profit_hook
+* T8  every lot gets the target (the override leaks)     -> test_the_thirty_dollar_target_reached_a_drive_lot
+* T9  ``should_exit(rules=self._rules_at(now))`` again   -> the $30 test and
+      test_the_take_profit_had_no_production_reader_in_the_engine
 """
 from __future__ import annotations
 
