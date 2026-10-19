@@ -73,6 +73,12 @@ from tbot.compute.freshmark import (
     shift_marks,
     uncorrected_note,
 )
+from tbot.compute.macd_rsi import MACD_RSI_CONFIDENCE
+from tbot.compute.macd_rsi import STRATEGY as MACD_RSI
+from tbot.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate
+from tbot.compute.macd_rsi import exit_reading as macd_rsi_exit_reading
+from tbot.compute.macd_rsi import profile_from_config as macd_rsi_profile
+from tbot.compute.macd_rsi import window_bounds as macd_rsi_window
 from tbot.compute.marketview import (
     EntryLimit,
     build_view,
@@ -80,10 +86,12 @@ from tbot.compute.marketview import (
     entry_limit,
     structural_reading,
 )
+from tbot.compute.money_gate import real_money_refusal
 from tbot.compute.opening_drive import (
     OPENING_DRIVE_CONFIDENCE,
     ChartInput,
     DriveFunnel,
+    DriveReading,
     OpeningDriveLog,
     arm_picks,
     book_captured_at,
@@ -193,7 +201,7 @@ from tbot.risk.drawdown import (
 from tbot.risk.drawdown import (
     float_state as drawdown_state,
 )
-from tbot.risk.exits import ExitRules
+from tbot.risk.exits import ExitRules, MacdRsiExitVerdict
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
 )
@@ -213,6 +221,7 @@ from tbot.risk.portfolio import (
     venues_disagree,
 )
 from tbot.risk.rules import passes_liquidity
+from tbot.storage import macd_rsi as macd_rsi_store
 from tbot.storage import news_store, signal_reading
 from tbot.storage import premarket_call as premarket_store
 from tbot.storage.bar_book import BarBook
@@ -242,6 +251,7 @@ from tbot.storage.health_log import (
 )
 from tbot.storage.held_watch import HeldWatchRecorder
 from tbot.storage.history import record_snapshot
+from tbot.storage.macd_rsi_log import MacdRsiLog
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
 from tbot.storage.postgres import PostgresMirror, load_dotenv, to_postgres_schema
@@ -1198,6 +1208,9 @@ class Application:
     it, and a write that cannot reach Supabase is queued on local disk."""
 
     option_book: object | None = None
+    macd_rsi: MacdRsiRuntime | None = None
+    """The MACD/RSI strategy's wiring (:class:`MacdRsiRuntime`), or ``None`` for a hand-built
+    ``Application``: ``_record_macd_rsi`` then does nothing."""
     """The per-contract Parquet record, written in ``_record_history``.
 
     Independent of :attr:`conn` on purpose. The two stores answer different
@@ -1598,6 +1611,16 @@ class Application:
         except Exception:
             log.exception("premarket recorder failed; cycle unaffected")
 
+        # The MACD/RSI strategy's record (docs/macd-rsi.md): the bar's row, the signal's outcome,
+        # the horizons that have come due and the dashboard block. After the tick (it reads the
+        # engine's priced candidates and orders) and on EVERY cycle, including the ones where the
+        # engine returned before the proposer. Record-only: nothing that trades reads what it
+        # writes, and a failing stage is logged while the cycle continues.
+        try:
+            self._record_macd_rsi(result)
+        except Exception:
+            log.exception("MACD/RSI recorder failed; cycle unaffected")
+
         # Why each closed trade won or lost. After the history write, because
         # the option book for this cycle is on disk by then, and before the
         # observability writes. Display only: nothing that trades reads what it
@@ -1698,6 +1721,208 @@ class Application:
             except Exception:
                 log.exception("dashboard update failed; cycle unaffected")
         return result
+
+    # ------------------------------------------------------------- MACD/RSI (paper)
+    def _record_macd_rsi(self, result) -> None:
+        """The MACD/RSI strategy's record for this cycle: the bar's row, the signal's outcome, the
+        grades that have come due, and the dashboard block.
+
+        **Writer / cycle.** Once a cycle after the tick, in its own try in ``run_once``, so it runs on
+        EVERY cycle including the ones where the engine returned before the proposer (a halt, a
+        degraded level, the flatten window): the proposer's cycle record is used when it exists for
+        this tick, otherwise the rule is read here, for the record only, and a signal is recorded as
+        blocked with the reason. Reader: ``GET /api/macd_rsi`` (the dashboard block). A switched-off
+        strategy writes nothing and publishes only that it is off. Never raises past the caller.
+        """
+        rt = self.macd_rsi
+        if rt is None:
+            return
+        at = result.at
+        cyc = rt.cycle if (rt.cycle is not None and rt.cycle.at == at) else None
+        rt.cycle = None
+        if cyc is None:
+            cyc = _macd_rsi_read(self.config, self.dashboard, self.bar_stage, at)
+            decision = cyc.decision
+            if decision is not None and decision.is_signal:
+                cyc.signal_key = decision.signal_key
+                cyc.outcome = (f"blocked:the desk did not reach the proposer this cycle "
+                               f"({result.level})")
+        decision = cyc.decision
+        if self.conn is not None and decision is not None:
+            rec = decision.record()
+            if rec:
+                macd_rsi_store.record_bar(self.conn, day=cyc.day, cycle_at=at, **rec)
+                self._settle_macd_rsi_outcome(cyc, result)
+            self._grade_macd_rsi(at)
+            self._say_macd_rsi_once(rt, cyc)
+        self._publish_macd_rsi(cyc, result)
+
+    def _say_macd_rsi_once(self, rt: MacdRsiRuntime, cyc: MacdRsiCycle) -> None:
+        """One INFO line per bar slot and outcome (not one per cycle), so the log shows the rule
+        working without a line every minute."""
+        decision = cyc.decision
+        if decision is None or decision.slot_ts is None:
+            return
+        mark = (decision.slot_ts, decision.status, cyc.outcome)
+        if mark in rt.said:
+            return
+        rt.said.add(mark)
+        log.info("%s | outcome %s%s", decision.line(), cyc.outcome,
+                 f" ({cyc.detail})" if cyc.detail else "")
+
+    def _settle_macd_rsi_outcome(self, cyc: MacdRsiCycle, result) -> None:
+        """How far a raw signal got, written to its bar's row.
+
+        A signal the strategy refused itself carries its own ``blocked:<why>``; one it proposed
+        becomes ``filled`` (an order with fills this cycle), ``refused-by-<rules>`` (the engine's
+        ``priced_candidates`` holds the very decision ``evaluate`` struck, so R17's blackout is
+        named), or ``proposed`` (allowed and not filled, or not priced this cycle, with the engine's
+        own lines about the contract). A flat-ignored or too-old signal says so.
+        """
+        decision = cyc.decision
+        if decision is None or decision.slot_ts is None or decision.side is None:
+            return
+        if not decision.is_signal:
+            outcome = ("ignored:flat market" if decision.status == "flat-ignored"
+                       else "dropped:signal older than one bar")
+            macd_rsi_store.set_outcome(self.conn, day=cyc.day, bar_ts=decision.slot_ts,
+                                       outcome=outcome, detail=decision.reason)
+            return
+        outcome, detail = cyc.outcome, cyc.detail
+        if cyc.intent is not None:
+            filled = any((o.intent.meta or {}).get("strategy") == MACD_RSI and o.fills
+                         for o in result.orders)
+            mine = [d for i, d in result.priced_candidates
+                    if (i.meta or {}).get("strategy") == MACD_RSI]
+            if filled:
+                outcome, detail = "filled", None
+            elif mine and not mine[-1].allowed:
+                verdict = mine[-1]
+                outcome = "refused-by-" + ",".join(verdict.reason_codes)
+                detail = "; ".join(f"{v.rule}: {v.detail}" for v in verdict.failures)[:400]
+            elif mine:
+                outcome = "proposed"
+                detail = ("allowed by the risk rules; not filled this cycle (a resting limit, "
+                          "the venue declined it, or dry run)")
+            else:
+                lines = [str(e) for e in result.errors if cyc.occ and cyc.occ in str(e)][-2:]
+                outcome = "proposed"
+                detail = ("the engine did not price it this cycle"
+                          + (": " + " | ".join(lines) if lines else ""))
+        macd_rsi_store.set_outcome(
+            self.conn, day=cyc.day, bar_ts=decision.slot_ts, outcome=outcome, detail=detail,
+            occ_symbol=cyc.occ, limit_price=cyc.limit, quantity=cyc.qty, entry_ask=cyc.entry_ask)
+
+    def _grade_macd_rsi(self, at: dt.datetime) -> None:
+        """Grade the signals whose 30 and 60 minute horizons have come due.
+
+        The UNDERLYING is graded from the Webull one-minute tape the rule reads: the fill reference
+        is the OPEN of the one-minute bar that starts when the signal bar closes (a signal fires on
+        a bar's close and fills on the next), the exit reference the open 30 or 60 minutes later,
+        the return signed in the signal's direction. A horizon past the session's close is ``NA``;
+        one whose bars never arrive is ``UNKNOWN`` (kept, never zero). The picked CONTRACT is
+        graded by its recorded bid in the live book at the first cycle after each horizon (within ten
+        minutes of it), never a modelled price. Each horizon is written once.
+        """
+        rows = macd_rsi_store.ungraded_signals(self.conn)
+        if not rows:
+            return
+        stage = self.bar_stage
+        series = (stage.trading_series("1m", at)
+                  if stage is not None and getattr(stage, "mode", "off") == "on" else None)
+        opens = {b.ts: b.open for b in series.bars} if series is not None else {}
+        snapshot = getattr(self.engine, "last_snapshot", None)
+        fresh_book = (snapshot is not None
+                      and (at - snapshot.ingest_ts).total_seconds() <= 120.0)
+        for r in rows:
+            closes_at = dt.datetime.fromisoformat(r["closes_at"])
+            sign = 1.0 if r["side"] == "call" else -1.0
+            session = session_for(closes_at.astimezone(ET).date())
+            fill_px = opens.get(closes_at)
+            for h in macd_rsi_store.GRADE_HORIZONS_MIN:
+                target = closes_at + dt.timedelta(minutes=h)
+                if r[f"grade_{h}m"] is None:
+                    if session is None or target >= session.close:
+                        macd_rsi_store.set_underlying_grade(
+                            self.conn, day=r["day"], bar_ts=r["bar_ts"], horizon_min=h, grade="NA")
+                    elif at >= target + dt.timedelta(seconds=75):
+                        exit_px = opens.get(target)
+                        if fill_px and exit_px:
+                            macd_rsi_store.set_underlying_grade(
+                                self.conn, day=r["day"], bar_ts=r["bar_ts"], horizon_min=h,
+                                grade="done", fill_px=fill_px, exit_px=exit_px,
+                                ret_bp=sign * (exit_px / fill_px - 1.0) * 1e4)
+                        elif at > target + dt.timedelta(minutes=15):
+                            macd_rsi_store.set_underlying_grade(
+                                self.conn, day=r["day"], bar_ts=r["bar_ts"], horizon_min=h,
+                                grade="UNKNOWN", fill_px=fill_px)
+                if (r["occ_symbol"] and r[f"bid_{h}m"] is None and fresh_book
+                        and target <= at <= target + dt.timedelta(minutes=10)):
+                    quote = next((q for q in snapshot.quotes
+                                  if q.occ_symbol == r["occ_symbol"]), None)
+                    if quote is not None and quote.bid is not None and quote.bid > 0.0:
+                        macd_rsi_store.set_contract_grade(
+                            self.conn, day=r["day"], bar_ts=r["bar_ts"], horizon_min=h,
+                            bid=quote.bid, at=snapshot.snapshot_ts)
+
+    def _publish_macd_rsi(self, cyc: MacdRsiCycle, result) -> None:
+        """The dashboard block's live half (``DashboardState.macd_rsi``), published every cycle.
+
+        Read by ``GET /api/macd_rsi``. Published on every cycle, including a switched-off one, so the
+        page can tell "off" from "nothing has ever published". Never raises past the caller.
+        """
+        dash = self.dashboard
+        rt = self.macd_rsi
+        if dash is None or rt is None:
+            return
+        config = self.config
+        enabled = config.get("macd_rsi_enabled") is True
+        profile = macd_rsi_profile(config, str(config.get("symbol") or DEFAULTS["symbol"]))
+        decision = cyc.decision
+        last = None
+        if decision is not None and decision.reading.bar_ts is not None:
+            r = decision.reading
+            last = {"bar_ts": r.bar_ts.astimezone(ET).isoformat(),
+                    "closes_at": r.closes_at.astimezone(ET).isoformat(),
+                    "status": decision.status, "side": decision.side, "reason": decision.reason,
+                    "rsi": r.rsi, "macd": r.macd, "signal": r.signal, "hist": r.hist,
+                    "hist_prev": r.hist_prev, "adx": r.adx, "close": r.close, "age_s": r.age_s,
+                    "move_pct": r.move_pct, "move_mult": r.move_mult}
+        cool = float(config.get("macd_rsi_cooloff_min", 0.0) or 0.0)
+        last_sale = rt.log.last_sale_at()
+        until = None
+        if last_sale is not None and cool > 0.0:
+            ends = last_sale + dt.timedelta(minutes=cool)
+            until = ends.astimezone(ET).isoformat() if ends > result.at else None
+        why = cyc.note
+        if not enabled and str(config.get("profile", "")).strip().lower() == "prod":
+            why = "pinned off by the prod profile (paper only)"
+        fires = rt.log.fires_on(cyc.day)
+        session = session_for(cyc.day)
+        if session is None:
+            window = "no session today"
+        else:
+            first, last_close = macd_rsi_window(session, profile)
+            window = f"{first.astimezone(ET):%H:%M}-{last_close.astimezone(ET):%H:%M} ET"
+        dash.macd_rsi = {
+            "as_of": result.at.astimezone(ET).isoformat(),
+            "enabled": enabled,
+            "switch_why": why,
+            "bars_mode": getattr(self.bar_stage, "mode", "off"),
+            "params": {
+                "rsi_low": profile.rsi_low, "rsi_high": profile.rsi_high,
+                "rsi_exit": profile.rsi_exit, "adx_flat": profile.adx_flat,
+                "window": window,
+                "max_fires": profile.max_fires_per_day, "cooloff_min": cool,
+                "take_profit_dollars": profile.take_profit_dollars,
+                "indicator_exit": config.get("macd_rsi_indicator_exit_enabled") is True},
+            "last": last,
+            "fires_today": None if fires >= (1 << 29) else fires,
+            "fires_cap": profile.max_fires_per_day,
+            "open_position": rt.log.open_position(getattr(dash, "portfolio", None)),
+            "cooloff_until": until,
+            "note": ("A decision to run the operator's rule on paper, not a measured edge."),
+        }
 
     def _venue_status(self, at: dt.datetime) -> VenueStatus | None:
         """The venue's own answer about itself, taken once by the loop.
@@ -5417,6 +5642,397 @@ def _note_opening_drive(drive_log: OpeningDriveLog, order) -> None:
     )
 
 
+# ----------------------------------------------------------------------------- MACD/RSI
+# The operator's reversal rule on PAPER (docs/macd-rsi.md). A decision to run it, not a measured edge:
+# the repository's own 8-year study of a near cousin found none. Everything below is inert unless
+# `macd_rsi_enabled` is true (paper only: a prod profile pins it false), and with the switch off
+# the proposer, the recorder and the exit hooks add nothing to any cycle.
+
+MACD_RSI_BOOT_KEYS: tuple[str, ...] = (
+    "macd_rsi_enabled", "macd_rsi_indicator_exit_enabled", "macd_rsi_rsi_low",
+    "macd_rsi_rsi_high", "macd_rsi_rsi_exit", "macd_rsi_adx_flat", "macd_rsi_first_signal_min",
+    "macd_rsi_last_signal_min", "macd_rsi_max_fires_per_day", "macd_rsi_cooloff_min",
+    "macd_rsi_take_profit_dollars")
+"""The keys the MACD/RSI strategy is made of, in the order the boot line shows them."""
+
+
+@dataclass
+class MacdRsiCycle:
+    """What the proposer concluded this cycle, handed to the recorder stage that runs after the tick.
+
+    ``note`` is why the rule was not read at all (the switch, the money gate, the bars mode);
+    ``decision`` is the rule's reading of the slot that has just closed; ``outcome`` is how far a
+    signal got before the engine's risk rules saw it (``blocked:<why>``, ``no-contract``,
+    ``proposed``). The recorder turns ``proposed`` into ``refused-by-<rules>`` or ``filled`` from
+    the engine's ``priced_candidates`` and ``orders``.
+    """
+
+    at: dt.datetime
+    day: dt.date
+    note: str | None = None
+    profile: object | None = None
+    decision: object | None = None
+    signal_key: str | None = None
+    outcome: str = "none"
+    detail: str | None = None
+    intent: OrderIntent | None = None
+    occ: str | None = None
+    limit: float | None = None
+    qty: int | None = None
+    entry_ask: float | None = None
+
+
+@dataclass
+class MacdRsiRuntime:
+    """The strategy's wiring: its durable log, this cycle's record, and what has been said once.
+
+    One object, built in ``build``, shared by the proposer (writes ``cycle``), the ledger hook
+    (writes ``log``), the exit hooks (read ``log``) and ``Application._record_macd_rsi`` (reads
+    ``cycle``, writes the table). Nothing here is relied on across a restart: the log is a file and
+    the ledger re-seeds it.
+    """
+
+    log: MacdRsiLog
+    cycle: MacdRsiCycle | None = None
+    said: set = field(default_factory=set)
+
+
+def _macd_rsi_read(config: dict, state, bar_stage, at: dt.datetime) -> MacdRsiCycle:
+    """The rule's reading of the slot that has just closed, or why it was not read. Never raises
+    past the caller's guard; pure apart from the bar book read.
+
+    The order of the refusals is the order of what is cheapest and most decisive: the switch, the
+    money gate (:func:`tbot.compute.money_gate.real_money_refusal`, the very question the drive and
+    the signal desk ask), the bars mode, then the rule itself. Bars come from the Webull book's FINAL
+    one-minute series only, mode ``on`` only: any other mode is a refusal that says so, never a
+    fallback to another provider (CLAUDE.md section 2).
+    """
+    cyc = MacdRsiCycle(at=at, day=market_date(at))
+    if config.get("macd_rsi_enabled", False) is not True:
+        cyc.note = "switched off in configuration (macd_rsi_enabled)"
+        return cyc
+    venue = getattr(state, "venue_status", None)
+    refusal = real_money_refusal(config, venue_is_remote=None if venue is None
+                                 else bool(venue.remote))
+    if refusal is not None:
+        cyc.note = f"money gate: {refusal}"
+        return cyc
+    mode = getattr(bar_stage, "mode", "off") if bar_stage is not None else "off"
+    if mode != "on":
+        cyc.note = (f"the Webull bar book is {mode!r}, not 'on' (TBOT_WEBULL_BARS=on): the rule has "
+                    f"no bars it may read, and reads no other provider")
+        return cyc
+    profile = macd_rsi_profile(config, str(config.get("symbol") or DEFAULTS["symbol"]))
+    cyc.profile = profile
+    series = bar_stage.trading_series("1m", at)
+    decision = macd_rsi_evaluate([] if series is None else list(series.bars), profile, at)
+    if series is None and decision.status in ("no-bars", "stale"):
+        decision = replace(decision, reason=f"no usable Webull one-minute series "
+                                            f"({bar_stage.reason('1m', at)})")
+    cyc.decision = decision
+    return cyc
+
+
+def _macd_rsi_intents(
+    snapshot: ChainSnapshot, result: CycleResult, *, config: dict, state: DashboardState,
+    runtime: MacdRsiRuntime, surface, asof: dt.date, view=None, bar_stage=None,
+) -> list[OrderIntent]:
+    """The MACD/RSI strategy's proposal for this cycle: one intent at most, or none.
+
+    An isolated proposer beside :func:`_opening_drive_intents`, NOT a signal-desk tag (the desk
+    holds a chart-carried reading under the chart cap and clears it against the learned acting
+    threshold, so a desk tag would silently never act). It shares the drive's CONTRACT SELECTION and
+    PRICING and nothing else: :func:`select_contract` with a reading whose direction is the
+    signal's, the drive's budget, held and cool-off sets, ``reprice`` then ``entry_limit``, R6's
+    friction line on the offered limit. Every intent it builds still faces all of ``evaluate``.
+
+    Order of the gates, each recorded as the signal's outcome: the signal itself (a bar that has just
+    closed, never the forming one; a signal older than one bar is dropped inside ``decide``), this
+    exact signal not already taken, the per-day fires cap, at most ONE open MACD/RSI position, the
+    cool-off after any MACD/RSI sale, the capability ladder, the data-quality reading, then the
+    contract. Never raises: the caller wraps it and a failing stage is recorded.
+    """
+    cyc = _macd_rsi_read(config, state, bar_stage, result.at)
+    runtime.cycle = cyc
+    decision = cyc.decision
+    if decision is None or not decision.is_signal:
+        return []
+    key = decision.signal_key
+    cyc.signal_key = key
+    day = cyc.day
+
+    def blocked(why: str) -> list[OrderIntent]:
+        cyc.outcome, cyc.detail = f"blocked:{why}", None
+        return []
+
+    if runtime.log.has_taken(day, key):
+        return blocked("this signal was already taken")
+    cap = cyc.profile.max_fires_per_day
+    fires = runtime.log.fires_on(day)
+    if fires >= cap:
+        return blocked(f"fires cap ({fires} of {cap} today)")
+    held_macd = runtime.log.open_position(getattr(state, "portfolio", None))
+    if held_macd is not None:
+        return blocked(f"one MACD/RSI position at a time (holding {held_macd})")
+    last_sale = runtime.log.last_sale_at()
+    cool = float(config.get("macd_rsi_cooloff_min", 0.0) or 0.0)
+    if last_sale is not None and cool > 0.0:
+        waited = (result.at - last_sale).total_seconds() / 60.0
+        if waited < cool:
+            return blocked(f"cool-off ({waited:.0f} of {cool:.0f} minutes since the last "
+                           f"MACD/RSI sale)")
+    qty = _sized_for_level(1, result.level)
+    if qty <= 0:
+        return blocked(f"the capability ladder's level {result.level} sizes it to {qty}")
+    accuracy = view.accuracy if view is not None else None
+    if accuracy is None:
+        return blocked("this cycle has no data-quality assessment to price against")
+    if not accuracy.is_tradeable:
+        return blocked(f"data accuracy {accuracy.score:.0%} is too low to price a trade")
+
+    now = snapshot.ingest_ts
+    vols = view.vols if view is not None else None
+    budget = drive_budget(config, affordable_cap(
+        config, getattr(state, "portfolio", None), getattr(state, "marks", None)))
+    held = held_contracts(getattr(state, "portfolio", None))
+    cooled = dict(getattr(result, "cooled_off", None) or {})
+    reading = DriveReading(
+        at=result.at.astimezone(ET), fires=True, in_window=True, direction=decision.direction,
+        move=None, session_open=None, last=decision.reading.close, why=decision.reason,
+        bar_age_s=decision.reading.age_s)
+
+    def _offer(q: OptionQuote) -> EntryLimit | None:
+        try:
+            rq = reprice(q, surface=surface, live_spot=snapshot.spot, asof=asof,
+                         staleness_s=snapshot.data_age_s, now=now)
+            if rq is None:
+                return None
+            return entry_limit(rq, view.mark(q.occ_symbol) if view is not None else None)
+        except Exception:
+            log.warning("macd_rsi: could not price %s against the budget; judged on its recorded "
+                        "ask", getattr(q, "occ_symbol", q), exc_info=True)
+            return None
+
+    def _offered_price(q: OptionQuote) -> float | None:
+        el = _offer(q)
+        return None if el is None else el.price
+
+    quote = select_contract(snapshot, reading, asof=asof, config=config, vols=vols,
+                            budget=budget, offered=_offered_price, held=held, cooled_off=cooled)
+    if quote is None:
+        sentence = None
+        try:
+            funnel = drive_funnel(snapshot, reading, asof=asof, config=config, vols=vols,
+                                  budget=budget, offered=_offered_price, held=held,
+                                  cooled_off=cooled)
+            sentence = funnel.sentence()
+        except Exception:
+            log.warning("macd_rsi: could not count the selection funnel", exc_info=True)
+        cyc.outcome = "no-contract"
+        cyc.detail = sentence or "no contract passed the opening drive's filters"
+        return []
+    cyc.occ, cyc.entry_ask = quote.occ_symbol, quote.ask
+
+    rp = reprice(quote, surface=surface, live_spot=snapshot.spot, asof=asof,
+                 staleness_s=snapshot.data_age_s, now=now)
+    if rp is None:
+        cyc.outcome, cyc.detail = "no-contract", f"{quote.occ_symbol} could not be repriced"
+        return []
+    mark = view.mark(quote.occ_symbol) if view is not None else None
+    el = entry_limit(rp, mark, max_cost=budget)
+    if el is None:
+        over = entry_limit(rp, mark)
+        cyc.outcome = "no-contract"
+        cyc.detail = (f"{quote.occ_symbol}'s {over.basis} limit ${over.price * 100.0:.2f} is over "
+                      f"the ${budget:.2f} budget" if over is not None else
+                      f"{quote.occ_symbol} is offered above fair value")
+        return []
+    friction = quote.round_trip_friction()
+    if friction is None:
+        cyc.outcome = "no-contract"
+        cyc.detail = (f"{quote.occ_symbol}'s round-trip friction is unknown (no usable bid/ask), so "
+                      f"the cost of the trade cannot be measured and no order is placed")
+        return []
+    confidence = min(MACD_RSI_CONFIDENCE, float(result.level.confidence_ceiling))
+    vr = vols.get(quote.expiry) if vols else None
+    vol_meta = None if vr is None else {
+        "richness": str(vr.richness), "implied": vr.implied,
+        "realised": vr.realised, "premium": vr.premium}
+    r = decision.reading
+    intent = OrderIntent(
+        legs=[Leg(quote=quote, side=Side.BUY)],
+        quantity=qty,
+        limit_price=el.price,
+        submitted_at=now,
+        profit_target=friction * config["target_friction_multiple"],
+        quote_age_s=snapshot.quote_age_for(quote),
+        underlying_age_s=underlying_age_s(snapshot, state, result.at),
+        meta={"strategy": MACD_RSI, "carried_by": MACD_RSI, "event_class": MACD_RSI,
+              "limit_basis": el.basis, "limit_recorded": el.recorded, "limit_shift": el.shift,
+              "confidence": confidence, "volatility": vol_meta, "agreement": "single",
+              "headline": decision.line(), "signal_key": key,
+              "repriced": {quote.occ_symbol: rp.theo},
+              "greeks": {"delta": quote.delta, "theta": quote.theta,
+                         "vega": quote.vega if quote.vega_known else None,
+                         "iv": quote.iv if quote.iv_known else None},
+              "macd_rsi": {
+                  "side": decision.side, "signal_key": key,
+                  "bar_ts": r.bar_ts.astimezone(ET).isoformat(),
+                  "closes_at": r.closes_at.astimezone(ET).isoformat(),
+                  "rsi": r.rsi, "hist": r.hist, "hist_prev": r.hist_prev, "adx": r.adx,
+                  "move_pct": r.move_pct, "move_mult": r.move_mult, "reason": decision.reason},
+              "factors": {MACD_RSI: confidence}},
+    )
+    cyc.intent, cyc.outcome, cyc.detail = intent, "proposed", None
+    cyc.limit, cyc.qty = el.price, qty
+    return [intent]
+
+
+def _note_macd_rsi(mlog: MacdRsiLog, order) -> None:
+    """Remember a MACD/RSI entry fill (a lot) or the sale of one, on the ledger hook.
+
+    Runs on every order the engine hands the ledger, submitted or discovered, beside
+    :func:`_note_opening_drive`; idempotent on the lot, so a fill reported twice is one lot. A SALE
+    is noted only when this strategy holds an open lot of that contract (another strategy's sale
+    starts no cool-off). Never raises: it is on the ledger path.
+    """
+    try:
+        meta = order.intent.meta or {}
+        fills = [f for f in (order.fills or ())
+                 if getattr(f, "filled_at", None) is not None and f.filled_at.tzinfo is not None]
+        if not fills:
+            return
+        if meta.get("exit"):
+            for f in fills:
+                mlog.note_sale(market_date(f.filled_at), f.occ_symbol, f.filled_at)
+            return
+        if meta.get("strategy") != MACD_RSI:
+            return
+        side = (meta.get("macd_rsi") or {}).get("side")
+        for f in fills:
+            if f.quantity > 0 and side in ("call", "put"):
+                mlog.note_entry(market_date(f.filled_at),
+                                signal_key=str(meta.get("signal_key") or ""), occ=f.occ_symbol,
+                                filled_at=f.filled_at, side=side, qty=int(f.quantity),
+                                venue=getattr(f, "venue", None))
+    except Exception:
+        log.exception("a MACD/RSI fill was not noted; the strategy's log is re-derived from the "
+                      "ledger at the next start")
+
+
+def _macd_rsi_hooks(config: dict, bar_stage, runtime: MacdRsiRuntime):
+    """``(exit_hook, take_profit_hook)`` for the engine, each ``None`` when it is not wanted.
+
+    Built only while the strategy is on (``macd_rsi_enabled``), so a switched-off or prod process
+    hands the engine nothing and its exit stage is byte for byte the one that existed before.
+
+    * ``exit_hook(pos, now)``: for a position whose lots THIS strategy opened, the operator's "sell
+      max money at the top" reading from the closed five-minute bars
+      (:func:`tbot.compute.macd_rsi.exit_reading`), as a verdict for ``should_exit``; ``None`` for
+      any other position, so the indicator exit never touches another strategy's lot. Needs the
+      Webull bar book in mode ``on``; otherwise the verdict is "unknown", which sells nothing.
+    * ``take_profit_hook(pos)``: the dollars a contract above the price paid at which such a lot is
+      sold (``macd_rsi_take_profit_dollars``), replacing the global quick-profit tier for those lots
+      only; ``None`` for any other position.
+    """
+    if config.get("macd_rsi_enabled", False) is not True:
+        return None, None
+    profile = macd_rsi_profile(config, str(config.get("symbol") or DEFAULTS["symbol"]))
+    exit_hook = None
+    if config.get("macd_rsi_indicator_exit_enabled", False) is True:
+        def exit_hook(pos, now):
+            side = runtime.log.lot_side(pos)
+            if side is None:
+                return None
+            if bar_stage is None or getattr(bar_stage, "mode", "off") != "on":
+                return MacdRsiExitVerdict(
+                    None, reason="no chart to read: the Webull bar book is not 'on'")
+            series = bar_stage.trading_series("1m", now)
+            if series is None:
+                return MacdRsiExitVerdict(
+                    None, reason=f"no chart to read: {bar_stage.reason('1m', now)}")
+            er = macd_rsi_exit_reading(side, series.bars, opened_at=pos.opened_at or now,
+                                       now=now, profile=profile)
+            return MacdRsiExitVerdict(er.fired, bar_closes_at=er.bar_closes_at,
+                                      reason=f"macd_rsi: {er.why}")
+
+    def take_profit_hook(pos):
+        return profile.take_profit_dollars if runtime.log.lot_side(pos) is not None else None
+
+    return exit_hook, take_profit_hook
+
+
+def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
+                     bar_stage_mode: str) -> str:
+    """Say, at every boot, what the MACD/RSI strategy is, every number and where it came from.
+
+    The line says plainly that this is a decision to run the operator's rule on paper and not a
+    measured edge, that it is paper only (pinned off on a prod profile), and which switch rolls it
+    back. A source that asked for a value the prod profile replaced is said so, never shown as
+    obeyed. At ERROR when it is on but the Webull bar book is not ``on`` (it would read nothing).
+    Never raises: this runs in ``build``.
+    """
+    try:
+        sources = value_sources(MACD_RSI_BOOT_KEYS, built_in, rows, env=env)
+        for key in MACD_RSI_BOOT_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                shipped = DEFAULTS.get(key)
+                try:
+                    if isinstance(shipped, bool):
+                        asked = str(raw).strip().lower() in ("1", "true", "yes", "on")
+                    elif isinstance(shipped, (int, float)):
+                        asked = float(raw)
+                    else:
+                        asked = raw
+                except (TypeError, ValueError):
+                    asked = raw
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"{sources[key]}, asked {asked!r}, pinned to {config[key]!r} "
+                                f"by the {config.get('profile', '?')} profile")
+        on = config.get("macd_rsi_enabled") is True
+        values = "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]" for k in MACD_RSI_BOOT_KEYS)
+        if on:
+            text = (f"ON: the operator's MACD/RSI rule runs on PAPER money, in the "
+                    f"{config.get('macd_rsi_first_signal_min')}-"
+                    f"{config.get('macd_rsi_last_signal_min')} minute window after the open "
+                    f"(09:50-15:00 ET by default): a CALL when RSI(14) is at or under "
+                    f"{config.get('macd_rsi_rsi_low')} and the MACD histogram is under zero and "
+                    f"has just turned up on the newest CLOSED five-minute bar, a PUT at or over "
+                    f"{config.get('macd_rsi_rsi_high')} with the histogram over zero and just "
+                    f"turned down; ADX under {config.get('macd_rsi_adx_flat')} is flat and "
+                    f"ignored; the opening drive's contract selection, every order through the "
+                    f"risk rules, at most {config.get('macd_rsi_max_fires_per_day')} entries a "
+                    f"day and one open position; exit at a fresh printed bid "
+                    f"${config.get('macd_rsi_take_profit_dollars')} a contract above the price "
+                    f"paid, or in profit when RSI crosses {config.get('macd_rsi_rsi_exit')} or "
+                    f"the histogram turns "
+                    f"({'on' if config.get('macd_rsi_indicator_exit_enabled') is True else 'OFF'}"
+                    f"). A DECISION to run the operator's rule on paper, NOT a measured edge: "
+                    f"the repository's own 8-year study of a near cousin found none (+0.58 bp at "
+                    f"30 minutes, t +0.25; the sell-on-reversal exit -4.77 bp, t -1.68). R17 "
+                    f"still refuses every order on 19-22 Oct 2026 (TSLA earnings 21 Oct after "
+                    f"the close): it records its signals and the refusals, and the first possible "
+                    f"order is Fri 23 Oct. Rollback: set macd_rsi_enabled false, then a restart")
+        else:
+            text = ("OFF: the strategy proposes nothing, records nothing and its exit hooks are "
+                    "not built (paper only; pinned off on a prod profile; one settings row, "
+                    "macd_rsi_enabled true, turns it on)")
+        line = f"macd_rsi {text}. Values and where they came from: {values}"
+        log.info("%s", line)
+        if on and bar_stage_mode != "on":
+            log.error("macd_rsi is ON but the Webull bar book is %r, not 'on': the rule has no "
+                      "bars it may read and will signal NOTHING (set TBOT_WEBULL_BARS=on)",
+                      bar_stage_mode)
+        return line
+    except Exception:
+        log.exception("could not report the MACD/RSI strategy; trading is unaffected")
+        return ""
+
+
 def _note_discovered_decision(conn, order, *, ladder, underlying: str) -> None:
     """Give a reconcile-discovered ENTRY the ``decision`` row a live one gets.
 
@@ -5863,7 +6479,8 @@ def decision_levels(config: dict) -> tuple[float, float]:
 def _make_proposer(config: dict, state: DashboardState,
                    drive_log: OpeningDriveLog | None = None, *,
                    desk_fires: dict | None = None,
-                   bar_stage: _BarStage | None = None):
+                   bar_stage: _BarStage | None = None,
+                   macd_rsi: MacdRsiRuntime | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -6024,6 +6641,18 @@ def _make_proposer(config: dict, state: DashboardState,
                 snapshot, result, config=config, state=state,
                 drive_log=drive_log, surface=view.surface, asof=asof,
                 view=view, bar_stage=bar_stage)
+        # The MACD/RSI strategy (docs/macd-rsi.md), an isolated proposer beside the drive: it
+        # shares the drive's contract selection and nothing else, and every intent it builds still
+        # faces all of `evaluate`. Its own try, so a defect here costs its own candidate and not
+        # the drive's or the news path's. With the switch off (or no runtime) it adds nothing.
+        if macd_rsi is not None:
+            try:
+                drive_intents = drive_intents + _macd_rsi_intents(
+                    snapshot, result, config=config, state=state, runtime=macd_rsi,
+                    surface=view.surface, asof=asof, view=view, bar_stage=bar_stage)
+            except Exception as exc:
+                log.exception("macd_rsi: the proposer raised; no MACD/RSI order this cycle")
+                result.errors.append(f"macd_rsi: {type(exc).__name__}: {exc}")
         # Everything `build_view` could not measure, recorded on EVERY cycle.
         #
         # This line used to sit four lines below, inside the `best_reading is
@@ -8537,6 +9166,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     drive_log = OpeningDriveLog(
         path=Path(config["data_dir"]) / "opening_drive.json")
     dashboard.opening_drive_log = drive_log
+    # The MACD/RSI strategy's durable state (docs/macd-rsi.md): fires taken, lots it opened, its last
+    # sale. Beside the drive's file for the same reason: an in-memory flag is reset by exactly the
+    # event it exists to survive. Inert unless `macd_rsi_enabled`.
+    macd_runtime = MacdRsiRuntime(log=MacdRsiLog(Path(config["data_dir"]) / "macd_rsi.json"))
 
     dashboard.regime_reader = get_regime
     dashboard.chain_router = chain_router
@@ -8593,6 +9226,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # from the ledger so a restart does not forget a fill a minute old, and
     # written by `_on_order` on every desk fill -- submitted or discovered.
     desk_fires = _desk_fires_from_ledger(conn)
+    if config.get("macd_rsi_enabled") is True:
+        # The ledger is the record of which lots this strategy opened and sold; the file is the
+        # fast path. A fill the file missed (a crash between the fill and the write) is found here.
+        macd_runtime.log.seed_from_ledger(conn, strategy=MACD_RSI)
     # Late fills discovery booked, for `Application._learn` to record: they
     # never reach `result.orders`. See `Application.discovered_entries`.
     discovered_entries: list = []
@@ -8603,6 +9240,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # network-backed mirror path behind it.
         _note_opening_drive(drive_log, order)
         _note_desk_fire(desk_fires, order)
+        _note_macd_rsi(macd_runtime.log, order)
         if isinstance(order, DiscoveredBooking):
             discovered_entries.append(order)
             # `engine` is assigned below, after this closure is defined --
@@ -8766,6 +9404,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # `Engine._trend_verdict`, fed by `fetch_bars` below. "act" on paper, "off" pinned on
         # prod (`PROD_PINNED`).
         trend_mode=str(config["exit_trend_mode"]),
+        # MACD-RSI: the new indicator-exit rung, ON only while the strategy itself is on (paper;
+        # both are pinned off on a prod profile). The field's dataclass default is OFF, so every
+        # other `ExitRules` is unaffected.
+        macd_rsi_exit_enabled=(config.get("macd_rsi_enabled") is True
+                               and config.get("macd_rsi_indicator_exit_enabled") is True),
         # EXIT-FILL (13 Oct 2026): how an exit is OFFERED, the one place the two counts reach
         # the engine, off the same post-`apply_overlay` `config`. Paper: 3 ticks and one retry;
         # a prod profile is pinned at 0 and 0 (`EXIT_FILL_PINNED`). The fields' dataclass
@@ -8777,6 +9420,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_exit_fill(config, _built_in, _settings_rows, _merged_env)
     _report_chart_gate(config, _built_in, _settings_rows, _merged_env)
     _report_drive_trigger(config, _built_in, _settings_rows, _merged_env)
+    _report_macd_rsi(config, _built_in, _settings_rows, _merged_env,
+                     bar_stage_mode=bar_stage.mode)
+    macd_exit_hook, macd_take_profit_hook = _macd_rsi_hooks(config, bar_stage, macd_runtime)
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,
@@ -8808,7 +9454,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         fetch_news=news_poller,
         fetch_chain=get_chain,
         propose=_make_proposer(config, dashboard, drive_log,
-                               desk_fires=desk_fires, bar_stage=bar_stage),
+                               desk_fires=desk_fires, bar_stage=bar_stage,
+                               macd_rsi=macd_runtime),
         on_order=_on_order,
         known_order_key=_known_order_key,
         marks=get_marks,
@@ -8821,6 +9468,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # fetched this cycle, and it never raises.
         fetch_bars=(lambda at: bar_stage.trading_series("1m", at)
                     if bar_stage.mode == "on" else None),
+        # MACD-RSI: the two hooks that tell the exit stage which lots this strategy opened (the
+        # engine does not know a lot's origin): the indicator exit's verdict and the lot's own
+        # take-profit. `None` (the strategy off, or a prod profile) leaves the exit stage as it was.
+        macd_rsi_exit=macd_exit_hook,
+        macd_rsi_take_profit=macd_take_profit_hook,
         dry_run=bool(config["dry_run"]),
         # EXIT-FILL: the freshest printed bid of one held contract, for an in-cycle exit retry.
         # Built only while the retry is on and this is not a reporting process; `None` leaves
@@ -8923,6 +9575,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         bar_stage=bar_stage,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         option_book=option_book,
+        macd_rsi=macd_runtime,
         premarket=premarket, _premarket_feed=premarket_feed,
         quote_reader=quote_reader,
                        spot_rotation=spot_rotation,

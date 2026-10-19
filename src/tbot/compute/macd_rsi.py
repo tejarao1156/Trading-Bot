@@ -41,7 +41,7 @@ a desk reading would silently never act. It is an isolated proposer beside the o
 * *Closed bars only.* A five-minute bar is closed when its fifth minute has closed
   (``aggregate_bars``: all five one-minute bars present and final, and the bucket ended at least
   ``FINAL_GRACE_S`` before ``now``). The forming bar is never read.
-* *Signals fire on a bar's close and fill on the next.* :func:`decide` only ever speaks about the
+* *Signals fire on a bar's close and fill on the next.* :func:`evaluate_bars` only ever speaks about the
   slot that has just CLOSED; the order is proposed on a cycle after it, and a signal more than one
   bar old is dropped (:data:`SIGNAL_VALID_S`).
 * *Eastern dates.* The window and the session come from the exchange calendar on the Eastern date
@@ -78,6 +78,7 @@ __all__ = [
     "ADX_PERIOD",
     "BAR_S",
     "DECISION_STATUSES",
+    "MACD_RSI_CONFIDENCE",
     "MAX_HOLES",
     "RSI_PERIOD",
     "SIGNAL_CALL",
@@ -88,12 +89,12 @@ __all__ = [
     "BarReading",
     "Decision",
     "ExitReading",
-    "Params",
+    "MacdRsiProfile",
     "adx",
     "closed_five_minute_bars",
-    "decide",
+    "evaluate_bars",
     "exit_reading",
-    "params_from_config",
+    "profile_from_config",
     "read_five",
     "window_bounds",
 ]
@@ -101,6 +102,11 @@ __all__ = [
 STRATEGY = "macd_rsi"
 """Written into every intent's ``meta`` (``strategy``, ``carried_by``, ``event_class``) so the
 learning loop and the ledger grade this path on its own."""
+
+MACD_RSI_CONFIDENCE = 0.55
+"""The belief recorded behind an entry. Not a forecast and not an edge: the lowest confidence at
+which this bot acts at all, the same constant the opening drive records. It is compared with
+nothing; the capability ladder's ceiling still holds it down (``min`` with the level's ceiling)."""
 
 SIGNAL_CALL = "macd_rsi_call"
 SIGNAL_PUT = "macd_rsi_put"
@@ -130,27 +136,40 @@ _SESSION_BARS = 78
 
 DECISION_STATUSES: tuple[str, ...] = (
     "signal", "flat-ignored", "no-signal", "warming", "stale", "gap", "no-bars", "out-of-window")
-"""What :func:`decide` can conclude. ``signal`` is the only one that can lead to an order; the
+"""What :func:`evaluate_bars` can conclude. ``signal`` is the only one that can lead to an order; the
 others are recorded as what they are (never merged into "no signal")."""
 
 
 # ----------------------------------------------------------------------------- parameters
 @dataclass(frozen=True, slots=True)
-class Params:
-    """The six numbers of the rule, read from configuration (all bounded; see ``config_table``)."""
+class MacdRsiProfile:
+    """Everything the rule needs to know about ONE underlying, in one frozen value.
 
+    The rule itself is symbol-agnostic: no symbol appears in this module's logic, and every number
+    that could differ between underlyings (the RSI lines, the ADX flat line, the window, the profit
+    target, the day's fires cap) arrives here. Today one profile is built, from configuration
+    (:func:`profile_from_config`), for the one underlying this bot trades; a watcher for another
+    underlying would build its own profile and call :func:`evaluate_bars` unchanged.
+    """
+
+    symbol: str
     rsi_low: float
     rsi_high: float
     rsi_exit: float
     adx_flat: float
-    first_min: float
+    window_start_min: float
     """Minutes after the official open of the FIRST bar close a signal may come from (20 = 09:50)."""
-    last_min: float
+    window_end_min: float
     """Minutes after the official open of the LAST bar close a signal may come from (330 = 15:00)."""
-    take_profit: float
+    take_profit_dollars: float
     """Dollars a contract above the price paid at which a lot THIS strategy opened is sold (30): the
     operator's "$30-$40 per trade". Read by the app's exit hook; it replaces the global $12 tier for
     those lots only."""
+    max_fires_per_day: int
+    """Entries per Eastern day. Read as a CEILING: anything that is not a whole number from 0 to
+    the bound is 0 (refuse), never the default (loosen)."""
+    rsi_period: int = RSI_PERIOD
+    adx_period: int = ADX_PERIOD
 
 
 _PARAM_KEYS: dict[str, str] = {
@@ -158,12 +177,15 @@ _PARAM_KEYS: dict[str, str] = {
     "rsi_high": "macd_rsi_rsi_high",
     "rsi_exit": "macd_rsi_rsi_exit",
     "adx_flat": "macd_rsi_adx_flat",
-    "first_min": "macd_rsi_first_signal_min",
-    "last_min": "macd_rsi_last_signal_min",
-    "take_profit": "macd_rsi_take_profit_dollars",
+    "window_start_min": "macd_rsi_first_signal_min",
+    "window_end_min": "macd_rsi_last_signal_min",
+    "take_profit_dollars": "macd_rsi_take_profit_dollars",
 }
 """Literal keys (not an f-string) so ``test_every_config_key_is_either_read_or_listed_as_pending``
 finds each as a constant in the AST."""
+
+_FIRES_KEY = "macd_rsi_max_fires_per_day"
+_FIRES_BOUND = 10
 
 _PARAM_RANGES: dict[str, tuple[float, float]] = {
     "macd_rsi_rsi_low": (10.0, 45.0),
@@ -195,19 +217,38 @@ def _number(config: Mapping, key: str) -> float:
     return float(raw)
 
 
-def params_from_config(config: Mapping) -> Params:
-    """The rule's numbers from ``config``. Never raises; a bad value is the shipped default."""
-    return Params(**{field: _number(config, key) for field, key in _PARAM_KEYS.items()})
+def _fires_cap(config: Mapping) -> int:
+    """The day's entries cap as a whole number, read as a CEILING: unreadable means 0, not default.
+
+    ``opening_drive_max_fires_per_day`` is protected the same way (a sign typo must refuse, not
+    loosen to the paper default). A value over the bound is held at the bound.
+    """
+    raw = config.get(_FIRES_KEY, DEFAULTS[_FIRES_KEY])
+    if (isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw)
+            or raw != int(raw) or raw < 0):
+        if (_FIRES_KEY, repr(raw)) not in _REPORTED:
+            _REPORTED.add((_FIRES_KEY, repr(raw)))
+            log.error("%s=%r is not a whole number from 0 to %d; the MACD/RSI strategy takes NO "
+                      "entries until it is fixed", _FIRES_KEY, raw, _FIRES_BOUND)
+        return 0
+    return min(int(raw), _FIRES_BOUND)
 
 
-def window_bounds(session: Session, params: Params) -> tuple[dt.datetime, dt.datetime]:
+def profile_from_config(config: Mapping, symbol: str) -> MacdRsiProfile:
+    """The profile for ``symbol`` from ``config``. Never raises; a bad dial is the shipped default,
+    a bad fires cap is zero entries."""
+    values = {field: _number(config, key) for field, key in _PARAM_KEYS.items()}
+    return MacdRsiProfile(symbol=symbol, max_fires_per_day=_fires_cap(config), **values)
+
+
+def window_bounds(session: Session, profile: MacdRsiProfile) -> tuple[dt.datetime, dt.datetime]:
     """``(first, last)``: the bar CLOSES a signal may come from, inclusive, on ``session``.
 
-    ``first`` is ``open + first_min`` (09:50) and ``last`` is ``open + last_min`` (15:00) but never
+    ``first`` is ``open + window_start_min`` (09:50) and ``last`` is ``open + window_end_min`` (15:00) but never
     later than the close (an early-close day ends at 13:00, and 15:00 would be after it).
     """
-    first = session.open + dt.timedelta(minutes=params.first_min)
-    last = min(session.open + dt.timedelta(minutes=params.last_min), session.close)
+    first = session.open + dt.timedelta(minutes=profile.window_start_min)
+    last = min(session.open + dt.timedelta(minutes=profile.window_end_min), session.close)
     return first, last
 
 
@@ -373,7 +414,7 @@ def _finite(*values: float | None) -> bool:
     return all(v is not None and math.isfinite(v) for v in values)
 
 
-def read_five(five: Sequence[Bar], now: dt.datetime) -> BarReading:
+def read_five(five: Sequence[Bar], now: dt.datetime, profile: MacdRsiProfile) -> BarReading:
     """The indicators on the newest of ``five`` (closed five-minute bars, oldest first).
 
     Order of the refusals, each recorded as itself: no bars at all (``no-bars``); the newest served
@@ -401,19 +442,19 @@ def read_five(five: Sequence[Bar], now: dt.datetime) -> BarReading:
                                 f"{age / 60:.1f} minutes ago, past the "
                                 f"{STALE_BAR_PERIODS * BAR_S / 60:.0f} the rule allows"), **base)
 
-    series = BarSeries("TSLA", "5m", list(five)).regular_session().gap_adjusted()
+    series = BarSeries(profile.symbol, "5m", list(five)).regular_session().gap_adjusted()
     bars = series.bars
     closes = [b.close for b in bars]
     if not _finite(*closes) or any(c <= 0.0 for c in closes):
         return BarReading(state="gap", why="a closed bar carries no usable close", **base)
-    r = rsi(closes, RSI_PERIOD)
+    r = rsi(closes, profile.rsi_period)
     m = macd(closes)
-    a = adx([b.high for b in bars], [b.low for b in bars], closes, ADX_PERIOD)
+    a = adx([b.high for b in bars], [b.low for b in bars], closes, profile.adx_period)
     h0, h1, h2 = m.histogram[-1], m.histogram[-2], m.histogram[-3]
     if not _finite(r[-1], r[-2], h0, h1, h2, a[-1]):
         return BarReading(
             state="warming", why=(f"{len(bars)} closed five-minute bars; RSI and MACD publish "
-                                  f"nothing before their warm-up and ADX needs {2 * ADX_PERIOD}"),
+                                  f"nothing before their warm-up and ADX needs {2 * profile.adx_period}"),
             **base)
     last3 = bars[-3:]
     if not (_is_next(last3[0], last3[1]) and _is_next(last3[1], last3[2])):
@@ -503,7 +544,8 @@ class Decision:
                 f"ADX {r.adx:.1f} -- {self.reason}")
 
 
-def decide(one_minute: Sequence[Bar], now: dt.datetime, params: Params) -> Decision:
+def evaluate_bars(one_minute: Sequence[Bar], profile: MacdRsiProfile,
+                  now: dt.datetime) -> Decision:
     """The rule on the newest closed five-minute bar at ``now``. Pure; ``ValueError`` on a naive clock.
 
     The ladder, cheapest and most often decisive first, so the reason returned is the binding one:
@@ -524,10 +566,10 @@ def decide(one_minute: Sequence[Bar], now: dt.datetime, params: Params) -> Decis
     local = now.astimezone(ET)
     session = session_for(local.date())
     five = closed_five_minute_bars(one_minute, now)
-    reading = read_five(five, now)
+    reading = read_five(five, now, profile)
     if session is None:
         return Decision(now, "out-of-window", "the market is closed today", reading)
-    first, last = window_bounds(session, params)
+    first, last = window_bounds(session, profile)
     slot_close: dt.datetime | None = None
     if session.open <= local < session.close:
         slots = int((local - session.open - dt.timedelta(seconds=FINAL_GRACE_S)).total_seconds()
@@ -559,17 +601,17 @@ def decide(one_minute: Sequence[Bar], now: dt.datetime, params: Params) -> Decis
     r = reading
     assert r.rsi is not None and r.hist is not None and r.hist_prev is not None
     assert r.hist_prev2 is not None and r.adx is not None
-    call = (r.rsi <= params.rsi_low and r.hist < 0.0 and r.hist > r.hist_prev
+    call = (r.rsi <= profile.rsi_low and r.hist < 0.0 and r.hist > r.hist_prev
             and r.hist_prev <= r.hist_prev2)
-    put = (r.rsi >= params.rsi_high and r.hist > 0.0 and r.hist < r.hist_prev
+    put = (r.rsi >= profile.rsi_high and r.hist > 0.0 and r.hist < r.hist_prev
            and r.hist_prev >= r.hist_prev2)
     if not (call or put):
-        return Decision(now, "no-signal", _why_not(r, params), reading, in_window=True, slot_ts=slot_ts)
+        return Decision(now, "no-signal", _why_not(r, profile), reading, in_window=True, slot_ts=slot_ts)
     side = "call" if call else "put"
-    if r.adx < params.adx_flat:
+    if r.adx < profile.adx_flat:
         return Decision(
             now, "flat-ignored",
-            f"ADX {r.adx:.1f} is under {params.adx_flat:g}: a flat market has no trend to "
+            f"ADX {r.adx:.1f} is under {profile.adx_flat:g}: a flat market has no trend to "
             f"reverse, so the {side} signal is ignored", reading, side=side, in_window=True, slot_ts=slot_ts)
     age = (now - closes_at).total_seconds()
     if age > SIGNAL_VALID_S:
@@ -580,14 +622,14 @@ def decide(one_minute: Sequence[Bar], now: dt.datetime, params: Params) -> Decis
     return Decision(
         now, "signal",
         (f"RSI {r.rsi:.1f} {'<=' if call else '>='} "
-         f"{params.rsi_low if call else params.rsi_high:g} and the MACD histogram "
+         f"{profile.rsi_low if call else profile.rsi_high:g} and the MACD histogram "
          f"{r.hist:+.3f} is {'under' if call else 'over'} zero and just turned "
          f"{'up' if call else 'down'} (from {r.hist_prev:+.3f}, before that {r.hist_prev2:+.3f}); "
-         f"ADX {r.adx:.1f} is over {params.adx_flat:g}"),
+         f"ADX {r.adx:.1f} is over {profile.adx_flat:g}"),
         reading, side=side, in_window=True, slot_ts=slot_ts)
 
 
-def _why_not(r: BarReading, p: Params) -> str:
+def _why_not(r: BarReading, p: MacdRsiProfile) -> str:
     """The first condition that failed, in words (for the recorded row and the page)."""
     assert r.rsi is not None and r.hist is not None and r.hist_prev is not None
     assert r.hist_prev2 is not None
@@ -637,7 +679,7 @@ class ExitReading:
 
 
 def exit_reading(side: str, one_minute: Sequence[Bar], *, opened_at: dt.datetime,
-                 now: dt.datetime, params: Params) -> ExitReading:
+                 now: dt.datetime, profile: MacdRsiProfile) -> ExitReading:
     """Whether the chart says to sell a ``side`` ("call"/"put") lot filled at ``opened_at``.
 
     **Semantics, not a recipe.** Only the NEWEST closed five-minute bar speaks, and only if it
@@ -657,7 +699,7 @@ def exit_reading(side: str, one_minute: Sequence[Bar], *, opened_at: dt.datetime
     if side not in ("call", "put"):
         return ExitReading(None, f"unreadable lot side {side!r}")
     five = closed_five_minute_bars(one_minute, now)
-    reading = read_five(five, now)
+    reading = read_five(five, now, profile)
     if reading.state != "ok":
         return ExitReading(None, f"no chart to read: {reading.why}")
     assert reading.closes_at is not None
@@ -668,13 +710,13 @@ def exit_reading(side: str, one_minute: Sequence[Bar], *, opened_at: dt.datetime
     assert reading.rsi is not None and reading.rsi_prev is not None
     assert reading.hist is not None and reading.hist_prev is not None
     if side == "call":
-        crossed = reading.rsi_prev <= params.rsi_exit < reading.rsi
+        crossed = reading.rsi_prev <= profile.rsi_exit < reading.rsi
         turned = reading.hist < reading.hist_prev
-        level = params.rsi_exit
+        level = profile.rsi_exit
         what = ("RSI crossed up through {lvl:g} ({a:.1f} to {b:.1f})",
                 "the MACD histogram turned down ({h1:+.3f} after {h0:+.3f})")
     else:
-        level = 100.0 - params.rsi_exit
+        level = 100.0 - profile.rsi_exit
         crossed = reading.rsi_prev >= level > reading.rsi
         turned = reading.hist > reading.hist_prev
         what = ("RSI crossed down through {lvl:g} ({a:.1f} to {b:.1f})",

@@ -3,7 +3,7 @@
 
 An **analysis tool, off the trading path**. It reads the bot's own recorded Webull bars
 (``<data-dir>/bars/webull-<date>.jsonl``, in place, never written), runs the SAME pure module the
-bot runs (``tbot.compute.macd_rsi``: ``decide`` and ``exit_reading``) at a simulated cycle clock
+bot runs (``tbot.compute.macd_rsi``: ``evaluate_bars`` and ``exit_reading``) at a simulated cycle clock
 after every five-minute close in the 09:50 to 15:00 ET window, and prints every raw signal with its
 indicator values, so the operator can see the rule on real days. No network, no orders, no model,
 nothing imported from a trading adapter.
@@ -49,8 +49,9 @@ DEFAULT_DAYS = ("2026-10-13", "2026-10-14", "2026-10-15", "2026-10-16")
 HISTORY_SESSIONS = 6
 """Recorded sessions loaded before the replayed day: the warm-up the live book would have."""
 
-SHIPPED = m.Params(rsi_low=30.0, rsi_high=70.0, rsi_exit=50.0, adx_flat=20.0, first_min=20.0,
-                   last_min=330.0, take_profit=30.0)
+SHIPPED = m.MacdRsiProfile(
+    symbol=SYMBOL, rsi_low=30.0, rsi_high=70.0, rsi_exit=50.0, adx_flat=20.0,
+    window_start_min=20.0, window_end_min=330.0, take_profit_dollars=30.0, max_fires_per_day=4)
 """The shipped paper defaults (``config.DEFAULTS``); passed explicitly so the replay does not depend
 on a settings row."""
 
@@ -147,7 +148,7 @@ def grade(minutes, closes_at: dt.datetime, side: str, session) -> dict[int, floa
     return out
 
 
-def exit_after(side: str, minutes, signal_closes: dt.datetime, session, params: m.Params,
+def exit_after(side: str, minutes, signal_closes: dt.datetime, session, profile: m.MacdRsiProfile,
                *, offset_s: float, recorded_finality: bool):
     """The first later five-minute close at which the exit reading fires, and the return then."""
     fill = bar_open_at(minutes, signal_closes)
@@ -158,7 +159,7 @@ def exit_after(side: str, minutes, signal_closes: dt.datetime, session, params: 
     while session is not None and t < session.close:
         now = t + dt.timedelta(seconds=offset_s)
         bars = served(minutes, now, recorded_finality=recorded_finality)
-        reading = m.exit_reading(side, bars, opened_at=signal_closes, now=now, params=params)
+        reading = m.exit_reading(side, bars, opened_at=signal_closes, now=now, profile=profile)
         if reading.fired:
             px = bar_open_at(minutes, t)
             ret = None if px is None else sign * (px / fill - 1.0) * 1e4
@@ -167,7 +168,7 @@ def exit_after(side: str, minutes, signal_closes: dt.datetime, session, params: 
     return None
 
 
-def replay_day(book: BarBook, day: dt.date, params: m.Params, *, offset_s: float,
+def replay_day(book: BarBook, day: dt.date, profile: m.MacdRsiProfile, *, offset_s: float,
                recorded_finality: bool, verify: bool) -> dict[str, int]:
     session = session_for(day)
     counts: dict[str, int] = {}
@@ -178,12 +179,12 @@ def replay_day(book: BarBook, day: dt.date, params: m.Params, *, offset_s: float
     have = sum(1 for ts in minutes if ts.astimezone(ET).date() == day)
     print(f"\n== {day:%a %d %b %Y}: {have} recorded one-minute bars on the day, "
           f"{len(minutes)} across the {HISTORY_SESSIONS}-session history")
-    first, last = m.window_bounds(session, params)
+    first, last = m.window_bounds(session, profile)
     close = first
     while close <= last:
         now = close + dt.timedelta(seconds=offset_s)
         bars = served(minutes, now, recorded_finality=recorded_finality)
-        d = m.decide(bars, now, params)
+        d = m.evaluate_bars(bars, profile, now)
         counts[d.status] = counts.get(d.status, 0) + 1
         if d.side is not None or d.status in ("warming", "gap", "stale", "no-bars"):
             r = d.reading
@@ -197,7 +198,7 @@ def replay_day(book: BarBook, day: dt.date, params: m.Params, *, offset_s: float
                 shown = ", ".join(f"{h}m {v:+.1f} bp" if isinstance(v, float) else f"{h}m {v}"
                                   for h, v in g.items())
                 print(f"           underlying from the next-bar open: {shown}")
-                ex = exit_after(d.side, minutes, close, session, params, offset_s=offset_s,
+                ex = exit_after(d.side, minutes, close, session, profile, offset_s=offset_s,
                                 recorded_finality=recorded_finality)
                 if ex is None:
                     print("           exit reading: never fired before the close")
