@@ -237,9 +237,13 @@ def test_a_slow_answer_inside_the_bound_is_not_severed(tmp_path, ledger):
         mirror = PostgresMirror(dsn=server.dsn,
                                 queue_path=tmp_path / "q.db")
         mirror.statement_timeout_s = 2.0
+        # A slow server spends the whole stage budget on the first cycle (the
+        # schema apply), so the wait follows the budget: a fixed 15 s was the
+        # old 12 s budget plus room, and failed at 15.05 s when it became 15 s.
+        wait = mirror.stage_budget_s + 5.0
         for _ in range(3):
             finished, copied, _took = _run_bounded(
-                lambda: mirror.mirror_local(ledger), wait=15.0)
+                lambda: mirror.mirror_local(ledger), wait=wait)
             assert finished
             assert copied == 0
             # Each cycle re-asks nothing: the probes are cached per connection,

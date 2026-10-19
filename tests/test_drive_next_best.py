@@ -182,13 +182,21 @@ def test_a_held_contract_on_another_strike_excluded_the_top_candidate():
         assert got is not None and got.occ_symbol == top.occ_symbol, held
 
     # and every held contract is excluded, one after the other, down the whole ranking
+    # Bounded by the size of the book: with the held exclusion reinstated as a defect the pick
+    # is the same contract for ever, and an open-ended ``while`` here hung the suite (one core
+    # at 100% for over ten minutes, the FINAL-INTEGRATION verifier's H1). A regression must
+    # FAIL, so the loop can run at most once per contract in the book.
     held: set[str] = set()
     order = []
-    while (got := _pick(book, cfg, held=held)) is not None:
+    for _ in range(len(book.quotes)):
+        got = _pick(book, cfg, held=held)
+        if got is None:
+            break
         order.append(got.occ_symbol)
         held.add(got.occ_symbol)
     assert order == [top.occ_symbol, second.occ_symbol, other_strike.occ_symbol,
                      other_expiry.occ_symbol], order
+    assert _pick(book, cfg, held=held) is None, "the ranking was not exhausted within the book"
 
 
 def test_the_only_candidate_being_held_was_filed_as_nothing_in_the_band():
@@ -470,7 +478,12 @@ def test_the_held_set_was_read_from_a_different_book_than_r2s():
     tree = ast.parse((SRC / "app.py").read_text())
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
              and isinstance(n.func, ast.Name) and n.func.id == "held_contracts"]
-    assert len(calls) == 1, "the proposer must read the held set exactly once per cycle"
+    # Once for the drive and once for the MACD/RSI strategy's own proposer (MACD-RSI, 18 Oct 2026),
+    # each from the portfolio it was handed, each once per cycle; nothing else may read it.
+    owners = sorted(fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
+                    for c in ast.walk(fn) if c in calls)
+    assert len(calls) == 2 and set(owners) == {"_opening_drive_intents", "_macd_rsi_intents"}, (
+        f"each proposer must read the held set exactly once per cycle: {owners}")
 
 
 # ====================================================================== the rich-expiry band

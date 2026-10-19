@@ -13,12 +13,14 @@ Every fixture below was written after a leak was measured, not in anticipation
 of one. The measurement is in each docstring.
 """
 import ast
+import contextlib
 import datetime as dt
 import errno
 import functools
 import gzip
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
@@ -1028,3 +1030,98 @@ def _unstamped_commission():
     fees._commission_per_contract = None
     yield
     fees._commission_per_contract = None
+
+
+# ----------------------------------------------- the root logger, put back after each test
+def _is_pytests_own_handler(handler: logging.Handler) -> bool:
+    """pytest's capture handlers (``LogCaptureHandler``, ``_FileHandler`` and the like).
+
+    pytest attaches its own handlers to the ROOT logger at the start of each phase of each
+    test (setup, call, teardown) and removes them again at the end of that phase. One found on
+    the root logger belongs to the phase now running: a snapshot taken in the setup phase and
+    restored in the teardown phase would put the SETUP phase's handler back on the root logger
+    for every test after this one, so these are never snapshotted, never removed and never
+    re-added here. Judged by the class's module, as ``test_webull_stream_probe`` judges the
+    SDK loggers' handlers.
+    """
+    return type(handler).__module__.startswith("_pytest")
+
+
+@contextlib.contextmanager
+def root_logger_restored():
+    """The root logger's handlers, level, propagation and ``logging.raiseExceptions``, snapshotted
+    now and put back on leaving, whatever the body did to them.
+
+    Handlers added inside the block are removed (and closed); handlers that were there on entry
+    and were taken off (``logging.basicConfig(force=True)`` removes and closes every one) are put
+    back. pytest's own capture handlers are left to pytest (see
+    :func:`_is_pytests_own_handler`). Yields the root logger.
+    """
+    root = logging.getLogger()
+    kept = [h for h in root.handlers if not _is_pytests_own_handler(h)]
+    level, propagate = root.level, root.propagate
+    raise_exceptions = logging.raiseExceptions
+    try:
+        yield root
+    finally:
+        for handler in list(root.handlers):
+            if handler not in kept and not _is_pytests_own_handler(handler):
+                root.removeHandler(handler)
+                with contextlib.suppress(OSError, ValueError):  # a stream that is already gone
+                    handler.close()
+        for handler in kept:
+            if handler not in root.handlers:
+                root.addHandler(handler)
+        root.setLevel(level)
+        root.propagate = propagate
+        logging.raiseExceptions = raise_exceptions
+
+
+@pytest.fixture(autouse=True)
+def _a_test_leaves_the_root_logger_as_it_found_it():
+    """No test's logging setup survives that test.
+
+    ``app.build`` runs ``configure_logging()`` = ``logging.basicConfig(force=True)``, which
+    binds a root ``StreamHandler`` to whatever ``sys.stderr`` is at that moment. Under
+    ``capsys`` that is the test's own ``CaptureIO``, closed at teardown, while the handler
+    stays on the root logger for every test after it. Measured by the FINAL-DELTA verifier
+    (14 Oct 2026): ``test_the_observability_tables_had_no_writer.py::
+    test_the_account_reading_is_visible_to_an_operator`` followed by
+    ``test_the_quote_reader_leaked_its_key_and_redialled_a_dead_host.py::
+    test_every_failed_quote_request_wrote_the_data_app_key_to_stdout`` failed on base and on
+    head. The quote reader logs its already-redacted WARNING from inside an ``except`` block;
+    the stale handler raised on the closed stream; ``Handler.handleError`` printed the chained
+    exception, and the chained exception is the one text the TEST injected its sentinel key
+    into. A test about a leak failed because of a leak, in a different file, by an order only
+    the alphabet chose.
+
+    The fix is at the root and not at the one victim: every test starts with the root logger
+    it found and leaves it that way (handlers, level, propagation and ``raiseExceptions``).
+    The name sorts before every other autouse fixture here so this one is entered first and
+    left last, after anything a test's own fixtures did to the root logger.
+    ``tests/test_the_root_logger_leaked_between_tests.py`` holds it to account.
+    """
+    with root_logger_restored():
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_test_spawns_pmset():
+    """No test starts a ``pmset`` process, and none reads this machine's power.
+
+    ``tbot.ops.cadence.run_pmset`` and ``run_ioreg`` are the only subprocesses the
+    host-cadence guard starts (read-only, 2 s timeout, off the cycle). ``build()``
+    reads them once at boot and ``/api/status`` asks for them on every poll, so
+    without this every test that builds an application or hits the status route
+    would run them on the developer's Mac and be a statement about whether the
+    laptop was plugged in and its lid open. A test that cares injects its own
+    runners into ``PowerReader``; this only replaces the module's defaults, looked
+    up at call time.
+    """
+    import tbot.ops.cadence as cadence
+
+    original = cadence.run_pmset, cadence.run_ioreg
+    cadence.run_pmset = lambda timeout_s=2.0: None
+    cadence.run_ioreg = lambda timeout_s=2.0: None
+    yield original          # a test that checks the real runners asks for this fixture by name
+    cadence.run_pmset, cadence.run_ioreg = original

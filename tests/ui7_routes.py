@@ -216,7 +216,87 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     # reader has to tell apart. Synthetic, in the shape ``served_view`` serves it; long
     # sentences on purpose, because this is the panel most likely to overflow a phone.
     r["/api/research_daily"] = research_daily_payload()
+    # MACD-RSI: the operator's reversal rule on paper. Synthetic, in the shape
+    # ``_macd_rsi_payload`` serves it: a fresh state and two bars of today, one of them a signal
+    # the risk rules refused. The block is on Home, so every page test sees it drawn.
+    r["/api/macd_rsi"] = macd_rsi_payload()
+    # MACD/RSI pages: the record-only watcher's per-symbol pages in ONE read (symbol=all),
+    # in the shape ``macd_rsi_watch_view.payload_all`` serves them. Synthetic.
+    r["/api/watch_macd_rsi"] = watch_macd_rsi_payload()
     return r
+
+
+def watch_macd_rsi_payload() -> dict:
+    line = ("PAPER EXPERIMENT, NOT A MEASURED EDGE. The MACD/RSI reversal rule is being run "
+            "because the operator decided to run it. No profit is promised.")
+    reading = {"state": "ok", "why": "", "bar_ts": now_et(minutes=10), "closes_at": now_et(minutes=5),
+               "age_s": 12.0, "n_bars": 230, "holes": 0, "close": 770.1, "rsi": 47.3,
+               "rsi_prev": 46.1, "macd": 0.12, "signal": 0.10, "hist": 0.02, "hist_prev": 0.01,
+               "hist_prev2": 0.0, "adx": 24.0}
+
+    def one(symbol: str, mode: str) -> dict:
+        shadow = mode == "shadow"
+        return {
+            "paper_experiment": line, "evidence": {"doc": "docs/audit/research/macd-rsi-2026-10-18.md",
+                                                   "line": "Evidence: 0 of 12 forms made money."},
+            "available": True, "symbol": symbol, "now": now_et(seconds=1), "mode": mode,
+            "mode_note": "Record only." if shadow else "TSLA trades on the paper account.",
+            "session_date": "2026-10-23", "market_open_today": True, "watching": True,
+            "live": {"state": "LIVE", "live": True, "why": "a final one-minute bar and a recent "
+                     "watcher cycle", "cycle_at": now_et(seconds=20), "cycle_age_s": 20.0,
+                     "newest_final_1m": now_et(minutes=1), "bar_age_s": 60.0,
+                     "five_minute_bar_closes_at": now_et(minutes=5), "five_minute_age_s": 300.0,
+                     "status": "no-signal", "side": None, "reason": "RSI 47.3 is between 30 and 70",
+                     "in_window": True, "reading": reading, "phase": "session"},
+            "profile": {"rsi_low": 30.0, "rsi_high": 70.0, "adx_flat": 20.0},
+            "shadow_params": {"target_bp": 15.0, "stop_bp": 15.0, "cooloff_min": 15.0} if shadow else None,
+            "recent_bars": [], "signals": [] if shadow else None, "trades": [] if shadow else None,
+            "totals": ({"n_closed_trades": 0, "n_open": 0, "n_blocked": 0, "n_void": 0,
+                        "n_sessions": 0, "floor_sessions": 30, "insufficient": True,
+                        "label": "INSUFFICIENT: 0 of 30 sessions with a closed shadow trade. "
+                                 "These are counts, not findings.",
+                        "horizon_counts": {"30": 0, "60": 0}} if shadow else None),
+            "premarket": None,
+            "requests": {"cycles_today": 3, "asked_today": 3, "skipped_today": 0,
+                         "last_skip": None, "budget": "at most one bars request per symbol"},
+            "traded": None if shadow else {"available": True, "rows": [], "note": ""},
+            "learned": None if shadow else {
+                "name": "learned_15m", "label": "Learned profile, shadow only.", "shadow_only": True,
+                "rule": "CALL only.", "signals": [], "trades": [], "latest_bar": None,
+                "n_signals": 0, "n_closed": 0, "tally_note": ""}}
+
+    return {"available": True, "paper_experiment": line,
+            "symbols": {"TSLA": one("TSLA", "traded"), "SPY": one("SPY", "shadow"),
+                        "QQQ": one("QQQ", "shadow")}}
+
+
+def macd_rsi_payload() -> dict:
+    bar = {"day": "2026-10-23", "side": None, "reason": "RSI 52.0 is between 30 and 70",
+           "rsi": 52.0, "hist": 0.05, "hist_prev": 0.04, "adx": 25.0, "outcome": "none",
+           "outcome_detail": None, "occ_symbol": None, "grade_30m": None, "grade_60m": None,
+           "ret_30m_bp": None, "ret_60m_bp": None, "bid_30m": None, "bid_60m": None,
+           "move_pct": None, "move_mult": None}
+    return {
+        "available": True, "why": "", "day": "2026-10-23", "rows_error": None,
+        "age_s": 20.0, "stale": False, "stale_why": None, "market_closed": False,
+        "cycle_seconds": 60.0, "computed_at": now_et(seconds=1),
+        "state": {
+            "as_of": now_et(seconds=20), "enabled": True, "switch_why": None, "bars_mode": "on",
+            "params": {"rsi_low": 30.0, "rsi_high": 70.0, "rsi_exit": 50.0, "adx_flat": 20.0,
+                       "window": "09:35-15:00", "max_fires": 10, "cooloff_min": 15.0,
+                       "indicator_exit": True, "take_profit_dollars": 30.0},
+            "last": {"bar_ts": now_et(minutes=10), "closes_at": now_et(minutes=5),
+                     "status": "signal", "side": "call", "reason": "RSI 27.0 <= 30",
+                     "rsi": 27.0, "macd": -0.5, "signal": -0.6, "hist": -0.09,
+                     "hist_prev": -0.12, "adx": 24.0, "close": 345.1, "age_s": 12.0},
+            "fires_today": 1, "fires_cap": 10, "open_position": None, "cooloff_until": None,
+            "note": ""},
+        "rows": [
+            {**bar, "bar_ts": now_et(minutes=15), "closes_at": now_et(minutes=10),
+             "status": "no-signal"},
+            {**bar, "bar_ts": now_et(minutes=10), "closes_at": now_et(minutes=5),
+             "status": "signal", "side": "call", "reason": "RSI 27.0 <= 30", "rsi": 27.0,
+             "outcome": "refused-by-R17", "outcome_detail": "R17: earnings blackout"}]}
 
 
 def research_daily_payload() -> dict:

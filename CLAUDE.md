@@ -4,6 +4,9 @@ Read before changing anything. These are not style preferences. Every one was
 paid for by a bug that reached working code, and the test that now guards it is
 named after the mistake.
 
+Read docs/LESSONS.md before you start work. It holds the dated lessons of each
+After Action Review (the aar-loop skill, .claude/skills/aar-loop).
+
 When a request touches an area below, apply the rule without being asked. When a
 request conflicts with one, say so before building.
 
@@ -288,6 +291,10 @@ request conflicts with one, say so before building.
 - Verify facts against primary sources rather than memory. Recalled figures have
   been wrong twice here, including a published reference table.
 - `ruff check` and the full suite pass before anything is called done.
+- **The repository path contains "https:", and PYTHONPATH splits at the colon.**
+  Print `tbot.__file__` in every test run. Run worktree tests from a
+  `git archive` export to a path with no colon. On 19 Oct 2026 an import check in
+  a worktree printed the main checkout's path, so it tested main and not the branch.
 - **Outbound requests carry no identity.** No email address, name, account id or other personal identifier goes into a User-Agent, URL, header or payload sent to
   a third party. Research fetches use a neutral agent string such as `Mozilla/5.0 (compatible; research-check)`, and honour robots.txt and the site's terms. An agent put
   the operator's email in the User-Agent of about 25 fetches to six sites on 1 Oct 2026; its prompt had never said not to.

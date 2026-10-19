@@ -1574,6 +1574,61 @@ def sdk_loggers():
         yield saved
 
 
+def test_the_sdk_logger_restore_did_not_restore_anything():
+    """``sdk_loggers_restored()`` is what makes every logger-touching test in this file safe to
+    run before the next one, and nothing pinned its RESTORE half: a mutant whose restore loop did
+    nothing survived the whole file (the FINAL-DELTA verifier's T03), because the tests that use
+    it only read the state INSIDE the block. This one enters it, changes everything it promises
+    to put back -- level, propagation, ``disabled``, a handler of the SDK's own that is taken
+    away, a handler a test added, and a logger created inside the block -- leaves it, and
+    compares."""
+    sdk_own = logging.NullHandler()
+    parent = logging.getLogger("webull")
+    child = logging.getLogger("webull.zz_restore_probe_child")
+    parent.addHandler(sdk_own)
+    child.setLevel(logging.INFO)
+    child.propagate = True
+    parent_before = (parent.level, parent.propagate, parent.disabled)
+    child_before = (child.level, child.propagate, child.disabled)
+    added = logging.NullHandler()
+    fresh_name = "webull.zz_restore_probe_created_inside"
+    try:
+        with sdk_loggers_restored() as saved:
+            assert saved["webull"].handlers.count(sdk_own) == 1
+            assert fresh_name not in saved, "the premise: the logger did not exist on entry"
+            parent.setLevel(logging.CRITICAL)
+            parent.propagate = not parent.propagate
+            parent.disabled = not parent.disabled
+            parent.removeHandler(sdk_own)
+            parent.addHandler(added)
+            child.setLevel(logging.ERROR)
+            child.propagate = not child.propagate
+            child.disabled = not child.disabled
+            created = logging.getLogger(fresh_name)
+            created.setLevel(logging.CRITICAL)
+            created.propagate = False
+            created.disabled = True
+        assert (parent.level, parent.propagate, parent.disabled) == parent_before, (
+            "level, propagation or `disabled` of an existing SDK logger was not restored")
+        assert (child.level, child.propagate, child.disabled) == child_before, (
+            "a child logger was not restored")
+        assert sdk_own in parent.handlers, "an SDK handler taken off inside the block stayed off"
+        assert added not in parent.handlers, "a handler added inside the block stayed on"
+        assert (created.level, created.propagate, created.disabled) == (
+            logging.NOTSET, True, False), (
+            "a logger created inside the block stayed silenced for the next test")
+    finally:
+        # this test's own loggers and handlers go, and `webull` goes back to what it was
+        # on entry (not to a default: an earlier file may have left it in a state of its own)
+        for handler in (sdk_own, added):
+            parent.removeHandler(handler)
+        parent.setLevel(parent_before[0])
+        parent.propagate = parent_before[1]
+        parent.disabled = parent_before[2]
+        for name in (child.name, fresh_name):
+            logging.root.manager.loggerDict.pop(name, None)
+
+
 def test_a_debug_variable_made_the_sdk_print_the_headers(monkeypatch):
     """``WEBULL_API_DEBUG=sdk`` in the operator's shell makes the SDK's own
     response logger, which has its OWN level (DEBUG) and its own stderr handler,

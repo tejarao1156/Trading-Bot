@@ -35,6 +35,8 @@ __all__ = [
     "DEGRADED_JOIN_S",
     "DESK_BLOCKED_MARKERS",
     "DETECTS",
+    "HOST_GAP_DETECTS",
+    "HOST_GAP_MARKER",
     "RICH_LIFTED_SIGNAL",
     "RICH_SKIP_RULE",
     "DegradedWindow",
@@ -43,6 +45,7 @@ __all__ = [
     "SignalRecord",
     "TimestampRepair",
     "UnresolvedRows",
+    "all_degraded_windows",
     "arm_rows_by_market_date",
     "arm_slot_taken",
     "candidate_columns",
@@ -890,6 +893,11 @@ class DegradedWindow:
     """Which of `DESK_BLOCKED_MARKERS` were seen. Provenance, not decoration:
     "held back, never sent" and "sent and never filled" are different
     failures and a reader is entitled to know which one this was."""
+    source: str = "desk"
+    """Which detector found it: ``desk`` (the engine wrote EXIT NOT SENT / EXIT NOT
+    FILLING into ``rejection``) or ``host_gap`` (the loop began no cycle for part of
+    a session, written by the cycle that ended it). Defaulted, so every existing
+    construction is unchanged."""
 
     @property
     def seconds(self) -> float:
@@ -899,6 +907,11 @@ class DegradedWindow:
         return when is not None and self.start <= when <= self.end
 
     def describe(self) -> str:
+        if self.source == "host_gap":
+            # No cycle ran, so "0 blocked cycles" would read as a desk that tried.
+            return (f"{self.start.isoformat()} -> {self.end.isoformat()} "
+                    f"({self.seconds / 3600.0:.2f}h, no cycle began, "
+                    f"{'/'.join(self.markers)})")
         return (f"{self.start.isoformat()} -> {self.end.isoformat()} "
                 f"({self.seconds / 3600.0:.2f}h, {self.cycles} blocked "
                 f"cycles, {'/'.join(self.markers)})")
@@ -1030,6 +1043,41 @@ def degraded_windows(conn: sqlite3.Connection, *,
     return out
 
 
+HOST_GAP_DETECTS = "the host ran no cycle for part of a session"
+"""The second failure class the exclusion can see, named beside :data:`DETECTS`.
+
+A host that slept left nothing in ``rejection``: no cycle ran, so no cycle wrote
+a row, and :func:`degraded_windows` is structurally blind to it. Six of the ten
+sessions to 16 Oct 2026 were that. The cycle that ends such a gap writes it
+(``tbot.storage.host_gap``); this names what that detector covers so a reader of
+"0 excluded as degraded" can still see the scope of the search."""
+
+HOST_GAP_MARKER = "HOST GAP"
+
+
+def all_degraded_windows(conn: sqlite3.Connection, *,
+                         join_s: float = DEGRADED_JOIN_S) -> list[DegradedWindow]:
+    """Every span a prediction's outcome must not be learned from, oldest first.
+
+    :func:`degraded_windows` (the desk could not exit) plus the host-gap windows
+    (the loop ran no cycle for part of a session). They are two detectors with
+    two names (:data:`DETECTS`, :data:`HOST_GAP_DETECTS`), unioned here and
+    nowhere else, so the exclusion rule CLAUDE.md 5 states -- "periods when the
+    system was degraded are excluded" -- is one rule with two inputs and not two
+    rules that can drift apart. A store with no ``host_gap`` table (an archived
+    ledger no one migrated) contributes no host windows and is not an error.
+    """
+    from tbot.storage.host_gap import host_gaps
+
+    out = list(degraded_windows(conn, join_s=join_s))
+    for g in host_gaps(conn):
+        out.append(DegradedWindow(start=g.start, end=g.end, cycles=0,
+                                  markers=(f"{HOST_GAP_MARKER} {g.state.upper()}",),
+                                  source="host_gap"))
+    out.sort(key=lambda w: (w.start, w.end))
+    return out
+
+
 def _placeable(when: dt.datetime | None) -> dt.datetime | None:
     """The instant, if it can be put on a timeline at all.
 
@@ -1142,7 +1190,8 @@ class GradedShadowRecord:
         # row in the table this searches. Stale data is always visibly
         # stale, and so is a partial search.
         lines.append(f"  searched for: {DETECTS} -- "
-                     f"{'/'.join(DESK_BLOCKED_MARKERS)}")
+                     f"{'/'.join(DESK_BLOCKED_MARKERS)}; and {HOST_GAP_DETECTS} -- "
+                     f"{HOST_GAP_MARKER}")
         lines += [f"  degraded: {w.describe()}" for w in self.windows]
         lines += [f"  {s.describe()}" for s in self.by_signal]
         return lines
@@ -1182,7 +1231,7 @@ def graded_by_signal(conn: sqlite3.Connection, *,
     from tbot.learning.shadow import independent_rows
 
     rows = load_shadow_predictions(conn, start=start, end=end)
-    found = tuple(degraded_windows(conn))
+    found = tuple(all_degraded_windows(conn))
     windows = found if exclude_degraded else ()
 
     by_signal: dict[str, list[PredictionRow]] = {}

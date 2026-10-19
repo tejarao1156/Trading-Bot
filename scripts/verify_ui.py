@@ -19,7 +19,8 @@ from playwright.sync_api import sync_playwright
 
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787/"
 SHOTS = Path(sys.argv[2]) if len(sys.argv) > 2 else None
-TABS = ("home", "trades", "graphs", "news", "market", "learning", "system")
+TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
+        "system")
 
 # (heading shown to the operator, element id it fills, may be legitimately empty)
 PANELS = [
@@ -140,6 +141,31 @@ PANELS = [
     ("Orders chip",         "c-mode",       False),
     ("Chain chip",          "c-chain",      False),
     ("Open positions chip", "c-open",       False),
+    # MACD-RSI (18 Oct 2026): the operator's reversal rule on paper, on Home. Each says "did not
+    # answer", "no cycle has published a reading yet" or "could not be read" in words when it has
+    # nothing to draw, so none may be blank: the state block, the as-of caption (which carries the
+    # STALE marker), the tag, the per-bar table and the note.
+    ("MACD/RSI state",      "macdrsi",      False),
+    ("MACD/RSI as-of",      "macdrsi-asof", False),
+    ("MACD/RSI tag",        "t-macdrsi",    False),
+    ("MACD/RSI bar rows",   "macdrsi-rows", False),
+    ("MACD/RSI note",       "macdrsi-note", False),
+    # MACD/RSI pages (19 Oct 2026): one tab for each of TSLA, SPY and QQQ, fed by ONE read of
+    # /api/watch_macd_rsi. Each says "did not answer", "could not be read", NO DATA or STALE in words
+    # when it has nothing to draw, so none may be blank: the page body, the as-of caption, the tag and
+    # the note.
+    ("TSLA MACD/RSI page",  "mw-body-tsla", False),
+    ("TSLA MACD/RSI as-of", "mw-asof-tsla", False),
+    ("TSLA MACD/RSI tag",   "t-mw-tsla",    False),
+    ("TSLA MACD/RSI note",  "mw-note-tsla", False),
+    ("SPY MACD/RSI page",  "mw-body-spy", False),
+    ("SPY MACD/RSI as-of", "mw-asof-spy", False),
+    ("SPY MACD/RSI tag",   "t-mw-spy",    False),
+    ("SPY MACD/RSI note",  "mw-note-spy", False),
+    ("QQQ MACD/RSI page",  "mw-body-qqq", False),
+    ("QQQ MACD/RSI as-of", "mw-asof-qqq", False),
+    ("QQQ MACD/RSI tag",   "t-mw-qqq",    False),
+    ("QQQ MACD/RSI note",  "mw-note-qqq", False),
 ]
 
 # UI-3. Every figure the Home tab shows and every container a chart is drawn

@@ -256,6 +256,32 @@ def _cycle_seconds(config: Mapping[str, Any] | None) -> float:
     return value if math.isfinite(value) and value > 0 else 60.0
 
 
+def _cadence_payload(state: Any) -> dict[str, Any] | None:
+    """The ``cadence`` object ``/api/status`` serves, or ``None`` with no monitor.
+
+    ``None`` means this process was built without the guard (a hand-made state), and
+    the page then draws nothing about it. A monitor that raises is not allowed to
+    take the route with it, and is not allowed to read as calm either: it is served
+    as ``unknown`` with a sentence, which the page draws as a warning. Display only.
+    """
+    monitor = getattr(state, "cadence", None)
+    if monitor is None:
+        return None
+    try:
+        portfolio = getattr(state, "portfolio", None)
+        held = None
+        if portfolio is not None:
+            held = sum(1 for p in (getattr(portfolio, "open_positions", None) or ())
+                       if getattr(p, "quantity", 0))
+        return monitor.snapshot(open_positions=held).as_json()
+    except Exception:
+        log.exception("the cadence snapshot could not be built")
+        return {"state": "unknown", "in_session": None,
+                "message": ("the bot's cycle cadence could not be read, so this page "
+                            "cannot say whether the loop is running on time"),
+                "power": {"state": "unknown"}, "last_gap": None}
+
+
 def _liveness_bound_s(config: Mapping[str, Any] | None) -> float:
     """How old the heartbeat may be before the bot reads as not running."""
     return max(_STALE_AFTER_S, 3.0 * _cycle_seconds(config))
@@ -1026,6 +1052,17 @@ class DashboardState:
     and does not need a model. Nothing in the API writes to it."""
 
     last_heartbeat: dt.datetime | None = None
+    cadence: object | None = None
+    """The loop's own rhythm (:class:`tbot.ops.cadence.CadenceMonitor`), or ``None``.
+
+    Written once by ``app._build_cadence`` and fed by the loop; read by
+    ``/api/status`` (the ``cadence`` object, and the ``live``/``run_state`` fields
+    that must not read healthy while the loop is asleep). It is the only reading
+    here that can say a loop is stalled to a page served by the very process whose
+    loop is not turning: ``last_heartbeat`` goes stale too, but it says only that,
+    while the monitor says how many cycles ran, the longest gap, and what the host's
+    power state is. Nothing in the API writes to it.
+    """
     # ``router_status`` used to live here, and ``/api/router`` served it.
     # Nothing in src or tests ever assigned it, so the endpoint answered
     # ``{"available": false}`` to every request the process ever received --
@@ -1061,6 +1098,20 @@ class DashboardState:
 
     opening_drive_log: object | None = None
     """The persisted once-daily log, so the drive cannot fire twice in a day."""
+
+    macd_rsi: dict | None = None
+    """The MACD/RSI strategy's state as of its last cycle, or ``None`` before any cycle published.
+
+    **Writer / cycle.** ``Application._record_macd_rsi`` assigns it once a cycle after the tick
+    (``self.dashboard.macd_rsi = {...}``): ``as_of`` (an Eastern, timezone-aware ISO stamp),
+    ``enabled`` and ``switch_why``, ``bars_mode``, ``params``, the newest closed bar's reading
+    (``last``), ``fires_today`` and ``fires_cap``, ``open_position``, ``cooloff_until`` and a
+    ``note``. **Reader / visible.** ``GET /api/macd_rsi`` serves it with its age and a stale
+    marker, beside today's ``macd_rsi_bar`` rows read on the private read-only connection, and the
+    "MACD/RSI (paper)" block on the Home tab draws it. **Restart.** Lost on purpose (it is a
+    reading of the last cycle, not a record): the rows are the record, and the endpoint says "no
+    cycle has published yet" until the first one lands. A decision of the operator's, run on
+    paper, not a measured edge; nothing in the API writes this field."""
 
     rich_lifted: object | None = None
     """This cycle's :class:`tbot.learning.shadow.RichLiftedBatch`, or ``None`` (LEARN-RICH-SHADOW).
@@ -4927,6 +4978,213 @@ def _close_ro(state: DashboardState) -> None:
             ro.close()
 
 
+# ---- MACD/RSI (paper): the operator's reversal rule, as the page reads it ----
+
+def _json_safe(value: Any, depth: int = 0) -> Any:
+    """``value`` as something the JSON encoder cannot refuse. Never raises.
+
+    Starlette encodes a response with ``allow_nan=False``: ONE NaN or infinity anywhere in a
+    published state would turn the whole endpoint into a 500 and the panel into "did not answer".
+    A non-finite number is unknown, so it becomes ``None`` (never zero); a stamp becomes its ISO
+    text; anything else that is not plain data becomes its text; and a structure deeper than the
+    state ever is (six levels) is cut rather than followed.
+    """
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dt.datetime):
+        return value.isoformat()
+    if depth >= 6:
+        return None
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(v, depth + 1) for v in value]
+    return str(value)
+
+
+def _macd_rsi_rows(ro: sqlite3.Connection,
+                   day: dt.date) -> tuple[list[dict[str, Any]], str | None]:
+    """Today's ``macd_rsi_bar`` rows and, if they could not all be read, why. Read-only.
+
+    ``storage.macd_rsi.read_day`` never raises: a missing table and a locked database both come
+    back as an empty list, which on a page is "no signal today". So the count is asked first, by
+    a statement that DOES raise (a missing table, a locked file), and a day whose rows were
+    counted and not all read says so. The error propagates to :func:`_ro_read`, which closes the
+    private connection and answers in words.
+    """
+    from tbot.storage.macd_rsi import read_day
+
+    counted = ro.execute("SELECT COUNT(*) FROM macd_rsi_bar WHERE day = ?",
+                         (day.isoformat(),)).fetchone()[0]
+    rows = read_day(ro, day)
+    if len(rows) < counted:
+        return rows, (f"The ledger holds {counted} bar rows for {day.isoformat()}. "
+                      f"The bot could read only {len(rows)}.")
+    return rows, None
+
+
+def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The body of ``GET /api/macd_rsi``. Read-only; never raises.
+
+    ``state`` is the last cycle's published reading (``DashboardState.macd_rsi``) and ``rows`` are
+    today's per-bar rows from the ledger on the private read-only connection, for the EASTERN
+    market date of ``now`` (``market_date``, never the UTC date: at 21:34 Eastern the UTC date is
+    already tomorrow, and the page would show an empty day).
+
+    Freshness is :func:`_drive_freshness`'s rule, in session time: a state older than three
+    cycles, from an earlier session, or older than the published view by more than a cycle and a
+    half is ``stale`` with the reason; with the market closed it is not stale (nothing is being
+    written) and ``market_closed`` says so. A state whose ``as_of`` carries no timezone, or cannot
+    be read, has an UNKNOWN age: it is stale while the market is open, never fresh.
+
+    ``available`` is about the state alone (``False`` until a cycle has published one, with a
+    plain ``why``); the rows are served regardless, because they are the record.
+    """
+    cfg = state.config or {}
+    cycle_s = _cycle_seconds(cfg)
+    day = market_date(now)
+    published = getattr(state, "macd_rsi", None)
+    open_now = _regular_session_open(now)
+    out: dict[str, Any] = {
+        "available": False, "why": "No cycle has published a MACD/RSI reading yet.",
+        "state": None, "day": day.isoformat(), "rows": [], "rows_error": None,
+        "age_s": None, "stale": False, "stale_why": None, "market_closed": not open_now,
+        "cycle_seconds": cycle_s, "computed_at": now.isoformat()}
+
+    ok, got = _ro_read(state, lambda ro: _macd_rsi_rows(ro, day))
+    if ok:
+        out["rows"] = [_json_safe(r) for r in got[0]]
+        out["rows_error"] = got[1]
+    else:
+        out["rows_error"] = str(got)
+
+    if not isinstance(published, Mapping):
+        if published is not None:
+            out["why"] = ("The published MACD/RSI reading is not a table of fields. "
+                          "The page does not show it.")
+        return out
+    out["available"] = True
+    out["why"] = ""
+    out["state"] = _json_safe(published)
+    as_of = None
+    raw = published.get("as_of")
+    if isinstance(raw, dt.datetime):
+        as_of = raw
+    elif isinstance(raw, str):
+        with contextlib.suppress(ValueError):
+            as_of = dt.datetime.fromisoformat(raw)
+    stale, why, age_s = _drive_freshness(as_of, state.view.at, now, cycle_s)
+    if age_s is None and stale is None:
+        # An unreadable time is an unknown age; with the market open that is not "fresh".
+        stale = open_now
+    out["age_s"] = age_s
+    out["stale"] = bool(stale)
+    out["stale_why"] = why if stale else None
+    return out
+
+
+_MACD_RSI_BAR_STALE_S = 600.0
+"""A newest closed five-minute bar that closed longer ago than this, in session, is STALE on the
+TSLA page: two bar periods, the rule's own limit (``compute.macd_rsi.STALE_BAR_PERIODS``)."""
+
+
+def _macd_rsi_fills(ro: sqlite3.Connection, day: dt.date) -> list[dict[str, Any]]:
+    """The REAL paper round trips the MACD/RSI strategy opened or closed on ``day``, from the
+    ledger on the private read-only connection. A lot is the strategy's only if the order that
+    opened it carries ``carried_by == "macd_rsi"`` in its recorded meta. Raises when the ledger
+    cannot be read (the caller says so; an unreadable ledger is not "no trade today")."""
+    from tbot.data.chain import parse_occ_symbol
+
+    read = read_round_trips(ro)
+    if read is None:
+        raise RuntimeError("the trade ledger could not be read")
+    out: list[dict[str, Any]] = []
+    for t in sorted(read[0], key=lambda trip: trip.closed_at):
+        if (t.why_bought or {}).get("carried_by") != "macd_rsi":
+            continue
+        if day not in (t.opened_on, t.closed_on):
+            continue
+        try:
+            right = parse_occ_symbol(t.occ_symbol)[2].upper()
+        except ValueError:
+            right = ""
+        out.append({
+            "contract": t.occ_symbol, "side": {"C": "call", "P": "put"}.get(right),
+            "qty": t.quantity, "entry": round(t.entry_price, 4), "exit": round(t.exit_price, 4),
+            "pnl": round(t.net, 2), "opened_at": t.opened_at.astimezone(ET).isoformat(),
+            "closed_at": t.closed_at.astimezone(ET).isoformat(),
+            "exit_reason": (t.why_sold or {}).get("reason"), "venue": t.venue})
+    return out
+
+
+def _macd_rsi_tsla_view(state: DashboardState, day: dt.date, now: dt.datetime) -> dict[str, Any]:
+    """TSLA's MACD/RSI page data from the TRADING path's own record: the published state and
+    ``macd_rsi_bar`` rows of ``GET /api/macd_rsi`` and the real paper fills in the ledger. Read-only;
+    never raises. The record-only watcher writes none of this and reads none of it."""
+    core = _macd_rsi_payload(state, now)
+    published = core.get("state") if isinstance(core.get("state"), Mapping) else None
+    rows = [r for r in (core.get("rows") or []) if isinstance(r, Mapping)]
+    out: dict[str, Any] = {"available": bool(core.get("available")),
+                           "note": core.get("why") or "", "rows": None}
+    if published is not None:
+        last = published.get("last") if isinstance(published.get("last"), Mapping) else {}
+        closes = last.get("closes_at")
+        closes_at = (dt.datetime.fromisoformat(closes) if isinstance(closes, str) else None)
+        if closes_at is not None and closes_at.tzinfo is None:
+            closes_at = None
+        five_age = None if closes_at is None else max(0.0, (now - closes_at).total_seconds())
+        closed = core.get("market_closed") is True
+        if closed:
+            name, why = "CLOSED", "the market is closed; the figures are as of the last bar"
+        elif core.get("stale"):
+            name, why = "STALE", str(core.get("stale_why") or "the published reading is stale")
+        elif published.get("enabled") is False:
+            name, why = "NO DATA", str(published.get("switch_why") or "the strategy is switched off")
+        elif five_age is None or five_age > _MACD_RSI_BAR_STALE_S:
+            name = "STALE"
+            why = ("no closed five-minute bar has been read yet" if five_age is None else
+                   f"the newest closed five-minute bar closed {five_age:.0f} s ago "
+                   f"(limit {_MACD_RSI_BAR_STALE_S:.0f} s)")
+        else:
+            name, why = "LIVE", "the trading path's reading of the newest closed five-minute bar"
+        out["live"] = {
+            "state": name, "live": name == "LIVE", "why": why, "cycle_at": published.get("as_of"),
+            "cycle_age_s": core.get("age_s"), "five_minute_bar_closes_at": closes,
+            "five_minute_age_s": five_age, "status": last.get("status"), "side": last.get("side"),
+            "reason": last.get("reason"), "in_window": last.get("status") != "out-of-window",
+            "reading": {k: last.get(k) for k in
+                        ("bar_ts", "closes_at", "rsi", "macd", "signal", "hist", "adx", "close",
+                         "age_s", "hist_prev")} | {"state": "ok" if last.get("rsi") is not None
+                                                   else "none", "why": last.get("reason")},
+            "phase": "session"}
+        out["fires_today"] = published.get("fires_today")
+        out["fires_cap"] = published.get("fires_cap")
+        out["open_position"] = published.get("open_position")
+        out["cooloff_until"] = published.get("cooloff_until")
+        out["params"] = published.get("params")
+    out["signals"] = [{
+        "signal_key": f"{r.get('bar_ts')}|{r.get('side')}", "bar_ts": r.get("bar_ts"),
+        "side": r.get("side"), "status": r.get("status"), "rsi": r.get("rsi"),
+        "hist": r.get("hist"), "adx": r.get("adx"), "close": r.get("close"),
+        "reason": r.get("reason"),
+        "outcome": (str(r.get("outcome") or "none")
+                    + (f": {r['outcome_detail']}" if r.get("outcome_detail") else ""))}
+        for r in rows if r.get("status") in ("signal", "flat-ignored")]
+    out["recent_bars"] = [{k: r.get(k) for k in
+                           ("bar_ts", "status", "side", "rsi", "macd", "hist", "adx", "close",
+                            "reason")} for r in rows[-12:]]
+    ok, got = _ro_read(state, lambda ro: _macd_rsi_fills(ro, day))
+    if ok:
+        out["rows"] = got
+    else:
+        out["note"] = f"{out['note']} The paper fills could not be read: {got}".strip()
+    return out
+
+
 def _ledger_cached(state: DashboardState, name: str, view: CycleView,
                    day: dt.date, compute) -> tuple[bool, Any]:
     """``compute()`` once per (published view, Eastern date), however many tabs.
@@ -5844,13 +6102,15 @@ def _read_exit_arm_facts(ro: sqlite3.Connection) -> dict[str, Any]:
     "no rows" would tell the reader that nothing was graded.
     """
     from tbot.storage.exit_shadow import load_exit_shadow
-    from tbot.storage.shadow import degraded_windows
+    from tbot.storage.shadow import all_degraded_windows
 
     rows = load_exit_shadow(ro)
     read = read_round_trips(ro)
     if read is None:
         raise sqlite3.OperationalError("the trade ledger could not be read")
-    windows = [(w.start, w.end) for w in degraded_windows(ro)]
+    # The union: the desk could not exit, and the host ran no cycle for part of
+    # a session. One exclusion rule (CLAUDE.md 5) with two detectors.
+    windows = [(w.start, w.end) for w in all_degraded_windows(ro)]
     return {"rows": rows, "trips": read[0], "degraded": windows}
 
 
@@ -6705,6 +6965,49 @@ _SWITCH_WHAT: dict[str, str] = {
         "One-sided re-fire: a re-entry on the side the last fire was taken needs the move to have "
         "EXTENDED; a fade toward the open is momentum draining and is refused. Off puts back the "
         "symmetric rule (any change of the move counts as new). Paper only; prod runs it off."),
+    "macd_rsi_enabled": (
+        "MACD/RSI master switch. It runs the operator's reversal rule on paper money only. "
+        "From 09:35 to 15:00 ET, the rule reads the newest closed five-minute TSLA bar. The "
+        "rule buys a CALL when RSI(14) is at or below macd_rsi_rsi_low. For a CALL, the MACD "
+        "histogram must also be below zero and must have just started to rise. The rule buys "
+        "a PUT when the opposite is true. The rule ignores a reading when ADX(14) is below "
+        "macd_rsi_adx_flat. It records that reading as flat-ignored. The rule chooses a "
+        "contract with at least macd_rsi_min_dte (5) calendar days to expiry. It makes at "
+        "most macd_rsi_max_fires_per_day (10) entries each day. The bot sells a MACD/RSI lot "
+        "when a fresh, printed bid reaches the price paid plus macd_rsi_take_profit_dollars. "
+        "The default target is $30, which is in the operator's range of $30 to $40. For these "
+        "lots, this target replaces the $12 quick-profit tier. A prod profile always sets "
+        "this switch to OFF. A settings row cannot change this. The operator decided to run "
+        "this rule. This is NOT a measured edge. The 8-year study of this repository found "
+        "+0.58 bp at 30 minutes (t +0.25) for a similar entry. The same study found -4.77 bp "
+        "(t -1.68) for a sell-on-reversal exit. Rule R17 refuses every order from Mon 19 to "
+        "Thu 22 Oct 2026. TSLA reports earnings on 21 Oct after the close. The first possible "
+        "order is on Fri 23 Oct. To stop this strategy, set the settings row macd_rsi_enabled "
+        "to false, and then restart."),
+    "macd_rsi_indicator_exit_enabled": (
+        "MACD/RSI indicator exit. This switch controls one sell rule. This rule runs on paper "
+        "money only. The rule applies only to lots that the MACD/RSI strategy opened. The "
+        "rule sells a lot only while it is in profit. A lot is in profit when a fresh, "
+        "printed bid is above the price paid. For a CALL lot, the rule sells when RSI has "
+        "just risen above macd_rsi_rsi_exit. The rule also sells a CALL lot when the MACD "
+        "histogram has started to fall on a bar that closed after the fill. For a PUT lot, "
+        "the two conditions are the opposite. The rule never sells at or below the price "
+        "paid. A prod profile always sets this switch to OFF. A settings row cannot change "
+        "this. The operator decided to use this rule. This is NOT a measured edge. The study "
+        "of this repository found -4.77 bp (t -1.68) for a sell-on-reversal exit. This result "
+        "is worse than a plain hold. To stop this rule, set the settings row "
+        "macd_rsi_indicator_exit_enabled to false, and then restart."),
+    "macd_rsi_watch_enabled": (
+        "MACD/RSI pages and SPY/QQQ watcher. This switch controls one record-only watcher. The "
+        "watcher places no order. It reads SPY and QQQ one-minute bars on the Webull bars path. "
+        "It asks the MACD/RSI rule about each closed five-minute bar. It records a shadow trade "
+        "for each signal. The shadow trade is graded on the underlying, in basis points. From "
+        "08:00 ET it also records a pre-market look for TSLA, SPY and QQQ. The MACD/RSI tab "
+        "shows all of this. The watcher uses at most one bars request for each symbol in each "
+        "cycle. It yields when the TSLA chain needs the request window. A prod profile always "
+        "sets this switch to OFF. A settings row cannot change this. The operator decided to "
+        "run this rule. This is NOT a measured edge. To stop the watcher, set the settings row "
+        "macd_rsi_watch_enabled to false, and then restart."),
     "deliveries_blackout_intraday": (
         "Deliveries blackout: refuses new positions only for the 30 minutes after a "
         "deliveries release, not for days around it."),
@@ -7617,10 +7920,27 @@ def create_app(state: DashboardState) -> FastAPI:
         session = session_for(now.astimezone(ET).date())
         view = state.view
         last = view.cycle
+        # A fresh heartbeat says the loop ran a cycle a moment ago. It does not say it
+        # has been running: on 16 Oct 2026 a host that slept for six hours woke, ran one
+        # cycle, and this route read `live: true` over a session in which it had run
+        # five. `live` is therefore the heartbeat AND the cadence not being `asleep`,
+        # and `run_state` says `asleep` in the same case (the page draws the cadence
+        # banner for it, not "BOT NOT RUNNING": the loop is turning again, it just was
+        # not). A stale heartbeat keeps its own, harsher word.
+        cad = _cadence_payload(state)
+        asleep = cad is not None and cad.get("state") == "asleep"
+        run_state = state.run_state
+        if asleep and run_state in ("live", "starting"):
+            run_state = "asleep"
         return {
-            "live": state.is_live,
+            "live": state.is_live and not asleep,
             "heartbeat_age_s": _age(state.last_heartbeat),
-            "run_state": state.run_state,
+            "run_state": run_state,
+            # The loop's own rhythm: cycles in the last 30 minutes against the number
+            # expected, the longest gap, the age of the last cycle, the state and since
+            # when, the thresholds it was judged against, the host's power state and the
+            # last gap it closed. Absent only when no guard is wired.
+            "cadence": cad,
             "level": str(last.level) if last else None,
             # None before any cycle has looked: "nobody has checked" is not a
             # measured "closed" (BLIND-RUN-BCD-W5, survivor 61).
@@ -9978,6 +10298,30 @@ def create_app(state: DashboardState) -> FastAPI:
             "why": getattr(r, "why", ""),
         }
 
+    @app.get("/api/macd_rsi")
+    def macd_rsi() -> dict[str, Any]:
+        """The operator's MACD/RSI reversal rule, run on PAPER money: the last cycle's state and
+        today's per-bar rows.
+
+        Read-only, like every route here. The writer is ``Application._record_macd_rsi`` (the
+        state, once a cycle, and the ``macd_rsi_bar`` rows); this reads the state and, on the
+        private read-only connection, today's rows for the EASTERN market date. It carries its own
+        age and a stale marker in session time, says so when no cycle has published yet, and
+        says why the rows could not be read rather than serving an empty day. **A decision of the
+        operator's, not a measured edge**; one GET is all there is, and no field here can reach
+        a trade.
+        """
+        try:
+            return _macd_rsi_payload(state, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("the MACD/RSI reading is not readable")
+            built = f"The bot could not build the MACD/RSI reading: {type(exc).__name__}."
+            return {"available": False, "state": None, "rows": [], "day": None,
+                    "rows_error": built, "why": built,
+                    "age_s": None, "stale": True,
+                    "stale_why": "The endpoint failed. Nothing here is current.",
+                    "market_closed": None, "cycle_seconds": _cycle_seconds(state.config)}
+
     @app.get("/api/cycles")
     def cycles(limit: Limit = 30) -> list[dict[str, Any]]:
         """One row per tick, with failures separated from normal behaviour.
@@ -10180,6 +10524,38 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False, "watch_only": True, "recorder_enabled": None,
                     "never_trades": "Never places, sizes or blocks a trade.",
                     "note": f"the pre-market call could not be read: {type(exc).__name__}"}
+
+    @app.get("/api/watch_macd_rsi")
+    def watch_macd_rsi(symbol: str = "SPY") -> dict[str, Any]:
+        """One symbol's MACD/RSI page: live RSI/MACD/ADX on closed 5-minute bars, today's signals
+        and what happened to each, the (shadow) trades, the pre-market look and the tallies.
+
+        The writer is ``MacdRsiWatcher`` (once a cycle, after the tick; record only); this reads the
+        files it writes under ``<data_dir>/macd_rsi_watch/`` and the clock, nothing else. A symbol
+        with no file is ``NO DATA``, a stale bar is ``STALE``, and a tally below 30 sessions is
+        ``INSUFFICIENT``. ``symbol=all`` answers for the three symbols at once (the dashboard's one
+        read a refresh). Carries the paper-experiment line: the rule has shown no measured edge.
+        Read-only: one GET, no write path, and no field a trading path could act on.
+        """
+        try:
+            from tbot.web import macd_rsi_watch_view
+
+            cfg = state.config or {}
+            now = dt.datetime.now(dt.UTC)
+
+            def traded(_symbol: str, day: dt.date) -> dict[str, Any]:
+                # Asked for TSLA only: the trading path's own record. SPY and QQQ never reach it.
+                return _macd_rsi_tsla_view(state, day, now)
+
+            if str(symbol).strip().lower() == "all":
+                return macd_rsi_watch_view.payload_all(cfg, cfg.get("data_dir"), now,
+                                                       traded_provider=traded)
+            return macd_rsi_watch_view.payload(cfg, cfg.get("data_dir"), symbol, now,
+                                               traded_provider=traded)
+        except Exception as exc:                    # a panel never raises
+            log.exception("the MACD/RSI page is not readable")
+            return {"available": False,
+                    "note": f"the MACD/RSI page could not be read: {type(exc).__name__}"}
 
     @app.get("/api/research_daily")
     def research_daily() -> dict[str, Any]:

@@ -35,6 +35,7 @@ from enum import StrEnum
 
 __all__ = [
     "VENUE_READING_MAX_AGE_S",
+    "CadenceSource",
     "CapabilityLadder",
     "CircuitBreaker",
     "Level",
@@ -538,6 +539,61 @@ class SourceHealth:
         if self.consecutive_failures > 0:
             return Status.DEGRADED
         return Status.HEALTHY
+
+
+@dataclass
+class CadenceSource(SourceHealth):
+    """The loop's own rhythm, as one more critical source (``host_cadence``).
+
+    **Why a source at all.** Every other source is judged when a cycle runs, so a
+    loop that is not running is the one failure all of them are blind to: six of
+    ten sessions to 16 Oct 2026 were lost to a sleeping host while each feed's
+    freshness check simply never executed. This row is judged by the same ladder
+    that judges them, so the declared level reflects it and ``/api/health`` and
+    ``source_health`` carry it.
+
+    **What it says.** The status is the class of the one gap the latest cycle
+    start closed (:meth:`tbot.ops.cadence.CadenceMonitor.ladder_state`): ``ok`` is
+    healthy; ``late`` (a gap over 1.5 periods, 90 s on a 60 s cadence) is degraded,
+    so the ladder reads L3 (half size, 0.75 ceiling); ``act`` (2 periods, 120 s) and
+    ``asleep`` (3 periods, 180 s, inside the session) are dead -- critical, so the
+    ladder reads L2 (manage and exit only) for that cycle, and its own
+    two-confirmation upgrade brings it back after the next on-time cycles. ``None``
+    (no cycle has begun, or the calendar could not be read) is ``UNKNOWN``, which
+    the ladder does not count as an impairment: nothing was asked.
+
+    **What it deliberately does not read.** The ``now`` it is handed. The status
+    is fixed when the cycle begins, so a slow ingest later in the same cycle, or a
+    test's fixed clock, cannot move it. Staleness is the one number computed
+    live, from ``last_content_ts`` (the last cycle's instant), so the health row's
+    age keeps growing while the loop is silent.
+
+    It adds no rule to the ladder. It is an input the ladder already knows how to
+    weigh.
+    """
+
+    monitor: object | None = field(default=None, repr=False, compare=False)
+
+    def status(self, now: dt.datetime, *, stale_multiple: float = 5.0,
+               error_rate_limit: float = 0.20) -> Status:
+        reader = getattr(self.monitor, "ladder_state", None)
+        try:
+            state = reader() if callable(reader) else None
+        except Exception:                       # a cycle never raises
+            state = None
+        return {"ok": Status.HEALTHY, "late": Status.DEGRADED, "act": Status.DEAD,
+                "asleep": Status.DEAD}.get(state, Status.UNKNOWN)
+
+    def update(self, state: str | None, wall: dt.datetime, detail: str = "") -> None:
+        """Mirror this cycle's reading into the fields the health row displays."""
+        self.last_content_ts = wall
+        self.detail = detail
+        if state == "ok":
+            self.last_success = wall
+            self.consecutive_failures = 0
+        elif state in ("late", "act", "asleep"):
+            self.last_failure = wall
+            self.consecutive_failures = 1 if state == "late" else 3
 
 
 VENUE_READING_MAX_AGE_S = 300.0

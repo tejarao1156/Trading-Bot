@@ -66,6 +66,8 @@ from tbot.config import (
     HELD_WATCH_ACT_REFUSAL,
     HELD_WATCH_MODES,
     HELD_WATCH_RANGES,
+    MACD_RSI_RANGES,
+    MACD_RSI_WATCH_RANGES,
     QUICK_PROFIT_RANGES,
     RICH_BAND_RANGES,
 )
@@ -470,6 +472,42 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "drive_refire_min_move_change": CHART_GATE_RANGES["drive_refire_min_move_change"],
     "drive_refire_min_move_change_when_chart_agrees": CHART_GATE_RANGES[
         "drive_refire_min_move_change_when_chart_agrees"],
+    # MACD-RSI (18 Oct 2026): the operator's reversal rule on paper. Every dial is declared ONCE in
+    # `config.MACD_RSI_RANGES` and read by both doors (and by `compute.macd_rsi._PARAM_RANGES`,
+    # which a test holds equal). The RSI lines cannot cross and neither is an "off" switch; the
+    # window ends stay inside the 16:00 session; the cool-off is 0 (none) to 120 minutes; the
+    # take-profit target is $20 to $40 a contract around the operator's $30 to $40; the minimum
+    # days to expiry is a whole number of calendar days, 0 to 30. The fire count below is a whole
+    # number, as the drive's is, from 1 to 15, and 1 is its floor: zero should say "off" in
+    # `macd_rsi_enabled`, where it is visible as a switch.
+    "macd_rsi_rsi_low": MACD_RSI_RANGES["macd_rsi_rsi_low"],
+    "macd_rsi_rsi_high": MACD_RSI_RANGES["macd_rsi_rsi_high"],
+    "macd_rsi_rsi_exit": MACD_RSI_RANGES["macd_rsi_rsi_exit"],
+    "macd_rsi_adx_flat": MACD_RSI_RANGES["macd_rsi_adx_flat"],
+    "macd_rsi_first_signal_min": MACD_RSI_RANGES["macd_rsi_first_signal_min"],
+    "macd_rsi_last_signal_min": MACD_RSI_RANGES["macd_rsi_last_signal_min"],
+    "macd_rsi_cooloff_min": MACD_RSI_RANGES["macd_rsi_cooloff_min"],
+    "macd_rsi_take_profit_dollars": MACD_RSI_RANGES["macd_rsi_take_profit_dollars"],
+    "macd_rsi_min_dte": MACD_RSI_RANGES["macd_rsi_min_dte"],
+    "macd_rsi_max_fires_per_day": (1, 15),
+    # MACD/RSI pages (19 Oct 2026): the record-only watcher's numbers, declared once in
+    # `config.MACD_RSI_WATCH_RANGES` and read by both doors. A per-symbol dial of 0 means "use
+    # TSLA's"; see that dict's docstring.
+    "macd_rsi_watch_target_bp": MACD_RSI_WATCH_RANGES["macd_rsi_watch_target_bp"],
+    "macd_rsi_watch_stop_bp": MACD_RSI_WATCH_RANGES["macd_rsi_watch_stop_bp"],
+    "macd_rsi_watch_cooloff_min": MACD_RSI_WATCH_RANGES["macd_rsi_watch_cooloff_min"],
+    "macd_rsi_spy_rsi_low": MACD_RSI_WATCH_RANGES["macd_rsi_spy_rsi_low"],
+    "macd_rsi_spy_rsi_high": MACD_RSI_WATCH_RANGES["macd_rsi_spy_rsi_high"],
+    "macd_rsi_spy_rsi_exit": MACD_RSI_WATCH_RANGES["macd_rsi_spy_rsi_exit"],
+    "macd_rsi_spy_adx_flat": MACD_RSI_WATCH_RANGES["macd_rsi_spy_adx_flat"],
+    "macd_rsi_spy_first_signal_min": MACD_RSI_WATCH_RANGES["macd_rsi_spy_first_signal_min"],
+    "macd_rsi_spy_last_signal_min": MACD_RSI_WATCH_RANGES["macd_rsi_spy_last_signal_min"],
+    "macd_rsi_qqq_rsi_low": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_rsi_low"],
+    "macd_rsi_qqq_rsi_high": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_rsi_high"],
+    "macd_rsi_qqq_rsi_exit": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_rsi_exit"],
+    "macd_rsi_qqq_adx_flat": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_adx_flat"],
+    "macd_rsi_qqq_first_signal_min": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_first_signal_min"],
+    "macd_rsi_qqq_last_signal_min": MACD_RSI_WATCH_RANGES["macd_rsi_qqq_last_signal_min"],
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on
@@ -683,6 +721,16 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # anything a person would call a stall. A row outside the range is refused,
     # so a settings typo cannot switch the guard off.
     "host_sleep_gap_s": (5.0, 300.0),
+    # The host-cadence guard (`ops/cadence.py`). 1.5 periods is the floor because
+    # the slowest healthy gap measured since 21 Sep (72 s on a 60 s cadence) is 1.2
+    # and 7 of 8,910 gaps before it passed 90 s; above 10 periods the warn line
+    # would not speak before the session is gone. `asleep` is 2 minutes to an hour:
+    # under two minutes an ordinary slow cycle would read as a sleeping host, over
+    # an hour it is a lost session by the time it speaks. A row outside a range is
+    # refused, so a settings typo cannot silence the guard.
+    "cadence_late_factor": (1.5, 10.0),
+    "cadence_act_factor": (1.5, 10.0),
+    "cadence_asleep_s": (120.0, 3_600.0),
 }
 """Hard ranges no configuration row may leave.
 
