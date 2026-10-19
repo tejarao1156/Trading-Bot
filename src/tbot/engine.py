@@ -84,6 +84,7 @@ from tbot.risk.exits import (
     ExitReason,
     ExitRules,
     GivebackReading,
+    MacdRsiExitVerdict,
     SpotTrail,
     TrendVerdict,
     desired_stop,
@@ -904,6 +905,22 @@ class Engine:
     re-applies what a trading reader must: regular session only, a bar closed only once its
     whole minute has passed, and a book more than one bar behind is no book
     (:meth:`_trend_closes`).
+    """
+    macd_rsi_exit: Callable[[Any, dt.datetime], MacdRsiExitVerdict | None] | None = None
+    """The MACD/RSI strategy's reading of ONE held position, or ``None``: ``(position, now) ->
+    MacdRsiExitVerdict | None``. The engine does not know a lot's origin; this hook does.
+
+    MACD-RSI (18 Oct 2026); the four things CLAUDE.md asks be named. *Writer:* the app's producer
+    closure (``tbot.app._macd_rsi_exit_hook``), called once per held position per cycle in the
+    exit stage and only while ``ExitRules.macd_rsi_exit_enabled``; it answers ``None`` for a
+    position another strategy opened. *Reader:* :meth:`_macd_rsi_verdict`, which hands the answer
+    to ``should_exit(macd_rsi_exit=...)`` (the ``MACD_RSI`` rung fires on nothing else) and into
+    the exit look (``last_exit_look``, hence ``/api/positions``' ``exit_detail``). *Across a
+    restart:* nothing is kept -- the verdict is recomputed from the closed five-minute bars every
+    cycle -- so a lot carried over a restart is read exactly as before it. *Which venue:* the hook
+    is handed the position itself, which carries its venue and its own fill time. ``None`` (the
+    default, and every construction that does not name it) means the rung has no producer and
+    fires nothing. A hook that raises is "no verdict this cycle": it never stops the exit stage.
     """
     exit_requote: Callable[[str], ExitRequote | None] | None = None
     """Re-read ONE held contract's quote for an in-cycle exit retry, or ``None``.
@@ -3501,6 +3518,34 @@ class Engine:
                           getattr(pos, "occ_symbol", "?"))
             return None
 
+    def _macd_rsi_verdict(self, pos, *, now: dt.datetime) -> MacdRsiExitVerdict | None:
+        """The MACD/RSI strategy's verdict for ``pos`` this cycle, or ``None`` when it is not in play.
+
+        The reader of :attr:`macd_rsi_exit` (MACD-RSI, 18 Oct 2026). ``None`` means "no indicator
+        exit for this position" and means it four ways, each said where it happens: no hook is
+        wired, no exit rules, the switch is off (**nothing is read, kept or written -- the hook is
+        not even called**, so a switched-off process is byte for byte the engine that existed
+        before this), or the hook answered ``None`` (a lot another strategy opened) or answered
+        something that is not a :class:`MacdRsiExitVerdict`. A verdict that exists with
+        ``fired=False`` or ``fired=None`` is a different thing -- read and not reversing, or
+        unreadable -- and sells nothing either.
+
+        Never raises: a producer that fails is "no verdict this cycle", logged, and the real exit
+        stage -- every other rung, the stop above all -- runs exactly as it would without it.
+        """
+        rules = self.exit_rules
+        hook = self.macd_rsi_exit
+        if hook is None or rules is None or not rules.macd_rsi_exit_enabled:
+            return None
+        try:
+            verdict = hook(pos, now)
+        except Exception:
+            log.exception("macd_rsi exit: the producer failed for %s; the indicator exit will not "
+                          "fire on it this cycle and every other exit rule still runs",
+                          getattr(pos, "occ_symbol", "?"))
+            return None
+        return verdict if isinstance(verdict, MacdRsiExitVerdict) else None
+
     def _rules_at(self, now: dt.datetime) -> ExitRules | None:
         """``exit_rules`` with the release-aware session-end flatten (R17D-B).
 
@@ -4176,6 +4221,10 @@ class Engine:
                 # PROFIT-TURN: the chart-reading exit's verdict, built from the closed
                 # 1-minute bars the drive already reads. `None` while `trend_mode` is "off".
                 trend_verdict = self._trend_verdict(pos, now=now)
+                # MACD-RSI: the strategy's own reading of THIS lot, from the app's hook, which
+                # alone knows who opened it. `None` while the switch is off (the hook is not
+                # called), for a lot another strategy opened, and when the producer fails.
+                macd_rsi_verdict = self._macd_rsi_verdict(pos, now=now)
                 decision = should_exit(
                     now=now,
                     entry_price=pos.avg_cost,
@@ -4242,6 +4291,10 @@ class Engine:
                     # nothing else. `trend=` above is a different thing: the hold-extension
                     # float. Without this argument `trend_mode="act"` was a silent no-op.
                     trend_verdict=trend_verdict,
+                    # The MACD/RSI strategy's verdict for this lot (MACD-RSI), read by
+                    # MACD_RSI and by nothing else; `None` unless the switch is on and the lot
+                    # is the strategy's own.
+                    macd_rsi_exit=macd_rsi_verdict,
                     rules=self._rules_at(now),
                 )
                 if decision.reason is ExitReason.TRAIL:
@@ -4278,7 +4331,8 @@ class Engine:
                 else:
                     self.last_exit_look[pos.occ_symbol] = (
                         str(decision.reason), decision.detail)
-                if ((giveback_reading is not None or trend_verdict is not None)
+                if ((giveback_reading is not None or trend_verdict is not None
+                        or macd_rsi_verdict is not None)
                         and not decision.should_close and self.exit_rules is not None):
                     # The reader of the give-back and chart-reading rungs' work (PROFIT-TURN):
                     # `/api/positions` serves `last_exit_look`'s text as `exit_detail`, so
@@ -4294,6 +4348,8 @@ class Engine:
                     if trend_verdict is not None:
                         detail_text += " | " + trend_look_text(
                             trend_verdict, mode=self.exit_rules.trend_mode)
+                    if macd_rsi_verdict is not None:
+                        detail_text += " | macd_rsi: " + macd_rsi_verdict.reason
                     self.last_exit_look[pos.occ_symbol] = (reason_text, detail_text)
                 if self.exit_arms_enabled:
                     # EA-2: the shadow, after the real decision and before the
