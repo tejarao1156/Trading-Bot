@@ -10181,6 +10181,28 @@ def create_app(state: DashboardState) -> FastAPI:
                     "never_trades": "Never places, sizes or blocks a trade.",
                     "note": f"the pre-market call could not be read: {type(exc).__name__}"}
 
+    @app.get("/api/macd_rsi_watch")
+    def macd_rsi_watch(symbol: str = "SPY") -> dict[str, Any]:
+        """One symbol's MACD/RSI page: live RSI/MACD/ADX on closed 5-minute bars, today's signals
+        and what happened to each, the (shadow) trades, the pre-market look and the tallies.
+
+        The writer is ``MacdRsiWatcher`` (once a cycle, after the tick; record only); this reads the
+        files it writes under ``<data_dir>/macd_rsi_watch/`` and the clock, nothing else. A symbol
+        with no file is ``NO DATA``, a stale bar is ``STALE``, and a tally below 30 sessions is
+        ``INSUFFICIENT``. Carries the paper-experiment line: the rule has shown no measured edge.
+        Read-only: one GET, no write path, and no field a trading path could act on.
+        """
+        try:
+            from tbot.web import macd_rsi_watch_view
+
+            cfg = state.config or {}
+            return macd_rsi_watch_view.payload(cfg, cfg.get("data_dir"), symbol,
+                                               dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("the MACD/RSI page is not readable")
+            return {"available": False,
+                    "note": f"the MACD/RSI page could not be read: {type(exc).__name__}"}
+
     @app.get("/api/research_daily")
     def research_daily() -> dict[str, Any]:
         """The daily research run's report, read from the file the runner writes.
