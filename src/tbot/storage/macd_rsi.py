@@ -71,7 +71,8 @@ def record_bar(conn: sqlite3.Connection, *, day: dt.date, bar_ts: dt.datetime,
                signal: float | None = None, hist: float | None = None,
                hist_prev: float | None = None, adx: float | None = None,
                close: float | None = None, n_bars: int | None = None,
-               holes: int | None = None) -> bool:
+               holes: int | None = None, move_pct: float | None = None,
+               move_mult: float | None = None) -> bool:
     """Write the rule's reading of one closed bar. Idempotent on ``(day, bar_ts)``.
 
     A row whose status is a real evaluation (``signal``, ``flat-ignored``, ``no-signal``) is never
@@ -93,22 +94,24 @@ def record_bar(conn: sqlite3.Connection, *, day: dt.date, bar_ts: dt.datetime,
             if row is None:
                 conn.execute(
                     "INSERT INTO macd_rsi_bar (day, bar_ts, closes_at, status, side, reason, rsi,"
-                    " macd, signal, hist, hist_prev, adx, close, n_bars, holes, outcome, cycle_at,"
-                    " recorded_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'none',?,?,?)",
+                    " macd, signal, hist, hist_prev, adx, close, n_bars, holes, move_pct, move_mult,"
+                    " outcome, cycle_at, recorded_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'none',?,?,?)",
                     (day.isoformat(), bar_utc, close_utc, status, side, reason, _num(rsi),
                      _num(macd), _num(signal), _num(hist), _num(hist_prev), _num(adx),
-                     _num(close), n_bars, holes, cycle_utc, now, now))
+                     _num(close), n_bars, holes, _num(move_pct), _num(move_mult), cycle_utc,
+                     now, now))
                 return True
             old = row[0]
             if old not in _WEAK and status in _WEAK:
                 return True                      # an earlier real reading stands
             conn.execute(
                 "UPDATE macd_rsi_bar SET closes_at=?, status=?, side=?, reason=?, rsi=?, macd=?,"
-                " signal=?, hist=?, hist_prev=?, adx=?, close=?, n_bars=?, holes=?, cycle_at=?,"
-                " updated_at=? WHERE day=? AND bar_ts=?",
+                " signal=?, hist=?, hist_prev=?, adx=?, close=?, n_bars=?, holes=?, move_pct=?,"
+                " move_mult=?, cycle_at=?, updated_at=? WHERE day=? AND bar_ts=?",
                 (close_utc, status, side, reason, _num(rsi), _num(macd), _num(signal), _num(hist),
-                 _num(hist_prev), _num(adx), _num(close), n_bars, holes, cycle_utc, now,
-                 day.isoformat(), bar_utc))
+                 _num(hist_prev), _num(adx), _num(close), n_bars, holes, _num(move_pct),
+                 _num(move_mult), cycle_utc, now, day.isoformat(), bar_utc))
         return True
     except sqlite3.Error as exc:
         log.warning("macd_rsi_bar: the bar row was not written: %s", exc)

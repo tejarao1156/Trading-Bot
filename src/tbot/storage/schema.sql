@@ -1090,6 +1090,8 @@ CREATE TABLE IF NOT EXISTS macd_rsi_bar (
     close           REAL,
     n_bars          INTEGER,
     holes           INTEGER,
+    move_pct        REAL,                      -- the bar's own move, close/open - 1, in percent (record only)
+    move_mult       REAL,                      -- that move / the median |move| of the 20 bars before it (record only)
     outcome         TEXT NOT NULL,             -- none | blocked:<why> | no-contract | proposed | refused-by-<rules> | filled
     outcome_detail  TEXT,
     occ_symbol      TEXT,                      -- the contract picked, when one was

@@ -61,6 +61,7 @@ import datetime as dt
 import itertools
 import logging
 import math
+import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -146,6 +147,10 @@ class Params:
     """Minutes after the official open of the FIRST bar close a signal may come from (20 = 09:50)."""
     last_min: float
     """Minutes after the official open of the LAST bar close a signal may come from (330 = 15:00)."""
+    take_profit: float
+    """Dollars a contract above the price paid at which a lot THIS strategy opened is sold (30): the
+    operator's "$30-$40 per trade". Read by the app's exit hook; it replaces the global $12 tier for
+    those lots only."""
 
 
 _PARAM_KEYS: dict[str, str] = {
@@ -155,6 +160,7 @@ _PARAM_KEYS: dict[str, str] = {
     "adx_flat": "macd_rsi_adx_flat",
     "first_min": "macd_rsi_first_signal_min",
     "last_min": "macd_rsi_last_signal_min",
+    "take_profit": "macd_rsi_take_profit_dollars",
 }
 """Literal keys (not an f-string) so ``test_every_config_key_is_either_read_or_listed_as_pending``
 finds each as a constant in the AST."""
@@ -166,6 +172,7 @@ _PARAM_RANGES: dict[str, tuple[float, float]] = {
     "macd_rsi_adx_flat": (5.0, 40.0),
     "macd_rsi_first_signal_min": (5.0, 120.0),
     "macd_rsi_last_signal_min": (60.0, 385.0),
+    "macd_rsi_take_profit_dollars": (20.0, 40.0),
 }
 """The reader's own lock, equal to the settings-row bounds (``config_table.BOUNDS``): a test holds
 the two together. A hand-built configuration is checked here; a bad value falls back to the SHIPPED
@@ -334,6 +341,32 @@ class BarReading:
     hist_prev: float | None = None
     hist_prev2: float | None = None
     adx: float | None = None
+    move_pct: float | None = None
+    """The newest closed bar's own move, ``close / open - 1``, in percent, signed. RECORD ONLY: a pump
+    or dump is read off it afterwards and it changes no decision."""
+    move_mult: float | None = None
+    """That move as a signed multiple of the median ABSOLUTE move of the 20 bars before it (record
+    only; ``None`` with fewer than 20 prior bars or a zero median)."""
+
+
+def _pump_dump(five: Sequence[Bar]) -> tuple[float | None, float | None]:
+    """``(move_pct, move_mult)`` of the newest bar of ``five`` (see :class:`BarReading`)."""
+    if not five:
+        return None, None
+
+    def move(b: Bar) -> float | None:
+        if not (_finite(b.open, b.close) and b.open > 0.0):
+            return None
+        return b.close / b.open - 1.0
+
+    now_move = move(five[-1])
+    if now_move is None:
+        return None, None
+    prior = [mv for mv in (move(b) for b in five[-21:-1]) if mv is not None]
+    if len(prior) < 20:
+        return now_move * 100.0, None
+    median = statistics.median(abs(mv) for mv in prior)
+    return now_move * 100.0, (now_move / median if median > 0.0 else None)
 
 
 def _finite(*values: float | None) -> bool:
@@ -358,7 +391,9 @@ def read_five(five: Sequence[Bar], now: dt.datetime) -> BarReading:
     newest = five[-1]
     closes_at = newest.ts + dt.timedelta(seconds=BAR_S)
     age = (now - closes_at).total_seconds()
-    base = {"bar_ts": newest.ts, "closes_at": closes_at, "age_s": age, "n_bars": len(five)}
+    move_pct, move_mult = _pump_dump(five)
+    base = {"bar_ts": newest.ts, "closes_at": closes_at, "age_s": age, "n_bars": len(five),
+            "move_pct": move_pct, "move_mult": move_mult}
     if age > STALE_BAR_PERIODS * BAR_S:
         stamp = f"{newest.ts.astimezone(ET):%a %H:%M}"
         return BarReading(
@@ -415,6 +450,9 @@ class Decision:
     reading: BarReading
     side: str | None = None
     in_window: bool = False
+    slot_ts: dt.datetime | None = None
+    """The OPEN stamp of the five-minute bar slot this decision is about (the bar that has just
+    closed), set whenever the slot is inside the signal window; ``None`` otherwise."""
 
     @property
     def is_signal(self) -> bool:
@@ -438,14 +476,22 @@ class Decision:
     def record(self) -> dict:
         """The columns of one ``macd_rsi_bar`` row (``storage.macd_rsi.record_bar`` keywords).
 
-        ``None`` for a decision with no bar (nothing is recorded for it)."""
-        r = self.reading
-        if r.bar_ts is None or r.closes_at is None:
+        Empty for a decision with no slot in the window (nothing is recorded for it). A slot whose
+        bar was not served (``stale``, ``no-bars``) is keyed by the SLOT and carries no indicator
+        numbers: the numbers on the reading belong to a different, older bar."""
+        if self.slot_ts is None:
             return {}
-        return {"bar_ts": r.bar_ts, "closes_at": r.closes_at, "status": self.status,
-                "side": self.side, "reason": self.reason, "rsi": r.rsi, "macd": r.macd,
-                "signal": r.signal, "hist": r.hist, "hist_prev": r.hist_prev, "adx": r.adx,
-                "close": r.close, "n_bars": r.n_bars, "holes": r.holes}
+        r = self.reading
+        base = {"bar_ts": self.slot_ts, "closes_at": self.slot_ts + dt.timedelta(seconds=BAR_S),
+                "status": self.status, "side": self.side, "reason": self.reason,
+                "n_bars": r.n_bars, "holes": r.holes}
+        if self.status in ("stale", "no-bars") and self.side is None:
+            return base
+        if r.bar_ts != self.slot_ts:
+            return base
+        return {**base, "rsi": r.rsi, "macd": r.macd, "signal": r.signal, "hist": r.hist,
+                "hist_prev": r.hist_prev, "adx": r.adx, "close": r.close,
+                "move_pct": r.move_pct, "move_mult": r.move_mult}
 
     def line(self) -> str:
         r = self.reading
@@ -461,11 +507,17 @@ def decide(one_minute: Sequence[Bar], now: dt.datetime, params: Params) -> Decis
     """The rule on the newest closed five-minute bar at ``now``. Pure; ``ValueError`` on a naive clock.
 
     The ladder, cheapest and most often decisive first, so the reason returned is the binding one:
-    no session today -> ``out-of-window``; no served bar -> ``no-bars``; the slot that has JUST
-    closed was not served, or the newest served bar is more than two bar periods old -> ``stale``;
-    the bar's close is outside the 09:50 to 15:00 window -> ``out-of-window``; indicators not
-    converged -> ``warming``; holes -> ``gap``; then the raw conditions, the flat filter
-    (``flat-ignored``) and the one-bar freshness of the signal (``stale``).
+    no session today -> ``out-of-window``; the SLOT that has just closed (the newest bar boundary at
+    least ``FINAL_GRACE_S`` behind ``now``, aligned to the session open) lies outside the 09:50 to
+    15:00 window -> ``out-of-window``; no served bar -> ``no-bars``; the slot's bar was not served,
+    or the newest served bar is more than two bar periods old -> ``stale``; indicators not converged
+    -> ``warming``; holes -> ``gap``; then the raw conditions, the flat filter (``flat-ignored``) and
+    the one-bar freshness of the signal (``stale``).
+
+    The decision is about the SLOT, not about whichever bar happens to be newest: a feed that has
+    not served the bar that just closed is ``stale`` for that slot, and the row is keyed by the slot
+    (``Decision.slot_ts``), so a missing bar is recorded as missing instead of being read as the
+    previous bar's "no signal" or silently skipped.
     """
     if now.tzinfo is None:
         raise ValueError("timestamp must be timezone-aware")
@@ -476,38 +528,33 @@ def decide(one_minute: Sequence[Bar], now: dt.datetime, params: Params) -> Decis
     if session is None:
         return Decision(now, "out-of-window", "the market is closed today", reading)
     first, last = window_bounds(session, params)
-    if reading.state == "no-bars":
-        return Decision(now, "no-bars", reading.why, reading, in_window=first <= local <= last)
-
-    # The slot that has just closed: the newest bar boundary at least FINAL_GRACE_S behind `now`,
-    # aligned to the session open. A feed that has not served it is `stale`, not "no signal".
+    slot_close: dt.datetime | None = None
     if session.open <= local < session.close:
         slots = int((local - session.open - dt.timedelta(seconds=FINAL_GRACE_S)).total_seconds()
                     // BAR_S)
         slot_close = session.open + dt.timedelta(seconds=BAR_S * slots) if slots >= 1 else None
-    else:
-        slot_close = None
-    closes_at = reading.closes_at
-    assert closes_at is not None
-    in_window = (closes_at.astimezone(ET).date() == local.date()
-                 and first <= closes_at <= last)
     if slot_close is None or not (first <= slot_close <= last):
-        why = ("no five-minute bar has closed in today's session yet" if slot_close is None
-               else f"the bar that closed at {slot_close.astimezone(ET):%H:%M} is outside the "
-                    f"{first.astimezone(ET):%H:%M}-{last.astimezone(ET):%H:%M} ET window")
         if slot_close is None or slot_close < first:
             why = (f"before the {first.astimezone(ET):%H:%M} ET window "
                    f"(the first bar close the rule reads)")
-        return Decision(now, "out-of-window", why, reading, in_window=False)
+        else:
+            why = (f"the bar that closed at {slot_close.astimezone(ET):%H:%M} is outside the "
+                   f"{first.astimezone(ET):%H:%M}-{last.astimezone(ET):%H:%M} ET window")
+        return Decision(now, "out-of-window", why, reading)
+    slot_ts = slot_close - dt.timedelta(seconds=BAR_S)
+    closes_at = reading.closes_at
+    if reading.state == "no-bars":
+        return Decision(now, "no-bars", reading.why, reading, in_window=True, slot_ts=slot_ts)
     if reading.state == "stale" or closes_at != slot_close:
+        newest = f"{closes_at.astimezone(ET):%H:%M}" if closes_at is not None else "none"
         return Decision(
             now, "stale",
             (reading.why if reading.state == "stale" else
              f"the bar that closed at {slot_close.astimezone(ET):%H:%M} ET has not been served; "
-             f"the newest is the {closes_at.astimezone(ET):%H:%M} close"),
-            reading, in_window=in_window)
+             f"the newest is the {newest} close"),
+            reading, in_window=True, slot_ts=slot_ts)
     if reading.state in ("warming", "gap"):
-        return Decision(now, reading.state, reading.why, reading, in_window=True)
+        return Decision(now, reading.state, reading.why, reading, in_window=True, slot_ts=slot_ts)
 
     r = reading
     assert r.rsi is not None and r.hist is not None and r.hist_prev is not None
@@ -517,19 +564,19 @@ def decide(one_minute: Sequence[Bar], now: dt.datetime, params: Params) -> Decis
     put = (r.rsi >= params.rsi_high and r.hist > 0.0 and r.hist < r.hist_prev
            and r.hist_prev >= r.hist_prev2)
     if not (call or put):
-        return Decision(now, "no-signal", _why_not(r, params), reading, in_window=True)
+        return Decision(now, "no-signal", _why_not(r, params), reading, in_window=True, slot_ts=slot_ts)
     side = "call" if call else "put"
     if r.adx < params.adx_flat:
         return Decision(
             now, "flat-ignored",
             f"ADX {r.adx:.1f} is under {params.adx_flat:g}: a flat market has no trend to "
-            f"reverse, so the {side} signal is ignored", reading, side=side, in_window=True)
+            f"reverse, so the {side} signal is ignored", reading, side=side, in_window=True, slot_ts=slot_ts)
     age = (now - closes_at).total_seconds()
     if age > SIGNAL_VALID_S:
         return Decision(
             now, "stale",
             f"the {side} signal's bar closed {age:.0f}s ago; a signal older than one bar "
-            f"({SIGNAL_VALID_S:.0f}s) is dropped", reading, side=side, in_window=True)
+            f"({SIGNAL_VALID_S:.0f}s) is dropped", reading, side=side, in_window=True, slot_ts=slot_ts)
     return Decision(
         now, "signal",
         (f"RSI {r.rsi:.1f} {'<=' if call else '>='} "
@@ -537,7 +584,7 @@ def decide(one_minute: Sequence[Bar], now: dt.datetime, params: Params) -> Decis
          f"{r.hist:+.3f} is {'under' if call else 'over'} zero and just turned "
          f"{'up' if call else 'down'} (from {r.hist_prev:+.3f}, before that {r.hist_prev2:+.3f}); "
          f"ADX {r.adx:.1f} is over {params.adx_flat:g}"),
-        reading, side=side, in_window=True)
+        reading, side=side, in_window=True, slot_ts=slot_ts)
 
 
 def _why_not(r: BarReading, p: Params) -> str:
