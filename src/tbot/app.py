@@ -1755,7 +1755,9 @@ class Application:
                 self._settle_macd_rsi_outcome(cyc, result)
             self._grade_macd_rsi(at)
             self._say_macd_rsi_once(rt, cyc)
-        self._publish_macd_rsi(cyc, result)
+        state = self._macd_rsi_state(cyc, result)
+        if state is not None and self.dashboard is not None:
+            self.dashboard.macd_rsi = state
 
     def _say_macd_rsi_once(self, rt: MacdRsiRuntime, cyc: MacdRsiCycle) -> None:
         """One INFO line per bar slot and outcome (not one per cycle), so the log shows the rule
@@ -1865,16 +1867,18 @@ class Application:
                             self.conn, day=r["day"], bar_ts=r["bar_ts"], horizon_min=h,
                             bid=quote.bid, at=snapshot.snapshot_ts)
 
-    def _publish_macd_rsi(self, cyc: MacdRsiCycle, result) -> None:
-        """The dashboard block's live half (``DashboardState.macd_rsi``), published every cycle.
+    def _macd_rsi_state(self, cyc: MacdRsiCycle, result) -> dict | None:
+        """The dashboard block's live half, built every cycle; ``_record_macd_rsi`` publishes it.
 
-        Read by ``GET /api/macd_rsi``. Published on every cycle, including a switched-off one, so the
-        page can tell "off" from "nothing has ever published". Never raises past the caller.
+        Read by ``GET /api/macd_rsi`` through ``DashboardState.macd_rsi``. Built on every cycle,
+        including a switched-off one, so the page can tell "off" from "nothing has ever published".
+        ``None`` for a hand-built ``Application`` with no dashboard or no runtime. Never raises past
+        the caller.
         """
         dash = self.dashboard
         rt = self.macd_rsi
         if dash is None or rt is None:
-            return
+            return None
         config = self.config
         enabled = config.get("macd_rsi_enabled") is True
         profile = macd_rsi_profile(config, str(config.get("symbol") or DEFAULTS["symbol"]))
@@ -1904,7 +1908,7 @@ class Application:
         else:
             first, last_close = macd_rsi_window(session, profile)
             window = f"{first.astimezone(ET):%H:%M}-{last_close.astimezone(ET):%H:%M} ET"
-        dash.macd_rsi = {
+        return {
             "as_of": result.at.astimezone(ET).isoformat(),
             "enabled": enabled,
             "switch_why": why,
