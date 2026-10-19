@@ -1054,3 +1054,27 @@ CREATE TABLE IF NOT EXISTS capital_event (
     config_capital_cents INTEGER     -- the `capital` setting when recorded; NULL on a hand-made row
 );
 CREATE INDEX IF NOT EXISTS idx_capital_event_recorded ON capital_event(recorded_at);
+
+-- ------------------------------------------------------ host cadence (CADENCE-GUARD)
+-- A stretch of a regular session in which the bot's loop began no cycle, closed by
+-- the cycle that did (tbot.ops.cadence). The part of CLAUDE.md 5 that says periods
+-- when the system was degraded are excluded reads these through
+-- `tbot.storage.shadow.all_degraded_windows`, beside the desk-could-not-exit windows
+-- it already reads from `rejection`. A gap cannot be found from `rejection`: no cycle
+-- ran, so no row was written.
+--
+-- Keyed on the previous cycle's instant (UTC), so a retry, a restart or a re-read of
+-- the same gap rewrites one row. APPEND-ONLY in meaning: nothing deletes a gap.
+-- Created by `migrate` on every start; SCHEMA_VERSION is not bumped because
+-- CREATE TABLE IF NOT EXISTS is the whole migration (the same as capital_event).
+CREATE TABLE IF NOT EXISTS host_gap (
+    start_utc     TEXT PRIMARY KEY,   -- ISO-8601 UTC: the last cycle before the gap
+    end_utc       TEXT NOT NULL,      -- ISO-8601 UTC: the cycle that closed it
+    wall_s        REAL NOT NULL,      -- end - start
+    in_session_s  REAL NOT NULL,      -- the part of it inside a regular session (the exchange calendar)
+    state         TEXT NOT NULL CHECK (state IN ('late', 'act', 'asleep')),
+    after_restart INTEGER NOT NULL DEFAULT 0,  -- 1: the start was read from disk, the previous process's last cycle
+    evidence      TEXT,               -- JSON: thresholds, power state, open positions at the time
+    recorded_at   TEXT NOT NULL       -- ISO-8601 UTC
+);
+CREATE INDEX IF NOT EXISTS idx_host_gap_end ON host_gap(end_utc);

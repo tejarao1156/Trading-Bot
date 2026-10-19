@@ -683,6 +683,16 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # anything a person would call a stall. A row outside the range is refused,
     # so a settings typo cannot switch the guard off.
     "host_sleep_gap_s": (5.0, 300.0),
+    # The host-cadence guard (`ops/cadence.py`). 1.5 periods is the floor because
+    # the slowest healthy gap measured since 21 Sep (72 s on a 60 s cadence) is 1.2
+    # and 7 of 8,910 gaps before it passed 90 s; above 10 periods the warn line
+    # would not speak before the session is gone. `asleep` is 2 minutes to an hour:
+    # under two minutes an ordinary slow cycle would read as a sleeping host, over
+    # an hour it is a lost session by the time it speaks. A row outside a range is
+    # refused, so a settings typo cannot silence the guard.
+    "cadence_late_factor": (1.5, 10.0),
+    "cadence_act_factor": (1.5, 10.0),
+    "cadence_asleep_s": (120.0, 3_600.0),
 }
 """Hard ranges no configuration row may leave.
 

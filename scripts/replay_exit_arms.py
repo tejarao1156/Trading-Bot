@@ -204,9 +204,9 @@ def _load_ledger(sqlite_path: Path, since: str):
             "ORDER BY occurred_at").fetchall()
         # Not caught: a ledger whose degraded windows cannot be read is a run whose
         # exclusions were not applied, and that must stop, not print as clean.
-        from tbot.storage.shadow import degraded_windows
+        from tbot.storage.shadow import all_degraded_windows
         con.row_factory = sqlite3.Row
-        degraded = [(w.start, w.end) for w in degraded_windows(con)]
+        degraded = [(w.start, w.end) for w in all_degraded_windows(con)]
     finally:
         con.close()
 
