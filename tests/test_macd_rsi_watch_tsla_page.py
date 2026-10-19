@@ -93,6 +93,21 @@ def test_the_tsla_page_drew_a_stale_reading_as_live(tmp_path, monkeypatch):
     assert api_mod._macd_rsi_tsla_view(state, FRIDAY, NOW)["live"]["state"] == "NO DATA"
 
 
+def test_a_dead_bar_feed_under_a_live_cycle_was_shown_as_live(tmp_path, monkeypatch):
+    """The mistake (verifier mutant M50): the bar-age rule was never reached by a test, because
+    the stale case above also had an old published state. Here the state is 20 s old (fresh)
+    but the newest closed 5-minute bar closed at 11:05, 25 minutes before 11:30: over 600 s."""
+    _trips(monkeypatch, [])
+    now = at(FRIDAY, 11, 30, 0)
+    pub = published(now - dt.timedelta(seconds=20))
+    pub["last"]["bar_ts"] = at(FRIDAY, 11, 0).isoformat()
+    pub["last"]["closes_at"] = at(FRIDAY, 11, 5).isoformat()
+    conn = migrated(tmp_path)
+    build_a_day(conn)
+    live = api_mod._macd_rsi_tsla_view(state_for(conn, pub), FRIDAY, now)["live"]
+    assert live["state"] == "STALE" and live["live"] is False
+
+
 def test_the_tsla_page_lost_what_happened_to_each_signal(tmp_path, monkeypatch):
     _trips(monkeypatch, [])
     out = api_mod._macd_rsi_tsla_view(_state(tmp_path), FRIDAY, NOW)
