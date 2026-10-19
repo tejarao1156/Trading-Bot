@@ -103,7 +103,7 @@ def _scan(closes: list[float], first_idx: int, side: str) -> tuple[int, float, f
 
 @lru_cache(maxsize=4)
 def signal_tape(side: str = "call") -> Tape:
-    """A tape on which the CALL (or PUT) rule fires inside the 09:50 to 15:00 window of ``SIGNAL_DAY``."""
+    """A tape on which the CALL (or PUT) rule fires inside the 09:35 to 15:00 window of ``SIGNAL_DAY``."""
     warm = _warm_closes(BARS_PER_SESSION * len(WARM_SESSIONS))
     for slope in (0.35, 0.5, 0.7, 1.0, 1.4):
         for flat in range(8, 30, 3):

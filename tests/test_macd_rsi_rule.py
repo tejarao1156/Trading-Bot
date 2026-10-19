@@ -12,6 +12,7 @@ import ast
 import dataclasses
 import datetime as dt
 import inspect
+import itertools
 from dataclasses import replace
 from pathlib import Path
 
@@ -416,3 +417,206 @@ def test_a_naive_clock_was_guessed_as_utc():
         except ValueError:
             continue
         raise AssertionError("a naive timestamp was accepted")
+
+
+# ---------------------------------------------------------------- the decision, row by row, by hand
+# Verifier findings G3 to G7 (19 Oct 2026): five single-token changes to the decision survived every
+# test. Each test below fixes ONE reading by hand (no indicator is run, so every number can be
+# checked on paper) and asks the real ``evaluate_bars`` what it concludes. ``read_five`` is replaced
+# by the hand-built reading; the window, the slot clock, the flat filter and the one-bar freshness
+# are the real ones. The indicators themselves are held by the tests above.
+TUESDAY = dt.date(2026, 10, 20)
+
+
+def _hand_reading(slot_close, *, rsi, hist, hist_prev, hist_prev2, adx=30.0):
+    """A reading that says: the bar closing at ``slot_close`` is the newest, and these are its numbers."""
+    return m.BarReading(
+        state="ok", why="", bar_ts=slot_close - FIVE, closes_at=slot_close, age_s=30.0, n_bars=300,
+        holes=0, close=400.0, rsi=rsi, rsi_prev=rsi, macd=0.0, signal=0.0, hist=hist,
+        hist_prev=hist_prev, hist_prev2=hist_prev2, adx=adx)
+
+
+def _decide_by_hand(monkeypatch, *, at_minutes, rsi=50.0, hist=0.0, hist_prev=0.0, hist_prev2=0.0,
+                    adx=30.0, profile=P, seconds=30.0):
+    """``evaluate_bars`` on TUESDAY with the slot that closed ``at_minutes`` after 09:30 ET and the
+    reading above. The clock is ``seconds`` after that close (a prompt cycle)."""
+    session = m.session_for(TUESDAY)
+    slot_close = session.open + dt.timedelta(minutes=at_minutes)
+    reading = _hand_reading(slot_close, rsi=rsi, hist=hist, hist_prev=hist_prev,
+                            hist_prev2=hist_prev2, adx=adx)
+    monkeypatch.setattr(m, "read_five", lambda five, now, prof: reading)
+    now = slot_close + dt.timedelta(seconds=seconds)
+    return m.evaluate_bars([], profile, now)
+
+
+def _row(monkeypatch, **kw):
+    d = _decide_by_hand(monkeypatch, at_minutes=120.0, **kw)      # the 11:30 close, mid-window
+    return d.status, d.side
+
+
+# A CALL, by hand: the histogram fell from -0.10 to -0.30 (under zero), then rose to -0.20.
+# h[t] = -0.20 < 0, h[t] > h[t-1] (-0.20 > -0.30), h[t-1] <= h[t-2] (-0.30 <= -0.10).
+CALL_BAR = {"hist": -0.20, "hist_prev": -0.30, "hist_prev2": -0.10}
+# A PUT, by hand, the mirror: the histogram rose +0.10 -> +0.30 over zero, then fell to +0.20.
+# h[t] = +0.20 > 0, h[t] < h[t-1] (0.20 < 0.30), h[t-1] >= h[t-2] (0.30 >= 0.10).
+PUT_BAR = {"hist": 0.20, "hist_prev": 0.30, "hist_prev2": 0.10}
+
+
+def test_the_rsi_low_line_was_moved_by_one_point(monkeypatch):
+    """Verifier G3 (mutant M02a: ``rsi <= rsi_low - 1.0``; also M02b: ``rsi < rsi_low``).
+
+    The CALL line is 30.0 and the rule reads "at or under" it, so by hand:
+
+    * RSI 30.0 is ON the line: a CALL (``30.0 <= 30.0``). A line moved down one point (29.0) or a
+      strict ``<`` would refuse it.
+    * RSI 29.5 is 0.5 under the line: a CALL (``29.5 <= 30.0``). A line one point low (29.0) refuses it
+      (``29.5 <= 29.0`` is false).
+    * RSI 30.5 is 0.5 over the line: no signal, and a line one point HIGH (31.0) would take it.
+
+    Every other leg is fixed at the baseline CALL bar, so only the RSI line decides.
+    """
+    for rsi_value in (10.0, 25.0, 29.5, 30.0):
+        assert _row(monkeypatch, rsi=rsi_value, **CALL_BAR) == ("signal", "call"), rsi_value
+    for rsi_value in (30.5, 31.0, 40.0):
+        assert _row(monkeypatch, rsi=rsi_value, **CALL_BAR) == ("no-signal", None), rsi_value
+    # a profile with another line moves the same boundary by exactly that line, not by one point
+    line_25 = replace(P, rsi_low=25.0)
+    assert _row(monkeypatch, rsi=25.0, profile=line_25, **CALL_BAR) == ("signal", "call")
+    assert _row(monkeypatch, rsi=25.5, profile=line_25, **CALL_BAR) == ("no-signal", None)
+
+
+def test_a_put_was_taken_without_all_three_of_its_conditions(monkeypatch):
+    """Verifier G5 (mutants X03, Y01, Y02: the PUT side was looser than its mirror and no test saw it).
+
+    A PUT needs, all together, RSI at or over 70.0, the histogram over zero, and the histogram just
+    turned down (it fell on this bar and had NOT already been falling). By hand, from the baseline
+    PUT bar (``h`` +0.20, ``h[t-1]`` +0.30, ``h[t-2]`` +0.10):
+
+    * X03, "already falling" leg gone: h = (+0.20, +0.30, +0.40) fell on two bars in a row
+      (0.40 -> 0.30 -> 0.20), so ``h[t-1] >= h[t-2]`` is ``0.30 >= 0.40``, false: this is not the turn.
+    * Y01, "over zero" leg gone: h = (-0.10, -0.05, -0.20) is under zero but did turn down
+      (``-0.10 < -0.05`` and ``-0.05 >= -0.20``): a PUT needs the histogram OVER zero. Exactly 0.0
+      is not over zero either.
+    * Y02, line five points low: RSI 66.0 and 69.5 are under the 70.0 line (a line at 65.0 would take
+      both); RSI 70.0 is ON the line and 70.5 over it, and both are PUTs.
+    """
+    for rsi_value in (70.0, 70.5, 85.0):
+        assert _row(monkeypatch, rsi=rsi_value, **PUT_BAR) == ("signal", "put"), rsi_value
+    for rsi_value in (69.5, 66.0, 65.0, 50.0):                     # Y02
+        assert _row(monkeypatch, rsi=rsi_value, **PUT_BAR) == ("no-signal", None), rsi_value
+    # X03: falling on two bars in a row
+    d = _decide_by_hand(monkeypatch, at_minutes=120.0, rsi=75.0, hist=0.20, hist_prev=0.30,
+                        hist_prev2=0.40)
+    assert (d.status, d.side) == ("no-signal", None) and "already falling" in d.reason, d.line()
+    # Y01: the histogram under zero, and exactly on zero
+    d = _decide_by_hand(monkeypatch, at_minutes=120.0, rsi=75.0, hist=-0.10, hist_prev=-0.05,
+                        hist_prev2=-0.20)
+    assert (d.status, d.side) == ("no-signal", None) and "not over zero" in d.reason, d.line()
+    assert _row(monkeypatch, rsi=75.0, hist=0.0, hist_prev=0.05, hist_prev2=0.0) == ("no-signal", None)
+    # not turned at all: the histogram is level, then rising
+    assert _row(monkeypatch, rsi=75.0, hist=0.30, hist_prev=0.30, hist_prev2=0.10) == ("no-signal", None)
+    assert _row(monkeypatch, rsi=75.0, hist=0.40, hist_prev=0.30, hist_prev2=0.10) == ("no-signal", None)
+
+
+def test_a_call_was_taken_with_the_histogram_over_zero(monkeypatch):
+    """Verifier G6 (mutant X04: the CALL's ``hist < 0`` leg removed).
+
+    The operator's CALL is "MACD and RSI at the lowest". A histogram that has already climbed over
+    zero is not at its lowest, however sharp the turn. By hand, with RSI 25.0 (under the 30.0 line):
+
+    * h = (-0.20, -0.30, -0.10), the baseline: under zero, rose from -0.30: a CALL.
+    * h = (+0.10, -0.05, 0.00): rose from -0.05 (``0.10 > -0.05``) after a fall (``-0.05 <= 0.00``)
+      but it is OVER zero, so no CALL.
+    * h = (0.00, -0.05, 0.00): exactly zero is not under zero, so no CALL.
+    """
+    assert _row(monkeypatch, rsi=25.0, **CALL_BAR) == ("signal", "call")
+    d = _decide_by_hand(monkeypatch, at_minutes=120.0, rsi=25.0, hist=0.10, hist_prev=-0.05,
+                        hist_prev2=0.0)
+    assert (d.status, d.side) == ("no-signal", None) and "not under zero" in d.reason, d.line()
+    assert _row(monkeypatch, rsi=25.0, hist=0.0, hist_prev=-0.05, hist_prev2=0.0) == ("no-signal", None)
+
+
+def test_the_fifteen_hundred_close_was_left_out_of_the_window(monkeypatch):
+    """Verifier G7 (mutant X05: ``first <= slot_close <= last`` became ``... < last``).
+
+    The window is the bar CLOSES from 09:35 to 15:00 ET, both ends included. By hand: the session
+    opens 09:30, so ``window_start_min`` 5 gives 09:35 and ``window_end_min`` 330 gives
+    09:30 + 330 min = 15:00; the 15:00 bar is the 66th five-minute bar of the day (66 x 5 = 330).
+
+    * ``window_bounds`` returns exactly (09:35, 15:00).
+    * The slot that closed at 15:00 (330 minutes after the open) is read, not ``out-of-window``: with
+      a CALL reading it is a signal. The slot that closed at 09:35 (5 minutes) likewise.
+    * The slot that closed at 15:05 (335 minutes) is ``out-of-window``, and so is the one at 15:30.
+    """
+    session = m.session_for(TUESDAY)
+    first, last = m.window_bounds(session, P)
+    assert (first.astimezone(m.ET).strftime("%H:%M"), last.astimezone(m.ET).strftime("%H:%M")) == (
+        "09:35", "15:00")
+    for minutes, label in ((330.0, "15:00"), (5.0, "09:35"), (325.0, "14:55")):
+        d = _decide_by_hand(monkeypatch, at_minutes=minutes, rsi=25.0, **CALL_BAR)
+        assert d.status == "signal" and d.in_window, (label, d.line())
+        assert d.slot_ts == session.open + dt.timedelta(minutes=minutes - 5.0), label
+    for minutes, label in ((335.0, "15:05"), (360.0, "15:30")):
+        d = _decide_by_hand(monkeypatch, at_minutes=minutes, rsi=25.0, **CALL_BAR)
+        assert d.status == "out-of-window" and not d.in_window and d.record() == {}, (label, d.line())
+        assert "outside" in d.reason, d.reason
+
+
+def test_the_last_signal_close_of_a_real_tape_was_left_out_of_the_window():
+    """Verifier G7 again, on real bars: the same boundary through the whole chain.
+
+    ``signal_tape`` fires on bar ``k`` of the signal day, which closes ``5 x (k + 1)`` minutes after the
+    09:30 open. A window whose last close IS that close (``window_end_min`` = 5 x (k + 1)) must still
+    take the signal; one that ends a bar earlier (5 x k) must not read it at all.
+    """
+    tape = signal_tape("call")
+    k = tape.fires_at
+    now = now_after_close(SIGNAL_DAY, k)
+    sessions = tape_through(tape, k)
+    ends_on_it = replace(P, window_end_min=5.0 * (k + 1))
+    assert _decide(sessions, now, ends_on_it).is_signal
+    ends_before = replace(P, window_end_min=5.0 * k)
+    d = _decide(sessions, now, ends_before)
+    assert d.status == "out-of-window" and not d.is_signal, d.line()
+
+
+def _jump(bars, offsets):
+    """The same bars with every price of each Eastern date moved by ``offsets[date]`` (0 when absent)."""
+    out = []
+    for b in bars:
+        off = offsets.get(b.ts.astimezone(m.ET).date(), 0.0)
+        out.append(Bar(ts=b.ts, open=b.open + off, high=b.high + off, low=b.low + off,
+                       close=b.close + off, volume=b.volume))
+    return out
+
+
+def test_the_overnight_gap_reached_the_indicator_input():
+    """Verifier G4 (mutant M08b: ``.regular_session().gap_adjusted()`` became ``.regular_session()``).
+
+    RSI and MACD are recursive, so one overnight jump would bend every later reading. The reader
+    differences the jump out (``gap_adjusted``), which means a pure OVERNIGHT move changes nothing.
+    By hand: move every price of the three warm-up sessions by +12.00, -9.00 and +20.00 and leave the
+    signal day alone. Inside a session nothing changes (every difference is the same), and the three
+    boundaries now carry jumps of -21.00, +29.00 and -20.00 (the next session's shift less this
+    one's), 5 to 7 percent of a 400.00 price. Closing each jump gives the original path back, so RSI,
+    the histogram (three bars) and ADX must equal those of the gapless tape to 1e-6 and the CALL must
+    still fire. With the jumps left in the input the same readings are far off.
+    """
+    tape = signal_tape("call")
+    k = tape.fires_at
+    now = now_after_close(SIGNAL_DAY, k)
+    plain = one_minute(tape_through(tape, k))
+    d0, d1, d2 = WARM_SESSIONS
+    jumped = _jump(plain, {d0: 12.0, d1: -9.0, d2: 20.0})
+    # the fixture really has overnight jumps, of the size stated above
+    gaps = [round(cur.open - prev.close, 6) for prev, cur in itertools.pairwise(jumped)
+            if cur.ts.astimezone(m.ET).date() != prev.ts.astimezone(m.ET).date()]
+    assert gaps == [-21.0, 29.0, -20.0], gaps
+    gapless = m.evaluate_bars(served_at(plain, now), P, now)
+    gapped = m.evaluate_bars(served_at(jumped, now), P, now)
+    assert gapless.is_signal, gapless.line()
+    a, b = gapless.reading, gapped.reading
+    for field in ("rsi", "macd", "signal", "hist", "hist_prev", "hist_prev2", "adx"):
+        assert abs(getattr(a, field) - getattr(b, field)) < 1e-6, (field, getattr(a, field),
+                                                                   getattr(b, field))
+    assert gapped.is_signal, gapped.line()

@@ -200,6 +200,49 @@ def test_the_macd_rsi_fire_count_was_not_held_like_the_drives():
     assert load_config(env={f"TBOT_{key.upper()}": "-2"})[key] == -2, (
         "a sign typo on a count must stay a refusal, not become the shipped default")
     assert load_config(env={f"TBOT_{key.upper()}": "6"})[key] == 6
+    # The loader keeps the typo as written; the REFUSAL happens in the reader the proposer uses.
+    # Until 19 Oct 2026 nothing here called that reader, so the docstring's claim was never checked
+    # (verifier finding B1, mutant M43). Read the loaded typo through it: no entries, not ten.
+    typo = load_config(env={f"TBOT_{key.upper()}": "-2"})
+    assert rule.profile_from_config(typo, "TSLA").max_fires_per_day == 0, (
+        "a sign typo on the fire count was read as the shipped default instead of no entries")
+    six = load_config(env={f"TBOT_{key.upper()}": "6"})
+    assert rule.profile_from_config(six, "TSLA").max_fires_per_day == 6
+
+
+def test_an_unreadable_macd_rsi_fire_count_loaded_ten_entries_not_zero(monkeypatch, caplog):
+    """The fire count is a CEILING, so an unreadable one must mean NO entries, never the looser
+    shipped ten (verifier finding B1, mutant M43: ``return int(DEFAULTS[_FIRES_KEY])`` in place of
+    ``return 0`` survived every test). Called on the real reader, ``profile_from_config``, with
+    hand-picked values for the fire-count key.
+
+    Hand arithmetic. The key's bound is 15 (``_FIRES_BOUND`` in the module; the row door's
+    ``BOUNDS`` entry is ``(1, 15)``). A value is readable when it is a real number (not a bool),
+    finite, whole and not below zero. Then the day's cap is ``min(value, 15)``.
+
+    * Unreadable, so 0 entries: -3 (negative), NaN, +inf, -inf (not finite), 2.5 (not whole),
+      ``True`` and ``False`` (a bool is not a count), ``"10"`` and ``""`` (text), ``None``, a list.
+    * Readable: 0 stays 0, 7 stays 7, 3.0 is 3, 15 stays 15, 16 and 10**9 are held at 15.
+    * The key absent from the mapping is NOT unreadable: it is the shipped ten.
+    """
+    key = "macd_rsi_max_fires_per_day"
+    assert rule._FIRES_BOUND == BOUNDS[key][1] == 15, "the reader's ceiling and the row bound differ"
+    assert DEFAULTS[key] == 10
+    unreadable = (-3, float("nan"), float("inf"), float("-inf"), 2.5, True, False, "10", "",
+                  None, [10])
+    for raw in unreadable:
+        monkeypatch.setattr(rule, "_REPORTED", set())            # say it again: one line a value
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger=rule.log.name):
+            got = rule.profile_from_config({key: raw}, "TSLA").max_fires_per_day
+        assert got == 0, (
+            f"{key}={raw!r} loaded {got} entries a day; an unreadable count must be 0, not "
+            f"the shipped {DEFAULTS[key]}")
+        assert any(key in r.getMessage() and "NO entries" in r.getMessage()
+                   for r in caplog.records), f"{raw!r} was refused without a word"
+    for raw, expected in ((0, 0), (7, 7), (3.0, 3), (15, 15), (16, 15), (10**9, 15)):
+        assert rule.profile_from_config({key: raw}, "TSLA").max_fires_per_day == expected, raw
+    assert rule.profile_from_config({}, "TSLA").max_fires_per_day == DEFAULTS[key] == 10
 
 
 def test_the_signal_window_did_not_start_at_the_first_closed_bar():

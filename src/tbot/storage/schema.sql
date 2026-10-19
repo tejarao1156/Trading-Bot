@@ -1082,7 +1082,7 @@ CREATE INDEX IF NOT EXISTS idx_host_gap_end ON host_gap(end_utc);
 -- ----------------------------------------------------------------------------
 -- The MACD/RSI strategy's per-bar record (MACD-RSI, docs/macd-rsi.md).
 --
--- One row per evaluated CLOSED five-minute bar inside the 09:50 to 15:00 ET window, whatever
+-- One row per evaluated CLOSED five-minute bar inside the 09:35 to 15:00 ET window, whatever
 -- the rule concluded: signal, flat-ignored, no-signal, warming, stale, gap, no-bars. The
 -- natural key is (day, bar_ts): the Eastern market date and the bar's OPEN stamp, so a
 -- retried cycle or a restart writes the same row and never a second. A real evaluation is

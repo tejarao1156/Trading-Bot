@@ -433,6 +433,80 @@ def test_the_macd_rsi_proposer_raised_into_the_cycle(tmp_path, call_tape, monkey
         app.close()
 
 
+def test_a_macd_rsi_recorder_that_raised_escaped_the_cycle(tmp_path, call_tape, monkeypatch):
+    """CLAUDE.md section 6: "A cycle never raises." Verifier G2 (mutant M17: the ``try`` around
+    ``self._record_macd_rsi(result)`` in ``run_once`` removed).
+
+    The recorder is record-only, so its failure must cost nothing: the cycle returns its result, the
+    order the strategy proposed on this very cycle is still there, every stage after the recorder
+    still runs, the failure is written to the log with its traceback, and the NEXT cycle runs too.
+    Before this test only the proposer's raise (above) was held; a bare call to the recorder passed.
+    """
+    app = _app(tmp_path, call_tape)
+    # `build()` reconfigures the root logger and drops caplog's handler, so listen on the app's own.
+    seen: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record):
+            seen.append(record)
+
+    keep = _Keep(level=logging.ERROR)
+    app_module.log.addHandler(keep)
+    try:
+        ran_after = []
+        for stage in ("_run_macd_rsi_watcher", "_settle_postmortems", "_record_observability",
+                      "_record_refusals", "_run_lab", "_learn"):
+            real = getattr(app, stage)
+
+            def spy(*a, _real=real, _stage=stage, **k):
+                ran_after.append(_stage)
+                return _real(*a, **k)
+
+            monkeypatch.setattr(app, stage, spy)
+
+        def boom(self, result):
+            raise RuntimeError("the MACD/RSI recorder blew up")
+
+        monkeypatch.setattr(app_module.Application, "_record_macd_rsi", boom)
+        k = call_tape.fires_at
+        result = app.run_once(_utc(now_after_close(DAY, k, 30)))
+        again = app.run_once(_utc(now_after_close(DAY, k, 90)))
+        assert result is not None and again is not None, "a cycle did not return a result"
+        assert _macd_orders(result), "the recorder's failure took the strategy's order with it"
+        stages = ["_run_macd_rsi_watcher", "_settle_postmortems", "_record_observability",
+                  "_record_refusals", "_run_lab", "_learn"]
+        missing = [s for s in stages if s not in ran_after]
+        assert not missing, f"a stage after the recorder did not run: {missing}"
+        assert ran_after.count("_learn") == 2, "the cycle after the failure did not run to its end"
+        failed = [r for r in seen if "MACD/RSI recorder failed; cycle unaffected" in r.getMessage()]
+        assert len(failed) == 2, [r.getMessage() for r in seen]
+        assert all(r.levelno == logging.ERROR and r.exc_info and r.exc_info[0] is RuntimeError
+                   for r in failed), "the failure was logged without its traceback"
+    finally:
+        app_module.log.removeHandler(keep)
+        app.close()
+
+
+def test_a_sign_typo_on_the_macd_rsi_fire_count_let_ten_entries_through(tmp_path, call_tape):
+    """Verifier B1 (mutant M43), end to end: the same typo through ``build()`` and a real signal.
+
+    ``TBOT_MACD_RSI_MAX_FIRES_PER_DAY=-2`` is kept as written by the loader, because a count in
+    ``_CEILINGS`` must refuse rather than loosen. The proposer then reads it through
+    ``profile_from_config``: the cap is 0, a signal is not ordered, and the refusal says
+    ``fires cap (0 of 0 today)``. If an unreadable count loaded the shipped ten, the order would go out.
+    """
+    app = _app(tmp_path, call_tape, env={"TBOT_MACD_RSI_MAX_FIRES_PER_DAY": "-2"})
+    try:
+        assert app.config["macd_rsi_max_fires_per_day"] == -2
+        k = call_tape.fires_at
+        result = app.run_once(_utc(now_after_close(DAY, k, 30)))
+        assert not _macd_orders(result), "a sign typo on the fire count still let an entry through"
+        assert any("fires cap (0 of 0 today)" in e for e in result.errors), result.errors
+        assert app.macd_rsi.log.fires_on(DAY) == 0
+    finally:
+        app.close()
+
+
 # ---------------------------------------------------------------------------- grading
 def test_a_signal_was_graded_on_the_signal_bar_instead_of_the_next(tmp_path, call_tape):
     app = _app(tmp_path, call_tape, warm=False)
