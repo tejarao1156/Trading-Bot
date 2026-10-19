@@ -140,6 +140,15 @@ PANELS = [
     ("Orders chip",         "c-mode",       False),
     ("Chain chip",          "c-chain",      False),
     ("Open positions chip", "c-open",       False),
+    # MACD-RSI (18 Oct 2026): the operator's reversal rule on paper, on Home. Each says "did not
+    # answer", "no cycle has published a reading yet" or "could not be read" in words when it has
+    # nothing to draw, so none may be blank: the state block, the as-of caption (which carries the
+    # STALE marker), the tag, the per-bar table and the note.
+    ("MACD/RSI state",      "macdrsi",      False),
+    ("MACD/RSI as-of",      "macdrsi-asof", False),
+    ("MACD/RSI tag",        "t-macdrsi",    False),
+    ("MACD/RSI bar rows",   "macdrsi-rows", False),
+    ("MACD/RSI note",       "macdrsi-note", False),
 ]
 
 # UI-3. Every figure the Home tab shows and every container a chart is drawn

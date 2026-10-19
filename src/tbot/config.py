@@ -1466,7 +1466,7 @@ DEFAULTS: dict[str, Any] = {
     # money: a hypothesis acted on by decision, with its sample far below the 30-window floor.
     #
     # **Paper only, and enforced**: `MACD_RSI_PINNED` holds a prod profile (or any real-money
-    # venue's credentials) at OFF for both switches, whatever a row or a line says. **All eleven
+    # venue's credentials) at OFF for both switches, whatever a row or a line says. **All twelve
     # keys are NEW**, so no stale settings row seeded from an old default can outrank them and
     # there is nothing to clear at deployment. Rollback needs no deploy and is ONE row to
     # SET, not clear: `macd_rsi_enabled` false (a settings row or `TBOT_MACD_RSI_ENABLED=
@@ -1497,9 +1497,11 @@ DEFAULTS: dict[str, Any] = {
     "macd_rsi_first_signal_min": 5.0,
     "macd_rsi_last_signal_min": 330.0,
     # Entries per Eastern day, an int, in `_CEILINGS` (a sign typo refuses rather than loosens).
-    # There is no `ENV_RANGES` entry on purpose, as for `opening_drive_max_fires_per_day`.
-    # The day's other caps (R16's trades a day, concurrent exposure, buying power) still apply.
-    "macd_rsi_max_fires_per_day": 4,
+    # There is no `ENV_RANGES` entry on purpose, as for `opening_drive_max_fires_per_day`. Ten on
+    # paper (the operator's decision, 18 Oct 2026; the row-door bound is 1 to 15). The day's
+    # other caps (R16's trades a day, concurrent exposure, buying power) still apply, and they
+    # bind first: this is a ceiling the clock and those caps may never reach, not a target.
+    "macd_rsi_max_fires_per_day": 10,
     # Minutes before a contract this strategy has just sold may be bought again; zero is inside
     # the range and means no cool-off. Entry-side only.
     "macd_rsi_cooloff_min": 15.0,
@@ -1511,6 +1513,14 @@ DEFAULTS: dict[str, Any] = {
     # so this dial needs no pin of its own and is moot there. Not a measured edge: $30 is the
     # operator's number, and the rule's own evidence is the paragraph above.
     "macd_rsi_take_profit_dollars": 30.0,
+    # Calendar days to expiry: the strategy's contract selection skips an expiry with FEWER than
+    # this many days (an int, 0 to 30; zero admits the same-day expiry). The operator wants
+    # longer-dated contracts -- less decay, so a $1 to $2 move in the stock pays the $30 to $40
+    # target. A plain bounded dial like the others and paper only for the reason they are: the
+    # whole strategy is pinned off on a prod profile (`MACD_RSI_PINNED`), so it needs no pin of
+    # its own and is moot there. Not a measured edge; longer-dated contracts cost more premium
+    # for the same delta, so fewer clear the cost gate and the budget, which is the trade made.
+    "macd_rsi_min_dte": 5,
     # --- the live signal desk (tbot.compute.signal_desk) ---
     # `tbot.research.lab_signals` has six direction generators -- conviction,
     # momentum, mean_reversion, macd_cross, negative_gamma, clock -- and until
@@ -2291,6 +2301,7 @@ MACD_RSI_RANGES: dict[str, tuple[float, float]] = {
     "macd_rsi_last_signal_min": (60.0, 385.0),
     "macd_rsi_cooloff_min": (0.0, 120.0),
     "macd_rsi_take_profit_dollars": (20.0, 40.0),
+    "macd_rsi_min_dte": (0.0, 30.0),
 }
 """The closed range each MACD/RSI number may take, from ANY source (MACD-RSI, 18 Oct 2026).
 
@@ -2308,6 +2319,7 @@ last, so 09:35 and 15:00 (5 and 330) are inside and the last close cannot be set
 session close.
 The cool-off is 0 (none) to 120 minutes. The take-profit target is $20 to $40 a contract, around
 the operator's $30 to $40 (the global quick-profit tier is $12, which it replaces for these lots).
+The minimum days to expiry is 0 (the same-day expiry is admitted) to 30 calendar days.
 ``macd_rsi_max_fires_per_day`` is deliberately NOT here:
 like ``opening_drive_max_fires_per_day`` it has no ``ENV_RANGES`` entry (a ``_CEILINGS`` count,
 where a sign typo refuses rather than loosens) and its settings-row bound lives in
@@ -2566,7 +2578,7 @@ ENV_RANGES.update(DRIVE_TRIGGER_RANGES)
 """DRIVE-TRIGGER's three bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 ENV_RANGES.update(MACD_RSI_RANGES)
-"""MACD-RSI's seven numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
+"""MACD-RSI's eight numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 
 def _in_range(env_name: str, key: str, value: Any) -> Any:
