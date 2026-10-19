@@ -257,7 +257,8 @@ request conflicts with one, say so before building.
   the flat-$60 row of the research table: at 4% of the price paid the recorded
   books give 5.5% of the $500-$1,500 rows through R6 (1.6% under $1,000, 12.7%
   from $1,000), against 0% at the flat $12; at least one passes in 94% of
-  snapshots (`docs/friday-mode.md` section 6). A decision acted on by the
+  snapshots (`docs/friday-mode.md` section 6). Told this correction on 19 Oct, the operator
+  chose "Keep 4% (Recommended)". A decision acted on by the
   operator, a hypothesis. Rollback needs no deploy and is eight rows to **set**,
   not clear: `quick_profit_fraction` 0, `max_cost_per_contract` 250,
   `daily_trading_budget` 900, `max_trades_per_day` 15,
@@ -273,6 +274,42 @@ request conflicts with one, say so before building.
   setting), then a flat blue-green restart; the boot names any stale row. Detail,
   writers, readers and restart behaviour: `docs/friday-mode.md`. Every other
   rule in this section stands.
+  *R17 same-day, 2026-10-19 (R17-SAME-DAY), paper account only:* Tesla reports Q3 2026 on Wed
+  21 Oct 2026 after the close, and R17 refused every new position from Sun 18 Oct 16:05 to Thu
+  22 Oct 16:05 ET. The operator, told that Tue 20 Oct sat inside it, chose "Open R17 on paper,
+  same-day only" (his words, 19 Oct 2026; the option text he chose: "Paper only (prod stays
+  blocked). New trades allowed Tue and Wed until 14:00 and Thu; every position closes by 15:40
+  the same day, so nothing is held through Wednesday's report. Built with all checks tonight
+  beside Friday mode. Losses are possible; it is not measured."). What changes: the key
+  `earnings_blackout_mode`. `full` is R17 as it was. `same_day` (the paper default) allows a new
+  position inside an EARNINGS window except on the report's own Eastern trading day from 14:00 ET
+  until the report, and lifts the "contract lives through the report" half of R17 for those
+  entries only, because the session-end flatten closes every lot the same day (15:40 ET; 15:30
+  ET on the two calendar days before a release and on the day of an after-the-close release). Without the lift nothing could be bought on Tue
+  or Wed: a contract that expires today is R18's, and every other one lives through the report.
+  Deliveries and macro windows, a calendar that cannot answer, R10 and R18 are untouched; a
+  report that lands inside the session keeps the full blackout. Every reader of the window
+  (R17, `build_view`, the veto fallback, `/api/news`) takes the same mode. **Paper only, and
+  enforced:** a prod profile, or any real-money venue's credentials, runs `full` whatever a row
+  or a line says (`R17_PINNED`, applied after the environment and the settings table; the one
+  reader `tbot.data.events.earnings_blackout_mode` also returns `full` for anything it cannot
+  prove is paper and `same_day`). Rollback needs no deploy and is one row to **set**, not clear:
+  `earnings_blackout_mode` `full` (or `TBOT_EARNINGS_BLACKOUT_MODE=full`), then a restart;
+  `standing_rollback_rows` keeps it through a bare `config_sync --apply`. The key is new, so no
+  stale row needs clearing. The boot logs the mode, its source, the next report and the cut-off,
+  and the Switches page shows the same sentence. **Not claimed:** no measurement exists for
+  same-day trades before a report. The repository measured buying premium INTO a report at -11%
+  (t=19.55); this holds nothing through the report, so that result does not apply directly and
+  does not clear it either, and the days before a report are when the front-month premium
+  builds. A hypothesis acted on by decision. **Known limits:** the allowance rests on the
+  flatten completing. It cannot if the host sleeps, the venue is unreachable, no quote exists for
+  the contract or the limit order is not filled by 16:00; each is said on the cycle record
+  (`EXIT NOT FILLING`, `EXIT NOT SENT`) and no code can fill a sell after the bell. The report
+  day flattens from 15:30 like the day before (30 cycles, not 20: added at integration after the
+  builder and the verifier both named the margin). The allowance covers this ONE report
+  (`SAME_DAY_AUTHORISED_THROUGH` 22 Oct 2026, from his "Tue and Wed until 14:00 and Thu"): a
+  later report gets the full blackout until the operator renews it. Detail, trace and tests:
+  `docs/r17-same-day.md`.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
