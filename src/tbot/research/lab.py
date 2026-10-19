@@ -2450,7 +2450,12 @@ class StrategyLab:
                 # for the one nor a 1-minute bar book for the other, so ``None`` -- unknown, never
                 # zero -- is the literal truth, passed for the same structural reason as the
                 # keywords above: so the desk's call and the lab's stay one predicate.
-                giveback=None, trend_verdict=None)
+                giveback=None, trend_verdict=None,
+                # MACD-RSI (18 Oct 2026): the indicator exit's verdict. A lab book's ``ExitRules``
+                # carry no such switch (``macd_rsi_exit_enabled`` is False) and a lab book has no
+                # MACD/RSI lots, so ``None`` -- no verdict -- is the literal truth, passed for the
+                # same structural reason as the keywords above.
+                macd_rsi_exit=None)
             if not decision.should_close:
                 continue
             if quote is None:
