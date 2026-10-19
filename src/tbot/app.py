@@ -7920,7 +7920,10 @@ def _build_macd_rsi_watcher(config: dict, quotes, chain_builder, bar_stage, *, r
             return None
         gate = MacdRsiWatchGate(
             chain_hold=getattr(chain_builder, "hold_reason", None),
-            tsla_bars_hold=getattr(quotes, "bar_breaker_reason", None))
+            tsla_bars_hold=getattr(quotes, "bar_breaker_reason", None),
+            # the watcher runs after the tick: judge the chain's window at the wall clock, not
+            # at the cycle's start, or this cycle's scan counts twice (WATCH-GATE-CLOCK)
+            clock=lambda: dt.datetime.now(dt.UTC))
         watcher = MacdRsiWatcher(
             quotes=quotes, data_dir=config["data_dir"], config=config, env=env, gate=gate,
             tsla_bars=lambda at: _watch_tsla_bars(bar_stage, at))
