@@ -182,13 +182,21 @@ def test_a_held_contract_on_another_strike_excluded_the_top_candidate():
         assert got is not None and got.occ_symbol == top.occ_symbol, held
 
     # and every held contract is excluded, one after the other, down the whole ranking
+    # Bounded by the size of the book: with the held exclusion reinstated as a defect the pick
+    # is the same contract for ever, and an open-ended ``while`` here hung the suite (one core
+    # at 100% for over ten minutes, the FINAL-INTEGRATION verifier's H1). A regression must
+    # FAIL, so the loop can run at most once per contract in the book.
     held: set[str] = set()
     order = []
-    while (got := _pick(book, cfg, held=held)) is not None:
+    for _ in range(len(book.quotes)):
+        got = _pick(book, cfg, held=held)
+        if got is None:
+            break
         order.append(got.occ_symbol)
         held.add(got.occ_symbol)
     assert order == [top.occ_symbol, second.occ_symbol, other_strike.occ_symbol,
                      other_expiry.occ_symbol], order
+    assert _pick(book, cfg, held=held) is None, "the ranking was not exhausted within the book"
 
 
 def test_the_only_candidate_being_held_was_filed_as_nothing_in_the_band():

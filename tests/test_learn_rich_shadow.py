@@ -984,3 +984,76 @@ def test_the_rich_lifted_block_had_no_reader_in_the_page(tmp_path):
     # the counters are this process's, and the page says so rather than reading as the record
     assert "Recorder since this process started" in out
     assert "A counterfactual" in out
+
+
+# ====================================== `unpriced` counts what it says and nothing else
+def test_the_rich_unpriced_counter_counted_more_than_the_contracts_it_examined():
+    """``RichLiftedBatch.unpriced`` is "of those examined, how many the drive could not have
+    priced" (TEST-HYGIENE-3; the LEARN-RICH-SHADOW verifier's section 3 observation). Examined means
+    walked in the drive's order until ``top_n`` rows are priced: a contract past the last row is not
+    examined and not counted; one the pricing step prices is not counted; a price that is ``None``,
+    NaN, infinite, zero, negative or a bool is unusable and counted once each; a pricing step that
+    RAISES is counted too (the drive would have refused the contract) and never raises out of
+    the staging; and ``candidates`` stays the size of the whole ranked list throughout."""
+    from types import SimpleNamespace
+
+    _, _, _, funnel = _book()
+    ranked = rank_like_the_drive(funnel.rich_alone)
+    n = len(ranked)
+    assert n >= 6, "the premise: more contracts than the largest top_n below"
+
+    # three unpriced, then priced: the walk stops at the second priced row, not at the end
+    asked: list[str] = []
+
+    def three_dead_then_priced(q):
+        asked.append(q.occ_symbol)
+        return None if len(asked) <= 3 else _price(q)
+
+    batch = _batch(top_n=2, price_of=three_dead_then_priced)
+    assert (batch.unpriced, len(batch.rows), batch.candidates) == (3, 2, n)
+    assert asked == [q.occ_symbol for q in ranked[:5]], (
+        "contracts past the last row were examined, or ones before it were skipped")
+    assert [r.quote.occ_symbol for r in batch.rows] == [q.occ_symbol for q in ranked[3:5]]
+
+    # everything priced: nothing is unpriced, and only top_n of them were looked at
+    asked.clear()
+
+    def priced_and_spied(q):
+        asked.append(q.occ_symbol)
+        return _price(q)
+
+    batch = _batch(top_n=5, price_of=priced_and_spied)
+    assert (batch.unpriced, len(batch.rows), batch.candidates) == (0, 5, n)
+    assert len(asked) == 5
+    assert _batch(top_n=0, price_of=priced_and_spied).unpriced == 0
+
+    # every unusable price, on every contract: all are examined, all are counted, none is a row
+    for bad in (None, float("nan"), float("inf"), float("-inf"), 0.0, -1.0, True):
+        def unusable(q, bad=bad):
+            if bad is None:
+                return None
+            return SimpleNamespace(price=bad, basis="recorded", shift=None)
+
+        batch = _batch(top_n=5, price_of=unusable)
+        assert (batch.unpriced, len(batch.rows), batch.candidates) == (n, 0, n), bad
+
+    def boom(q):
+        raise RuntimeError("no surface")
+
+    batch = _batch(top_n=5, price_of=boom)
+    assert (batch.unpriced, len(batch.rows), batch.candidates) == (n, 0, n)
+
+
+def test_the_rich_recorder_counted_unpriced_for_a_batch_it_did_not_record(conn):
+    """``RichLiftedStats.unpriced`` adds a batch's count once per recorded batch and nothing when
+    the recorder is switched off (the page shows it as the recorder's own, since this process
+    started)."""
+    batch = _batch(top_n=5, price_of=lambda q: None)
+    assert batch.unpriced > 0 and not batch.rows
+    stats = shadow_loop.RichLiftedStats()
+    cfg = load_config(env={})
+    shadow_loop.record_rich_lifted(conn, batch, config=cfg, stats=stats)
+    assert stats.unpriced == batch.unpriced
+    shadow_loop.record_rich_lifted(
+        conn, batch, config={**cfg, shadow_loop.LIFTED_ENABLED_KEY: False}, stats=stats)
+    assert stats.unpriced == batch.unpriced, "the switched-off recorder still counted"

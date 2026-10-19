@@ -951,3 +951,201 @@ def test_the_arms_block_had_no_reader_in_the_page(tmp_path):
     assert "not enough yet: 2 of 30 sessions graded" in out
     assert "Arm recorder since this process started" in out
     assert "4 written on 2 first fires" in out and "2 arms with no priceable contract" in out
+
+
+# ===================================== the kept stages the first verifier found unguarded
+# (TEST-HYGIENE-3: LEARN-RICH-SHADOW verifier, section 10: A04, A06, A20, B10 and section 3's
+# `unpriced` observation. Each test below fails with that defect reinstated; the edits are in
+# docs/test-hygiene-3.md.)
+def _stage(*, at, held=None, cooled=None, budget=BIG, rec=None):
+    """The real stager at the app seam, on a recorded book, at the cycle clock ``at``."""
+    from tbot.compute.repricer import build_surface
+
+    rec = rec or _chain()
+    st = DashboardState()
+    _stage_arms(st, reading=rec.reading("C"), snapshot=rec.snapshot,
+                result=CycleResult(at=at, level=Level.L4_FULL, market_open=True),
+                config=dict(BASE), vols=None, surface=build_surface(rec.snapshot, rec.asof),
+                view=None, asof=rec.asof, now=rec.snapshot.ingest_ts, budget=budget,
+                held=held, cooled=cooled if cooled is not None else {}, confidence=0.55,
+                drive_occ=None)
+    return st
+
+
+def test_an_arm_took_a_contract_the_engine_would_have_refused_for_its_cool_off():
+    """The re-buy cool-off is a KEPT stage (A04): a contract the engine refuses this tick, after a
+    profitable sale or a loss, is not a candidate for ANY arm -- the arm would otherwise record a
+    counterfactual on a contract the bot could not have bought. With every arm's pick on its
+    cool-off the arms move on to the next best (the candidates fall by exactly that many), a
+    cool-off on a contract no arm picked changes nothing, and a cool-off of either kind counts."""
+    from tbot.engine import CoolOff
+
+    rec = _chain()
+    base = _result(rec, "C")
+    assert len(base.picks) >= 2 and base.unpriced == 0
+    picked = [p.candidate.quote.occ_symbol for p in base.picks]
+    assert len(set(picked)) == len(picked), "the premise: the arms name different contracts"
+
+    for kind in ("profit", "loss"):
+        cooled = {occ: CoolOff(kind, None, "") for occ in picked}
+        out = _result(rec, "C", cooled=cooled)
+        assert not ({p.candidate.quote.occ_symbol for p in out.picks} & set(picked)), (
+            kind, [p.candidate.quote.occ_symbol for p in out.picks])
+        assert out.candidates == base.candidates - len(picked), (kind, out.candidates)
+        assert out.picks, "the premise: something else was left for the arms"
+
+    # one arm's pick alone: that arm moves, the others stay put
+    first = base.picks[0]
+    one = _result(rec, "C", cooled={first.candidate.quote.occ_symbol: CoolOff("loss", None, "")})
+    moved = {p.arm: p.candidate.quote.occ_symbol for p in one.picks}
+    assert moved.get(first.arm) != first.candidate.quote.occ_symbol
+    for p in base.picks[1:]:
+        assert moved[p.arm] == p.candidate.quote.occ_symbol, p.arm
+
+    # a cool-off on a contract that is nobody's pick, or nothing at all, leaves every pick alone
+    for harmless in ({"TSLA261231C00500000": CoolOff("profit", None, "")}, {}, None):
+        same = _result(rec, "C", cooled=harmless)
+        assert [(p.arm, p.candidate.quote.occ_symbol) for p in same.picks] == [
+            (p.arm, p.candidate.quote.occ_symbol) for p in base.picks], harmless
+
+    # and through the stager the cycle calls, not only through the pure function
+    staged = _stage(at=rec.at)
+    n0 = next(r for r in staged.arms.rows if r.arm == "N0")
+    refused = _stage(at=rec.at, cooled={n0.quote.occ_symbol: CoolOff("profit", None, "")})
+    assert refused.arms is not None
+    assert n0.quote.occ_symbol not in {r.quote.occ_symbol for r in refused.arms.rows}
+
+
+def test_an_arm_took_a_contract_whose_ask_was_over_the_budget_because_the_offer_was_under_it():
+    """The budget at the ASK is a kept stage of its own (A06): ``ask x 100`` over the budget is
+    refused whatever the pricing step offers. With the drive's real pricing the offered limit is
+    the worse of the recorded and the corrected ask, never under it, so the offered-price check
+    subsumes this one and the stage cannot be seen through ``entry_limit`` (near-equivalent in
+    production, said so). It is visible through any pricing step that undercuts the ask, and the
+    contract that stage states is "the budget is checked against what the contract costs": every
+    arm's pick fits the budget at its ask, and the picks equal the ones a pricing step that
+    offers the ask itself would give."""
+    rec = _chain()
+    wide = _result(rec, "C")
+    dearest = max(wide.picks, key=lambda p: p.candidate.quote.ask)
+    budget = dearest.candidate.quote.ask * 100.0 - 1.0           # a dollar under its ask
+    assert budget > 0
+
+    def half_the_ask(q):
+        return round(q.ask * 0.5, 2)
+
+    undercut = _result(rec, "C", budget=budget, priced=half_the_ask)
+    control = _result(rec, "C", budget=budget)                   # offers the ask itself
+    assert undercut.picks and control.picks
+    for p in undercut.picks:
+        assert p.candidate.quote.ask * 100.0 <= budget, (
+            p.arm, p.candidate.quote.occ_symbol, p.candidate.quote.ask, budget)
+    assert dearest.candidate.quote.occ_symbol not in {
+        p.candidate.quote.occ_symbol for p in undercut.picks}
+    assert [(p.arm, p.candidate.quote.occ_symbol) for p in undercut.picks] == [
+        (p.arm, p.candidate.quote.occ_symbol) for p in control.picks]
+    assert undercut.candidates == control.candidates
+
+
+def test_the_arm_stager_keyed_the_session_on_the_utc_date():
+    """The stager's own session day is the EASTERN market date (A20), not the UTC date: a firing
+    cycle at 21:34 ET on Monday 28 Sep is 01:34 UTC on Tuesday the 29th, and the once-per-session
+    slot it takes belongs to Monday. Equivalent in market hours (the two dates agree until 20:00
+    ET), which is why nothing failed; the cycle clock here is deliberately after it. The recorder
+    was already held to the same day by
+    ``test_the_arm_session_was_keyed_on_the_wrong_day_or_direction``; this is the stager."""
+    late = dt.datetime(2026, 9, 28, 21, 34, tzinfo=ET)
+    assert late.astimezone(dt.UTC).date() == dt.date(2026, 9, 29), "the premise: UTC is tomorrow"
+    st = _stage(at=late)
+    assert st.arms is not None and st.arms.cycle_at == late
+    assert st.arm_sessions_done == {(dt.date(2026, 9, 28), "C")}, st.arm_sessions_done
+    # the same slot the next morning is a new session, not the same one
+    morning = dt.datetime(2026, 9, 29, 9, 46, tzinfo=ET)
+    again = _stage(at=morning)
+    assert again.arm_sessions_done == {(dt.date(2026, 9, 29), "C")}
+
+
+def test_arm_picks_looked_at_a_book_on_a_cycle_the_drive_did_not_fire():
+    """``arm_picks`` answers ``None`` unless the drive FIRED in a known direction (B10): it is
+    public, its only caller happens to pass a firing reading, and the guard is what makes "not a
+    look" a fact of the function rather than a habit of its caller. A reading that did not fire,
+    or fired with no direction, gets no arms -- the book is not even read."""
+    rec = _chain()
+    fired = rec.reading("C")
+    assert fired.fires and fired.direction == "up"
+    assert _result(rec, "C") is not None, "the premise: a firing reading gets an answer"
+    for fires, direction in ((False, "up"), (False, "down"), (False, "none"),
+                             (True, "none"), (True, ""), (True, "sideways")):
+        reading = dataclasses.replace(fired, fires=fires, direction=direction)
+        got = arm_picks(rec.snapshot, reading, asof=rec.asof, config=dict(BASE), vols=None,
+                        budget=BIG, priced=_price_recorded)
+        assert got is None, (fires, direction, got)
+
+
+# ===================================== `unpriced` counts what it says and nothing else
+def test_the_unpriced_counter_counted_more_than_the_contracts_the_drive_could_not_price():
+    """``ArmResult.unpriced`` is "contracts that passed every kept stage and that the drive could
+    not have priced" -- exactly that population, no larger (the verifier's section 3 observation).
+    The pricing step is asked about precisely the contracts that passed the kept stages, so a
+    contract that failed one is never counted; a price that is ``None``, NaN, infinite, zero,
+    negative or a bool is unusable and counted once; a pricing step that RAISES is ``unreadable``,
+    a different counter; a usable price over the budget is refused by the budget and is not a
+    pricing failure at this layer (the app's pricing closure folds that case into ``None``
+    itself, which ``test_an_arm_limit_was_over_the_budget_the_drive_would_have_refused_it_at``
+    pins at the seam)."""
+    rec = _chain()
+    asked: list[str] = []
+
+    def spy(q):
+        asked.append(q.occ_symbol)
+        return _price_recorded(q)
+
+    ok = _result(rec, "C", priced=spy)
+    population = ok.candidates
+    assert population >= 6 and ok.unpriced == 0 and ok.unreadable == 0
+    assert sorted(asked) == sorted(set(asked)) and len(asked) == population, (
+        "the pricing step must be asked about exactly the contracts that passed the kept stages")
+    assert len(rec.snapshot.quotes) > 3 * population, "the premise: most of the book fails a stage"
+
+    for bad in (None, float("nan"), float("inf"), float("-inf"), 0.0, -1.0, True):
+        res = _result(rec, "C", priced=lambda q, bad=bad: bad)
+        assert (res.unpriced, res.candidates, res.picks, res.unreadable) == (
+            population, 0, (), 0), (bad, res.unpriced, res.candidates)
+
+    # half of them unpriced: the two counters partition the population, and match what was asked
+    def half(q):
+        return None if int(q.strike) % 2 == 0 else _price_recorded(q)
+
+    res = _result(rec, "C", priced=half)
+    by_occ = {q.occ_symbol: q for q in rec.snapshot.quotes}
+    refused = sum(1 for occ in asked if int(by_occ[occ].strike) % 2 == 0)
+    assert 0 < refused < population, "the premise: the split is not all or nothing"
+    assert (res.unpriced, res.candidates) == (refused, population - refused)
+
+    # a pricing step that raises is "unreadable", not "unpriced"
+    def boom(q):
+        raise RuntimeError("no surface")
+
+    res = _result(rec, "C", priced=boom)
+    assert (res.unpriced, res.unreadable, res.candidates) == (0, population, 0)
+
+    # a usable price over the budget: refused by the budget, not a pricing failure
+    res = _result(rec, "C", priced=lambda q: 1000.0)
+    assert (res.unpriced, res.candidates, res.picks) == (0, 0, ())
+
+
+def test_the_arm_recorder_counted_unpriced_for_a_batch_it_did_not_record(conn):
+    """``ArmStats.unpriced`` adds one batch's count once per recorded batch, and nothing when the
+    arms are switched off: a counter that moved with the recorder off would be the page's only
+    evidence of a recorder that was not running."""
+    rec = _chain()
+    res = _result(rec, "C", priced=lambda q: None)
+    batch = _batch(rec=rec, result=res)
+    assert batch.unpriced == res.unpriced > 0 and not batch.rows
+    stats = shadow_loop.ArmStats()
+    cfg = load_config(env={})
+    shadow_loop.record_arm_batch(conn, batch, config=cfg, stats=stats)
+    assert stats.unpriced == batch.unpriced
+    shadow_loop.record_arm_batch(conn, batch, config={**cfg, "shadow_arms_enabled": False},
+                                 stats=stats)
+    assert stats.unpriced == batch.unpriced, "the switched-off recorder still counted"
