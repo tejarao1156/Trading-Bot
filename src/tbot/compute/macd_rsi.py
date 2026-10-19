@@ -158,7 +158,8 @@ class MacdRsiProfile:
     rsi_exit: float
     adx_flat: float
     window_start_min: float
-    """Minutes after the official open of the FIRST bar close a signal may come from (20 = 09:50)."""
+    """Minutes after the official open of the FIRST bar close a signal may come from (5 = 09:35, the
+    first closed five-minute bar of the session)."""
     window_end_min: float
     """Minutes after the official open of the LAST bar close a signal may come from (330 = 15:00)."""
     take_profit_dollars: float
@@ -192,7 +193,7 @@ _PARAM_RANGES: dict[str, tuple[float, float]] = {
     "macd_rsi_rsi_high": (55.0, 90.0),
     "macd_rsi_rsi_exit": (40.0, 60.0),
     "macd_rsi_adx_flat": (5.0, 40.0),
-    "macd_rsi_first_signal_min": (5.0, 120.0),
+    "macd_rsi_first_signal_min": (5.0, 90.0),
     "macd_rsi_last_signal_min": (60.0, 385.0),
     "macd_rsi_take_profit_dollars": (20.0, 40.0),
 }
@@ -244,7 +245,7 @@ def profile_from_config(config: Mapping, symbol: str) -> MacdRsiProfile:
 def window_bounds(session: Session, profile: MacdRsiProfile) -> tuple[dt.datetime, dt.datetime]:
     """``(first, last)``: the bar CLOSES a signal may come from, inclusive, on ``session``.
 
-    ``first`` is ``open + window_start_min`` (09:50) and ``last`` is ``open + window_end_min`` (15:00) but never
+    ``first`` is ``open + window_start_min`` (09:35) and ``last`` is ``open + window_end_min`` (15:00) but never
     later than the close (an early-close day ends at 13:00, and 15:00 would be after it).
     """
     first = session.open + dt.timedelta(minutes=profile.window_start_min)
@@ -482,7 +483,7 @@ class Decision:
 
     ``status`` is one of :data:`DECISION_STATUSES`. ``side`` is ``call`` or ``put`` for a raw signal
     -- ``signal``, and also ``flat-ignored`` (the side the signal WOULD have taken) -- else ``None``.
-    ``in_window`` is whether the bar's close lies inside the signal window (09:50 to 15:00).
+    ``in_window`` is whether the bar's close lies inside the signal window (09:35 to 15:00).
     """
 
     at: dt.datetime
@@ -550,7 +551,7 @@ def evaluate_bars(one_minute: Sequence[Bar], profile: MacdRsiProfile,
 
     The ladder, cheapest and most often decisive first, so the reason returned is the binding one:
     no session today -> ``out-of-window``; the SLOT that has just closed (the newest bar boundary at
-    least ``FINAL_GRACE_S`` behind ``now``, aligned to the session open) lies outside the 09:50 to
+    least ``FINAL_GRACE_S`` behind ``now``, aligned to the session open) lies outside the 09:35 to
     15:00 window -> ``out-of-window``; no served bar -> ``no-bars``; the slot's bar was not served,
     or the newest served bar is more than two bar periods old -> ``stale``; indicators not converged
     -> ``warming``; holes -> ``gap``; then the raw conditions, the flat filter (``flat-ignored``) and

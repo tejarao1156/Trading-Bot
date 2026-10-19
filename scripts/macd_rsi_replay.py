@@ -4,7 +4,7 @@
 An **analysis tool, off the trading path**. It reads the bot's own recorded Webull bars
 (``<data-dir>/bars/webull-<date>.jsonl``, in place, never written), runs the SAME pure module the
 bot runs (``tbot.compute.macd_rsi``: ``evaluate_bars`` and ``exit_reading``) at a simulated cycle clock
-after every five-minute close in the 09:50 to 15:00 ET window, and prints every raw signal with its
+after every five-minute close in the 09:35 to 15:00 ET window, and prints every raw signal with its
 indicator values, so the operator can see the rule on real days. No network, no orders, no model,
 nothing imported from a trading adapter.
 
@@ -51,7 +51,7 @@ HISTORY_SESSIONS = 6
 
 SHIPPED = m.MacdRsiProfile(
     symbol=SYMBOL, rsi_low=30.0, rsi_high=70.0, rsi_exit=50.0, adx_flat=20.0,
-    window_start_min=20.0, window_end_min=330.0, take_profit_dollars=30.0, max_fires_per_day=4)
+    window_start_min=5.0, window_end_min=330.0, take_profit_dollars=30.0, max_fires_per_day=4)
 """The shipped paper defaults (``config.DEFAULTS``); passed explicitly so the replay does not depend
 on a settings row."""
 
@@ -239,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     totals: dict[str, int] = {}
     print("MACD/RSI replay: the operator's rule, shipped paper numbers "
           f"(RSI <= {SHIPPED.rsi_low:g} / >= {SHIPPED.rsi_high:g}, ADX flat under "
-          f"{SHIPPED.adx_flat:g}, window 09:50-15:00 ET). Descriptive; not a finding.")
+          f"{SHIPPED.adx_flat:g}, window 09:35-15:00 ET). Descriptive; not a finding.")
     for text in args.days:
         counts = replay_day(book, dt.date.fromisoformat(text), SHIPPED, offset_s=args.offset_s,
                             recorded_finality=args.recorded_finality, verify=args.verify)

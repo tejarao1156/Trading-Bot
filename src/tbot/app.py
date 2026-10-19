@@ -5999,7 +5999,7 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
             text = (f"ON: the operator's MACD/RSI rule runs on PAPER money, in the "
                     f"{config.get('macd_rsi_first_signal_min')}-"
                     f"{config.get('macd_rsi_last_signal_min')} minute window after the open "
-                    f"(09:50-15:00 ET by default): a CALL when RSI(14) is at or under "
+                    f"(09:35-15:00 ET by default): a CALL when RSI(14) is at or under "
                     f"{config.get('macd_rsi_rsi_low')} and the MACD histogram is under zero and "
                     f"has just turned up on the newest CLOSED five-minute bar, a PUT at or over "
                     f"{config.get('macd_rsi_rsi_high')} with the histogram over zero and just "
