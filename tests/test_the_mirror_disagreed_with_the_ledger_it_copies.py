@@ -600,6 +600,32 @@ def test_a_healthy_mirror_does_everything_inside_one_stage(
     assert m.last_error is None, m.last_error
 
 
+def test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget(
+        ledger, tmp_path, monkeypatch):
+    """19 Oct 2026: CADENCE-GUARD added `host_gap` and MACD-RSI added `macd_rsi_bar`.
+    Each branch alone took 11.73 s of the 12.0 s stage after a reconnect at the slowest
+    measured statement (0.17 s); together they took 12.07 s, so a healthy mirror was
+    deferred to the next cycle. The schema had grown from the 43 statements the budget
+    was sized for to about 100. This test keeps at least 1.0 s of room (about six more
+    statements) so the next table is a deliberate decision and not a surprise at merge."""
+    clock = {"t": 0.0}
+    pg = SqlitePg(tmp_path / "pg.sqlite3", clock=clock, per_statement_s=0.17)
+    _dial(monkeypatch, pg)
+    for i in range(3):
+        _trade(ledger, OCC[i], i)
+    m = _mirror(tmp_path)
+    m.stage_clock = lambda: clock["t"]
+    m.apply_schema(_full_schema())
+    m.close()
+    started = clock["t"]
+    m.mirror_local(ledger)
+    spent = clock["t"] - started
+    assert m.status()["stage_overruns"] == 0, "a healthy reconnect was deferred"
+    assert m.stage_budget_s - spent >= 1.0, (
+        f"a healthy reconnect used {spent:.2f} s of the {m.stage_budget_s:.1f} s stage: "
+        "less than 1.0 s of room is left for the next table")
+
+
 # ================================================ the boot path, not a new raise
 def test_a_queue_file_that_cannot_take_the_new_tables_does_not_stop_the_boot(
         tmp_path):
