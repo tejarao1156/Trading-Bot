@@ -88,8 +88,16 @@ def test_the_operator_limits_do_not_contradict_each_other():
 
     cfg = load_config(env={})
     assert cfg["daily_trading_budget"] >= cfg["max_cost_per_contract"]
-    assert cfg["capital"] * cfg["max_position_fraction"] >= cfg["max_cost_per_contract"]
-    assert cfg["capital"] * cfg["max_total_exposure_fraction"] >= cfg["max_cost_per_contract"]
+    # FRIDAY-MODE (19 Oct 2026): the paper cap is $1,500 and the declared $1,000 float no longer
+    # reaches it (40% of it is $400, 95% of it $950), by decision: the cap bites once the $5,000
+    # the operator named is on the capital ledger. So the two reach tests are asked of that float;
+    # a prod profile keeps the cap at $250, which the declared float reaches as it always did.
+    assert 5000.0 * cfg["max_position_fraction"] >= cfg["max_cost_per_contract"]
+    assert 5000.0 * cfg["max_total_exposure_fraction"] >= cfg["max_cost_per_contract"]
+    prod = load_config(env={"TBOT_PROFILE": "prod"})
+    assert prod["daily_trading_budget"] >= prod["max_cost_per_contract"]
+    assert prod["capital"] * prod["max_position_fraction"] >= prod["max_cost_per_contract"]
+    assert prod["capital"] * prod["max_total_exposure_fraction"] >= prod["max_cost_per_contract"]
 
 
 def test_a_quiet_news_day_still_produces_a_direction_when_the_chart_has_one():

@@ -35,6 +35,7 @@ from tbot.risk.portfolio import Portfolio
 from tbot.risk.rules import RiskDecision, Verdict
 from tbot.storage import signal_reading
 from tbot.web.api import DashboardState
+from tests.legacy_friday import LEGACY_FRIDAY
 
 PY = sys.executable
 SRC = str(Path(app_mod.__file__).resolve().parents[1])
@@ -77,7 +78,7 @@ def _propose_with_held(held_price: float):
                                theta=-0.19, iv=0.45),
                         _quote(385.0, "P", WED2, bid=1.49, ask=1.51,
                                delta=-0.25, theta=-0.10, iv=0.45)])
-    cfg = load_config(env={}) | {"signal_desk_enabled": False}
+    cfg = load_config(env={}) | LEGACY_FRIDAY | {"signal_desk_enabled": False}
     pf = Portfolio(starting_cash=float(cfg["capital"]))
     pf.apply_fill(Fill(occ_symbol=RICH, quantity=1, price=held_price, fees=0.0,
                        filled_at=TS.astimezone(dt.UTC) - dt.timedelta(hours=1)))

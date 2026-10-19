@@ -29,6 +29,7 @@ from tests._host_sleep_support import (
     held_quote,
     snapshot_at,
 )
+from tests.legacy_friday import LEGACY_FRIDAY
 
 
 def _slow_chain(host: FakeHost, seconds: float, *, hidden: float = 0.0):
@@ -124,7 +125,7 @@ def test_the_limit_is_read_from_the_configuration_the_engine_was_given():
     """``host_sleep_gap_s`` is a setting: 60 s lets a 25 s hidden gap through."""
     host = FakeHost(INCIDENT_START)
     venue = SpyVenue(clock=INCIDENT_START)
-    config = {**load_config(env={}), HOST_SLEEP_GAP_KEY: 60.0}
+    config = {**load_config(env={}), **LEGACY_FRIDAY, HOST_SLEEP_GAP_KEY: 60.0}
     engine = build_engine(host, venue, at=INCIDENT_START, config=config,
                           fetch_chain=_slow_chain(host, 3.0, hidden=25.0))
     engine.reconciled = True

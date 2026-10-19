@@ -106,7 +106,9 @@ def _wings() -> list[OptionQuote]:
         _row(age_s=WING_AGE_S, delta=WING_DELTA),
         _row(age_s=800.0, delta=0.01),
         _row(age_s=700.0, delta=0.03, right="P"),
-        _row(age_s=860.0, delta=IN_BAND_DELTA, dte=60),     # past max_dte 45
+        # past max_dte: 45 until FRIDAY-MODE (19 Oct 2026), 90 since -- so a wing is 30 days past
+        # whatever the shipped window is, and a 60-day warm row is a tradeable contract, not a wing
+        _row(age_s=860.0, delta=IN_BAND_DELTA, dte=int(DEFAULTS["max_dte"]) + 30),
         _row(age_s=790.0, delta=IN_BAND_DELTA, dte=0),      # expires today (R18)
     ]
 

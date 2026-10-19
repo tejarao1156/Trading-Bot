@@ -70,7 +70,9 @@ def test_the_paper_defaults_are_the_fridays():
     assert cfg["macd_rsi_max_fires_per_day"] == 1
     assert cfg["max_dte"] == 90
     assert cfg["chain_warm_max_dte"] == 90
-    assert cfg["option_book_max_dte"] == 90
+    # 105, not the brief's 90: the recorded band must be STRICTLY wider than the traded window
+    # (tests/test_option_book.py), with the 15 days of margin the 45 / 60 pair always had
+    assert cfg["option_book_max_dte"] == 105
     assert cfg["quick_profit_fraction"] == 0.04
     # unchanged, said so: the operator kept these
     assert cfg["stop_fraction"] == 0.25
@@ -78,6 +80,17 @@ def test_the_paper_defaults_are_the_fridays():
     assert cfg["opening_drive_rich_premium_max"] == 0.09
     assert cfg["quick_profit_dollars"] == 12.0
     assert cfg["capital"] == 1000.0, "the deposit is a ledger event, never the capital setting"
+
+
+def test_the_recorder_stopped_where_the_rules_stop():
+    """The recorded band surrounds the traded window, on paper and on prod, so a later study can
+    ask whether the window is in the right place: 105 over 90, and 60 over 45."""
+    paper = load_config({})
+    assert paper["option_book_max_dte"] > paper["max_dte"]
+    assert paper["option_book_max_dte"] - paper["max_dte"] >= 15
+    prod = load_config(dict(PROD))
+    assert prod["option_book_max_dte"] > prod["max_dte"]
+    assert (prod["option_book_max_dte"], prod["max_dte"]) == (60, 45)
 
 
 def test_every_friday_default_is_inside_the_bounds_a_row_may_hold():
@@ -141,7 +154,7 @@ def test_a_prod_profile_ran_the_papers_ninety_day_window_and_chain_band():
     door. (``max_dte`` had no prod pin before; the 90 would have reached real money.)"""
     assert _prod_door_values("max_dte", "90", 90) == [45] * 5
     assert _prod_door_values("chain_warm_max_dte", "90", 90) == [60] * 5
-    assert _prod_door_values("option_book_max_dte", "90", 90) == [60] * 5
+    assert _prod_door_values("option_book_max_dte", "105", 105) == [60] * 5
     for key in ("max_dte", "chain_warm_max_dte", "option_book_max_dte"):
         assert PROD_CEILINGS[key] == PRE_FRIDAY[key]
     # stricter numbers are kept

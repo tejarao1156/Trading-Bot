@@ -241,7 +241,8 @@ request conflicts with one, say so before building.
   (4) the drive's and MACD/RSI's budget follows the float in force and not the
   declared capital; (5) `max_dte` 45 to 90, the chain fetch's warm band
   (`chain_warm_max_dte`, new) 60 to 90 with the hot band at 45, and the recorder
-  `option_book_max_dte` 60 to 90; (6) a defect fixed: the volatility surface
+  `option_book_max_dte` 60 to 105 (the traded window plus the 15 days of margin the
+  recorder always kept); (6) a defect fixed: the volatility surface
   stopped at 45 days and the rich-expiry skip read an expiry with no reading as
   "not rich"; the surface now reads to the traded window and an expiry with no
   reading is refused by name. **Paper only, and enforced:** a prod profile, or

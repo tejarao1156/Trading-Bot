@@ -1734,10 +1734,15 @@ DEFAULTS: dict[str, Any] = {
     # nobody computed.
     "option_book_min_abs_delta": 0.02,
     "option_book_max_abs_delta": 0.70,
-    # FRIDAY-MODE (19 Oct 2026): 60 -> 90 so the recorder keeps the expiries the bot may now buy
-    # (the cost is a few percent of the 7 to 8 MB a day). It is a recording band, not a trading
-    # limit, but a prod profile keeps 60 (`PROD_CEILINGS`): prod's files are what they were.
-    "option_book_max_dte": 90,
+    # FRIDAY-MODE (19 Oct 2026): 60 -> 105 so the recorder keeps the expiries the bot may now buy
+    # (`max_dte` 90) AND surrounds them by the same 15 days the 45 / 60 pair always had. The brief
+    # said 90; 90 would sit ON the traded window, which this repository's own guard refuses ("a record
+    # that stops where the rules stop cannot question the rules":
+    # `test_the_recorded_band_contains_the_band_the_engine_can_trade`, a strict `>`). The data
+    # recorded for every expiry the bot may buy is identical either way. The cost is a few percent
+    # of the 7 to 8 MB a day. It is a recording band, not a trading limit, but a prod profile keeps 60
+    # (`PROD_CEILINGS`): prod's files are what they were.
+    "option_book_max_dte": 105,
     # Part files merged into one. Half an hour at the 60-second cadence, and 1
     # means never merge. One file per cycle is 390 files a session and 97,500 a
     # year, and the contract identifiers are byte-identical across every

@@ -49,13 +49,18 @@ build touches neither.
 | 4 | the drive's budget follows the float | (code, no key) | float in force | float in force, capped by the 250 ceiling | | |
 | 5 | expiries to 90 days | `max_dte` | 90 | 45 (ceiling) | 0 to 365 | 45 |
 | 5 | chain fetch warm band | `chain_warm_max_dte` (new) | 90 | 60 (ceiling) | 45 to 120 | 60 |
-| 5 | recorder band | `option_book_max_dte` | 90 | 60 (ceiling) | 0 to 365 | not a rollback row (clear a stale 60) |
+| 5 | recorder band | `option_book_max_dte` | **105** (the brief said 90) | 60 (ceiling) | 0 to 365 | not a rollback row (clear a stale 60) |
 | 6 | the blind spot (a defect) | (code, no key) | | | | |
 
 Eight rows are the documented rollback (`config.FRIDAY_ROLLBACK`) and `standing_rollback_rows` keeps
 them through a bare `config_sync --apply`. All nine old values live in one place,
 `config.PRE_FRIDAY`; the prod ceilings and the prod pin read from it. `PREVIOUS_CAPS` (the 13 Oct
 record) is not edited.
+
+**Why 105 and not 90.** `tests/test_option_book.py::test_the_recorded_band_contains_the_band_the_engine_can_trade`
+requires the recorded band to be strictly wider than the traded window (a record that stops where the
+rules stop cannot question them). 90 sits on `max_dte` 90. 105 is the same 15 days of margin the 45 / 60
+pair had, and it records every expiry the bot may buy.
 
 Unchanged by decision: R17, `opening_drive_rich_premium_max` 0.09, the 25% stop, the 15:40 flatten,
 the one-hour hold rule, the multiple 4, the $12 floor.

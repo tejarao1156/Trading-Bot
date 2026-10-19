@@ -35,6 +35,7 @@ from tbot.storage.option_book import DIR_NAME, SCHEMA
 from tests.legacy_caps import LEGACY_CAPS
 from tests.legacy_drive_trigger import legacy_drive_trigger  # noqa: F401
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "replay_open_clocks.py"
 _FIXTURE = Path(__file__).parent / "fixtures" / "open_clock_real_entries.json.gz"
@@ -158,8 +159,13 @@ def _then(cfg: dict) -> dict:
     The horizon is the two hours the drive's 65% a day ceiling was derived on
     (``tests/legacy_entry_horizon.py``): the shipped one became the ladder's one hour on
     13 Oct 2026 (130%), and the twelve real contracts reproduce only under the ceiling they
-    were bought under, exactly as they reproduce only under the 25% share."""
-    return {**cfg, "max_position_fraction": REAL_ENTRIES_FRACTION, **LEGACY_ENTRY_HORIZON}
+    were bought under, exactly as they reproduce only under the 25% share.
+
+    And the $250 cap, the fifteen-trade day and the 45-day window (``tests/legacy_friday.py``):
+    FRIDAY-MODE (19 Oct 2026) moved the paper settings, and the window-edge tests below are about
+    the edge of the window the entries were decided in."""
+    return {**cfg, **LEGACY_FRIDAY, "max_position_fraction": REAL_ENTRIES_FRACTION,
+            **LEGACY_ENTRY_HORIZON}
 
 
 def _replay(root: Path, *, opens=None, logged=None, accounts=ACCOUNT):

@@ -469,8 +469,9 @@ _FRIDAY_WHAT: dict[str, str] = {
         "45). 90 on paper since 19 Oct 2026 (a literal 60 before); a prod profile keeps 60. "
         "Warm quotes are minutes old."),
     "option_book_max_dte": (
-        "The furthest expiry, in days, the recorded option book keeps. 90 on paper since 19 Oct "
-        "2026 (60 before); a prod profile keeps 60."),
+        "The furthest expiry, in days, the recorded option book keeps. 105 on paper since 19 Oct "
+        "2026 (60 before): the traded window of 90 and the 15 days of margin it always had; a "
+        "prod profile keeps 60."),
     "quick_profit_fraction": (
         "The take-profit of a lot is the larger of quick_profit_dollars and this share of the "
         "price paid; the cost gate uses the same number. 0.04 on paper since 19 Oct 2026 (a "
