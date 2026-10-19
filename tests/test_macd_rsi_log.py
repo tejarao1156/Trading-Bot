@@ -308,56 +308,72 @@ def test_a_lot_was_matched_by_a_timezone_spelling(path):
     assert log2.lot_side(held(PUT, (1, utc))) == "put"
 
 
-def test_the_indicator_exit_read_a_lot_another_strategy_opened(path):
-    """``lot_side`` answers only when EVERY lot of the position is this strategy's, open, and tz-aware."""
+UNRECORDED = T3
+"""A fill moment the log never saw: a lot some other strategy opened."""
+NAIVE_T1 = T1.astimezone().replace(tzinfo=None)
+"""T1 as this host's wall clock with the zone dropped: what a guessed local zone would match."""
+
+
+def a_log_with_three_lots(path) -> MacdRsiLog:
+    """Two call lots of CALL (T1, T2) and one put lot of PUT (T1), all recorded and open."""
     log = MacdRsiLog(path)
     assert entry(log, occ=CALL, at=T1, key=KEY, side="call") is True
     assert entry(log, occ=CALL, at=T2, key="second-call", side="call") is True
     assert entry(log, occ=PUT, at=T1, key=KEY_2, side="put") is True
-    unrecorded = T3                                                  # a fill the log never saw
+    return log
 
-    # The baseline: recorded lots of the position's own contract.
-    assert log.lot_side(held(CALL, (1, T1))) == "call"
-    assert log.lot_side(held(PUT, (1, T1))) == "put"
-    assert log.lot_side(held(CALL, (1, T1), (1, T2))) == "call"
 
-    # A second lot another strategy opened: the position is not read, whichever lot comes first.
-    assert log.lot_side(held(CALL, (1, T1), (1, unrecorded))) is None, (
-        "the indicator exit read a position that holds a lot another strategy opened")
-    assert log.lot_side(held(CALL, (1, unrecorded), (1, T1))) is None
-    assert log.lot_side(held(CALL, (1, unrecorded))) is None
+@pytest.mark.parametrize(("build", "expected"), [
+    pytest.param(lambda: held(CALL, (1, T1)), "call", id="recorded-call-lot"),
+    pytest.param(lambda: held(PUT, (1, T1)), "put", id="recorded-put-lot"),
+    pytest.param(lambda: held(CALL, (1, T1), (1, T2)), "call", id="two-recorded-lots"),
+    pytest.param(lambda: held(CALL, (1, T1), (1, UNRECORDED)), None, id="second-lot-another-strategys"),
+    pytest.param(lambda: held(CALL, (1, UNRECORDED), (1, T1)), None, id="first-lot-another-strategys"),
+    pytest.param(lambda: held(CALL, (1, UNRECORDED)), None, id="only-lot-another-strategys"),
+    pytest.param(lambda: held(OTHER_CALL, (1, T1)), None, id="same-moment-other-contract"),
+    pytest.param(lambda: Position(occ_symbol="", quantity=1, lots=(Lot(1, 1.0, T1, "simulator"),)),
+                 None, id="no-contract"),
+    pytest.param(lambda: held(CALL, (1, NAIVE_T1)), None, id="naive-fill-time"),
+    pytest.param(lambda: held(CALL, (1, None)), None, id="unknown-fill-time"),
+    pytest.param(lambda: held(CALL, (1, T1), (1, None)), None, id="one-lot-unknown-fill-time"),
+    pytest.param(lambda: held(CALL, (1, T1), quantity=0), None, id="flat"),
+    pytest.param(lambda: held(CALL, (1, T1), quantity=-1), None, id="short"),
+    pytest.param(lambda: Position(occ_symbol=CALL, quantity=1, opened_at=T1), "call",
+                 id="no-lots-opened-at-recorded"),
+    pytest.param(lambda: Position(occ_symbol=CALL, quantity=1, opened_at=UNRECORDED), None,
+                 id="no-lots-opened-at-unrecorded"),
+    pytest.param(lambda: Position(occ_symbol=CALL, quantity=1, opened_at=None), None,
+                 id="no-lots-no-opened-at"),
+    pytest.param(lambda: Position(occ_symbol=CALL, quantity=1, opened_at=NAIVE_T1), None,
+                 id="no-lots-naive-opened-at"),
+])
+def test_the_indicator_exit_read_a_lot_another_strategy_opened(path, build, expected):
+    """``lot_side`` answers only when EVERY lot of the position is this strategy's, open, and tz-aware.
 
-    # The right moment, the wrong contract.
-    assert log.lot_side(held(OTHER_CALL, (1, T1))) is None
-    assert log.lot_side(Position(occ_symbol="", quantity=1,
-                                 lots=(Lot(1, 1.0, T1, "simulator"),))) is None
+    The indicator exit sells on a chart reading. Applied to a lot another strategy opened it would
+    sell that strategy's position on this one's rule. Anything the log cannot positively match, by
+    contract and fill instant, is "not mine": a missing, naive or unrecorded fill time, a short or
+    flat quantity, a second lot nobody here recorded.
+    """
+    log = a_log_with_three_lots(path)
+    assert log.lot_side(build()) == expected
 
-    # A lot with no usable fill time is never read: unknown is not a match.
-    assert log.lot_side(held(CALL, (1, dt.datetime(2026, 10, 16, 10, 5)))) is None, (
-        "a naive fill time was matched")
-    assert log.lot_side(held(CALL, (1, None))) is None
-    assert log.lot_side(held(CALL, (1, T1), (1, None))) is None
 
-    # Quantity must be a long position.
-    assert log.lot_side(held(CALL, (1, T1), quantity=0)) is None
-    assert log.lot_side(held(CALL, (1, T1), quantity=-1)) is None
-
-    # No recorded lots: the position's own opened_at stands in, and with none there is no answer.
-    assert log.lot_side(Position(occ_symbol=CALL, quantity=1, opened_at=T1)) == "call"
-    assert log.lot_side(Position(occ_symbol=CALL, quantity=1, opened_at=unrecorded)) is None
-    assert log.lot_side(Position(occ_symbol=CALL, quantity=1, opened_at=None)) is None
-    assert log.lot_side(Position(occ_symbol=CALL, quantity=1,
-                                 opened_at=dt.datetime(2026, 10, 16, 10, 5))) is None
-
-    # A lot this strategy has since sold is no longer read.
+@pytest.mark.parametrize(("build", "expected"), [
+    pytest.param(lambda: held(CALL, (1, T1)), None, id="sold-lot"),
+    pytest.param(lambda: held(CALL, (1, T1), (1, T2)), None, id="both-lots-sold"),
+    pytest.param(lambda: Position(occ_symbol=CALL, quantity=1, opened_at=T1), None,
+                 id="no-lots-sold"),
+    pytest.param(lambda: held(PUT, (1, T1)), "put", id="another-contracts-lot-stays-open"),
+])
+def test_the_indicator_exit_read_a_lot_this_strategy_had_sold(path, build, expected):
+    log = a_log_with_three_lots(path)
     assert log.note_sale(DAY, CALL, T3) is True
-    assert log.lot_side(held(CALL, (1, T1))) is None, "a closed lot was still read"
-    assert log.lot_side(held(CALL, (1, T1), (1, T2))) is None
-    assert log.lot_side(held(PUT, (1, T1))) == "put", "the sale of one contract closed another's lot"
+    assert log.lot_side(build()) == expected
 
 
-def test_the_indicator_exit_read_a_lot_with_a_side_nobody_recorded(path):
-    """Recorded lots that disagree about the side, or carry no call/put side, give no answer."""
+def test_the_indicator_exit_read_lots_that_disagree_about_the_side(path):
+    """Recorded lots that disagree about the side give no answer: one is not chosen."""
     log = MacdRsiLog(path)
     assert entry(log, at=T1, key=KEY, side="call") is True
     assert entry(log, at=T2, key="second", side="put") is True
@@ -365,6 +381,9 @@ def test_the_indicator_exit_read_a_lot_with_a_side_nobody_recorded(path):
     assert log.lot_side(held(CALL, (1, T2))) == "put"
     assert log.lot_side(held(CALL, (1, T1), (1, T2))) is None, "two lots disagreed and one was chosen"
 
+
+def test_the_indicator_exit_read_a_side_that_is_not_call_or_put(path):
+    log = MacdRsiLog(path)
     assert entry(log, occ=PUT, at=T1, key="odd", side="long") is True
     assert log.lot_side(held(PUT, (1, T1))) is None, "a side that is not call or put was returned"
 
@@ -386,6 +405,13 @@ def test_a_sale_of_another_strategys_lot_started_the_cooloff(path):
     assert log.note_sale(DAY, CALL, T2) is True
     assert log.last_sale_at() == T2
     assert path.read_bytes() != on_disk
+
+
+def test_a_lot_already_sold_was_sold_again(path):
+    """A sold lot is closed: a repeat report of the sale is not a second sale, a new lot opens afresh."""
+    log = MacdRsiLog(path)
+    assert entry(log, occ=CALL, at=T1, key=KEY, side="call") is True
+    assert log.note_sale(DAY, CALL, T2) is True
     sold = path.read_bytes()
     assert log.note_sale(DAY, CALL, T3) is False, "a lot already sold was sold again"
     assert log.last_sale_at() == T2
@@ -414,14 +440,16 @@ def test_the_last_sale_was_not_the_latest_one(path):
     assert log.last_sale_at() == wed_at
     assert MacdRsiLog(path).last_sale_at() == wed_at
 
-    # Two sales on one day, the later written first: the day keeps the later one.
-    log2 = MacdRsiLog(path.with_name("one-day.json"))
-    assert entry(log2, occ=CALL, at=T1, key=KEY) is True
-    assert entry(log2, occ=PUT, at=T1, key=KEY_2, side="put") is True
-    assert log2.note_sale(DAY, CALL, T3) is True
-    assert log2.note_sale(DAY, PUT, T2) is True
-    assert log2.last_sale_at() == T3, "an earlier sale written second replaced the later one"
-    assert MacdRsiLog(path.with_name("one-day.json")).last_sale_at() == T3
+
+def test_an_earlier_sale_written_second_replaced_the_later_one(path):
+    """Two sales on one day, the later written first: the day keeps the later one."""
+    log = MacdRsiLog(path)
+    assert entry(log, occ=CALL, at=T1, key=KEY) is True
+    assert entry(log, occ=PUT, at=T1, key=KEY_2, side="put") is True
+    assert log.note_sale(DAY, CALL, T3) is True
+    assert log.note_sale(DAY, PUT, T2) is True
+    assert log.last_sale_at() == T3, "an earlier sale written second replaced the later one"
+    assert MacdRsiLog(path).last_sale_at() == T3
 
 
 def test_a_naive_or_garbled_sale_stamp_became_the_last_sale(path):
