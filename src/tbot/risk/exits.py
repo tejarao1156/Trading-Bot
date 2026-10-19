@@ -115,6 +115,7 @@ __all__ = [
     "ExitReason",
     "ExitRules",
     "GivebackReading",
+    "MacdRsiExitVerdict",
     "SpotTrail",
     "TrendVerdict",
     "daily_decay_fraction",
@@ -222,6 +223,7 @@ class ExitReason(StrEnum):
     TARGET = "target"                 # the profit target was reached
     QUICK_PROFIT = "quick_profit"     # a long lot is up the operator's small take-profit
     GIVEBACK = "giveback"             # a gain of the gate's size was given back from its peak
+    MACD_RSI = "macd_rsi_exit"        # the MACD/RSI strategy's own lot, IN PROFIT, read as topping
     STOP = "stop"                     # the loss limit was reached
     TRAIL = "trail"                   # the volatility-scaled trailing stop was reached
     TREND = "trend"                   # a profitable position's trend turned adverse
@@ -828,6 +830,31 @@ class ExitRules:
     profit lock.
     """
 
+    # --------------------------------------------------------------- MACD/RSI indicator exit
+    # MACD-RSI (operator, 18 Oct 2026: "when macd and rsi at lowest and buy it will go up and
+    # sell max money and when macd and rsi in top it iwll come down"; docs/macd-rsi.md). The
+    # switch's own dataclass default is OFF, so every bare ``ExitRules()`` -- every test, the
+    # research replays, the Strategy Lab -- decides exactly as before; ``app.build`` reads the
+    # configuration key (paper ON, a prod profile pinned OFF).
+
+    macd_rsi_exit_enabled: bool = False
+    """Master switch for the MACD/RSI indicator exit (``ExitReason.MACD_RSI``, ``macd_rsi_exit``).
+
+    The rung sells a lot the MACD/RSI strategy opened, only when the lot is IN PROFIT, when the
+    closed five-minute bars read as the reversal against it (``tbot.compute.macd_rsi.
+    exit_reading``, handed in by the engine as a :class:`MacdRsiExitVerdict`). It holds no copy of
+    that reading: ``should_exit`` places the verdict in the precedence and re-checks the three
+    things a price-side rung must (a closed bar that closed after the fill, a fresh PRINTED bid,
+    a gain strictly over the price paid). The engine does not know a lot's origin: the app's
+    producer hook returns ``None`` for a lot another strategy opened, and ``None`` sells nothing.
+
+    **Off here by construction.** **A hypothesis acted on by the operator's decision, not a
+    finding:** the repository's own 2,014-session study (``docs/audit/research/entry-timing.md``)
+    found a "sell when RSI/MACD reverse" exit at -4.77 bp (t -1.68), worse than a plain hold, and
+    no MACD or RSI exit was robust in ``wk-dynamic-exit-replay-2026-10-13.md``. The rung sells a
+    gain early on a five-minute read; whether that beats holding is what the graded rows measure.
+    """
+
     # EXIT-FILL (13 Oct 2026): how an exit the rules have already decided is OFFERED to the venue.
     # Not a rung and not a threshold: no decision of `should_exit` reads either field. They are
     # read by `Engine._run_exits` only (the first offer's limit and the in-cycle retry), and each
@@ -965,7 +992,8 @@ def entry_decay_ceiling(config: Mapping[str, Any] | None = None) -> float:
 
 
 COOLOFF_AFTER_PROFIT: frozenset[ExitReason] = frozenset(
-    {ExitReason.QUICK_PROFIT, ExitReason.TARGET, ExitReason.GIVEBACK, ExitReason.TREND})
+    {ExitReason.QUICK_PROFIT, ExitReason.TARGET, ExitReason.GIVEBACK, ExitReason.TREND,
+     ExitReason.MACD_RSI})
 """Exit reasons after which the contract is not bought straight back (QUICK-PROFIT-2, F10).
 
 A loss has a cooling-off (``Engine._cooling_off``: a stop is a thesis the market falsified), and
@@ -984,10 +1012,15 @@ the $12 tier on it almost never fires first on paper, but on a prod profile (tie
 profit rung, and the next drive fire could buy the contract straight back. That prod effect is
 real and stated: a refusal to RE-BUY the same contract for 15 trading minutes after a +50% sale,
 an entry-side withholding; no exit changes.
+
+``MACD_RSI`` joined with the MACD-RSI feature (18 Oct 2026): a lot sold because the indicators read
+as topping is a profit sale, and the strategy's own proposer could otherwise buy the same contract
+back the next bar at the ask. It is in :data:`COOLOFF_NEEDS_A_GAIN` too, which is also what stops
+the in-cycle retry (:data:`GAIN_REASONS`) from turning the rung into a sale under the price paid.
 """
 
 COOLOFF_NEEDS_A_GAIN: frozenset[ExitReason] = frozenset(
-    {ExitReason.TARGET, ExitReason.GIVEBACK, ExitReason.TREND})
+    {ExitReason.TARGET, ExitReason.GIVEBACK, ExitReason.TREND, ExitReason.MACD_RSI})
 """Reasons in :data:`COOLOFF_AFTER_PROFIT` that are remembered as a profit sale ONLY when the
 round trip realised no loss.
 
@@ -997,8 +1030,9 @@ price paid between two readings is sold at a loss, and filing that as "sold for 
 put the wrong words on the refusal. ``TARGET`` and ``TREND`` are gains by their own rules, but
 the fill is struck at the bid and can land a cent under the price paid. A loss is the loss
 cooling-off's (``Engine._cooling_off``, which keys on the realised result and so holds it for
-its longer window), so such a sale is not added to the profit memory. See
-``test_a_gap_down_giveback_sale_was_remembered_as_a_profit_sale``.
+its longer window), so such a sale is not added to the profit memory. ``MACD_RSI`` is a gain by
+its own rule (strictly over the price paid on a fresh printed bid) and is filed the same way as
+``GIVEBACK``. See ``test_a_gap_down_giveback_sale_was_remembered_as_a_profit_sale``.
 """
 
 
@@ -1754,6 +1788,36 @@ class TrendVerdict:
             _require_aware(self.bar_ts)
 
 
+@dataclass(frozen=True, slots=True)
+class MacdRsiExitVerdict:
+    """The MACD/RSI strategy's reading of one of its OWN lots on the newest closed five-minute bar.
+
+    Built by the app's producer (``tbot.compute.macd_rsi.exit_reading`` on the closed bars, handed
+    to the engine as ``Engine.macd_rsi_exit``) and applied by :func:`should_exit` at the
+    ``MACD_RSI`` rung. ``should_exit`` holds no copy of the reading: it places the verdict in the
+    precedence and re-checks what only it can (the bar had closed by ``now`` and closed after the
+    fill, the bid it would sell at is fresh and PRINTED, and the gain is strictly positive).
+
+    ``fired`` is **tri-state**: ``True`` the closed bars read as the reversal against the lot,
+    ``False`` they were read and do not, ``None`` they could not be read (no chart, stale, warming,
+    holes). Unknown is never a sale. ``bar_closes_at`` is when the bar the verdict read CLOSED;
+    ``reason`` is the words for the operator (the exit detail and the exit look).
+
+    **``bar_closes_at``, if given, must be timezone-aware** (CLAUDE.md section 1: a naive datetime
+    is an error, not a default-to-UTC guess), refused at construction for the reason
+    :class:`TrendVerdict` states: ``should_exit`` compares it with an aware ``now`` and
+    ``opened_at``. See ``test_a_naive_indicator_bar_stamp_was_accepted``.
+    """
+
+    fired: bool | None
+    bar_closes_at: dt.datetime | None = None
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if self.bar_closes_at is not None:
+            _require_aware(self.bar_closes_at)
+
+
 def donchian_trend_verdict(
     *,
     occ_symbol: str,
@@ -1957,6 +2021,7 @@ def should_exit(
     printed_bid: float | None = None,
     peak_bid: float | None = None,
     giveback: GivebackReading | None = None,
+    macd_rsi_exit: MacdRsiExitVerdict | None = None,
 ) -> ExitDecision:
     """Decide whether to close one position.
 
@@ -2085,9 +2150,22 @@ def should_exit(
     (``fired`` None), a lot not eligible after a restart and a switch that is off sell nothing.
     See ``test_a_gain_that_turned_was_held_to_the_clock``.
 
+    ``macd_rsi_exit`` is read by ``MACD_RSI`` and by nothing else (MACD-RSI, 18 Oct 2026): the
+    :class:`MacdRsiExitVerdict` the engine's producer built for a lot the MACD/RSI strategy
+    opened. The rung sells only when ALL of these hold: ``rules.macd_rsi_exit_enabled``, a long
+    lot (``qty > 0``), a verdict with ``fired is True``, a ``bar_closes_at`` that is at or before
+    ``now`` (the bar it read had closed) and after ``opened_at`` (a bar that closed after the
+    fill), a fresh PRINTED bid (:func:`fresh_printed_bid`) and a gain over the price paid that is
+    STRICTLY positive -- a bid at exactly the price paid, under it, stale, of unknown age or only
+    modelled sells nothing here (the stop and the clock are the loss side's); and unlike the
+    give-back, a ``printed_bid`` of ``None`` ("none supplied") is no sale too. ``None``, an
+    unknown verdict (``fired`` None) and a verdict that did not fire change nothing: with the
+    switch off, or any of those, the function returns exactly what it returned without the
+    argument. See ``test_the_exit_ladder_changed_when_the_indicator_exit_was_added``.
+
     Precedence (section 3.4): expired, UNPRICEABLE, DTE floor, SESSION_END,
-    TARGET, **QUICK_PROFIT**, STOP, **GIVEBACK**, **TRAIL**, **TREND**, **LOSER_CUT**, THETA,
-    TIME/hold-extension.
+    TARGET, **QUICK_PROFIT**, STOP, **GIVEBACK**, **MACD_RSI**, **TRAIL**, **TREND**,
+    **LOSER_CUT**, THETA, TIME/hold-extension.
     """
     r = rules or ExitRules()
 
@@ -2319,6 +2397,50 @@ def should_exit(
             return ExitDecision(
                 ExitReason.GIVEBACK,
                 f"the bid ${gb_bid:.2f} is at or below {was}; {sold}")
+
+    # 5c. MACD_RSI (MACD-RSI, 18 Oct 2026). The operator, 18 Oct 2026, about the MACD/RSI
+    #     strategy only: "when macd and rsi at lowest and buy it will go up and sell max money
+    #     and when macd and rsi in top it iwll come down" -- a lot the strategy opened is sold
+    #     into profit when the closed five-minute bars read as the reversal against it.
+    #
+    #     Placed after TARGET, QUICK_PROFIT, STOP and GIVEBACK -- every rule that already sells
+    #     keeps its own name and its own price -- and before TRAIL, TREND, LOSER_CUT, THETA and
+    #     the clock, so it only converts what would have been one of those, or a hold. With the
+    #     switch off, or with no verdict, or a verdict that did not fire (or could not be read),
+    #     nothing below the guard runs and the function returns what it returned before.
+    #
+    #     No copy of the reading lives here (``macd_rsi.exit_reading`` is the one place that
+    #     reads the bars); this block adds the gate that the rung is on, a long lot, and the
+    #     three defences every optional sell-early rung carries, re-checked on this call rather
+    #     than trusted from the producer:
+    #       (a) the bar the verdict read had CLOSED (``now >= bar_closes_at``) and closed AFTER the
+    #           fill (``bar_closes_at > opened_at``): a reversal that happened before the lot
+    #           existed, or on a bar still forming, is the same-bar fill in another costume
+    #           (CLAUDE.md section 5);
+    #       (b) the bid it sells at is fresh and PRINTED (:func:`fresh_printed_bid`): an optional
+    #           rung that can only sell early is withheld on doubt (unknown is not zero), unlike
+    #           STOP, and a modelled bid is a price nobody offered. Stricter than the give-back
+    #           and the quick-profit tier on one point: ``printed_bid=None`` ("none supplied", a
+    #           replay or a test) leaves ``sellable`` standing for them, but a sale "at the top"
+    #           of a gain is never struck on a price whose print is unknown, so here no printed
+    #           bid supplied is no sale. The engine always supplies the quote's own bid;
+    #       (c) **never at or under the price paid.** The gain is measured in whole cents on that
+    #           bid and must be STRICTLY positive: a reversal read on a lot that is not in profit
+    #           is the stop's and the clock's, and selling at the paid price is a round trip that
+    #           paid the spread for nothing.
+    if (r.macd_rsi_exit_enabled and qty > 0 and macd_rsi_exit is not None
+            and macd_rsi_exit.fired is True and macd_rsi_exit.bar_closes_at is not None
+            and now >= macd_rsi_exit.bar_closes_at and macd_rsi_exit.bar_closes_at > opened_at
+            and printed_bid is not None):
+        mr_bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, r)
+        if mr_bid is not None:
+            mr_gain = round((mr_bid - entry_price) * 100.0, 2)
+            if mr_gain > 0.0:
+                return ExitDecision(
+                    ExitReason.MACD_RSI,
+                    f"{macd_rsi_exit.reason or 'the closed five-minute bars read as the reversal'}"
+                    f"; sold at the bid ${mr_bid:.2f}, +${mr_gain:.2f} a contract against the "
+                    f"${entry_price:.2f} paid")
 
     # `basis`/`stop_change` computed for STOP above are reused for TRAIL and
     # TREND below: both measure the same sellable-first, mark-fallback price

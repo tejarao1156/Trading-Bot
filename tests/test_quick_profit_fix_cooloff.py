@@ -117,9 +117,11 @@ def test_the_cooling_off_follows_an_exit_that_took_no_profit():
     """A stop is not a profit take, and the loss cooling-off owns it: only the reasons in
     ``COOLOFF_AFTER_PROFIT`` start this window. (PROFIT-TURN, 13 Oct 2026, added the other
     three profit sales -- the +50% target, the give-back and the chart-reading exit -- and kept
-    every loss out: a stop, a loser cut, the clock and the flatten are not in it.)"""
+    every loss out: a stop, a loser cut, the clock and the flatten are not in it. MACD-RSI,
+    18 Oct 2026, added a fourth: the MACD/RSI strategy's indicator exit, which sells only
+    strictly in profit.)"""
     assert {ExitReason.QUICK_PROFIT, ExitReason.TARGET, ExitReason.GIVEBACK,
-            ExitReason.TREND} == COOLOFF_AFTER_PROFIT
+            ExitReason.TREND, ExitReason.MACD_RSI} == COOLOFF_AFTER_PROFIT
     for loss in (ExitReason.STOP, ExitReason.LOSER_CUT, ExitReason.TIME, ExitReason.THETA,
                  ExitReason.SESSION_END, ExitReason.TRAIL):
         assert loss not in COOLOFF_AFTER_PROFIT, loss
