@@ -51,6 +51,9 @@ __all__ = [
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
+    "MACD_RSI_PINNED",
+    "MACD_RSI_RANGES",
+    "MACD_RSI_ROLLBACK",
     "NAN_REFUSED_DOWNSTREAM",
     "PAPER",
     "PREVIOUS_CAPS",
@@ -1441,6 +1444,73 @@ DEFAULTS: dict[str, Any] = {
     # and is what a prod profile runs, whatever a row or a line says (`CHART_GATE_PINNED`):
     # the way back is one row, `drive_refire_directional` false. Independent of the chart gate.
     "drive_refire_directional": True,
+    # --- MACD/RSI (18 Oct 2026): the operator's own reversal rule, run on PAPER money ---
+    # The operator, 18 Oct 2026: "can you do a detailed research on just use macd rsi to buy a
+    # sell the options you can make money out of it. beacuse when macd and rsi at lowest and
+    # buy it will go up and sell max money and when macd and rsi in top it iwll come down you
+    # can buy puts you can make money. detect when flat and ignore." and then "dont implement
+    # all just implement this macd and rsi end to end to make money" and "make existing stable
+    # and make sure macd adn rsi works for tmw". What is built (docs/macd-rsi.md): an isolated
+    # proposer beside the opening drive that reads the newest CLOSED five-minute TSLA bar and
+    # buys a CALL on RSI(14) at or under `macd_rsi_rsi_low` with the MACD histogram under zero
+    # and just turned up, a PUT on the mirror at `macd_rsi_rsi_high`, and ignores the reading
+    # (recorded `flat-ignored`) when ADX(14) is under `macd_rsi_adx_flat`. Every order still
+    # goes through `risk.rules.evaluate` (R1-R19, R17 and R18 included).
+    #
+    # **NOT A MEASURED EDGE, and nothing here claims one.** The repository's own study
+    # (`docs/audit/research/entry-timing.md`, 2,014 sessions of 1-minute TSLA bars, run 5 Oct
+    # 2026, pre-registered) found +0.58 bp at 30 minutes (t +0.25) for a near cousin of this
+    # entry and a "sell when RSI/MACD reverse" exit at -4.77 bp (t -1.68), worse than a plain
+    # hold; nothing cleared |t| 2.4 or the 4.6 bp economic floor. The literal rule has NOT been
+    # measured on a long history. It runs because the operator decided to run it on paper
+    # money: a hypothesis acted on by decision, with its sample far below the 30-window floor.
+    #
+    # **Paper only, and enforced**: `MACD_RSI_PINNED` holds a prod profile (or any real-money
+    # venue's credentials) at OFF for both switches, whatever a row or a line says. **All eleven
+    # keys are NEW**, so no stale settings row seeded from an old default can outrank them and
+    # there is nothing to clear at deployment. Rollback needs no deploy and is ONE row to
+    # SET, not clear: `macd_rsi_enabled` false (a settings row or `TBOT_MACD_RSI_ENABLED=
+    # false`), then a restart; `standing_rollback_rows` keeps that row (and the exit switch's)
+    # from a bare `config_sync --apply`, because the shipped default IS the decision and
+    # deleting the row would re-seed it.
+    "macd_rsi_enabled": True,
+    # The one new exit rung, `ExitReason.MACD_RSI`: a CALL lot IN PROFIT (a fresh printed bid
+    # above the price paid) is sold when RSI has just crossed up through `macd_rsi_rsi_exit`
+    # or the histogram has turned down on a bar that closed after the fill; a PUT lot the
+    # mirror. It applies only to lots this strategy opened and never sells at or under the
+    # price paid. ON on paper, pinned OFF on prod; the way back is this row set false.
+    "macd_rsi_indicator_exit_enabled": True,
+    # The rule's six dials (bounds: `MACD_RSI_RANGES`, read by both doors and by
+    # `compute.macd_rsi._PARAM_RANGES`, which a test holds equal). 30 / 70 are the textbook
+    # RSI lines the operator's "lowest" / "top" were read as; 50 is the centre line the exit
+    # watches for (a PUT lot uses 100 minus it); ADX under 20 is the textbook "no trend" line
+    # the operator's "detect when flat and ignore" was read as. None was fitted to a trade.
+    "macd_rsi_rsi_low": 30.0,
+    "macd_rsi_rsi_high": 70.0,
+    "macd_rsi_rsi_exit": 50.0,
+    "macd_rsi_adx_flat": 20.0,
+    # The signal window, in minutes after the official open, on the bar's CLOSE: 5 is 09:35, the
+    # first closed five-minute bar of the session (the operator's decision, 18 Oct 2026: the
+    # indicators' warm-up is carried over from the previous sessions' bars, so the first bar has
+    # a history to be read against), and 330 is 15:00, never later than the session close (an
+    # early-close day ends at 13:00).
+    "macd_rsi_first_signal_min": 5.0,
+    "macd_rsi_last_signal_min": 330.0,
+    # Entries per Eastern day, an int, in `_CEILINGS` (a sign typo refuses rather than loosens).
+    # There is no `ENV_RANGES` entry on purpose, as for `opening_drive_max_fires_per_day`.
+    # The day's other caps (R16's trades a day, concurrent exposure, buying power) still apply.
+    "macd_rsi_max_fires_per_day": 4,
+    # Minutes before a contract this strategy has just sold may be bought again; zero is inside
+    # the range and means no cool-off. Entry-side only.
+    "macd_rsi_cooloff_min": 15.0,
+    # The per-trade target the operator asked for ($30 to $40 a trade; bounds 20 to 40): a
+    # MACD/RSI lot is sold when a fresh, printed, two-sided bid is at least the price paid plus
+    # this many dollars a contract (a contract is 100 shares, so 30.0 is $0.30 a share). For
+    # those lots it REPLACES the global $12 quick-profit tier; every other lot keeps the tier.
+    # Paper only because the whole strategy is pinned off on a prod profile (`MACD_RSI_PINNED`),
+    # so this dial needs no pin of its own and is moot there. Not a measured edge: $30 is the
+    # operator's number, and the rule's own evidence is the paragraph above.
+    "macd_rsi_take_profit_dollars": 30.0,
     # --- the live signal desk (tbot.compute.signal_desk) ---
     # `tbot.research.lab_signals` has six direction generators -- conviction,
     # momentum, mean_reversion, macd_cross, negative_gamma, clock -- and until
@@ -2212,6 +2282,67 @@ the same way (the key is new: no old default can have seeded a stale one), so th
 veto -- ``chart_gate_mode`` ``veto`` -- survives a bare ``--apply``.
 """
 
+MACD_RSI_RANGES: dict[str, tuple[float, float]] = {
+    "macd_rsi_rsi_low": (10.0, 45.0),
+    "macd_rsi_rsi_high": (55.0, 90.0),
+    "macd_rsi_rsi_exit": (40.0, 60.0),
+    "macd_rsi_adx_flat": (5.0, 40.0),
+    "macd_rsi_first_signal_min": (5.0, 90.0),
+    "macd_rsi_last_signal_min": (60.0, 385.0),
+    "macd_rsi_cooloff_min": (0.0, 120.0),
+    "macd_rsi_take_profit_dollars": (20.0, 40.0),
+}
+"""The closed range each MACD/RSI number may take, from ANY source (MACD-RSI, 18 Oct 2026).
+
+Declared once, here, and read by both doors exactly as :data:`CHART_GATE_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` line). The
+six dials (everything but the cool-off) are the SAME numbers as
+``tbot.compute.macd_rsi._PARAM_RANGES``, the reader's own lock, and a test holds the two equal
+(the take-profit target joins them once that module reads it).
+The RSI lines cannot cross (a low of at most 45 against a high of at least 55) and neither end
+is an "off" switch: a low of 0 or a high of 100 would make the signal unreachable, and
+``macd_rsi_enabled`` is the switch. The exit line is 40 to 60 (a PUT lot reads 100 minus it).
+ADX 5 to 40: under 5 the flat filter ignores nothing, over 40 it ignores nearly every reading.
+The window is 5 to 90 minutes for its first close (09:35 to 11:00 ET) and 60 to 385 for its
+last, so 09:35 and 15:00 (5 and 330) are inside and the last close cannot be set past the 16:00
+session close.
+The cool-off is 0 (none) to 120 minutes. The take-profit target is $20 to $40 a contract, around
+the operator's $30 to $40 (the global quick-profit tier is $12, which it replaces for these lots).
+``macd_rsi_max_fires_per_day`` is deliberately NOT here:
+like ``opening_drive_max_fires_per_day`` it has no ``ENV_RANGES`` entry (a ``_CEILINGS`` count,
+where a sign typo refuses rather than loosens) and its settings-row bound lives in
+``config_table.BOUNDS``.
+"""
+
+MACD_RSI_PINNED: dict[str, Any] = {
+    "macd_rsi_enabled": False,
+    "macd_rsi_indicator_exit_enabled": False,
+}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (MACD-RSI).
+
+The strategy is the paper account's own decision (the operator's, 18 Oct 2026) and has shown no
+edge in this repository's own evidence, so a prod profile -- or any real-money venue's
+credentials, which force it -- runs it OFF: no entry and no indicator exit, at every door (a
+``TBOT_*`` line, a settings row and the boot's own path). A separate dict from
+:data:`PROD_PINNED` on purpose, as :data:`CHART_GATE_PINNED` is: that one is held to an exact
+equality by ``test_the_prod_pins_and_floors_come_from_the_documented_rollback`` and these are
+not part of the quick-profit rollback. Disjoint from it, by test. :func:`enforce_profile`
+applies it after the environment AND after the settings table, and a value that is not the
+literal ``False`` (a ``0``, a string) is replaced.
+"""
+
+MACD_RSI_ROLLBACK: dict[str, Any] = {"macd_rsi_enabled": False,
+                                     "macd_rsi_indicator_exit_enabled": False}
+"""The rows that put the bot back as it was (MACD-RSI): the entry off, and the indicator exit off.
+
+Rows to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
+defaults (ON) ARE the paper decision, so deleting a False row re-seeds the default and silently
+undoes the rollback. Both keys are NEW, so no old default can have seeded a stale False and a
+row at this value is always the operator going back. :func:`standing_rollback_rows` names them
+(a bool, judged with ``is``) so :mod:`tbot.storage.config_sync` leaves them. The one row that
+stops a new entry is ``macd_rsi_enabled`` false, then a restart.
+"""
+
 EXIT_FILL_RANGES: dict[str, tuple[int, int]] = {
     "exit_first_concession_ticks": (0, 10),
     "exit_retry_max_in_cycle": (0, 2),
@@ -2434,6 +2565,9 @@ ENV_RANGES.update(EXIT_FILL_RANGES)
 ENV_RANGES.update(DRIVE_TRIGGER_RANGES)
 """DRIVE-TRIGGER's three bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
+ENV_RANGES.update(MACD_RSI_RANGES)
+"""MACD-RSI's seven numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
+
 
 def _in_range(env_name: str, key: str, value: Any) -> Any:
     """``value``, or the shipped default -- said at ERROR -- if it is outside
@@ -2556,6 +2690,7 @@ _CEILINGS = frozenset({
     "max_chain_staleness_s",
     "opening_drive_budget_share",
     "opening_drive_max_fires_per_day",
+    "macd_rsi_max_fires_per_day",
     "opening_drive_end_min",
     "opening_drive_max_bar_age_s",
     "max_dte",
@@ -2766,6 +2901,12 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # ...and so is a mode row at any legal mode: `veto` is the one row back to the refusing gate.
     if rows.get("chart_gate_mode") in CHART_GATE_MODES:
         kept |= frozenset({"chart_gate_mode"})
+    # MACD-RSI (18 Oct 2026): the way back is one row (`macd_rsi_enabled` false; the exit switch's
+    # is the same), deliberate in either state of every switch above for the chart gate's reason:
+    # both keys are NEW, no old default can have seeded a stale False, and a bare `--apply` would
+    # delete the row and re-seed ON under the operator's rollback. A bool only, judged with `is`.
+    kept |= frozenset(k for k, v in MACD_RSI_ROLLBACK.items()
+                      if k in rows and rows[k] is v)
     # DRIVE-TRIGGER (13 Oct 2026): the trigger's and the re-entry gap's way back is one row each.
     # Kept through a bare `--apply` like the others, but these two keys are OLD, so a row at the
     # value is also what an earlier seeding wrote: see :data:`DRIVE_TRIGGER_ROLLBACK`. It is kept,
@@ -3028,6 +3169,15 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's chart gate; using %r. The chart "
                     "gate and its ten-minute re-entry are paper-only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # MACD-RSI (18 Oct 2026): the operator's rule is the paper account's own decision and has
+        # shown no edge, so a prod profile runs it OFF whatever a line or a row says. Judged with
+        # `is not`, so a `0`, a string or a NaN does not slip by `!=` (`0 == False`).
+        for key, pinned in MACD_RSI_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's MACD/RSI strategy; using %r. The "
+                    "operator's MACD/RSI rule runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # EXIT-FILL (13 Oct 2026): the exit's tick concession and its in-cycle retry are the
         # paper account's own decision. A prod profile offers every exit once, at the printed

@@ -66,6 +66,7 @@ from tbot.config import (
     HELD_WATCH_ACT_REFUSAL,
     HELD_WATCH_MODES,
     HELD_WATCH_RANGES,
+    MACD_RSI_RANGES,
     QUICK_PROFIT_RANGES,
     RICH_BAND_RANGES,
 )
@@ -470,6 +471,22 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "drive_refire_min_move_change": CHART_GATE_RANGES["drive_refire_min_move_change"],
     "drive_refire_min_move_change_when_chart_agrees": CHART_GATE_RANGES[
         "drive_refire_min_move_change_when_chart_agrees"],
+    # MACD-RSI (18 Oct 2026): the operator's reversal rule on paper. Every dial is declared ONCE in
+    # `config.MACD_RSI_RANGES` and read by both doors (and by `compute.macd_rsi._PARAM_RANGES`,
+    # which a test holds equal). The RSI lines cannot cross and neither is an "off" switch; the
+    # window ends stay inside the 16:00 session; the cool-off is 0 (none) to 120 minutes; the
+    # take-profit target is $20 to $40 a contract around the operator's $30 to $40. The fire
+    # count below is a whole number, as the drive's is, and 1 is its floor: zero should say "off"
+    # in `macd_rsi_enabled`, where it is visible as a switch.
+    "macd_rsi_rsi_low": MACD_RSI_RANGES["macd_rsi_rsi_low"],
+    "macd_rsi_rsi_high": MACD_RSI_RANGES["macd_rsi_rsi_high"],
+    "macd_rsi_rsi_exit": MACD_RSI_RANGES["macd_rsi_rsi_exit"],
+    "macd_rsi_adx_flat": MACD_RSI_RANGES["macd_rsi_adx_flat"],
+    "macd_rsi_first_signal_min": MACD_RSI_RANGES["macd_rsi_first_signal_min"],
+    "macd_rsi_last_signal_min": MACD_RSI_RANGES["macd_rsi_last_signal_min"],
+    "macd_rsi_cooloff_min": MACD_RSI_RANGES["macd_rsi_cooloff_min"],
+    "macd_rsi_take_profit_dollars": MACD_RSI_RANGES["macd_rsi_take_profit_dollars"],
+    "macd_rsi_max_fires_per_day": (1, 10),
     # The opening drive, which is the proposer that actually trades. Eight of
     # the thirteen round trips in the recorded book came from it and none came
     # from the news path, so these seven keys were the only editable numbers on
