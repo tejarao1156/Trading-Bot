@@ -254,17 +254,21 @@ again only when its content differs from what was last sent. On the live ledger
 2026-09-23 that is 19 contracts, 49 fills and 10,096 refusals, so the refusals
 are re-read in full every 21 cycles and the rest every cycle."""
 
-STAGE_BUDGET_S = 12.0
+STAGE_BUDGET_S = 15.0
 """The most one mirror stage (``mirror_local``, then ``drain``) may spend.
 
 ``statement_timeout_s`` bounds one statement, and the stage is many: after a
-reconnect the schema alone is forty-two statements. Live 2026-09-23 08:12-08:31
-the post-tick stage held the loop 111, 161 and 332 s with every statement inside
-its own bound. A fifth of the 60-second cycle, checked before each statement,
-so the worst case is this plus one statement's deadline (22 s at the defaults).
-A healthy Supabase does a whole reconnect -- 43 schema statements, two probes,
-the identity checks and the copy -- in about 9.5 s at the slowest statement
-measured from here (0.17 s); work left over resumes next cycle, from where it
+reconnect the whole ledger schema is applied again, one statement at a time.
+Live 2026-09-23 08:12-08:31 the post-tick stage held the loop 111, 161 and 332 s
+with every statement inside its own bound. A quarter of the 60-second cycle,
+checked before each statement, so the worst case is this plus one statement's
+deadline (25 s at the defaults). The budget was 12 s when the schema was 43
+statements (a whole reconnect took about 9.5 s at the slowest statement measured
+from here, 0.17 s). On 19 Oct 2026 the schema was about 100 statements: a healthy
+reconnect took 11.73 s, and two new tables (``host_gap``, ``macd_rsi_bar``) took it
+to 12.07 s, so a healthy mirror was deferred. 15 s gives about 2.9 s of room;
+``test_two_new_tables_pushed_a_healthy_reconnect_past_its_stage_budget`` fails
+when less than 1.0 s is left. Work left over resumes next cycle, from where it
 stopped, rather than starting again. Running out is counted
 (``stage_overruns``), not reported as an error: it is the bound working."""
 
