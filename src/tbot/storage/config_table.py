@@ -60,6 +60,7 @@ from tbot.config import (
     CHART_GATE_RANGES,
     DRIVE_TRIGGER_RANGES,
     DYN_LITE_RANGES,
+    EARNINGS_BLACKOUT_MODES,
     ENTRY_DECAY_RANGES,
     EXIT_FILL_RANGES,
     GIVEBACK_RANGES,
@@ -227,6 +228,10 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # CHART-GATE (14 Oct 2026): what the drive does with the chart's verdict. A row of any other
     # spelling ("VETO", "observe") is refused, never read as the nearest mode.
     "chart_gate_mode": (lambda v: v in CHART_GATE_MODES, '"off", "record" or "veto"'),
+    # R17-SAME-DAY (19 Oct 2026): how R17 treats the earnings window. A row of any other spelling
+    # ("Same_Day", "sameday", "open") is refused, never read as the nearest mode; `full` is the
+    # documented way back and is a legal row. `enforce_profile` pins a prod profile to `full`.
+    "earnings_blackout_mode": (lambda v: v in EARNINGS_BLACKOUT_MODES, '"full" or "same_day"'),
     # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
     # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
     # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.

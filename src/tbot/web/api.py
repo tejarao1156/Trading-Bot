@@ -52,6 +52,7 @@ from tbot.data.chain import ChainSnapshot
 from tbot.data.events import (
     Timing,
     classify_timing,
+    earnings_blackout_mode,
     is_in_event_window,
     upcoming_events,
 )
@@ -6980,9 +6981,11 @@ _SWITCH_WHAT: dict[str, str] = {
         "this switch to OFF. A settings row cannot change this. The operator decided to run "
         "this rule. This is NOT a measured edge. The 8-year study of this repository found "
         "+0.58 bp at 30 minutes (t +0.25) for a similar entry. The same study found -4.77 bp "
-        "(t -1.68) for a sell-on-reversal exit. Rule R17 refuses every order from Mon 19 to "
-        "Thu 22 Oct 2026. TSLA reports earnings on 21 Oct after the close. The first possible "
-        "order is on Fri 23 Oct. To stop this strategy, set the settings row macd_rsi_enabled "
+        "(t -1.68) for a sell-on-reversal exit. Rule R17 guards the Tesla report of 21 Oct 2026, "
+        "which comes after the close. In full mode it refuses every order from Mon 19 to Thu 22 "
+        "Oct. In same-day mode, the paper default since 19 Oct, it refuses only from 14:00 ET on "
+        "21 Oct until the report, and the session-end flatten closes every lot the same day. The "
+        "R17 row of this page shows the mode in force. To stop this strategy, set the settings row macd_rsi_enabled "
         "to false, and then restart."),
     "macd_rsi_indicator_exit_enabled": (
         "MACD/RSI indicator exit. This switch controls one sell rule. This rule runs on paper "
@@ -7268,6 +7271,24 @@ def _chart_gate_mode_detail(cfg: Mapping[str, Any]) -> str:
         return f"the effective mode could not be read: {type(exc).__name__}"
 
 
+def _earnings_blackout_detail(cfg: Mapping[str, Any], rows_table: Mapping[str, Any] | None,
+                              env: Mapping[str, str], now: dt.datetime) -> str:
+    """R17's EARNINGS window mode for the Switches page: the effective mode, where it came from,
+    the next report and the cut-off (R17-SAME-DAY, 19 Oct 2026). ``earnings_blackout_mode`` is a
+    word and not a switch, so it has no row of its own; it is said on the R17 row, the one this
+    page already lists, in the boot line's own words (``tbot.risk.r17_report``), so the log and
+    the page cannot differ. Never raises."""
+    try:
+        from tbot.risk.r17_report import earnings_blackout_reading
+
+        reading = earnings_blackout_reading(cfg, DEFAULTS, rows_table or {}, env, now=now)
+        extra = "; ".join(reading["notes"])
+        return (f"R17 earnings window: {reading['text']}. [{reading['key']}="
+                f"{reading['value']!r}, {reading['source']}{', ' + extra if extra else ''}]")
+    except Exception as exc:                          # a panel never raises
+        return f"the R17 earnings window mode could not be read: {type(exc).__name__}"
+
+
 def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     """The body of ``GET /api/switches``. Never raises.
 
@@ -7320,6 +7341,8 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
         detail: str | None = None
         if key == "chart_gate_enabled":
             detail = _chart_gate_mode_detail(cfg)
+        elif key == "deliveries_blackout_intraday":
+            detail = _earnings_blackout_detail(cfg, rows_table, env, now)
         rows.append({
             "name": key, "env": env_name, "kind": "config", "state": label,
             "source": source, "default": _switch_label(default),
@@ -9170,7 +9193,8 @@ def create_app(state: DashboardState) -> FastAPI:
             assess_data(view.snapshot, band=TradeableBand.from_config(state.config))
             if view.snapshot is not None else None
         )
-        window = is_in_event_window(now)
+        window = is_in_event_window(
+            now, earnings_mode=earnings_blackout_mode(state.config))
 
         # Feeds return large archives: measured median item age across eight
         # live sources was 10 days. Showing that as "breaking news" is worse

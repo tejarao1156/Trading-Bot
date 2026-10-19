@@ -890,12 +890,16 @@ def test_r17_still_refuses_opening_inside_a_deliveries_blackout():
             single_leg(quote=quote(expiry=before.date())), ctx(now=before))
         assert v.passed, f"{before}: {v.detail}"
 
-    # The earnings analogue, unchanged: three days before is still refused.
+    # The earnings analogue, unchanged in FULL mode: three days before is still refused. The
+    # paper default is now `same_day` (R17-SAME-DAY, 19 Oct 2026), which opens this window to
+    # a position the flatten closes the same day; this assertion is about the full blackout,
+    # so it names it. The same-day behaviour is held by tests/test_r17_same_day.py.
     earnings = next(e for e in TSLA_SCHEDULE if e.kind == "earnings")
+    full = load_config(env={}) | {"earnings_blackout_mode": "full"}
     for before in (earnings.when - dt.timedelta(days=3) + dt.timedelta(minutes=1),
                    earnings.when - dt.timedelta(days=1)):
         v = r17_no_premium_across_earnings(
-            single_leg(quote=quote(expiry=before.date())), ctx(now=before))
+            single_leg(quote=quote(expiry=before.date())), ctx(now=before, config=full))
         assert not v.passed, f"{before} was allowed"
         assert "blackout" in v.detail
 

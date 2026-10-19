@@ -39,6 +39,7 @@ __all__ = [
     "DRIVE_TRIGGER_RANGES",
     "DRIVE_TRIGGER_ROLLBACK",
     "DYN_LITE_RANGES",
+    "EARNINGS_BLACKOUT_MODES",
     "ENTRY_DECAY_PROD_HOURS",
     "ENTRY_DECAY_RANGES",
     "ENTRY_DECAY_ROLLBACK",
@@ -68,6 +69,8 @@ __all__ = [
     "PROFIT_TURN_ROLLBACK",
     "QUICK_PROFIT_RANGES",
     "QUICK_PROFIT_ROLLBACK",
+    "R17_PINNED",
+    "R17_ROLLBACK",
     "REAL_MONEY_VENUES",
     "TREND_MODES",
     "TREND_ROLLBACK",
@@ -1127,6 +1130,21 @@ DEFAULTS: dict[str, Any] = {
     # their own day window whatever this says, and so do macro releases. Read
     # by `risk/rules.py` (R17) and `app.py`'s event-window readers.
     "deliveries_blackout_intraday": True,
+    # --- R17-SAME-DAY (19 Oct 2026): R17's EARNINGS blackout, opened for same-day trades ---
+    # "same_day" (the paper default): inside the earnings window (three days before the report
+    # to one day after) R17 allows a new position EXCEPT on the report's own Eastern trading day
+    # from 14:00 ET until the report time; and because the session-end flatten closes every lot
+    # the same day (15:40, 15:30 on the two days before a release), the "contract lives through
+    # the report" half of R17 is lifted for those entries too. "full": today's R17 -- every new
+    # position inside the window refused, and the spanning half applies. Deliveries and macro
+    # windows are untouched by either. The operator, 19 Oct 2026: "Open R17 on paper, same-day
+    # only". Paper only and enforced: a prod profile, or any real-money venue's credentials,
+    # runs "full" whatever a row or a line says (`R17_PINNED`). Rollback needs no deploy: SET the
+    # row `earnings_blackout_mode` "full" (or `TBOT_EARNINGS_BLACKOUT_MODE=full`) and restart;
+    # `standing_rollback_rows` keeps that row from a bare `config_sync --apply`. The key is NEW,
+    # so no old default can have seeded a stale row. Read by `tbot.data.events.
+    # earnings_blackout_mode`, the one reader. NOT a measured edge: docs/r17-same-day.md.
+    "earnings_blackout_mode": "same_day",
     # When the drive may first enter, in minutes after the OFFICIAL session
     # open, not a wall clock: 09:31 on a normal day (the first final one-minute
     # bar closes then), and unchanged on a 13:00 half day because the open does
@@ -2446,6 +2464,36 @@ MACD_RSI_WATCH_ROLLBACK: dict[str, Any] = {"macd_rsi_watch_enabled": False}
 (:func:`standing_rollback_rows`). The key is NEW, so a row at this value is always the operator
 going back. Then restart."""
 
+EARNINGS_BLACKOUT_MODES: tuple[str, ...] = ("full", "same_day")
+"""What ``earnings_blackout_mode`` may hold, from ANY source (R17-SAME-DAY, 19 Oct 2026). Declared
+once: the settings table's format check, the environment's meaningless-value check and the one
+reader (``tbot.data.events.earnings_blackout_mode``) all read it. ``full`` is R17 as it was;
+``same_day`` is the paper decision. The values are exact lower-case words: ``Full`` and
+``same-day`` are not modes, and a reader that finds anything else runs ``full``."""
+
+R17_PINNED: dict[str, Any] = {"earnings_blackout_mode": "full"}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (R17-SAME-DAY).
+
+Opening R17's earnings blackout to same-day trades is the paper account's own decision (the
+operator's, 19 Oct 2026) and rests on no measurement, so a prod profile -- or any real-money
+venue's credentials, which force it -- runs the full blackout at every door (a ``TBOT_*`` line, a
+settings row and the boot's own path). A separate dict from :data:`PROD_PINNED` on purpose, as
+:data:`MACD_RSI_PINNED` is: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``. :func:`enforce_profile`
+applies it after the environment AND after the settings table, and a value that is not the exact
+string ``full`` (of any type) is replaced.
+"""
+
+R17_ROLLBACK: dict[str, Any] = {"earnings_blackout_mode": "full"}
+"""The one row that puts R17 back as it was (R17-SAME-DAY): ``earnings_blackout_mode`` ``full``.
+
+A row to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
+default (``same_day``) IS the paper decision, so deleting the ``full`` row re-seeds it and
+silently undoes the rollback. The key is NEW, so no old default can have seeded a stale ``full``
+and a row at this value is always the operator going back. :func:`standing_rollback_rows` names it
+so :mod:`tbot.storage.config_sync` leaves it. Then restart.
+"""
+
 EXIT_FILL_RANGES: dict[str, tuple[int, int]] = {
     "exit_first_concession_ticks": (0, 10),
     "exit_retry_max_in_cycle": (0, 2),
@@ -2952,6 +3000,15 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
         why = f"is not one of {list(TREND_MODES)}"
         # The reading that can only SELL less: an unreadable mode is the rung switched off.
         replacement = "off"
+    elif key == "earnings_blackout_mode":
+        # R17-SAME-DAY: an unreadable mode is NEVER read as the nearest real one. It is refused at
+        # ERROR and the FULL blackout stands -- the reading that can only refuse more, never
+        # open a window the operator did not mean (`Same-Day` and `sameday` are not `same_day`).
+        normal = str(value).strip().lower()
+        if normal in EARNINGS_BLACKOUT_MODES:
+            return normal
+        why = f"is not one of {list(EARNINGS_BLACKOUT_MODES)}"
+        replacement = R17_PINNED["earnings_blackout_mode"]
     elif key == "chart_gate_mode":
         # An unreadable mode is NEVER read as the nearest real one (CHART-GATE): it is refused at
         # ERROR and the shipped default stands. (A prod profile pins `veto` after this.)
@@ -3034,6 +3091,10 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # The MACD/RSI pages' watcher (19 Oct 2026): the same reasoning, one row, a NEW key.
     kept |= frozenset(k for k, v in MACD_RSI_WATCH_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # R17-SAME-DAY (19 Oct 2026): the way back is one row (`earnings_blackout_mode` full), a NEW
+    # key with no stale seeded copy; a bare `--apply` would delete it and re-seed `same_day`.
+    kept |= frozenset(k for k, v in R17_ROLLBACK.items()
+                      if k in rows and type(rows[k]) is str and rows[k] == v)
     # DRIVE-TRIGGER (13 Oct 2026): the trigger's and the re-entry gap's way back is one row each.
     # Kept through a bare `--apply` like the others, but these two keys are OLD, so a row at the
     # value is also what an earlier seeding wrote: see :data:`DRIVE_TRIGGER_ROLLBACK`. It is kept,
@@ -3313,6 +3374,17 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's MACD/RSI watcher; using %r. The "
                     "watcher runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # R17-SAME-DAY (19 Oct 2026): opening R17's earnings blackout to same-day trades is the
+        # paper account's own decision and rests on no measurement. A prod profile (or any
+        # real-money venue's credentials) runs the FULL blackout at every door. Judged by exact
+        # equality with the pinned string, so a `True`, a number or `Full` does not slip by.
+        for key, pinned in R17_PINNED.items():
+            if key in cfg and not (type(cfg[key]) is str and cfg[key] == pinned):
+                log.warning(
+                    "prod: %s=%r is the paper account's R17 same-day mode; using %r. Opening "
+                    "the earnings blackout to same-day trades is paper-only", key, cfg[key],
+                    pinned)
                 cfg[key] = pinned
         # EXIT-FILL (13 Oct 2026): the exit's tick concession and its in-cycle retry are the
         # paper account's own decision. A prod profile offers every exit once, at the printed

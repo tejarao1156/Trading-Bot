@@ -119,7 +119,12 @@ from tbot.data.bars import (
 )
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.chain_router import ChainRouter
-from tbot.data.events import MACRO_SCHEDULE, TSLA_SCHEDULE, is_in_event_window
+from tbot.data.events import (
+    MACRO_SCHEDULE,
+    TSLA_SCHEDULE,
+    earnings_blackout_mode,
+    is_in_event_window,
+)
 from tbot.data.fetch import Fetcher
 from tbot.data.news import SOCIAL_SOURCES, NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
@@ -229,6 +234,7 @@ from tbot.risk.portfolio import (
     venue_parts,
     venues_disagree,
 )
+from tbot.risk.r17_report import report_earnings_blackout
 from tbot.risk.rules import passes_liquidity
 from tbot.storage import macd_rsi as macd_rsi_store
 from tbot.storage import news_store, signal_reading
@@ -4536,6 +4542,7 @@ def publish_view(state, snapshot, clusters, *, config: dict,
         # without this the panel and the engine would score two different
         # books the moment an operator tuned a delta floor.
         band=TradeableBand.from_config(config),
+        earnings_mode=earnings_blackout_mode(config),
     )
     state.market_view = view
     return view
@@ -6304,10 +6311,11 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
                 "The repository study of a near rule found no edge. "
                 "That study gave +0.58 bp at 30 minutes (t +0.25). "
                 "Its exit on reversal gave -4.77 bp (t -1.68). "
-                "Rule R17 refuses all orders from 19 to 22 Oct 2026. "
-                "TSLA reports earnings on 21 Oct after the close. "
-                "The bot still records the signals and the refusals. "
-                "The first possible order is Friday 23 Oct. "
+                "Rule R17 guards the TSLA report of 21 Oct 2026, after the close. "
+                "In full mode it refuses all orders from 19 to 22 Oct. "
+                "In same-day mode (the paper default) it refuses only from 14:00 ET on 21 Oct "
+                "until the report. The R17 boot line says which mode runs. "
+                "The bot records the signals and the refusals in both modes. "
                 "To stop the rule, set macd_rsi_enabled to false and restart")
         else:
             text = ("OFF. The bot makes no proposal and no record. "
@@ -6898,7 +6906,8 @@ def _make_proposer(config: dict, state: DashboardState,
                     best_cluster = None
                     window = is_in_event_window(
                         now, deliveries_intraday=bool(
-                            config.get("deliveries_blackout_intraday", True)))
+                            config.get("deliveries_blackout_intraday", True)),
+                        earnings_mode=earnings_blackout_mode(config))
                     blackout = window.name if window else None
                     ceiling = float(result.level.confidence_ceiling)
                     best_reading = (
@@ -9791,6 +9800,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_drive_trigger(config, _built_in, _settings_rows, _merged_env)
     _report_macd_rsi(config, _built_in, _settings_rows, _merged_env,
                      bar_stage_mode=bar_stage.mode)
+    report_earnings_blackout(config, _built_in, _settings_rows, _merged_env)
     macd_exit_hook, macd_take_profit_hook = _macd_rsi_hooks(config, bar_stage, macd_runtime)
     engine = Engine(
         ladder=CapabilityLadder(registry),
