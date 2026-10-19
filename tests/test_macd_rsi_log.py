@@ -372,6 +372,29 @@ def test_the_indicator_exit_read_a_lot_this_strategy_had_sold(path, build, expec
     assert log.lot_side(build()) == expected
 
 
+def test_a_naive_fill_time_was_recorded_as_a_lot(path):
+    """A fill or sale time with no zone is an error, not a guess at this host's zone.
+
+    The naive stamp below is the right moment's wall clock on THIS host with the zone dropped, so a
+    log that guessed local time would record a perfectly plausible lot. It must raise instead, and
+    leave the lot book exactly as it was (a sale must not close a lot on a guessed time either).
+    """
+    naive = T1.astimezone().replace(tzinfo=None)
+    log = MacdRsiLog(path)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        entry(log, at=naive)
+    assert log.fires_on(DAY) == 0 and log.lots == {}
+    assert not path.exists(), "a naive entry reached the file"
+
+    assert entry(log, at=T1) is True
+    on_disk = path.read_bytes()
+    with pytest.raises(ValueError, match="timezone-aware"):
+        log.note_sale(DAY, CALL, naive)
+    assert log.last_sale_at() is None
+    assert log.lot_side(held(CALL, (1, T1))) == "call", "a sale on a naive time closed the lot"
+    assert path.read_bytes() == on_disk
+
+
 def test_the_indicator_exit_read_lots_that_disagree_about_the_side(path):
     """Recorded lots that disagree about the side give no answer: one is not chosen."""
     log = MacdRsiLog(path)
