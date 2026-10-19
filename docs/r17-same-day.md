@@ -246,6 +246,17 @@ Notes:
    (`test_a_lot_of_one_proposer_was_left_open_by_the_flatten[MACD/RSI]`).
 
 
+### Test results (19 Oct 2026, evening)
+
+| Run | Result |
+|---|---|
+| New tests | 123 in three files (31 rule, 67 configuration and dashboard, 25 nothing-held) and 1 whole-application test in `tests/test_macd_rsi_wiring.py` |
+| Existing tests changed | 5, in 4 files: each one asserted the old full window with the default configuration, so each now pins `earnings_blackout_mode` to `full` and says why (`tests/test_risk_rules.py`, `tests/test_the_deliveries_window_blocked_three_sessions.py` (two), `tests/test_the_q3_earnings_date_stayed_a_guess_after_tesla_announced_it.py`, `tests/test_macd_rsi_wiring.py`) |
+| Focused: every test that mentions R17, the event window, `earnings_coverage` or `build_view` | 60 files, 0 failures after the 4 changes above |
+| Focused: exits, flatten, session end, hold, money-path bound guard, dashboard read-only and endpoint-reader guards, prod profile, config, sync | 0 failures after the MACD/RSI switch words were corrected (a guard test pins their dates and sentence length) |
+| `ruff check src tests scripts` | clean |
+| Full suite, one run, `nice -n 10`, `--junitxml` | 14153 tests, 0 failures, 0 errors, 24 skipped, 3395 s |
+
 ## 9. Text for CLAUDE.md section 4 (the lead inserts it)
 
 Insert this paragraph in CLAUDE.md section 4 ("Risk and money"), after the PROFIT-TURN paragraph.
