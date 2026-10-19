@@ -206,10 +206,6 @@ def test_every_prod_ceiling_is_a_key_where_lower_is_safer():
         # DRIVE-NEXT-BEST: a LOWER band skips more expiries as rich; 0.05 is the shared line
         # and the key's own floor, so the min can only ever hold a prod host at the line.
         "opening_drive_rich_premium_max",
-        # PROD-PINS-2: a smaller count of entries in a day is a tighter R16. Exactly 0 is R16's
-        # "no limit" (`if max_trades and ...`), which the clamp reads as looser than the ceiling
-        # (`config._PROD_ZERO_IS_NO_LIMIT`); a negative refuses everything and is kept.
-        "max_trades_per_day",
     }
     assert set(PROD_CEILINGS) <= lower_is_safer, (
         f"{sorted(set(PROD_CEILINGS) - lower_is_safer)}: added to PROD_CEILINGS "

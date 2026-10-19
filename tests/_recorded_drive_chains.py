@@ -122,14 +122,9 @@ def recorded_chains() -> tuple[Recorded, ...]:
 
 # ----------------------------------------------------- volatility term variants
 def vol(expiry: dt.date, *, rich: bool, asof: dt.date) -> VolReading:
-    """A reading whose premium over realised is +30 points (RICH at EVERY band the drive's key
-    allows, 0.25 at most) or +1 (FAIR).
-
-    Re-aimed at DEFAULT-BAND (16 Oct 2026): the rich reading was +20, over the old paper band of
-    0.09 and so skipped, but UNDER the new paper default of 0.25, so the "every expiry is rich"
-    variants stopped being rich at the shipped configuration. +30 is over every legal band."""
+    """A reading whose premium over realised is +20 points (RICH) or +1 (FAIR)."""
     return VolReading(expiry=expiry, dte=(expiry - asof).days,
-                      implied=0.60 if rich else 0.31, realised=0.30, contracts=40)
+                      implied=0.50 if rich else 0.31, realised=0.30, contracts=40)
 
 
 def vols_for(rec: Recorded, kind: str | None) -> dict | None:

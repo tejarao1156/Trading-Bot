@@ -52,11 +52,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from tbot.config import (
-    AMBIGUOUS_ROLLBACK_KEYS,
     DEFAULTS,
     DRIVE_TRIGGER_ROLLBACK,
-    RICH_BAND_PREVIOUS,
-    SEEDED_OR_ROLLBACK_WORDS,
     enforce_profile,
     env_set_keys,
     load_config,
@@ -145,19 +142,10 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
             out.append(
                 f"{key}: the settings table says {row!r} and the built-in configuration says "
                 f"{built_in!r}, and the table wins. {row!r} is the value this key held before "
-                f"13 Oct 2026, so this row is {SEEDED_OR_ROLLBACK_WORDS}. A bare --apply keeps "
-                f"it. If it was seeded, clear it by name: {remedy_for(key)}")
-        elif key in kept and key in AMBIGUOUS_ROLLBACK_KEYS:
-            # DEFAULT-BAND: the drive's rich-expiry band, also an OLD key. Any legal row BELOW the
-            # new default is the documented rollback (+9 or +5) AND what every table seeded before
-            # the default moved holds (+9), and a value cannot say which. The same words.
-            out.append(
-                f"{key}: the settings table says {row!r} and the built-in configuration says "
-                f"{built_in!r}, and the table wins. {row!r} is below the new built-in default "
-                f"(this key held {RICH_BAND_PREVIOUS!r} until the 14 Oct 2026 decision, so every "
-                f"table seeded before it holds that), so this row is {SEEDED_OR_ROLLBACK_WORDS}. "
-                f"A bare --apply keeps it. If it was seeded, clear it by name: "
-                f"{remedy_for(key)}")
+                f"13 Oct 2026, so this row is EITHER the operator's rollback (set it to go back; "
+                f"nothing to do) OR a copy an earlier boot seeded (then the new value is NOT "
+                f"running), and a value cannot say which. A bare --apply keeps it. If it was "
+                f"seeded, clear it by name: {remedy_for(key)}")
         elif key in kept:
             out.append(
                 f"{key}: the settings table says {row!r} and the built-in configuration "
@@ -245,7 +233,7 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
         for key, line in zip(sorted(drift(config, usable)),
                              describe(drift(config, usable), deliberate=kept),
                              strict=True):
-            (log.info if key in kept and key not in AMBIGUOUS_ROLLBACK_KEYS
+            (log.info if key in kept and key not in DRIVE_TRIGGER_ROLLBACK
              else log.warning)("%s", line)
         merged.update(usable)
         offered = set(usable)
@@ -439,22 +427,19 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     # bare `--apply` must never delete. Naming a rollback row on the command line still
     # clears it -- that is the operator going back to the override, on purpose.
     actionable = {k: v for k, v in disagreeing.items() if k not in kept}
-    # DRIVE-TRIGGER and DEFAULT-BAND: OLD keys whose rollback value is also an earlier seeding's.
-    # Kept from a bare `--apply` (it must never undo a rollback) but never reported as clean: a
-    # read-only check exits non-zero while one stands, because nothing here can tell it from a
-    # stale copy.
-    ambiguous = sorted(k for k in kept if k in AMBIGUOUS_ROLLBACK_KEYS and k in disagreeing)
-    plain = sorted(k for k in kept if k not in AMBIGUOUS_ROLLBACK_KEYS)
+    # DRIVE-TRIGGER: OLD keys whose rollback value is also an earlier seeding's. Kept from a bare
+    # `--apply` (it must never undo a rollback) but never reported as clean: a read-only check
+    # exits non-zero while one stands, because nothing here can tell it from a stale copy.
+    ambiguous = sorted(k for k in kept if k in DRIVE_TRIGGER_ROLLBACK and k in disagreeing)
+    plain = sorted(k for k in kept if k not in DRIVE_TRIGGER_ROLLBACK)
     if not actionable:
         print("the settings table agrees with the built-in configuration"
               + (f", except the documented rollback rows, which stand: "
                  f"{', '.join(plain)}" if plain else ""))
         if ambiguous and not args.keys:
-            print(f"\nnot clean: {', '.join(ambiguous)} hold a value from before the new "
-                  f"default (the trigger and gap: the value before 13 Oct 2026; the rich band: "
-                  f"any value below the new default) and outrank it; a bare --apply keeps them. "
-                  f"If they were seeded rather than chosen, clear them by name: "
-                  f"{remedy_for(*ambiguous)}")
+            print(f"\nnot clean: {', '.join(ambiguous)} hold the value from before 13 Oct 2026 "
+                  f"and outrank the new default; a bare --apply keeps them. If they were "
+                  f"seeded rather than chosen, clear them by name: {remedy_for(*ambiguous)}")
             return 1
         return 0 if not args.keys else _clear_named(table, config, args.keys,
                                                     disagreeing, apply=args.apply)
@@ -472,8 +457,8 @@ def main(argv: list[str] | None = None, *, table: Any = None,
         print(f"  ! {complaint}")
     remaining = {k: v for k, v in actionable.items() if k not in set(wanted)}
     if ambiguous and not args.keys:
-        print(f"not cleared, on purpose: {', '.join(ambiguous)} (a value from before the new "
-              f"default; kept in case it is the rollback). To clear: {remedy_for(*ambiguous)}")
+        print(f"not cleared, on purpose: {', '.join(ambiguous)} (the value from before 13 Oct "
+              f"2026; kept in case it is the rollback). To clear: {remedy_for(*ambiguous)}")
     return 1 if remaining or result.complaints or (ambiguous and not args.keys) else 0
 
 

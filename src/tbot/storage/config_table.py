@@ -451,8 +451,7 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # DRIVE-NEXT-BEST (13 Oct 2026): how many volatility points over realised an expiry may be
     # before the opening drive skips it as rich, declared ONCE in `config.RICH_BAND_RANGES` and
     # read by both doors. 0.05 (the shared FAIR_BAND, the way back and what prod runs) to
-    # 0.25; the paper default is 0.25 (DEFAULT-BAND, the top of the range). Refused, not clamped,
-    # outside it: a row of 0.30 would be
+    # 0.25; the paper default is 0.09. Refused, not clamped, outside it: a row of 0.30 would be
     # a surface the drive should not be buying, and a row below 0.05 would read as the shared
     # line anyway.
     "opening_drive_rich_premium_max": RICH_BAND_RANGES["opening_drive_rich_premium_max"],

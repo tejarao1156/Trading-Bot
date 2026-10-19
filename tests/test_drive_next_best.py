@@ -508,10 +508,9 @@ def test_the_rich_band_default_changed_a_decision_at_its_default():
 
 
 def test_the_paper_default_is_the_wider_band_and_prod_keeps_the_shared_line():
-    """The DEFAULT-BAND decision, pinned (re-aimed from round 2's 0.09): paper 0.25, prod 0.05, the
-    shared line unmoved."""
-    assert DEFAULTS[KEY] == 0.25 and load_config(env={})[KEY] == 0.25
-    assert drive_rich_band(load_config(env={})) == 0.25
+    """The round-2 decision, pinned: paper 0.09, prod 0.05, the shared line unmoved."""
+    assert DEFAULTS[KEY] == 0.09 and load_config(env={})[KEY] == 0.09
+    assert drive_rich_band(load_config(env={})) == 0.09
     prod = load_config(env=dict(PROD))
     assert prod[KEY] == 0.05 and drive_rich_band(prod) == FAIR_BAND == 0.05
     assert RICH_BAND_PROD == 0.05 == FAIR_BAND < DEFAULTS[KEY] <= RICH_BAND_RANGES[KEY][1]
@@ -604,7 +603,7 @@ def test_a_prod_profile_ran_the_paper_rich_band(door, tmp_path):
     hand-built configuration that carries ``profile: prod``, and the boot."""
     if door == "profile-alone":
         cfg = load_config(env=dict(PROD))
-        assert DEFAULTS[KEY] == 0.25, "the premise: paper's default is the widest band"
+        assert DEFAULTS[KEY] == 0.09, "the premise: paper's default is the wider band"
     elif door == "environment":
         cfg = load_config(env={**PROD, "TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX": "0.13"})
     elif door == "venue-credentials":
@@ -638,9 +637,9 @@ def test_a_prod_profile_ran_the_paper_rich_band(door, tmp_path):
 
 def test_the_paper_account_kept_the_band_it_was_given():
     """The counter-case: the clamp is prod's. Paper obeys a row and a line inside the bounds, and
-    the shipped default is the widest band (0.25, a decision; 0.09 until DEFAULT-BAND)."""
+    the shipped default is the wider band (0.09, a decision)."""
     paper = load_config(env={})
-    assert paper[KEY] == 0.25 and paper["profile"] == "paper"
+    assert paper[KEY] == 0.09 and paper["profile"] == "paper"
     assert apply_overlay(paper, {KEY: 0.05}, env={})[KEY] == 0.05      # the rollback row
     assert apply_overlay(paper, {KEY: 0.13}, env={})[KEY] == 0.13
     assert load_config(env={"TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX": "0.13"})[KEY] == 0.13
@@ -755,19 +754,19 @@ def test_the_boot_said_nothing_about_buying_through_a_rich_expiry():
     """A refusal is silent and a widened band changes which contracts the drive buys, so the boot
     logs the value and its SOURCE, and above the shared line says PLAINLY that the drive will buy
     an expiry the surface calls rich, with one worked example and no promise. Paper's default is
-    that wider band (re-aimed at DEFAULT-BAND: +25, from round 2's +9), so the shipped boot IS the
-    warning; the rollback and prod are the quiet ones."""
+    that wider band since round 2, so the shipped boot IS the warning; the rollback and prod are
+    the quiet ones."""
     shipped = _boot()
     default = _band_line(shipped)
     assert "WILL BUY an expiry the volatility surface calls rich" in default, default
-    assert "up to +25 points" in default and "+5" in default, default
-    assert f"{KEY}=0.25 [default]" in default, default
-    assert "paper's default since the operator's 14 Oct 2026 decision" in default, default
+    assert "up to +9 points" in default and "+5" in default, default
+    assert f"{KEY}=0.09 [default]" in default, default
+    assert "paper's default since 13 Oct 2026" in default, default
     assert "A decision to buy a richer expiry, not a measured gain" in default, default
     assert "not a forecast of profit or loss" in default, default
-    assert f"set {KEY} to 0.09 or 0.05 and restart" in default, default
+    assert f"set {KEY} to 0.05 and restart" in default, default
     # one example, with the arithmetic that can be checked
-    model, lower = example_reprice(0.25)
+    model, lower = example_reprice(0.09)
     assert f"${model:.2f} a share in Black-Scholes" in default, default
     assert f"${lower:.2f}" in default and f"${(model - lower) * 100:.0f} a contract" in default
     assert [r for r in shipped if r.levelno == logging.WARNING
@@ -777,7 +776,7 @@ def test_the_boot_said_nothing_about_buying_through_a_rich_expiry():
     rollback = _boot(rows={KEY: 0.05})
     back = _band_line(rollback)
     assert "skips an expiry priced more than +5 points" in back, back
-    assert f"{KEY}=0.05 [settings row (the built-in default is 0.25)]" in back, back
+    assert f"{KEY}=0.05 [settings row (the built-in default is 0.09)]" in back, back
     assert "ROLLBACK" in back and "WILL BUY" not in back, back
     assert not [r for r in rollback if r.levelno >= logging.WARNING
                 and r.getMessage().startswith("opening drive rich-expiry band:")]
@@ -824,7 +823,7 @@ def test_the_cost_gate_reading_and_the_switches_page_said_two_bands(tmp_path):
     cfg = {**load_config({}), "data_dir": str(tmp_path)}
     body = api_mod._switches_payload(DashboardState(config=cfg), NOW)
     rb = body["cost_gate"]["rich_band"]
-    assert rb["band_points"] == pytest.approx(25.0) and rb["widened"] is True
+    assert rb["band_points"] == pytest.approx(9.0) and rb["widened"] is True
     assert rb["sources"][KEY] == "default" and rb["problem"] is None
     assert "WILL BUY" in rb["text"] and "not a measured gain" in rb["text"]
     assert rb == cost_gate_reading(cfg, None)["rich_band"] | {"sources": rb["sources"]}
@@ -834,7 +833,7 @@ def test_the_cost_gate_reading_and_the_switches_page_said_two_bands(tmp_path):
       __out={{html:__els['costgate'].innerHTML, cls:__els['costgate'].className}};
     """, tmp_path=tmp_path)
     assert "Drive rich-expiry band:" in out["html"] and "WILL BUY" in out["html"], out
-    assert f"{KEY} = 0.25 (default)" in out["html"], out["html"]
+    assert f"{KEY} = 0.09 (default)" in out["html"], out["html"]
 
     wide_cfg = {**load_config({}), KEY: 0.13, "data_dir": str(tmp_path)}
     wide = api_mod._switches_payload(DashboardState(config=wide_cfg), NOW)["cost_gate"]["rich_band"]
@@ -857,16 +856,11 @@ def test_the_cost_gate_reading_and_the_switches_page_said_two_bands(tmp_path):
 
 
 def test_the_rich_band_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints(capsys):
-    """Round 2: the built-in paper default IS the decision, so the documented way back is a ROW
-    at 0.05 -- and ``config_sync``'s bare ``--apply`` deleted every disagreeing row, which
-    re-seeds the default and silently undoes the rollback (the QUICK-PROFIT-2 F9 mistake in a new
-    key).
-
-    Re-aimed at DEFAULT-BAND (the default is 0.25 and the key is OLD): the bare ``--apply`` must
-    STILL leave the row (``mirror.deleted == []``), but a row below the new default cannot be told
-    from a copy round 2's boot seeded, so it is no longer "kept on purpose, nothing to clear": the
-    check exits non-zero and says both readings (the full set of cases is in
-    ``tests/test_default_band.py``)."""
+    """Round 2: the built-in paper default (0.09) IS the decision, so the documented way back is
+    a ROW at 0.05 -- and ``config_sync``'s bare ``--apply`` deleted every disagreeing row, which
+    re-seeds 0.09 and silently undoes the rollback (the QUICK-PROFIT-2 F9 mistake in a new key).
+    The key is new, so no old default can have seeded a stale 0.05: a row at it is the operator
+    going back, and the tool must leave it."""
     from tests.test_quick_profit_fix_rollback import _Rows, _Table
 
     rows = {KEY: 0.05}
@@ -875,16 +869,15 @@ def test_the_rich_band_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prin
     mirror = _Rows(dict(rows))
     code = config_sync.main(["--apply"], table=_Table(mirror=mirror), overlay=dict(rows))
     text = capsys.readouterr().out
-    assert mirror.deleted == [] and code == 1, (mirror.deleted, code, text)
-    assert "kept on purpose" not in text and "cannot say which" in text, text
-    assert remedy_for(KEY) in text, text
-    # a row that is not a legal band at all is ordinary drift, cleared by name as ever
-    other = {KEY: 0.30}
+    assert mirror.deleted == [] and code == 0, (mirror.deleted, text)
+    assert "kept on purpose" in text and "Clear it with" not in text, text
+    # a row that is NOT the way back is ordinary drift, cleared by name as ever
+    other = {KEY: 0.13}
     assert standing_rollback_rows(config, other) == frozenset()
     lines = config_sync.describe(config_sync.drift(config, other))
-    assert lines and remedy_for(KEY) in lines[0] and "Clear it with" in lines[0], lines
+    assert lines and remedy_for(KEY) in lines[0], lines
     # a row at the paper default is not drift at all
-    assert not config_sync.describe(config_sync.drift(config, {KEY: 0.25}))
+    assert not config_sync.describe(config_sync.drift(config, {KEY: 0.09}))
 
 
 def test_the_entry_arms_registry_cannot_see_the_rich_band():

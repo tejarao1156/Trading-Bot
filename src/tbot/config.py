@@ -32,7 +32,6 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 __all__ = [
-    "AMBIGUOUS_ROLLBACK_KEYS",
     "DEFAULTS",
     "DRIVE_PROD_FLOORS",
     "DRIVE_REFIRE_GAP_PROD",
@@ -64,7 +63,6 @@ __all__ = [
     "QUICK_PROFIT_RANGES",
     "QUICK_PROFIT_ROLLBACK",
     "REAL_MONEY_VENUES",
-    "SEEDED_OR_ROLLBACK_WORDS",
     "TREND_MODES",
     "TREND_ROLLBACK",
     "ConfigError",
@@ -73,7 +71,6 @@ __all__ = [
     "env_set_keys",
     "load_config",
     "real_money_venues",
-    "rich_band_row_is_below_default",
     "standing_rollback_rows",
 ]
 
@@ -474,56 +471,41 @@ DEFAULTS: dict[str, Any] = {
     # --apply`. A configuration that names no horizon at all (a registered research protocol's
     # pinned picker, a hand-built config) reads 2.0, the horizon these filters were derived on.
     "entry_decay_horizon_hours": 1.0,
-    # --- the opening drive's rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026; DEFAULT-BAND, 16 Oct) ---
+    # --- the opening drive's rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026) ---
     #
     # How many volatility points over the stock's realised volatility an expiry may be priced
     # before the OPENING DRIVE skips it as RICH. The shared `volatility.FAIR_BAND` is 0.05 and was
-    # the drive's line until this key; **PAPER now buys through up to +25** (0.25, the top of the
-    # key's range), PROD stays at the shared +5 whatever a row or a line says (`PROD_CEILINGS`, a
-    # `min`). It was 0.05 (round 1), then 0.09 (round 2, 13 Oct), then 0.25 (DEFAULT-BAND).
+    # the drive's line until this key; **PAPER now buys through up to +9** (0.09), PROD stays at
+    # the shared +5 whatever a row or a line says (`PROD_CEILINGS`, a `min`).
     #
-    # Why 0.25: the skip drops a whole expiry with no fallback, and it refused EVERY contract on 14
-    # Oct (75+ cycles, 0 orders; the least rich expiry read +9.3 to +11.5 over the 21-day
-    # baseline) and again on 16 Oct (a -4.9% day; least rich +14.5): the +9 of round 2 was
-    # exactly as short of the surface as +5 had been on 13 Oct. A read-only replay
-    # (docs/audit/research/arms-replay-2026-10-14.md) found that richer contracts did NOT lose more
-    # over an hour (the opposite sign, confounded with DTE and delta, 7 clusters), so the skip was
-    # never protecting anything that was measured. The per-contract dollar cap is NOT what
-    # bound (a $330 cap bought the same contract as $250 in 9 of 9 sessions) and is not touched.
-    # (docs/default-band.md; the 13 Oct funnel replay is docs/audit/research/funnel-replay-
-    # 2026-10-13.md section 4.2.)
+    # Why: on the recorded 13 Oct books read as the next session (the 14 Oct expiry is 0-DTE and
+    # refused; the only legal front is Fri 16 Oct) that expiry read RICH on 353 of 353 cycles
+    # (+7.0 to +12.7 points, +7.8 median at 09:31 to 10:00 on the bot's displayed 28.7% realised
+    # baseline; +6.0 to +7.0 on the reconstructed 29.9%) and the skip drops a whole expiry with no
+    # fallback: with +5 the drive buys NOTHING 09:31 to 10:30 (55 of 55 firing cycles on the
+    # rehearsal, "0 left after the rich-expiry skip (466 reached it; least rich: 16 Oct is +6.1 pts
+    # over realised, the band is +5)"). At +9 the same hour buys four lots (first 09:32:47, C397.5
+    # at 0.63); +8 buys the same four, +7 buys nothing: the headroom is 0.7 to 1.8 points.
+    # (docs/audit/research/funnel-replay-2026-10-13.md section 4.2; docs/drive-next-best.md.)
     #
-    # **A decision, not a measurement.** The operator, 14 Oct 2026: "increase the price, just make
-    # it like maximum of $250 where you can buy per each contract." and "Don't get this down, just
-    # make it like $250 or $300 minimum, but like it can max by, so that we find all the different
-    # dogs [deals]." and, on 13 Oct, "If it is not able to buy, then there's an issue with your
-    # thing, right?" The lead decided that paper pays up to 25 volatility points over realised
-    # rather than sit out. It is NOT a measured gain: the RICH-FREQUENCY study put the part above
-    # the +5 line at about $10 to $16 of a $100 ask, a figure this build took from that study and
-    # did not re-measure for +25 (nor is it known to be linear), and nothing here says the trade
-    # wins. The boot line says so (a WARNING),
-    # and so does the Switches page. It is read ONLY by the drive
-    # (`tbot.compute.drive_next_best.drive_rich_band`): the signal desk, the scoring and R10 keep
-    # `FAIR_BAND`. Bounds 0.05 to 0.25 (`RICH_BAND_RANGES`): below 0.05 there is no "rich" left to
-    # skip for, and 25 points is the surface the drive should not be buying past.
+    # **A decision, not a measurement.** The operator, 13 Oct 2026: "If it is not able to buy,
+    # then there's an issue with your thing, right?" The lead decided that paper pays the extra
+    # four points rather than sit out. It is NOT a measured gain: the RICH-FREQUENCY study put the
+    # part above the +5 line at about $10 to $16 of a $100 ask, a cost the drive now accepts, and
+    # nothing here says the trade wins. The boot line says so (a WARNING), and so does the
+    # Switches page. It is read ONLY by the drive (`tbot.compute.drive_next_best.drive_rich_band`):
+    # the signal desk, the scoring and R10 keep `FAIR_BAND`. Bounds 0.05 to 0.25
+    # (`RICH_BAND_RANGES`): below 0.05 there is no "rich" left to skip for, and 25 points is a
+    # surface the drive should not be buying.
     #
     # **Paper only, and enforced:** a prod profile, or any real-money venue's credentials, keeps
     # 0.05 whatever a row or a line says (`PROD_CEILINGS`). Rollback needs no deploy: SET the row
-    # (or `TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX`) to 0.09 (round 2) or 0.05 and restart. It is a row
-    # to **set**, not clear: the built-in default is the decision, so deleting the row re-seeds
-    # 0.25.
-    #
-    # **THE STALE ROW (this is the trap).** The key is OLD now. Every settings table seeded
-    # before this change holds `opening_drive_rich_premium_max` 0.09 (a copy of the round-2
-    # default, written `ON CONFLICT DO NOTHING`), and a settings row OUTRANKS a default, so a host
-    # that merges this change and restarts keeps buying only to +9, and the row looks deliberate.
-    # So a row below the new default is KEPT by a bare `config_sync --apply` (a bulk clear must
-    # never undo a rollback) but is never called "kept on purpose": the boot names it at WARNING
-    # every start as EITHER the operator's rollback OR a seeded copy, and the one command that
-    # clears it by name. Deployment order: merge, clear that row by name
-    # (`python -m tbot.storage.config_sync --apply opening_drive_rich_premium_max`), then start
-    # the new process.
-    "opening_drive_rich_premium_max": 0.25,
+    # (or `TBOT_OPENING_DRIVE_RICH_PREMIUM_MAX`) to 0.05 and restart. It is a row to **set**, not
+    # clear: the built-in default is the decision, so deleting the row re-seeds 0.09, and
+    # `standing_rollback_rows` (`RICH_BAND_ROLLBACK`) keeps the 0.05 row from a bare
+    # `config_sync --apply`. The key is new (13 Oct), so no old default can have seeded a stale
+    # 0.05: a row at 0.05 is the operator going back, and the boot says so.
+    "opening_drive_rich_premium_max": 0.09,
     # --- the stop dial and the loser cut (STACK-1 / DYN-LITE, 13 Oct 2026) ---
     #
     # The operator, 13 Oct 2026, early morning: not to wait for 50% either way, because it can
@@ -1945,34 +1927,24 @@ RICH_BAND_RANGES: dict[str, tuple[float, float]] = {
 Declared once and read by both doors exactly as :data:`QUICK_PROFIT_RANGES` is:
 ``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable).
 The floor is the shared ``volatility.FAIR_BAND`` (0.05, the line the drive has always used), so
-the way back (0.05, also prod's value) is inside and nothing below the floor exists: an expiry is
+the paper default (0.09) and the way back (0.05, also prod's value) are inside and nothing below
+the floor exists: an expiry is
 RICH only above 0.05, so a lower band could not skip anything more. The ceiling is 25 points of
 implied volatility over realised, past which the contract is not one a premium buyer should be
-paying for under any reading of "fair" -- and it is **the paper default since DEFAULT-BAND**, so
-the default is the top of its own range and no source can ask for a looser one. 0.09 (round 2's
-default, and the value every table seeded before DEFAULT-BAND holds) and 0.13 -- the values the
-funnel replay (``docs/audit/research/funnel-replay-2026-10-13.md``) named, 9 points clearing every
-09:31 to 10:00 cycle of 13 Oct and 13 the whole day -- are inside.
+paying for under any reading of "fair". 0.09 and 0.13 -- the values the funnel replay
+(``docs/audit/research/funnel-replay-2026-10-13.md``) named, 9 points clearing every 09:31 to 10:00
+cycle of 13 Oct and 13 the whole day -- are inside.
 """
 
 RICH_BAND_PROD: float = 0.05
-"""The band a prod profile runs, and the shortest paper rollback: the shared line, whatever any
-source says.
+"""The band a prod profile runs, and the paper rollback: the shared line, whatever any source says.
 
 A literal on purpose (the pin must not move if the shipped default one day does); a test holds it
-equal to ``volatility.FAIR_BAND`` and to the key's own floor. The paper default (0.25) is above it
+equal to ``volatility.FAIR_BAND`` and to the key's own floor. The paper default (0.09) is above it
 by decision. It is the ceiling in
 :data:`PROD_CEILINGS`: a LOWER band skips more expiries, which is the safer side, so the clamp is
 a ``min`` exactly as for the drive's other limits.
 """
-
-RICH_BAND_PREVIOUS: float = 0.09
-"""The paper default before DEFAULT-BAND (round 2 of DRIVE-NEXT-BEST, 13 Oct 2026), as a literal.
-
-Three things read it: the boot's and the Switches page's account of a settings row that still
-holds it (every table seeded before DEFAULT-BAND does, and a row outranks a default), the
-documented way back (set the row to this or to :data:`RICH_BAND_PROD`, then restart), and the
-sentence that says what the running band is if that row is not cleared."""
 
 PROD_CEILINGS: dict[str, float] = {
     "drawdown_halt_fraction": 0.30,
@@ -1981,20 +1953,12 @@ PROD_CEILINGS: dict[str, float] = {
     "max_total_exposure_fraction": 0.60,
     "opening_drive_max_fires_per_day": 1,
     "opening_drive_end_min": 28.0,
-    # DRIVE-NEXT-BEST / DEFAULT-BAND: paper may buy through an expiry up to 25 points over
-    # realised; a prod profile keeps the shared 0.05 line (a LOWER band skips more, so the min is
-    # the safe side).
+    # DRIVE-NEXT-BEST: paper may buy through an expiry 9 or 13 points over realised; a prod
+    # profile keeps the shared 0.05 line (a LOWER band skips more, so the min is the safe side).
     RICH_BAND_KEY: RICH_BAND_PROD,
     # The operator's 13 Oct 2026 "buying cap" increase (0.25 -> 0.40) is paper money. The prod
     # ceiling is the value it had, taken from PREVIOUS_CAPS so the two cannot differ.
     "max_position_fraction": PREVIOUS_CAPS["max_position_fraction"],
-    # PROD-PINS-2 (16 Oct 2026): the day's entry count was 15 on both profiles and clamped on
-    # neither: a row or a TBOT_ line of 500 passed on a real-money host. 15 is the paper value (a
-    # literal, so the pin does not move if the shipped default one day does), the clamp is a
-    # `min`, and R16 reads a SMALLER count as tighter. This changes nothing on paper. Exactly
-    # zero is R16's "no limit" (`if max_trades and ...`), so `enforce_profile` reads it as looser
-    # than the ceiling (`_PROD_ZERO_IS_NO_LIMIT`); a negative refuses every entry and is kept.
-    "max_trades_per_day": 15,
 }
 """The most a prod day or a prod drawdown may ever be allowed to lose.
 
@@ -2135,45 +2099,15 @@ the rollback. The key is NEW, so no old default can have seeded a stale "off": a
 value is always the operator going back. :func:`standing_rollback_rows` names it.
 """
 
-RICH_BAND_ROLLBACK: tuple[float, float] = (RICH_BAND_PREVIOUS, RICH_BAND_PROD)
-"""The two values a rollback row is SET to: round 2's +9 and the shared +5 line (DRIVE-NEXT-BEST).
+RICH_BAND_ROLLBACK: dict[str, float] = {RICH_BAND_KEY: RICH_BAND_PROD}
+"""The one row that puts the drive's rich-expiry skip back at the shared +5 line (DRIVE-NEXT-BEST).
 
-Named in the boot line and on the Switches page (``tbot.risk.cost_gate``). A row to **set**, not
-to clear: the built-in paper default (0.25) IS the decision, so deleting the row re-seeds 0.25 and
-silently undoes the rollback.
-
-**This key is OLD now (DEFAULT-BAND), and that changes what a row at it means.** Until DEFAULT-BAND
-a row at 0.05 was always the operator going back. Since the default moved from 0.09 to 0.25 every
-settings table seeded before it holds a copy of 0.09 (``seed`` writes ``ON CONFLICT DO NOTHING``),
-which outranks the new default, and a value cannot say whether a row at 0.09, 0.07 or 0.05 was
-chosen or seeded. So :func:`standing_rollback_rows` keeps every in-range row BELOW the default
-from a bare ``--apply`` (a bulk clear must never undo a rollback), exactly as it keeps
-:data:`DRIVE_TRIGGER_ROLLBACK`'s, and the key joins :data:`AMBIGUOUS_ROLLBACK_KEYS`: it is never
-described as "kept on purpose, nothing to clear", the boot names it at WARNING every start, and
-naming it on the ``config_sync`` command line clears it.
+A row to **keep**, not to clear, for the reason :data:`QUICK_PROFIT_ROLLBACK`'s are: the built-in
+paper default (0.09) IS the decision, so deleting the 0.05 row re-seeds 0.09 and silently undoes
+the rollback. :func:`standing_rollback_rows` names it so :mod:`tbot.storage.config_sync` leaves it.
+The key is NEW, so no old default can have seeded a stale 0.05 and a row at it is always the
+operator going back (and the boot line says that this host is running the rollback).
 """
-
-SEEDED_OR_ROLLBACK_WORDS: str = (
-    "EITHER the operator's rollback (set it to go back; nothing to do) OR a copy an earlier boot "
-    "seeded (then the new value is NOT running), and a value cannot say which")
-"""The one sentence every ambiguous row is described with: ``config_sync`` for the trigger and the
-re-entry gap (DRIVE-TRIGGER) and for the rich band (DEFAULT-BAND), and the cost-gate reading the
-boot and the Switches page serve. One constant so the words cannot drift apart."""
-
-
-def rich_band_row_is_below_default(value: Any) -> bool:
-    """Whether ``value`` is a legal band that is lower than the paper default (DEFAULT-BAND).
-
-    The test :func:`standing_rollback_rows`, the boot and ``config_sync`` share for "this row is
-    holding the drive's skip tighter than the decision, and cannot be told from a seeded copy".
-    A bool, a non-number, a non-finite number or a value outside :data:`RICH_BAND_RANGES` is not a
-    legal band and is False (a row like that is refused by ``validate_overlay`` and is ordinary
-    drift if it ever gets here).
-    """
-    low, _ = RICH_BAND_RANGES[RICH_BAND_KEY]
-    return (not isinstance(value, bool) and isinstance(value, (int, float))
-            and math.isfinite(value) and low <= value < DEFAULTS[RICH_BAND_KEY])
-
 
 ENTRY_DECAY_RANGES: dict[str, tuple[float, float]] = {
     "entry_decay_horizon_hours": (0.5, 4.0),
@@ -2391,17 +2325,6 @@ nothing to clear": the boot names it every start with the command that clears it
 :func:`tbot.storage.config_sync.describe` says the same. Naming it on the command line clears it.
 """
 
-AMBIGUOUS_ROLLBACK_KEYS: frozenset[str] = frozenset({*DRIVE_TRIGGER_ROLLBACK, RICH_BAND_KEY})
-"""The keys whose kept rollback row may equally be a copy an earlier boot seeded (DEFAULT-BAND).
-
-Every one is an OLD key, so every settings table seeded before its default moved holds a row at the
-old value, and that row outranks the new default. The entry decay horizon's, the chart gate's and
-the exit fill's rollback keys are NEW, so a row at their value is always the operator going back
-and is "kept on purpose". These are not, so :mod:`tbot.storage.config_sync` and the boot say, in
-the same words (:data:`SEEDED_OR_ROLLBACK_WORDS`), that the row is EITHER the rollback OR a seeded
-copy, keep it from a bare ``--apply`` and exit non-zero from a read-only check while it stands.
-"""
-
 PROD_FLOORS: dict[str, float] = {
     "target_friction_multiple": QUICK_PROFIT_ROLLBACK["target_friction_multiple"],
 }
@@ -2482,17 +2405,6 @@ switch either brake off, on paper and on prod alike (survivor 36,
 silent typo this clamp exists to catch. Only what is *less* than zero is
 caught here; :func:`_refuse_meaningless` is what keeps an explicit zero
 elsewhere in the file from being confused with one that arrived by typo.
-"""
-
-_PROD_ZERO_IS_NO_LIMIT = frozenset({"max_trades_per_day"})
-"""The prod ceilings where exactly ZERO means no limit rather than a tight one (PROD-PINS-2).
-
-R16 asks ``if max_trades and trades_today >= max_trades`` (``risk/rules.py``), so 0 -- and only 0
--- switches the day's entry count off, while a negative is truthy and refuses everything. The plain
-clamp (``asked > ceiling``) reads 0 as tighter than 15, which it is not. Per key, from the consumer,
-never "every zero is loose": ``max_concurrent_positions`` 0 refuses every entry in R15 and stays a
-real value on prod (``test_the_prod_brake_clamp_refused_a_legitimately_tighter_brake``). The
-real-money first-sessions clamp reads the same key the same way (``money._ZERO_IS_NO_LIMIT``).
 """
 
 _BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
@@ -2856,12 +2768,6 @@ def standing_rollback_rows(config: Mapping[str, Any],
     row of ``stop_fraction`` 0.5 or ``loser_cut_enabled`` false is far more likely the STACK-1
     first boot's seeded copy of the OLD default, which outranks the new one and must be named for
     clearing -- so nothing is deliberate and the ordinary remedy applies.
-
-    The drive's rich-expiry band (DEFAULT-BAND) and the trigger and re-entry gap (DRIVE-TRIGGER)
-    are kept by the same function but are NOT "deliberate": they are OLD keys, so a kept row may
-    equally be a copy an earlier boot seeded (:data:`AMBIGUOUS_ROLLBACK_KEYS`). The band is kept
-    by range -- any legal value below the new default -- because 0.09 (the seeded copy) and 0.05
-    (the way back) are both inside it and a value cannot say which it is.
     """
     # HELD-WATCH-A: the watch's way back is one row too (`held_watch_mode` off), deliberate in
     # either state of the tier for the same reason -- a NEW key, no stale seeded copy -- and a bare
@@ -2871,16 +2777,9 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # state is: the key is NEW (no old default can have seeded a stale 2.0), so a row at the
     # prod value is the operator going back, and a bare `--apply` would re-seed 1.0 under it
     # (``test_the_horizon_rollback_row_was_deleted_by_the_remedy_the_sync_tool_prints``).
-    kept = frozenset(k for k, v in {**ENTRY_DECAY_ROLLBACK, **TREND_ROLLBACK}.items()
+    kept = frozenset(k for k, v in {**ENTRY_DECAY_ROLLBACK, **TREND_ROLLBACK,
+                                    **RICH_BAND_ROLLBACK}.items()
                      if k in rows and rows[k] == v)
-    # DEFAULT-BAND (16 Oct 2026): the drive's rich-expiry band is an OLD key now. Every table
-    # seeded before the default moved from 0.09 to 0.25 holds a copy of 0.09, which outranks the
-    # new default, so any legal row BELOW the default is kept from a bare `--apply` (a bulk clear
-    # must never undo a rollback) and is never called "kept on purpose": see
-    # :data:`RICH_BAND_ROLLBACK` and :data:`AMBIGUOUS_ROLLBACK_KEYS`. (Judged by value and range,
-    # not by equality with the rollback values: a 0.07 or 0.13 row is no more knowable.)
-    if RICH_BAND_KEY in rows and rich_band_row_is_below_default(rows[RICH_BAND_KEY]):
-        kept |= frozenset({RICH_BAND_KEY})
     # The chart gate's way back is one row too (CHART-GATE), deliberate in either state of the
     # quick-profit switch for the same reason: a new key, no stale seeded copy to confuse it with.
     kept |= frozenset(k for k, v in CHART_GATE_ROLLBACK.items()
@@ -3116,8 +3015,7 @@ def enforce_profile(cfg: dict[str, Any],
             # overlay that never passed through that layer, so the checks stay
             # here too.)
             loose = (not math.isfinite(asked) or asked > ceiling
-                     or (key in _PROD_BRAKES and asked < 0)
-                     or (key in _PROD_ZERO_IS_NO_LIMIT and asked == 0))
+                     or (key in _PROD_BRAKES and asked < 0))
             if loose:
                 log.warning(
                     "prod: %s=%s is looser than the %s ceiling; using %s. Prod "
