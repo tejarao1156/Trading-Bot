@@ -19,7 +19,7 @@ Every test is named after the mistake it prevents.
 
 MUTATION RECIPES (each applied to ``src/tbot/risk/exits.py`` or ``src/tbot/engine.py``, the named
 test run, the file restored and its sha256 compared with the one taken before). On the builder's
-run every mutant below FAILED the test named (35 of 35) and every file came back with the same
+run every mutant below FAILED the test named (36 of 36) and every file came back with the same
 sha256. The first line of a mutant is the defect reinstated:
 
 * M1  ``mr_gain > 0.0`` -> ``mr_gain >= 0.0``      -> test_the_indicator_exit_sold_at_a_loss
@@ -50,7 +50,8 @@ sha256. The first line of a mutant is the defect reinstated:
 * M18b engine: leave ``macd_rsi_verdict is not None`` out of the exit-look condition
       -> test_the_indicator_verdict_was_invisible_on_the_exit_look
 
-The $30 target (engine.py, ``_rules_for_position``):
+The $30 target (engine.py ``_rules_for_position``; T2-T5, T10 and T11 are in exits.py
+``profit_target_rules``, the rest in the engine):
 
 * T1  ``target = hook(pos)`` -> ``target = None`` (the hook ignored)
       -> test_the_twelve_dollar_tier_sold_a_macd_rsi_lot_before_its_thirty_dollar_target
@@ -59,6 +60,7 @@ The $30 target (engine.py, ``_rules_for_position``):
 * T4  a quote with no ask leaves the override standing   -> test_the_take_profit_sold_a_macd_rsi_lot_on_a_one_sided_book
 * T5  drop the finite-and-positive check on the answer   -> test_a_take_profit_answer_that_was_not_a_target_moved_the_rules
 * T10 let a bool through as a target                     -> same test
+* T11 drop the finite-and-positive check on the ask      -> test_the_take_profit_sold_a_macd_rsi_lot_on_a_one_sided_book
 * T6  let a hook exception out                           -> test_a_failing_take_profit_hook_stopped_the_exit_stage
 * T7  drop the prod-profile guard                        -> test_a_prod_profile_consulted_the_take_profit_hook
 * T8  every lot gets the target (the override leaks)     -> test_the_thirty_dollar_target_reached_a_drive_lot
