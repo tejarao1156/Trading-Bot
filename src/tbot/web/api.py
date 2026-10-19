@@ -1062,6 +1062,20 @@ class DashboardState:
     opening_drive_log: object | None = None
     """The persisted once-daily log, so the drive cannot fire twice in a day."""
 
+    macd_rsi: dict | None = None
+    """The MACD/RSI strategy's state as of its last cycle, or ``None`` before any cycle published.
+
+    **Writer / cycle.** ``Application._record_macd_rsi`` assigns it once a cycle after the tick
+    (``self.dashboard.macd_rsi = {...}``): ``as_of`` (an Eastern, timezone-aware ISO stamp),
+    ``enabled`` and ``switch_why``, ``bars_mode``, ``params``, the newest closed bar's reading
+    (``last``), ``fires_today`` and ``fires_cap``, ``open_position``, ``cooloff_until`` and a
+    ``note``. **Reader / visible.** ``GET /api/macd_rsi`` serves it with its age and a stale
+    marker, beside today's ``macd_rsi_bar`` rows read on the private read-only connection, and the
+    "MACD/RSI (paper)" block on the Home tab draws it. **Restart.** Lost on purpose (it is a
+    reading of the last cycle, not a record): the rows are the record, and the endpoint says "no
+    cycle has published yet" until the first one lands. A decision of the operator's, run on
+    paper, not a measured edge; nothing in the API writes this field."""
+
     rich_lifted: object | None = None
     """This cycle's :class:`tbot.learning.shadow.RichLiftedBatch`, or ``None`` (LEARN-RICH-SHADOW).
 
@@ -4927,6 +4941,115 @@ def _close_ro(state: DashboardState) -> None:
             ro.close()
 
 
+# ---- MACD/RSI (paper): the operator's reversal rule, as the page reads it ----
+
+def _json_safe(value: Any, depth: int = 0) -> Any:
+    """``value`` as something the JSON encoder cannot refuse. Never raises.
+
+    Starlette encodes a response with ``allow_nan=False``: ONE NaN or infinity anywhere in a
+    published state would turn the whole endpoint into a 500 and the panel into "did not answer".
+    A non-finite number is unknown, so it becomes ``None`` (never zero); a stamp becomes its ISO
+    text; anything else that is not plain data becomes its text; and a structure deeper than the
+    state ever is (six levels) is cut rather than followed.
+    """
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dt.datetime):
+        return value.isoformat()
+    if depth >= 6:
+        return None
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(v, depth + 1) for v in value]
+    return str(value)
+
+
+def _macd_rsi_rows(ro: sqlite3.Connection,
+                   day: dt.date) -> tuple[list[dict[str, Any]], str | None]:
+    """Today's ``macd_rsi_bar`` rows and, if they could not all be read, why. Read-only.
+
+    ``storage.macd_rsi.read_day`` never raises: a missing table and a locked database both come
+    back as an empty list, which on a page is "no signal today". So the count is asked first, by
+    a statement that DOES raise (a missing table, a locked file), and a day whose rows were
+    counted and not all read says so. The error propagates to :func:`_ro_read`, which closes the
+    private connection and answers in words.
+    """
+    from tbot.storage.macd_rsi import read_day
+
+    counted = ro.execute("SELECT COUNT(*) FROM macd_rsi_bar WHERE day = ?",
+                         (day.isoformat(),)).fetchone()[0]
+    rows = read_day(ro, day)
+    if len(rows) < counted:
+        return rows, (f"The ledger holds {counted} bar rows for {day.isoformat()}. "
+                      f"The bot could read only {len(rows)}.")
+    return rows, None
+
+
+def _macd_rsi_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The body of ``GET /api/macd_rsi``. Read-only; never raises.
+
+    ``state`` is the last cycle's published reading (``DashboardState.macd_rsi``) and ``rows`` are
+    today's per-bar rows from the ledger on the private read-only connection, for the EASTERN
+    market date of ``now`` (``market_date``, never the UTC date: at 21:34 Eastern the UTC date is
+    already tomorrow, and the page would show an empty day).
+
+    Freshness is :func:`_drive_freshness`'s rule, in session time: a state older than three
+    cycles, from an earlier session, or older than the published view by more than a cycle and a
+    half is ``stale`` with the reason; with the market closed it is not stale (nothing is being
+    written) and ``market_closed`` says so. A state whose ``as_of`` carries no timezone, or cannot
+    be read, has an UNKNOWN age: it is stale while the market is open, never fresh.
+
+    ``available`` is about the state alone (``False`` until a cycle has published one, with a
+    plain ``why``); the rows are served regardless, because they are the record.
+    """
+    cfg = state.config or {}
+    cycle_s = _cycle_seconds(cfg)
+    day = market_date(now)
+    published = getattr(state, "macd_rsi", None)
+    open_now = _regular_session_open(now)
+    out: dict[str, Any] = {
+        "available": False, "why": "No cycle has published a MACD/RSI reading yet.",
+        "state": None, "day": day.isoformat(), "rows": [], "rows_error": None,
+        "age_s": None, "stale": False, "stale_why": None, "market_closed": not open_now,
+        "cycle_seconds": cycle_s, "computed_at": now.isoformat()}
+
+    ok, got = _ro_read(state, lambda ro: _macd_rsi_rows(ro, day))
+    if ok:
+        out["rows"] = [_json_safe(r) for r in got[0]]
+        out["rows_error"] = got[1]
+    else:
+        out["rows_error"] = str(got)
+
+    if not isinstance(published, Mapping):
+        if published is not None:
+            out["why"] = ("The published MACD/RSI reading is not a table of fields. "
+                          "The page does not show it.")
+        return out
+    out["available"] = True
+    out["why"] = ""
+    out["state"] = _json_safe(published)
+    as_of = None
+    raw = published.get("as_of")
+    if isinstance(raw, dt.datetime):
+        as_of = raw
+    elif isinstance(raw, str):
+        with contextlib.suppress(ValueError):
+            as_of = dt.datetime.fromisoformat(raw)
+    stale, why, age_s = _drive_freshness(as_of, state.view.at, now, cycle_s)
+    if age_s is None and stale is None:
+        # An unreadable time is an unknown age; with the market open that is not "fresh".
+        stale = open_now
+    out["age_s"] = age_s
+    out["stale"] = bool(stale)
+    out["stale_why"] = why if stale else None
+    return out
+
+
 def _ledger_cached(state: DashboardState, name: str, view: CycleView,
                    day: dt.date, compute) -> tuple[bool, Any]:
     """``compute()`` once per (published view, Eastern date), however many tabs.
@@ -6705,6 +6828,38 @@ _SWITCH_WHAT: dict[str, str] = {
         "One-sided re-fire: a re-entry on the side the last fire was taken needs the move to have "
         "EXTENDED; a fade toward the open is momentum draining and is refused. Off puts back the "
         "symmetric rule (any change of the move counts as new). Paper only; prod runs it off."),
+    "macd_rsi_enabled": (
+        "MACD/RSI master switch. It runs the operator's reversal rule on paper money only. "
+        "From 09:35 to 15:00 ET, the rule reads the newest closed five-minute TSLA bar. The "
+        "rule buys a CALL when RSI(14) is at or below macd_rsi_rsi_low. For a CALL, the MACD "
+        "histogram must also be below zero and must have just started to rise. The rule buys "
+        "a PUT when the opposite is true. The rule ignores a reading when ADX(14) is below "
+        "macd_rsi_adx_flat. It records that reading as flat-ignored. The rule chooses a "
+        "contract with at least macd_rsi_min_dte (5) calendar days to expiry. It makes at "
+        "most macd_rsi_max_fires_per_day (10) entries each day. The bot sells a MACD/RSI lot "
+        "when a fresh, printed bid reaches the price paid plus macd_rsi_take_profit_dollars. "
+        "The default target is $30, which is in the operator's range of $30 to $40. For these "
+        "lots, this target replaces the $12 quick-profit tier. A prod profile always sets "
+        "this switch to OFF. A settings row cannot change this. The operator decided to run "
+        "this rule. This is NOT a measured edge. The 8-year study of this repository found "
+        "+0.58 bp at 30 minutes (t +0.25) for a similar entry. The same study found -4.77 bp "
+        "(t -1.68) for a sell-on-reversal exit. Rule R17 refuses every order from Mon 19 to "
+        "Thu 22 Oct 2026. TSLA reports earnings on 21 Oct after the close. The first possible "
+        "order is on Fri 23 Oct. To stop this strategy, set the settings row macd_rsi_enabled "
+        "to false, and then restart."),
+    "macd_rsi_indicator_exit_enabled": (
+        "MACD/RSI indicator exit. This switch controls one sell rule. This rule runs on paper "
+        "money only. The rule applies only to lots that the MACD/RSI strategy opened. The "
+        "rule sells a lot only while it is in profit. A lot is in profit when a fresh, "
+        "printed bid is above the price paid. For a CALL lot, the rule sells when RSI has "
+        "just risen above macd_rsi_rsi_exit. The rule also sells a CALL lot when the MACD "
+        "histogram has started to fall on a bar that closed after the fill. For a PUT lot, "
+        "the two conditions are the opposite. The rule never sells at or below the price "
+        "paid. A prod profile always sets this switch to OFF. A settings row cannot change "
+        "this. The operator decided to use this rule. This is NOT a measured edge. The study "
+        "of this repository found -4.77 bp (t -1.68) for a sell-on-reversal exit. This result "
+        "is worse than a plain hold. To stop this rule, set the settings row "
+        "macd_rsi_indicator_exit_enabled to false, and then restart."),
     "deliveries_blackout_intraday": (
         "Deliveries blackout: refuses new positions only for the 30 minutes after a "
         "deliveries release, not for days around it."),
@@ -9977,6 +10132,30 @@ def create_app(state: DashboardState) -> FastAPI:
             "bar_age_s": getattr(r, "bar_age_s", None),
             "why": getattr(r, "why", ""),
         }
+
+    @app.get("/api/macd_rsi")
+    def macd_rsi() -> dict[str, Any]:
+        """The operator's MACD/RSI reversal rule, run on PAPER money: the last cycle's state and
+        today's per-bar rows.
+
+        Read-only, like every route here. The writer is ``Application._record_macd_rsi`` (the
+        state, once a cycle, and the ``macd_rsi_bar`` rows); this reads the state and, on the
+        private read-only connection, today's rows for the EASTERN market date. It carries its own
+        age and a stale marker in session time, says so when no cycle has published yet, and
+        says why the rows could not be read rather than serving an empty day. **A decision of the
+        operator's, not a measured edge**; one GET is all there is, and no field here can reach
+        a trade.
+        """
+        try:
+            return _macd_rsi_payload(state, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("the MACD/RSI reading is not readable")
+            built = f"The bot could not build the MACD/RSI reading: {type(exc).__name__}."
+            return {"available": False, "state": None, "rows": [], "day": None,
+                    "rows_error": built, "why": built,
+                    "age_s": None, "stale": True,
+                    "stale_why": "The endpoint failed. Nothing here is current.",
+                    "market_closed": None, "cycle_seconds": _cycle_seconds(state.config)}
 
     @app.get("/api/cycles")
     def cycles(limit: Limit = 30) -> list[dict[str, Any]]:

@@ -400,6 +400,16 @@ def test_every_exit_reason_can_actually_fire():
                 fired=True, bid=1.23, previous_bid=1.25, peak_bid=1.25, armed=True,
                 sell_at=1.23),
             rules=ExitRules(giveback_enabled=True)),
+        # MACD_RSI (MACD-RSI, 18 Oct 2026): off by default, so the worked example turns it on
+        # and hands it a verdict that fired on a five-minute bar that closed after the fill: a
+        # fresh printed bid $3 above the $1.20 paid, under every price rung's trigger.
+        ExitReason.MACD_RSI: decide(
+            mark=1.24, sellable=1.23, quote_age_s=5.0, printed_bid=1.23,
+            macd_rsi_exit=exits.MacdRsiExitVerdict(
+                fired=True, bar_closes_at=NOW - dt.timedelta(seconds=30),
+                reason="call lot, 10:55 bar: the MACD histogram turned down"),
+            opened_at=NOW - dt.timedelta(minutes=10),
+            rules=ExitRules(macd_rsi_exit_enabled=True)),
         # exits v2 (DESIGN-exits-v2.md sections 2 and 3): both switches are
         # off by default, so both worked examples flip the relevant one on.
         ExitReason.TRAIL: decide(
@@ -1015,6 +1025,14 @@ def test_every_exit_reason_still_fires_with_a_sellable_price_supplied():
                 fired=True, bid=1.23, previous_bid=1.25, peak_bid=1.25, armed=True,
                 sell_at=1.23),
             rules=ExitRules(giveback_enabled=True)),
+        # MACD_RSI (MACD-RSI): with the sellable and printed bids supplied, as the engine does.
+        ExitReason.MACD_RSI: decide(
+            mark=1.24, sellable=1.23, quote_age_s=5.0, printed_bid=1.23,
+            macd_rsi_exit=exits.MacdRsiExitVerdict(
+                fired=True, bar_closes_at=NOW - dt.timedelta(seconds=30),
+                reason="call lot, 10:55 bar: the MACD histogram turned down"),
+            opened_at=NOW - dt.timedelta(minutes=10),
+            rules=ExitRules(macd_rsi_exit_enabled=True)),
         ExitReason.TRAIL: decide(
             entry_price=2.00, mark=2.90, sellable=sell(2.90), trail_stop=2.90,
             rules=ExitRules(trailing_enabled=True)),

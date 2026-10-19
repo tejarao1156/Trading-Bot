@@ -1054,3 +1054,64 @@ CREATE TABLE IF NOT EXISTS capital_event (
     config_capital_cents INTEGER     -- the `capital` setting when recorded; NULL on a hand-made row
 );
 CREATE INDEX IF NOT EXISTS idx_capital_event_recorded ON capital_event(recorded_at);
+
+-- ----------------------------------------------------------------------------
+-- The MACD/RSI strategy's per-bar record (MACD-RSI, docs/macd-rsi.md).
+--
+-- One row per evaluated CLOSED five-minute bar inside the 09:50 to 15:00 ET window, whatever
+-- the rule concluded: signal, flat-ignored, no-signal, warming, stale, gap, no-bars. The
+-- natural key is (day, bar_ts): the Eastern market date and the bar's OPEN stamp, so a
+-- retried cycle or a restart writes the same row and never a second. A real evaluation is
+-- never overwritten by a weaker status (a bar the feed did not serve cannot erase what an
+-- earlier cycle read from it), and `outcome` only moves forward (a fill is terminal).
+--
+-- The grade columns are filled later, from the bars and the live book, and are NULL until
+-- then: unknown is not zero. `fill_px` is the OPEN of the one-minute bar that starts when
+-- the signal bar closes (a signal fires on a bar's close and fills on the next); `und_30m`
+-- and `und_60m` are the opens 30 and 60 minutes later, `ret_*_bp` are signed in the
+-- signal's direction (a put gains when the underlying falls). `grade_*` says why a horizon
+-- has no number: 'done', 'NA' (the horizon is past the session's close) or 'UNKNOWN' (the
+-- bars needed are not there). `entry_ask`/`bid_*` are the picked contract's recorded ask
+-- at the proposal and its recorded bid at each horizon, from the live book, never modelled.
+-- Local disk only, like shadow_prediction; not on the Postgres mirror list.
+CREATE TABLE IF NOT EXISTS macd_rsi_bar (
+    day             TEXT NOT NULL,             -- Eastern market date
+    bar_ts          TEXT NOT NULL,             -- the five-minute bar's OPEN stamp, UTC ISO
+    closes_at       TEXT NOT NULL,             -- when it closed, UTC ISO
+    status          TEXT NOT NULL,             -- signal | flat-ignored | no-signal | warming | stale | gap | no-bars
+    side            TEXT,                      -- call | put: a raw signal (also flat-ignored), else NULL
+    reason          TEXT NOT NULL,             -- the rule's own words
+    rsi             REAL,
+    macd            REAL,
+    signal          REAL,
+    hist            REAL,
+    hist_prev       REAL,
+    adx             REAL,
+    close           REAL,
+    n_bars          INTEGER,
+    holes           INTEGER,
+    move_pct        REAL,                      -- the bar's own move, close/open - 1, in percent (record only)
+    move_mult       REAL,                      -- that move / the median |move| of the 20 bars before it (record only)
+    outcome         TEXT NOT NULL,             -- none | blocked:<why> | no-contract | proposed | refused-by-<rules> | filled
+    outcome_detail  TEXT,
+    occ_symbol      TEXT,                      -- the contract picked, when one was
+    limit_price     REAL,
+    quantity        INTEGER,
+    entry_ask       REAL,                      -- the picked contract's recorded ask at the proposal
+    cycle_at        TEXT,                      -- UTC ISO: the cycle clock of the last write
+    fill_px         REAL,
+    und_30m         REAL,
+    und_60m         REAL,
+    ret_30m_bp      REAL,
+    ret_60m_bp      REAL,
+    grade_30m       TEXT,                      -- NULL pending | done | NA | UNKNOWN
+    grade_60m       TEXT,
+    bid_30m         REAL,
+    bid_60m         REAL,
+    bid_30m_at      TEXT,
+    bid_60m_at      TEXT,
+    recorded_at     TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    PRIMARY KEY (day, bar_ts)
+);
+CREATE INDEX IF NOT EXISTS ix_macd_rsi_bar_ungraded ON macd_rsi_bar(side, grade_60m);
