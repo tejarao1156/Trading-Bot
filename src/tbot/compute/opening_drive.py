@@ -1401,16 +1401,34 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     )
 
 
+def _is_unmeasured(vols: dict[dt.date, VolReading] | None, expiry: dt.date) -> bool:
+    """Is there a surface, and does it hold NO reading for this expiry?
+
+    ``vols`` is ``None`` when the caller supplied no surface at all (a replay or a research
+    tool, which ask for no volatility judgement); that is not unmeasured. A mapping, ``{}``
+    included, is the live cycle's surface: an expiry missing from it was not measured.
+
+    **Unknown is not zero** (CLAUDE.md section 2). Until FRIDAY-MODE (19 Oct 2026) the
+    answer to "is this expiry rich" for an expiry with no reading was No, so an expiry past
+    the surface's 45-day window passed the skip *because nobody had measured it*, not because
+    it was fair (``test_an_expiry_past_45_days_had_no_volatility_reading_and_passed_as_not_rich``).
+    The surface is now read to the traded window (``volatility.reading_dte``), so the readings
+    exist; the expiry that still has none is refused, by name.
+    """
+    return vols is not None and expiry not in vols
+
+
 def _is_rich(vols: dict[dt.date, VolReading] | None, expiry: dt.date,
              band: float = FAIR_BAND) -> bool:
     """Does the surface say this expiry is priced above how the stock moves?
 
-    ``False`` for an expiry with no reading, and that is the same answer
-    :attr:`VolReading.buyer_factor` gives: ``UNKNOWN`` returns the neutral 1.0
-    "because an absent reading is not evidence against the trade". Refusing on
-    an absent reading would stop this strategy on every session the surface is
-    thin -- which is a property of the book, not a measurement of the option --
-    and the whole point of a clock-fired path is that it fires on a clock.
+    ``False`` for an expiry with no reading: this function answers only "is a measured expiry
+    rich", and :attr:`VolReading.buyer_factor` answers an ``UNKNOWN`` reading the same way (the
+    neutral 1.0, "because an absent reading is not evidence against the trade"). **Whether an
+    expiry with no reading may be bought is not decided here.** It used to be, by this False,
+    and a far expiry passed unmeasured; :func:`_is_unmeasured` and :meth:`DriveFilter.not_rich`
+    now refuse it by name. A reading that exists but has no realised baseline is still UNKNOWN
+    richness and is still not refused: that is a missing baseline, not a missing expiry.
 
     ``band`` is the drive's own line (:func:`tbot.compute.drive_next_best.drive_rich_band`,
     DRIVE-NEXT-BEST): the premium, in fractions of volatility, above which THIS path skips an
@@ -1739,6 +1757,9 @@ class DriveFilter:
         return MIN_DTE <= (q.expiry - self.asof).days <= self.max_dte
 
     def not_rich(self, q: OptionQuote) -> bool:
+        # An expiry the surface has no reading for is refused, by name (FRIDAY-MODE item 6).
+        if _is_unmeasured(self.vols, q.expiry):
+            return False
         # The drive's own band, NOT the shared FAIR_BAND the desk and the page read: at its
         # default the two are the same number and this is `richness is RICH` exactly.
         return not _is_rich(self.vols, q.expiry, self.rich_band)
@@ -2275,14 +2296,24 @@ def _nearest_miss(flt: DriveFilter, stage: str, group: list[OptionQuote]) -> str
         rated = [(flt.vols[q.expiry].premium, q.expiry) for q in group
                  if flt.vols and q.expiry in flt.vols
                  and _finite(flt.vols[q.expiry].premium)]
+        # An expiry the surface has NO reading for is refused by this stage too (FRIDAY-MODE
+        # item 6), and it is said by name and apart from the rich ones: "no volatility reading
+        # for 18 Dec" is a thin surface, not a price over the band, and the operator must be able
+        # to tell the two apart.
+        unmeasured = sorted({q.expiry for q in group if _is_unmeasured(flt.vols, q.expiry)})
+        unread = (f"no volatility reading for "
+                  f"{', '.join(f'{e:%d %b}' for e in unmeasured[:3])}"
+                  + (f" and {len(unmeasured) - 3} more" if len(unmeasured) > 3 else "")
+                  if unmeasured else None)
         if not rated:
-            return None
+            return unread
         premium, expiry = min(rated, key=lambda t: (t[0], t[1]))
         expiries = {e for _, e in rated}
         band = f"{flt.rich_band * 100:g}"
         head = "least rich: " if len(expiries) > 1 else ""
-        return (f"{head}{expiry:%d %b} is +{premium * 100:.1f} pts over realised, "
-                f"the band is +{band}")
+        sentence = (f"{head}{expiry:%d %b} is +{premium * 100:.1f} pts over realised, "
+                    f"the band is +{band}")
+        return f"{sentence}; {unread}" if unread else sentence
     if stage == "held":
         occs = sorted({q.occ_symbol for q in group})
         if not occs:

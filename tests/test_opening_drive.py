@@ -717,7 +717,12 @@ class _DriveView:
 
         self.accuracy = DataAccuracy(score=score, staleness_s=60.0,
                                      greek_coverage=0.9, quotable_share=0.9)
-        self.vols = dict(vols or {})
+        # A real ``MarketView`` carries a reading for every expiry the chain has an at-the-money
+        # quote in. FRIDAY-MODE (19 Oct 2026): an expiry with NO reading is refused by name, so
+        # the stand-in's default is a FAIR reading for the chain's expiry (implied 0.42 against
+        # realised 0.40, +2 points, under the band) and not an empty surface. ``vols=`` still
+        # replaces it whole, including ``{}`` for a surface with nothing in it.
+        self.vols = ({EXPIRY: _vol(EXPIRY, implied=0.42)} if vols is None else dict(vols))
 
     def mark(self, occ):
         return None
@@ -1094,18 +1099,27 @@ def test_the_drive_proposes_nothing_when_every_expiry_is_rich(config):
                            config=config, vols=vols) is None
 
 
-def test_an_expiry_with_no_volatility_reading_is_not_treated_as_rich(config):
-    """Unknown is not rich, and `VolReading.buyer_factor` already says so: it
-    returns the neutral 1.0 for UNKNOWN because an absent reading is not
-    evidence against the trade. Refusing here instead would stop the strategy on
-    every session the surface is thin, which is not a measurement."""
+def test_an_expiry_with_no_volatility_baseline_is_not_treated_as_rich(config):
+    """A reading with no realised baseline is UNKNOWN richness, not rich, and
+    `VolReading.buyer_factor` says so: it returns the neutral 1.0 for UNKNOWN
+    because a missing baseline is not evidence against the trade.
+
+    **Formerly also asserted that an expiry with NO reading at all was bought** (``vols={}``). That
+    premise was the blind spot of FRIDAY-MODE item 6 (19 Oct 2026): an expiry nobody measured
+    passed the rich-expiry skip, and past 45 days that was every expiry. It is now the opposite
+    and is pinned in ``tests/test_friday_mode_blind_spot.py``
+    (``test_an_expiry_with_no_volatility_reading_was_a_pass_not_a_refusal``). What stays true here
+    is the narrower thing: a missing BASELINE (the daily closes) is a property of the stock's
+    history, not of the expiry, and refusing it would stop the strategy at every start before the
+    daily bars load."""
     near = DAY + dt.timedelta(days=2)
     quote = _quote(402.0, "C", near, delta=0.45, **_at(0.6, config))
-    assert select_contract(_snapshot([quote]), _reading(), asof=DAY,
-                           config=config, vols={}) is not None
     unknown = {near: _vol(near, implied=0.83, realised=None)}
     assert select_contract(_snapshot([quote]), _reading(), asof=DAY,
                            config=config, vols=unknown) is not None
+    # and the surface that holds nothing for the expiry is refused, not bought
+    assert select_contract(_snapshot([quote]), _reading(), asof=DAY,
+                           config=config, vols={}) is None
 
 
 def test_a_rich_front_makes_the_drive_one_sided_rather_than_buying_the_put(config):
@@ -1371,7 +1385,8 @@ def test_the_drive_path_hands_the_surface_to_the_selector(tmp_path, drive_chain)
         drive_chain, ok, config=load_config({}), state=state,
         drive_log=OpeningDriveLog(path=tmp_path / "drive-ok.json"),
         surface=_drive_surface(drive_chain), asof=DAY,
-        view=_DriveView(vols={})), f"the control proposed nothing; {ok.errors}"
+        view=_DriveView(vols={EXPIRY: _vol(EXPIRY, implied=0.42)})
+    ), f"the control proposed nothing; {ok.errors}"
 
 
 def test_the_drive_bought_the_fastest_decaying_contract_on_the_board(config):
