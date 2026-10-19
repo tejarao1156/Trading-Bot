@@ -105,6 +105,15 @@ The strategy adds one filter before these stages. It removes expiries under `mac
 
 The strategy prices the order like the drive. It uses `reprice` and then `entry_limit`. It uses limit orders only.
 
+The builder ran the selection once on the 15 recorded real books of the repository. The run used the shipped paper configuration and the recorded asks. It did not apply the repriced offer test. The table shows how many books gave a pick.
+
+| Expiry floor | Books with a call | Books with a put |
+|---|---|---|
+| 1 day (the drive's own floor) | 15 of 15 | 15 of 15 |
+| 5 days (`macd_rsi_min_dte`) | 15 of 15 | 10 of 15 |
+
+The calls at 5 days or more had delta 0.08 to 0.24 and an ask of $0.83 to $2.42. A $1 move of the stock changes such a contract by about $8 to $24. So the $30 target needs a stock move of about $1.25 to $3.75. This is arithmetic from the delta. It is not a measurement of the strategy.
+
 ### 3.5 The caps
 
 | Cap | Value |
@@ -300,6 +309,6 @@ The boot line shows an ERROR when the strategy is on and the bar book is not `on
 3. The replay covers four sessions of one symbol.
 4. The suite for the merge gate was not run. The build ran focused tests only.
 5. The build has no test on real option prices. The wiring tests use a constructed chain.
-6. The dial `macd_rsi_min_dte` (5) and the cost gate (friction at most $3.00 a contract) can leave no contract on most days. The record then shows `no-contract` with the stage that emptied the list. The build did not measure how often this happens.
+6. The dial `macd_rsi_min_dte` (5) and the cost gate (friction at most $3.00 a contract) can leave no contract. The record then shows `no-contract` with the stage that emptied the list. The probe in section 3.4 found a put on only 10 of 15 recorded books. It did not apply the repriced offer test. Real days can differ.
 7. The row bounds allow `macd_rsi_first_signal_min` up to 90 and `macd_rsi_last_signal_min` down to 60. A settings row can make an empty window. The page then shows `out-of-window` with a reason.
 8. The text on the Switches page names the R17 dates of Oct 2026. The text is old after Fri 23 Oct.
