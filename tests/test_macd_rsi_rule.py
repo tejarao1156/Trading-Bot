@@ -15,6 +15,9 @@ import inspect
 from dataclasses import replace
 from pathlib import Path
 
+from tbot.compute import macd_rsi as m
+from tbot.compute.indicators import macd, rsi
+from tbot.data.bars import Bar
 from tests.macd_rsi_support import (
     BARS_PER_SESSION,
     SIGNAL_DAY,
@@ -28,13 +31,9 @@ from tests.macd_rsi_support import (
     tape_through,
 )
 
-from tbot.compute import macd_rsi as m
-from tbot.compute.indicators import macd, rsi
-from tbot.data.bars import Bar
-
 P = m.MacdRsiProfile(symbol="XYZ", rsi_low=30.0, rsi_high=70.0, rsi_exit=50.0, adx_flat=20.0,
                      window_start_min=5.0, window_end_min=330.0, take_profit_dollars=30.0,
-                     max_fires_per_day=4)
+                     max_fires_per_day=10, min_dte=5)
 FIVE = dt.timedelta(minutes=5)
 
 
@@ -272,6 +271,9 @@ def test_adx_read_a_series_with_no_range_as_a_trend():
     flat = [100.0] * 40
     out = m.adx(flat, flat, flat, period=14)
     assert out[27] == 0.0 and out[39] == 0.0       # no movement is no trend, not NaN and not None
+    # A range with NO direction (inside bars: the same high and low every bar) is also no trend.
+    out = m.adx([101.0] * 40, [99.0] * 40, [100.0] * 40, period=14)
+    assert out[27] == 0.0 and out[39] == 0.0
 
 
 # ---------------------------------------------------------------- the exit reading
@@ -361,8 +363,11 @@ def _five(open_, close, i):
 
 
 def test_the_pump_dump_size_was_not_a_multiple_of_the_median():
-    bars = [_five(100.0, 100.1 if i % 2 == 0 else 99.9, i) for i in range(20)]
-    bars.append(_five(100.0, 100.5, 20))                    # +0.5% against |0.1%| medians
+    # fifteen small down bars, four small up bars and one big up bar: the median ABSOLUTE move is
+    # 0.1% (the mean is 0.145%, and the SIGNED median is -0.1%)
+    bars = [_five(100.0, 100.1 if i % 5 == 0 else 99.9, i) for i in range(19)]
+    bars.append(_five(100.0, 101.0, 19))
+    bars.append(_five(100.0, 100.5, 20))                    # +0.5% against a 0.1% median
     pct, mult = m._pump_dump(bars)
     assert abs(pct - 0.5) < 1e-9 and abs(mult - 5.0) < 1e-9, (pct, mult)
     # a dump is signed
@@ -396,15 +401,18 @@ def test_the_entry_point_changed_shape_under_a_later_watcher():
     assert fields[:1] == ["symbol"] and {"rsi_low", "rsi_high", "rsi_exit", "adx_flat",
                                          "window_start_min", "window_end_min",
                                          "take_profit_dollars", "max_fires_per_day",
-                                         "rsi_period", "adx_period"} <= set(fields)
+                                         "min_dte", "rsi_period", "adx_period"} <= set(fields)
     assert dataclasses.is_dataclass(m.MacdRsiProfile) and m.MacdRsiProfile.__dataclass_params__.frozen
 
 
 def test_a_naive_clock_was_guessed_as_utc():
-    tape = signal_tape("call")
     naive = dt.datetime(2026, 10, 16, 11, 30)
-    try:
-        m.evaluate_bars([], P, naive)
-    except ValueError:
-        return
-    raise AssertionError("a naive timestamp was accepted")
+    # Refused by every layer that reads the clock (the aggregation under them refuses it too).
+    for call in (lambda: m.evaluate_bars([], P, naive), lambda: m.read_five([], naive, P),
+                 lambda: m.closed_five_minute_bars([], naive),
+                 lambda: m.exit_reading("call", [], opened_at=naive, now=naive, profile=P)):
+        try:
+            call()
+        except ValueError:
+            continue
+        raise AssertionError("a naive timestamp was accepted")

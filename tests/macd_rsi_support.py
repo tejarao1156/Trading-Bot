@@ -14,6 +14,7 @@ assumed, and then re-checked through the module under test by the callers.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import math
 from dataclasses import dataclass
@@ -154,3 +155,9 @@ def tape_through(tape: Tape, k: int) -> list[tuple[dt.date, list[float]]]:
 def now_after_close(day: dt.date, k: int, seconds: float = 30.0) -> dt.datetime:
     """The cycle clock ``seconds`` after the ``k``-th bar of ``day`` closed."""
     return bucket_close(day, k) + dt.timedelta(seconds=seconds)
+
+
+def retarget(tape: Tape, days: list[dt.date]) -> Tape:
+    """The same price path on other trading days (warm-up days first, the signal day last)."""
+    sessions = [(d, closes) for d, (_old, closes) in zip(days, tape.sessions, strict=True)]
+    return dataclasses.replace(tape, sessions=sessions)

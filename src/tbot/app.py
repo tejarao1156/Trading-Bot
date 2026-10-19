@@ -5652,7 +5652,7 @@ MACD_RSI_BOOT_KEYS: tuple[str, ...] = (
     "macd_rsi_enabled", "macd_rsi_indicator_exit_enabled", "macd_rsi_rsi_low",
     "macd_rsi_rsi_high", "macd_rsi_rsi_exit", "macd_rsi_adx_flat", "macd_rsi_first_signal_min",
     "macd_rsi_last_signal_min", "macd_rsi_max_fires_per_day", "macd_rsi_cooloff_min",
-    "macd_rsi_take_profit_dollars")
+    "macd_rsi_take_profit_dollars", "macd_rsi_min_dte")
 """The keys the MACD/RSI strategy is made of, in the order the boot line shows them."""
 
 
@@ -5761,8 +5761,14 @@ def _macd_rsi_intents(
     cyc.signal_key = key
     day = cyc.day
 
+    def say(text: str) -> None:
+        # Filed with the cycle's other findings (the refusals page reads `errors`): a signal that
+        # stopped before the risk rules is exactly what the operator asks about next morning.
+        result.errors.append(f"macd_rsi: {decision.side} signal {key}: {text}")
+
     def blocked(why: str) -> list[OrderIntent]:
         cyc.outcome, cyc.detail = f"blocked:{why}", None
+        say(f"not ordered, {why}")
         return []
 
     if runtime.log.has_taken(day, key):
@@ -5817,19 +5823,34 @@ def _macd_rsi_intents(
         el = _offer(q)
         return None if el is None else el.price
 
-    quote = select_contract(snapshot, reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=_offered_price, held=held, cooled_off=cooled)
+    # This strategy's own expiry floor (`macd_rsi_min_dte`): the drive's selection is handed a book
+    # without the shorter expiries, so every other stage (window, rich skip, decay ceiling, delta
+    # band, liquidity, budget, cost gate, held, cool-off) runs unchanged on what is left. Nothing
+    # falls back to a shorter expiry when none qualifies: the signal records "no contract: min_dte".
+    min_dte = cyc.profile.min_dte
+    longer = [q for q in snapshot.quotes if (q.expiry - asof).days >= min_dte]
+    book = snapshot if len(longer) == len(snapshot.quotes) else replace(snapshot, quotes=longer)
+    quote = (select_contract(book, reading, asof=asof, config=config, vols=vols,
+                             budget=budget, offered=_offered_price, held=held, cooled_off=cooled)
+             if longer else None)
     if quote is None:
         sentence = None
-        try:
-            funnel = drive_funnel(snapshot, reading, asof=asof, config=config, vols=vols,
-                                  budget=budget, offered=_offered_price, held=held,
-                                  cooled_off=cooled)
-            sentence = funnel.sentence()
-        except Exception:
-            log.warning("macd_rsi: could not count the selection funnel", exc_info=True)
+        if not longer:
+            listed = sorted({(q.expiry - asof).days for q in snapshot.quotes})
+            sentence = (f"no contract: min_dte {min_dte}: the book lists no expiry with at least "
+                        f"{min_dte} days to expiry (listed: "
+                        f"{', '.join(map(str, listed[-6:])) or 'none'} days)")
+        else:
+            try:
+                funnel = drive_funnel(book, reading, asof=asof, config=config, vols=vols,
+                                      budget=budget, offered=_offered_price, held=held,
+                                      cooled_off=cooled)
+                sentence = f"min_dte {min_dte}: {funnel.sentence()}"
+            except Exception:
+                log.warning("macd_rsi: could not count the selection funnel", exc_info=True)
         cyc.outcome = "no-contract"
         cyc.detail = sentence or "no contract passed the opening drive's filters"
+        say(f"no order, {cyc.detail}")
         return []
     cyc.occ, cyc.entry_ask = quote.occ_symbol, quote.ask
 
@@ -5837,6 +5858,7 @@ def _macd_rsi_intents(
                  staleness_s=snapshot.data_age_s, now=now)
     if rp is None:
         cyc.outcome, cyc.detail = "no-contract", f"{quote.occ_symbol} could not be repriced"
+        say(f"no order, {cyc.detail}")
         return []
     mark = view.mark(quote.occ_symbol) if view is not None else None
     el = entry_limit(rp, mark, max_cost=budget)
@@ -5846,12 +5868,14 @@ def _macd_rsi_intents(
         cyc.detail = (f"{quote.occ_symbol}'s {over.basis} limit ${over.price * 100.0:.2f} is over "
                       f"the ${budget:.2f} budget" if over is not None else
                       f"{quote.occ_symbol} is offered above fair value")
+        say(f"no order, {cyc.detail}")
         return []
     friction = quote.round_trip_friction()
     if friction is None:
         cyc.outcome = "no-contract"
         cyc.detail = (f"{quote.occ_symbol}'s round-trip friction is unknown (no usable bid/ask), so "
                       f"the cost of the trade cannot be measured and no order is placed")
+        say(f"no order, {cyc.detail}")
         return []
     confidence = min(MACD_RSI_CONFIDENCE, float(result.level.confidence_ceiling))
     vr = vols.get(quote.expiry) if vols else None
@@ -5885,6 +5909,7 @@ def _macd_rsi_intents(
     )
     cyc.intent, cyc.outcome, cyc.detail = intent, "proposed", None
     cyc.limit, cyc.qty = el.price, qty
+    say(f"proposed {quote.occ_symbol} at ${el.price:.2f} ({decision.reason})")
     return [intent]
 
 

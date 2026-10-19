@@ -169,6 +169,9 @@ class MacdRsiProfile:
     max_fires_per_day: int
     """Entries per Eastern day. Read as a CEILING: anything that is not a whole number from 0 to
     the bound is 0 (refuse), never the default (loosen)."""
+    min_dte: int
+    """Calendar days to expiry below which the contract selection skips an expiry (5): the operator
+    wants longer-dated contracts, which lose less to time. Read by the app's selection step."""
     rsi_period: int = RSI_PERIOD
     adx_period: int = ADX_PERIOD
 
@@ -186,7 +189,7 @@ _PARAM_KEYS: dict[str, str] = {
 finds each as a constant in the AST."""
 
 _FIRES_KEY = "macd_rsi_max_fires_per_day"
-_FIRES_BOUND = 10
+_FIRES_BOUND = 15
 
 _PARAM_RANGES: dict[str, tuple[float, float]] = {
     "macd_rsi_rsi_low": (10.0, 45.0),
@@ -196,6 +199,7 @@ _PARAM_RANGES: dict[str, tuple[float, float]] = {
     "macd_rsi_first_signal_min": (5.0, 90.0),
     "macd_rsi_last_signal_min": (60.0, 385.0),
     "macd_rsi_take_profit_dollars": (20.0, 40.0),
+    "macd_rsi_min_dte": (0.0, 30.0),
 }
 """The reader's own lock, equal to the settings-row bounds (``config_table.BOUNDS``): a test holds
 the two together. A hand-built configuration is checked here; a bad value falls back to the SHIPPED
@@ -239,7 +243,8 @@ def profile_from_config(config: Mapping, symbol: str) -> MacdRsiProfile:
     """The profile for ``symbol`` from ``config``. Never raises; a bad dial is the shipped default,
     a bad fires cap is zero entries."""
     values = {field: _number(config, key) for field, key in _PARAM_KEYS.items()}
-    return MacdRsiProfile(symbol=symbol, max_fires_per_day=_fires_cap(config), **values)
+    return MacdRsiProfile(symbol=symbol, max_fires_per_day=_fires_cap(config),
+                          min_dte=int(_number(config, "macd_rsi_min_dte")), **values)
 
 
 def window_bounds(session: Session, profile: MacdRsiProfile) -> tuple[dt.datetime, dt.datetime]:

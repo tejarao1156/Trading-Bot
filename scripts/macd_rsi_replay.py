@@ -51,7 +51,7 @@ HISTORY_SESSIONS = 6
 
 SHIPPED = m.MacdRsiProfile(
     symbol=SYMBOL, rsi_low=30.0, rsi_high=70.0, rsi_exit=50.0, adx_flat=20.0,
-    window_start_min=5.0, window_end_min=330.0, take_profit_dollars=30.0, max_fires_per_day=4)
+    window_start_min=5.0, window_end_min=330.0, take_profit_dollars=30.0, max_fires_per_day=10, min_dte=5)
 """The shipped paper defaults (``config.DEFAULTS``); passed explicitly so the replay does not depend
 on a settings row."""
 
