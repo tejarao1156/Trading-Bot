@@ -8,7 +8,7 @@ target, the core's indicator exit and the 15:40 flatten) graded on the underlyin
 From 08:00 ET to the bell it records, for TSLA, SPY and QQQ, the state of RSI / MACD / ADX at the
 previous close and what the rule would look for at the open. Everything goes to
 ``<data_dir>/macd_rsi_watch/`` (``tbot.storage.watch_log``) and is read by
-``GET /api/macd_rsi_watch`` and the MACD/RSI tab.
+``GET /api/watch_macd_rsi`` and the MACD/RSI tab.
 
 **It cannot trade.** It imports no broker, no order type, no risk engine and no intent; it holds a
 ``WebullQuotes`` (read-only: a data client that has no ``submit``) and asks it for bars only. Nothing
@@ -24,7 +24,7 @@ component that only records, because a record-only component that can reach a re
 still a request on that account's key.
 
 **The four things.** *Writer / cycle*: this class, once per cycle, called by the application after
-the tick (never before the TSLA exits), inside its own ``try``. *Reader*: ``/api/macd_rsi_watch``
+the tick (never before the TSLA exits), inside its own ``try``. *Reader*: ``/api/watch_macd_rsi``
 and the page. *Across a restart*: the day's file is the state (pending signals, open trades, caps
 and grades are rebuilt from it), the books seed from their own bar files, and the pre-market look
 is asked again at once. *Per venue / symbol*: every row, file and book carries its symbol; the
@@ -59,8 +59,13 @@ from tbot.compute.macd_rsi_watch import (
     signal_row,
 )
 from tbot.compute.timeto import market_date
-from tbot.data.watch_bars import PREMARKET_EVERY_S, RequestGate, build_book, category_for
-from tbot.data.webull_quotes import BAR_COUNT_MAX
+from tbot.data.watch_bars import (
+    HISTORY_COUNT,
+    PREMARKET_EVERY_S,
+    RequestGate,
+    build_book,
+    category_for,
+)
 from tbot.market_calendar import ET, session_for
 from tbot.storage.bar_book import BarBook
 from tbot.storage.watch_log import WatchLog
@@ -68,6 +73,7 @@ from tbot.storage.watch_log import WatchLog
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "PREMARKET_COUNT",
     "PREMARKET_FROM",
     "PREMARKET_RECORD_FROM",
     "MacdRsiWatcher",
@@ -80,6 +86,10 @@ PREMARKET_FROM = dt.time(8, 0)
 PREMARKET_RECORD_FROM = dt.time(9, 20)
 """Eastern. The day's recorded pre-market look is the last one at or before the first cycle at or
 after this time (once a day per symbol): the final look before the open."""
+
+PREMARKET_COUNT = 400
+"""Minutes asked for in each pre-market step after the first: 04:00 to 09:30 is 330 minutes, and
+the rest is the tail of the previous session."""
 
 _AFTER_CLOSE = dt.timedelta(minutes=10)
 """Cycles keep running this long after the bell so the books finalise and the last grades land."""
@@ -124,6 +134,7 @@ class MacdRsiWatcher:
         self._params = params_from_config(self._config)
         self._premarket_next: dict[str, dt.datetime] = {}
         self._premarket_last: dict[tuple[dt.date, str], dict[str, Any]] = {}
+        self._pre_history: dict[tuple[dt.date, str], list] = {}
         self._premarket_done: set[tuple[dt.date, str]] = set()
         self.cycles = 0
         self.last_problem: str | None = None
@@ -231,12 +242,42 @@ class MacdRsiWatcher:
         return {"asked": cycle["asked"], "skipped": cycle["skipped"], "status": decision.status}
 
     def _advance_shadow(self, symbol: str, day: dt.date, now: dt.datetime, bars: list,
-                        profile: Any, c: Any) -> None:
-        rows = self.log.read_day(symbol, day)
+                        profile: Any, c: Any, *, name: str = "base") -> None:
+        """Move this profile's shadow state forward: settle the open trades, resolve the pending
+        signals, settle again. Everything is read from the day's file, so a restart loses nothing.
+
+        The open trades are settled BEFORE the pending signals are resolved, so a sale decided
+        earlier is on file when the next entry asks "is a position still open?". They are settled
+        again after, because a restart can catch up several minutes in one cycle."""
+        rows = [r for r in self.log.read_day(symbol, day) if r.get("profile") == name]
         signals = [r for r in rows if r["kind"] == "shadow_signal"]
         opens = {r["signal_key"]: r for r in rows if r["kind"] == "shadow_open"}
         exits = {r["signal_key"]: r for r in rows if r["kind"] == "shadow_exit"}
         graded = {(r["signal_key"], r["horizon_min"]) for r in rows if r["kind"] == "shadow_grade"}
+
+        def settle() -> None:
+            for key, trade in opens.items():
+                if trade.get("status") != "opened":
+                    continue
+                if key not in exits:
+                    done = scan_exit(trade, bars, profile, self._params, now, core_module=c)
+                    if done is not None:
+                        row = {"signal_key": key, "side": trade["side"], "profile": name,
+                               "entry_px": trade["entry_px"], "entry_ts": trade["entry_ts"],
+                               **done}
+                        self.log.append(symbol, day, "shadow_exit", f"exit|{key}", row)
+                        exits[key] = row
+                for horizon in SHADOW_HORIZONS_MIN:
+                    if (key, horizon) in graded:
+                        continue
+                    grade = grade_horizon(trade, horizon, bars, now)
+                    if grade is not None:
+                        self.log.append(symbol, day, "shadow_grade", f"grade|{key}|{horizon}",
+                                        {"signal_key": key, "side": trade["side"],
+                                         "profile": name, **grade})
+                        graded.add((key, horizon))
+
+        settle()
         for sig in sorted(signals, key=lambda r: r.get("closes_at") or ""):
             key = sig["signal_key"]
             if key in opens:
@@ -245,7 +286,7 @@ class MacdRsiWatcher:
             if verdict == "wait":
                 continue
             base = {"signal_key": key, "side": sig["side"], "slot_ts": sig.get("slot_ts"),
-                    "profile": "base"}
+                    "profile": name}
             if verdict == "void":
                 row = {**base, "status": "void", "reason": fields["reason"]}
             else:
@@ -258,35 +299,28 @@ class MacdRsiWatcher:
                        if blocked else
                        {**base, "status": "opened", "reason": None, **fields,
                         "option_estimate": None,
-                        "option_note": "no SPY/QQQ option quote is read (the chain would cost "
-                                       "193-247 requests a minute against a window of 48), so "
-                                       "there is no option price; the grade is the underlying's",
+                        "option_note": "no option quote is read for this symbol (a SPY or QQQ "
+                                       "chain would cost 193-247 requests a minute against a "
+                                       "window of 48), so there is no option price; the grade is "
+                                       "the underlying's",
                         "target_bp": self._params.target_bp, "stop_bp": self._params.stop_bp})
             self.log.append(symbol, day, "shadow_open", f"open|{key}", row)
             opens[key] = row
-        for key, trade in opens.items():
-            if trade.get("status") != "opened":
-                continue
-            if key not in exits:
-                done = scan_exit(trade, bars, profile, self._params, now, core_module=c)
-                if done is not None:
-                    row = {"signal_key": key, "side": trade["side"], "profile": "base",
-                           "entry_px": trade["entry_px"], "entry_ts": trade["entry_ts"], **done}
-                    self.log.append(symbol, day, "shadow_exit", f"exit|{key}", row)
-                    exits[key] = row
-            for horizon in SHADOW_HORIZONS_MIN:
-                if (key, horizon) in graded:
-                    continue
-                grade = grade_horizon(trade, horizon, bars, now)
-                if grade is not None:
-                    self.log.append(symbol, day, "shadow_grade", f"grade|{key}|{horizon}",
-                                    {"signal_key": key, "side": trade["side"], "profile": "base",
-                                     **grade})
-                    graded.add((key, horizon))
+            settle()               # a catch-up may already know how this trade ended
+        settle()
 
     # -------------------------------------------------------------- pre-market
     def _premarket_cycle(self, symbol: str, now: dt.datetime, day: dt.date,
                          session: Any) -> dict[str, Any]:
+        """One pre-market step for one symbol: at most ONE request.
+
+        The first step of the day asks for the regular-session history (1,200 minutes, about 2.5
+        sessions) and keeps it in memory; every later step, five minutes apart, asks for the last
+        400 minutes INCLUDING the pre-market ones. They are two requests because one request of
+        1,200 minutes would hold fewer and fewer previous-session bars as the pre-market minutes
+        pile up (by 09:25 only 875 regular minutes, under the 181 five-minute bars the indicators
+        need). After a restart the history is asked for again: one extra request.
+        """
         due = self._premarket_next.get(symbol)
         if due is not None and now < due:
             return {"asked": False, "skipped": "not due"}
@@ -295,11 +329,16 @@ class MacdRsiWatcher:
         profile = profile_for(symbol, self._config, core_module=c)
         skipped = self._gate.check(now)
         analysis: dict[str, Any] | None = None
+        asked = False
+        retry = dt.timedelta(seconds=60)
         if skipped is None:
+            history = self._pre_history.get((day, symbol))
+            sessions, count = ("RTH", HISTORY_COUNT) if history is None else (
+                "PRE,RTH", PREMARKET_COUNT)
             fetch = self._quotes.shadow_bars_fetch(
-                symbol, BAR_COUNT_MAX, now=now, category=category, sessions="PRE,RTH")
+                symbol, count, now=now, category=category, sessions=sessions)
+            asked = True
             self._gate.sent(now)
-            self._premarket_next[symbol] = now + dt.timedelta(seconds=PREMARKET_EVERY_S)
             if fetch is None:
                 why = self._quotes.shadow_bars_breaker_reason() or "the venue gave no answer"
                 skipped = f"no answer: {why}"
@@ -308,22 +347,32 @@ class MacdRsiWatcher:
                            "computed from a feed that is not real time")
             else:
                 bars = list(fetch.series.bars) if fetch.series is not None else []
-                analysis = premarket_analysis(symbol, bars, profile, now, core_module=c)
-                analysis["fetched_at"] = fetch.requested_at
-                self._premarket_last[(day, symbol)] = analysis
-        else:
-            self._premarket_next[symbol] = now + dt.timedelta(seconds=60)
+                if history is None:
+                    if bars:
+                        self._pre_history[(day, symbol)] = bars
+                    else:
+                        skipped = "the venue served no regular-session history"
+                else:
+                    merged = {b.ts: b for b in history}
+                    merged.update({b.ts: b for b in bars})
+                    analysis = premarket_analysis(
+                        symbol, sorted(merged.values(), key=lambda b: b.ts), profile, now,
+                        core_module=c)
+                    analysis["fetched_at"] = fetch.requested_at
+                    self._premarket_last[(day, symbol)] = analysis
+            if analysis is not None:
+                retry = dt.timedelta(seconds=PREMARKET_EVERY_S)
+        self._premarket_next[symbol] = now + retry
         last = self._premarket_for(symbol, day)
         self.log.append(symbol, day, "cycle", f"cycle|{now.astimezone(ET).isoformat()}", {
-            "asked": analysis is not None or (skipped or "").startswith("no answer"),
-            "skipped": skipped, "phase": "premarket"})
+            "asked": asked, "skipped": skipped, "phase": "premarket"})
         self.log.write_latest(symbol, {
             "symbol": symbol, "phase": "premarket", "cycle_at": now, "day": day.isoformat(),
             "cycle": {"skipped": skipped}, "premarket": last,
             "profile": profile_view(profile), "shadow_params": _params_view(self._params),
             "decision": None, "newest_final_1m": None, "n_final_1m": 0})
         self._record_premarket(symbol, day, now)
-        return {"asked": analysis is not None, "skipped": skipped}
+        return {"asked": asked, "skipped": skipped}
 
     def _premarket_for(self, symbol: str, day: dt.date) -> dict[str, Any] | None:
         mine = self._premarket_last.get((day, symbol))

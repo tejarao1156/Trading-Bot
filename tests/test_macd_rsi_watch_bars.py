@@ -220,6 +220,13 @@ def test_the_tsla_serve_reader_read_a_spy_bar_file(tmp_path):
     assert _read_bars_serve(str(tmp_path)) is None
 
 
+def test_the_history_count_is_the_readers_maximum():
+    from tbot.data.watch_bars import HISTORY_COUNT
+    from tbot.data.webull_quotes import BAR_COUNT_MAX
+
+    assert HISTORY_COUNT == BAR_COUNT_MAX == 1200
+
+
 def test_a_book_for_a_symbol_nobody_watches_was_built():
     assert build_book("AAPL", FakeQuotes({}), "/nonexistent") is None
     assert build_book("SPY", None, "/nonexistent") is None

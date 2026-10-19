@@ -45,6 +45,7 @@ from tbot.storage.bar_book import BarBook
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "HISTORY_COUNT",
     "MIN_OPTION_ROOM",
     "OWN_CAP_PER_60S",
     "PREMARKET_EVERY_S",
@@ -70,6 +71,11 @@ OWN_CAP_PER_60S = 6
 """The watcher's own sends in any rolling 60 s, all symbols together: two symbols at one a cycle
 is two; six leaves room for a restart or a pre-market refresh without ever approaching the venue's
 limit."""
+
+HISTORY_COUNT = 1200
+"""Minutes asked for in the one history request of the pre-market look. It is the reader's own
+maximum (``BAR_COUNT_MAX`` in the Webull quotes module; a test holds the two equal), written here
+so that this side of the wiring never imports that module: only the application may."""
 
 PREMARKET_EVERY_S = 300.0
 """Seconds between one symbol's pre-market requests (08:00 to the open): the pre-market minutes

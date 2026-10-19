@@ -17,9 +17,11 @@ hand it a fake with the same names (``evaluate_bars``, ``exit_reading``, ``read_
 
 **NOT CLAIMED: profit, or an edge.** ``docs/audit/research/macd-rsi-2026-10-18.md``: on 8 years of
 TSLA 1-minute bars none of the 12 pre-registered forms of this rule made money net of costs, nine
-lost with intervals wholly below zero, and the full rule lost 19.37 bp a trade. SPY and QQQ are
-not yet measured. Everything here is a paper experiment run because the operator decided to run it:
-a decision, not a finding. Every payload carries :data:`PAPER_EXPERIMENT_LINE`.
+lost with intervals wholly below zero, and the full rule lost 19.37 bp a trade. The note of 19 Oct
+2026 on SPY and QQQ (``docs/audit/research/macd-rsi-spy-qqq-2026-10-19.md``, modelled costs, a
+research result this module has not re-derived) found no form that survives. Everything here is a
+paper experiment run because the operator decided to run it: a decision, not a finding. Every
+payload carries :data:`PAPER_EXPERIMENT_LINE`.
 
 **The shadow trade.** Record-only. A closed five-minute bar the core calls a CALL or a PUT becomes
 a ``shadow_signal``; the entry is the OPEN of the one-minute bar that follows the signal bar (the
@@ -84,7 +86,8 @@ PAPER_EXPERIMENT_LINE = (
     "PAPER EXPERIMENT, NOT A MEASURED EDGE. The MACD/RSI reversal rule is being run because the "
     "operator decided to run it. On 8 years of TSLA 1-minute bars none of 12 pre-registered forms "
     "of it made money net of costs (nine lost, with intervals wholly below zero; the full rule "
-    "lost 19.37 bp a trade). SPY and QQQ have not been measured. No profit is promised."
+    "lost 19.37 bp a trade). A research note of 19 Oct 2026 found the same on SPY and QQQ for "
+    "2018 to 2026: no form of it survives modelled costs. No profit is promised."
 )
 """On every payload and on every page. ``test_the_page_called_the_rule_profitable`` holds it."""
 

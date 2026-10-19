@@ -4,7 +4,7 @@
 after the tick (the cycle record, the per-slot decision, the shadow signal / open / exit / grade
 rows, the day's pre-market analysis) and replaces ``<SYMBOL>-latest.json`` with the newest reading.
 **Reader / visible.** ``tbot.web.macd_rsi_watch_view`` reads the same files for
-``GET /api/macd_rsi_watch`` and the dashboard's MACD/RSI tab. **Restart.** The files ARE the state:
+``GET /api/watch_macd_rsi`` and the dashboard's MACD/RSI tab. **Restart.** The files ARE the state:
 the watcher rebuilds its pending signals, open shadow trades and counters from today's file, and a
 row's natural key (``kind`` + ``key``) is remembered by reading the file back, so a restart or a
 retried cycle writes nothing twice. **Degraded periods.** A cycle that did not ask the venue is a

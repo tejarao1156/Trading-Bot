@@ -1,7 +1,7 @@
 """The MACD/RSI page's data: one payload per symbol, read from the watcher's files. Read-only.
 
 **Reader of** ``tbot.research.macd_rsi_watcher`` (writer, once per cycle, through
-``tbot.storage.watch_log``). Served by ``GET /api/macd_rsi_watch?symbol=SPY`` and drawn by the
+``tbot.storage.watch_log``). Served by ``GET /api/watch_macd_rsi?symbol=SPY`` and drawn by the
 MACD/RSI tab of the dashboard. It reads files and the clock it is handed; it holds no bot object,
 imports no broker and no order type, and writes nothing: the dashboard cannot act on the bot.
 
@@ -34,6 +34,7 @@ from tbot.compute.macd_rsi_watch import (
     SHADOW_SYMBOLS,
     WATCHED_SYMBOLS,
 )
+from tbot.data.watch_bars import PREMARKET_EVERY_S
 from tbot.market_calendar import ET, session_for
 from tbot.storage.watch_log import WatchLog, clean_symbol, json_safe
 
@@ -87,7 +88,7 @@ def _cycle_seconds(config: Mapping[str, Any] | None) -> float:
 
 
 def _live(latest: Mapping[str, Any] | None, now: dt.datetime, config: Mapping[str, Any] | None,
-          in_session: bool) -> dict[str, Any]:
+          in_session: bool, pre_open: bool = False) -> dict[str, Any]:
     """The live block and its honest state. The newest bar's age decides ``LIVE`` vs ``STALE``."""
     if not latest:
         return {"state": "NO DATA", "live": False,
@@ -104,9 +105,20 @@ def _live(latest: Mapping[str, Any] | None, now: dt.datetime, config: Mapping[st
     state, why = "CLOSED", "the market is closed; the figures are as of the last bar"
     if in_session:
         limit = 3.0 * _cycle_seconds(config)
-        if latest.get("phase") == "premarket":
-            state, why = ("PRE-MARKET", "before the open; the pre-market look is below, "
-                                        "the 5-minute reading starts after the open")
+        phase = latest.get("phase")
+        if pre_open:
+            # The pre-market look is asked every five minutes, so a quiet watcher is judged on
+            # three of those, not three cycles.
+            plimit = max(limit, 3.0 * PREMARKET_EVERY_S)
+            if phase != "premarket" or cycle_age is None or cycle_age > plimit:
+                state, why = "STALE", (f"the watcher wrote its last reading {cycle_age or 0:.0f} s "
+                                       f"ago (limit {plimit:.0f} s); it may not be running")
+            else:
+                state, why = ("PRE-MARKET", "before the open; the pre-market look is below, "
+                                            "the 5-minute reading starts after the open")
+        elif phase == "premarket":
+            state, why = "STALE", ("the newest reading is the pre-market look; the watcher has "
+                                   "written no session reading since the open")
         elif cycle_age is None or cycle_age > limit:
             state, why = "STALE", (f"the watcher wrote its last reading {cycle_age or 0:.0f} s "
                                    f"ago (limit {limit:.0f} s); it may not be running")
@@ -243,15 +255,17 @@ def _requests(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbol: Any,
             now: dt.datetime, *,
-            traded_provider: Callable[[str, dt.date], Mapping[str, Any]] | None = None
-            ) -> dict[str, Any]:
+            traded_provider: Callable[[str, dt.date], Mapping[str, Any]] | None = None,
+            traded_live: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The page data for ``symbol`` at ``now`` (aware). Never raises; JSON-safe (no NaN)."""
     sym = clean_symbol(symbol)
     base: dict[str, Any] = {
         "paper_experiment": PAPER_EXPERIMENT_LINE,
         "evidence": {"doc": EVIDENCE_DOC,
                      "line": "Evidence: 0 of 12 pre-registered forms made money on 8 years of "
-                             "TSLA bars. SPY and QQQ are not yet measured."},
+                             "TSLA bars. For SPY and QQQ the research note of 19 Oct "
+                             "(docs/audit/research/macd-rsi-spy-qqq-2026-10-19.md) found no "
+                             "form that survives modelled costs."},
         "symbols": list(WATCHED_SYMBOLS),
     }
     if sym not in WATCHED_SYMBOLS:
@@ -279,16 +293,26 @@ def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbo
                 day -= dt.timedelta(days=1)
             session = session_for(day)
         in_session = watching and session is not None and now < session.close
+        pre_open = watching and session is not None and now < session.open
+        is_shadow = sym in SHADOW_SYMBOLS
         latest = log.read_latest(sym)
         rows = log.read_day(sym, day)
         # A reading from another day describes that day. While the session is being watched it is
         # NO DATA (the watcher has not written today yet); otherwise it is shown as the last one.
         latest_day = (latest or {}).get("day")
         other_day = bool(latest) and latest_day is not None and latest_day != day.isoformat()
-        live = _live(None if (other_day and watching) else latest, now, config, in_session)
+        live = _live(None if (other_day and watching) else latest, now, config, in_session,
+                     pre_open)
         if other_day:
             live = {**live, "why": f"the newest reading is from {latest_day}, not {day.isoformat()}"
                                    + ("" if watching else f" ({live['why']})")}
+        if not is_shadow and in_session and not pre_open and traded_live is None:
+            # TSLA trades: its live reading belongs to the trading path, not to this watcher.
+            live = {"state": "NO DATA", "live": False,
+                    "why": "the TSLA live reading is published by the trading path, which is not "
+                           "attached to this page build"}
+        elif not is_shadow and traded_live is not None and in_session and not pre_open:
+            live = dict(traded_live)
         signals, trades = _outcomes(rows)
         recent = [r for r in rows if r["kind"] == "bar"][-_RECENT_BARS:]
         premarket = None
@@ -298,7 +322,6 @@ def payload(config: Mapping[str, Any] | None, data_dir: str | Path | None, symbo
                 break
         if premarket is None and latest and not other_day:
             premarket = latest.get("premarket")
-        is_shadow = sym in SHADOW_SYMBOLS
         out: dict[str, Any] = {
             **base, "available": True, "symbol": sym, "now": now,
             "mode": "shadow" if is_shadow else "traded",

@@ -20,7 +20,8 @@ There is one rule for all symbols. It is `tbot.compute.macd_rsi` (the core). Eac
 This is a paper experiment. It is not a measured edge.
 
 - On 8 years of TSLA 1-minute bars, 0 of 12 pre-registered forms of the rule made money. Nine lost money with intervals wholly below zero. The evidence is in `docs/audit/research/macd-rsi-2026-10-18.md`.
-- SPY and QQQ have not been measured for this rule.
+- A research note of 19 Oct 2026 tested the rule on SPY and QQQ (2018 to 2026, modelled costs). It found that no form survives. The note is `docs/audit/research/macd-rsi-spy-qqq-2026-10-19.md`. This work did not re-derive its numbers.
+- The note finds no evidence for a per-symbol profile. For this reason SPY and QQQ use the TSLA profile.
 - The operator decided to run the rule. That is a decision, not a finding.
 - Every page and every payload says so. The test `test_the_page_called_the_rule_profitable` holds this.
 - A tally under 30 sessions shows the word INSUFFICIENT and shows no average. The tally is a count, not a finding.
@@ -97,7 +98,7 @@ The test `test_the_request_budget_is_one_per_symbol_per_cycle` measures the budg
 | Value | Writer and cycle | Reader | Across a restart | Which symbol or venue |
 |---|---|---|---|---|
 | SPY and QQQ 1-minute bars | `WebullBarBook` in `tbot.data.watch_bars`, once a cycle, after the tick | The watcher, and the bar book seed | `bars/webull-<SYMBOL>-<date>.jsonl` seeds the book at boot | One file for each symbol. The TSLA file is `bars/webull-<date>.jsonl`. |
-| Cycle, bar, signal, shadow open, exit, grade, pre-market rows | `MacdRsiWatcher.run_cycle` in `tbot.research.macd_rsi_watcher` | `GET /api/macd_rsi_watch` and the MACD/RSI tab | `macd_rsi_watch/<SYMBOL>-<date>.jsonl`. The watcher rebuilds its state from the file. Keys are natural, so no row is written twice. | The symbol is in the file name and in every row. |
+| Cycle, bar, signal, shadow open, exit, grade, pre-market rows | `MacdRsiWatcher.run_cycle` in `tbot.research.macd_rsi_watcher` | `GET /api/watch_macd_rsi` and the MACD/RSI tab | `macd_rsi_watch/<SYMBOL>-<date>.jsonl`. The watcher rebuilds its state from the file. Keys are natural, so no row is written twice. | The symbol is in the file name and in every row. |
 | Latest reading | The same call, replacing `macd_rsi_watch/<SYMBOL>-latest.json` | The same endpoint | The next cycle replaces it | The same |
 | Shadow dials (`target_bp`, `stop_bp`, `cooloff_min`) | Config (Phase 2 keys, see section 10) | The watcher | Read at every start | Applied to SPY and QQQ |
 

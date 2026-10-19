@@ -10181,8 +10181,8 @@ def create_app(state: DashboardState) -> FastAPI:
                     "never_trades": "Never places, sizes or blocks a trade.",
                     "note": f"the pre-market call could not be read: {type(exc).__name__}"}
 
-    @app.get("/api/macd_rsi_watch")
-    def macd_rsi_watch(symbol: str = "SPY") -> dict[str, Any]:
+    @app.get("/api/watch_macd_rsi")
+    def watch_macd_rsi(symbol: str = "SPY") -> dict[str, Any]:
         """One symbol's MACD/RSI page: live RSI/MACD/ADX on closed 5-minute bars, today's signals
         and what happened to each, the (shadow) trades, the pre-market look and the tallies.
 

@@ -7,6 +7,7 @@ the names the real ``tbot.compute.macd_rsi`` exports.
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 from pathlib import Path
 
 import pytest
@@ -98,7 +99,7 @@ def test_a_shadow_trade_filled_on_its_signal_bar(tmp_path):
     assert row["entry_px"] != 500.0                       # the signal bar's close
     assert first_open_seen is not None and first_open_seen >= et(MON, 10, 1, 5), (
         f"the entry was written at {first_open_seen}, before its minute was final")
-    assert row["option_estimate"] is None and "no SPY/QQQ option quote" in row["option_note"]
+    assert row["option_estimate"] is None and "no option quote is read" in row["option_note"]
 
 
 def test_a_signal_whose_entry_minute_was_never_served_was_given_a_price():
@@ -277,6 +278,55 @@ def test_a_blocked_and_a_second_signal_are_recorded_not_traded(tmp_path):
     assert "already open" in blocked["reason"]
 
 
+def test_a_restart_that_caught_up_blocked_a_signal_behind_a_trade_it_had_already_sold(tmp_path):
+    """A process that was down for 45 minutes finds two pending signals and every minute final.
+    The first trade is stopped out long before the second signal's entry, so the second must be
+    OPENED (its entry is past the cool-off), not blocked as 'a position is already open'. The open
+    trades are settled before the pending signals are resolved."""
+    bars = _bars(_path(GAP_OPEN, -0.05))
+    log = WatchLog(tmp_path)
+    keys = _write_signals(log, (SIGNAL_CLOSE, et(MON, 10, 40)))
+    # the first trade was opened by the process that died; its sale was never decided
+    assert log.append("SPY", MON, "shadow_open", f"open|{keys[0]}", _opened_row(keys[0]))
+    watcher, _ = _watcher(tmp_path, bars, FakeCore())
+    watcher.run_cycle(et(MON, 11, 5, 10))
+    watcher.run_cycle(et(MON, 11, 5, 40))
+    opens = {r["signal_key"]: r for r in _rows(tmp_path, "SPY", "shadow_open")}
+    assert opens[keys[1]]["status"] == "opened", opens[keys[1]]
+    exits = _rows(tmp_path, "SPY", "shadow_exit")
+    assert {r["exit_reason"] for r in exits} == {"stop"} and len(exits) == 2
+
+
+def test_a_second_pending_signal_was_blocked_by_a_trade_opened_in_the_same_cycle(tmp_path):
+    """Both signals are pending and every minute is final. The first is opened, and its stop is
+    decided at once, so the second must find it sold (entry past the cool-off) and be opened too."""
+    log = WatchLog(tmp_path)
+    keys = _write_signals(log, (SIGNAL_CLOSE, et(MON, 10, 40)))
+    watcher, _ = _watcher(tmp_path, _bars(_path(GAP_OPEN, -0.05)), FakeCore())
+    watcher.run_cycle(et(MON, 11, 5, 10))
+    watcher.run_cycle(et(MON, 11, 5, 40))
+    opens = {r["signal_key"]: r["status"] for r in _rows(tmp_path, "SPY", "shadow_open")}
+    assert opens == {keys[0]: "opened", keys[1]: "opened"}, opens
+
+
+def _write_signals(log, closes):
+    keys = []
+    for close in closes:
+        slot = close - dt.timedelta(minutes=5)
+        key = f"{slot.isoformat()}|call"
+        assert log.append("SPY", MON, "shadow_signal", f"sig|{key}",
+                          {"signal_key": key, "side": "call", "profile": "base",
+                           "slot_ts": slot.isoformat(), "closes_at": close.isoformat()})
+        keys.append(key)
+    return keys
+
+
+def _opened_row(key):
+    return {"signal_key": key, "side": "call", "profile": "base", "status": "opened",
+            "entry_ts": SIGNAL_CLOSE.isoformat(), "entry_px": GAP_OPEN, "target_bp": 15.0,
+            "stop_bp": 15.0, "option_estimate": None}
+
+
 # ---------------------------------------------------------------------------- pre-market
 def _pre_bars(pre_until: tuple[int, int] = (8, 6), *, with_future: bool = False):
     out = history(lambda ts: 500.0)
@@ -351,8 +401,12 @@ def test_the_watcher_recorded_the_premarket_once_a_day_and_asked_every_five_minu
         assert len(pre) == 1, (symbol, len(pre))
         assert pre[0]["status"] == "ok" and pre[0]["look_for"]
         asked = [c for c in quotes.calls if c["symbol"] == symbol]
-        assert all(c["sessions"] == "PRE,RTH" for c in asked)
-        assert 17 <= len(asked) <= 19, (symbol, len(asked))        # 08:00 to 09:25, every 5 minutes
+        # the first step asks for the regular-session history, every later one for the pre-market
+        assert (asked[0]["sessions"], asked[0]["count"]) == ("RTH", 1200)
+        assert all((c["sessions"], c["count"]) == ("PRE,RTH", 400) for c in asked[1:])
+        assert 18 <= len(asked) <= 20, (symbol, len(asked))   # 08:00 to 09:26, every 5 minutes
+        times = [c["now"] for c in asked[1:]]
+        assert all((b - a).total_seconds() >= 300 for a, b in itertools.pairwise(times))
     assert {c["category"] for c in quotes.calls if c["symbol"] == "TSLA"} == {"US_STOCK"}
     assert {c["category"] for c in quotes.calls if c["symbol"] == "SPY"} == {"US_ETF"}
     latest = WatchLog(tmp_path).read_latest("SPY")
@@ -472,7 +526,13 @@ def test_a_shadow_trade_sent_an_order():
         path = SRC / "tbot" / module
         assert order_capability_findings(path, SRC) == [], module
     closure = tbot_closure(SRC / "tbot" / "research" / "macd_rsi_watcher.py", SRC)
-    assert "tbot.data.webull_quotes" in closure and len(closure) >= 10
+    assert "tbot.data.watch_bars" in closure and "tbot.data.webull_bars" in closure
+    assert len(closure) >= 10
+    # and, as `test_exactly_one_place_in_the_live_path_reads_this_module` demands, only the
+    # application reads the quotes module: no file of the watcher spells its name
+    for module in ("research/macd_rsi_watcher.py", "compute/macd_rsi_watch.py",
+                   "data/watch_bars.py", "storage/watch_log.py", "web/macd_rsi_watch_view.py"):
+        assert "webull_quotes" not in (SRC / "tbot" / module).read_text(), module
 
 
 def test_the_order_scan_can_say_no(tmp_path):

@@ -54,7 +54,7 @@
   body[data-tab="home"] #pane-home,body[data-tab="trades"] #pane-trades,
   body[data-tab="graphs"] #pane-graphs,body[data-tab="news"] #pane-news,
   body[data-tab="market"] #pane-market,body[data-tab="learning"] #pane-learning,
-  body[data-tab="system"] #pane-system,body[data-tab="macdrsi"] #pane-macdrsi{display:grid}
+  body[data-tab="system"] #pane-system,body[data-tab="mwatch"] #pane-mwatch{display:grid}
   .pane .mcwrap{padding:0}
   /* The global strip: under the header on every tab. */
   .gstrip{position:sticky;top:var(--hdr-h,56px);z-index:19;padding:8px 18px;
@@ -447,7 +447,7 @@
     <a class="tab" data-tab="graphs" href="#graphs">Graphs</a>
     <a class="tab" data-tab="news" href="#news">News</a>
     <a class="tab" data-tab="market" href="#market">Market</a>
-    <a class="tab" data-tab="macdrsi" href="#macdrsi">MACD/RSI</a>
+    <a class="tab" data-tab="mwatch" href="#mwatch">MACD/RSI pages</a>
     <a class="tab" data-tab="learning" href="#learning">Learning</a>
     <a class="tab" data-tab="system" href="#system">System</a>
   </nav>
@@ -911,19 +911,19 @@
     <div class="muted" style="font-size:10px;margin-top:6px" id="researchdaily-note"></div>
   </section>
   </div>
-  <div class="pane" id="pane-macdrsi" data-pane="macdrsi" role="region" aria-label="MACD/RSI">
+  <div class="pane" id="pane-mwatch" data-pane="mwatch" role="region" aria-label="MACD/RSI pages">
   <!-- One page per symbol (TSLA, SPY, QQQ) for the operator's MACD + RSI reversal rule. A WINDOW,
        NOT A CONSOLE: nothing here acts on the bot. The rule is a PAPER EXPERIMENT with no measured
        edge, and the first thing on the page says so, in the markup, before any data has loaded. -->
-  <section class="s12" id="macdrsi-sec">
-    <h2>MACD / RSI, one page per symbol <span class="tag" id="t-macdrsi"></span></h2>
-    <div class="cap warn" id="macdrsi-static"><b>PAPER EXPERIMENT, NOT A MEASURED EDGE.</b> The operator decided to run this
+  <section class="s12" id="mw-sec">
+    <h2>MACD / RSI pages, one per symbol <span class="tag" id="t-mw"></span></h2>
+    <div class="cap warn" id="mw-static"><b>PAPER EXPERIMENT, NOT A MEASURED EDGE.</b> The operator decided to run this
       rule on the paper account. On 8 years of TSLA bars none of 12 pre-registered forms of it made money net of costs.
-      SPY and QQQ have not been measured and are shadow only: no order exists for them. No profit is promised.</div>
-    <div id="macdrsi-symbols"></div>
-    <div class="cap" id="macdrsi-asof">No reading yet</div>
-    <div id="macdrsi"></div>
-    <div class="muted" style="font-size:10px;margin-top:6px" id="macdrsi-note"></div>
+      A research note of 19 Oct found no form of it that survives modelled costs on SPY and QQQ either. SPY and QQQ are shadow only: no order exists for them. No profit is promised.</div>
+    <div id="mw-symbols"></div>
+    <div class="cap" id="mw-asof">No reading yet</div>
+    <div id="mw-body"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="mw-note"></div>
   </section>
   </div>
   <div class="pane" id="pane-system" data-pane="system" role="region" aria-label="System">
@@ -5337,7 +5337,7 @@ function renderForecast(fc){
 // `window.location`: the fake DOM the node tests run in). A page that cannot
 // tell draws EVERY pane, which is also the safe answer.
 // ============================================================================
-const TABS=["home","trades","graphs","news","market","macdrsi","learning","system"];
+const TABS=["home","trades","graphs","news","market","mwatch","learning","system"];
 const TAB_KEY="tbot.tab";
 let currentTab=null;
 let lastD=null;           // the reads of the last refresh, redrawn when a tab opens
@@ -6336,100 +6336,100 @@ function renderNewsFeed(nw){
   }).join("")+(items.length>FEED_MAX?`<div class="muted" style="font-size:10px">${items.length-FEED_MAX} older stories not shown here; the columns below list them.</div>`:"");
 }
 
-// ---- MACD / RSI, one page per symbol (/api/macd_rsi_watch). Display only: every figure is served
+// ---- MACD / RSI, one page per symbol (/api/watch_macd_rsi). Display only: every figure is served
 // by the endpoint, which reads the files the record-only watcher writes; this draws it and decides
-// nothing. The symbol shown is chosen by the URL hash (#macdrsi/spy), the same navigation the tabs
+// nothing. The symbol shown is chosen by the URL hash (#mwatch/spy), the same navigation the tabs
 // use: a link changes which symbol is drawn and nothing else. The rule is a PAPER EXPERIMENT with
 // no measured edge, and this panel says so first, in the markup and in every payload.
-const MR_SYMBOLS=["TSLA","SPY","QQQ"];
-const MR_STATE_CLS={LIVE:"pos",STALE:"neg",CLOSED:"muted","PRE-MARKET":"","NO DATA":"neg"};
-function mrSymbolFromHash(){
+const MW_SYMBOLS=["TSLA","SPY","QQQ"];
+const MW_STATE_CLS={LIVE:"pos",STALE:"neg",CLOSED:"muted","PRE-MARKET":"","NO DATA":"neg"};
+function mwSymbolFromHash(){
   try{
     const h=String((window.location&&window.location.hash)||"");
     const s=(h.replace(/^#\/?/,"").split("/")[1]||"").toUpperCase();
-    return MR_SYMBOLS.indexOf(s)>=0?s:"TSLA";
+    return MW_SYMBOLS.indexOf(s)>=0?s:"TSLA";
   }catch(e){ return "TSLA"; }
 }
-const mrNum=(v,d=2)=>(v==null||!isFinite(Number(v)))?"—":Number(v).toFixed(d);
-const mrBp=v=>(v==null||!isFinite(Number(v)))?"—":(Number(v)>=0?"+":"")+Number(v).toFixed(1)+" bp";
-const mrClock=v=>v?etTime(v):"—";
-function mrRows(head,rows,empty){
+const mwNum=(v,d=2)=>(v==null||!isFinite(Number(v)))?"—":Number(v).toFixed(d);
+const mwBp=v=>(v==null||!isFinite(Number(v)))?"—":(Number(v)>=0?"+":"")+Number(v).toFixed(1)+" bp";
+const mwClock=v=>v?etTime(v):"—";
+function mwRows(head,rows,empty){
   if(!rows||!rows.length) return `<div class="muted" style="font-size:10.5px">${esc(empty)}</div>`;
   return `<table><thead><tr>${head.map(h=>`<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>`
     +rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join("")}</tr>`).join("")+`</tbody></table>`;
 }
-function mrLiveHtml(p){
+function mwLiveHtml(p){
   const L=p.live||{}, r=L.reading||{};
-  const cls=MR_STATE_CLS[L.state]||"";
-  const head=`<div class="cap"><b class="${cls}" id="mr-state">${esc(L.state||"NO DATA")}</b> — ${esc(L.why||"")}`
-    +` · watcher cycle ${mrClock(L.cycle_at)} (${L.cycle_age_s==null?"age unknown":esc(durText(L.cycle_age_s))+" ago"})`
-    +` · newest final 1-minute bar ${mrClock(L.newest_final_1m)} (${L.bar_age_s==null?"age unknown":esc(durText(L.bar_age_s))+" old"})`
+  const cls=MW_STATE_CLS[L.state]||"";
+  const head=`<div class="cap"><b class="${cls}" id="mw-state">${esc(L.state||"NO DATA")}</b> — ${esc(L.why||"")}`
+    +` · watcher cycle ${mwClock(L.cycle_at)} (${L.cycle_age_s==null?"age unknown":esc(durText(L.cycle_age_s))+" ago"})`
+    +` · newest final 1-minute bar ${mwClock(L.newest_final_1m)} (${L.bar_age_s==null?"age unknown":esc(durText(L.bar_age_s))+" old"})`
     +(L.breaker?` · <span class="neg">${esc(L.breaker)}</span>`:"")+`</div>`;
   if(!L.reading) return head+`<div class="muted" style="font-size:10.5px">No five-minute reading yet`
     +(L.status?` — ${esc(L.status)}`:"")+`.</div>`;
   const five=r.state==="ok"
-    ? [["RSI(14)",mrNum(r.rsi,1)+" (before "+mrNum(r.rsi_prev,1)+")"],
-       ["MACD histogram",mrNum(r.hist,3)+" (before "+mrNum(r.hist_prev,3)+", then "+mrNum(r.hist_prev2,3)+")"],
-       ["MACD / signal",mrNum(r.macd,3)+" / "+mrNum(r.signal,3)],["ADX(14)",mrNum(r.adx,1)],["Close",mrNum(r.close,2)]]
+    ? [["RSI(14)",mwNum(r.rsi,1)+" (before "+mwNum(r.rsi_prev,1)+")"],
+       ["MACD histogram",mwNum(r.hist,3)+" (before "+mwNum(r.hist_prev,3)+", then "+mwNum(r.hist_prev2,3)+")"],
+       ["MACD / signal",mwNum(r.macd,3)+" / "+mwNum(r.signal,3)],["ADX(14)",mwNum(r.adx,1)],["Close",mwNum(r.close,2)]]
     : [["Reading",esc(r.state||"none")+" — "+esc(r.why||"")]];
-  return head+`<div class="cap">Newest closed 5-minute bar: opened ${mrClock(r.bar_ts)}, closed ${mrClock(r.closes_at)}`
+  return head+`<div class="cap">Newest closed 5-minute bar: opened ${mwClock(r.bar_ts)}, closed ${mwClock(r.closes_at)}`
     +` (${L.five_minute_age_s==null?"age unknown":esc(durText(L.five_minute_age_s))+" ago"}). The rule says <b>${esc(L.status||"—")}</b>`
     +(L.side?` (${esc(L.side)})`:"")+`: ${esc(L.reason||"")}</div>`
-    +mrRows(["Indicator","Value"],five.map(([a,b])=>[esc(a),b]),"")
+    +mwRows(["Indicator","Value"],five.map(([a,b])=>[esc(a),b]),"")
 ;
 }
-function mrProfileHtml(p){
+function mwProfileHtml(p){
   const pr=p.profile||{}, sp=p.shadow_params||{};
   const rows=Object.entries(pr).filter(([k])=>k!=="symbol").map(([k,v])=>[esc(k.replace(/_/g," ")),esc(String(v))]);
   Object.entries(sp).forEach(([k,v])=>rows.push([esc("shadow "+k.replace(/_/g," ")),esc(String(v))]));
   return `<div class="cap">Profile values in force for ${esc(p.symbol)}`
     +` (the one rule, set per symbol; SPY and QQQ equal TSLA until a per-symbol value says otherwise).</div>`
-    +mrRows(["Value","Setting"],rows,"No profile has been written yet.");
+    +mwRows(["Value","Setting"],rows,"No profile has been written yet.");
 }
-function mrSignalsHtml(p){
+function mwSignalsHtml(p){
   if(p.signals==null) return "";
-  const rows=p.signals.map(s=>[mrClock(s.bar_ts),esc(s.side||"—"),esc(s.status),mrNum(s.rsi,1),mrNum(s.hist,3),mrNum(s.adx,1),esc(s.outcome)]);
+  const rows=p.signals.map(s=>[mwClock(s.bar_ts),esc(s.side||"—"),esc(s.status),mwNum(s.rsi,1),mwNum(s.hist,3),mwNum(s.adx,1),esc(s.outcome)]);
   return `<h3 style="font-size:11px;margin:10px 0 4px">Signals today</h3>`
-    +mrRows(["Bar opened","Side","Status","RSI","Histogram","ADX","What happened"],rows,"No signal today.");
+    +mwRows(["Bar opened","Side","Status","RSI","Histogram","ADX","What happened"],rows,"No signal today.");
 }
-function mrTradesHtml(p){
+function mwTradesHtml(p){
   if(p.mode==="traded"){
     const t=p.traded||{};
     if(t.available===false||!Array.isArray(t.rows)) return `<h3 style="font-size:11px;margin:10px 0 4px">Trades today (paper account)</h3>`
       +`<div class="muted" style="font-size:10.5px">${esc(t.note||"The ledger view is not attached.")}</div>`;
     return `<h3 style="font-size:11px;margin:10px 0 4px">Trades today (real paper fills from the ledger)</h3>`
-      +mrRows(["Contract","Side","Qty","In","Out","P&L","Why it closed"],
-        t.rows.map(x=>[esc(x.contract||"—"),esc(x.side||"—"),esc(String(x.qty??"—")),mrNum(x.entry,2),mrNum(x.exit,2),
+      +mwRows(["Contract","Side","Qty","In","Out","P&L","Why it closed"],
+        t.rows.map(x=>[esc(x.contract||"—"),esc(x.side||"—"),esc(String(x.qty??"—")),mwNum(x.entry,2),mwNum(x.exit,2),
           x.pnl==null?"—":money(x.pnl),esc(x.exit_reason||"open")]),"No MACD/RSI fill today.");
   }
   const rows=(p.trades||[]).map(t=>{
     const g=t.grades||{};
-    const gc=h=>g[h]?(g[h].grade==="done"?mrBp(g[h].ret_bp):esc(g[h].grade)):"not due";
-    return [mrClock(t.entry_ts),esc(t.side||"—"),mrNum(t.entry_px,2),esc(t.state),
-      t.exit_reason?esc(t.exit_reason)+" "+mrClock(t.exit_ts):"—",t.ret_bp==null?"—":mrBp(t.ret_bp),
-      t.mfe_bp==null?"—":mrBp(t.mfe_bp)+" / "+mrBp(t.mae_bp),gc("30"),gc("60")];
+    const gc=h=>g[h]?(g[h].grade==="done"?mwBp(g[h].ret_bp):esc(g[h].grade)):"not due";
+    return [mwClock(t.entry_ts),esc(t.side||"—"),mwNum(t.entry_px,2),esc(t.state),
+      t.exit_reason?esc(t.exit_reason)+" "+mwClock(t.exit_ts):"—",t.ret_bp==null?"—":mwBp(t.ret_bp),
+      t.mfe_bp==null?"—":mwBp(t.mfe_bp)+" / "+mwBp(t.mae_bp),gc("30"),gc("60")];
   });
   return `<h3 style="font-size:11px;margin:10px 0 4px">Shadow trades today (no order exists)</h3>`
-    +mrRows(["Entry","Side","Entry price","State","Exit","Result","Best / worst","30 min","60 min"],rows,"No shadow trade today.");
+    +mwRows(["Entry","Side","Entry price","State","Exit","Result","Best / worst","30 min","60 min"],rows,"No shadow trade today.");
 }
-function mrTotalsHtml(p){
+function mwTotalsHtml(p){
   const t=p.totals; if(!t) return "";
-  const lead=t.insufficient?`<b class="neg" id="mr-insufficient">${esc(t.label)}</b>`:esc(t.label);
-  const extra=t.insufficient?"":` Sum ${mrBp(t.sum_ret_bp)}, mean ${mrBp(t.mean_ret_bp)} a trade.`;
+  const lead=t.insufficient?`<b class="neg" id="mw-insufficient">${esc(t.label)}</b>`:esc(t.label);
+  const extra=t.insufficient?"":` Sum ${mwBp(t.sum_ret_bp)}, mean ${mwBp(t.mean_ret_bp)} a trade.`;
   return `<div class="cap" style="margin-top:8px">${lead} Closed trades ${Number(t.n_closed_trades)}, open ${Number(t.n_open)},`
     +` blocked ${Number(t.n_blocked)}, void ${Number(t.n_void)}.${extra}`
     +` 30-minute grades counted ${Number((t.horizon_counts||{})["30"]||0)}, 60-minute ${Number((t.horizon_counts||{})["60"]||0)}.</div>`;
 }
-function mrPremarketHtml(p){
+function mwPremarketHtml(p){
   const q=p.premarket;
   if(!q) return `<div class="cap" style="margin-top:8px"><b>Pre-market look:</b> none recorded yet today. It starts at 08:00 ET.</div>`;
   const ind=q.indicators, pm=q.premarket;
   const lines=[];
-  if(ind) lines.push(`RSI ${mrNum(ind.rsi,1)}, MACD histogram ${mrNum(ind.hist,3)} (before ${mrNum(ind.hist_prev,3)}), ADX ${mrNum(ind.adx,1)}`
-    +` on the last closed 5-minute bar of the previous session (opened ${mrClock(ind.as_of_bar)}), close ${mrNum(ind.close,2)}.`);
+  if(ind) lines.push(`RSI ${mwNum(ind.rsi,1)}, MACD histogram ${mwNum(ind.hist,3)} (before ${mwNum(ind.hist_prev,3)}), ADX ${mwNum(ind.adx,1)}`
+    +` on the last closed 5-minute bar of the previous session (opened ${mwClock(ind.as_of_bar)}), close ${mwNum(ind.close,2)}.`);
   else lines.push(`No indicator reading: ${esc(q.status||"unknown")} — ${esc(q.why||"")}.`);
-  if(pm&&pm.served) lines.push(`${Number(pm.n)} pre-market minute bars, last ${mrNum(pm.last_close,2)} at ${mrClock(pm.last_ts)}`
-    +` (${mrNum(pm.change_pct,2)}% from the previous close), high ${mrNum(pm.high,2)}, low ${mrNum(pm.low,2)}.`
+  if(pm&&pm.served) lines.push(`${Number(pm.n)} pre-market minute bars, last ${mwNum(pm.last_close,2)} at ${mwClock(pm.last_ts)}`
+    +` (${mwNum(pm.change_pct,2)}% from the previous close), high ${mwNum(pm.high,2)}, low ${mwNum(pm.low,2)}.`
     +` ${esc(pm.note||"")}.`);
   else if(pm) lines.push(esc(pm.note||"No pre-market bars were served."));
   const look=(q.look_for||[]).map(x=>`<li>${esc(x)}</li>`).join("");
@@ -6438,30 +6438,30 @@ function mrPremarketHtml(p){
     +`Status ${esc(q.status||"unknown")}.</div>`
     +`<div class="cap">${lines.join(" ")}</div>`+(look?`<ul class="cap">${look}</ul>`:"");
 }
-function mrRecentHtml(p){
-  const rows=(p.recent_bars||[]).slice().reverse().map(b=>[mrClock(b.bar_ts),esc(b.status||"—")+(b.side?" "+esc(b.side):""),
-    mrNum(b.rsi,1),mrNum(b.hist,3),mrNum(b.adx,1),mrNum(b.close,2)]);
+function mwRecentHtml(p){
+  const rows=(p.recent_bars||[]).slice().reverse().map(b=>[mwClock(b.bar_ts),esc(b.status||"—")+(b.side?" "+esc(b.side):""),
+    mwNum(b.rsi,1),mwNum(b.hist,3),mwNum(b.adx,1),mwNum(b.close,2)]);
   return `<h3 style="font-size:11px;margin:10px 0 4px">Recent closed 5-minute bars</h3>`
-    +mrRows(["Bar opened","Rule says","RSI","Histogram","ADX","Close"],rows,"No closed bar has been read today.");
+    +mwRows(["Bar opened","Rule says","RSI","Histogram","ADX","Close"],rows,"No closed bar has been read today.");
 }
-function renderMacdRsi(mr){
-  const el=$("macdrsi"); if(!el) return;
-  const tag=$("t-macdrsi"), asof=$("macdrsi-asof"), note=$("macdrsi-note"), strip=$("macdrsi-symbols");
+function renderMacdWatch(mr){
+  const el=$("mw-body"); if(!el) return;
+  const tag=$("t-mw"), asof=$("mw-asof"), note=$("mw-note"), strip=$("mw-symbols");
   const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
-  note.textContent="Read only: this tab has no control. Every figure is served by /api/macd_rsi_watch from files the "
+  note.textContent="Read only: this tab has no control. Every figure is served by /api/watch_macd_rsi from files the "
     +"record-only watcher writes. Evidence: docs/audit/research/macd-rsi-2026-10-18.md.";
   const list=Array.isArray(mr)?mr:[];
-  const sel=mrSymbolFromHash();
+  const sel=mwSymbolFromHash();
   const by={}; for(const q of list) if(q&&q.symbol) by[q.symbol]=q;
-  strip.innerHTML=MR_SYMBOLS.map(s=>{
+  strip.innerHTML=MW_SYMBOLS.map(s=>{
     const q=by[s], st=q&&q.live?q.live.state:"no answer";
-    return `<a class="symtab${s===sel?" on":""}" data-sym="${esc(s)}" href="#macdrsi/${esc(s.toLowerCase())}">${esc(s)}`
-      +` <span class="${MR_STATE_CLS[st]||""}">${esc(st)}</span></a>`;
+    return `<a class="symtab${s===sel?" on":""}" data-sym="${esc(s)}" href="#mwatch/${esc(s.toLowerCase())}">${esc(s)}`
+      +` <span class="${MW_STATE_CLS[st]||""}">${esc(st)}</span></a>`;
   }).join("");
   const p=by[sel];
   if(!p){
-    el.innerHTML=`<div class="empty" style="color:var(--warn)">/api/macd_rsi_watch did not answer for ${esc(sel)} — nothing here is current</div>`;
-    tag.textContent="no reading"; cap("No reading: /api/macd_rsi_watch did not answer.","dead"); return;
+    el.innerHTML=`<div class="empty" style="color:var(--warn)">/api/watch_macd_rsi did not answer for ${esc(sel)} — nothing here is current</div>`;
+    tag.textContent="no reading"; cap("No reading: /api/watch_macd_rsi did not answer.","dead"); return;
   }
   if(p.available===false){
     el.innerHTML=`<div class="empty" style="color:var(--warn)">Could not be read — ${esc(p.note||"no reason was given")}.`
@@ -6470,11 +6470,12 @@ function renderMacdRsi(mr){
   }
   tag.textContent=`${sel} · ${p.mode==="traded"?"traded on the paper account":"shadow, record only"}`;
   const L=p.live||{};
-  cap(`Read ${etTime(p.now)} for market date ${p.session_date}. ${L.state==="LIVE"?"Live data.":"NOT LIVE: "+(L.state||"no data")+"."}`,
+  const liveWord=L.state==="LIVE"?"Live data.":"NOT LIVE: "+String(L.state||"no data")+".";
+  cap("Read "+etTime(p.now)+" for market date "+String(p.session_date)+". "+liveWord,
       L.state==="LIVE"?"":"warn");
-  el.innerHTML=`<div class="cap warn" id="mr-experiment"><b>${esc(p.paper_experiment||"PAPER EXPERIMENT, NOT A MEASURED EDGE.")}</b></div>`
+  el.innerHTML=`<div class="cap warn" id="mw-experiment"><b>${esc(p.paper_experiment||"PAPER EXPERIMENT, NOT A MEASURED EDGE.")}</b></div>`
     +`<div class="cap">${esc(p.mode_note||"")}</div>`
-    +mrLiveHtml(p)+mrSignalsHtml(p)+mrTradesHtml(p)+mrTotalsHtml(p)+mrPremarketHtml(p)+mrRecentHtml(p)+mrProfileHtml(p)
+    +mwLiveHtml(p)+mwSignalsHtml(p)+mwTradesHtml(p)+mwTotalsHtml(p)+mwPremarketHtml(p)+mwRecentHtml(p)+mwProfileHtml(p)
     +`<div class="cap" style="margin-top:8px">Requests today: ${Number((p.requests||{}).asked_today||0)} asked, `
     +`${Number((p.requests||{}).skipped_today||0)} skipped`
     +((p.requests||{}).last_skip?` (last: ${esc(p.requests.last_skip)})`:"")+`. ${esc((p.requests||{}).budget||"")}.</div>`
@@ -6520,8 +6521,8 @@ async function refresh(){
     sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,at:Date.now()};
   D.rd=rd;
   // The MACD/RSI tab: three small reads (one per symbol), drawn only on that tab.
-  D.mr=await Promise.all([get("/api/macd_rsi_watch?symbol=TSLA"),
-    get("/api/macd_rsi_watch?symbol=SPY"),get("/api/macd_rsi_watch?symbol=QQQ")]);
+  D.mw=await Promise.all([get("/api/watch_macd_rsi?symbol=TSLA"),
+    get("/api/watch_macd_rsi?symbol=SPY"),get("/api/watch_macd_rsi?symbol=QQQ")]);
   lastD=D;
   paint(D);
 }
@@ -6562,7 +6563,7 @@ function paint(D){
   dr("learning","evstudy",()=>renderEventStudy(evs));
   dr("learning","premarket",()=>renderPremarket(pm));
   dr("learning","researchdaily",()=>renderResearchDaily(D.rd));
-  dr("macdrsi","macdrsi",()=>renderMacdRsi(D.mr));
+  dr("mwatch","mw-body",()=>renderMacdWatch(D.mw));
   dr("market","bars",()=>renderBars(rg));
   dr("system","switches",()=>renderSwitches(sw),"row");
   dr("system","router",()=>renderRouter(rt)); draw("c-drive",()=>renderDrive(od));
