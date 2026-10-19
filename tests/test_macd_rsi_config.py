@@ -16,6 +16,7 @@ import ast
 import datetime as dt
 import json
 import logging
+import math
 import os
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from tbot.config import (
     MACD_RSI_RANGES,
     MACD_RSI_ROLLBACK,
     PROD_PINNED,
+    ConfigError,
     enforce_profile,
     load_config,
     standing_rollback_rows,
@@ -50,6 +52,9 @@ PROD = {"TBOT_PROFILE": "prod"}
 SWITCHES = ("macd_rsi_enabled", "macd_rsi_indicator_exit_enabled")
 KEYS = sorted(k for k in DEFAULTS if k.startswith("macd_rsi_"))
 NUMERIC = sorted(k for k in KEYS if not isinstance(DEFAULTS[k], bool))
+INTEGERS = ("macd_rsi_max_fires_per_day", "macd_rsi_min_dte")
+"""The two whole-number keys: an environment line for one of them is an integer, or it is refused
+loudly (``ConfigError``) like every other count in the configuration."""
 RANGED = sorted(MACD_RSI_RANGES)
 """Every numeric key that has a range at BOTH doors (all but the fire count)."""
 
@@ -73,14 +78,16 @@ def test_the_keys_this_change_declared_are_the_ones_the_tests_below_cover():
     assert sorted([
         "macd_rsi_adx_flat", "macd_rsi_cooloff_min", "macd_rsi_enabled",
         "macd_rsi_first_signal_min", "macd_rsi_indicator_exit_enabled", "macd_rsi_last_signal_min",
-        "macd_rsi_max_fires_per_day", "macd_rsi_rsi_exit", "macd_rsi_rsi_high", "macd_rsi_rsi_low",
-        "macd_rsi_take_profit_dollars"]) == KEYS, KEYS
+        "macd_rsi_max_fires_per_day", "macd_rsi_min_dte", "macd_rsi_rsi_exit", "macd_rsi_rsi_high",
+        "macd_rsi_rsi_low", "macd_rsi_take_profit_dollars"]) == KEYS, KEYS
     assert [k for k in KEYS if isinstance(DEFAULTS[k], bool)] == sorted(SWITCHES)
     assert all(DEFAULTS[k] is True for k in SWITCHES)
-    assert type(DEFAULTS["macd_rsi_max_fires_per_day"]) is int
+    for key in INTEGERS:
+        assert type(DEFAULTS[key]) is int, key
     for key in NUMERIC:
-        if key != "macd_rsi_max_fires_per_day":
+        if key not in INTEGERS:
             assert type(DEFAULTS[key]) is float, key
+    assert DEFAULTS["macd_rsi_max_fires_per_day"] == 10 and DEFAULTS["macd_rsi_min_dte"] == 5
 
 
 # ---------------------------------------------------------------------------------------------
@@ -102,7 +109,7 @@ def test_a_bound_was_missing_for_a_macd_rsi_key():
     # `_CEILINGS` (a sign typo refuses rather than loosens), a row-door bound, no environment range
     count = "macd_rsi_max_fires_per_day"
     assert sorted(set(NUMERIC) - set(RANGED)) == [count]
-    assert BOUNDS[count] == (1, 10)
+    assert BOUNDS[count] == (1, 15)
     assert count not in ENV_RANGES and count in _CEILINGS
     assert "opening_drive_max_fires_per_day" in _CEILINGS and \
         "opening_drive_max_fires_per_day" not in ENV_RANGES, "the model this one follows changed"
@@ -110,6 +117,7 @@ def test_a_bound_was_missing_for_a_macd_rsi_key():
     assert MACD_RSI_RANGES["macd_rsi_cooloff_min"][0] == 0.0
     assert MACD_RSI_RANGES["macd_rsi_take_profit_dollars"] == (20.0, 40.0)
     assert MACD_RSI_RANGES["macd_rsi_first_signal_min"] == (5.0, 90.0)     # 09:35 to 11:00 ET
+    assert MACD_RSI_RANGES["macd_rsi_min_dte"] == (0.0, 30.0)
     # the two RSI lines cannot cross and the window ends stay inside the session
     assert MACD_RSI_RANGES["macd_rsi_rsi_low"][1] < MACD_RSI_RANGES["macd_rsi_rsi_high"][0]
     assert MACD_RSI_RANGES["macd_rsi_last_signal_min"][1] <= 390.0
@@ -132,19 +140,31 @@ def test_the_macd_rsi_reader_and_the_settings_row_bounded_a_dial_differently():
             key, bounds, MACD_RSI_RANGES[key])
 
 
+def _env_text(key: str, value: float) -> str:
+    """The text of an environment line for ``value``: a whole number for a count."""
+    return str(int(value)) if key in INTEGERS else str(value)
+
+
 @pytest.mark.parametrize("door", ["environment", "settings row"])
 @pytest.mark.parametrize("key", RANGED)
 def test_an_out_of_range_macd_rsi_number_was_obeyed(door, key, caplog):
     """A number a typo makes meaningless must not load as written, by either door: an RSI low of 99,
-    an exit line of 5, a window that ends after the close."""
+    an exit line of 5, a window that ends after the close, a minimum of 40 days to expiry."""
     low, high = MACD_RSI_RANGES[key]
     tried = [v for v in (low - 1e-6 if low > 0 else -1.0, high + 1.0, 0.0, -5.0, float("nan"),
                          float("inf"), 100.0 + high) if not low <= v <= high]
     assert tried, key
     for value in tried:
         if door == "environment":
+            if key in INTEGERS and not math.isfinite(value):
+                # a count is parsed as an integer: "nan" is refused loudly, never defaulted
+                with pytest.raises(ConfigError):
+                    load_config(env={f"TBOT_{key.upper()}": str(value)})
+                continue
+            if key in INTEGERS and value != int(value):
+                continue                    # a fraction of a day is not an environment line
             with caplog.at_level(logging.ERROR, logger="tbot.config"):
-                cfg = load_config(env={f"TBOT_{key.upper()}": str(value)})
+                cfg = load_config(env={f"TBOT_{key.upper()}": _env_text(key, value)})
             assert cfg[key] == DEFAULTS[key], f"{key}={value} was obeyed"
         else:
             accepted, complaints = validate_overlay({key: value}, dict(DEFAULTS))
@@ -157,18 +177,19 @@ def test_a_macd_rsi_number_inside_its_bounds_was_refused(key):
     """The counter-case: both ends and the shipped default are legal at both doors."""
     low, high = MACD_RSI_RANGES[key]
     for value in (low, high, DEFAULTS[key]):
+        value = int(value) if key in INTEGERS else value
         accepted, complaints = validate_overlay({key: value}, dict(DEFAULTS))
         assert accepted == {key: value} and not complaints, (key, value, complaints)
-        assert load_config(env={f"TBOT_{key.upper()}": str(value)})[key] == value
+        assert load_config(env={f"TBOT_{key.upper()}": _env_text(key, value)})[key] == value
 
 
 def test_the_macd_rsi_fire_count_was_not_held_like_the_drives():
-    """A whole number from 1 to 10 at the row door; a sign typo in a line REFUSES (kept as written,
+    """A whole number from 1 to 15 at the row door; a sign typo in a line REFUSES (kept as written,
     negative) instead of loading the looser shipped four; a row of 2.5 is refused, not rounded."""
     key = "macd_rsi_max_fires_per_day"
-    for good in (1, 4, 10):
+    for good in (1, 10, 15):
         assert validate_overlay({key: good}, dict(DEFAULTS))[0] == {key: good}
-    for bad in (0, 11, -1, 2.5, True):
+    for bad in (0, 16, -1, 2.5, True):
         accepted, complaints = validate_overlay({key: bad}, dict(DEFAULTS))
         assert key not in accepted and complaints, (bad, complaints)
     assert validate_overlay({key: 3.0}, dict(DEFAULTS))[0] == {key: 3}
@@ -301,7 +322,8 @@ def test_the_switch_page_had_no_words_for_the_macd_rsi_switches():
             assert phrase in what, (key, phrase)
     master = rows["macd_rsi_enabled"]["what"]
     for phrase in ("+0.58 bp", "t +0.25", "r17", "mon 19", "thu 22 oct", "fri 23 oct", "09:35",
-                   "$30", "quick-profit", "macd_rsi_take_profit_dollars"):
+                   "$30", "quick-profit", "macd_rsi_take_profit_dollars", "macd_rsi_min_dte",
+                   "macd_rsi_max_fires_per_day"):
         assert phrase in master.lower(), phrase
     # on a prod profile both read OFF, so the page cannot show the strategy running with real money
     prod = _switch_rows({**load_config(env=dict(PROD)), "data_dir": "/nonexistent-for-the-test"})
