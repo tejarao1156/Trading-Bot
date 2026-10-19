@@ -92,7 +92,9 @@ def test_a_fraction_nobody_could_read_lowered_the_take_profit_below_its_floor(ju
 def test_a_product_of_floats_was_sixty_point_zero_zero_zero_one():
     """0.04 x 15.00 x 100 is not exactly 60 in binary, and a raw ``>=`` on it refuses a bid that
     is exactly $60 above the price paid. The target is rounded to a hundredth of a cent."""
-    for paid in (15.00, 12.50, 7.50, 9.99, 14.95, 8.35, 4.45):
+    # 13.75, 27.50 and 28.75 are the prices on the cent grid where 0.04 x paid x 100 is 55.00000000000001,
+    # 110.00000000000001 and 115.00000000000001: a bid exactly $55.00 up missed a $55.00 target
+    for paid in (15.00, 12.50, 7.50, 9.99, 14.95, 8.35, 4.45, 13.75, 27.50, 28.75):
         target = quick_profit_target(12.0, 0.04, paid)
         assert target == round(target, 4)
         # the first bid on the tick grid (a nickel above $3) that is at or above the target

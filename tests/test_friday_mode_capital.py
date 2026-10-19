@@ -261,10 +261,10 @@ def test_the_live_call_sites_gave_the_drive_no_float():
 
 
 # ======================================================== item 3: one new trade a day
-def test_one_trade_a_day_let_a_second_proposer_in():
-    """R16 is the one account-wide counter: after a filled entry, a candidate from ANY proposer is
-    refused 'N trades today, limit 1'. (The counter reads ``trades_today`` the engine re-derives
-    from the book and this process's fills, so a restart cannot forget it.)"""
+def test_r16_let_the_second_trade_in_at_the_new_limit():
+    """R16 is the one account-wide counter: at ``trades_today`` 1 a candidate is refused 'N trades
+    today, limit 1', and at 0 it is not. (Through the engine, with two proposers, a restart and a
+    closed lot: ``tests/test_friday_mode_one_trade.py``.)"""
     from tbot.risk.rules import r16_operator_limits
     from tests.test_risk_rules import account, ctx, single_leg
 
@@ -419,9 +419,11 @@ def test_a_stale_cost_cap_row_outranked_the_fridays_default_and_boot_said_nothin
         assert f"{key}=" in text, (key, text)
     assert "settings row" in text and "19 Oct 2026" in text
     assert remedy_for(*STALE) in text, text
-    # the 13 Oct caps line does not say it a second time, with the wrong "it was ..."
-    assert not _lines(records, "operator caps not in force", logging.ERROR), \
-        [r.getMessage() for r in _lines(records, "operator caps")]
+    # the 13 Oct caps line does not say it a second time, at any level, with the wrong "it was ..."
+    # (a row of 15 is not the 13 Oct caps' 20, so it would read as a WARNING there)
+    twice = [r.getMessage() for r in _lines(records, "operator caps")
+             if r.levelno >= logging.WARNING]
+    assert twice == [], twice
 
 
 def test_a_clean_boot_reported_a_friday_it_was_not_running():

@@ -148,7 +148,9 @@ random rows: 0 disagreements.
 | $500 to $1,500 | 357,326 | 0 (0.0%) | 19,711 (5.5%) | 3,623 of 3,873 |
 
 Share of the $500-$1,500 rows that pass, by fraction: 0% 0.0, 2% 0.1, 3% 1.2, **4% 5.5**, 5% 19.8,
-6% 36.5, 8% 67.5, 10% 82.3. The bound is 0.10. About 8.5% would give the 74% in the option text.
+6% 36.5, 7% 52.4, 8% 67.5, 8.5% 71.5, 9% 75.4, 10% 82.3. The bound is 0.10. A flat $60 tier on every
+contract gives 74.0%, which is the figure in the option text; a fraction of about 9% would give the
+same share. The shipped 4% is the operator's choice and is not changed here.
 Contracts under $300 give identical verdicts with and without the dial (asserted in the probe).
 
 The 18 Dec 2026 contract on the 19 Oct book (131 sampled snapshots; realised volatility 32.41%, the
