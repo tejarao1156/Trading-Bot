@@ -221,10 +221,21 @@ class MacdRsiLog:
                      FROM fill f
                      JOIN order_events e ON e.order_id = f.order_id
                      JOIN option_contract c ON c.contract_id = f.contract_id
-                    ORDER BY f.filled_at""").fetchall()
+                    """).fetchall()
         except Exception:
             log.exception("could not read the ledger for MACD/RSI lots; the log starts from its file")
             return 0
+
+        def instant(row: Any) -> dt.datetime:
+            # By the INSTANT, never by the stored text: a sale spelled in Eastern ("11:30-04:00")
+            # sorts before its own buy spelled in UTC ("15:00+00:00"), would be replayed first, find
+            # no open lot and be dropped (tests/test_the_ledger_was_ordered_by_spelling_not_by_instant).
+            try:
+                return dt.datetime.fromisoformat(row[2]).astimezone(dt.UTC)
+            except (TypeError, ValueError):
+                return dt.datetime.max.replace(tzinfo=dt.UTC)
+
+        rows = sorted(rows, key=instant)
         for payload, qty, filled_at, occ in rows:
             try:
                 at = dt.datetime.fromisoformat(filled_at)

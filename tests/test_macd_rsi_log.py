@@ -262,14 +262,13 @@ def test_the_ledger_read_raised_into_the_start(tmp_path):
         bare.close()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT in src/tbot/storage/macd_rsi_log.py seed_from_ledger: the ledger is read ORDER BY "
-    "f.filled_at, which sorts the stored TEXT, not the instant. A sale spelled in Eastern "
-    "('11:30-04:00', 15:30 UTC) sorts before its own buy spelled in UTC ('15:00+00:00'), is replayed "
-    "first, finds no open lot, and is dropped: the lot stays open and the cool-off's last sale is "
-    "lost. tests/test_the_ledger_was_ordered_by_spelling_not_by_instant.py is the repository's own "
-    "record of the same mistake in another reader."))
 def test_a_sale_the_ledger_spelled_in_another_zone_was_replayed_before_its_buy(ledger):
+    """Found by this file's author as a defect in ``seed_from_ledger`` (the ledger was read ORDER BY
+    the stored TEXT): a sale spelled in Eastern ('11:30-04:00', 15:30 UTC) sorted before its own
+    buy spelled in UTC ('15:00+00:00'), was replayed first, found no open lot and was dropped, so
+    the lot stayed open and the cool-off's last sale was lost after a restart. Fixed by sorting on
+    the instant; ``tests/test_the_ledger_was_ordered_by_spelling_not_by_instant.py`` is the
+    repository's own record of the same mistake in another reader."""
     bought = dt.datetime(2026, 10, 16, 15, 0, tzinfo=dt.UTC)       # 11:00 Eastern
     sold = dt.datetime(2026, 10, 16, 11, 30, tzinfo=ET)            # 15:30 UTC, later by instant
     book(ledger, "b", occ=CALL, qty=1, at=bought, meta=macd_meta(KEY, "call"))
