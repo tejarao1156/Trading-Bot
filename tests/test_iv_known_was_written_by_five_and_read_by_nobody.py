@@ -127,8 +127,9 @@ def test_a_volatility_nobody_solved_is_handed_on_beside_a_guarded_vega():
         for rel in ("app.py", "compute/signal_desk.py", "learning/shadow.py")
         for line, expr, guarded in _iv_beside_a_guarded_vega(SRC / rel)
         if guarded and "iv_known" in expr}
-    assert len(covered) == 4, (
-        f"expected the four reflection/shadow consumers to read iv_known, "
+    # Four reflection/shadow consumers, and the MACD/RSI strategy's own order meta (MACD-RSI).
+    assert len(covered) == 5, (
+        f"expected the five reflection/shadow consumers to read iv_known, "
         f"found {len(covered)}: {covered}")
 
 
