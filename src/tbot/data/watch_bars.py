@@ -123,12 +123,17 @@ class RequestGate:
     is read as HELD (an unknown state is not a licence to ask).
 
     ``clock`` (WATCH-GATE-CLOCK, 19 Oct 2026) is the wall clock the windows are judged at. The
-    watcher runs AFTER the tick but is handed the cycle's START instant; the chain stamps each
-    send with the wall clock 15 to 22 s later, so judged at the start, this cycle's scan counted
-    as 'future' (inside the limiter's skew allowance) and last cycle's as 'past': two scans, 0 of
-    48 free, and the watcher asked nothing all session. The windows are judged at the LATER of the
-    caller's instant and ``clock()``. A clock that is absent, raises, is naive or runs behind the
-    caller is not used, which can only count more of the chain's sends, never fewer.
+    watcher runs AFTER the tick but is handed the cycle's START instant. The chain stamps each
+    send with the cycle start plus the seconds spent inside the scan
+    (``WebullChainBuilder._dispatch_instant``), so a stamp is about 1.2 to 1.6 s BEHIND the wall
+    clock (independent verifier, live ledger, 19 Oct 2026); it is not 15 to 22 s ahead of the
+    cycle start. The limiter counts a window of (t - 60 s, t + 120 s] around the judging instant
+    ``t``. The cycle period is 60.2 s. Judged at the cycle start, that window held all of this
+    cycle's scan (stamped after ``t``, inside the 120 s skew allowance) and nearly all of last
+    cycle's scan (only its first 0.2 s fell out): two scans counted, 0 of 48 free, and the watcher
+    asked nothing all session. The windows are judged at the LATER of the caller's instant and
+    ``clock()``. A clock that is absent, raises, is naive or runs behind the caller is not used,
+    which can only count more of the chain's sends, never fewer.
     """
 
     def __init__(self, ledger_dir: str | Path | None = None, *,
