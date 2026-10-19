@@ -109,12 +109,43 @@ def test_the_thread_polls_and_stops_when_the_process_is_stopped():
 
 
 # ------------------------------------------------------- the loop's own wait
-def _app(host, *, cycle_s=30.0):
-    app = Application(config={"cycle_seconds": cycle_s, "host_sleep_gap_s": 20.0},
-                      engine=_Engine(host), fetcher=None, registry=None,
-                      cadence=monitor_on(host))
+def _app(host, *, cycle_s=30.0, cls=Application):
+    app = cls(config={"cycle_seconds": cycle_s, "host_sleep_gap_s": 20.0},
+              engine=_Engine(host), fetcher=None, registry=None,
+              cadence=monitor_on(host))
     app._wake_watcher = _NoThread()
     return app
+
+
+class _StopArrivesAfterTheLoopCheck(Application):
+    """An application whose process is told to stop in the one window the early-wake
+    block of ``run`` has to survive.
+
+    ``run`` tests ``self._stop`` at the top of its loop and, a few bytecodes later,
+    reads ``self._woke_early`` to start the cycle the wake poll asked for. A SIGTERM
+    handler runs on the main thread between any two bytecodes, so a stop can land
+    exactly there: after the loop condition saw ``_stop`` False and before the
+    early-wake block runs. Nothing in a test can wait for that window, so this class
+    opens it: the first time the loop condition goes on to ask whether a restart was
+    requested (it only asks once ``_stop`` has read False), ``request_stop`` is
+    called, exactly as the signal handler calls it, and the answer is still "no
+    restart". ``fired`` is how a test knows it really happened inside ``run``.
+    """
+
+    arm_stop: bool = False
+    fired: bool = False
+    _restart_flag: bool = False
+
+    @property
+    def _restart_loop(self) -> bool:
+        if self.arm_stop and not self.fired:
+            self.fired = True
+            self.request_stop()
+        return self._restart_flag
+
+    @_restart_loop.setter
+    def _restart_loop(self, value: bool) -> None:
+        self._restart_flag = value
 
 
 class _Engine:
@@ -181,6 +212,47 @@ def test_a_wake_during_a_running_cycle_is_left_alone():
 
 
 def test_a_stop_asked_for_during_an_early_wake_is_not_lost():
+    """The early-wake block of ``run`` clears the wake flag and the shared event; a
+    stop that arrives between the loop's check and that block must survive it.
+
+    The wake poll has cut the idle wait (``_woke_early`` and ``_wake`` are set, as
+    ``_on_host_wake`` leaves them) and the process is then told to stop, after the
+    loop condition has read ``_stop`` as False and before the block runs. The cycle
+    the loop had already committed to still runs, and then the loop ends: it must
+    not run another, and the stop must still be standing when ``run`` returns.
+    A block that cleared ``_stop`` along with ``_woke_early`` would start that cycle
+    with the stop already withdrawn and carry on trading until the next signal.
+    """
+    host = FakeHost(TEN_AM)
+    app = _app(host, cycle_s=0.05, cls=_StopArrivesAfterTheLoopCheck)
+    app._woke_early = True
+    app._wake.set()
+    app.arm_stop = True
+    stop_standing_when_the_cycle_began = []
+
+    def run_once(now=None):
+        stop_standing_when_the_cycle_began.append(app._stop)
+        if len(stop_standing_when_the_cycle_began) >= 3:
+            app.request_stop()       # only so a loop that lost the stop ends the test
+        return _result()
+
+    app.run_once = run_once                            # type: ignore[method-assign]
+    app.run(max_cycles=None)
+
+    assert app.fired, "the stop never arrived inside run(); this test did not reach the window"
+    assert app._woke_early is False, (
+        "run() never executed its early-wake block, so this test pinned nothing about it")
+    assert stop_standing_when_the_cycle_began == [True], (
+        "the stop was cleared along with the early-wake flag: "
+        f"{len(stop_standing_when_the_cycle_began)} cycle(s) began, stop standing at "
+        f"each: {stop_standing_when_the_cycle_began}")
+    assert app._stop is True, "the stop was lost"
+
+
+def test_a_stop_asked_for_before_the_loop_started_runs_no_cycle():
+    """A stop that is already standing when ``run`` is entered ends it at once, even
+    with an early wake pending. (The first form of the test above, kept: it is the
+    entry check's test, and it cannot reach the early-wake block.)"""
     host = FakeHost(TEN_AM)
     app = _app(host)
     app._woke_early = True
@@ -189,7 +261,7 @@ def test_a_stop_asked_for_during_an_early_wake_is_not_lost():
     runs = []
     app.run_once = lambda now=None: runs.append(1) or _result()   # type: ignore[method-assign]
     app.run(max_cycles=None)
-    assert runs == [], "the stop was cleared along with the early-wake flag"
+    assert runs == [], "the loop ran a cycle with a stop already standing"
 
 
 def test_a_finite_run_starts_no_poll_thread():

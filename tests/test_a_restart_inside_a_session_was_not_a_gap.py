@@ -160,3 +160,41 @@ def test_the_application_registers_the_cadence_row_as_a_critical_source_the_ladd
     assert state.cadence is mon
     assert row.status(TEN_AM) is Status.UNKNOWN
     assert row.expected_gap_s == 60.0 and row.sparse is False and row.group is None
+
+
+def test_build_made_the_monitor_but_never_handed_it_to_the_application(tmp_path):
+    """The seam the helper tests above cannot see: ``build`` -> ``Application(cadence=...)``.
+
+    ``_build_cadence`` registers the ladder row and gives the page its monitor, so a
+    ``build`` that forgot to pass the same monitor on to the ``Application`` still
+    passes every test that stops at the helper. The monitor would exist, the row
+    would exist and the page would show it, and nothing would ever call
+    ``observe``: the row would stay UNKNOWN for ever (the guard silently off) and,
+    ten minutes into a session, the page would say ASLEEP. This goes through the real
+    ``build`` and the real ``Application._observe_cadence``, the writer ``run_once``
+    calls at the start of every cycle, and checks the one monitor is the page's, the
+    ladder row's and the loop's.
+    """
+    from tbot.app import build
+    from tbot.ops.health import CadenceSource, Status
+
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "true"})
+    try:
+        monitor = app.cadence
+        assert isinstance(monitor, CadenceMonitor), (
+            "build() made a monitor and did not give it to the Application: "
+            f"Application.cadence is {monitor!r}, so no cycle ever observes it")
+        assert app.dashboard.cadence is monitor, "the page reads a different monitor"
+        row = app.registry.sources["host_cadence"]
+        assert isinstance(row, CadenceSource) and row.monitor is monitor
+        assert app.engine.ladder.registry is app.registry, (
+            "the ladder judges a registry that does not hold the host_cadence row")
+        assert row.status(TEN_AM) is Status.UNKNOWN, "no cycle has begun yet"
+
+        app._observe_cadence()              # what run_once does first, every cycle
+
+        assert monitor.last_cycle() is not None, "the loop's writer never reached the monitor"
+        assert row.status(TEN_AM) is Status.HEALTHY, (
+            "the cycle began and the ladder's row did not move off UNKNOWN")
+    finally:
+        app.close()
