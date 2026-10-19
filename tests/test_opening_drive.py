@@ -28,6 +28,7 @@ from tbot.market_calendar import ET, session_for
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 
 # A normal Tuesday. 09:30-16:00 Eastern.
 DAY = dt.date(2026, 9, 8)
@@ -74,7 +75,7 @@ def config():
     would have turned every boundary assertion into a test of nothing. The
     numbers are stated rather than inherited; `paper_config` is the other half.
     """
-    return load_config({}) | {"opening_drive_max_fires_per_day": 1,
+    return load_config({}) | LEGACY_FRIDAY | {"opening_drive_max_fires_per_day": 1,
                               "opening_drive_end_min": 28.0,
                               # Pinned to the half-size geometry these tests
                               # were measured on, ON PURPOSE (2026-10-01). The
@@ -463,13 +464,34 @@ def test_the_lab_budget_cannot_exceed_the_desks_cap(config, paper_config):
     assert config["opening_drive_budget_share"] <= 1.0
     for share in (1.0, 1.5, 3.0, 1e9):
         assert lab_budget({**config, "opening_drive_budget_share": share}) <= desk
-    assert lab_budget(paper_config) <= desk
+    # the shipped paper configuration has its own desk cap (FRIDAY-MODE: $1,500 a contract, so on
+    # the declared $1,000 float the 40% fraction is what binds)
+    paper_desk = min(paper_config["capital"] * paper_config["max_position_fraction"],
+                     paper_config["max_cost_per_contract"])
+    assert lab_budget(paper_config) <= paper_desk
+    # and with a deposit on the book (the float in force), the desk is taken of that float
+    desk_at_float = min(5520.25 * paper_config["max_position_fraction"],
+                        paper_config["max_cost_per_contract"])
+    for share in (1.0, 1.5, 3.0, 1e9):
+        assert lab_budget({**paper_config, "opening_drive_budget_share": share},
+                          5520.25) <= desk_at_float
 
 
 def test_the_shipped_share_is_the_whole_desk_cap(paper_config):
-    """250 on the declared $1,000 float: equal to R2's cap, not above it."""
+    """The whole of the desk cap, never above it.
+
+    Formerly "250 on the declared $1,000 float". FRIDAY-MODE (19 Oct 2026) moved the contract cap
+    to $1,500 on paper, so on the declared $1,000 float the fraction binds ($400, 0.40 of it) and,
+    once a deposit is on the book, the cap does ($1,500 at a float of $5,520.25). A prod profile
+    keeps the $250 the test used to state.
+    """
     assert paper_config["opening_drive_budget_share"] == 1.0
-    assert lab_budget(paper_config) == pytest.approx(250.0)
+    assert lab_budget(paper_config) == pytest.approx(400.0)
+    assert lab_budget(paper_config, 5520.25) == pytest.approx(1500.0)
+    prod = load_config({"TBOT_PROFILE": "prod"})
+    assert prod["opening_drive_budget_share"] == 1.0
+    assert lab_budget(prod) == pytest.approx(250.0)
+    assert lab_budget(prod, 5520.25) == pytest.approx(250.0)
 
 
 # -------------------------------------------------------- contract selection
@@ -1663,10 +1685,9 @@ def test_prod_keeps_one_entry_in_a_twelve_minute_window():
 
     paper = load_config({})
     # 8 until the operator's 13 Oct 2026 "Max trades per day make it 15": the drive's own count
-    # is set to the day's ceiling. The 30-minute re-fire gap allowed 12 fires at most, so this
-    # was a cap the clock never reached (the gap is one minute on paper since 13 Oct 2026, so
-    # the cap and the move change are what bound it now); prod is still clamped to one.
-    assert paper["opening_drive_max_fires_per_day"] == 15
+    # was set to the day's ceiling (15). FRIDAY-MODE (19 Oct 2026, "max 1 new trade per day")
+    # took both to 1; prod was clamped to one all along.
+    assert paper["opening_drive_max_fires_per_day"] == 1
     # 360.0 (15:30 ET), ten minutes inside the 15:40 flatten. It was 240 (13:30)
     # so the last entry could complete a full 2-hour hold -- the clean boundary
     # for measuring the strategy, but it left 2h10m of every session unusable.

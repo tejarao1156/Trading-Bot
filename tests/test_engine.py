@@ -14,6 +14,7 @@ from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, Level, SourceRegistry
 from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_risk_rules import quote
 
 OPEN = dt.datetime(2026, 9, 3, 11, 0, tzinfo=ET)
@@ -79,7 +80,7 @@ def a_config_without_the_position_ceiling() -> dict:
     position before the path they are about is reached; lifting the ceiling
     here keeps each test measuring its own defect.
     """
-    return {**load_config(env={}), "max_cost_per_contract": 1000.0}
+    return {**load_config(env={}), **LEGACY_FRIDAY, "max_cost_per_contract": 1000.0}
 
 
 def the_live_september_configuration() -> dict:
@@ -94,7 +95,7 @@ def the_live_september_configuration() -> dict:
 
     A regression against a particular day belongs with that day's settings.
     """
-    return {**load_config(env={}), "capital": 5000.0,
+    return {**load_config(env={}), **LEGACY_FRIDAY, "capital": 5000.0,
             "max_cost_per_contract": 800.0, "daily_trading_budget": 1600.0,
             "max_concurrent_positions": 3}
 

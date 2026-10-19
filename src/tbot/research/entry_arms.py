@@ -356,6 +356,10 @@ SELECTION_CONFIG_KEYS = (
     # R6's friction line is a hard constraint of the pick since QUICK-PROFIT-2 (F3): the multiple,
     # the quick-profit tier on/off and its dollars decide which contracts the drive may take.
     "target_friction_multiple", "quick_profit_enabled", "quick_profit_dollars",
+    # The tier is the larger of the dollars and this share of the premium (FRIDAY-MODE, 19 Oct
+    # 2026): the gate reads it, so a changed fraction picks different contracts for the same fire
+    # and output made under it never pools with output made before.
+    "quick_profit_fraction",
 )
 """Every configuration key the control's pick reads: the delta band, the tenor cap, the
 liquidity gate (``passes_liquidity``), the budget rule (``lab_budget``) and the decay ceiling

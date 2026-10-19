@@ -92,7 +92,7 @@ from tbot.ops.health import SourceRegistry
 from tbot.research.lab_heartbeat import sentence as lab_sentence
 from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
-from tbot.risk.exits import ExitRules, trading_hours_between
+from tbot.risk.exits import ExitRules, quick_profit_target, trading_hours_between
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
 )
@@ -6944,8 +6944,9 @@ _SWITCH_WHAT: dict[str, str] = {
         "whatever a row says. The operator's decision, not a finding; it sells on noise and "
         "cuts some winners."),
     "quick_profit_enabled": (
-        "Quick profit: sells a long lot as soon as its BID is quick_profit_dollars above the "
-        "price paid (a fresh, printed bid only), instead of waiting for +50% or the clock. "
+        "Quick profit: sells a long lot as soon as its BID is the larger of quick_profit_dollars "
+        "and quick_profit_fraction of the price paid above that price (a fresh, printed bid "
+        "only), instead of waiting for +50% or the clock; the cost gate reads the same number. "
         "Paper only: a prod profile runs with it off. Off puts the old exit ladder back; the "
         "cost gate then reads target_friction_multiple, so set that to 10 with it."),
     "learning_mode": (
@@ -7215,6 +7216,7 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
             CAP_KEYS,
             COST_GATE_KEYS,
             ENTRY_DECAY_KEYS,
+            FRIDAY_KEYS,
             RICH_BAND_KEYS,
             cost_gate_reading,
         )
@@ -7227,7 +7229,9 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
         # And the entry decay horizon (DECAY-HORIZON, 13 Oct 2026), whose ceiling in percent of
         # premium a day is part of the same reading the boot logs. And the opening drive's
         # rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026), the same reading again.
-        for key in (*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS):
+        # And FRIDAY-MODE's nine keys (19 Oct 2026), whose stale rows are said in the same panel.
+        for key in (*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS,
+                    *FRIDAY_KEYS):
             built_in = DEFAULTS.get(key)
             if key in pinned:
                 sources[key] = "environment"
@@ -8272,7 +8276,12 @@ def create_app(state: DashboardState) -> FastAPI:
             # first on nearly every contract this account can afford; the page used to
             # show only the +50% line, a trigger the position would not reach.
             quick_on = bool(getattr(rules, "quick_profit_enabled", False))
-            quick_dollars = float(getattr(rules, "quick_profit_dollars", 0.0) or 0.0)
+            # The lot's take-profit is the larger of the flat dollars and `quick_profit_fraction`
+            # of the price paid (FRIDAY-MODE): the very function the ladder sells at and R6
+            # compares friction against, so the price on the page is a price the ladder fires on.
+            quick_dollars = quick_profit_target(
+                float(getattr(rules, "quick_profit_dollars", 0.0) or 0.0),
+                getattr(rules, "quick_profit_fraction", 0.0), entry)
             quick_price = (_quick_profit_cent(entry, quick_dollars)
                            if quick_on and pos.quantity > 0 else None)
 

@@ -45,7 +45,13 @@ from tests.test_config_sync import _Rows, _Table
 NOW = dt.datetime(2026, 10, 13, 12, 0, tzinfo=dt.UTC)
 PROD = {"TBOT_PROFILE": "prod"}
 
-OPERATOR_CAPS = {"max_trades_per_day": 15, "opening_drive_max_fires_per_day": 15,
+# The three as they ship. The two counts were 15 and 15 from 13 Oct 2026 and are 1 and 1 since the
+# operator's FRIDAY-MODE of 19 Oct 2026 ("max 1 new trade per day"); the position fraction is
+# still the 13 Oct 0.40. A row at a count's 13 Oct value is judged by the FRIDAY-MODE reading
+# (tests/test_friday_mode_capital.py), with its own "it was 15 before 19 Oct 2026" and its own
+# command; this file's stale-row tests are about the key it still owns, the position fraction,
+# and about the one reading that names all three (the panel's).
+OPERATOR_CAPS = {"max_trades_per_day": 1, "opening_drive_max_fires_per_day": 1,
                  "max_position_fraction": 0.40}
 OLD_ROWS = {"max_trades_per_day": 20, "opening_drive_max_fires_per_day": 8,
             "max_position_fraction": 0.25}
@@ -61,11 +67,14 @@ def _no_tbot_environment(monkeypatch):
 
 # ------------------------------------------------------------------- the defaults
 def test_the_trade_cap_default_was_not_the_operators_fifteen():
-    """The reproduction: the defaults said 20 trades and 8 drive fires. The operator said 15."""
+    """The reproduction: the defaults said 20 trades and 8 drive fires. The operator said 15 (13
+    Oct 2026), and on 19 Oct 2026 (FRIDAY-MODE, "max 1 new trade per day") one: the test still
+    guards the SAME mistake -- a default that is not the operator's number -- at the new number,
+    and the rule that a fire cap is never above the day's trade cap."""
     cfg = load_config(env={})
-    assert cfg["max_trades_per_day"] == 15
-    assert cfg["opening_drive_max_fires_per_day"] == 15
-    assert DEFAULTS["max_trades_per_day"] == 15
+    assert cfg["max_trades_per_day"] == 1
+    assert cfg["opening_drive_max_fires_per_day"] == 1
+    assert DEFAULTS["max_trades_per_day"] == 1
     # R16 is the day's hard ceiling and the drive is one strategy beneath it: a fire cap above
     # the trade cap is a number nothing can reach.
     assert cfg["opening_drive_max_fires_per_day"] <= cfg["max_trades_per_day"]
@@ -118,7 +127,10 @@ def test_the_real_desks_first_sessions_budget_followed_the_paper_position_fracti
     cfg = load_config(env=dict(PROD))
     out = first_sessions_clamp(cfg, money=MoneyMode.REAL, sessions_seen=0)
     assert out["daily_trading_budget"] == pytest.approx(250.0)
-    assert out["max_trades_per_day"] == 2
+    # 2 a day for the real desk's first five sessions; a prod profile now runs ONE (the lower
+    # number, FRIDAY-MODE of 19 Oct 2026), and the clamp only ever takes the lesser
+    assert cfg["max_trades_per_day"] == 1
+    assert out["max_trades_per_day"] == 1
 
 
 def test_the_per_position_fraction_and_the_contract_cap_were_forced_to_agree_on_paper():
@@ -126,7 +138,11 @@ def test_the_per_position_fraction_and_the_contract_cap_were_forced_to_agree_on_
     $250). On paper the operator's 40% makes the fraction the looser of the two at the configured
     float, and R2 takes the lesser of them; prod keeps the identity."""
     paper = load_config(env={})
-    assert paper["capital"] * paper["max_position_fraction"] >= paper["max_cost_per_contract"]
+    # FRIDAY-MODE (19 Oct 2026): the paper contract cap is $1,500, above 40% of the declared
+    # $1,000 float, by decision; it is reached once the deposit is on the ledger. Asked of the
+    # $5,000 float the operator named.
+    assert 5000.0 * paper["max_position_fraction"] >= paper["max_cost_per_contract"]
+    assert paper["capital"] * paper["max_position_fraction"] < paper["max_cost_per_contract"]
     prod = load_config(env=dict(PROD))
     assert prod["capital"] * prod["max_position_fraction"] == prod["max_cost_per_contract"]
 
@@ -146,7 +162,12 @@ def test_the_drive_and_r2_were_sized_on_the_old_quarter_when_the_cap_moved():
     cap = affordable_cap(cfg, Portfolio(starting_cash=base))
     assert cap == pytest.approx(0.40 * base, abs=0.005)           # $137.95
     assert drive_budget(cfg, cap) == pytest.approx(cap)
-    assert affordable_cap(cfg, Portfolio(starting_cash=1000.0)) == pytest.approx(250.0)
+    # At the declared $1,000 the 40% fraction binds ($400); the $250 contract ceiling was what
+    # bound here until FRIDAY-MODE (19 Oct 2026). With $5,000 on the book the $1,500 cap does.
+    assert affordable_cap(cfg, Portfolio(starting_cash=1000.0)) == pytest.approx(400.0)
+    assert affordable_cap(cfg, Portfolio(starting_cash=5000.0)) == pytest.approx(1500.0)
+    assert affordable_cap(load_config(env=dict(PROD)),
+                          Portfolio(starting_cash=1000.0)) == pytest.approx(250.0)
 
     def r2(limit):
         intent = single_leg(limit_price=limit)
@@ -208,18 +229,24 @@ def test_a_stale_settings_row_held_the_old_cap_and_boot_said_nothing():
     assert (config["max_trades_per_day"], config["opening_drive_max_fires_per_day"],
             config["max_position_fraction"]) == (20, 8, 0.25)
 
+    # Since FRIDAY-MODE (19 Oct 2026) the two COUNTS are judged by the FRIDAY-MODE reading, which
+    # knows they were 15 before 19 Oct and not 20 / 8, and names its own command; the caps line
+    # keeps the position fraction. Between the two, every one of the three is named, with a
+    # command that clears it by name, and no key is named twice.
     errors = _caps_lines(records, logging.ERROR)
     assert len(errors) == 1, [r.getMessage() for r in _caps_lines(records)]
     text = errors[0].getMessage()
-    for key in CAP_KEYS:
-        assert key in text, (key, text)
-    assert "max_trades_per_day=20" in text and "max_position_fraction=0.25" in text, text
-    assert "opening_drive_max_fires_per_day=8" in text, text
-    assert "settings row" in text
-    # one command, naming all three
-    assert remedy_for(*CAP_KEYS) in text, text
-    # and the same line says what each one should be, so the operator need not look it up
-    assert "15" in text and "0.4" in text, text
+    assert "max_position_fraction=0.25" in text and "settings row" in text, text
+    assert remedy_for("max_position_fraction") in text, text
+    assert "max_trades_per_day" not in text and "opening_drive_max_fires_per_day" not in text, text
+    assert "0.4" in text, text           # what it should be, so the operator need not look it up
+    friday = [r for r in records if "friday-mode settings" in r.getMessage().lower()
+              and r.levelno >= logging.WARNING]
+    assert len(friday) == 1, [r.getMessage() for r in records if "friday" in r.getMessage().lower()]
+    ftext = friday[0].getMessage()
+    assert "max_trades_per_day=20" in ftext and "opening_drive_max_fires_per_day=8" in ftext, ftext
+    assert remedy_for("max_trades_per_day", "opening_drive_max_fires_per_day") in ftext, ftext
+    assert "max_position_fraction" not in ftext, ftext
 
 
 def test_a_clean_boot_did_not_report_the_caps_it_was_running():
@@ -227,7 +254,7 @@ def test_a_clean_boot_did_not_report_the_caps_it_was_running():
     caps are and where each came from."""
     records, config = _boot()
     assert (config["max_trades_per_day"], config["opening_drive_max_fires_per_day"],
-            config["max_position_fraction"]) == (15, 15, 0.40)
+            config["max_position_fraction"]) == (1, 1, 0.40)
     assert not _caps_lines(records, logging.ERROR)
     assert not _caps_lines(records, logging.WARNING)
     info = _caps_lines(records, logging.INFO)
@@ -245,29 +272,31 @@ def test_a_row_that_already_held_the_new_value_was_reported_as_stale():
 
 
 def test_a_deliberately_tighter_row_was_called_a_stale_relic_at_error():
-    """A row of 10 trades is a choice, not a seeded relic: still named, with the command, but at
-    WARNING -- a boot ERROR the operator learns to ignore is worse than none. Only a row that
-    equals the old default is certain to be stale."""
-    records, config = _boot(rows={"max_trades_per_day": 10})
-    assert config["max_trades_per_day"] == 10
+    """A row of 0.30 for the position share is a choice, not a seeded relic: still named, with the
+    command, but at WARNING -- a boot ERROR the operator learns to ignore is worse than none. Only
+    a row that equals the old default is certain to be stale. (Formerly asked of a row of 10 trades
+    a day; the counts are judged by the FRIDAY-MODE reading since 19 Oct 2026 and have the same
+    test there.)"""
+    records, config = _boot(rows={"max_position_fraction": 0.30})
+    assert config["max_position_fraction"] == 0.30
     assert not _caps_lines(records, logging.ERROR)
     warned = _caps_lines(records, logging.WARNING)
     assert len(warned) == 1, [r.getMessage() for r in _caps_lines(records)]
-    assert "max_trades_per_day=10" in warned[0].getMessage()
-    assert remedy_for("max_trades_per_day") in warned[0].getMessage()
+    assert "max_position_fraction=0.3" in warned[0].getMessage()
+    assert remedy_for("max_position_fraction") in warned[0].getMessage()
     assert "opening_drive_max_fires_per_day" not in warned[0].getMessage()
 
 
 def test_an_environment_line_held_the_old_cap_and_boot_named_a_row_to_clear():
     """The other door: ``TBOT_MAX_TRADES_PER_DAY=20`` in the host environment. There is no row to
     clear; the line to remove is named instead."""
-    records, config = _boot(env={"TBOT_MAX_TRADES_PER_DAY": "20"})
-    assert config["max_trades_per_day"] == 20
+    records, config = _boot(env={"TBOT_MAX_POSITION_FRACTION": "0.25"})
+    assert config["max_position_fraction"] == 0.25
     errors = _caps_lines(records, logging.ERROR)
     assert len(errors) == 1, [r.getMessage() for r in _caps_lines(records)]
     text = errors[0].getMessage()
-    assert "max_trades_per_day=20 (environment" in text, text
-    assert "TBOT_MAX_TRADES_PER_DAY" in text, text
+    assert "max_position_fraction=0.25 (environment" in text, text
+    assert "TBOT_MAX_POSITION_FRACTION" in text, text
     assert "config_sync" not in text, "an environment line cannot be cleared from the table"
 
 
@@ -316,9 +345,14 @@ def test_the_switches_panel_hid_a_stale_cap_row(tmp_path):
     body = _served(tmp_path, rows=dict(OLD_ROWS), **OLD_ROWS)
     caps = body["cost_gate"]["caps"]
     assert set(caps["values"]) == set(CAP_KEYS)
-    assert caps["stale"] == list(CAP_KEYS)
-    assert caps["problem"] and remedy_for(*CAP_KEYS) in caps["problem"]
+    # the position share is this reading's; the two counts moved again on 19 Oct 2026 and are
+    # judged, with the right "it was 15", by the FRIDAY-MODE reading served beside it
+    assert caps["stale"] == ["max_position_fraction"]
+    assert caps["problem"] and remedy_for("max_position_fraction") in caps["problem"]
     assert caps["severity"] == "error"
+    friday = body["cost_gate"]["friday"]
+    assert friday["stale"] == ["max_trades_per_day", "opening_drive_max_fires_per_day"]
+    assert remedy_for("max_trades_per_day", "opening_drive_max_fires_per_day") in friday["problem"]
 
     clean_dir = tmp_path / "clean"
     clean_dir.mkdir()
@@ -336,7 +370,8 @@ def test_the_page_never_drew_the_stale_cap_sentence(tmp_path):
       renderSwitches({js(stale)});
       __out={{html:__els['costgate'].innerHTML, cls:__els['costgate'].className}};
     """, tmp_path=tmp_path)
-    assert remedy_for(*CAP_KEYS) in out["html"], out["html"]
+    assert remedy_for("max_position_fraction") in out["html"], out["html"]
+    assert remedy_for("max_trades_per_day", "opening_drive_max_fires_per_day") in out["html"]
     assert "warn" in out["cls"]
 
     clean_dir = tmp_path / "clean"

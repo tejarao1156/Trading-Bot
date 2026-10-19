@@ -71,7 +71,13 @@ def _app(tmp_path, tape: Tape, *, env=None, expiry: dt.date = EXPIRY, drive: boo
     """A whole application, network replaced, the Webull bar book replaced by the synthetic tape."""
     from tbot.app import build
 
-    base = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false"}
+    base = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false",
+            # These scenes are about WHICH refusal speaks (one position at a time, a cool-off after
+            # a sale), and each needs a second signal to reach it. FRIDAY-MODE (19 Oct 2026) took
+            # the day's trades and the strategy's fires to one, so the count would speak first; the
+            # two counts are an INPUT here (tests/legacy_friday.py), and a test that means another
+            # passes ``env=``. The one-a-day behaviour has its own tests.
+            "TBOT_MAX_TRADES_PER_DAY": "15", "TBOT_MACD_RSI_MAX_FIRES_PER_DAY": "10"}
     if not drive:
         base["TBOT_OPENING_DRIVE_ENABLED"] = "false"
     app = build({**base, **(env or {})})
@@ -409,12 +415,16 @@ def test_the_existing_proposers_were_edited_by_the_macd_rsi_build():
 BASE_DIGESTS: dict[str, str] = {
     # sha256 of each existing proposer function's source at the base commit ac71dd1, taken before
     # the MACD/RSI build touched anything. An intentional edit to one of them updates its digest in
-    # the same commit.
-    "select_contract": "309e7d278e6c1840a115c043e9bb8299492b4d15f498af744a70c850f4474f8d",
+    # the same commit. FRIDAY-MODE (19 Oct 2026) edited three on purpose and updated their digests here:
+    # `select_contract` and `DriveFilter` (the rich-expiry skip refuses an expiry with no reading; the
+    # float in force reaches the budget) and `_opening_drive_intents` (the float is handed to
+    # `drive_budget`, `select_contract` and `drive_funnel`). The MACD/RSI build's own claim -- it edited
+    # none of them -- is unchanged: `read_drive` and `propose_signal_desk` still match the base commit.
+    "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
     "read_drive": "98fcb2a473a2c6cfa6fc121796d360f7ae179e634c7fe7dd55f46f6ae5281e38",
-    "DriveFilter": "d584d99edcd723fe0efadc51f0c49ea7c7bee7ad84b0f311f587d5691dde0088",
+    "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
     "propose_signal_desk": "4f0b81b5360d4f7aa47bb1d9d2d4a520efce4bc5347b6c60bc33446bfe8e1663",
-    "_opening_drive_intents": "fb681310a784444ff526fc61efdfdc290217470af2940ad30250921ca0b27215",
+    "_opening_drive_intents": "6dc0db4af1de062c95eba6293fb3a86343afe4996dc6b97654261c3ba43b6629",
 }
 
 

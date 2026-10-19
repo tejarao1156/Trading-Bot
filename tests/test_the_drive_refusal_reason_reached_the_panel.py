@@ -50,6 +50,7 @@ from tbot.risk.portfolio import Portfolio
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_cost_gate import LEGACY_COST_GATE
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 
 # The first cycle at which the early drive can price: Thursday 3 Sep 2026,
 # 09:31:49 ET, a book ingested at that second.
@@ -76,6 +77,8 @@ def app(tmp_path):
     # the ladder's one hour on 13 Oct 2026, a 130% a day ceiling, which takes a faster contract
     # from the same chain). This file's subject is the WORDING of a refusal, not the ceiling.
     a.config.update(LEGACY_ENTRY_HORIZON)
+    # And at the $250 cap the budget refusals were measured under (FRIDAY-MODE, 19 Oct 2026).
+    a.config.update(LEGACY_FRIDAY)
     yield a
     a.close()
 

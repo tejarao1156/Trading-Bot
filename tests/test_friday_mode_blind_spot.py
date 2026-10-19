@@ -152,7 +152,8 @@ def test_r10_curve_stopped_at_45_days_whatever_max_dte_was():
     _front, _baseline, curve = eng._term_structure(snap, DAY)
     assert curve is not None and FAR in {e for e, _iv in curve}
 
-    narrow = engine_for(Portfolio(starting_cash=1000.0), config=load_config({}))
+    narrow = engine_for(Portfolio(starting_cash=1000.0),
+                        config=load_config({}) | {"max_dte": 45})
     _f, _b, narrow_curve = narrow._term_structure(snap, DAY)
     assert narrow_curve is None or FAR not in {e for e, _iv in narrow_curve}, (
         "at max_dte 45 the curve is what it always was")

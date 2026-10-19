@@ -141,6 +141,7 @@ from tbot.data.webull_bars import WebullBarBook
 from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
 from tbot.data.webull_chain import (
     WATCH_NOISE_RESERVE,
+    SelectionBand,
     WebullChainBuilder,
     judge_held_quote,
     usable_quote_stamp,
@@ -195,6 +196,7 @@ from tbot.risk.cost_gate import (
     CAP_KEYS,
     COST_GATE_KEYS,
     ENTRY_DECAY_KEYS,
+    FRIDAY_KEYS,
     RICH_BAND_KEYS,
     cost_gate,
     cost_gate_reading,
@@ -5180,6 +5182,27 @@ def _stage_rich_lifted(
                     "unaffected", exc_info=True)
 
 
+def _float_in_force(state: object) -> float | None:
+    """The mandate the book is running on (``Portfolio.float_amount``: the configured capital plus
+    the capital ledger's events), or ``None`` when there is no book to ask.
+
+    FRIDAY-MODE item 4 (19 Oct 2026). **Writer:** ``Application._apply_capital_events`` and the
+    boot replay set it on the portfolio (a deposit takes effect on the next cycle). **Readers:**
+    the opening drive and the MACD/RSI strategy, through ``drive_budget``, ``select_contract``,
+    ``drive_funnel`` and the arms, so the budget they size a contract from is R2's own base and
+    not the declared capital. **Restart:** the replay rebuilds the float from the ledger. **Per
+    venue:** the float is one book, not per venue. Never raises: a book that cannot answer is the
+    declared capital, which is what these functions did before they were given the float.
+    """
+    try:
+        value = getattr(getattr(state, "portfolio", None), "float_amount", None)
+    except Exception:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
 def _stage_arms(
     state: DashboardState, *, reading, snapshot: ChainSnapshot, result: CycleResult,
     config: dict, vols, surface, view, asof: dt.date, now: dt.datetime, budget: float,
@@ -5229,7 +5252,8 @@ def _stage_arms(
             return el.price
 
         res = arm_picks(snapshot, reading, asof=asof, config=config, vols=vols,
-                        budget=budget, priced=priced, held=held, cooled_off=cooled)
+                        budget=budget, priced=priced, held=held, cooled_off=cooled,
+                        float_in_force=_float_in_force(state))
         if res is None:
             return                      # not firing, or the book was refused whole: not a look
         batch = shadow_loop.build_arm_batch(
@@ -5463,7 +5487,8 @@ def _opening_drive_intents(
     # affordable_cap)` hands the lab the desk's whole live cap in a drawdown.
     # See `drive_budget`. `affordable_cap` never raises.
     budget = drive_budget(config, affordable_cap(
-        config, getattr(state, "portfolio", None), getattr(state, "marks", None)))
+        config, getattr(state, "portfolio", None), getattr(state, "marks", None)),
+        _float_in_force(state))
     now = snapshot.ingest_ts
 
     def _offer(q: OptionQuote) -> EntryLimit | None:
@@ -5529,7 +5554,7 @@ def _opening_drive_intents(
 
     quote = select_contract(snapshot, reading, asof=asof, config=config,
                             vols=vols, budget=budget, offered=_offered, held=held,
-                            cooled_off=cooled)
+                            cooled_off=cooled, float_in_force=_float_in_force(state))
     # LEARN-RICH-SHADOW 2: RECORD-ONLY, once per session and direction, whether or not the
     # selection found anything. It prices with its own function (`_offered` above records
     # what the refusal sentences read) and builds no intent; see `_stage_arms`.
@@ -5548,7 +5573,8 @@ def _opening_drive_intents(
         try:
             funnel = drive_funnel(snapshot, reading, asof=asof, config=config,
                                   vols=vols, budget=budget, offered=_offered_price,
-                                  held=held, cooled_off=cooled)
+                                  held=held, cooled_off=cooled,
+                                  float_in_force=_float_in_force(state))
         except Exception:
             log.warning("drive: could not count the selection funnel", exc_info=True)
         line = _no_contract_reason(
@@ -6055,7 +6081,8 @@ def _macd_rsi_intents(
     now = snapshot.ingest_ts
     vols = view.vols if view is not None else None
     budget = drive_budget(config, affordable_cap(
-        config, getattr(state, "portfolio", None), getattr(state, "marks", None)))
+        config, getattr(state, "portfolio", None), getattr(state, "marks", None)),
+        _float_in_force(state))
     held = held_contracts(getattr(state, "portfolio", None))
     cooled = dict(getattr(result, "cooled_off", None) or {})
     reading = DriveReading(
@@ -6087,7 +6114,8 @@ def _macd_rsi_intents(
     longer = [q for q in snapshot.quotes if (q.expiry - asof).days >= min_dte]
     book = snapshot if len(longer) == len(snapshot.quotes) else replace(snapshot, quotes=longer)
     quote = (select_contract(book, reading, asof=asof, config=config, vols=vols,
-                             budget=budget, offered=_offered_price, held=held, cooled_off=cooled)
+                             budget=budget, offered=_offered_price, held=held, cooled_off=cooled,
+                             float_in_force=_float_in_force(state))
              if longer else None)
     if quote is None:
         sentence = None
@@ -6100,7 +6128,7 @@ def _macd_rsi_intents(
             try:
                 funnel = drive_funnel(book, reading, asof=asof, config=config, vols=vols,
                                       budget=budget, offered=_offered_price, held=held,
-                                      cooled_off=cooled)
+                                      cooled_off=cooled, float_in_force=_float_in_force(state))
                 sentence = f"min_dte {min_dte}: {funnel.sentence()}"
             except Exception:
                 log.warning("macd_rsi: could not count the selection funnel", exc_info=True)
@@ -8034,9 +8062,9 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     Never raises: this runs in ``build``, and a reporting fault must not stop the bot.
     """
     try:
-        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS),
-                                built_in, rows, env=env)
-        for key in (*COST_GATE_KEYS, *CAP_KEYS):
+        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS,
+                                 *FRIDAY_KEYS), built_in, rows, env=env)
+        for key in (*COST_GATE_KEYS, *CAP_KEYS, *FRIDAY_KEYS):
             # The value the source asked for, against the one the bot will run with: the prod
             # profile's floor and pin are applied after both, and a source that says
             # "settings row" for a number the profile replaced would be the lie this exists
@@ -8047,11 +8075,26 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
                 sources[key] = (f"{sources[key]}, asked {asked!r}, clamped to "
                                 f"{config[key]!r} by the {config.get('profile', '?')} profile")
         reading = cost_gate_reading(config, sources, remedy=remedy_for)
-        log.info("cost gate: %s. Values and where they came from: %s", reading["text"],
+        log.info("cost gate: %s. Values and where they came from: %s; "
+                 "quick_profit_fraction=%r [%s]", reading["text"],
                  "; ".join(f"{k}={reading['values'][k]!r} [{sources[k]}]"
-                           for k in COST_GATE_KEYS))
+                           for k in COST_GATE_KEYS),
+                 config.get("quick_profit_fraction"), sources["quick_profit_fraction"])
         if reading["problem"]:
             log.error("%s", reading["problem"])
+        # FRIDAY-MODE (19 Oct 2026): the nine keys the operator moved, each with its source, and
+        # -- at ERROR when a row still holds the old default, at WARNING for any other
+        # disagreement -- the ONE command that clears them by name. A row seeded from the old
+        # default outranks the new one and nothing else says so (the 13 Oct caps were silent for
+        # the same reason).
+        friday = reading["friday"]
+        log.info("%s. Values and where they came from: %s", friday["text"],
+                 "; ".join(f"{k}={friday['values'][k]!r} [{sources[k]}]" for k in FRIDAY_KEYS))
+        if friday["problem"]:
+            (log.error if friday["severity"] == "error" else log.warning)(
+                "%s", friday["problem"])
+        if friday["coverage_problem"]:
+            log.warning("%s", friday["coverage_problem"])
         caps = reading["caps"]
         log.info("operator caps: %s", "; ".join(
             f"{k}={caps['values'][k]!r} [{sources[k]}]" for k in CAP_KEYS))
@@ -9261,6 +9304,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                                          and bool(config["held_watch_suspend_warm"])
                                          and not read_only),
                 watch_max_requests_per_60s=int(config["held_watch_max_requests_per_60s"]),
+                # FRIDAY-MODE item 5: the chain fetch's WARM band follows the configuration
+                # (`chain_warm_max_dte`: 90 on paper, 60 on prod). It was a literal 60 inside
+                # `SelectionBand` and this call passed no band, so `max_dte` never moved the
+                # fetch and an expiry past 60 days could never be bought. The HOT band stays at
+                # the dataclass's 45: warm-only to 90 adds no hot request (the scan is already
+                # near its 9.0 s budget), and warm rows are minutes old.
+                band=SelectionBand(warm_max_dte=int(config["chain_warm_max_dte"])),
             )
         else:
             log.error("%s is set, but the shared Webull reader could not be "
@@ -9749,6 +9799,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # `ExitRules` -- tests, the research replays, the Strategy Lab -- is unaffected.
         quick_profit_enabled=bool(config["quick_profit_enabled"]),
         quick_profit_dollars=float(config["quick_profit_dollars"]),
+        # FRIDAY-MODE (19 Oct 2026): the take-profit is the larger of the dollars above and this
+        # share of the price paid; the cost gate reads the same two keys through the same function
+        # (`tbot.risk.exits.quick_profit_target`). ExitRules' own default is 0.0 (the flat tier),
+        # so every other construction -- tests, replays, the Strategy Lab -- is unaffected.
+        quick_profit_fraction=float(config["quick_profit_fraction"]),
         max_hold_hours=float(config["max_hold_hours"]),
         # STACK-1 / DYN-LITE (13 Oct 2026): the stop dial and the early cut of a lot that never
         # got into profit, the one place they reach the engine, off the same post-

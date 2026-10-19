@@ -1000,8 +1000,33 @@ def _budget_share(config: dict) -> float:
     return min(1.0, float(config.get(BUDGET_SHARE_KEY, DEFAULT_BUDGET_SHARE)))
 
 
-def lab_budget(config: dict) -> float:
+def _sizing_capital(config: dict, float_in_force: float | None) -> float:
+    """The capital the drive's declared desk cap is taken of: the larger of the configured
+    ``capital`` and the float in force.
+
+    **Never lower than the configured capital**, and a float that is not a finite positive number
+    is no float: a drawn-down book is the live cap's business (``affordable_cap``, R2's own number,
+    which :func:`drive_budget` takes the smaller of), not a second, lower declared budget. FRIDAY-
+    MODE item 4 (19 Oct 2026): the drive and MACD/RSI sized from the CONFIGURED capital, so a
+    deposit that put R2's cap at $1,500 left their budget at 0.40 x $1,000 = $400
+    (``test_a_deposit_raised_r2s_cap_and_left_the_drives_budget_at_the_declared_float``).
+    """
+    capital = float(config["capital"])
+    if (float_in_force is not None and not isinstance(float_in_force, bool)
+            and isinstance(float_in_force, (int, float)) and math.isfinite(float_in_force)
+            and float_in_force > capital):
+        return float(float_in_force)
+    return capital
+
+
+def lab_budget(config: dict, float_in_force: float | None = None) -> float:
     """The most the drive may spend on one contract.
+
+    ``float_in_force`` is the mandate the book is running on (``Portfolio.float_amount``: the
+    configured capital plus the capital ledger's events). Given, the declared desk cap is taken of
+    the larger of it and ``capital`` (:func:`_sizing_capital`); ``None`` is the declared capital
+    alone, byte for byte what this returned before the argument existed. The live call sites pass it
+    (FRIDAY-MODE item 4); research tools that replay a recorded day do not, on purpose.
 
     ``opening_drive_budget_share`` of the desk's per-contract cap: **100% by
     default** (operator-approved 2026-09-30), so $250 on the declared $1,000
@@ -1013,12 +1038,13 @@ def lab_budget(config: dict) -> float:
     loosened.** R2 still refuses any order above 25% of the float, and
     :func:`_budget_share` never lets the share exceed 1.0.
     """
-    desk = min(float(config["capital"]) * float(config["max_position_fraction"]),
+    desk = min(_sizing_capital(config, float_in_force) * float(config["max_position_fraction"]),
                float(config.get("max_cost_per_contract", 1e9)))
     return desk * _budget_share(config)
 
 
-def drive_budget(config: dict, live_cap: float | None = None) -> float:
+def drive_budget(config: dict, live_cap: float | None = None,
+                 float_in_force: float | None = None) -> float:
     """The drive's budget against what THIS account can pay: the same share.
 
     ``live_cap`` is the desk's per-contract cap measured on live float equity
@@ -1042,7 +1068,7 @@ def drive_budget(config: dict, live_cap: float | None = None) -> float:
     less, and nothing is strictly less than NaN. At the declared float the two
     agree and this is ``lab_budget`` exactly.
     """
-    lab = lab_budget(config)
+    lab = lab_budget(config, float_in_force)
     if live_cap is None:
         return lab
     return min(lab, float(live_cap) * _budget_share(config))
@@ -1691,8 +1717,13 @@ class DriveFilter:
               vols: dict[dt.date, VolReading] | None, budget: float | None,
               offered: Callable[[OptionQuote], float | None] | None,
               held: Collection[str] | None = None,
-              cooled_off: Mapping[str, object] | None = None) -> DriveFilter:
+              cooled_off: Mapping[str, object] | None = None,
+              float_in_force: float | None = None) -> DriveFilter:
         """The constants of one selection. ``reading`` must be a firing reading.
+
+        ``float_in_force`` (FRIDAY-MODE item 4) is the book's mandate, handed to
+        :func:`lab_budget` so the budget the caller computed with it
+        (:func:`drive_budget`) is not clamped back to the declared capital here.
 
         ``cooled_off`` is the engine's ``{occ: CoolOff}`` for this cycle; ``None`` and empty are
         the selection as before the argument existed.
@@ -1705,8 +1736,8 @@ class DriveFilter:
         # `lab_budget` FIRST: `min` keeps its first argument unless a later one is
         # strictly less, so a NaN from a broken equity read falls back to the lab
         # budget rather than admitting every ask (`ask * 100 > nan` is False).
-        budget = (lab_budget(config) if budget is None
-                  else min(lab_budget(config), float(budget)))
+        budget = (lab_budget(config, float_in_force) if budget is None
+                  else min(lab_budget(config, float_in_force), float(budget)))
 
         # The decay ceiling the desk path already enforces, derived from the exit
         # ladder rather than chosen: a position held the full `max_hold_hours`
@@ -1924,8 +1955,13 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
                     offered: Callable[[OptionQuote], float | None] | None = None,
                     held: Collection[str] | None = None,
                     cooled_off: Mapping[str, object] | None = None,
+                    float_in_force: float | None = None,
                     ) -> OptionQuote | None:
     """The one contract the lab may buy on this drive, or ``None``.
+
+    ``float_in_force`` (FRIDAY-MODE item 4) is the book's mandate; see :func:`lab_budget`. The
+    funnel and the arms take the same argument, so the sentence the operator reads is the
+    decision's own arithmetic. ``None`` is the declared capital, as before.
 
     ``held`` (DRIVE-NEXT-BEST) is the OCC symbols the book already holds. A held contract is
     not a candidate for a second lot: it is removed from the candidate set before the highest
@@ -2054,7 +2090,8 @@ def select_contract(snapshot: ChainSnapshot, reading: DriveReading, *,
         log.info("opening drive: no contract selected, %s", stale)
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered, held=held, cooled_off=cooled_off)
+                            budget=budget, offered=offered, held=held, cooled_off=cooled_off,
+                            float_in_force=float_in_force)
 
     affordable: dict[dt.date, list[OptionQuote]] = {}
     for q in snapshot.quotes:
@@ -2448,6 +2485,7 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
                  offered: Callable[[OptionQuote], float | None] | None = None,
                  held: Collection[str] | None = None,
                  cooled_off: Mapping[str, object] | None = None,
+                 float_in_force: float | None = None,
                  ) -> DriveFunnel | None:
     """Why :func:`select_contract` found nothing on this book: its own stages, counted.
 
@@ -2470,7 +2508,8 @@ def drive_funnel(snapshot: ChainSnapshot, reading: DriveReading, *,
     if book_refusal(snapshot, reading) is not None:
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols,
-                            budget=budget, offered=offered, held=held, cooled_off=cooled_off)
+                            budget=budget, offered=offered, held=held, cooled_off=cooled_off,
+                            float_in_force=float_in_force)
 
     removed: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
     alone: dict[str, list[OptionQuote]] = {s: [] for s in STAGES}
@@ -2587,7 +2626,8 @@ def arm_picks(snapshot: ChainSnapshot, reading: DriveReading, *, asof: dt.date, 
               budget: float | None = None,
               priced: Callable[[OptionQuote], float | None] | None = None,
               held: Collection[str] | None = None,
-              cooled_off: Mapping[str, object] | None = None) -> ArmResult | None:
+              cooled_off: Mapping[str, object] | None = None,
+              float_in_force: float | None = None) -> ArmResult | None:
     """The contract each arm would take on this book, with the cost gate, the spread rule and
     the rich-expiry skip LIFTED and every other stage kept.
 
@@ -2612,7 +2652,8 @@ def arm_picks(snapshot: ChainSnapshot, reading: DriveReading, *, asof: dt.date, 
     if book_refusal(snapshot, reading) is not None:
         return None
     flt = DriveFilter.build(reading, asof=asof, config=config, vols=vols, budget=budget,
-                            offered=priced, held=held, cooled_off=cooled_off)
+                            offered=priced, held=held, cooled_off=cooled_off,
+                            float_in_force=float_in_force)
     spread_lifted = {**config, "max_spread_fraction": math.inf}
     found: list[ArmCandidate] = []
     unpriced = unreadable = 0

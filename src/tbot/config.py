@@ -232,7 +232,14 @@ DEFAULTS: dict[str, Any] = {
     # $450 x 5% = $22.50 against a $25.00 friction budget: 11% of headroom,
     # which is the same ratio the $1,000 book had ($45 against $50). $500 would
     # make the two exactly equal, which is the contradiction itself.
-    "daily_trading_budget": 900.0,
+    # FRIDAY-MODE (the operator, 19 Oct 2026, paper money): 900 -> 1500, to match the per-contract
+    # cap below -- one $1,500 contract would otherwise exhaust a $900 day in R16 ("would spend
+    # $1,500 today, over the $900"), and a test fails if the budget is ever below the cap. One new
+    # trade a day (`max_trades_per_day` 1) means no more is needed, and the budget is the only
+    # dollar cap on a day's total, so it is NOT raised above the cap. A prod profile keeps 900
+    # (`PROD_CEILINGS`, from `PRE_FRIDAY`). A settings row of 900 outranks this value: the boot
+    # names it (`tbot.risk.cost_gate.FRIDAY_KEYS`); docs/friday-mode.md has the deployment order.
+    "daily_trading_budget": 1500.0,
     # Operator, 2026-09-17: "Max 20 trades." Previously 500, which was no
     # practical limit at all -- nothing in this bot's history has come close to
     # it, so it never refused anything. R16 (risk/rules.py) is the enforcement:
@@ -258,7 +265,14 @@ DEFAULTS: dict[str, Any] = {
     # `ConfigTable.seed` writes rows ON CONFLICT DO NOTHING, so the live table almost
     # certainly holds it. The boot names it (`tbot.risk.cost_gate.CAP_KEYS`);
     # deployment order is in CLAUDE.md section 4 and docs/gaps.md section 13.
-    "max_trades_per_day": 15,
+    # FRIDAY-MODE (the operator, 19 Oct 2026): "max 1 new trade per day". 15 -> 1, the whole bot:
+    # R16 is the one account-wide counter (it counts FILLED entries, is re-seeded from the ledger
+    # after a restart, and never counts an exit), so the drive, MACD/RSI, the signal desk and the
+    # news path share the one trade. A refused or unfilled entry does not use it; a filled entry
+    # that is then stopped out does, so there is no second try that day. Prod takes the lower
+    # number too (the precedent of 13 Oct: a lower count is the safe direction, so no ceiling). A
+    # row of 15 outranks this; the boot names it. Rollback: set `max_trades_per_day` 15.
+    "max_trades_per_day": 1,
     # $250: the per-position limit exactly, so the cap and the fraction agree
     # rather than one quietly making the other unreachable.
     # `capital x max_position_fraction` = $500 x 0.50 = $250, and
@@ -270,7 +284,15 @@ DEFAULTS: dict[str, Any] = {
     # cap. The measured universe is therefore unchanged too: 101 affordable
     # contracts through the liquidity gate and 47 in the delta band on the live
     # chain 2026-09-14, with the highest reachable |delta| 0.356.
-    "max_cost_per_contract": 250.0,
+    # FRIDAY-MODE (the operator, 19 Oct 2026, paper money): 250 -> 1500, "per-trade limit up to
+    # $1,500". **Not a capability on its own, and said so:** R6 refused every contract above
+    # about $500 at a flat $12 tier (0 of 350,573 recorded Webull rows), so this number only
+    # means something together with `quick_profit_fraction` below, which scales the gate. R2's cap
+    # is `min(base x max_position_fraction, this)`: at the declared $1,000 capital the drive's
+    # budget is 0.40 x 1,000 = $400 until the deposit is on the book (`lab_budget` reads the float
+    # in force, FRIDAY-MODE item 4). A prod profile keeps 250 (`PROD_CEILINGS`). A row of 250
+    # outranks this; the boot names it. Rollback: set `max_cost_per_contract` 250.
+    "max_cost_per_contract": 1500.0,
     # 2026-10-13, operator: "you can increase the buying cap". 0.25 -> 0.40, on
     # PAPER money only: `PROD_CEILINGS` holds a prod profile (and any real-money
     # venue's credentials, which force prod) at the previous 0.25, so the real
@@ -386,7 +408,19 @@ DEFAULTS: dict[str, Any] = {
     # already reading it. ENV_OVERRIDES is built from these keys, so while the
     # key was missing TBOT_MAX_DTE mapped to nothing and was dropped without a
     # word, which left 45 as a ceiling no operator could move.
-    "max_dte": 45,
+    # FRIDAY-MODE (the operator, 19 Oct 2026, paper money): "expiries up to 90 days", 45 -> 90.
+    # Three more things move with it and are NOT the same key: the chain fetch's warm band
+    # (`chain_warm_max_dte`; the hot band stays 45), the recorder's band (`option_book_max_dte`)
+    # and the volatility surface's window (`volatility.reading_dte`, which now follows this value;
+    # until 19 Oct an expiry past 45 days had no reading and passed the rich-expiry skip as "not
+    # rich"). A prod profile keeps 45 (`PROD_CEILINGS`). Rollback: set `max_dte` 45.
+    "max_dte": 90,
+    # The chain builder's WARM band, in days to expiry (FRIDAY-MODE item 5). Until 19 Oct 2026 it
+    # was a literal 60 in `SelectionBand` and `app.py` passed no band, so `max_dte` never moved
+    # the fetch. The HOT band stays 45 (a hot request is one of the ~24 a cycle; warm-only to 90
+    # adds none, and the live scan is already near its 9.0 s budget). Warm rows are minutes old
+    # (median 183 s on 19 Oct). Paper 90; prod keeps 60 (`PROD_CEILINGS`). Rollback: set 60.
+    "chain_warm_max_dte": 90,
     # --- profit target and cost budget (PRD 7.2 R6/R7) ---
     #
     # QUICK-PROFIT: the operator's override of the cost gate and the exit ladder,
@@ -436,6 +470,18 @@ DEFAULTS: dict[str, Any] = {
     "target_friction_multiple": 4.0,
     "quick_profit_enabled": True,
     "quick_profit_dollars": 12.0,
+    # FRIDAY-MODE (the operator, 19 Oct 2026, paper money): "Take-profit scales with price". A
+    # lot's take-profit is `max(quick_profit_dollars, quick_profit_fraction x price paid x 100)`
+    # dollars a contract (`tbot.risk.exits.quick_profit_target`): a $1,500 contract sells at +$60,
+    # a contract under $300 keeps the $12. The exit ladder AND the cost gate call that one
+    # function, so R6 compares the figure the exit sells at. At 0.04 the gate's friction ceiling
+    # for a $15.00 contract is $60 / 4 = $15.00, against $3.00 at the flat tier. **A hypothesis
+    # acted on by decision, not a finding:** the 49-trade record that chose $12 was on cheap
+    # contracts; the hit rate of a 4% target on a $1,500 contract is unmeasured, and the
+    # repository's evidence on long-dated contracts is negative (M5, credence 0.5%). Bounds 0 to
+    # 0.10; 0 is the pre-Friday tier. A prod profile is pinned to 0 (`PROD_PINNED`). Rollback: set
+    # `quick_profit_fraction` 0.
+    "quick_profit_fraction": 0.04,
     "max_hold_hours": 1.0,
     # A contract sold for a quick profit is not bought straight back for this many trading
     # minutes (QUICK-PROFIT-2, F10). A loss has had a cooling-off since the first week; a
@@ -1319,7 +1365,11 @@ DEFAULTS: dict[str, Any] = {
     # limits that actually bind, which is the right way round. It equals the
     # day's trade ceiling so the drive is never the thing that stops a day the
     # other guards still allow. A stale row of 8 outranks it (see the key above).
-    "opening_drive_max_fires_per_day": 15,
+    # FRIDAY-MODE (19 Oct 2026): 15 -> 1, with `max_trades_per_day`. A fire cap above the day's
+    # trade cap is a number nothing can reach (`tests/test_the_operator_caps.py`), and "fires 0
+    # of 1" keeps the page honest. Prod was already 1. A row of 15 outranks this; the boot names
+    # it. Rollback: set 15.
+    "opening_drive_max_fires_per_day": 1,
     # 30 minutes. It was 120 -- deliberately equal to `max_hold_hours` -- so the
     # previous position had closed and its outcome was a separate fact before
     # another could open. **Five concurrent slots removed that reason.** The
@@ -1505,7 +1555,9 @@ DEFAULTS: dict[str, Any] = {
     # paper (the operator's decision, 18 Oct 2026; the row-door bound is 1 to 15). The day's
     # other caps (R16's trades a day, concurrent exposure, buying power) still apply, and they
     # bind first: this is a ceiling the clock and those caps may never reach, not a target.
-    "macd_rsi_max_fires_per_day": 10,
+    # FRIDAY-MODE (19 Oct 2026): 10 -> 1, with `max_trades_per_day` (the same guard as the drive's
+    # fire cap). The strategy is pinned off on prod. Rollback: set 10.
+    "macd_rsi_max_fires_per_day": 1,
     # Minutes before a contract this strategy has just sold may be bought again; zero is inside
     # the range and means no cool-off. Entry-side only.
     "macd_rsi_cooloff_min": 15.0,
@@ -1682,7 +1734,10 @@ DEFAULTS: dict[str, Any] = {
     # nobody computed.
     "option_book_min_abs_delta": 0.02,
     "option_book_max_abs_delta": 0.70,
-    "option_book_max_dte": 60,
+    # FRIDAY-MODE (19 Oct 2026): 60 -> 90 so the recorder keeps the expiries the bot may now buy
+    # (the cost is a few percent of the 7 to 8 MB a day). It is a recording band, not a trading
+    # limit, but a prod profile keeps 60 (`PROD_CEILINGS`): prod's files are what they were.
+    "option_book_max_dte": 90,
     # Part files merged into one. Half an hour at the 60-second cadence, and 1
     # means never merge. One file per cycle is 390 files a session and 97,500 a
     # year, and the contract identifiers are byte-identical across every
@@ -1984,6 +2039,50 @@ these cannot be told from a stale seeded one, so naming it for clearing is the r
 the way back is to set them again after clearing.
 """
 
+PRE_FRIDAY: dict[str, Any] = {
+    "max_cost_per_contract": 250.0,
+    "daily_trading_budget": 900.0,
+    "max_trades_per_day": 15,
+    "opening_drive_max_fires_per_day": 15,
+    "macd_rsi_max_fires_per_day": 10,
+    "max_dte": 45,
+    "chain_warm_max_dte": 60,
+    "option_book_max_dte": 60,
+    "quick_profit_fraction": 0.0,
+}
+"""The nine values as they stood before the operator's FRIDAY-MODE of 19 Oct 2026.
+
+Declared ONCE, as literals (a pin must not move if a shipped default one day does), for the four
+things that need it: the prod ceilings and the prod pin (the mode is PAPER money, so prod keeps
+exactly these at every door: the environment, a settings row, a credential and the defaults), the
+boot's report of a row that still holds one (:data:`tbot.risk.cost_gate.FRIDAY_KEYS`: a row outranks
+the new default and, being seeded ``ON CONFLICT DO NOTHING``, almost certainly does), the documented
+rollback (:data:`FRIDAY_ROLLBACK`: SET these rows, then restart) and the Switches page. **Not**
+added to :data:`PREVIOUS_CAPS`, whose three keys feed the 13 Oct report and are pinned by a test:
+this is a second, dated record, not an edit of the first.
+
+``max_trades_per_day`` 15 and the two fire counts are the rollback values, not the prod values:
+prod takes the LOWER number (1), the precedent of 13 Oct 2026 (a lower count is the safe direction,
+so no ceiling), and the drive's fire cap is already clamped to 1 there.
+"""
+
+FRIDAY_NEW_KEYS: frozenset[str] = frozenset({"quick_profit_fraction", "chain_warm_max_dte"})
+"""The FRIDAY-MODE keys that did not exist before it. No earlier boot can have seeded a stale copy
+of the rollback value, so a row at it is always the operator going back (the entry decay horizon's
+rule); every other key in :data:`PRE_FRIDAY` is OLD and every table seeded before 19 Oct 2026
+holds its old value (the DRIVE-TRIGGER ambiguity)."""
+
+FRIDAY_ROLLBACK: dict[str, Any] = {k: v for k, v in PRE_FRIDAY.items()
+                                   if k != "option_book_max_dte"}
+"""The eight rows that put the bot back as it was on 18 Oct 2026 (FRIDAY-MODE): SET them, restart.
+
+**Rows to keep, not rows to clear:** the built-in defaults ARE the mode, so deleting a rollback row
+re-seeds it and silently undoes the rollback. :func:`standing_rollback_rows` names them so
+:mod:`tbot.storage.config_sync` leaves them through a bare ``--apply``. The recorder's band
+(``option_book_max_dte``) is not here: it records and decides nothing, and a stale 60 should be
+cleared. A prod profile runs :data:`PRE_FRIDAY` regardless (:data:`PROD_CEILINGS`, :data:`PROD_PINNED`).
+"""
+
 HELD_WATCH_MODES: tuple[str, ...] = ("off", "publish")
 """The values ``held_watch_mode`` may hold, from ANY source (HELD-WATCH-A).
 
@@ -2079,6 +2178,15 @@ PROD_CEILINGS: dict[str, float] = {
     # The operator's 13 Oct 2026 "buying cap" increase (0.25 -> 0.40) is paper money. The prod
     # ceiling is the value it had, taken from PREVIOUS_CAPS so the two cannot differ.
     "max_position_fraction": PREVIOUS_CAPS["max_position_fraction"],
+    # FRIDAY-MODE (19 Oct 2026): the bigger contract, the bigger day, the longer expiries and the
+    # wider chain fetch are PAPER money. Prod keeps the values it had, from the one constant
+    # (`PRE_FRIDAY`). For all five a LOWER number is the safer one: a smaller contract, a smaller
+    # day, a shorter window, a narrower fetch, a shorter record.
+    "max_cost_per_contract": PRE_FRIDAY["max_cost_per_contract"],
+    "daily_trading_budget": PRE_FRIDAY["daily_trading_budget"],
+    "max_dte": PRE_FRIDAY["max_dte"],
+    "chain_warm_max_dte": PRE_FRIDAY["chain_warm_max_dte"],
+    "option_book_max_dte": PRE_FRIDAY["option_book_max_dte"],
 }
 """The most a prod day or a prod drawdown may ever be allowed to lose.
 
@@ -2143,6 +2251,22 @@ all, so ``TBOT_QUICK_PROFIT_DOLLARS=0.5`` -- a take-profit that nets under the r
 -- and ``TBOT_MAX_HOLD_HOURS=99`` loaded without a word while the same values in a row were
 refused (``test_an_environment_value_outside_the_bounds_was_accepted``). The reasons for each
 end are written where the row's bound is, in ``config_table``.
+"""
+
+FRIDAY_RANGES: dict[str, tuple[float, float]] = {
+    "quick_profit_fraction": (0.0, 0.10),
+    "chain_warm_max_dte": (45, 120),
+}
+"""The closed range each of FRIDAY-MODE's two new numbers may take, from ANY source.
+
+Declared once and read by both doors, as :data:`QUICK_PROFIT_RANGES` is: ``config_table.BOUNDS`` (a
+shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` variable). ``quick_profit_fraction`` 0
+to 0.10: zero is the pre-Friday tier (the rollback and what prod runs) and must be inside; above
+a tenth of the premium the take-profit is a slow target on every contract (the +50% ladder rung
+is the ceiling), and 0.04 is inside. ``chain_warm_max_dte`` 45 to 120: the floor is the hot band (a
+warm band under it would be a subset of the hot one and fetch nothing new), the ceiling is where
+the warm sweep list (6 requests a cycle) would take longer than the quotes live; 60 (the rollback,
+and prod) and 90 are inside.
 """
 
 DYN_LITE_RANGES: dict[str, tuple[float, float]] = {
@@ -2544,6 +2668,23 @@ nothing to clear": the boot names it every start with the command that clears it
 :func:`tbot.storage.config_sync.describe` says the same. Naming it on the command line clears it.
 """
 
+OLD_KEY_ROLLBACKS: dict[str, Any] = {
+    **DRIVE_TRIGGER_ROLLBACK,
+    **{k: v for k, v in FRIDAY_ROLLBACK.items() if k not in FRIDAY_NEW_KEYS},
+}
+"""Every rollback row whose KEY is old, so a row at the rollback value is also what an earlier
+seeding wrote and a value cannot say which (the DRIVE-TRIGGER ambiguity): the drive's two and
+FRIDAY-MODE's six old keys. :mod:`tbot.storage.config_sync` keeps them through a bare ``--apply``
+and never calls them "kept on purpose, nothing to clear"; the boot names them with the command that
+clears them by name."""
+
+OLD_KEY_SINCE: dict[str, str] = {
+    **dict.fromkeys(DRIVE_TRIGGER_ROLLBACK, "13 Oct 2026"),
+    **dict.fromkeys((k for k in FRIDAY_ROLLBACK if k not in FRIDAY_NEW_KEYS), "19 Oct 2026"),
+}
+"""The date each key in :data:`OLD_KEY_ROLLBACKS` last changed, for the sentence that says the row
+holds "the value from before" it."""
+
 PROD_FLOORS: dict[str, float] = {
     "target_friction_multiple": QUICK_PROFIT_ROLLBACK["target_friction_multiple"],
 }
@@ -2580,6 +2721,11 @@ PROD_PINNED: dict[str, Any] = {
     # admits the contracts the drive was measured to lose on). Prod keeps the two hours the
     # filters were derived for, whatever a row or a line says.
     "entry_decay_horizon_hours": ENTRY_DECAY_PROD_HOURS,
+    # FRIDAY-MODE (19 Oct 2026): a take-profit that scales with the price paid is the paper
+    # account's own decision ("Prod unchanged"). Prod keeps the flat tier (and the tier is off
+    # there anyway): zero, whatever a row or a line says. The size and window dials are CEILINGS
+    # (`PROD_CEILINGS`), because for those a lower number is the safe direction.
+    "quick_profit_fraction": PRE_FRIDAY["quick_profit_fraction"],
 }
 """Keys a PROD profile runs at exactly the pre-override value, whatever any source says.
 
@@ -2626,6 +2772,17 @@ caught here; :func:`_refuse_meaningless` is what keeps an explicit zero
 elsewhere in the file from being confused with one that arrived by typo.
 """
 
+_PROD_ZERO_IS_NO_LIMIT = frozenset({"max_cost_per_contract", "daily_trading_budget"})
+"""The prod ceilings where ZERO means no limit rather than a tight one (FRIDAY-MODE, 19 Oct 2026).
+
+R16 reads ``if max_contract`` and ``if budget``, so ``0`` on either is *no* limit (see
+:data:`_POSITIVE_ONLY`'s docstring), and an environment line may hold it (a settings row cannot: its
+bound floors at 10). The plain clamp (``asked > ceiling``) keeps a zero, because zero is arithmetically
+less than the ceiling -- so a prod host with ``TBOT_MAX_COST_PER_CONTRACT=0`` would have run with NO
+per-contract limit under a ceiling that exists to hold it at $250. Zero is loose here, as a negative
+is on the two brakes (:data:`_PROD_BRAKES`). A negative stays tight: it refuses every trade.
+"""
+
 _BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
 _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
@@ -2633,6 +2790,7 @@ _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 ENV_RANGES: dict[str, tuple[float, float]] = {
     "drawdown_halt_fraction": (0.0, 1.0),
     **QUICK_PROFIT_RANGES,
+    **FRIDAY_RANGES,
     **DYN_LITE_RANGES,
     **GIVEBACK_RANGES,
     **ENTRY_DECAY_RANGES,
@@ -3040,6 +3198,12 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # and `config_sync.describe` and the boot line never call it "kept on purpose".
     kept |= frozenset(k for k, v in DRIVE_TRIGGER_ROLLBACK.items()
                       if k in rows and rows[k] == v)
+    # FRIDAY-MODE (19 Oct 2026): the way back is eight rows, deliberate in either state of every
+    # switch above. The two NEW keys' rollback values cannot have been seeded by an old default; the
+    # six OLD keys' can (`OLD_KEY_ROLLBACKS`), and are kept all the same: a bare `--apply` must
+    # never undo a rollback, and the boot and `config_sync.describe` say they may be stale.
+    kept |= frozenset(k for k, v in FRIDAY_ROLLBACK.items()
+                      if k in rows and type(rows[k]) is type(v) and rows[k] == v)
     master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))
     switch = rows.get(master, config.get(master))
     if switch is QUICK_PROFIT_ROLLBACK[master]:
@@ -3262,7 +3426,8 @@ def enforce_profile(cfg: dict[str, Any],
             # overlay that never passed through that layer, so the checks stay
             # here too.)
             loose = (not math.isfinite(asked) or asked > ceiling
-                     or (key in _PROD_BRAKES and asked < 0))
+                     or (key in _PROD_BRAKES and asked < 0)
+                     or (key in _PROD_ZERO_IS_NO_LIMIT and asked == 0))
             if loose:
                 log.warning(
                     "prod: %s=%s is looser than the %s ceiling; using %s. Prod "

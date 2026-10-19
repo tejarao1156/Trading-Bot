@@ -45,6 +45,7 @@ tool that spelled one out would make an unread key look wired up.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import logging
 from collections.abc import Iterable, Mapping
@@ -53,7 +54,8 @@ from typing import Any
 
 from tbot.config import (
     DEFAULTS,
-    DRIVE_TRIGGER_ROLLBACK,
+    OLD_KEY_ROLLBACKS,
+    OLD_KEY_SINCE,
     enforce_profile,
     env_set_keys,
     load_config,
@@ -135,14 +137,14 @@ def describe(drifted: Mapping[str, tuple[Any, Any]], *,
     kept = set(deliberate)
     out = []
     for key, (row, built_in) in sorted(drifted.items()):
-        if key in kept and key in DRIVE_TRIGGER_ROLLBACK:
-            # DRIVE-TRIGGER: an OLD key. A row at the old value is the documented rollback AND
-            # what every table seeded before 13 Oct 2026 holds, and a value cannot say which.
-            # Kept through a bare `--apply`, but never described as "nothing to clear".
+        if key in kept and key in OLD_KEY_ROLLBACKS:
+            # DRIVE-TRIGGER and FRIDAY-MODE: an OLD key. A row at the old value is the documented
+            # rollback AND what every table seeded before the change holds, and a value cannot say
+            # which. Kept through a bare `--apply`, but never described as "nothing to clear".
             out.append(
                 f"{key}: the settings table says {row!r} and the built-in configuration says "
                 f"{built_in!r}, and the table wins. {row!r} is the value this key held before "
-                f"13 Oct 2026, so this row is EITHER the operator's rollback (set it to go back; "
+                f"{OLD_KEY_SINCE[key]}, so this row is EITHER the operator's rollback (set it to go back; "
                 f"nothing to do) OR a copy an earlier boot seeded (then the new value is NOT "
                 f"running), and a value cannot say which. A bare --apply keeps it. If it was "
                 f"seeded, clear it by name: {remedy_for(key)}")
@@ -233,7 +235,7 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
         for key, line in zip(sorted(drift(config, usable)),
                              describe(drift(config, usable), deliberate=kept),
                              strict=True):
-            (log.info if key in kept and key not in DRIVE_TRIGGER_ROLLBACK
+            (log.info if key in kept and key not in OLD_KEY_ROLLBACKS
              else log.warning)("%s", line)
         merged.update(usable)
         offered = set(usable)
@@ -430,14 +432,18 @@ def main(argv: list[str] | None = None, *, table: Any = None,
     # DRIVE-TRIGGER: OLD keys whose rollback value is also an earlier seeding's. Kept from a bare
     # `--apply` (it must never undo a rollback) but never reported as clean: a read-only check
     # exits non-zero while one stands, because nothing here can tell it from a stale copy.
-    ambiguous = sorted(k for k in kept if k in DRIVE_TRIGGER_ROLLBACK and k in disagreeing)
-    plain = sorted(k for k in kept if k not in DRIVE_TRIGGER_ROLLBACK)
+    ambiguous = sorted(k for k in kept if k in OLD_KEY_ROLLBACKS and k in disagreeing)
+    plain = sorted(k for k in kept if k not in OLD_KEY_ROLLBACKS)
+    # The date the ambiguous rows' values date from: one date when they share it (the sentence the
+    # drive-trigger rows always had), both when a Friday row stands beside a drive-trigger one.
+    since = " and ".join(sorted({OLD_KEY_SINCE[k] for k in ambiguous},
+                                key=lambda d: dt.datetime.strptime(d, "%d %b %Y")))
     if not actionable:
         print("the settings table agrees with the built-in configuration"
               + (f", except the documented rollback rows, which stand: "
                  f"{', '.join(plain)}" if plain else ""))
         if ambiguous and not args.keys:
-            print(f"\nnot clean: {', '.join(ambiguous)} hold the value from before 13 Oct 2026 "
+            print(f"\nnot clean: {', '.join(ambiguous)} hold the value from before {since} "
                   f"and outrank the new default; a bare --apply keeps them. If they were "
                   f"seeded rather than chosen, clear them by name: {remedy_for(*ambiguous)}")
             return 1
@@ -457,8 +463,8 @@ def main(argv: list[str] | None = None, *, table: Any = None,
         print(f"  ! {complaint}")
     remaining = {k: v for k, v in actionable.items() if k not in set(wanted)}
     if ambiguous and not args.keys:
-        print(f"not cleared, on purpose: {', '.join(ambiguous)} (the value from before 13 Oct "
-              f"2026; kept in case it is the rollback). To clear: {remedy_for(*ambiguous)}")
+        print(f"not cleared, on purpose: {', '.join(ambiguous)} (the value from before {since}; "
+              f"kept in case it is the rollback). To clear: {remedy_for(*ambiguous)}")
     return 1 if remaining or result.complaints or (ambiguous and not args.keys) else 0
 
 

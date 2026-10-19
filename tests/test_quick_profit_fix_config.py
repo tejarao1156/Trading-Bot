@@ -105,10 +105,13 @@ def test_the_prod_pins_and_floors_come_from_the_documented_rollback():
     # account's own decision; prod keeps the ladder it was measured on (no give-back, the ladder's
     # own 0.50 stop, no chart-reading exit). Their values come from `PROFIT_TURN_ROLLBACK` /
     # `TREND_ROLLBACK`, never a second literal (tests/test_profit_turn.py has the doors).
+    # `quick_profit_fraction` joined on 19 Oct 2026 (FRIDAY-MODE): a take-profit that scales with
+    # the price paid is the paper account's own decision; prod keeps the flat tier (zero), taken
+    # from `PRE_FRIDAY`, never a second literal (tests/test_friday_mode_take_profit.py has the doors).
     assert PROD_PINNED == {"quick_profit_enabled": False, "max_hold_hours": 2.0,
                            "loser_cut_enabled": False, "entry_decay_horizon_hours": 2.0,
                            "giveback_enabled": False, "stop_fraction": 0.50,
-                           "exit_trend_mode": "off"}
+                           "exit_trend_mode": "off", "quick_profit_fraction": 0.0}
     assert PROD_PINNED["entry_decay_horizon_hours"] == QUICK_PROFIT_ROLLBACK["max_hold_hours"]
     assert dict(QUICK_PROFIT_ROLLBACK) == {
         "quick_profit_enabled": False, "target_friction_multiple": 10.0, "max_hold_hours": 2.0}

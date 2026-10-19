@@ -215,6 +215,63 @@ request conflicts with one, say so before building.
   --apply stop_fraction`), then start; the boot names the row. Detail, writers,
   readers and restart behaviour: `docs/profit-turn.md`. Every other rule in
   this section stands.
+  *Friday mode, 2026-10-19 (FRIDAY-MODE), paper account only:* the operator's
+  words, each as written on 19 Oct 2026. "why can you before lower priced once?
+  can you make one trade per day profitiable trade max of 1500$ per contract and
+  make money to seell?" He chose "Yes, add capital to $5,000", whose option text
+  read: "Paper only. Bot capital $1,000 -> $5,000; per-trade limit up to $1,500;
+  max 1 new trade per day; expiries up to 90 days; take-profit and the 25% stop
+  stay; flatten by 15:40 stays. Prod stays pinned to today's limits." Told that
+  the cost gate refuses every $500-$1,500 contract, he chose "Take-profit scales
+  with price (Recommended)", whose option text read: "Paper only. Take-profit =
+  the larger of $12 and 4% of the price paid (a $1,500 contract sells at +$60).
+  Cheap contracts keep $12. The gate scales the same way, so 74% of $500-$1,500
+  contracts pass. New dial, built and checked tonight. Prod unchanged." The same
+  day he kept the earnings blackout R17 and the rich-expiry band 0.09; neither
+  moves. What changes, on paper: (1) a lot's take-profit is
+  `max(quick_profit_dollars, quick_profit_fraction x price paid x 100)`
+  (`quick_profit_fraction` 0.04, bounds 0 to 0.10), ONE function
+  (`tbot.risk.exits.quick_profit_target`) called by the exit ladder and by the
+  cost gate (`tbot.risk.cost_gate`, so by R6, the opening drive, the signal desk,
+  the candidate funnel and the page alike): the multiple stays 4, the $12 is the
+  floor, and above a $300 contract a spread passes only if it is at most 1% of
+  the ask; (2) `max_cost_per_contract` 250 to 1500 and `daily_trading_budget`
+  900 to 1500; (3) `max_trades_per_day` 15 to 1, the whole bot (R16), with
+  `opening_drive_max_fires_per_day` and `macd_rsi_max_fires_per_day` at 1;
+  (4) the drive's and MACD/RSI's budget follows the float in force and not the
+  declared capital; (5) `max_dte` 45 to 90, the chain fetch's warm band
+  (`chain_warm_max_dte`, new) 60 to 90 with the hot band at 45, and the recorder
+  `option_book_max_dte` 60 to 90; (6) a defect fixed: the volatility surface
+  stopped at 45 days and the rich-expiry skip read an expiry with no reading as
+  "not rich"; the surface now reads to the traded window and an expiry with no
+  reading is refused by name. **Paper only, and enforced:** a prod profile, or
+  any real-money venue's credentials, keeps 250, 900, 45, 60 and 60 as ceilings
+  (`PROD_CEILINGS`, from `PRE_FRIDAY`; a zero, which R16 reads as no limit, is
+  replaced) and the fraction pinned at 0, whatever the environment or a settings
+  row says; the day's trade count takes the lower number, 1, on prod too, so
+  prod is tighter than before, not pinned to 15. **Not claimed:** any edge. The
+  repository's evidence on long-dated contracts is negative (M5, credence 0.5%);
+  the 49-trade record that chose $12 was on cheap contracts; the hit rate of a
+  +4% target on a $1,500 contract is unmeasured. The "74%" in the option text is
+  the flat-$60 row of the research table: at 4% of the price paid the recorded
+  books give 5.5% of the $500-$1,500 rows through R6 (1.6% under $1,000, 12.7%
+  from $1,000), against 0% at the flat $12; at least one passes in 94% of
+  snapshots (`docs/friday-mode.md` section 6). A decision acted on by the
+  operator, a hypothesis. Rollback needs no deploy and is eight rows to **set**,
+  not clear: `quick_profit_fraction` 0, `max_cost_per_contract` 250,
+  `daily_trading_budget` 900, `max_trades_per_day` 15,
+  `opening_drive_max_fires_per_day` 15, `macd_rsi_max_fires_per_day` 10,
+  `max_dte` 45 and `chain_warm_max_dte` 60 (or the `TBOT_*` lines), then a
+  restart; a bare `config_sync --apply` leaves them (`standing_rollback_rows`).
+  **Deployment order:** a row seeded from an old default outranks the new one --
+  merge, clear BY NAME the rows the dry run names (`python -m
+  tbot.storage.config_sync --apply max_cost_per_contract daily_trading_budget
+  max_trades_per_day opening_drive_max_fires_per_day macd_rsi_max_fires_per_day
+  max_dte option_book_max_dte`), then the deposit after 16:00 ET (`python -m
+  tbot.capital add 4000 --allow-large`, a ledger event, never the `capital`
+  setting), then a flat blue-green restart; the boot names any stale row. Detail,
+  writers, readers and restart behaviour: `docs/friday-mode.md`. Every other
+  rule in this section stands.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
