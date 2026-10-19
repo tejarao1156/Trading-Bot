@@ -361,9 +361,9 @@ def _at(k: float) -> dt.datetime:
     return E_T0 + dt.timedelta(minutes=k)
 
 
-def _q(occ: str, bid: float):
-    return quote(occ_symbol=occ, expiry=E_EXPIRY, bid=bid, ask=round(bid + 0.04, 2), delta=0.30,
-                 theta=-0.05)
+def _q(occ: str, bid: float, ask: float | None = None):
+    return quote(occ_symbol=occ, expiry=E_EXPIRY, bid=bid,
+                 ask=round(bid + 0.04, 2) if ask is None else ask, delta=0.30, theta=-0.05)
 
 
 class _Rec(SimulatedBroker):
@@ -392,7 +392,8 @@ class Scene:
     data directories point into ``tmp_path`` (the default is the live bot's own, which a test must
     never read)."""
 
-    def __init__(self, tmp_path, *, rules=E_RULES, hook=None, broker=None, occs=(E_A, E_B)):
+    def __init__(self, tmp_path, *, rules=E_RULES, hook=None, broker=None, occs=(E_A, E_B),
+                 take_profit=None, config=None):
         self.pf = _book(occs[0], price=E_PAID, at=E_T0, cash=1000.0)
         for occ in occs[1:]:
             self.pf.apply_fill(
@@ -401,20 +402,24 @@ class Scene:
         self.broker = broker or _Rec(clock=E_T0)
         self.config = {**load_config(env={}), "data_dir": str(tmp_path),
                        "parquet_dir": str(tmp_path / "parquet"),
-                       "sqlite_path": str(tmp_path / "tbot.sqlite3")}
+                       "sqlite_path": str(tmp_path / "tbot.sqlite3"), **(config or {})}
         self.engine = _engine(self.pf, None, broker=self.broker, exit_rules=rules,
                               config=self.config, macd_rsi_exit=hook,
+                              macd_rsi_take_profit=take_profit,
                               process_started_at=E_T0 - dt.timedelta(hours=1))
         self.occs = occs
 
-    def cycle(self, k, bids, *, started=None):
+    def cycle(self, k, bids, *, started=None, asks=None, marks=None):
         when = _at(k)
-        quoted = [_q(occ, bid) for occ, bid in bids.items()]
+        quoted = [_q(occ, bid, (asks or {}).get(occ)) for occ, bid in bids.items()]
         snap = ChainSnapshot(source="cboe", snapshot_ts=when, ingest_ts=when, spot=353.0,
                              quotes=quoted)
         extra = {} if started is None else {"started": started}
-        return self.engine._run_exits(when, marks={q.occ_symbol: q.mid for q in quoted},
-                                      snapshot=snap, **extra)
+        # A mark from the quote's own mid, unless the test says where else it came from (a
+        # one-sided book has no mid: its mark is a model or a last trade, not the quote's).
+        marks = {q.occ_symbol: (q.mid if (marks or {}).get(q.occ_symbol) is None
+                                else marks[q.occ_symbol]) for q in quoted}
+        return self.engine._run_exits(when, marks=marks, snapshot=snap, **extra)
 
     def sold(self):
         return [(i.legs[0].quote.occ_symbol, i.meta["reason"]) for i in self.broker.sent]
@@ -654,3 +659,206 @@ def test_the_indicator_exit_had_no_production_producer_in_the_engine():
     assert field.default is None
     sig = inspect.signature(should_exit).parameters["macd_rsi_exit"]
     assert sig.default is None
+
+
+# ================================================================= the $30 target (take-profit)
+# The operator, 18 Oct 2026, about the MACD/RSI strategy's lots only: "if it sees $30 or $40, it has
+# to sell it". For those lots the existing quick-profit tier runs at that target in place of the
+# global $12 one -- no new reason, no new rung, every safeguard of the tier kept.
+GLOBAL_TIER = replace(E_RULES, macd_rsi_exit_enabled=False, quick_profit_enabled=True,
+                      quick_profit_dollars=12.0)
+TARGET = 30.0
+
+
+def _target_for(occ, dollars=TARGET, calls=None):
+    """The app's closure in miniature: the dollar target for the strategy's lot, ``None`` for
+    every other lot."""
+    def hook(pos):
+        if calls is not None:
+            calls.append(pos.occ_symbol)
+        return dollars if pos.occ_symbol == occ else None
+    return hook
+
+
+def test_the_twelve_dollar_tier_sold_a_macd_rsi_lot_before_its_thirty_dollar_target(tmp_path):
+    """The global tier sells at paid + $12. For the strategy's lot it is replaced by paid + $30:
+    at +$15 the lot is HELD (the control, an unmarked lot, sells there), at +$30 it is sold as
+    ``quick_profit`` with the $30 named in the detail -- and the same holds when the global tier is
+    switched OFF (a lot whose hook names a target brings its own tier)."""
+    control = Scene(tmp_path / "control", rules=GLOBAL_TIER, occs=(E_A,))
+    control.cycle(4, {E_A: 1.35})
+    assert control.sold() == [(E_A, "quick_profit")], "the control: $12 sells a lot at +$15"
+
+    marked = Scene(tmp_path / "marked", rules=GLOBAL_TIER, take_profit=_target_for(E_A),
+                   occs=(E_A,))
+    assert marked.cycle(4, {E_A: 1.35}) == [] and marked.sold() == [], "sold at +$15 on a $30 target"
+    assert marked.cycle(5, {E_A: 1.49}) == [] and marked.sold() == []
+    lines = marked.cycle(6, {E_A: 1.50})
+    assert marked.sold() == [(E_A, "quick_profit")], marked.sold()
+    assert len(lines) == 1 and "[closed]" in lines[0], lines
+    assert "$30.00 quick profit" in marked.broker.sent[0].meta["detail"], marked.broker.sent[0].meta
+
+    # the global tier OFF (a prod-shaped ladder): the lot brings its own tier
+    bare = replace(GLOBAL_TIER, quick_profit_enabled=False)
+    alone = Scene(tmp_path / "alone", rules=bare, take_profit=_target_for(E_A), occs=(E_A,))
+    assert alone.cycle(4, {E_A: 1.35}) == [] and alone.sold() == []
+    alone.cycle(5, {E_A: 1.50})
+    assert alone.sold() == [(E_A, "quick_profit")]
+    # and the dial it was given is the dial it used, not the global one
+    forty = Scene(tmp_path / "forty", rules=GLOBAL_TIER, take_profit=_target_for(E_A, 40.0),
+                  occs=(E_A,))
+    assert forty.cycle(4, {E_A: 1.50}) == [] and forty.sold() == []
+    forty.cycle(5, {E_A: 1.60})
+    assert forty.sold() == [(E_A, "quick_profit")]
+
+
+def test_the_thirty_dollar_target_reached_a_drive_lot(tmp_path):
+    """Two lots in one cycle, both at +$15: the hook names a target for A only. A is held for its
+    $30; B (another strategy's lot, the hook answers ``None``) still sells at the global $12 tier.
+    With the global tier OFF, B is not sold at +$15 either -- the override is per lot and does not
+    leak to a lot the hook did not name, nor edit the engine's own rules."""
+    calls: list = []
+    scene = Scene(tmp_path / "on", rules=GLOBAL_TIER, take_profit=_target_for(E_A, calls=calls))
+    scene.cycle(4, {E_A: 1.35, E_B: 1.35})
+    assert scene.sold() == [(E_B, "quick_profit")], scene.sold()
+    assert scene.held(E_A) == 1 and scene.held(E_B) == 0
+    assert set(calls) == {E_A, E_B}, "the hook is asked about every held lot"
+    assert scene.engine.exit_rules is GLOBAL_TIER and GLOBAL_TIER.quick_profit_dollars == 12.0
+
+    off = Scene(tmp_path / "off", rules=replace(GLOBAL_TIER, quick_profit_enabled=False),
+                take_profit=_target_for(E_A))
+    assert off.cycle(4, {E_A: 1.35, E_B: 1.35}) == [] and off.sold() == []
+    # at +$30 only the marked lot is sold: the other has no tier to sell it
+    off.cycle(5, {E_A: 1.50, E_B: 1.50})
+    assert off.sold() == [(E_A, "quick_profit")], off.sold()
+
+
+def test_a_failing_take_profit_hook_stopped_the_exit_stage(tmp_path, caplog):
+    """A cycle never raises: a hook that fails is 'no override', logged, and every exit rule still
+    runs -- both lots under their stop are sold by it, and a lot at +$15 keeps the ordinary global
+    $12 tier."""
+    def boom(pos):
+        raise RuntimeError("the take-profit producer blew up")
+
+    scene = Scene(tmp_path / "stop", rules=GLOBAL_TIER, take_profit=boom)
+    with caplog.at_level(logging.ERROR, logger="tbot.engine"):
+        scene.cycle(3, {E_A: 0.88, E_B: 0.88})
+    assert sorted(scene.sold()) == [(E_A, "stop"), (E_B, "stop")], scene.sold()
+    assert any("take-profit: the producer failed" in r.getMessage() for r in caplog.records)
+
+    ordinary = Scene(tmp_path / "ordinary", rules=GLOBAL_TIER, take_profit=boom, occs=(E_A,))
+    ordinary.cycle(4, {E_A: 1.35})
+    assert ordinary.sold() == [(E_A, "quick_profit")]
+
+
+def test_the_take_profit_sold_a_macd_rsi_lot_on_a_one_sided_book(tmp_path):
+    """No target sale on a one-sided book, and the global $12 tier must not sell a lot whose target
+    is higher. Two layers, both pinned. Through the whole exit stage, with the ask missing (zero,
+    NaN, negative) the marked lot is held at +$15 AND at +$30 (the engine's ``sellable`` is
+    ``None`` on a quote with no mid, so the tier is withheld for every lot -- the existing
+    safeguard). And the override's OWN guard, read where it is made: for the marked lot on a
+    one-sided quote the rules say the tier is OFF (not the global $12, not the $30), while a lot
+    the hook did not name keeps exactly the rules that stood."""
+    for ask in (0.0, float("nan"), -1.0):
+        scene = Scene(tmp_path / f"ask-{ask}", rules=GLOBAL_TIER, take_profit=_target_for(E_A))
+        scene.cycle(4, {E_A: 1.35, E_B: 1.35}, asks={E_A: ask, E_B: ask},
+                    marks={E_A: 1.36, E_B: 1.36})
+        scene.cycle(5, {E_A: 1.50, E_B: 1.50}, asks={E_A: ask, E_B: ask},
+                    marks={E_A: 1.51, E_B: 1.51})
+        assert scene.sold() == [], (ask, "sold the marked lot on a book with one side")
+        one_sided = _q(E_A, 1.50, ask)
+        rules = scene.engine._rules_for_position(scene.pf.positions[E_A], now=_at(5),
+                                                 quote=one_sided)
+        assert rules.quick_profit_enabled is False, (ask, "the tier stayed on for the marked lot")
+        other = scene.engine._rules_for_position(scene.pf.positions[E_B], now=_at(5),
+                                                 quote=_q(E_B, 1.50, ask))
+        assert other is scene.engine._rules_at(_at(5)), "the unmarked lot's rules moved"
+    # a missing quote altogether is no two-sided book either
+    scene = Scene(tmp_path / "no-quote", rules=GLOBAL_TIER, take_profit=_target_for(E_A))
+    assert scene.engine._rules_for_position(
+        scene.pf.positions[E_A], now=_at(4), quote=None).quick_profit_enabled is False
+    # and the same lot on a two-sided book is sold at +$30 (the control for the three above)
+    two = Scene(tmp_path / "two", rules=GLOBAL_TIER, take_profit=_target_for(E_A), occs=(E_A,))
+    two.cycle(4, {E_A: 1.50})
+    assert two.sold() == [(E_A, "quick_profit")]
+
+
+def test_a_take_profit_answer_that_was_not_a_target_moved_the_rules(tmp_path):
+    """The hook answers a finite number over zero, or nothing. ``None``, zero, a negative, NaN,
+    infinity, a bool and a string are no target: the rules handed to ``should_exit`` are EXACTLY the
+    ones that stood (the same object), not a copy with a nonsense dial in it."""
+    for n, junk in enumerate((None, 0.0, -5.0, float("nan"), float("inf"), True, "30", [30.0])):
+        scene = Scene(tmp_path / f"junk-{n}", rules=GLOBAL_TIER, occs=(E_A,),
+                      take_profit=lambda pos, j=junk: j)
+        now = _at(4)
+        pos = scene.pf.positions[E_A]
+        got = scene.engine._rules_for_position(pos, now=now, quote=_q(E_A, 1.35))
+        assert got is scene.engine._rules_at(now), (junk, got)
+    scene = Scene(tmp_path / "ok", rules=GLOBAL_TIER, occs=(E_A,), take_profit=_target_for(E_A, 25))
+    got = scene.engine._rules_for_position(scene.pf.positions[E_A], now=_at(4),
+                                           quote=_q(E_A, 1.35))
+    assert got.quick_profit_enabled and got.quick_profit_dollars == 25.0   # an int is a number
+
+
+def test_a_prod_profile_consulted_the_take_profit_hook(tmp_path):
+    """The tier is paper-only (CLAUDE.md section 4): an engine whose configuration is the prod
+    profile never asks the hook and never changes a lot's rules, whatever the app wired in."""
+    calls: list = []
+    scene = Scene(tmp_path, rules=GLOBAL_TIER, occs=(E_A,), config={"profile": "prod"},
+                  take_profit=_target_for(E_A, calls=calls))
+    scene.cycle(4, {E_A: 1.35})
+    assert calls == [], "the hook was consulted on a prod profile"
+    assert scene.sold() == [(E_A, "quick_profit")], "the ordinary $12 tier is the prod ladder"
+
+
+def test_the_take_profit_hook_changed_a_lot_it_did_not_name(tmp_path):
+    """The engine-level differential: a process whose hook names no lot (answers ``None`` for
+    every position) decides EXACTLY as one with no hook, over a path of bids that crosses the $12
+    tier, the stop and a hold: the same orders, the same reasons, the same details, the same exit
+    look. And with no hook the rules handed to ``should_exit`` are the ones that always were."""
+    path = [1.20, 1.25, 1.30, 1.34, 1.40, 1.00, 0.88, 1.22]
+    runs = {}
+    for name, hook in (("none", None), ("silent", lambda pos: None)):
+        scene = Scene(tmp_path / name, rules=GLOBAL_TIER, take_profit=hook)
+        for k, bid in enumerate(path, start=1):
+            scene.cycle(k, {occ: bid for occ in scene.occs if scene.held(occ)})
+        runs[name] = (
+            [(i.legs[0].quote.occ_symbol, i.meta["reason"], i.meta["detail"], i.limit_price)
+             for i in scene.broker.sent],
+            dict(scene.engine.last_exit_look))
+    assert runs["none"] == runs["silent"]
+    assert runs["none"][0], "the path sold nothing: the comparison compared nothing"
+    scene = Scene(tmp_path / "identity", rules=GLOBAL_TIER, take_profit=None)
+    pos = scene.pf.positions[E_A]
+    got = scene.engine._rules_for_position(pos, now=_at(4), quote=_q(E_A, 1.35))
+    assert got is scene.engine._rules_at(_at(4))
+
+
+def test_the_take_profit_hid_the_stop_and_the_indicator_exit_of_a_macd_rsi_lot(tmp_path):
+    """The target replaces ONLY the quick-profit tier: the stop (25% here) still sells the lot under
+    it, and the indicator exit still sells it at +$15 on a fired verdict instead of waiting for the
+    $30 -- the two together are the strategy's whole ladder."""
+    both = Scene(tmp_path / "both", rules=replace(GLOBAL_TIER, macd_rsi_exit_enabled=True),
+                 hook=_hook_for(E_A), take_profit=_target_for(E_A), occs=(E_A,))
+    both.cycle(4, {E_A: 1.35})
+    assert both.sold() == [(E_A, "macd_rsi_exit")], both.sold()
+
+    stop = Scene(tmp_path / "stop", rules=GLOBAL_TIER, take_profit=_target_for(E_A), occs=(E_A,))
+    stop.cycle(3, {E_A: 0.88})
+    assert stop.sold() == [(E_A, "stop")], stop.sold()
+
+
+def test_the_take_profit_had_no_production_reader_in_the_engine():
+    """The engine side of the same scan as the indicator exit's: ``should_exit``'s ``rules`` is the
+    per-position method (not ``_rules_at`` and not a constant), the method exists, and the hook is
+    a declared field defaulting to None. The ladder gained no reason for it. The app side -- the
+    ``Engine(...)`` call passing the hook -- belongs to ``app.py``'s own tests."""
+    tree = ast.parse((SRC / "engine.py").read_text())
+    calls = [n for n in ast.walk(tree)
+             if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "should_exit"]
+    assert len(calls) == 1
+    rules = {k.arg: k.value for k in calls[0].keywords}["rules"]
+    assert isinstance(rules, ast.Call) and rules.func.attr == "_rules_for_position", ast.dump(rules)
+    assert Engine.__dataclass_fields__["macd_rsi_take_profit"].default is None
+    assert [r.value for r in ExitReason].count("macd_rsi_exit") == 1
+    assert len(list(ExitReason)) == 14, "the take-profit added an exit reason"
