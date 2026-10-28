@@ -28,7 +28,8 @@ THE BUDGET, FOR ONE FAILING ENDPOINT. The probe is gated by the same
 ``_breaker_open`` check as every other request, so after the opening burst of
 ``BREAKER_THRESHOLD`` requests the reader sends at most one request per cooldown:
 with the 30 s floor, at most 2 in any 60 s window, 4 including the opening burst,
-against ``SNAPSHOT_REQUESTS_PER_60S`` = 48 (Webull's limit is 60). In the chain's
+against ``SNAPSHOT_REQUESTS_PER_60S`` = 60 (Webull's limit is 60, and since the
+operator's 27/28 Oct 2026 decision there is no margin between them). In the chain's
 real call order (1 stock print plus up to 3 option batches per recovery attempt,
 one ladder per endpoint) the measured figures are in
 ``test_the_open_time_breaker_darkness.py``: at most 4 in any 60 s.
@@ -362,7 +363,8 @@ def test_a_success_forgot_the_escalation_so_the_next_burst_started_short_again()
 
 
 def test_an_open_time_probe_cannot_exceed_the_rate_limit_budget():
-    """The 429 budget: 48 requests per rolling 60 s (limit 60). A caller that
+    """The 429 budget: 60 requests per rolling 60 s, the full confirmed limit
+    with no margin below it (operator decision, 27/28 Oct 2026). A caller that
     hammers the reader every second through a PERSISTENT two-hour timeout outage
     must stay far inside it: after the opening burst, at most one request per
     cooldown, never more than 2 in a minute, and a probe is ONE request even
