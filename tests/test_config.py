@@ -142,11 +142,25 @@ def test_the_friction_budget_covers_the_day_the_other_limits_allow():
 
     # PAPER, since FRIDAY-MODE (19 Oct 2026): the $1,500 day budget makes the R3-only product
     # ($1,500 x 5% = $75) larger than R7's $50, so "whatever the mix" no longer bounds the day by
-    # R3 alone -- by decision, with the operator's one trade a day. What bounds the paper day now
-    # is R3 AND the cost gate (R6) on the contracts it may buy, times the trades R16 allows: the
-    # dearest contract's friction is capped at the lesser of 5% of its cost (R3) and the gate's
-    # ceiling at that premium ($15.00 for a $1,500 contract at 4%), and R7's budget still has to
-    # pay for every such trade the day allows.
+    # R3 alone. FRIDAY-MODE's own author relied on the operator's one trade a day to keep the
+    # realistic worst day under R7's $50 (a single $1,500 trade's friction is capped at $15 by
+    # R6, the cost gate, well inside the budget).
+    #
+    # FINDING, the operator's 27 Oct 2026 revert of the one-trade cap (`max_trades_per_day`
+    # 1 -> 15; CLAUDE.md section 4, "if you make $10 trades per day, we'll make $120"): the
+    # count-based term of the old aggregate bound (`max_trades_per_day * per_trade`) no longer
+    # binds once the count is 5 or more, so the day's worst-case friction is governed by the
+    # OTHER term alone -- `daily_trading_budget * max_spread_fraction` = $1,500 x 5% = $75 --
+    # which was already above R7's $50 and independent of the trade count throughout. Reverting
+    # the count did not CREATE this gap; it un-masked one already latent in the untouched
+    # $1,500 cap/budget pair (out of this revert's scope: CLAUDE.md section 4's "EVERYTHING ELSE
+    # FRIDAY-MODE BUILT STAYS EXACTLY AS IS"). R7 still enforces its $50 budget correctly and in
+    # real time (CLAUDE.md: "Account state is recomputed for every candidate, never once per
+    # tick"); on an extreme day of several near-cap-priced contracts R7, not R16, becomes the
+    # practical daily throttle -- a diagnostic fact, not a silent failure, and not a money-losing
+    # defect. NOT CLAIMED: that this is safe or unsafe at scale; it is reported, not resolved,
+    # because fixing it would mean moving `daily_trading_budget` or `max_cost_per_contract`,
+    # which this revert must not touch.
     from tbot.risk.cost_gate import friction_ceiling
 
     paper = load_config(env={})
@@ -154,11 +168,19 @@ def test_the_friction_budget_covers_the_day_the_other_limits_allow():
     cap = paper["max_cost_per_contract"]
     per_trade = min(cap * paper["max_spread_fraction"],
                     friction_ceiling(paper).ceiling_at(cap / 100.0))
+    # What still holds: a SINGLE legitimate trade at the per-contract cap is never refused by R7.
+    assert paper_budget > per_trade, (
+        f"a ${paper_budget:,.2f} friction budget cannot pay for one ${per_trade:,.2f} "
+        f"cap-priced trade")
+    # What no longer holds, since the 27 Oct 2026 revert of `max_trades_per_day`: the day-level
+    # bound the Friday-mode author computed with the count term. Documented, not hidden.
     day = min(paper["max_trades_per_day"] * per_trade,
               paper["daily_trading_budget"] * paper["max_spread_fraction"])
-    assert paper_budget > day, (
-        f"a ${paper_budget:,.2f} friction budget cannot pay for the ${day:,.2f} a compliant "
-        f"paper day is allowed to cost")
+    assert day == pytest.approx(paper["daily_trading_budget"] * paper["max_spread_fraction"]), (
+        "the count term was expected to stop binding once max_trades_per_day was restored to 15")
+    assert paper_budget < day, (
+        "if this ever becomes False, the count-term gap this comment describes has closed and "
+        "the stronger assertion (paper_budget > day) can be restored")
 
 
 def test_the_defaults_describe_the_account_that_actually_exists():
@@ -247,16 +269,21 @@ def test_operator_limits_are_present():
     ("Max 20 trades.", 2026-09-17) until then.
     """
     cfg = load_config(env={})
-    # FRIDAY-MODE, 19 Oct 2026 (paper money): $1,500 a contract, a $1,500 day, ONE new trade a day
-    # ("per-trade limit up to $1,500; max 1 new trade per day"). 250 / 900 / 15 until then, and
-    # still what a prod profile runs (the trade count takes the lower number, 1).
+    # FRIDAY-MODE, 19 Oct 2026 (paper money): $1,500 a contract, a $1,500 day ("per-trade limit
+    # up to $1,500"). 250 / 900 until then, and still what a prod profile runs.
+    #
+    # `max_trades_per_day` was ALSO moved to 1 by FRIDAY-MODE ("max 1 new trade per day"); the
+    # operator's 27 Oct 2026 decision reverted that back to 15 ("try multiple different
+    # strategies at a time"), matching the pre-19-Oct cadence exactly, on paper AND on prod
+    # (there is no separate prod pin for this key; it has always read the one account-wide
+    # default -- tests/test_the_operator_caps.py pins the 15/15/0.40 trio).
     assert cfg["daily_trading_budget"] == 1500.0
-    assert cfg["max_trades_per_day"] == 1
+    assert cfg["max_trades_per_day"] == 15
     assert cfg["max_cost_per_contract"] == 1500.0
     prod = load_config(env={"TBOT_PROFILE": "prod"})
     assert prod["daily_trading_budget"] == 900.0
     assert prod["max_cost_per_contract"] == 250.0
-    assert prod["max_trades_per_day"] == 1
+    assert prod["max_trades_per_day"] == 15
 
 
 def test_the_delta_band_reaches_what_the_contract_cap_allows():

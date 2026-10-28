@@ -7233,7 +7233,8 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
         # And the entry decay horizon (DECAY-HORIZON, 13 Oct 2026), whose ceiling in percent of
         # premium a day is part of the same reading the boot logs. And the opening drive's
         # rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026), the same reading again.
-        # And FRIDAY-MODE's nine keys (19 Oct 2026), whose stale rows are said in the same panel.
+        # And FRIDAY-MODE's six keys (19 Oct 2026; three trade/fire counts reverted 27 Oct 2026),
+        # whose stale rows are said in the same panel.
         for key in (*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS,
                     *FRIDAY_KEYS):
             built_in = DEFAULTS.get(key)

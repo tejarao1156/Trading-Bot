@@ -274,11 +274,15 @@ DEFAULTS: dict[str, Any] = {
     # FRIDAY-MODE (the operator, 19 Oct 2026): "max 1 new trade per day". 15 -> 1, the whole bot:
     # R16 is the one account-wide counter (it counts FILLED entries, is re-seeded from the ledger
     # after a restart, and never counts an exit), so the drive, MACD/RSI, the signal desk and the
-    # news path share the one trade. A refused or unfilled entry does not use it; a filled entry
-    # that is then stopped out does, so there is no second try that day. Prod takes the lower
-    # number too (the precedent of 13 Oct: a lower count is the safe direction, so no ceiling). A
-    # row of 15 outranks this; the boot names it. Rollback: set `max_trades_per_day` 15.
-    "max_trades_per_day": 1,
+    # news path shared the one trade. REVERTED, the operator, 27 Oct 2026: "if you make $10 trades
+    # per day, we'll make $120"; "try multiple different strategies at a time". A whole-bot cap of
+    # one trade a day directly contradicted that, so 1 -> 15, back to the 13 Oct 2026 value, and
+    # this key leaves `PRE_FRIDAY` (it is CURRENT again, not a thing to roll back to). The two
+    # fire caps below move with it, for the same reason they were coupled on 19 Oct ("a fire cap
+    # above the day's trade cap is unreachable, so they drop it together"). A stale row seeded at
+    # 1 is now the thing to clear; `tbot.risk.cost_gate.CAP_KEYS` names a row of the OLDER default
+    # (20) as before, unchanged by this revert.
+    "max_trades_per_day": 15,
     # $250: the per-position limit exactly, so the cap and the fraction agree
     # rather than one quietly making the other unreachable.
     # `capital x max_position_fraction` = $500 x 0.50 = $250, and
@@ -1388,9 +1392,11 @@ DEFAULTS: dict[str, Any] = {
     # other guards still allow. A stale row of 8 outranks it (see the key above).
     # FRIDAY-MODE (19 Oct 2026): 15 -> 1, with `max_trades_per_day`. A fire cap above the day's
     # trade cap is a number nothing can reach (`tests/test_the_operator_caps.py`), and "fires 0
-    # of 1" keeps the page honest. Prod was already 1. A row of 15 outranks this; the boot names
-    # it. Rollback: set 15.
-    "opening_drive_max_fires_per_day": 1,
+    # of 1" keeps the page honest. Prod was already 1. REVERTED, the operator, 27 Oct 2026 (with
+    # `max_trades_per_day`, the same coupling that moved them together on 19 Oct, now undone
+    # together): 1 -> 15, back to the 13 Oct 2026 value. Prod is unaffected either way: it is
+    # clamped to 1 by `PROD_CEILINGS` directly, not through this default.
+    "opening_drive_max_fires_per_day": 15,
     # 30 minutes. It was 120 -- deliberately equal to `max_hold_hours` -- so the
     # previous position had closed and its outcome was a separate fact before
     # another could open. **Five concurrent slots removed that reason.** The
@@ -1577,8 +1583,13 @@ DEFAULTS: dict[str, Any] = {
     # other caps (R16's trades a day, concurrent exposure, buying power) still apply, and they
     # bind first: this is a ceiling the clock and those caps may never reach, not a target.
     # FRIDAY-MODE (19 Oct 2026): 10 -> 1, with `max_trades_per_day` (the same guard as the drive's
-    # fire cap). The strategy is pinned off on prod. Rollback: set 10.
-    "macd_rsi_max_fires_per_day": 1,
+    # fire cap). The strategy is pinned off on prod. REVERTED, the operator, 27 Oct 2026 (with
+    # `max_trades_per_day` and `opening_drive_max_fires_per_day`, the same three-way coupling,
+    # undone together): 1 -> 10, back to the 18 Oct 2026 value. Not part of the 13 Oct
+    # `CAP_KEYS`/`PREVIOUS_CAPS` mechanism (that one only ever named the drive's two and the
+    # position fraction) and never part of FRIDAY-MODE's old-default stale-row story either: the
+    # live bot never ran FRIDAY-MODE's code, so no settings row was ever seeded at 1 for this key.
+    "macd_rsi_max_fires_per_day": 10,
     # Minutes before a contract this strategy has just sold may be bought again; zero is inside
     # the range and means no cool-off. Entry-side only.
     "macd_rsi_cooloff_min": 15.0,
@@ -2138,15 +2149,12 @@ the way back is to set them again after clearing.
 PRE_FRIDAY: dict[str, Any] = {
     "max_cost_per_contract": 250.0,
     "daily_trading_budget": 900.0,
-    "max_trades_per_day": 15,
-    "opening_drive_max_fires_per_day": 15,
-    "macd_rsi_max_fires_per_day": 10,
     "max_dte": 45,
     "chain_warm_max_dte": 60,
     "option_book_max_dte": 60,
     "quick_profit_fraction": 0.0,
 }
-"""The nine values as they stood before the operator's FRIDAY-MODE of 19 Oct 2026.
+"""The six values as they stood before the operator's FRIDAY-MODE of 19 Oct 2026.
 
 Declared ONCE, as literals (a pin must not move if a shipped default one day does), for the four
 things that need it: the prod ceilings and the prod pin (the mode is PAPER money, so prod keeps
@@ -2157,9 +2165,17 @@ rollback (:data:`FRIDAY_ROLLBACK`: SET these rows, then restart) and the Switche
 added to :data:`PREVIOUS_CAPS`, whose three keys feed the 13 Oct report and are pinned by a test:
 this is a second, dated record, not an edit of the first.
 
-``max_trades_per_day`` 15 and the two fire counts are the rollback values, not the prod values:
-prod takes the LOWER number (1), the precedent of 13 Oct 2026 (a lower count is the safe direction,
-so no ceiling), and the drive's fire cap is already clamped to 1 there.
+**``max_trades_per_day``, ``opening_drive_max_fires_per_day`` and ``macd_rsi_max_fires_per_day``
+were here until the operator's 27 Oct 2026 reversal of FRIDAY-MODE's one-trade-a-day cap** ("if
+you make $10 trades per day, we'll make $120"; "try multiple different strategies at a time"):
+``DEFAULTS`` moved those three straight back to 15, 15 and 10, so they are CURRENT again, not a
+value to roll back to, and they leave this dict (and, since :data:`tbot.risk.cost_gate.FRIDAY_KEYS`
+is ``tuple(PRE_FRIDAY)``, the FRIDAY-MODE stale-row reading). The first two rejoin
+:data:`PREVIOUS_CAPS`'s own stale-row story (``CAP_KEYS``, unchanged by this revert: it already
+named a row seeded at the OLDER default, 20 and 8, as the certain relic). The third,
+``macd_rsi_max_fires_per_day``, was never part of :data:`PREVIOUS_CAPS` and has no stale-row
+detection of its own after this revert; the live bot never ran FRIDAY-MODE's code, so no settings
+row was ever seeded at its 1, and none needs to be assumed stale.
 """
 
 FRIDAY_NEW_KEYS: frozenset[str] = frozenset({"quick_profit_fraction", "chain_warm_max_dte"})
@@ -2170,7 +2186,7 @@ holds its old value (the DRIVE-TRIGGER ambiguity)."""
 
 FRIDAY_ROLLBACK: dict[str, Any] = {k: v for k, v in PRE_FRIDAY.items()
                                    if k != "option_book_max_dte"}
-"""The eight rows that put the bot back as it was on 18 Oct 2026 (FRIDAY-MODE): SET them, restart.
+"""The five rows that put the bot back as it was on 18 Oct 2026 (FRIDAY-MODE): SET them, restart.
 
 **Rows to keep, not rows to clear:** the built-in defaults ARE the mode, so deleting a rollback row
 re-seeds it and silently undoes the rollback. :func:`standing_rollback_rows` names them so
@@ -3399,10 +3415,12 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # and `config_sync.describe` and the boot line never call it "kept on purpose".
     kept |= frozenset(k for k, v in DRIVE_TRIGGER_ROLLBACK.items()
                       if k in rows and rows[k] == v)
-    # FRIDAY-MODE (19 Oct 2026): the way back is eight rows, deliberate in either state of every
-    # switch above. The two NEW keys' rollback values cannot have been seeded by an old default; the
-    # six OLD keys' can (`OLD_KEY_ROLLBACKS`), and are kept all the same: a bare `--apply` must
-    # never undo a rollback, and the boot and `config_sync.describe` say they may be stale.
+    # FRIDAY-MODE (19 Oct 2026): the way back is five rows, deliberate in either state of every
+    # switch above (the three trade/fire counts left this set on 27 Oct 2026, reverted to current
+    # defaults instead of rolled back). The two NEW keys' rollback values cannot have been seeded
+    # by an old default; the three OLD keys' can (`OLD_KEY_ROLLBACKS`), and are kept all the same:
+    # a bare `--apply` must never undo a rollback, and the boot and `config_sync.describe` say
+    # they may be stale.
     kept |= frozenset(k for k, v in FRIDAY_ROLLBACK.items()
                       if k in rows and type(rows[k]) is type(v) and rows[k] == v)
     master = next(k for k, v in QUICK_PROFIT_ROLLBACK.items() if isinstance(v, bool))

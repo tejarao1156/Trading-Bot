@@ -8214,7 +8214,7 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
                  config.get("quick_profit_fraction"), sources["quick_profit_fraction"])
         if reading["problem"]:
             log.error("%s", reading["problem"])
-        # FRIDAY-MODE (19 Oct 2026): the nine keys the operator moved, each with its source, and
+        # FRIDAY-MODE (19 Oct 2026): the six keys the operator moved, each with its source, and
         # -- at ERROR when a row still holds the old default, at WARNING for any other
         # disagreement -- the ONE command that clears them by name. A row seeded from the old
         # default outranks the new one and nothing else says so (the 13 Oct caps were silent for

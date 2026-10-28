@@ -433,12 +433,13 @@ nothing else says so.
 _CAP_WHAT: dict[str, str] = {
     "max_trades_per_day": (
         "R16's count of entries in one market day, across every strategy. 20 until 13 Oct "
-        "2026, 15 until 19 Oct 2026; 1 since (FRIDAY-MODE: one new trade a day). Judged by the "
-        "FRIDAY-MODE reading, not this one."),
+        "2026, 15 until 19 Oct 2026, 1 until 27 Oct 2026 (FRIDAY-MODE: one new trade a day); "
+        "15 again since (the operator reverted FRIDAY-MODE's one-trade cap: 'try multiple "
+        "different strategies at a time'). R7's friction budget usually binds first."),
     "opening_drive_max_fires_per_day": (
         "How many times the opening drive may fire in one session. 8 until 13 Oct 2026, 15 until "
-        "19 Oct 2026; 1 since (FRIDAY-MODE), and always 1 on a prod profile. Judged by the "
-        "FRIDAY-MODE reading, not this one."),
+        "19 Oct 2026, 1 until 27 Oct 2026 (FRIDAY-MODE); 15 again since (reverted with "
+        "max_trades_per_day), and always 1 on a prod profile."),
     "max_position_fraction": (
         "The share of the sizing base one position may cost (R2). 0.25 until 13 Oct 2026; 0.40 "
         "on paper only: a prod profile keeps 0.25."),
@@ -447,16 +448,23 @@ _CAP_WHAT: dict[str, str] = {
 
 
 FRIDAY_KEYS: tuple[str, ...] = tuple(PRE_FRIDAY)
-"""The nine keys the operator's FRIDAY-MODE of 19 Oct 2026 moved, in the order they are shown.
+"""The six keys the operator's FRIDAY-MODE of 19 Oct 2026 moved, in the order they are shown.
 
-``max_cost_per_contract`` 250 -> 1500, ``daily_trading_budget`` 900 -> 1500, ``max_trades_per_day``
-15 -> 1, ``opening_drive_max_fires_per_day`` 15 -> 1, ``macd_rsi_max_fires_per_day`` 10 -> 1,
-``max_dte`` 45 -> 90, ``chain_warm_max_dte`` 60 -> 90, ``option_book_max_dte`` 60 -> 90 and the new
+``max_cost_per_contract`` 250 -> 1500, ``daily_trading_budget`` 900 -> 1500, ``max_dte`` 45 -> 90,
+``chain_warm_max_dte`` 60 -> 90, ``option_book_max_dte`` 60 -> 90 and the new
 ``quick_profit_fraction`` 0 -> 0.04. Not part of the cost gate's arithmetic (and NOT in
 :data:`COST_GATE_KEYS` or :data:`CAP_KEYS`, which tests pin) except the last; they travel in this
 module for the reason the caps do: its reading is the one place the boot and the Switches page
 already say, once, what a stale row costs and the command that clears it. A row seeded from an old
 default outranks the new one and nothing else says so.
+
+**``max_trades_per_day``, ``opening_drive_max_fires_per_day`` and ``macd_rsi_max_fires_per_day``
+were here too, 15 -> 1, 15 -> 1 and 10 -> 1, until the operator's 27 Oct 2026 reversal of
+FRIDAY-MODE's one-trade-a-day cap.** They are back at their 13/18 Oct 2026 defaults and have left
+this tuple (see :data:`tbot.config.PRE_FRIDAY`). The first two are judged again by :data:`CAP_KEYS`
+(a row seeded at the OLDER default, 20 or 8, is the certain relic there, as before 19 Oct 2026).
+The third has no stale-row reading of its own: the live bot never ran FRIDAY-MODE's code, so no
+settings row was ever seeded at its 1 to be stale.
 """
 
 _FRIDAY_WHAT: dict[str, str] = {
@@ -467,15 +475,6 @@ _FRIDAY_WHAT: dict[str, str] = {
     "daily_trading_budget": (
         "R16's cap on the day's total premium. 900 until 19 Oct 2026; 1500 on paper (one "
         "contract at the cap); a prod profile keeps 900."),
-    "max_trades_per_day": (
-        "R16's count of entries in one market day, across every strategy: ONE new trade a day on "
-        "paper since 19 Oct 2026 (15 before). A filled entry that is then stopped out uses it."),
-    "opening_drive_max_fires_per_day": (
-        "How many times the opening drive may fire in a session: 1 since 19 Oct 2026 (15 before), "
-        "and always 1 on a prod profile."),
-    "macd_rsi_max_fires_per_day": (
-        "How many entries the MACD/RSI strategy may make in a day: 1 since 19 Oct 2026 (10 "
-        "before). The strategy is off on a prod profile."),
     "max_dte": (
         "The furthest expiry, in days, the drive and the desk may buy and the volatility surface "
         "reads. 90 on paper since 19 Oct 2026 (45 before); a prod profile keeps 45."),
@@ -758,7 +757,7 @@ def _caps_reading(config: Mapping[str, Any], sources: Mapping[str, str] | None,
 
 def _friday_reading(config: Mapping[str, Any], sources: Mapping[str, str] | None,
                     remedy: Callable[..., str] | None) -> dict[str, Any]:
-    """FRIDAY-MODE's nine keys: their values, where each came from, and which a row has kept.
+    """FRIDAY-MODE's six keys: their values, where each came from, and which a row has kept.
 
     A key is **stale** when its value came from a settings row or the environment (or from a
     source nobody could name) and is not the built-in default. The row outranks the default, so the
@@ -836,8 +835,7 @@ def _friday_reading(config: Mapping[str, Any], sources: Mapping[str, str] | None
         "friction_ceiling_dollars": None if price is None else ceiling.ceiling_at(price),
     }
     mode = "paper" if not prod else "prod (the pre-Friday values)"
-    text = (f"FRIDAY-MODE ({mode}): at most {values['max_trades_per_day']!r} new trade(s) a day; "
-            f"contracts up to ${values['max_cost_per_contract']!r} "
+    text = (f"FRIDAY-MODE ({mode}): contracts up to ${values['max_cost_per_contract']!r} "
             f"(day budget ${values['daily_trading_budget']!r}); "
             f"expiries to {values['max_dte']!r} days (chain warm band "
             f"{values['chain_warm_max_dte']!r}, recorder {values['option_book_max_dte']!r}); "
@@ -880,7 +878,7 @@ def cost_gate_reading(config: Mapping[str, Any],
     ``caps`` is the same reading for the operator's three caps of 13 Oct 2026
     (:func:`_caps_reading`): its own ``problem``, ``severity`` and the stale keys.
 
-    ``friday`` is FRIDAY-MODE's nine keys (:func:`_friday_reading`): the values, where each came
+    ``friday`` is FRIDAY-MODE's six keys (:func:`_friday_reading`): the values, where each came
     from, the stale rows with the one command that clears them, the take-profit and the friction
     ceiling the dearest contract is held to, and a coverage sentence when the drive's window is
     wider than the chain fetch's warm band.

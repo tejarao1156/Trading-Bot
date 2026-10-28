@@ -512,10 +512,10 @@ def test_r16_rejects_once_the_daily_budget_is_spent():
 
 
 def test_r16_rejects_beyond_the_daily_trade_count():
-    """1, at the operator's explicit instruction, 2026-10-19 (FRIDAY-MODE): "max 1 new trade per
-    day". (15, 2026-10-13: "Max trades per day make it 15."; 20, 2026-09-17: "Max 20 trades.",
-    until then.) The test derives its numbers from the shipped limit, so it holds at any count;
-    the figures in the messages are the limit's own.
+    """15, at the operator's explicit instruction, 2026-10-13: "Max trades per day make it 15."
+    (20, 2026-09-17: "Max 20 trades.", until then.) FRIDAY-MODE (19 Oct 2026, "max 1 new trade
+    per day") moved it to 1; the operator's 27 Oct 2026 decision reverted that back to 15 ("try
+    multiple different strategies at a time"), matching the pre-19-Oct cadence exactly.
 
     It was 500 before this -- a count so large nothing in this bot's history
     had ever come close, so the rule fired on money alone
@@ -528,20 +528,14 @@ def test_r16_rejects_beyond_the_daily_trade_count():
     from tbot.config import DEFAULTS
 
     limit = DEFAULTS["max_trades_per_day"]
-    assert limit == 1, "the operator's explicit ceiling moved; update it here too"
+    assert limit == 15, "the operator's explicit ceiling moved; update it here too"
     busy = account(trades_today=limit)
     d = evaluate(single_leg(), ctx(account=busy))
-    assert "R16" in d.reason_codes, f"the rule must fire at trade number {limit + 1}"
+    assert "R16" in d.reason_codes, "the rule must fire at the 15th trade"
 
     room = account(trades_today=limit - 1)
     ok = evaluate(single_leg(), ctx(account=room))
-    assert "R16" not in ok.reason_codes, f"trade number {limit} must not be refused on count"
-    # and at the count it replaced, which a deployment that keeps the rollback row still runs
-    fifteen = {**ctx().config, "max_trades_per_day": 15}
-    assert "R16" in evaluate(single_leg(), ctx(config=fifteen,
-                                               account=account(trades_today=15))).reason_codes
-    assert "R16" not in evaluate(single_leg(), ctx(config=fifteen,
-                                                   account=account(trades_today=14))).reason_codes
+    assert "R16" not in ok.reason_codes, "the 14th trade must not be refused on count"
 
 
 def test_r16_allows_a_normal_trade():

@@ -4,11 +4,21 @@ The operator, 19 Oct 2026: "Yes, add capital to $5,000" (option text: "Paper onl
 $1,000 -> $5,000; per-trade limit up to $1,500; max 1 new trade per day; expiries up to 90 days;
 take-profit and the 25% stop stay; flatten by 15:40 stays. Prod stays pinned to today's limits.")
 
+**Item 3, "max 1 new trade per day", is no longer the shipped default.** The operator's 27 Oct
+2026 decision ("if you make $10 trades per day, we'll make $120"; "try multiple different
+strategies at a time") reverted `max_trades_per_day`, `opening_drive_max_fires_per_day` and
+`macd_rsi_max_fires_per_day` back to 15, 15 and 10 -- the pre-19-Oct cadence, exactly
+(`tests/test_the_operator_caps.py`, `tests/test_macd_rsi_config.py`). The three keys also LEFT
+`PRE_FRIDAY`/`FRIDAY_KEYS` (now six, not nine): they are current again, not a value to roll back
+to. Tests below whose subject was item 3 now set the count EXPLICITLY where the mechanism, not
+the shipped default, is what they mean; the full mechanism coverage (through the real engine, two
+proposers, a restart, a closed lot) is `tests/test_friday_mode_one_trade.py`.
+
 What each test below is about, in one line:
 
 * the deposit raised R2's cap and left the drive's budget at the declared float (item 4);
 * a prod profile ran the paper's $1,500 contract cap, $1,500 day and 90-day window (items 2, 5);
-* one trade a day let a second proposer in, or forgot itself across a restart (item 3);
+* the one-trade-a-day MECHANISM still refuses a second trade when explicitly turned on (item 3);
 * the chain never fetched the 90-day expiry the configuration allowed (item 5).
 
 Every test is named after the mistake it prevents.
@@ -65,9 +75,11 @@ def test_the_paper_defaults_are_the_fridays():
     cfg = load_config({})
     assert cfg["max_cost_per_contract"] == 1500.0
     assert cfg["daily_trading_budget"] == 1500.0
-    assert cfg["max_trades_per_day"] == 1
-    assert cfg["opening_drive_max_fires_per_day"] == 1
-    assert cfg["macd_rsi_max_fires_per_day"] == 1
+    # 1, 1 and 1 from 19 Oct 2026 (FRIDAY-MODE); reverted to 15, 15 and 10 on 27 Oct 2026 (the
+    # operator's decision), matching the pre-19-Oct cadence exactly.
+    assert cfg["max_trades_per_day"] == 15
+    assert cfg["opening_drive_max_fires_per_day"] == 15
+    assert cfg["macd_rsi_max_fires_per_day"] == 10
     assert cfg["max_dte"] == 90
     assert cfg["chain_warm_max_dte"] == 90
     # 105, not the brief's 90: the recorded band must be STRICTLY wider than the traded window
@@ -162,14 +174,19 @@ def test_a_prod_profile_ran_the_papers_ninety_day_window_and_chain_band():
 
 
 def test_prod_took_the_lower_trade_count_and_nothing_widened_it():
-    """One new trade a day on prod too (the precedent of 13 Oct: a lower count is the safe
-    direction, so no ceiling). A prod host that ASKS for 15 gets 15 (today's limit), never more
-    than it asked, and the drive's fire cap stays clamped to 1."""
+    """FRIDAY-MODE (19 Oct 2026) took prod to one new trade a day too (the precedent of 13 Oct: a
+    lower count is the safe direction, so no SEPARATE prod ceiling existed or was needed --
+    `max_trades_per_day` has never had its own `PROD_CEILINGS`/`PROD_PINNED` entry; it is one
+    account-wide default read by both profiles, as `PREVIOUS_CAPS`'s own docstring says of the
+    13 Oct 2026 move). The operator's 27 Oct 2026 decision reverted the shared default back to
+    15, so prod reads 15 too -- exactly as it did before 19 Oct 2026
+    (`tests/test_the_operator_caps.py`). The drive's OWN fire cap stays independently clamped to
+    1 on prod (`PROD_CEILINGS`), unaffected either way, and the MACD/RSI strategy stays off."""
     prod = load_config(dict(PROD))
-    assert prod["max_trades_per_day"] == 1
+    assert prod["max_trades_per_day"] == 15
     assert prod["opening_drive_max_fires_per_day"] == 1
     assert prod["macd_rsi_enabled"] is False
-    assert load_config({**PROD, "TBOT_MAX_TRADES_PER_DAY": "15"})["max_trades_per_day"] == 15
+    assert load_config({**PROD, "TBOT_MAX_TRADES_PER_DAY": "7"})["max_trades_per_day"] == 7
 
 
 def test_a_prod_hosts_old_values_were_called_a_stale_row_on_every_boot():
@@ -276,12 +293,15 @@ def test_the_live_call_sites_gave_the_drive_no_float():
 # ======================================================== item 3: one new trade a day
 def test_r16_let_the_second_trade_in_at_the_new_limit():
     """R16 is the one account-wide counter: at ``trades_today`` 1 a candidate is refused 'N trades
-    today, limit 1', and at 0 it is not. (Through the engine, with two proposers, a restart and a
-    closed lot: ``tests/test_friday_mode_one_trade.py``.)"""
+    today, limit 1', and at 0 it is not. The count is set EXPLICITLY (FRIDAY-MODE's 19 Oct 2026
+    default of 1 is no longer shipped; the operator's 27 Oct 2026 decision reverted it to 15), so
+    this test is of the MECHANISM, not of the current default. (Through the engine, with two
+    proposers, a restart and a closed lot, with the same explicit override:
+    ``tests/test_friday_mode_one_trade.py``.)"""
     from tbot.risk.rules import r16_operator_limits
     from tests.test_risk_rules import account, ctx, single_leg
 
-    cfg = load_config({})
+    cfg = load_config({}) | {"max_trades_per_day": 1}
     intent = single_leg(limit_price=1.00)
     fresh = r16_operator_limits(intent, ctx(config=cfg, account=account(trades_today=0)))
     assert fresh.passed, fresh
@@ -311,8 +331,10 @@ def test_a_dollar_fifteen_hundred_order_at_exactly_the_cap_was_refused_by_float_
 
 
 def test_the_fire_caps_were_a_number_nothing_could_reach():
-    """The guard of tests/test_the_operator_caps.py, at the new value: a per-strategy fire cap
-    above the day's trade cap is unreachable. All three are one."""
+    """The guard of tests/test_the_operator_caps.py: a per-strategy fire cap above the day's
+    trade cap is unreachable. 1, 1 and 1 (FRIDAY-MODE, 19 Oct 2026) made this trivially true (all
+    three equal); 15, 15 and 10 (the operator's 27 Oct 2026 reversal) keep it true the normal way
+    (each fire cap is at or under the day's own ceiling, not equal to it by necessity)."""
     cfg = load_config({})
     assert cfg["opening_drive_max_fires_per_day"] <= cfg["max_trades_per_day"]
     assert cfg["macd_rsi_max_fires_per_day"] <= cfg["max_trades_per_day"]
@@ -413,17 +435,21 @@ def _lines(records, needle, level=None):
     return [r for r in out if level is None or r.levelno == level]
 
 
-STALE = {k: PRE_FRIDAY[k] for k in
-         ("max_cost_per_contract", "daily_trading_budget", "max_trades_per_day",
-          "opening_drive_max_fires_per_day", "macd_rsi_max_fires_per_day", "max_dte")}
+# Three keys now, not six: `max_trades_per_day`, `opening_drive_max_fires_per_day` and
+# `macd_rsi_max_fires_per_day` left `PRE_FRIDAY` on 27 Oct 2026 (the operator's reversal of the
+# one-trade cap put the shipped DEFAULT back at their old values, so a row AT the old value is no
+# longer stale -- it matches the default). What remains here is the "OLD keys, not NEW, not
+# excluded" subset `OLD_KEY_ROLLBACKS` also uses for FRIDAY-MODE's share: the per-contract cap,
+# the day budget and the DTE window.
+STALE = {k: PRE_FRIDAY[k] for k in ("max_cost_per_contract", "daily_trading_budget", "max_dte")}
 
 
 def test_a_stale_cost_cap_row_outranked_the_fridays_default_and_boot_said_nothing():
     """The 13 Oct defect again: ``seed`` writes every key ``ON CONFLICT DO NOTHING``, so the live
-    table holds the six old values and they outrank the new defaults. The boot names every row, the
-    value it holds against the one asked for, and the ONE command that clears them by name."""
+    table holds the three old values and they outrank the new defaults. The boot names every row,
+    the value it holds against the one asked for, and the ONE command that clears them by name."""
     records, config = _boot(rows=dict(STALE))
-    assert config["max_cost_per_contract"] == 250.0 and config["max_trades_per_day"] == 15, (
+    assert config["max_cost_per_contract"] == 250.0, (
         "the table DOES win; that is the hazard the boot has to name")
     errors = _lines(records, "friday-mode settings", logging.ERROR)
     assert len(errors) == 1, [r.getMessage() for r in _lines(records, "friday")]
@@ -432,8 +458,8 @@ def test_a_stale_cost_cap_row_outranked_the_fridays_default_and_boot_said_nothin
         assert f"{key}=" in text, (key, text)
     assert "settings row" in text and "19 Oct 2026" in text
     assert remedy_for(*STALE) in text, text
-    # the 13 Oct caps line does not say it a second time, at any level, with the wrong "it was ..."
-    # (a row of 15 is not the 13 Oct caps' 20, so it would read as a WARNING there)
+    # the 13 Oct caps line does not say it a second time: none of the three keys left here (the
+    # contract cap, the day budget, the DTE window) is one of the operator's 13 Oct caps at all
     twice = [r.getMessage() for r in _lines(records, "operator caps")
              if r.levelno >= logging.WARNING]
     assert twice == [], twice
@@ -441,7 +467,7 @@ def test_a_stale_cost_cap_row_outranked_the_fridays_default_and_boot_said_nothin
 
 def test_a_clean_boot_reported_a_friday_it_was_not_running():
     records, config = _boot()
-    assert config["max_cost_per_contract"] == 1500.0 and config["max_trades_per_day"] == 1
+    assert config["max_cost_per_contract"] == 1500.0 and config["max_trades_per_day"] == 15
     assert not _lines(records, "friday-mode settings", logging.ERROR)
     assert not _lines(records, "friday-mode settings", logging.WARNING)
     info = _lines(records, "friday-mode", logging.INFO)
@@ -499,7 +525,7 @@ def test_the_friday_rollback_rows_were_deleted_by_the_remedy_the_sync_tool_print
 
 
 def test_a_friday_old_key_row_was_called_kept_on_purpose_nothing_to_clear(capsys):
-    """The six OLD keys' rollback values are also what every table seeded before 19 Oct holds:
+    """The three OLD keys' rollback values are also what every table seeded before 19 Oct holds:
     kept through a bare ``--apply`` and NEVER described as nothing to clear (the DRIVE-TRIGGER rule).
     The two NEW keys' are always the operator going back."""
     from tbot.storage.config_sync import describe, drift
@@ -590,14 +616,10 @@ def test_the_capital_command_added_four_thousand_and_the_cap_followed(tmp_path):
                     env={**friday, "TBOT_MAX_COST_PER_CONTRACT": "250"})[1]
     assert "$250.0000" in stale and "$1,500.0000" not in stale
 
-
-def test_an_environment_line_held_the_old_friday_value_and_boot_named_a_line_to_remove():
-    """The other door: ``TBOT_MAX_TRADES_PER_DAY=15`` in the host environment. There is no row to
-    clear; the line to remove is named instead, at ERROR because 15 is the pre-Friday value."""
-    records, config = _boot(env={"TBOT_MAX_TRADES_PER_DAY": "15"})
-    assert config["max_trades_per_day"] == 15
-    errors = _lines(records, "friday-mode settings", logging.ERROR)
-    assert len(errors) == 1, [r.getMessage() for r in _lines(records, "friday")]
-    text = errors[0].getMessage()
-    assert "max_trades_per_day=15 (environment" in text and "TBOT_MAX_TRADES_PER_DAY" in text
-    assert "config_sync" not in text, "an environment line cannot be cleared from the table"
+# `test_an_environment_line_held_the_old_friday_value_and_boot_named_a_line_to_remove` lived here:
+# TBOT_MAX_TRADES_PER_DAY=15 as "the pre-Friday value the friday-mode reading flags at ERROR".
+# Removed on 27 Oct 2026: `max_trades_per_day` left `PRE_FRIDAY`/`FRIDAY_KEYS` when the operator
+# reverted the shipped default back to 15, so 15 is now the CURRENT value, not a stale relic, and
+# the friday-mode reading no longer looks at this key at all. The equivalent coverage (an
+# environment line holding the OLDER, 13-Oct-superseded value of 20) is
+# ``tests/test_the_operator_caps.py::test_an_environment_line_held_the_old_cap_and_boot_named_a_row_to_clear``.
