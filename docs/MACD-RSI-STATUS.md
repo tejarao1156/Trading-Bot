@@ -213,3 +213,46 @@ Ran `ruff check src tests scripts` myself on int2b: clean. Committed in int2b (d
 RATELIMIT-FALLOUT). Fresh colon-free export from de8033f to scratchpad/suite-final4 (tbot and
 webull both confirmed resolving in-export), full suite now running independently in the
 background (my own run, not the agent's) -- this is the run that gates the merge into main.
+
+## 08:15 EDT -- MERGED AND LIVE: integration-1019b (KRONOS-SHADOW + LONG-TERM + CAP-REVERT + RATELIMIT60)
+
+All three gates independently re-run (not taken on any agent's report): ruff clean; full suite
+14,421 tests, 0 failures, 0 errors, 71 skipped (own colon-free export, suite-final4, webull extra
+installed, tbot.__file__ confirmed in-export); live-ledger replay (rebuild_portfolio, then
+build(), both against a fresh sqlite3 .backup of the live ledger, mode=ro, integrity ok, 119
+fills) matched the live bot to the cent: cash $986.8795193999999, 0 open, both paths agree.
+Ledger also backed up for the restart itself: tbot-pre-integration-1019b-20261028-081121.sqlite3
+(220,508,160 bytes, integrity ok, 119 fills).
+
+Settings dry run on the final merged checkout: no row for any of tonight's three features
+(long_term_*, SNAPSHOT_REQUESTS_PER_60S/LISTING_REQUESTS_PER_60S, the cap-revert keys) needs
+clearing. Same 4 pre-19-Oct Friday-mode-era rows as every prior check tonight (daily_trading_
+budget, max_cost_per_contract, max_dte, option_book_max_dte) still override Friday-mode's
+shipped defaults back to their pre-19-Oct values -- now surfaced as an explicit boot ERROR line
+("FRIDAY-MODE SETTINGS NOT IN FORCE") rather than only a WARNING, so it is visible on the
+Switches page without digging. Left untouched again, for the same reason as every prior check:
+genuinely ambiguous whether this is the operator's own rollback or a stale seed, and it is the
+conservative (smaller-cap, narrower-DTE) direction, not a risk increase. Flagging again rather
+than deciding it for him.
+
+Merged base_tsla 19ee85f + integration-1019b de8033f -> ea46c17 (clean merge, no conflicts; a
+dry-run git merge-tree confirmed this before merging for real). main fast-forwarded to match.
+125 files changed, 13,750 insertions, 361 deletions.
+
+Blue-green restart at 08:12:41 ET while flat (0 open positions, confirmed immediately before
+the kickstart): `launchctl kickstart -k gui/501/ai.wybe.tbot`. Old process (48392) stopped
+gracefully, instance lock released; new process (52054) booted clean -- 0 Tracebacks, 114 fills
+replayed, cash $986.88, 0 open (matches the pre-restart ledger replay exactly); R21 capital
+envelope, long_term_enabled ON, cap-revert values (max_trades_per_day/opening_drive_max_fires_
+per_day=15, max_position_fraction=0.4) and the new 60-request cap all active. `scripts/
+verify_ui.py`: 102 rendered, 2 legitimately empty, 0 broken, no JavaScript error; the new
+Long-term panel (longterm/longterm-cap/t-longterm) renders; `/api/long_term` answers.
+Kronos-shadow confirmed NOT wired into app.py (deliberate, as shipped) -- no Kronos panel
+expected and none found. Host: AC power, 100%, lid open, caffeinate -dim running (addresses the
+recurring host-sleep failure mode). 08:14 ET, market opens 09:30 ET: about 1h16m runway for a
+final pre-open check.
+
+Everything tonight's four groups set out to do is now live. Not claimed: any of it is a measured
+edge -- R21, cap-revert and the rate-limit change are risk/capacity mechanics, LONG-TERM and
+Kronos-shadow are both explicitly flagged in their own code/docs as unproven hypotheses on paper
+money, not findings.
