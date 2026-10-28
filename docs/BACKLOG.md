@@ -9,6 +9,36 @@ Nothing is listed here without an owner and a next action.
 
 ---
 
+**Triage, 28 Oct 2026 post-close — sections 0 through 5c below were written
+18-24 Sep and are largely stale.** Re-verified against the live bot, the
+live sqlite ledger, and current source, not memory. Full detail:
+`docs/audit/research/pre-existing-backlog-triage-2026-10-28.md`. Headline:
+- **Closed as already done or superseded:** §1 (Webull real-time data —
+  fully built), §0's T1/T2 (met by a different, already-live mechanism —
+  the in-process trailing stop + give-back rung on real-time data, not the
+  originally-specified venue-resting order), §4 (`friction_paid` — the
+  identical double-counted-spread bug was independently and more robustly
+  fixed already on `base_tsla`; its old branch, `worktree-wf_4537351e-809-2`,
+  is 7 weeks stale and never merged — **recommend abandoning it**, not
+  reviving it), §5b.1/.2 (news persistence — writer built, 134,416
+  `news_item` rows / 12,680 clusters over 40 days of real data; the actual
+  news-vs-shock *study* this was meant to unblock has still never been run
+  — a new, separate, not-yet-scheduled research question, not part of this
+  item), §5b.3 (superseded by `signal_reading`), §5c.1/.3 (the shock
+  detector itself — built, live, record-only, already grading).
+- **Safe to build, queued tonight:** §5c.2, a pre-market volume-ratio daily
+  flag — record-only, no order, no size, no money.
+- **Held for an explicit go, not built without one:** §5c.4, a one-time
+  ~$8.70 real OPRA data purchase (fits inside the existing $25 research
+  headroom from section 7 below, but is still a real charge — not spent
+  without the operator saying so).
+- **Correctly left alone, unchanged:** §0's T3 (partial exits — a risk-path
+  change), §2 (standing sell/step 7 — gated on the same prod decision as
+  §3), §3 (prod cutover — the bot's own readiness check still fails all 6
+  of its own criteria tonight, see `docs/REAL-MONEY-READINESS.md`).
+- **Not a code item:** §5 (credential rotation) — an operator action in
+  third-party consoles; ask the operator directly.
+
 ## 0. 🔔 THE TRIGGER — what to build the moment real-time keys land
 
 **Operator, 2026-09-21:** *"Whenever I give you the real-time API keys for
@@ -261,6 +291,48 @@ that failed, and the data is already being gathered for free.
 
 The prior should be low. Four false edges have died here, one of them this week.
 
+**Added 2026-10-28, operator ask: which DTE horizon is GEX more accurate at —
+2-4 weeks, or 4+ weeks?** Relevant directly to the new LONG-TERM strategy
+(14-90 DTE, 28 DTE target; see CLAUDE.md section 4, LONG-TERM). Not yet
+researched — no file in `docs/audit/research/` answers this; the only GEX
+material on disk is vendor background reading
+(`docs/audit/research/overnight-and-reversal_lenses/L3_scratch/sources/
+spotgamma_gex.html`) and a dead, unwired prototype
+(`docs/audit/research/llm-build_scratch/L5/proto/src_fixed/tbot/compute/
+gex.py`) from an abandoned LLM-build spike — neither is a measurement.
+`/api/potential` already computes and shows a live `gex` figure per contract
+(`src/tbot/web/api.py`), so the raw number exists; nothing has tested whether
+it predicts anything, at any horizon. Research task for a non-market-hours
+window: pull the chain's own recorded GEX history (`option_book` /
+`chain_summary` tables), bucket by DTE at the time each reading was taken
+(2-4 weeks vs 4+ weeks), and test each bucket's GEX sign/magnitude against
+the underlying's realised move over that same horizon, same floor and
+same-bar/next-bar discipline as every other study in this backlog (section 5,
+CLAUDE.md section 5). Write the brief to
+`docs/audit/research/gex-horizon-accuracy.md` before any code change, per the
+market-hours-research-only rule. Given four false edges have already died in
+this exact file, go in assuming no effect until the data says otherwise.
+
+**Answered, 28 Oct 2026 post-close — correction and a structural null.**
+Correction first: GEX history is NOT missing, contrary to what this entry
+said above — a `gex_levels` table already exists (11,764 rows, 13 Sep to
+28 Oct 2026, chain-level `total_gex`/`call_gex`/`put_gex`/`zero_gamma_level`
+/`call_wall`/`put_wall`, joined to `chain_summary` for spot). The earlier
+"no table exists" claim came from a grep that missed this table's name; no
+per-contract GEX table exists, but that's expected — GEX is a chain-level
+concept, not a per-contract one, so the original framing was imprecise.
+
+The actual comparison was run. **Verdict: structurally unanswerable right
+now, not just insufficient.** Coverage is thin and uneven (20 usable days
+of 45, real outage gaps), and almost the whole span is one uninterrupted
+TSLA rally (~$352 to ~$403) — so the raw 68 "2-4wk" and 20 "4+wk" pairs are
+mostly overlapping draws from the same few trajectories, not independent
+observations (the true independent count is roughly 2-3 windows for one
+bucket, ~1 for the other). No preference for either horizon is claimed.
+Nothing more to build — the only path forward is more calendar time and,
+ideally, a second market regime, then re-running this exact check. Full
+write-up: `docs/audit/research/gex-horizon-accuracy.md`.
+
 ---
 
 ## 7. Databento budget — informational
@@ -269,6 +341,178 @@ The prior should be low. Four false edges have died here, one of them this week.
 Estimates have run at exactly 1.00×. Historical only — there is no live licence
 on this account and every live gateway refuses, so this money buys research and
 nothing for the trading path.
+
+---
+
+## 8. News-confidence gate — is the corroboration ceiling actually the data, or a matching gap?
+
+**Owner: claude. Not scheduled. Added 2026-10-28, operator ask.**
+
+The news-confidence gate has been the single binding blocker on almost every
+"Potential buys" row for most of today's session (09:30-15:00 ET), sitting
+around 20-25% against the 55-85% each candidate needs. Mechanism, confirmed
+by reading `src/tbot/data/news.py:1-22` and a live `/api/blockers` read:
+
+    confidence(cluster) = R x C x D
+
+- **R** (reliability): fixed per outlet (`cnbc` 0.75, `reuters_business`
+  0.8, `sec_edgar`/`ir_tesla`/`nasdaq_halts` 1.0, etc. — the full table is
+  in `/api/learning`'s `source_weights`).
+- **C** (corroboration): `1 - prod(1 - 0.6 * R_i)` over *independent
+  originating* sources — explicitly, a single Benzinga story syndicated to
+  Yahoo/Nasdaq/a broker feed is **one** origin, not four (the doc calls this
+  out as a past defect, EC-93). Only a tier-1 source (R=1.0: SEC filings,
+  Tesla's own IR, exchange halts, NHTSA) sets C=1 alone; everything else
+  needs a second genuinely independent outlet.
+- **D** (recency): `2 ** (-age / half_life)`, half-life 6h by default.
+
+Today's best-available cluster all session: one CNBC analyst-call roundup,
+`origin_count: 1`, `is_tier1: false`, capped at **C=0.45** — confirmed via a
+live read, not assumed.
+
+**What is NOT yet established, and needs a real research pass before any
+code changes:**
+
+1. **Is this a matching gap or a genuinely quiet news day?** Pull several
+   of today's (and recent days') clusters where `origin_count` landed at 1
+   despite the story being the kind multiple actively-polled outlets
+   (`reuters_business`, `benzinga`, `marketwatch`, `yahoo_finance`, `cnbc`,
+   etc. — all in `source_weights`, none behind the 3 `source_*_enabled`
+   flags that actually gate anything) would plausibly also carry. If
+   several outlets *did* cover the same event and the cluster still shows
+   `origin_count: 1`, that's a concrete bug in the origin-matching logic
+   (`_origin_groups`/`_publisher_key`, `news.py:429-460` area). If they
+   genuinely didn't, there's no bug — TSLA just had thin coverage today.
+2. **Is the tier-1 cutoff calibrated sensibly?** Right now only regulatory/
+   filing-type sources auto-clear C=1. Worth checking, empirically, how
+   often a real, market-moving TSLA story is corroborated by two outlets
+   within the half-life window versus how often it never is — if genuine
+   corroboration is rare even for real news, the gate may be structurally
+   too strict for intraday use, not just unlucky today.
+3. **Are any legitimate corroborating sources sitting disabled for
+   robots.txt reasons** (`source_google_news_enabled: False` is the one
+   found so far) that a compliant replacement could cover instead — per
+   this project's own standing rule to check robots.txt before adding a
+   source, never to route around a disallow.
+
+**Not claimed:** that the gate is broken, or that loosening it would help.
+Four other hypotheses have already died in this file; the prior here should
+start low too. This is a research task for a non-market-hours window —
+write findings to `docs/audit/research/news-confidence-corroboration.md`
+before touching `news.py` or any threshold.
+
+**Answered, 28 Oct 2026 post-close: no defect found.** Read
+`_origin_groups`/`_publisher_key`/`cluster_items` directly — both are
+already built against documented past failure cases (EC-93 et al.), not
+naive. Checked today's actual blocking cluster: no other polled outlet
+(checked `benzinga` specifically) wrote anything about the same story
+today, so there was no second article for the matching logic to have
+missed — correctly capped. **Positive control:** two other clusters today
+*did* get genuine two-outlet corroboration and scored correctly higher as
+a result, proving the mechanism works when real corroboration exists.
+Today's thin coverage was genuine, not a bug. Full findings in
+`docs/audit/research/news-confidence-corroboration.md`. Closed, same as
+the other dead hypotheses in this file.
+
+**The `reuters_business` thread — checked, resolved, working as intended.**
+It delivered zero items today because it was deliberately disabled on
+2026-09-04 (`src/tbot/data/sources.py:1536-1543`) after a measurement found
+its feed served valid-but-abandoned content — the newest item was 428 days
+stale behind a healthy 200 response, exactly the failure mode CLAUDE.md's
+own "a 200 response is not health" rule names. The fetch loop correctly
+honors its `enabled: false` flag; confirmed zero log mentions of it today,
+consistent with it never being polled. The 0.8 weight in `source_weights`
+is a separate, static per-outlet prior, used only if an item from that
+outlet ever appears — it does not mean the source is being fetched. Not
+claimed: that the feed is still dead today; nobody has re-measured it
+since Sep 4, that would be its own separate check. No action needed.
+
+---
+
+## 9. Per-contract price history — not stored today; is it worth storing?
+
+**Owner: claude. Not scheduled. Added 2026-10-28, operator ask.**
+
+Checked the live database directly. `chain_summary` (11,717 rows) stores
+one row per *cycle*, whole-chain aggregates only (spot, ATM IV, put/call OI
+ratio) — never a specific contract's own price. `option_contract` (66 rows)
+is a metadata registry (strike/expiry/right, first/last seen) with **no
+price column at all**. Every cycle's full chain read (~1,100+ contracts,
+bid/ask/last/greeks) is used live for that cycle's decision and then
+discarded — nothing persists an individual contract's price over time.
+
+**Is this worth building?** Not obviously, and the prior should start
+skeptical, same as every other "add more data" idea in this file:
+
+- An option's own price is mostly *derived* — from the underlying's move,
+  time decay, and IV change. The bot already tracks all three in more
+  direct, more granular form (TSLA's own price/bar history, the repricer
+  that reconstructs a contract's price from exactly those three inputs,
+  and a measured `model_error_abs` statistic on how far real fills deviate
+  from that reconstruction). Most of what a per-contract time series would
+  show is likely already visible there, indirectly.
+- The one plausible, specific use this doesn't already cover: catching a
+  contract trading oddly *relative to what the model says it should be
+  doing* — a liquidity quirk or a squeeze on one strike that the
+  underlying-based view can't see. That's a testable hypothesis, not a
+  reason to build on its own.
+- The real cost side: storing a full history for 1,100+ contracts every
+  60s is a materially larger table than anything else in this schema —
+  weigh that against a speculative benefit before writing a line of
+  storage code.
+
+**Research task, not a build:** before adding any storage, check whether
+the existing `model_error_abs` residual (already measured, already stored
+per fill) already captures the "contracts misbehaving relative to the
+model" signal well enough on its own, using only the data already
+collected. Build the history table only if that check finds a real gap a
+residual-on-fills measure can't see.
+
+**Answered, 28 Oct 2026 post-close.** Confirmed by reading the code:
+`model_error_abs` (`src/tbot/learning/calibration.py:1073-1079`, fed by
+`WatchLoop._fill_errors()` in `src/tbot/learning/loop.py:496-512`) is the
+75th-percentile residual of `fill_price - model_price`, computed only at
+the moment of an actual entry, only for contracts actually bought, as one
+pooled all-time number (currently 0.03, 41 samples). It cannot flag a
+contract that was never traded and has no per-contract granularity — so
+the gap this section asked about is real, confirmed, not closed by the
+existing statistic. **But it doesn't matter yet:** no existing strategy
+reads, or would read, a per-contract mispricing signal — so the real
+blocker isn't "is there a gap" (yes), it's "does anything need it" (no,
+not currently). **Recommendation: do not build the table.** Full reasoning
+in `docs/audit/research/per-contract-history-vs-model-residual.md`.
+
+---
+
+## 10. Quick-profit floor at $15/$20 instead of $12 — replayed, inconclusive on 8 trades
+
+**Owner: claude. Not scheduled. Added 2026-10-28 post-close.**
+
+Operator asked to check what today's 8 trades would have done at a $15 or
+$20 quick-profit floor instead of $12. Replayed honestly: 4 of 8 are
+unaffected either way; 2 are genuinely unknowable (one fired at exactly
+$12, so what the price did afterward was never recorded; one fired at $16,
+which changes the answer at $20 but not at $15); 2 likely would have
+exited the same either way but this can't be confirmed from stored data.
+**Not claimed:** which value is better, or that 8 trades is remotely
+enough to set a new default on (this project's own floor is 30). Full
+replay in `docs/audit/research/quick-profit-threshold-15-20.md`. No value
+changed.
+
+**The real finding underneath this:** there is no stored price history for
+a HELD lot between its entry and exit — only entry, exit, and the peak
+recorded at the moment it exited. Every future "what if the exit rule had
+been different" question hits this same wall, not just this one. This is
+a narrower, better-justified version of §9 above: that section correctly
+declined building full-chain history for ~1,100+ contracts with no
+consumer; THIS is just the 1-3 contracts actually held at any moment,
+which the give-back exit already reads for its own peak-tracking — so
+storing their own history as they're held (record only, changes no
+decision) has a concrete, existing use: making the next "what if"
+replay actually answerable instead of "likely, not confirmed." Scoped for
+a future night, not tonight: add a lightweight per-cycle snapshot (bid/ask/
+mark) for currently-open positions only, written alongside the existing
+position-watch cycle, read by nothing live.
 
 ---
 
