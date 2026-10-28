@@ -47,7 +47,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 from tbot.config import DEFAULTS
@@ -253,13 +253,24 @@ def long_term_budget(config: Mapping, affordable: float | None = None) -> float:
 
 
 def pick_contract(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.date,
-                  config: Mapping, profile: LongTermProfile) -> OptionQuote | None:
+                  config: Mapping, profile: LongTermProfile,
+                  held: Collection[str] = (),
+                  cooled_off: Mapping[str, object] | None = None) -> OptionQuote | None:
     """B2.2: hard constraints, in this order, applied before any ranking -- never ranking first
     and refusing after (CLAUDE.md: "rank only what you can buy"). Among survivors, the expiry
     closest to ``target_dte``, then the |delta| closest to 0.35 (the middle of what Part A's
     research actually tested, and close to what a $1,000 cap naturally buys at 21-35 DTE on
     TSLA). Never raises; ``None`` when nothing survives or ``direction`` is not ``"up"``/
     ``"down"``.
+
+    ``held``/``cooled_off`` (F4, 28 Oct 2026) exclude an OCC symbol the book already holds, or
+    one the engine will refuse this tick for a re-buy cool-off -- the SAME two hard constraints
+    the opening drive's own picker already applies
+    (``tbot.compute.opening_drive.DriveFilter.not_held``/``not_cooled_off``), and for the
+    identical reason: without them this (at most once-a-day) proposer could nominate the
+    contract it just sold at +15% a minute after R20's own daily cap still had room, buying the
+    identical thesis back at the ask having just paid the spread to sell it. ``()``/``None`` are
+    the selection as before either argument existed, exactly as the drive's own defaults are.
     """
     if direction not in ("up", "down"):
         return None
@@ -267,6 +278,8 @@ def pick_contract(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.dat
     delta_min = float(config.get("single_leg_delta_min", DEFAULTS["single_leg_delta_min"]))
     delta_max = float(config.get("single_leg_delta_max", DEFAULTS["single_leg_delta_max"]))
     budget = long_term_budget(config)
+    held_set = frozenset(held or ())
+    cooled = cooled_off or {}
     survivors: list[tuple[OptionQuote, int, float]] = []
     for q in quotes:
         try:
@@ -287,6 +300,8 @@ def pick_contract(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.dat
             continue
         cost = contract_cost(q)
         if cost is None or cost > profile.max_cost_per_contract or cost > budget:
+            continue
+        if q.occ_symbol in held_set or q.occ_symbol in cooled:
             continue
         survivors.append((q, dte, adelta))
     if not survivors:

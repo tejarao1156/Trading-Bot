@@ -59,7 +59,7 @@ from enum import StrEnum
 from tbot.market_calendar import ET
 from tbot.risk.exits import ExitDecision, ExitReason, ExitRules, fresh_printed_bid
 
-__all__ = ["LongTermExitReason", "decide"]
+__all__ = ["COOLOFF_AFTER_PROFIT", "COOLOFF_NEEDS_A_GAIN", "LongTermExitReason", "decide"]
 
 
 class LongTermExitReason(StrEnum):
@@ -83,6 +83,28 @@ class LongTermExitReason(StrEnum):
     STOP = "long_term_stop"
     MAX_HOLD = "long_term_max_hold"
     EVENT_FLATTEN = "long_term_event_flatten"
+
+
+COOLOFF_AFTER_PROFIT: frozenset[LongTermExitReason] = frozenset({LongTermExitReason.TARGET})
+"""This strategy's own profit-sale reasons, after which the contract is not bought straight
+back (F4, 28 Oct 2026): the same property ``tbot.risk.exits.COOLOFF_AFTER_PROFIT`` gives every
+OTHER proposer's profit sales. Declared here, NOT merged into that frozenset, because
+``tbot.risk.exits`` must not import :class:`LongTermExitReason` -- this module already imports
+FROM ``tbot.risk.exits`` (two read-only helpers, see the module docstring), and the reverse
+import would cycle. ``Engine`` (which already imports both modules) reads BOTH frozensets
+together at the two places a sale is remembered for the re-buy cool-off.
+
+Only ``TARGET``: a stop is a thesis the market falsified (the LOSS cooling-off holds it, for its
+own, longer window, the same shape every other strategy's stop already has) and ``MAX_HOLD``/
+``EVENT_FLATTEN`` are neither a profit nor a loss by construction -- they fire on the calendar,
+not on the price, so filing either as a "profit sale" would be a claim this reason never makes.
+"""
+
+COOLOFF_NEEDS_A_GAIN: frozenset[LongTermExitReason] = frozenset({LongTermExitReason.TARGET})
+"""Mirrors ``tbot.risk.exits.COOLOFF_NEEDS_A_GAIN``'s own reasoning for ``TARGET``/``TREND``:
+the fraction check above reads the fresh PRINTED bid, but the actual fill is struck at that bid
+and can land a cent under the price paid. A round trip that realised a loss is held by the loss
+cooling-off instead (its own, longer window), never filed here as a profit sale."""
 
 
 _STALE_QUOTE = ExitRules()

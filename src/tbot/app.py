@@ -6249,8 +6249,14 @@ def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: 
     if fires >= cap:
         say(f"not ordered, fires cap ({fires} of {cap} today)")
         return []
+    # F4 (28 Oct 2026): the SAME two hard constraints the opening drive's and MACD/RSI's own
+    # pickers already apply, before anything is ranked -- a contract the book holds, or one the
+    # engine will refuse this tick for a re-buy cool-off (held_contracts/result.cooled_off, the
+    # generic resources every proposer already reads; see tbot.compute.drive_next_best).
+    held = held_contracts(getattr(state, "portfolio", None))
+    cooled = dict(getattr(result, "cooled_off", None) or {})
     quote = long_term_pick_contract(snapshot.quotes, direction, asof=asof, config=config,
-                                    profile=profile)
+                                    profile=profile, held=held, cooled_off=cooled)
     if quote is None:
         say(f"no contract: direction {direction}, dte {profile.min_dte}-{profile.max_dte}, "
             f"cap ${profile.max_cost_per_contract:.0f}")
@@ -6642,6 +6648,8 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
     """
     try:
         from tbot.risk.exits import COOLOFF_AFTER_PROFIT, COOLOFF_NEEDS_A_GAIN
+        from tbot.risk.long_term_exits import COOLOFF_AFTER_PROFIT as LT_COOLOFF_AFTER_PROFIT
+        from tbot.risk.long_term_exits import COOLOFF_NEEDS_A_GAIN as LT_COOLOFF_NEEDS_A_GAIN
         from tbot.storage.roundtrips import read_round_trips
 
         read = read_round_trips(conn)
@@ -6649,8 +6657,11 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
             log.warning("cannot read the round trips; the profit cooling-off starts empty")
             return
         today = market_date(now)
-        reasons = {str(r) for r in COOLOFF_AFTER_PROFIT}
-        needs_gain = {str(r) for r in COOLOFF_NEEDS_A_GAIN}
+        # F4 (28 Oct 2026): the long-term strategy's own profit-sale reason (TARGET) joined,
+        # the same combining Engine does at the live check -- a restart must recover the
+        # SAME memory the live process would have kept, for either proposer's sale.
+        reasons = {str(r) for r in COOLOFF_AFTER_PROFIT} | {str(r) for r in LT_COOLOFF_AFTER_PROFIT}
+        needs_gain = {str(r) for r in COOLOFF_NEEDS_A_GAIN} | {str(r) for r in LT_COOLOFF_NEEDS_A_GAIN}
         sold = {}
         for trip in read[0]:
             reason = (trip.why_sold or {}).get("reason")

@@ -86,7 +86,6 @@ from tbot.risk.exit_arms import (
 from tbot.risk.exits import (
     COOLOFF_AFTER_PROFIT,
     COOLOFF_NEEDS_A_GAIN,
-    GAIN_REASONS,
     MIN_TICK,
     ExitReason,
     ExitRules,
@@ -135,6 +134,17 @@ from tbot.storage import exit_shadow as shadow_store
 from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
+
+# F4 (28 Oct 2026): the long-term strategy's own profit-sale reasons joined to the shared
+# ladder's, so a sale this engine remembers for the re-buy cool-off is remembered whichever
+# dispatch function decided it. Combined HERE, not inside either `tbot.risk.exits` or
+# `tbot.risk.long_term_exits` -- the two modules must not import each other (long_term_exits
+# already imports FROM exits; the reverse would cycle) -- and this module already imports both.
+_ALL_COOLOFF_AFTER_PROFIT = COOLOFF_AFTER_PROFIT | long_term_exits.COOLOFF_AFTER_PROFIT
+_ALL_COOLOFF_NEEDS_A_GAIN = COOLOFF_NEEDS_A_GAIN | long_term_exits.COOLOFF_NEEDS_A_GAIN
+_ALL_GAIN_REASONS = _ALL_COOLOFF_AFTER_PROFIT
+"""Mirrors ``tbot.risk.exits.GAIN_REASONS = COOLOFF_AFTER_PROFIT``'s own aliasing: one retry
+check, one cool-off memory, the same set either way."""
 
 __all__ = [
     "EXIT_BUDGET_FLOOR_S",
@@ -4763,7 +4773,7 @@ class Engine:
                     self._log_exit(closed, pos, decision,
                                    self._exit_outcome(order),
                                    venue=order.venue, book=exit_book)
-                    if decision.reason in COOLOFF_AFTER_PROFIT:
+                    if decision.reason in _ALL_COOLOFF_AFTER_PROFIT:
                         # Remembered only once the lot is flat: an order that is still
                         # resting leaves the position open, and nothing can be bought
                         # back that is still held.
@@ -4773,7 +4783,7 @@ class Engine:
                             # (GIVEBACK: a gap down from the peak is sold under the price paid)
                             # is not filed as a profit sale when it realised a loss: the loss
                             # cooling-off holds it, for its longer window.
-                            lost = (decision.reason in COOLOFF_NEEDS_A_GAIN
+                            lost = (decision.reason in _ALL_COOLOFF_NEEDS_A_GAIN
                                     and (after.last_round_trip or 0.0) < 0.0)
                             if not lost:
                                 self._profit_taken_at[pos.occ_symbol] = now
@@ -5041,7 +5051,7 @@ class Engine:
                     log.info("exit retry for %s skipped: the requote left %.1fs of the cycle, "
                              "under the %.1fs it needs", occ, left, EXIT_RETRY_MIN_LEFT_S)
                     return
-                if decision.reason in GAIN_REASONS:
+                if decision.reason in _ALL_GAIN_REASONS:
                     bid = getattr(use, "bid", None)
                     readable = bid is not None and math.isfinite(bid)
                     if not readable or round(bid, 4) < round(pos.avg_cost, 4):
@@ -5153,10 +5163,10 @@ class Engine:
                     f"(tick term {ticks}, the offer declined was ${previous.intent.limit_price:.2f}): "
                     f"{self._exit_outcome(sent)}", venue=sent.venue, book=exit_book)
                 if sent.fills:
-                    if decision.reason in COOLOFF_AFTER_PROFIT:
+                    if decision.reason in _ALL_COOLOFF_AFTER_PROFIT:
                         after = self.portfolio.positions.get(occ)
                         if after is not None and not after.is_open:
-                            lost = (decision.reason in COOLOFF_NEEDS_A_GAIN
+                            lost = (decision.reason in _ALL_COOLOFF_NEEDS_A_GAIN
                                     and (after.last_round_trip or 0.0) < 0.0)
                             if not lost:
                                 self._profit_taken_at[occ] = now
