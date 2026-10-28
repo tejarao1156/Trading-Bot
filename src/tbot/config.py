@@ -1662,11 +1662,15 @@ DEFAULTS: dict[str, Any] = {
     # Bounds 5% to 30%.
     "long_term_take_profit_fraction": 0.15,
     # The builder's OWN addition, not the operator's literal instruction (he named no stop for
-    # this strategy): 25%, bounded 10-50%, the SAME number the operator chose, in his own words,
-    # for the existing ladder on 13 Oct 2026 (PROFIT-TURN): "But you can put stop loss for minus
-    # 20%. So not 50%, but 20% or 25%." CLAUDE.md section 4's risk culture never ships a position
-    # with no stop; this re-uses his stated preference rather than inventing a new one.
-    "long_term_stop_fraction": 0.25,
+    # this strategy). CLAUDE.md section 4's risk culture never ships a position with no stop.
+    # The builder's first guess was 25% (the operator's own PROFIT-TURN words, 13 Oct 2026: "stop
+    # loss for minus 20%... not 50%, but 20% or 25%"). A dedicated parameter sweep (27 Oct 2026,
+    # docs/audit/research/long-term-parameter-sweep.md, 1,800 cells) tested this exact dial
+    # against 25%/30%/15%/none and recommended 20% as part of the least-contaminated real cell
+    # closest to the operator's own stated preferences -- not because it is shown to profit (it
+    # is not), but because it rests on more evidence than the builder's first guess. Bounds
+    # 10-50%.
+    "long_term_stop_fraction": 0.20,
     # The builder's OWN addition: "2 weeks to a month, or more, whatever it is" is not infinite.
     # 45 calendar days gives genuine room past "a month" without an open-ended position the
     # account can never close of its own accord. Bounds 14-90.

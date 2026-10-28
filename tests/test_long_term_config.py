@@ -33,7 +33,11 @@ def test_the_paper_defaults_match_the_operators_numbers():
     assert DEFAULTS["long_term_min_dte"] == 14
     assert DEFAULTS["long_term_max_dte"] == 90
     assert DEFAULTS["long_term_take_profit_fraction"] == 0.15
-    assert 0.10 <= DEFAULTS["long_term_stop_fraction"] <= 0.50
+    # The builder's own first guess was 25%; the parameter sweep (27 Oct 2026, 1,800 cells)
+    # recommended 20% as closer to the operator's own stated preferences and less contaminated
+    # by the single-month confound the sweep found. Pinned exactly, not just bounded, so a
+    # silent reversion to the unreviewed first guess is caught.
+    assert DEFAULTS["long_term_stop_fraction"] == 0.20
     assert 14 <= DEFAULTS["long_term_max_hold_days"] <= 90
     assert 1 <= DEFAULTS["long_term_max_fires_per_day"] <= 5
 
