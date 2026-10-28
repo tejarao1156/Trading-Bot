@@ -141,6 +141,12 @@ PANELS = [
     ("Orders chip",         "c-mode",       False),
     ("Chain chip",          "c-chain",      False),
     ("Open positions chip", "c-open",       False),
+    # LONG-TERM (27 Oct 2026): the operator's "2 weeks to a month" rule on paper, on Home. Each
+    # says "did not answer", "not available" or the switch-and-count state in words when it has
+    # nothing else to draw, so none may be blank: the state block, the caption and the tag.
+    ("Long-term state",     "longterm",     False),
+    ("Long-term caption",   "longterm-cap", False),
+    ("Long-term tag",       "t-longterm",   False),
     # MACD-RSI (18 Oct 2026): the operator's reversal rule on paper, on Home. Each says "did not
     # answer", "no cycle has published a reading yet" or "could not be read" in words when it has
     # nothing to draw, so none may be blank: the state block, the as-of caption (which carries the
