@@ -6,8 +6,7 @@ import datetime as dt
 import pytest
 
 from tbot.risk.cost_gate import cost_gate
-from tbot.risk.exits import ExitRules
-from tbot.risk.order import AccountState, Leg, OrderIntent, Side
+from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.rules import (
     LONG_TERM,
     RULES,
@@ -108,7 +107,7 @@ def test_a_second_long_term_entry_past_its_own_daily_cap_was_refused_by_r20_not_
     r20 = r20_long_term_daily_limits(intent, c)
     assert r16.passed, f"R16 should have stepped aside entirely for a long-term intent: {r16}"
     assert not r20.passed, "R20 did not refuse the third long-term fire of the day"
-    assert "R20" == r20.rule
+    assert r20.rule == "R20"
     assert "2 long-term trades today" in r20.detail
 
 

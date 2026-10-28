@@ -8,8 +8,6 @@ byte for byte. These two tests, together, are the differential the task brief as
 import datetime as dt
 import inspect
 
-import pytest
-
 from tbot.broker.base import Fill
 from tbot.broker.simulator import SimulatedBroker
 from tbot.config import load_config
@@ -19,7 +17,6 @@ from tbot.market_calendar import ET
 from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.risk import long_term_exits
 from tbot.risk.exits import ExitReason, ExitRules, should_exit
-from tbot.risk.order import Leg, OrderIntent, Side
 from tbot.risk.portfolio import Portfolio
 from tbot.storage.long_term_log import LongTermLog
 from tests.legacy_friday import LEGACY_FRIDAY

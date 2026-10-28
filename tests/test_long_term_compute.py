@@ -4,15 +4,14 @@ import datetime as dt
 import pytest
 
 from tbot.compute.long_term import (
-    LONG_TERM,
     DIRECTION_SOURCE_CAVEAT,
+    LONG_TERM,
     NO_BACKTEST_CAVEAT,
     PAPER_EXPERIMENT_LINE,
     LongTermProfile,
     contract_cost,
     direction_from_drive,
     long_term_budget,
-    passes_long_term_liquidity,
     pick_contract,
     profile_from_config,
 )
@@ -113,8 +112,8 @@ def _profile(**kw) -> LongTermProfile:
     return LongTermProfile(**base)
 
 
-CFG = {"max_spread_fraction": 0.05, "min_open_interest": 200, "delta_min": 0.08,
-      "delta_max": 0.65}
+CFG = {"max_spread_fraction": 0.05, "min_open_interest": 200, "single_leg_delta_min": 0.08,
+      "single_leg_delta_max": 0.65}
 ASOF = dt.date(2026, 10, 27)
 
 

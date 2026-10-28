@@ -10,7 +10,6 @@ one.
 """
 import datetime as dt
 
-from tbot.broker.base import Fill
 from tbot.broker.simulator import SimulatedBroker
 from tbot.config import load_config
 from tbot.data.chain import ChainSnapshot
@@ -54,11 +53,13 @@ def test_a_long_term_and_an_opening_drive_candidate_cannot_together_overspend_th
     snapshot. If account state were computed once per tick instead, both would be evaluated
     against the ORIGINAL $1,200 float and both would pass (the control below proves this).
     """
-    occ_a = "TSLA261030C00400000"
-    occ_b = "TSLA261030C00410000"
-    qa = quote(occ_symbol=occ_a, expiry=dt.date(2026, 10, 30), strike=400.0,
+    # 2026-09-25: before Q3 2026 deliveries (10-02) and earnings (10-21), so R17 never enters
+    # this picture -- the property under test is R15's live recompute, not the earnings gate.
+    occ_a = "TSLA260925C00400000"
+    occ_b = "TSLA260925C00410000"
+    qa = quote(occ_symbol=occ_a, expiry=dt.date(2026, 9, 25), strike=400.0,
               bid=6.98, ask=7.00, last=6.99, delta=0.35, open_interest=500)
-    qb = quote(occ_symbol=occ_b, expiry=dt.date(2026, 10, 30), strike=410.0,
+    qb = quote(occ_symbol=occ_b, expiry=dt.date(2026, 9, 25), strike=410.0,
               bid=6.98, ask=7.00, last=6.99, delta=0.30, open_interest=500)
     snap = snapshot_of(qa, qb)
     pf = Portfolio(starting_cash=1200.0)
@@ -99,8 +100,8 @@ def test_control_a_single_candidate_of_either_strategy_fills_cleanly():
     refusal above is the live recompute catching a REAL double-spend, not R15 refusing
     everything regardless of size.
     """
-    occ_a = "TSLA261030C00400000"
-    qa = quote(occ_symbol=occ_a, expiry=dt.date(2026, 10, 30), strike=400.0,
+    occ_a = "TSLA260925C00400000"
+    qa = quote(occ_symbol=occ_a, expiry=dt.date(2026, 9, 25), strike=400.0,
               bid=6.98, ask=7.00, last=6.99, delta=0.35, open_interest=500)
     snap = snapshot_of(qa)
     pf = Portfolio(starting_cash=1200.0)

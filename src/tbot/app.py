@@ -9713,9 +9713,6 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     drive_log = OpeningDriveLog(
         path=Path(config["data_dir"]) / "opening_drive.json")
     dashboard.opening_drive_log = drive_log
-    # LONG-TERM (27 Oct 2026): the dashboard's read-only reader (`/api/long_term`,
-    # `tbot.web.long_term_view.payload`) reads this and the live book; it writes nothing.
-    dashboard.long_term_log = long_term_log_obj
     # The MACD/RSI strategy's durable state (docs/macd-rsi.md): fires taken, lots it opened, its last
     # sale. Beside the drive's file for the same reason: an in-memory flag is reset by exactly the
     # event it exists to survive. Inert unless `macd_rsi_enabled`.
@@ -9725,6 +9722,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # in-memory flag is reset by exactly the event it exists to survive. Inert unless
     # `long_term_enabled`.
     long_term_log_obj = LongTermLog(Path(config["data_dir"]) / "long_term.json")
+    # LONG-TERM (27 Oct 2026): the dashboard's read-only reader (`/api/long_term`,
+    # `tbot.web.long_term_view.payload`) reads this and the live book; it writes nothing.
+    dashboard.long_term_log = long_term_log_obj
 
     dashboard.regime_reader = get_regime
     dashboard.chain_router = chain_router

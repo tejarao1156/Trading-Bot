@@ -54,11 +54,36 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+from enum import StrEnum
 
 from tbot.market_calendar import ET
 from tbot.risk.exits import ExitDecision, ExitReason, ExitRules, fresh_printed_bid
 
-__all__ = ["decide"]
+__all__ = ["LongTermExitReason", "decide"]
+
+
+class LongTermExitReason(StrEnum):
+    """This strategy's OWN four reasons, deliberately NOT members of the shared
+    ``tbot.risk.exits.ExitReason`` -- adding them there broke
+    ``tests/test_exits.py::test_every_exit_reason_can_actually_fire``, which asserts that every
+    member of ``ExitReason`` has a worked example reachable through ``should_exit`` (``set(cases)
+    == set(ExitReason)``): these four can NEVER fire through ``should_exit``, by design, so they
+    must never be members of its enum. ``ExitDecision.reason`` is typed ``ExitReason`` but is not
+    runtime-checked, so an :class:`ExitDecision` carrying one of these prints, compares (``is``,
+    safely ``False`` against every ``ExitReason`` member) and serialises exactly like one that
+    does -- the engine's ``decision.reason is ExitReason.TRAIL`` check and `str(decision.reason)`
+    both still work. The three states this module SHARES with ``should_exit`` in spirit
+    (already expired, no usable mark, nothing fired) reuse the EXISTING
+    ``ExitReason.EXPIRY``/``UNPRICEABLE``/``HOLD`` members rather than minting new ones, because
+    those three are already reachable through the ordinary path and already covered by that
+    test.
+    """
+
+    TARGET = "long_term_target"
+    STOP = "long_term_stop"
+    MAX_HOLD = "long_term_max_hold"
+    EVENT_FLATTEN = "long_term_event_flatten"
+
 
 _STALE_QUOTE = ExitRules()
 """One throwaway, never-mutated instance, read for ``trail_max_quote_age_s`` alone -- the same
@@ -114,7 +139,7 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
             bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
             if bid is not None:
                 return ExitDecision(
-                    ExitReason.LONG_TERM_EVENT_FLATTEN,
+                    LongTermExitReason.EVENT_FLATTEN,
                     f"{lead_days} calendar day(s) from a known Tesla earnings/deliveries date, "
                     f"inside the {prof.event_flatten_lead_days}-day lead; flattened regardless "
                     f"of profit or loss", urgency="immediate")
@@ -132,7 +157,7 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
             bid = fresh_printed_bid(sellable, printed_bid, quote_age_s, _STALE_QUOTE)
             if bid is not None:
                 return ExitDecision(
-                    ExitReason.LONG_TERM_MAX_HOLD,
+                    LongTermExitReason.MAX_HOLD,
                     f"held {held_days:.1f} calendar days, at or past the "
                     f"{prof.max_hold_days}-day ceiling", urgency="immediate")
             return ExitDecision(
@@ -149,12 +174,12 @@ def decide(*, now: dt.datetime, entry_price: float, mark: float | None, sellable
     gain_fraction = (bid - entry_price) / entry_price
     if gain_fraction >= prof.take_profit_fraction:
         return ExitDecision(
-            ExitReason.LONG_TERM_TARGET,
+            LongTermExitReason.TARGET,
             f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
             f"paid, at or above the {prof.take_profit_fraction:.0%} target")
     if gain_fraction <= -prof.stop_fraction:
         return ExitDecision(
-            ExitReason.LONG_TERM_STOP,
+            LongTermExitReason.STOP,
             f"fresh printed bid ${bid:.2f} is {gain_fraction:+.1%} of the ${entry_price:.2f} "
             f"paid, at or below the -{prof.stop_fraction:.0%} stop", urgency="immediate")
     return ExitDecision(

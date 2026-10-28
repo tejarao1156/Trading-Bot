@@ -235,16 +235,6 @@ class ExitReason(StrEnum):
     SESSION_END = "session_end"       # never hold this universe overnight
     EXPIRY = "expiry"                 # never let a contract expire in the book
     UNPRICEABLE = "unpriceable"       # no mark: exit rather than fly blind
-    # LONG-TERM (27 Oct 2026): four reasons `tbot.risk.long_term_exits.decide` may return, for a
-    # lot ONLY that isolated module ever dispatches on (`tbot.engine.Engine._run_exits`, gated on
-    # `storage.long_term_log.LongTermLog.lot_side`). Purely additive members on a `StrEnum`:
-    # appending them changes the value of no EXISTING member and the comparison of no existing
-    # decision, so `should_exit`'s own behaviour for every other strategy is unchanged by their
-    # presence (`test_should_exit_was_not_changed_for_a_lot_the_long_term_strategy_did_not_open`).
-    LONG_TERM_TARGET = "long_term_target"         # the strategy's own take-profit fraction
-    LONG_TERM_STOP = "long_term_stop"             # the strategy's own stop fraction
-    LONG_TERM_MAX_HOLD = "long_term_max_hold"     # the 45-calendar-day ceiling (default)
-    LONG_TERM_EVENT_FLATTEN = "long_term_event_flatten"  # inside the earnings/deliveries lead
     HOLD = "hold"
 
 

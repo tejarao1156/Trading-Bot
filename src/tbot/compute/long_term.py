@@ -264,8 +264,8 @@ def pick_contract(quotes: Sequence[OptionQuote], direction: str, *, asof: dt.dat
     if direction not in ("up", "down"):
         return None
     right = "C" if direction == "up" else "P"
-    delta_min = float(config.get("delta_min", DEFAULTS["delta_min"]))
-    delta_max = float(config.get("delta_max", DEFAULTS["delta_max"]))
+    delta_min = float(config.get("single_leg_delta_min", DEFAULTS["single_leg_delta_min"]))
+    delta_max = float(config.get("single_leg_delta_max", DEFAULTS["single_leg_delta_max"]))
     budget = long_term_budget(config)
     survivors: list[tuple[OptionQuote, int, float]] = []
     for q in quotes:
