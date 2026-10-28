@@ -237,7 +237,8 @@ request conflicts with one, say so before building.
   floor, and above a $300 contract a spread passes only if it is at most 1% of
   the ask; (2) `max_cost_per_contract` 250 to 1500 and `daily_trading_budget`
   900 to 1500; (3) `max_trades_per_day` 15 to 1, the whole bot (R16), with
-  `opening_drive_max_fires_per_day` and `macd_rsi_max_fires_per_day` at 1;
+  `opening_drive_max_fires_per_day` and `macd_rsi_max_fires_per_day` at 1 (restored to
+  15/15/10 on 27 Oct 2026 by the operator's own later decision -- see CAP-REVERT below);
   (4) the drive's and MACD/RSI's budget follows the float in force and not the
   declared capital; (5) `max_dte` 45 to 90, the chain fetch's warm band
   (`chain_warm_max_dte`, new) 60 to 90 with the hot band at 45, and the recorder
@@ -310,6 +311,96 @@ request conflicts with one, say so before building.
   (`SAME_DAY_AUTHORISED_THROUGH` 22 Oct 2026, from his "Tue and Wed until 14:00 and Thu"): a
   later report gets the full blackout until the operator renews it. Detail, trace and tests:
   `docs/r17-same-day.md`.
+  *Long-term strategy, 2026-10-27 (LONG-TERM), paper account only:* the operator's words, as he
+  wrote them: "looks like the strategies which we're using is not working. Let's go for
+  long-term strategy where you can buy max, you can use per contract as $1,000 and we can have
+  2,000 dollars at place. So what you can do is you can buy maximum of $1,000 try to minimize
+  short term, go with the long term, something like 1 month, from 2 weeks to 1 month, or more,
+  whatever it is, and make sure that once you make profit of 10 or 20% profit from there, you can
+  sell it to make a profit. Again, you can buy puts, calls, whatever it is. So can you try all
+  the different things?" What is built: a third isolated proposer beside the opening drive and
+  MACD/RSI (`tbot.compute.long_term`, `tbot.risk.long_term_exits`), reusing the opening drive's
+  own `.direction` field for which side to buy -- UNPROVEN at this (multi-week) horizon; nothing
+  in this repository has ever been graded that far out, and a dedicated test (5-day momentum vs
+  the next 10-20 days, n=100-167, `docs/audit/research/long-term-signal-audit.md`) found a clean
+  null. A $1,000 per-contract cap and a $2,000 strategy capital envelope (`long_term_capital_
+  dollars`, `long_term_max_cost_per_contract`), 14-90 DTE contracts targeting 28 DTE
+  (`long_term_min_dte`/`long_term_target_dte`/`long_term_max_dte`), a 15% take-profit
+  (`long_term_take_profit_fraction`, the operator's 10-20%, default at the middle), its OWN exit
+  function -- never `should_exit`, whose overnight flatten is unconditional for every OTHER
+  strategy and stays that way -- and its OWN daily-fire cap (R20, `long_term_max_fires_per_day`
+  2), decoupled from R16's `max_trades_per_day` (which Friday-mode set to 1 for the other
+  proposers): a long-term fill does not consume, or get blocked by, the other proposers' one
+  trade a day, in either direction (an independent verifier's run found the "does not
+  consume" half false at the ENGINE level -- `Engine.trades_today`/`spent_today` counted a
+  long-term fill too, not just R16's own check -- fixed the same night, F1 28 Oct 2026:
+  `Engine._record_entry` excludes a long-term fill from both counters and `Engine._opened_on`
+  excludes an already-open long-term lot from the book-based half of the same count; proved at
+  `tests/test_long_term_did_not_consume_the_other_proposers_counters.py`). **The stop fraction
+  (`long_term_stop_fraction`, 25%) and the
+  45-calendar-day max-hold ceiling (`long_term_max_hold_days`) are the builder's own addition, not
+  the operator's literal instruction** -- he named no stop for this strategy; 25% re-uses his own
+  stated preference from PROFIT-TURN ("you can put stop loss for minus 20%... not 50%, but 20%
+  or 25%"), and 45 days gives genuine room past "a month" without an open-ended position. A
+  3-trading-day earnings/deliveries lead-time flatten (`long_term_event_flatten_lead_days`)
+  applies every cycle the lot is held, WITHOUT the same-day-close exemption R17-SAME-DAY gives
+  other proposers: a multi-week hold cannot promise to be flat the same day a risk is identified.
+  A fourth safeguard the operator's own $2,000 words named but the night's build left unread by
+  any rule, enforced the next night (B3, 28 Oct 2026, `tbot.risk.rules.r21_long_term_capital_
+  envelope`): a long-term candidate is refused when every CURRENTLY OPEN long-term lot's cost
+  basis, summed fresh for this candidate (`AccountState.long_term_open_cost`, `Engine.
+  _account_state`, never a count taken once per tick), plus the candidate's own cost would
+  exceed `long_term_capital_dollars` -- proved at `tests/test_long_term_capital_envelope.py`.
+  **Not claimed: any edge.** `docs/audit/research/long-term-strategy.md` Part A: on 21 real
+  sessions (one trending month, below the 30-session floor), every real (non-oracle) variant of
+  this rule lost money at both bid and mid pricing; credence 5% (3-10%); INSUFFICIENT, not a
+  finding. No real backtest of this strategy's multi-week option-hold economics is possible from
+  data on this machine (`docs/audit/research/long-term-data-availability.md`); it is measured
+  going forward from when it starts trading, never validated by replay. A hypothesis acted on by
+  decision, the same precedent as MACD/RSI (18 Oct) and Friday-mode (19 Oct): built and shipped
+  live on paper over a negative backtest. **Paper only, and enforced:** a prod profile, or any
+  real-money venue's credentials, runs `long_term_enabled` false whatever a row or a line says
+  (`LONG_TERM_PINNED`). Rollback needs no deploy and is four rows to **set**, not clear:
+  `long_term_enabled` false, `long_term_capital_dollars` 0, `long_term_max_cost_per_contract` 10
+  and `long_term_max_fires_per_day` 1 (`LONG_TERM_ROLLBACK`; `standing_rollback_rows` keeps them
+  through a bare `config_sync --apply`), then a restart. All nine keys are new, so nothing needs
+  clearing by name at deployment. Detail, files and tests: `docs/long-term.md`.
+  *Cap revert, 2026-10-27 (CAP-REVERT), supersedes FRIDAY-MODE's one-trade-a-day cap:* the
+  operator's own words, 27 Oct 2026, superseding his 19 Oct ask: "if you make $10 trades per
+  day, we'll make $120"; "try multiple different strategies at a time"; "Short term is
+  something where even if you get $10 or $15 profit, you can sell it right away... even if you
+  buy 10 contracts, you'll make $150." FRIDAY-MODE's whole-bot cap of one trade a day (19 Oct)
+  directly contradicted that, so three `DEFAULTS` move back to where they stood before it:
+  `max_trades_per_day` 1 to 15, `opening_drive_max_fires_per_day` 1 to 15 and
+  `macd_rsi_max_fires_per_day` 1 to 10 -- the pre-19-Oct cadence, exactly, moved together because
+  the 19 Oct coupling ("a fire cap above the day's trade cap is a number nothing can reach")
+  now runs in reverse. Every OTHER thing FRIDAY-MODE built stands, untouched: the $1,500
+  per-contract cap, the $1,500 daily budget, the 90-day expiry window, the scaled take-profit
+  (`quick_profit_fraction`) and the volatility-surface/rich-expiry fix. `PRE_FRIDAY` shrinks from
+  nine keys to six (these three are CURRENT again, not a value to roll back to), and the first
+  two rejoin the 13 Oct stale-row story (`tbot.risk.cost_gate.CAP_KEYS`/`PREVIOUS_CAPS`): a
+  settings row still holding FRIDAY-MODE's 1 is reported and named at boot for
+  `max_trades_per_day` and `opening_drive_max_fires_per_day`. `macd_rsi_max_fires_per_day` has no
+  such detection of its own -- the live bot never ran FRIDAY-MODE's code, so no settings row was
+  ever actually seeded at 1 for it, and none needs to be assumed stale. **Not pinned to a
+  different value on a prod profile, for two of the three:** `max_trades_per_day` and
+  `macd_rsi_max_fires_per_day` were never a paper-only override to begin with -- FRIDAY-MODE's
+  own prod reading of `max_trades_per_day` took "the lower number, 1, on prod too", never a pin
+  to the old 15 -- so both now read the SAME restored default, 15 and 10, on paper and on prod
+  alike (confirmed by an independent verifier's run at all six prod doors). Only
+  `opening_drive_max_fires_per_day` differs by profile, and not because of this revert:
+  `PROD_CEILINGS` has pinned a prod profile's drive to one fire a day since 13 Oct 2026, a
+  literal unrelated to and untouched by either FRIDAY-MODE or this revert, so prod's drive
+  stays at 1 while paper's goes back to 15. Rollback needs no deploy and is three rows to
+  **set**, not clear: `max_trades_per_day` 1, `opening_drive_max_fires_per_day` 1 and
+  `macd_rsi_max_fires_per_day` 1 (FRIDAY-MODE's own values), then a restart; the built-in
+  defaults ARE the revert, so a bare `config_sync --apply` leaves them
+  (`standing_rollback_rows`). **Deployment order:** a settings row seeded from the old default
+  outranks the new one, so the boot names every such row for the first two keys above; merge,
+  clear `max_trades_per_day`, `opening_drive_max_fires_per_day` and `macd_rsi_max_fires_per_day`
+  by name (`python -m tbot.storage.config_sync --apply max_trades_per_day
+  opening_drive_max_fires_per_day macd_rsi_max_fires_per_day`), then start. **Not claimed:** any
+  edge or profit; this restores the prior cadence, it is not a new strategy.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
