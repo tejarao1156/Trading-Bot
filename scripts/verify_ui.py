@@ -20,7 +20,7 @@ from playwright.sync_api import sync_playwright
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787/"
 SHOTS = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system")
+        "system", "features")
 
 # (heading shown to the operator, element id it fills, may be legitimately empty)
 PANELS = [
@@ -172,6 +172,11 @@ PANELS = [
     ("QQQ MACD/RSI as-of", "mw-asof-qqq", False),
     ("QQQ MACD/RSI tag",   "t-mw-qqq",    False),
     ("QQQ MACD/RSI note",  "mw-note-qqq", False),
+    # Features tab (STRATEGY-STATUS): the catalogue of trading strategies and
+    # exit/risk features, read from /api/strategy_status. Never blank: the
+    # catalogue always has rows, and an unreadable endpoint draws one row
+    # saying so instead of nothing.
+    ("Strategies and features", "stratfeatures", False),
 ]
 
 # UI-3. Every figure the Home tab shows and every container a chart is drawn
