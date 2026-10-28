@@ -52,15 +52,28 @@ FORBIDDEN_IMPORTS = (
 ALLOWED_IMPORTERS = {"tbot.app", "tbot.web.api", "scripts/premarket_report.py",
                      *MINE}
 
+# Vendored third-party code kept byte-identical to its upstream source
+# (src/tbot/research/kronos_vendor/NOTICE.md: github.com/shiyu-coder/Kronos,
+# commit 67b630e67f6a18c9e9be918d9b4337c960db1e9a, MIT, sha256-checked). Its
+# own internal relative import (``model/__init__.py``'s ``from .kronos import
+# ...``) is the correct, unmodified upstream style, not a boundary violation
+# this scanner exists to catch -- the file is not edited to satisfy this
+# scanner, which would break the byte-identical-to-upstream guarantee the
+# vendoring depends on.
+VENDORED_DIR = SRC / "research" / "kronos_vendor"
+
 
 def _imports(path: pathlib.Path) -> set[str]:
     """Every module a file imports, including each name of a ``from`` import."""
+    vendored = VENDORED_DIR in path.parents
     found: set[str] = set()
     for node in ast.walk(ast.parse(path.read_text())):
         if isinstance(node, ast.Import):
             found.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0, f"{path}: relative import"
+            if node.level != 0:
+                assert vendored, f"{path}: relative import"
+                continue
             if node.module:
                 found.add(node.module)
                 found.update(f"{node.module}.{alias.name}" for alias in node.names)
