@@ -1636,8 +1636,8 @@ DEFAULTS: dict[str, Any] = {
     # operator decided to run it on paper money, the same precedent as MACD/RSI and Friday-mode.
     #
     # **Paper only, and enforced**: `LONG_TERM_PINNED` holds a prod profile (or any real-money
-    # venue's credentials) at OFF, whatever a row or a line says. All nine keys are NEW, so no
-    # stale settings row seeded from an old default can outrank them. Rollback needs no deploy
+    # venue's credentials) at OFF, whatever a row or a line says. All eleven `long_term_*` keys
+    # are NEW, so no stale settings row seeded from an old default can outrank them. Rollback needs no deploy
     # and is four rows to SET, not clear: `long_term_enabled` false, `long_term_capital_dollars`
     # 0, `long_term_max_cost_per_contract` 10 and `long_term_max_fires_per_day` 1
     # (`LONG_TERM_ROLLBACK`); `standing_rollback_rows` keeps them from a bare

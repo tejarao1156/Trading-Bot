@@ -370,11 +370,11 @@ request conflicts with one, say so before building.
   `Engine._record_entry` excludes a long-term fill from both counters and `Engine._opened_on`
   excludes an already-open long-term lot from the book-based half of the same count; proved at
   `tests/test_long_term_did_not_consume_the_other_proposers_counters.py`). **The stop fraction
-  (`long_term_stop_fraction`, 25%) and the
+  (`long_term_stop_fraction`) and the
   45-calendar-day max-hold ceiling (`long_term_max_hold_days`) are the builder's own addition, not
-  the operator's literal instruction** -- he named no stop for this strategy; 25% re-uses his own
-  stated preference from PROFIT-TURN ("you can put stop loss for minus 20%... not 50%, but 20%
-  or 25%"), and 45 days gives genuine room past "a month" without an open-ended position. A
+  the operator's literal instruction** -- he named no stop for this strategy; 45 days gives
+  genuine room past "a month" without an open-ended position (the stop fraction's own number is
+  covered below, after the capital-envelope rule). A
   3-trading-day earnings/deliveries lead-time flatten (`long_term_event_flatten_lead_days`)
   applies every cycle the lot is held, WITHOUT the same-day-close exemption R17-SAME-DAY gives
   other proposers: a multi-week hold cannot promise to be flat the same day a risk is identified.
@@ -384,7 +384,15 @@ request conflicts with one, say so before building.
   basis, summed fresh for this candidate (`AccountState.long_term_open_cost`, `Engine.
   _account_state`, never a count taken once per tick), plus the candidate's own cost would
   exceed `long_term_capital_dollars` -- proved at `tests/test_long_term_capital_envelope.py`.
-  **Not claimed: any edge.** `docs/audit/research/long-term-strategy.md` Part A: on 21 real
+  The stop fraction shipped at the builder's own first guess of 25% for one night; a dedicated
+  parameter sweep (27 Oct 2026, `docs/audit/research/long-term-parameter-sweep.md`, 1,800
+  cells) tested this dial against 25%/30%/15%/none and recommended **20%**
+  (`long_term_stop_fraction`) as the least-contaminated cell closest to the operator's own
+  stated preference ("stop loss for minus 20%... not 50%, but 20% or 25%", PROFIT-TURN,
+  13 Oct 2026) -- not because it is shown to profit, but because it rests on more evidence than
+  the first guess. Pinned exactly, not just bounded (10-50%), so a silent reversion to the
+  unreviewed first guess is caught (`tests/test_long_term_config.py`). **Not claimed: any
+  edge.** `docs/audit/research/long-term-strategy.md` Part A: on 21 real
   sessions (one trending month, below the 30-session floor), every real (non-oracle) variant of
   this rule lost money at both bid and mid pricing; credence 5% (3-10%); INSUFFICIENT, not a
   finding. No real backtest of this strategy's multi-week option-hold economics is possible from
@@ -396,8 +404,8 @@ request conflicts with one, say so before building.
   (`LONG_TERM_PINNED`). Rollback needs no deploy and is four rows to **set**, not clear:
   `long_term_enabled` false, `long_term_capital_dollars` 0, `long_term_max_cost_per_contract` 10
   and `long_term_max_fires_per_day` 1 (`LONG_TERM_ROLLBACK`; `standing_rollback_rows` keeps them
-  through a bare `config_sync --apply`), then a restart. All nine keys are new, so nothing needs
-  clearing by name at deployment. Detail, files and tests: `docs/long-term.md`.
+  through a bare `config_sync --apply`), then a restart. All eleven `long_term_*` keys are new,
+  so nothing needs clearing by name at deployment. Detail, files and tests: `docs/long-term.md`.
   *Cap revert, 2026-10-27 (CAP-REVERT), supersedes FRIDAY-MODE's one-trade-a-day cap:* the
   operator's own words, 27 Oct 2026, superseding his 19 Oct ask: "if you make $10 trades per
   day, we'll make $120"; "try multiple different strategies at a time"; "Short term is
