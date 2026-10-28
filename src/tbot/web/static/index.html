@@ -52,7 +52,8 @@
   body[data-tab="graphs"] #pane-graphs,body[data-tab="news"] #pane-news,
   body[data-tab="market"] #pane-market,body[data-tab="learning"] #pane-learning,
   body[data-tab="system"] #pane-system,body[data-tab="mwtsla"] #pane-mwtsla,
-  body[data-tab="mwspy"] #pane-mwspy,body[data-tab="mwqqq"] #pane-mwqqq{display:grid}
+  body[data-tab="mwspy"] #pane-mwspy,body[data-tab="mwqqq"] #pane-mwqqq,
+  body[data-tab="features"] #pane-features{display:grid}
   .pane .mcwrap{padding:0}
   /* The global strip: under the header on every tab. */
   .gstrip{position:sticky;top:var(--hdr-h,56px);z-index:19;padding:8px 18px;
@@ -456,6 +457,7 @@
     <a class="tab" data-tab="mwqqq" href="#mwqqq">QQQ MACD/RSI</a>
     <a class="tab" data-tab="learning" href="#learning">Learning</a>
     <a class="tab" data-tab="system" href="#system">System</a>
+    <a class="tab" data-tab="features" href="#features">Features</a>
   </nav>
 <main class="content">
   <div class="pane" id="pane-home" data-pane="home" role="region" aria-label="Home">
@@ -1082,6 +1084,27 @@
     <div class="scroll" style="max-height:180px">
       <table><tbody id="cycles"></tbody></table>
     </div>
+  </section>
+  </div>
+  <div class="pane" id="pane-features" data-pane="features" role="region" aria-label="Features">
+  <!-- Read-only, like every other tab on this page (CLAUDE.md section 7): no
+       button, no form, no input anywhere here. One table, naming every
+       trading strategy and exit/risk feature this bot ships and whether it
+       is actually live, built and wired but off or record-only, or never
+       built -- derived from /api/strategy_status at load time, never a
+       fixed list baked into this file. -->
+  <section class="s12">
+    <h2>Strategies and features <span class="tag" id="t-stratfeatures"></span></h2>
+    <div class="muted" style="font-size:10px;margin-bottom:6px">Status is read from the
+      running configuration each time this loads. Green is live, orange is built and
+      wired but currently off or record-only, grey is never built.</div>
+    <div class="scroll" style="max-height:560px">
+      <table><thead><tr><th>Name</th><th>Status</th>
+        <th style="text-align:left">What it does</th>
+        <th style="text-align:left">Evidence</th></tr></thead>
+        <tbody id="stratfeatures"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="stratfeatures-note"></div>
   </section>
   </div>
 </main>
@@ -5043,6 +5066,37 @@ function renderFeatures(f){
   }).join("");
 }
 
+// The Features tab: every trading strategy and exit/risk feature, with a
+// coloured badge for live/built_off/not_built -- read from
+// /api/strategy_status at refresh time, never a list kept on this page.
+const STRAT_BADGE={live:"live",built_off:"warn",not_built:""};
+const STRAT_LABEL={live:"LIVE",built_off:"BUILT, OFF / RECORD-ONLY",not_built:"NOT BUILT"};
+function renderStrategyStatus(d){
+  const tb=$("stratfeatures"); if(!tb) return;
+  const tag=$("t-stratfeatures"), note=$("stratfeatures-note");
+  if(d==null){
+    tb.innerHTML='<tr><td colspan="4" class="empty">/api/strategy_status did not answer</td></tr>';
+    tag.textContent=""; if(note) note.textContent=""; return;
+  }
+  const rows=d.features;
+  if(d.available===false||!Array.isArray(rows)){
+    tb.innerHTML=`<tr><td colspan="4" class="empty">${esc(d.note||"the strategy catalogue could not be read")}</td></tr>`;
+    tag.textContent="unreadable"; if(note) note.textContent=""; return;
+  }
+  const c=d.counts||{};
+  tag.textContent=`${c.live||0} live · ${c.built_off||0} built, off or record-only · `
+    +`${c.not_built||0} not built`;
+  tb.innerHTML=rows.map(r=>{
+    const cls=STRAT_BADGE[r.status]||"";
+    const badge=STRAT_LABEL[r.status]||esc(String(r.status));
+    return `<tr><td>${esc(r.name)}</td>`
+      +`<td><span class="chip${cls?" "+cls:""}">${badge}</span></td>`
+      +`<td class="muted">${esc(r.description)}</td>`
+      +`<td class="muted">${esc(r.evidence)}</td></tr>`;
+  }).join("");
+  if(note) note.textContent=String(d.note||"");
+}
+
 // Every read carries a timeout. With none, one hung request held the whole
 // refresh -- nothing renders until all three batches settle -- and the page
 // froze on its last render while the header still said "live"
@@ -5593,7 +5647,7 @@ function renderForecast(fc){
 // `window.location`: the fake DOM the node tests run in). A page that cannot
 // tell draws EVERY pane, which is also the safe answer.
 // ============================================================================
-const TABS=["home","trades","graphs","news","market","mwtsla","mwspy","mwqqq","learning","system"];
+const TABS=["home","trades","graphs","news","market","mwtsla","mwspy","mwqqq","learning","system","features"];
 const TAB_KEY="tbot.tab";
 let currentTab=null;
 let lastD=null;           // the reads of the last refresh, redrawn when a tab opens
@@ -6772,11 +6826,12 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 43 GETs per refresh (/api/money_confidence, then /api/intraday for
+  // times. 44 GETs per refresh (/api/money_confidence, then /api/intraday for
   // the Graphs tab's TSLA chart, then UI-2b's /api/exit_arms,
   // /api/cost_alternatives and /api/switches, then EV-2's /api/event_study,
   // then PM-B's /api/premarket, then the daily research run's /api/research_daily, then the MACD/RSI
-  // block's /api/macd_rsi and /api/watch_macd_rsi, then LONG-TERM's /api/long_term).
+  // block's /api/macd_rsi and /api/watch_macd_rsi, then LONG-TERM's /api/long_term,
+  // then the Features tab's /api/strategy_status).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -6815,6 +6870,8 @@ async function refresh(){
   D.mw=await get("/api/watch_macd_rsi?symbol=all");
   // Long-term strategy (LONG-TERM, 27 Oct 2026): one more read, drawn on Home beside MACD/RSI.
   D.lt=await get("/api/long_term");
+  // The Features tab's strategy/feature catalogue: one more read, drawn only on that tab.
+  D.ss=await get("/api/strategy_status");
   lastD=D;
   paint(D);
 }
@@ -6844,6 +6901,7 @@ function paint(D){
   dr("home","macdrsi",()=>renderMacdRsi(D.mr));
   dr("home","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("market","watchlist",()=>renderWatchlist(wl),"row"); dr("system","features",()=>renderFeatures(ft),"row");
+  dr("features","stratfeatures",()=>renderStrategyStatus(D.ss),"row");
   dr("learning","lab",()=>renderLab(lb),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("trades","trades",()=>renderTrades(tr,pl),"row");
   dr("market","positions",()=>renderPositions(pos,acct,mk,fr,st),"row");

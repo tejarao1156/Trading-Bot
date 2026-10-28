@@ -7390,6 +7390,215 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
     }
 
 
+# ---------------------------------------------------------- strategy status
+# The three states the Features tab reports. Declared once so the endpoint,
+# the row builder and the tests all name the same three strings rather than
+# three independent copies that can drift apart.
+STRATEGY_LIVE = "live"
+STRATEGY_BUILT_OFF = "built_off"
+STRATEGY_NOT_BUILT = "not_built"
+STRATEGY_STATES = (STRATEGY_LIVE, STRATEGY_BUILT_OFF, STRATEGY_NOT_BUILT)
+
+
+def _strategy_cfg_bool(cfg: Mapping[str, Any], key: str) -> bool:
+    """The resolved value of a boolean switch, exactly as this process runs it.
+
+    ``cfg`` is ``state.config`` -- already ``load_config()`` plus
+    ``enforce_profile()``'s profile pins (``PROD_PINNED``, ``LONG_TERM_PINNED``,
+    ``MACD_RSI_WATCH_PINNED``, ...), so a prod profile reads here exactly what
+    it would trade on rather than a value this function reconstructs a second
+    time. The only hand-written fallback is ``config.DEFAULTS`` itself, read
+    live rather than copied, so a default that moves in ``config.py`` moves
+    this row too without anyone remembering to update a list kept here.
+    """
+    return cfg.get(key, DEFAULTS.get(key)) is True
+
+
+def _strategy_cfg_str(cfg: Mapping[str, Any], key: str) -> str:
+    value = cfg.get(key, DEFAULTS.get(key))
+    return "" if value is None else str(value)
+
+
+def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
+    """One row per trading strategy or exit/risk feature this bot ships.
+
+    Every ``status`` is computed from ``state.config`` -- the same resolved
+    configuration ``/api/switches`` reads -- at request time, never asserted:
+    flip the key that gates a row and the row flips with it, which is the
+    difference between reading live config and shipping a list that goes
+    stale the day a default changes. ``built_off`` covers two shapes CLAUDE.md
+    section 4 both treats the same way: a dial shipped OFF
+    (``loser_cut_enabled``) and a dial that is ON but only ever records rather
+    than acting (``chart_gate_mode: record``; the SPY/QQQ watch, which places
+    no real order at any setting of its flag). ``long_term`` additionally
+    checks that a ``long_term_log`` is actually attached to this process,
+    because a flag reading True while nothing is wired to record its lots is
+    exactly the "the flag says true" failure this page exists to avoid
+    (BLIND-RUN-BCD-W5 survivor 10, on the strategy lab and the Postgres
+    mirror reading configuration rather than the process).
+    """
+    cfg = state.config or {}
+    rows: list[dict[str, Any]] = []
+
+    opening_drive_on = _strategy_cfg_bool(cfg, "opening_drive_enabled")
+    rows.append({
+        "name": "opening_drive",
+        "description": ("Buys a TSLA call or put just after the open when "
+                         "price, volume and option flow agree on a "
+                         "direction."),
+        "status": STRATEGY_LIVE if opening_drive_on else STRATEGY_BUILT_OFF,
+        "evidence": f"opening_drive_enabled={opening_drive_on!r} in the running config.",
+    })
+
+    macd_rsi_on = _strategy_cfg_bool(cfg, "macd_rsi_enabled")
+    rows.append({
+        "name": "macd_rsi",
+        "description": ("Trades TSLA options off a MACD/RSI reversal signal "
+                         "on 5-minute bars."),
+        "status": STRATEGY_LIVE if macd_rsi_on else STRATEGY_BUILT_OFF,
+        "evidence": f"macd_rsi_enabled={macd_rsi_on!r} in the running config.",
+    })
+
+    long_term_on = _strategy_cfg_bool(cfg, "long_term_enabled")
+    long_term_wired = getattr(state, "long_term_log", None) is not None
+    if long_term_on and long_term_wired:
+        long_term_status = STRATEGY_LIVE
+        long_term_evidence = ("long_term_enabled=True and this process has a "
+                               "long_term_log attached (the writer app.build() "
+                               "wires the proposer to), so it can open and "
+                               "track a multi-week lot.")
+    elif long_term_on:
+        long_term_status = STRATEGY_BUILT_OFF
+        long_term_evidence = ("long_term_enabled=True but no long_term_log is "
+                               "attached to this process, so the flag alone "
+                               "is not evidence the strategy can actually "
+                               "record a lot.")
+    else:
+        long_term_status = STRATEGY_BUILT_OFF
+        long_term_evidence = f"long_term_enabled={long_term_on!r} in the running config."
+    rows.append({
+        "name": "long_term",
+        "description": ("Holds a TSLA call or put for 2 to 4+ weeks, aiming "
+                         "for a 15% gain, instead of trading same-day."),
+        "status": long_term_status,
+        "evidence": long_term_evidence,
+    })
+
+    watch_on = _strategy_cfg_bool(cfg, "macd_rsi_watch_enabled")
+    rows.append({
+        "name": "macd_rsi_watch_spy_qqq",
+        "description": ("Watches SPY and QQQ for the same MACD/RSI reversal "
+                         "signal and records what a trade would have done. "
+                         "It never places a real SPY or QQQ order."),
+        # Always built_off, at either value of the flag: the watcher
+        # (`MacdRsiWatcher`) is wired into the cycle and "places no order" by
+        # app.py's own comment, and no code path anywhere in this repository
+        # submits a real SPY or QQQ order, so no setting of this flag can
+        # make this row LIVE.
+        "status": STRATEGY_BUILT_OFF,
+        "evidence": (f"macd_rsi_watch_enabled={watch_on!r}; wired into the "
+                     "cycle every tick (app._run_macd_rsi_watcher), but the "
+                     "live trading path has no order route for SPY or QQQ at "
+                     "all -- record-only by construction, not by this "
+                     "switch."),
+    })
+
+    giveback_on = _strategy_cfg_bool(cfg, "giveback_enabled")
+    rows.append({
+        "name": "giveback_exit",
+        "description": ("Sells a winning lot once the fresh bid gives back "
+                         "a quarter of its peak gain from the highest bid "
+                         "seen since the fill."),
+        "status": STRATEGY_LIVE if giveback_on else STRATEGY_BUILT_OFF,
+        "evidence": f"giveback_enabled={giveback_on!r} in the running config.",
+    })
+
+    chart_gate_on = _strategy_cfg_bool(cfg, "chart_gate_enabled")
+    chart_gate_mode = _strategy_cfg_str(cfg, "chart_gate_mode")
+    chart_gate_status = (STRATEGY_LIVE if chart_gate_on and chart_gate_mode == "veto"
+                          else STRATEGY_BUILT_OFF)
+    rows.append({
+        "name": "chart_gate_macd_rsi",
+        "description": ("Reads a candidate's own moving-average and RSI "
+                         "channel before the opening drive buys it."),
+        "status": chart_gate_status,
+        "evidence": (f"chart_gate_enabled={chart_gate_on!r}, "
+                     f"chart_gate_mode={chart_gate_mode!r} -- only "
+                     "chart_gate_mode='veto' actually blocks a trade; "
+                     "'record' logs the read and changes no decision."),
+    })
+
+    loser_cut_on = _strategy_cfg_bool(cfg, "loser_cut_enabled")
+    rows.append({
+        "name": "loser_cut",
+        "description": ("Cuts a long lot early if it has not printed a bid "
+                         "at least $5 above the price paid within 10 trading "
+                         "minutes."),
+        "status": STRATEGY_LIVE if loser_cut_on else STRATEGY_BUILT_OFF,
+        "evidence": f"loser_cut_enabled={loser_cut_on!r} in the running config.",
+    })
+
+    quick_profit_on = _strategy_cfg_bool(cfg, "quick_profit_enabled")
+    rows.append({
+        "name": "quick_profit_exit",
+        "description": ("Sells a winning lot early once it reaches a quick "
+                         "profit target that scales with the price paid."),
+        "status": STRATEGY_LIVE if quick_profit_on else STRATEGY_BUILT_OFF,
+        "evidence": f"quick_profit_enabled={quick_profit_on!r} in the running config.",
+    })
+
+    blackout_mode = _strategy_cfg_str(cfg, "earnings_blackout_mode")
+    rows.append({
+        "name": "r17_same_day",
+        "description": ("Allows a new position inside an earnings blackout "
+                         "window on the report's own trading day, as long as "
+                         "it is flattened the same session."),
+        "status": STRATEGY_LIVE if blackout_mode == "same_day" else STRATEGY_BUILT_OFF,
+        "evidence": f"earnings_blackout_mode={blackout_mode!r} in the running config.",
+    })
+
+    protective_on = _strategy_cfg_bool(cfg, "protective_orders_enabled")
+    rows.append({
+        "name": "standing_sell_protective_stop",
+        "description": ("Rests a real stop-limit order at the broker so a "
+                         "position is still protected if this process stops "
+                         "running."),
+        "status": STRATEGY_LIVE if protective_on else STRATEGY_BUILT_OFF,
+        "evidence": f"protective_orders_enabled={protective_on!r} in the running config.",
+    })
+
+    rows.append({
+        "name": "multi_leg_spreads",
+        "description": ("Multi-leg structures such as iron condors or "
+                         "vertical spreads, named in research as a candidate "
+                         "lead."),
+        "status": STRATEGY_NOT_BUILT,
+        "evidence": ("no config key, proposer or order path for a multi-leg "
+                     "position exists anywhere in src/tbot; every strategy "
+                     "here only ever buys a single long call or put."),
+    })
+
+    return rows
+
+
+def _strategy_status_payload(state: DashboardState) -> dict[str, Any]:
+    """The body of ``GET /api/strategy_status``. Never raises."""
+    rows = _strategy_status_rows(state)
+    counts = {s: sum(1 for r in rows if r["status"] == s) for s in STRATEGY_STATES}
+    return {
+        "available": True,
+        "features": rows,
+        "states": list(STRATEGY_STATES),
+        "counts": counts,
+        "note": ("Read from the configuration this process is running with, at "
+                 "request time. `live` means the switch(es) that gate it are on "
+                 "for this process's own profile; `built_off` means the code "
+                 "exists and is wired into the cycle but is currently off, or "
+                 "runs record-only and places no real order; `not_built` means "
+                 "no implementation exists at all. This page changes nothing."),
+    }
+
+
 def _jev_readout(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     """The Jev sidecar's board, the hook's switches and today's hook outcomes.
 
@@ -10962,6 +11171,35 @@ def create_app(state: DashboardState) -> FastAPI:
                      "was last verified, not a launch date, and a derived row "
                      "was verified at the moment it was served."),
         }
+
+    @app.get("/api/strategy_status")
+    def strategy_status() -> dict[str, Any]:
+        """The bot's trading strategies and exit/risk features: live, built
+        and wired but off or record-only, or never built.
+
+        Distinct from ``/api/features`` above: that endpoint catalogues
+        infrastructure (the reflection log, the Postgres mirror, the strategy
+        lab); this one catalogues the strategies and exit rules that decide
+        what gets bought and sold, named the way CLAUDE.md section 4 names
+        them.
+
+        Every ``status`` is read from ``state.config`` -- the same resolved
+        configuration ``/api/switches`` reads -- at request time, never a
+        hand-written list: flip ``giveback_enabled`` or ``chart_gate_mode`` in
+        the settings table or the environment and this page's answer for that
+        row flips with it. ``long_term`` additionally checks that a
+        ``long_term_log`` is actually attached to this process, because a flag
+        reading True while nothing is wired to record its lots is exactly the
+        "the flag says true" failure this page exists to avoid (BLIND-RUN-BCD-
+        W5 survivor 10). Read-only: one GET, no write path, and no field a
+        trading path could act on (CLAUDE.md section 7).
+        """
+        try:
+            return _strategy_status_payload(state)
+        except Exception as exc:                    # a panel never raises
+            log.exception("strategy status not readable")
+            return {"available": False, "features": [],
+                    "note": f"the strategy catalogue could not be read: {type(exc).__name__}"}
 
     @app.get("/", response_model=None)
     def index():
