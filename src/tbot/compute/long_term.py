@@ -23,7 +23,7 @@ Friday-mode (19 Oct): built and measured forward on paper over a negative or unm
 short-horizon ``direction`` read (:func:`direction_from_drive`) because
 ``docs/audit/research/long-term-signal-audit.md`` found that NOTHING in this repository's graded
 record -- ``signal_reading`` (5-minute horizon only), ``signal_reading_hold`` (built, never
-populated), ``shadow_prediction`` (1-2 hour holds only), the Strategy Lab (24 books, every
+populated), the shadow-prediction table (1-2 hour holds only), the Strategy Lab (24 books, every
 ``max_hold_hours`` under 4) -- has EVER been graded at a horizon anywhere near 2-4 weeks. That
 audit also ran a dedicated, adequately-powered test of the simplest long-horizon heuristic (5-day
 TSLA momentum predicting the next 10-20 trading days, non-overlapping windows, n=100-167, three to
