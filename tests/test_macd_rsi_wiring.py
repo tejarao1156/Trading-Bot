@@ -71,13 +71,14 @@ def _app(tmp_path, tape: Tape, *, env=None, expiry: dt.date = EXPIRY, drive: boo
     """A whole application, network replaced, the Webull bar book replaced by the synthetic tape."""
     from tbot.app import build
 
-    base = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false",
-            # These scenes are about WHICH refusal speaks (one position at a time, a cool-off after
-            # a sale), and each needs a second signal to reach it. FRIDAY-MODE (19 Oct 2026) took
-            # the day's trades and the strategy's fires to one, so the count would speak first; the
-            # two counts are an INPUT here (tests/legacy_friday.py), and a test that means another
-            # passes ``env=``. The one-a-day behaviour has its own tests.
-            "TBOT_MAX_TRADES_PER_DAY": "15", "TBOT_MACD_RSI_MAX_FIRES_PER_DAY": "10"}
+    # These scenes are about WHICH refusal speaks (one position at a time, a cool-off after a
+    # sale), and each needs a second signal to reach it. FRIDAY-MODE (19 Oct 2026) took the day's
+    # trades and the strategy's fires to one, briefly making the count speak first; an explicit
+    # override here restored 15/10 for this fixture only. The operator's 27 Oct 2026 decision
+    # reverted the DEFAULT itself back to 15/10, so the override is redundant and removed: no
+    # fixture-only input is needed, and a scene that still wants one-a-day passes its own ``env=``
+    # (line ~206 below).
+    base = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false"}
     if not drive:
         base["TBOT_OPENING_DRIVE_ENABLED"] = "false"
     app = build({**base, **(env or {})})
