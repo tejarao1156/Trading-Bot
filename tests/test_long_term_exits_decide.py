@@ -87,6 +87,54 @@ def test_hold_between_the_target_and_the_stop():
     assert d.reason is ExitReason.HOLD
 
 
+# =========================================================== F2 (28 Oct 2026)
+# An independent verifier's run (docs/audit/fix-INTEGRATION-FINAL-verify.md, section 3 Q3,
+# and mutant L7 in section 5) found this module's precedence held at +2% (the one gain level
+# `test_hold_between_the_target_and_the_stop` above checks) under BOTH `take_profit_fraction`
+# 0.15 (this strategy's own, shipped default) AND a mutated 0.04 (Friday-mode's
+# `quick_profit_fraction`, the shared ladder's dollar-tier-scaled target) -- so nothing in the
+# repository actually distinguished "reads its own fraction" from "reads the ladder's", and L7
+# survived every test in this file. These gain levels sit strictly between 0.04 and 0.15, on a
+# $5.00 (an exact $500 contract) entry price, matching the verifier's own Q3 table: a
+# Friday-mode-tagged lot at the SAME gain would have already sold through the shared ladder's
+# quick-profit tier (max($12, 4% of premium) = $20 on a $500 contract), but THIS module must
+# hold all the way to its OWN 15% target.
+def test_hold_at_three_percent_below_both_the_quick_profit_floor_and_the_own_target():
+    """+3% ($515 of $500): below BOTH the ladder's 4% quick-profit floor and this module's own
+    15% target -- the one case where every fraction agrees, so it is the floor of the table,
+    not yet distinguishing."""
+    d = _decide(entry_price=5.00, sellable=5.15, printed_bid=5.15)
+    assert d.reason is ExitReason.HOLD
+
+
+def test_hold_at_five_percent_where_a_quick_profit_fraction_would_have_sold():
+    """+5% ($525 of $500): a Friday-mode-tagged lot sells here (5% of $500 = $25 > the ladder's
+    $20 quick-profit target). This module must still HOLD -- 5% is nowhere near its own 15%.
+    Kills mutant L7 (take_profit_fraction read as 0.04): under that mutation this gain (0.05)
+    is >= 0.04 and the mutant wrongly fires TARGET.
+    """
+    d = _decide(entry_price=5.00, sellable=5.25, printed_bid=5.25)
+    assert d.reason is ExitReason.HOLD, (
+        f"a long-term lot sold at +5%, inside its own 15% target: {d.reason} ({d.detail})")
+
+
+def test_hold_at_six_point_four_percent_the_verifiers_own_q3_boundary():
+    """+6.4% ($532 of $500), the verifier's own Q3 table entry where a Friday-mode drive lot's
+    scaled quick-profit tier would ALSO have fired. This module reads only its own 15% target
+    and holds. Kills the same L7 mutation at a second, independent gain level."""
+    d = _decide(entry_price=5.00, sellable=5.32, printed_bid=5.32)
+    assert d.reason is ExitReason.HOLD, (
+        f"a long-term lot sold at +6.4%, inside its own 15% target: {d.reason} ({d.detail})")
+
+
+def test_target_still_fires_at_its_own_fifteen_percent_on_the_same_five_hundred_dollar_lot():
+    """The control completing the table: +16% ($580 of $500) is past this module's OWN 15%
+    target and DOES fire TARGET -- proving the three holds above are the band actually working,
+    not every sale silently suppressed."""
+    d = _decide(entry_price=5.00, sellable=5.80, printed_bid=5.80)
+    assert d.reason is LongTermExitReason.TARGET
+
+
 def test_no_sale_without_a_fresh_printed_bid():
     """A degraded or stale quote sells nothing (CLAUDE.md: never a stale or modelled price)."""
     d = _decide(sellable=None, printed_bid=None)
