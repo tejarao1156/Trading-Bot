@@ -179,7 +179,7 @@ one in flight.
 Nine seconds is what the ingest arithmetic can afford, not what the request
 cap could use. At the venue's worst measured per-request latency (231ms,
 recorded next to the credentialed reader's own request cap) 9 s fits about 39
-requests, so the 48-per-60-s cap (:data:`SNAPSHOT_REQUESTS_PER_60S`) is the
+requests, so the 60-per-60-s cap (:data:`SNAPSHOT_REQUESTS_PER_60S`) is the
 binding limit on a fast cycle and this budget the binding one on a slow cycle.
 The engine's ingest stage is 15 s (``Engine.ingest_deadline_s``) and the news
 stage inside it may take 5 (``news_stage_deadline_s``): 9 + 5 = 14 leaves the
@@ -203,7 +203,8 @@ of :data:`SNAPSHOT_REQUESTS_PER_60S`. At 582 measured warm contracts (F4) that
 is 30 batches -- about five cycles at the full six. Under the sandbox figure
 of 24 a 60 s window, a 21-batch hot band left 3, so the same sweep took
 about ten cycles (WB-2 verifier round 4 measured 21 hot + 3 warm in steady
-state on the fixture); at 48 it leaves 27 and the six-batch ceiling binds."""
+state on the fixture); at 60 it leaves 39 and the six-batch ceiling still
+binds (39 well above 6, same as the 27 it left at the previous cap of 48)."""
 
 WARM_MAX_AGE_S = 900.0
 """A warm row is dropped from the cache once we have held it this long,
@@ -216,27 +217,56 @@ A dropped row is never shown younger than it is either way: the row a
 caller reads still carries its true vendor stamp via :func:`_stamped`,
 which this constant's retention decision never touches."""
 
-SNAPSHOT_REQUESTS_PER_60S = 48
+SNAPSHOT_REQUESTS_PER_60S = 60
 """Requests to the option-SNAPSHOT endpoint permitted in any rolling
 60-second window, hot and warm combined. Webull's confirmed production limit
 is 60 per 60 s per ``app_key`` per endpoint
 (``docs/audit/webull-rate-limits-2026-09-27.md``, quoting the vendor's rate
-limit page; 30 in sandbox), and 48 is 80% of it -- the same margin the
-sandbox-sized 24-of-30 kept. The margin is not a budget for other callers
-(nothing else uses the data key in session); it is what covers the vendor
-not saying whether its window is rolling or fixed, and any request that lands
-later than the instant it was counted at. A 429 opens the reader's breaker
-for 900 s (the credentialed reader's ``BREAKER_COOLDOWN_S``): a quarter hour with no
-option book and every held position unpriced. (Design D4 recommended 120 s;
-that was never implemented.) Only a 429, and any failure that is not purely a
-timeout, still costs the full 900 s: since group O-B a run made ONLY of read or
+limit page; 30 in sandbox).
+
+**Set to the full confirmed 60, with no margin left below it, by operator
+decision (27/28 Oct 2026).** The operator's own message was terse and
+typo-laden -- "puy 60 hitd prt min as max" -- read in good faith as "put 60
+hits per min as max": the rate-limit figure he had said earlier he would
+supply ("I will give you rate limit... once I give you you can start on
+it"). This constant held 48 (80% of the confirmed 60 -- the same margin the
+sandbox-sized 24-of-30 kept) from WO-E (commit ``e5053c1``) until this
+decision; the 80%-margin framing is retired, not extended, by his explicit
+instruction to use the full number, "60 as max".
+
+**Not claimed: this is free of risk.** The 12 requests of margin below 60
+that the previous value kept existed to cover exactly what is now
+unguarded: the vendor not saying whether its window is rolling or fixed, any
+request that lands later than the instant it was counted at, and -- the
+category of risk :class:`_RollingRequestLimiter`'s own docstring reasons
+about, and that ``docs/audit/WEBULL-ARMING-READINESS-2026-09-25.md`` item
+N11 reasoned about for the live reader and the measurement tool specifically
+-- a second concurrent caller on the same ``app_key`` and endpoint (a
+restart's old process still finishing, a blue-green candidate, a stray
+second reader) landing inside this process's own count. N11's own arithmetic
+only came out "under the production 60" because both sides of that overlap
+were bounded by the then-current, far smaller cap (24); at today's 60, with
+zero margin, the same overlap is unguarded -- any such overlap, any clock
+skew between this process and the vendor's own window, or the window being
+fixed rather than rolling, can now trip a 429 with no slack at all. A 429
+opens the reader's breaker for 900 s (the credentialed reader's
+``BREAKER_COOLDOWN_S``): a quarter hour with no option book and every held
+position unpriced. (Design D4 recommended 120 s; that was never
+implemented.) Only a 429, and any failure that is not purely a timeout,
+still costs the full 900 s: since group O-B a run made ONLY of read or
 connect timeouts waits 30 s, doubling to the same 900 s cap, and then sends a
 single probe, so three slow reads at the open (1 Oct 2026, 09:30:09-:13) no
 longer blind the chain for sixteen minutes; the probes stay far inside this cap
 (``tests/test_the_open_time_breaker.py``).
 
-So this cap is meant to stay under the limit, not merely to survive tripping it; the
-breaker is a second line of defence, not a plan.
+This applies to both rate-capped option endpoints: this constant (the
+option-SNAPSHOT endpoint) and :data:`LISTING_REQUESTS_PER_60S` (the
+option-contract-LIST endpoint) -- tracked in separate ledgers, raised to the
+same full 60 by the same decision.
+
+So this cap is meant to stay under the limit, not merely to survive tripping
+it; the breaker is a second line of defence, not a plan -- and at 60, with no
+margin, that second line is all that is left once the first is spent.
 
 Measured on 2026-09-28 at the previous figure of 24: every in-session cycle
 logged "rolling 60s rate limit spent; 2-3 of 6 batches left unasked".
@@ -250,7 +280,16 @@ Checked hot batch by hot batch, then warm batch by warm batch, in the same
 call order :meth:`WebullChainBuilder._fetch_uncached` already asks them in --
 so the hot band, asked first every cycle, always gets first claim on
 whatever this window allows, and warm gets only what is left, never the
-other way around."""
+other way around.
+
+**Rollback.** This is a module-level constant, not a config dial: no
+settings-table row and no ``TBOT_*`` environment variable is involved. To
+roll back, set this constant and :data:`LISTING_REQUESTS_PER_60S` back to 48
+in this file (``src/tbot/data/webull_chain.py``) and restart; there is no row
+to clear and nothing a ``config_sync`` run touches. Evidence trail:
+``docs/audit/webull-rate-limits-2026-09-27.md`` (the confirmed vendor figures)
+and commit ``e5053c1`` ("WO-E: production request cap (48/60s)...", the
+commit that first set 48)."""
 
 STOCK_SNAPSHOT_REQUESTS_PER_60S = 30
 """Requests to the STOCK-snapshot endpoint the held-position watch may send in any rolling 60 s
@@ -271,13 +310,17 @@ WATCH_SCANS_REMEMBERED = 3
 short cycle (a breaker, a timeout, a cut batch) says little about what the next full one will ask,
 so a single small count must not open the door to the watch."""
 
-LISTING_REQUESTS_PER_60S = 48
+LISTING_REQUESTS_PER_60S = 60
 """The same cap, tracked independently, for the option-contract-LIST
-endpoint (confirmed 60 per 60 s in production as well). Webull limits each
-endpoint separately (design section 10), so a busy cold listing page-through
-must never spend the snapshot endpoint's budget, and a snapshot-heavy cycle
-must never starve a listing refresh of its own allowance -- and a listing
-that pages hundreds of times (a runaway cursor, a corrupt response) is capped
+endpoint (confirmed 60 per 60 s in production as well), raised to the full
+confirmed 60 by the same operator decision (27/28 Oct 2026) that raised
+:data:`SNAPSHOT_REQUESTS_PER_60S`, and with the same margin removed -- see
+that constant's own docstring for the operator's words, the risk this drops,
+and the rollback (both constants move together). Webull limits each endpoint
+separately (design section 10), so a busy cold listing page-through must
+never spend the snapshot endpoint's budget, and a snapshot-heavy cycle must
+never starve a listing refresh of its own allowance -- and a listing that
+pages hundreds of times (a runaway cursor, a corrupt response) is capped
 exactly like every other endpoint rather than trusted to the wall-clock
 budget alone."""
 
@@ -435,7 +478,7 @@ class _RollingRequestLimiter:
     is actually dispatched (:meth:`WebullChainBuilder._dispatch_instant`: the
     cycle's ``now`` plus the seconds this cycle has spent), not the cycle's
     ``now`` itself. With a 9-second budget a request can leave 9 seconds after
-    the ``now`` it was counted at, and 48 late requests counted at the cycle
+    the ``now`` it was counted at, and 60 late requests counted at the cycle
     start would be forgotten 9 seconds early: the next cycle would see an empty
     window while the vendor's still held them.
 
@@ -443,8 +486,12 @@ class _RollingRequestLimiter:
     key.** Webull counts per ``app_key``, not per process. A restart (launchd
     brings a crashed bot back within seconds) or a blue-green candidate booted
     beside the running bot each start with an empty in-memory list, and at a
-    cap of 48 two such lists sum past 60: the second process's cold first
-    cycle (about 28 requests) lands on top of the first one's steady 27-48. A
+    cap of 60 (the operator's 27/28 Oct 2026 decision, no margin left below
+    the vendor's own ceiling -- see :data:`SNAPSHOT_REQUESTS_PER_60S`) two
+    such lists sum past 60 the moment either one is near its own full window:
+    the second process's cold first cycle (about 28 requests) lands on top of
+    the first one's steady 27-60, and at the previous cap of 48 that overlap
+    still had 12 requests of room; at 60 it has none. A
     429 then opens the reader's breaker for 900 s, which is a quarter hour with
     no option book. So every send is also written to a small ledger file, in a
     directory that does NOT depend on the bot's data directory (a candidate
@@ -491,8 +538,12 @@ class _RollingRequestLimiter:
     this change cannot see the outgoing process's sends. And the
     check-then-record pair is not one atomic step across processes, so two
     processes deciding in the same few milliseconds can each pass by one
-    request; the 12 requests of margin under the vendor's 60 are what cover
-    that.
+    request. At the previous cap (48) the 12 requests of margin under the
+    vendor's 60 covered that; at this constant's current value (60, no
+    margin left below the vendor's own ceiling) nothing covers it -- a race
+    decided in the same few milliseconds can now trip a 429, which is the
+    unguarded exposure the operator's 27/28 Oct 2026 decision accepted (see
+    :data:`SNAPSHOT_REQUESTS_PER_60S`).
 
     **One exception to "counts from memory", and it is a blind window.** A
     limiter that has NEVER read the ledger successfully and finds it

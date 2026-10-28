@@ -48,6 +48,39 @@ request conflicts with one, say so before building.
   data, so every test passed while the live path was unusable.
 - **Missing data must never become invented data.** Return `None` or an explicit
   sentinel that instructs downstream not to estimate.
+- **Webull request-rate ceiling, 27/28 Oct 2026, paper account only.** The
+  operator's own words, terse and typo-laden: "puy 60 hitd prt min as max",
+  read in good faith as "put 60 hits per min as max" -- the rate-limit figure
+  he had said earlier he would supply ("I will give you rate limit... once I
+  give you you can start on it"). Webull's own confirmed production limit
+  (`docs/audit/webull-rate-limits-2026-09-27.md`, quoting the vendor's own
+  rate-limits page) is 60 requests per 60 s per `app_key` per endpoint, for
+  both the option-snapshot and the option-contract-list endpoints that the
+  chain reads through the live production market-data entitlement.
+  `SNAPSHOT_REQUESTS_PER_60S` and `LISTING_REQUESTS_PER_60S`
+  (`src/tbot/data/webull_chain.py`) held 48 -- 80% of that, the margin set by
+  commit `e5053c1` ("WO-E: production request cap (48/60s)...") -- until this
+  instruction; both now hold the full 60, with no margin left below the
+  vendor's own ceiling. **Not claimed: this is free of risk.** The 12-request
+  margin existed to cover the vendor not saying whether its window is rolling
+  or fixed, any request that lands later than the instant it was counted at,
+  and a second concurrent caller on the same `app_key` and endpoint (a
+  restart's old process still finishing, a blue-green candidate, a stray
+  second reader) landing inside this process's own count -- the overlap
+  `docs/audit/WEBULL-ARMING-READINESS-2026-09-25.md` item N11 reasoned about
+  for the live reader and the measurement tool. At 60 there is no margin left:
+  any such overlap, any clock skew, or the vendor's window being fixed rather
+  than rolling, can now trip a 429 with zero slack, and a 429 opens the
+  reader's breaker for 900 s -- a quarter hour with no option book and every
+  held position unpriced. This is a module-level constant, not a config dial:
+  there is no settings-table row and no `TBOT_*` variable gating it by
+  profile, so, unlike the dials in section 4, nothing here currently pins a
+  prod profile to a different, more conservative number -- a real-money
+  venue's credentials would inherit the same 60 unless this is revisited.
+  Rollback needs no settings row to clear: set `SNAPSHOT_REQUESTS_PER_60S`
+  and `LISTING_REQUESTS_PER_60S` back to 48 in
+  `src/tbot/data/webull_chain.py`, then restart. Evidence trail:
+  `docs/audit/webull-rate-limits-2026-09-27.md` and commit `e5053c1`.
 
 ## 3. The model boundary
 
