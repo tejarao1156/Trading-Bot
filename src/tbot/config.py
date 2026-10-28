@@ -52,6 +52,9 @@ __all__ = [
     "HELD_WATCH_MODES",
     "HELD_WATCH_RANGES",
     "HELD_WATCH_ROLLBACK",
+    "LONG_TERM_PINNED",
+    "LONG_TERM_RANGES",
+    "LONG_TERM_ROLLBACK",
     "MACD_RSI_PINNED",
     "MACD_RSI_RANGES",
     "MACD_RSI_ROLLBACK",
@@ -1595,6 +1598,76 @@ DEFAULTS: dict[str, Any] = {
     # its own and is moot there. Not a measured edge; longer-dated contracts cost more premium
     # for the same delta, so fewer clear the cost gate and the budget, which is the trade made.
     "macd_rsi_min_dte": 5,
+    # --- the long-term strategy (LONG-TERM, 27 Oct 2026) --- docs/long-term.md.
+    # The operator, 27 Oct 2026 (quoted in full in docs/long-term.md section 9): "looks like the
+    # strategies which we're using is not working. Let's go for long-term strategy where you can
+    # buy max, you can use per contract as $1,000 and we can have 2,000 dollars at place. So what
+    # you can do is you can buy maximum of $1,000 try to minimize short term, go with the long
+    # term, something like 1 month, from 2 weeks to 1 month, or more, whatever it is, and make
+    # sure that once you make profit of 10 or 20% profit from there, you can sell it to make a
+    # profit. Again, you can buy puts, calls, whatever it is. So can you try all the different
+    # things?"
+    #
+    # What is built: an isolated proposer beside the drive and MACD/RSI, its own exit function
+    # (never `should_exit`, which must stay unconditional about overnight flatten for every
+    # other strategy), its own R20 daily cap (decoupled from R16's one-trade-a-day), its own
+    # record and read-only panel.
+    #
+    # **NOT A MEASURED EDGE.** `docs/audit/research/long-term-strategy.md` Part A: on 21 real
+    # sessions (below the 30-session floor, one trending month), every real (non-oracle) variant
+    # of this rule lost money at both bid and mid pricing. Credence 5% (3-10%); INSUFFICIENT,
+    # not a finding. Direction source: the opening drive's own short-horizon read, reused --
+    # UNPROVEN at this (multi-week) horizon; a dedicated test (5-day momentum vs the next 10-20
+    # days, n=100-167, `docs/audit/research/long-term-signal-audit.md`) found a clean null. No
+    # backtest of this strategy's real multi-week economics is possible from data on this
+    # machine (`docs/audit/research/long-term-data-availability.md`); it is measured going
+    # forward from when it starts trading, never validated by replay. It runs because the
+    # operator decided to run it on paper money, the same precedent as MACD/RSI and Friday-mode.
+    #
+    # **Paper only, and enforced**: `LONG_TERM_PINNED` holds a prod profile (or any real-money
+    # venue's credentials) at OFF, whatever a row or a line says. All nine keys are NEW, so no
+    # stale settings row seeded from an old default can outrank them. Rollback needs no deploy
+    # and is four rows to SET, not clear: `long_term_enabled` false, `long_term_capital_dollars`
+    # 0, `long_term_max_cost_per_contract` 10 and `long_term_max_fires_per_day` 1
+    # (`LONG_TERM_ROLLBACK`); `standing_rollback_rows` keeps them from a bare
+    # `config_sync --apply`, because the shipped defaults ARE the decision.
+    "long_term_enabled": True,
+    # The strategy's overall capital envelope, in dollars (the operator's "$2,000 dollars at
+    # place"): a DECLARED sizing ceiling for the picker, not a reservation of money -- the
+    # actual protection against spending the same float twice is R2/R15/R7, evaluated fresh
+    # against the live book for every candidate (CLAUDE.md section 4). Bounds: `LONG_TERM_RANGES`.
+    "long_term_capital_dollars": 2000.0,
+    # The most one contract may cost, in dollars (the operator's "per contract as $1,000"):
+    # checked before any ranking (CLAUDE.md: "rank only what you can buy").
+    "long_term_max_cost_per_contract": 1000.0,
+    # The contract selection's expiry band, in calendar days to expiry: a minimum (the operator's
+    # "2 weeks"), the expiry the picker prefers among survivors (the middle of "2 weeks to a
+    # month"), and a maximum (the Friday-mode chain band ceiling -- no history exists past 60 DTE
+    # today, A1 of the research note, so this is a forward ceiling, not a tested one).
+    "long_term_min_dte": 14,
+    "long_term_target_dte": 28,
+    "long_term_max_dte": 90,
+    # The operator's own "10 or 20% profit", as a tunable fraction, default at the middle (15%).
+    # Bounds 5% to 30%.
+    "long_term_take_profit_fraction": 0.15,
+    # The builder's OWN addition, not the operator's literal instruction (he named no stop for
+    # this strategy): 25%, bounded 10-50%, the SAME number the operator chose, in his own words,
+    # for the existing ladder on 13 Oct 2026 (PROFIT-TURN): "But you can put stop loss for minus
+    # 20%. So not 50%, but 20% or 25%." CLAUDE.md section 4's risk culture never ships a position
+    # with no stop; this re-uses his stated preference rather than inventing a new one.
+    "long_term_stop_fraction": 0.25,
+    # The builder's OWN addition: "2 weeks to a month, or more, whatever it is" is not infinite.
+    # 45 calendar days gives genuine room past "a month" without an open-ended position the
+    # account can never close of its own accord. Bounds 14-90.
+    "long_term_max_hold_days": 45,
+    # This strategy's OWN daily-fire cap (an int, 1-5), decoupled from R16's `max_trades_per_day`
+    # (which Friday-mode set to 1 for the OTHER proposers): a long-term fill must not compete
+    # with the drive's or MACD/RSI's one trade a day for the same slot, in either direction.
+    "long_term_max_fires_per_day": 2,
+    # How many calendar days before a known Tesla earnings or deliveries date this strategy
+    # flattens, WITHOUT the same-day-close exemption R17-SAME-DAY gives other proposers: a
+    # multi-week hold cannot promise to be flat the same day a risk is identified. Bounds 1-10.
+    "long_term_event_flatten_lead_days": 3,
     # --- the MACD/RSI pages and the SPY/QQQ watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
     # The operator, 19 Oct 2026: "for each Tesla uh, QQQ and that, just create a page with these
     # things. And what all trades they are doing, just like the Tesla doing"; "just have a basic
@@ -2593,6 +2666,59 @@ MACD_RSI_WATCH_ROLLBACK: dict[str, Any] = {"macd_rsi_watch_enabled": False}
 (:func:`standing_rollback_rows`). The key is NEW, so a row at this value is always the operator
 going back. Then restart."""
 
+LONG_TERM_RANGES: dict[str, tuple[float, float]] = {
+    "long_term_capital_dollars": (0.0, 5000.0),
+    "long_term_max_cost_per_contract": (10.0, 5000.0),
+    "long_term_min_dte": (1.0, 120.0),
+    "long_term_target_dte": (14.0, 90.0),
+    "long_term_max_dte": (14.0, 120.0),
+    "long_term_take_profit_fraction": (0.05, 0.30),
+    "long_term_stop_fraction": (0.10, 0.50),
+    "long_term_max_hold_days": (14.0, 90.0),
+    "long_term_event_flatten_lead_days": (1.0, 10.0),
+}
+"""The closed range each long-term dial may take, from ANY source (LONG-TERM, 27 Oct 2026).
+
+Declared once, here, and read by both doors exactly as :data:`MACD_RSI_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` line); also
+``compute.long_term._RANGES``, the reader's own lock, which a test holds equal to this.
+``long_term_max_fires_per_day`` is deliberately NOT here: like ``macd_rsi_max_fires_per_day`` and
+``opening_drive_max_fires_per_day`` it has no :data:`ENV_RANGES` entry (a ``_CEILINGS`` count,
+where a sign typo refuses rather than loosens) and its settings-row bound lives in
+``config_table.BOUNDS`` directly.
+"""
+
+LONG_TERM_PINNED: dict[str, Any] = {"long_term_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (LONG-TERM).
+
+The strategy is the paper account's own decision (the operator's, 27 Oct 2026) and has shown no
+edge in this repository's own evidence (Part A of ``docs/audit/research/long-term-strategy.md``:
+every real variant lost money on 21 sessions), so a prod profile -- or any real-money venue's
+credentials, which force it -- runs it OFF at every door (a ``TBOT_*`` line, a settings row and
+the boot's own path). A separate dict from :data:`PROD_PINNED` on purpose, as
+:data:`CHART_GATE_PINNED` is: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``. :func:`enforce_profile`
+applies it after the environment AND after the settings table, judged with ``is not`` so a ``0``
+or a string does not slip by.
+"""
+
+LONG_TERM_ROLLBACK: dict[str, Any] = {
+    "long_term_enabled": False,
+    "long_term_capital_dollars": 0.0,
+    "long_term_max_cost_per_contract": 10.0,
+    "long_term_max_fires_per_day": 1,
+}
+"""The rows that put the bot back as it was (LONG-TERM): the entry off, its capital at zero, its
+per-contract cap at the floor (moot once disabled) and its daily cap at the floor.
+
+Rows to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
+defaults (ON, $2,000, $1,000, 2) ARE the paper decision, so deleting a row re-seeds it and
+silently undoes the rollback. All four keys are NEW, so no old default can have seeded a stale
+copy and a row at this value is always the operator going back. :func:`standing_rollback_rows`
+names them so :mod:`tbot.storage.config_sync` leaves them. The one row that stops a new entry is
+``long_term_enabled`` false, then a restart.
+"""
+
 EARNINGS_BLACKOUT_MODES: tuple[str, ...] = ("full", "same_day")
 """What ``earnings_blackout_mode`` may hold, from ANY source (R17-SAME-DAY, 19 Oct 2026). Declared
 once: the settings table's format check, the environment's meaningless-value check and the one
@@ -2889,6 +3015,8 @@ ENV_RANGES.update(MACD_RSI_RANGES)
 """MACD-RSI's eight numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 ENV_RANGES.update(MACD_RSI_WATCH_RANGES)
+ENV_RANGES.update(LONG_TERM_RANGES)
+"""LONG-TERM's nine dials bound a ``TBOT_*`` line exactly as they bound a settings row."""
 """The MACD/RSI watcher's numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
 
@@ -3254,6 +3382,13 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # The MACD/RSI pages' watcher (19 Oct 2026): the same reasoning, one row, a NEW key.
     kept |= frozenset(k for k, v in MACD_RSI_WATCH_ROLLBACK.items()
                       if k in rows and rows[k] is v)
+    # LONG-TERM (27 Oct 2026): the way back is four rows (`long_term_enabled` false; its
+    # capital, per-contract cap and daily cap at their floors), deliberate in either state of
+    # every switch above for the chart gate's reason: all four keys are NEW, no old default can
+    # have seeded a stale copy, and a bare `--apply` would delete them and re-seed the
+    # operator's decision.
+    kept |= frozenset(k for k, v in LONG_TERM_ROLLBACK.items()
+                      if k in rows and rows[k] == v)
     # R17-SAME-DAY (19 Oct 2026): the way back is one row (`earnings_blackout_mode` full), a NEW
     # key with no stale seeded copy; a bare `--apply` would delete it and re-seed `same_day`.
     kept |= frozenset(k for k, v in R17_ROLLBACK.items()
@@ -3544,6 +3679,17 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's MACD/RSI watcher; using %r. The "
                     "watcher runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # LONG-TERM (27 Oct 2026): the operator's long-term strategy is the paper account's own
+        # decision and has shown no edge (every real variant lost money on 21 sessions, Part A
+        # of docs/audit/research/long-term-strategy.md). A prod profile (or any real-money
+        # venue's credentials) runs it OFF at every door. Judged with `is not`, so a `0` or a
+        # string does not slip by.
+        for key, pinned in LONG_TERM_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's long-term strategy; using %r. The "
+                    "operator's long-term rule runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # R17-SAME-DAY (19 Oct 2026): opening R17's earnings blackout to same-day trades is the
         # paper account's own decision and rests on no measurement. A prod profile (or any

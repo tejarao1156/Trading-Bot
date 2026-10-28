@@ -68,6 +68,7 @@ from tbot.config import (
     HELD_WATCH_ACT_REFUSAL,
     HELD_WATCH_MODES,
     HELD_WATCH_RANGES,
+    LONG_TERM_RANGES,
     MACD_RSI_RANGES,
     MACD_RSI_WATCH_RANGES,
     QUICK_PROFIT_RANGES,
@@ -502,6 +503,21 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "macd_rsi_take_profit_dollars": MACD_RSI_RANGES["macd_rsi_take_profit_dollars"],
     "macd_rsi_min_dte": MACD_RSI_RANGES["macd_rsi_min_dte"],
     "macd_rsi_max_fires_per_day": (1, 15),
+    # LONG-TERM (27 Oct 2026): the operator's long-term strategy on paper. Every numeric dial is
+    # declared ONCE in `config.LONG_TERM_RANGES` and read by both doors (and by
+    # `compute.long_term._RANGES`, which a test holds equal). The fire count is a whole number,
+    # as the drive's and MACD/RSI's are, from 1 to 5; `long_term_enabled` is the switch (no
+    # bound here, as `macd_rsi_enabled` has none).
+    "long_term_capital_dollars": LONG_TERM_RANGES["long_term_capital_dollars"],
+    "long_term_max_cost_per_contract": LONG_TERM_RANGES["long_term_max_cost_per_contract"],
+    "long_term_min_dte": LONG_TERM_RANGES["long_term_min_dte"],
+    "long_term_target_dte": LONG_TERM_RANGES["long_term_target_dte"],
+    "long_term_max_dte": LONG_TERM_RANGES["long_term_max_dte"],
+    "long_term_take_profit_fraction": LONG_TERM_RANGES["long_term_take_profit_fraction"],
+    "long_term_stop_fraction": LONG_TERM_RANGES["long_term_stop_fraction"],
+    "long_term_max_hold_days": LONG_TERM_RANGES["long_term_max_hold_days"],
+    "long_term_event_flatten_lead_days": LONG_TERM_RANGES["long_term_event_flatten_lead_days"],
+    "long_term_max_fires_per_day": (1, 5),
     # MACD/RSI pages (19 Oct 2026): the record-only watcher's numbers, declared once in
     # `config.MACD_RSI_WATCH_RANGES` and read by both doors. A per-symbol dial of 0 means "use
     # TSLA's"; see that dict's docstring.

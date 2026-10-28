@@ -47,7 +47,12 @@ from tbot.broker.base import (
 from tbot.compute.timeto import expiry_moment, market_date
 from tbot.config import PROD
 from tbot.data.chain import ChainSnapshot
-from tbot.data.events import deliveries_coverage, macro_schedule_coverage
+from tbot.data.events import (
+    TSLA_SCHEDULE,
+    deliveries_coverage,
+    macro_schedule_coverage,
+    next_scheduled,
+)
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import (
@@ -64,6 +69,7 @@ from tbot.ops.hostclock import (
     real_host_clock,
     wake_between,
 )
+from tbot.risk import long_term_exits
 from tbot.risk.drawdown import CLEAR_COMMAND, DrawdownHalt, float_state
 from tbot.risk.exit_arms import (
     ARMS,
@@ -951,6 +957,32 @@ class Engine:
     replay, a prod profile -- means a retry is priced off the cycle's own book. It never raises
     into the engine (a raise is caught and the cycle's book is used), and an answer that is one
     sided, crossed, unstamped or OLDER than the quote already in hand is not used.
+    """
+    long_term_lot: Callable[[Any], bool] | None = None
+    """Is this held position the long-term strategy's own, or ``None``: ``position -> bool``.
+
+    LONG-TERM (27 Oct 2026). The engine does not know a lot's origin; this hook does
+    (``app.py``'s closure over ``tbot.storage.long_term_log.LongTermLog.lot_side``, ``True`` only
+    when EVERY lot of the position was opened by this strategy). *Reader:* ``_run_exits``'s one
+    dispatch branch -- ``True`` routes the position to ``tbot.risk.long_term_exits.decide``
+    INSTEAD of ``should_exit``; ``False`` or ``None`` (the hook answering it, raising, or not
+    being wired at all) takes the ``should_exit`` branch exactly as before, so a switched-off or
+    hand-built process is byte for byte the engine that existed before this field.
+    ``test_should_exit_was_not_changed_for_a_lot_the_long_term_strategy_did_not_open`` is the
+    guard. A hook that raises is read as ``False``: it never stops the exit stage, and the
+    conservative answer for "cannot tell" is the ordinary, heavily-tested path, not the new one.
+    """
+    long_term_trades_today_fn: Callable[[dt.datetime], int] | None = None
+    """Entries the long-term strategy has filled today, or ``None``: ``now -> int``.
+
+    LONG-TERM (27 Oct 2026). Read once per candidate inside :meth:`_account_state` (the same call
+    every OTHER proposer's candidate already goes through -- CLAUDE.md section 4, "account state
+    is recomputed for every candidate, never once per tick") and published as
+    ``AccountState.long_term_trades_today``, R20's own input. ``None`` -- the default, and every
+    construction that does not name it -- leaves that field at its dataclass default, 0, which a
+    daily cap of 0 does not refuse (R20 is itself a no-op for any OTHER candidate, so this never
+    matters for them). A hook that raises is read as 0: a producer failure must not manufacture a
+    refusal nothing measured.
     """
     deadline_s: float = 30.0
     closed_chain_poll_s: float = 900.0
@@ -3565,6 +3597,45 @@ class Engine:
             return None
         return verdict if isinstance(verdict, MacdRsiExitVerdict) else None
 
+    def _is_long_term_lot(self, pos) -> bool:
+        """Is ``pos`` a position the long-term strategy opened (LONG-TERM, 27 Oct 2026)?
+
+        The reader of :attr:`long_term_lot`. ``False`` with no hook wired (the strategy off, or
+        a hand-built engine -- the tests, the lab, a replay) and ``False`` when the hook raises:
+        the conservative answer for "cannot tell" is the ordinary ``should_exit`` path, never the
+        new one. This is what :meth:`_run_exits` reads to decide which function manages a held
+        position this cycle, so a switched-off process dispatches every position through
+        ``should_exit`` exactly as it always has.
+        """
+        hook = self.long_term_lot
+        if hook is None:
+            return False
+        try:
+            return bool(hook(pos))
+        except Exception:
+            log.exception("long-term lot producer failed for %s; managed by the ordinary "
+                          "exit ladder this cycle", getattr(pos, "occ_symbol", "?"))
+            return False
+
+    @staticmethod
+    def _next_tesla_event_date(now: dt.datetime) -> dt.date | None:
+        """The next known Tesla earnings or deliveries date on or after ``now``, or ``None``.
+
+        LONG-TERM (27 Oct 2026). The SAME calendar R17 reads (``tbot.data.events.
+        TSLA_SCHEDULE``), reused rather than reinvented, for the long-term exit's continuing
+        event-flatten check (B3.3): a multi-week hold can live through MORE than one event
+        boundary, so this is read every cycle the lot is held, not only at entry. ``None`` when
+        the calendar holds nothing from here on (an exhausted calendar; already alarmed
+        separately, see ``deliveries_coverage``/``macro_schedule_coverage`` in ``tick``). Never
+        raises: the exit function treats ``None`` as "no known date", not as "safe forever".
+        """
+        try:
+            event = next_scheduled(now, schedule=list(TSLA_SCHEDULE))
+        except Exception:
+            log.exception("could not read the Tesla event calendar for the long-term exit")
+            return None
+        return event.when.astimezone(ET).date() if event is not None else None
+
     def _rules_for_position(self, pos, *, now: dt.datetime, quote) -> ExitRules | None:
         """The rules ``should_exit`` runs on for ``pos`` this cycle: :meth:`_rules_at`, and for the
         MACD/RSI strategy's own lot only, with its profit target in place of the global tier.
@@ -4280,7 +4351,27 @@ class Engine:
                 # alone knows who opened it. `None` while the switch is off (the hook is not
                 # called), for a lot another strategy opened, and when the producer fails.
                 macd_rsi_verdict = self._macd_rsi_verdict(pos, now=now)
-                decision = should_exit(
+                # LONG-TERM (27 Oct 2026): a lot this strategy opened is routed to its OWN,
+                # wholly separate exit function -- never `should_exit` -- see
+                # `tbot.risk.long_term_exits`'s own docstring for why (its step 4, "nothing in
+                # this universe is carried overnight", is unconditional for every OTHER
+                # strategy and must stay that way). `is_long_term` is `False` for every other
+                # position (no hook wired, the hook answering `False`, or the hook raising), so
+                # the `else` branch below calls `should_exit` with precisely the arguments it
+                # received before this change existed -- zero change for any existing strategy
+                # (`test_should_exit_was_not_changed_for_a_lot_the_long_term_strategy_did_not_open`).
+                is_long_term = self._is_long_term_lot(pos)
+                if is_long_term:
+                    decision = long_term_exits.decide(
+                        now=now, entry_price=pos.avg_cost, mark=mark, sellable=sellable,
+                        opened_at=pos.opened_at,
+                        expiry=quote.expiry if quote else _expiry_from_occ(pos.occ_symbol),
+                        config=self.config, next_event_date=self._next_tesla_event_date(now),
+                        printed_bid=(None if quote is None else getattr(quote, "bid", None)),
+                        quote_age_s=quote_age_s,
+                    )
+                else:
+                    decision = should_exit(
                     now=now,
                     entry_price=pos.avg_cost,
                     mark=mark,
@@ -7487,9 +7578,28 @@ class Engine:
             open_positions=len(open_positions),
             maintenance_excess=equity - held_at_market,
             trades_today=self.trades_today(now),
+            long_term_trades_today=self._long_term_trades_today(now),
             spent_today=self.spent_today(now),
             held_cost_by_occ=held_cost_by_occ,
         )
+
+    def _long_term_trades_today(self, now: dt.datetime) -> int:
+        """R20's own counter (LONG-TERM, 27 Oct 2026): entries the long-term strategy has filled
+        today, read fresh for every candidate exactly as :meth:`trades_today` already is.
+
+        ``0`` with no hook wired (the strategy off, or a hand-built engine) and ``0`` on a
+        producer that raises -- never a refusal nothing measured.
+        """
+        hook = self.long_term_trades_today_fn
+        if hook is None:
+            return 0
+        try:
+            value = hook(now)
+        except Exception:
+            log.exception("long-term trades-today producer failed; counted as 0 this candidate")
+            return 0
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 \
+            else 0
 
     # ---------------------------------------------------------- the day's spend
     def spent_today(self, now: dt.datetime) -> float | None:

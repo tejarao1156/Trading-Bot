@@ -31,6 +31,7 @@ from tbot.risk.order import AccountState, OrderIntent, OrderType, Side
 from tbot.risk.portfolio import per_contract_ceiling
 
 __all__ = [
+    "LONG_TERM",
     "RULES",
     "RiskDecision",
     "RuleContext",
@@ -38,6 +39,16 @@ __all__ = [
     "evaluate",
     "passes_liquidity",
 ]
+
+LONG_TERM = "long_term"
+"""The long-term strategy's own ``meta["strategy"]`` tag (LONG-TERM, 27 Oct 2026).
+
+A plain string literal, not an import of ``tbot.compute.long_term.LONG_TERM``, so this module
+stays free of any dependency on the compute package (``compute.long_term`` reads
+``config["max_spread_fraction"]``/``["min_open_interest"]`` directly rather than importing
+``passes_liquidity`` from here, for exactly the same reason: no cycle either way).
+``test_the_long_term_strategy_tag_is_the_same_string_everywhere`` holds the two equal.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -501,7 +512,12 @@ def r6_profit_target(intent: OrderIntent, ctx: RuleContext) -> Verdict:
         per_contract, intent.limit_price, ctx.config,
         stated_target=intent.profit_target,
         single_long_leg=len(intent.legs) == 1 and not intent.legs[0].is_short,
-        ladder_fraction=_LADDER_TARGET_FRACTION)
+        ladder_fraction=_LADDER_TARGET_FRACTION,
+        # LONG-TERM (27 Oct 2026): that strategy's own exit never sells off the ladder's +50%
+        # rung or the quick-profit tier, so its friction is judged against its OWN stated target
+        # alone, the same shape of exception a spread already has. Every other intent (no
+        # `meta["strategy"] == LONG_TERM`) takes `long_term=False`, the default, unchanged.
+        long_term=(intent.meta or {}).get("strategy") == LONG_TERM)
     if not gate.ok:
         return Verdict.fail(
             "R6",
@@ -886,7 +902,21 @@ def r16_operator_limits(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     These sit alongside the measured rules rather than replacing them. Both must
     pass: the operator's limits bound what they are willing to risk, and the
     measured rules bound what the market makes possible.
+
+    **LONG-TERM (27 Oct 2026) steps ENTIRELY aside for a long-term candidate**, both this
+    function's dollar-budget term (``daily_trading_budget``, a Friday-mode dial scoped to a
+    $1,500 ticket, not this strategy's $1,000/$2,000 economics) and its trade-count term
+    (``max_trades_per_day``, which Friday-mode set to 1 for the OTHER proposers): a long-term
+    fill must not compete with the drive's or MACD/RSI's one trade a day for the SAME daily
+    slot, in either direction. The strategy gets its OWN cap instead, R20 below, keyed on its
+    own counter (``ctx.account.long_term_trades_today``). For every OTHER intent (no
+    ``meta["strategy"] == LONG_TERM``) this function is reached exactly as before and returns
+    exactly what it returns today -- byte for byte, because the line below is a no-op for them
+    (``test_r16_still_refused_a_second_drive_entry_the_same_day``,
+    ``test_long_term_entries_did_not_consume_friday_modes_one_trade_a_day``).
     """
+    if (intent.meta or {}).get("strategy") == LONG_TERM:
+        return Verdict.ok("R16")
     max_contract = ctx.config.get("max_cost_per_contract")
     if max_contract:
         # What the operator's limit means is what the position costs, and for a
@@ -954,6 +984,36 @@ def r16_operator_limits(intent: OrderIntent, ctx: RuleContext) -> Verdict:
             "R16", f"{ctx.account.trades_today} trades today, limit {max_trades}"
         )
     return Verdict.ok("R16")
+
+
+def r20_long_term_daily_limits(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """The long-term strategy's OWN daily-fire cap (LONG-TERM, 27 Oct 2026), decoupled from R16.
+
+    A no-op for every intent that is not this strategy's own
+    (``meta["strategy"] == tbot.risk.rules.LONG_TERM``): R16's carve-out above sends those
+    nowhere near this rule's refusal, but it still has to answer ``ok`` for them, never silently
+    skip them, so every candidate still gets a verdict from every rule in :data:`RULES`.
+
+    ``ctx.account.long_term_trades_today`` is a NEW, separately-computed counter
+    (``Engine._account_state``), filtered to ``meta.get("strategy") == LONG_TERM`` the same way
+    ``trades_today`` already counts every other entry -- a parallel counter, not a shared one, so
+    this rule and R16 count independently
+    (``test_a_second_long_term_entry_past_its_own_daily_cap_was_refused_by_r20_not_r16``).
+
+    R2 (per-position cap), R15 (concurrent exposure), R7 (daily friction budget) and R17
+    (earnings blackout) are NOT exempted for a long-term candidate -- only R16's two
+    Friday-mode-specific terms are, above. This is the narrowest carve-out that satisfies the
+    requirement, and the only other place (besides R16 and R6's cost gate) this build touches a
+    shared risk rule at all.
+    """
+    if (intent.meta or {}).get("strategy") != LONG_TERM:
+        return Verdict.ok("R20")
+    cap = ctx.config.get("long_term_max_fires_per_day")
+    if cap and ctx.account.long_term_trades_today >= cap:
+        return Verdict.fail(
+            "R20", f"{ctx.account.long_term_trades_today} long-term trades today, limit {cap}"
+        )
+    return Verdict.ok("R20")
 
 
 def r15_concurrent_exposure(intent: OrderIntent, ctx: RuleContext) -> Verdict:
@@ -1280,6 +1340,7 @@ RULES: list[RuleFn] = [
     r15_concurrent_exposure,
     r16_operator_limits,
     r14_buying_power,
+    r20_long_term_daily_limits,     # LONG-TERM: a no-op for every other strategy
     r19_the_model_may_only_lower,   # last, and only if every rule above passed
 ]
 

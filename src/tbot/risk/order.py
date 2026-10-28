@@ -154,6 +154,15 @@ class AccountState:
     open_positions: int = 0
     maintenance_excess: float = 0.0
     trades_today: int = 0
+    long_term_trades_today: int = 0
+    """Entries the long-term strategy filled on today's Eastern market date (LONG-TERM, 27 Oct
+    2026). R20's own input, counted separately from :attr:`trades_today` (which Friday-mode
+    capped at 1 for every OTHER proposer): a long-term fill must not consume, or be blocked by,
+    the other proposers' one-trade cap, and vice versa. Defaulted to 0 so every EXISTING
+    ``AccountState`` construction (the lab, every test fixture that does not name it) is
+    unaffected -- additive, like :attr:`trades_today` itself. Producer: ``Engine._account_state``,
+    from ``tbot.storage.long_term_log.LongTermLog.fires_on`` the same way ``trades_today`` reads
+    the book."""
     spent_today: float | None = None
     """Premium paid to open positions on the Eastern market date, in dollars.
 
