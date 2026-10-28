@@ -107,7 +107,13 @@ from tbot.compute.opening_drive import STRATEGY as OPENING_DRIVE
 from tbot.compute.premarket import BarsRead, NewsFeedState, gap_quote_from_extended
 from tbot.compute.regime import read_regime
 from tbot.compute.repricer import reprice
-from tbot.compute.shock import read_shock
+from tbot.compute.shock import (
+    DEFAULT_PREMARKET_VOLUME_BASELINE_WINDOW,
+    DEFAULT_PREMARKET_VOLUME_RATIO_THRESHOLD,
+    premarket_volume_baseline,
+    read_premarket_volume_flag,
+    read_shock,
+)
 from tbot.compute.signal_desk import LIVE_SIGNALS, propose_signal_desk
 from tbot.compute.timeto import market_date
 from tbot.config import DEFAULTS, DRIVE_TRIGGER_ROLLBACK, load_config
@@ -233,6 +239,7 @@ from tbot.risk.rules import passes_liquidity
 from tbot.storage import macd_rsi as macd_rsi_store
 from tbot.storage import news_store, signal_reading
 from tbot.storage import premarket_call as premarket_store
+from tbot.storage import premarket_volume_flag as premarket_volume_flag_store
 from tbot.storage.bar_book import BarBook
 from tbot.storage.capital import (
     CapitalEvent,
@@ -1185,6 +1192,22 @@ class Application:
     clock. ``None`` (a hand-built ``Application``) means no stage; a built one
     is always a stage, and in ``off`` mode it does nothing at all.
     """
+    premarket_volume_provider: object | None = None
+    """BACKLOG.md 5c.2: a callable ``(at) -> float | None`` returning today's
+    pre-market volume so far, or ``None`` -- the slot for the one precursor
+    `docs/PRD-shock-detector.md` section 3 measured (pre-market volume >= 8x
+    normal lifts shock-day probability from 9.8% to 42.8%).
+
+    ``None`` (the default, and true of every live boot as of 2026-10-28) means
+    no live pre-market volume source exists anywhere in this codebase: the
+    StockAnalysis extended quote (`data/quote.py`) carries no volume field at
+    all, its own intraday chart carries no pre- or post-market bars
+    (`data/bars.py`'s `eastern_from_vendor_epoch` docstring), and the Webull
+    bar book only ever fetches `_in_session` (09:30-16:00 ET). Record-only,
+    like `bar_stage`: `_record_premarket_volume_flag` does nothing while this
+    is `None` rather than inventing a number -- unknown is not zero.
+    """
+
     spot_rotation: object | None = None
     """The rotating real-time underlying, polled once a cycle in ``run_once``.
 
@@ -2576,6 +2599,7 @@ class Application:
         # today even when this cycle fetched no chain at all.
         self._record_shadow_loop(result, snap)
         self._record_signal_readings(result, snap)
+        self._record_premarket_volume_flag(result)
         self._record_news(result)
         if self.conn is None:
             return
@@ -3167,6 +3191,77 @@ class Application:
                 log.debug("signal grading: resolved %d reading(s)", graded)
         except Exception:
             log.exception("signal grading: resolution failed; cycle unaffected")
+
+    def _record_premarket_volume_flag(self, result: CycleResult | None) -> None:
+        """BACKLOG.md 5c.2: pre-market volume versus "normal", as a daily flag.
+
+        The one precursor `docs/PRD-shock-detector.md` section 3 found that
+        survived an out-of-sample split: pre-market volume >= 8x normal lifts
+        shock-day probability from 9.8% to 42.8%. It predicts THAT a shock
+        happens, never WHICH WAY -- unlike `read_shock`'s `shock_up`/`shock_down`
+        readings above, this carries no direction and so cannot be graded
+        against a future spot move through `signal_reading`. It is written into
+        its own table, `premarket_volume_flag`, beside that record rather than
+        inside it; see `tbot.storage.premarket_volume_flag`'s module docstring.
+
+        Written at most once per Eastern market date, and only strictly before
+        the session opens -- a number claiming to be "pre-market" must not be
+        recorded from a cycle that ran after the bell. `self.premarket_volume_
+        provider` is the only live source of today's number, and it is `None`
+        on every boot as of 2026-10-28: no live pre-market volume feed exists
+        anywhere in this codebase (see the field's own docstring). With no
+        provider there is nothing to record, which is correct -- unknown is not
+        zero, and a table of invented volumes would be worse than an empty one.
+
+        Never raises, never trades, and runs beside `_record_signal_readings`
+        after `engine.tick` has returned.
+        """
+        if self.conn is None or result is None:
+            return
+        provider = self.premarket_volume_provider
+        if provider is None:
+            return
+        try:
+            at = result.at
+            if at.tzinfo is None:
+                log.error("premarket volume flag: refusing a naive cycle clock %r", at)
+                return
+            day = market_date(at)
+            session = session_for(day)
+            if session is None or at >= session.open:
+                return      # a "pre-market" number recorded after the open is not one
+            symbol = str(self.config.get("symbol", "TSLA")).upper()
+            if premarket_volume_flag_store.get_row(self.conn, day, symbol) is not None:
+                return       # one row a day, written once: idempotent on (market_date, symbol)
+            volume: float | None = None
+            why: str | None = None
+            try:
+                volume = provider(at)
+            except Exception as exc:
+                why = f"provider error: {type(exc).__name__}"
+            if volume is None and why is None:
+                why = "provider returned no volume"
+            window = DEFAULT_PREMARKET_VOLUME_BASELINE_WINDOW
+            prior = premarket_volume_flag_store.history(
+                self.conn, symbol, before=day, limit=window)
+            baseline = premarket_volume_baseline(prior, window=window)
+            if baseline is None and why is None:
+                why = "insufficient baseline history"
+            threshold = DEFAULT_PREMARKET_VOLUME_RATIO_THRESHOLD
+            reading = read_premarket_volume_flag(volume, baseline, threshold=threshold)
+            premarket_volume_flag_store.write_flag(
+                self.conn, market_date=day, symbol=symbol,
+                premarket_volume=volume, baseline_volume=baseline,
+                baseline_window=window,
+                ratio=None if reading is None else reading.ratio,
+                threshold=threshold,
+                flagged=None if reading is None else reading.flagged,
+                why=why, source=getattr(provider, "source_name", None),
+                computed_at=at)
+            if reading is not None:
+                log.info("premarket volume flag: %s", reading.describe())
+        except Exception:
+            log.exception("premarket volume flag: recording failed; cycle unaffected")
 
     def _record_news(self, result: CycleResult | None) -> None:
         """Write down the news this cycle read, before the tick throws it away.
