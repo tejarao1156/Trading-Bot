@@ -167,8 +167,16 @@ def rule_grid(pf, table: list[str]) -> dict:
             # The eighteen rules this golden was recorded with. Rule 19 (the model
             # may only lower, LLM-JEV) is switched off by default and is a different
             # question -- whether capital events move a decision -- so it is not part
-            # of this identity; it has its own tests (tests/test_jev_hook.py).
-            eighteen = [r for r in RULES if getattr(r, "rule_code", None) != "R19"]
+            # of this identity; it has its own tests (tests/test_jev_hook.py). R20 and
+            # R21 (LONG-TERM, 27-28 Oct 2026) are the long-term strategy's own daily-fire
+            # cap and capital envelope: a no-op for every intent in this grid (none
+            # carries meta["strategy"] == LONG_TERM), a different question again, and
+            # the golden predates both -- including them would move every case's
+            # verdict list for a reason that has nothing to do with capital events.
+            _excluded_names = ("r20_long_term_daily_limits", "r21_long_term_capital_envelope")
+            eighteen = [r for r in RULES
+                        if getattr(r, "rule_code", None) != "R19"
+                        and r.__name__ not in _excluded_names]
             decision = evaluate(intent, ctx, rules=eighteen)
             assert len(decision.verdicts) == len(eighteen) == 18
             ids = []
