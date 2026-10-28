@@ -513,7 +513,9 @@ def test_r16_rejects_once_the_daily_budget_is_spent():
 
 def test_r16_rejects_beyond_the_daily_trade_count():
     """15, at the operator's explicit instruction, 2026-10-13: "Max trades per day make it 15."
-    (20, 2026-09-17: "Max 20 trades.", until then.)
+    (20, 2026-09-17: "Max 20 trades.", until then.) FRIDAY-MODE (19 Oct 2026, "max 1 new trade
+    per day") moved it to 1; the operator's 27 Oct 2026 decision reverted that back to 15 ("try
+    multiple different strategies at a time"), matching the pre-19-Oct cadence exactly.
 
     It was 500 before this -- a count so large nothing in this bot's history
     had ever come close, so the rule fired on money alone
@@ -890,12 +892,16 @@ def test_r17_still_refuses_opening_inside_a_deliveries_blackout():
             single_leg(quote=quote(expiry=before.date())), ctx(now=before))
         assert v.passed, f"{before}: {v.detail}"
 
-    # The earnings analogue, unchanged: three days before is still refused.
+    # The earnings analogue, unchanged in FULL mode: three days before is still refused. The
+    # paper default is now `same_day` (R17-SAME-DAY, 19 Oct 2026), which opens this window to
+    # a position the flatten closes the same day; this assertion is about the full blackout,
+    # so it names it. The same-day behaviour is held by tests/test_r17_same_day.py.
     earnings = next(e for e in TSLA_SCHEDULE if e.kind == "earnings")
+    full = load_config(env={}) | {"earnings_blackout_mode": "full"}
     for before in (earnings.when - dt.timedelta(days=3) + dt.timedelta(minutes=1),
                    earnings.when - dt.timedelta(days=1)):
         v = r17_no_premium_across_earnings(
-            single_leg(quote=quote(expiry=before.date())), ctx(now=before))
+            single_leg(quote=quote(expiry=before.date())), ctx(now=before, config=full))
         assert not v.passed, f"{before} was allowed"
         assert "blackout" in v.detail
 

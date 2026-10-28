@@ -529,6 +529,15 @@
     <div id="blockers"></div>
   </section>
 
+  <!-- Long-term strategy (LONG-TERM, 27 Oct 2026): the operator's "2 weeks to a month" rule.
+       A window onto /api/long_term: no control, no recommendation, and nothing here can reach
+       a trade. A DECISION to run the rule on paper, not a measured edge. -->
+  <section class="s12" id="longterm-sec">
+    <h2>Long-term strategy (paper) <span class="tag" id="t-longterm"></span></h2>
+    <div class="cap" id="longterm-cap">The operator decided to run this rule on paper money. This is not a measured edge.</div>
+    <dl class="kv" id="longterm"></dl>
+  </section>
+
   <!-- MACD/RSI (paper): the operator's own reversal rule (18 Oct 2026), one row per closed
        five-minute bar. A window onto /api/macd_rsi: no control, no recommendation, and nothing
        here can reach a trade. A DECISION to run the rule on paper, not a measured edge. -->
@@ -4615,6 +4624,33 @@ function renderMacdRsiRows(d){
   tb.innerHTML=rows.length?drawn
     :row("The rule has not evaluated a closed five-minute bar on "+String(d.day||"this date")+" yet.");
 }
+function renderLongTerm(d){
+  // Read only (LONG-TERM, 27 Oct 2026): this block shows data served by /api/long_term and
+  // nothing else. It has no button and no field that could reach a trade.
+  const el=$("longterm"); if(!el) return;
+  const tag=$("t-longterm"), cap=$("longterm-cap");
+  if(d==null){
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">/api/long_term did not answer. Nothing here is current.</dt>';
+    tag.textContent="no reading"; cap.textContent="No reading. /api/long_term did not answer."; return;
+  }
+  if(d.available===false){
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">'+esc(d.note||"not available")+'</dt>';
+    tag.textContent="not available"; return;
+  }
+  tag.textContent=(d.enabled?"ON":"OFF")+" · "+String(d.n_open||0)+" open";
+  cap.textContent=String(d.paper_experiment||"PAPER EXPERIMENT, NOT A MEASURED EDGE.");
+  const R=[];
+  const add=(a,b)=>R.push(`<dt>${esc(a)}</dt><dd>${esc(String(b))}</dd>`);
+  add("Switch (paper only)", d.enabled?"ON":"OFF");
+  add("Open positions", d.n_open);
+  add("Closed trades", d.n_closed_trades);
+  add("Sample", d.label||"");
+  for(const p of (d.open_positions||[])){
+    add(String(p.occ_symbol||"?")+" ("+String(p.side||"?")+")",
+        "qty "+String(p.quantity)+" @ "+String(p.avg_cost));
+  }
+  el.innerHTML=R.join("");
+}
 function renderMacdRsi(d){
   const el=$("macdrsi"); if(!el) return;
   const tag=$("t-macdrsi"), asof=$("macdrsi-asof"), note=$("macdrsi-note");
@@ -4794,9 +4830,25 @@ function renderCostGate(cg){
         +`(${esc(String(rs[k]||"unknown"))})</span>`).join(" · ")
       +(rb.problem?`<br><b>${esc(rb.problem)}</b>`:"");
   }
-  el.className="cap"+((cg.problem||(cp&&cp.problem)||(ed&&ed.problem)||(rb&&rb.problem))?" warn":"");
+  // FRIDAY-MODE (19 Oct 2026), from the same reading the boot logs: the nine keys the operator
+  // moved with the source of each, the take-profit and friction ceiling the dearest contract is
+  // held to (inside `cg.text`), a stale row with the command that clears it, and a sentence when
+  // the drive's window is wider than the chain fetch. Server-decided: the page computes nothing.
+  const fr=cg.friday||null;
+  let fridayLine="";
+  if(fr&&fr.values){
+    const fw=fr.what||{}, fs=fr.sources||{}, fst=new Set(fr.stale||[]);
+    fridayLine="<br>Friday mode: "+esc(fr.text||"")+" · "
+      +(fr.keys||Object.keys(fr.values)).map(k=>
+        `<span title="${esc(String(fw[k]||""))}"${fst.has(k)?' style="color:var(--warn)"':""}>`
+        +`${esc(k)} = ${esc(String(fr.values[k]))} (${esc(String(fs[k]||"unknown"))})</span>`).join(" · ")
+      +(fr.problem?`<br><b>${esc(fr.problem)}</b>`:"")
+      +(fr.coverage_problem?`<br><b>${esc(fr.coverage_problem)}</b>`:"");
+  }
+  el.className="cap"+((cg.problem||(cp&&cp.problem)||(ed&&ed.problem)||(rb&&rb.problem)
+    ||(fr&&(fr.problem||fr.coverage_problem)))?" warn":"");
   el.innerHTML=esc(head)+esc(cg.text||"")+".<br>"+parts.join(" · ")
-    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+capsLine+decayLine+richLine;
+    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+capsLine+fridayLine+decayLine+richLine;
 }
 
 // Open positions, as one chip beside the money. "Open now", not "opened today".
@@ -6720,11 +6772,11 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 41 GETs per refresh (/api/money_confidence, then /api/intraday for
+  // times. 43 GETs per refresh (/api/money_confidence, then /api/intraday for
   // the Graphs tab's TSLA chart, then UI-2b's /api/exit_arms,
   // /api/cost_alternatives and /api/switches, then EV-2's /api/event_study,
   // then PM-B's /api/premarket, then the daily research run's /api/research_daily, then the MACD/RSI
-  // block's /api/macd_rsi).
+  // block's /api/macd_rsi and /api/watch_macd_rsi, then LONG-TERM's /api/long_term).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -6761,6 +6813,8 @@ async function refresh(){
   D.mr=mr;
   // The MACD/RSI pages tab: ONE read that answers for all three symbols, drawn only on that tab.
   D.mw=await get("/api/watch_macd_rsi?symbol=all");
+  // Long-term strategy (LONG-TERM, 27 Oct 2026): one more read, drawn on Home beside MACD/RSI.
+  D.lt=await get("/api/long_term");
   lastD=D;
   paint(D);
 }
@@ -6786,6 +6840,7 @@ function paint(D){
   dr("system","protection",()=>renderProtection(pv),"row");
   dr("home","ddkv",()=>renderDrawdown(dd));
   dr("home","blockers",()=>renderBlockers(bl)); dr("system","resilience",()=>renderResilience(rs));
+  dr("home","longterm",()=>renderLongTerm(D.lt));
   dr("home","macdrsi",()=>renderMacdRsi(D.mr));
   dr("home","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("market","watchlist",()=>renderWatchlist(wl),"row"); dr("system","features",()=>renderFeatures(ft),"row");

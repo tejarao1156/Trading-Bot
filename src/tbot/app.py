@@ -73,6 +73,11 @@ from tbot.compute.freshmark import (
     shift_marks,
     uncorrected_note,
 )
+from tbot.compute.long_term import LONG_TERM
+from tbot.compute.long_term import contract_cost as long_term_contract_cost
+from tbot.compute.long_term import direction_from_drive as long_term_direction
+from tbot.compute.long_term import pick_contract as long_term_pick_contract
+from tbot.compute.long_term import profile_from_config as long_term_profile
 from tbot.compute.macd_rsi import MACD_RSI_CONFIDENCE
 from tbot.compute.macd_rsi import STRATEGY as MACD_RSI
 from tbot.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate
@@ -119,7 +124,12 @@ from tbot.data.bars import (
 )
 from tbot.data.chain import ChainSnapshot, OptionQuote
 from tbot.data.chain_router import ChainRouter
-from tbot.data.events import MACRO_SCHEDULE, TSLA_SCHEDULE, is_in_event_window
+from tbot.data.events import (
+    MACRO_SCHEDULE,
+    TSLA_SCHEDULE,
+    earnings_blackout_mode,
+    is_in_event_window,
+)
 from tbot.data.fetch import Fetcher
 from tbot.data.news import SOCIAL_SOURCES, NewsCluster, NewsItem
 from tbot.data.quote import StockAnalysisQuoteClient
@@ -141,6 +151,7 @@ from tbot.data.webull_bars import WebullBarBook
 from tbot.data.webull_chain import SOURCE_NAME as WEBULL_CHAIN_SOURCE_NAME
 from tbot.data.webull_chain import (
     WATCH_NOISE_RESERVE,
+    SelectionBand,
     WebullChainBuilder,
     judge_held_quote,
     usable_quote_stamp,
@@ -195,6 +206,7 @@ from tbot.risk.cost_gate import (
     CAP_KEYS,
     COST_GATE_KEYS,
     ENTRY_DECAY_KEYS,
+    FRIDAY_KEYS,
     RICH_BAND_KEYS,
     cost_gate,
     cost_gate_reading,
@@ -229,6 +241,7 @@ from tbot.risk.portfolio import (
     venue_parts,
     venues_disagree,
 )
+from tbot.risk.r17_report import report_earnings_blackout
 from tbot.risk.rules import passes_liquidity
 from tbot.storage import macd_rsi as macd_rsi_store
 from tbot.storage import news_store, signal_reading
@@ -266,6 +279,7 @@ from tbot.storage.host_gap import (
     note_cycle_instant,
     record_host_gap,
 )
+from tbot.storage.long_term_log import LongTermLog
 from tbot.storage.macd_rsi_log import MacdRsiLog
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
@@ -4536,6 +4550,7 @@ def publish_view(state, snapshot, clusters, *, config: dict,
         # without this the panel and the engine would score two different
         # books the moment an operator tuned a delta floor.
         band=TradeableBand.from_config(config),
+        earnings_mode=earnings_blackout_mode(config),
     )
     state.market_view = view
     return view
@@ -5180,6 +5195,27 @@ def _stage_rich_lifted(
                     "unaffected", exc_info=True)
 
 
+def _float_in_force(state: object) -> float | None:
+    """The mandate the book is running on (``Portfolio.float_amount``: the configured capital plus
+    the capital ledger's events), or ``None`` when there is no book to ask.
+
+    FRIDAY-MODE item 4 (19 Oct 2026). **Writer:** ``Application._apply_capital_events`` and the
+    boot replay set it on the portfolio (a deposit takes effect on the next cycle). **Readers:**
+    the opening drive and the MACD/RSI strategy, through ``drive_budget``, ``select_contract``,
+    ``drive_funnel`` and the arms, so the budget they size a contract from is R2's own base and
+    not the declared capital. **Restart:** the replay rebuilds the float from the ledger. **Per
+    venue:** the float is one book, not per venue. Never raises: a book that cannot answer is the
+    declared capital, which is what these functions did before they were given the float.
+    """
+    try:
+        value = getattr(getattr(state, "portfolio", None), "float_amount", None)
+    except Exception:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
 def _stage_arms(
     state: DashboardState, *, reading, snapshot: ChainSnapshot, result: CycleResult,
     config: dict, vols, surface, view, asof: dt.date, now: dt.datetime, budget: float,
@@ -5229,7 +5265,8 @@ def _stage_arms(
             return el.price
 
         res = arm_picks(snapshot, reading, asof=asof, config=config, vols=vols,
-                        budget=budget, priced=priced, held=held, cooled_off=cooled)
+                        budget=budget, priced=priced, held=held, cooled_off=cooled,
+                        float_in_force=_float_in_force(state))
         if res is None:
             return                      # not firing, or the book was refused whole: not a look
         batch = shadow_loop.build_arm_batch(
@@ -5463,7 +5500,8 @@ def _opening_drive_intents(
     # affordable_cap)` hands the lab the desk's whole live cap in a drawdown.
     # See `drive_budget`. `affordable_cap` never raises.
     budget = drive_budget(config, affordable_cap(
-        config, getattr(state, "portfolio", None), getattr(state, "marks", None)))
+        config, getattr(state, "portfolio", None), getattr(state, "marks", None)),
+        _float_in_force(state))
     now = snapshot.ingest_ts
 
     def _offer(q: OptionQuote) -> EntryLimit | None:
@@ -5529,7 +5567,7 @@ def _opening_drive_intents(
 
     quote = select_contract(snapshot, reading, asof=asof, config=config,
                             vols=vols, budget=budget, offered=_offered, held=held,
-                            cooled_off=cooled)
+                            cooled_off=cooled, float_in_force=_float_in_force(state))
     # LEARN-RICH-SHADOW 2: RECORD-ONLY, once per session and direction, whether or not the
     # selection found anything. It prices with its own function (`_offered` above records
     # what the refusal sentences read) and builds no intent; see `_stage_arms`.
@@ -5548,7 +5586,8 @@ def _opening_drive_intents(
         try:
             funnel = drive_funnel(snapshot, reading, asof=asof, config=config,
                                   vols=vols, budget=budget, offered=_offered_price,
-                                  held=held, cooled_off=cooled)
+                                  held=held, cooled_off=cooled,
+                                  float_in_force=_float_in_force(state))
         except Exception:
             log.warning("drive: could not count the selection funnel", exc_info=True)
         line = _no_contract_reason(
@@ -6055,7 +6094,8 @@ def _macd_rsi_intents(
     now = snapshot.ingest_ts
     vols = view.vols if view is not None else None
     budget = drive_budget(config, affordable_cap(
-        config, getattr(state, "portfolio", None), getattr(state, "marks", None)))
+        config, getattr(state, "portfolio", None), getattr(state, "marks", None)),
+        _float_in_force(state))
     held = held_contracts(getattr(state, "portfolio", None))
     cooled = dict(getattr(result, "cooled_off", None) or {})
     reading = DriveReading(
@@ -6087,7 +6127,8 @@ def _macd_rsi_intents(
     longer = [q for q in snapshot.quotes if (q.expiry - asof).days >= min_dte]
     book = snapshot if len(longer) == len(snapshot.quotes) else replace(snapshot, quotes=longer)
     quote = (select_contract(book, reading, asof=asof, config=config, vols=vols,
-                             budget=budget, offered=_offered_price, held=held, cooled_off=cooled)
+                             budget=budget, offered=_offered_price, held=held, cooled_off=cooled,
+                             float_in_force=_float_in_force(state))
              if longer else None)
     if quote is None:
         sentence = None
@@ -6100,7 +6141,7 @@ def _macd_rsi_intents(
             try:
                 funnel = drive_funnel(book, reading, asof=asof, config=config, vols=vols,
                                       budget=budget, offered=_offered_price, held=held,
-                                      cooled_off=cooled)
+                                      cooled_off=cooled, float_in_force=_float_in_force(state))
                 sentence = f"min_dte {min_dte}: {funnel.sentence()}"
             except Exception:
                 log.warning("macd_rsi: could not count the selection funnel", exc_info=True)
@@ -6167,6 +6208,115 @@ def _macd_rsi_intents(
     cyc.limit, cyc.qty = el.price, qty
     say(f"proposed {quote.occ_symbol} at ${el.price:.2f} ({decision.reason})")
     return [intent]
+
+
+def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
+                       state: DashboardState, log: LongTermLog, asof: dt.date
+                       ) -> list[OrderIntent]:
+    """The long-term strategy's proposal for this cycle (LONG-TERM, 27 Oct 2026): one intent
+    at most, or none.
+
+    An isolated proposer beside the opening drive and MACD/RSI, sharing NOTHING of their
+    machinery except reading the drive's own ``.direction`` field off ``state.opening_drive``
+    (:func:`tbot.compute.long_term.direction_from_drive`) -- never its budget, its contract
+    picker or its chart gate (B2.1's coupling guard,
+    ``test_the_opening_drives_direction_field_was_the_only_thing_long_term_read_from_it``). The
+    direction is read from THIS cycle's own ``_opening_drive_intents`` call, already made
+    earlier in the same cycle -- not a second, redundant call into the drive.
+
+    Every intent it builds still faces the FULL ``RULES`` list (R2, R6 -- its own target, see
+    ``cost_gate.cost_gate(long_term=True)`` -- R7, R15, R16 -- carved out, see
+    ``rules.r16_operator_limits`` -- R17, R20 -- its own daily cap -- and every other live rule):
+    no shortcut around the risk engine.
+
+    **PAPER EXPERIMENT, NOT A MEASURED EDGE.** See ``tbot.compute.long_term``'s module docstring:
+    every real variant tested lost money on 21 sessions, below the 30-session floor. Never
+    raises: the caller wraps it and a failing stage is recorded.
+    """
+    if config.get("long_term_enabled", False) is not True:
+        return []
+    direction = long_term_direction(getattr(state, "opening_drive", None))
+
+    def say(text: str) -> None:
+        result.errors.append(f"long_term: {text}")
+
+    if direction is None:
+        return []
+    day = market_date(result.at)
+    profile = long_term_profile(config)
+    cap = profile.max_fires_per_day
+    fires = log.fires_on(day)
+    if fires >= cap:
+        say(f"not ordered, fires cap ({fires} of {cap} today)")
+        return []
+    # F4 (28 Oct 2026): the SAME two hard constraints the opening drive's and MACD/RSI's own
+    # pickers already apply, before anything is ranked -- a contract the book holds, or one the
+    # engine will refuse this tick for a re-buy cool-off (held_contracts/result.cooled_off, the
+    # generic resources every proposer already reads; see tbot.compute.drive_next_best).
+    held = held_contracts(getattr(state, "portfolio", None))
+    cooled = dict(getattr(result, "cooled_off", None) or {})
+    quote = long_term_pick_contract(snapshot.quotes, direction, asof=asof, config=config,
+                                    profile=profile, held=held, cooled_off=cooled)
+    if quote is None:
+        say(f"no contract: direction {direction}, dte {profile.min_dte}-{profile.max_dte}, "
+            f"cap ${profile.max_cost_per_contract:.0f}")
+        return []
+    friction = quote.round_trip_friction()
+    if friction is None:
+        say(f"no order, {quote.occ_symbol}'s round-trip friction is unknown (no usable bid/ask)")
+        return []
+    cost = long_term_contract_cost(quote)
+    target = profile.take_profit_fraction * quote.ask * 100.0
+    intent = OrderIntent(
+        legs=[Leg(quote=quote, side=Side.BUY)],
+        quantity=1,
+        # A marketable buy limit at the printed ask: already crosses the spread fully, so there
+        # is no rounding ambiguity (CLAUDE.md section 4: "round in the direction that fills").
+        limit_price=quote.ask,
+        submitted_at=snapshot.ingest_ts,
+        profit_target=target,
+        quote_age_s=snapshot.quote_age_for(quote),
+        underlying_age_s=underlying_age_s(snapshot, state, result.at),
+        meta={"strategy": LONG_TERM, "carried_by": LONG_TERM, "event_class": LONG_TERM,
+              "direction": direction,
+              "headline": f"long-term {'call' if direction == 'up' else 'put'}: "
+                         f"{quote.occ_symbol}",
+              "factors": {LONG_TERM: 1.0}},
+    )
+    say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
+       f"${cost or 0:.0f})")
+    return [intent]
+
+
+def _note_long_term(ltlog: LongTermLog, order) -> None:
+    """Remember a long-term entry fill (a lot), or the sale of one, on the ledger hook.
+
+    LONG-TERM (27 Oct 2026). The same shape as ``_note_macd_rsi``: idempotent on the lot, so a
+    fill reported twice is one lot. A SALE is noted only when this strategy holds an open lot of
+    that contract (another strategy's sale starts nothing here). Never raises: it is on the
+    ledger path.
+    """
+    try:
+        meta = order.intent.meta or {}
+        fills = [f for f in (order.fills or ())
+                if getattr(f, "filled_at", None) is not None and f.filled_at.tzinfo is not None]
+        if not fills:
+            return
+        if meta.get("exit"):
+            for f in fills:
+                ltlog.note_sale(f.occ_symbol, f.filled_at)
+            return
+        if meta.get("strategy") != LONG_TERM:
+            return
+        side = "call" if meta.get("direction") == "up" else "put"
+        for f in fills:
+            if f.quantity > 0:
+                ltlog.note_entry(market_date(f.filled_at), occ=f.occ_symbol,
+                                 filled_at=f.filled_at, side=side, qty=int(f.quantity),
+                                 venue=getattr(f, "venue", None))
+    except Exception:
+        log.exception("a long-term fill was not noted; the strategy's log is re-derived from "
+                      "the ledger at the next start")
 
 
 def _note_macd_rsi(mlog: MacdRsiLog, order) -> None:
@@ -6304,10 +6454,11 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
                 "The repository study of a near rule found no edge. "
                 "That study gave +0.58 bp at 30 minutes (t +0.25). "
                 "Its exit on reversal gave -4.77 bp (t -1.68). "
-                "Rule R17 refuses all orders from 19 to 22 Oct 2026. "
-                "TSLA reports earnings on 21 Oct after the close. "
-                "The bot still records the signals and the refusals. "
-                "The first possible order is Friday 23 Oct. "
+                "Rule R17 guards the TSLA report of 21 Oct 2026, after the close. "
+                "In full mode it refuses all orders from 19 to 22 Oct. "
+                "In same-day mode (the paper default) it refuses only from 14:00 ET on 21 Oct "
+                "until the report. The R17 boot line says which mode runs. "
+                "The bot records the signals and the refusals in both modes. "
                 "To stop the rule, set macd_rsi_enabled to false and restart")
         else:
             text = ("OFF. The bot makes no proposal and no record. "
@@ -6497,6 +6648,8 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
     """
     try:
         from tbot.risk.exits import COOLOFF_AFTER_PROFIT, COOLOFF_NEEDS_A_GAIN
+        from tbot.risk.long_term_exits import COOLOFF_AFTER_PROFIT as LT_COOLOFF_AFTER_PROFIT
+        from tbot.risk.long_term_exits import COOLOFF_NEEDS_A_GAIN as LT_COOLOFF_NEEDS_A_GAIN
         from tbot.storage.roundtrips import read_round_trips
 
         read = read_round_trips(conn)
@@ -6504,8 +6657,11 @@ def _seed_profit_cooloff(engine, conn, *, now: dt.datetime) -> None:
             log.warning("cannot read the round trips; the profit cooling-off starts empty")
             return
         today = market_date(now)
-        reasons = {str(r) for r in COOLOFF_AFTER_PROFIT}
-        needs_gain = {str(r) for r in COOLOFF_NEEDS_A_GAIN}
+        # F4 (28 Oct 2026): the long-term strategy's own profit-sale reason (TARGET) joined,
+        # the same combining Engine does at the live check -- a restart must recover the
+        # SAME memory the live process would have kept, for either proposer's sale.
+        reasons = {str(r) for r in COOLOFF_AFTER_PROFIT} | {str(r) for r in LT_COOLOFF_AFTER_PROFIT}
+        needs_gain = {str(r) for r in COOLOFF_NEEDS_A_GAIN} | {str(r) for r in LT_COOLOFF_NEEDS_A_GAIN}
         sold = {}
         for trip in read[0]:
             reason = (trip.why_sold or {}).get("reason")
@@ -6774,7 +6930,8 @@ def _make_proposer(config: dict, state: DashboardState,
                    drive_log: OpeningDriveLog | None = None, *,
                    desk_fires: dict | None = None,
                    bar_stage: _BarStage | None = None,
-                   macd_rsi: MacdRsiRuntime | None = None):
+                   macd_rsi: MacdRsiRuntime | None = None,
+                   long_term_log: LongTermLog | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -6898,7 +7055,8 @@ def _make_proposer(config: dict, state: DashboardState,
                     best_cluster = None
                     window = is_in_event_window(
                         now, deliveries_intraday=bool(
-                            config.get("deliveries_blackout_intraday", True)))
+                            config.get("deliveries_blackout_intraday", True)),
+                        earnings_mode=earnings_blackout_mode(config))
                     blackout = window.name if window else None
                     ceiling = float(result.level.confidence_ceiling)
                     best_reading = (
@@ -6947,6 +7105,19 @@ def _make_proposer(config: dict, state: DashboardState,
             except Exception as exc:
                 log.exception("macd_rsi: the proposer raised; no MACD/RSI order this cycle")
                 result.errors.append(f"macd_rsi: {type(exc).__name__}: {exc}")
+        # The long-term strategy (LONG-TERM, 27 Oct 2026): a third isolated proposer, beside the
+        # drive and MACD/RSI. It reads the drive's OWN `.direction` field off `state.opening_drive`
+        # above -- never its budget or contract picker -- and every intent it builds still faces
+        # all of `evaluate`. Its own try, so a defect here costs its own candidate and not the
+        # drive's, MACD/RSI's or the news path's. With the switch off (or no runtime) it adds
+        # nothing.
+        if long_term_log is not None:
+            try:
+                drive_intents = drive_intents + _long_term_intents(
+                    snapshot, result, config=config, state=state, log=long_term_log, asof=asof)
+            except Exception as exc:
+                log.exception("long_term: the proposer raised; no long-term order this cycle")
+                result.errors.append(f"long_term: {type(exc).__name__}: {exc}")
         # Everything `build_view` could not measure, recorded on EVERY cycle.
         #
         # This line used to sit four lines below, inside the `best_reading is
@@ -8034,9 +8205,9 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
     Never raises: this runs in ``build``, and a reporting fault must not stop the bot.
     """
     try:
-        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS),
-                                built_in, rows, env=env)
-        for key in (*COST_GATE_KEYS, *CAP_KEYS):
+        sources = value_sources((*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS,
+                                 *FRIDAY_KEYS), built_in, rows, env=env)
+        for key in (*COST_GATE_KEYS, *CAP_KEYS, *FRIDAY_KEYS):
             # The value the source asked for, against the one the bot will run with: the prod
             # profile's floor and pin are applied after both, and a source that says
             # "settings row" for a number the profile replaced would be the lie this exists
@@ -8047,11 +8218,26 @@ def _report_cost_gate(config: dict, built_in: dict, rows: dict, env) -> dict:
                 sources[key] = (f"{sources[key]}, asked {asked!r}, clamped to "
                                 f"{config[key]!r} by the {config.get('profile', '?')} profile")
         reading = cost_gate_reading(config, sources, remedy=remedy_for)
-        log.info("cost gate: %s. Values and where they came from: %s", reading["text"],
+        log.info("cost gate: %s. Values and where they came from: %s; "
+                 "quick_profit_fraction=%r [%s]", reading["text"],
                  "; ".join(f"{k}={reading['values'][k]!r} [{sources[k]}]"
-                           for k in COST_GATE_KEYS))
+                           for k in COST_GATE_KEYS),
+                 config.get("quick_profit_fraction"), sources["quick_profit_fraction"])
         if reading["problem"]:
             log.error("%s", reading["problem"])
+        # FRIDAY-MODE (19 Oct 2026): the six keys the operator moved, each with its source, and
+        # -- at ERROR when a row still holds the old default, at WARNING for any other
+        # disagreement -- the ONE command that clears them by name. A row seeded from the old
+        # default outranks the new one and nothing else says so (the 13 Oct caps were silent for
+        # the same reason).
+        friday = reading["friday"]
+        log.info("%s. Values and where they came from: %s", friday["text"],
+                 "; ".join(f"{k}={friday['values'][k]!r} [{sources[k]}]" for k in FRIDAY_KEYS))
+        if friday["problem"]:
+            (log.error if friday["severity"] == "error" else log.warning)(
+                "%s", friday["problem"])
+        if friday["coverage_problem"]:
+            log.warning("%s", friday["coverage_problem"])
         caps = reading["caps"]
         log.info("operator caps: %s", "; ".join(
             f"{k}={caps['values'][k]!r} [{sources[k]}]" for k in CAP_KEYS))
@@ -9261,6 +9447,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                                          and bool(config["held_watch_suspend_warm"])
                                          and not read_only),
                 watch_max_requests_per_60s=int(config["held_watch_max_requests_per_60s"]),
+                # FRIDAY-MODE item 5: the chain fetch's WARM band follows the configuration
+                # (`chain_warm_max_dte`: 90 on paper, 60 on prod). It was a literal 60 inside
+                # `SelectionBand` and this call passed no band, so `max_dte` never moved the
+                # fetch and an expiry past 60 days could never be bought. The HOT band stays at
+                # the dataclass's 45: warm-only to 90 adds no hot request (the scan is already
+                # near its 9.0 s budget), and warm rows are minutes old.
+                band=SelectionBand(warm_max_dte=int(config["chain_warm_max_dte"])),
             )
         else:
             log.error("%s is set, but the shared Webull reader could not be "
@@ -9535,6 +9728,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # sale. Beside the drive's file for the same reason: an in-memory flag is reset by exactly the
     # event it exists to survive. Inert unless `macd_rsi_enabled`.
     macd_runtime = MacdRsiRuntime(log=MacdRsiLog(Path(config["data_dir"]) / "macd_rsi.json"))
+    # The long-term strategy's durable state (LONG-TERM, 27 Oct 2026; docs/long-term.md): fires
+    # taken, lots it opened. Beside the drive's and MACD/RSI's files for the same reason: an
+    # in-memory flag is reset by exactly the event it exists to survive. Inert unless
+    # `long_term_enabled`.
+    long_term_log_obj = LongTermLog(Path(config["data_dir"]) / "long_term.json")
+    # LONG-TERM (27 Oct 2026): the dashboard's read-only reader (`/api/long_term`,
+    # `tbot.web.long_term_view.payload`) reads this and the live book; it writes nothing.
+    dashboard.long_term_log = long_term_log_obj
 
     dashboard.regime_reader = get_regime
     dashboard.chain_router = chain_router
@@ -9599,6 +9800,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # The ledger is the record of which lots this strategy opened and sold; the file is the
         # fast path. A fill the file missed (a crash between the fill and the write) is found here.
         macd_runtime.log.seed_from_ledger(conn, strategy=MACD_RSI)
+    if config.get("long_term_enabled") is True:
+        long_term_log_obj.seed_from_ledger(conn, strategy=LONG_TERM)
     # Late fills discovery booked, for `Application._learn` to record: they
     # never reach `result.orders`. See `Application.discovered_entries`.
     discovered_entries: list = []
@@ -9610,6 +9813,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         _note_opening_drive(drive_log, order)
         _note_desk_fire(desk_fires, order)
         _note_macd_rsi(macd_runtime.log, order)
+        _note_long_term(long_term_log_obj, order)
         if isinstance(order, DiscoveredBooking):
             discovered_entries.append(order)
             # `engine` is assigned below, after this closure is defined --
@@ -9749,6 +9953,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # `ExitRules` -- tests, the research replays, the Strategy Lab -- is unaffected.
         quick_profit_enabled=bool(config["quick_profit_enabled"]),
         quick_profit_dollars=float(config["quick_profit_dollars"]),
+        # FRIDAY-MODE (19 Oct 2026): the take-profit is the larger of the dollars above and this
+        # share of the price paid; the cost gate reads the same two keys through the same function
+        # (`tbot.risk.exits.quick_profit_target`). ExitRules' own default is 0.0 (the flat tier),
+        # so every other construction -- tests, replays, the Strategy Lab -- is unaffected.
+        quick_profit_fraction=float(config["quick_profit_fraction"]),
         max_hold_hours=float(config["max_hold_hours"]),
         # STACK-1 / DYN-LITE (13 Oct 2026): the stop dial and the early cut of a lot that never
         # got into profit, the one place they reach the engine, off the same post-
@@ -9791,6 +10000,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_drive_trigger(config, _built_in, _settings_rows, _merged_env)
     _report_macd_rsi(config, _built_in, _settings_rows, _merged_env,
                      bar_stage_mode=bar_stage.mode)
+    report_earnings_blackout(config, _built_in, _settings_rows, _merged_env)
     macd_exit_hook, macd_take_profit_hook = _macd_rsi_hooks(config, bar_stage, macd_runtime)
     engine = Engine(
         ladder=CapabilityLadder(registry),
@@ -9824,7 +10034,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         fetch_chain=get_chain,
         propose=_make_proposer(config, dashboard, drive_log,
                                desk_fires=desk_fires, bar_stage=bar_stage,
-                               macd_rsi=macd_runtime),
+                               macd_rsi=macd_runtime, long_term_log=long_term_log_obj),
         on_order=_on_order,
         known_order_key=_known_order_key,
         marks=get_marks,
@@ -9842,6 +10052,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # take-profit. `None` (the strategy off, or a prod profile) leaves the exit stage as it was.
         macd_rsi_exit=macd_exit_hook,
         macd_rsi_take_profit=macd_take_profit_hook,
+        # LONG-TERM (27 Oct 2026): the two hooks that tell the exit stage, and the risk engine's
+        # own R20 rule, which lots this strategy opened -- the engine does not know a lot's
+        # origin. `None` (the strategy off) leaves the exit stage and the account state exactly
+        # as they were.
+        long_term_lot=((lambda pos: long_term_log_obj.lot_side(pos) is not None)
+                       if config.get("long_term_enabled") is True else None),
+        long_term_trades_today_fn=((lambda now: long_term_log_obj.fires_on(market_date(now)))
+                                   if config.get("long_term_enabled") is True else None),
         dry_run=bool(config["dry_run"]),
         # EXIT-FILL: the freshest printed bid of one held contract, for an in-cycle exit retry.
         # Built only while the retry is on and this is not a reporting process; `None` leaves

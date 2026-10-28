@@ -284,13 +284,14 @@ def test_a_recovery_attempt_in_the_chains_call_order_exceeded_the_stated_budget(
     Measured over a persistent two hour outage (60 s cycles): a whole host timing
     out sends 15 requests (old rule 10), at most 3 in any 60 s; the option endpoint
     alone sends 48 (old 32), at most 4 in any 60 s; the bars send 14 (old 10), at
-    most 1. Far inside the 48 per 60 s the builder's limiter enforces."""
+    most 1. Far inside the 60 per 60 s the builder's limiter enforces."""
     for kind, ceiling_per_60s in (("host", 3), ("option", 4), ("bars", 1)):
         new = _persistent_outage_requests(kind, old=False)
         old = _persistent_outage_requests(kind, old=True)
         window = max(sum(1 for t in new if t0 <= t < t0 + 60.0) for t0 in new)
         assert window <= ceiling_per_60s, (kind, window)
-        assert window < 48 / 4, "nowhere near the 48 per 60 s request cap"
+        assert window < SNAPSHOT_REQUESTS_PER_60S / 4, (
+            f"nowhere near the {SNAPSHOT_REQUESTS_PER_60S} per 60 s request cap")
         assert len(new) <= 2 * len(old) + 3, (kind, len(new), len(old))
 
 
@@ -386,7 +387,7 @@ def test_a_partly_answering_endpoint_through_the_real_builder_stayed_inside_the_
     hour (301 in all, with the stock prints and the listing), at most 4 option and
     6 requests in any 60 s, against the old rule's 16 an hour (the reviewer's
     measurement of the old tree, not reproduced here). 15 times the old rule's
-    requests, and far inside the 48 per 60 s the builder's limiter enforces: bounded,
+    requests, and far inside the 60 per 60 s the builder's limiter enforces: bounded,
     not a ban risk."""
     clock = _Clock(0.0)
     venue = _PartlyAnsweringChainVenue(

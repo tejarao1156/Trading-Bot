@@ -71,6 +71,13 @@ def _app(tmp_path, tape: Tape, *, env=None, expiry: dt.date = EXPIRY, drive: boo
     """A whole application, network replaced, the Webull bar book replaced by the synthetic tape."""
     from tbot.app import build
 
+    # These scenes are about WHICH refusal speaks (one position at a time, a cool-off after a
+    # sale), and each needs a second signal to reach it. FRIDAY-MODE (19 Oct 2026) took the day's
+    # trades and the strategy's fires to one, briefly making the count speak first; an explicit
+    # override here restored 15/10 for this fixture only. The operator's 27 Oct 2026 decision
+    # reverted the DEFAULT itself back to 15/10, so the override is redundant and removed: no
+    # fixture-only input is needed, and a scene that still wants one-a-day passes its own ``env=``
+    # (line ~206 below).
     base = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false"}
     if not drive:
         base["TBOT_OPENING_DRIVE_ENABLED"] = "false"
@@ -287,9 +294,12 @@ def test_a_macd_rsi_cooloff_was_not_held_after_its_own_sale(tmp_path, call_tape)
 
 # ---------------------------------------------------------------------------- R17 stays
 def test_the_r17_blackout_refusal_was_not_recorded(tmp_path, call_tape):
+    # `full`: the refusal is recorded when R17 refuses. The paper default is now `same_day`
+    # (R17-SAME-DAY, 19 Oct 2026), which admits this order; the twin below holds that mode.
     tape = retarget(call_tape, BLACKOUT_DAYS)
     day = BLACKOUT_DAYS[-1]
-    app = _app(tmp_path, tape, expiry=dt.date(2026, 10, 30))
+    app = _app(tmp_path, tape, expiry=dt.date(2026, 10, 30),
+               env={"TBOT_EARNINGS_BLACKOUT_MODE": "full"})
     try:
         result = app.run_once(_utc(now_after_close(day, tape.fires_at, 30)))
         assert not _macd_orders(result), "the earnings blackout let a MACD/RSI order through"
@@ -297,6 +307,33 @@ def test_the_r17_blackout_refusal_was_not_recorded(tmp_path, call_tape):
         assert row["outcome"].startswith("refused-by-") and "R17" in row["outcome"], row["outcome"]
         assert row["occ_symbol"] and "R17" in (row["outcome_detail"] or "")
         assert app.macd_rsi.log.fires_on(day) == 0
+    finally:
+        app.close()
+
+
+def test_the_macd_rsi_lot_opened_in_the_blackout_was_still_open_after_the_flatten(
+        tmp_path, call_tape):
+    """R17-SAME-DAY, through ``build()``: on Tue 20 Oct (inside the earnings blackout) the paper
+    default admits the MACD/RSI order, the row says it filled, and the lot is flat after the
+    session-end flatten (15:30 ET on the day before a release) -- so it is never held through
+    Wednesday's report. The contract expires after the report (30 Oct), which the spanning half
+    would have refused had it not been lifted for the same-day window."""
+    tape = retarget(call_tape, BLACKOUT_DAYS)
+    day = BLACKOUT_DAYS[-1]
+    app = _app(tmp_path, tape, expiry=dt.date(2026, 10, 30))
+    try:
+        result = app.run_once(_utc(now_after_close(day, tape.fires_at, 30)))
+        assert _macd_orders(result), f"the same-day window did not admit the order: {result.errors}"
+        row = next(r for r in store.read_day(app.conn, day) if r["status"] == "signal")
+        assert row["outcome"] == "filled", row
+        assert app.engine.portfolio.open_positions, "the fixture bought nothing"
+        # The one-hour hold limit sells it long before the flatten when the trend is not with it
+        # (here at 15:29, "held 4.2 trading hours against a 1.0h limit"); the flatten is the
+        # backstop, and 15:31 is after it starts on this day. Either way it is flat by then.
+        for hh, mm in ((15, 29), (15, 31)):
+            app.run_once(_utc(dt.datetime.combine(day, dt.time(hh, mm), tzinfo=ET)))
+        assert not app.engine.portfolio.open_positions, (
+            "the MACD/RSI lot was still open after the 15:30 flatten the day before the report")
     finally:
         app.close()
 
@@ -409,12 +446,16 @@ def test_the_existing_proposers_were_edited_by_the_macd_rsi_build():
 BASE_DIGESTS: dict[str, str] = {
     # sha256 of each existing proposer function's source at the base commit ac71dd1, taken before
     # the MACD/RSI build touched anything. An intentional edit to one of them updates its digest in
-    # the same commit.
-    "select_contract": "309e7d278e6c1840a115c043e9bb8299492b4d15f498af744a70c850f4474f8d",
+    # the same commit. FRIDAY-MODE (19 Oct 2026) edited three on purpose and updated their digests here:
+    # `select_contract` and `DriveFilter` (the rich-expiry skip refuses an expiry with no reading; the
+    # float in force reaches the budget) and `_opening_drive_intents` (the float is handed to
+    # `drive_budget`, `select_contract` and `drive_funnel`). The MACD/RSI build's own claim -- it edited
+    # none of them -- is unchanged: `read_drive` and `propose_signal_desk` still match the base commit.
+    "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
     "read_drive": "98fcb2a473a2c6cfa6fc121796d360f7ae179e634c7fe7dd55f46f6ae5281e38",
-    "DriveFilter": "d584d99edcd723fe0efadc51f0c49ea7c7bee7ad84b0f311f587d5691dde0088",
+    "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
     "propose_signal_desk": "4f0b81b5360d4f7aa47bb1d9d2d4a520efce4bc5347b6c60bc33446bfe8e1663",
-    "_opening_drive_intents": "fb681310a784444ff526fc61efdfdc290217470af2940ad30250921ca0b27215",
+    "_opening_drive_intents": "6dc0db4af1de062c95eba6293fb3a86343afe4996dc6b97654261c3ba43b6629",
 }
 
 

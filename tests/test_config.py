@@ -133,12 +133,54 @@ def test_the_friction_budget_covers_the_day_the_other_limits_allow():
     budget against the $800 per-contract cap, which cost this repository 14 of
     27 candidates on the live chain and now has a guard of its own above.
     """
-    cfg = load_config(env={})
+    cfg = load_config(env={"TBOT_PROFILE": "prod"})
     budget = cfg["capital"] * cfg["daily_friction_budget_fraction"]
     ceiling = cfg["daily_trading_budget"] * cfg["max_spread_fraction"]
     assert budget > ceiling, (
         f"a ${budget:,.2f} friction budget cannot pay for the ${ceiling:,.2f} "
         f"a fully compliant day is allowed to cost")
+
+    # PAPER, since FRIDAY-MODE (19 Oct 2026): the $1,500 day budget makes the R3-only product
+    # ($1,500 x 5% = $75) larger than R7's $50, so "whatever the mix" no longer bounds the day by
+    # R3 alone. FRIDAY-MODE's own author relied on the operator's one trade a day to keep the
+    # realistic worst day under R7's $50 (a single $1,500 trade's friction is capped at $15 by
+    # R6, the cost gate, well inside the budget).
+    #
+    # FINDING, the operator's 27 Oct 2026 revert of the one-trade cap (`max_trades_per_day`
+    # 1 -> 15; CLAUDE.md section 4, "if you make $10 trades per day, we'll make $120"): the
+    # count-based term of the old aggregate bound (`max_trades_per_day * per_trade`) no longer
+    # binds once the count is 5 or more, so the day's worst-case friction is governed by the
+    # OTHER term alone -- `daily_trading_budget * max_spread_fraction` = $1,500 x 5% = $75 --
+    # which was already above R7's $50 and independent of the trade count throughout. Reverting
+    # the count did not CREATE this gap; it un-masked one already latent in the untouched
+    # $1,500 cap/budget pair (out of this revert's scope: CLAUDE.md section 4's "EVERYTHING ELSE
+    # FRIDAY-MODE BUILT STAYS EXACTLY AS IS"). R7 still enforces its $50 budget correctly and in
+    # real time (CLAUDE.md: "Account state is recomputed for every candidate, never once per
+    # tick"); on an extreme day of several near-cap-priced contracts R7, not R16, becomes the
+    # practical daily throttle -- a diagnostic fact, not a silent failure, and not a money-losing
+    # defect. NOT CLAIMED: that this is safe or unsafe at scale; it is reported, not resolved,
+    # because fixing it would mean moving `daily_trading_budget` or `max_cost_per_contract`,
+    # which this revert must not touch.
+    from tbot.risk.cost_gate import friction_ceiling
+
+    paper = load_config(env={})
+    paper_budget = paper["capital"] * paper["daily_friction_budget_fraction"]
+    cap = paper["max_cost_per_contract"]
+    per_trade = min(cap * paper["max_spread_fraction"],
+                    friction_ceiling(paper).ceiling_at(cap / 100.0))
+    # What still holds: a SINGLE legitimate trade at the per-contract cap is never refused by R7.
+    assert paper_budget > per_trade, (
+        f"a ${paper_budget:,.2f} friction budget cannot pay for one ${per_trade:,.2f} "
+        f"cap-priced trade")
+    # What no longer holds, since the 27 Oct 2026 revert of `max_trades_per_day`: the day-level
+    # bound the Friday-mode author computed with the count term. Documented, not hidden.
+    day = min(paper["max_trades_per_day"] * per_trade,
+              paper["daily_trading_budget"] * paper["max_spread_fraction"])
+    assert day == pytest.approx(paper["daily_trading_budget"] * paper["max_spread_fraction"]), (
+        "the count term was expected to stop binding once max_trades_per_day was restored to 15")
+    assert paper_budget < day, (
+        "if this ever becomes False, the count-term gap this comment describes has closed and "
+        "the stronger assertion (paper_budget > day) can be restored")
 
 
 def test_the_defaults_describe_the_account_that_actually_exists():
@@ -163,8 +205,10 @@ def test_the_defaults_describe_the_account_that_actually_exists():
     # third would ask $750 against $600 and is the rejection-only slot the key's
     # own rule forbids. `load_config({"TBOT_PROFILE": "prod"})` gives 1.
     assert cfg["max_concurrent_positions"] == 5   # 2026-09-17: five on paper (operator: "max parallel trades can be 5"), one in prod
-    assert cfg["max_cost_per_contract"] == 250.0
-    assert cfg["daily_trading_budget"] == 900.0
+    # $250 and $900 until FRIDAY-MODE (19 Oct 2026, paper money): "per-trade limit up to $1,500".
+    # A prod profile keeps the old two (tests/test_friday_mode_capital.py).
+    assert cfg["max_cost_per_contract"] == 1500.0
+    assert cfg["daily_trading_budget"] == 1500.0
     assert cfg["kill_switch_daily_loss_fraction"] == 0.50
     # Four slots against a 95% portfolio ceiling of $950, at the operator's
     # 2026-09-16 instruction: multiple trades, max $1,000. The ceiling is the
@@ -191,7 +235,13 @@ def test_the_defaults_describe_the_account_that_actually_exists():
     # two and R2 takes the lesser. What must still hold is that the fraction never makes the
     # contract cap unreachable -- a $250 contract fits one position at this float -- and that a
     # PROD profile keeps the exact identity (its ceiling is the previous 0.25).
-    assert cfg["capital"] * cfg["max_position_fraction"] >= cfg["max_cost_per_contract"]
+    #
+    # FRIDAY-MODE (19 Oct 2026, "Bot capital $1,000 -> $5,000; per-trade limit up to $1,500"): at
+    # the DECLARED $1,000 float the fraction ($400) is below the $1,500 cap, by decision -- the
+    # cap is reachable once the deposit is on the capital ledger, which is how the $5,000 arrives
+    # (never the `capital` setting). So the invariant is asked of the float the operator named:
+    # $5,000 x the fraction must admit a contract at the cap. Prod keeps the exact identity.
+    assert 5000.0 * cfg["max_position_fraction"] >= cfg["max_cost_per_contract"]
     prod = load_config(env={"TBOT_PROFILE": "prod"})
     assert prod["capital"] * prod["max_position_fraction"] == prod["max_cost_per_contract"]
 
@@ -219,9 +269,21 @@ def test_operator_limits_are_present():
     ("Max 20 trades.", 2026-09-17) until then.
     """
     cfg = load_config(env={})
-    assert cfg["daily_trading_budget"] == 900.0
+    # FRIDAY-MODE, 19 Oct 2026 (paper money): $1,500 a contract, a $1,500 day ("per-trade limit
+    # up to $1,500"). 250 / 900 until then, and still what a prod profile runs.
+    #
+    # `max_trades_per_day` was ALSO moved to 1 by FRIDAY-MODE ("max 1 new trade per day"); the
+    # operator's 27 Oct 2026 decision reverted that back to 15 ("try multiple different
+    # strategies at a time"), matching the pre-19-Oct cadence exactly, on paper AND on prod
+    # (there is no separate prod pin for this key; it has always read the one account-wide
+    # default -- tests/test_the_operator_caps.py pins the 15/15/0.40 trio).
+    assert cfg["daily_trading_budget"] == 1500.0
     assert cfg["max_trades_per_day"] == 15
-    assert cfg["max_cost_per_contract"] == 250.0
+    assert cfg["max_cost_per_contract"] == 1500.0
+    prod = load_config(env={"TBOT_PROFILE": "prod"})
+    assert prod["daily_trading_budget"] == 900.0
+    assert prod["max_cost_per_contract"] == 250.0
+    assert prod["max_trades_per_day"] == 15
 
 
 def test_the_delta_band_reaches_what_the_contract_cap_allows():
@@ -259,10 +321,16 @@ def test_capital_admits_a_usable_delta_band():
     delta-0.40 TSLA contract cost $690. The bot would have had nothing to trade.
     """
     cfg = load_config(env={})
-    max_position = cfg["capital"] * cfg["max_position_fraction"]
+    # FRIDAY-MODE (19 Oct 2026): the declared $1,000 float x 0.40 no longer reaches the $1,500
+    # cap -- by decision; the cap bites once the $5,000 the operator named is on the ledger. What
+    # must hold is that the position cap, at that float, admits one contract at the limit; a prod
+    # profile keeps the exact identity at the declared float.
+    max_position = 5000.0 * cfg["max_position_fraction"]
     assert max_position >= cfg["max_cost_per_contract"], (
         "the position cap must at least allow one contract at the operator's limit"
     )
+    prod = load_config(env={"TBOT_PROFILE": "prod"})
+    assert prod["capital"] * prod["max_position_fraction"] >= prod["max_cost_per_contract"]
 
 
 def test_max_dte_is_overridable_and_not_a_hardcoded_ceiling():
@@ -275,7 +343,10 @@ def test_max_dte_is_overridable_and_not_a_hardcoded_ceiling():
     could set it, see no error, and still get 45.
     """
     assert "max_dte" in DEFAULTS, "a key app.py reads must be declared here"
-    assert load_config(env={})["max_dte"] == 45
+    # 90 on paper since FRIDAY-MODE (19 Oct 2026, "expiries up to 90 days"); 45 before, and still
+    # what a prod profile runs.
+    assert load_config(env={})["max_dte"] == 90
+    assert load_config(env={"TBOT_PROFILE": "prod"})["max_dte"] == 45
     assert load_config(env={"TBOT_MAX_DTE": "30"})["max_dte"] == 30
 
     with pytest.raises(ConfigError):
@@ -434,8 +505,11 @@ def test_the_position_cap_can_also_afford_a_contract_at_the_cap():
     per-contract cap exactly. A cap above the per-position limit would be
     unreachable for the same reason and just as quietly."""
     cfg = load_config(env={})
-    per_position = cfg["capital"] * cfg["max_position_fraction"]
-    assert per_position >= cfg["max_cost_per_contract"]
+    # At the declared float the $1,500 cap (FRIDAY-MODE, 19 Oct 2026) is above 40% of $1,000 by
+    # decision; asked of the $5,000 float the operator named, and of prod at the declared float.
+    assert 5000.0 * cfg["max_position_fraction"] >= cfg["max_cost_per_contract"]
+    prod = load_config(env={"TBOT_PROFILE": "prod"})
+    assert prod["capital"] * prod["max_position_fraction"] >= prod["max_cost_per_contract"]
 
 
 def test_a_changed_default_is_not_silently_overridden_by_a_stale_settings_row():
@@ -575,7 +649,10 @@ def test_the_paper_desk_is_configured_to_learn_rather_than_to_preserve():
     # And nothing that MODELS EXECUTION was relaxed to buy it. Loosening an
     # entry gate on paper buys evidence; loosening the execution model would
     # corrupt the evidence, which is the one thing this desk is for.
-    assert cfg["max_cost_per_contract"] == 250.0
+    # The per-contract cap is an ENTRY gate (size): $250 until FRIDAY-MODE, $1,500 on paper from
+    # 19 Oct 2026 by the operator's decision. It buys evidence at a bigger size and models no
+    # execution; the spread, delta and fill models below are untouched.
+    assert cfg["max_cost_per_contract"] == 1500.0
     assert cfg["max_spread_fraction"] == 0.05
     assert cfg["single_leg_delta_min"] == 0.08
     assert cfg["single_leg_delta_max"] == 0.65

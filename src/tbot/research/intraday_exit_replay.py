@@ -839,6 +839,14 @@ RULES_APPLIED: tuple[str, ...] = (
     "r16_operator_limits",
     "r17_no_premium_across_earnings",
     "r18_no_zero_dte_premium",
+    # LONG-TERM (27-28 Oct 2026): the long-term strategy's own daily-fire cap and
+    # capital envelope. Both are a no-op for any candidate whose
+    # meta["strategy"] is not tbot.risk.rules.LONG_TERM, which is every
+    # candidate this replay builds -- so running them in full never refuses
+    # anything here, exactly as it never does for an ordinary opening-drive or
+    # MACD/RSI candidate in the live engine. No divergence to disclose.
+    "r20_long_term_daily_limits",
+    "r21_long_term_capital_envelope",
 )
 """The live rules run in full on every entry candidate, before anything is taken.
 

@@ -19,6 +19,7 @@ from tbot.risk.portfolio import Portfolio
 from tbot.storage.config_table import BOUNDS, validate_overlay
 from tbot.storage.db import connect, migrate
 from tbot.storage.trades import record_order
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_blind_w1_engine import (
     MIDDAY,
     OCC,
@@ -59,7 +60,7 @@ def _scene(propose_symbols=(OCC,), *, bid=1.32, ask=1.34, at=MIDDAY, **kw):
     eng = engine(ladder_confirmed_up(at), snap, pf=pf, broker=broker, exit_rules=ON,
                  propose=lambda *_: [buy_intent(quotes[s], at) for s in propose_symbols],
                  now=at, marks=lambda: {OCC: quotes[OCC].mid},
-                 config=load_config(env={}) | kw.get("config", {}))
+                 config=load_config(env={}) | LEGACY_FRIDAY | kw.get("config", {}))
     return eng, pf, broker, snap, quotes
 
 

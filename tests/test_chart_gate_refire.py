@@ -51,6 +51,7 @@ from tbot.storage.config_table import BOUNDS, validate_overlay
 from tests.chart_gate_tape import NOW, find_cut
 from tests.legacy_drive_trigger import LEGACY_DRIVE_TRIGGER
 from tests.legacy_entry_horizon import LEGACY_ENTRY_HORIZON
+from tests.legacy_friday import LEGACY_FRIDAY
 from tests.test_chart_gate import DAY, _chart, _drive_bars, _read
 from tests.test_quick_profit_fix_rollback import _Rows, _Table
 
@@ -77,7 +78,7 @@ def cfg():
     # PURPOSE (13 Oct 2026, DRIVE-TRIGGER): its subject is the chart-agrees gap of ten SHORTENING
     # the base and the sentences that name each condition. The one-minute base gap, where the
     # chart-agrees number is moot, is `tests/test_drive_trigger.py`.
-    return load_config({}) | {"opening_drive_max_fires_per_day": 15,
+    return load_config({}) | LEGACY_FRIDAY | {"opening_drive_max_fires_per_day": 15,
                               "opening_drive_end_min": 360.0, "chart_gate_mode": "veto",
                               **LEGACY_ENTRY_HORIZON, **LEGACY_DRIVE_TRIGGER}
 
@@ -339,7 +340,7 @@ def test_the_daily_trade_cap_and_the_cost_gate_still_bound_a_relaxed_drive():
     def tick(config_over, *quotes):
         snap = snapshot_of(*quotes, at=at)
         eng = engine(ladder_confirmed_up(at), snap, now=at,
-                     config=load_config(env={}) | relaxed | config_over,
+                     config=load_config(env={}) | LEGACY_FRIDAY | relaxed | config_over,
                      propose=lambda *_: [buy_intent(x, at) for x in quotes])
         result = eng.tick(at)
         rules = {v.rule for d in result.decisions for v in d.failures}

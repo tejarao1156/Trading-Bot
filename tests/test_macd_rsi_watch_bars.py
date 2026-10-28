@@ -24,7 +24,7 @@ from tbot.data.watch_bars import (
     source_for,
 )
 from tbot.data.webull_bars import WebullBarBook
-from tbot.data.webull_chain import _RollingRequestLimiter
+from tbot.data.webull_chain import SNAPSHOT_REQUESTS_PER_60S, _RollingRequestLimiter
 from tbot.data.webull_quotes import WebullQuotes
 from tbot.market_calendar import ET
 from tbot.storage.bar_book import BarBook
@@ -235,7 +235,7 @@ def test_a_book_for_a_symbol_nobody_watches_was_built():
 
 # -------------------------------------------------------------------------- the request gate
 def _fill_chain_ledger(ledger, now, n):
-    chain = _RollingRequestLimiter(48, ledger / "option_snapshot.json")
+    chain = _RollingRequestLimiter(SNAPSHOT_REQUESTS_PER_60S, ledger / "option_snapshot.json")
     for i in range(n):
         chain.record(now - dt.timedelta(seconds=i % 20))
 
@@ -244,22 +244,38 @@ def test_the_watcher_took_the_request_window_from_the_tsla_chain(tmp_path):
     """The chain's window is the chain's. The gate (a) asks only when the shared option-snapshot
     window shows room (a held lot's watch uses up to 12), (b) never writes a send into the chain's
     ledger, and (c) yields to a chain or TSLA-bars breaker. Reinstate either defect -- record the
-    watcher's sends in the chain's ledger, or drop the room test -- and this fails."""
+    watcher's sends in the chain's ledger, or drop the room test -- and this fails.
+
+    FINDING, flagged in the report, not fixed here: the worst case this test used to force at
+    cap=48 -- the chain's own measured maximum (33) plus a single held lot's watch at its own
+    ceiling (12), 45 total, leaving 48 - 45 = 3 -- no longer drops the window below
+    MIN_OPTION_ROOM under the raised cap (60 - 45 = 15 >= 12): a single held lot's watch, at its
+    documented worst case, can no longer by itself force the bars watcher to yield. The gate's own
+    arithmetic is still proven correct below, against a window actually exhausted past the floor.
+    """
     ledger = tmp_path / "rate"
     now = et(MON, 10, 0, 30)
-    _fill_chain_ledger(ledger, now, 33)               # the scan's own maximum: 15 left
+    _fill_chain_ledger(ledger, now, 33)               # the scan's own maximum: 60 - 33 = 27 left
     gate = RequestGate(ledger)
 
     assert gate.check(now) is None
-    assert gate.chain_room(now) == 15 >= MIN_OPTION_ROOM
+    assert gate.chain_room(now) == 27 >= MIN_OPTION_ROOM
 
     for _ in range(OWN_CAP_PER_60S - 1):
         gate.sent(now)
-    fresh = _RollingRequestLimiter(48, ledger / "option_snapshot.json")
-    assert fresh.remaining(now) == 15, "the watcher's sends were counted in the chain's window"
+    fresh = _RollingRequestLimiter(SNAPSHOT_REQUESTS_PER_60S, ledger / "option_snapshot.json")
+    assert fresh.remaining(now) == 27, "the watcher's sends were counted in the chain's window"
 
-    # a held lot's watch (12 more) leaves 3: the watcher yields to it
+    # A held lot's watch alone (12 more, its own ceiling) leaves 15, not 3: under the raised cap
+    # this realistic single-watch worst case no longer forces a yield (see the FINDING above).
     _fill_chain_ledger(ledger, now, 12)
+    gate2 = RequestGate(ledger)
+    assert gate2.chain_room(now) == 15 >= MIN_OPTION_ROOM
+    assert gate2.check(now) is None, "a single held lot's watch no longer exhausts the window"
+
+    # Enough load to actually exhaust the window past the floor still makes the gate yield: 33 +
+    # 12 + 4 = 49 of 60, 11 free, under MIN_OPTION_ROOM (12).
+    _fill_chain_ledger(ledger, now, 4)
     reason = RequestGate(ledger).check(now)
     assert reason is not None and "TSLA chain's request window" in reason
 

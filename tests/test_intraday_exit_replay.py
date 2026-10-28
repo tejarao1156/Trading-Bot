@@ -43,6 +43,7 @@ from tbot.research.opra_cache import (
 )
 from tbot.research.opra_symbols import ContractIdentity, FixtureResolver
 from tbot.risk.rules import RULES, passes_liquidity
+from tests.legacy_friday import LEGACY_FRIDAY
 
 # 2026-09-11 is a Friday and a full session: 13:30-20:00 UTC, 09:30-16:00 ET.
 SESSION = dt.date(2026, 9, 11)
@@ -730,8 +731,11 @@ def test_the_overlap_is_read_from_the_live_config_not_chosen(tmp_path):
     Picking whatever suited the replay would make the result a statement about
     the replay's own book rather than about the bot's.
     """
+    # (the day's trade count is the nine FRIDAY-MODE settings' business: at one a day the book
+    # could never hold three, so it is stated at the 15 this test was written under)
     cfg = ReplayConfig.from_live_config(
-        {"max_cost_per_contract": 250.0, "min_premium": 0.5,
+        {**LEGACY_FRIDAY,
+         "max_cost_per_contract": 250.0, "min_premium": 0.5,
          "max_spread_fraction": 0.05, "min_open_interest": 200,
          "max_concurrent_positions": 3, "max_dte": 45, "cycle_seconds": 60,
          "profile": "paper"})
