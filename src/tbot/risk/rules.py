@@ -1016,6 +1016,49 @@ def r20_long_term_daily_limits(intent: OrderIntent, ctx: RuleContext) -> Verdict
     return Verdict.ok("R20")
 
 
+def r21_long_term_capital_envelope(intent: OrderIntent, ctx: RuleContext) -> Verdict:
+    """The operator's own capital envelope for the long-term strategy (B3, 28 Oct 2026):
+    "we can have 2,000 dollars at place" (``long_term_capital_dollars``).
+
+    **The gap this closes.** The dial was read into ``tbot.compute.long_term.LongTermProfile.
+    capital_dollars`` the night the strategy shipped (27 Oct) and never consulted by any rule.
+    An independent verifier's run (``docs/audit/fix-INTEGRATION-FINAL-verify.md``, B3) filled
+    five $500 long-term lots -- $2,500 of open cost against a $2,000 dial -- with only R20's
+    unrelated 5-fires-a-day cap, not this dial, stopping a sixth. A stale or zero row did
+    nothing either way, because nothing read it in either case.
+
+    A no-op for every intent that is not this strategy's own
+    (``meta["strategy"] == tbot.risk.rules.LONG_TERM``), the identical shape R20 above uses, so
+    it answers ``ok`` for every other proposer's candidate rather than silently skip them.
+
+    For a long-term candidate: refuse when ``ctx.account.long_term_open_cost`` -- every
+    CURRENTLY OPEN long-term lot's cost basis, summed fresh for this candidate by
+    ``Engine._account_state`` (CLAUDE.md section 4: "account state is recomputed for every
+    candidate, never once per tick"), never a count taken once at the top of the cycle -- plus
+    THIS candidate's own cost (``intent.net_debit``) would exceed the envelope.
+
+    Zero or missing ``long_term_capital_dollars`` means no envelope, the same "0 means no
+    ceiling" convention R16's ``max_cost_per_contract`` and R2's dollar ceiling already use: a
+    blank or mistyped dial must never turn into "refuse every long-term candidate", which is the
+    opposite direction of the mistake this rule exists to catch.
+    """
+    if (intent.meta or {}).get("strategy") != LONG_TERM:
+        return Verdict.ok("R21")
+    envelope = ctx.config.get("long_term_capital_dollars")
+    if not envelope:
+        return Verdict.ok("R21")
+    held = ctx.account.long_term_open_cost
+    candidate_cost = abs(intent.net_debit)
+    total = held + candidate_cost
+    if total > envelope:
+        return Verdict.fail(
+            "R21",
+            f"${held:,.0f} already open in long-term lots plus ${candidate_cost:,.0f} more "
+            f"would reach ${total:,.0f}, over the ${envelope:,.0f} long-term capital envelope",
+        )
+    return Verdict.ok("R21")
+
+
 def r15_concurrent_exposure(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     """Cap how many positions may be open, and total exposure across them.
 
@@ -1341,6 +1384,7 @@ RULES: list[RuleFn] = [
     r16_operator_limits,
     r14_buying_power,
     r20_long_term_daily_limits,     # LONG-TERM: a no-op for every other strategy
+    r21_long_term_capital_envelope,  # B3: a no-op for every other strategy
     r19_the_model_may_only_lower,   # last, and only if every rule above passed
 ]
 

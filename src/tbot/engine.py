@@ -7569,6 +7569,13 @@ class Engine:
         # candidate and never once per tick, so a lot that fills mid-cycle is
         # in this mapping before the next candidate is judged.
         held_cost_by_occ = {p.occ_symbol: p.cost_basis() for p in open_positions}
+        # B3 (28 Oct 2026): the operator's "$2,000 at place" is an envelope on every
+        # currently-open long-term lot TOGETHER, not on one contract, so it cannot be read off
+        # `held_cost_by_occ` (keyed one symbol at a time) without summing it here -- read fresh
+        # for every candidate, exactly like `held_cost_by_occ` itself, never cached once a cycle.
+        long_term_open_cost = sum(
+            p.cost_basis() for p in open_positions if self._is_long_term_lot(p)
+        )
         return AccountState(
             equity=equity,
             cash=cash,
@@ -7579,6 +7586,7 @@ class Engine:
             maintenance_excess=equity - held_at_market,
             trades_today=self.trades_today(now),
             long_term_trades_today=self._long_term_trades_today(now),
+            long_term_open_cost=long_term_open_cost,
             spent_today=self.spent_today(now),
             held_cost_by_occ=held_cost_by_occ,
         )
