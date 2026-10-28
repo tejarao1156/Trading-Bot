@@ -58,6 +58,14 @@ def test_long_term_entries_did_not_consume_friday_modes_one_trade_a_day():
 
     Mutation: revert the R16 carve-out (call `r16_operator_limits` on a long-term intent as
     though the carve-out were never added) -> the long-term entry is wrongly refused.
+
+    **This proves only the "must not be REFUSED" half of the name (F1, 28 Oct 2026).** The
+    independent verifier rated it half-decorative for the other half, "must not CONSUME":
+    this test hands R16 a counter of its own choosing (`account(trades_today=1)`), and the
+    real `Engine` fed R16 a counter that counted long-term fills too (`Engine.trades_today`
+    read 7 where 5 drive fills had happened). `tests/test_long_term_did_not_consume_the_
+    other_proposers_counters.py` proves the full claim at the engine level, where the real
+    counter is produced.
     """
     cfg = {"max_trades_per_day": 1, "max_cost_per_contract": 0, "daily_trading_budget": 0}
     # The drive already filled once today (trades_today=1): R16 must still refuse an ordinary

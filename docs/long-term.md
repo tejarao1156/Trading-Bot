@@ -150,7 +150,13 @@ paragraphs around it.
   strategy and stays that way -- and its OWN daily-fire cap (R20, `long_term_max_fires_per_day`
   2), decoupled from R16's `max_trades_per_day` (which Friday-mode set to 1 for the other
   proposers): a long-term fill does not consume, or get blocked by, the other proposers' one
-  trade a day, in either direction. **The stop fraction (`long_term_stop_fraction`, 25%) and the
+  trade a day, in either direction (an independent verifier's run found the "does not
+  consume" half false at the ENGINE level -- `Engine.trades_today`/`spent_today` counted a
+  long-term fill too, not just R16's own check -- fixed the same night, F1 28 Oct 2026:
+  `Engine._record_entry` excludes a long-term fill from both counters and `Engine._opened_on`
+  excludes an already-open long-term lot from the book-based half of the same count; proved at
+  `tests/test_long_term_did_not_consume_the_other_proposers_counters.py`). **The stop fraction
+  (`long_term_stop_fraction`, 25%) and the
   45-calendar-day max-hold ceiling (`long_term_max_hold_days`) are the builder's own addition, not
   the operator's literal instruction** -- he named no stop for this strategy; 25% re-uses his own
   stated preference from PROFIT-TURN ("you can put stop loss for minus 20%... not 50%, but 20%

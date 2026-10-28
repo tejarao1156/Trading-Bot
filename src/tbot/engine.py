@@ -130,7 +130,7 @@ from tbot.risk.portfolio import (
     VenueMismatch,
     venues_disagree,
 )
-from tbot.risk.rules import RiskDecision, RuleContext, Verdict, evaluate
+from tbot.risk.rules import LONG_TERM, RiskDecision, RuleContext, Verdict, evaluate
 from tbot.storage import exit_shadow as shadow_store
 from tbot.storage.db import write_lock
 
@@ -7662,9 +7662,22 @@ class Engine:
         return max(len(self._opened_on(day)), self._entries_by_day.get(day, 0))
 
     def _opened_on(self, day: dt.date) -> list[Position]:
-        """Positions the book says were opened on ``day``, Eastern."""
+        """Positions the book says were opened on ``day``, Eastern.
+
+        **A long-term lot is excluded (F1 fix, 28 Oct 2026).** This feeds :meth:`trades_today`
+        (the OTHER proposers' Friday-mode count) and :meth:`_observe_day` (which marks a day
+        "unmeasured" for R16's budget when the book already holds something the process did
+        not see fill) -- a long-term lot has its OWN counter (R20, ``LongTermLog.fires_on``)
+        and must not be counted here twice, in EITHER direction: not as a Friday-mode trade
+        the drive or MACD/RSI used up, and not as an "inherited position" that degrades R16's
+        exposure measurement for them after a restart. ``self._is_long_term_lot`` is the SAME
+        hook the exit dispatch already uses, so "is this lot long-term" has exactly one answer
+        across this engine.
+        """
         out = []
         for p in self.portfolio.positions.values():
+            if self._is_long_term_lot(p):
+                continue
             at = p.opened_at
             if at is None:
                 continue
@@ -7761,7 +7774,29 @@ class Engine:
 
         This runs *before* ``apply_order``, so a fill the book already holds is
         by construction one that has been charged before.
+
+        **A long-term fill (LONG-TERM, 27 Oct 2026; F1 fix, 28 Oct 2026) charges neither
+        counter here.** R16's carve-out (``rules.r16_operator_limits``) already keeps the
+        OTHER proposers' ``max_trades_per_day``/``daily_trading_budget`` from refusing a
+        long-term candidate, and R20 (``ctx.account.long_term_trades_today``, read from
+        ``tbot.storage.long_term_log.LongTermLog.fires_on``) is this strategy's OWN,
+        independent daily cap -- but before this fix, the fill STILL ran through
+        ``_charge_entry`` below and landed in ``_entries_by_day``/``_spend_by_day``, which
+        feed ``AccountState.trades_today``/``spent_today``, which every OTHER proposer's R16
+        check reads. An independent verifier's run (``docs/audit/fix-INTEGRATION-FINAL-
+        verify.md``, F1) measured this directly: two $500 long-term fills left
+        ``trades_today`` at 7 where only 5 drive fills had actually happened, costing the
+        drive 2 of its 15 daily slots and 2 of 12 possible dollar-budget fills -- directly
+        against the operator's stated reason for reverting the one-trade cap
+        ("try multiple different strategies at a time"). The direction was always safe (it
+        only ever restrained the OTHER proposers, never loosened anything), which is why the
+        independent verifier rated it non-blocking rather than a blocking item -- but it was
+        never what ``docs/long-term.md``, this engine's own module docstring and CLAUDE.md
+        claimed ("a long-term fill does not consume... the other proposers' one trade a
+        day, in either direction").
         """
+        if (order.intent.meta or {}).get("strategy") == LONG_TERM:
+            return
         # By prefix: `apply_order` books under `"{key}:{i}:{quantity:g}"` now,
         # not the bare `"{key}:{i}"`. See `Portfolio.apply_order`.
         debit = sum(f.price * 100.0 * f.quantity
