@@ -13,7 +13,7 @@ _an_order`` holds the watcher's import closure to that.
 **The request budget, stated.** At most ONE bars request per symbol per cycle (the book makes at
 most one), two symbols in session, so at most two a cycle; before the open one request per symbol
 per :data:`PREMARKET_EVERY_S`. TSLA's scan asks 27 / 31 / 33 option requests (p50 / p90 / max) of a
-48-per-60-s window (``docs/audit/research/design-universe-spy-qqq-2026-10-16.md``). The bars
+60-per-60-s window (``docs/audit/research/design-universe-spy-qqq-2026-10-16.md``). The bars
 endpoint is a different endpoint with its own venue limit, but the key is one, so the watcher is a
 guest: :class:`RequestGate` lets it ask only when (a) the TSLA chain is not in a breaker, (b) the
 TSLA bars book is not in a breaker, (c) the shared option-snapshot window the chain counts in
@@ -64,8 +64,8 @@ SYMBOL_CATEGORY: dict[str, str] = {"SPY": "US_ETF", "QQQ": "US_ETF", "TSLA": "US
 MIN_OPTION_ROOM = 12
 """Free requests the shared option-snapshot window must show for the watcher to ask. Twelve is the
 held-position watch's own ceiling (``watch_max_requests_per_60s``), so while the chain and a held
-lot's watch are using the window the watcher yields. After a normal scan (27-33 of 48) 15-21 are
-free; after a cold first cycle (up to 48) none."""
+lot's watch are using the window the watcher yields. After a normal scan (27-33 of 60) 27-33 are
+free; after a cold first cycle (up to 60) none."""
 
 OWN_CAP_PER_60S = 6
 """The watcher's own sends in any rolling 60 s, all symbols together: two symbols at one a cycle

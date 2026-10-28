@@ -99,7 +99,7 @@ def test_the_watcher_judged_the_chains_window_at_the_cycle_start_and_never_asked
     'future' inside the limiter's skew allowance and last cycle's scan still counted as 'past'
     (the cycle period is 60.2 s, so the window lost only 0.2 s of it): 30 + 30 = 60 > 48. Judged
     at the wall clock after the scan (cycle + 25 s in this model), the window holds only this
-    scan: 48 - 30 = 18 free, at least the 12 the watcher needs, so it asks."""
+    scan: 60 - 30 = 30 free, at least the 12 the watcher needs, so it asks."""
     cycle = et(MON, 10, 26, 0)
     _chain_ledger(tmp_path / "rate", _two_scans(cycle))
     wall = cycle + dt.timedelta(seconds=25)
@@ -107,25 +107,29 @@ def test_the_watcher_judged_the_chains_window_at_the_cycle_start_and_never_asked
     watcher, quotes = _watcher(tmp_path, gate)
     watcher.run_cycle(cycle)
     assert {c["symbol"] for c in quotes.calls} == {"SPY", "QQQ"}
-    assert gate.chain_room(cycle) == 18
+    assert gate.chain_room(cycle) == 30
 
 
 def test_a_chain_that_really_used_its_window_still_made_the_watcher_yield(tmp_path):
-    """The wall clock is not a licence: a scan of 40 leaves 8 free, under the 12 needed."""
+    """The wall clock is not a licence: a scan of 52 leaves 8 free (of 60), under the 12 needed.
+
+    (At the previous cap a scan of 40 left 8 of 48; raising the cap to 60 without the scan
+    growing means the scan now has to reach 52 of it to leave the watcher that same 8.)
+    """
     cycle = et(MON, 10, 26, 0)
-    _chain_ledger(tmp_path / "rate", _two_scans(cycle, current=40))
+    _chain_ledger(tmp_path / "rate", _two_scans(cycle, current=52))
     gate = RequestGate(tmp_path / "rate", clock=lambda: cycle + dt.timedelta(seconds=30))
     watcher, quotes = _watcher(tmp_path, gate)
     out = watcher.run_cycle(cycle)
     assert quotes.calls == []
-    assert "8 of 48 free" in out["symbols"]["SPY"]["skipped"]
+    assert "8 of 60 free" in out["symbols"]["SPY"]["skipped"]
 
 
 def test_a_gate_clock_that_failed_was_not_a_licence_to_ask(tmp_path):
     """A clock that raises, returns a naive time or runs BEHIND the caller is not used: the
     caller's instant is, which can only count more of the chain's sends, never fewer. The chain
     here is busy (this cycle's scan is 40): a clock 130 s BEHIND would judge a window that ends
-    before that scan and see 18 free, so it must not be used."""
+    before that scan and see 30 free, so it must not be used."""
     cycle = et(MON, 10, 26, 0)
     _chain_ledger(tmp_path / "rate", _two_scans(cycle, current=40))
 
@@ -136,7 +140,7 @@ def test_a_gate_clock_that_failed_was_not_a_licence_to_ask(tmp_path):
     for clock in (boom, lambda: naive, lambda: cycle - dt.timedelta(seconds=130)):
         gate = RequestGate(tmp_path / "rate", clock=clock)
         assert gate.chain_room(cycle) == 0
-        assert "0 of 48 free" in (gate.check(cycle) or "")
+        assert "0 of 60 free" in (gate.check(cycle) or "")
 
 
 def test_the_application_gave_the_watchers_gate_no_wall_clock(tmp_path):
@@ -204,7 +208,7 @@ def test_a_gate_clock_that_returned_a_non_datetime_was_not_screened(tmp_path):
     mistake was screening the zone but not the type, so each of these raised out of the gate
     (an AttributeError on `.tzinfo`, or a TypeError comparing it with a datetime) and the
     watcher's cycle with it. Mutant V4. The chain is busy, so a clock that WAS used (the wall,
-    25 s on) would show 8 free and a clock ignored would show none."""
+    25 s on) would show 20 free and a clock ignored would show none."""
     cycle = et(MON, 10, 26, 0)
     wall = cycle + dt.timedelta(seconds=25)
     clocks = {
@@ -220,7 +224,7 @@ def test_a_gate_clock_that_returned_a_non_datetime_was_not_screened(tmp_path):
         _chain_ledger(rate, _two_scans(cycle, current=40))
         gate = RequestGate(rate, clock=clock)
         assert gate.chain_room(cycle) == 0, name
-        assert "0 of 48 free" in (gate.check(cycle) or ""), name
+        assert "0 of 60 free" in (gate.check(cycle) or ""), name
         gate.sent(cycle)                                   # stamped at the caller's instant
         stamps = [e[0] for e in json.loads((rate / "shadow_bars.json").read_text())]
         assert stamps == [cycle.timestamp()], name
