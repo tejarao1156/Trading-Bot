@@ -44,6 +44,7 @@ from tbot.compute.decision import (
 from tbot.compute.flow import compute_flow, interval_flow
 from tbot.compute.freshmark import refusal_reason
 from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
+from tbot.compute.long_term import profile_from_config as long_term_profile_from_config
 from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.timeto import market_date
 from tbot.compute.watchlist import MIN_SAMPLE, Trigger
@@ -8273,6 +8274,11 @@ def create_app(state: DashboardState) -> FastAPI:
         # that raised because an engine had not ticked yet would be a dashboard
         # that dies exactly when the bot is starting up.
         looks = state.exit_looks or {}
+        # F3 (28 Oct 2026): which lots are this strategy's own, read the SAME way
+        # `tbot.web.long_term_view.payload` already does -- `LongTermLog.lot_side`, never
+        # raising. `None` with no runtime wired (the strategy off, or a hand-built state),
+        # exactly as `Engine._is_long_term_lot` defaults when its own hook is unwired.
+        long_term_log = getattr(state, "long_term_log", None)
         for pos in pf.open_positions:
             look = looks.get(pos.occ_symbol)
             mark = marks.get(pos.occ_symbol)
@@ -8280,6 +8286,10 @@ def create_app(state: DashboardState) -> FastAPI:
             friction = quote.round_trip_friction() if quote else None
             entry = pos.avg_cost
             size = max(abs(pos.quantity), 1)
+            try:
+                long_term_side = long_term_log.lot_side(pos) if long_term_log is not None else None
+            except Exception:
+                long_term_side = None
 
             # The two price limits, on the engine's own comparison and rounded
             # in the direction that fires. See `_trigger_cent`.
@@ -8323,6 +8333,26 @@ def create_app(state: DashboardState) -> FastAPI:
                           if friction is not None and entry > 0 else None)
             clears_floor = None if floor_gate is None else floor_gate.ok
 
+            # The values the row dict reads, as plain names rather than inlined -- so the
+            # long-term branch below can override exactly these and nothing else (F3, 28 Oct
+            # 2026). The ordinary path's own values, unchanged.
+            target_fraction = rules.target_fraction
+            stop_fraction = rules.stop_fraction
+            target_basis = (f"+{rules.target_fraction:.0%} from the "
+                            f"${entry:.2f} entry -- the exit rule that "
+                            f"fires, from {rules_from}")
+            quick_profit_basis = (
+                f"sold when the BID is ${quick_dollars:.2f} a contract above the "
+                f"${entry:.2f} paid -- the exit rule that fires first, from {rules_from}"
+                if quick_price is not None else None)
+            cost_floor_basis = (
+                f"{multiple:g}x measured round-trip friction -- the cost "
+                f"gate on opening (R6), not an exit trigger"
+                if floor_gain is not None else
+                "no quote in this cycle's book to measure the spread from")
+            max_hold_hours_value = rules.max_hold_hours
+            strategy_label = None
+
             # The clock is shown beside the price limits because it fires too:
             # of the five exits in this bot's ledger, two were TARGET, two were
             # TIME and one was STOP. Five is far below the thirty-observation
@@ -8334,6 +8364,65 @@ def create_app(state: DashboardState) -> FastAPI:
                     held_h = trading_hours_between(pos.opened_at, now)
                 except ValueError:
                     held_h = None       # a naive timestamp is an error, not a 0
+
+            # F3 (28 Oct 2026): a long-term lot's own numbers, not the shared ladder's.
+            # Everything above this block is computed first and then OVERRIDDEN here rather
+            # than branched around, so the ordinary path (every other lot, and every existing
+            # test) stays byte for byte unchanged. Before this fix the page showed the shared
+            # ladder's +50%/quick-profit/-25%/1-hour fields for a long-term lot -- numbers its
+            # own exit (`tbot.risk.long_term_exits.decide`) never reads at all (CLAUDE.md
+            # section 7: "stale data is always visibly stale" applies to the WRONG rule shown
+            # as confidently as it does to a stale one).
+            max_hold_days = None
+            days_held = None
+            event_flatten_lead_days = None
+            if long_term_side is not None:
+                prof = long_term_profile_from_config(state.config)
+                target_price = _trigger_cent(entry, prof.take_profit_fraction, up=True)
+                stop_price = _trigger_cent(entry, prof.stop_fraction, up=False)
+                target_gain = ((target_price - entry) * 100.0 * size
+                               if target_price is not None else None)
+                progress = None
+                if target_price is not None and mark is not None and target_price > entry:
+                    progress = max(0.0, min(1.0, (mark - entry) / (target_price - entry)))
+                target_fraction = prof.take_profit_fraction
+                stop_fraction = prof.stop_fraction
+                target_basis = (f"+{prof.take_profit_fraction:.0%} from the ${entry:.2f} "
+                                f"entry -- this strategy's OWN target "
+                                f"(long_term_take_profit_fraction), not the shared ladder's")
+                # The quick-profit tier never reads a long-term lot (cost_gate.py bypasses it
+                # for this strategy, and long_term_exits.decide has no notion of it either):
+                # showing it would be exactly the F3 defect, so it is None here, not a number.
+                quick_price = None
+                quick_dollars = 0.0
+                quick_profit_basis = None
+                # R6's own answer for THIS lot (`cost_gate(..., long_term=True)`): its stated
+                # target stands alone, never gated against the ladder's +50% or the tier --
+                # the same call `tbot.app._long_term_intents` makes at entry time.
+                floor_gate = (cost_gate(friction, entry, state.config,
+                                       stated_target=target_gain, long_term=True)
+                              if friction is not None and entry > 0
+                              and target_gain is not None else None)
+                clears_floor = None if floor_gate is None else floor_gate.ok
+                cost_floor_basis = (
+                    "the long-term strategy's own stated target, held alone against "
+                    "measured round-trip friction (R6, long_term=True) -- not the shared "
+                    "ladder's +50%/quick-profit tier"
+                    if floor_gate is not None else
+                    "no quote in this cycle's book to measure the spread from")
+                # The shared ladder's hour clock does not apply to this strategy at all
+                # (`long_term_exits.decide` has no `max_hold_hours` rung); shown as `None`
+                # rather than a number from a rule that cannot fire, with the real calendar
+                # ceiling served as `max_hold_days`/`days_held` instead.
+                max_hold_hours_value = None
+                strategy_label = "long_term"
+                if pos.opened_at is not None:
+                    try:
+                        days_held = (now - pos.opened_at).total_seconds() / 86400.0
+                    except TypeError:
+                        days_held = None
+                max_hold_days = prof.max_hold_days
+                event_flatten_lead_days = prof.event_flatten_lead_days
 
             row = {
                 "symbol": pos.occ_symbol,
@@ -8359,21 +8448,17 @@ def create_app(state: DashboardState) -> FastAPI:
                 # keeps working, and now holding the number that actually fires.
                 "target_price": round(target_price, 2) if target_price else None,
                 "target_gain": round(target_gain, 2) if target_gain else None,
-                "target_fraction": rules.target_fraction,
-                "target_basis": (f"+{rules.target_fraction:.0%} from the "
-                                 f"${entry:.2f} entry -- the exit rule that "
-                                 f"fires, from {rules_from}"),
+                "target_fraction": target_fraction,
+                "target_basis": target_basis,
                 # QUICK-PROFIT, served as what it is: a BID, not a mark. `None` when the
-                # tier is off, so the page draws nothing rather than a stale promise.
+                # tier is off, so the page draws nothing rather than a stale promise. Also
+                # `None` for a long-term lot (F3, 28 Oct 2026): that tier never reads one.
                 "quick_profit_price": (round(quick_price, 2)
                                        if quick_price is not None else None),
                 "quick_profit_dollars": quick_dollars if quick_price is not None else None,
-                "quick_profit_basis": (
-                    f"sold when the BID is ${quick_dollars:.2f} a contract above the "
-                    f"${entry:.2f} paid -- the exit rule that fires first, from {rules_from}"
-                    if quick_price is not None else None),
+                "quick_profit_basis": quick_profit_basis,
                 "stop_price": round(stop_price, 2) if stop_price else None,
-                "stop_fraction": rules.stop_fraction,
+                "stop_fraction": stop_fraction,
                 "progress": round(progress, 3) if progress is not None else None,
                 "friction": round(friction, 2) if friction else None,
                 # Kept, and labelled for what it is. It is not a trigger and
@@ -8384,19 +8469,24 @@ def create_app(state: DashboardState) -> FastAPI:
                                     if floor_gain is not None else None),
                 "cost_floor_clears": clears_floor,
                 # The target R6 holds the position to, and which term it is (the quick-profit
-                # tier, the ladder's +50%, or the stated one): so the page can say what "clears"
+                # tier, the ladder's +50%, the stated one, or -- for a long-term lot, F3, 28
+                # Oct 2026 -- its own stated target alone): so the page can say what "clears"
                 # was judged against.
                 "cost_floor_target": (round(floor_gate.target, 2)
                                       if floor_gate is not None else None),
                 "cost_floor_target_basis": (floor_gate.whose
                                             if floor_gate is not None else None),
-                "cost_floor_basis": (
-                    f"{multiple:g}x measured round-trip friction -- the cost "
-                    f"gate on opening (R6), not an exit trigger"
-                    if floor_gain is not None else
-                    "no quote in this cycle's book to measure the spread from"),
+                "cost_floor_basis": cost_floor_basis,
                 "hours_held": round(held_h, 2) if held_h is not None else None,
-                "max_hold_hours": rules.max_hold_hours,
+                "max_hold_hours": max_hold_hours_value,
+                # F3 (28 Oct 2026): a long-term lot's own calendar-day hold ceiling and
+                # event-flatten lead -- `None` for every other lot, which has neither.
+                "max_hold_days": max_hold_days,
+                "days_held": round(days_held, 2) if days_held is not None else None,
+                "event_flatten_lead_days": event_flatten_lead_days,
+                # Which strategy opened this lot, when known -- `None` for every lot no
+                # strategy-specific log claims (the ordinary drive/MACD-RSI/desk path).
+                "strategy": strategy_label,
                 # Why this position is still open, in the exit engine's own
                 # words. Without it a trend-extended hold is indistinguishable
                 # on the page from a stuck one: hours_held passes
