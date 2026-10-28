@@ -10072,6 +10072,12 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # `exit_shadow` rows go and nothing else.
         exit_arms_enabled=bool(config["exit_arms_shadow_enabled"]),
         exit_shadow_conn=conn,
+        # RECORD ONLY: the per-cycle bid/ask/mark snapshot of every held position (there was
+        # no stored price between a position's entry and its exit before this). Same ledger
+        # connection, a different table (`position_price_snapshot`); nothing reads it back
+        # here or anywhere on the decision path -- see
+        # tests/test_nothing_reads_the_position_price_snapshot.py.
+        position_snapshot_conn=conn,
     )
     # What `get_marks` keys "the first write of a cycle" on. See there.
     latest["cycle_of"] = lambda: getattr(engine, "cycles", None)

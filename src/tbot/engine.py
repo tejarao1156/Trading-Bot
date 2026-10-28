@@ -131,6 +131,7 @@ from tbot.risk.portfolio import (
 )
 from tbot.risk.rules import LONG_TERM, RiskDecision, RuleContext, Verdict, evaluate
 from tbot.storage import exit_shadow as shadow_store
+from tbot.storage import position_price_snapshot as position_snapshot_store
 from tbot.storage.db import write_lock
 
 log = logging.getLogger(__name__)
@@ -1462,6 +1463,11 @@ class Engine:
     """Where shadow rows go (the ledger connection ``app.build`` already holds),
     or ``None`` -- the lab, a replay and every test that does not ask for one --
     where the arms are evaluated and nothing is written."""
+    position_snapshot_conn: sqlite3.Connection | None = field(default=None, repr=False)
+    """Where ``position_price_snapshot`` rows go (the same ledger connection ``app.build``
+    already holds), or ``None`` -- the lab, a replay and every test that does not ask for one --
+    where :meth:`_record_position_price_snapshot` is a no-op. RECORD ONLY: this connection is
+    never read from inside the engine; see ``tbot.storage.position_price_snapshot``."""
     _arm_states: dict[ArmKey, ArmState] = field(default_factory=dict, repr=False)
     """Per-lot, per-arm memory, keyed ``(venue, occ, lot fill time, arm)``. Never
     the position's: a second lot of a held contract starts with its own clock and
@@ -4110,6 +4116,32 @@ class Engine:
                 continue
             self._exit_arms_resolve_row(conn, row, "closed_while_unwatched", now)
 
+    def _record_position_price_snapshot(self, pos, *, now: dt.datetime, quote,
+                                        mark: float | None,
+                                        quote_age_s: float | None) -> None:
+        """RECORD ONLY: one row of this lot's bid/ask/mark for this cycle, written to
+        ``position_price_snapshot`` and read by nothing that trades.
+
+        Reuses the exact ``quote``/``mark`` :func:`should_exit` was just handed for this
+        position this cycle -- no second fetch, no second source. A missing connection (the
+        lab, a replay, most tests) means nothing is written. A missing ``opened_at`` (a
+        position replayed off a ledger written before that column existed) means nothing is
+        written rather than a guessed key -- never an invented natural key.
+        """
+        if self.position_snapshot_conn is None or pos.opened_at is None:
+            return
+        position_snapshot_store.record_snapshot(
+            self.position_snapshot_conn,
+            cycle_at=now,
+            venue=pos.venue or VENUE_UNKNOWN,
+            occ_symbol=pos.occ_symbol,
+            opened_at=pos.opened_at,
+            bid=(None if quote is None else getattr(quote, "bid", None)),
+            ask=(None if quote is None else getattr(quote, "ask", None)),
+            mark=mark,
+            quote_age_s=quote_age_s,
+        )
+
     def _run_exits(self, now: dt.datetime, marks: dict[str, float],
                    snapshot: ChainSnapshot | None,
                    started: float | None = None) -> list[str]:
@@ -4318,6 +4350,17 @@ class Engine:
                         quote, unstamped_scope="whole_book")
                 else:
                     quote_age_s = None
+                # RECORD ONLY: this cycle's bid/ask/mark for this lot, off the exact
+                # `quote`/`mark` the exit decision below is about to use -- there was no
+                # stored price between a position's entry and its exit before this. Its own
+                # try, like `_exit_arms_step` below: a storage failure here must never skip
+                # or alter the real exit decision for this position.
+                try:
+                    self._record_position_price_snapshot(
+                        pos, now=now, quote=quote, mark=mark, quote_age_s=quote_age_s)
+                except Exception:
+                    log.exception("position price snapshot failed for %s; the real exit is "
+                                  "unaffected", pos.occ_symbol)
                 sigma_1m, sigma_1m_n = self._minute_sigma.sigma_1m()
                 # N4 (fix-TRAIL-1-round2-required.md): the trail's own try
                 # block, separate from the one around the rest of this
