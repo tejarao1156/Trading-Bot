@@ -200,7 +200,8 @@ def single_leg_target(limit_price: float, config: Mapping[str, Any], *,
 def cost_gate(per_contract_friction: float, limit_price: float,
               config: Mapping[str, Any], *, stated_target: float | None = None,
               single_long_leg: bool = True,
-              ladder_fraction: float = LADDER_TARGET_FRACTION) -> CostGate:
+              ladder_fraction: float = LADDER_TARGET_FRACTION,
+              long_term: bool = False) -> CostGate:
     """R6, as one function: does this contract's friction clear its aim at this multiple?
 
     ``per_contract_friction`` is the whole round trip for ONE contract, in dollars
@@ -210,10 +211,24 @@ def cost_gate(per_contract_friction: float, limit_price: float,
 
     ``single_long_leg=False`` is a spread: the ladder exits each leg as its own position and
     has no spread target to read, so the stated target stands alone and is required.
+
+    ``long_term=True`` (LONG-TERM, 27 Oct 2026) is the SAME shape of exception, for a different
+    reason: the long-term strategy's own exit (``tbot.risk.long_term_exits.decide``) never sells
+    off the ladder's own +50% rung or the quick-profit tier -- it has no notion of either -- so
+    judging its friction against them would gate it on a promise its own exit does not make.
+    Its target, like a spread's, stands alone and is required. Defaulted ``False``, so every
+    EXISTING call site (R6 itself, every other proposer's pre-ranking check) is byte for byte
+    unchanged; only the long-term proposer's own call passes it
+    (``test_the_cost_gate_used_the_long_term_targets_own_fraction_not_the_dollar_tier``).
     """
     mult = _multiple(config)
     required = per_contract_friction * mult
-    if single_long_leg:
+    if long_term:
+        if stated_target is None:
+            raise ValueError("the long-term strategy's target is its stated target; none was "
+                             "given")
+        target, whose = stated_target, "the long-term strategy's own take-profit fraction"
+    elif single_long_leg:
         target, whose = single_leg_target(limit_price, config, stated=stated_target,
                                           ladder_fraction=ladder_fraction)
     else:

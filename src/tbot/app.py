@@ -73,6 +73,11 @@ from tbot.compute.freshmark import (
     shift_marks,
     uncorrected_note,
 )
+from tbot.compute.long_term import LONG_TERM
+from tbot.compute.long_term import contract_cost as long_term_contract_cost
+from tbot.compute.long_term import direction_from_drive as long_term_direction
+from tbot.compute.long_term import pick_contract as long_term_pick_contract
+from tbot.compute.long_term import profile_from_config as long_term_profile
 from tbot.compute.macd_rsi import MACD_RSI_CONFIDENCE
 from tbot.compute.macd_rsi import STRATEGY as MACD_RSI
 from tbot.compute.macd_rsi import evaluate_bars as macd_rsi_evaluate
@@ -274,6 +279,7 @@ from tbot.storage.host_gap import (
     note_cycle_instant,
     record_host_gap,
 )
+from tbot.storage.long_term_log import LongTermLog
 from tbot.storage.macd_rsi_log import MacdRsiLog
 from tbot.storage.option_book import OptionBookRecorder
 from tbot.storage.option_book import inventory as option_book_inventory
@@ -6204,6 +6210,109 @@ def _macd_rsi_intents(
     return [intent]
 
 
+def _long_term_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
+                       state: DashboardState, log: LongTermLog, asof: dt.date
+                       ) -> list[OrderIntent]:
+    """The long-term strategy's proposal for this cycle (LONG-TERM, 27 Oct 2026): one intent
+    at most, or none.
+
+    An isolated proposer beside the opening drive and MACD/RSI, sharing NOTHING of their
+    machinery except reading the drive's own ``.direction`` field off ``state.opening_drive``
+    (:func:`tbot.compute.long_term.direction_from_drive`) -- never its budget, its contract
+    picker or its chart gate (B2.1's coupling guard,
+    ``test_the_opening_drives_direction_field_was_the_only_thing_long_term_read_from_it``). The
+    direction is read from THIS cycle's own ``_opening_drive_intents`` call, already made
+    earlier in the same cycle -- not a second, redundant call into the drive.
+
+    Every intent it builds still faces the FULL ``RULES`` list (R2, R6 -- its own target, see
+    ``cost_gate.cost_gate(long_term=True)`` -- R7, R15, R16 -- carved out, see
+    ``rules.r16_operator_limits`` -- R17, R20 -- its own daily cap -- and every other live rule):
+    no shortcut around the risk engine.
+
+    **PAPER EXPERIMENT, NOT A MEASURED EDGE.** See ``tbot.compute.long_term``'s module docstring:
+    every real variant tested lost money on 21 sessions, below the 30-session floor. Never
+    raises: the caller wraps it and a failing stage is recorded.
+    """
+    if config.get("long_term_enabled", False) is not True:
+        return []
+    direction = long_term_direction(getattr(state, "opening_drive", None))
+
+    def say(text: str) -> None:
+        result.errors.append(f"long_term: {text}")
+
+    if direction is None:
+        return []
+    day = market_date(result.at)
+    profile = long_term_profile(config)
+    cap = profile.max_fires_per_day
+    fires = log.fires_on(day)
+    if fires >= cap:
+        say(f"not ordered, fires cap ({fires} of {cap} today)")
+        return []
+    quote = long_term_pick_contract(snapshot.quotes, direction, asof=asof, config=config,
+                                    profile=profile)
+    if quote is None:
+        say(f"no contract: direction {direction}, dte {profile.min_dte}-{profile.max_dte}, "
+            f"cap ${profile.max_cost_per_contract:.0f}")
+        return []
+    friction = quote.round_trip_friction()
+    if friction is None:
+        say(f"no order, {quote.occ_symbol}'s round-trip friction is unknown (no usable bid/ask)")
+        return []
+    cost = long_term_contract_cost(quote)
+    target = profile.take_profit_fraction * quote.ask * 100.0
+    intent = OrderIntent(
+        legs=[Leg(quote=quote, side=Side.BUY)],
+        quantity=1,
+        # A marketable buy limit at the printed ask: already crosses the spread fully, so there
+        # is no rounding ambiguity (CLAUDE.md section 4: "round in the direction that fills").
+        limit_price=quote.ask,
+        submitted_at=snapshot.ingest_ts,
+        profit_target=target,
+        quote_age_s=snapshot.quote_age_for(quote),
+        underlying_age_s=underlying_age_s(snapshot, state, result.at),
+        meta={"strategy": LONG_TERM, "carried_by": LONG_TERM, "event_class": LONG_TERM,
+              "direction": direction,
+              "headline": f"long-term {'call' if direction == 'up' else 'put'}: "
+                         f"{quote.occ_symbol}",
+              "factors": {LONG_TERM: 1.0}},
+    )
+    say(f"proposed {quote.occ_symbol} at ${quote.ask:.2f} (direction {direction}, cost "
+       f"${cost or 0:.0f})")
+    return [intent]
+
+
+def _note_long_term(ltlog: LongTermLog, order) -> None:
+    """Remember a long-term entry fill (a lot), or the sale of one, on the ledger hook.
+
+    LONG-TERM (27 Oct 2026). The same shape as ``_note_macd_rsi``: idempotent on the lot, so a
+    fill reported twice is one lot. A SALE is noted only when this strategy holds an open lot of
+    that contract (another strategy's sale starts nothing here). Never raises: it is on the
+    ledger path.
+    """
+    try:
+        meta = order.intent.meta or {}
+        fills = [f for f in (order.fills or ())
+                if getattr(f, "filled_at", None) is not None and f.filled_at.tzinfo is not None]
+        if not fills:
+            return
+        if meta.get("exit"):
+            for f in fills:
+                ltlog.note_sale(f.occ_symbol, f.filled_at)
+            return
+        if meta.get("strategy") != LONG_TERM:
+            return
+        side = "call" if meta.get("direction") == "up" else "put"
+        for f in fills:
+            if f.quantity > 0:
+                ltlog.note_entry(market_date(f.filled_at), occ=f.occ_symbol,
+                                 filled_at=f.filled_at, side=side, qty=int(f.quantity),
+                                 venue=getattr(f, "venue", None))
+    except Exception:
+        log.exception("a long-term fill was not noted; the strategy's log is re-derived from "
+                      "the ledger at the next start")
+
+
 def _note_macd_rsi(mlog: MacdRsiLog, order) -> None:
     """Remember a MACD/RSI entry fill (a lot) or the sale of one, on the ledger hook.
 
@@ -6810,7 +6919,8 @@ def _make_proposer(config: dict, state: DashboardState,
                    drive_log: OpeningDriveLog | None = None, *,
                    desk_fires: dict | None = None,
                    bar_stage: _BarStage | None = None,
-                   macd_rsi: MacdRsiRuntime | None = None):
+                   macd_rsi: MacdRsiRuntime | None = None,
+                   long_term_log: LongTermLog | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -6984,6 +7094,19 @@ def _make_proposer(config: dict, state: DashboardState,
             except Exception as exc:
                 log.exception("macd_rsi: the proposer raised; no MACD/RSI order this cycle")
                 result.errors.append(f"macd_rsi: {type(exc).__name__}: {exc}")
+        # The long-term strategy (LONG-TERM, 27 Oct 2026): a third isolated proposer, beside the
+        # drive and MACD/RSI. It reads the drive's OWN `.direction` field off `state.opening_drive`
+        # above -- never its budget or contract picker -- and every intent it builds still faces
+        # all of `evaluate`. Its own try, so a defect here costs its own candidate and not the
+        # drive's, MACD/RSI's or the news path's. With the switch off (or no runtime) it adds
+        # nothing.
+        if long_term_log is not None:
+            try:
+                drive_intents = drive_intents + _long_term_intents(
+                    snapshot, result, config=config, state=state, log=long_term_log, asof=asof)
+            except Exception as exc:
+                log.exception("long_term: the proposer raised; no long-term order this cycle")
+                result.errors.append(f"long_term: {type(exc).__name__}: {exc}")
         # Everything `build_view` could not measure, recorded on EVERY cycle.
         #
         # This line used to sit four lines below, inside the `best_reading is
@@ -9590,10 +9713,18 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     drive_log = OpeningDriveLog(
         path=Path(config["data_dir"]) / "opening_drive.json")
     dashboard.opening_drive_log = drive_log
+    # LONG-TERM (27 Oct 2026): the dashboard's read-only reader (`/api/long_term`,
+    # `tbot.web.long_term_view.payload`) reads this and the live book; it writes nothing.
+    dashboard.long_term_log = long_term_log_obj
     # The MACD/RSI strategy's durable state (docs/macd-rsi.md): fires taken, lots it opened, its last
     # sale. Beside the drive's file for the same reason: an in-memory flag is reset by exactly the
     # event it exists to survive. Inert unless `macd_rsi_enabled`.
     macd_runtime = MacdRsiRuntime(log=MacdRsiLog(Path(config["data_dir"]) / "macd_rsi.json"))
+    # The long-term strategy's durable state (LONG-TERM, 27 Oct 2026; docs/long-term.md): fires
+    # taken, lots it opened. Beside the drive's and MACD/RSI's files for the same reason: an
+    # in-memory flag is reset by exactly the event it exists to survive. Inert unless
+    # `long_term_enabled`.
+    long_term_log_obj = LongTermLog(Path(config["data_dir"]) / "long_term.json")
 
     dashboard.regime_reader = get_regime
     dashboard.chain_router = chain_router
@@ -9658,6 +9789,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # The ledger is the record of which lots this strategy opened and sold; the file is the
         # fast path. A fill the file missed (a crash between the fill and the write) is found here.
         macd_runtime.log.seed_from_ledger(conn, strategy=MACD_RSI)
+    if config.get("long_term_enabled") is True:
+        long_term_log_obj.seed_from_ledger(conn, strategy=LONG_TERM)
     # Late fills discovery booked, for `Application._learn` to record: they
     # never reach `result.orders`. See `Application.discovered_entries`.
     discovered_entries: list = []
@@ -9669,6 +9802,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         _note_opening_drive(drive_log, order)
         _note_desk_fire(desk_fires, order)
         _note_macd_rsi(macd_runtime.log, order)
+        _note_long_term(long_term_log_obj, order)
         if isinstance(order, DiscoveredBooking):
             discovered_entries.append(order)
             # `engine` is assigned below, after this closure is defined --
@@ -9889,7 +10023,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         fetch_chain=get_chain,
         propose=_make_proposer(config, dashboard, drive_log,
                                desk_fires=desk_fires, bar_stage=bar_stage,
-                               macd_rsi=macd_runtime),
+                               macd_rsi=macd_runtime, long_term_log=long_term_log_obj),
         on_order=_on_order,
         known_order_key=_known_order_key,
         marks=get_marks,
@@ -9907,6 +10041,14 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # take-profit. `None` (the strategy off, or a prod profile) leaves the exit stage as it was.
         macd_rsi_exit=macd_exit_hook,
         macd_rsi_take_profit=macd_take_profit_hook,
+        # LONG-TERM (27 Oct 2026): the two hooks that tell the exit stage, and the risk engine's
+        # own R20 rule, which lots this strategy opened -- the engine does not know a lot's
+        # origin. `None` (the strategy off) leaves the exit stage and the account state exactly
+        # as they were.
+        long_term_lot=((lambda pos: long_term_log_obj.lot_side(pos) is not None)
+                       if config.get("long_term_enabled") is True else None),
+        long_term_trades_today_fn=((lambda now: long_term_log_obj.fires_on(market_date(now)))
+                                   if config.get("long_term_enabled") is True else None),
         dry_run=bool(config["dry_run"]),
         # EXIT-FILL: the freshest printed bid of one held contract, for an in-cycle exit retry.
         # Built only while the retry is on and this is not a reporting process; `None` leaves

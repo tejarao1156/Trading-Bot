@@ -529,6 +529,15 @@
     <div id="blockers"></div>
   </section>
 
+  <!-- Long-term strategy (LONG-TERM, 27 Oct 2026): the operator's "2 weeks to a month" rule.
+       A window onto /api/long_term: no control, no recommendation, and nothing here can reach
+       a trade. A DECISION to run the rule on paper, not a measured edge. -->
+  <section class="s12" id="longterm-sec">
+    <h2>Long-term strategy (paper) <span class="tag" id="t-longterm"></span></h2>
+    <div class="cap" id="longterm-cap">The operator decided to run this rule on paper money. This is not a measured edge.</div>
+    <dl class="kv" id="longterm"></dl>
+  </section>
+
   <!-- MACD/RSI (paper): the operator's own reversal rule (18 Oct 2026), one row per closed
        five-minute bar. A window onto /api/macd_rsi: no control, no recommendation, and nothing
        here can reach a trade. A DECISION to run the rule on paper, not a measured edge. -->
@@ -4615,6 +4624,33 @@ function renderMacdRsiRows(d){
   tb.innerHTML=rows.length?drawn
     :row("The rule has not evaluated a closed five-minute bar on "+String(d.day||"this date")+" yet.");
 }
+function renderLongTerm(d){
+  // Read only (LONG-TERM, 27 Oct 2026): this block shows data served by /api/long_term and
+  // nothing else. It has no button and no field that could reach a trade.
+  const el=$("longterm"); if(!el) return;
+  const tag=$("t-longterm"), cap=$("longterm-cap");
+  if(d==null){
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">/api/long_term did not answer. Nothing here is current.</dt>';
+    tag.textContent="no reading"; cap.textContent="No reading. /api/long_term did not answer."; return;
+  }
+  if(d.available===false){
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">'+esc(d.note||"not available")+'</dt>';
+    tag.textContent="not available"; return;
+  }
+  tag.textContent=(d.enabled?"ON":"OFF")+" · "+String(d.n_open||0)+" open";
+  cap.textContent=String(d.paper_experiment||"PAPER EXPERIMENT, NOT A MEASURED EDGE.");
+  const R=[];
+  const add=(a,b)=>R.push(`<dt>${esc(a)}</dt><dd>${esc(String(b))}</dd>`);
+  add("Switch (paper only)", d.enabled?"ON":"OFF");
+  add("Open positions", d.n_open);
+  add("Closed trades", d.n_closed_trades);
+  add("Sample", d.label||"");
+  for(const p of (d.open_positions||[])){
+    add(String(p.occ_symbol||"?")+" ("+String(p.side||"?")+")",
+        "qty "+String(p.quantity)+" @ "+String(p.avg_cost));
+  }
+  el.innerHTML=R.join("");
+}
 function renderMacdRsi(d){
   const el=$("macdrsi"); if(!el) return;
   const tag=$("t-macdrsi"), asof=$("macdrsi-asof"), note=$("macdrsi-note");
@@ -6777,6 +6813,8 @@ async function refresh(){
   D.mr=mr;
   // The MACD/RSI pages tab: ONE read that answers for all three symbols, drawn only on that tab.
   D.mw=await get("/api/watch_macd_rsi?symbol=all");
+  // Long-term strategy (LONG-TERM, 27 Oct 2026): one more read, drawn on Home beside MACD/RSI.
+  D.lt=await get("/api/long_term");
   lastD=D;
   paint(D);
 }
@@ -6802,6 +6840,7 @@ function paint(D){
   dr("system","protection",()=>renderProtection(pv),"row");
   dr("home","ddkv",()=>renderDrawdown(dd));
   dr("home","blockers",()=>renderBlockers(bl)); dr("system","resilience",()=>renderResilience(rs));
+  dr("home","longterm",()=>renderLongTerm(D.lt));
   dr("home","macdrsi",()=>renderMacdRsi(D.mr));
   dr("home","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("market","watchlist",()=>renderWatchlist(wl),"row"); dr("system","features",()=>renderFeatures(ft),"row");

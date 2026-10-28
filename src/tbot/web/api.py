@@ -10591,6 +10591,29 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False,
                     "note": f"the MACD/RSI page could not be read: {type(exc).__name__}"}
 
+    @app.get("/api/long_term")
+    def long_term() -> dict[str, Any]:
+        """The long-term strategy's page: open positions it holds and its closed-trade count.
+
+        LONG-TERM (27 Oct 2026). The writer is the trading path's own ledger hook
+        (``tbot.app._note_long_term``, record only); this reads ``tbot.storage.long_term_log.
+        LongTermLog`` and the live book, nothing else. A statistic below 30 closed trades is
+        INSUFFICIENT. Carries the paper-experiment line, the direction-source caveat (the
+        opening drive's own short-horizon read, reused, unproven at this horizon) and the
+        no-backtest caveat. Read-only: one GET, no write path, and no field a trading path
+        could act on (CLAUDE.md section 7).
+        """
+        try:
+            from tbot.web import long_term_view
+
+            return long_term_view.payload(
+                state.config, getattr(state, "long_term_log", None), state.portfolio,
+                dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("the long-term page is not readable")
+            return {"available": False,
+                    "note": f"the long-term page could not be read: {type(exc).__name__}"}
+
     @app.get("/api/research_daily")
     def research_daily() -> dict[str, Any]:
         """The daily research run's report, read from the file the runner writes.
