@@ -701,6 +701,35 @@ CREATE INDEX IF NOT EXISTS ix_exit_shadow_pending
 CREATE INDEX IF NOT EXISTS ix_exit_shadow_rule
     ON exit_shadow(rule, resolved);
 
+-- One row per held lot per cycle: its bid/ask/mark, nothing else. RECORD ONLY.
+-- Before this table there was no stored price between a position's entry and
+-- its exit: `Position` carries no bid/ask/mark field and the engine's own
+-- high-water-mark state lived in memory, lost on every restart. Only the
+-- entry, the exit and the peak recorded at exit time existed, so "what if
+-- the exit rule had been different" could never be answered with
+-- confidence, only guessed at. Written by
+-- `Engine._record_position_price_snapshot`, called from `_run_exits`'s own
+-- per-position loop with the exact `quote`/`mark` the real exit decision used
+-- this cycle -- no second fetch, no second source. Read by nothing that
+-- trades, and by nothing at all today: see
+-- test_nothing_reads_the_position_price_snapshot.py.
+CREATE TABLE IF NOT EXISTS position_price_snapshot (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    cycle_at      TEXT NOT NULL,           -- UTC ISO: the engine's own tick clock (`now`)
+    venue         TEXT NOT NULL,
+    occ_symbol    TEXT NOT NULL,
+    opened_at     TEXT NOT NULL,           -- ISO8601, tz-aware; the lot's key, so a
+                                            -- closed-and-reopened contract is never blended
+    bid           REAL,                    -- NULL = unknown, never 0.0
+    ask           REAL,
+    mark          REAL,
+    quote_age_s   REAL,                    -- NULL = unknown/unstamped, never 0
+    recorded_at   TEXT NOT NULL,           -- wall-clock write time, UTC ISO
+    UNIQUE (venue, occ_symbol, opened_at, cycle_at)
+);
+CREATE INDEX IF NOT EXISTS ix_position_price_snapshot_symbol
+    ON position_price_snapshot(occ_symbol, cycle_at);
+
 -- Every Databento request that could be billed, and what it cost.
 --
 -- The operator's grant is $125 of credit and the instruction was to stop
