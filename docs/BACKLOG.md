@@ -28,10 +28,21 @@ live sqlite ledger, and current source, not memory. Full detail:
   detector itself — built, live, record-only, already grading).
 - **Safe to build, queued tonight:** §5c.2, a pre-market volume-ratio daily
   flag — record-only, no order, no size, no money.
-- **Held for an explicit go, not built without one:** §5c.4, a one-time
-  ~$8.70 real OPRA data purchase (fits inside the existing $25 research
-  headroom from section 7 below, but is still a real charge — not spent
-  without the operator saying so).
+- **§5c.4 — done, 29 Oct 2026.** Operator approved the spend; executed.
+  Real cost **$12.4256**, not $8.70 (the PRD's own estimate) — 1.43x,
+  flagged and recorded, not rounded down. The original "30 regime-
+  stratified shock dates" referenced by the PRD do not exist on disk
+  anywhere (checked four independent ways); a replacement 30-date sample
+  was regenerated from the PRD's own stated method and labelled as a
+  regeneration throughout. Result: the precursor (pre-market volume
+  ≥8x normal) fired on only **1 of the 30 dates** (2020-09-01) — that one
+  straddle cleared its cost, +$574.76, but **n=1** is not evidence of
+  anything; this project's own floor is 30. **Not claimed:** any edge,
+  for or against. One side finding worth carrying forward: this sample
+  puts P(precursor | shock) at roughly 3.4%, far below the PRD's own
+  P(shock | precursor) of 42.8% — a design note, not a result, for
+  whoever next extends this. Full detail, every date, every dollar:
+  `docs/audit/research/shock-falsification-test-2026-10-28.md`.
 - **Correctly left alone, unchanged:** §0's T3 (partial exits — a risk-path
   change), §2 (standing sell/step 7 — gated on the same prod decision as
   §3), §3 (prod cutover — the bot's own readiness check still fails all 6
