@@ -1168,3 +1168,36 @@ CREATE TABLE IF NOT EXISTS macd_rsi_bar (
     PRIMARY KEY (day, bar_ts)
 );
 CREATE INDEX IF NOT EXISTS ix_macd_rsi_bar_ungraded ON macd_rsi_bar(side, grade_60m);
+
+-- ----------------------------------------------------------------------------
+-- BACKLOG.md 5c.2 / PRD-shock-detector.md section 3: pre-market volume versus
+-- "normal" as a daily, record-only flag. The one precursor out of 316 tested
+-- that survived an out-of-sample split (>=8x normal lifts shock-day
+-- probability from 9.8% to 42.8%). It predicts THAT a large move happens,
+-- never WHICH WAY, so it is never written into `signal_reading` (which grades
+-- a direction against a future spot move) and never read by any order, size,
+-- exit or risk decision -- see tbot.storage.premarket_volume_flag's module
+-- docstring and tests/test_premarket_volume_flag.py.
+--
+-- Natural key (market_date, symbol): one row a day, idempotent on restart or
+-- a retried cycle, like signal_reading and premarket_call. `premarket_volume`,
+-- `baseline_volume`, `ratio` and `flagged` are NULL together with a `why`
+-- when they could not be computed -- unknown is not zero -- never a number
+-- invented to fill the day's row. Created by `migrate` on every start;
+-- SCHEMA_VERSION is not bumped because CREATE TABLE IF NOT EXISTS is the
+-- whole migration (the same as capital_event and host_gap).
+CREATE TABLE IF NOT EXISTS premarket_volume_flag (
+    market_date       TEXT NOT NULL,   -- Eastern market date (ISO), tbot.compute.timeto.market_date
+    symbol            TEXT NOT NULL,
+    premarket_volume  REAL,            -- shares traded pre-market; NULL: no live source wired
+    baseline_volume   REAL,            -- trailing mean "normal" over baseline_window prior sessions
+    baseline_window   INTEGER NOT NULL,
+    ratio             REAL,            -- premarket_volume / baseline_volume; NULL unless both are known
+    threshold         REAL NOT NULL,   -- ratio at/above which `flagged` is 1 (PRD section 3: 8.0)
+    flagged           INTEGER,         -- 0/1; NULL unless `ratio` is known (never a silent 0)
+    why               TEXT,            -- why premarket_volume/baseline_volume is NULL, else NULL
+    source            TEXT,            -- the provider's own name, or NULL
+    computed_at       TEXT NOT NULL,   -- UTC ISO-8601: the cycle clock that produced this row
+    recorded_at       TEXT NOT NULL,   -- UTC ISO-8601: when the row was written to disk
+    PRIMARY KEY (market_date, symbol)
+);

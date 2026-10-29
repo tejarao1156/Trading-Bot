@@ -38,9 +38,20 @@ minutes (~51/year), and three minutes in, 81% of the move is still ahead.
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Sequence
 from dataclasses import dataclass
 
-__all__ = ["DEFAULT_THRESHOLD", "DEFAULT_WINDOW_MIN", "ShockReading", "read_shock"]
+__all__ = [
+    "DEFAULT_PREMARKET_VOLUME_BASELINE_WINDOW",
+    "DEFAULT_PREMARKET_VOLUME_RATIO_THRESHOLD",
+    "DEFAULT_THRESHOLD",
+    "DEFAULT_WINDOW_MIN",
+    "PremarketVolumeFlag",
+    "ShockReading",
+    "premarket_volume_baseline",
+    "read_premarket_volume_flag",
+    "read_shock",
+]
 
 DEFAULT_WINDOW_MIN = 10.0
 """Minutes of trailing spot the move is measured over.
@@ -133,3 +144,102 @@ def read_shock(trail, now: dt.datetime, *,
     return ShockReading(direction="up" if move > 0 else "down", move=move,
                         window_min=float(window_min), spot=spot,
                         reference=reference)
+
+
+# --------------------------------------------------- BACKLOG.md 5c.2 (PRD A.2)
+
+DEFAULT_PREMARKET_VOLUME_RATIO_THRESHOLD = 8.0
+"""Pre-market volume at or above this multiple of "normal" is flagged.
+
+From `docs/PRD-shock-detector.md` section 3: the one precursor out of 316
+tested that survived an out-of-sample split -- pre-market volume >= 8x normal
+lifts shock-day probability from 9.8% to 42.8% (48.1% -> 35.9% out of sample).
+It predicts THAT a large move happens, never WHICH WAY, which is why this is a
+separate daily flag rather than a `shock_up`/`shock_down` reading.
+"""
+
+DEFAULT_PREMARKET_VOLUME_BASELINE_WINDOW = 20
+"""Trailing sessions averaged for "normal".
+
+ASSUMPTION, not specified by the backlog item or by the PRD, which measured its
+9.8%->42.8% lift without stating a window. Twenty (about a calendar month of
+sessions) is chosen to smooth one unusual morning without reaching back into a
+regime that no longer applies -- CLAUDE.md section 5's "any rate fitted across
+the whole sample is a blend of regimes that no longer exist" applies here too,
+and PRD section 6.5 measured a 31x swing in this bot's own shock rate between
+2019 and 2020. Below this many valid prior sessions there is no "normal" yet,
+so :func:`premarket_volume_baseline` returns ``None`` rather than averaging a
+handful of days.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class PremarketVolumeFlag:
+    """One day's pre-market-volume-versus-normal reading.
+
+    Carries no direction -- it predicts THAT a shock happens, never WHICH WAY --
+    so it is recorded by :mod:`tbot.storage.premarket_volume_flag` as its own
+    daily row beside the shock detector's `signal_reading` grading, never
+    inside it.
+    """
+
+    premarket_volume: float
+    baseline_volume: float
+    ratio: float
+    threshold: float
+
+    @property
+    def flagged(self) -> bool:
+        """Never stored independently of ``ratio``, so it cannot disagree with it."""
+        return self.ratio >= self.threshold
+
+    def describe(self) -> str:
+        return (f"{self.ratio:.1f}x normal ({self.premarket_volume:,.0f} vs "
+                f"{self.baseline_volume:,.0f} shares) "
+                f"{'FLAGGED' if self.flagged else 'normal'}")
+
+
+def premarket_volume_baseline(
+        history: Sequence[float | None], *,
+        window: int = DEFAULT_PREMARKET_VOLUME_BASELINE_WINDOW) -> float | None:
+    """The trailing mean "normal" pre-market volume, or ``None`` below the window.
+
+    ``history`` is the caller's own trailing slice of prior sessions' recorded
+    pre-market volume -- order does not matter to a mean. Every missing or
+    non-positive entry is dropped before counting: a zero pre-market volume is
+    almost always a feed gap, not a quiet morning, and must not drag "normal"
+    down (the same reasoning :mod:`tbot.data.bars` applies to a zero volume bar).
+
+    Fewer than ``window`` valid entries is reported as ``None`` ("insufficient"),
+    never as a number computed from whatever happened to be on disk -- unknown
+    is not zero, and a "normal" asserted from three days is not normal.
+    """
+    values = [float(v) for v in history if v is not None and v > 0]
+    if len(values) < max(1, int(window)):
+        return None
+    return sum(values) / len(values)
+
+
+def read_premarket_volume_flag(
+        premarket_volume: float | None, baseline_volume: float | None, *,
+        threshold: float = DEFAULT_PREMARKET_VOLUME_RATIO_THRESHOLD
+        ) -> PremarketVolumeFlag | None:
+    """Is today's pre-market volume unusual against "normal"? ``None`` when it
+    cannot be answered, never a number invented to fill the gap.
+
+    Pure arithmetic: no clock, no trail and no look-ahead -- unlike
+    :func:`read_shock` this never reads a point series, so there is no "ends
+    now" boundary to get wrong. ``None`` when either input is missing or not a
+    positive number: unknown is not zero, and a ratio computed against an
+    invented volume would misreport exactly the mornings this flag exists to
+    catch.
+    """
+    if premarket_volume is None or baseline_volume is None:
+        return None
+    if premarket_volume <= 0 or baseline_volume <= 0 or threshold <= 0:
+        return None
+    return PremarketVolumeFlag(
+        premarket_volume=float(premarket_volume),
+        baseline_volume=float(baseline_volume),
+        ratio=float(premarket_volume) / float(baseline_volume),
+        threshold=float(threshold))
