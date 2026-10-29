@@ -93,7 +93,7 @@ def test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror(tmp_pa
     mirror, pg, ok = _reconnect_with_the_real_schema(tmp_path, monkeypatch)
     declared = set(re.findall(r"^CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA.read_text(),
                               re.MULTILINE))
-    assert len(declared) == 39, "the scan found a different number of tables than the schema has"
+    assert len(declared) == 40, "the scan found a different number of tables than the schema has"
     assert pg.refused == [], f"Postgres would refuse: {pg.refused}"
     assert "shadow_arm_session" in pg.created
     assert declared <= pg.created, f"never created in the mirror: {sorted(declared - pg.created)}"
