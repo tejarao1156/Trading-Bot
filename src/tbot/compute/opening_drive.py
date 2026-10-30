@@ -154,6 +154,8 @@ from pathlib import Path
 
 from tbot.compute.drive_next_best import drive_rich_band
 from tbot.compute.indicators import ema, macd, rsi
+from tbot.compute.macd_rsi import ADX_PERIOD
+from tbot.compute.macd_rsi import adx as _adx
 from tbot.compute.regime import MAX_MISSED_BARS, MIN_BARS
 from tbot.compute.volatility import FAIR_BAND, Richness, VolReading
 from tbot.config import CHART_GATE_MODES, CHART_GATE_RANGES, DEFAULTS, PROD
@@ -230,6 +232,7 @@ __all__ = [
     "RULE_OF",
     "STAGES",
     "STRATEGY",
+    "TREND_ENABLED_KEY",
     "ArmCandidate",
     "ArmPick",
     "ArmResult",
@@ -240,6 +243,7 @@ __all__ = [
     "DriveReading",
     "FunnelStage",
     "OpeningDriveLog",
+    "TrendStrengthReading",
     "arm_picks",
     "book_captured_at",
     "book_refusal",
@@ -254,6 +258,7 @@ __all__ = [
     "rank_like_the_drive",
     "read_drive",
     "select_contract",
+    "trend_strength_reading",
 ]
 
 STRATEGY = "opening_drive"
@@ -318,6 +323,9 @@ DIRECTIONAL_KEY = "drive_refire_directional"
 _RSI_CEILING_KEY = "chart_gate_rsi_ceiling"
 _RSI_FLOOR_KEY = "chart_gate_rsi_floor"
 _EMA_PERIOD_KEY = "chart_gate_ema_period"
+TREND_ENABLED_KEY = "trend_strength_enabled"
+"""TREND-STRENGTH (29 Oct 2026): the record-only ADX(14) reading's own switch. Gates no fire and
+chooses no direction -- see :func:`trend_strength_reading`."""
 
 CHART_INTERVAL = "5m"
 CHART_BAR_S = 300.0
@@ -654,6 +662,84 @@ def chart_agreement(series: BarSeries | None, direction: str, *, now: dt.datetim
         state=CHART_VETO, why=f"{lead} ({read}): " + "; ".join(said), **numbers)
 
 
+# ----------------------------------------------------------------------- trend strength (record only)
+@dataclass(frozen=True, slots=True)
+class TrendStrengthReading:
+    """ADX(14), off the SAME five-minute bars the chart gate just read -- record-only.
+
+    TREND-STRENGTH (29 Oct 2026, docs/audit/research/integration-design-volume-adx-2026-10-29.md):
+    the operator's own standing rule (CLAUDE.md section 3) applies here as much as anywhere --
+    this reading gates no fire and chooses no direction. It exists only so a future pre-registered
+    test can ask whether a flat, range-bound day distinguishes a drive fire worth taking from one
+    that is not; nothing live reads this field as of 29 Oct 2026. A prior test (ledger row M1)
+    found ADX added nothing to a DIFFERENT, extreme-value-triggered rule, because that rule rarely
+    fires on a flat day to begin with; the opening drive fires on a bare percentage move with no
+    such built-in overlap, which is why this is recorded rather than assumed either way.
+    """
+
+    adx: float
+    period: int
+    bars: int
+    newest_ts: dt.datetime
+
+    def describe(self) -> str:
+        return f"ADX({self.period})={self.adx:.1f} off {self.bars} closed five-minute bars"
+
+
+def trend_strength_reading(series: BarSeries | None, *, now: dt.datetime,
+                           config: dict) -> TrendStrengthReading | None:
+    """ADX(14) off the closed, regular-session five-minute bars, or ``None`` when it cannot be
+    read -- never a number invented to fill a gap.
+
+    Deliberately mirrors :func:`chart_agreement`'s own validation (closed bars, regular session,
+    not past :data:`MAX_MISSED_BARS`), so the two readings describe the same window -- but reads
+    RAW high/low/close, never :func:`BarSeries.gap_adjusted`'s adjusted closes: Wilder's ADX is a
+    true-range (high-low) construction, and gap adjustment exists for MACD/RSI's recursive price
+    LEVELS, which this is not. ``None`` when :data:`TREND_ENABLED_KEY` is off, the series is
+    missing, too short for ``2 * ADX_PERIOD`` bars, stale, holed, out of order, carries a naive
+    timestamp, or any bar's high/low/close is not a finite, sane number -- the same "unknown is
+    not zero" discipline every other reading in this module holds to.
+
+    Raises ``ValueError`` on a naive ``now``, matching :func:`chart_agreement`'s own contract:
+    both are called from :func:`read_drive`, which has already refused a naive clock before
+    either is reached, so this is a programmer-error guard, not a data-missing case.
+    """
+    if now.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    if config.get(TREND_ENABLED_KEY, True) is not True:
+        return None
+    if series is None or not getattr(series, "bars", None):
+        return None
+    bars = list(series.bars)
+    if any(getattr(b.ts, "tzinfo", None) is None for b in bars):
+        return None
+    if series.interval_s() != CHART_BAR_S:
+        return None
+    if any(b.ts <= a.ts for a, b in itertools.pairwise(bars)):
+        return None
+    regular = series.regular_session().closed_only(now)
+    if not regular.bars:
+        return None
+    missed = regular.missed_bars(now)
+    if missed > MAX_MISSED_BARS:
+        return None
+    usable = regular.bars
+    if len(usable) < 2 * ADX_PERIOD:
+        return None
+    if any(not (math.isfinite(b.high) and math.isfinite(b.low) and math.isfinite(b.close))
+           or b.high < b.low or b.close <= 0 for b in usable):
+        return None
+    highs = [b.high for b in usable]
+    lows = [b.low for b in usable]
+    closes = [b.close for b in usable]
+    values = _adx(highs, lows, closes, ADX_PERIOD)
+    latest = values[-1] if values else None
+    if latest is None or not math.isfinite(latest):
+        return None
+    return TrendStrengthReading(adx=float(latest), period=ADX_PERIOD, bars=len(usable),
+                                newest_ts=usable[-1].ts)
+
+
 @dataclass(frozen=True, slots=True)
 class DriveReading:
     """What the clock and the tape said this cycle, and why it did or did not fire."""
@@ -679,6 +765,10 @@ class DriveReading:
     was off or the move did not clear the threshold so the chart was never asked. Carried on the
     reading so ``state.opening_drive`` and the order's meta hold the numbers, not only the words
     in ``why``."""
+    trend: TrendStrengthReading | None = None
+    """ADX(14) off the same five-minute bars (TREND-STRENGTH, record-only, 29 Oct 2026), or
+    ``None`` under the same conditions ``chart`` is -- computed alongside it, from the same
+    series, and read by nothing live. See :func:`trend_strength_reading`."""
 
     def describe(self) -> str:
         if self.move is None:
@@ -1268,11 +1358,12 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     def no(why: str, *, in_window: bool = False, move: float | None = None,
            session_open: float | None = None, last: float | None = None,
            bar_age_s: float | None = None,
-           verdict: ChartVerdict | None = None) -> DriveReading:
+           verdict: ChartVerdict | None = None,
+           trend: TrendStrengthReading | None = None) -> DriveReading:
         return DriveReading(at=local, fires=False, in_window=in_window,
                             direction="none", move=move,
                             session_open=session_open, last=last, why=why,
-                            bar_age_s=bar_age_s, chart=verdict)
+                            bar_age_s=bar_age_s, chart=verdict, trend=trend)
 
     # Read off `config`, which `load_config`/`enforce_profile` set from the
     # environment on every construction -- never passed in, so no caller can
@@ -1367,6 +1458,7 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     # move, the old thirty otherwise. Off, none of this runs and the path below is the one
     # that has always run (`test_a_decision_changed_when_the_chart_gate_was_added`).
     verdict: ChartVerdict | None = None
+    trend: TrendStrengthReading | None = None
     refire_gap: float | None = None
     refire_change: float | None = None
     gate_mode = chart_gate_mode(config)
@@ -1378,6 +1470,12 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
             verdict = chart_agreement(
                 asked.series, "up" if move > 0 else "down", now=now, config=config,
                 source=asked.source or source, missing=asked.missing, mode=gate_mode)
+            # TREND-STRENGTH (record-only, 29 Oct 2026): the same chart input, read for one more
+            # number alongside the verdict -- gates no fire and chooses no direction. Computed
+            # only when the chart gate itself is on and the move has cleared, because it reuses
+            # `asked.series` the chart gate already fetched; a deliberate reuse, not a hidden
+            # coupling to the chart gate's own switch (see TREND_ENABLED_KEY's own docstring).
+            trend = trend_strength_reading(asked.series, now=now, config=config)
             if verdict.passed:
                 # Never LONGER than the gap and the change the drive already needed: the gate
                 # shortens a wait for a chart that agrees, it does not lengthen one.
@@ -1401,7 +1499,7 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
             directional=config.get(DIRECTIONAL_KEY, False) is True)
         if blocked is not None:
             return no(blocked, in_window=True, move=move, session_open=open_px,
-                      last=last, bar_age_s=bar_age, verdict=verdict)
+                      last=last, bar_age_s=bar_age, verdict=verdict, trend=trend)
     threshold = _trigger(config)
     if abs(move) + _MOVE_EPS < threshold:
         return no(f"{move:+.2%} is inside the +/-{threshold:.2%} threshold",
@@ -1413,7 +1511,7 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     # removes it, and in `record` mode it does not even do that.
     if verdict is not None and not verdict.passed and verdict.enforced:
         return no(verdict.why, in_window=True, move=move, session_open=open_px,
-                  last=last, bar_age_s=bar_age, verdict=verdict)
+                  last=last, bar_age_s=bar_age, verdict=verdict, trend=trend)
 
     direction = "up" if move > 0 else "down"
     why = (f"{move:+.2%} from the {open_px:.2f} open clears "
@@ -1424,6 +1522,7 @@ def read_drive(*, now: dt.datetime, series: BarSeries | None, config: dict,
     return DriveReading(
         at=local, fires=True, in_window=True, direction=direction, move=move,
         session_open=open_px, last=last, bar_age_s=bar_age, why=why, chart=verdict,
+        trend=trend,
     )
 
 

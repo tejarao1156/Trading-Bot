@@ -42,13 +42,17 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 __all__ = [
+    "DEFAULT_INTRADAY_VOLUME_BASELINE_WINDOW",
     "DEFAULT_PREMARKET_VOLUME_BASELINE_WINDOW",
     "DEFAULT_PREMARKET_VOLUME_RATIO_THRESHOLD",
     "DEFAULT_THRESHOLD",
     "DEFAULT_WINDOW_MIN",
+    "IntradayVolumeFlag",
     "PremarketVolumeFlag",
     "ShockReading",
+    "intraday_volume_baseline",
     "premarket_volume_baseline",
+    "read_intraday_volume_flag",
     "read_premarket_volume_flag",
     "read_shock",
 ]
@@ -242,4 +246,83 @@ def read_premarket_volume_flag(
         premarket_volume=float(premarket_volume),
         baseline_volume=float(baseline_volume),
         ratio=float(premarket_volume) / float(baseline_volume),
+        threshold=float(threshold))
+
+
+# ---------------------------------------------------- VOLUME-ADX-29-OCT (research, not yet wired)
+
+DEFAULT_INTRADAY_VOLUME_BASELINE_WINDOW = 20
+"""Trailing sessions averaged for the intraday "normal", mirroring
+:data:`DEFAULT_PREMARKET_VOLUME_BASELINE_WINDOW`'s own reasoning: a month smooths one unusual
+morning without reaching into a regime that no longer applies."""
+
+
+@dataclass(frozen=True, slots=True)
+class IntradayVolumeFlag:
+    """One cycle's cumulative-volume-so-far-today versus "normal" at the same point in the
+    session -- the research idea in
+    docs/audit/research/integration-design-volume-adx-2026-10-29.md (an opening-range breakout
+    gated on an unusually busy day), not :class:`PremarketVolumeFlag`'s question. Kept as its
+    own, separately named type rather than reusing the premarket pair for a different quantity,
+    because "premarket" in that pair's name would then be a lie.
+
+    **Not wired into the live cycle as of 29 Oct 2026.** This is the reusable arithmetic a future
+    pre-registered test needs; nothing in :mod:`tbot.app` or :mod:`tbot.compute.opening_drive`
+    calls it yet. Wiring it in needs a new historical-volume reader threaded through the live
+    cycle (``app.py``, the highest-stakes file in this repository), which is deliberately a
+    separate, later, reviewed change -- not rushed in beside this one.
+    """
+
+    cumulative_volume: float
+    baseline_volume: float
+    ratio: float
+    threshold: float
+
+    @property
+    def flagged(self) -> bool:
+        """Never stored independently of ``ratio``, so it cannot disagree with it."""
+        return self.ratio >= self.threshold
+
+    def describe(self) -> str:
+        return (f"{self.ratio:.1f}x normal ({self.cumulative_volume:,.0f} vs "
+                f"{self.baseline_volume:,.0f} shares) "
+                f"{'FLAGGED' if self.flagged else 'normal'}")
+
+
+def intraday_volume_baseline(
+        history: Sequence[float | None], *,
+        window: int = DEFAULT_INTRADAY_VOLUME_BASELINE_WINDOW) -> float | None:
+    """The trailing mean "normal" cumulative volume by this point in the session, or ``None``
+    below the window.
+
+    ``history`` is the caller's own trailing slice of prior sessions' cumulative volume AT THE
+    SAME MINUTE OF SESSION as today's reading -- aligning that is the caller's job, not this
+    function's; order does not matter to a mean. Every missing or non-positive entry is dropped
+    before counting, the same reasoning :func:`premarket_volume_baseline` and
+    :mod:`tbot.data.bars` both apply to a zero volume. Fewer than ``window`` valid entries is
+    ``None`` ("insufficient"), never a number computed from whatever happened to be on disk.
+    """
+    values = [float(v) for v in history if v is not None and v > 0]
+    if len(values) < max(1, int(window)):
+        return None
+    return sum(values) / len(values)
+
+
+def read_intraday_volume_flag(
+        cumulative_volume: float | None, baseline_volume: float | None, *,
+        threshold: float) -> IntradayVolumeFlag | None:
+    """Is today's volume so far unusual against "normal" at this point in the session? ``None``
+    when it cannot be answered, never a number invented to fill the gap.
+
+    Pure arithmetic, mirroring :func:`read_premarket_volume_flag` exactly: ``None`` when either
+    input is missing or not a positive number, or when ``threshold`` is not positive.
+    """
+    if cumulative_volume is None or baseline_volume is None:
+        return None
+    if cumulative_volume <= 0 or baseline_volume <= 0 or threshold <= 0:
+        return None
+    return IntradayVolumeFlag(
+        cumulative_volume=float(cumulative_volume),
+        baseline_volume=float(baseline_volume),
+        ratio=float(cumulative_volume) / float(baseline_volume),
         threshold=float(threshold))

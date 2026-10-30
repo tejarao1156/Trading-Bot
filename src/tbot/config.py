@@ -1173,6 +1173,15 @@ DEFAULTS: dict[str, Any] = {
     # observations on days when the news path (about 33% of cycles against a 75%
     # bar) collects none.
     "opening_drive_enabled": True,
+    # TREND-STRENGTH (29 Oct 2026), record-only. ADX(14) off the same five-minute chart the
+    # chart gate reads, attached to the drive's own reading and nothing else -- it gates no
+    # fire and chooses no direction, exactly the discipline `shock.py`'s own detector uses.
+    # Why it needs no prod pin of its own: `read_drive` already refuses outright on a prod
+    # profile (line ~1316, "the opening drive ... does not run where the operator's own money
+    # can move") before any code that reads this key is reached, so there is nothing for a pin
+    # to protect that the drive's own prod refusal does not already cover. Research:
+    # docs/audit/research/integration-design-volume-adx-2026-10-29.md.
+    "trend_strength_enabled": True,
     # --- R17 for Tesla deliveries releases ---
     # True (the default, approved by the operator 30 Sep 2026): a deliveries
     # release refuses a new position only in an INTRADAY window from the

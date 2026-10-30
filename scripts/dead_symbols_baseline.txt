@@ -26,6 +26,8 @@
 
 tbot.agents.schemas:parse_drive_view  # pending G-L2 LLM-SHADOW: the sidecar parses a model reply into a closed view (parse_news_view2 / parse_drive_view)
 tbot.agents.schemas:parse_news_view2  # pending G-L2 LLM-SHADOW: the sidecar parses a model reply into a closed view (parse_news_view2 / parse_drive_view)
+tbot.compute.shock:intraday_volume_baseline  # pending VOLUME-ADX-29-OCT: docs/audit/research/integration-design-volume-adx-2026-10-29.md -- tested arithmetic for an opening-range-breakout-on-high-volume-day idea; deliberately not wired into app.py's live cycle yet (needs a new historical-volume reader threaded through the highest-stakes file, held back as a separate, reviewed change)
+tbot.compute.shock:read_intraday_volume_flag  # pending VOLUME-ADX-29-OCT: same as intraday_volume_baseline above, its pair
 tbot.app:StrandedBookBroker.get_order
 tbot.app:StrandedBookBroker.health
 tbot.app:StrandedBookBroker.reconcile
