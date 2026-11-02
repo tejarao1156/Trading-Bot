@@ -224,6 +224,14 @@ LIVE = LabGates(
     # for the loosening itself rather than a second thing that changed.
     # Updated deliberately with the desk, 2026-09-17, on three values that had
     # drifted: act 0.44 -> 0.40, concurrent 1 -> 5, exposure 0.60 -> 0.95.
+    # Updated again, 2026-11-02 (SENSITIVITY-1102): act 0.40 -> 0.33, tracking
+    # `config.DEFAULTS["learning_act_threshold"]`'s own further step. Not 0.30
+    # (the desk's new value would otherwise have been that): 0.30 is
+    # `EXPLORE.act_threshold` below, and a `LIVE` equal to `EXPLORE` would
+    # erase the strict inequality `test_the_lab_never_loosens_execution`
+    # asserts (`EXPLORE.act_threshold < LIVE.act_threshold`) -- so the desk's
+    # own step was chosen (by the operator, told of this exact collision) to
+    # land at 0.33, clear of this file's own floor by a real margin.
     # `test_the_live_lab_profile_drift_detector_checked_two_of_eight_gates` is
     # the drift detector: it compares every field below with `config.DEFAULTS`
     # itself, not with literals. (The earlier detector checked two of the eight,
@@ -231,7 +239,7 @@ LIVE = LabGates(
     # desk therefore forces a decision here rather than
     # leaving the lab's "live" control quietly describing a desk that no longer
     # exists. A frozen comparison is only honest while somebody is told it froze.
-    act_threshold=0.40,
+    act_threshold=0.33,
     single_leg_delta_min=0.08,
     single_leg_delta_max=0.65,
     min_open_interest=200,

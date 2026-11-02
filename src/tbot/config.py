@@ -1007,24 +1007,27 @@ DEFAULTS: dict[str, Any] = {
     # see `tbot.learning.earned`, which lets a path's own graded record move
     # what it acts on, upward only through a Wilson lower bound.
     #
-    # **0.30 since 2026-11-02 (SENSITIVITY-1102)**, one further bounded step
-    # down from 0.40, sized the same (0.10) as the 0.44 -> 0.40 step above.
-    # Instructed as an operator-authorized step, citing the opening drive
-    # making zero trades the morning of Mon 2 Nov 2026 with its own computed
-    # score around 0.19 -- well under the 0.40 floor then in force -- and
-    # citing an authorisation row "Mon 2 Nov 10:1x ET" said to be recorded in
-    # docs/BUILD-STATUS.md's "In-session authorisations" table.
-    #
-    # VERIFICATION GAP, recorded rather than silently fixed or silently
-    # trusted: at the time of this commit, docs/BUILD-STATUS.md holds only
-    # the two Oct 2026 rows above this one and its own text still reads
-    # "Nothing is authorised now." (file last touched 12 Oct 2026). No row
-    # for Mon 2 Nov exists there. This step ships on the instruction as given,
-    # on an unmerged branch, pending that row actually being added and the
-    # authorisation confirmed by the operator before any merge decision.
+    # **0.33 since 2026-11-02 (SENSITIVITY-1102)**, a further bounded step
+    # down from 0.40 -- about 0.07, smaller than the 0.44 -> 0.40 (0.10) step
+    # above. Deliberately NOT 0.30: 0.30 is `config_table.BOUNDS`'s own floor
+    # for this key (see below) and also `lab_gates.EXPLORE.act_threshold`,
+    # the Strategy Lab's own "lowest bar this project will let an operator
+    # set" -- landing the live desk exactly on either is sitting ON a fence,
+    # not clearing it, and `test_strategy_lab.py`'s
+    # `EXPLORE.act_threshold < LIVE.act_threshold` invariant needs real
+    # margin, not an equality. 0.33 is a real step down and clears both
+    # fences with margin. Instructed as an operator-authorized step, citing
+    # the opening drive making zero trades the morning of Mon 2 Nov 2026 with
+    # its own computed score around 0.19 -- well under the 0.40 floor then in
+    # force -- and an authorisation recorded in docs/BUILD-STATUS.md's
+    # "In-session authorisations" table, row "Mon 2 Nov 10:1x ET"
+    # (commit `9c3bb56` on `base_tsla`, 2026-11-02; the row existed only as
+    # an uncommitted edit in the main checkout when this branch was first
+    # built, so the branch's own history does not contain that commit --
+    # reconciled at merge, not rewritten here).
     #
     # Same character as every step before it: a data-collection setting, not
-    # a claim that 0.30 of conviction is a tradeable edge. It is the opposite
+    # a claim that 0.33 of conviction is a tradeable edge. It is the opposite
     # of what tightens calibration -- it makes strategies act on weaker
     # evidence, not stronger -- and no trade-frequency, win-rate or
     # expectancy claim is made for it. All eighteen rules still run
@@ -1032,16 +1035,17 @@ DEFAULTS: dict[str, Any] = {
     #
     # Not paper-pinned, and this step does not change that: this key carries
     # no `PROD_CEILINGS` or `PROD_PINNED` entry, exactly as the 0.40 comment
-    # above already notes, so an unpinned prod host would act at 0.30 too --
+    # above already notes, so an unpinned prod host would act at 0.33 too --
     # that exposure already existed at 0.40 and is inherited, not introduced,
     # here.
     #
     # `config_table.BOUNDS["learning_act_threshold"]` is `(0.30, 0.99)`
-    # (`storage/config_table.py`), checked inclusively (`lo <= value <= hi`),
-    # so a shared settings row of 0.30 is accepted, not refused or clamped --
-    # but it sits exactly at that floor with zero margin left below it. The
-    # DEFAULTS value set here does not itself pass through that check.
-    "learning_act_threshold": 0.30,
+    # (`storage/config_table.py`), checked inclusively (`lo <= value <= hi`);
+    # 0.33 clears that floor by 0.03, not zero. `lab_gates.LIVE.act_threshold`
+    # is updated to 0.33 alongside this (see that file), which is how
+    # `EXPLORE.act_threshold` (0.30) stays strictly below it with margin
+    # rather than exactly at it.
+    "learning_act_threshold": 0.33,
     # The chart path's ceiling once real money is at risk, and it is read
     # against `dry_run` rather than `learning_mode`. Those two were conflated:
     # the cap was lifted to 1.0 whenever learning_mode was on, learning stays on
