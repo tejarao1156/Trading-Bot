@@ -4536,6 +4536,10 @@ def publish_view(state, snapshot, clusters, *, config: dict,
         # without this the panel and the engine would score two different
         # books the moment an operator tuned a delta floor.
         band=TradeableBand.from_config(config),
+        # SENSITIVITY-1102 (2026-11-02, paper only): which of the three
+        # fallback paths is tried first, read from the same config the rest
+        # of this call already reads rather than defaulted a second place.
+        news_cluster_enabled=config.get("news_cluster_enabled", True),
     )
     state.market_view = view
     return view

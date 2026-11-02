@@ -1897,6 +1897,35 @@ DEFAULTS: dict[str, Any] = {
     # A NEW key on purpose: a settings-table row outranks a changed default (the
     # R17D-A lesson), and a key nobody has seen has no stale row.
     "news_widened_direction_enabled": False,
+    # --- whether the news-cluster path is even tried (SENSITIVITY-1102) ---
+    # Mon 2 Nov 2026, operator-authorized (recorded in docs/BUILD-STATUS.md's
+    # "In-session authorisations" table, same row group as the
+    # `learning_act_threshold` step above). His words: "Can you remove that
+    # news and just work on just the graphs? ... we can ignore news for now."
+    #
+    # `build_view` (`tbot.compute.marketview`) resolves direction through
+    # three paths in order -- a corroborated story, then a structural thesis,
+    # then the chart alone. This key decides WHICH is tried first, not the
+    # fallback logic itself: `False` skips the news-scoring loop entirely, so
+    # `best`/`best_cluster` start and stay `None` and execution falls
+    # straight through to `structural_reading` and then
+    # `chart_only_reading`, exactly as an empty cluster list already does.
+    # The blackout and the capability ceiling still reach every path, not
+    # just news, unchanged by this key.
+    #
+    # Deliberately leaves room for a possible future "sudden news" override
+    # (a real-time news event that overrides a chart-only read) -- the
+    # operator explicitly said not to build that yet, so nothing here does.
+    #
+    # **True by default, so this ships with no behaviour change.** The
+    # operator's "ignore news" request is carried out by a settings row or a
+    # `TBOT_*` line setting this `False`, not by moving the default. Paper
+    # only, per the operator's instruction; not yet enforced by a
+    # `PROD_PINNED` entry -- no such row exists for this key as of this
+    # change, unlike most paper-only switches in section 4 of CLAUDE.md -- a
+    # gap worth closing before this is ever actually set `False` on a host
+    # carrying real-money credentials.
+    "news_cluster_enabled": True,
     # --- sources (each independently switchable; PRD 4.2) ---
     "source_alpaca_enabled": True,
     "source_x_syndication_enabled": True,
