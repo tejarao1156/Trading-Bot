@@ -1919,12 +1919,14 @@ DEFAULTS: dict[str, Any] = {
     #
     # **True by default, so this ships with no behaviour change.** The
     # operator's "ignore news" request is carried out by a settings row or a
-    # `TBOT_*` line setting this `False`, not by moving the default. Paper
-    # only, per the operator's instruction; not yet enforced by a
-    # `PROD_PINNED` entry -- no such row exists for this key as of this
-    # change, unlike most paper-only switches in section 4 of CLAUDE.md -- a
-    # gap worth closing before this is ever actually set `False` on a host
-    # carrying real-money credentials.
+    # `TBOT_*` line setting this `False`, not by moving the default.
+    #
+    # **Paper only, and enforced:** a prod profile, or any real-money venue's
+    # credentials, runs this `True` whatever a row or a line says
+    # (`PROD_PINNED`, same mechanism as `giveback_enabled` and the rest of
+    # section 4's paper-only switches). Closed the same night this key
+    # shipped, rather than left as the gap an earlier version of this comment
+    # named.
     "news_cluster_enabled": True,
     # --- sources (each independently switchable; PRD 4.2) ---
     "source_alpaca_enabled": True,
@@ -2648,6 +2650,14 @@ PROD_PINNED: dict[str, Any] = {
     # admits the contracts the drive was measured to lose on). Prod keeps the two hours the
     # filters were derived for, whatever a row or a line says.
     "entry_decay_horizon_hours": ENTRY_DECAY_PROD_HOURS,
+    # SENSITIVITY-1102-NEWS (2 Nov 2026): running on the chart alone, with the news path
+    # skipped, is the paper account's own experiment ("we can ignore news for now"). Unlike
+    # every pin above, this one holds `True` rather than a conservative `False`/old value --
+    # the pre-override behaviour (every path tried, news first) IS the `True` state, so pinning
+    # prod to `True` is pinning it to what it already ran, not to a new restriction. A settings
+    # row or a `TBOT_NEWS_CLUSTER_ENABLED=false` line reaching a prod profile, or any real-money
+    # venue's credentials, is refused the same way the give-back rung and the loser cut are.
+    "news_cluster_enabled": True,
 }
 """Keys a PROD profile runs at exactly the pre-override value, whatever any source says.
 
@@ -2672,6 +2682,12 @@ give-back rung and a 25% stop (the loser cut stays off, as it was), prod keeps t
 measured on -- no give-back and the ladder's own 0.50 stop, and the cut off above -- whatever a
 row or a line says, at every door (``test_a_prod_host_ran_the_papers_ladder_through_the_environment``,
 ``..._through_a_settings_row`` and ``test_a_prod_host_booted_with_the_papers_ladder``).
+
+``news_cluster_enabled`` joined on 2 Nov 2026 (SENSITIVITY-1102-NEWS): running on the chart
+alone, with the news path skipped, is the paper account's own experiment ("we can ignore news
+for now"). Prod keeps every path tried, news first -- the pre-override behaviour, which is why
+this is the one pin held to ``True`` rather than a conservative ``False`` or an old literal --
+whatever a row or a line says (``test_a_prod_host_kept_the_news_path_on``).
 """
 
 _PROD_BRAKES = frozenset({"drawdown_halt_fraction",
@@ -3354,7 +3370,8 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper override; using %r. The quick-profit "
                     "tier, the one-hour hold, the loser cut, the give-back rung, the "
-                    "25%% stop and the one-hour entry decay horizon are paper-only",
+                    "25%% stop, the one-hour entry decay horizon and running on the "
+                    "chart alone with news skipped are paper-only",
                     key, cfg[key], pinned)
                 cfg[key] = pinned
         # CHART-GATE (13 Oct 2026): the gate is the paper account's own decision and the

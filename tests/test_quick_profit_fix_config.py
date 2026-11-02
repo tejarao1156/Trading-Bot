@@ -105,13 +105,30 @@ def test_the_prod_pins_and_floors_come_from_the_documented_rollback():
     # account's own decision; prod keeps the ladder it was measured on (no give-back, the ladder's
     # own 0.50 stop, no chart-reading exit). Their values come from `PROFIT_TURN_ROLLBACK` /
     # `TREND_ROLLBACK`, never a second literal (tests/test_profit_turn.py has the doors).
+    # `news_cluster_enabled` joined on 2 Nov 2026 (SENSITIVITY-1102-NEWS): running on the chart
+    # alone is the paper account's own experiment; prod keeps every path tried, news first, which
+    # is the pre-override `True` -- the one pin in this dict that is not a conservative `False` or
+    # an old literal, because `True` already IS what prod ran before this key existed.
     assert PROD_PINNED == {"quick_profit_enabled": False, "max_hold_hours": 2.0,
                            "loser_cut_enabled": False, "entry_decay_horizon_hours": 2.0,
                            "giveback_enabled": False, "stop_fraction": 0.50,
-                           "exit_trend_mode": "off"}
+                           "exit_trend_mode": "off", "news_cluster_enabled": True}
     assert PROD_PINNED["entry_decay_horizon_hours"] == QUICK_PROFIT_ROLLBACK["max_hold_hours"]
     assert dict(QUICK_PROFIT_ROLLBACK) == {
         "quick_profit_enabled": False, "target_friction_multiple": 10.0, "max_hold_hours": 2.0}
+
+
+def test_a_prod_host_kept_the_news_path_on():
+    """SENSITIVITY-1102-NEWS: running on the chart alone is the paper account's own
+    experiment. A prod profile, or any real-money venue's credentials, keeps
+    `news_cluster_enabled` True whatever a row or a line says -- the same mechanism, and the
+    same test shape, as `test_a_prod_host_ran_the_papers_cost_gate_override` above."""
+    cfg = load_config(env={**PROD, "TBOT_NEWS_CLUSTER_ENABLED": "false"})
+    assert cfg["profile"] == "prod"
+    assert cfg["news_cluster_enabled"] is True
+    # The counter-case: paper obeys the same line.
+    paper = load_config(env={"TBOT_NEWS_CLUSTER_ENABLED": "false"})
+    assert paper["news_cluster_enabled"] is False
 
 
 def test_a_prod_application_was_built_with_the_papers_exit_ladder():
