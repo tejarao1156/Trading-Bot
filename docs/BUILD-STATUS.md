@@ -1,6 +1,6 @@
 # Build status
 
-**Updated 10:38:45 ET, Mon 02 Nov 2026.** Status only. The history, lessons, finished and queued lists are kept in [docs/audit/archive/](audit/archive/README.md).
+**Updated 11:47:52 ET, Mon 02 Nov 2026.** Status only. The history, lessons, finished and queued lists are kept in [docs/audit/archive/](audit/archive/README.md).
 
 > **TOMORROW IN ONE BOX: [docs/TOMORROW.md](TOMORROW.md)** (what we are doing, sorted automatically by what matters to trading; refreshed every minute)
 
@@ -304,9 +304,9 @@ _14 more important item(s) are queued next: they head the 'Still to do' list bel
 Everything verified but not yet merged, everything still being built, and everything planned that is waiting on something. Read from the run journals and git every minute, so a commit cannot sit unmerged unseen.
 
 <!-- MERGEQ:BEGIN -->
-**4 verified commit(s) waiting to merge · 1 group(s) being built or verified · 9 planned · 2 refused by a verifier.** Read from the run journals and git every minute; main is at `6a33085`.
+**4 verified commit(s) waiting to merge · 1 group(s) being built or verified · 9 planned · 2 refused by a verifier.** Read from the run journals and git every minute; main is at `9c3bb56`.
 
-**⚠ Needs attention:** REST3-25: refused by the gate · REST3-26: refused by the gate · RL-1: no activity for 51042 min
+**⚠ Needs attention:** REST3-25: refused by the gate · REST3-26: refused by the gate · RL-1: no activity for 51111 min
 
 | Verified, not merged | Commit | Run | Opus needed | Opus review | Where it is |
 |---|---|---|---|---|---|
@@ -322,7 +322,7 @@ Everything verified but not yet merged, everything still being built, and everyt
 
 | Being built or verified | Run | Stage |
 |---|---|---|
-| RL-1 | 90635e0d-9f6 | **STALLED? verify, no activity for 51042 min** |
+| RL-1 | 90635e0d-9f6 | **STALLED? verify, no activity for 51111 min** |
 
 | Planned, not launched | What | Trigger |
 |---|---|---|
@@ -346,11 +346,11 @@ _Hold list (money-path groups that merge only after a clean Opus review): BREAKE
 |---|---|
 | Bot | live · loop live · level **L3** · market_open=True · profile paper · dry_run=False |
 | Account | cash **$1,061.68** · equity $1,061.68 · open positions **0** |
-| Agents and quota | **AUTH** · 5-hour window 0% (resets Fri 14:00 ET) · week 0% (resets Thu 06:00 ET) · everything stops at 95% · work owed after a limit: 0 · pinged 43 s ago |
+| Agents and quota | **AUTH** · 5-hour window 0% (resets Fri 14:00 ET) · week 0% (resets Thu 06:00 ET) · everything stops at 95% · work owed after a limit: 0 · pinged 14 s ago |
 | Trades | **today: 0 bought** (0 open now, 0 closed today) · all time: webull 67 round trips (net $-458.57) · simulator 1 round trips (net $-65.08) |
-| Option data | webull_chain **healthy** · book age 7s (measured) |
+| Option data | webull_chain **degraded** · book age 7s (measured) |
 | Antigravity | `AUDIT-DATA` 0 commit(s), no report · `AUDIT-LEARN` 0 commit(s), report · `AUDIT-RISK` 1 commit(s), report · `AUDIT-WEB` 0 commit(s), no report · `FASTER-TESTS` 0 commit(s), no report · `LLM-SHADOW` 11 commit(s), report · `LOAD-FLAKES` 1 commit(s), report · `NEWS-SWITCH-TESTFIX` 1 commit(s), no report · `NEWS-SWITCH` 0 commit(s), no report · `OVN-A-FIX` 0 commit(s), no report · `REVIEW-NEWS-FIXES` 0 commit(s), no report · `TRAIN-FF` 0 commit(s), no report · supervisor **running** · it builds in its own clone and never merges; Claude validates and the gate merges |
-| Code | `main` f63686f ≠ `base_tsla` 6a33085 · the running bot booted on `6050823` (**newer code merged, restart pending**) |
+| Code | `main` f63686f ≠ `base_tsla` 9c3bb56 · the running bot booted on `6050823` (**newer code merged, restart pending**) |
 <!-- BOT:END -->
 
 ## What is left
@@ -377,9 +377,9 @@ _Hold list (money-path groups that merge only after a clean Opus review): BREAKE
 
 | ETA (ET) | ID | What | Built by | State |
 |---|---|---|---|---|
-| est. Mon 16:05 | `DRIVE-EARLY-FOLLOW` | From the DRIVE-EARLY Opus review (none blocks): (C1) book_captured_at treats a We... | Claude | verifier refused: needs another round |
 | est. Mon 16:05 | 🔴 `WAVE-OVN-A` | OVN-A overnight shadow replay (not money path): at 15:45 the bot's own picker cho... | Claude (Antigravity retired 13 Oct 2026) | merge gate refused 02:01: CONFLICT against current ba... |
 | est. Mon 16:05 | 🔴 `OVN-A-FIX` | Rewrite the one decorative test the verifier found in OVN-A (test_a_look_taken_wi... | Claude (Antigravity retired 13 Oct 2026) | merge gate refused 02:01: CONFLICT against current ba... |
+| est. Mon 16:47 | `DRIVE-EARLY-FOLLOW` | From the DRIVE-EARLY Opus review (none blocks): (C1) book_captured_at treats a We... | Claude | verifier refused: needs another round |
 
 ### <span style="color:#d4002a">🔴 Important, queued next (14)</span>
 
@@ -528,6 +528,7 @@ The rule (CLAUDE.md): on a trading day, 09:30 to 16:00 ET, nothing is built, rev
 
 | Mon 2 Nov 10:1x ET | **Lower the opening-drive's `learning_act_threshold` (0.40) one bounded step, paper only** so the desk acts on a weaker, more "approximate" conviction score instead of staying at 0.19-ish readings all morning | "We have to become more sensitive. To this, not exact that. If it comes to approximate that, it has to buy and sell." / "Oil, can you parallelly build in a separate branch right now? And safely export and restart into this particular main branch." / "confirm that everything is working fine, then test push those and do a safe restart." / "I have told you that the main thing is all about making more trades, and making money out of it. Don't have to be like a specific to these numbers, but you can keep on which will make us money." | **My reading, correctable in one word.** Covers only this one dial: `learning_act_threshold` in `src/tbot/config.py`, moved down one step of the same size as its own prior history (0.55 -> 0.44 -> 0.40), with the guarding test updated to the new value. Build in an isolated worktree, independent verifier (clean verdict, full suite, ledger replay), merge through the gate, ONE blue-green restart only while the book is flat (confirmed flat, 0 open positions, at authorisation time). Does NOT cover: the separate `max_cost_per_contract` ($250 live) vs the $1,500 FRIDAY-MODE figure CLAUDE.md records as current -- that mismatch is still open and untouched by this row. Does NOT add a prod pin for this key: none existed before this change either (prod has shared this value by design since 17 Sep, per the key's own docstring), so prod moves with it, same as every prior step on this dial. **Not a finding and not a promise:** lowering this makes the desk act on weaker evidence, which is the opposite of what the learning-integrity rules in CLAUDE.md section 5 optimise for; CLAUDE.md section 8 says profit is never promised, and this repo's own measured history on "more trades" (Oct 16, Oct 13) found more frequency without a measured edge is more expected loss, not more money. Said here plainly because the operator's words above say "make it move" and "make us money" together, and only the first half is something this change can do.
 
+| Mon 2 Nov 11:3x ET | **Add a `news_cluster_enabled` switch (default True; set off on paper) to `src/tbot/compute/marketview.py`'s `build_view`, threaded through `src/tbot/app.py`, with a `PROD_PINNED` entry** so the desk skips scoring news clusters and goes straight to its existing structural/chart-only fallback | "It is only considering I see in the recommended in the market recommended... I think the news is not making much contribution to the markets, right? Can you remove that news and just work on just the graphs? To make money, news only when we have sudden news that it will go up, or something like that. But still, we can ignore news for now. Can you add that to the report currently running branch and safely merge?" | **My reading, correctable in one word, and recorded late — this row should have been written the moment the work was authorised, not after an independent verifier found it missing.** Covers only this: the `news_cluster_enabled` switch and its `PROD_PINNED` entry, on branch `sensitivity-2026-11-02`, same build/independent-verifier/merge-gate/flat-only-restart process as every other row here. Does NOT cover anything else on that branch beyond what the `learning_act_threshold` row above already covers, and does NOT itself authorise a merge — the merge gate (independent verifier, full suite on the actual merged result, ledger replay) still has to pass clean first. |
 Nothing else is authorised. On Fri 2 Oct 02:02 ET the operator wrote "This is not just research, it is implementation as well."; it named no item, so builds froze at 09:20 as the rule says.
 
 ---
