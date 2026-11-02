@@ -33,6 +33,10 @@ BASE_POSITION_KEYS = {
     "stop_price", "stop_fraction", "progress", "friction", "cost_floor_price", "cost_floor_gain",
     "cost_floor_clears", "cost_floor_target", "cost_floor_target_basis", "cost_floor_basis",
     "hours_held", "max_hold_hours", "exit_reason", "exit_detail",
+    # F3 (28 Oct 2026): a long-term lot's own calendar-day hold ceiling, the days actually
+    # held, its event-flatten lead, and which strategy's lot this is -- `None` for every
+    # ordinary lot, which has none of this strategy's own dials.
+    "max_hold_days", "days_held", "event_flatten_lead_days", "strategy",
 }
 WATCH_KEYS = {"marked_at", "mark_age_s", "mark_source", "mark_stale", "mark_basis",
               "received_at", "quote_stamp", "quote_age_s"}

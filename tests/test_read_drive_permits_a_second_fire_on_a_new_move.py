@@ -32,6 +32,7 @@ from tbot.data.bars import Bar, BarSeries
 from tbot.market_calendar import ET
 from tests.legacy_chart_gate import legacy_no_chart_gate  # noqa: F401
 from tests.legacy_drive_trigger import legacy_drive_trigger  # noqa: F401
+from tests.legacy_friday import LEGACY_FRIDAY
 
 # A normal Tuesday. 09:30-16:00 Eastern.
 DAY = dt.date(2026, 9, 8)
@@ -65,7 +66,7 @@ def _paper():
     """The paper defaults as they ship, with the numbers this file relies on
     asserted rather than assumed -- a later config change should fail here
     loudly, not turn these tests into tests of the window edge."""
-    cfg = load_config({})
+    cfg = load_config({}) | LEGACY_FRIDAY
     assert cfg["opening_drive_max_fires_per_day"] > 1
     assert cfg["drive_refire_min_gap_min"] == 30.0
     assert cfg["opening_drive_move_threshold"] == 0.003

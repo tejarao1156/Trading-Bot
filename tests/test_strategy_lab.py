@@ -25,6 +25,7 @@ from tbot.research.lab import (
 )
 from tbot.research.lab_journal import LabJournal
 from tbot.research.trials import TrialRegistry
+from tests.legacy_friday import LEGACY_FRIDAY
 
 # Mid-session Eastern on a full trading day, so R13 admits an order and the
 # session-end flatten is still hours away.
@@ -114,7 +115,11 @@ def view(chain):
 
 @pytest.fixture()
 def lab(tmp_path, view):
-    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
+    # The desk these books are graded against is the $250 contract cap, one position per cycle and
+    # the fifteen-trade day the fixtures were measured on; FRIDAY-MODE (19 Oct 2026) took the paper
+    # settings to $1,500 and one trade a day, and the lab's own tests are about the lab, not those
+    # nine (tests/legacy_friday.py).
+    cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)}) | LEGACY_FRIDAY
     registry = TrialRegistry(path=tmp_path / "trials.json")
     return StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
                              registry=registry, now=NOW)
@@ -2732,7 +2737,7 @@ def test_a_book_the_desk_could_not_fund_cannot_be_ready():
     """
     from tbot.research.lab import LabBook
 
-    live = load_config()
+    live = load_config() | LEGACY_FRIDAY
     fundable = LabBook.build(_live_spec(max_cost_per_contract=250.0,
                                         capital=live["capital"]))
     fundable.trades = _winning_trades("X_test")

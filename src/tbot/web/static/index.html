@@ -52,7 +52,8 @@
   body[data-tab="graphs"] #pane-graphs,body[data-tab="news"] #pane-news,
   body[data-tab="market"] #pane-market,body[data-tab="learning"] #pane-learning,
   body[data-tab="system"] #pane-system,body[data-tab="mwtsla"] #pane-mwtsla,
-  body[data-tab="mwspy"] #pane-mwspy,body[data-tab="mwqqq"] #pane-mwqqq{display:grid}
+  body[data-tab="mwspy"] #pane-mwspy,body[data-tab="mwqqq"] #pane-mwqqq,
+  body[data-tab="features"] #pane-features{display:grid}
   .pane .mcwrap{padding:0}
   /* The global strip: under the header on every tab. */
   .gstrip{position:sticky;top:var(--hdr-h,56px);z-index:19;padding:8px 18px;
@@ -456,6 +457,7 @@
     <a class="tab" data-tab="mwqqq" href="#mwqqq">QQQ MACD/RSI</a>
     <a class="tab" data-tab="learning" href="#learning">Learning</a>
     <a class="tab" data-tab="system" href="#system">System</a>
+    <a class="tab" data-tab="features" href="#features">Features</a>
   </nav>
 <main class="content">
   <div class="pane" id="pane-home" data-pane="home" role="region" aria-label="Home">
@@ -527,6 +529,15 @@
   <section class="s12" id="home-blockers">
     <h2>What is stopping a trade right now <span class="tag" id="t-block"></span></h2>
     <div id="blockers"></div>
+  </section>
+
+  <!-- Long-term strategy (LONG-TERM, 27 Oct 2026): the operator's "2 weeks to a month" rule.
+       A window onto /api/long_term: no control, no recommendation, and nothing here can reach
+       a trade. A DECISION to run the rule on paper, not a measured edge. -->
+  <section class="s12" id="longterm-sec">
+    <h2>Long-term strategy (paper) <span class="tag" id="t-longterm"></span></h2>
+    <div class="cap" id="longterm-cap">The operator decided to run this rule on paper money. This is not a measured edge.</div>
+    <dl class="kv" id="longterm"></dl>
   </section>
 
   <!-- MACD/RSI (paper): the operator's own reversal rule (18 Oct 2026), one row per closed
@@ -1073,6 +1084,27 @@
     <div class="scroll" style="max-height:180px">
       <table><tbody id="cycles"></tbody></table>
     </div>
+  </section>
+  </div>
+  <div class="pane" id="pane-features" data-pane="features" role="region" aria-label="Features">
+  <!-- Read-only, like every other tab on this page (CLAUDE.md section 7): no
+       button, no form, no input anywhere here. One table, naming every
+       trading strategy and exit/risk feature this bot ships and whether it
+       is actually live, built and wired but off or record-only, or never
+       built -- derived from /api/strategy_status at load time, never a
+       fixed list baked into this file. -->
+  <section class="s12">
+    <h2>Strategies and features <span class="tag" id="t-stratfeatures"></span></h2>
+    <div class="muted" style="font-size:10px;margin-bottom:6px">Status is read from the
+      running configuration each time this loads. Green is live, orange is built and
+      wired but currently off or record-only, grey is never built.</div>
+    <div class="scroll" style="max-height:560px">
+      <table><thead><tr><th>Name</th><th>Status</th>
+        <th style="text-align:left">What it does</th>
+        <th style="text-align:left">Evidence</th></tr></thead>
+        <tbody id="stratfeatures"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="stratfeatures-note"></div>
   </section>
   </div>
 </main>
@@ -4615,6 +4647,33 @@ function renderMacdRsiRows(d){
   tb.innerHTML=rows.length?drawn
     :row("The rule has not evaluated a closed five-minute bar on "+String(d.day||"this date")+" yet.");
 }
+function renderLongTerm(d){
+  // Read only (LONG-TERM, 27 Oct 2026): this block shows data served by /api/long_term and
+  // nothing else. It has no button and no field that could reach a trade.
+  const el=$("longterm"); if(!el) return;
+  const tag=$("t-longterm"), cap=$("longterm-cap");
+  if(d==null){
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">/api/long_term did not answer. Nothing here is current.</dt>';
+    tag.textContent="no reading"; cap.textContent="No reading. /api/long_term did not answer."; return;
+  }
+  if(d.available===false){
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">'+esc(d.note||"not available")+'</dt>';
+    tag.textContent="not available"; return;
+  }
+  tag.textContent=(d.enabled?"ON":"OFF")+" · "+String(d.n_open||0)+" open";
+  cap.textContent=String(d.paper_experiment||"PAPER EXPERIMENT, NOT A MEASURED EDGE.");
+  const R=[];
+  const add=(a,b)=>R.push(`<dt>${esc(a)}</dt><dd>${esc(String(b))}</dd>`);
+  add("Switch (paper only)", d.enabled?"ON":"OFF");
+  add("Open positions", d.n_open);
+  add("Closed trades", d.n_closed_trades);
+  add("Sample", d.label||"");
+  for(const p of (d.open_positions||[])){
+    add(String(p.occ_symbol||"?")+" ("+String(p.side||"?")+")",
+        "qty "+String(p.quantity)+" @ "+String(p.avg_cost));
+  }
+  el.innerHTML=R.join("");
+}
 function renderMacdRsi(d){
   const el=$("macdrsi"); if(!el) return;
   const tag=$("t-macdrsi"), asof=$("macdrsi-asof"), note=$("macdrsi-note");
@@ -4794,9 +4853,25 @@ function renderCostGate(cg){
         +`(${esc(String(rs[k]||"unknown"))})</span>`).join(" · ")
       +(rb.problem?`<br><b>${esc(rb.problem)}</b>`:"");
   }
-  el.className="cap"+((cg.problem||(cp&&cp.problem)||(ed&&ed.problem)||(rb&&rb.problem))?" warn":"");
+  // FRIDAY-MODE (19 Oct 2026), from the same reading the boot logs: the nine keys the operator
+  // moved with the source of each, the take-profit and friction ceiling the dearest contract is
+  // held to (inside `cg.text`), a stale row with the command that clears it, and a sentence when
+  // the drive's window is wider than the chain fetch. Server-decided: the page computes nothing.
+  const fr=cg.friday||null;
+  let fridayLine="";
+  if(fr&&fr.values){
+    const fw=fr.what||{}, fs=fr.sources||{}, fst=new Set(fr.stale||[]);
+    fridayLine="<br>Friday mode: "+esc(fr.text||"")+" · "
+      +(fr.keys||Object.keys(fr.values)).map(k=>
+        `<span title="${esc(String(fw[k]||""))}"${fst.has(k)?' style="color:var(--warn)"':""}>`
+        +`${esc(k)} = ${esc(String(fr.values[k]))} (${esc(String(fs[k]||"unknown"))})</span>`).join(" · ")
+      +(fr.problem?`<br><b>${esc(fr.problem)}</b>`:"")
+      +(fr.coverage_problem?`<br><b>${esc(fr.coverage_problem)}</b>`:"");
+  }
+  el.className="cap"+((cg.problem||(cp&&cp.problem)||(ed&&ed.problem)||(rb&&rb.problem)
+    ||(fr&&(fr.problem||fr.coverage_problem)))?" warn":"");
   el.innerHTML=esc(head)+esc(cg.text||"")+".<br>"+parts.join(" · ")
-    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+capsLine+decayLine+richLine;
+    +(cg.problem?`<br><b>${esc(cg.problem)}</b>`:"")+capsLine+fridayLine+decayLine+richLine;
 }
 
 // Open positions, as one chip beside the money. "Open now", not "opened today".
@@ -4989,6 +5064,37 @@ function renderFeatures(f){
     return `<tr><td>${esc(x.name)}</td><td>${cell}</td>`
       +`<td class="muted">${x.since==null?"—":x.since}</td></tr>`;
   }).join("");
+}
+
+// The Features tab: every trading strategy and exit/risk feature, with a
+// coloured badge for live/built_off/not_built -- read from
+// /api/strategy_status at refresh time, never a list kept on this page.
+const STRAT_BADGE={live:"live",built_off:"warn",not_built:""};
+const STRAT_LABEL={live:"LIVE",built_off:"BUILT, OFF / RECORD-ONLY",not_built:"NOT BUILT"};
+function renderStrategyStatus(d){
+  const tb=$("stratfeatures"); if(!tb) return;
+  const tag=$("t-stratfeatures"), note=$("stratfeatures-note");
+  if(d==null){
+    tb.innerHTML='<tr><td colspan="4" class="empty">/api/strategy_status did not answer</td></tr>';
+    tag.textContent=""; if(note) note.textContent=""; return;
+  }
+  const rows=d.features;
+  if(d.available===false||!Array.isArray(rows)){
+    tb.innerHTML=`<tr><td colspan="4" class="empty">${esc(d.note||"the strategy catalogue could not be read")}</td></tr>`;
+    tag.textContent="unreadable"; if(note) note.textContent=""; return;
+  }
+  const c=d.counts||{};
+  tag.textContent=`${c.live||0} live · ${c.built_off||0} built, off or record-only · `
+    +`${c.not_built||0} not built`;
+  tb.innerHTML=rows.map(r=>{
+    const cls=STRAT_BADGE[r.status]||"";
+    const badge=STRAT_LABEL[r.status]||esc(String(r.status));
+    return `<tr><td>${esc(r.name)}</td>`
+      +`<td><span class="chip${cls?" "+cls:""}">${badge}</span></td>`
+      +`<td class="muted">${esc(r.description)}</td>`
+      +`<td class="muted">${esc(r.evidence)}</td></tr>`;
+  }).join("");
+  if(note) note.textContent=String(d.note||"");
 }
 
 // Every read carries a timeout. With none, one hung request held the whole
@@ -5541,7 +5647,7 @@ function renderForecast(fc){
 // `window.location`: the fake DOM the node tests run in). A page that cannot
 // tell draws EVERY pane, which is also the safe answer.
 // ============================================================================
-const TABS=["home","trades","graphs","news","market","mwtsla","mwspy","mwqqq","learning","system"];
+const TABS=["home","trades","graphs","news","market","mwtsla","mwspy","mwqqq","learning","system","features"];
 const TAB_KEY="tbot.tab";
 let currentTab=null;
 let lastD=null;           // the reads of the last refresh, redrawn when a tab opens
@@ -6720,11 +6826,12 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 41 GETs per refresh (/api/money_confidence, then /api/intraday for
+  // times. 44 GETs per refresh (/api/money_confidence, then /api/intraday for
   // the Graphs tab's TSLA chart, then UI-2b's /api/exit_arms,
   // /api/cost_alternatives and /api/switches, then EV-2's /api/event_study,
   // then PM-B's /api/premarket, then the daily research run's /api/research_daily, then the MACD/RSI
-  // block's /api/macd_rsi).
+  // block's /api/macd_rsi and /api/watch_macd_rsi, then LONG-TERM's /api/long_term,
+  // then the Features tab's /api/strategy_status).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -6761,6 +6868,10 @@ async function refresh(){
   D.mr=mr;
   // The MACD/RSI pages tab: ONE read that answers for all three symbols, drawn only on that tab.
   D.mw=await get("/api/watch_macd_rsi?symbol=all");
+  // Long-term strategy (LONG-TERM, 27 Oct 2026): one more read, drawn on Home beside MACD/RSI.
+  D.lt=await get("/api/long_term");
+  // The Features tab's strategy/feature catalogue: one more read, drawn only on that tab.
+  D.ss=await get("/api/strategy_status");
   lastD=D;
   paint(D);
 }
@@ -6786,9 +6897,11 @@ function paint(D){
   dr("system","protection",()=>renderProtection(pv),"row");
   dr("home","ddkv",()=>renderDrawdown(dd));
   dr("home","blockers",()=>renderBlockers(bl)); dr("system","resilience",()=>renderResilience(rs));
+  dr("home","longterm",()=>renderLongTerm(D.lt));
   dr("home","macdrsi",()=>renderMacdRsi(D.mr));
   dr("home","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("market","watchlist",()=>renderWatchlist(wl),"row"); dr("system","features",()=>renderFeatures(ft),"row");
+  dr("features","stratfeatures",()=>renderStrategyStatus(D.ss),"row");
   dr("learning","lab",()=>renderLab(lb),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("trades","trades",()=>renderTrades(tr,pl),"row");
   dr("market","positions",()=>renderPositions(pos,acct,mk,fr,st),"row");

@@ -44,6 +44,7 @@ from tbot.compute.decision import (
 from tbot.compute.flow import compute_flow, interval_flow
 from tbot.compute.freshmark import refusal_reason
 from tbot.compute.gex import compute_gex, gamma_profile, zero_gamma_level
+from tbot.compute.long_term import profile_from_config as long_term_profile_from_config
 from tbot.compute.polarity import direction_for_cluster
 from tbot.compute.timeto import market_date
 from tbot.compute.watchlist import MIN_SAMPLE, Trigger
@@ -52,6 +53,7 @@ from tbot.data.chain import ChainSnapshot
 from tbot.data.events import (
     Timing,
     classify_timing,
+    earnings_blackout_mode,
     is_in_event_window,
     upcoming_events,
 )
@@ -92,7 +94,7 @@ from tbot.ops.health import SourceRegistry
 from tbot.research.lab_heartbeat import sentence as lab_sentence
 from tbot.risk.cost_gate import cost_gate
 from tbot.risk.drawdown import CLEAR_COMMAND, float_state
-from tbot.risk.exits import ExitRules, trading_hours_between
+from tbot.risk.exits import ExitRules, quick_profit_target, trading_hours_between
 from tbot.risk.losing_streak import (
     CLEAR_COMMAND as STREAK_CLEAR_COMMAND,
 )
@@ -6944,8 +6946,9 @@ _SWITCH_WHAT: dict[str, str] = {
         "whatever a row says. The operator's decision, not a finding; it sells on noise and "
         "cuts some winners."),
     "quick_profit_enabled": (
-        "Quick profit: sells a long lot as soon as its BID is quick_profit_dollars above the "
-        "price paid (a fresh, printed bid only), instead of waiting for +50% or the clock. "
+        "Quick profit: sells a long lot as soon as its BID is the larger of quick_profit_dollars "
+        "and quick_profit_fraction of the price paid above that price (a fresh, printed bid "
+        "only), instead of waiting for +50% or the clock; the cost gate reads the same number. "
         "Paper only: a prod profile runs with it off. Off puts the old exit ladder back; the "
         "cost gate then reads target_friction_multiple, so set that to 10 with it."),
     "learning_mode": (
@@ -6980,9 +6983,12 @@ _SWITCH_WHAT: dict[str, str] = {
         "this switch to OFF. A settings row cannot change this. The operator decided to run "
         "this rule. This is NOT a measured edge. The 8-year study of this repository found "
         "+0.58 bp at 30 minutes (t +0.25) for a similar entry. The same study found -4.77 bp "
-        "(t -1.68) for a sell-on-reversal exit. Rule R17 refuses every order from Mon 19 to "
-        "Thu 22 Oct 2026. TSLA reports earnings on 21 Oct after the close. The first possible "
-        "order is on Fri 23 Oct. To stop this strategy, set the settings row macd_rsi_enabled "
+        "(t -1.68) for a sell-on-reversal exit. Rule R17 guards the Tesla report of 21 Oct 2026, "
+        "after the close. In full mode, R17 refuses every order from Mon 19 to Thu 22 Oct, so "
+        "the first possible order is Fri 23 Oct. In same-day mode, the paper default since 19 "
+        "Oct, R17 refuses only from 14:00 ET on 21 Oct until the report. In that mode the "
+        "session-end flatten closes every lot the same day. The R17 row of this page shows the "
+        "mode in force. To stop this strategy, set the settings row macd_rsi_enabled "
         "to false, and then restart."),
     "macd_rsi_indicator_exit_enabled": (
         "MACD/RSI indicator exit. This switch controls one sell rule. This rule runs on paper "
@@ -7215,6 +7221,7 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
             CAP_KEYS,
             COST_GATE_KEYS,
             ENTRY_DECAY_KEYS,
+            FRIDAY_KEYS,
             RICH_BAND_KEYS,
             cost_gate_reading,
         )
@@ -7227,7 +7234,10 @@ def _cost_gate_payload(cfg: Mapping[str, Any], env: Mapping[str, str],
         # And the entry decay horizon (DECAY-HORIZON, 13 Oct 2026), whose ceiling in percent of
         # premium a day is part of the same reading the boot logs. And the opening drive's
         # rich-expiry band (DRIVE-NEXT-BEST, 13 Oct 2026), the same reading again.
-        for key in (*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS):
+        # And FRIDAY-MODE's six keys (19 Oct 2026; three trade/fire counts reverted 27 Oct 2026),
+        # whose stale rows are said in the same panel.
+        for key in (*COST_GATE_KEYS, *CAP_KEYS, *ENTRY_DECAY_KEYS, *RICH_BAND_KEYS,
+                    *FRIDAY_KEYS):
             built_in = DEFAULTS.get(key)
             if key in pinned:
                 sources[key] = "environment"
@@ -7266,6 +7276,24 @@ def _chart_gate_mode_detail(cfg: Mapping[str, Any]) -> str:
                 f"The row back to the veto: chart_gate_mode veto.")
     except Exception as exc:                          # a panel never raises
         return f"the effective mode could not be read: {type(exc).__name__}"
+
+
+def _earnings_blackout_detail(cfg: Mapping[str, Any], rows_table: Mapping[str, Any] | None,
+                              env: Mapping[str, str], now: dt.datetime) -> str:
+    """R17's EARNINGS window mode for the Switches page: the effective mode, where it came from,
+    the next report and the cut-off (R17-SAME-DAY, 19 Oct 2026). ``earnings_blackout_mode`` is a
+    word and not a switch, so it has no row of its own; it is said on the R17 row, the one this
+    page already lists, in the boot line's own words (``tbot.risk.r17_report``), so the log and
+    the page cannot differ. Never raises."""
+    try:
+        from tbot.risk.r17_report import earnings_blackout_reading
+
+        reading = earnings_blackout_reading(cfg, DEFAULTS, rows_table or {}, env, now=now)
+        extra = "; ".join(reading["notes"])
+        return (f"R17 earnings window: {reading['text']}. [{reading['key']}="
+                f"{reading['value']!r}, {reading['source']}{', ' + extra if extra else ''}]")
+    except Exception as exc:                          # a panel never raises
+        return f"the R17 earnings window mode could not be read: {type(exc).__name__}"
 
 
 def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
@@ -7320,6 +7348,8 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
         detail: str | None = None
         if key == "chart_gate_enabled":
             detail = _chart_gate_mode_detail(cfg)
+        elif key == "deliveries_blackout_intraday":
+            detail = _earnings_blackout_detail(cfg, rows_table, env, now)
         rows.append({
             "name": key, "env": env_name, "kind": "config", "state": label,
             "source": source, "default": _switch_label(default),
@@ -7357,6 +7387,215 @@ def _switches_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]
         "note": ("Read from the configuration this process is running with. This page "
                  "changes nothing: to change a switch, put the line shown in .env and "
                  "restart. A TBOT_ line outranks a settings-table row."),
+    }
+
+
+# ---------------------------------------------------------- strategy status
+# The three states the Features tab reports. Declared once so the endpoint,
+# the row builder and the tests all name the same three strings rather than
+# three independent copies that can drift apart.
+STRATEGY_LIVE = "live"
+STRATEGY_BUILT_OFF = "built_off"
+STRATEGY_NOT_BUILT = "not_built"
+STRATEGY_STATES = (STRATEGY_LIVE, STRATEGY_BUILT_OFF, STRATEGY_NOT_BUILT)
+
+
+def _strategy_cfg_bool(cfg: Mapping[str, Any], key: str) -> bool:
+    """The resolved value of a boolean switch, exactly as this process runs it.
+
+    ``cfg`` is ``state.config`` -- already ``load_config()`` plus
+    ``enforce_profile()``'s profile pins (``PROD_PINNED``, ``LONG_TERM_PINNED``,
+    ``MACD_RSI_WATCH_PINNED``, ...), so a prod profile reads here exactly what
+    it would trade on rather than a value this function reconstructs a second
+    time. The only hand-written fallback is ``config.DEFAULTS`` itself, read
+    live rather than copied, so a default that moves in ``config.py`` moves
+    this row too without anyone remembering to update a list kept here.
+    """
+    return cfg.get(key, DEFAULTS.get(key)) is True
+
+
+def _strategy_cfg_str(cfg: Mapping[str, Any], key: str) -> str:
+    value = cfg.get(key, DEFAULTS.get(key))
+    return "" if value is None else str(value)
+
+
+def _strategy_status_rows(state: DashboardState) -> list[dict[str, Any]]:
+    """One row per trading strategy or exit/risk feature this bot ships.
+
+    Every ``status`` is computed from ``state.config`` -- the same resolved
+    configuration ``/api/switches`` reads -- at request time, never asserted:
+    flip the key that gates a row and the row flips with it, which is the
+    difference between reading live config and shipping a list that goes
+    stale the day a default changes. ``built_off`` covers two shapes CLAUDE.md
+    section 4 both treats the same way: a dial shipped OFF
+    (``loser_cut_enabled``) and a dial that is ON but only ever records rather
+    than acting (``chart_gate_mode: record``; the SPY/QQQ watch, which places
+    no real order at any setting of its flag). ``long_term`` additionally
+    checks that a ``long_term_log`` is actually attached to this process,
+    because a flag reading True while nothing is wired to record its lots is
+    exactly the "the flag says true" failure this page exists to avoid
+    (BLIND-RUN-BCD-W5 survivor 10, on the strategy lab and the Postgres
+    mirror reading configuration rather than the process).
+    """
+    cfg = state.config or {}
+    rows: list[dict[str, Any]] = []
+
+    opening_drive_on = _strategy_cfg_bool(cfg, "opening_drive_enabled")
+    rows.append({
+        "name": "opening_drive",
+        "description": ("Buys a TSLA call or put just after the open when "
+                         "price, volume and option flow agree on a "
+                         "direction."),
+        "status": STRATEGY_LIVE if opening_drive_on else STRATEGY_BUILT_OFF,
+        "evidence": f"opening_drive_enabled={opening_drive_on!r} in the running config.",
+    })
+
+    macd_rsi_on = _strategy_cfg_bool(cfg, "macd_rsi_enabled")
+    rows.append({
+        "name": "macd_rsi",
+        "description": ("Trades TSLA options off a MACD/RSI reversal signal "
+                         "on 5-minute bars."),
+        "status": STRATEGY_LIVE if macd_rsi_on else STRATEGY_BUILT_OFF,
+        "evidence": f"macd_rsi_enabled={macd_rsi_on!r} in the running config.",
+    })
+
+    long_term_on = _strategy_cfg_bool(cfg, "long_term_enabled")
+    long_term_wired = getattr(state, "long_term_log", None) is not None
+    if long_term_on and long_term_wired:
+        long_term_status = STRATEGY_LIVE
+        long_term_evidence = ("long_term_enabled=True and this process has a "
+                               "long_term_log attached (the writer app.build() "
+                               "wires the proposer to), so it can open and "
+                               "track a multi-week lot.")
+    elif long_term_on:
+        long_term_status = STRATEGY_BUILT_OFF
+        long_term_evidence = ("long_term_enabled=True but no long_term_log is "
+                               "attached to this process, so the flag alone "
+                               "is not evidence the strategy can actually "
+                               "record a lot.")
+    else:
+        long_term_status = STRATEGY_BUILT_OFF
+        long_term_evidence = f"long_term_enabled={long_term_on!r} in the running config."
+    rows.append({
+        "name": "long_term",
+        "description": ("Holds a TSLA call or put for 2 to 4+ weeks, aiming "
+                         "for a 15% gain, instead of trading same-day."),
+        "status": long_term_status,
+        "evidence": long_term_evidence,
+    })
+
+    watch_on = _strategy_cfg_bool(cfg, "macd_rsi_watch_enabled")
+    rows.append({
+        "name": "macd_rsi_watch_spy_qqq",
+        "description": ("Watches SPY and QQQ for the same MACD/RSI reversal "
+                         "signal and records what a trade would have done. "
+                         "It never places a real SPY or QQQ order."),
+        # Always built_off, at either value of the flag: the watcher
+        # (`MacdRsiWatcher`) is wired into the cycle and "places no order" by
+        # app.py's own comment, and no code path anywhere in this repository
+        # submits a real SPY or QQQ order, so no setting of this flag can
+        # make this row LIVE.
+        "status": STRATEGY_BUILT_OFF,
+        "evidence": (f"macd_rsi_watch_enabled={watch_on!r}; wired into the "
+                     "cycle every tick (app._run_macd_rsi_watcher), but the "
+                     "live trading path has no order route for SPY or QQQ at "
+                     "all -- record-only by construction, not by this "
+                     "switch."),
+    })
+
+    giveback_on = _strategy_cfg_bool(cfg, "giveback_enabled")
+    rows.append({
+        "name": "giveback_exit",
+        "description": ("Sells a winning lot once the fresh bid gives back "
+                         "a quarter of its peak gain from the highest bid "
+                         "seen since the fill."),
+        "status": STRATEGY_LIVE if giveback_on else STRATEGY_BUILT_OFF,
+        "evidence": f"giveback_enabled={giveback_on!r} in the running config.",
+    })
+
+    chart_gate_on = _strategy_cfg_bool(cfg, "chart_gate_enabled")
+    chart_gate_mode = _strategy_cfg_str(cfg, "chart_gate_mode")
+    chart_gate_status = (STRATEGY_LIVE if chart_gate_on and chart_gate_mode == "veto"
+                          else STRATEGY_BUILT_OFF)
+    rows.append({
+        "name": "chart_gate_macd_rsi",
+        "description": ("Reads a candidate's own moving-average and RSI "
+                         "channel before the opening drive buys it."),
+        "status": chart_gate_status,
+        "evidence": (f"chart_gate_enabled={chart_gate_on!r}, "
+                     f"chart_gate_mode={chart_gate_mode!r} -- only "
+                     "chart_gate_mode='veto' actually blocks a trade; "
+                     "'record' logs the read and changes no decision."),
+    })
+
+    loser_cut_on = _strategy_cfg_bool(cfg, "loser_cut_enabled")
+    rows.append({
+        "name": "loser_cut",
+        "description": ("Cuts a long lot early if it has not printed a bid "
+                         "at least $5 above the price paid within 10 trading "
+                         "minutes."),
+        "status": STRATEGY_LIVE if loser_cut_on else STRATEGY_BUILT_OFF,
+        "evidence": f"loser_cut_enabled={loser_cut_on!r} in the running config.",
+    })
+
+    quick_profit_on = _strategy_cfg_bool(cfg, "quick_profit_enabled")
+    rows.append({
+        "name": "quick_profit_exit",
+        "description": ("Sells a winning lot early once it reaches a quick "
+                         "profit target that scales with the price paid."),
+        "status": STRATEGY_LIVE if quick_profit_on else STRATEGY_BUILT_OFF,
+        "evidence": f"quick_profit_enabled={quick_profit_on!r} in the running config.",
+    })
+
+    blackout_mode = _strategy_cfg_str(cfg, "earnings_blackout_mode")
+    rows.append({
+        "name": "r17_same_day",
+        "description": ("Allows a new position inside an earnings blackout "
+                         "window on the report's own trading day, as long as "
+                         "it is flattened the same session."),
+        "status": STRATEGY_LIVE if blackout_mode == "same_day" else STRATEGY_BUILT_OFF,
+        "evidence": f"earnings_blackout_mode={blackout_mode!r} in the running config.",
+    })
+
+    protective_on = _strategy_cfg_bool(cfg, "protective_orders_enabled")
+    rows.append({
+        "name": "standing_sell_protective_stop",
+        "description": ("Rests a real stop-limit order at the broker so a "
+                         "position is still protected if this process stops "
+                         "running."),
+        "status": STRATEGY_LIVE if protective_on else STRATEGY_BUILT_OFF,
+        "evidence": f"protective_orders_enabled={protective_on!r} in the running config.",
+    })
+
+    rows.append({
+        "name": "multi_leg_spreads",
+        "description": ("Multi-leg structures such as iron condors or "
+                         "vertical spreads, named in research as a candidate "
+                         "lead."),
+        "status": STRATEGY_NOT_BUILT,
+        "evidence": ("no config key, proposer or order path for a multi-leg "
+                     "position exists anywhere in src/tbot; every strategy "
+                     "here only ever buys a single long call or put."),
+    })
+
+    return rows
+
+
+def _strategy_status_payload(state: DashboardState) -> dict[str, Any]:
+    """The body of ``GET /api/strategy_status``. Never raises."""
+    rows = _strategy_status_rows(state)
+    counts = {s: sum(1 for r in rows if r["status"] == s) for s in STRATEGY_STATES}
+    return {
+        "available": True,
+        "features": rows,
+        "states": list(STRATEGY_STATES),
+        "counts": counts,
+        "note": ("Read from the configuration this process is running with, at "
+                 "request time. `live` means the switch(es) that gate it are on "
+                 "for this process's own profile; `built_off` means the code "
+                 "exists and is wired into the cycle but is currently off, or "
+                 "runs record-only and places no real order; `not_built` means "
+                 "no implementation exists at all. This page changes nothing."),
     }
 
 
@@ -8244,6 +8483,11 @@ def create_app(state: DashboardState) -> FastAPI:
         # that raised because an engine had not ticked yet would be a dashboard
         # that dies exactly when the bot is starting up.
         looks = state.exit_looks or {}
+        # F3 (28 Oct 2026): which lots are this strategy's own, read the SAME way
+        # `tbot.web.long_term_view.payload` already does -- `LongTermLog.lot_side`, never
+        # raising. `None` with no runtime wired (the strategy off, or a hand-built state),
+        # exactly as `Engine._is_long_term_lot` defaults when its own hook is unwired.
+        long_term_log = getattr(state, "long_term_log", None)
         for pos in pf.open_positions:
             look = looks.get(pos.occ_symbol)
             mark = marks.get(pos.occ_symbol)
@@ -8251,6 +8495,10 @@ def create_app(state: DashboardState) -> FastAPI:
             friction = quote.round_trip_friction() if quote else None
             entry = pos.avg_cost
             size = max(abs(pos.quantity), 1)
+            try:
+                long_term_side = long_term_log.lot_side(pos) if long_term_log is not None else None
+            except Exception:
+                long_term_side = None
 
             # The two price limits, on the engine's own comparison and rounded
             # in the direction that fires. See `_trigger_cent`.
@@ -8272,7 +8520,12 @@ def create_app(state: DashboardState) -> FastAPI:
             # first on nearly every contract this account can afford; the page used to
             # show only the +50% line, a trigger the position would not reach.
             quick_on = bool(getattr(rules, "quick_profit_enabled", False))
-            quick_dollars = float(getattr(rules, "quick_profit_dollars", 0.0) or 0.0)
+            # The lot's take-profit is the larger of the flat dollars and `quick_profit_fraction`
+            # of the price paid (FRIDAY-MODE): the very function the ladder sells at and R6
+            # compares friction against, so the price on the page is a price the ladder fires on.
+            quick_dollars = quick_profit_target(
+                float(getattr(rules, "quick_profit_dollars", 0.0) or 0.0),
+                getattr(rules, "quick_profit_fraction", 0.0), entry)
             quick_price = (_quick_profit_cent(entry, quick_dollars)
                            if quick_on and pos.quantity > 0 else None)
 
@@ -8289,6 +8542,26 @@ def create_app(state: DashboardState) -> FastAPI:
                           if friction is not None and entry > 0 else None)
             clears_floor = None if floor_gate is None else floor_gate.ok
 
+            # The values the row dict reads, as plain names rather than inlined -- so the
+            # long-term branch below can override exactly these and nothing else (F3, 28 Oct
+            # 2026). The ordinary path's own values, unchanged.
+            target_fraction = rules.target_fraction
+            stop_fraction = rules.stop_fraction
+            target_basis = (f"+{rules.target_fraction:.0%} from the "
+                            f"${entry:.2f} entry -- the exit rule that "
+                            f"fires, from {rules_from}")
+            quick_profit_basis = (
+                f"sold when the BID is ${quick_dollars:.2f} a contract above the "
+                f"${entry:.2f} paid -- the exit rule that fires first, from {rules_from}"
+                if quick_price is not None else None)
+            cost_floor_basis = (
+                f"{multiple:g}x measured round-trip friction -- the cost "
+                f"gate on opening (R6), not an exit trigger"
+                if floor_gain is not None else
+                "no quote in this cycle's book to measure the spread from")
+            max_hold_hours_value = rules.max_hold_hours
+            strategy_label = None
+
             # The clock is shown beside the price limits because it fires too:
             # of the five exits in this bot's ledger, two were TARGET, two were
             # TIME and one was STOP. Five is far below the thirty-observation
@@ -8300,6 +8573,65 @@ def create_app(state: DashboardState) -> FastAPI:
                     held_h = trading_hours_between(pos.opened_at, now)
                 except ValueError:
                     held_h = None       # a naive timestamp is an error, not a 0
+
+            # F3 (28 Oct 2026): a long-term lot's own numbers, not the shared ladder's.
+            # Everything above this block is computed first and then OVERRIDDEN here rather
+            # than branched around, so the ordinary path (every other lot, and every existing
+            # test) stays byte for byte unchanged. Before this fix the page showed the shared
+            # ladder's +50%/quick-profit/-25%/1-hour fields for a long-term lot -- numbers its
+            # own exit (`tbot.risk.long_term_exits.decide`) never reads at all (CLAUDE.md
+            # section 7: "stale data is always visibly stale" applies to the WRONG rule shown
+            # as confidently as it does to a stale one).
+            max_hold_days = None
+            days_held = None
+            event_flatten_lead_days = None
+            if long_term_side is not None:
+                prof = long_term_profile_from_config(state.config)
+                target_price = _trigger_cent(entry, prof.take_profit_fraction, up=True)
+                stop_price = _trigger_cent(entry, prof.stop_fraction, up=False)
+                target_gain = ((target_price - entry) * 100.0 * size
+                               if target_price is not None else None)
+                progress = None
+                if target_price is not None and mark is not None and target_price > entry:
+                    progress = max(0.0, min(1.0, (mark - entry) / (target_price - entry)))
+                target_fraction = prof.take_profit_fraction
+                stop_fraction = prof.stop_fraction
+                target_basis = (f"+{prof.take_profit_fraction:.0%} from the ${entry:.2f} "
+                                f"entry -- this strategy's OWN target "
+                                f"(long_term_take_profit_fraction), not the shared ladder's")
+                # The quick-profit tier never reads a long-term lot (cost_gate.py bypasses it
+                # for this strategy, and long_term_exits.decide has no notion of it either):
+                # showing it would be exactly the F3 defect, so it is None here, not a number.
+                quick_price = None
+                quick_dollars = 0.0
+                quick_profit_basis = None
+                # R6's own answer for THIS lot (`cost_gate(..., long_term=True)`): its stated
+                # target stands alone, never gated against the ladder's +50% or the tier --
+                # the same call `tbot.app._long_term_intents` makes at entry time.
+                floor_gate = (cost_gate(friction, entry, state.config,
+                                       stated_target=target_gain, long_term=True)
+                              if friction is not None and entry > 0
+                              and target_gain is not None else None)
+                clears_floor = None if floor_gate is None else floor_gate.ok
+                cost_floor_basis = (
+                    "the long-term strategy's own stated target, held alone against "
+                    "measured round-trip friction (R6, long_term=True) -- not the shared "
+                    "ladder's +50%/quick-profit tier"
+                    if floor_gate is not None else
+                    "no quote in this cycle's book to measure the spread from")
+                # The shared ladder's hour clock does not apply to this strategy at all
+                # (`long_term_exits.decide` has no `max_hold_hours` rung); shown as `None`
+                # rather than a number from a rule that cannot fire, with the real calendar
+                # ceiling served as `max_hold_days`/`days_held` instead.
+                max_hold_hours_value = None
+                strategy_label = "long_term"
+                if pos.opened_at is not None:
+                    try:
+                        days_held = (now - pos.opened_at).total_seconds() / 86400.0
+                    except TypeError:
+                        days_held = None
+                max_hold_days = prof.max_hold_days
+                event_flatten_lead_days = prof.event_flatten_lead_days
 
             row = {
                 "symbol": pos.occ_symbol,
@@ -8325,21 +8657,17 @@ def create_app(state: DashboardState) -> FastAPI:
                 # keeps working, and now holding the number that actually fires.
                 "target_price": round(target_price, 2) if target_price else None,
                 "target_gain": round(target_gain, 2) if target_gain else None,
-                "target_fraction": rules.target_fraction,
-                "target_basis": (f"+{rules.target_fraction:.0%} from the "
-                                 f"${entry:.2f} entry -- the exit rule that "
-                                 f"fires, from {rules_from}"),
+                "target_fraction": target_fraction,
+                "target_basis": target_basis,
                 # QUICK-PROFIT, served as what it is: a BID, not a mark. `None` when the
-                # tier is off, so the page draws nothing rather than a stale promise.
+                # tier is off, so the page draws nothing rather than a stale promise. Also
+                # `None` for a long-term lot (F3, 28 Oct 2026): that tier never reads one.
                 "quick_profit_price": (round(quick_price, 2)
                                        if quick_price is not None else None),
                 "quick_profit_dollars": quick_dollars if quick_price is not None else None,
-                "quick_profit_basis": (
-                    f"sold when the BID is ${quick_dollars:.2f} a contract above the "
-                    f"${entry:.2f} paid -- the exit rule that fires first, from {rules_from}"
-                    if quick_price is not None else None),
+                "quick_profit_basis": quick_profit_basis,
                 "stop_price": round(stop_price, 2) if stop_price else None,
-                "stop_fraction": rules.stop_fraction,
+                "stop_fraction": stop_fraction,
                 "progress": round(progress, 3) if progress is not None else None,
                 "friction": round(friction, 2) if friction else None,
                 # Kept, and labelled for what it is. It is not a trigger and
@@ -8350,19 +8678,24 @@ def create_app(state: DashboardState) -> FastAPI:
                                     if floor_gain is not None else None),
                 "cost_floor_clears": clears_floor,
                 # The target R6 holds the position to, and which term it is (the quick-profit
-                # tier, the ladder's +50%, or the stated one): so the page can say what "clears"
+                # tier, the ladder's +50%, the stated one, or -- for a long-term lot, F3, 28
+                # Oct 2026 -- its own stated target alone): so the page can say what "clears"
                 # was judged against.
                 "cost_floor_target": (round(floor_gate.target, 2)
                                       if floor_gate is not None else None),
                 "cost_floor_target_basis": (floor_gate.whose
                                             if floor_gate is not None else None),
-                "cost_floor_basis": (
-                    f"{multiple:g}x measured round-trip friction -- the cost "
-                    f"gate on opening (R6), not an exit trigger"
-                    if floor_gain is not None else
-                    "no quote in this cycle's book to measure the spread from"),
+                "cost_floor_basis": cost_floor_basis,
                 "hours_held": round(held_h, 2) if held_h is not None else None,
-                "max_hold_hours": rules.max_hold_hours,
+                "max_hold_hours": max_hold_hours_value,
+                # F3 (28 Oct 2026): a long-term lot's own calendar-day hold ceiling and
+                # event-flatten lead -- `None` for every other lot, which has neither.
+                "max_hold_days": max_hold_days,
+                "days_held": round(days_held, 2) if days_held is not None else None,
+                "event_flatten_lead_days": event_flatten_lead_days,
+                # Which strategy opened this lot, when known -- `None` for every lot no
+                # strategy-specific log claims (the ordinary drive/MACD-RSI/desk path).
+                "strategy": strategy_label,
                 # Why this position is still open, in the exit engine's own
                 # words. Without it a trend-extended hold is indistinguishable
                 # on the page from a stuck one: hours_held passes
@@ -9170,7 +9503,8 @@ def create_app(state: DashboardState) -> FastAPI:
             assess_data(view.snapshot, band=TradeableBand.from_config(state.config))
             if view.snapshot is not None else None
         )
-        window = is_in_event_window(now)
+        window = is_in_event_window(
+            now, earnings_mode=earnings_blackout_mode(state.config))
 
         # Feeds return large archives: measured median item age across eight
         # live sources was 10 days. Showing that as "breaking news" is worse
@@ -10557,6 +10891,29 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False,
                     "note": f"the MACD/RSI page could not be read: {type(exc).__name__}"}
 
+    @app.get("/api/long_term")
+    def long_term() -> dict[str, Any]:
+        """The long-term strategy's page: open positions it holds and its closed-trade count.
+
+        LONG-TERM (27 Oct 2026). The writer is the trading path's own ledger hook
+        (``tbot.app._note_long_term``, record only); this reads ``tbot.storage.long_term_log.
+        LongTermLog`` and the live book, nothing else. A statistic below 30 closed trades is
+        INSUFFICIENT. Carries the paper-experiment line, the direction-source caveat (the
+        opening drive's own short-horizon read, reused, unproven at this horizon) and the
+        no-backtest caveat. Read-only: one GET, no write path, and no field a trading path
+        could act on (CLAUDE.md section 7).
+        """
+        try:
+            from tbot.web import long_term_view
+
+            return long_term_view.payload(
+                state.config, getattr(state, "long_term_log", None), state.portfolio,
+                dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("the long-term page is not readable")
+            return {"available": False,
+                    "note": f"the long-term page could not be read: {type(exc).__name__}"}
+
     @app.get("/api/research_daily")
     def research_daily() -> dict[str, Any]:
         """The daily research run's report, read from the file the runner writes.
@@ -10814,6 +11171,35 @@ def create_app(state: DashboardState) -> FastAPI:
                      "was last verified, not a launch date, and a derived row "
                      "was verified at the moment it was served."),
         }
+
+    @app.get("/api/strategy_status")
+    def strategy_status() -> dict[str, Any]:
+        """The bot's trading strategies and exit/risk features: live, built
+        and wired but off or record-only, or never built.
+
+        Distinct from ``/api/features`` above: that endpoint catalogues
+        infrastructure (the reflection log, the Postgres mirror, the strategy
+        lab); this one catalogues the strategies and exit rules that decide
+        what gets bought and sold, named the way CLAUDE.md section 4 names
+        them.
+
+        Every ``status`` is read from ``state.config`` -- the same resolved
+        configuration ``/api/switches`` reads -- at request time, never a
+        hand-written list: flip ``giveback_enabled`` or ``chart_gate_mode`` in
+        the settings table or the environment and this page's answer for that
+        row flips with it. ``long_term`` additionally checks that a
+        ``long_term_log`` is actually attached to this process, because a flag
+        reading True while nothing is wired to record its lots is exactly the
+        "the flag says true" failure this page exists to avoid (BLIND-RUN-BCD-
+        W5 survivor 10). Read-only: one GET, no write path, and no field a
+        trading path could act on (CLAUDE.md section 7).
+        """
+        try:
+            return _strategy_status_payload(state)
+        except Exception as exc:                    # a panel never raises
+            log.exception("strategy status not readable")
+            return {"available": False, "features": [],
+                    "note": f"the strategy catalogue could not be read: {type(exc).__name__}"}
 
     @app.get("/", response_model=None)
     def index():

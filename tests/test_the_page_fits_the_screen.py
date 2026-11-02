@@ -160,7 +160,7 @@ def test_the_page_fits_the_screen(browser, width, height):
 
 
 TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system")
+        "system", "features")
 
 
 def _every_tab(page):

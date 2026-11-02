@@ -60,12 +60,15 @@ from tbot.config import (
     CHART_GATE_RANGES,
     DRIVE_TRIGGER_RANGES,
     DYN_LITE_RANGES,
+    EARNINGS_BLACKOUT_MODES,
     ENTRY_DECAY_RANGES,
     EXIT_FILL_RANGES,
+    FRIDAY_RANGES,
     GIVEBACK_RANGES,
     HELD_WATCH_ACT_REFUSAL,
     HELD_WATCH_MODES,
     HELD_WATCH_RANGES,
+    LONG_TERM_RANGES,
     MACD_RSI_RANGES,
     MACD_RSI_WATCH_RANGES,
     QUICK_PROFIT_RANGES,
@@ -227,6 +230,10 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # CHART-GATE (14 Oct 2026): what the drive does with the chart's verdict. A row of any other
     # spelling ("VETO", "observe") is refused, never read as the nearest mode.
     "chart_gate_mode": (lambda v: v in CHART_GATE_MODES, '"off", "record" or "veto"'),
+    # R17-SAME-DAY (19 Oct 2026): how R17 treats the earnings window. A row of any other spelling
+    # ("Same_Day", "sameday", "open") is refused, never read as the nearest mode; `full` is the
+    # documented way back and is a legal row. `enforce_profile` pins a prod profile to `full`.
+    "earnings_blackout_mode": (lambda v: v in EARNINGS_BLACKOUT_MODES, '"full" or "same_day"'),
     # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
     # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
     # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.
@@ -413,6 +420,12 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # contract this account can afford (median entry cost $98), and the switch for
     # that is `quick_profit_enabled`, not a larger number.
     "quick_profit_dollars": QUICK_PROFIT_RANGES["quick_profit_dollars"],
+    # FRIDAY-MODE (19 Oct 2026): the share of the price paid that sets the take-profit above its
+    # $12 floor, and the chain fetch's warm band. Declared once, in `config.FRIDAY_RANGES`, and the
+    # same ranges bound a `TBOT_*` line. Zero is INSIDE the fraction's range and is the rollback;
+    # a tenth is the most (above it the "quick" profit is a slow target on every contract).
+    "quick_profit_fraction": FRIDAY_RANGES["quick_profit_fraction"],
+    "chain_warm_max_dte": FRIDAY_RANGES["chain_warm_max_dte"],
     # The ladder's TIME rung, in trading hours. 2.0 was the shipped value until
     # 2026-10-05 and must stay inside the range, because writing 2.0 into a row is the
     # rollback. 4.0 is `ExitRules.max_hold_hours_ceiling`: a TIME limit above the
@@ -490,6 +503,21 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "macd_rsi_take_profit_dollars": MACD_RSI_RANGES["macd_rsi_take_profit_dollars"],
     "macd_rsi_min_dte": MACD_RSI_RANGES["macd_rsi_min_dte"],
     "macd_rsi_max_fires_per_day": (1, 15),
+    # LONG-TERM (27 Oct 2026): the operator's long-term strategy on paper. Every numeric dial is
+    # declared ONCE in `config.LONG_TERM_RANGES` and read by both doors (and by
+    # `compute.long_term._RANGES`, which a test holds equal). The fire count is a whole number,
+    # as the drive's and MACD/RSI's are, from 1 to 5; `long_term_enabled` is the switch (no
+    # bound here, as `macd_rsi_enabled` has none).
+    "long_term_capital_dollars": LONG_TERM_RANGES["long_term_capital_dollars"],
+    "long_term_max_cost_per_contract": LONG_TERM_RANGES["long_term_max_cost_per_contract"],
+    "long_term_min_dte": LONG_TERM_RANGES["long_term_min_dte"],
+    "long_term_target_dte": LONG_TERM_RANGES["long_term_target_dte"],
+    "long_term_max_dte": LONG_TERM_RANGES["long_term_max_dte"],
+    "long_term_take_profit_fraction": LONG_TERM_RANGES["long_term_take_profit_fraction"],
+    "long_term_stop_fraction": LONG_TERM_RANGES["long_term_stop_fraction"],
+    "long_term_max_hold_days": LONG_TERM_RANGES["long_term_max_hold_days"],
+    "long_term_event_flatten_lead_days": LONG_TERM_RANGES["long_term_event_flatten_lead_days"],
+    "long_term_max_fires_per_day": (1, 5),
     # MACD/RSI pages (19 Oct 2026): the record-only watcher's numbers, declared once in
     # `config.MACD_RSI_WATCH_RANGES` and read by both doors. A per-symbol dial of 0 means "use
     # TSLA's"; see that dict's docstring.

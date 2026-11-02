@@ -249,12 +249,14 @@ __out=made;""", tmp_path=tmp_path)
     # TSLA chart) + /api/exit_arms, /api/cost_alternatives and /api/switches
     # (UI-2b) + /api/event_study (EV-2) + /api/premarket (PM-B) + /api/research_daily
     # (RESEARCH-RUNNER) + /api/macd_rsi (MACD-RSI, the operator's rule on paper) +
-    # /api/watch_macd_rsi (the MACD/RSI pages: ONE read for the three symbols). Navigation adds
-    # none: every tab draws from these same reads.
-    assert sum(fetches.values()) == 42, sorted(fetches.items())
+    # /api/watch_macd_rsi (the MACD/RSI pages: ONE read for the three symbols) +
+    # /api/long_term (LONG-TERM, 27 Oct 2026: one more read, drawn on Home beside MACD/RSI) +
+    # /api/strategy_status (the Features tab's strategy/feature catalogue).
+    # Navigation adds none: every tab draws from these same reads.
+    assert sum(fetches.values()) == 44, sorted(fetches.items())
     for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
                  "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
-                 "/api/watch_macd_rsi"):
+                 "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status"):
         assert fetches[path] == 1, path
     assert fetches["/api/intraday"] == 1
     assert fetches["/api/money_confidence"] == 1
