@@ -1314,9 +1314,9 @@ class StrategySpaceRuntime:
     def refresh_daily(self, now: dt.datetime, config: Mapping[str, Any]) -> None:
         """Ask the vendor for the dated daily history if one is due (hourly; five minutes after a
         failure). Called from the loop's one place that already asks the daily vendor, the chart
-        read (``get_regime``), so a test that stubs that reader stays off the network and the stages
-        here never wait on a vendor. A strategy space that is switched off (a prod profile) asks
-        nobody. Never raises."""
+        read (``get_regime``), and there only while the Webull bar book is on (this strategy space
+        reads no other provider's bars), so the stages here never wait on a vendor. A strategy space
+        that is switched off (a prod profile) asks nobody. Never raises."""
         try:
             if settings_from_config(config).enabled:
                 self._daily.refresh(now)
@@ -1435,7 +1435,7 @@ class StrategySpaceRuntime:
                 except Exception:
                     log.exception("strategy space: the exit context could not be built")
             return self.m.exit_decision(trade, quote=quote, at=at, config=rules,
-                                               state=self.shadow.state_for(trade), context=context)
+                                        state=self.shadow.state_for(trade), context=context)
 
         self.shadow.step(at=cyc.at, decide=decide)
 
