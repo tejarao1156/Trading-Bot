@@ -153,6 +153,18 @@ underlying tier):
   `mean/sd − z/√n`. Ties break on the signal's own strength.
 - Expect the gate to refuse most or all sides on day one. That is a result,
   not a fault (section 10).
+- **Refinements, 3 Nov 2026.** Made in review round 1 of the evidence code,
+  before any backtest or shadow result was read. They only make the gate
+  stricter. Each one is said in the verdict's note and pinned by a test.
+  1. If every sample is identical (sd = 0), the status is INSUFFICIENT,
+     whatever the sign. The written bound would equal the mean. A constant is
+     not a P&L sample.
+  2. A side that fails the fold check is NEGATIVE, even when its bound is above
+     0. `Status` has no value for it. The note says "fold check failed". The
+     page must show the note next to the status.
+  3. If the file gives no fold counts, every listed fold counts as a fold with
+     5 or more fires. The note says so. The backtest writer always gives the
+     counts.
 
 ## 6. The live shadow book
 
@@ -167,6 +179,24 @@ underlying tier):
   flagged with the rule that would have stopped a real one.
 - A shadow trade counts as evidence only after it closes. Trades whose
   quotes were stale are flagged and excluded from evidence.
+- **Two rules added on 3 Nov 2026**, in review round 1 of the evidence code,
+  before any backtest or shadow result was read:
+  1. *A fire counts once.* The recorded books are the live quotes that the
+     shadow book grades. So the backtest samples already hold every fire of the
+     sessions its books cover. A shadow trade entered on or before the last
+     session of those books (`data.option_books.last`, or the side's last
+     sample date if that is later) is not pooled. If the file has samples for a
+     side and gives neither date, none of that side's shadow trades are pooled.
+  2. *A session is one observation.* Fires of one session share the move of
+     that session. At most one closed shadow trade of a side counts for each
+     Eastern session: the first one entered. Measured on a side with no edge
+     (the real gate, 1,000 to 2,000 trials a row): 30 fires in 3 sessions
+     called it ELIGIBLE 14.9% of the time. With this rule: 0.00%. A rule that
+     only forbids two trades open at once left 3.05% at 10 sessions of 6 fires.
+     The cost is time: the shadow trades of a side need 30 sessions on their
+     own.
+  Each closed shadow trade that is not counted is counted in the side's note,
+  with the reason.
 - Stored on local disk, keyed by (strategy, side, signal bar end time), so a
   restart neither loses nor duplicates one.
 - Why it exists: on 2 Nov the opening drive froze. Once demoted, it stopped

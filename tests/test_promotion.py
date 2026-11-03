@@ -60,8 +60,8 @@ def _book(path: str, n: int, *, win_net: float = 30.0, loss_net: float = -20.0,
 
 # --------------------------------------------------------------- ALL_PATHS
 
-def test_all_paths_has_sixteen_members():
-    assert len(p.ALL_PATHS) == 16
+def test_all_paths_has_seventeen_members():
+    assert len(p.ALL_PATHS) == 17
 
 
 def test_all_paths_contains_the_drive_and_every_desk_tag():
