@@ -4,18 +4,24 @@ Rules under test (docs/strategy-space.md section 2, rule 2): bars come from CLOS
 1-minute bars, anchored at 09:30 Eastern, regular session only; a bucket missing any
 minute is dropped and never filled; early closes come from the exchange calendar; daily
 bars exist only for completed sessions and weekly bars only for completed Monday-Friday
-weeks.
+weeks. Also: a bar whose prices are not prices (zero, negative, NaN, a vendor's sentinel,
+low above high) does not exist; a daily bar carries its own session's open and close or it
+is dropped; a `BarSeries` handed to the adapter must be one-minute. Some tests read RECORDED
+bars from tests/fixtures, so the rules are also checked on data nobody typed in.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import json
+from pathlib import Path
 
 import pytest
 
 from tbot.data.bars import Bar as BotBar
 from tbot.data.bars import BarSeries
+from tbot.data.webull_quotes import _bar_from_row
 from tbot.strategy_space import bars as B
 from tbot.strategy_space.types import Bar
 from tests.strategy_space_support import ET, daily_bar, daily_bars, minute_bars, session_days
@@ -296,10 +302,13 @@ def test_a_daily_bar_with_an_early_end_stamp_was_called_a_completed_session():
     assert len(bs.bars["1d"]) == 59, "today's bar is not closed until the session ends"
     week = _week(dt.date(2026, 10, 26))
     bars = daily_bars(week, [100.0, 101.0, 102.0, 103.0, 104.0])
+    assert len(B.weekly_from_daily(bars, now=_at(week[-1], 16, 0))) == 1, "fixture: a real week"
     bars[-1] = dataclasses.replace(bars[-1], end=_at(week[-1], 9, 30))
     assert B.weekly_from_daily(bars, now=_at(week[-1], 11, 0)) == [], \
         "Friday is still trading: the week is not complete"
-    assert len(B.weekly_from_daily(bars, now=_at(week[-1], 16, 0))) == 1
+    # And not after the bell either: a daily bar must carry its session's own close, so a bar
+    # stamped otherwise is dropped and the week has a hole in it, not a Friday.
+    assert B.weekly_from_daily(bars, now=_at(week[-1], 16, 0)) == []
 
 
 def test_extended_hours_minutes_reached_the_one_minute_series():
@@ -343,3 +352,135 @@ def test_the_stale_reason_was_dropped_by_the_bar_set():
 def test_a_bar_size_the_grid_does_not_support_was_accepted():
     with pytest.raises(ValueError, match="minutes_per_bar"):
         B.aggregate(minute_bars(SUMMER), 10, now=_eod(SUMMER))
+
+
+# ------------------------------------------------------------ prices that are not prices
+BAD_PRICES = {"zero": 0.0, "negative": -5.0, "sentinel": 9.223372036854776e9,
+              "nan": float("nan"), "infinite": float("inf")}
+
+
+@pytest.mark.parametrize("o,h,lo,c,ok", [
+    (100.0, 101.0, 99.0, 100.5, True),
+    (0.01, 0.02, 0.01, 0.015, True),
+    (B.SENTINEL_CEILING_DOLLARS, B.SENTINEL_CEILING_DOLLARS, B.SENTINEL_CEILING_DOLLARS,
+     B.SENTINEL_CEILING_DOLLARS, True),                           # the ceiling itself is a price
+    (100.0, 101.0, 100.0, 101.0, True),                           # low equal to open is fine
+    (100.0, 101.0, 99.0, 0.0, False),                             # a zero close
+    (0.0, 101.0, 99.0, 100.0, False),
+    (100.0, 101.0, 0.0, 100.0, False),                            # a zero low: the division
+    (100.0, 101.0, -1.0, 100.0, False),
+    (100.0, 9.223372036854776e9, 99.0, 100.0, False),             # a vendor's undefined price
+    (100.0, B.SENTINEL_CEILING_DOLLARS * 1.0001, 99.0, 100.0, False),
+    (100.0, 101.0, 99.0, float("nan"), False),
+    (100.0, float("inf"), 99.0, 100.0, False),
+    (100.0, 99.0, 101.0, 100.0, False),                           # low above high
+])
+def test_a_price_that_was_not_a_price_was_accepted(o, h, lo, c, ok):
+    assert B.price_ok(o, h, lo, c) is ok
+
+
+def test_the_sentinel_ceiling_drifted_from_the_backtests():
+    # backtest.SENTINEL_CEILING_DOLLARS (group G2) reads the recorded tape with the same line.
+    # The backtest and the live path must agree on what a price is: change both together.
+    assert B.SENTINEL_CEILING_DOLLARS == 1e6
+
+
+@pytest.mark.parametrize("what", sorted(BAD_PRICES))
+@pytest.mark.parametrize("field", ["open", "high", "low", "close"])
+def test_a_zero_or_sentinel_print_became_a_minute_bar(what, field):
+    mins = minute_bars(SUMMER)
+    mins[7] = dataclasses.replace(mins[7], **{field: BAD_PRICES[what]})
+    got = B.aggregate(mins, 5, now=_eod(SUMMER))
+    assert len(got) == 77, "exactly the 09:35 bucket, which holds minute 7, is dropped"
+    assert _at(SUMMER, 9, 35) not in {b.start for b in got}
+    assert B.daily_from_minutes(mins, now=_eod(SUMMER)) == [], "a session with a bad minute"
+    one = B.build_barset(mins, [], now=_eod(SUMMER)).bars["1m"]
+    assert len(one) == 389 and all(b.high <= B.SENTINEL_CEILING_DOLLARS for b in one)
+    assert all(b.low > 0 for b in one)
+
+
+@pytest.mark.parametrize("what", sorted(BAD_PRICES))
+def test_a_zero_or_sentinel_print_became_a_daily_bar(what):
+    days = list(session_days(60, SUMMER))
+    daily = daily_bars(days, [100.0 + i for i in range(60)])
+    daily[30] = dataclasses.replace(daily[30], close=BAD_PRICES[what])
+    got = B.build_barset([], daily, now=_eod(SUMMER)).bars["1d"]
+    assert len(got) == 59 and days[30] not in {b.start.astimezone(ET).date() for b in got}
+    week = _week(dt.date(2026, 10, 26))
+    bars = daily_bars(week, [100.0, 101.0, 102.0, 103.0, 104.0])
+    bars[2] = dataclasses.replace(bars[2], low=BAD_PRICES[what])
+    assert B.weekly_from_daily(bars, now=_eod(week[-1])) == [], "a week with a hole is no week"
+
+
+# --------------------------------------------------------- what the adapters are handed
+def _bot_series(interval: str, step: dt.timedelta) -> BarSeries:
+    bot = [BotBar(ts=_at(SUMMER, 9, 30) + step * i, open=1.0, high=1.0, low=1.0, close=1.0,
+                  volume=1.0) for i in range(4)]
+    return BarSeries(symbol="TSLA", interval=interval, bars=bot)
+
+
+def test_a_bar_series_of_another_interval_was_read_as_one_minute_bars():
+    # A 5-minute bar stamped 09:30 was called closed at 09:31: four minutes of look-ahead.
+    five = dt.timedelta(minutes=5)
+    for interval, step in (("5m", five), ("15m", 3 * five), ("1h", 12 * five),
+                           ("1d", dt.timedelta(days=1))):
+        with pytest.raises(ValueError, match="1-minute"):
+            B.from_bot_bars(_bot_series(interval, step))
+    assert len(B.from_bot_bars(_bot_series("1m", AFTER))) == 4
+    assert len(B.from_bot_bars(_bot_series(" 1M ", AFTER))) == 4, "the series' own reading"
+    # The label is what the caller asked the vendor for: a wrong label is refused too, and an
+    # unreadable one falls back on the spacing of the bars (BarSeries.interval_s).
+    with pytest.raises(ValueError, match="1-minute"):
+        B.from_bot_bars(_bot_series("5m", AFTER))
+    with pytest.raises(ValueError, match="1-minute"):
+        B.from_bot_bars(_bot_series("bars", five))
+    assert len(B.from_bot_bars(_bot_series("bars", AFTER))) == 4
+    with pytest.raises(ValueError, match="1-minute"):                  # an empty one as well
+        B.from_bot_bars(BarSeries(symbol="TSLA", interval="5m", bars=[]))
+
+
+def test_a_daily_bar_stamped_at_utc_midnight_was_dated_a_session_early():
+    days = list(session_days(6, dt.date(2026, 10, 30)))               # Fri 23 .. Fri 30 Oct
+    good = daily_bars(days, [100.0 + i for i in range(6)])
+    midnight = [dt.datetime(d.year, d.month, d.day, tzinfo=dt.UTC) for d in days]
+    utc = [dataclasses.replace(b, start=m, end=m + dt.timedelta(days=1))
+           for b, m in zip(good, midnight, strict=True)]
+    now = _eod(dt.date(2026, 10, 30))
+    kept = B.build_barset([], good, now=now).bars["1d"]
+    assert [b.start.astimezone(ET).date() for b in kept] == days
+    assert B.build_barset([], utc, now=now).bars["1d"] == [], \
+        "a row that is not stamped with its session's open and close is dropped, never re-dated"
+    assert B.weekly_from_daily(utc, now=now) == []
+    # Either half of the stamp wrong is enough to drop the row.
+    late_start = [dataclasses.replace(b, start=b.start + AFTER) for b in good]
+    early_end = [dataclasses.replace(b, end=b.end - AFTER) for b in good]
+    assert B.build_barset([], late_start, now=now).bars["1d"] == []
+    assert B.build_barset([], early_end, now=now).bars["1d"] == []
+    # Stamped right in another zone is the same instant, and is kept (stamped Eastern).
+    zoned = [dataclasses.replace(b, start=b.start.astimezone(dt.UTC), end=b.end.astimezone(dt.UTC))
+             for b in good]
+    got = B.build_barset([], zoned, now=now).bars["1d"]
+    assert [b.start for b in got] == [b.start for b in good]
+    assert all(b.start.utcoffset() == dt.timedelta(hours=-4) for b in got)
+
+
+# -------------------------------------------------------------------------- real bars
+def test_the_last_five_real_minutes_made_one_five_minute_bar():
+    # Five RECORDED Webull minutes (19:55Z-19:59Z, 24 Sep 2026, the last five of the session),
+    # read by the repository's own row reader, not typed in. They make exactly one complete
+    # 5-minute bar, 15:55-16:00 Eastern, and none of them is dropped as "not a price".
+    raw = json.loads((Path(__file__).parent / "fixtures"
+                      / "webull_stock_bars_1m_recorded_2026-09-24.json").read_text())
+    rows = raw["body"]["result"][0]["result"]
+    bot = sorted((b for b in map(_bar_from_row, rows) if b is not None), key=lambda b: b.ts)
+    assert len(bot) == 5
+    day = dt.date(2026, 9, 24)
+    minutes = B.from_bot_bars(BarSeries(symbol="TSLA", interval="1m", bars=bot))
+    assert minutes[0].start == _at(day, 15, 55) and minutes[-1].end == _at(day, 16, 0)
+    assert all(B.price_ok(m.open, m.high, m.low, m.close) for m in minutes)
+    (bar,) = B.aggregate(minutes, 5, now=_at(day, 17))
+    assert (bar.start, bar.end) == (_at(day, 15, 55), _at(day, 16, 0))
+    assert (bar.open, bar.high, bar.low, bar.close) == (379.68, 379.75, 377.66, 377.94)
+    assert bar.volume == 162616 + 110757 + 87585 + 159318 + 1883882
+    assert B.aggregate(minutes[:4], 5, now=_at(day, 17)) == [], "four minutes are not a bar"
+    assert len(B.build_barset(minutes, [], now=_at(day, 17)).bars["1m"]) == 5

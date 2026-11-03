@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 import re
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -180,6 +181,64 @@ def test_the_bot_strategies_read_a_tab_or_endpoint_that_does_not_exist():
         assert b.title.strip() and b.logic.strip() and b.logic.endswith(".")
     assert {b.endpoint for b in C.BOT_STRATEGIES} == {
         "/api/opening_drive", "/api/macd_rsi", "/api/long_term", "/api/signals"}
+
+
+# Which tab each bot strategy links to. A tab that exists is not enough: remapping BOT-DESK
+# from "learning" to "home" passed a test that only asked whether the tab was a tab.
+TAB_OF = {"BOT-DRIVE": "home", "BOT-MACDRSI": "home", "BOT-LONGTERM": "home",
+          "BOT-DESK": "learning"}
+# The element that shows each strategy on the page. The opening drive is a chip in the header,
+# above every pane, so it is visible on all tabs and its natural home is Home.
+SHOWN_BY = {"BOT-MACDRSI": 'id="macdrsi-sec"', "BOT-LONGTERM": 'id="t-longterm"',
+            "BOT-DESK": 'id="t-signals"'}
+
+
+def test_a_bot_strategy_linked_to_a_tab_that_does_not_show_it():
+    assert {b.id: b.tab for b in C.BOT_STRATEGIES} == TAB_OF
+    html = (ROOT / "src/tbot/web/static/index.html").read_text()
+    panes = [(m.start(), m.group(1))
+             for m in re.finditer(r'<div class="pane" id="pane-([a-z]+)"', html)]
+    assert panes, "the page's panes moved"
+
+    def pane_of(marker: str) -> str | None:
+        at = html.index(marker)
+        before = [name for start, name in panes if start < at]
+        return before[-1] if before else None
+
+    for strategy_id, marker in SHOWN_BY.items():
+        assert pane_of(marker) == TAB_OF[strategy_id], (strategy_id, marker)
+    assert pane_of('id="c-drive"') is None, "the drive chip moved into a pane"
+
+
+def test_the_drive_was_described_as_firing_once_a_day():
+    # The paper default is 15 fires a day and a prod profile is clamped to 1 (`tbot.config`).
+    # The page said "Once a day", copied from the module docstring of the drive.
+    from tbot import config
+
+    drive = next(b for b in C.BOT_STRATEGIES if b.id == "BOT-DRIVE")
+    paper = config.DEFAULTS["opening_drive_max_fires_per_day"]
+    prod = config.PROD_CEILINGS["opening_drive_max_fires_per_day"]
+    assert prod == 1, "the text below says once a day on a prod profile: change both"
+    assert "opening_drive_max_fires_per_day" in drive.logic
+    assert f"{paper} times a day on paper" in drive.logic
+    assert "once a day on a prod profile" in drive.logic
+    assert not drive.logic.startswith("Once a day")
+
+
+def test_a_pre_registered_parameter_was_changed_in_a_running_process():
+    # A frozen dataclass does not freeze a dict inside it: this used to succeed and stick.
+    for s in C.SPECS:
+        assert isinstance(s.params, MappingProxyType), s.strategy_id
+    s = C.spec("S-RSI35D")
+    with pytest.raises(TypeError):
+        s.params["entry"] = 99      # type: ignore[index]
+    with pytest.raises(TypeError):
+        del s.params["entry"]       # type: ignore[attr-defined]
+    assert dict(C.spec("S-RSI35D").params) == PARAMS["S-RSI35D"][2]
+    source = {"period": 14.0}
+    made = C._s("S-X", (), "1d", "call", "put", source, 15)
+    source["period"] = 99.0
+    assert made.params["period"] == 14.0, "the spec must not share the caller's dict"
 
 
 def test_an_unknown_id_was_looked_up_without_an_error():

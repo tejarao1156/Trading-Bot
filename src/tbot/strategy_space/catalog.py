@@ -27,6 +27,8 @@ the entry's `reason` says so with the line number:
 
 from __future__ import annotations
 
+from types import MappingProxyType
+
 from tbot.strategy_space.types import BotStrategy, CatalogEntry, Decision, SignalSpec
 
 __all__ = ["BOT_STRATEGIES", "CATALOG", "SPECS", "entry", "spec"]
@@ -398,9 +400,12 @@ CATALOG: tuple[CatalogEntry, ...] = (
 
 def _s(strategy_id: str, from_ids: tuple[str, ...], timeframe: str, call_rule: str,
        put_rule: str, params: dict[str, float], warmup_bars: int) -> SignalSpec:
+    """One pre-registered signal. Its parameters are READ-ONLY: a frozen dataclass does not
+    freeze a dict inside it, and a pre-registered number must not change in a running process
+    (`spec("S-RSI35D").params["entry"] = 99` raises TypeError)."""
     return SignalSpec(strategy_id=strategy_id, from_ids=from_ids, timeframe=timeframe,  # type: ignore[arg-type]
-                      call_rule=call_rule, put_rule=put_rule, params=params,
-                      warmup_bars=warmup_bars)
+                      call_rule=call_rule, put_rule=put_rule,
+                      params=MappingProxyType(dict(params)), warmup_bars=warmup_bars)
 
 
 _RSI = {"period": 14}
@@ -481,9 +486,11 @@ SPECS: tuple[SignalSpec, ...] = (
 BOT_STRATEGIES: tuple[BotStrategy, ...] = (
     BotStrategy(
         id="BOT-DRIVE", title="Opening drive",
-        logic="Once a day, if TSLA has moved at least the configured threshold from the "
-              "official open inside the entry window, buy the nearest expiry in the "
-              "direction of the move and let the existing exit rules manage it out.",
+        logic="If TSLA has moved at least the configured threshold from the official open "
+              "inside the entry window, buy the nearest expiry in the direction of the move "
+              "and let the existing exit rules manage it out. The setting "
+              "opening_drive_max_fires_per_day limits this to 15 times a day on paper and "
+              "once a day on a prod profile.",
         endpoint="/api/opening_drive", tab="home"),
     BotStrategy(
         id="BOT-MACDRSI", title="MACD/RSI reversal (paper)",

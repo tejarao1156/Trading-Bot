@@ -4,7 +4,9 @@ Rules under test (docs/strategy-space.md section 2): closed bars only; warm-up r
 a reason; the fire rule is edge-triggered (a fire repeated while the condition stayed true,
 a re-cross that did not fire again); the put side is the mirror of the call side; the
 indicators are the gallery's own (hand-computed oracles, and pandas re-typed from the
-gallery source); `evaluate` and `history_fires` are one rule with two call paths.
+gallery source); `evaluate` and `history_fires` are one rule with two call paths. A bar that
+is not a price is dropped and a hole between bars is never read across: a history with holes
+fires exactly where its hole-free pieces fire, and the two call paths still agree on it.
 
 Fixtures (tests/strategy_space_support.py) are seeded and use the exchange calendar.
 """
@@ -13,22 +15,29 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import gzip
+import json
 import math
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
+from tbot.data.bars import parse_sa_candles
 from tbot.market_calendar import session_for
+from tbot.strategy_space import bars as B
 from tbot.strategy_space import signals as S
 from tbot.strategy_space.catalog import SPECS, spec
 from tbot.strategy_space.types import SIDES, Bar, BarSet, Fire
 from tests.strategy_space_support import (
     ET,
+    NOW_EOD,
     barset_as_of,
     daily_bar,
     daily_bars,
     daily_fixture,
+    drop,
     intraday_fixture,
     minute_bars,
     session_days,
@@ -722,16 +731,24 @@ def test_the_donchian_breakout_used_the_current_bar_in_its_own_level():
 
 
 def test_a_nan_price_poisoned_every_average_that_touched_it():
+    # A bar with no price is dropped: never averaged (NaN would poison every mean it touched),
+    # never carried and never filled. It is a hole, and a hole is never read across.
     s = spec("S-SMA2050D")
-    closes = [100.0 + i for i in range(60)]
-    daily = daily_bars(session_days(60), closes)
-    daily[30] = dataclasses.replace(daily[30], close=float("nan"))
-    t = daily[-1].end
-    call, _ = S.evaluate(s, BarSet(t, t.date(), {"1d": daily}))
-    usable = [c for i, c in enumerate(closes) if i != 30]
-    assert call.refused is None, "a bar with no price is dropped, never carried or filled"
-    assert call.values["sma50"] == pytest.approx(sum(usable[-50:]) / 50)
-    assert call.values["sma20"] == pytest.approx(sum(usable[-20:]) / 20)
+    closes = [100.0 + i for i in range(120)]
+    clean = daily_bars(session_days(120), closes)
+    t = clean[-1].end
+    early = list(clean)
+    early[30] = dataclasses.replace(early[30], close=float("nan"))
+    call, _ = S.evaluate(s, BarSet(t, t.date(), {"1d": early}))
+    assert call.refused is None, "the 89 bars after the hole are enough: 51 are needed"
+    assert call.values["sma50"] == pytest.approx(sum(closes[-50:]) / 50)
+    assert call.values["sma20"] == pytest.approx(sum(closes[-20:]) / 20)
+    # The same bar inside the last 50 sessions: the 50-session window is not 50 sessions.
+    late = list(clean)
+    late[100] = dataclasses.replace(late[100], close=float("nan"))
+    call, put = S.evaluate(s, BarSet(t, t.date(), {"1d": late}))
+    assert call.refused == put.refused == \
+        "warm-up: need 51 daily bars, have 19 since the last gap in the bars"
 
 
 def test_a_utc_stamped_bar_changed_the_spelling_of_the_signal_key():
@@ -841,3 +858,428 @@ def test_the_next_session_open_in_utc_changed_the_action_date():
     assert got == dt.datetime(2026, 11, 2, 9, 45, tzinfo=ET)
     with pytest.raises(ValueError, match="timezone-aware"):
         S.actionable_at(s, f, next_session_open=lambda d: dt.datetime(2026, 11, 2, 9, 30))
+
+
+# ----------------------------------------------------------- prices that are not prices
+BAD = {"zero": 0.0, "negative": -3.0, "sentinel": 9.223372036854776e9, "huge": 1e300,
+       "nan": float("nan"), "infinite": float("inf")}
+SERIES_READ = {"S-PULLBACK": ("1m", "1d"), "S-BRK20D": ("1m", "1d"),
+               "S-BRK12M30": ("1m", "30m"), "S-RSI35W": ("1d",)}
+
+
+@pytest.mark.parametrize("what", sorted(BAD))
+@pytest.mark.parametrize("strategy_id", SPEC_IDS)
+def test_a_bad_price_raised_into_the_cycle(strategy_id, what):
+    # One bad print in a bar of every series the spec reads: a zero, a negative, a vendor's
+    # sentinel, 1e300 (an OverflowError in S-BB20D), NaN, infinity. Neither call path may
+    # raise, and no reading may carry a value that came from the bad print.
+    s = spec(strategy_id)
+    fx = dict(_fixture(s))
+    for k, key in enumerate(SERIES_READ.get(strategy_id, (s.timeframe,))):
+        series = list(fx[key])
+        i = int(len(series) * 0.8) + 3 * k
+        field = ("close", "low", "high", "open")[(sorted(BAD).index(what) + k) % 4]
+        series[i] = dataclasses.replace(series[i], **{field: BAD[what]})
+        fx[key] = series
+    if strategy_id == "S-RSI35W":
+        fx["1w"] = B.weekly_from_daily(fx["1d"], now=NOW_EOD)
+    S.history_fires(s, fx)
+    t = fx[s.timeframe][-1].end
+    for r in S.evaluate(s, BarSet(as_of=t, market_date=t.astimezone(ET).date(), bars=fx)):
+        assert all(v is None or abs(v) <= B.SENTINEL_CEILING_DOLLARS for v in r.values.values())
+        assert r.strength is None or math.isfinite(r.strength)
+
+
+@pytest.mark.parametrize("what", ["zero", "sentinel", "nan"])
+def test_a_newest_daily_bar_with_no_real_price_was_read_as_current(what):
+    # The last session's bar is dropped as unusable. The session before it must not be read as
+    # the last completed session's, which is what a lag check over the raw bars would say.
+    s = spec("S-SMA2050D")
+    daily = list(daily_fixture()["1d"][-120:])
+    last = daily[-1]
+    daily[-1] = dataclasses.replace(last, close=BAD[what])
+    t = last.end + dt.timedelta(minutes=10)
+    call, put = S.evaluate(s, BarSet(t, t.date(), {"1d": daily}))
+    want = (f"daily bars end at {daily[-2].start.date()}; the last completed session is "
+            f"{last.start.date()}")
+    assert call.refused == put.refused == want and not call.fired and not put.fired
+
+
+def test_a_zero_print_in_a_level_window_raised_into_the_cycle():
+    # S-BRK20D: one zero close among the prior 20 sessions made the lowest close 0.0 and the
+    # put side divided by it. S-PULLBACK: a zero prior close. S-BRK12M30: a zero low among
+    # the prior twelve 30-minute bars. Each raised ZeroDivisionError out of both paths.
+    days = session_days(60, dt.date(2026, 10, 23))
+    closes = [100.0 + i for i in range(60)]
+    zero = {"close": 0.0, "low": 0.0}
+    daily = daily_bars(days, closes)
+    daily[-5] = dataclasses.replace(daily[-5], **zero)
+    day = _next_session(daily[-1])
+    mins = minute_bars(day, [closes[-1]] * 390)
+    s = spec("S-BRK20D")
+    call, put = S.evaluate(s, BarSet(mins[39].end, day, {"1d": daily, "1m": mins[:40]}))
+    assert call.refused == put.refused == \
+        "a gap in the daily bars: a session is missing inside the 20 up to 2026-10-23"
+    assert S.history_fires(s, {"1d": daily, "1m": mins}) == []
+    s = spec("S-PULLBACK")
+    prior_zero = daily_bars(days, closes)
+    prior_zero[-1] = dataclasses.replace(prior_zero[-1], **zero)
+    call, put = S.evaluate(s, BarSet(mins[39].end, day, {"1d": prior_zero, "1m": mins[:40]}))
+    assert call.refused == put.refused == "no daily bar for the prior session 2026-10-23"
+    assert S.history_fires(s, {"1d": prior_zero, "1m": mins}) == []
+    s = spec("S-BRK12M30")
+    prev, today = dt.date(2026, 10, 27), dt.date(2026, 10, 28)
+    lows = [99.0] * 13
+    lows[5] = 0.0
+    half = _half_hours(prev, [100.0] * 13, lows)
+    flat = minute_bars(today, [99.5] * 390)
+    bars = {"1m": flat[:11], "30m": half}
+    call, put = S.evaluate(s, BarSet(flat[10].end, today, bars))
+    assert call.refused == put.refused == \
+        "a gap in the 30-minute bars: one is missing from the prior 12 or just before this minute's"
+    assert S.history_fires(s, {"1m": flat, "30m": half}) == []
+
+
+def test_a_sentinel_print_made_a_cross_that_never_happened():
+    # One 9.2e9 close (a vendor's "undefined price" scaled to dollars) in a flat tape was read
+    # as real: the EMA9 jumped to 1.8e9 and S-EMA921M1 fired a call that never happened.
+    s = spec("S-EMA921M1")
+    day = dt.date(2026, 10, 27)
+    clean = minute_bars(day, [250.0 + 0.5 * ((i // 7) % 2) for i in range(390)])
+    k = 200
+    sentinel = 9.223372036854776e9
+    bad = list(clean)
+    bad[k] = dataclasses.replace(bad[k], close=sentinel, high=sentinel)
+    want = [(f.side, f.bar_end) for f in S.history_fires(s, {"1m": clean})]
+    got = [(f.side, f.bar_end) for f in S.history_fires(s, {"1m": bad})]
+    cut = clean[k].start
+    assert [f for f in got if f[1] <= cut] == [f for f in want if f[1] <= cut]
+    during = [f for f in want if cut < f[1] <= clean[k + 21].end]
+    assert len(during) >= 2, "fixture: the clean tape crosses while the EMAs would be restarting"
+    assert not [f for f in got if cut < f[1] <= clean[k + 21].end], \
+        "the dropped minute is a hole: the EMAs start again and need 21 bars before a cross"
+    call, put = S.evaluate(s, BarSet(bad[k].end, day, {"1m": bad[:k + 1]}))
+    assert call.bar_end == clean[k - 1].end and not call.fired and not put.fired
+    assert call.values["ema9"] == pytest.approx(
+        S.evaluate(s, BarSet(clean[k - 1].end, day, {"1m": clean[:k]}))[0].values["ema9"])
+    for j in range(k, k + 30, 3):
+        for r in S.evaluate(s, BarSet(bad[j].end, day, {"1m": bad[:j + 1]})):
+            assert all(v is None or v < 1e6 for v in r.values.values()), (j, r.values)
+
+
+def test_a_level_of_zero_divided_a_strength():
+    assert S._ratio(1.0, 0.0) is None and S._ratio(1.0, float("nan")) is None
+    assert S._ratio(5.0, 2.0) == 2.5 and S._ratio(1.0, float("inf")) == 0.0
+    # Through the readings: a factor of zero puts the threshold, and so the denominator, at 0.
+    daily = _trend_daily(100.0, 160.0)
+    day = _next_session(daily[-1])
+    flat = minute_bars(day, _day_path(daily[-1].close, {}))
+    zero_brk = dataclasses.replace(spec("S-BRK20D"), params={
+        "window": 20, "call_factor": 0.0, "put_factor": 0.0})
+    call, put = S.evaluate(zero_brk, BarSet(flat[19].end, day, {"1d": daily, "1m": flat[:20]}))
+    assert call.refused is None and call.strength is None and put.strength is None
+    prev, today = dt.date(2026, 10, 27), dt.date(2026, 10, 28)
+    half = _half_hours(prev, [100.0] * 13, [99.0] * 13)
+    mins = minute_bars(today, [99.5] * 390)
+    zero_bar = dataclasses.replace(spec("S-BRK12M30"), params={
+        "bars": 12, "call_factor": 0.0, "put_factor": 0.0})
+    call, put = S.evaluate(zero_bar, BarSet(mins[10].end, today, {"1m": mins[:11], "30m": half}))
+    assert call.refused is None and call.strength is None and put.strength is None
+
+
+# ---------------------------------------------------------------- holes between bars
+ONE_SERIES = [i for i in SPEC_IDS if i not in {"S-PULLBACK", "S-BRK20D", "S-BRK12M30", "S-RSI35W"}]
+GAP = "a gap in the 30-minute bars: one is missing from the prior 12 or just before this minute's"
+
+
+def test_a_missing_session_was_read_as_a_twenty_session_window():
+    s = spec("S-SMA2050D")
+    days = list(session_days(140))
+    closes = [100.0 + i + (7.0 if i % 9 == 0 else 0.0) for i in range(140)]
+    holed = drop(daily_bars(days, closes), 70)                # the session at index 70 never came
+
+    def read(n: int):
+        t = holed[n - 1].end
+        return S.evaluate(s, BarSet(t, t.date(), {"1d": holed[:n]}))[0]
+
+    assert read(70).refused is None, "before the hole nothing changes"
+    for have in (1, 20, 50):
+        assert read(70 + have).refused == (
+            f"warm-up: need 51 daily bars, have {have} since the last gap in the bars")
+    ok = read(70 + 51)
+    assert ok.refused is None
+    after = holed[70:121]                                       # the 51 bars after the hole
+    assert ok.values["sma50"] == pytest.approx(sum(b.close for b in after[-50:]) / 50)
+    assert ok.values["sma20"] == pytest.approx(sum(b.close for b in after[-20:]) / 20)
+
+
+@pytest.mark.parametrize("strategy_id", ONE_SERIES)
+def test_a_history_with_holes_fired_where_a_window_spanned_them(strategy_id):
+    # The rule: a history with holes fires exactly where its hole-free pieces fire. Five holes,
+    # each three bars before a fire of the whole history so that each one matters.
+    s = spec(strategy_id)
+    fx = _fixture(s)
+    series = fx[s.timeframe]
+    full = S.history_fires(s, fx)
+    ends = [b.end for b in series]
+    holes = sorted({ends.index(full[(len(full) * k) // 6].bar_end) - 3 for k in range(1, 6)})
+    assert holes[0] > 0
+    holed = drop(series, *holes)
+    parts = S._parts(holed, s.timeframe)
+    assert 1 < len(parts) <= len(holes) + 1
+    got = S.history_fires(s, {**fx, s.timeframe: holed})
+    want = sorted((f for p in parts for f in S.history_fires(s, {s.timeframe: p})),
+                  key=lambda f: (f.bar_end, f.side))
+    assert got == want
+    assert got != full, "fixture: the holes must change something, or this proves nothing"
+
+
+def _holey(s) -> dict[str, list[Bar]]:
+    """The spec's fixture with holes cut into the series it reads, derived bars rebuilt."""
+    fx = dict(_fixture(s))
+    if s.timeframe in ("1d", "1w"):
+        daily = drop(fx["1d"], *(len(fx["1d"]) * k // 5 for k in range(1, 5)))
+        return {"1d": daily, "1w": B.weekly_from_daily(daily, now=NOW_EOD)}
+    mins = drop(fx["1m"], *(len(fx["1m"]) * k // 5 + 7 for k in range(1, 5)))
+    out = {"1m": mins, "1d": fx["1d"], "1w": fx["1w"]}
+    for n in (5, 15, 30, 60):
+        out[f"{n}m"] = B.aggregate(mins, n, now=NOW_EOD)
+    if s.strategy_id in ("S-PULLBACK", "S-BRK20D"):
+        out["1d"] = drop(fx["1d"], -12)
+    return out
+
+
+@pytest.mark.parametrize("strategy_id", SPEC_IDS)
+def test_the_two_paths_disagreed_across_a_hole(strategy_id):
+    """`evaluate` and `history_fires` still make one rule when the history has holes."""
+    s = spec(strategy_id)
+    fx = _holey(s)
+    fires = S.history_fires(s, fx)
+    keys = {(f.side, f.bar_end) for f in fires}
+    ends = [b.end for b in fx[s.timeframe]]
+    pick = set(ends[::max(1, len(ends) // 30)])
+    holes = 0
+    for p in S._parts(S._get(fx, s.timeframe), s.timeframe)[1:]:
+        holes += 1
+        i = ends.index(p[0].end)
+        pick.update(ends[i:i + 3])                              # the first bars after a hole
+    assert holes >= 1, "fixture: no hole reached the series the spec reads"
+    pick.update(f.bar_end for f in fires[:3] + fires[-3:])
+    for t in sorted(pick):
+        for r in S.evaluate(s, BarSet(as_of=t, market_date=t.astimezone(ET).date(),
+                                      bars=barset_as_of(fx, t))):
+            if r.refused:
+                assert (r.side, t) not in keys, (t, r.side, r.refused)
+            else:
+                assert r.bar_end == t and r.fired == ((r.side, t) in keys), (t, r.side)
+
+
+def test_a_cross_was_established_across_a_missing_minute():
+    # S-BRK12M30 compares 1-minute closes. Minute 11 is missing: minute 12 is the first one
+    # above the line, but the bar before it is not minute 11, so no cross is established.
+    s = spec("S-BRK12M30")
+    prev, day = dt.date(2026, 10, 27), dt.date(2026, 10, 28)
+    prior = _half_hours(prev, [100.0] * 13, [99.0] * 13)         # highest high 100: line 100.1
+    closes = [99.5] * 390
+    closes[11] = closes[12] = closes[13] = 100.2
+    whole = {"1m": minute_bars(day, closes), "30m": prior}
+    assert [f.bar_end for f in S.history_fires(s, whole) if f.side == "call"] == \
+        [whole["1m"][11].end], "fixture: with every minute present the cross is minute 11"
+    holed = {"1m": drop(whole["1m"], 11), "30m": prior}
+    assert [f for f in S.history_fires(s, holed) if f.side == "call"] == []
+    t = holed["1m"][11].end                                       # the minute that was 12
+    call, _ = S.evaluate(s, BarSet(t, day, barset_as_of(holed, t)))
+    assert call.refused is None and not call.fired
+    assert call.note == \
+        "first readable bar: no earlier reading to compare, so no cross is established"
+
+
+def test_a_missing_minute_in_a_session_let_a_first_time_signal_fire_late():
+    # "First time this session" cannot be known across a hole: the dip may have begun inside it.
+    s = spec("S-PULLBACK")
+    up = _trend_daily(100.0, 160.0)
+    day, prior = _next_session(up[-1]), up[-1].close
+    first = minute_bars(day, _day_path(prior, {30: 0.985}))
+    both = [*up, daily_bar(day, first[-1].close)]
+    day2 = _next_session(both[-1])
+    second = minute_bars(day2, _day_path(first[-1].close, {10: 0.985}))
+
+    def calls(daily, minutes):
+        return [f.bar_end for f in S.history_fires(s, {"1d": daily, "1m": minutes})
+                if f.side == "call"]
+
+    assert calls(up, first) == [first[30].end], "fixture: the dip is minute 30"
+    before = drop(first, 20)                                       # a hole before the dip
+    assert calls(up, before) == []
+    t = before[-1].end
+    call, put = S.evaluate(s, BarSet(t, day, {"1d": up, "1m": before}))
+    why = "a gap in the session's 1-minute bars (whether it held inside the gap is unknown)"
+    assert call.refused == put.refused == why
+    assert S.evaluate(s, BarSet(first[19].end, day, {"1d": up, "1m": first[:20]}))[0].refused \
+        is None, "the minutes before the hole are read as they were"
+    assert calls(up, drop(first, 100)) == [first[30].end], "a hole after the fire changes nothing"
+    # The next session starts clean: the hole of the day before does not reach it.
+    assert calls(both, [*before, *second]) == [second[10].end]
+
+
+@pytest.mark.parametrize("strategy_id,window", [("S-BRK20D", 20), ("S-PULLBACK", 50)])
+def test_a_missing_session_inside_the_daily_window_of_a_level_was_averaged(strategy_id, window):
+    s = spec(strategy_id)
+    daily = _trend_daily(100.0, 160.0, n=70)
+    day = _next_session(daily[-1])
+    mins = minute_bars(day, _day_path(daily[-1].close, {}))[:40]
+    t = mins[-1].end
+
+    def read(series):
+        return S.evaluate(s, BarSet(t, day, {"1d": series, "1m": mins}))[0].refused
+
+    assert read(daily) is None
+    gap = f"a gap in the daily bars: a session is missing inside the {window} up to 2026-10-23"
+    assert read(drop(daily, -5)) == gap
+    assert read(drop(daily, -window)) == gap, "the oldest session of the window is missing"
+    assert read(drop(daily, -(window + 1))) is None, "one older than the window: it is intact"
+    assert read(drop(daily, 3)) is None
+
+
+def test_a_dropped_thirty_minute_bucket_inside_the_prior_twelve_was_read_as_consecutive():
+    s = spec("S-BRK12M30")
+    prev, day = dt.date(2026, 10, 27), dt.date(2026, 10, 28)
+    prior = _half_hours(prev, [100.0] * 13, [99.0] * 13)         # 09:30 ... 15:30
+    today = _half_hours(day, [100.0] * 3, [99.0] * 3)            # 09:30, 10:00, 10:30
+    mins = minute_bars(day, [99.5] * 390)
+
+    def read(buckets, at):
+        return S.evaluate(s, BarSet(mins[at].end, day,
+                                    barset_as_of({"1m": mins, "30m": buckets}, mins[at].end)))[0]
+
+    assert read(prior, 10).refused is None
+    assert read(drop(prior, 0), 10).refused is None, "the oldest of 13 is outside the prior 12"
+    assert read(drop(prior, 5), 10).refused == GAP, "twelve bars that span thirteen"
+    assert read(drop(prior, 12), 10).refused == GAP, \
+        "twelve in a row but one bucket too old: the 15:30 bar is missing"
+    # In the middle of a session: the bucket before the minute's own bucket must be there.
+    assert read([*prior, *today], 100).refused is None            # 11:10 is in the 11:00 bucket
+    assert read([*prior, *drop(today, 2)], 100).refused == GAP, "the 10:30 bucket is missing"
+
+
+def test_a_daily_hole_ended_the_weekly_rsi():
+    s = spec("S-RSI35W")
+    daily = daily_fixture()["1d"][-400:]
+    holed = drop(daily, 300)
+    pieces = S._parts(holed, "1d")
+    assert [len(p) for p in pieces] == [300, 99]
+    weekly = B.weekly_from_daily(holed, now=NOW_EOD)
+    got = S.history_fires(s, {"1d": holed, "1w": weekly})
+    want = sorted((f for p in pieces for f in S.history_fires(
+        s, {"1d": p, "1w": B.weekly_from_daily(p, now=NOW_EOD)})), key=lambda f: (f.bar_end, f.side))
+    assert got == want and got
+    whole = S.history_fires(s, {"1d": daily, "1w": B.weekly_from_daily(daily, now=NOW_EOD)})
+    assert got != whole, "fixture: the hole must change something, or this proves nothing"
+    # The first week that closes after the hole: the RSI starts again, so it is not defined.
+    t = next(w.end for w in weekly if w.start > holed[299].end)
+    call, put = S.evaluate(s, BarSet(t, t.date(), barset_as_of({"1d": holed, "1w": weekly}, t)))
+    assert call.refused == put.refused == (
+        "RSI is not defined at this week's close "
+        "(the daily bars have a gap, and the RSI starts again after it)")
+    # The first week with an RSI again has no earlier reading: not the one from before the hole.
+    for w in weekly:
+        if w.start > holed[299].end:
+            c, _ = S.evaluate(s, BarSet(w.end, w.end.date(),
+                                        barset_as_of({"1d": holed, "1w": weekly}, w.end)))
+            if c.refused is None:
+                assert c.values["prev_rsi"] is None and not c.fired
+                break
+    else:
+        raise AssertionError("fixture: the weekly RSI never came back after the hole")
+
+
+def test_a_run_started_after_a_hole_crossed_from_the_run_before():
+    # None of the 18 readings is readable on the first bar of a run, so the rule never has to
+    # act on them; it must still hold for a builder whose first bar is. Call holds on a close
+    # above 100: run one ends false, run two starts true. That is a hole, not a cross.
+    days = list(session_days(6))
+    daily = drop(daily_bars(days, [101.0, 99.0, 101.0, 101.0, 99.0, 101.0]), 2)
+    flat = dataclasses.replace(spec("S-SMA2050D"), warmup_bars=2)
+
+    def build(sp, bars):
+        series = S._get(bars, sp.timeframe)
+        run = S._new_run(series)
+        for b in series:
+            holds = b.close > 100.0
+            run.call.append(S._Obs(holds, 1.0))
+            run.put.append(S._Obs(not holds, 1.0))
+        return run
+
+    parts = S._parts(daily, "1d")
+    assert [len(p) for p in parts] == [2, 3]
+    run = S._stitch(flat, {"1d": daily}, build, parts)
+    assert [o.holds for o in run.call] == [True, False, True, False, True]
+    assert run.restarts == {2}
+    assert S._fires(run, "call") == [False, False, False, False, True], \
+        "bar 2 holds and bar 1 was false, but they are not neighbours"
+    assert S._fires(run, "put") == [False, True, False, True, False]
+
+
+def test_a_weekend_a_holiday_or_the_clock_change_was_called_a_hole():
+    # Gap-free histories across a weekend, the clock change (Sun 1 Nov 2026 and Sun 8 Mar
+    # 2026), Labor Day, Good Friday and an early close (Fri 27 Nov 2026, 13:00) are ONE run in
+    # every timeframe. A calendar that read any of them as a hole would refuse for no reason.
+    for first, last in ((dt.date(2026, 10, 26), dt.date(2026, 11, 6)),
+                        (dt.date(2026, 11, 23), dt.date(2026, 12, 4)),
+                        (dt.date(2026, 3, 30), dt.date(2026, 4, 10)),
+                        (dt.date(2026, 3, 2), dt.date(2026, 3, 13)),
+                        (dt.date(2026, 8, 31), dt.date(2026, 9, 11))):
+        days = [first + dt.timedelta(days=i) for i in range((last - first).days + 1)]
+        days = [d for d in days if session_for(d) is not None]
+        mins = [m for d in days for m in minute_bars(d)]
+        daily = daily_bars(days, [100.0 + i for i in range(len(days))])
+        after = _at(last, 20)
+        series = {"1m": mins, "1d": daily, "1w": B.weekly_from_daily(daily, now=after)}
+        for n in (5, 15, 30, 60):
+            series[f"{n}m"] = B.aggregate(mins, n, now=after)
+        assert len(series["1w"]) == 2, (first, "fixture: two complete weeks")
+        for tf, bars in series.items():
+            assert len(S._parts(bars, tf)) == 1, (first, tf)
+    # And a hole IS a hole: a missing minute splits the minutes and the bucket holding it;
+    # a missing session splits every timeframe.
+    days = list(session_days(8))
+    mins = [m for d in days for m in minute_bars(d)]
+    assert len(S._parts(drop(mins, 1000), "1m")) == 2
+    assert len(S._parts(B.aggregate(drop(mins, 1000), 30, now=NOW_EOD), "30m")) == 2
+    no_day = [m for m in mins if m.start.astimezone(ET).date() != days[3]]
+    assert len(S._parts(no_day, "1m")) == 2
+    assert len(S._parts(B.aggregate(no_day, 60, now=NOW_EOD), "60m")) == 2
+    daily = daily_bars(days, [100.0] * len(days))
+    assert len(S._parts(drop(daily, 3), "1d")) == 2
+    assert len(S._parts([daily[0], daily[0]], "1d")) == 2, "a repeated bar is not its own successor"
+
+
+# ------------------------------------------------------------------------- real bars
+def _real_tape() -> list[Bar]:
+    """390 RECORDED TSLA 5-minute bars, 31 Aug to 4 Sep 2026, through the repository's reader."""
+    path = Path(__file__).parent / "fixtures" / "tsla_5m_20260904.json.gz"
+    with gzip.open(path, "rb") as handle:
+        series = parse_sa_candles(json.loads(handle.read()), "TSLA", "5m")
+    five = dt.timedelta(minutes=5)
+    return [Bar(start=b.ts, end=b.ts + five, open=b.open, high=b.high, low=b.low, close=b.close,
+                volume=b.volume) for b in series.bars]
+
+
+def test_the_real_recorded_five_minute_tape_was_read_as_holes_or_as_not_prices():
+    tape = _real_tape()
+    assert len(tape) == 390
+    assert tape[0].start == _at(dt.date(2026, 8, 31), 9, 30)
+    assert tape[-1].end == _at(dt.date(2026, 9, 4), 16, 0)
+    assert all(B.price_ok(b.open, b.high, b.low, b.close) for b in tape), \
+        "a real bar was refused as not a price"
+    assert len(S._parts(tape, "5m")) == 1, "five real sessions: four overnights are not holes"
+    assert len(S._parts(drop(tape, 200), "5m")) == 2
+    s = spec("S-RSI30M5")
+    fires = S.history_fires(s, {"5m": tape})
+    assert {f.side for f in fires} == {"call", "put"}, "fixture: the real tape crosses both ways"
+    keys = {(f.side, f.bar_end) for f in fires}
+    for i in range(14, len(tape)):                     # every bar from the first RSI reading
+        t = tape[i].end
+        for r in S.evaluate(s, BarSet(t, t.date(), {"5m": tape[:i + 1]})):
+            assert r.refused is None and r.bar_end == t
+            assert r.fired == ((r.side, t) in keys), (t, r.side)

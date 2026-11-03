@@ -9,6 +9,7 @@ with the code under test about holidays or early closes.
 * `daily_bar(day, close)` one completed daily `types.Bar`.
 * `path(n, ...)` a seeded wave-plus-shock close path used to make every signal fire.
 * `barset_as_of(bars, t)` the bars a live cycle would hold at `t`: closed ones only.
+* `drop(series, *indexes)` the series without the bars at those positions: a hole.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ __all__ = [
     "daily_bar",
     "daily_bars",
     "daily_fixture",
+    "drop",
     "intraday_fixture",
     "minute_bars",
     "path",
@@ -105,6 +107,12 @@ def path(n: int, *, base: float = 100.0, waves: Sequence[tuple[float, float]] = 
 def barset_as_of(bars: Mapping[str, Sequence[Bar]], t: dt.datetime) -> dict[str, list[Bar]]:
     """What a live cycle at `t` holds: only bars whose end is at or before `t`."""
     return {tf: [b for b in series if b.end <= t] for tf, series in bars.items()}
+
+
+def drop(series: Sequence[Bar], *indexes: int) -> list[Bar]:
+    """`series` without the bars at `indexes` (negative positions count from the end)."""
+    gone = {i % len(series) for i in indexes}
+    return [b for i, b in enumerate(series) if i not in gone]
 
 
 NOW_EOD = dt.datetime(2026, 10, 30, 20, 0, tzinfo=ET)

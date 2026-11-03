@@ -16,6 +16,14 @@ closed. This module builds them, and it is deliberately severe:
 * **A daily bar exists only for a completed session** with every minute present, and a
   weekly bar only for a completed Monday-Friday week with every session of that week
   present. A holiday-short week is still a week; a week with a hole in it is no week.
+* **A daily bar from outside must carry its own session's open and close** (the exchange
+  calendar's). The session of a bar is the Eastern date of its start, so a vendor row
+  stamped at 00:00 UTC would be dated one session early and the Monday row lost. A row that
+  is not stamped so is dropped, never re-dated by a guess; the hole it leaves is visible
+  downstream (`signals` refuses a window that spans a missing session).
+* **A bar is dropped unless its prices are prices** (`price_ok`): finite, above zero, not
+  above the sentinel ceiling, low not above high. A zero divides, and a vendor's "undefined
+  price" (9.2e9 once scaled to dollars) is read as real and fabricates a cross.
 * **Every timestamp is timezone-aware and a naive one is an error.** Output is stamped in
   Eastern, so a bar's end time has one spelling and `signal_key` (which embeds it) is the
   same string before and after a restart.
@@ -40,15 +48,23 @@ from tbot.strategy_space.types import Bar, BarSet
 
 __all__ = [
     "BUCKET_MINUTES",
+    "SENTINEL_CEILING_DOLLARS",
     "aggregate",
     "build_barset",
     "daily_from_minutes",
     "from_bot_bars",
+    "price_ok",
     "weekly_from_daily",
 ]
 
 BUCKET_MINUTES: tuple[int, ...] = (5, 15, 30, 60)
 _ONE_MINUTE = dt.timedelta(minutes=1)
+
+SENTINEL_CEILING_DOLLARS = 1e6
+"""A price above this is a vendor's sentinel (an "undefined price" such as 9223372036854775807,
+9.2e9 once scaled to dollars), not a trade. The backtest's tape reader draws the same line
+(`backtest.SENTINEL_CEILING_DOLLARS`, group G2): the backtest and the live path must agree on
+what a price is, so a test pins this value."""
 
 
 def _aware(ts: dt.datetime, what: str) -> dt.datetime:
@@ -63,8 +79,20 @@ def _session(day: dt.date) -> Session | None:
     return session_for(day)
 
 
-def _finite(*values: float) -> bool:
-    return all(math.isfinite(v) for v in values)
+def price_ok(open_: float, high: float, low: float, close: float) -> bool:
+    """Whether a candle carries prices that can be read as prices. The one rule.
+
+    All four are finite, all are above zero, none is above `SENTINEL_CEILING_DOLLARS`, and
+    the low is not above the high. A bar that fails does not exist: it is dropped, never
+    repaired, never carried. Finite is not enough. A zero print reached a division in three
+    signals (`ZeroDivisionError` out of `evaluate` and `history_fires`), and one 9.2e9
+    sentinel close was read as a real price and fabricated an EMA cross that never happened.
+    """
+    # One chain per price, no separate test for "finite": a NaN fails every comparison and
+    # an infinity fails the ceiling. This runs on every bar of every history, so it is plain.
+    ceiling = SENTINEL_CEILING_DOLLARS
+    return (0 < open_ <= ceiling and 0 < high <= ceiling and 0 < low <= ceiling
+            and 0 < close <= ceiling and low <= high)
 
 
 def from_bot_bars(minutes: Iterable[BotBar] | BarSeries | None) -> list[Bar]:
@@ -76,9 +104,16 @@ def from_bot_bars(minutes: Iterable[BotBar] | BarSeries | None) -> list[Bar]:
 
     Takes what `BarStage.trading_series("1m", at)` returns: a `BarSeries`, or `None` when
     the feed has no usable series (read as no bars, never as an error and never as a guess).
+    A `BarSeries` must be a ONE-MINUTE series (`ValueError` otherwise): every bar is read as
+    one minute long, so a 5-minute bar stamped 09:30 would be called closed at 09:31, four
+    minutes of look-ahead. A plain iterable of bot bars carries no interval to check; the
+    caller vouches that it is one-minute.
     """
     if minutes is None:
         return []
+    if isinstance(minutes, BarSeries) and minutes.interval_s() != 60.0:
+        raise ValueError(f"from_bot_bars reads 1-minute bars; this series is "
+                         f"{minutes.interval!r}")
     out: list[Bar] = []
     for m in (minutes.bars if isinstance(minutes, BarSeries) else minutes):
         start = _aware(m.ts, "bar timestamp").astimezone(ET)
@@ -93,8 +128,8 @@ def _closed_minutes(minutes: Iterable[Bar], now: dt.datetime) -> dict[dt.datetim
     """Closed, well-formed 1-minute bars keyed by their start instant (UTC).
 
     A bar whose end is after `now` is still forming and is dropped. A bar that is not
-    exactly one minute long, or whose prices are not finite numbers, is dropped too: its
-    bucket then has a missing minute and is dropped rather than patched.
+    exactly one minute long, or whose prices are not prices (`price_ok`), is dropped too:
+    its bucket then has a missing minute and is dropped rather than patched.
     """
     out: dict[dt.datetime, Bar] = {}
     for m in minutes:
@@ -102,7 +137,7 @@ def _closed_minutes(minutes: Iterable[Bar], now: dt.datetime) -> dict[dt.datetim
         _aware(m.end, "bar end")
         if m.end > now or (m.end - m.start) != _ONE_MINUTE:
             continue
-        if not _finite(m.open, m.high, m.low, m.close):
+        if not price_ok(m.open, m.high, m.low, m.close):
             continue
         out[m.start.astimezone(dt.UTC)] = m
     return out
@@ -173,16 +208,22 @@ def daily_from_minutes(minutes: Sequence[Bar], *, now: dt.datetime) -> list[Bar]
 
 
 def _completed_daily(daily: Iterable[Bar], now: dt.datetime) -> dict[dt.date, Bar]:
-    """Daily bars of sessions that are over at `now`, keyed by Eastern session date."""
+    """Daily bars of sessions that are over at `now`, keyed by Eastern session date.
+
+    A bar is kept only when it is stamped with its own session's open and close (the
+    calendar's), the session is over by the calendar, and its prices are prices. The date of
+    a bar is the Eastern date of its start, so a stamp that is not the session's would be
+    dated to a different session; such a row is dropped and the missing session shows.
+    """
     out: dict[dt.date, Bar] = {}
     for b in sorted(daily, key=lambda x: x.start):
         _aware(b.start, "daily bar start")
         _aware(b.end, "daily bar end")
         day = b.start.astimezone(ET).date()
         s = _session(day)
-        if s is None or b.end > now or now < s.close:
+        if s is None or b.start != s.open or b.end != s.close or now < s.close:
             continue
-        if not _finite(b.open, b.high, b.low, b.close):
+        if not price_ok(b.open, b.high, b.low, b.close):
             continue
         out[day] = dataclasses.replace(b, start=b.start.astimezone(ET), end=b.end.astimezone(ET))
     return out
@@ -226,6 +267,9 @@ def build_barset(minutes: Sequence[Bar], daily: Sequence[Bar], *, now: dt.dateti
     **A daily bar must be stamped with its own session's open and close** (the calendar's:
     `session_for(day).open` and `.close`). The session a bar belongs to is the Eastern date
     of its `start`, so a vendor row stamped at UTC midnight would be dated the day before.
+    A row that is not stamped so is DROPPED (never re-dated by a guess): the daily series
+    then has a missing session, which `signals` refuses to read across. The adapter that
+    builds `daily` from a vendor's rows owns the stamping.
     """
     _aware(now, "now")
     one = sorted((m for m in _closed_minutes(minutes, now).values() if _regular(m)),

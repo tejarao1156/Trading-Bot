@@ -21,7 +21,8 @@ the previous closed bar of the same timeframe. Three consequences, each with a t
 S-PULLBACK and S-BRK20D say "first time this session" (section 3): they fire at most once
 per side per Eastern session, on the first 1-minute close that meets the condition. A
 session whose 1-minute bars do not start at the open is unreadable for them: "first" cannot
-be known when the opening minutes are missing.
+be known when the opening minutes are missing. Nor can it be known across a missing minute
+inside the session: every later minute of that session is unreadable.
 
 Warm-up (rule 4)
 ----------------
@@ -50,6 +51,33 @@ the newest daily bar is older than the last completed session ("daily bars end a
 the last completed session is 2026-10-30"): a source that answers is not a source that is
 current. `Fire.bar_end` and `Reading.bar_end` are stamped Eastern.
 
+Bars that are not prices, and holes between bars
+------------------------------------------------
+A bar whose prices are not prices (`bars.price_ok`: finite, above zero, not above the
+sentinel ceiling, low not above high) is dropped before any indicator runs: a zero never
+reaches a division and a vendor's 9.2e9 "undefined price" never fabricates a cross.
+
+A dropped bar is a hole, like a session the source did not publish or a bucket the bar
+builders dropped for a missing minute. **A hole is never read across.** A window of N bars
+means N bars in a row on the exchange calendar (`_adjacent`: a weekend, a holiday, an early
+close and the clock change are not holes), a smoothing is not carried over a missing bar,
+and a cross needs the bar right before it:
+
+* The one-series signals (SMA, EMA, MACD, RSI, Donchian, momentum, Bollinger) are read per
+  run of consecutive bars (`_parts`, `_stitch`). Each run has its own warm-up and its first
+  readable bar cannot fire. A run shorter than the warm-up refuses with "warm-up: need 51
+  daily bars, have 9 since the last gap in the bars".
+* The weekly RSI smooths each run of consecutive daily bars on its own.
+* S-PULLBACK and S-BRK20D refuse when a session is missing inside the daily window their
+  level is read over, and for the rest of a session after a missing minute.
+* S-BRK12M30 refuses when a bucket is missing inside the prior twelve 30-minute bars, and a
+  missing minute leaves no earlier 1-minute reading to cross from.
+
+The price is availability: after a hole a signal waits out its warm-up again (S-MA63252D a
+year of sessions). The alternative reads a different stretch of time than the rule names,
+and the live path would then differ from the backtest it was chosen on. `evaluate` and
+`history_fires` apply the same rule, so they still agree bar for bar.
+
 Indicator definitions, verified against the gallery source (not recalled)
 -------------------------------------------------------------------------
 Strategy files: https://github.com/QuantJourneyOrg/quantjourney-bt/tree/main/strategies
@@ -74,16 +102,15 @@ A recursive indicator makes a value depend on how much history precedes it. `eva
 uses all the history it is given. Two histories that differ in their first bars agree on an
 EMA-based value to within `(1-a)**k` of the seed error after `k` bars, `a = 2/(n+1)`: for the
 slow MACD line (n=26) 270 bars give 1e-9 and for the 21-bar EMA 220 bars do. Give these two
-signals at least 300 bars (`test_a_short_history_moved_an_ema_signal_more_than_documented`).
-Wilder's RSI forgets at 13/14 per bar, so the same 300 bars bound it too; the SMAs, the
-Bollinger band and the breakout levels depend on their own window only.
+signals at least 300 bars in a row, as
+`test_a_short_history_moved_an_ema_signal_more_than_documented` shows. Wilder's RSI forgets
+at 13/14 per bar, so the same 300 bars bound it too; the SMAs, the Bollinger band and the
+breakout levels depend on their own window only.
 
-Known limits: a hole inside a daily or 30-minute series shifts a windowed indicator by one
-bar (the builders in `bars.py` never emit a hole inside a bucket, but they do drop whole
-buckets and sessions). The only continuity tests here are the session-open check above and
-the check that the daily bar of the PRIOR session exists for the two daily-level signals.
-Closedness is `bar.end <= as_of`: the caller must pass only 1-minute bars the venue has
-finalised (`bar_stage.trading_series` serves a minute 5 seconds after it ends).
+Known limit: closedness is `bar.end <= as_of`. The caller must pass only 1-minute bars the
+venue has finalised (`bar_stage.trading_series` serves a minute 5 seconds after it ends).
+The adapters trust the stamps they are handed except where `bars.py` can check them (a
+`BarSeries` must be one-minute; a daily bar must carry its session's open and close).
 """
 
 from __future__ import annotations
@@ -96,7 +123,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 from tbot.compute.indicators import ema as _ema_sma_seeded
-from tbot.market_calendar import ET, session_for
+from tbot.market_calendar import ET, Session, session_for
+from tbot.strategy_space.bars import price_ok
 from tbot.strategy_space.types import (
     DAILY_ACT_AFTER,
     INTRADAY,
@@ -164,6 +192,9 @@ class _Run:
     per_session: bool = False
     refused: str | None = None
     last_end: dt.datetime | None = None
+    # Indexes of bars that do NOT follow the bar before them on the calendar. A cross needs
+    # a known earlier reading on the bar right before, so none is established on these.
+    restarts: set[int] = field(default_factory=set)
 
 
 # --------------------------------------------------------------------------- indicators
@@ -229,17 +260,33 @@ def _aware(ts: dt.datetime, what: str) -> dt.datetime:
 
 
 def _get(bars: Mapping[str, Sequence[Bar]], tf: str) -> list[Bar]:
-    """The timeframe's bars, oldest first. A bar with a non-finite price is dropped."""
+    """The timeframe's bars, oldest first. A bar whose prices are not prices is dropped.
+
+    `bars.price_ok` is the rule (finite, above zero, below the sentinel ceiling, low not
+    above high). A dropped bar is a hole in the series, and a hole is never read across
+    (`_parts`).
+    """
     if tf not in bars:
         raise _Missing(tf)
-    return sorted((b for b in bars[tf]
-                   if math.isfinite(b.open) and math.isfinite(b.high)
-                   and math.isfinite(b.low) and math.isfinite(b.close)),
+    return sorted((b for b in bars[tf] if price_ok(b.open, b.high, b.low, b.close)),
                   key=lambda b: b.start)
 
 
-def _warm(spec: SignalSpec, tf: str, have: int) -> str:
-    return f"warm-up: need {spec.warmup_bars} {_LABEL[tf]} bars, have {have}"
+def _warm(spec: SignalSpec, tf: str, have: int, *, gap: bool = False) -> str:
+    text = f"warm-up: need {spec.warmup_bars} {_LABEL[tf]} bars, have {have}"
+    return text + " since the last gap in the bars" if gap else text
+
+
+def _ratio(num: float, den: float) -> float | None:
+    """`num / den`, or None when the denominator is zero or the result is not a number.
+
+    A strength is a ranking aid, never a reason to raise: a level of zero has no relative
+    distance to it (`ZeroDivisionError` came out of three signals before prices were checked).
+    """
+    if not den:
+        return None
+    out = num / den
+    return out if math.isfinite(out) else None
 
 
 def _end_run(series: Sequence[Bar]) -> _Run:
@@ -273,14 +320,106 @@ def _mask_warmup(run: _Run, warmup: int) -> None:
         run.call[i] = run.put[i] = _WARM_OBS
 
 
+@lru_cache(maxsize=8192)
+def _session(day: dt.date) -> Session | None:
+    """`session_for`, remembered: it reads a pandas schedule and is called per bar here."""
+    return session_for(day)
+
+
 @lru_cache(maxsize=4096)
 def _previous_session(day: dt.date) -> dt.date | None:
     d = day - dt.timedelta(days=1)
     for _ in range(14):
-        if session_for(d) is not None:
+        if _session(d) is not None:
             return d
         d -= dt.timedelta(days=1)
     return None
+
+
+@lru_cache(maxsize=4096)
+def _next_session(day: dt.date) -> dt.date | None:
+    d = day + dt.timedelta(days=1)
+    for _ in range(14):
+        if _session(d) is not None:
+            return d
+        d += dt.timedelta(days=1)
+    return None
+
+
+# ------------------------------------------------------------------------ continuity
+def _adjacent(prev: Bar, cur: Bar, tf: str) -> bool:
+    """Whether `cur` is the bar right after `prev` on the exchange calendar.
+
+    Daily and weekly: `cur` starts on the first session after the session `prev` ends on.
+    Intraday: `cur` starts when `prev` ends, or `prev` ends at the close of its session and
+    `cur` starts at the open of the next one. A missing minute, bucket or session is not
+    adjacent; neither is a repeated or overlapping bar. A weekend, a holiday, an early close
+    and the clock change are not holes: the calendar says what comes next.
+    """
+    if tf in ("1d", "1w"):
+        return _next_session(prev.end.astimezone(ET).date()) == cur.start.astimezone(ET).date()
+    if cur.start == prev.end:
+        return True
+    day = prev.end.astimezone(ET).date()
+    this, nxt = _session(day), _next_session(day)
+    after = _session(nxt) if nxt is not None else None
+    return (this is not None and after is not None
+            and prev.end == this.close and cur.start == after.open)
+
+
+def _bucket_before(minute: Bar, width: int) -> dt.datetime | None:
+    """When the bucket right before the `width`-minute bucket this minute sits in ended.
+
+    Inside a session that is the start of the minute's own bucket. In the first bucket of a
+    session it is the close of the session before. None when the calendar cannot say.
+    """
+    day = minute.start.astimezone(ET).date()
+    s = _session(day)
+    if s is None:
+        return None
+    step = dt.timedelta(minutes=width)
+    k = (minute.start - s.open) // step
+    if k > 0:
+        return s.open + k * step
+    before = _previous_session(day)
+    p = _session(before) if before is not None else None
+    return p.close if p is not None else None
+
+
+def _parts(series: Sequence[Bar], tf: str) -> list[list[Bar]]:
+    """`series` cut at every hole into runs of consecutive bars, oldest first.
+
+    A window of N bars means N bars in a row. An average, a Wilder smoothing or a channel read
+    across a missing session or bucket is over a different stretch of time than the rule says
+    and a cross "between two bars" compares bars that are not neighbours.
+    """
+    parts: list[list[Bar]] = []
+    for b in series:
+        if parts and _adjacent(parts[-1][-1], b, tf):
+            parts[-1].append(b)
+        else:
+            parts.append([b])
+    return parts
+
+
+def _run_ids(series: Sequence[Bar], tf: str) -> list[int]:
+    """For each bar the number of the run of consecutive bars it belongs to (0, 1, ...)."""
+    out: list[int] = []
+    k = -1
+    for i, b in enumerate(series):
+        if i == 0 or not _adjacent(series[i - 1], b, tf):
+            k += 1
+        out.append(k)
+    return out
+
+
+def _unknown_run(series: Sequence[Bar], why: str, *, per_session: bool = False) -> _Run:
+    """A run in which every bar of `series` is unreadable, for the stated reason."""
+    run = _new_run(series, per_session=per_session)
+    gone = _Obs(None, why=why)
+    run.call = [gone] * len(series)
+    run.put = [gone] * len(series)
+    return run
 
 
 def _pair(gap: float | None) -> tuple[float | None, float | None]:
@@ -390,16 +529,28 @@ def _b_rsi_weekly(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
         run.refused = _warm(spec, "1d", len(daily))
         return run
     entry, mirror = float(spec.params["entry"]), float(spec.params["mirror"])
-    rsi = _rsi_wilder([b.close for b in daily], int(spec.params["period"]))
+    # Wilder smoothing is recursive, so it starts again after a missing session: each run of
+    # consecutive daily bars is smoothed on its own and is undefined until it has 15 bars.
+    runs = _parts(daily, "1d")
+    rsi: list[float | None] = []
+    for part in runs:
+        rsi += _rsi_wilder([b.close for b in part], int(spec.params["period"]))
     at_end = {b.end: i for i, b in enumerate(daily)}
+    undefined = "RSI is not defined at this week's close"
+    if len(runs) > 1:
+        undefined += " (the daily bars have a gap, and the RSI starts again after it)"
     run = _new_run(weekly)
+    run.restarts = {j for j in range(1, len(weekly))
+                    if not _adjacent(weekly[j - 1], weekly[j], "1w")}
     prev: float | None = None
-    for w in weekly:
+    for j, w in enumerate(weekly):
+        if j in run.restarts:
+            prev = None
         k = at_end.get(w.end)
         r = rsi[k] if k is not None else None
         c, p = _rsi_obs(r, entry, mirror, prev)
         if r is None:
-            c = p = _Obs(None, why="RSI is not defined at this week's close")
+            c = p = _Obs(None, why=undefined)
         run.call.append(c)
         run.put.append(p)
         prev = r if r is not None else prev
@@ -473,16 +624,30 @@ def _b_bollinger(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
     return run
 
 
-def _session_starts_at_open(minute: list[Bar]) -> dict[dt.date, bool]:
-    first: dict[dt.date, dt.datetime] = {}
-    for b in minute:
-        day = b.start.astimezone(ET).date()
-        if day not in first:
-            first[day] = b.start
-    out: dict[dt.date, bool] = {}
-    for day, start in first.items():
-        s = session_for(day)
-        out[day] = s is not None and start == s.open
+_NOT_AT_OPEN = "the session's 1-minute bars do not start at the open"
+_HOLE_IN_SESSION = "a gap in the session's 1-minute bars (whether it held inside the gap is unknown)"
+
+
+def _unreadable_minutes(minute: Sequence[Bar]) -> list[str | None]:
+    """For each 1-minute bar, why "first time this session" cannot be read there, or None.
+
+    A session is readable from its first minute, which must be the open, for as long as its
+    minutes are consecutive. The first missing minute ends it: whether the condition held
+    inside the gap cannot be known, so every later minute of that session is unreadable and
+    a later first-looking cross is not called the first.
+    """
+    out: list[str | None] = []
+    day: dt.date | None = None
+    why: str | None = None
+    for i, b in enumerate(minute):
+        d = b.start.astimezone(ET).date()
+        if d != day:
+            day = d
+            s = _session(d)
+            why = None if s is not None and b.start == s.open else _NOT_AT_OPEN
+        elif why is None and b.start != minute[i - 1].end:
+            why = _HOLE_IN_SESSION
+        out.append(why)
     return out
 
 
@@ -492,8 +657,9 @@ def _b_daily_level(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
     For a 1-minute bar in session D the reference is built from the completed daily bars up
     to the session BEFORE D (the exchange calendar says which that is): the prior close and
     its SMA50 for the pullback, the highest and lowest close of the prior 20 sessions for
-    the breakout. A missing prior-session bar, too few daily bars, or a session whose
-    1-minute bars do not start at the open makes the bar unreadable, with the reason.
+    the breakout. A missing prior-session bar, too few daily bars, a missing session inside
+    the window the level is read over, or a session whose 1-minute bars do not start at the
+    open or have a gap makes the bar unreadable, with the reason.
     """
     minute, daily = _get(bars, "1m"), _get(bars, "1d")
     if len(daily) < spec.warmup_bars:
@@ -507,7 +673,7 @@ def _b_daily_level(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
     pullback = _FAMILY[spec.strategy_id] == "pullback"
     pos = {b.start.astimezone(ET).date(): i for i, b in enumerate(daily)}
     closes = [b.close for b in daily]
-    starts_ok = _session_starts_at_open(minute)
+    daily_run = _run_ids(daily, "1d")
     call_f, put_f = float(spec.params["call_factor"]), float(spec.params["put_factor"])
     n = int(spec.params["sma" if pullback else "window"])
     contexts: dict[dt.date, tuple[float, float] | str] = {}
@@ -519,12 +685,12 @@ def _b_daily_level(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
         got: tuple[float, float] | str
         prior = _previous_session(day)
         k = pos.get(prior) if prior is not None else None
-        if not starts_ok.get(day, False):
-            got = "the session's 1-minute bars do not start at the open"
-        elif prior is None or k is None:
+        if prior is None or k is None:
             got = f"no daily bar for the prior session {prior}"
         elif k + 1 < spec.warmup_bars:
             got = f"warm-up: need {spec.warmup_bars} daily bars up to {prior}, have {k + 1}"
+        elif daily_run[k - n + 1] != daily_run[k]:
+            got = f"a gap in the daily bars: a session is missing inside the {n} up to {prior}"
         else:
             window = closes[k - n + 1:k + 1]
             got = ((closes[k], math.fsum(window) / n) if pullback
@@ -533,8 +699,8 @@ def _b_daily_level(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
         return got
 
     run = _new_run(minute, per_session=True)
-    for b, day in zip(minute, run.days, strict=True):
-        ctx = context(day)
+    for b, day, bad in zip(minute, run.days, _unreadable_minutes(minute), strict=True):
+        ctx = bad or context(day)
         if isinstance(ctx, str):
             gone = _Obs(None, why=ctx)
             run.call.append(gone)
@@ -546,16 +712,16 @@ def _b_daily_level(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
                   f"sma{n}": _float(sma), "threshold": _float(thr_c)}
             vp = dict(vc, threshold=_float(thr_p))
             run.call.append(_Obs(prior_close > sma and b.close <= thr_c,
-                                 (thr_c - b.close) / prior_close, vc))
+                                 _ratio(thr_c - b.close, prior_close), vc))
             run.put.append(_Obs(prior_close < sma and b.close >= thr_p,
-                                (b.close - thr_p) / prior_close, vp))
+                                _ratio(b.close - thr_p, prior_close), vp))
         else:
             hi, lo = ctx
             thr_c, thr_p = call_f * hi, put_f * lo
             vc = {"close": _float(b.close), "level": _float(hi), "threshold": _float(thr_c)}
             vp = {"close": _float(b.close), "level": _float(lo), "threshold": _float(thr_p)}
-            run.call.append(_Obs(b.close > thr_c, (b.close - thr_c) / thr_c, vc))
-            run.put.append(_Obs(b.close < thr_p, (thr_p - b.close) / thr_p, vp))
+            run.call.append(_Obs(b.close > thr_c, _ratio(b.close - thr_c, thr_c), vc))
+            run.put.append(_Obs(b.close < thr_p, _ratio(thr_p - b.close, thr_p), vp))
     return run
 
 
@@ -573,7 +739,11 @@ def _b_bar_break(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
         return run
     call_f, put_f = float(spec.params["call_factor"]), float(spec.params["put_factor"])
     ends = [b.end for b in half]
+    half_run = _run_ids(half, "30m")
     run = _new_run(minute)
+    # The edge is on 1-minute closes, so a missing minute leaves no earlier reading to cross.
+    run.restarts = {i for i in range(1, len(minute))
+                    if not _adjacent(minute[i - 1], minute[i], "1m")}
     for b in minute:
         # Only 30-minute bars that closed at or before this minute STARTED: the bucket the
         # minute belongs to is still forming, even at its last minute.
@@ -583,13 +753,21 @@ def _b_bar_break(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
             run.call.append(gone)
             run.put.append(gone)
             continue
+        # The prior twelve must be twelve in a row AND end where this minute's own bucket
+        # begins: a missing newest bucket leaves twelve in a row that are one bucket too old.
+        if half_run[cnt - need] != half_run[cnt - 1] or half[cnt - 1].end != _bucket_before(b, 30):
+            gone = _Obs(None, why=f"a gap in the 30-minute bars: one is missing from the "
+                                  f"prior {need} or just before this minute's")
+            run.call.append(gone)
+            run.put.append(gone)
+            continue
         prior = half[cnt - need:cnt]
         hi, lo = max(x.high for x in prior), min(x.low for x in prior)
         thr_c, thr_p = call_f * hi, put_f * lo
-        run.call.append(_Obs(b.close > thr_c, (b.close - thr_c) / thr_c,
+        run.call.append(_Obs(b.close > thr_c, _ratio(b.close - thr_c, thr_c),
                              {"close": _float(b.close), "level": _float(hi),
                               "threshold": _float(thr_c)}))
-        run.put.append(_Obs(b.close < thr_p, (thr_p - b.close) / thr_p,
+        run.put.append(_Obs(b.close < thr_p, _ratio(thr_p - b.close, thr_p),
                             {"close": _float(b.close), "level": _float(lo),
                              "threshold": _float(thr_p)}))
     return run
@@ -610,16 +788,61 @@ _BUILDERS: dict[str, Callable[[SignalSpec, Mapping[str, Sequence[Bar]]], _Run]] 
 }
 
 
+# Families whose reading is one indicator over ONE series of the spec's own timeframe. A hole
+# in that series ends a run: each run of consecutive bars is read on its own, so a window never
+# spans a missing bar and a recursive smoothing starts again after it. The other families keep
+# the same rule inside their builders, each over the series it reads (`_run_ids`, `_parts`,
+# `_unreadable_minutes`, `restarts`).
+_ONE_SERIES = frozenset({"sma_cross", "ema_cross", "macd", "rsi", "donchian", "momentum",
+                         "bollinger"})
+
+
+def _stitch(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]],
+            build: Callable[[SignalSpec, Mapping[str, Sequence[Bar]]], _Run],
+            parts: list[list[Bar]]) -> _Run:
+    """The runs of `build` over each run of consecutive bars, laid end to end.
+
+    A run shorter than the warm-up is unreadable, with the warm-up reason and its length.
+    The first bar of every run after the first has no earlier reading to cross from.
+    """
+    tf = spec.timeframe
+    out = _Run()
+    for k, part in enumerate(parts):
+        if len(part) < spec.warmup_bars:
+            sub = _unknown_run(part, _warm(spec, tf, len(part), gap=True))
+        else:
+            sub = build(spec, {**bars, tf: part})
+            if sub.refused:
+                sub = _unknown_run(part, sub.refused)
+        if k:
+            out.restarts.add(len(out.ends))
+        out.ends += sub.ends
+        out.days += sub.days
+        out.call += sub.call
+        out.put += sub.put
+    out.last_end = out.ends[-1] if out.ends else None
+    return out
+
+
 def _compute(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
     family = _FAMILY.get(spec.strategy_id)
     if family is None:
         raise ValueError(f"unknown strategy id {spec.strategy_id!r}")
-    return _BUILDERS[family](spec, bars)
+    build = _BUILDERS[family]
+    if family in _ONE_SERIES:
+        parts = _parts(_get(bars, spec.timeframe), spec.timeframe)
+        if len(parts) > 1:
+            return _stitch(spec, bars, build, parts)
+    return build(spec, bars)
 
 
 # ------------------------------------------------------------------------------ fire rule
 def _fires(run: _Run, side: Side) -> list[bool]:
-    """The one fire rule. Edge-triggered, or first-time-this-session for per-session specs."""
+    """The one fire rule. Edge-triggered, or first-time-this-session for per-session specs.
+
+    A cross needs a KNOWN earlier reading on the bar right before: not an unreadable bar and
+    not a bar that sits across a hole (`run.restarts`).
+    """
     obs = run.call if side == "call" else run.put
     flags = [False] * len(obs)
     if run.per_session:
@@ -633,7 +856,7 @@ def _fires(run: _Run, side: Side) -> list[bool]:
                 done = True
         return flags
     for i in range(1, len(obs)):
-        if obs[i].holds is True and obs[i - 1].holds is False:
+        if obs[i].holds is True and obs[i - 1].holds is False and i not in run.restarts:
             flags[i] = True
     return flags
 
@@ -647,7 +870,7 @@ def _note(run: _Run, side: Side, i: int, fired: bool, spec: SignalSpec) -> str:
         return ""
     if run.per_session:
         return "holds; already fired earlier this session"
-    if i == 0 or obs[i - 1].holds is None:
+    if i == 0 or obs[i - 1].holds is None or i in run.restarts:
         return "first readable bar: no earlier reading to compare, so no cross is established"
     return "holds; already held on the previous bar"
 
@@ -667,8 +890,10 @@ def _daily_lag(daily: Sequence[Bar], now: dt.datetime) -> str | None:
     """Why the daily bars are not current at `now`, or None.
 
     The newest daily bar must be the last COMPLETED session's. A source that answers but
-    has not published yesterday's bar would otherwise be read as today's news.
+    has not published yesterday's bar would otherwise be read as today's news. Only bars with
+    real prices count (`price_ok`): a newest bar that is dropped as unusable is not a bar.
     """
+    daily = [b for b in daily if price_ok(b.open, b.high, b.low, b.close)]
     if not daily:
         return None
     newest = max(b.start for b in daily).astimezone(ET).date()
@@ -691,7 +916,8 @@ def evaluate(spec: SignalSpec, barset: BarSet) -> tuple[Reading, Reading]:
     """(call, put) readings on the latest closed bar of the spec's timeframe.
 
     Refuses both sides, with a reason, when the bar set is stale, a needed timeframe is
-    absent, or there are fewer than `spec.warmup_bars` closed bars. Never estimates.
+    absent, there are fewer than `spec.warmup_bars` closed bars in a row (a hole ends the
+    run), or the window the reading needs spans a hole. Never estimates.
     """
     _aware(barset.as_of, "barset.as_of")
     if barset.stale:
