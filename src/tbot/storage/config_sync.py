@@ -37,6 +37,15 @@ mechanism does the writing and there is no second path that could write
 something different. The local last-known-good cache is cleared with it, or the
 first Postgres outage after a sync restores exactly the value that was removed.
 
+**Setting.** ``--set KEY=VALUE [KEY=VALUE ...]`` writes rows (STRATEGY-SPACE, group G5; the
+design is docs/strategy-space.md section 15 and the operator's guide is docs/config-sync-set.md).
+Clearing could only take a row away, so the operator had no tested way to turn the news path off
+on paper, which he asked for on 2 Nov 2026. Every VALUE is JSON and is checked by the same
+``validate_overlay`` the loader uses, against the built-in defaults and again against the rows
+already in the table, before anything is written. One refusal stops all of them. The rows go in
+one transaction, are read back, and are mirrored into the local last-known-good cache for the
+reason the clearing half gives. ``--dry-run`` prints the plan and writes nothing.
+
 Nothing here names a config key. The audit in ``tests/test_config.py`` reads
 string constants out of the AST to find keys nothing honours, so a maintenance
 tool that spelled one out would make an unread key look wired up.
@@ -48,20 +57,25 @@ import argparse
 import datetime as dt
 import json
 import logging
+import math
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from tbot.config import (
     DEFAULTS,
+    ENV_OVERRIDES,
     OLD_KEY_ROLLBACKS,
     OLD_KEY_SINCE,
+    PROD,
     enforce_profile,
     env_set_keys,
     load_config,
     standing_rollback_rows,
 )
-from tbot.storage.config_table import _check_relations
+from tbot.storage.config_table import NEVER_SHARED, _check_relations, validate_overlay
+from tbot.storage.db import utcnow_iso
 
 log = logging.getLogger(__name__)
 
@@ -380,6 +394,377 @@ def _clear_cache(cache_path: Any, keys: list[str]) -> tuple[int, str | None]:
     return removed, None
 
 
+# ------------------------------------------------------------------ setting
+_SET_NOTE = "set by config_sync --set"
+"""What a row's ``note`` says when the operator gave none."""
+
+
+def _strict_json(text: str) -> Any:
+    """``json.loads`` for JSON only.
+
+    Python's parser also takes ``NaN`` and ``Infinity``, which JSON does not have. A VALUE
+    that is not JSON is refused, never guessed at, so those are refused too.
+    """
+    def not_json(name: str) -> Any:
+        raise ValueError(f"{name} is not JSON")
+    return json.loads(text, parse_constant=not_json)
+
+
+def _show(value: Any) -> str:
+    """A value as the operator typed it: JSON."""
+    return json.dumps(value, default=str)
+
+
+def _json_hint(key: str, text: str) -> str:
+    """How to write a value of this key's own type, for the refusal of one that is not JSON.
+
+    Only a hint. The value stays refused: reading ``full`` as ``"full"`` is the guess the
+    refusal exists to avoid.
+    """
+    default = DEFAULTS.get(key)
+    if isinstance(default, bool):
+        return "A boolean is true or false, in lower case."
+    if isinstance(default, str):
+        word = text if re.fullmatch(r"[\w.-]+", text) else "text"
+        return (f"Text needs JSON quotes inside the shell quotes, "
+                f"for example {key}='\"{word}\"'.")
+    if isinstance(default, (int, float)):
+        return "A number is written plainly, for example 0.25 or 10."
+    return ""
+
+
+def _scrub(line: str) -> str:
+    """A refusal line with any address (``scheme://...``) taken out.
+
+    A refusal echoes what the operator typed, and what is typed into a settings command is
+    sometimes pasted from somewhere it should not have come from: a database address in the
+    place of a value. The address is a credential and is never printed back.
+    """
+    return re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S*", "<address hidden>", line)
+
+
+def _read_pairs(tokens: list[str]) -> tuple[dict[str, Any], list[str]]:
+    """Split ``KEY=VALUE`` tokens and parse each VALUE as JSON: ``({key: value}, refusals)``.
+
+    Nothing is cleaned up on the way: a key keeps its spelling and case, and a key named
+    twice is refused, because choosing between two values would be a guess.
+    """
+    pairs: dict[str, Any] = {}
+    refused: list[str] = []
+    for place, token in enumerate(tokens, start=1):
+        key, equals, text = token.partition("=")
+        if not equals or not key:
+            # Not echoed: with no key to say what it is, the token could be anything.
+            refused.append(f"argument {place} after --set: expected KEY=VALUE, with a key, an "
+                           f"equals sign and a value, and no space around the equals sign")
+        elif key in pairs:
+            refused.append(f"{key}: named more than once; give each setting one value")
+        else:
+            try:
+                pairs[key] = _strict_json(text)
+            except ValueError:
+                # The text is echoed only for a setting that is shared and known: for a
+                # credential it is the credential, and for an unknown key it is anything.
+                seen = repr(text) if key in DEFAULTS and key not in NEVER_SHARED else "that text"
+                refused.append(f"{key}: {seen} is not valid JSON, so it is refused and not "
+                               f"guessed at. {_json_hint(key, text)}".rstrip())
+    return pairs, refused
+
+
+def _as_default_type(key: str, value: Any) -> Any:
+    """The value in the numeric type its built-in default has, or a ``ValueError`` saying why not.
+
+    ``validate_overlay`` takes ``0`` for a setting whose default is ``0.0`` and stores it as
+    the integer it was. ``standing_rollback_rows`` keeps a documented rollback row through a
+    bare ``--apply`` only when the row has the rollback's own type, so ``--set
+    quick_profit_fraction=0`` wrote a row the next ``--apply`` deleted, and the next boot
+    re-seeded the value it was written to undo. A whole number for a float setting is stored
+    as the float it is. Infinity is refused whatever the key's bound is: ``json.dumps`` would
+    store it as ``Infinity``.
+    """
+    if type(DEFAULTS[key]) is float and type(value) is int:
+        try:
+            return float(value)
+        except OverflowError:
+            raise ValueError(f"{key}: {str(value)[:20]}... is too large to be a number "
+                             f"this setting can hold") from None
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{key}: {value!r} is not a finite number")
+    return value
+
+
+def _validate_pairs(pairs: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Judge every pair together against the built-in defaults, as the loader judges a row.
+
+    ``validate_overlay`` is the loader's own check (unknown, never-shared, host-only,
+    not-yet-read, type, format, bounds, relations), so a row this accepts is a row the bot
+    reads. Returns the accepted values and one refusal per pair that failed.
+    """
+    accepted, complaints = validate_overlay(dict(pairs), DEFAULTS)
+    refused = list(complaints)
+    final: dict[str, Any] = {}
+    for key, value in accepted.items():
+        try:
+            final[key] = _as_default_type(key, value)
+        except ValueError as exc:
+            refused.append(str(exc))
+    return final, refused
+
+
+def _judge_whole_table(existing: Mapping[str, Any], new: Mapping[str, Any]) -> list[str]:
+    """Refusals for ``new`` when the table is judged as the loader will judge it afterwards.
+
+    ``validate_overlay`` was given the new rows alone, so a row was compared with the DEFAULT
+    of its partner in an ordering. The loader reads every row in the table. A new row can be
+    fine beside the default and break the order with a row already standing, and the bot
+    then refuses it at the next boot while the operator believes it is set. Only the keys
+    being set are judged here: an old row that is bad on its own is not this command's to
+    refuse.
+    """
+    accepted, complaints = validate_overlay({**existing, **new}, DEFAULTS)
+    lost = [key for key in new if key not in accepted]
+    out = [c for c in complaints if any(key in c for key in lost)]
+    out += [f"{key}: refused when judged with the rows already in the table"
+            for key in lost if not any(key in c for c in out)]
+    return out
+
+
+def _prod_view(values: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What a prod profile would run for these keys, or ``None`` when that cannot be worked out.
+
+    ``enforce_profile`` is the one place that applies every prod pin, ceiling and floor, so it
+    is asked rather than copied: a list of pinned dicts kept here would be wrong the day a new
+    one is added. Its warnings speak about a running prod bot and are silenced for the
+    duration; they are not this command's.
+    """
+    quiet = logging.getLogger(enforce_profile.__module__)
+    was_disabled = quiet.disabled
+    quiet.disabled = True
+    try:
+        pinned = enforce_profile(dict(values), {"TBOT_PROFILE": PROD})
+        return {key: pinned[key] for key in values if key in pinned}
+    except Exception:                     # a stage never raises: the notes are a courtesy
+        return None
+    finally:
+        quiet.disabled = was_disabled
+
+
+def _notes(new: Mapping[str, Any]) -> list[str]:
+    """What the operator should know about these rows beyond whether they are valid."""
+    notes: list[str] = []
+    view = _prod_view(new)
+    if view is None:
+        notes.append("  note: could not work out which of these a prod profile pins; "
+                     "see docs/config-sync-set.md")
+    else:
+        for key in sorted(new):
+            if key in view and view[key] != new[key]:
+                notes.append(
+                    f"  note: {key}: a prod profile runs {_show(view[key])} for this key, "
+                    f"not {_show(new[key])}. The pin wins on a prod profile, so this row "
+                    f"changes nothing there.")
+    # A bare `--apply` clears every row that differs from the built-in value except the documented
+    # rollback rows. A row set here for any other key is one of them, so the deploy step that
+    # runs `--apply` with no names would undo it without a word.
+    kept = standing_rollback_rows(DEFAULTS, new)
+    exposed = sorted(key for key in new if new[key] != DEFAULTS[key] and key not in kept)
+    if exposed:
+        notes.append(f"  note: a bare --apply deletes the row for {', '.join(exposed)} because it "
+                     f"differs from the built-in value. Name the rows you mean to clear.")
+    # `apply_overlay` drops a row for a key the host's environment sets. This process can see
+    # only its own environment and .env, so it can name a variable it sees and no more.
+    names = {key: name for name, key in ENV_OVERRIDES.items()}
+    for key in sorted(set(new) & env_set_keys()):
+        notes.append(f"  note: {key}: this environment sets {names[key]}. A host that sets it "
+                     f"uses the variable and ignores this row.")
+    return notes
+
+
+def _reach(table: Any) -> str | None:
+    """Why the settings table cannot be used, as a sentence for the operator; ``None`` when it can.
+
+    Not configured and not answering are different facts: one wants a line in ``.env``, the other
+    wants patience, so only the second says to run it again. Only the class of an exception is
+    ever named. The text of a connection error holds the host and the user, and the address of
+    the database is a credential.
+    """
+    mirror = getattr(table, "mirror", None)
+    if mirror is None:
+        return "no settings table is configured on this host, so nothing was written."
+    if not getattr(mirror, "enabled", True):
+        return ("Postgres is not configured on this host (no database address is set), so "
+                "nothing was written.")
+    again = "so nothing was written. Run this again when Postgres answers."
+    try:
+        answered = mirror.connect()
+    except Exception as exc:
+        return f"Postgres could not be reached ({type(exc).__name__}), {again}"
+    return None if answered else f"Postgres did not answer, {again}"
+
+
+def _read_rows(table: Any) -> dict[str, str]:
+    """Every row of the settings table as stored: ``{key: value_json text}``."""
+    with table.mirror._conn.cursor() as cur:
+        cur.execute(f'SELECT key, value_json FROM "{table.TABLE}"')
+        return {key: blob for key, blob in cur.fetchall()}
+
+
+def _parse_rows(raw: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    """The rows that hold JSON, and the text of the rows that do not (the loader skips those)."""
+    readable: dict[str, Any] = {}
+    unreadable: dict[str, str] = {}
+    for key, blob in raw.items():
+        try:
+            readable[key] = json.loads(blob)
+        except (TypeError, ValueError):
+            unreadable[key] = str(blob)
+    return readable, unreadable
+
+
+def _upsert(table: Any, rows: Mapping[str, Any], *, note: str, now: str) -> None:
+    """Write every row in ONE transaction: all of them or none.
+
+    The mirror's connection is in autocommit mode, so each ``execute`` on its own would be its
+    own transaction and a failure on the third row would leave the first two written.
+    ``category`` is not in the update: a row keeps the one it has.
+    """
+    sql = (f'INSERT INTO "{table.TABLE}" (key, value_json, note, updated_at) '
+           f'VALUES (%s, %s, %s, %s) ON CONFLICT (key) DO UPDATE SET '
+           f'value_json = EXCLUDED.value_json, note = EXCLUDED.note, '
+           f'updated_at = EXCLUDED.updated_at')
+    conn = table.mirror._conn
+    with conn.transaction(), conn.cursor() as cur:
+        for key in sorted(rows):
+            cur.execute(sql, (key, json.dumps(rows[key]), note, now))
+
+
+def _not_held(table: Any, rows: Mapping[str, Any]) -> list[str]:
+    """The keys the table does not hold with the value and type that were just written."""
+    stored, _ = _parse_rows(_read_rows(table))
+    return [key for key in sorted(rows) if key not in stored or stored[key] != rows[key]]
+
+
+def _cache_set(cache_path: Any, rows: Mapping[str, Any]) -> tuple[int, str | None]:
+    """Put the same rows into the local last-known-good settings: ``(keys written, complaint)``.
+
+    The counterpart of :func:`_clear_cache`. ``ConfigTable.load`` falls back to this file when
+    Postgres is unreachable at the next start, so a row written to Postgres and left out of
+    it is the OLD value, back, on the first outage. A host with no cache file has never loaded
+    the table; a file holding only these rows would pass for the whole table, so none is made.
+    """
+    if cache_path is None or not cache_path.exists():
+        return 0, None
+    try:
+        cached = json.loads(cache_path.read_text())
+    except (OSError, ValueError) as exc:
+        return 0, f"could not read the local settings cache ({type(exc).__name__})"
+    if not isinstance(cached, dict):
+        return 0, "the local settings cache does not hold an object"
+    try:
+        tmp = cache_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**cached, **rows}, indent=1, default=str))
+        tmp.replace(cache_path)
+    except OSError as exc:
+        return 0, f"could not rewrite the local settings cache ({type(exc).__name__})"
+    return len(rows), None
+
+
+def _refuse(lines: list[str], asked: int) -> int:
+    for line in lines:
+        print(f"  ! {_scrub(line)}")
+    print(f"nothing was written: {len(lines)} refusal(s) in {asked} pair(s). Fix them and run "
+          f"the command again. Nothing is applied in part.")
+    return 1
+
+
+def _set_rows(args: argparse.Namespace, table: Any) -> int:
+    """``--set``: validate, show old and new, then write in one transaction (or stop).
+
+    Exit codes: 0 done (or a dry run that would be accepted), 1 refused or failed, 2 misuse.
+    Prints only exception classes, never the text of an error: it can carry the database
+    address.
+    """
+    if args.apply or args.keys:
+        clash = "--apply" if args.apply else "the names of rows to clear"
+        print(f"nothing was written: --set writes rows and cannot be used with {clash}, which "
+              f"takes them away. Run them as two commands.")
+        return 2
+
+    pairs, refused = _read_pairs(args.to_set)
+    rows, complaints = _validate_pairs(pairs)
+    if refused or complaints:
+        return _refuse(refused + complaints, len(args.to_set))
+
+    if table is None:
+        try:
+            table = _open_table(load_config())
+        except Exception as exc:
+            print(f"could not open the settings table ({type(exc).__name__}), so nothing was "
+                  f"written.")
+            return 1
+    why = _reach(table)
+    if why:
+        print(why)
+        return 1
+    try:
+        raw = _read_rows(table)
+    except Exception as exc:
+        print(f"could not read the settings table ({type(exc).__name__}), so nothing was "
+              f"written.")
+        return 1
+    standing, unreadable = _parse_rows(raw)
+
+    refused = _judge_whole_table(standing, rows)
+    if refused:
+        return _refuse(refused, len(args.to_set))
+
+    for key in sorted(rows):
+        if key in unreadable:
+            old = f"unreadable row ({unreadable[key][:30]!r})"
+        elif key in standing:
+            old = f"{_show(standing[key])} (settings row)"
+        else:
+            old = f"{_show(DEFAULTS[key])} (built-in default, no row)"
+        before = standing.get(key, DEFAULTS[key])
+        same = before == rows[key] and type(before) is type(rows[key]) and key not in unreadable
+        print(f"{key}: {old} -> {_show(rows[key])}" + (" (no change in value)" if same else ""))
+    for line in _notes(rows):
+        print(line)
+
+    if args.dry_run:
+        print(f"dry run: nothing was written. Run the same command without --dry-run to "
+              f"write {len(rows)} row(s).")
+        return 0
+
+    try:
+        _upsert(table, rows, note=args.note or _SET_NOTE, now=utcnow_iso())
+    except Exception as exc:
+        print(f"the write did not complete ({type(exc).__name__}). It is one transaction, so "
+              f"no part of it was kept. Check with --dry-run, then run it again.")
+        return 1
+    try:
+        missing = _not_held(table, rows)
+    except Exception as exc:
+        print(f"the rows were written but could not be read back ({type(exc).__name__}). "
+              f"Check the settings table before the next start.")
+        return 1
+    if missing:
+        print(f"the settings table does not hold what was written for: {', '.join(missing)}. "
+              f"Check it before the next start.")
+        return 1
+
+    cached, complaint = _cache_set(getattr(table, "cache_path", None), rows)
+    print(f"wrote {len(rows)} settings row(s) in one transaction and read them back.")
+    if cached:
+        print(f"updated {cached} key(s) in the local settings cache.")
+    if complaint:
+        print(f"  ! {complaint}. The rows ARE written; if Postgres is down at the next start "
+              f"the old value runs. Fix or delete the cache file.")
+        return 1
+    print("The change takes effect at the next start of the bot. Nothing was restarted.")
+    return 0
+
+
 # ---------------------------------------------------------------------- CLI
 def _open_table(config: Mapping[str, Any]) -> Any:
     """The same settings table ``app.py`` builds, built the same way."""
@@ -397,24 +782,44 @@ def _open_table(config: Mapping[str, Any]) -> Any:
 
 def main(argv: list[str] | None = None, *, table: Any = None,
          overlay: Mapping[str, Any] | None = None) -> int:
-    """Report what the settings table is overruling, and optionally clear it.
+    """Report what the settings table is overruling, and optionally clear it or set a row.
 
     Without ``--apply`` it only reads, and exits non-zero when anything is
-    being overruled, so it can run as a check before a deploy. ``table`` and
-    ``overlay`` are injection points for the tests; the operator supplies
-    neither.
+    being overruled, so it can run as a check before a deploy. ``--set`` is
+    the third thing it does and does not mix with the other two: see
+    :func:`_set_rows`. ``table`` and ``overlay`` are injection points for the
+    tests; the operator supplies neither.
     """
     parser = argparse.ArgumentParser(
         prog="python -m tbot.storage.config_sync",
         description="Report, and optionally clear, settings rows that are "
-                    "overruling the built-in configuration.")
+                    "overruling the built-in configuration; or set rows.")
     parser.add_argument(
         "keys", nargs="*",
         help="settings to clear; the default is every one that disagrees")
     parser.add_argument(
         "--apply", action="store_true",
         help="actually delete the rows (without this, nothing is written)")
+    parser.add_argument(
+        "--set", nargs="+", action="extend", dest="to_set", metavar="KEY=VALUE",
+        help="write these rows. Each VALUE is JSON: false, 10, 0.25, \"full\" (text needs "
+             "its quotes). All are checked first and one refusal stops all of them")
+    parser.add_argument(
+        "--note", default=None,
+        help="with --set: the note stored beside each row (default: "
+             f"{_SET_NOTE!r})")
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="with --set: print the plan and write nothing")
     args = parser.parse_args(argv)
+
+    if args.to_set is not None:
+        return _set_rows(args, table)
+    if args.dry_run or args.note is not None:
+        # Never ignored: `--apply --dry-run` reads as "show what would go" and would delete it.
+        print("nothing was written: --dry-run and --note belong to --set and do nothing "
+              "else. Without --apply this command already writes nothing.")
+        return 2
 
     config = load_config()
     if table is None:
