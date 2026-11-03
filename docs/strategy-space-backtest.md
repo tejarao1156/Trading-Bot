@@ -34,7 +34,9 @@ Pre-registration: `docs/strategy-space.md` sections 4, 5, 13 and 14.2.
 
 The tool never writes under `--data-dir`. It does not use the network, a model, a ledger or a broker.
 It writes the output atomically (a temporary file, then a rename).
-Expected run time on this machine: 5 to 10 minutes. It prints progress.
+Expected run time on this machine: about 3 to 8 minutes. It prints progress.
+A rehearsal on synthetic data of the real size (8 years of tape with both splits, 6 recorded book sessions)
+took 2.3 minutes and 1.3 GB. Each further book session adds about 10 seconds.
 
 ## 2. What it reads
 

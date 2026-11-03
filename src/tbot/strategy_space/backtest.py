@@ -1494,6 +1494,7 @@ def write_atomically(path: Path, payload: Mapping[str, Any]) -> None:
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)                  # mkstemp makes a private file; this one is committed
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
