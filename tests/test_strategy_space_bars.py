@@ -111,6 +111,22 @@ def test_a_bucket_was_anchored_off_09_30(day, n):
         assert (10, 0) not in starts and (11, 0) not in starts
 
 
+def test_the_five_minute_bars_disagreed_with_the_bots_own_aggregator():
+    # tbot.data.bar_aggregate builds 3/5/10-minute bars for the live book. Where the two
+    # overlap (5 minutes) they must make the same bars, holes included.
+    from tbot.data.bar_aggregate import aggregate_bars
+
+    mins = minute_bars(SUMMER, skip=[7, 200])
+    bot = [BotBar(ts=m.start, open=m.open, high=m.high, low=m.low, close=m.close,
+                  volume=m.volume) for m in mins]
+    theirs = aggregate_bars(bot, 5, now=_eod(SUMMER), is_final=lambda ts: True).bars
+    mine = B.aggregate(mins, 5, now=_eod(SUMMER))
+    assert len(mine) == 76 and [b.ts for b in theirs] == [b.start for b in mine]
+    for a, b in zip(theirs, mine, strict=True):
+        assert (a.open, a.high, a.low, a.close, a.volume) == (b.open, b.high, b.low, b.close,
+                                                              b.volume)
+
+
 @pytest.mark.parametrize("n,missing", [(5, 7), (15, 20), (30, 45), (60, 100)])
 def test_a_bucket_that_was_missing_a_minute_was_filled(n, missing):
     day = SUMMER
