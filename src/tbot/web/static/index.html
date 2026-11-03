@@ -5355,7 +5355,7 @@ function spBotLine(feed,D){
     const d=D.lt;
     if(d==null) return miss("/api/long_term");
     if(d.available===false) return {t:String(d.note||"not available"),c:"warn"};
-    return {t:"switch "+(d.enabled?"ON":"OFF")+" · "+spCount(d.n_open)+" open · "
+    return {t:"switch "+(d.enabled===true?"ON":(d.enabled===false?"OFF":"unknown"))+" · "+spCount(d.n_open)+" open · "
       +spCount(d.n_closed_trades)+" closed trades"+(d.label?". "+String(d.label):""),c:""};
   }
   if(feed==="sg"){
@@ -5472,7 +5472,7 @@ function renderSpHead(d){
   const add=(a,b,c)=>R.push("<dt>"+esc(a)+"</dt><dd"+(c?' class="'+c+'"':"")+">"+esc(b)+"</dd>");
   add("Switch (paper only)",d.enabled===true?"ON":d.enabled===false?"OFF":"unknown",
     d.enabled===false?"warn":"");
-  add("Mode",d.mode==="act"?"act: may place one order at a time, through the full risk engine"
+  add("Mode",d.mode==="act"?"act: may open one position at a time, through the full risk engine"
     :(d.mode==="shadow"?"shadow: evaluates and records, never places an order"
       :String(d.mode==null?"unknown":d.mode)),d.mode==="shadow"?"warn":"");
   add("Evidence file",String(ev.status==null?"unknown":ev.status)

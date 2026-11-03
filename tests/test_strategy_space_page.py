@@ -215,6 +215,25 @@ def test_an_unreadable_view_was_drawn_or_raised(tmp_path, raw):
     assert client_for(tmp_path).get("/api/strategies").status_code == 200
 
 
+def test_a_view_json_that_was_a_directory_raised(tmp_path):
+    """Whatever sits at the path (a directory, a file the process may not read) is an answer in
+    words, never an exception: this runs in a request thread beside the trading loop."""
+    (tmp_path / "strategy_space" / "view.json").mkdir(parents=True)
+    body = served(tmp_path)
+    assert body["available"] is False and "IsADirectoryError" in body["note"]
+    assert client_for(tmp_path).get("/api/strategies").status_code == 200
+    if os.geteuid() == 0:                      # root reads through a mode of 0
+        return
+    unreadable = tmp_path / "locked"
+    write_view(unreadable, strategies_view(as_of=_ago(IN_SESSION, 5)))
+    (unreadable / "strategy_space" / "view.json").chmod(0)
+    try:
+        locked = served(unreadable)
+    finally:
+        (unreadable / "strategy_space" / "view.json").chmod(0o600)
+    assert locked["available"] is False and "PermissionError" in locked["note"]
+
+
 def test_a_view_nested_beyond_any_the_writer_makes_was_followed(tmp_path):
     deep: object = 1
     for _ in range(40):
@@ -532,7 +551,7 @@ def test_the_synthetic_served_body_drifted_from_the_real_one(tmp_path):
     assert in_session_routes()["/api/strategies"]["available"] is True
 
 
-def test_the_reader_was_given_the_catalogue_it_counts_against():
+def test_the_reader_counted_boxes_the_catalogue_does_not_have():
     """The page promises 54 boxes. When the catalogue module (group G1) exists, its own counts
     must be the ones the reader expects, or the page would call a complete view incomplete."""
     catalog = pytest.importorskip("tbot.strategy_space.catalog")
@@ -1016,6 +1035,24 @@ def test_the_cycle_note_and_the_inputs_were_dropped(tmp_path):
     assert "Daily bars ok, 260 completed sessions" in quiet and "STALE" not in quiet
 
 
+def test_shadow_mode_was_drawn_as_if_it_could_order(tmp_path):
+    """In ``shadow`` mode the strategy space evaluates and records and never orders; in ``act`` it
+    may open one position at a time, through the full risk engine. The header says which, in
+    words, and a switch that is off or a mode that is shadow is marked as a warning."""
+    act = go(tmp_path, page_routes())["sp-head"]["h"]
+    assert "Mode act: may open one position at a time, through the full risk engine" in plain(act)
+    assert 'class="warn"' not in act
+    shadow = go(tmp_path, page_routes({**strategies_payload(), "mode": "shadow"}))
+    assert "Mode shadow: evaluates and records, never places an order" in plain(shadow["sp-head"]["h"])
+    assert 'class="warn">shadow: evaluates' in shadow["sp-head"]["h"]
+    assert "mode shadow" in shadow["t-sp"]["t"]
+    off = go(tmp_path, page_routes({**strategies_payload(), "enabled": False}))
+    assert "Switch (paper only) OFF" in plain(off["sp-head"]["h"]) and "switch OFF" in off["t-sp"]["t"]
+    unknown = go(tmp_path, page_routes({**strategies_payload(), "enabled": None, "mode": None}))
+    assert "Switch (paper only) unknown" in plain(unknown["sp-head"]["h"])
+    assert "Mode unknown" in plain(unknown["sp-head"]["h"])
+
+
 def test_a_source_line_the_catalogue_cited_was_dropped(tmp_path):
     boxes = go(tmp_path, page_routes())["sp-boxes"]["h"]
     text = plain(box_html(boxes, "O01"))
@@ -1108,6 +1145,10 @@ def test_the_bot_boxes_invented_a_status_the_endpoints_did_not_serve(tmp_path):
     assert "last bar read" not in lines["BOT-MACDRSI"]
     assert "/api/long_term did not answer" in lines["BOT-LONGTERM"]
     assert "/api/signals did not answer" in lines["BOT-DESK"]
+    # a switch the read does not state is unknown, not OFF
+    routes = page_routes(**{"/api/long_term": {"available": True}})
+    unknown = plain(box_html(go(tmp_path, routes)["sp-boxes"]["h"], "BOT-LONGTERM"))
+    assert "switch unknown · — open · — closed trades" in unknown
 
 
 def test_a_bot_box_linked_to_something_that_is_not_a_tab(tmp_path):
@@ -1232,7 +1273,7 @@ def test_a_long_unbroken_value_pushed_the_strategies_tab_sideways(browser, width
     assert not errors, errors
 
 
-def test_the_strategies_tab_drew_the_answered_state_in_a_real_browser(browser):
+def test_the_strategies_tab_was_blank_or_hidden_in_a_real_browser(browser):
     """The same page, the answered state, in Chromium: every id the tab writes is visible and
     non-blank, the 54 boxes are on the page, the bot's own four link to tabs, and a stale view is
     dimmed and says STALE where a reader looks first."""
