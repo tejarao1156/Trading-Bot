@@ -1088,5 +1088,6 @@ def test_a_row_with_no_stamp_ended_a_lot(tmp_path):
     assert od.undateable == 1 and len(od) == 29
     cfg = bt.paper_config()
     leg, _ = od.pick(5, "C", cfg, 400.0)
+    assert len(od.rows_of(leg.occ_symbol)) == 29, "a row with no instant was offered as an observation"
     result = bt.replay_lot(od, 5, leg, rules=bt.paper_exit_rules(cfg), config=cfg, closes=[])
     assert result.scored and result.exit_reason == "quick_profit"
