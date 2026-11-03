@@ -10914,6 +10914,30 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False,
                     "note": f"the long-term page could not be read: {type(exc).__name__}"}
 
+    @app.get("/api/strategies")
+    def strategies() -> dict[str, Any]:
+        """The Strategies tab: the strategy space's view, as the bot last wrote it.
+
+        STRATEGY-SPACE (3 Nov 2026, paper only). The writer is the strategy space's live stage
+        (once per in-session cycle, ``<data_dir>/strategy_space/view.json``, written atomically);
+        this reads that one file through ``tbot.web.strategy_space_view.payload``, which caches by
+        the file's identity, scrubs NaN to ``null``, adds ``age_s`` and a ``stale`` marker in
+        session time, and answers ``available: false`` with a reason for a missing, unreadable or
+        foreign-schema file. Read-only: one GET, no write path, and no field a trading path could
+        act on (CLAUDE.md section 7).
+        """
+        try:
+            from tbot.web import strategy_space_view
+
+            cfg = state.config or {}
+            return strategy_space_view.payload(
+                cfg.get("data_dir"), now=dt.datetime.now(dt.UTC),
+                cycle_seconds=int(_cycle_seconds(cfg)))
+        except Exception as exc:                    # a panel never raises
+            log.exception("the strategies page is not readable")
+            return {"available": False,
+                    "note": f"the strategies page could not be read: {type(exc).__name__}"}
+
     @app.get("/api/research_daily")
     def research_daily() -> dict[str, Any]:
         """The daily research run's report, read from the file the runner writes.

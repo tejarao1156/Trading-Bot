@@ -53,7 +53,7 @@
   body[data-tab="market"] #pane-market,body[data-tab="learning"] #pane-learning,
   body[data-tab="system"] #pane-system,body[data-tab="mwtsla"] #pane-mwtsla,
   body[data-tab="mwspy"] #pane-mwspy,body[data-tab="mwqqq"] #pane-mwqqq,
-  body[data-tab="features"] #pane-features{display:grid}
+  body[data-tab="features"] #pane-features,body[data-tab="strategies"] #pane-strategies{display:grid}
   .pane .mcwrap{padding:0}
   /* The global strip: under the header on every tab. */
   .gstrip{position:sticky;top:var(--hdr-h,56px);z-index:19;padding:8px 18px;
@@ -407,6 +407,45 @@
   @media(max-width:1099px){
     .pair{grid-template-columns:minmax(0,1fr)}
     .pairscroll{max-height:60vh}}
+  /* Strategies (STRATEGY-SPACE): one box per strategy, in a grid that wraps to the width. A status is
+     a WORD in every place it appears (ELIGIBLE, INSUFFICIENT, NEGATIVE); the colour only repeats it.
+     Long words (a URL, a contract symbol) wrap inside their box and never push the page sideways. */
+  .spgh{margin:14px 0 6px;font-size:10px;letter-spacing:.2em;text-transform:uppercase;
+    color:var(--accent);border-bottom:1px solid var(--line);padding-bottom:4px;font-weight:400}
+  .spgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:10px}
+  .spbox{border:1px solid var(--line);border-left:3px solid var(--line);padding:8px 10px;
+    background:rgba(255,255,255,.015);min-width:0;overflow-wrap:anywhere;font-size:11px;line-height:1.45}
+  .spbox.sp-d-ADAPT{border-left-color:var(--accent)}
+  .spbox.sp-d-SAME_AS{border-left-color:var(--accent2)}
+  .spbox.sp-bot{border-left-color:var(--blue)}
+  .spbox.spmiss{color:var(--dim)}
+  .spbox .sph{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+  .spbox .sph b{color:var(--accent);letter-spacing:.06em}
+  .spdec{font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;border:1px solid var(--line);
+    padding:0 6px;color:var(--fg)}
+  .spti{margin:2px 0 3px;color:var(--fg)}
+  .spsrc,.spmeta{font-size:10px;color:var(--dim)}
+  .splogic{margin:4px 0}
+  .spwhy{margin:4px 0;color:var(--dim)}
+  .spwhy b,.spl b{color:var(--dim);font-weight:400;letter-spacing:.06em;text-transform:uppercase;
+    font-size:9.5px;margin-right:4px}
+  .spside{border-top:1px dashed var(--line);margin-top:6px;padding-top:4px}
+  .spsh{font-size:9.5px;letter-spacing:.16em;color:var(--dim)}
+  .spl{margin:2px 0;font-size:10.5px}
+  .spl.sp-fired{color:var(--good)}
+  .spst{display:inline-block;font-size:9.5px;letter-spacing:.1em;border:1px solid var(--line);
+    padding:0 5px;margin-right:4px}
+  .spst.sp-ok{border-color:var(--good);color:var(--good)}
+  .spst.sp-neg{border-color:var(--bad);color:var(--bad)}
+  .spst.sp-low{border-color:var(--warn);color:var(--warn)}
+  .spbotline{margin:4px 0;font-size:10.5px}
+  .spbotline.dead{color:var(--bad);font-weight:700}
+  .spbotline.warn{color:var(--warn)}
+  .splink{margin-top:4px;font-size:10px}
+  .splink a{color:var(--accent)}
+  .spstale{opacity:.55}
+  .sprank th:nth-child(n+2):nth-child(-n+5),.sprank td:nth-child(n+2):nth-child(-n+5){text-align:left}
+  .spbuys th:nth-child(2),.spbuys td:nth-child(2){text-align:left}
 </style></head>
 <body>
 <header>
@@ -458,6 +497,7 @@
     <a class="tab" data-tab="learning" href="#learning">Learning</a>
     <a class="tab" data-tab="system" href="#system">System</a>
     <a class="tab" data-tab="features" href="#features">Features</a>
+    <a class="tab" data-tab="strategies" href="#strategies">Strategies</a>
   </nav>
 <main class="content">
   <div class="pane" id="pane-home" data-pane="home" role="region" aria-label="Home">
@@ -1105,6 +1145,36 @@
         <tbody id="stratfeatures"></tbody></table>
     </div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="stratfeatures-note"></div>
+  </section>
+  </div>
+  <div class="pane" id="pane-strategies" data-pane="strategies" role="region" aria-label="Strategies">
+  <!-- Read-only, like every other tab on this page (CLAUDE.md section 7): no control of any kind. One
+       read, /api/strategies, drawn from the view the strategy space writes each in-session cycle;
+       the bot's own four boxes are drawn from reads this page already makes. The caution below is
+       in the markup, before any data has loaded. -->
+  <section class="s12">
+    <h2>Strategies: the strategy space <span class="tag" id="t-sp"></span></h2>
+    <div class="cap warn" id="sp-static"><b>PAPER ONLY. NO EDGE IS CLAIMED.</b> These are textbook rules written for
+      ETFs, run on TSLA. A side buys only after it passes a pre-registered gate: 30 or more trades and a lower
+      bound above zero. Expect the gate to refuse most or all sides early on. That is a result, not a fault.
+      Every other risk rule still applies to every order.</div>
+    <div class="cap" id="sp-asof">No reading yet</div>
+    <dl class="kv" id="sp-head"></dl>
+  </section>
+  <section class="s12">
+    <h2>Now: what it holds and what it could buy</h2>
+    <div id="sp-now"></div>
+  </section>
+  <section class="s12">
+    <h2>Ranking, in rank order</h2>
+    <div style="overflow-x:auto"><table class="sprank"><thead><tr><th>Rank</th><th>Strategy</th><th>Side</th><th>Status</th>
+      <th>Tier</th><th>n</th><th>Score</th><th>Now</th></tr></thead>
+      <tbody id="sp-rank"></tbody></table></div>
+  </section>
+  <section class="s12">
+    <h2>Every strategy, one box each</h2>
+    <div id="sp-boxes"></div>
+    <div class="muted" style="font-size:10px;margin-top:6px" id="sp-note"></div>
   </section>
   </div>
 </main>
@@ -5097,6 +5167,377 @@ function renderStrategyStatus(d){
   if(note) note.textContent=String(d.note||"");
 }
 
+// ============================================================================
+// Strategies (STRATEGY-SPACE, 3 Nov 2026, paper only): the 50 example strategies of the
+// quantjourney-bt gallery and the bot's own four, one box each. READ ONLY. Every value drawn
+// here is served by /api/strategies (the view the strategy space writes once per in-session
+// cycle) or is already on this page (the bot's own four come from /api/opening_drive,
+// /api/macd_rsi, /api/long_term and /api/signals). No control, no listener and no request of
+// its own live in this block; the one GET is in refresh(). A value the view does not carry is
+// a dash, never a zero. A status is always a WORD; the colour only repeats it. A side below its
+// sample floor shows its raw count and no mean, bound or score: INSUFFICIENT is not a finding
+// (CLAUDE.md section 5). Every string this page did not author goes through esc().
+// ============================================================================
+const SP_FLOOR=30;
+const SP_GROUPS=[["bot","Bot's own"],["ADAPT","Adapted"],["SAME_AS","Same as"],
+  ["NA","Not applicable"],["METHOD","Method"]];
+const SP_STATUS_CLS={ELIGIBLE:"sp-ok",INSUFFICIENT:"sp-low",NEGATIVE:"sp-neg",NO_EVIDENCE:"sp-low"};
+const SP_DECISION_TAG={ADAPT:"ADAPTED",SAME_AS:"SAME AS",NA:"NOT APPLICABLE",METHOD:"METHOD"};
+// The bot's own four, with the read each is drawn from (a key of the reads in hand) and the tab
+// that shows that strategy in full. The view may name a tab of its own; it is used only when it
+// is one of this page's tabs.
+const SP_BOTS=[
+  {id:"BOT-DRIVE",title:"Opening drive",tab:"features",feed:"od"},
+  {id:"BOT-MACDRSI",title:"MACD/RSI reversal",tab:"mwtsla",feed:"mr"},
+  {id:"BOT-LONGTERM",title:"Long-term",tab:"home",feed:"lt"},
+  {id:"BOT-DESK",title:"Signal desk",tab:"learning",feed:"sg"},
+];
+const SP_NOTE="Read-only: nothing on this tab can place, cancel or change an order. "
+  +"A shadow trade is a hypothetical trade at the recorded ask and bid, not a fill. "
+  +"Counts below 30 are counts, not findings. No edge and no profit is claimed.";
+function spOwn(o,k){ return o!=null&&Object.prototype.hasOwnProperty.call(o,k); }
+function spNum(v){ return typeof v==="number"&&isFinite(v)?v:null; }
+function spFmt(v,dp){
+  const x=spNum(v);
+  if(x===null) return v==null?"—":String(v);
+  const a=Math.abs(x);
+  return x.toFixed(dp!=null?dp:(a>=1000?0:a>=100?1:a>=10?2:3));
+}
+function spMoney(v){ return spNum(v)===null?"—":money(v); }
+function spCount(v){ return spNum(v)===null?"—":String(Math.round(v)); }
+function spObjText(o){
+  if(o==null) return "—";
+  if(typeof o!=="object") return String(o);
+  const keys=Object.keys(o).slice(0,10);
+  if(!keys.length) return "—";
+  return keys.map(k=>k+" "+((o[k]!==null&&typeof o[k]==="object")?"…":spFmt(o[k]))).join(", ");
+}
+function spTab(b,fallback){
+  const t=String(b&&b.tab!=null?b.tab:"");
+  return (TABS.indexOf(t)>=0&&t!=="strategies")?t:fallback;
+}
+// The ids the design promises (docs/strategy-space.md section 8), for the state in which the
+// view did not arrive: each box is still named and says so.
+function spGalleryIds(){
+  const out=[];
+  for(let i=1;i<=20;i++) out.push("O"+String(i).padStart(2,"0"));
+  for(let i=1;i<=25;i++) out.push("W"+String(i).padStart(2,"0"));
+  for(let i=1;i<=5;i++) out.push("WF"+String(i).padStart(2,"0"));
+  return out;
+}
+function spStatusHtml(s){
+  const word=(s==null||s==="")?"unknown":String(s);
+  const cls=spOwn(SP_STATUS_CLS,word)?SP_STATUS_CLS[word]:"sp-low";
+  return `<span class="spst ${cls}">${esc(word)}</span>`;
+}
+function spValuesText(vals){
+  if(vals==null||typeof vals!=="object") return "";
+  return Object.keys(vals).slice(0,12).map(k=>k+" "+spFmt(vals[k])).join(" · ");
+}
+function spReadingHtml(r){
+  if(r==null||typeof r!=="object") return '<div class="spl muted"><b>reading</b> none served</div>';
+  const bits=["bar "+(r.bar_end==null?"—":etStamp(r.bar_end)),
+    r.fired===true?"FIRED":(r.fired===false?"not fired":"fired: unknown")];
+  if(r.refused) bits.push("REFUSED: "+String(r.refused));
+  const vals=spValuesText(r.values);
+  if(vals) bits.push(vals);
+  if(r.note) bits.push(String(r.note));
+  return `<div class="spl${r.fired===true?" sp-fired":""}"><b>reading</b> ${esc(bits.join(" · "))}</div>`;
+}
+function spEvidenceHtml(e){
+  if(e==null||typeof e!=="object") return '<div class="spl muted"><b>evidence</b> none served</div>';
+  const decided=e.status==="ELIGIBLE"||e.status==="NEGATIVE";
+  const n=spNum(e.n);
+  const bits=[e.tier==null?"no tier":"tier "+String(e.tier)];
+  if(e.units) bits.push("units "+String(e.units));
+  bits.push("n "+spCount(e.n)+((!decided&&n!==null&&n<SP_FLOOR)?" of "+SP_FLOOR+" needed":""));
+  if(decided){
+    bits.push("mean "+spFmt(e.mean),"bound "+spFmt(e.bound),"score "+spFmt(e.score));
+    if(e.folds_counted!=null)
+      bits.push("folds "+spCount(e.folds_positive)+" of "+spCount(e.folds_counted)+" positive");
+  }
+  if(e.window_first||e.window_last)
+    bits.push("window "+String(e.window_first||"—")+" to "+String(e.window_last||"—"));
+  if(e.note) bits.push(String(e.note));
+  return `<div class="spl"><b>evidence</b> ${spStatusHtml(e.status)} ${esc(bits.join(" · "))}</div>`;
+}
+function spShadowHtml(s){
+  if(s==null||typeof s!=="object") return '<div class="spl muted"><b>shadow</b> none served</div>';
+  const closed=spNum(s.closed);
+  const bits=["open "+spCount(s.open),"closed "+spCount(s.closed),"wins "+spCount(s.wins),
+    "P&L "+spMoney(s.pnl_sum)];
+  if(closed!==null&&closed<SP_FLOOR)
+    bits.push("counts, not findings: "+closed+" of "+SP_FLOOR+" closed");
+  if(s.last!=null) bits.push("last "+spObjText(s.last));
+  return `<div class="spl"><b>shadow</b> ${esc(bits.join(" · "))}</div>`;
+}
+function spSideHtml(side,x){
+  const word=side==="call"?"CALL side":"PUT side";
+  const inner=(x==null||typeof x!=="object")
+    ?'<div class="spl muted">no data for this side</div>'
+    :spReadingHtml(x.reading)+spEvidenceHtml(x.evidence)+spShadowHtml(x.shadow);
+  return `<div class="spside"><div class="spsh">${word}</div>${inner}</div>`;
+}
+// One status line per bot strategy, from the reads this page already holds. A field that is
+// absent is not guessed at: the line shows what is there.
+function spBotLine(feed,D){
+  const miss=p=>({t:p+" did not answer. Nothing here is current.",c:"dead"});
+  if(feed==="od"){
+    const d=D.od;
+    if(d==null) return miss("/api/opening_drive");
+    if(!d.available) return {t:String(d.why||"no reading yet this session"),c:"warn"};
+    if(d.stale===true) return {t:"STALE. "+String(d.stale_why||"the reading is stale"),c:"dead"};
+    const mv=spNum(d.move)===null?"":" "+(d.move>=0?"+":"")+(d.move*100).toFixed(2)+"%";
+    const head=d.market_closed===true?"market closed; no live reading"
+      :(d.fires?"fires "+String(d.direction)+mv:(d.in_window?"does not fire"+mv:"outside its entry window"));
+    return {t:head+(d.why?". "+String(d.why):""),c:""};
+  }
+  if(feed==="mr"){
+    const d=D.mr;
+    if(d==null) return miss("/api/macd_rsi");
+    if(d.available===false||d.state==null||typeof d.state!=="object")
+      return {t:String(d.why||"No cycle has published a MACD/RSI reading yet."),c:"warn"};
+    const S=d.state, L=S.last||null, stale=d.stale===true;
+    const bits=["switch "+(S.enabled===true?"ON":S.enabled===false?"OFF":"unknown"),
+      "entries today "+spCount(S.fires_today)+" of "+spCount(S.fires_cap),
+      "open position: "+(S.open_position?String(S.open_position):"none")];
+    if(L) bits.push("last bar read: "+String(L.status==null?"unknown":L.status)
+      +(L.side?" ("+String(L.side)+")":""));
+    return {t:(stale?"STALE. "+String(d.stale_why||"older than three cycles")+". ":"")+bits.join(" · "),
+      c:stale?"dead":""};
+  }
+  if(feed==="lt"){
+    const d=D.lt;
+    if(d==null) return miss("/api/long_term");
+    if(d.available===false) return {t:String(d.note||"not available"),c:"warn"};
+    return {t:"switch "+(d.enabled?"ON":"OFF")+" · "+spCount(d.n_open)+" open · "
+      +spCount(d.n_closed_trades)+" closed trades"+(d.label?". "+String(d.label):""),c:""};
+  }
+  if(feed==="sg"){
+    const d=D.sg;
+    if(d==null) return miss("/api/signals");
+    const desk=d.desk;
+    if(desk&&desk.crash) return {t:"The signal step crashed; the report is older.",c:"dead"};
+    if(desk&&desk.line!=null)
+      return {t:"last report "+etTime(desk.at)+(desk.age_s!=null?" ("+durText(desk.age_s)+" ago)":"")
+        +": "+String(desk.line),c:""};
+    return {t:String(d.note||"No signal report in the checks this process holds."),c:"warn"};
+  }
+  return {t:"No live reading is wired to this box.",c:"warn"};
+}
+function spBotBox(b,meta,D){
+  const m=meta||{id:String((b&&b.id)||"?"),title:"",tab:"home",feed:""};
+  const ln=spBotLine(m.feed,D);
+  const tabName=spTab(b,m.tab);
+  const ttl=String((b&&b.title)||m.title);
+  const logic=(b&&b.logic)?`<div class="splogic">${esc(b.logic)}</div>`:"";
+  return `<div class="spbox sp-bot" data-box="${esc(m.id)}">`
+    +`<div class="sph"><b>${esc(m.id)}</b><span class="spdec">BOT'S OWN</span></div>`
+    +`<div class="spti">${esc(ttl)}</div>${logic}`
+    +`<div class="spbotline ${esc(ln.c)}">${esc(ln.t)}</div>`
+    +`<div class="splink"><a data-tab="${esc(tabName)}" href="#${esc(tabName)}">its own tab: ${esc(tabName)}</a></div>`
+    +`</div>`;
+}
+function spGalleryBox(b,parents){
+  const dec=String(b.decision==null?"":b.decision);
+  const sid=b.strategy_id==null?"":String(b.strategy_id);
+  const known=spOwn(SP_DECISION_TAG,dec);
+  const live=dec==="ADAPT"||dec==="SAME_AS";
+  let sides=(b.sides!=null&&typeof b.sides==="object")?b.sides:null;
+  let from="";
+  // A SAME AS box repeats its parent's signal; when the view does not repeat the parent's
+  // sides in the box, they are read from the parent's box.
+  if(live&&(sides==null||!Object.keys(sides).length)&&sid&&spOwn(parents,sid)&&parents[sid]!==b){
+    sides=parents[sid].sides||null; from=String(parents[sid].id||sid);
+  }
+  const tag=known?SP_DECISION_TAG[dec]+(dec==="SAME_AS"?" "+(sid||"—"):""):"UNCLASSIFIED";
+  const dcls=known?dec:"OTHER";
+  const rel=spNum(b.relevance)===null?"":`<span class="muted">relevance ${esc(spCount(b.relevance))}</span>`;
+  const origin=b.source_url?`<div class="spsrc">source: ${esc(b.source_url)}</div>`:"";
+  const logic=b.logic?`<div class="splogic">${esc(b.logic)}</div>`:"";
+  const meta="bars: "+(b.bars==null?"—":String(b.bars))+" · instrument: "
+    +(b.instrument==null?"—":String(b.instrument));
+  const decided=tag+(b.reason?": "+String(b.reason):"");
+  const fromHtml=from?`<div class="spl muted">sides shown from the adapted box ${esc(from)}</div>`:"";
+  const sidesHtml=live?fromHtml+spSideHtml("call",sides&&sides.call)+spSideHtml("put",sides&&sides.put):"";
+  return `<div class="spbox sp-d-${dcls}" data-box="${esc(b.id)}">`
+    +`<div class="sph"><b>${esc(b.id)}</b><span class="spdec">${esc(tag)}</span>${rel}</div>`
+    +`<div class="spti">${esc(b.title)}</div>${origin}${logic}`
+    +`<div class="spmeta">${esc(meta)}</div>`
+    +`<div class="spwhy"><b>decision</b> ${esc(decided)}</div>${sidesHtml}</div>`;
+}
+function spStaleBar(d){
+  return d.stale===true
+    ?`<div class="cap dead">STALE. ${esc(d.stale_why||"The view is older than three cycles.")} Nothing below is current.</div>`
+    :"";
+}
+// The view did not arrive: say so once, then name every box and say so in each. The bot's own
+// four are still drawn, because their reads do not depend on this one.
+function spMissingHtml(D,d){
+  const answered=d!=null;
+  const miss=answered?"not available":"did not answer";
+  const top=answered
+    ?`<div class="cap warn">${esc(d.note||"The strategy space has no view this page can show.")}</div>`
+    :'<div class="cap dead">/api/strategies did not answer. Nothing on this tab is current. '
+      +'This usually means the bot process is older than this page (the old API before a restart) '
+      +'or the request timed out.</div>';
+  const ids=spGalleryIds();
+  const bots=SP_BOTS.map(m=>spBotBox(null,m,D)).join("");
+  const cards=ids.map(id=>`<div class="spbox spmiss" data-box="${esc(id)}"><b>${esc(id)}</b> `
+    +`<span class="spl muted">${esc(miss)}</span></div>`).join("");
+  return top
+    +`<h3 class="spgh">${esc("Bot's own ("+SP_BOTS.length+")")}</h3><div class="spgrid">${bots}</div>`
+    +`<h3 class="spgh">${esc("Gallery ("+ids.length+")")}</h3><div class="spgrid">${cards}</div>`;
+}
+function renderSpHead(d){
+  const el=$("sp-head"); if(!el) return;
+  const tag=$("t-sp"), asof=$("sp-asof");
+  const cap=(text,cls)=>{ asof.textContent=text; asof.className="cap"+(cls?" "+cls:""); };
+  if(d==null){
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">'
+      +'/api/strategies did not answer. Nothing here is current.</dt>';
+    tag.textContent="no reading"; cap("No reading. /api/strategies did not answer.","dead"); return;
+  }
+  if(d.available===false){
+    el.innerHTML='<dt class="empty" style="grid-column:1/-1;color:var(--warn)">'
+      +esc(d.note||"not available")+'</dt>';
+    tag.textContent="not available";
+    cap("No view. The strategy space has not published one that this page can show.","warn"); return;
+  }
+  const stale=d.stale===true;
+  const when=d.as_of?etTime(d.as_of):"a time that the bot did not send";
+  const ageText=d.age_s==null?"":" ("+durText(d.age_s)+" ago)";
+  tag.textContent=(stale?"STALE · ":"")+"switch "
+    +(d.enabled===true?"ON":d.enabled===false?"OFF":"unknown")+" · mode "
+    +String(d.mode==null?"unknown":d.mode)+" · "+spCount((d.boxes||[]).length)+" boxes";
+  if(stale) cap("STALE. As of "+when+ageText+". "+String(d.stale_why||"The view is older than three cycles")
+    +". Nothing below is current.","dead");
+  else if(d.market_closed===true) cap("As of "+when+ageText+". The market is closed. "
+    +"This is the last view of the session.","");
+  else cap("As of "+when+ageText+".","");
+  const ev=d.evidence||{};
+  const R=[];
+  const add=(a,b,c)=>R.push("<dt>"+esc(a)+"</dt><dd"+(c?' class="'+c+'"':"")+">"+esc(b)+"</dd>");
+  add("Switch (paper only)",d.enabled===true?"ON":d.enabled===false?"OFF":"unknown",
+    d.enabled===false?"warn":"");
+  add("Mode",d.mode==="act"?"act: may place one order at a time, through the full risk engine"
+    :(d.mode==="shadow"?"shadow: evaluates and records, never places an order"
+      :String(d.mode==null?"unknown":d.mode)),d.mode==="shadow"?"warn":"");
+  add("Evidence file",String(ev.status==null?"unknown":ev.status)
+    +(ev.generated_at?", generated "+etStamp(ev.generated_at):"")
+    +(ev.git_sha?", code "+String(ev.git_sha):""),ev.status==="ok"?"":"warn");
+  add("Friction hurdle",spNum(ev.hurdle_bp)===null?"not measured":spFmt(ev.hurdle_bp,1)+" bp");
+  add("Gate bound (z)",spFmt(ev.z,2));
+  if(ev.note) add("Evidence note",String(ev.note));
+  add("Market date",String(d.market_date==null?"—":d.market_date));
+  el.innerHTML=R.join("");
+}
+function spBuyRowHtml(side,x){
+  const word=side==="call"?"CALL":"PUT";
+  if(x==null||typeof x!=="object")
+    return `<tr><td>${word}</td><td colspan="6" class="muted" style="text-align:left">no reading</td></tr>`;
+  if(x.none!=null||!x.occ)
+    return `<tr><td>${word}</td><td colspan="6" class="muted" style="text-align:left">`
+      +`${esc("none: "+String(x.none==null?"no contract named":x.none))}</td></tr>`;
+  return `<tr><td>${word}</td><td style="text-align:left">${esc(x.occ)}</td>`
+    +`<td>${esc(x.expiry==null?"—":x.expiry)}</td><td>${esc(spFmt(x.strike,2))}</td>`
+    +`<td>${esc(spMoney(x.ask))}</td><td>${esc(spMoney(x.bid))}</td><td>${esc(spFmt(x.delta,2))}</td></tr>`;
+}
+function renderSpNow(d){
+  const el=$("sp-now"); if(!el) return;
+  if(d==null){
+    el.className="";
+    el.innerHTML='<div class="empty" style="color:var(--warn)">/api/strategies did not answer. '
+      +'Nothing here is current.</div>'; return;
+  }
+  if(d.available===false){
+    el.className="";
+    el.innerHTML='<div class="empty" style="color:var(--warn)">'
+      +esc(d.note||"the strategy space has no view")+'</div>'; return;
+  }
+  const S=d.selector||{}, pb=d.possible_buys||{};
+  const R=[];
+  const add=(a,b)=>R.push("<dt>"+esc(a)+"</dt><dd>"+esc(b)+"</dd>");
+  add("Open strategy-space position",S.open_lot==null?"none":spObjText(S.open_lot));
+  add("Strategy-space orders today",spCount(S.fires_today)+" of "+spCount(S.cap));
+  add("Last pick",S.last_pick==null?"none":spObjText(S.last_pick));
+  if(S.last_pick==null) add("Why there was none",S.last_no_pick==null?"not stated":String(S.last_no_pick));
+  el.className=d.stale===true?"spstale":"";
+  el.innerHTML=spStaleBar(d)+'<dl class="kv">'+R.join("")+"</dl>"
+    +'<div class="cap" style="margin-top:8px">What it could buy now, for each direction. '
+    +"A direction with no contract says why.</div>"
+    +'<div style="overflow-x:auto"><table class="spbuys"><thead><tr><th>Side</th><th>Contract</th><th>Expiry</th>'
+    +"<th>Strike</th><th>Ask</th><th>Bid</th><th>Delta</th></tr></thead><tbody>"
+    +spBuyRowHtml("call",pb.call)+spBuyRowHtml("put",pb.put)+"</tbody></table></div>";
+}
+function renderSpRank(d){
+  const tb=$("sp-rank"); if(!tb) return;
+  const row=(msg,style)=>'<tr><td colspan="8" class="empty"'+(style?' style="'+style+'"':"")+">"
+    +esc(msg)+"</td></tr>";
+  if(d==null){
+    tb.className="";
+    tb.innerHTML=row("/api/strategies did not answer — nothing here is current","color:var(--warn)"); return;
+  }
+  if(d.available===false){
+    tb.className="";
+    tb.innerHTML=row(d.note||"the strategy space has no view","color:var(--warn)"); return;
+  }
+  const rows=Array.isArray(d.ranking)?d.ranking:[];
+  tb.className=d.stale===true?"spstale":"";
+  if(!rows.length){
+    tb.innerHTML=row("No side is eligible or firing. Early on this is the expected answer: the gate "
+      +"refuses a side until it has "+SP_FLOOR+" or more trades and a bound above zero."); return;
+  }
+  tb.innerHTML=rows.map((r,i)=>{
+    const decided=r.status==="ELIGIBLE"||r.status==="NEGATIVE";
+    return `<tr><td>${i+1}</td><td>${esc(r.strategy_id)}</td>`
+      +`<td>${esc(String(r.side==null?"?":r.side).toUpperCase())}</td>`
+      +`<td>${spStatusHtml(r.status)}</td><td>${esc(r.tier==null?"—":r.tier)}</td>`
+      +`<td>${esc(spCount(r.n))}</td><td>${esc(decided?spFmt(r.score):"—")}</td>`
+      +`<td>${esc(r.fired_now===true?"firing now":(r.fired_now===false?"not firing":"—"))}</td></tr>`;
+  }).join("");
+}
+function renderSpBoxes(D){
+  const el=$("sp-boxes"), note=$("sp-note"); if(!el) return;
+  if(note) note.textContent=SP_NOTE;
+  const d=D.sp;
+  if(d==null||d.available===false||!Array.isArray(d.boxes)){
+    el.className=""; el.innerHTML=spMissingHtml(D,d); return;
+  }
+  const bc=d.box_counts||{}, exp=bc.expected||{};
+  const parents=Object.create(null);
+  for(const b of d.boxes)
+    if(b.decision==="ADAPT"&&b.strategy_id!=null&&!spOwn(parents,String(b.strategy_id)))
+      parents[String(b.strategy_id)]=b;
+  const byGroup={bot:[],ADAPT:[],SAME_AS:[],NA:[],METHOD:[],other:[]};
+  for(const b of d.boxes){
+    if(b.kind==="bot"){
+      byGroup.bot.push(spBotBox(b,SP_BOTS.find(m=>m.id===b.id)||null,D));
+    }else{
+      const g=(spOwn(byGroup,String(b.decision))&&b.decision!=="bot"&&b.decision!=="other")
+        ?String(b.decision):"other";
+      byGroup[g].push(spGalleryBox(b,parents));
+    }
+  }
+  const parts=[], html=[];
+  for(const [g,label] of SP_GROUPS.concat([["other","Unclassified"]])){
+    const items=byGroup[g];
+    if(g==="other"&&!items.length) continue;
+    const want=spNum(exp[g]);
+    parts.push(label+" "+items.length);
+    const count=(want!==null&&want!==items.length)?items.length+" of "+want:String(items.length);
+    html.push(`<h3 class="spgh">${esc(label+" ("+count+")")}</h3><div class="spgrid">${items.join("")}</div>`);
+  }
+  const exTotal=spNum(exp.total);
+  const summary=d.boxes.length+" boxes"+(exTotal!==null?" of "+exTotal+" expected":"")+": "
+    +parts.join(" · ")+".";
+  const problems=Array.isArray(bc.problems)?bc.problems:[];
+  const warn=problems.length
+    ?`<div class="cap warn"><b>The view is not complete.</b> ${esc(problems.join(". ")+".")}</div>`:"";
+  el.className=d.stale===true?"spstale":"";
+  el.innerHTML=spStaleBar(d)+`<div class="cap">${esc(summary)}</div>${warn}`+html.join("");
+}
+
 // Every read carries a timeout. With none, one hung request held the whole
 // refresh -- nothing renders until all three batches settle -- and the page
 // froze on its last render while the header still said "live"
@@ -5647,7 +6088,7 @@ function renderForecast(fc){
 // `window.location`: the fake DOM the node tests run in). A page that cannot
 // tell draws EVERY pane, which is also the safe answer.
 // ============================================================================
-const TABS=["home","trades","graphs","news","market","mwtsla","mwspy","mwqqq","learning","system","features"];
+const TABS=["home","trades","graphs","news","market","mwtsla","mwspy","mwqqq","learning","system","features","strategies"];
 const TAB_KEY="tbot.tab";
 let currentTab=null;
 let lastD=null;           // the reads of the last refresh, redrawn when a tab opens
@@ -6826,12 +7267,12 @@ async function refresh(){
   // positions, market, potential, freshness) is read in the FIRST, so the two
   // columns and the caption come from one read. They can still straddle a
   // publish -- which is why the caption also compares the two answers' check
-  // times. 44 GETs per refresh (/api/money_confidence, then /api/intraday for
+  // times. 45 GETs per refresh (/api/money_confidence, then /api/intraday for
   // the Graphs tab's TSLA chart, then UI-2b's /api/exit_arms,
   // /api/cost_alternatives and /api/switches, then EV-2's /api/event_study,
   // then PM-B's /api/premarket, then the daily research run's /api/research_daily, then the MACD/RSI
   // block's /api/macd_rsi and /api/watch_macd_rsi, then LONG-TERM's /api/long_term,
-  // then the Features tab's /api/strategy_status).
+  // then the Features tab's /api/strategy_status, then the Strategies tab's /api/strategies).
   const [st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr]=await Promise.all([
     get("/api/status"),get("/api/account"),get("/api/positions"),get("/api/health"),
     get("/api/market"),get("/api/cycles?limit=30"),
@@ -6872,6 +7313,9 @@ async function refresh(){
   D.lt=await get("/api/long_term");
   // The Features tab's strategy/feature catalogue: one more read, drawn only on that tab.
   D.ss=await get("/api/strategy_status");
+  // The Strategies tab (STRATEGY-SPACE, 3 Nov 2026): one more read, drawn only on that tab. The
+  // bot's own four boxes there come from the reads already in hand (D.od, D.mr, D.lt, D.sg).
+  D.sp=await get("/api/strategies");
   lastD=D;
   paint(D);
 }
@@ -6902,6 +7346,10 @@ function paint(D){
   dr("home","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("market","watchlist",()=>renderWatchlist(wl),"row"); dr("system","features",()=>renderFeatures(ft),"row");
   dr("features","stratfeatures",()=>renderStrategyStatus(D.ss),"row");
+  dr("strategies","sp-head",()=>renderSpHead(D.sp));
+  dr("strategies","sp-now",()=>renderSpNow(D.sp));
+  dr("strategies","sp-rank",()=>renderSpRank(D.sp),"row");
+  dr("strategies","sp-boxes",()=>renderSpBoxes(D));
   dr("learning","lab",()=>renderLab(lb),"row"); draw("days",()=>renderPnl(pl),"row");
   dr("trades","trades",()=>renderTrades(tr,pl),"row");
   dr("market","positions",()=>renderPositions(pos,acct,mk,fr,st),"row");

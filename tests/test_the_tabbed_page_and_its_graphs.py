@@ -25,7 +25,7 @@ from tests.ui7_support import position, status
 
 HTML = INDEX.read_text(encoding="utf-8")
 TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system", "features")
+        "system", "features", "strategies")
 
 
 def go(tmp_path: Path, routes: dict, body: str, *, pre: str = ""):

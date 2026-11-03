@@ -20,7 +20,7 @@ from tests.ui7_support import position
 sync_api = pytest.importorskip("playwright.sync_api")
 
 TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system", "features")
+        "system", "features", "strategies")
 
 
 @pytest.fixture(scope="module")

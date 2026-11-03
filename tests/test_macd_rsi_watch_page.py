@@ -476,4 +476,4 @@ def test_the_macd_rsi_panel_is_drawn_from_the_page_refresh():
         assert re.search(rf'dr\("mw{low}","mw-body-{low}",\(\)=>renderMacdWatch\(D\.mw,"{low.upper()}"\)\)',
                          paint), low
     assert ('const TABS=["home","trades","graphs","news","market","mwtsla","mwspy","mwqqq",'
-            '"learning","system","features"]') in code
+            '"learning","system","features","strategies"]') in code
