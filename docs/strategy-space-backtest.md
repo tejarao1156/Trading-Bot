@@ -38,6 +38,13 @@ Expected run time on this machine: about 3 to 8 minutes. It prints progress.
 A rehearsal on synthetic data of the real size (8 years of tape with both splits, 6 recorded book sessions)
 took 2.3 minutes and 1.3 GB. Each further book session adds about 10 seconds.
 
+### Writer and reader
+
+* **Writer:** this CLI. You run it by hand, after the close. Nothing schedules it.
+* **Reader:** `tbot.strategy_space.evidence.load_backtest` (group G3a). The gate uses the samples.
+  The Strategies page shows the result through `view.json`.
+* **Restart:** the file is committed. A restart changes nothing. A stale file is shown with its `generated_at` and `git_sha`.
+
 ## 2. What it reads
 
 | Data | Where | What the tool does |
@@ -201,7 +208,9 @@ Floats that are NaN or infinite are written as `null`. Every time is an ISO stri
 7. **No fill, no interpolation.** A missing minute is a missing minute.
 8. **No finality grace.** A signal is actionable at its bar's close. Live waits about 5 seconds more for the
    Webull bar to be final. The entry is therefore at most a few seconds early, on both tiers.
-8. **The sample is small.** No threshold in this file is tuned on the results.
+9. **Fills are not capped by displayed size.** The lot is one contract. It sells at the printed bid.
+   There are no partial fills. A bid with a displayed size of zero would still fill here.
+10. **The sample is small.** No threshold in this file is tuned on the results.
 
 ## 10. Tests
 
