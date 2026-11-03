@@ -27,15 +27,24 @@ split adjusted (TSLA 5:1 on 31 Aug 2020 and 3:1 on 25 Aug 2022). Each has a test
 
 **Honest limits, stated once.** Fires are scored one by one, so a signal that fires every few minutes
 yields overlapping 60-minute holds; ``n_non_overlapping`` says how many a one-position-at-a-time book
-could have taken, and the pre-registered gate does not use it. The option tier has only the recorded
-window. The RICH-expiry skip is not replicated (no volatility surface offline), the account's held and
-cooled-off contracts are empty, and the budget is ``lab_budget`` of the paper defaults.
+could have taken, and the pre-registered gate does not use it (on a driftless random walk the bound with
+n = every fire of a 1-minute EMA cross calls it eligible about 3% of the time, not 0.28%: the fires are
+not independent). The option tier has only the recorded window. The RICH-expiry skip is not replicated (no
+volatility surface offline) and the account's held and cooled-off contracts are empty. The per-contract
+budget is ``lab_budget`` of the paper defaults sized from the float in force or from the declared
+capital, as the run says (``hurdle.budget_basis``); on the paper defaults that is $1,500 against $400. Both tiers
+enter at the signal's own close (the underlying) or the first book at or after it (the option), while the
+live selector acts once per 60-second cycle: a live entry is up to about a cycle plus the bar-finality
+wait later, on average about half a cycle, and neither tier is charged for that. A fire is not scored
+where the live engine would not trade it (the session-end flatten window), and a lot is not scored when
+its recording was silent for more than three cycles.
 """
 
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import itertools
 import json
 import logging
 import math
@@ -102,6 +111,11 @@ MINUTE_NS = 60 * 10**9
 EXIT_MAX_GAP_NS = 2 * MINUTE_NS
 """The exit bar may be at most this far before the exit moment. A longer silence is not a price."""
 
+MAX_PICK_ERROR_FRACTION = 0.01
+"""The share of the hurdle's snapshot reads (two per snapshot, a call and a put) that may fail before the
+hurdle is refused. A few unreadable snapshots are counted (``hurdle.pick_errors``); more than this and the
+median is taken over a subset nobody chose, and no number is better than that one."""
+
 _EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 
 
@@ -148,6 +162,42 @@ def calendar_next_session_open(day: dt.date) -> dt.datetime | None:
         if session is not None:
             return session.open
     return None
+
+
+@cache
+def default_exit_rules() -> Any:
+    """The paper account's exit rules from the paper defaults alone (``load_config({})``: no environment)."""
+    return paper_exit_rules(paper_config())
+
+
+@cache
+def flatten_limit_ns(day: dt.date, rules: Any) -> int | None:
+    """The first one-minute bar start of ``day`` (ns UTC) at which the live engine opens nothing.
+
+    ``Engine.step`` returns before it proposes when ``tbot.risk.exits.too_late_to_open`` is true: a
+    position bought inside the session-end flatten window is sold by the very next cycle, a round trip paid
+    to hold a contract for minutes. That is 21 minutes before the close on the paper rules (the 20-minute
+    flatten plus one 60-second cycle): 15:39 on an ordinary day, 12:39 on a 13:00 early close.
+
+    Found by ASKING that function, bar start by bar start, and never by arithmetic on its two numbers: a
+    second copy of the predicate is the parallel predicate this repository has been bitten by
+    (``test_the_entry_limit_was_not_the_live_predicate`` runs both over every bar). A binary search is
+    enough because the window is one stretch that runs to the close. ``None`` on a day with no session.
+    """
+    from tbot.risk.exits import too_late_to_open
+
+    session = _session(day)
+    if session is None:
+        return None
+    one = dt.timedelta(minutes=1)
+    lo, hi = 0, int((session.close - session.open) // one)       # hi is the close itself: always too late
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if too_late_to_open(session.open + mid * one, rules):
+            hi = mid
+        else:
+            lo = mid + 1
+    return to_ns(session.open + lo * one)
 
 
 def _iso(d: dt.date | None) -> str | None:
@@ -455,14 +505,17 @@ def _bar_after(tape: MinuteTape, ns: int) -> int:
 
 def score_underlying(fires: Sequence[Fire], *, tape: MinuteTape, side: Side, intraday: bool,
                      actionable: Callable[[Fire], dt.datetime | None],
-                     hurdle_bp: float) -> UnderlyingScore:
+                     hurdle_bp: float, rules: Any = None) -> UnderlyingScore:
     """Enter and leave each fire on the tape; the outcome is signed basis points MINUS the hurdle.
 
     *Entry* is the OPEN of the first one-minute bar at or after ``actionable(fire)`` on the same
     session: an intraday fire enters on the NEXT minute (the signal bar's own close is not a price it can
     trade at), a daily or weekly fire on the next session's 09:45 bar. The fire expires when that bar is
     later than the pre-registered window (2 minutes intraday, before 10:00 daily), exactly as a live
-    entry would, and when it is at or after the 15:40 cutoff.
+    entry would, and when the live engine would not open it: inside the session-end flatten window
+    (:func:`flatten_limit_ns`, from 15:39, or 12:39 on a 13:00 close; the option tier refuses the same
+    entries, so one fire is the same trade or no trade in both). ``rules`` are the exit rules that window
+    is read from (default: the paper account's).
 
     *Exit* is the CLOSE of the bar stamped ``min(entry + 60 min, 15:40 ET, the session's last minute)``,
     or the last bar before that moment when it is missing (never filled; a gap of more than 2 minutes is
@@ -476,6 +529,8 @@ def score_underlying(fires: Sequence[Fire], *, tape: MinuteTape, side: Side, int
     hold_ns = HOLD_MINUTES * MINUTE_NS
     window_ns = int(INTRADAY_ACT_WINDOW.total_seconds() * 1_000_000_000)
     n = len(tape)
+    rules = rules if rules is not None else default_exit_rules()
+    limits: dict[int, int] = {}
     for fire in fires:
         when = actionable(fire)
         if when is None:
@@ -498,8 +553,11 @@ def score_underlying(fires: Sequence[Fire], *, tape: MinuteTape, side: Side, int
             out.skipped["no_bar_inside_the_action_window"] += 1
             continue
         cutoff = int(tape.cutoff_ns[s])
-        if start >= cutoff:
-            out.skipped["entry_at_or_after_1540"] += 1
+        if s not in limits:
+            flatten = flatten_limit_ns(tape.sessions[s], rules)
+            limits[s] = cutoff if flatten is None else min(flatten, cutoff)
+        if start >= limits[s]:
+            out.skipped["entry_inside_flatten_window"] += 1
             continue
         target = min(start + hold_ns, cutoff, int(tape.close_ns[s]) - MINUTE_NS)
         if target <= start:
@@ -605,6 +663,20 @@ def selection_config(config: Mapping[str, Any], float_in_force: float | None = N
     if float_in_force is not None and math.isfinite(float_in_force) and float_in_force > float(out["capital"]):
         out["capital"] = float(float_in_force)
     return out
+
+
+def budget_basis(config: Mapping[str, Any], float_in_force: float | None = None) -> str:
+    """What the per-contract budget was sized from, in words: ``float in force $5,000`` or ``declared capital $1,000``.
+
+    The two give very different budgets ($1,500 and $400 on the paper defaults) and so very different
+    hurdles; the file and the console both say which one a run used.
+    """
+    capital = float(config["capital"])
+    sized = float(selection_config(config, float_in_force)["capital"])
+    if sized > capital:
+        return f"float in force ${sized:,.0f}"
+    note = "" if float_in_force is None else f" (the float in force given, ${float_in_force:,.0f}, is not above it)"
+    return f"declared capital ${capital:,.0f}{note}"
 
 
 @dataclass(frozen=True, eq=False)
@@ -894,19 +966,26 @@ def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | 
     ``hurdle`` object of ``backtest.json``.
 
     **Never a guessed constant.** No book, no ``webull_chain`` session, or no pick raises
-    :class:`HurdleUnavailable` with the reason. Delta is the vendor's, ``spot`` the recorded one.
+    :class:`HurdleUnavailable` with the reason, and so does a book from which more than
+    :data:`MAX_PICK_ERROR_FRACTION` of the snapshot reads failed (fewer are counted in ``pick_errors``).
+    Delta is the vendor's, ``spot`` the recorded one.
+
+    ``float_in_force`` sizes the per-contract budget as the live selector does (:func:`selection_config`);
+    ``None`` is the declared capital alone. The provenance says which (``budget_basis``), because the
+    two budgets give very different hurdles.
     """
     from tbot.compute.opening_drive import lab_budget
 
     if books is None or not books.sessions:
         raise HurdleUnavailable("no recorded webull_chain option book was found, so the friction hurdle "
                                 "cannot be measured; it is never replaced by a typed number")
-    cfg = selection_config(config if config is not None else paper_config(), float_in_force)
+    base = config if config is not None else paper_config()
+    cfg = selection_config(base, float_in_force)
     budget = lab_budget(cfg)
     values: list[float] = []
     picked = {"C": 0, "P": 0}
     refused = {"C": 0, "P": 0}
-    unusable = snapshots = pick_errors = 0
+    unusable = snapshots = pick_errors = attempts = 0
     days_with_picks: list[dt.date] = []
     for day in books.sessions:
         od = load_option_day(books, day)
@@ -916,6 +995,7 @@ def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | 
         for i in od.regular_indices():
             snapshots += 1
             for right in ("C", "P"):
+                attempts += 1
                 try:
                     got = od.pick(i, right, cfg, budget)
                 except Exception as exc:       # a malformed snapshot is counted, never silently skipped
@@ -939,6 +1019,11 @@ def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | 
             days_with_picks.append(day)
         if progress:
             progress(f"hurdle: {day} {len(values) - before} picks")
+    if pick_errors > MAX_PICK_ERROR_FRACTION * attempts:
+        raise HurdleUnavailable(
+            f"{pick_errors} of {attempts} snapshot reads failed ({pick_errors / attempts:.1%}), over the "
+            f"{MAX_PICK_ERROR_FRACTION:.0%} the hurdle tolerates: its median would be taken over a subset "
+            f"nobody chose, and it is never replaced by a typed number (each failure is a log line above)")
     if not values:
         raise HurdleUnavailable(
             f"{snapshots} regular-session webull_chain snapshots on {len(books.sessions)} sessions held no "
@@ -946,14 +1031,16 @@ def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | 
             f"cannot be measured; it is never replaced by a typed number")
     arr = np.asarray(values, dtype=float)
     h = float(np.median(arr))
+    basis = budget_basis(base, float_in_force)
     how = ("median over every regular-session webull_chain snapshot and direction of (ask - bid + "
            "round-trip fees per share) / (|delta| x spot) x 1e4, for the contract "
            "opening_drive.select_contract picks under the paper defaults of tbot.config "
-           f"(per-contract budget ${budget:,.0f}, delta {cfg['single_leg_delta_min']}-"
+           f"(per-contract budget ${budget:,.0f} from the {basis}, delta {cfg['single_leg_delta_min']}-"
            f"{cfg['single_leg_delta_max']}, cost-gate multiple {cfg['target_friction_multiple']:g}, "
            "no volatility surface, nothing held); fees from tbot.broker.fees")
     return h, {"bp": round(h, 4), "how": how, "budget_dollars": round(budget, 2),
-               "window_first": _iso(days_with_picks[0]),
+               "float_in_force": None if float_in_force is None else float(float_in_force),
+               "budget_basis": basis, "window_first": _iso(days_with_picks[0]),
                "window_last": _iso(days_with_picks[-1]), "n": len(values),
                "p25_bp": round(float(np.percentile(arr, 25)), 4),
                "p75_bp": round(float(np.percentile(arr, 75)), 4), "snapshots": snapshots,
@@ -993,6 +1080,29 @@ def paper_exit_rules(config: Mapping[str, Any]) -> Any:
         retry_max_in_cycle=int(config["exit_retry_max_in_cycle"]))
 
 
+def live_quote_age_s(quote: Any) -> float | None:
+    """The age the live engine hands the exit ladder for this contract: the WORSE of two.
+
+    ``Engine._run_exits`` reads ``ChainSnapshot.quote_age_for``, which takes the worse of the book's own
+    ``data_age_s`` and the row's venue stamp: "the measurement may raise the age and may never lower it".
+    On ``webull_chain`` ``data_age_s`` is the MEDIAN stamp of the book, so a row stamped fresher than its
+    book is aged as the book. Reading the row's stamp alone sold a quick profit off a quote the live ladder
+    withholds it from (``test_a_fresh_row_on_an_old_book_sold_a_quick_profit``).
+
+    ``None`` when the row carries no stamp of its own: unknown is not fresh, and the rungs that need a fresh
+    bid (the quick profit, the give-back, the trail's ratchet) are withheld, which is the conservative side.
+    (Live ages such a row at the oldest stamp in its book; the replay withholds it outright.) The age of
+    the greeks' solve time (``priced_age_s``) is not read: ``greeks_solved_at`` is not in the replay's columns.
+    """
+    own = quote.quote_age_s
+    if own is None or not math.isfinite(own):
+        return None
+    book = quote.data_age_s
+    if book is None or not math.isfinite(book):
+        return float(own)
+    return max(float(own), float(book))
+
+
 @dataclass(frozen=True)
 class LotStep:
     """What one observation did to one lot: sold into it, decided to sell, or held."""
@@ -1017,6 +1127,11 @@ class Lot:
     feeds those three and ``trail_sized_this_cycle`` too (``test_the_option_replay_never_sold_a_quick_
     profit``); the live shadow book does the same, so their trades can be pooled. ``peak_bid`` (the loser
     cut, OFF at the paper defaults) and the MACD/RSI verdict (another strategy's lots) stay unfed.
+
+    The age every one of those rungs reads is :func:`live_quote_age_s`, the live engine's worse-of, not the
+    row's own stamp alone. Each argument ``Lot`` hands ``should_exit`` has a test that fails when it is
+    dropped (``test_the_option_replay_never_*``), because ``ExitLadder`` leaves six of eighteen out and a
+    rung that cannot be fed is a rung that cannot sell.
     """
 
     def __init__(self, *, occ_symbol: str, expiry: dt.date, entry_price: float, opened_at: dt.datetime,
@@ -1031,7 +1146,7 @@ class Lot:
         self._giveback: Any = None
 
     def _trail(self, now: dt.datetime, quote: Any, mark: float | None, sellable: float | None,
-               closes: Sequence[tuple[dt.datetime, float]], spot_trail: Any) -> tuple[float | None, bool]:
+               closes: Sequence[tuple[dt.datetime, float]], age: float | None) -> tuple[float | None, bool]:
         """``Engine._trail_step``, line for line: the high-water mark, its distance, the ratcheting stop."""
         from tbot.research.option_book_replay import _rolling_sigma_1m
         from tbot.risk.exits import desired_stop, trail_distance, update_high_water_mark
@@ -1047,13 +1162,13 @@ class Lot:
             prior_hwm=prior, entry_price=self.entry_price,
             previous=None if prev is None else (prev[0], prev[1]), current=(now, sellable),
             previous_quote_age_s=None if prev is None else prev[2],
-            current_quote_age_s=quote.quote_age_s, rules=r)
-        self._prev = (now, sellable, quote.quote_age_s)
+            current_quote_age_s=age, rules=r)
+        self._prev = (now, sellable, age)
         sigma, sample = _rolling_sigma_1m(closes, now, window=r.trail_min_sample)
         distance = trail_distance(
             abs_delta=None if quote.delta is None else abs(quote.delta), spot=quote.spot,
             sigma_1m=sigma, sigma_1m_sample_count=sample or 0, spread=quote.spread, mid=mark,
-            hwm=self._hwm, quote_age_s=quote.quote_age_s, one_sided=not quote.two_sided, rules=r)
+            hwm=self._hwm, quote_age_s=age, one_sided=not quote.two_sided, rules=r)
         desired = desired_stop(hwm=self._hwm, entry_price=self.entry_price,
                                base_stop=self.entry_price * (1.0 - r.stop_fraction),
                                last_confirmed_stop=self._last_stop, distance=distance)
@@ -1082,12 +1197,13 @@ class Lot:
             return LotStep(filled=False, decided=False)
         r = self.rules
         sellable = sellable_mark(mark, quote)
-        trail_stop, trail_sized = self._trail(now, quote, mark, sellable, closes, spot_trail)
+        age = live_quote_age_s(quote)
+        trail_stop, trail_sized = self._trail(now, quote, mark, sellable, closes, age)
         giveback = None
         if r.giveback_enabled:
             self._giveback, giveback = giveback_step(
                 self._giveback, price_paid=self.entry_price, opened_at=self.opened_at, now=now,
-                sellable=sellable, printed_bid=quote.bid, quote_age_s=quote.quote_age_s,
+                sellable=sellable, printed_bid=quote.bid, quote_age_s=age,
                 gate_dollars=r.giveback_gate_dollars, fraction=r.giveback_fraction,
                 process_started_at=self.opened_at, rules=r)
         verdict = None
@@ -1099,7 +1215,7 @@ class Lot:
             now=now, entry_price=self.entry_price, mark=mark, sellable=sellable,
             opened_at=self.opened_at, expiry=self.expiry, theta=quote.theta,
             occ_symbol=self.occ_symbol, trend=spot_trail.trend(now), trail_stop=trail_stop,
-            trail_sized_this_cycle=trail_sized, quote_age_s=quote.quote_age_s, printed_bid=quote.bid,
+            trail_sized_this_cycle=trail_sized, quote_age_s=age, printed_bid=quote.bid,
             giveback=giveback, trend_verdict=verdict, rules=r)
         if decision.should_close:
             self.pending = (str(decision.reason), decision.detail)
@@ -1131,10 +1247,22 @@ def replay_lot(od: OptionDay, entry_i: int, leg: Any, *, rules: Any, config: Map
     recording never lets the rules finish is NOT scored (``scored=False``, reason ``data_end``): the
     recording stopping is not a decision the ladder made, and counting it would turn a gap into a win
     or a loss.
+
+    **A lot whose recording went silent is NOT scored either** (``recording_gap``). CLAUDE.md section 5
+    excludes degraded periods, and ``option_book_replay`` measures one the same way: the longest silence
+    from the buy, through every observation the exit rules were handed, to the one the lot was sold into,
+    over three cycles (:data:`~tbot.research.option_book_replay._DEGRADED_CYCLE_MULTIPLE` x
+    ``cycle_seconds``, 180 s at the paper defaults, strictly more than). The live bot would have decided
+    inside the hole, on books this tier never had; the sale priced at the first book after it is not the
+    strategy's outcome. Counted in ``skipped``, never scored.
     """
     from tbot.compute.timeto import market_date
     from tbot.market_calendar import can_submit_order
-    from tbot.research.option_book_replay import BookSnapshot, observations_for
+    from tbot.research.option_book_replay import (
+        _DEGRADED_CYCLE_MULTIPLE,
+        BookSnapshot,
+        observations_for,
+    )
     from tbot.risk.exits import SpotTrail
 
     entry = float(leg.ask)
@@ -1152,6 +1280,7 @@ def replay_lot(od: OptionDay, entry_i: int, leg: Any, *, rules: Any, config: Map
     seed_from = opened_at - dt.timedelta(minutes=SpotTrail.WINDOW_MIN * 2)
     last_two_sided: tuple[dt.datetime, float] | None = None
     sold: tuple[dt.datetime, float, str] | None = None
+    observed_at: list[dt.datetime] = []
     for obs in placed.observations:
         at, quote = obs.at, obs.quote
         if at >= seed_from:
@@ -1160,6 +1289,7 @@ def replay_lot(od: OptionDay, entry_i: int, leg: Any, *, rules: Any, config: Map
             continue
         if not can_submit_order(at)[0]:
             continue                                 # outside the session there is no fill
+        observed_at.append(at)
         if quote.mid is not None and quote.bid is not None:
             last_two_sided = (at, quote.bid)
         step = lot.observe(at, quote, closes=closes, spot_trail=spot_trail)
@@ -1168,6 +1298,11 @@ def replay_lot(od: OptionDay, entry_i: int, leg: Any, *, rules: Any, config: Map
     if sold is None:
         why = "data_end" if last_two_sided is not None else "no_observation_after_the_buy"
         return LotResult(pnl_dollars=None, exit_reason=why, entry_at=opened_at, entry_ask=entry,
+                         scored=False)
+    stamps = [opened_at, *observed_at]                # measured from the BUY, through the observation sold into
+    longest = max((b - a).total_seconds() for a, b in itertools.pairwise(stamps))
+    if longest > float(config["cycle_seconds"]) * _DEGRADED_CYCLE_MULTIPLE:
+        return LotResult(pnl_dollars=None, exit_reason="recording_gap", entry_at=opened_at, entry_ask=entry,
                          scored=False)
     at, bid, reason = sold
     fees = _round_trip_fees(market_date(at), bid, config)
@@ -1209,8 +1344,13 @@ def score_option_fires(fires_by_side: Mapping[tuple[str, str], Sequence[tuple[Fi
     ``no_contract`` and never scored, and a lot the recording ends on is ``data_end`` and not scored
     either. Two fires on one snapshot buy the same contract at the same price and are replayed
     once, so strategies that fire together are not independent evidence of each other.
+
+    A fire whose entry snapshot falls inside the session-end flatten window is no trade
+    (``entry_inside_flatten_window``): the live engine returns before it proposes, so scoring it would
+    count a guaranteed round trip the selector never takes. The underlying tier refuses the same entries.
     """
     from tbot.compute.opening_drive import lab_budget
+    from tbot.risk.exits import too_late_to_open
 
     cfg = selection_config(config if config is not None else paper_config(), float_in_force)
     budget = lab_budget(cfg)
@@ -1250,6 +1390,9 @@ def score_option_fires(fires_by_side: Mapping[tuple[str, str], Sequence[tuple[Fi
                 late = eff >= to_ns(dt.datetime.combine(day, DAILY_ACT_UNTIL, tzinfo=ET))
             if late or not od.in_session(i):
                 score.skipped["no_snapshot_inside_the_action_window"] += 1
+                continue
+            if too_late_to_open(od.effective_at(i), rules):
+                score.skipped["entry_inside_flatten_window"] += 1
                 continue
             right = "C" if fire.side == "call" else "P"
             if (i, right) not in done:
@@ -1403,6 +1546,7 @@ def run(data: BacktestData, *, specs: Sequence[SignalSpec] | None = None, z: flo
             from_bot_bars=ss_bars.from_bot_bars, specs=ss_catalog.SPECS)
     chosen = tuple(specs if specs is not None else library.specs)
     intraday_by_id = {s.strategy_id: s.timeframe in INTRADAY for s in chosen}
+    rules = paper_exit_rules(data.config)                  # the flatten window both tiers refuse entries in
 
     say("friction hurdle")
     hurdle_bp, hurdle = measure_hurdle_bp(data.books, config=data.config,
@@ -1424,7 +1568,7 @@ def run(data: BacktestData, *, specs: Sequence[SignalSpec] | None = None, z: flo
             underlying[(spec.strategy_id, side)] = score_underlying(
                 [f for f in fires if f.side == side], tape=data.tape, side=side,
                 intraday=intraday_by_id[spec.strategy_id], actionable=actionable(spec),
-                hurdle_bp=hurdle_bp)
+                hurdle_bp=hurdle_bp, rules=rules)
         say(f"underlying tier: {spec.strategy_id} {len(fires)} fires")
     del minutes, tape_bars, tape_daily
 
@@ -1471,15 +1615,21 @@ def run(data: BacktestData, *, specs: Sequence[SignalSpec] | None = None, z: flo
 METHOD = {
     "underlying": ("TSLA only. Entry: the open of the first one-minute bar at or after signals.actionable_at "
                    "inside the action window (intraday: the next minute; daily and weekly: the next "
-                   "session's 09:45 bar). Exit: the close of the bar stamped min(entry + 60 minutes, "
-                   "15:40 ET, the session's last minute). Outcome in basis points, signed, MINUS the "
-                   "measured hurdle. Folds: calendar years (daily, weekly) or Monday-Friday weeks "
-                   "(intraday), folds with fewer than 5 fires left out of fold_means."),
+                   "session's 09:45 bar), and not inside the session-end flatten window "
+                   "(tbot.risk.exits.too_late_to_open: from 15:39, from 12:39 on a 13:00 close). Exit: the "
+                   "close of the bar stamped min(entry + 60 minutes, 15:40 ET, the session's last minute). "
+                   "Outcome in basis points, signed, MINUS the measured hurdle. Folds: calendar years "
+                   "(daily, weekly) or Monday-Friday weeks (intraday), folds with fewer than 5 fires left "
+                   "out of fold_means. Not charged: the live selector acts once per 60-second cycle, so a "
+                   "live entry is up to about a cycle later than this one (on average about half a cycle)."),
     "option": ("Recorded webull_chain books only. The contract opening_drive.select_contract picks at the "
                "first snapshot after the fire is actionable, bought at the ASK; sold by the live "
                "should_exit at later BIDS (decide on one observation, fill on the next); fees from "
-               "tbot.broker.fees. Dollars per contract. No contract through the cost gate is counted "
-               "(skipped.no_contract) and never scored."),
+               "tbot.broker.fees. Dollars per contract. The exit rules read the worse of a row's own age "
+               "and its book's, as the live engine does. Counted and never scored: no contract through the "
+               "cost gate (skipped.no_contract), an entry inside the session-end flatten window "
+               "(skipped.entry_inside_flatten_window), a recording silent for more than three cycles "
+               "between the buy and the sale (skipped.recording_gap)."),
     "tiers": "never pooled: underlying is basis points on TSLA, option is dollars on a contract",
 }
 
@@ -1517,18 +1667,24 @@ def summary_lines(payload: Mapping[str, Any]) -> list[str]:
         positive = sum(1 for m in u["fold_means"] if m > 0)
         opt = o["samples_dollars"]
         omean = f"{sum(opt) / len(opt):+.2f}$" if opt else "n/a"
-        lines.append(f"{row['strategy_id']:<12} {row['side']:<4} underlying n={len(xs):>6} mean={mean:>10} "
+        lines.append(f"{row['strategy_id']:<12} {row['side']:<4} underlying n={len(xs):>6} "
+                     f"(non-overlapping {u['n_non_overlapping']:>5}) mean={mean:>10} "
                      f"folds+ {positive}/{len(u['fold_means'])}   option n={len(opt):>4} mean={omean:>9}")
     return lines
 
 
 def warnings_of(payload: Mapping[str, Any]) -> list[str]:
-    """What a reader must see before trusting the file: lots or snapshots that could not be replayed."""
+    """What a reader must see before trusting the file: lots or snapshots that could not be replayed, and
+    the lots left out for a recording gap."""
     out = []
     bad_lots = sum(row["option"]["skipped"].get("replay_error", 0) for row in payload["sides"])
     if bad_lots:
         out.append(f"WARNING: {bad_lots} option-tier fire(s) could not be replayed (skipped.replay_error); "
                    "see the log lines above")
+    gaps = sum(row["option"]["skipped"].get("recording_gap", 0) for row in payload["sides"])
+    if gaps:
+        out.append(f"NOTE: {gaps} option-tier fire(s) were left out because the recording was silent for more "
+                   "than three cycles between the buy and the sale (skipped.recording_gap)")
     if payload["hurdle"].get("pick_errors"):
         out.append(f"WARNING: {payload['hurdle']['pick_errors']} snapshot(s) could not be read for the hurdle "
                    "(hurdle.pick_errors)")
