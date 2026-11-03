@@ -5234,9 +5234,23 @@ function spValuesText(vals){
   if(vals==null||typeof vals!=="object") return "";
   return Object.keys(vals).slice(0,12).map(k=>k+" "+spFmt(vals[k])).join(" · ");
 }
-function spReadingHtml(r){
+// How old a reading's bar is: the gap between the bar's close and the view's own time, plus the
+// view's age (both stamps are the server's, so the viewer's clock is never used). Unknown when
+// either stamp or the view's age is not served; an unknown age is left out, never printed as 0.
+function spBarAge(barEnd,ctx){
+  if(!ctx||barEnd==null||ctx.ageS===null) return "";
+  const bar=Date.parse(barEnd);
+  if(!isFinite(bar)||!isFinite(ctx.asOf)) return "";
+  return " ("+durText(Math.max(0,(ctx.asOf-bar)/1000+ctx.ageS))+" old)";
+}
+function spRankText(ranking,sid,side){
+  if(!Array.isArray(ranking)||!sid) return "";
+  const i=ranking.findIndex(r=>r!=null&&r.strategy_id===sid&&r.side===side);
+  return i<0?"not ranked":"rank "+(i+1)+" of "+ranking.length;
+}
+function spReadingHtml(r,ctx){
   if(r==null||typeof r!=="object") return '<div class="spl muted"><b>reading</b> none served</div>';
-  const bits=["bar "+(r.bar_end==null?"—":etStamp(r.bar_end)),
+  const bits=["bar "+(r.bar_end==null?"—":etStamp(r.bar_end))+spBarAge(r.bar_end,ctx),
     r.fired===true?"FIRED":(r.fired===false?"not fired":"fired: unknown")];
   if(r.refused) bits.push("REFUSED: "+String(r.refused));
   const vals=spValuesText(r.values);
@@ -5244,13 +5258,14 @@ function spReadingHtml(r){
   if(r.note) bits.push(String(r.note));
   return `<div class="spl${r.fired===true?" sp-fired":""}"><b>reading</b> ${esc(bits.join(" · "))}</div>`;
 }
-function spEvidenceHtml(e){
+function spEvidenceHtml(e,rk){
   if(e==null||typeof e!=="object") return '<div class="spl muted"><b>evidence</b> none served</div>';
   const decided=e.status==="ELIGIBLE"||e.status==="NEGATIVE";
   const n=spNum(e.n);
   const bits=[e.tier==null?"no tier":"tier "+String(e.tier)];
   if(e.units) bits.push("units "+String(e.units));
   bits.push("n "+spCount(e.n)+((!decided&&n!==null&&n<SP_FLOOR)?" of "+SP_FLOOR+" needed":""));
+  if(rk) bits.push(rk);
   if(decided){
     bits.push("mean "+spFmt(e.mean),"bound "+spFmt(e.bound),"score "+spFmt(e.score));
     if(e.folds_counted!=null)
@@ -5271,11 +5286,12 @@ function spShadowHtml(s){
   if(s.last!=null) bits.push("last "+spObjText(s.last));
   return `<div class="spl"><b>shadow</b> ${esc(bits.join(" · "))}</div>`;
 }
-function spSideHtml(side,x){
+function spSideHtml(side,x,ctx,sid){
   const word=side==="call"?"CALL side":"PUT side";
   const inner=(x==null||typeof x!=="object")
     ?'<div class="spl muted">no data for this side</div>'
-    :spReadingHtml(x.reading)+spEvidenceHtml(x.evidence)+spShadowHtml(x.shadow);
+    :spReadingHtml(x.reading,ctx)+spEvidenceHtml(x.evidence,spRankText(ctx&&ctx.ranking,sid,side))
+      +spShadowHtml(x.shadow);
   return `<div class="spside"><div class="spsh">${word}</div>${inner}</div>`;
 }
 // One status line per bot strategy, from the reads this page already holds. A field that is
@@ -5338,7 +5354,7 @@ function spBotBox(b,meta,D){
     +`<div class="splink"><a data-tab="${esc(tabName)}" href="#${esc(tabName)}">its own tab: ${esc(tabName)}</a></div>`
     +`</div>`;
 }
-function spGalleryBox(b,parents){
+function spGalleryBox(b,parents,ctx){
   const dec=String(b.decision==null?"":b.decision);
   const sid=b.strategy_id==null?"":String(b.strategy_id);
   const known=spOwn(SP_DECISION_TAG,dec);
@@ -5359,16 +5375,22 @@ function spGalleryBox(b,parents){
     +(b.instrument==null?"—":String(b.instrument));
   const decided=tag+(b.reason?": "+String(b.reason):"");
   const fromHtml=from?`<div class="spl muted">sides shown from the adapted box ${esc(from)}</div>`:"";
-  const sidesHtml=live?fromHtml+spSideHtml("call",sides&&sides.call)+spSideHtml("put",sides&&sides.put):"";
+  const sidesHtml=live?fromHtml+spSideHtml("call",sides&&sides.call,ctx,sid)+spSideHtml("put",sides&&sides.put,ctx,sid):"";
   return `<div class="spbox sp-d-${dcls}" data-box="${esc(b.id)}">`
     +`<div class="sph"><b>${esc(b.id)}</b><span class="spdec">${esc(tag)}</span>${rel}</div>`
     +`<div class="spti">${esc(b.title)}</div>${origin}${logic}`
     +`<div class="spmeta">${esc(meta)}</div>`
     +`<div class="spwhy"><b>decision</b> ${esc(decided)}</div>${sidesHtml}</div>`;
 }
+// A sentence with its full stop taken off, so that one is added once whatever the writer sent.
+function spSentence(t){
+  let s=String(t==null?"":t).trim();
+  while(s.endsWith(".")) s=s.slice(0,-1);
+  return s;
+}
 function spStaleBar(d){
   return d.stale===true
-    ?`<div class="cap dead">STALE. ${esc(d.stale_why||"The view is older than three cycles.")} Nothing below is current.</div>`
+    ?`<div class="cap dead">${esc("STALE. "+spSentence(d.stale_why||"The view is older than three cycles")+". Nothing below is current.")}</div>`
     :"";
 }
 // The view did not arrive: say so once, then name every box and say so in each. The bot's own
@@ -5410,7 +5432,7 @@ function renderSpHead(d){
   tag.textContent=(stale?"STALE · ":"")+"switch "
     +(d.enabled===true?"ON":d.enabled===false?"OFF":"unknown")+" · mode "
     +String(d.mode==null?"unknown":d.mode)+" · "+spCount((d.boxes||[]).length)+" boxes";
-  if(stale) cap("STALE. As of "+when+ageText+". "+String(d.stale_why||"The view is older than three cycles")
+  if(stale) cap("STALE. As of "+when+ageText+". "+spSentence(d.stale_why||"The view is older than three cycles")
     +". Nothing below is current.","dead");
   else if(d.market_closed===true) cap("As of "+when+ageText+". The market is closed. "
     +"This is the last view of the session.","");
@@ -5464,8 +5486,9 @@ function renderSpNow(d){
   if(S.last_pick==null) add("Why there was none",S.last_no_pick==null?"not stated":String(S.last_no_pick));
   el.className=d.stale===true?"spstale":"";
   el.innerHTML=spStaleBar(d)+'<dl class="kv">'+R.join("")+"</dl>"
-    +'<div class="cap" style="margin-top:8px">What it could buy now, for each direction. '
-    +"A direction with no contract says why.</div>"
+    +'<div class="cap" style="margin-top:8px">'+esc("What it could buy now, for each direction. "
+    +"A direction with no contract says why. Quotes as of "+(d.as_of?etTime(d.as_of):"a time the bot did not send")
+    +(d.age_s==null?"":" ("+durText(d.age_s)+" ago)")+".")+"</div>"
     +'<div style="overflow-x:auto"><table class="spbuys"><thead><tr><th>Side</th><th>Contract</th><th>Expiry</th>'
     +"<th>Strike</th><th>Ask</th><th>Bid</th><th>Delta</th></tr></thead><tbody>"
     +spBuyRowHtml("call",pb.call)+spBuyRowHtml("put",pb.put)+"</tbody></table></div>";
@@ -5509,6 +5532,7 @@ function renderSpBoxes(D){
   for(const b of d.boxes)
     if(b.decision==="ADAPT"&&b.strategy_id!=null&&!spOwn(parents,String(b.strategy_id)))
       parents[String(b.strategy_id)]=b;
+  const ctx={asOf:Date.parse(d.as_of),ageS:spNum(d.age_s),ranking:d.ranking};
   const byGroup={bot:[],ADAPT:[],SAME_AS:[],NA:[],METHOD:[],other:[]};
   for(const b of d.boxes){
     if(b.kind==="bot"){
@@ -5516,7 +5540,7 @@ function renderSpBoxes(D){
     }else{
       const g=(spOwn(byGroup,String(b.decision))&&b.decision!=="bot"&&b.decision!=="other")
         ?String(b.decision):"other";
-      byGroup[g].push(spGalleryBox(b,parents));
+      byGroup[g].push(spGalleryBox(b,parents,ctx));
     }
   }
   const parts=[], html=[];

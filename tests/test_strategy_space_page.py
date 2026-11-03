@@ -81,7 +81,7 @@ def client_for(data_dir: Path | None, **config) -> TestClient:
 
 # ======================================================================= the route and NaN
 def test_the_route_served_nan_and_the_page_broke(tmp_path):
-    """Starlette encodes with ``allow_nan=False``. ONE NaN in the view turns the whole endpoint
+    """Starlette encodes with ``allow_nan=False``. ONE NaN in the view can turn the whole endpoint
     into a 500 and the tab into "did not answer". Python's ``json.loads`` ACCEPTS the bare tokens
     ``NaN`` and ``Infinity`` (and ``1e999``), so a writer slip reaches the encoder unless the
     reader scrubs it: a non-finite number is unknown, so it is served as ``null``, never zero."""
@@ -102,6 +102,15 @@ def test_the_route_served_nan_and_the_page_broke(tmp_path):
     adapt = next(b for b in body["boxes"] if b["id"] == "O01")
     assert adapt["sides"]["call"]["reading"]["values"]["close"] is None
     assert "NaN" not in response.text and "Infinity" not in response.text
+    # What saved the response above is pydantic, which writes NaN as null for a route annotated
+    # ``-> dict`` (a property of this FastAPI version and of that annotation, not of this reader:
+    # the same dict returned from an unannotated route is a 500). The reader's OWN output must be
+    # strict JSON, so that Starlette's encoder (``allow_nan=False``) accepts it from any route.
+    from starlette.responses import JSONResponse
+
+    strict = served(tmp_path)
+    assert JSONResponse(strict).body, "the reader's output is not strict JSON"
+    json.dumps(strict, allow_nan=False)
 
 
 def test_a_missing_view_json_made_the_route_raise(tmp_path):
@@ -214,7 +223,7 @@ def test_a_view_nested_beyond_any_the_writer_makes_was_followed(tmp_path):
     view["selector"]["last_pick"] = deep
     write_view(tmp_path, view)
     body = served(tmp_path)
-    assert body["available"] is False and "could not be read" in body["note"]
+    assert body["available"] is False and "nests deeper than any view" in body["note"]
 
 
 def test_a_view_over_the_size_ceiling_was_read_into_memory(tmp_path, monkeypatch):
@@ -268,7 +277,7 @@ def test_a_stale_view_looked_fresh(tmp_path):
         ssv._cache.clear()
     write_view(tmp_path, strategies_view(as_of=_ago(IN_SESSION, 900)))
     why = served(tmp_path)["stale_why"]
-    assert "900 s old" in why and "3 cycles of 60 s" in why
+    assert why.startswith("The view is 900 s old") and "3 cycles of 60 s" in why
 
 
 def test_a_view_claimed_its_own_freshness(tmp_path):
@@ -336,6 +345,14 @@ def test_the_market_date_was_the_utc_date(tmp_path):
         as_of=dt.datetime(2026, 11, 3, 15, 59, 0, tzinfo=ET).astimezone(dt.UTC).isoformat()))
     body = served(tmp_path, now.astimezone(dt.UTC))
     assert body["stale"] is False and body["stale_why"] == "market closed"
+    # and the same trap on the "earlier session" rule: a view written Monday 21:00 ET (02:00 UTC
+    # Tuesday) shares the UTC date of Tuesday 10:00 ET, and is still another market day
+    monday = dt.datetime(2026, 11, 2, 21, 0, 0, tzinfo=ET)
+    assert monday.astimezone(dt.UTC).date() == dt.date(2026, 11, 3), "premise"
+    write_view(tmp_path, strategies_view(as_of=monday.isoformat()))
+    ssv._cache.clear()
+    body = served(tmp_path, dt.datetime(2026, 11, 3, 10, 0, 0, tzinfo=ET))
+    assert body["stale"] is True and "earlier session" in body["stale_why"]
 
 
 # ======================================================================= the 54 boxes
@@ -491,7 +508,7 @@ def test_the_reader_was_given_the_catalogue_it_counts_against():
     for decision in ("ADAPT", "SAME_AS", "NA", "METHOD"):
         assert by_decision[decision] == ssv.EXPECTED_BOXES[decision], decision
     assert len(catalog.BOT_STRATEGIES) == ssv.EXPECTED_BOXES["bot"]
-    assert [b.id for b in catalog.BOT_STRATEGIES] == [m[0] for m in SS_BOTS]
+    assert {b.id for b in catalog.BOT_STRATEGIES} == {m[0] for m in SS_BOTS}
 
 
 # =============================================================================================
@@ -605,7 +622,7 @@ def test_the_tab_rendered_unescaped_strategy_text(tmp_path):
 
 
 # ---------------------------------------------------------------------------- no control
-def test_the_tab_offered_a_control(tmp_path):
+def test_the_page_offered_a_control(tmp_path):
     """CLAUDE.md section 7. In every state the tab can be in, what it draws holds no button,
     form, input, select, textarea or event-handler attribute, and the only links are navigation
     links (a data-tab and a hash that name the same tab)."""
@@ -743,11 +760,12 @@ def test_a_stale_view_looked_fresh_on_the_page(tmp_path):
     a fresh one carries none of that; a view read after the close is the last of the session and is
     not called stale."""
     stale = go(tmp_path, page_routes(strategies_payload(
-        stale=True, stale_why="the view is 900 s old, more than 3 cycles of 60 s", age_s=900.0)))
+        stale=True, stale_why="The view is 900 s old, more than 3 cycles of 60 s.", age_s=900.0)))
     assert stale["t-sp"]["t"].startswith("STALE · ")
     cap = stale["sp-asof"]
     assert cap["t"].startswith("STALE. As of ") and "(15 min ago)" in cap["t"]
-    assert "900 s old" in cap["t"] and "Nothing below is current" in cap["t"]
+    assert "The view is 900 s old, more than 3 cycles of 60 s. Nothing below is current." in cap["t"]
+    assert ".." not in cap["t"], "a full stop was written twice"
     assert "dead" in cap["k"].split()
     for name in ("sp-now", "sp-boxes"):
         assert "STALE." in plain(stale[name]["h"]) and "spstale" in stale[name]["k"], name
@@ -858,6 +876,50 @@ def test_a_status_was_only_a_colour(tmp_path):
     assert all(word for _cls, word in spans)
 
 
+def test_a_live_reading_showed_no_age(tmp_path):
+    """Every live value shows its age (docs/strategy-space.md section 8). A reading's bar closed
+    some time before the view was written, and the view itself has an age: the page adds the two,
+    on the server's own stamps (never the viewer's clock). An age it cannot state is left out,
+    not printed as zero."""
+    as_of = IN_SESSION - dt.timedelta(seconds=20)
+    p = strategies_payload(as_of=as_of.isoformat(), age_s=20.0)
+    o15 = next(b for b in p["boxes"] if b["id"] == "O15")["sides"]["call"]["reading"]
+    o15["bar_end"] = (as_of - dt.timedelta(minutes=5)).isoformat()
+    o01 = next(b for b in p["boxes"] if b["id"] == "O01")["sides"]
+    o01["call"]["reading"]["bar_end"] = (as_of - dt.timedelta(hours=18)).isoformat()
+    o01["put"]["reading"]["bar_end"] = "not a time"
+    boxes = go(tmp_path, page_routes(p))["sp-boxes"]["h"]
+    assert "bar 11-03 10:54 ET (5 min old) · FIRED" in plain(box_html(boxes, "O15"))
+    o01_text = plain(box_html(boxes, "O01"))
+    assert "(18 h old) · not fired" in o01_text, o01_text
+    assert "bar — · not fired" in o01_text, "an unreadable time was given an age"
+    # the view's own age is unknown (a view dated in the future): no age is claimed at all
+    p["age_s"] = None
+    unknown = plain(box_html(go(tmp_path, page_routes(p))["sp-boxes"]["h"], "O15"))
+    assert "old)" not in unknown and "bar 11-03" in unknown
+    # and the "now" block says how old its quotes are
+    now = plain(go(tmp_path, page_routes(strategies_payload(as_of=as_of.isoformat(), age_s=20.0)))["sp-now"]["h"])
+    assert "Quotes as of 10:59:40 ET (20 s ago)." in now
+    now = plain(go(tmp_path, page_routes(p))["sp-now"]["h"])
+    assert "Quotes as of 10:59:40 ET." in now and "ago)" not in now
+
+
+def test_a_box_did_not_say_where_it_ranked(tmp_path):
+    """Each side of an adapted or same-as box says where it stands in the ranking the page shows
+    above (its place and the size of the list), or that it is not in it. A same-as box ranks as its
+    parent's signal does."""
+    boxes = go(tmp_path, page_routes())["sp-boxes"]["h"]
+    o15 = plain(box_html(boxes, "O15"))
+    call, put = o15.split("PUT side")
+    assert "rank 1 of 2" in call and "not ranked" in put
+    o06 = plain(box_html(boxes, "O06"))                       # same as S-SMA2050D, whose PUT is rank 2
+    assert "not ranked" in o06.split("PUT side")[0] and "rank 2 of 2" in o06.split("PUT side")[1]
+    p = strategies_payload()
+    p["ranking"] = []
+    empty = plain(box_html(go(tmp_path, page_routes(p))["sp-boxes"]["h"], "O15"))
+    assert "rank 1 of" not in empty and empty.count("not ranked") == 2
+
+
 def test_the_possible_buys_invented_a_contract(tmp_path):
     p = strategies_payload()
     p["possible_buys"] = {"call": {"none": "the cheapest call costs $1,640 against a $1,500 cap"},
@@ -902,6 +964,7 @@ def test_a_not_applicable_box_drew_sides(tmp_path):
         assert "source: https://example.test/quantjourney-bt/strategies/" in text
         assert "bars:" in text and "instrument:" in text
         assert "reading" not in text and "evidence" not in text and "shadow" not in text
+        assert "CALL side" not in text and "PUT side" not in text and "no data for this side" not in text
 
 
 # ---------------------------------------------------------------------------- the bot's own four
@@ -953,6 +1016,24 @@ def test_a_bot_box_linked_to_something_that_is_not_a_tab(tmp_path):
         assert NAV_LINK.findall(box_html(boxes, "BOT-DRIVE")) == [(expected, expected)], given
 
 
+def test_a_bot_box_the_page_did_not_know_was_given_a_status(tmp_path):
+    """A bot box whose id the page has no read for is drawn with its own title and logic and says,
+    in words, that no live reading is wired to it. It does not borrow another strategy's status,
+    and it links to a tab that exists."""
+    p = strategies_payload()
+    p["boxes"].append({"id": "BOT-NEW", "kind": "bot", "title": "A new strategy", "logic": "Does a thing.",
+                       "tab": "graphs"})
+    out = go(tmp_path, page_routes(p))
+    boxes = out["sp-boxes"]["h"]
+    new = box_html(boxes, "BOT-NEW")
+    text = plain(new)
+    assert "A new strategy" in text and "Does a thing." in text
+    assert "No live reading is wired to this box." in text
+    assert NAV_LINK.findall(new) == [("graphs", "graphs")]
+    assert "Bot's own (5 of 4)" in plain(boxes), "the group did not say it holds more than the design"
+    assert "5 of 4" not in plain(box_html(boxes, "BOT-DRIVE"))
+
+
 # ---------------------------------------------------------------------------- the markup agrees
 def test_a_tab_was_listed_in_three_places_and_missing_from_the_fourth():
     """A tab exists in four places in index.html: the navigation, the CSS rule that shows its pane,
@@ -994,3 +1075,96 @@ def test_the_strategies_tab_made_a_request_of_its_own():
                  'dr("strategies","sp-rank",()=>renderSpRank(D.sp),"row");',
                  'dr("strategies","sp-boxes",()=>renderSpBoxes(D));'):
         assert call in paint, call
+
+
+# ---------------------------------------------------------------------------- a real browser
+@pytest.fixture(scope="module")
+def browser():
+    """Chromium, when this machine has it; the node tests above carry the rest when it does not."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with sync_api.sync_playwright() as p:
+        try:
+            b = p.chromium.launch()
+        except Exception as exc:                          # Chromium cannot launch here
+            pytest.skip(f"Chromium cannot launch: {str(exc)[:120]}")
+        yield b
+        b.close()
+
+
+@pytest.mark.parametrize("width,height", [(1440, 900), (390, 844), (320, 700)])
+def test_a_long_unbroken_value_pushed_the_strategies_tab_sideways(browser, width, height):
+    """A source URL, a contract symbol, a strategy id or a reading's note is a long word with no
+    place to break. In a grid of boxes that means a page that scrolls sideways on a phone. Every box
+    wraps its own text, the tables scroll inside their own panel, and the page does not move."""
+    from tests.test_the_tabbed_page_in_a_real_browser import open_page, routes_for_the_tabs
+
+    word = "x" * 240
+    p = strategies_payload()
+    for b in p["boxes"]:
+        b["title"] = word
+        if b["kind"] == "gallery":
+            b["source_url"] = "https://example.test/" + word
+            b["reason"] = word
+            for side in b["sides"].values():
+                side["reading"].update(note=word, refused=word, values={word: 1.0})
+                side["evidence"]["note"] = word
+    p["possible_buys"]["call"]["occ"] = "TSLA" + word
+    p["ranking"][0]["strategy_id"] = word
+    p["selector"]["last_no_pick"] = word
+    p["evidence"]["note"] = word
+    page, errors, _ = open_page(browser, width, height, routes_for_the_tabs(**{"/api/strategies": p}),
+                                tab="strategies")
+    m = page.evaluate("""() => ({sw: document.documentElement.scrollWidth,
+        cw: document.documentElement.clientWidth,
+        boxes: document.querySelectorAll('[data-box]').length,
+        wide: [...document.querySelectorAll('.spbox')].filter(b => b.scrollWidth > b.clientWidth + 1)
+              .map(b => b.dataset.box)})""")
+    page.close()
+    assert m["boxes"] == 54, m["boxes"]
+    assert m["sw"] == m["cw"], f"the Strategies tab scrolls sideways at {width}: {m}"
+    assert m["wide"] == [], f"these boxes overflow themselves at {width}: {m['wide'][:5]}"
+    assert not errors, errors
+
+
+def test_the_strategies_tab_drew_the_answered_state_in_a_real_browser(browser):
+    """The same page, the answered state, in Chromium: every id the tab writes is visible and
+    non-blank, the 54 boxes are on the page, the bot's own four link to tabs, and a stale view is
+    dimmed and says STALE where a reader looks first."""
+    from tests.test_the_tabbed_page_in_a_real_browser import open_page, routes_for_the_tabs
+
+    page, errors, requests = open_page(browser, tab="strategies")
+    try:
+        m = page.evaluate("""(ids) => ({
+            shown: [...document.querySelectorAll('.pane')]
+                   .filter(p => getComputedStyle(p).display !== 'none').map(p => p.dataset.pane),
+            ids: Object.fromEntries(ids.map(i => { const e = document.getElementById(i);
+                 return [i, e ? [e.offsetParent !== null, (e.innerText || '').trim().length] : null]; })),
+            boxes: document.querySelectorAll('[data-box]').length,
+            links: [...document.querySelectorAll('#sp-boxes a')]
+                   .map(a => [a.dataset.tab, a.getAttribute('href')])})""", SP_IDS)
+        assert m["shown"] == ["strategies"]
+        for name, (visible, length) in m["ids"].items():
+            assert visible and length > 0, f"#{name} is not visible or is blank"
+        assert m["boxes"] == 54
+        assert m["links"] == [["features", "#features"], ["mwtsla", "#mwtsla"], ["home", "#home"],
+                              ["learning", "#learning"]]
+        # following a bot box's link opens that tab and asks for nothing
+        before = len(requests)
+        page.click('#sp-boxes a[data-tab="mwtsla"]')
+        page.wait_for_timeout(150)
+        shown = page.evaluate("() => [...document.querySelectorAll('.pane')]"
+                              ".filter(p => getComputedStyle(p).display !== 'none').map(p => p.dataset.pane)")
+        assert shown == ["mwtsla"] and requests[before:] == []
+    finally:
+        page.close()
+    assert not errors, errors
+    stale = strategies_payload(stale=True, stale_why="the view is 900 s old", age_s=900.0)
+    page, errors, _ = open_page(browser, routes=routes_for_the_tabs(**{"/api/strategies": stale}),
+                                tab="strategies")
+    try:
+        caption = page.inner_text("#sp-asof")
+        opacity = page.evaluate("() => getComputedStyle(document.getElementById('sp-boxes')).opacity")
+    finally:
+        page.close()
+    assert caption.startswith("STALE. As of ") and float(opacity) < 1.0, (caption, opacity)
+    assert not errors, errors

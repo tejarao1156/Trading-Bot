@@ -207,6 +207,9 @@ def _parse(path: Path, size: int) -> dict[str, Any]:
         text = path.read_bytes().decode("utf-8")
         raw = json.loads(text, parse_constant=_non_finite)
         doc = _clean(raw)
+    except _TooDeep:
+        return {"note": "view.json nests deeper than any view the strategy space writes, so it "
+                        "was not read"}
     except (OSError, ValueError, RecursionError) as exc:        # UnicodeDecodeError is a ValueError
         return {"note": f"view.json could not be read as JSON ({type(exc).__name__})"}
     if not isinstance(doc, dict):
@@ -252,16 +255,16 @@ def _freshness(as_of: dt.datetime, now: dt.datetime, cycle_s: float
     closed: bool | None = None if open_now is None else not open_now
     if wall_s < -_FUTURE_TOLERANCE_S:
         return (None, True,
-                f"the view is dated {-wall_s:.0f} s in the future of this machine's clock, so "
+                f"The view is dated {-wall_s:.0f} s in the future of this machine's clock, so "
                 "its age cannot be trusted", closed)
     age_s = round(max(0.0, wall_s), 1)
     if open_now is False:
         return age_s, False, "market closed", True
     if market_date(as_of) != market_date(now):
-        return (age_s, True, "the view is from an earlier session; this session's strategy space "
+        return (age_s, True, "The view is from an earlier session; this session's strategy space "
                              "has not written one yet", closed)
     if wall_s > _STALE_CYCLES * cycle_s:
-        return (age_s, True, f"the view is {wall_s:.0f} s old, more than {_STALE_CYCLES} cycles "
+        return (age_s, True, f"The view is {wall_s:.0f} s old, more than {_STALE_CYCLES} cycles "
                              f"of {cycle_s:.0f} s", closed)
     return age_s, False, "", closed
 
