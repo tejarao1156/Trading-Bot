@@ -121,7 +121,9 @@ If no book exists, or no pick exists, the tool exits with code 3 and the reason.
 
 The pick uses the per-contract budget of `lab_budget`. With the declared capital (1,000) and 40% that is **$400**.
 With `--float-in-force 5000` it is $1,500 (the paper cap). A bigger budget picks a higher delta and a smaller `h`.
-Run the tool both ways. State which one you commit.
+**The two give very different hurdles.** The live selector sizes from the float in force, not from the declared capital.
+Run the tool both ways. Commit the one that matches the float the selector trades with.
+`hurdle.budget_dollars` in the file says which one it was.
 
 ## 6. The option tier
 
@@ -132,12 +134,15 @@ For each fire on a session that has a `webull_chain` book **and** Webull minute 
    (A quote is placed at `ingest_ts - data_age_s`, never at capture time.)
    A fire with no snapshot inside the action window expires.
 3. The contract is the pick of `select_contract` for the side. The cost gate is part of that pick.
-   No contract passes: `skipped.no_contract`. The fire is never scored.
+   Each quote carries its own venue stamp (`quoted_at = ingest_ts - quote_age_s`), so a quote stamped
+   before the open is refused, as it is live. No contract passes: `skipped.no_contract`. The fire is never scored.
 4. The lot is bought at the **ask**.
 5. The tool walks later observations of that contract. `Lot.observe` asks the live `should_exit`.
    It decides on one observation and sells into the **next** one at its **bid**.
 6. Fees come from `tbot.broker.fees.round_trip_fees` on the exit date.
 7. If the recording ends before the exit rules finish, the lot is not scored (`skipped.data_end`).
+8. If one lot cannot be replayed (an unreadable row), it is counted (`skipped.replay_error`) and logged.
+   The run goes on. The CLI prints a WARNING at the end. The hurdle does the same (`hurdle.pick_errors`).
 
 Two fires on the same snapshot and side buy the same contract at the same price.
 The tool replays that lot once and gives the result to both. They are not independent evidence.
@@ -191,6 +196,8 @@ Floats that are NaN or infinite are written as `null`. Every time is an ISO stri
    not from the daily file. `daily_from_minutes` drops a session that has a missing minute.
 6. **Daily and weekly specs** have almost no option-tier fires. The daily file ends on 2026-09-24.
 7. **No fill, no interpolation.** A missing minute is a missing minute.
+8. **No finality grace.** A signal is actionable at its bar's close. Live waits about 5 seconds more for the
+   Webull bar to be final. The entry is therefore at most a few seconds early, on both tiers.
 8. **The sample is small.** No threshold in this file is tuned on the results.
 
 ## 10. Tests

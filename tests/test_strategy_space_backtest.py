@@ -9,7 +9,11 @@ nothing else, on synthetic fixtures in the exact formats the real data has
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import itertools
+import json
+import sys
+import types as pytypes
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +22,7 @@ import pytest
 from tbot.compute.indicators import rsi
 from tbot.market_calendar import ET, session_for
 from tbot.strategy_space import backtest as bt
+from tbot.strategy_space.types import Bar, Fire, SignalSpec
 from tests.strategy_space_backtest_support import (
     EARLY_CLOSE_DAY,
     SENTINEL,
@@ -192,7 +197,6 @@ def test_a_missing_minute_was_filled(tmp_path):
 
 
 # ------------------------------------------------------------------ the underlying tier
-from tbot.strategy_space.types import Fire  # noqa: E402
 
 
 def ramp_path(per_minute: float = 0.01, level: float = 100.0):
@@ -672,12 +676,6 @@ def test_an_option_entry_waited_past_the_action_window(tmp_path):
 
 
 # ------------------------------------------------------------------ the whole run, through a fake library
-import importlib.util  # noqa: E402
-import json  # noqa: E402
-import sys  # noqa: E402
-import types as pytypes  # noqa: E402
-
-from tbot.strategy_space.types import Bar, SignalSpec  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "strategy_space_backtest.py"
 
@@ -995,3 +993,24 @@ def test_one_unreadable_lot_ended_the_whole_run(tmp_path, monkeypatch):
     monkeypatch.setattr(bt.OptionDay, "pick", flaky_pick)
     _, prov = bt.measure_hurdle_bp(other)
     assert prov["pick_errors"] == 1 and prov["n"] == 7
+
+
+def test_a_quote_stamped_before_the_open_was_picked(tmp_path):
+    day = BOOK_DAY
+    near = day + dt.timedelta(days=7)
+    stale = book_contract(right="C", strike=405, expiry=near, bid=2.98, ask=3.00, delta=0.35,
+                          quote_age_s=900.0)                     # quoted at 09:25:03, before the bell
+    fresh = book_contract(right="C", strike=410, expiry=near, bid=1.98, ask=2.00, delta=0.25,
+                          quote_age_s=3.0)
+    rows = snapshot_rows(day, et(day, 9, 40), [stale, fresh], spot=400.0)
+    write_book(tmp_path, day, rows)
+    od = bt.load_option_day(bt.discover_option_books(tmp_path), day)
+    cfg = bt.paper_config()
+    leg, _ = od.pick(0, "C", cfg, 400.0)
+    # C405 has the higher delta and would win, but its quote is from before the open: live refuses it.
+    assert leg.occ_symbol.endswith("C00410000"), "a quote struck before the open was bought"
+    # The same contract quoted a few seconds ago is the pick.
+    rows = snapshot_rows(day, et(day, 9, 40), [dict(stale, quote_age_s=3.0), fresh], spot=400.0)
+    write_book(tmp_path / "again", day, rows)
+    other = bt.load_option_day(bt.discover_option_books(tmp_path / "again"), day)
+    assert other.pick(0, "C", cfg, 400.0)[0].occ_symbol.endswith("C00405000")

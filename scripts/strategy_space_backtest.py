@@ -67,6 +67,8 @@ def main(argv: list[str] | None = None, *, library: bt.SignalLibrary | None = No
     bt.write_atomically(out, payload)
     for line in bt.summary_lines(payload):
         print(line)
+    for line in bt.warnings_of(payload):
+        print(line, file=sys.stderr)
     hurdle = payload["hurdle"]
     print(f"hurdle {hurdle['bp']} bp over {hurdle['n']} picks, {hurdle['window_first']} to "
           f"{hurdle['window_last']}")

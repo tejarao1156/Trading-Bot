@@ -687,10 +687,10 @@ class OptionDay:
     A snapshot is placed at the instant its quotes were TRUE (``ingest_ts - data_age_s``), never at
     capture time (``option_book_replay.BookQuote.effective_at``: placing a row at capture time put every
     price fifteen minutes in the past and manufactured a $37 edge). Contracts are picked by the live
-    ``select_contract`` through ``research.cost_alternatives.pick_at_budget``, which rebuilds the
-    ``ChainSnapshot`` from the recorded rows and calls it; only the hard constraints that are pure
-    per-row tests (side, expiry window, delta band, a two-sided quote) are applied FIRST, on arrays, to
-    keep a 2,000-row book from being rebuilt as objects 20,000 times. They are a subset of
+    ``select_contract``, called on a ``ChainSnapshot`` rebuilt from the recorded rows with the adapter
+    ``research.cost_alternatives`` already tests; only the hard constraints that are pure per-row tests
+    (side, expiry window, delta band, a two-sided quote) are applied FIRST, on arrays, to keep a
+    2,000-row book from being rebuilt as objects 20,000 times. They are a subset of
     ``select_contract``'s own stages, so they cannot change its answer
     (``test_the_selection_prefilter_changed_the_pick``).
     """
@@ -815,7 +815,18 @@ class OptionDay:
 
         ``None`` is every way of having no contract: none in the delta band, none through liquidity, the
         decay ceiling, the budget or the COST GATE. Counted by the caller, never scored.
+
+        This is ``research.cost_alternatives.pick_at_budget`` with one addition. Each quote carries the
+        instant its own venue stamp says it was true (``quoted_at = ingest_ts - quote_age_s``), so the
+        live "quoted since the open" stage refuses a row stamped before the bell exactly as it does live.
+        ``pick_at_budget`` builds quotes without it, and the warm cache of ``webull_chain`` holds rows up
+        to 15 minutes old, so for the first minutes of a session it would buy a quote from before the open.
+        A row with no stamp is judged by its book, as live does.
         """
+        import dataclasses
+
+        from tbot.compute.opening_drive import DriveReading, select_contract
+        from tbot.data.chain import ChainSnapshot
         from tbot.research import cost_alternatives as ca
 
         cand = self.candidates(i, right, config)
@@ -823,9 +834,20 @@ class OptionDay:
             return None
         legs = [ca.leg_from_book(self.book_quote(int(r)), self.extra(int(r))) for r in cand]
         row_of = {leg.occ_symbol: int(r) for leg, r in zip(legs, cand, strict=True)}
+        by_occ = {leg.occ_symbol: leg for leg in legs}
         chain = ca.chain_view(legs)
-        leg = ca.pick_at_budget(chain, right=right, asof=self.day, budget=budget, config=config)
-        return None if leg is None else (leg, row_of[leg.occ_symbol])
+        quotes = []
+        for leg in legs:
+            stamp = (None if leg.quote_age_s is None or leg.ingest_ts is None
+                     else leg.ingest_ts - dt.timedelta(seconds=leg.quote_age_s))
+            quotes.append(dataclasses.replace(ca.option_quote(leg), quoted_at=stamp))
+        snapshot = ChainSnapshot(source=chain.source, snapshot_ts=chain.taken_at, ingest_ts=chain.ingest_ts,
+                                 spot=math.nan if chain.spot is None else chain.spot, quotes=quotes)
+        reading = DriveReading(at=chain.ingest_ts, fires=True, in_window=True,
+                               direction="up" if right == "C" else "down", move=None, session_open=None,
+                               last=chain.spot, why="strategy-space backtest")
+        chosen = select_contract(snapshot, reading, asof=self.day, config=dict(config), budget=budget)
+        return None if chosen is None else (by_occ[chosen.occ_symbol], row_of[chosen.occ_symbol])
 
 
 def load_option_day(books: OptionBooks, day: dt.date) -> OptionDay | None:
@@ -921,7 +943,8 @@ def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | 
            f"(per-contract budget ${budget:,.0f}, delta {cfg['single_leg_delta_min']}-"
            f"{cfg['single_leg_delta_max']}, cost-gate multiple {cfg['target_friction_multiple']:g}, "
            "no volatility surface, nothing held); fees from tbot.broker.fees")
-    return h, {"bp": round(h, 4), "how": how, "window_first": _iso(days_with_picks[0]),
+    return h, {"bp": round(h, 4), "how": how, "budget_dollars": round(budget, 2),
+               "window_first": _iso(days_with_picks[0]),
                "window_last": _iso(days_with_picks[-1]), "n": len(values),
                "p25_bp": round(float(np.percentile(arr, 25)), 4),
                "p75_bp": round(float(np.percentile(arr, 75)), 4), "snapshots": snapshots,
@@ -1402,7 +1425,7 @@ def run(data: BacktestData, *, specs: Sequence[SignalSpec] | None = None, z: flo
         say("option tier: building bars from the Webull minutes")
         webull = sorted((b for day in books.option_sessions for b in books.bars[day]), key=lambda b: b.ts)
         w_minutes = library.from_bot_bars(webull)
-        w_now = from_ns(to_ns(w_minutes[-1].end)) + dt.timedelta(hours=1)
+        w_now = w_minutes[-1].end + dt.timedelta(hours=1)
         w_bars = library.build_barset(w_minutes, list(data.daily.bars), now=w_now).bars
         w_daily = library.daily_from_minutes(w_minutes, now=w_now)
         pairs: dict[tuple[str, str], list[tuple[Fire, dt.datetime | None]]] = {}
@@ -1489,4 +1512,14 @@ def summary_lines(payload: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-# ---- END OF STAGE 5 ----
+def warnings_of(payload: Mapping[str, Any]) -> list[str]:
+    """What a reader must see before trusting the file: lots or snapshots that could not be replayed."""
+    out = []
+    bad_lots = sum(row["option"]["skipped"].get("replay_error", 0) for row in payload["sides"])
+    if bad_lots:
+        out.append(f"WARNING: {bad_lots} option-tier fire(s) could not be replayed (skipped.replay_error); "
+                   "see the log lines above")
+    if payload["hurdle"].get("pick_errors"):
+        out.append(f"WARNING: {payload['hurdle']['pick_errors']} snapshot(s) could not be read for the hurdle "
+                   "(hurdle.pick_errors)")
+    return out
