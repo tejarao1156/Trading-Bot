@@ -90,6 +90,7 @@ from tbot.learning.calibration import (
 from tbot.learning.reflection import Reflection
 from tbot.research.readiness import Readiness, assess_readiness
 from tbot.storage.db import write_lock
+from tbot.strategy_space import live as _strategy_space_live
 
 __all__ = [
     "ALL_PATHS",
@@ -98,6 +99,8 @@ __all__ = [
     "MIN_INDEPENDENT_WINDOWS",
     "OPENING_DRIVE",
     "PATH_KEYS",
+    "STRATEGY_SPACE",
+    "STRATEGY_SPACE_PATH_KEYS",
     "PathReadiness",
     "PromotionBook",
     "evaluate",
@@ -110,6 +113,21 @@ OPENING_DRIVE: str = _opening_drive_mod.STRATEGY
 """The drive's own path name, read from `opening_drive.py` rather than
 retyped: `compute/opening_drive.py:194` is the one place it is declared, and a
 second literal here is a second place for the two to drift apart."""
+
+STRATEGY_SPACE: str = _strategy_space_live.STRATEGY
+"""The strategy space's own path name (STRATEGY-SPACE, 3 Nov 2026), read from
+`strategy_space/live.py` -- the producer that stamps it into every intent's
+`carried_by` -- rather than retyped, for the drive's reason above. Without it
+here `path_of` read a strategy-space fill as an unstamped signal (`None`), and
+the promotion gate could neither grade nor admit the path."""
+
+STRATEGY_SPACE_PATH_KEYS: frozenset[str] = frozenset({
+    "strategy_space_bound_z", "strategy_space_min_trades", "strategy_space_min_fold_fraction"})
+"""The config keys the strategy space's evidence was earned under: the gate's three numbers. The
+switch, the mode and the two counts are caps and switches -- they change what the path may risk,
+never what it believes (`EXCLUDED_CLAMP_KEYS`' own rule) -- so moving one must not reset the
+evidence. Moving the sample floor, the bound or the fold fraction changes which sides qualify, so
+the path's fingerprint moves with them."""
 
 
 # --------------------------------------------------------------------- ALL_PATHS
@@ -163,12 +181,15 @@ def _composite_names() -> frozenset[str]:
 _COMPOSITE_NAMES: frozenset[str] = _composite_names()
 
 ALL_PATHS: frozenset[str] = frozenset(
-    {OPENING_DRIVE, *DESK_TAGS, *INSTRUMENT_READ_BY, *_COMPOSITE_NAMES})
+    {OPENING_DRIVE, STRATEGY_SPACE, *DESK_TAGS, *INSTRUMENT_READ_BY, *_COMPOSITE_NAMES})
 """Every evidence path a producer can stamp into `carried_by` today: the
-drive, the ten desk tags, the three instrument-reading names, and the two
-composites `combine_paths` can agree into. 16 at the time this was written --
+drive, the strategy space, the ten desk tags, the three instrument-reading
+names, and the two composites `combine_paths` can agree into. 16 at the time
+this was written, 17 since the strategy space (3 Nov 2026) --
 `test_every_path_a_producer_can_stamp_is_in_all_paths` fails the build the day
-that count changes without this module changing with it."""
+that count changes without this module changing with it. (MACD/RSI and the
+long-term strategy stamp `carried_by` too and are NOT here; that predates this
+and is not changed by it.)"""
 
 
 # --------------------------------------------------------------------- path_of
@@ -386,6 +407,7 @@ def _composite_path_keys(name: str, keys_by_path: Mapping[str, frozenset[str]],
 def _all_path_keys() -> dict[str, frozenset[str]]:
     keys: dict[str, frozenset[str]] = {}
     keys[OPENING_DRIVE] = _literal_config_keys(_opening_drive_mod) - EXCLUDED_CLAMP_KEYS
+    keys[STRATEGY_SPACE] = STRATEGY_SPACE_PATH_KEYS
     keys.update(_desk_path_keys())
     instrument_keys = _instrument_path_keys()
     for instrument in INSTRUMENT_READ_BY:

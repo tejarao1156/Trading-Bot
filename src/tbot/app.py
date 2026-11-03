@@ -248,6 +248,7 @@ from tbot.risk.portfolio import (
     venues_disagree,
 )
 from tbot.risk.r17_report import report_earnings_blackout
+from tbot.risk.rules import evaluate as evaluate_risk
 from tbot.risk.rules import passes_liquidity
 from tbot.storage import macd_rsi as macd_rsi_store
 from tbot.storage import news_store, signal_reading
@@ -305,6 +306,9 @@ from tbot.storage.trades import (
     record_order,
     record_rejection,
 )
+from tbot.strategy_space.live import StageContext as StrategySpaceContext
+from tbot.strategy_space.live import StrategySpaceRuntime
+from tbot.strategy_space.live import settings_from_config as strategy_space_settings
 from tbot.web.api import DashboardState, VenueStatus, WatchedQuote, WatchReading
 
 __all__ = ["Application", "build", "main"]
@@ -1263,6 +1267,19 @@ class Application:
     macd_rsi: MacdRsiRuntime | None = None
     """The MACD/RSI strategy's wiring (:class:`MacdRsiRuntime`), or ``None`` for a hand-built
     ``Application``: ``_record_macd_rsi`` then does nothing."""
+    strategy_space: StrategySpaceRuntime | None = None
+    """The strategy space (STRATEGY-SPACE, 3 Nov 2026; docs/strategy-space.md), or ``None`` for a
+    hand-built ``Application`` and for a reporting process: the three stages then do nothing.
+
+    **Writer:** :func:`build`, once (:func:`_build_strategy_space`); its shadow book, fire log and
+    ``view.json`` are written by the runtime's own stages. **Readers:** ``run_once`` calls
+    ``readings`` (after ``bar_stage.refresh``), the proposer closure calls ``intents`` (after
+    long-term, in its own ``try``) and ``run_once`` calls ``after`` (right after the tick, EVEN
+    WHEN the engine did not reach the proposer). **Visible:** ``GET /api/strategies`` reads
+    ``<data_dir>/strategy_space/view.json``. **Across a restart:** the fire log and the shadow
+    book are files; the lots it opened are re-derived from the ledger at boot. **Per venue:** one
+    book; ``real_money_refusal`` is asked before anything is read or ordered, and a prod profile
+    pins the strategy off (``STRATEGY_SPACE_PINNED``). Paper only; not a measured edge."""
     macd_rsi_watcher: MacdRsiWatcher | None = None
     """The RECORD-ONLY MACD/RSI watcher (SPY and QQQ shadow trades, every symbol's pre-market look,
     TSLA's second shadow profile), or ``None``: switched off, a prod profile, real-money
@@ -1567,6 +1584,15 @@ class Application:
         # book. Guarded inside the stage; never sleeps; never a second request.
         if self.bar_stage is not None:
             self.bar_stage.refresh(at)
+        # The strategy space's readings (STRATEGY-SPACE): the closed bars, the 18 signals and this
+        # cycle's fires, after the bar refresh and BEFORE the engine proposes, so the proposer and
+        # the after-stage below read one reading. Its own try: a failing stage is logged and the
+        # cycle continues. With no runtime (a hand-built Application, a reporting process) it is a
+        # single comparison.
+        try:
+            self._strategy_space_readings(at)
+        except Exception:
+            log.exception("strategy space readings failed; cycle unaffected")
         # The chart is read BEFORE the cycle, because the proposer reads
         # ``state.regime`` and this is the only thing that sets it. Refreshing
         # it afterwards left the first cycle with no chart read at all and every
@@ -1675,6 +1701,17 @@ class Application:
             routine = any(note in str(err) for note in ROUTINE_CYCLE_NOTES)
             log.log(logging.DEBUG if routine else logging.WARNING,
                     "cycle error: %s", err)
+
+        # The strategy space's after-stage (STRATEGY-SPACE): shadow trades, the signal readings and
+        # the page's view. On EVERY in-session cycle, including the ones where the engine returned
+        # before the proposer (a halt, a degraded level, the flatten window, a cool-off): without
+        # that the shadow book would stop updating exactly when the bot stops trading, which is
+        # the 2 Nov failure it exists to end. BEFORE the history write, because the fires it
+        # appends to `result.signal_readings` are recorded and graded there. Its own try.
+        try:
+            self._record_strategy_space(result)
+        except Exception:
+            log.exception("strategy space stage failed; cycle unaffected")
 
         # Market-structure history. Without this there is nothing to ever ask
         # whether gamma or flow predicted anything, because there is no record.
@@ -1813,6 +1850,57 @@ class Application:
             except Exception:
                 log.exception("dashboard update failed; cycle unaffected")
         return result
+
+    # ------------------------------------------------------- strategy space (paper)
+    def _strategy_space_context(self, *, result=None, snapshot=None, view=None
+                                ) -> StrategySpaceContext:
+        """What the strategy space's stages are handed: this cycle's own objects, never stored.
+
+        The float in force and the underlying's age are computed here with this module's own
+        helpers (:func:`_float_in_force`, :func:`underlying_age_s`), so the strategy space neither
+        imports the composition root nor holds a second copy of either.
+        """
+        state = self.dashboard
+        age = None
+        if snapshot is not None:
+            age = underlying_age_s(snapshot, state, result.at if result is not None
+                                   else dt.datetime.now(dt.UTC))
+        return StrategySpaceContext(
+            config=self.config, state=state, bar_stage=self.bar_stage, result=result,
+            snapshot=snapshot, view=view,
+            asof=getattr(view, "asof", None), float_in_force=_float_in_force(state),
+            underlying_age_s=age)
+
+    def _strategy_space_readings(self, at: dt.datetime) -> None:
+        """Stage 1: read the closed bars and this cycle's fires. Cached by ``at`` for stages 2 and 3."""
+        rt = self.strategy_space
+        if rt is None:
+            return
+        rt.readings(at, self._strategy_space_context())
+
+    def _record_strategy_space(self, result) -> None:
+        """Stage 3: shadow trades, signal readings and ``view.json``; never raises past the caller.
+
+        Runs after the tick on every cycle. The market view is the one the proposer published for
+        this snapshot when it ran; otherwise (the engine returned before the proposer) it is built
+        here the way :meth:`_run_lab` builds it, and only while the ladder allows closes, so the
+        shadow book is priced from the same reading the lab will then reuse.
+        """
+        rt = self.strategy_space
+        if rt is None:
+            return
+        snapshot = self.engine.last_snapshot
+        view = None
+        if snapshot is not None and self.dashboard is not None:
+            view = getattr(self.dashboard, "market_view", None)
+            if view is None or view.snapshot is not snapshot:
+                view = None
+                if self.engine.ladder.level.may_close:
+                    view = publish_view(
+                        self.dashboard, snapshot, self.engine.last_clusters or [],
+                        config=self.config,
+                        confidence_ceiling=self.engine.ladder.level.confidence_ceiling)
+        rt.after(self._strategy_space_context(result=result, snapshot=snapshot, view=view))
 
     # ------------------------------------------------------------- MACD/RSI (paper)
     def _run_macd_rsi_watcher(self, at: dt.datetime) -> None:
@@ -6577,6 +6665,202 @@ def _report_macd_rsi(config: dict, built_in: dict, rows: dict, env, *,
         return ""
 
 
+# ------------------------------------------------------------------- strategy space
+# The operator's "strategy space" on PAPER (docs/strategy-space.md): 18 entry signals ported from the
+# quantjourney-bt gallery, validated on past data, shadow-tracked live; a selector buys ONE contract for
+# the best side that has earned it. A decision to run it, not a measured edge. Everything below is
+# inert unless `strategy_space_enabled` is true (paper only: a prod profile pins it false), and with the
+# switch off the proposer, the after-stage and the ledger hook add nothing to any cycle.
+
+STRATEGY_SPACE_BOOT_KEYS: tuple[str, ...] = (
+    "strategy_space_enabled", "strategy_space_mode", "strategy_space_max_fires_per_day",
+    "strategy_space_max_open_positions", "strategy_space_min_trades", "strategy_space_bound_z",
+    "strategy_space_min_fold_fraction")
+"""The keys the strategy space is made of, in the order the boot line shows them."""
+
+
+def _build_strategy_space(config: dict, *, daily_client, read_only: bool
+                          ) -> StrategySpaceRuntime | None:
+    """The strategy space's runtime, or ``None``. Never raises: ``build`` is not inside any ``try``.
+
+    ``None`` in a reporting process (``read_only`` writes none of the service's files) and when the
+    runtime cannot be made, which is logged at ERROR and costs the strategy space and nothing else.
+    The daily fetcher is the vendor client's DATED accessor (``StockAnalysisBarClient.daily_bars``,
+    asked hourly by the runtime's own cache); the bar book is opened read-only for the earlier
+    sessions' one-minute bars.
+    """
+    if read_only:
+        return None
+    try:
+        symbol = str(config.get("symbol") or DEFAULTS["symbol"])
+        return StrategySpaceRuntime(
+            config["data_dir"], symbol=symbol, bar_book=BarBook(config["data_dir"]),
+            daily_fetch=lambda now: daily_client.daily_bars(symbol, now=now))
+    except Exception:
+        log.exception("strategy space: could not be built; trading is unaffected")
+        return None
+
+
+def _strategy_space_intents(snapshot: ChainSnapshot, result: CycleResult, *, config: dict,
+                            state: DashboardState, runtime: StrategySpaceRuntime, view=None,
+                            bar_stage=None) -> list[OrderIntent]:
+    """The strategy space's proposal for this cycle: one intent at most, or none.
+
+    An isolated proposer beside the opening drive, MACD/RSI and the long-term strategy. The
+    selector (``tbot.strategy_space.selector``) is the only judge of which side may be bought and
+    which is best; the contract is the opening drive's own selection with the cost gate applied
+    before ranking, exactly as :func:`_macd_rsi_intents` does it. Every intent it builds still
+    faces ALL of ``evaluate``, and the bot's own exit ladder sells it. Order of the gates: the
+    switch, the money gate, the mode, a fire in its window, the selector (one open position, the
+    day's cap, an eligible side), a contract the account can buy, the capability ladder, the
+    data-quality reading. A refusal reaches ``result.errors`` only on a cycle where a fire was
+    waiting: a routine "nothing fired" would be one line every minute. Never raises: the caller
+    wraps it and a failing stage is recorded.
+    """
+    ctx = StrategySpaceContext(
+        config=config, state=state, bar_stage=bar_stage, result=result, snapshot=snapshot,
+        view=view, asof=getattr(view, "asof", None), float_in_force=_float_in_force(state),
+        underlying_age_s=underlying_age_s(snapshot, state, result.at))
+    intents = runtime.intents(ctx)
+    cyc = runtime.cycle
+    if intents:
+        pick = runtime.last_pick or {}
+        result.errors.append(
+            f"strategy_space: proposed {intents[0].legs[0].quote.occ_symbol} at "
+            f"${intents[0].limit_price:.2f} ({pick.get('strategy_id')} {pick.get('side')}, "
+            f"{pick.get('tier')} tier, n={pick.get('n')})")
+    elif cyc is not None and cyc.fires:
+        result.errors.append(f"strategy_space: not ordered, {runtime.last_no_pick}")
+    return intents
+
+
+def _note_strategy_space(runtime: StrategySpaceRuntime | None, order) -> None:
+    """Remember a strategy-space entry fill on the ledger hook, beside :func:`_note_macd_rsi`.
+
+    Runs on every order the engine hands the ledger, submitted or discovered. The fill is written
+    to the fire log (so this exact signal is not taken again, across a restart) and to the lot book
+    (so a second strategy-space position is not opened while one is held). A fill that is not this
+    strategy's, or an exit, is ignored. Never raises: it is on the ledger path.
+    """
+    if runtime is not None:
+        runtime.note_order(order)
+
+
+def _strategy_space_risk_codes(engine, intent: OrderIntent, now: dt.datetime, snapshot) -> str | None:
+    """The risk engine's failing rule codes for a HYPOTHETICAL entry, or ``None`` if it would pass.
+
+    Asked of the very engine that will judge a real order: its own rule context, fresh account state
+    and the same ``evaluate``. Used only to say, on a shadow trade, which portfolio rule would have
+    stopped a real order (``ShadowTrade.would_be_blocked_by``). Nothing is submitted or booked.
+    """
+    decision = evaluate_risk(intent, engine._rule_context(now, engine.marks(), snapshot))
+    return None if decision.allowed else ",".join(decision.reason_codes)
+
+
+def _strategy_space_exit_context(engine, quote, snapshot, at: dt.datetime):
+    """What the engine knows about a held lot that a quote alone does not, for a SHADOW trade.
+
+    The shadow book calls the real exit ladder (``should_exit``) and must feed it as
+    ``Engine._run_exits`` feeds a held lot: the quote's age as the exit stage reads it (the
+    worse-of age with the whole book's oldest stamp for an unstamped row), the spot and the minute
+    volatility that size the trailing stop, the spot trail's trend that may extend a hold, and the
+    closed one-minute bars the chart-reading exit reads. Each comes from the engine's own object;
+    an unknown is left ``None`` or empty, which the ladder handles the way the engine handles an
+    unknown (no trailing stop, no extension, no chart verdict). Never submits or books anything.
+    """
+    from tbot.strategy_space.shadow import ExitContext
+
+    age = None
+    if snapshot is not None and quote is not None:
+        measured = snapshot.quote_age_for(quote, unstamped_scope="whole_book")
+        age = None if math.isinf(measured) else measured
+    sigma, samples = engine._minute_sigma.sigma_1m()
+    closes, _why = engine._trend_closes(at)
+    return ExitContext(quote_age_s=age, spot=getattr(snapshot, "spot", None), sigma_1m=sigma,
+                       sigma_1m_samples=samples, trend=engine.spot_trail.trend(at),
+                       closes=closes)
+
+
+def _report_strategy_space(config: dict, built_in: dict, rows: dict, env, *,
+                           runtime: StrategySpaceRuntime | None, bar_stage_mode: str) -> str:
+    """Say, at every boot, what the strategy space is, every number and where it came from.
+
+    The line says plainly that this is a decision to run the operator's idea on paper and not a
+    measured edge, that it is paper only (pinned off on a prod profile), the mode, the day's cap, the
+    evidence file (its status, when it was generated and from which commit), how many sides are
+    ELIGIBLE today, and the source of each value: default, environment, settings row, or the pin.
+    A source that asked for a value the prod profile replaced is said so, never shown as obeyed.
+    At ERROR when it is on but the Webull bar book is not ``on`` (it would read nothing). Never
+    raises: this runs in ``build``.
+    """
+    try:
+        sources = value_sources(STRATEGY_SPACE_BOOT_KEYS, built_in, rows, env=env)
+        for key in STRATEGY_SPACE_BOOT_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                raw = (env or {}).get(f"TBOT_{key.upper()}")
+                shipped = DEFAULTS.get(key)
+                try:
+                    if isinstance(shipped, bool):
+                        asked = str(raw).strip().lower() in ("1", "true", "yes", "on")
+                    elif isinstance(shipped, int):
+                        asked = int(raw)
+                    elif isinstance(shipped, float):
+                        asked = float(raw)
+                    else:
+                        asked = raw
+                except (TypeError, ValueError):
+                    asked = raw
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = (f"pin: asked {asked!r}, held at {config[key]!r} by the "
+                                f"{config.get('profile', '?')} profile")
+        settings = strategy_space_settings(config)
+        values = "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]" for k in STRATEGY_SPACE_BOOT_KEYS)
+        if settings.enabled:
+            ev = (runtime.boot_evidence(settings) if runtime is not None else
+                  {"status": "not loaded (no runtime)", "generated_at": None, "git_sha": None,
+                   "eligible": 0, "sides": 0})
+            verb = ("PLACES ORDERS" if settings.mode == "act"
+                    else "TRACKS ONLY and places no order (mode shadow)")
+            text = (
+                f"ON. The strategy space runs on PAPER money and {verb}. "
+                "It reads 18 entry signals ported from the quantjourney-bt example gallery on TSLA's "
+                "closed bars. "
+                "A side may be bought only when the gate passes it. "
+                f"The gate needs {settings.min_trades} trades, a lower bound above zero at "
+                f"z {settings.bound_z}, and stability across folds ({settings.min_fold_fraction:.0%}). "
+                f"The limit is {settings.max_fires_per_day} entries a day and one open position. "
+                "The bot sells through its own exit ladder. "
+                f"Evidence file: {ev['status']}, generated {ev['generated_at'] or 'unknown'}, "
+                f"commit {ev['git_sha'] or 'unknown'}. "
+                f"Eligible sides today: {ev['eligible']} of {ev['sides']}. "
+                "Day one is expected to refuse most or all sides. "
+                "This is a decision to run the operator's idea on paper. "
+                "It is NOT a measured edge. "
+                "The repository measured random entries at -$4.58 a trade. "
+                "To stop the orders, set strategy_space_mode to shadow. "
+                "To stop the whole thing, set strategy_space_enabled to false and restart")
+        else:
+            text = ("OFF. The bot reads no signal, opens no shadow trade and makes no proposal. "
+                    "The strategy space runs on paper only. "
+                    "A prod profile keeps it off. "
+                    "To start it, set strategy_space_enabled to true and restart")
+        line = f"strategy_space {text}. Values and sources: {values}"
+        for note in settings.notes:
+            line += f". Corrected: {note}"
+        log.info("%s", line)
+        if settings.enabled and bar_stage_mode != "on":
+            log.error("strategy_space is ON but the Webull bar book is %r, not 'on'. "
+                      "It has no bars to read. It will signal nothing. "
+                      "Set TBOT_WEBULL_BARS=on", bar_stage_mode)
+        return line
+    except Exception:
+        log.exception("could not report the strategy space; trading is unaffected")
+        return ""
+
+
 def _note_discovered_decision(conn, order, *, ladder, underlying: str) -> None:
     """Give a reconcile-discovered ENTRY the ``decision`` row a live one gets.
 
@@ -7030,7 +7314,8 @@ def _make_proposer(config: dict, state: DashboardState,
                    desk_fires: dict | None = None,
                    bar_stage: _BarStage | None = None,
                    macd_rsi: MacdRsiRuntime | None = None,
-                   long_term_log: LongTermLog | None = None):
+                   long_term_log: LongTermLog | None = None,
+                   strategy_space: StrategySpaceRuntime | None = None):
     """Turn the whole signal set into order intents.
 
     The score is::
@@ -7217,6 +7502,20 @@ def _make_proposer(config: dict, state: DashboardState,
             except Exception as exc:
                 log.exception("long_term: the proposer raised; no long-term order this cycle")
                 result.errors.append(f"long_term: {type(exc).__name__}: {exc}")
+        # The strategy space (STRATEGY-SPACE, 3 Nov 2026): a fourth isolated proposer, beside the drive,
+        # MACD/RSI and the long-term strategy. The selector chooses among the fires whose side has
+        # earned its place; the contract is the drive's own selection; every intent it builds still
+        # faces all of `evaluate`, and the bot's own exit ladder sells it. Its own try, so a defect
+        # here costs its own candidate and not the drive's, MACD/RSI's, the long-term strategy's or
+        # the news path's. With the switch off (or no runtime) it adds nothing.
+        if strategy_space is not None:
+            try:
+                drive_intents = drive_intents + _strategy_space_intents(
+                    snapshot, result, config=config, state=state, runtime=strategy_space,
+                    view=view, bar_stage=bar_stage)
+            except Exception as exc:
+                log.exception("strategy_space: the proposer raised; no strategy-space order this cycle")
+                result.errors.append(f"strategy_space: {type(exc).__name__}: {exc}")
         # Everything `build_view` could not measure, recorded on EVERY cycle.
         #
         # This line used to sit four lines below, inside the `best_reading is
@@ -9832,6 +10131,11 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     # in-memory flag is reset by exactly the event it exists to survive. Inert unless
     # `long_term_enabled`.
     long_term_log_obj = LongTermLog(Path(config["data_dir"]) / "long_term.json")
+    # The strategy space's runtime (STRATEGY-SPACE; docs/strategy-space.md): its fire log, shadow book
+    # and view live under `<data_dir>/strategy_space/`, written by the runtime's own stages. Inert
+    # unless `strategy_space_enabled`; `None` in a reporting process.
+    strategy_space_runtime = _build_strategy_space(config, daily_client=daily_client,
+                                                   read_only=read_only)
     # LONG-TERM (27 Oct 2026): the dashboard's read-only reader (`/api/long_term`,
     # `tbot.web.long_term_view.payload`) reads this and the live book; it writes nothing.
     dashboard.long_term_log = long_term_log_obj
@@ -9901,6 +10205,10 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         macd_runtime.log.seed_from_ledger(conn, strategy=MACD_RSI)
     if config.get("long_term_enabled") is True:
         long_term_log_obj.seed_from_ledger(conn, strategy=LONG_TERM)
+    if config.get("strategy_space_enabled") is True and strategy_space_runtime is not None:
+        # The ledger is the record of which lots this strategy opened; the lot book is in memory, so
+        # a restart finds them here, and a fill the fire log's file missed is noted again.
+        strategy_space_runtime.seed_from_ledger(conn)
     # Late fills discovery booked, for `Application._learn` to record: they
     # never reach `result.orders`. See `Application.discovered_entries`.
     discovered_entries: list = []
@@ -9913,6 +10221,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         _note_desk_fire(desk_fires, order)
         _note_macd_rsi(macd_runtime.log, order)
         _note_long_term(long_term_log_obj, order)
+        _note_strategy_space(strategy_space_runtime, order)
         if isinstance(order, DiscoveredBooking):
             discovered_entries.append(order)
             # `engine` is assigned below, after this closure is defined --
@@ -10099,6 +10408,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_drive_trigger(config, _built_in, _settings_rows, _merged_env)
     _report_macd_rsi(config, _built_in, _settings_rows, _merged_env,
                      bar_stage_mode=bar_stage.mode)
+    _report_strategy_space(config, _built_in, _settings_rows, _merged_env,
+                           runtime=strategy_space_runtime, bar_stage_mode=bar_stage.mode)
     report_earnings_blackout(config, _built_in, _settings_rows, _merged_env)
     macd_exit_hook, macd_take_profit_hook = _macd_rsi_hooks(config, bar_stage, macd_runtime)
     engine = Engine(
@@ -10133,7 +10444,8 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         fetch_chain=get_chain,
         propose=_make_proposer(config, dashboard, drive_log,
                                desk_fires=desk_fires, bar_stage=bar_stage,
-                               macd_rsi=macd_runtime, long_term_log=long_term_log_obj),
+                               macd_rsi=macd_runtime, long_term_log=long_term_log_obj,
+                               strategy_space=strategy_space_runtime),
         on_order=_on_order,
         known_order_key=_known_order_key,
         marks=get_marks,
@@ -10178,6 +10490,18 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # tests/test_nothing_reads_the_position_price_snapshot.py.
         position_snapshot_conn=conn,
     )
+    if strategy_space_runtime is not None:
+        # The two questions only the engine can answer, wired now that it exists: its own entry
+        # idempotency key (so a different fire reaching the same contract, size and limit is refused
+        # by name instead of being handed the old order back) and the failing rule codes of a
+        # hypothetical order (so a shadow trade can say which portfolio rule would have stopped a
+        # real one). Both read the engine; neither submits or books anything.
+        strategy_space_runtime.probes.entry_key = (
+            lambda intent, now: engine._idempotency_key(intent, now))
+        strategy_space_runtime.probes.risk_check = (
+            lambda intent, now, snap: _strategy_space_risk_codes(engine, intent, now, snap))
+        strategy_space_runtime.probes.exit_context = (
+            lambda quote, snap, at: _strategy_space_exit_context(engine, quote, snap, at))
     # What `get_marks` keys "the first write of a cycle" on. See there.
     latest["cycle_of"] = lambda: getattr(engine, "cycles", None)
     _seed_todays_spend(engine, conn, now=dt.datetime.now(dt.UTC))
@@ -10275,6 +10599,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         checkpoint=ckpt, learning=learning, lab=lab, conn=conn, mirror=mirror,
         option_book=option_book,
         macd_rsi=macd_runtime,
+        strategy_space=strategy_space_runtime,
         premarket=premarket, _premarket_feed=premarket_feed,
         quote_reader=quote_reader,
                        spot_rotation=spot_rotation,
