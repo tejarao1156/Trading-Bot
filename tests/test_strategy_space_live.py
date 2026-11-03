@@ -985,6 +985,195 @@ def test_a_stale_chain_priced_a_shadow_trade_as_evidence(tmp_path):
     assert trade.stale_quotes is True
 
 
+def _fake_exit_engine():
+    """The three engine objects ``tbot.app._strategy_space_exit_context`` reads."""
+    return SimpleNamespace(
+        _minute_sigma=SimpleNamespace(sigma_1m=lambda: (None, 0)),
+        _trend_closes=lambda at: ([], "no chart"),
+        spot_trail=SimpleNamespace(trend=lambda at: None))
+
+
+def test_a_book_the_fetch_had_not_replaced_closed_a_shadow_trade_as_evidence(tmp_path):
+    """The chain fetch fails from the second cycle on; ``engine.last_snapshot`` is replaced only by a
+    real fetch, so the after-stage is handed the SAME old book every sixty seconds. Every age the
+    ladder read was the age at ingest, so the one-hour time rung sold on a bid that was an hour old
+    and the trade still counted as evidence (docs/strategy-space.md section 6: a trade on stale
+    quotes is flagged and excluded). The faithful scene: the same book for seventy-four cycles, with
+    the REAL exit context, then a fresh book. Nothing may be sold on the old one; the trade is
+    flagged the moment a cycle has no new book; and the sale that follows the recovery is not
+    evidence either."""
+    from tbot.app import _strategy_space_exit_context
+
+    bar_end = et(10, 5)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    engine = _fake_exit_engine()
+    rig.rt.probes.exit_context = lambda q, snap, at: _strategy_space_exit_context(engine, q, snap, at)
+    rig.fire(SPEC_5M, "call", bar_end)
+    at1 = bar_end + dt.timedelta(seconds=20)
+    ctx1 = rig.ctx(at1)
+    s0 = ctx1.snapshot
+    rig.rt.readings(at1, ctx1)
+    rig.rt.after(ctx1)
+    (trade,) = rig.rt.shadow.open_trades()
+    assert trade.stale_quotes is False and rig.rt.shadow.state_for(trade).saw_stale is False
+    for k in range(1, 75):
+        at = at1 + dt.timedelta(seconds=60 * k)
+        rig.rt.cycle = None
+        ctx = dataclasses.replace(rig.ctx(at), snapshot=s0)           # the SAME object, k minutes old
+        rig.rt.readings(at, ctx)
+        rig.rt.after(ctx)
+        if k == 1:
+            assert rig.rt.shadow.state_for(trade).saw_stale is True, \
+                "the first cycle without a new book did not flag the trade"
+    assert rig.rt.shadow.closed_trades() == [], \
+        "a shadow trade was closed on a book the chain fetch had not replaced"
+    assert [t for t in rig.rt.shadow.open_trades()] == [trade]
+    reasons = rig.rt.shadow.state_for(trade).stale_why
+    assert reasons and "not replaced" in reasons[0], reasons
+    # the fetch recovers: the ladder reads a FRESH bid and sells on its time rung; the trade carries the flag
+    at = at1 + dt.timedelta(minutes=75)
+    rig.rt.cycle = None
+    ctx = rig.ctx(at)
+    rig.rt.readings(at, ctx)
+    rig.rt.after(ctx)
+    (done,) = rig.rt.shadow.closed_trades()
+    assert done.exit_reason == "time" and done.stale_quotes is True
+
+
+def test_a_book_from_the_last_cycle_sold_a_shadow_trade_inside_the_ladders_age_gate(tmp_path):
+    """The ladder's own gate (30 s) is not enough on its own. A fetch that takes forty seconds leaves
+    the PREVIOUS cycle's book only twenty seconds older than this cycle's start, young enough for
+    the gate, and still not this cycle's market. The trade is one the time rung wants to sell (seventy
+    five minutes held); on that book nothing is sold and the trade is flagged."""
+    from tbot.app import _strategy_space_exit_context
+
+    bar_end = et(10, 5)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    engine = _fake_exit_engine()
+    rig.rt.probes.exit_context = lambda q, snap, at: _strategy_space_exit_context(engine, q, snap, at)
+    rig.fire(SPEC_5M, "call", bar_end)
+    at1 = bar_end + dt.timedelta(seconds=20)
+    ctx1 = rig.ctx(at1)
+    rig.rt.readings(at1, ctx1)
+    rig.rt.after(ctx1)
+    (trade,) = rig.rt.shadow.open_trades()
+    at2 = at1 + dt.timedelta(minutes=75)
+    kept = snapshot_at(at2 - dt.timedelta(seconds=20), [quote("C"), quote("P", strike=398.0)])
+    rig.rt.cycle = None
+    ctx2 = dataclasses.replace(rig.ctx(at2), snapshot=kept)
+    rig.rt.readings(at2, ctx2)
+    rig.rt.after(ctx2)
+    assert rig.rt.shadow.closed_trades() == [], "a trade was sold on a book from the previous cycle"
+    assert rig.rt.shadow.state_for(trade).saw_stale is True
+    # the control: the same trade, the same hour, a book taken at the cycle's start is sold
+    at3 = at2 + dt.timedelta(seconds=60)
+    rig.rt.cycle = None
+    ctx3 = rig.ctx(at3)
+    rig.rt.readings(at3, ctx3)
+    rig.rt.after(ctx3)
+    (done,) = rig.rt.shadow.closed_trades()
+    assert done.exit_reason == "time" and done.exit_bid == pytest.approx(2.00)
+
+
+def test_the_flag_was_written_to_disk_when_a_book_was_not_replaced(tmp_path):
+    """The flag is state of the trade, written to the book's file with the next change, so a restart
+    during the outage keeps it (a restart flags an open trade as well)."""
+    from tbot.app import _strategy_space_exit_context
+
+    bar_end = et(10, 5)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    engine = _fake_exit_engine()
+    rig.rt.probes.exit_context = lambda q, snap, at: _strategy_space_exit_context(engine, q, snap, at)
+    rig.fire(SPEC_5M, "call", bar_end)
+    at1 = bar_end + dt.timedelta(seconds=20)
+    ctx1 = rig.ctx(at1)
+    rig.rt.readings(at1, ctx1)
+    rig.rt.after(ctx1)
+    at2 = at1 + dt.timedelta(seconds=60)
+    rig.rt.cycle = None
+    ctx2 = dataclasses.replace(rig.ctx(at2), snapshot=ctx1.snapshot)
+    rig.rt.readings(at2, ctx2)
+    rig.rt.after(ctx2)
+    lines = [json.loads(x) for x in (tmp_path / "strategy_space" / "shadow.jsonl").read_text().splitlines()]
+    assert lines[-1]["state"]["saw_stale"] is True and lines[-1]["state"]["stale_why"], lines[-1]
+
+
+@pytest.mark.parametrize("age_s", [45, 100, 840])
+def test_an_entry_was_priced_off_a_book_that_had_not_been_replaced(tmp_path, age_s):
+    """The entry flag read ``max_chain_staleness_s`` (1,200 s shipped) against the book's age at
+    ingest, so a book ingested fourteen minutes earlier, or one cycle earlier, priced a shadow entry
+    that counted as evidence. A book that this cycle's fetch did not replace is flagged at any age,
+    and the page's possible buy is not priced off it. 45 and 100 s are inside two cycles."""
+    bar_end = et(10, 20)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    assert rig.config["max_chain_staleness_s"] == 1200, "this scene is the SHIPPED limit"
+    rig.fire(SPEC_5M, "call", bar_end)
+    at = bar_end + dt.timedelta(seconds=20)
+    old = at - dt.timedelta(seconds=age_s)
+    ctx = dataclasses.replace(rig.ctx(at), snapshot=snapshot_at(old, [quote("C"), quote("P", strike=398.0)]))
+    rig.rt.readings(at, ctx)
+    rig.rt.after(ctx)
+    (trade,) = rig.rt.shadow.open_trades()
+    assert trade.stale_quotes is True
+    doc = json.loads((tmp_path / "strategy_space" / "view.json").read_text())
+    for side in ("call", "put"):
+        assert "occ" not in doc["possible_buys"][side], "a price off a kept book was shown as current"
+        assert "not replaced" in doc["possible_buys"][side]["none"]
+    assert doc["inputs"]["chain"]["fresh"] is False
+    assert doc["inputs"]["chain"]["ingested_at"] == old.isoformat()
+    box = next(b for b in doc["boxes"] if b.get("strategy_id") == "S-RSI30M5")
+    assert "flagged, not evidence" in box["sides"]["call"]["shadow"]["note"]
+
+
+def test_a_fresh_book_was_flagged_stale_or_stamped_with_the_wrong_time(tmp_path):
+    """The control for the scene above. A book ingested at or after the cycle began is this cycle's:
+    its shadow entry is NOT flagged, the page says the chain is fresh, and the possible buy is stamped
+    with the time the BOOK was taken (later than the cycle clock here, as a Webull book is: the wall
+    clock after the fetch finished), not with the cycle clock."""
+    bar_end = et(10, 20)
+    at = bar_end + dt.timedelta(seconds=20)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    rig.fire(SPEC_5M, "call", bar_end)
+    taken = at + dt.timedelta(seconds=25)
+    ctx = dataclasses.replace(rig.ctx(at), snapshot=snapshot_at(taken, [quote("C"), quote("P", strike=398.0)]))
+    rig.rt.readings(at, ctx)
+    rig.rt.after(ctx)
+    (trade,) = rig.rt.shadow.open_trades()
+    assert trade.stale_quotes is False
+    doc = json.loads((tmp_path / "strategy_space" / "view.json").read_text())
+    assert doc["possible_buys"]["call"]["priced_at"] == taken.isoformat()
+    assert doc["inputs"]["chain"]["fresh"] is True and doc["inputs"]["chain"]["reason"] is None
+
+
+def test_a_delayed_book_priced_a_shadow_entry_as_evidence(tmp_path):
+    """A book ingested this cycle but declared fifteen minutes old (a delayed feed) is this cycle's
+    and still too old to price an entry that counts as evidence: the age rule on its own, which the
+    shipped 1,200 s limit did not catch (R9 lets a real order through at that age; evidence needs a
+    book of the last two cycles)."""
+    bar_end = et(10, 20)
+    at = bar_end + dt.timedelta(seconds=20)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    rig.fire(SPEC_5M, "call", bar_end)
+    snap = ChainSnapshot(source="cboe_delayed", snapshot_ts=at - dt.timedelta(seconds=900), ingest_ts=at,
+                         spot=400.0, quotes=[quote("C"), quote("P", strike=398.0)], publisher_stamped=True)
+    ctx = dataclasses.replace(rig.ctx(at), snapshot=snap)
+    rig.rt.readings(at, ctx)
+    rig.rt.after(ctx)
+    (trade,) = rig.rt.shadow.open_trades()
+    assert trade.stale_quotes is True
+    doc = json.loads((tmp_path / "strategy_space" / "view.json").read_text())
+    assert doc["inputs"]["chain"]["fresh"] is False and "900s old" in doc["inputs"]["chain"]["reason"]
+    # the engine's own limit still applies when it is the tighter one
+    tight = Rig(tmp_path / "tight", bt=backtest(ELIGIBLE_CALL_5M), config={"max_chain_staleness_s": 30})
+    tight.fire(SPEC_5M, "call", bar_end)
+    young = ChainSnapshot(source="webull_chain", snapshot_ts=at - dt.timedelta(seconds=60), ingest_ts=at,
+                          spot=400.0, quotes=[quote("C"), quote("P", strike=398.0)], publisher_stamped=True)
+    tctx = dataclasses.replace(tight.ctx(at), snapshot=young)
+    tight.rt.readings(at, tctx)
+    tight.rt.after(tctx)
+    assert tight.rt.shadow.open_trades()[0].stale_quotes is True
+
+
 def test_a_blocked_shadow_trade_hid_the_rule_that_would_have_stopped_a_real_order(tmp_path):
     """The portfolio rules do not stop a shadow trade, but each trade names what would have stopped a
     real one: a strategy-space limit, an open lot, the cap, an ineligible side, a failing rule."""

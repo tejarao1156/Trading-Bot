@@ -122,6 +122,21 @@ is final five seconds after it ends and the loop runs every sixty, so a healthy 
 two minutes behind; past three the whole bar set is marked stale (``BarSet.stale``) and every side is
 refused with the reason, rather than a stalled feed reading as a quiet market."""
 
+BOOK_MAX_AGE_S = 120.0
+"""The oldest a chain book may be, AT THE CYCLE CLOCK, and still price a shadow trade (an entry or an
+exit decision): two sixty-second cycles. The book is replaced every in-session cycle, so a book older
+than two cycles is one that was not replaced; the engine's own ``max_chain_staleness_s`` (1,200 s, R9's
+limit for a real order) still applies when it is the tighter. The shadow book is EVIDENCE, and
+evidence needs a tighter book than an order does (docs/strategy-space.md section 6: a trade on stale
+quotes is flagged and excluded). Judged on :func:`_book_age_now_s`, never on the age at ingest."""
+
+BOOK_REPLACED_SLACK_S = 1.0
+"""A book ingested up to this long before the cycle began still counts as this cycle's: clock jitter
+between the cycle clock and the wall clock the chain stamps its ingest with. A Webull book is stamped
+with the wall clock AFTER its fetch, so a book fetched this cycle is stamped at or after the cycle
+clock; a book the engine kept from an earlier cycle is stamped a whole fetch earlier than this
+cycle's start."""
+
 HISTORY_SESSIONS = 8
 """How many sessions of one-minute bars the recorder's files are asked for at boot and on each new
 market date, TODAY included. The live book keeps five; these add the earlier ones the 60-minute
@@ -256,6 +271,55 @@ def write_json_atomic(path: str | os.PathLike[str], document: Any) -> bool:
     except (OSError, ValueError, TypeError) as exc:
         log.error("strategy space: could not write %s (%s: %s)", target, type(exc).__name__, exc)
         return False
+
+
+# ------------------------------------------------------------------------------------------
+# the chain book's age, at the cycle clock
+# ------------------------------------------------------------------------------------------
+def _book_age_now_s(snapshot: Any, at: dt.datetime) -> float:
+    """A book's age at the cycle clock ``at``: its age at ingest plus the time since it was ingested.
+
+    ``ChainSnapshot.data_age_s`` is fixed when the book is received, and ``Engine.last_snapshot`` is
+    replaced only by a real fetch, so a book kept while the fetch fails keeps ageing and every reader
+    that judges it by age must be told so. This is ``tbot.app._age_now`` (the rule ``get_marks``
+    already follows: "the book's age NOW, not at ingest"), restated here because this module does not
+    import the composition root; ``tests/test_strategy_space_wiring.py`` holds the two equal. Never
+    smaller than the age at ingest, so a clock that went backwards cannot make a book fresher.
+    """
+    return float(snapshot.data_age_s) + max(0.0, (at - snapshot.ingest_ts).total_seconds())
+
+
+def _book_problem(snapshot: Any, at: dt.datetime, config: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Why ``snapshot`` cannot price a shadow trade at the cycle clock ``at``, else ``None``.
+
+    Returns ``(note, words)``: ``note`` is a stable sentence for the trade's own stale list (it is
+    stored, and a note that changed every cycle would fill the list), ``words`` carries the numbers for
+    the page and the entry's flag. Three different facts, checked in this order:
+
+    * **absent** -- the cycle has no book at all;
+    * **not replaced** -- the book was ingested before this cycle began, so this cycle's fetch gave
+      nothing new and the engine kept the last one. Such a book is not this cycle's market at any
+      age: the real engine opens nothing on a cycle like that, and the shadow book must not price a
+      trade, or sell one, off it;
+    * **too old** -- the book was taken this cycle and is still older than :data:`BOOK_MAX_AGE_S` or
+      the engine's own ``max_chain_staleness_s``, whichever is tighter (a delayed feed).
+    """
+    if snapshot is None:
+        return "no chain snapshot this cycle", "no chain snapshot this cycle"
+    kept_s = (at - snapshot.ingest_ts).total_seconds()
+    if kept_s > BOOK_REPLACED_SLACK_S:
+        return ("the chain was not replaced this cycle",
+                f"the chain was not replaced this cycle: the book held was ingested {kept_s:.0f}s "
+                f"before the cycle began")
+    limit = BOOK_MAX_AGE_S
+    engine_limit = _finite(config.get("max_chain_staleness_s"))
+    if engine_limit is not None:
+        limit = min(limit, engine_limit)
+    age = _book_age_now_s(snapshot, at)
+    if age > limit:
+        return ("the chain was over the age limit",
+                f"the chain is {age:.0f}s old at the cycle clock, over the {limit:.0f}s limit")
+    return None
 
 
 # ------------------------------------------------------------------------------------------
@@ -1377,15 +1441,12 @@ class StrategySpaceRuntime:
 
 
     def _fresh(self, ctx: StageContext, cyc: _CycleReadings) -> str | None:
-        """Why the chain cannot price a shadow entry or exit this cycle, or ``None``."""
-        snapshot = ctx.snapshot
-        if snapshot is None:
-            return "no chain snapshot this cycle"
-        limit = _finite(ctx.config.get("max_chain_staleness_s"))
-        age = max(float(snapshot.data_age_s), (cyc.at - snapshot.ingest_ts).total_seconds())
-        if limit is not None and age > limit:
-            return f"the chain is {age:.0f}s old, over the {limit:.0f}s limit"
-        return None
+        """Why the chain cannot price a shadow entry or exit this cycle, in words, or ``None``.
+
+        Judged at the cycle clock (:func:`_book_problem`): a book the engine kept from an earlier cycle
+        is not this cycle's market whatever its age at ingest said."""
+        problem = _book_problem(ctx.snapshot, cyc.at, ctx.config)
+        return None if problem is None else problem[1]
 
     def _open_shadows(self, ctx: StageContext, cyc: _CycleReadings) -> None:
         """A shadow trade for every fire in its window, traded or not (section 6)."""
@@ -1414,12 +1475,26 @@ class StrategySpaceRuntime:
                     + (f"; flagged, not evidence: {stale}" if stale is not None else ""))
 
     def _step_shadows(self, ctx: StageContext, cyc: _CycleReadings) -> None:
-        """Close the open shadow trades the real exit ladder says to close, on this cycle's quotes."""
+        """Close the open shadow trades the real exit ladder says to close, on this cycle's quotes.
+
+        A cycle whose book is not this cycle's (the fetch failed and the engine kept the last one, or
+        the book is older than two cycles) decides NOTHING: the ladder is not asked, so no time rung
+        can sell off an old bid, and every open trade is flagged (persisted with the book's next
+        write) because it lived through a cycle with no market to read. An outage is not a market
+        condition (CLAUDE.md section 5): the flagged trade is still shown and still closes when a
+        fresh book returns, and it is never counted as evidence."""
         if not self.shadow.open_trades():
             return
-        snapshot = ctx.snapshot
-        if snapshot is None:
+        problem = _book_problem(ctx.snapshot, cyc.at, ctx.config)
+        if problem is not None:
+            note = problem[0]
+
+            def unread(trade: Any, at: dt.datetime) -> None:
+                self.shadow.state_for(trade).mark_stale(note)
+
+            self.shadow.step(at=cyc.at, decide=unread)
             return
+        snapshot = ctx.snapshot
         quotes = {q.occ_symbol: q for q in snapshot.quotes}
         # The engine's own ExitRules when the dashboard holds them (it publishes the object the
         # engine exits on), else the config the same rules are built from.
@@ -1456,16 +1531,24 @@ class StrategySpaceRuntime:
                         evidence is not None and getattr(evidence, "status", None) == "ELIGIBLE"))
 
     def _price_possible_buys(self, ctx: StageContext, cyc: _CycleReadings) -> None:
-        """The call and the put the opening drive's selection would pick now, or why none."""
+        """The call and the put the opening drive's selection would pick now, or why none.
+
+        A price is shown only off a book this cycle can vouch for (:func:`_book_problem`); off a kept
+        or too-old book the page says why there is none. A price carries the time the BOOK was taken
+        (``priced_at``), never the cycle clock: the page ages it, so a stale price looks stale."""
+        problem = _book_problem(ctx.snapshot, cyc.at, ctx.config)
         for direction in ("up", "down"):
-            cand = self._candidate(ctx, direction, real=False)
             side = _side_of(direction)
+            if problem is not None:
+                self._possible[side] = {"none": problem[1], "priced_at": cyc.at}
+                continue
+            cand = self._candidate(ctx, direction, real=False)
             if isinstance(cand, _Candidate):
                 q = cand.quote
                 self._possible[side] = {"occ": q.occ_symbol, "expiry": q.expiry, "strike": q.strike,
                                         "ask": q.ask, "bid": q.bid, "delta": q.delta,
                                         "limit": cand.limit.price, "friction": cand.friction,
-                                        "priced_at": cyc.at}
+                                        "priced_at": ctx.snapshot.ingest_ts}
             else:
                 self._possible[side] = {"none": cand.reason, "priced_at": cyc.at}
 
@@ -1633,7 +1716,7 @@ class StrategySpaceRuntime:
             "note": cyc.note or cyc.error,
             "settings_notes": list(settings.notes),
             "evidence": _evidence_header(backtest, settings, self._evidence_path),
-            "inputs": cyc.inputs,
+            "inputs": {**cyc.inputs, "chain": self._chain_block(ctx, cyc)},
             "timing": dict(self._timings),
             "selector": {"open_lot": open_lot,
                          "fires_today": fires_today,
@@ -1645,6 +1728,20 @@ class StrategySpaceRuntime:
             "ranking": ranking,
             "boxes": boxes,
         }
+
+    @staticmethod
+    def _chain_block(ctx: StageContext, cyc: _CycleReadings) -> dict[str, Any]:
+        """The chain book the shadow trades were priced off this cycle, for the page: where it came
+        from, when it was taken, how old it is at the cycle clock, and whether it may price a shadow
+        trade (``reason`` says why not). The page ages ``ingested_at``; a kept book looks old."""
+        snapshot = ctx.snapshot
+        if snapshot is None:
+            return {"source": None, "ingested_at": None, "age_s": None, "fresh": False,
+                    "reason": "no chain snapshot this cycle"}
+        problem = _book_problem(snapshot, cyc.at, ctx.config)
+        return {"source": getattr(snapshot, "source", None), "ingested_at": snapshot.ingest_ts,
+                "age_s": _book_age_now_s(snapshot, cyc.at), "fresh": problem is None,
+                "reason": None if problem is None else problem[1]}
 
     def _safe_backtest(self) -> Any:
         try:

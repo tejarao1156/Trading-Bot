@@ -6771,13 +6771,21 @@ def _strategy_space_exit_context(engine, quote, snapshot, at: dt.datetime):
     closed one-minute bars the chart-reading exit reads. Each comes from the engine's own object;
     an unknown is left ``None`` or empty, which the ladder handles the way the engine handles an
     unknown (no trailing stop, no extension, no chart verdict). Never submits or books anything.
+
+    **The age is the quote's age AT ``at``, not at ingest.** ``quote_age_for`` is fixed when the book
+    is received, and ``Engine.last_snapshot`` is replaced only by a real fetch, so a book kept while
+    the chain fetch fails would otherwise read the same few seconds old every cycle and the shadow
+    ladder's 30 s freshness gate would never see the hour that had passed. The time since ingest is
+    added, as :func:`_age_now` does for the book's own age and ``get_marks`` does for the held
+    marks; a book taken after the cycle began (the normal case) adds nothing.
     """
     from tbot.strategy_space.shadow import ExitContext
 
     age = None
     if snapshot is not None and quote is not None:
         measured = snapshot.quote_age_for(quote, unstamped_scope="whole_book")
-        age = None if math.isinf(measured) else measured
+        kept_s = max(0.0, (at - snapshot.ingest_ts).total_seconds())
+        age = None if math.isinf(measured) else measured + kept_s
     sigma, samples = engine._minute_sigma.sigma_1m()
     closes, _why = engine._trend_closes(at)
     return ExitContext(quote_age_s=age, spot=getattr(snapshot, "spot", None), sigma_1m=sigma,

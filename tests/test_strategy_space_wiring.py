@@ -598,7 +598,69 @@ def test_a_shadow_trade_was_judged_without_what_the_engine_knows(tmp_path):
         app.close()
 
 
+def test_a_kept_books_quote_age_stopped_at_its_ingest_age():
+    """``snapshot.quote_age_for`` is the quote's age AT INGEST. A book kept while the chain fetch
+    fails keeps ageing, and the exit probe must say so, as ``get_marks`` does ("the book's age NOW,
+    not at ingest"): the shadow ladder refuses a quote older than its 30 s gate and flags the trade.
+    A book taken after the cycle began (the normal case) is read exactly as before."""
+    at = FIRE_END + dt.timedelta(seconds=20)
+    snapshot = _chain(at)
+    quote = snapshot.quotes[0]
+    engine = SimpleNamespace(
+        _minute_sigma=SimpleNamespace(sigma_1m=lambda: (None, 0)),
+        _trend_closes=lambda when: ([], "no chart"),
+        spot_trail=SimpleNamespace(trend=lambda when: None))
+    base = snapshot.quote_age_for(quote, unstamped_scope="whole_book")
+    same = app_module._strategy_space_exit_context(engine, quote, snapshot, at)
+    assert same.quote_age_s == pytest.approx(base)
+    before = app_module._strategy_space_exit_context(engine, quote, snapshot, at - dt.timedelta(seconds=20))
+    assert before.quote_age_s == pytest.approx(base), "a book taken after the cycle began was aged backwards"
+    for kept_s in (45.0, 3600.0):
+        later = app_module._strategy_space_exit_context(
+            engine, quote, snapshot, at + dt.timedelta(seconds=kept_s))
+        assert later.quote_age_s == pytest.approx(base + kept_s), kept_s
+
+
 # ================================================================================ the failures
+def test_a_failed_chain_fetch_priced_the_shadow_book_off_the_last_book(tmp_path):
+    """Through ``run_once``, the scene the reviewer drew: the chain fetch fails after the first cycle,
+    ``engine.last_snapshot`` stays the first book, and every later after-stage is handed it. The shadow
+    trade opened on a fresh book is flagged on the first cycle that has no new one, nothing is sold on
+    the old bid, and the sale after the fetch recovers does not count as evidence. Shadow mode: no
+    real order, so the shadow book is the only thing under test."""
+    app = _app(tmp_path, env={"TBOT_STRATEGY_SPACE_MODE": "shadow"})
+    try:
+        first = FIRE_END + dt.timedelta(seconds=20)
+        app.run_once(_utc(first))
+        book = app.strategy_space.shadow
+        (trade,) = book.open_trades()
+        assert trade.stale_quotes is False and book.state_for(trade).saw_stale is False
+        kept = app.engine.last_snapshot
+
+        def down(now):
+            raise RuntimeError("the chain host is down")
+
+        healthy = app.engine.fetch_chain
+        app.engine.fetch_chain = down
+        for k in range(1, 6):
+            app.run_once(_utc(first + dt.timedelta(minutes=2 * k)))
+        assert app.engine.last_snapshot is kept, "this scene is not the one it claims to be"
+        assert book.state_for(trade).saw_stale is True and book.closed_trades() == []
+        doc = _view(app)
+        assert doc["inputs"]["chain"]["fresh"] is False and "not replaced" in doc["inputs"]["chain"]["reason"]
+        assert "occ" not in doc["possible_buys"]["call"]
+        app.engine.fetch_chain = healthy
+        at = first + dt.timedelta(minutes=10)
+        while not book.closed_trades() and at < et(15, 30):
+            at += dt.timedelta(minutes=2)
+            app.run_once(_utc(at))
+        (done,) = book.closed_trades()
+        assert done.stale_quotes is True, "a trade that lived through the outage counted as evidence"
+        assert done.exit_at > first + dt.timedelta(minutes=10)
+    finally:
+        app.close()
+
+
 def test_a_strategy_space_stage_raised_into_the_cycle(tmp_path, monkeypatch):
     """CLAUDE.md section 6: a cycle never raises. Each of the three stages and the proposer hook is
     guarded on its own: the cycle returns its result, every stage after it still runs, the failure is
