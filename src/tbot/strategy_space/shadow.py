@@ -142,7 +142,9 @@ class ShadowExitState:
 
     Mutable on purpose: :func:`exit_decision` updates it in place, and :meth:`ShadowBook.step` writes it
     to the book's file when something that matters across a restart changed. ``giveback.high`` is the
-    highest fresh printed bid since the fill (the give-back rung's peak).
+    highest fresh printed bid since the fill (the give-back rung's peak); ``trail_hwm`` and
+    ``trail_last_stop`` are the trailing stop's high-water mark and last confirmed stop; ``loser`` is the
+    loser cut's bid path; ``saw_stale`` says an input to an exit decision was not trustworthy.
     """
 
     giveback: ArmState = field(default_factory=ArmState)
@@ -154,10 +156,6 @@ class ShadowExitState:
     stale_why: list[str] = field(default_factory=list)
     last_seen_at: dt.datetime | None = None
     """When the exit stage last looked at this trade, in this process only (never stored)."""
-
-    @property
-    def peak_bid(self) -> float | None:
-        return self.giveback.high
 
     def mark_stale(self, why: str) -> None:
         """Note that an input to an exit decision was not trustworthy; the trade is not evidence."""

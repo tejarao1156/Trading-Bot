@@ -138,6 +138,10 @@ class StrategySpaceLog:
         """
         if not self.readable:
             return _UNCOUNTABLE
+        if isinstance(market_date, dt.datetime):
+            # An instant is not a day: "2026-11-03T21:34..." would match no stored day and read as no
+            # fires at all, reopening the cap. It is its Eastern date, and a naive one is an error.
+            market_date = _market_date(market_date)
         day = market_date.isoformat()
         with self._lock:
             return sum(1 for row in self._fills.values() if row.get("market_date") == day)

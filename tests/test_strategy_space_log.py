@@ -89,6 +89,16 @@ def test_a_fill_after_the_close_counted_on_the_utc_date(path):
     assert ssl.StrategySpaceLog(path).fires_on(DAY) == 2
 
 
+def test_an_instant_was_counted_as_a_day_that_matched_nothing(path):
+    log = ssl.StrategySpaceLog(path)
+    note(log, 1, at=dt.datetime(2026, 11, 3, 21, 34, tzinfo=ET))
+    assert log.fires_on(dt.datetime(2026, 11, 3, 21, 40, tzinfo=ET)) == 1, "a datetime read as no fires"
+    assert log.fires_on(dt.datetime(2026, 11, 4, 2, 40, tzinfo=dt.UTC)) == 1      # the same Eastern day
+    assert log.fires_on(dt.datetime(2026, 11, 4, 9, 40, tzinfo=ET)) == 0
+    with pytest.raises(ValueError):
+        log.fires_on(dt.datetime(2026, 11, 3, 21, 40))
+
+
 def test_the_cap_was_judged_on_another_days_fills(path):
     log = ssl.StrategySpaceLog(path)
     note(log, 1, at=T1)
