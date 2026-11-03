@@ -27,6 +27,8 @@ __all__ = [
     "barset_as_of",
     "daily_bar",
     "daily_bars",
+    "daily_fixture",
+    "intraday_fixture",
     "minute_bars",
     "path",
     "session_days",
@@ -103,3 +105,64 @@ def path(n: int, *, base: float = 100.0, waves: Sequence[tuple[float, float]] = 
 def barset_as_of(bars: Mapping[str, Sequence[Bar]], t: dt.datetime) -> dict[str, list[Bar]]:
     """What a live cycle at `t` holds: only bars whose end is at or before `t`."""
     return {tf: [b for b in series if b.end <= t] for tf, series in bars.items()}
+
+
+NOW_EOD = dt.datetime(2026, 10, 30, 20, 0, tzinfo=ET)
+
+
+@lru_cache(maxsize=2)
+def daily_fixture(n: int = 1800) -> dict[str, list[Bar]]:
+    """`n` completed daily sessions of a seeded wave-plus-shock path, with weekly bars.
+
+    Three waves (periods 520, 170 and 55 sessions) and 1.2% shocks make every daily spec
+    fire on both sides several times: the slow averages cross at least three times each way.
+    """
+    from tbot.strategy_space.bars import weekly_from_daily
+
+    days = session_days(n)
+    closes = path(n, base=200.0, waves=((0.25, 520.0), (0.12, 170.0), (0.05, 55.0)),
+                  shock=0.012, seed=11)
+    daily = daily_bars(days, closes)
+    return {"1d": daily, "1w": weekly_from_daily(daily, now=NOW_EOD)}
+
+
+@lru_cache(maxsize=4)
+def intraday_fixture(seed: int = 5, sessions: int = 40, history: int = 120,
+                     ) -> dict[str, list[Bar]]:
+    """1m/5m/15m/30m/60m bars for `sessions` sessions, daily bars for `history` before them.
+
+    The minute path is four waves (periods 3000, 240, 61 and 17 minutes) plus noise, so the
+    1-minute EMAs, the 5- and 15-minute RSIs, the hourly SMAs and the 30-minute levels all
+    cross both ways several times; the daily history rises into the window so the first
+    minute sessions open above their SMA50, and the slow wave takes it below later on.
+    """
+    from tbot.strategy_space.bars import aggregate, daily_from_minutes, weekly_from_daily
+
+    days = session_days(history + sessions)
+    hist_days, win_days = days[:history], days[history:]
+    hist_closes = path(history, base=300.0, waves=((0.12, 4.0 * history),), shock=0.004,
+                       seed=seed)
+    daily = daily_bars(hist_days, hist_closes)
+    rng = random.Random(seed)
+    level = hist_closes[-1]
+    minutes: list[Bar] = []
+    t = 0
+    for day in win_days:
+        s = session_for(day)
+        assert s is not None
+        closes = []
+        for _ in range(s.minutes):
+            drift = -0.0005 * (t / 390.0)
+            wave = (0.04 * math.sin(2 * math.pi * t / 3000.0)
+                    + 0.012 * math.sin(2 * math.pi * t / 240.0)
+                    + 0.006 * math.sin(2 * math.pi * t / 61.0)
+                    + 0.0025 * math.sin(2 * math.pi * t / 17.0))
+            closes.append(level * (1.0 + drift + wave + rng.gauss(0.0, 0.0004)))
+            t += 1
+        minutes += minute_bars(day, closes)
+    daily += daily_from_minutes(minutes, now=NOW_EOD)
+    bars: dict[str, list[Bar]] = {"1m": minutes, "1d": daily,
+                                  "1w": weekly_from_daily(daily, now=NOW_EOD)}
+    for n in (5, 15, 30, 60):
+        bars[f"{n}m"] = aggregate(minutes, n, now=NOW_EOD)
+    return bars
