@@ -29,8 +29,10 @@ passes them in an :class:`ExitContext`; whatever it leaves out is *unknown*, han
 handles an unknown: no hold extension, no trailing stop, no chart verdict, and a quote whose age is
 unknown counts as stale. It is never guessed.
 
-**Honest evidence.** A quote that is missing, one-sided, crossed or older than the freshness limit the
-engine uses (``ExitRules.trail_max_quote_age_s``) never exits a trade that cycle, and flags it. A trade is
+**Honest evidence.** A quote that is missing, one-sided, crossed, for another contract than the trade's or
+older than the freshness limit the engine uses (``ExitRules.trail_max_quote_age_s``) never exits a trade
+that cycle, and flags it. A fire is only ever opened on a contract of its own side (a call fire on a
+call, a put fire on a put): the book is handed the contract and checks it. A trade is
 also flagged when it lived across a restart, when more than ``OBSERVATION_GAP_S`` passed with no reading,
 when it was carried overnight, or when its exit decision failed: an outage is not a market condition
 (CLAUDE.md section 5). A flagged trade is still closed and shown, and never counted as evidence.
@@ -58,6 +60,7 @@ from typing import Any
 
 from tbot.broker.fees import round_trip_fees
 from tbot.compute.timeto import market_date
+from tbot.data.chain import parse_occ_symbol
 from tbot.risk.exit_arms import ArmState, giveback_step
 from tbot.risk.exits import (
     ExitRules,
@@ -129,6 +132,24 @@ def _key(strategy_id: str, side: str, bar_end: dt.datetime) -> str:
 
 def _key_of(trade: ShadowTrade) -> str:
     return _key(trade.strategy_id, trade.side, trade.bar_end)
+
+
+def _occ(symbol: Any) -> str:
+    """An OCC symbol without the space padding some vendors add; anything that is not text is empty."""
+    return symbol.replace(" ", "") if isinstance(symbol, str) else ""
+
+
+def _not_this_side(side: str, contract: Any) -> str | None:
+    """Why ``contract`` is not what a ``side`` fire buys, or ``None`` when it is: a call fire buys a call
+    and a put fire buys a put. The book does not choose the contract, so it checks the one it is given
+    instead of trusting that the caller mapped the direction the right way round."""
+    try:
+        right = parse_occ_symbol(contract)[2]
+    except (ValueError, TypeError, AttributeError):
+        return "is not an OCC symbol"
+    if right == ("C" if side == "call" else "P"):
+        return None
+    return f"is a {'call' if right == 'C' else 'put'}"
 
 
 def _fees(exit_bid: float, exit_at: dt.datetime) -> float:
@@ -382,7 +403,11 @@ class ShadowBook:
         second trade. ``blocked_by`` names the rule that would have stopped a real order (R16, R17,
         the one-position limit, the fire cap) or ``None``; it never stops a shadow trade.
         ``stale_quotes`` flags an entry quote that was not fresh. A price that is not a number over
-        zero opens nothing (``None`` too, and a warning). A naive timestamp is an error.
+        zero opens nothing (``None`` too, and a warning). A contract that is not the instrument the fire
+        buys (a put for a call fire, or a symbol that is not an OCC symbol) opens nothing either: the
+        book grades the contract it is handed into the evidence of the side it is handed, and trusting
+        the caller to have paired them would grade the wrong instrument without an error. A naive
+        timestamp is an error.
         """
         _require_aware(at, "at")
         _require_aware(fire.bar_end, "the fire's bar end")
@@ -393,6 +418,11 @@ class ShadowBook:
             if not _finite(ask) or ask <= 0 or not contract:
                 log.warning("shadow book: %s %s was not opened at ask %r on %r", fire.strategy_id,
                             fire.side, ask, contract)
+                return None
+            wrong = _not_this_side(fire.side, contract)
+            if wrong is not None:
+                log.warning("shadow book: %s %s was not opened: %r %s, so it is not what this fire buys",
+                            fire.strategy_id, fire.side, contract, wrong)
                 return None
             trade = ShadowTrade(
                 strategy_id=fire.strategy_id, side=fire.side, bar_end=fire.bar_end, contract=contract,
@@ -523,10 +553,12 @@ def _quote_age(quote: Any, at: dt.datetime, context: ExitContext) -> float | Non
     return float(age) if _finite(age) else None
 
 
-def _unusable(quote: Any, age: float | None, rules: ExitRules) -> str | None:
+def _unusable(quote: Any, age: float | None, rules: ExitRules, contract: str) -> str | None:
     """Why ``quote`` cannot be traded against this cycle, or ``None`` when it can."""
     if quote is None:
         return "no quote for the contract this cycle"
+    if _occ(getattr(quote, "occ_symbol", None)) != _occ(contract):
+        return "the quote is for another contract"
     bid, mid = getattr(quote, "bid", None), getattr(quote, "mid", None)
     if not _finite(bid) or bid <= 0 or not _finite(mid) or getattr(quote, "expiry", None) is None:
         return "the quote is one-sided, crossed or unreadable"
@@ -585,11 +617,12 @@ def exit_decision(trade: ShadowTrade, *, quote: Any, at: dt.datetime, config: Ma
     :meth:`ShadowBook.state_for` (updated in place), ``context`` what the engine knows that the quote
     does not (:class:`ExitContext`).
 
-    A quote that is missing, one-sided, crossed, of unknown age or older than the exit stage's limit
-    never exits the trade this cycle; the trade is flagged and, when it later closes, its
-    ``stale_quotes`` is True. A gap of more than ``OBSERVATION_GAP_S`` since the last look flags it too.
-    On a usable quote the sale, if the ladder wants one, is at the PRINTED bid. Raises ``ValueError`` for
-    a naive ``at`` and ``KeyError`` for a config missing a key; :meth:`ShadowBook.step` catches both.
+    A quote that is missing, one-sided, crossed, of unknown age, older than the exit stage's limit or
+    for another contract than the trade's never exits the trade this cycle; the trade is flagged and,
+    when it later closes, its ``stale_quotes`` is True. A gap of more than ``OBSERVATION_GAP_S`` since
+    the last look flags it too. On a usable quote the sale, if the ladder wants one, is at the PRINTED
+    bid. Raises ``ValueError`` for a naive ``at`` and ``KeyError`` for a config missing a key;
+    :meth:`ShadowBook.step` catches both.
     """
     _require_aware(at, "at")
     ctx = context or ExitContext()
@@ -600,7 +633,7 @@ def exit_decision(trade: ShadowTrade, *, quote: Any, at: dt.datetime, config: Ma
             state.mark_stale(f"{gap:.0f} s passed with no reading (limit {OBSERVATION_GAP_S:.0f} s)")
     state.last_seen_at = at
     age = _quote_age(quote, at, ctx)
-    why = _unusable(quote, age, rules)
+    why = _unusable(quote, age, rules, trade.contract)
     if why is not None:
         state.mark_stale(why)
         return None

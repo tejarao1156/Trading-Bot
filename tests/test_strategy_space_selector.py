@@ -144,6 +144,32 @@ def test_the_selector_picked_after_the_cap():
     assert isinstance(go([fire("S-A")], rows, fires_today=0, cap=0), sel.NoPick), "cap 0 allows none"
 
 
+def test_an_unreadable_fire_log_was_reported_as_a_reached_cap(tmp_path):
+    """A fire log that cannot be read counts as spent, and the refusal is right. The reason was not: it
+    printed the sentinel as a count, "the cap is reached (1073741824 of 6)", so a damaged file looked
+    like a busy day and a wiring fault like a considered decision (CLAUDE.md section 3)."""
+    rows = table(evid("S-A"))
+    out = go([fire("S-A")], rows, fires_today=sel.UNCOUNTABLE, cap=6)
+    assert isinstance(out, sel.NoPick)
+    assert "fire log" in out.reason and "unreadable" in out.reason, out.reason
+    assert str(sel.UNCOUNTABLE) not in out.reason and "cap" not in out.reason, out.reason
+    # The reason is the same for any cap, however high a person sets it.
+    assert isinstance(go([fire("S-A")], rows, fires_today=sel.UNCOUNTABLE, cap=10_000), sel.NoPick)
+    # An open lot is still said first, and a plain count at the cap is still a cap.
+    assert "already open" in go([fire("S-A")], rows, fires_today=sel.UNCOUNTABLE, open_lot=True).reason
+    capped = go([fire("S-A")], rows, fires_today=6, cap=6)
+    assert "cap is reached (6 of 6)" in capped.reason and "unreadable" not in capped.reason
+    # And the number the real log hands over is the one the selector knows.
+    from tbot.strategy_space import log as fire_log
+
+    torn = tmp_path / "fires.json"
+    torn.write_text('{"schema": 1, "fills": {')
+    damaged = fire_log.StrategySpaceLog(torn)
+    assert damaged.readable is False
+    from_the_log = go([fire("S-A")], rows, fires_today=damaged.fires_on(dt.date(2026, 11, 3)))
+    assert isinstance(from_the_log, sel.NoPick) and "unreadable" in from_the_log.reason, from_the_log
+
+
 def test_the_selector_picked_while_the_strategy_space_was_off():
     out = go([fire("S-A")], table(evid("S-A")), enabled=False)
     assert isinstance(out, sel.NoPick) and "not enabled" in out.reason

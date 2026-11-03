@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import random
 import statistics
 
 import pytest
@@ -156,6 +157,12 @@ def test_a_side_with_no_spread_was_called_eligible():
     assert out.status == "INSUFFICIENT", "every sample identical: the spread cannot be measured"
     assert "spread" in out.note and out.score is None
     assert out.n == 40
+    # A declared refinement of section 5 (see the module docstring): the written bound is the mean when
+    # sd is 0, so the text alone would call this ELIGIBLE. Identical samples are not P&L, they are a
+    # constant, and the gate refuses until their spread can be measured, whatever their sign.
+    assert call_gate([-7.5] * 40).status == "INSUFFICIENT"
+    assert call_gate([0.0] * 40).status == "INSUFFICIENT"
+    assert call_gate([7.5] * 39 + [7.6]).status == "ELIGIBLE", "one different sample is a spread"
 
 
 # ----------------------------------------------------------------------------------------- folds
@@ -178,6 +185,11 @@ def test_an_underlying_side_with_mostly_negative_folds_was_called_eligible():
     bad = call_gate(xs, tier="underlying", fold_means=[4.0, -1.0, -2.0, -3.0, 1.0])   # 2 of 5 = 40%
     assert bad.status == "NEGATIVE" and "fold" in bad.note
     assert (bad.folds_positive, bad.folds_counted) == (2, 5)
+    # A declared mapping (see the module docstring): Status has no value of its own for a failed fold
+    # check, so it is NEGATIVE although the BOUND is above 0, and the note is what says why. A reader
+    # who sees NEGATIVE beside a positive bound must be able to find the reason in the note.
+    assert bad.bound is not None and bad.bound > 0, "this verdict is a failed fold check, not a failed bound"
+    assert "fold check failed" in bad.note and "2 of 5 folds positive" in bad.note
     # Exactly 60% passes ("at least"); one fold less does not.
     edge = call_gate(xs, tier="underlying", fold_means=[4.0, 1.0, 2.0, -1.0, -3.0])
     assert edge.status == "ELIGIBLE" and (edge.folds_positive, edge.folds_counted) == (3, 5)
@@ -205,6 +217,27 @@ def test_a_thin_fold_was_counted_toward_stability():
     # Counts that do not line up with the means are unusable, and unusable never passes.
     skew = call_gate(xs, tier="underlying", fold_means=[1.0, 2.0, 3.0], fold_counts=[9, 9])
     assert skew.status == "NEGATIVE" and "fold" in skew.note
+
+
+def test_a_missing_fold_count_was_a_silent_assumption():
+    """Without fold counts the gate cannot tell a fold of 5 fires from a fold of 1, so it takes every
+    listed fold to qualify (documented on ``BacktestSide.fold_counts``; the backtest writer always gives
+    the counts, and the live tests build sides without them). That is the optimistic reading and it must
+    not be a silent one: the verdict says it was made."""
+    xs = shaped(60, 20.0, 15.0)
+    assumed = call_gate(xs, tier="underlying", fold_means=GOOD_FOLDS, fold_counts=None)
+    assert assumed.status == "ELIGIBLE" and assumed.folds_counted == 5
+    assert "fold counts" in assumed.note and "every listed fold" in assumed.note, assumed.note
+    known = call_gate(xs, tier="underlying", fold_means=GOOD_FOLDS, fold_counts=[9] * 5)
+    assert known.status == "ELIGIBLE" and "fold counts" not in known.note, known.note
+    # It reaches the page through the table, which is where a file with no counts is read.
+    out = run_table(backtest(bt_side(bp=shaped(60, 20.0, 15.0), folds=GOOD_FOLDS)))[(SID, "call")]
+    assert out.status == "ELIGIBLE" and "every listed fold" in out.note, out.note
+    counted = run_table(backtest(bt_side(bp=shaped(60, 20.0, 15.0), folds=GOOD_FOLDS,
+                                         counts=[9] * 5)))[(SID, "call")]
+    assert "fold counts" not in counted.note
+    # The option tier has no folds, so it has nothing to assume about them.
+    assert "fold" not in call_gate(shaped(40, 12.0, 20.0), tier="option").note
 
 
 def test_a_nonfinite_fold_mean_was_counted_as_a_fold():
@@ -358,14 +391,21 @@ def bt_side(*, bp=(), folds=(), dollars=(), counts=None, sid=SID, side="call",
         option_first=ofirst, option_last=olast)
 
 
-def backtest(*sides, status="ok"):
+def backtest(*sides, status="ok", books_last=None):
     return ev.BacktestEvidence(status=status, sides={(s.strategy_id, s.side): s for s in sides},
                                generated_at="2026-11-03T02:00:00-05:00", git_sha="abc1234",
-                               hurdle_bp=3.5, note="")
+                               hurdle_bp=3.5, note="", option_books_last=books_last)
 
 
-def shadow(pnl, *, n=0, sid=SID, side="call", stale=False, closed=True):
-    bar_end = dt.datetime(2026, 11, 3, 10, 0, tzinfo=ET) + dt.timedelta(minutes=n)
+FIRST_SESSION = dt.datetime(2026, 11, 3, 10, 0, tzinfo=ET)
+
+
+def shadow(pnl, *, n=0, minutes=0, sid=SID, side="call", stale=False, closed=True, day=None):
+    """A shadow trade entered at 10:00 ET on session ``n`` (``n`` days after 3 Nov 2026, or on the date
+    ``day``) plus ``minutes``. Trades are one session apart unless a test says otherwise, because the
+    table counts at most one trade of a side per session."""
+    start = FIRST_SESSION if day is None else dt.datetime.combine(day, dt.time(10, 0), tzinfo=ET)
+    bar_end = start + dt.timedelta(days=n, minutes=minutes)
     return ShadowTrade(
         strategy_id=sid, side=side, bar_end=bar_end, contract="TSLA261120C00450000", entry_at=bar_end,
         entry_ask=1.50, exit_at=bar_end + dt.timedelta(minutes=30) if closed else None,
@@ -490,24 +530,215 @@ def test_a_backtest_that_was_not_ok_still_served_its_samples():
         "samples from a file that did not validate were used"
 
 
+LAST_BOOK_DAY = dt.date(2026, 10, 29)
+
+
 def test_a_fire_the_backtest_already_holds_was_counted_again_from_the_shadow_book():
+    """The recorded option books are the live quotes the shadow book grades, so for every session the
+    backtest's books cover, a fire is in BOTH pools. Pooled twice, ``n`` is too big, the bound's
+    sqrt(n) is too big and the 30-trade floor is met with about half the fires. The first
+    backtest.json regenerated after a live day does exactly that, so the DEFAULT (nothing passes a
+    cutoff: live.py does not) leaves out a shadow trade entered inside the window the backtest's own
+    books cover."""
     opt29 = shaped(29, 30.0, 10.0)
-    inside = shadow(30.0, n=1)                                        # entered 3 Nov (ET)
-    inside = ShadowTrade(**{**vars(inside), "bar_end": dt.datetime(2026, 10, 29, 10, 0, tzinfo=ET),
-                            "entry_at": dt.datetime(2026, 10, 29, 10, 1, tzinfo=ET),
-                            "exit_at": dt.datetime(2026, 10, 29, 10, 30, tzinfo=ET)})
-    after = shadow(30.0, n=2)                                         # entered 3 Nov
-    bt = backtest(bt_side(dollars=opt29, olast=dt.date(2026, 10, 29), **UNDER_OK))
-    # The default is the spec: every closed, fresh shadow trade is pooled.
-    assert run_table(bt, [inside, after])[(SID, "call")].n == 31
-    # With the backtest's window end given, the trade the recorded books already hold is not counted twice.
-    out = run_table(bt, [inside, after], exclude_shadow_through=dt.date(2026, 10, 29))[(SID, "call")]
+    inside = shadow(30.0, day=LAST_BOOK_DAY)                          # entered on the books' last session
+    after = shadow(30.0, day=LAST_BOOK_DAY + dt.timedelta(days=5))    # entered five days later
+    bt = backtest(bt_side(dollars=opt29, olast=LAST_BOOK_DAY, **UNDER_OK), books_last=LAST_BOOK_DAY)
+    # No cutoff is passed. The fire the books already hold is not counted again; the new one is the 30th.
+    out = run_table(bt, [inside, after])[(SID, "call")]
     assert out.tier == "option" and out.n == 30, "the 29 + 1 new trade make 30"
-    assert run_table(bt, [inside], exclude_shadow_through=dt.date(2026, 10, 29))[(SID, "call")].tier \
-        == "underlying", "a trade inside the backtest window made the 30th option sample"
-    # The day itself is excluded and the next day is not.
-    assert run_table(bt, [after], exclude_shadow_through=dt.date(2026, 11, 3))[(SID, "call")].n == 60
-    assert run_table(bt, [after], exclude_shadow_through=dt.date(2026, 11, 2))[(SID, "call")].n == 30
+    assert "1 entered on or before 2026-10-29" in out.note, out.note
+    both = run_table(bt, [inside])[(SID, "call")]
+    assert both.tier == "underlying" and both.n == 60, "a trade inside the backtest window made the 30th"
+    # A cutoff the caller does give outranks the one derived from the file.
+    assert run_table(bt, [inside, after], exclude_shadow_through=dt.date(2026, 11, 8))[(SID, "call")] \
+        .tier == "underlying"
+    assert run_table(bt, [inside, after], exclude_shadow_through=dt.date.min)[(SID, "call")].n == 31, \
+        "the spec's pool-everything behaviour is still one explicit argument away"
+    # The session itself is excluded and the next one is not.
+    next_day = shadow(30.0, day=LAST_BOOK_DAY + dt.timedelta(days=1))
+    assert run_table(bt, [next_day])[(SID, "call")].tier == "option"
+
+
+def test_the_recorded_book_window_was_taken_from_the_last_sample_and_not_the_books():
+    """``BacktestSide.option_last`` is the date of the side's last SAMPLE; the books run on past it when
+    the side did not fire in their last sessions. A shadow trade in those sessions is still inside the
+    window the backtest replayed, so the window is the later of the two dates."""
+    opt29 = shaped(29, 30.0, 10.0)
+    in_the_quiet_tail = shadow(30.0, day=dt.date(2026, 10, 27))
+    bt = backtest(bt_side(dollars=opt29, olast=dt.date(2026, 10, 20), **UNDER_OK), books_last=LAST_BOOK_DAY)
+    out = run_table(bt, [in_the_quiet_tail])[(SID, "call")]
+    assert out.tier == "underlying", "a shadow trade inside the books' window made the 30th option sample"
+    assert "2026-10-29" in out.note
+    # The other way round (a file whose books end before its last sample) trusts the later date too.
+    odd = backtest(bt_side(dollars=opt29, olast=dt.date(2026, 10, 29), **UNDER_OK),
+                   books_last=dt.date(2026, 10, 20))
+    assert run_table(odd, [in_the_quiet_tail])[(SID, "call")].tier == "underlying"
+    # No books date at all: the side's last sample stands in for it.
+    only_samples = backtest(bt_side(dollars=opt29, olast=dt.date(2026, 10, 29), **UNDER_OK))
+    assert run_table(only_samples, [in_the_quiet_tail])[(SID, "call")].tier == "underlying"
+    assert run_table(only_samples, [shadow(30.0, day=dt.date(2026, 10, 30))])[(SID, "call")].tier \
+        == "option"
+
+
+def test_a_backtest_that_did_not_say_which_sessions_its_books_cover_pooled_the_shadow_book():
+    """Samples in the file, no date for the books and no date for the last sample: nothing says which
+    shadow trades the samples already hold. Pooling them is the optimistic guess, and it would be silent;
+    the conservative one is to count none of them, and to say so."""
+    opt29 = shaped(29, 30.0, 10.0)
+    bt = backtest(bt_side(dollars=opt29, ofirst=None, olast=None, **UNDER_OK))
+    out = run_table(bt, [shadow(30.0), shadow(31.0, n=1)])[(SID, "call")]
+    assert out.tier == "underlying" and out.n == 60, "a shadow trade of unknown overlap was pooled"
+    assert "2 left out because the backtest file does not say which sessions its recorded books cover" \
+        in out.note, out.note
+    # A side with no samples has nothing to double-count, whatever the file says about its books.
+    empty = backtest(bt_side(bp=shaped(60, 20.0, 15.0), folds=GOOD_FOLDS, ofirst=None, olast=None))
+    assert run_table(empty, [shadow(30.0)])[(SID, "call")].n == 60        # underlying tier still decides
+    only_shadow = run_table(empty, [shadow(4.0 + i % 5, n=i) for i in range(30)])[(SID, "call")]
+    assert only_shadow.tier == "option" and only_shadow.n == 30
+
+
+def test_a_side_the_backtest_has_no_option_samples_for_lost_its_shadow_trades():
+    """A shadow trade inside the books' window is a duplicate only when the backtest holds a sample for
+    it. A side the replay never bought (no affordable contract, no fire) has nothing to duplicate, and
+    its live trades are the only option-tier evidence it will ever get."""
+    bt = backtest(bt_side(bp=shaped(60, 20.0, 15.0), folds=GOOD_FOLDS, dollars=(), olast=None),
+                  books_last=LAST_BOOK_DAY)
+    inside = [shadow(10.0 + i % 4, day=dt.date(2026, 10, 1), n=i) for i in range(20)]     # all in the window
+    out = run_table(bt, inside)[(SID, "call")]
+    assert out.tier == "underlying" and out.n == 60                  # 20 option trades are under the floor
+    assert "option tier holds 20 of the 30" in out.note, out.note
+    more = run_table(bt, [shadow(10.0 + i % 4, day=dt.date(2026, 10, 1), n=i) for i in range(30)])
+    assert more[(SID, "call")].tier == "option" and more[(SID, "call")].n == 30
+
+
+def test_the_recorded_books_window_was_never_read_from_the_file(tmp_path):
+    """``load_backtest`` kept the side dates and dropped the ``data`` block, so the loader could not say
+    where the recorded books end (section 14.2: ``data.option_books.last``)."""
+    f = tmp_path / "backtest.json"
+    books = {"source": "webull_chain", "first": "2026-05-04", "last": "2026-10-30", "sessions": 120}
+    write_doc(f, data={"minutes": {}, "daily": {}, "option_books": books})
+    assert ev.load_backtest(f).option_books_last == dt.date(2026, 10, 30)
+    for data in ({}, {"option_books": {"source": None, "first": None, "last": None, "sessions": 0}},
+                 {"option_books": {"last": "soon"}}, {"option_books": {"last": 20261030}},
+                 {"option_books": "none"}, {"option_books": None}, "data", None, []):
+        write_doc(f, data=data)
+        out = ev.load_backtest(f)
+        assert out.status == "ok" and out.option_books_last is None, data
+    doc = write_doc(f)
+    del doc["data"]                                                   # the key is optional
+    f.write_text(json.dumps(doc))
+    assert ev.load_backtest(f).status == "ok" and ev.load_backtest(f).option_books_last is None
+    # And the date reaches the table: a file that says its books end on 30 Oct leaves that session out.
+    write_doc(f, data={"option_books": books},
+              sides=[{"strategy_id": SID, "side": "call",
+                      "underlying": {"samples_bp": [], "fold_labels": [], "fold_means": []},
+                      "option": {"samples_dollars": shaped(29, 30.0, 10.0), "first": "2026-10-01",
+                                 "last": "2026-10-15"}}])
+    loaded = ev.load_backtest(f)
+    inside = shadow(30.0, day=dt.date(2026, 10, 30))
+    assert run_table(loaded, [inside])[(SID, "call")].n == 29
+    assert run_table(loaded, [shadow(30.0, day=dt.date(2026, 11, 2))])[(SID, "call")].n == 30
+
+
+NO_BACKTEST = ev.BacktestEvidence(status="missing", note="no file")
+
+
+def test_thirty_fires_from_three_sessions_were_thirty_observations():
+    """Ten fires in one session ride the same underlying move, so they are not ten observations. Thirty
+    shadow trades from three sessions are ELIGIBLE if each counts (n 30, mean 39.9, sd 4.2: the bound is
+    +37.8, far above 0), and three days of evidence is not thirty. The session is the unit that is
+    independent."""
+    trades = [shadow(level + (k % 3) - 1.0, n=session, minutes=5 * k)
+              for session, level in enumerate([40.0, 35.0, 45.0]) for k in range(10)]
+    assert len(trades) == 30
+    out = run_table(NO_BACKTEST, trades)[(SID, "call")]
+    assert out.status == "INSUFFICIENT" and out.n == 3, out
+    assert out.mean is None and out.bound is None, "a statistic was printed for three observations"
+    assert "27 more than one in a session" in out.note, out.note
+    # The same thirty trades, one per session, ARE thirty observations and the gate reads them as such.
+    spread = [shadow(40.0 + (i % 3) - 1.0, n=i) for i in range(30)]
+    assert run_table(NO_BACKTEST, spread)[(SID, "call")].status == "ELIGIBLE"
+    assert run_table(NO_BACKTEST, spread[:29])[(SID, "call")].status == "INSUFFICIENT"
+    # A trade of one side does not use up the session for the other side.
+    other = [shadow(40.0 + (i % 3) - 1.0, n=i, side="put") for i in range(30)] + spread
+    out = run_table(NO_BACKTEST, other)
+    assert out[(SID, "put")].n == 30 and out[(SID, "call")].n == 30
+
+
+def test_the_trade_counted_for_a_session_was_not_the_first_one_entered():
+    """When a session has several trades the one that counts is chosen by when it was ENTERED, a fact
+    known before it had any result. Choosing by when it closed, or by its P&L, would pick the quick
+    winners (they close first) and the number would be a flattering one."""
+    def session(n, first, order):
+        # The first trade is a middling one; a later trade is a big loser and another a big winner, so
+        # neither the best nor the worst of the session is the first entered. The list order is scrambled.
+        trades = [shadow(first, n=n, minutes=0), shadow(-900.0, n=n, minutes=7),
+                  shadow(900.0, n=n, minutes=14)]
+        return [trades[i] for i in order]
+
+    trades = []
+    for n in range(30):
+        trades += session(n, 10.0 + (n % 4), order=[(n + 2) % 3, (n + 1) % 3, n % 3])
+    out = run_table(NO_BACKTEST, trades)[(SID, "call")]
+    assert out.n == 30 and out.mean is not None and 10.0 <= out.mean <= 14.0, \
+        f"the counted trade was not the first entered (mean {out.mean})"
+    assert "60 more than one in a session" in out.note
+    # A first trade that is flagged is not evidence, so the session's next fresh trade stands in for it.
+    flagged_first = [shadow(5000.0, n=n, minutes=0, stale=True) for n in range(30)]
+    stand_ins = [shadow(10.0 + (n % 4), n=n, minutes=7) for n in range(30)]
+    out = run_table(NO_BACKTEST, flagged_first + stand_ins)[(SID, "call")]
+    assert out.n == 30 and out.mean is not None and out.mean < 20.0
+    assert "30 flagged" in out.note, out.note
+
+
+def test_a_zero_edge_side_was_called_eligible_after_three_sessions():
+    """The review's simulation, through the real table: a side with NO edge whose trades share their
+    session's move (the day's move as large as a trade's own noise), ten fires a session. If every shadow
+    trade counts, three sessions call it ELIGIBLE in about 15% of trials (designed rate: 0.28%; measured
+    14.9% and 22.95% for a move twice the noise, 2,000 trials). Counting a session once, three sessions
+    are not even enough trades to be judged."""
+    rng = random.Random(7)
+
+    def trial(sessions, per_day):
+        trades = []
+        for s in range(sessions):
+            move = rng.gauss(0.0, 1.0)
+            trades += [shadow(10.0 * (move + rng.gauss(0.0, 1.0)), n=s, minutes=5 * k)
+                       for k in range(per_day)]
+        return run_table(NO_BACKTEST, trades)[(SID, "call")].status
+
+    runs = 300
+    assert sum(trial(3, 10) == "ELIGIBLE" for _ in range(runs)) == 0
+    assert sum(trial(2, 15) == "ELIGIBLE" for _ in range(runs)) == 0
+    # The honest accumulation still works at about the rate it was designed for: 30 independent sessions
+    # of one fire each call a no-edge side ELIGIBLE 3 to 4 times in 1,000 (0.28% designed, 0.40% measured,
+    # because the bound uses z where the sample's own t distribution has fatter tails).
+    assert sum(trial(30, 1) == "ELIGIBLE" for _ in range(runs)) <= 8
+
+
+def test_a_shadow_trade_left_out_of_the_evidence_was_not_counted_anywhere():
+    """A dropped trade used to vanish: the verdict's note said nothing, so a side whose trades were all
+    flagged looked like a side that never fired, and the selection effect (the dropped trades are the
+    ones that met a stale or unreadable quote) could not be seen on the page."""
+    bt = backtest(bt_side(dollars=shaped(29, 30.0, 10.0), olast=LAST_BOOK_DAY, **UNDER_OK),
+                  books_last=LAST_BOOK_DAY)
+    trades = [shadow(1.0, n=1, stale=True), shadow(2.0, n=2, stale=True), shadow(3.0, n=3, stale=True),
+              shadow(4.0, day=LAST_BOOK_DAY), shadow(5.0, day=dt.date(2026, 10, 20)),
+              shadow(30.0, n=0, minutes=0), shadow(31.0, n=0, minutes=9), shadow(32.0, n=0, minutes=20),
+              shadow(None, n=7), shadow(math.nan, n=8)]
+    out = run_table(bt, trades)[(SID, "call")]
+    assert out.tier == "option" and out.n == 30                          # 29 + the first trade of 3 Nov
+    for fragment in ("3 flagged", "2 entered on or before 2026-10-29", "2 more than one in a session",
+                     "2 with no readable result"):
+        assert fragment in out.note, (fragment, out.note)
+    # A side whose every closed trade was flagged is not a side that never fired.
+    only_flagged = run_table(NO_BACKTEST, [shadow(1.0, n=i, stale=True) for i in range(4)])[(SID, "call")]
+    assert only_flagged.status == "NO_EVIDENCE" and only_flagged.n == 0
+    assert "4 flagged" in only_flagged.note and "missing" in only_flagged.note, only_flagged.note
+    # Nothing left out, nothing said.
+    clean = run_table(NO_BACKTEST, [shadow(10.0 + i % 3, n=i) for i in range(30)])[(SID, "call")]
+    assert "not counted" not in clean.note, clean.note
 
 
 def test_the_windows_were_dropped_from_the_table():
@@ -527,10 +758,54 @@ def test_a_shadow_trade_closed_after_the_close_was_dated_by_the_utc_day():
                     entry_ask=1.0, exit_at=late + dt.timedelta(minutes=1), exit_bid=1.1,
                     exit_reason="time", pnl_dollars=3.0)
     opt29 = shaped(29, 30.0, 10.0)
-    out = run_table(backtest(bt_side(dollars=opt29, ofirst=None, olast=None, **UNDER_OK)), [t])
+    out = run_table(backtest(bt_side(dollars=opt29, ofirst=None, olast=dt.date(2026, 10, 29), **UNDER_OK)),
+                    [t])
     ev_ = out[(SID, "call")]
     assert ev_.tier == "option"
     assert (ev_.window_first, ev_.window_last) == (dt.date(2026, 11, 3), dt.date(2026, 11, 3))
+    # The books end on 3 Nov. The trade was entered on 3 Nov in Eastern time (4 Nov in UTC), so the books
+    # already hold its session and it is not counted a second time.
+    held = run_table(backtest(bt_side(dollars=opt29, ofirst=None, olast=dt.date(2026, 10, 29), **UNDER_OK),
+                              books_last=dt.date(2026, 11, 3)), [t])[(SID, "call")]
+    assert held.tier == "underlying" and "entered on or before 2026-11-03" in held.note, held.note
+
+
+def test_a_tie_between_two_trades_compared_a_naive_and_an_aware_bar_end():
+    """Two trades of a side entered at the same instant are ordered by something other than their entry
+    time, and that must not raise: the table is built every cycle for whatever the book holds, and a
+    cycle never raises. A trade with a naive bar end is a caller's error that the book itself never
+    makes, so it is ordered, counted or skipped like any other and the table is still built."""
+    entered = dt.datetime(2026, 11, 3, 10, 0, tzinfo=ET)
+
+    def at_the_same_instant(bar_end, pnl):
+        return ShadowTrade(strategy_id=SID, side="call", bar_end=bar_end, contract="TSLA261120C00450000",
+                           entry_at=entered, entry_ask=1.5, exit_at=entered + dt.timedelta(minutes=30),
+                           exit_bid=1.6, exit_reason="time", pnl_dollars=pnl)
+
+    naive = at_the_same_instant(dt.datetime(2026, 11, 3, 9, 55), 7.0)
+    aware = at_the_same_instant(dt.datetime(2026, 11, 3, 9, 55, tzinfo=ET), 9.0)
+    for trades in ([naive, aware], [aware, naive]):
+        row = run_table(NO_BACKTEST, trades)[(SID, "call")]          # must not raise
+        assert row.n == 1 and "1 more than one in a session" in row.note
+    # And the same trade chosen from either order: the choice does not depend on the list order.
+    first_way = run_table(NO_BACKTEST, [naive, aware])[(SID, "call")]
+    other_way = run_table(NO_BACKTEST, [aware, naive])[(SID, "call")]
+    assert (first_way.status, first_way.n, first_way.note) == (other_way.status, other_way.n, other_way.note)
+
+
+def test_a_session_was_split_or_joined_by_the_utc_date():
+    """A session is an Eastern trading day. In UTC the evening of one session and the morning of the
+    next share a date, and the evening and the morning of ONE session do not (CLAUDE.md section 1)."""
+    def at(day, hour, minute, pnl):
+        entered = dt.datetime(2026, 11, day, hour, minute, tzinfo=ET)
+        return ShadowTrade(strategy_id=SID, side="call", bar_end=entered, contract="TSLA261120C00450000",
+                           entry_at=entered, entry_ask=1.5, exit_at=entered + dt.timedelta(minutes=30),
+                           exit_bid=1.6, exit_reason="time", pnl_dollars=pnl)
+
+    # 10:00 and 21:34 Eastern on 3 Nov are one session; UTC says 3 Nov and 4 Nov.
+    assert run_table(NO_BACKTEST, [at(3, 10, 0, 5.0), at(3, 21, 34, 6.0)])[(SID, "call")].n == 1
+    # 20:00 on 3 Nov and 10:00 on 4 Nov are two sessions; UTC says 4 Nov twice.
+    assert run_table(NO_BACKTEST, [at(3, 20, 0, 5.0), at(4, 10, 0, 6.0)])[(SID, "call")].n == 2
 
 
 def test_a_full_file_round_trip_judged_a_side_it_should_not_have(tmp_path):

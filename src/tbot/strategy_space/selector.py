@@ -4,7 +4,8 @@ Docs/strategy-space.md section 5 (the ranking) and section 7 steps 3 to 5 (when 
 function of this cycle's fires, the evidence table and four facts about the account:
 
 * nothing is bought unless the strategy space is enabled, its mode is ``act``, no strategy-space lot
-  is open and the day's cap is not reached;
+  is open and the day's cap is not reached (a day's fires that could not be counted, because the fire
+  log is unreadable, is said as that and never as a reached cap);
 * of this cycle's fires only ELIGIBLE sides are kept. Option-tier eligibility outranks underlying-tier
   eligibility (money evidence beats direction evidence); within a tier the unit-free score
   ``mean/sd - z/sqrt(n)`` decides; a tie breaks on the signal's own strength (a fire with no strength
@@ -26,9 +27,14 @@ from dataclasses import dataclass
 
 from tbot.strategy_space.types import Fire, SideEvidence, SideKey
 
-__all__ = ["NoPick", "Pick", "pick", "rank"]
+__all__ = ["UNCOUNTABLE", "NoPick", "Pick", "pick", "rank"]
 
 _TIER_ORDER = {"option": 0, "underlying": 1}
+
+UNCOUNTABLE = 1 << 30
+"""The day's fire count a caller passes when it could not count: the fire log's file is unreadable
+(``log.StrategySpaceLog.fires_on``). Larger than any cap, so a caller that only compares it with the cap
+still refuses; :func:`pick` says what it means instead of printing it as a count."""
 
 
 @dataclass(frozen=True)
@@ -100,8 +106,10 @@ def pick(fires: Sequence[Fire], evidence: Mapping[SideKey, SideEvidence], *, ena
     """Section 7 steps 3 to 5: the one side to buy this cycle, or why none.
 
     Refusals, in this order: not enabled; mode is ``shadow`` (or anything but ``act``); a
-    strategy-space lot is open; the day's cap is reached; no fire this cycle; fires but none eligible
-    (the reason names the best non-eligible side and its status). Otherwise the top of :func:`rank`.
+    strategy-space lot is open; the day's fires cannot be counted (``fires_today`` is
+    :data:`UNCOUNTABLE`: the fire log is unreadable); the day's cap is reached; no fire this cycle;
+    fires but none eligible (the reason names the best non-eligible side and its status). Otherwise the
+    top of :func:`rank`.
     """
     if enabled is not True:
         return NoPick("the strategy space is not enabled (strategy_space_enabled is not true)")
@@ -111,6 +119,9 @@ def pick(fires: Sequence[Fire], evidence: Mapping[SideKey, SideEvidence], *, ena
         return NoPick(f"mode is {mode!r}, not 'act': nothing is ordered")
     if open_lot:
         return NoPick("a strategy-space position is already open; one at a time")
+    if fires_today >= UNCOUNTABLE:
+        return NoPick("the strategy-space fire log is unreadable, so today's fires cannot be counted; "
+                      "nothing is ordered until it is repaired")
     if fires_today >= cap:
         return NoPick(f"the day's strategy-space cap is reached ({fires_today} of {cap})")
     if not fires:

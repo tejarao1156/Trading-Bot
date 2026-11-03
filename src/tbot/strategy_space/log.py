@@ -9,9 +9,10 @@ in-memory counter is reset by exactly the event it exists to survive.
 **Reader / visible.** ``live.py``'s intents stage reads :meth:`fires_on` (the day's cap, passed to
 ``selector.pick``) and :meth:`has_taken` (a signal bought once is never bought again), and the page's
 selector block shows the count. **Restart.** Everything is on disk. An unreadable file counts as spent:
-:meth:`fires_on` returns a number no cap reaches and :meth:`has_taken` answers yes, with the reason in
-:attr:`unreadable_reason`. Reading damage as "nothing bought yet" costs a duplicate order; reading it as
-"already bought" costs one observation (the opening drive's rule, and the MACD/RSI log's).
+:meth:`fires_on` returns ``selector.UNCOUNTABLE``, a number no cap reaches, and :meth:`has_taken`
+answers yes, with the reason in :attr:`unreadable_reason`. Reading damage as "nothing bought yet" costs
+a duplicate order; reading it as "already bought" costs one observation (the opening drive's rule, and
+the MACD/RSI log's).
 
 A fire is one SIGNAL taken, keyed by :func:`signal_key`, so an order filled in two pieces is one fire and
 the same fill noted twice (a restart replaying the ledger) is one fire. The day it counts on is the
@@ -31,6 +32,8 @@ from pathlib import Path
 from typing import Any
 
 from tbot.compute.timeto import market_date as _market_date
+from tbot.market_calendar import ET
+from tbot.strategy_space.selector import UNCOUNTABLE
 from tbot.strategy_space.types import Fire, Side
 
 log = logging.getLogger(__name__)
@@ -38,8 +41,6 @@ log = logging.getLogger(__name__)
 __all__ = ["StrategySpaceLog", "signal_key"]
 
 SCHEMA = 1
-_UNCOUNTABLE = 1 << 30
-"""A fire count that will not be trusted. Larger than any cap."""
 
 
 def signal_key(fire: Fire) -> str:
@@ -47,10 +48,16 @@ def signal_key(fire: Fire) -> str:
 
     The identity of a signal: the same bar of the same strategy and side is the same signal, whatever
     its strength or note. A naive ``bar_end`` is an error, not a guess at a zone.
+
+    The bar end is spelled in the market's zone (Eastern), whatever zone it arrives in: one instant has
+    many spellings, a key is a string, and ``has_taken`` must not miss a signal that was bought because a
+    caller handed it the same bar in UTC. The signal library stamps every bar in Eastern, so for it this
+    is exactly ``bar_end.isoformat()``, the contract's own text; the shadow book spells its key in UTC for
+    the same reason (``shadow._key``).
     """
     if fire.bar_end.tzinfo is None or fire.bar_end.utcoffset() is None:
         raise ValueError("a signal's bar end must be timezone-aware")
-    return f"{fire.strategy_id}|{fire.side}|{fire.bar_end.isoformat()}"
+    return f"{fire.strategy_id}|{fire.side}|{fire.bar_end.astimezone(ET).isoformat()}"
 
 
 def _utc_text(ts: dt.datetime) -> str:
@@ -134,10 +141,11 @@ class StrategySpaceLog:
     def fires_on(self, market_date: dt.date) -> int:
         """Signals taken (entry fills) on the Eastern date ``market_date``; the cap's input.
 
-        An unreadable log counts as spent: a number no cap reaches.
+        An unreadable log counts as spent: ``selector.UNCOUNTABLE``, a number no cap reaches, which
+        ``selector.pick`` reports as an unreadable log and not as a reached cap.
         """
         if not self.readable:
-            return _UNCOUNTABLE
+            return UNCOUNTABLE
         if isinstance(market_date, dt.datetime):
             # An instant is not a day: "2026-11-03T21:34..." would match no stored day and read as no
             # fires at all, reopening the cap. It is its Eastern date, and a naive one is an error.

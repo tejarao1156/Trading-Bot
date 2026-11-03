@@ -42,6 +42,7 @@ from tbot.strategy_space.types import Fire
 APP = Path(__file__).resolve().parent.parent / "src" / "tbot" / "app.py"
 CFG = load_config(env={})
 OCC = "TSLA261120C00450000"
+PUT_OCC = "TSLA261120P00450000"
 EXPIRY = dt.date(2026, 11, 20)
 T0 = dt.datetime(2026, 11, 3, 10, 0, tzinfo=ET)
 BAR = dt.datetime(2026, 11, 3, 9, 55, tzinfo=ET)
@@ -69,14 +70,22 @@ def path(tmp_path):
     return tmp_path / "strategy_space" / "shadow.jsonl"
 
 
-def opened(book, *, ask=1.00, at=T0, f=None, blocked_by=None, **kw):
-    return book.open_for(f or fire(), contract=OCC, ask=ask, at=at, blocked_by=blocked_by, **kw)
+def opened(book, *, ask=1.00, at=T0, f=None, blocked_by=None, contract=None, **kw):
+    """Open the shadow trade for a fire on the contract of its own side (a call fire on the call)."""
+    f = f or fire()
+    return book.open_for(f, contract=contract or (OCC if f.side == "call" else PUT_OCC), ask=ask, at=at,
+                         blocked_by=blocked_by, **kw)
 
 
 def run(book, at, q, *, config=CFG, context=None):
-    """One cycle of the exit stage: step the book with the real exit decision."""
+    """One cycle of the exit stage: step the book with the real exit decision.
+
+    ``q`` is the price on offer. Every open trade is shown it as a quote for ITS OWN contract, because
+    the exit decision refuses a quote that belongs to another one (``test_a_quote_for_another_contract_
+    exited_a_shadow_trade``)."""
     return book.step(at=at, decide=lambda trade, now: shadow.exit_decision(
-        trade, quote=q, at=now, config=config, state=book.state_for(trade), context=context))
+        trade, quote=replace(q, occ_symbol=trade.contract), at=now, config=config,
+        state=book.state_for(trade), context=context))
 
 
 # ------------------------------------------------------------------------- one trade, one record
@@ -131,9 +140,26 @@ def test_a_corrupt_line_made_the_book_raise(path):
     other_event["event"] = "teleport"
     wrong_key = json.loads(good_line)
     del wrong_key["trade"]["contract"]
+
+    def a_close_line(**changes):
+        """The good trade's key, as a CLOSE record whose result is damaged in one way."""
+        rec = json.loads(good_line)
+        rec["event"], rec["state"] = "close", None
+        rec["trade"].update(exit_at="2026-11-03T15:01:00+00:00", exit_bid=1.3,
+                            exit_reason="quick_profit", pnl_dollars=28.0)
+        rec["trade"].update(changes)
+        return json.dumps(rec)
+
+    an_open_line_with_a_result = json.loads(good_line)
+    an_open_line_with_a_result["trade"]["exit_bid"] = 1.3
     bad = [
         "{truncated", "[1, 2, 3]", "null", "42", '"text"', "{}", "\x00\x01\x02 binary", "   not json",
         json.dumps(naive), json.dumps(other_event), json.dumps(wrong_key),
+        # A closed trade must carry a usable result: a sale price, a P&L and a reason. Each of these
+        # would be read back as a closed trade with no result and counted as evidence of nothing.
+        a_close_line(exit_bid=None), a_close_line(pnl_dollars=None), a_close_line(exit_reason=None),
+        a_close_line(exit_reason=""), a_close_line(exit_bid=-1.0), a_close_line(pnl_dollars=math.nan),
+        json.dumps(an_open_line_with_a_result),
     ]
     with path.open("a") as fh:
         for line in bad:
@@ -224,6 +250,13 @@ def test_a_naive_timestamp_was_guessed_at(path):
     with pytest.raises(ValueError):
         book.step(at=dt.datetime(2026, 11, 3, 10, 5), decide=lambda t, n: None)
     assert not path.exists() and book.open_trades() == []
+    # The exit decision refuses a naive clock on its own, not only when the book hands it one: a caller
+    # that reaches it directly must not have its clock guessed at either.
+    opened(book)
+    (trade,) = book.open_trades()
+    with pytest.raises(ValueError, match="at must be a timezone-aware"):
+        shadow.exit_decision(trade, quote=fresh(1.30, 1.32, T0 + MIN), at=dt.datetime(2026, 11, 3, 10, 1),
+                             config=CFG, state=shadow.ShadowExitState())
 
 
 def test_a_trade_was_opened_at_a_price_nobody_quoted(path):
@@ -231,6 +264,49 @@ def test_a_trade_was_opened_at_a_price_nobody_quoted(path):
     for ask in (0.0, -1.0, math.nan, math.inf, None):
         assert opened(book, ask=ask) is None, ask                 # type: ignore[arg-type]
     assert book.open_trades() == [] and not path.exists()
+
+
+def test_a_call_fire_opened_a_trade_on_a_put(path):
+    """The book trusted its caller on identity. A direction slip in the wiring (a call fire handed a
+    put contract) would have graded a put into the call side's evidence, with no error anywhere."""
+    book = shadow.ShadowBook(path)
+    assert book.open_for(fire(side="call"), contract=PUT_OCC, ask=1.0, at=T0, blocked_by=None) is None
+    assert book.open_for(fire(side="put"), contract=OCC, ask=1.0, at=T0, blocked_by=None) is None
+    # Not an OCC symbol, or not even text: nothing is opened and nothing raises.
+    for junk in ("X", "TSLA", "", "TSLA261120X00450000", "TSLA2611C00450000", None, 123,
+                 b"TSLA261120C00450000"):
+        assert book.open_for(fire(), contract=junk, ask=1.0, at=T0,       # type: ignore[arg-type]
+                             blocked_by=None) is None, junk
+    assert book.open_trades() == [] and not path.exists()
+    # The right pairs open, and a refused fire can still be opened by the right contract.
+    assert book.open_for(fire(side="call"), contract=OCC, ask=1.0, at=T0, blocked_by=None) is not None
+    assert book.open_for(fire(side="put"), contract=PUT_OCC, ask=1.0, at=T0, blocked_by=None) is not None
+    assert sorted((t.side, t.contract) for t in book.open_trades()) == [("call", OCC), ("put", PUT_OCC)]
+
+
+def test_a_quote_for_another_contract_exited_a_shadow_trade(path):
+    """The exit decision trusted its caller too: a quote that belongs to another contract is a price
+    nobody could sell this trade at. It is an unusable quote, the same as a missing one."""
+    book, trade = an_open_trade(path)
+    at = T0 + 5 * MIN
+    rich_put = fresh(1.30, 1.32, at, occ=PUT_OCC)                  # the ladder would sell this ...
+    state = book.state_for(trade)
+    assert shadow.exit_decision(trade, quote=rich_put, at=at, config=CFG, state=state) is None
+    assert state.saw_stale is True and "another contract" in " ".join(state.stale_why), state.stale_why
+    # ... and sells the very same prices on the trade's own contract.
+    assert shadow.exit_decision(trade, quote=fresh(1.30, 1.32, at), at=at, config=CFG,
+                                state=shadow.ShadowExitState()) == ("quick_profit", 1.30)
+    # A quote that names no contract cannot be shown to be this one. Spaces of padding are not a name.
+    nameless = replace(fresh(1.30, 1.32, at), occ_symbol="")
+    assert shadow.exit_decision(trade, quote=nameless, at=at, config=CFG,
+                                state=shadow.ShadowExitState()) is None
+    padded = replace(fresh(1.30, 1.32, at), occ_symbol="TSLA  261120C00450000")
+    assert shadow.exit_decision(trade, quote=padded, at=at, config=CFG,
+                                state=shadow.ShadowExitState()) == ("quick_profit", 1.30)
+    # Through the book: the wrong contract's quote never closes the trade.
+    assert book.step(at=at, decide=lambda t, now: shadow.exit_decision(
+        t, quote=rich_put, at=now, config=CFG, state=book.state_for(t))) == []
+    assert len(book.open_trades()) == 1
 
 
 def test_the_flag_and_the_rule_that_would_have_blocked_it_were_dropped(path):
@@ -582,13 +658,53 @@ def test_a_shadow_trade_was_carried_past_the_session_end_flatten(path):
                                 state=shadow.ShadowExitState()) == ("session_end", 1.0)
 
 
+def test_the_release_aware_flatten_never_reached_the_shadow(path, monkeypatch):
+    """One or two days before a deliveries or earnings release the real ladder flattens 30 minutes
+    before the bell and not 20 (``event_aware_rules``), so nothing is carried into the release. A
+    shadow that kept the 20-minute clock would hold ten minutes the bot would not, and grade a lot the
+    bot never carries. The schedule is a synthetic one: the test must not depend on a calendar entry
+    somebody later corrects."""
+    from tbot.data import events
+
+    release = dt.datetime(2026, 11, 20, 9, 1, tzinfo=ET)                     # a Friday, before the open
+    monkeypatch.setattr(events, "TSLA_SCHEDULE", [events.ScheduledEvent(
+        "a test release", release, "deliveries", source="a test, not a real date", confirmed=True)])
+
+    def verdict(day, hour, minute):
+        at = dt.datetime(2026, 11, day, hour, minute, tzinfo=ET)
+        book = shadow.ShadowBook(path.with_name(f"flat-{day}-{hour}{minute}.jsonl"))
+        entered = at.replace(hour=15, minute=5)
+        book.open_for(fire(bar_end=entered - 5 * MIN), contract=OCC, ask=1.00, at=entered, blocked_by=None)
+        (trade,) = book.open_trades()
+        return shadow.exit_decision(trade, quote=fresh(1.0, 1.02, at), at=at, config=CFG,
+                                    state=shadow.ShadowExitState())
+
+    # Two days before the release: 25 minutes to the bell is inside the lengthened 30-minute lead ...
+    assert verdict(18, 15, 25) is None
+    assert verdict(18, 15, 35) == ("session_end", 1.0), "the release-aware 30-minute flatten did not reach the shadow"
+    # ... and the same clock on a day four days out is the ordinary 20 minutes, so this is the schedule's doing.
+    assert verdict(16, 15, 35) is None
+    assert verdict(16, 15, 41) == ("session_end", 1.0)
+
+
 # --------------------------------------------------------- the book's trades are the gate's evidence
-def thirty_winners(book):
+DAY = dt.timedelta(days=1)
+
+
+def far(q):
+    """The same quote on a contract that is months from expiry, so thirty sessions of trades are not
+    sold by the expiry rung once the test's 20 Nov contract has expired."""
+    return replace(q, expiry=dt.date(2027, 2, 19))
+
+
+def thirty_winners(book, *, step=DAY):
+    """Thirty fires of one side, each a quick winner that closes a minute after it opens. ``step`` is the
+    time between them: a day (thirty sessions) or five minutes (all thirty in one session)."""
     for i in range(30):
-        bar = BAR + MIN * 5 * i
-        at = T0 + MIN * 5 * i
+        bar = BAR + step * i
+        at = T0 + step * i
         opened(book, f=fire(bar_end=bar), at=at)
-        run(book, at + MIN, fresh(1.30 + 0.01 * (i % 5), 1.32 + 0.01 * (i % 5), at + MIN))
+        run(book, at + MIN, far(fresh(1.30 + 0.01 * (i % 5), 1.32 + 0.01 * (i % 5), at + MIN)))
 
 
 def test_the_books_closed_trades_were_not_evidence_for_the_gate(path):
@@ -600,7 +716,7 @@ def test_the_books_closed_trades_were_not_evidence_for_the_gate(path):
     table_ = ev.table(gone, closed, z=2.77, min_trades=30, min_fold_fraction=0.6)
     row = table_[("S-RSI30M5", "call")]
     assert row.status == "ELIGIBLE" and row.tier == "option" and row.n == 30, row
-    assert row.window_first == dt.date(2026, 11, 3) and row.window_last == dt.date(2026, 11, 3)
+    assert row.window_first == dt.date(2026, 11, 3) and row.window_last == dt.date(2026, 12, 2)
     # The same trades read back from the file after a restart are the same evidence.
     again = ev.table(gone, shadow.ShadowBook(path).closed_trades(), z=2.77, min_trades=30,
                      min_fold_fraction=0.6)[("S-RSI30M5", "call")]
@@ -608,15 +724,30 @@ def test_the_books_closed_trades_were_not_evidence_for_the_gate(path):
     # One trade that lived across a restart is flagged and is not the 30th: the gate says insufficient.
     keep = shadow.ShadowBook(path.with_name("keep.jsonl"))
     for i in range(29):
-        bar, at = BAR + MIN * 5 * i, T0 + MIN * 5 * i
+        bar, at = BAR + DAY * i, T0 + DAY * i
         opened(keep, f=fire(bar_end=bar), at=at)
-        run(keep, at + MIN, fresh(1.30, 1.32, at + MIN))
-    opened(keep, f=fire(bar_end=BAR + MIN * 500), at=T0 + MIN * 500)
+        run(keep, at + MIN, far(fresh(1.30, 1.32, at + MIN)))
+    opened(keep, f=fire(bar_end=BAR + DAY * 29), at=T0 + DAY * 29)
     reborn = shadow.ShadowBook(keep.path)                                 # the restart, one trade open
-    run(reborn, T0 + MIN * 501, fresh(1.30, 1.32, T0 + MIN * 501))
+    run(reborn, T0 + DAY * 29 + MIN, far(fresh(1.30, 1.32, T0 + DAY * 29 + MIN)))
     last = ev.table(gone, reborn.closed_trades(), z=2.77, min_trades=30,
                     min_fold_fraction=0.6)[("S-RSI30M5", "call")]
     assert len(reborn.closed_trades()) == 30 and last.n == 29 and last.status == "INSUFFICIENT"
+    assert "1 flagged" in last.note, last.note
+
+
+def test_thirty_fires_of_one_session_were_thirty_observations_for_the_gate(path):
+    """The book opens a trade for every fire, even while an earlier one of the same side is open, and
+    fires minutes apart ride the same move. Thirty quick winners inside one session are one session of
+    evidence, not thirty."""
+    gone = ev.BacktestEvidence(status="missing", note="no file")
+    book = shadow.ShadowBook(path)
+    thirty_winners(book, step=5 * MIN)
+    assert len(book.closed_trades()) == 30
+    row = ev.table(gone, book.closed_trades(), z=2.77, min_trades=30,
+                   min_fold_fraction=0.6)[("S-RSI30M5", "call")]
+    assert row.status == "INSUFFICIENT" and row.n == 1, row
+    assert "29 more than one in a session" in row.note, row.note
 
 
 # ------------------------------------------------ the rungs that need memory or a chart
@@ -716,6 +847,44 @@ def test_the_engine_fed_the_ladder_an_input_the_shadow_did_not(path, monkeypatch
     engine = engine_kwargs_to_should_exit()
     assert set(kw) == engine, (f"only the engine passes {sorted(engine - set(kw))}; "
                                f"only the shadow passes {sorted(set(kw) - engine)}")
+
+
+def test_the_trailing_stop_the_shadow_sized_never_reached_the_ladder(path, monkeypatch):
+    """The paper config trails a stop (``exit_trailing_enabled``), so the stop the shadow sizes and
+    whether it sized one THIS cycle are live inputs to the ladder: while a sized stop trails, the fixed
+    +50% TARGET is held back and the position exits on the trail instead. The kwarg-name check above
+    cannot see a name passed with the wrong value, and a shadow that dropped them would grade a ladder
+    the bot does not run."""
+    rules = ExitRules(trailing_enabled=True)
+    book, trade = an_open_trade(path)
+    state = book.state_for(trade)
+    spy = Recorder(ExitDecision(ExitReason.HOLD, "hold"))
+    monkeypatch.setattr(shadow, "should_exit", spy)
+    ctx = shadow.ExitContext(quote_age_s=5.0, spot=380.0, sigma_1m=0.00005, sigma_1m_samples=30)
+    before_it_armed, armed = [], None
+    for i, mid in enumerate([1.02, 1.06, 1.10, 1.14, 1.18, 1.22, 1.26, 1.30, 1.34], start=1):
+        at = T0 + i * MIN
+        shadow.exit_decision(trade, quote=fresh(round(mid - 0.02, 2), round(mid + 0.02, 2), at, delta=0.28),
+                             at=at, config=rules, state=state, context=ctx)
+        kw = spy.calls[-1]
+        if state.trail_last_stop is None:
+            before_it_armed.append(kw)
+            continue
+        armed = kw
+        assert kw["trail_stop"] == state.trail_last_stop, "the stop the shadow sized was not handed on"
+    assert armed is not None, "the fixture never armed the trail, so it compared nothing"
+    assert armed["trail_sized_this_cycle"] is True, "the ladder was told no stop was sized this cycle"
+    assert armed["trail_stop"] is not None and armed["trail_stop"] > trade.entry_ask * (1 - rules.stop_fraction)
+    # Until it arms there is no stop to hand on, and the ladder is told so.
+    assert before_it_armed and all(k["trail_stop"] is None for k in before_it_armed)
+    # With the switch off the shadow sizes nothing, so it hands on nothing.
+    off_book, off_trade = an_open_trade(path.with_name("off.jsonl"))
+    spy.calls.clear()
+    at = T0 + 9 * MIN
+    shadow.exit_decision(off_trade, quote=fresh(1.32, 1.36, at, delta=0.28), at=at,
+                         config=ExitRules(trailing_enabled=False), state=off_book.state_for(off_trade),
+                         context=ctx)
+    assert spy.calls[-1]["trail_stop"] is None and spy.calls[-1]["trail_sized_this_cycle"] is False
 
 
 def test_the_shadow_trail_and_the_engine_trail_disagreed_on_identical_inputs():
