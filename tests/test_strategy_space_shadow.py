@@ -414,15 +414,16 @@ def test_a_stale_quote_exited_a_shadow_trade(path):
 def test_a_missing_or_unusable_quote_exited_a_shadow_trade(path):
     _book, trade = an_open_trade(path)
     at = T0 + 5 * MIN
-    for why, q in [
-        ("no quote", None),
-        ("one-sided", fresh(0.0, 1.32, at)),
-        ("crossed", fresh(1.40, 1.30, at)),
-        ("not a number", fresh(math.nan, 1.32, at)),
+    for why, q, words in [
+        ("no quote", None, "no quote"),
+        ("one-sided", fresh(0.0, 1.32, at), "one-sided"),
+        ("crossed", fresh(1.40, 1.30, at), "crossed"),
+        ("not a number", fresh(math.nan, 1.32, at), "unreadable"),
     ]:
         state = shadow.ShadowExitState()
         assert shadow.exit_decision(trade, quote=q, at=at, config=CFG, state=state) is None, why
         assert state.saw_stale is True, why
+        assert words in " ".join(state.stale_why), (why, state.stale_why)
     # Not even the session-end flatten sells on a quote nobody can trade against.
     late = dt.datetime(2026, 11, 3, 15, 50, tzinfo=ET)
     state = shadow.ShadowExitState()

@@ -45,7 +45,7 @@ def call_gate(samples, *, tier="option", z=Z, min_trades=MIN_TRADES_FLOOR, fold_
                    fold_counts=fold_counts)
 
 
-def test_the_samples_these_tests_use_have_the_mean_and_spread_they_claim():
+def test_the_fixture_samples_did_not_have_the_mean_and_spread_they_claimed():
     xs = shaped(30, 4.9, 10.0)
     assert statistics.fmean(xs) == pytest.approx(4.9, abs=1e-9)
     assert statistics.stdev(xs) == pytest.approx(10.0, abs=1e-9)
@@ -119,6 +119,17 @@ def test_the_standard_deviation_divided_by_n_instead_of_n_minus_1():
     assert out.sd == pytest.approx(10.0, abs=1e-9)
     assert out.status == "NEGATIVE"
     assert out.bound == pytest.approx(5.0 - 2.77 * 10.0 / math.sqrt(30), abs=1e-6)
+
+
+def test_a_bound_of_exactly_zero_was_called_eligible():
+    # n = 49 (sqrt 7), mean 0.5, sd 1.0 and z 3.5 are all exact in floating point, so the bound is
+    # 0.5 - 3.5 * 1.0 / 7.0 = 0.0 exactly: "not above 0" is NEGATIVE, never ELIGIBLE.
+    xs = [1.5] * 24 + [-0.5] * 24 + [0.5]
+    out = call_gate(xs, z=3.5)
+    assert (out.mean, out.sd, out.bound) == (0.5, 1.0, 0.0)
+    assert out.status == "NEGATIVE"
+    # One hair more of z leaves it negative, one hair less lifts it over the line.
+    assert call_gate(xs, z=3.4999).status == "ELIGIBLE" and call_gate(xs, z=3.5001).status == "NEGATIVE"
 
 
 def test_a_bound_at_or_below_zero_was_called_eligible():

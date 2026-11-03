@@ -194,11 +194,15 @@ def test_the_selector_named_the_wrong_best_non_eligible_side():
 
 
 def test_a_tie_in_the_best_refusal_was_not_broken_by_the_score():
-    rows = table(evid("S-A", status="NEGATIVE", n=50), evid("S-B", status="INSUFFICIENT", n=50))
+    # Same n: the side with a score is the better-evidenced, though its name sorts last.
+    rows = table(evid("S-A", status="INSUFFICIENT", n=50), evid("S-B", status="NEGATIVE", n=50))
     out = go([fire("S-A"), fire("S-B")], rows)
     assert isinstance(out, sel.NoPick)
-    # Same n: the one with a score is the better-evidenced, and a tie after that is by name.
-    assert "S-A" in out.reason
+    assert "S-B" in out.reason and "S-A" not in out.reason
+    # And a tie after that is by name.
+    rows = table(evid("S-A", status="NEGATIVE", n=50, score=0.5), evid("S-B", status="NEGATIVE", n=50,
+                                                                         score=0.5))
+    assert "S-A" in go([fire("S-B"), fire("S-A")], rows).reason
 
 
 def test_a_pick_was_not_the_first_of_the_ranking():
