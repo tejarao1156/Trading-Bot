@@ -34,6 +34,7 @@ from functools import lru_cache
 
 from tbot.compute.timeto import market_date
 from tbot.data.bars import Bar as BotBar
+from tbot.data.bars import BarSeries
 from tbot.market_calendar import ET, Session, session_for
 from tbot.strategy_space.types import Bar, BarSet
 
@@ -66,15 +67,20 @@ def _finite(*values: float) -> bool:
     return all(math.isfinite(v) for v in values)
 
 
-def from_bot_bars(minutes: Iterable[BotBar]) -> list[Bar]:
+def from_bot_bars(minutes: Iterable[BotBar] | BarSeries | None) -> list[Bar]:
     """Adapt `tbot.data.bars.Bar` (its `ts` is the bar's OPEN stamp) to `types.Bar`.
 
     `start` is `ts` and `end` is `ts` plus one minute, so a bar stamped 09:30 closes at
     09:31. Reading the open stamp as the close shifted every bar one minute early and let
     a signal see a minute that had not finished. Both times are stamped in Eastern.
+
+    Takes what `BarStage.trading_series("1m", at)` returns: a `BarSeries`, or `None` when
+    the feed has no usable series (read as no bars, never as an error and never as a guess).
     """
+    if minutes is None:
+        return []
     out: list[Bar] = []
-    for m in minutes:
+    for m in (minutes.bars if isinstance(minutes, BarSeries) else minutes):
         start = _aware(m.ts, "bar timestamp").astimezone(ET)
         out.append(Bar(
             start=start, end=start + _ONE_MINUTE,
@@ -216,6 +222,10 @@ def build_barset(minutes: Sequence[Bar], daily: Sequence[Bar], *, now: dt.dateti
     daily bars from one source. A daily bar of a session that has not ended is dropped
     here even if the caller passed it. `stale` is the caller's reason the bars cannot be
     trusted now (None when they can); `signals.evaluate` refuses every side on it.
+
+    **A daily bar must be stamped with its own session's open and close** (the calendar's:
+    `session_for(day).open` and `.close`). The session a bar belongs to is the Eastern date
+    of its `start`, so a vendor row stamped at UTC midnight would be dated the day before.
     """
     _aware(now, "now")
     one = sorted((m for m in _closed_minutes(minutes, now).values() if _regular(m)),

@@ -15,6 +15,7 @@ import datetime as dt
 import pytest
 
 from tbot.data.bars import Bar as BotBar
+from tbot.data.bars import BarSeries
 from tbot.strategy_space import bars as B
 from tbot.strategy_space.types import Bar
 from tests.strategy_space_support import ET, daily_bar, daily_bars, minute_bars, session_days
@@ -47,6 +48,16 @@ def test_a_utc_stamped_bar_changed_the_spelling_of_its_end_time():
     bot = BotBar(ts=utc, open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0)
     (b,) = B.from_bot_bars([bot])
     assert b.end.isoformat() == "2026-10-27T09:31:00-04:00", b.end.isoformat()
+
+
+def test_the_adapter_refused_what_the_bar_stage_returns():
+    # BarStage.trading_series returns a BarSeries, or None when the feed is not usable.
+    bot = [BotBar(ts=_at(SUMMER, 9, 30) + AFTER * i, open=1.0, high=2.0, low=0.5, close=1.5,
+                  volume=10.0) for i in range(3)]
+    series = BarSeries(symbol="TSLA", interval="1m", bars=bot)
+    got = B.from_bot_bars(series)
+    assert [b.start for b in got] == [x.ts for x in bot]
+    assert got == B.from_bot_bars(bot) and B.from_bot_bars(None) == []
 
 
 def test_a_naive_bot_bar_stamp_was_accepted():
