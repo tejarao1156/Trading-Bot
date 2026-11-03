@@ -795,3 +795,142 @@ def test_a_naive_timestamp_was_read_as_utc(ramp_tape):
     with pytest.raises(ValueError, match="naive"):
         bt.score_underlying([naive], tape=tape, side="call", intraday=True,
                             actionable=bar_end_actionable, hurdle_bp=0.0)
+
+
+# ------------------------------------------------------------------ the whole run, through the real library
+def real_library(seen: dict | None = None) -> bt.SignalLibrary:
+    """The real G1 modules, with the bars each spec was handed recorded (the first call is the tape's)."""
+    from tbot.strategy_space import bars as ss_bars
+    from tbot.strategy_space import catalog as ss_catalog
+    from tbot.strategy_space import signals as ss_signals
+
+    def history_fires(spec, bars):
+        if seen is not None:
+            seen.setdefault(spec.strategy_id, bars)
+        return ss_signals.history_fires(spec, bars)
+
+    return bt.SignalLibrary(
+        history_fires=history_fires, actionable_at=ss_signals.actionable_at,
+        build_barset=ss_bars.build_barset, daily_from_minutes=ss_bars.daily_from_minutes,
+        from_bot_bars=ss_bars.from_bot_bars, specs=ss_catalog.SPECS)
+
+
+def sine_path(i: int):
+    """A slow swing across sessions plus a 45-minute wave inside each: every kind of signal has a chance."""
+    import math
+
+    return lambda k: (100.0 + 6.0 * math.sin(2 * math.pi * (i * 390 + k) / (390 * 22))
+                      + 1.0 * math.sin(2 * math.pi * k / 45))
+
+
+@pytest.fixture
+def real_world(tmp_path):
+    """70 sessions of tape, a daily file that is NOT the tape (1.003 times its closes), and a recorded day."""
+    days = trading_days(dt.date(2026, 3, 2), 70)
+    rows, closes = [], {}
+    for i, day in enumerate(days):
+        fn = sine_path(i)
+        rows += session_rows(day, fn, instrument_id=i)
+        closes[day] = fn(len(regular_starts(day))) * 1.003
+    write_tape(tape_dir(tmp_path) / "timeseries.get_range.a929db2d00.bin", rows)
+    write_daily_file(tmp_path, closes)
+    # The recorded day: Webull minutes on a 45-minute wave, snapshots every minute from 09:45 to 14:44.
+    rows_book: list[dict] = []
+    for m in range(300):
+        chain = standard_chain(BOOK_DAY)
+        rows_book += snapshot_rows(BOOK_DAY, et(BOOK_DAY, 9, 45) + dt.timedelta(minutes=m), chain,
+                                   spot=400.0)
+    write_book(tmp_path, BOOK_DAY, rows_book)
+    write_webull_bars(tmp_path, webull_minutes(BOOK_DAY, sine_path(0)))
+    return tmp_path, days
+
+
+def test_a_price_was_compared_with_a_level_from_another_source(real_world):
+    root, days = real_world
+    seen: dict = {}
+    data = bt.load_data(root, expected_splits=())
+    bt.run(data, library=real_library(seen))
+    tape_close = {b.start.astimezone(ET).date(): b.close for b in seen["S-SMA2050D"]["1m"][-1:]}
+    assert tape_close, "the one-minute bars were not handed to the library"
+    file_closes = [round(b.close, 6) for b in seen["S-SMA2050D"]["1d"]]
+    assert file_closes == [round(c, 6) for c in data.daily.closes.values()], "a daily spec must read the FILE"
+    for sid in ("S-PULLBACK", "S-BRK20D"):
+        built = seen[sid]["1d"]
+        ones = seen[sid]["1m"]
+        by_day: dict[dt.date, float] = {}
+        for b in ones:
+            by_day[b.start.astimezone(ET).date()] = b.close        # the last minute of each session
+        assert built and all(
+            b.close == pytest.approx(by_day[b.start.astimezone(ET).date()], rel=1e-9) for b in built), (
+            f"{sid} reads daily levels that are not the same tape's own last prices")
+        assert [round(b.close, 6) for b in built] != file_closes[:len(built)]
+
+
+def test_a_fire_vanished_between_the_library_and_the_sample(real_world):
+    root, _days = real_world
+    data = bt.load_data(root, expected_splits=())
+    payload = bt.run(data, library=real_library())
+    from tbot.strategy_space import bars as ss_bars
+    from tbot.strategy_space import catalog as ss_catalog
+    from tbot.strategy_space import signals as ss_signals
+
+    assert [(r["strategy_id"], r["side"]) for r in payload["sides"]] == [
+        (s.strategy_id, side) for s in ss_catalog.SPECS for side in ("call", "put")]
+    minutes = bt.minute_bars(data.tape)
+    now = bt.from_ns(int(data.tape.close_ns[-1])) + dt.timedelta(minutes=1)
+    barset = ss_bars.build_barset(minutes, list(data.daily.bars), now=now).bars
+    tape_daily = ss_bars.daily_from_minutes(minutes, now=now)
+    scored_somewhere = 0
+    for spec in ss_catalog.SPECS:
+        fires = ss_signals.history_fires(spec, bt.bars_for_spec(spec, barset, tape_daily))
+        for side in ("call", "put"):
+            row = next(r for r in payload["sides"] if (r["strategy_id"], r["side"]) == (spec.strategy_id, side))
+            u = row["underlying"]
+            n_fires = sum(1 for f in fires if f.side == side)
+            assert len(u["samples_bp"]) + sum(u["skipped"].values()) == n_fires, (spec.strategy_id, side)
+            scored_somewhere += len(u["samples_bp"])
+            for label in u["fold_labels"]:
+                assert (len(label) == 4) == (spec.timeframe in ("1d", "1w")), (spec.strategy_id, label)
+    assert scored_somewhere > 0, "no signal fired on the synthetic tape; this proved nothing"
+    ema = next(r for r in payload["sides"] if (r["strategy_id"], r["side"]) == ("S-EMA921M1", "call"))
+    assert len(ema["underlying"]["samples_bp"]) > 100
+
+
+def test_the_option_tier_lost_a_fire_between_the_library_and_the_book(real_world):
+    root, _days = real_world
+    data = bt.load_data(root, expected_splits=())
+    payload = bt.run(data, library=real_library())
+    from tbot.strategy_space import bars as ss_bars
+    from tbot.strategy_space import catalog as ss_catalog
+    from tbot.strategy_space import signals as ss_signals
+
+    webull = sorted((b for d in data.books.option_sessions for b in data.books.bars[d]), key=lambda b: b.ts)
+    minutes = ss_bars.from_bot_bars(webull)
+    now = bt.from_ns(bt.to_ns(minutes[-1].end)) + dt.timedelta(hours=1)
+    barset = ss_bars.build_barset(minutes, list(data.daily.bars), now=now).bars
+    daily = ss_bars.daily_from_minutes(minutes, now=now)
+    spec = next(s for s in ss_catalog.SPECS if s.strategy_id == "S-EMA921M1")
+    fires = ss_signals.history_fires(spec, bt.bars_for_spec(spec, barset, daily))
+    assert len(fires) > 5, "the Webull day produced no EMA crosses"
+    traded = 0
+    for side in ("call", "put"):
+        row = next(r for r in payload["sides"] if (r["strategy_id"], r["side"]) == ("S-EMA921M1", side))
+        o = row["option"]
+        assert len(o["samples_dollars"]) + sum(o["skipped"].values()) == sum(1 for f in fires if f.side == side)
+        assert sum(o["exit_reasons"].values()) == len(o["samples_dollars"])
+        traded += len(o["samples_dollars"])
+    assert traded > 0, "no fire became a lot; the wiring from the library to the book is broken"
+
+
+def test_a_weekend_fire_was_entered_before_the_next_session(real_world):
+    from tbot.strategy_space import catalog as ss_catalog
+    from tbot.strategy_space import signals as ss_signals
+
+    spec = next(s for s in ss_catalog.SPECS if s.strategy_id == "S-RSI35D")
+    friday = dt.date(2026, 3, 6)
+    fire = Fire("S-RSI35D", "call", session_for(friday).close)
+    got = ss_signals.actionable_at(spec, fire, next_session_open=bt.calendar_next_session_open)
+    assert got == et(dt.date(2026, 3, 9), 9, 45)                     # Monday, not Saturday
+    eve = Fire("S-RSI35D", "call", session_for(dt.date(2026, 11, 25)).close)       # Thanksgiving week
+    assert ss_signals.actionable_at(spec, eve, next_session_open=bt.calendar_next_session_open) == \
+        et(dt.date(2026, 11, 27), 9, 45)

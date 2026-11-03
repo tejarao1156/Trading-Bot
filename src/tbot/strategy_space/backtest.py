@@ -45,6 +45,7 @@ import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -126,6 +127,13 @@ def from_ns(ns: int) -> dt.datetime:
     return (_EPOCH + dt.timedelta(microseconds=int(ns) // 1_000)).astimezone(ET)
 
 
+@lru_cache(maxsize=None)
+def _session(day: dt.date):
+    """``session_for``, remembered by date. The calendar keeps eight years of schedules and this run
+    walks nine, so asking it afresh for each fire re-built a year's schedule on every sweep."""
+    return session_for(day)
+
+
 def calendar_next_session_open(day: dt.date) -> dt.datetime | None:
     """The open of the first session STRICTLY AFTER ``day``, from the exchange calendar.
 
@@ -136,7 +144,7 @@ def calendar_next_session_open(day: dt.date) -> dt.datetime | None:
     probe = day
     for _ in range(10):
         probe += dt.timedelta(days=1)
-        session = session_for(probe)
+        session = _session(probe)
         if session is not None:
             return session.open
     return None
@@ -191,7 +199,7 @@ def load_daily(data_dir: Path | str) -> DailyFile:
     closes: dict[dt.date, float] = {}
     not_a_session = 0
     for day in sorted(parsed):
-        session = session_for(day)
+        session = _session(day)
         if session is None:
             not_a_session += 1
             continue
@@ -351,7 +359,7 @@ def assemble_tape(ts_ns: np.ndarray, o: np.ndarray, h: np.ndarray, lo: np.ndarra
     close_ns = np.zeros(days.shape[0], dtype=np.int64)
     is_day = np.zeros(days.shape[0], dtype=bool)
     for k, d64 in enumerate(days):
-        session = session_for(d64.astype(object))
+        session = _session(d64.astype(object))
         if session is not None:
             open_ns[k], close_ns[k], is_day[k] = to_ns(session.open), to_ns(session.close), True
     inside = (ts_ns >= open_ns[inverse]) & (ts_ns < close_ns[inverse])
@@ -641,7 +649,7 @@ def discover_option_books(data_dir: Path | str, *, symbol: str = "TSLA") -> Opti
     book = BarBook(data_dir)
     bars: dict[dt.date, tuple[Any, ...]] = {}
     for day in sessions:
-        session = session_for(day)
+        session = _session(day)
         if session is None:
             continue
         as_of = dt.datetime.combine(day, dt.time(23, 59, 59), tzinfo=ET)
@@ -722,7 +730,7 @@ class OptionDay:
         position = np.argsort(np.asarray(eff, dtype=np.int64), kind="stable") if eff else np.zeros(0, int)
         self.snap_eff = np.asarray(eff, dtype=np.int64)[position]
         self.snap_rows = [kept[int(p)] for p in position]
-        session = session_for(day)
+        session = _session(day)
         self._open = to_ns(session.open) if session else 0
         self._close = to_ns(session.close) if session else 0
         self._by_occ: dict[str, np.ndarray] | None = None
