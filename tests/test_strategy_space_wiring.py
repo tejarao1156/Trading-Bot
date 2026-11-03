@@ -564,6 +564,39 @@ def test_the_risk_probe_named_a_rule_the_engine_would_not_have_applied(tmp_path)
         app.close()
 
 
+def test_an_order_on_a_long_stamped_quote_passed_r9(tmp_path):
+    """The per-contract age reaches the order, and the REAL risk engine reads it. A call whose venue
+    stamp is 1,500 s old (R9's limit is 1,200 s) is nominated with ``quote_age_s`` 1,500, and the
+    engine's own probe names R9; the same call stamped now passes. With a hard-coded zero on the order
+    (the book looks fresh whatever one contract's stamp says) the first would pass too."""
+    from tbot.engine import CycleResult
+    from tbot.ops.health import Level
+
+    for age_s, refused in ((1500, True), (0, False)):
+        app = _app(tmp_path / f"age{age_s}")
+        try:
+            at = FIRE_END + dt.timedelta(seconds=20)
+            base = _chain(at)
+            quotes = [dataclasses.replace(q, quoted_at=at - dt.timedelta(seconds=age_s))
+                      if q.right == "C" else q for q in base.quotes]
+            snapshot = dataclasses.replace(base, quotes=quotes)
+            rt = app.strategy_space
+            app.dashboard.venue_status = app._venue_status(_utc(at))
+            rt.readings(at, app._strategy_space_context())
+            result = CycleResult(at=at, level=Level.L4_FULL, market_open=True)
+            view = app_module.publish_view(
+                app.dashboard, snapshot, [], config=app.config,
+                confidence_ceiling=Level.L4_FULL.confidence_ceiling)
+            (intent,) = app_module._strategy_space_intents(
+                snapshot, result, config=app.config, state=app.dashboard, runtime=rt, view=view,
+                bar_stage=app.bar_stage)
+            assert intent.quote_age_s == pytest.approx(float(age_s))
+            codes = rt.probes.risk_check(intent, _utc(at), snapshot)
+            assert (codes is not None and "R9" in codes.split(",")) is refused, (age_s, codes)
+        finally:
+            app.close()
+
+
 def test_a_shadow_trade_was_judged_without_what_the_engine_knows(tmp_path):
     """The exit probe hands the shadow ladder what ``Engine._run_exits`` hands a held lot: the quote's
     age as the exit stage reads it, the spot, the minute volatility, the spot trail's trend and the
