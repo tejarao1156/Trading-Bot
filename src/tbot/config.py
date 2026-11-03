@@ -75,6 +75,10 @@ __all__ = [
     "R17_PINNED",
     "R17_ROLLBACK",
     "REAL_MONEY_VENUES",
+    "STRATEGY_SPACE_MODES",
+    "STRATEGY_SPACE_PINNED",
+    "STRATEGY_SPACE_RANGES",
+    "STRATEGY_SPACE_ROLLBACK",
     "TREND_MODES",
     "TREND_ROLLBACK",
     "ZERO_MEANS_TSLA_DIAL",
@@ -1731,6 +1735,54 @@ DEFAULTS: dict[str, Any] = {
     # flattens, WITHOUT the same-day-close exemption R17-SAME-DAY gives other proposers: a
     # multi-week hold cannot promise to be flat the same day a risk is identified. Bounds 1-10.
     "long_term_event_flatten_lead_days": 3,
+    # --- the strategy space (STRATEGY-SPACE, 3 Nov 2026) --- docs/strategy-space.md.
+    # The operator, 3 Nov 2026 (this is part of one message; the messages are copied whole into
+    # docs/strategy-space.md section 11): "I want you to
+    # do something like depending upon all the strategies you have to check each and every second
+    # on how each strategy is good, depending upon which strategy works you need to buy that
+    # particular strategies, and once you make money sell it, then you again parallelly check on
+    # other strategies which all will be working, which will be working good, rate the best, and
+    # you again you buy one." What is built: 18 entry signals ported from the quantjourney-bt
+    # example gallery run on TSLA's closed bars, each side validated on past data (the backtest
+    # file) and shadow-tracked live; a selector buys ONE contract for the best side that has
+    # EARNED it, sells it through the bot's own exit ladder, then ranks again.
+    #
+    # **NOT A MEASURED EDGE, and nothing here claims one.** These are textbook rules written for
+    # ETFs; the repository's own record is random entries losing about $4.58 a trade. The gate
+    # (30 trades, a Bonferroni-corrected lower bound above zero, stability across folds) exists
+    # so the bot does not pay again to learn that, and it is expected to refuse most or all
+    # sides on day one. A decision to run it on paper, not a finding.
+    #
+    # **Paper only, and enforced**: `STRATEGY_SPACE_PINNED` holds a prod profile (or any
+    # real-money venue's credentials) at OFF, whatever a row or a line says, and OFF means the
+    # strategy space reads, tracks and orders nothing. All seven keys are NEW, so no stale
+    # settings row can outrank them. Rollback needs no deploy and is ONE row to SET, not clear:
+    # `strategy_space_enabled` false (or `TBOT_STRATEGY_SPACE_ENABLED=false`), then a restart;
+    # `standing_rollback_rows` keeps it (and a `strategy_space_mode` row at `shadow`) from a bare
+    # `config_sync --apply`. Bounds: `STRATEGY_SPACE_RANGES` and `config_table.BOUNDS`.
+    "strategy_space_enabled": True,
+    # `act` places the orders; `shadow` evaluates and shadow-tracks every signal and never
+    # orders. An unreadable value is read as `shadow`, the reading that cannot order.
+    "strategy_space_mode": "act",
+    # Strategy-space entries per Eastern day (0 to 15; an int, in `_CEILINGS` so a sign typo
+    # refuses rather than loosens). The bot's own caps (R16's trades a day and the day's
+    # budget) still apply to these orders and bind first when they are tighter.
+    "strategy_space_max_fires_per_day": 6,
+    # One strategy-space position at a time. A constant by design (bounds 1 to 1, which the
+    # settings table cannot state as a range): the reader holds it at 1 and says so when a row
+    # or a line asks for more.
+    "strategy_space_max_open_positions": 1,
+    # The gate's sample floor (docs/strategy-space.md section 5; CLAUDE.md section 5): at
+    # least 30 closed trades or fires before a side may be bought. Bounds 30 to 500: it cannot
+    # go below the repository's floor.
+    "strategy_space_min_trades": 30,
+    # The gate's one-sided bound, z = 2.77: a Bonferroni correction over 36 hypotheses (18
+    # strategies x 2 sides) at a 10% family-wise error rate. Bounds 1.64 to 4.0. Pre-registered
+    # before any backtest ran; nothing was fitted to TSLA.
+    "strategy_space_bound_z": 2.77,
+    # Underlying tier only: the share of folds holding five or more fires in which the mean must
+    # be positive (stability across time). Bounds 0.5 to 1.0.
+    "strategy_space_min_fold_fraction": 0.6,
     # --- the MACD/RSI pages and the SPY/QQQ watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
     # The operator, 19 Oct 2026: "for each Tesla uh, QQQ and that, just create a page with these
     # things. And what all trades they are doing, just like the Tesla doing"; "just have a basic
@@ -2818,6 +2870,61 @@ names them so :mod:`tbot.storage.config_sync` leaves them. The one row that stop
 ``long_term_enabled`` false, then a restart.
 """
 
+STRATEGY_SPACE_MODES: tuple[str, ...] = ("act", "shadow")
+"""What ``strategy_space_mode`` may hold, from ANY source (STRATEGY-SPACE, 3 Nov 2026). Declared
+once: the settings table's format check, the environment's meaningless-value check and the one
+reader (``tbot.strategy_space.live.settings_from_config``) all read it. ``act`` places the orders;
+``shadow`` evaluates and shadow-tracks every signal and never orders. The values are exact
+lower-case words, and a reader that finds anything else runs ``shadow``."""
+
+STRATEGY_SPACE_RANGES: dict[str, tuple[float, float]] = {
+    "strategy_space_min_trades": (30, 500),
+    "strategy_space_bound_z": (1.64, 4.0),
+    "strategy_space_min_fold_fraction": (0.5, 1.0),
+}
+"""The closed range each strategy-space number may take, from ANY source (STRATEGY-SPACE).
+
+Declared once, here, and read by both doors exactly as :data:`MACD_RSI_RANGES` is:
+``config_table.BOUNDS`` (a shared settings row) and :data:`ENV_RANGES` (a ``TBOT_*`` line); the
+reader's own lock (``tbot.strategy_space.live``) holds the same numbers, and a test holds the two
+equal. The sample floor cannot go below 30 (CLAUDE.md section 5); the bound ``z`` runs from the
+one-sided 5% line (1.64) to 4.0; the fold fraction from a bare majority (0.5) to all folds (1.0).
+
+Two keys are deliberately NOT here. ``strategy_space_max_fires_per_day`` is a count in
+:data:`_CEILINGS` (a sign typo refuses rather than loosens) with its settings-row bound in
+``config_table.BOUNDS`` directly, as ``macd_rsi_max_fires_per_day`` is.
+``strategy_space_max_open_positions`` is a constant by design (one position at a time, bounds
+1 to 1): the settings table refuses a degenerate range (``test_every_bound_admits_a_whole_range_
+and_not_a_single_point``), so the reader holds it at 1 and says so when a source asks for more.
+"""
+
+STRATEGY_SPACE_PINNED: dict[str, Any] = {"strategy_space_enabled": False}
+"""Keys a PROD profile runs at exactly this value, whatever any source says (STRATEGY-SPACE).
+
+The strategy space is the paper account's own decision (the operator's, 3 Nov 2026) and rests on
+no measured edge, so a prod profile -- or any real-money venue's credentials, which force it --
+runs it OFF at every door (a ``TBOT_*`` line, a settings row and the boot's own path), and OFF
+means it reads, tracks and orders nothing. A separate dict from :data:`PROD_PINNED` on purpose, as
+:data:`MACD_RSI_PINNED` is: that one is held to an exact equality by
+``test_the_prod_pins_and_floors_come_from_the_documented_rollback``. :func:`enforce_profile`
+applies it after the environment AND after the settings table, judged with ``is not`` so a ``0``
+or a string does not slip by.
+"""
+
+STRATEGY_SPACE_ROLLBACK: dict[str, Any] = {"strategy_space_enabled": False,
+                                           "strategy_space_mode": "shadow"}
+"""The rows that put the bot back as it was (STRATEGY-SPACE): the switch off, or the mode at
+``shadow`` (still reads and tracks, never orders).
+
+Rows to **keep**, not to clear, for the reason :data:`MACD_RSI_ROLLBACK`'s are: the built-in
+defaults (ON, ``act``) ARE the paper decision, so deleting a row re-seeds them and silently undoes
+the rollback -- and an undone ``shadow`` row is the dangerous direction, an order placed that the
+operator had stopped. Both keys are NEW, so no old default can have seeded a stale copy and a row
+at one of these values is always the operator going back. :func:`standing_rollback_rows` names
+them (judged by exact type and value) so :mod:`tbot.storage.config_sync` leaves them. The one row
+that stops a new entry is ``strategy_space_enabled`` false, then a restart.
+"""
+
 EARNINGS_BLACKOUT_MODES: tuple[str, ...] = ("full", "same_day")
 """What ``earnings_blackout_mode`` may hold, from ANY source (R17-SAME-DAY, 19 Oct 2026). Declared
 once: the settings table's format check, the environment's meaningless-value check and the one
@@ -3132,6 +3239,9 @@ ENV_RANGES.update(LONG_TERM_RANGES)
 """LONG-TERM's nine dials bound a ``TBOT_*`` line exactly as they bound a settings row."""
 """The MACD/RSI watcher's numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
 
+ENV_RANGES.update(STRATEGY_SPACE_RANGES)
+"""STRATEGY-SPACE's three numbers bound a ``TBOT_*`` line exactly as they bound a settings row."""
+
 
 def _in_range(env_name: str, key: str, value: Any) -> Any:
     """``value``, or the shipped default -- said at ERROR -- if it is outside
@@ -3267,6 +3377,7 @@ _CEILINGS = frozenset({
     "opening_drive_budget_share",
     "opening_drive_max_fires_per_day",
     "macd_rsi_max_fires_per_day",
+    "strategy_space_max_fires_per_day",
     "opening_drive_end_min",
     "opening_drive_max_bar_age_s",
     "max_dte",
@@ -3413,6 +3524,15 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
             return normal
         why = f"is not one of {list(EARNINGS_BLACKOUT_MODES)}"
         replacement = R17_PINNED["earnings_blackout_mode"]
+    elif key == "strategy_space_mode":
+        # STRATEGY-SPACE: an unreadable mode is NEVER read as the nearest real one. It is refused
+        # at ERROR and read as `shadow`, the reading that tracks every signal and cannot order --
+        # not as the shipped `act`, which would place the orders the line was meant to stop.
+        normal = str(value).strip().lower()
+        if normal in STRATEGY_SPACE_MODES:
+            return normal
+        why = f"is not one of {list(STRATEGY_SPACE_MODES)}"
+        replacement = "shadow"
     elif key == "chart_gate_mode":
         # An unreadable mode is NEVER read as the nearest real one (CHART-GATE): it is refused at
         # ERROR and the shipped default stands. (A prod profile pins `veto` after this.)
@@ -3502,6 +3622,13 @@ def standing_rollback_rows(config: Mapping[str, Any],
     # operator's decision.
     kept |= frozenset(k for k, v in LONG_TERM_ROLLBACK.items()
                       if k in rows and rows[k] == v)
+    # STRATEGY-SPACE (3 Nov 2026): the way back is one row (`strategy_space_enabled` false), or a
+    # `strategy_space_mode` row at `shadow` (still reads and tracks, never orders). Both keys are
+    # NEW, so no old default can have seeded a stale copy, and a bare `--apply` would delete the
+    # row and re-seed ON / `act` -- an order placed that the operator had stopped. Judged by exact
+    # type and value (a bool with `is`, the mode as the exact string), so a 0 is not a rollback.
+    kept |= frozenset(k for k, v in STRATEGY_SPACE_ROLLBACK.items()
+                      if k in rows and type(rows[k]) is type(v) and rows[k] == v)
     # R17-SAME-DAY (19 Oct 2026): the way back is one row (`earnings_blackout_mode` full), a NEW
     # key with no stale seeded copy; a bare `--apply` would delete it and re-seed `same_day`.
     kept |= frozenset(k for k, v in R17_ROLLBACK.items()
@@ -3806,6 +3933,16 @@ def enforce_profile(cfg: dict[str, Any],
                 log.warning(
                     "prod: %s=%r is the paper account's long-term strategy; using %r. The "
                     "operator's long-term rule runs on paper only", key, cfg[key], pinned)
+                cfg[key] = pinned
+        # STRATEGY-SPACE (3 Nov 2026): the operator's strategy space is the paper account's own
+        # decision and rests on no measured edge. A prod profile (or any real-money venue's
+        # credentials) runs it OFF at every door, and OFF reads, tracks and orders nothing. Judged
+        # with `is not`, so a `0` or a string does not slip by.
+        for key, pinned in STRATEGY_SPACE_PINNED.items():
+            if key in cfg and cfg[key] is not pinned:
+                log.warning(
+                    "prod: %s=%r is the paper account's strategy space; using %r. The strategy "
+                    "space runs on paper only", key, cfg[key], pinned)
                 cfg[key] = pinned
         # R17-SAME-DAY (19 Oct 2026): opening R17's earnings blackout to same-day trades is the
         # paper account's own decision and rests on no measurement. A prod profile (or any
