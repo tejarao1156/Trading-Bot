@@ -479,6 +479,26 @@ def test_a_backtest_that_was_not_ok_still_served_its_samples():
         "samples from a file that did not validate were used"
 
 
+def test_a_fire_the_backtest_already_holds_was_counted_again_from_the_shadow_book():
+    opt29 = shaped(29, 30.0, 10.0)
+    inside = shadow(30.0, n=1)                                        # entered 3 Nov (ET)
+    inside = ShadowTrade(**{**vars(inside), "bar_end": dt.datetime(2026, 10, 29, 10, 0, tzinfo=ET),
+                            "entry_at": dt.datetime(2026, 10, 29, 10, 1, tzinfo=ET),
+                            "exit_at": dt.datetime(2026, 10, 29, 10, 30, tzinfo=ET)})
+    after = shadow(30.0, n=2)                                         # entered 3 Nov
+    bt = backtest(bt_side(dollars=opt29, olast=dt.date(2026, 10, 29), **UNDER_OK))
+    # The default is the spec: every closed, fresh shadow trade is pooled.
+    assert run_table(bt, [inside, after])[(SID, "call")].n == 31
+    # With the backtest's window end given, the trade the recorded books already hold is not counted twice.
+    out = run_table(bt, [inside, after], exclude_shadow_through=dt.date(2026, 10, 29))[(SID, "call")]
+    assert out.tier == "option" and out.n == 30, "the 29 + 1 new trade make 30"
+    assert run_table(bt, [inside], exclude_shadow_through=dt.date(2026, 10, 29))[(SID, "call")].tier \
+        == "underlying", "a trade inside the backtest window made the 30th option sample"
+    # The day itself is excluded and the next day is not.
+    assert run_table(bt, [after], exclude_shadow_through=dt.date(2026, 11, 3))[(SID, "call")].n == 60
+    assert run_table(bt, [after], exclude_shadow_through=dt.date(2026, 11, 2))[(SID, "call")].n == 30
+
+
 def test_the_windows_were_dropped_from_the_table():
     opt = shaped(30, 30.0, 10.0)
     out = run_table(backtest(bt_side(dollars=opt, **UNDER_OK)), [shadow(5.0)])[(SID, "call")]

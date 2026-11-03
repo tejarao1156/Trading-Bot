@@ -361,9 +361,11 @@ class _Shadow:
     last: dt.date | None = None
 
 
-def _shadow_pool(trades: Sequence[ShadowTrade]) -> dict[SideKey, _Shadow]:
+def _shadow_pool(trades: Sequence[ShadowTrade], through: dt.date | None = None
+                 ) -> dict[SideKey, _Shadow]:
     """The closed, fresh-quote trades by side. An open trade, a trade flagged stale and a trade with no
-    readable result are not evidence (docs/strategy-space.md section 6)."""
+    readable result are not evidence (docs/strategy-space.md section 6). With ``through``, a trade
+    entered on or before that market date is left out too (see :func:`table`)."""
     pool: dict[SideKey, _Shadow] = {}
     for t in trades:
         if not t.closed or t.stale_quotes or not _finite(t.pnl_dollars):
@@ -375,6 +377,8 @@ def _shadow_pool(trades: Sequence[ShadowTrade]) -> dict[SideKey, _Shadow]:
             # not evidence. Skipped (never guessed at), and the rest of the table is still built.
             log.error("shadow trade %s %s %s has a naive timestamp; left out of the evidence",
                       t.strategy_id, t.side, t.bar_end)
+            continue
+        if through is not None and opened <= through:
             continue
         slot = pool.setdefault((t.strategy_id, t.side), _Shadow())
         slot.pnls.append(float(t.pnl_dollars))               # type: ignore[arg-type]
@@ -390,8 +394,8 @@ def _span(*pairs: tuple[dt.date | None, dt.date | None]) -> tuple[dt.date | None
 
 
 def table(backtest: BacktestEvidence, shadow_closed: Sequence[ShadowTrade], *, z: float,
-          min_trades: int, min_fold_fraction: float,
-          strategy_ids: Sequence[str] | None = None) -> dict[SideKey, SideEvidence]:
+          min_trades: int, min_fold_fraction: float, strategy_ids: Sequence[str] | None = None,
+          exclude_shadow_through: dt.date | None = None) -> dict[SideKey, SideEvidence]:
     """The verdict for every known side (docs/strategy-space.md sections 4, 5 and 6).
 
     The option-tier pool of a side is the backtest's ``samples_dollars`` plus the ``pnl_dollars`` of
@@ -403,11 +407,17 @@ def table(backtest: BacktestEvidence, shadow_closed: Sequence[ShadowTrade], *, z
 
     ``strategy_ids`` (optional) names the strategies the caller wants a row for; every side of each
     that is not otherwise known comes back ``NO_EVIDENCE`` with the reason.
+
+    ``exclude_shadow_through`` (optional, default: none) is a market date; a shadow trade entered on
+    or before it is not pooled. The spec pools every closed non-stale shadow trade, and that stays the
+    default. Use it when the backtest file was generated over days the shadow book also graded: the
+    recorded books hold those very fires, so pooling both counts each fire twice. Pass the last date
+    of the backtest's option window (``BacktestSide.option_last``).
     """
     floor, _ = _floor(min_trades)
     ok = backtest.status == "ok"
     sides = dict(backtest.sides) if ok else {}
-    pool = _shadow_pool(shadow_closed)
+    pool = _shadow_pool(shadow_closed, exclude_shadow_through)
     keys: set[SideKey] = set(sides) | set(pool)
     for sid in strategy_ids or ():
         keys.update((sid, s) for s in SIDES)
