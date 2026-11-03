@@ -162,7 +162,7 @@ Test: `test_the_option_replay_never_sold_a_quick_profit`.
 
 | Key | Meaning |
 |---|---|
-| `sides[].underlying.samples_bp` | One number per scored fire, bp, hurdle subtracted. In time order. |
+| `sides[].underlying.samples_bp` | One number per scored fire, bp, hurdle subtracted. In time order. `first` and `last` are the first and last entry dates. |
 | `sides[].underlying.fold_labels / fold_means / fold_counts` | Qualifying folds only (5 or more fires). |
 | `sides[].underlying.folds_below_min` | `{folds, fires}` left out of the fold lists. |
 | `sides[].underlying.n_non_overlapping` | See section 4. |

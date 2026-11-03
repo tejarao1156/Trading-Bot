@@ -328,10 +328,10 @@ def test_a_stale_signal_was_bought_late(tmp_path):
     stale = bt.score_underlying([fire_at(days[3], 10, 5)], tape=tape, side="call", intraday=True,
                                 actionable=bar_end_actionable, hurdle_bp=0.0)
     assert stale.samples_bp == [] and stale.skipped["no_bar_inside_the_action_window"] == 1
-    # One missing minute is inside the 2-minute window: the next bar that printed is the entry.
-    ok = bt.score_underlying([fire_at(days[3], 10, 4)], tape=tape, side="call", intraday=True,
+    # Two minutes late is the edge of the window: the next bar that printed (10:09) is the entry.
+    ok = bt.score_underlying([fire_at(days[3], 10, 7)], tape=tape, side="call", intraday=True,
                              actionable=bar_end_actionable, hurdle_bp=0.0)
-    assert len(ok.samples_bp) == 1
+    assert ok.samples_bp == [pytest.approx(bp(price(3, 39), price(3, 100)), rel=1e-9)]
 
 
 def test_a_missing_exit_minute_was_filled(tmp_path):
@@ -506,7 +506,10 @@ def test_the_selection_prefilter_changed_the_pick(tmp_path):
                 book_contract(right="P", strike=395, expiry=day + dt.timedelta(days=60), bid=2.88, ask=2.90,
                               delta=-0.33),
                 book_contract(right="C", strike=400, expiry=day + dt.timedelta(days=1), bid=3.5, ask=4.0,
-                              delta=0.5)]
+                              delta=0.5),
+                # the only put in the nearest expiry that passes: a LOW delta (0.12), still inside the band
+                book_contract(right="P", strike=380, expiry=day + dt.timedelta(days=7), bid=0.98, ask=1.00,
+                              delta=-0.12)]
     for m in (4, 5):
         rows += snapshot_rows(day, et(day, 10, m), far_only, spot=400.0)
     write_book(tmp_path, day, rows)
@@ -525,6 +528,8 @@ def test_the_selection_prefilter_changed_the_pick(tmp_path):
     assert picked > 0, "the random chain never produced a pick, so this proves nothing"
     far = od.pick(5, "C", cfg, budget)
     assert far is not None and far[0].expiry == day + dt.timedelta(days=30), "the far expiry was not reached"
+    low = od.pick(5, "P", cfg, budget)
+    assert low is not None and low[0].occ_symbol.endswith("P00380000"), "a low-delta pick was lost"
 
 
 # ------------------------------------------------------------------ the option tier
