@@ -9,6 +9,7 @@ weeks.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
 import pytest
@@ -262,6 +263,32 @@ def test_a_forming_daily_bar_reached_the_bar_set():
     assert len(bs.bars["1d"]) == 59
     after = B.build_barset(mins, daily, now=_eod(SUMMER))
     assert len(after.bars["1d"]) == 60
+
+
+def test_a_daily_bar_with_an_early_end_stamp_was_called_a_completed_session():
+    # A source that stamps a daily bar's end at the open (or at midnight) must not make a
+    # session that is still trading look finished: the calendar decides, not the stamp.
+    days = list(session_days(60, SUMMER))
+    daily = daily_bars(days, [100.0 + i for i in range(60)])
+    daily[-1] = dataclasses.replace(daily[-1], end=_at(SUMMER, 9, 30))
+    bs = B.build_barset(minute_bars(SUMMER)[:90], daily, now=_at(SUMMER, 11, 0))
+    assert len(bs.bars["1d"]) == 59, "today's bar is not closed until the session ends"
+    week = _week(dt.date(2026, 10, 26))
+    bars = daily_bars(week, [100.0, 101.0, 102.0, 103.0, 104.0])
+    bars[-1] = dataclasses.replace(bars[-1], end=_at(week[-1], 9, 30))
+    assert B.weekly_from_daily(bars, now=_at(week[-1], 11, 0)) == [], \
+        "Friday is still trading: the week is not complete"
+    assert len(B.weekly_from_daily(bars, now=_at(week[-1], 16, 0))) == 1
+
+
+def test_extended_hours_minutes_reached_the_one_minute_series():
+    pre = Bar(start=_at(SUMMER, 9, 29), end=_at(SUMMER, 9, 30), open=500, high=500, low=500,
+              close=500, volume=1.0)
+    post = Bar(start=_at(SUMMER, 16, 0), end=_at(SUMMER, 16, 1), open=500, high=500, low=500,
+               close=500, volume=1.0)
+    bs = B.build_barset([pre, *minute_bars(SUMMER), post], [], now=_eod(SUMMER))
+    assert len(bs.bars["1m"]) == 390 and max(b.high for b in bs.bars["1m"]) < 200
+    assert bs.bars["1m"][0].start == _at(SUMMER, 9, 30)
 
 
 def test_the_bar_set_carried_a_bar_that_had_not_closed():

@@ -27,9 +27,11 @@ Warm-up (rule 4)
 ----------------
 Until `spec.warmup_bars` closed bars of the series the spec names exist, `evaluate`
 refuses both sides with "warm-up: need N daily bars, have M". Nothing is estimated and
-nothing is filled. The numbers are the pre-registered ones. For ten of the eighteen the
-table counts the bars needed for the current reading only, so the first bar after warm-up
-cannot fire (see the first-bar rule above).
+nothing is filled. The numbers are the pre-registered ones. For twelve of the eighteen
+(the RSI, momentum, Donchian, Bollinger, EMA, hourly-SMA and MACD signals and the weekly
+RSI) the table counts the bars needed for the current reading only, so the first bar after
+warm-up cannot fire (see the first-bar rule above); the three moving-average crosses count
+one more bar and can fire on their first.
 
 Stale and forming bars
 ----------------------
@@ -57,17 +59,20 @@ The indicator library `quantjourney_ti` 0.3.2 is a separate MIT package; its num
   FIRST value rather than a mean, for the 12 and 26 lines and again for the 9-line signal.
   `tbot.compute.indicators.macd` seeds with means, so it is NOT used.
 
-EMA seeding makes a value depend on how much history precedes it. `evaluate` uses all the
-history it is given. Two histories that differ in their first bars agree on an EMA-based
-value to within `(1-a)**k` of the seed error after `k` bars, `a = 2/(n+1)`: for the slow
-MACD line (n=26) 270 bars give 1e-9 and for the 21-bar EMA 220 bars do. Give these two
+A recursive indicator makes a value depend on how much history precedes it. `evaluate`
+uses all the history it is given. Two histories that differ in their first bars agree on an
+EMA-based value to within `(1-a)**k` of the seed error after `k` bars, `a = 2/(n+1)`: for the
+slow MACD line (n=26) 270 bars give 1e-9 and for the 21-bar EMA 220 bars do. Give these two
 signals at least 300 bars (`test_a_short_history_moved_an_ema_signal_more_than_documented`).
-SMA, RSI-seeded-by-mean windows and the breakout levels depend only on their own window or,
-for Wilder's RSI, on a recursion that forgets at 13/14 per bar; the same bound applies.
+Wilder's RSI forgets at 13/14 per bar, so the same 300 bars bound it too; the SMAs, the
+Bollinger band and the breakout levels depend on their own window only.
 
 Known limits: a hole inside a daily or 30-minute series shifts a windowed indicator by one
 bar (the builders in `bars.py` never emit a hole inside a bucket, but they do drop whole
-buckets and sessions); the session-open check above is the only continuity test here.
+buckets and sessions). The only continuity tests here are the session-open check above and
+the check that the daily bar of the PRIOR session exists for the two daily-level signals.
+Closedness is `bar.end <= as_of`: the caller must pass only 1-minute bars the venue has
+finalised (`bar_stage.trading_series` serves a minute 5 seconds after it ends).
 """
 
 from __future__ import annotations

@@ -33,6 +33,7 @@ from collections.abc import Iterable, Sequence
 from functools import lru_cache
 
 from tbot.compute.timeto import market_date
+from tbot.data.bars import Bar as BotBar
 from tbot.market_calendar import ET, Session, session_for
 from tbot.strategy_space.types import Bar, BarSet
 
@@ -65,7 +66,7 @@ def _finite(*values: float) -> bool:
     return all(math.isfinite(v) for v in values)
 
 
-def from_bot_bars(minutes: Iterable[object]) -> list[Bar]:
+def from_bot_bars(minutes: Iterable[BotBar]) -> list[Bar]:
     """Adapt `tbot.data.bars.Bar` (its `ts` is the bar's OPEN stamp) to `types.Bar`.
 
     `start` is `ts` and `end` is `ts` plus one minute, so a bar stamped 09:30 closes at
@@ -74,13 +75,11 @@ def from_bot_bars(minutes: Iterable[object]) -> list[Bar]:
     """
     out: list[Bar] = []
     for m in minutes:
-        ts = _aware(m.ts, "bar timestamp")  # type: ignore[attr-defined]
-        start = ts.astimezone(ET)
-        volume = m.volume  # type: ignore[attr-defined]
+        start = _aware(m.ts, "bar timestamp").astimezone(ET)
         out.append(Bar(
             start=start, end=start + _ONE_MINUTE,
-            open=m.open, high=m.high, low=m.low, close=m.close,  # type: ignore[attr-defined]
-            volume=volume if volume is not None and math.isfinite(volume) else None))
+            open=m.open, high=m.high, low=m.low, close=m.close,
+            volume=m.volume if m.volume is not None and math.isfinite(m.volume) else None))
     return out
 
 
@@ -155,8 +154,10 @@ def daily_from_minutes(minutes: Sequence[Bar], *, now: dt.datetime) -> list[Bar]
     out: list[Bar] = []
     for day in _days_of(by_start.values()):
         s = _session(day)
-        if s is None or now < s.close:
+        if s is None:
             continue
+        # All of the session's minutes must be present AND closed, so the last one has
+        # ended: a session still in progress can never pass.
         open_utc = s.open.astimezone(dt.UTC)
         group = [by_start.get(open_utc + i * _ONE_MINUTE) for i in range(s.minutes)]
         if any(g is None for g in group):
