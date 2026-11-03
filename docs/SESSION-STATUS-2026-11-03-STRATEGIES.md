@@ -1,12 +1,13 @@
 # Strategy space — status (single source of truth for this task)
 
 **Started:** Tue 3 Nov 2026, 00:18 ET. **Market opens:** 09:30 ET.
-**Last updated:** 05:02 ET (read from the clock).
-**Current phase:** 4 of 6 — integrating. All 6 build groups finished (build → adversarial
-review → fix, each) at ~04:58 ET. An integration fork is merging the 6 final branches,
-applying two cross-group patches and 5 doc corrections, running the real backtest
-read-only, and running one full suite. Next: independent (Opus) verifier, then merge to
-`base_tsla`, then restart while flat — all before 09:30.
+**Last updated:** 08:00 ET (read from the clock).
+**Current phase:** DONE, live before the open. Merged to `base_tsla` at `98f3aca`
+(strategy space itself at `2410b59`), restarted while flat at 07:55 ET. Boot log confirms
+`strategy_space ON`, gate result 0 of 36 sides eligible today. The Strategies page
+(`/api/strategies`) writes its view only on in-session cycles (`docs/strategy-space.md`
+§14.1, pre-registered, not a bug) — it will show real boxes starting at the first cycle
+after 09:30 ET. Remaining: watch read-only through the session; the after-close review.
 
 Everything about this task goes here, so nothing is forgotten: what each
 strategy is, what was decided and why, what was built, what was tested, what
@@ -174,8 +175,8 @@ bot can do.
 | 2 | Design: signal library, backtest, selector, page; file-disjoint build groups | 01:15 | Next |
 | 3 | Build in parallel (Sonnet 5.5, max effort), each with an adversarial review | 04:30 | **Done 04:58** |
 | 4 | Run the backtest on the real history; fill each box's numbers | 05:30 | Running (integration fork) |
-| 5 | Independent verifier: full suite, mutation tests, trial merge | 07:30 | Next |
-| 6 | Merge one at a time, restart while flat, check the page and boot log | 09:00 | — |
+| 5 | Independent verifier: full suite, mutation tests, trial merge | 07:30 | **Done 07:53** (safe_to_merge: true) |
+| 6 | Merge one at a time, restart while flat, check the page and boot log | 09:00 | **Done 07:55-08:00** |
 | Open | Watch read-only, record each strategy's signals and shadow results | 09:30-16:00 | — |
 | Close | After-action review per strategy; improvements the same night | 16:05+ | — |
 
@@ -332,3 +333,46 @@ one full suite → independent verifier (Opus) → merge → restart while flat.
   `backtest.py` except the CLI script. Full suite relaunched properly (output to a file,
   real exit code captured directly, no masking pipe) — running now, ETA ~82 min from
   ~06:37 ET (≈07:59 ET).
+- 07:41 **Full suite clean**: 15,587 passed, 18 skipped, 6 xfailed, 0 failed, 3705.62s,
+  real exit code 0. Integration side fully done: branch `strategy-space-integration-2026-11-03`
+  @ `e95ae7b`, zero conflicts, both cross-group patches + all 5 doc edits applied, dead-symbol
+  guard green, ruff clean.
+- 07:42-07:53 **Independent (Opus) safety verifier**, scoped to the integrated diff against
+  `a00654c` (not a full re-run of the hour-long suite): traced the code directly rather than
+  trusting the design doc or the builders' claims. Confirmed additive-only (zero changed lines
+  in `risk/`, `engine.py`, `broker/`); confirmed not a second path to trading (every
+  strategy-space intent flows through the same per-candidate `evaluate()` as every other
+  proposer, same cost gate/R16/R17/R21, same exit ladder, counted in the same trade/spend
+  counters); confirmed `STRATEGY_SPACE_PINNED` enforced in `enforce_profile` identically to
+  `LONG_TERM_PINNED`/`MACD_RSI_PINNED` (tested: env var and settings-row overrides both forced
+  back to False on a prod profile); confirmed the dashboard stays read-only (`GET
+  /api/strategies` only, covered by the existing write-endpoint guard test); confirmed the gate
+  implementation matches §5 exactly (n≥30 floor, z=2.77 Bonferroni bound, fold check). Ran a
+  scoped 42-file pytest pass: 1,826 passed, 0 failed. Ruff clean. **Verdict: safe_to_merge:
+  true.** Non-blocking notes: paper defaults to `strategy_space_mode="act"` (places real paper
+  orders once a side clears the gate, not shadow-only by default); shares R16's $1,500 daily
+  budget with the other proposers by design; its own 6-fires/day cap counts fills only (same as
+  MACD/RSI); `daily_bars` shares a per-host breaker with the existing daily-closes reader.
+- 07:53-07:55 **Merged to `base_tsla`** at `2410b59` (`--no-ff`, zero conflicts — base_tsla had
+  not moved from `a00654c` since the branch was cut, so this was a clean fast-forward-shaped
+  merge). Confirmed flat (`[]` open positions) three times across the merge window. Restarted
+  the live service while flat via `launchctl kickstart -k` at 07:55:3x ET — old process released
+  its instance lock cleanly, new process (PID 69845) came up, Postgres mirror reconnected.
+- 07:56-08:00 **Boot and health confirmed**: boot log prints the full `strategy_space ON`
+  status line named in CLAUDE.md's new block — mode, mirror-source cross-check, the gate's own
+  numbers, eligible sides today (0 of 36), the honesty caveat, every value and its source.
+  `/api/status` shows `run_state: live`, heartbeat current, cycles advancing. `/api/strategies`
+  correctly reports "not available yet" — confirmed in the code (`live.py`'s `after()`) that
+  `view.json` is written only on in-session cycles, exactly as pre-registered in
+  `docs/strategy-space.md` §14.1 ("written by G3b each **in-session** cycle") — not a bug; the
+  page will show real boxes from the first cycle after 09:30 ET.
+- 07:57-08:00 **Documentation closed out**: added the STRATEGY-SPACE block to CLAUDE.md
+  section 4 (operator's verbatim words, what was built, the prod pin, the honest day-one gate
+  result, rollback) and committed this status file, `98f3aca`. Logged a board note via
+  `board_note.py` (and fixed two accidental stray `--help` entries from a wrong first call,
+  in `docs/audit/archive/JOURNAL.md` and `docs/audit/research/launch/FRIDAY-RUNBOOK.md`).
+  `docs/BUILD-STATUS.md` is auto-generated and left untouched per its own convention.
+- **08:00 ET: done, live, before the open.** Total time 00:18-08:00 ET (≈7h40m), with 89
+  minutes of buffer left before 09:30. Next: watch read-only through the session (per the
+  operator's ask); after the close, work out why each strategy did or didn't fire and record
+  it the same night.
