@@ -231,6 +231,18 @@ bar time, fired or not); the possible buy now (contract, ask, cost gate
 result); evidence per side (tier, n, mean, bound, folds, status); shadow
 results; rank. Every live value shows its age, and stale values look stale.
 
+**Two declared UI departures (3 Nov 2026).** The source is printed as plain
+text, not a link — the repository's own link lock
+(`test_no_control_exists_anywhere_on_the_page`) forbids any outbound link
+except the data tab, and relaxing that is an operator decision, not G4's to
+make unilaterally. The possible buy is shown once, in a single "Now" block
+above the boxes (with its own priced-at timestamp per direction), not
+repeated inside each of the 60-odd side boxes.
+
+`GET /api/strategies` also serves four keys beyond what section 13
+originally specified: `enabled`, `market_closed`, `cycle_seconds`, and
+`box_counts`.
+
 ## 9. Configuration, limits, rollback
 
 New keys (paper defaults; each has bounds; a prod profile pins the first one
@@ -249,6 +261,28 @@ false whatever a row or a line says):
 Rollback needs no deploy: set `strategy_space_enabled` false (or
 `TBOT_STRATEGY_SPACE_ENABLED=false`), then restart. All keys are new, so no
 stale row needs clearing at deployment.
+
+**What each switch actually stops (3 Nov 2026).** `strategy_space_mode`
+`shadow` stops the orders only: every signal is still read and
+shadow-tracked, so evidence keeps accumulating. `strategy_space_enabled`
+`false` stops everything — the reading and the shadow-tracking too — so
+rollback by this switch also stops evidence collection, not only orders.
+This is a declared departure from the rollback described above (which
+named only the order path); it is kept because evidence collected while a
+rollback is in force is not trustworthy evidence of the switch's own
+effect.
+
+**Two-provider comparison, disclosed (3 Nov 2026).** S-PULLBACK and
+S-BRK20D compare a Webull one-minute close against a stockanalysis.com
+daily close — two vendors in one comparison, which section 2's "never mix
+sources inside one snapshot" rule exists to catch. Each cycle the daily
+vendor's last completed close is checked against the Webull book's own
+last close of that session; a disagreement above 1% refuses both specs for
+that cycle and states both numbers. A pair that cannot be measured (no
+Webull bar yet, or Webull's last bar more than 5 minutes before the bell)
+is marked UNCHECKED and the specs still run — refusing on an unmeasurable
+pair was rejected because it would starve both signals after any ordinary
+recorder gap. The boot line states that this comparison mixes providers.
 
 ## 10. Not claimed
 
@@ -339,9 +373,21 @@ def run(data: BacktestData, *, specs=SPECS, z=DEFAULT_BOUND_Z, min_trades=MIN_TR
         min_fold_fraction=DEFAULT_MIN_FOLD_FRACTION) -> dict    # the JSON of section 14.2
 def measure_hurdle_bp(...) -> tuple[float, dict]                # value + provenance
 ```
-CLI: `python scripts/strategy_space_backtest.py --data-dir DIR --out PATH`.
-It opens every store read-only and never writes under `--data-dir`.
+CLI: `python scripts/strategy_space_backtest.py --data-dir DIR --out PATH
+(--float-in-force N | --declared-capital)`. Exactly one of the last two is
+required (positive, finite; there is no default, so a run cannot silently
+price itself off the pre-FRIDAY-MODE $400 budget); the console's last line
+prints the per-contract budget and which of the two set it. It opens every
+store read-only and never writes under `--data-dir`.
 Default output: `src/tbot/strategy_space/evidence/backtest.json` (committed).
+**Integration note (3 Nov 2026):** at fix time G2 found the pre-registered
+entry rule slightly wider than the live engine's own session-end flatten
+(`tbot.risk.exits.too_late_to_open`): both tiers now refuse an entry the
+live engine would refuse, which drops the 15:39 bar start (1 of 390 entry
+minutes a day) and the last 21 minutes of a 13:00 early close. This is a
+real, if small, change from what was pre-registered before any result was
+read, recorded here because it changes what the backtest measures; detail
+and the exact counters are in `docs/strategy-space-backtest.md`.
 
 ### evidence.py, selector.py, shadow.py, log.py — group G3a
 
