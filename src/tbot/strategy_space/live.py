@@ -11,7 +11,8 @@ stability across folds) exists so the bot does not pay again to learn that, and 
 refuse most or all sides on day one. Nothing here claims an edge.
 
 The three stages, in the order a cycle runs them (``Application.run_once`` calls each in its own
-``try``; none of them raises into the loop):
+``try``; none of them raises into the loop). The readings run just before the engine ticks (they
+need this cycle's venue reading for the money gate) and the after-stage just after it:
 
 1. :meth:`StrategySpaceRuntime.readings` -- after ``bar_stage.refresh(at)`` and before the engine
    proposes: build the closed-bar set (the Webull one-minute book, the earlier sessions the bar book
@@ -21,10 +22,11 @@ The three stages, in the order a cycle runs them (``Application.run_once`` calls
    its own ``try``: the selector picks among the fires whose side has earned its place, and the
    pick becomes ONE ``OrderIntent`` for the contract the opening drive's own selection returns.
 3. :meth:`StrategySpaceRuntime.after` -- every in-session cycle, EVEN WHEN the engine did not call
-   ``propose`` (halted, too late to open, cooled off): open a shadow trade for each fire, step the
-   open ones through the real exit ladder, append the fires to ``result.signal_readings`` and write
-   ``view.json``. Without this the shadow book would stop exactly when the bot stops trading, which
-   is the 2 Nov failure the shadow book exists to end.
+   ``propose`` (halted, too late to open, cooled off): step the open shadow trades through the real
+   exit ladder, open one for each fire, append the fires to ``result.signal_readings``, write
+   ``view.json``. Without this
+   the shadow book would stop exactly when the bot stops trading, which is the 2 Nov failure the
+   shadow book exists to end.
 
 **Writers and readers (CLAUDE.md "upstream and downstream").** Inputs: the Webull bar book
 (``bar_stage``, written by ``bar_stage.refresh`` each cycle), the bar recorder's files under
@@ -38,8 +40,10 @@ are files keyed on natural keys; the lots this strategy opened are re-derived fr
 view is rebuilt on the next cycle. **Per venue:** the strategy is one book, and ``real_money_refusal``
 (the very question the drive and MACD/RSI ask) is checked before anything is read or ordered.
 
-Imports of the other strategy-space modules happen inside functions, so this module imports
-without them.
+The other groups' functions (the signal library, the evidence gate, the selector, the shadow
+book, the fire log) are named once, in :data:`LIBRARY`, and called through it; a test hands the
+runtime a scripted one. Heavy collaborators of the contract-selection path (the drive's selection,
+the repricer, the risk engine) are imported inside the functions that use them.
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -61,6 +66,13 @@ from typing import Any
 from tbot.compute.timeto import market_date
 from tbot.config import DEFAULTS, STRATEGY_SPACE_MODES, STRATEGY_SPACE_RANGES
 from tbot.market_calendar import ET, session_for
+from tbot.strategy_space import bars as _bars
+from tbot.strategy_space import catalog as _catalog
+from tbot.strategy_space import evidence as _evidence
+from tbot.strategy_space import log as _fire_log
+from tbot.strategy_space import selector as _selector
+from tbot.strategy_space import shadow as _shadow
+from tbot.strategy_space import signals as _signals
 from tbot.strategy_space.types import (
     DAILY_ACT_AFTER,
     DAILY_ACT_UNTIL,
@@ -104,9 +116,24 @@ OPEN_POSITION_LIMIT = 1
 SLOW_STAGE_S = 2.0
 """A stage that takes longer than this is logged at WARNING: the cycle is sixty seconds."""
 
-HISTORY_SESSIONS = 25
+MINUTE_FEED_STALE_S = 180.0
+"""The newest closed one-minute bar may have ended this long ago, in session, and no longer. A bar
+is final five seconds after it ends and the loop runs every sixty, so a healthy feed is at most about
+two minutes behind; past three the whole bar set is marked stale (``BarSet.stale``) and every side is
+refused with the reason, rather than a stalled feed reading as a quiet market."""
+
+HISTORY_SESSIONS = 8
 """How many sessions of one-minute bars the recorder's files are asked for at boot and on each new
-market date: S-BRK20D reads the highest high and lowest low of the prior 20 sessions."""
+market date, TODAY included. The live book keeps five; these add the earlier ones the 60-minute
+averages need at the open (SMA30 of hourly bars is 30 bars, about five sessions, and the book alone
+holds only four finished ones at 09:31). Not twenty: the library reads its 20-session levels
+(S-BRK20D) and its SMA50 (S-PULLBACK) from the DAILY series, and every session added is a thousand
+bars the library re-aggregates every cycle (about a second for twenty-five)."""
+
+DAILY_KEEP = 1000
+"""The most recent completed daily rows handed to the library. The longest warm-up is 253 sessions
+(S-MA63252D); a thousand also lets Wilder's weekly RSI forget its seed (13/14 per week over 200
+weeks is 4e-7). The vendor sends ten years, and the library does work for every row."""
 
 DAILY_REFRESH_S = 3600.0
 DAILY_RETRY_S = 300.0
@@ -119,6 +146,26 @@ SHADOW_FILE = "shadow.jsonl"
 FIRES_FILE = "fires.json"
 EVIDENCE_PATH = Path(__file__).resolve().parent / "evidence" / "backtest.json"
 """Where the committed backtest result lives, beside the package."""
+
+LIBRARY = SimpleNamespace(
+    # group G1: the closed bars, the catalog and the 18 signals
+    from_bot_bars=_bars.from_bot_bars, build_barset=_bars.build_barset,
+    SPECS=_catalog.SPECS, CATALOG=_catalog.CATALOG, BOT_STRATEGIES=_catalog.BOT_STRATEGIES,
+    spec=_catalog.spec, entry=_catalog.entry,
+    evaluate=_signals.evaluate, actionable_at=_signals.actionable_at,
+    # group G3a: the evidence gate, the selector, the shadow book and the fire log
+    load_backtest=_evidence.load_backtest, table=_evidence.table,
+    pick=_selector.pick, rank=_selector.rank,
+    ShadowBook=_shadow.ShadowBook, exit_decision=_shadow.exit_decision,
+    StrategySpaceLog=_fire_log.StrategySpaceLog, signal_key=_fire_log.signal_key,
+)
+"""The other strategy-space groups' functions, by the names this module calls them, in ONE place.
+
+The runtime reads every one of them through ``self.m`` so a test can hand it a scripted library
+(``StrategySpaceRuntime(modules=...)``). Naming them here, at module level, is also what makes them
+visible to the call-graph check that fails the build for a symbol nothing reaches
+(``tests/test_a_guard_with_no_caller_did_not_fail_the_build.py``): a call through an injected
+namespace is a call the graph cannot see."""
 
 _DAILY_FRAMES = frozenset({"1d", "1w"})
 _DAILY_AND_MINUTE = frozenset({"S-PULLBACK", "S-BRK20D"})
@@ -308,17 +355,22 @@ def settings_from_config(config: Mapping[str, Any]) -> SpaceSettings:
                      f"{int(high)}")
         trades = int(high)
 
-    z = _in_bounds(config, "strategy_space_bound_z", DEFAULT_BOUND_Z, notes)
-    fold = _in_bounds(config, "strategy_space_min_fold_fraction", DEFAULT_MIN_FOLD_FRACTION,
-                      notes)
+    z = _in_bounds(config.get("strategy_space_bound_z", DEFAULTS["strategy_space_bound_z"]),
+                   "strategy_space_bound_z", DEFAULT_BOUND_Z, notes)
+    fold = _in_bounds(
+        config.get("strategy_space_min_fold_fraction", DEFAULTS["strategy_space_min_fold_fraction"]),
+        "strategy_space_min_fold_fraction", DEFAULT_MIN_FOLD_FRACTION, notes)
     return SpaceSettings(enabled=enabled, mode=mode, max_fires_per_day=fires,
                          max_open_positions=OPEN_POSITION_LIMIT, min_trades=trades, bound_z=z,
                          min_fold_fraction=fold, notes=tuple(notes))
 
 
-def _in_bounds(config: Mapping[str, Any], key: str, default: float, notes: list[str]) -> float:
+def _in_bounds(raw: Any, key: str, default: float, notes: list[str]) -> float:
+    """``raw`` as a number inside ``key``'s range, else the pre-registered ``default`` (said in ``notes``).
+
+    The caller reads the config key by a LITERAL name, so the promotion gate's fingerprint (an AST
+    scan of the literal reads in this module) sees it."""
     low, high = STRATEGY_SPACE_RANGES[key]
-    raw = config.get(key, DEFAULTS[key])
     number = _finite(raw)
     if number is None or not (low <= number <= high):
         notes.append(f"{key}={raw!r} is outside {low} to {high}; read as the pre-registered "
@@ -330,6 +382,14 @@ def _in_bounds(config: Mapping[str, Any], key: str, default: float, notes: list[
 # ------------------------------------------------------------------------------------------
 # the daily source: dated bars of COMPLETED sessions only
 # ------------------------------------------------------------------------------------------
+@lru_cache(maxsize=4096)
+def _session(day: dt.date) -> Any:
+    """``session_for`` memoised per day. The calendar rebuilds a pandas row and converts two
+    timezones on every call, and its per-year schedule cache holds eight years: a pass over ten
+    years of daily rows evicted a year on every step and cost seconds each cycle."""
+    return session_for(day)
+
+
 def completed_daily_bars(rows: Sequence[Any], now: dt.datetime) -> list[Any]:
     """The rows of ``rows`` whose session has CLOSED by ``now``, oldest first.
 
@@ -343,7 +403,7 @@ def completed_daily_bars(rows: Sequence[Any], now: dt.datetime) -> list[Any]:
         raise ValueError("now must be timezone-aware")
     out = []
     for row in sorted(rows, key=lambda r: r.day):
-        session = session_for(row.day)
+        session = _session(row.day)
         if session is None or now < session.close:
             continue
         out.append(row)
@@ -354,7 +414,7 @@ def _last_completed_session(now: dt.datetime) -> dt.date | None:
     """The date of the most recent session whose close is at or before ``now``, or ``None``."""
     day = now.astimezone(ET).date()
     for _ in range(14):
-        session = session_for(day)
+        session = _session(day)
         if session is not None and session.close <= now:
             return day
         day -= dt.timedelta(days=1)
@@ -365,7 +425,7 @@ def _next_session_open(day: dt.date) -> dt.datetime | None:
     """The open of the first session strictly after ``day``, or ``None`` when the calendar is silent."""
     probe = day + dt.timedelta(days=1)
     for _ in range(10):
-        session = session_for(probe)
+        session = _session(probe)
         if session is not None:
             return session.open
         probe += dt.timedelta(days=1)
@@ -380,6 +440,10 @@ class _DailySource:
     reused for an hour and a failure is retried after five minutes, so a hung host is not asked
     every sixty seconds. With no fetcher (a hand-built runtime) the source says so and the daily
     specs are refused with that reason: dates are never guessed.
+
+    The request is made by :meth:`refresh`, which the runtime exposes as ``refresh_daily`` for the
+    loop's chart read to call; the stages never wait on a vendor. :meth:`rows` only reads what was
+    fetched, unless asked to fetch too.
     """
 
     def __init__(self, fetch: Callable[[dt.datetime], Sequence[Any]] | None, *,
@@ -399,24 +463,34 @@ class _DailySource:
         return not (self._failed_at is not None
                     and (now - self._failed_at).total_seconds() < self._retry_s)
 
-    def rows(self, now: dt.datetime) -> tuple[list[Any], dict[str, Any]]:
-        """``(completed rows, status)``. The status says why the daily specs are refused, if they are."""
+    def refresh(self, now: dt.datetime) -> None:
+        """Ask the vendor if a fetch is due (hourly after a success, five minutes after a failure)."""
+        if self._fetch is None or not self._due(now):
+            return
+        try:
+            got = list(self._fetch(now) or ())
+        except Exception as exc:                           # a source never stops a cycle
+            log.exception("strategy space: the daily fetch raised")
+            got, self._last_error = [], f"the daily fetch raised {type(exc).__name__}"
+        if got:
+            self._rows, self._fetched_at, self._failed_at = got, now, None
+            self._last_error = None
+        else:
+            self._failed_at = now
+            self._last_error = self._last_error or "the daily source returned nothing"
+
+    def rows(self, now: dt.datetime, *, fetch: bool = True) -> tuple[list[Any], dict[str, Any]]:
+        """``(completed rows, status)``. The status says why the daily specs are refused, if they are.
+
+        ``fetch=False`` reads what :meth:`refresh` last brought and asks nobody (the readings stage,
+        which runs before the engine ticks).
+        """
         if self._fetch is None:
             return [], self._status(now, [], "no dated daily source is wired; the daily signals "
                                               "are refused rather than given guessed dates")
-        if self._due(now):
-            try:
-                got = list(self._fetch(now) or ())
-            except Exception as exc:                       # a source never stops a cycle
-                log.exception("strategy space: the daily fetch raised")
-                got, self._last_error = [], f"the daily fetch raised {type(exc).__name__}"
-            if got:
-                self._rows, self._fetched_at, self._failed_at = got, now, None
-                self._last_error = None
-            else:
-                self._failed_at = now
-                self._last_error = self._last_error or "the daily source returned nothing"
-        done = completed_daily_bars(self._rows, now)
+        if fetch:
+            self.refresh(now)
+        done = completed_daily_bars(self._rows, now)[-DAILY_KEEP:]
         reason: str | None = None
         expected = _last_completed_session(now)
         if not done:
@@ -438,7 +512,7 @@ def _daily_to_bars(rows: Sequence[Any]) -> list[Bar]:
     """Dated rows as closed daily bars: the session's open and close are the bar's start and end."""
     out: list[Bar] = []
     for row in rows:
-        session = session_for(row.day)
+        session = _session(row.day)
         if session is None:
             continue
         out.append(Bar(start=session.open, end=session.close, open=row.open, high=row.high,
@@ -664,6 +738,10 @@ class _CycleReadings:
     day: dt.date
     settings: SpaceSettings
     note: str | None = None
+    inert: bool = False
+    """The strategy space is switched off or the money gate refused: nothing is read, tracked or
+    ordered. A ``note`` without it (no bars, outside the session) leaves the open shadow trades to be
+    stepped: their exits need only the chain."""
     error: str | None = None
     readings: dict[tuple[str, str], Reading] = field(default_factory=dict)
     fired: list[Fire] = field(default_factory=list)
@@ -692,6 +770,10 @@ class _Candidate:
     repriced: Any
     friction: float
     budget: float
+    quote_age_s: float
+    """The per-contract age an ENTRY reads (``ChainSnapshot.quote_age_for``): the worse-of the book's
+    and any vendor stamp's age. Read once, in :meth:`StrategySpaceRuntime._select`, so the order, the
+    risk probe and the page are judged on one number (and so the tree has one entry-side site)."""
 
 
 def _direction(side: str) -> str:
@@ -729,6 +811,7 @@ class StrategySpaceRuntime:
         self.last_pick: dict[str, Any] | None = None
         self.last_no_pick: str | None = None
         self._table_key: tuple | None = None
+        self._table_backtest: Any = None
         self._table: Mapping[tuple[str, str], SideEvidence] = {}
         self._recorded_fires: set[str] = set()
         self._side_notes: dict[tuple[str, str], str] = {}
@@ -738,38 +821,25 @@ class StrategySpaceRuntime:
     # ------------------------------------------------------------------ lazy collaborators
     @property
     def m(self) -> Any:
-        """The other strategy-space modules, imported on first use so this one imports without them."""
-        if self._modules is None:
-            from tbot.strategy_space import (
-                bars,
-                catalog,
-                evidence,
-                selector,
-                shadow,
-                signals,
-            )
-            from tbot.strategy_space import log as fire_log_module
-            self._modules = SimpleNamespace(bars=bars, catalog=catalog, evidence=evidence,
-                                            selector=selector, shadow=shadow, signals=signals,
-                                            log=fire_log_module)
-        return self._modules
+        """The other strategy-space groups' functions (:data:`LIBRARY`, or the scripted one a test injected)."""
+        return LIBRARY if self._modules is None else self._modules
 
     @property
     def fire_log(self) -> Any:
         if self._fire_log is None:
-            self._fire_log = self.m.log.StrategySpaceLog(self.dir / FIRES_FILE)
+            self._fire_log = self.m.StrategySpaceLog(self.dir / FIRES_FILE)
         return self._fire_log
 
     @property
     def shadow(self) -> Any:
         if self._shadow is None:
-            self._shadow = self.m.shadow.ShadowBook(self.dir / SHADOW_FILE)
+            self._shadow = self.m.ShadowBook(self.dir / SHADOW_FILE)
         return self._shadow
 
     @property
     def evidence(self) -> _EvidenceCache:
         if self._evidence is None:
-            loader = getattr(getattr(self.m, "evidence", None), "load_backtest", None)
+            loader = getattr(self.m, "load_backtest", None)
             self._evidence = _EvidenceCache(self._evidence_path, loader)
         return self._evidence
 
@@ -793,15 +863,16 @@ class StrategySpaceRuntime:
                        ) -> Mapping[tuple[str, str], SideEvidence]:
         """The gate's verdict per side, recomputed only when an input changed (at most once a cycle)."""
         closed = list(self.shadow.closed_trades()) if self._shadow_ready() else []
-        key = (id(backtest), getattr(backtest, "status", None), len(closed),
-               max((t.exit_at for t in closed if t.exit_at is not None), default=None),
+        key = (len(closed), max((t.exit_at for t in closed if t.exit_at is not None), default=None),
                settings.bound_z, settings.min_trades, settings.min_fold_fraction)
-        if key != self._table_key:
-            ids = [spec.strategy_id for spec in getattr(self.m.catalog, "SPECS", ())]
-            self._table = self.m.evidence.table(
+        # The file's parse is compared by IDENTITY with the one held (not by `id()`, which a freed
+        # object's successor can reuse): a reloaded file is a new object and recomputes the table.
+        if backtest is not self._table_backtest or key != self._table_key:
+            ids = [spec.strategy_id for spec in getattr(self.m, "SPECS", ())]
+            self._table = self.m.table(
                 backtest, closed, z=settings.bound_z, min_trades=settings.min_trades,
                 min_fold_fraction=settings.min_fold_fraction, strategy_ids=ids)
-            self._table_key = key
+            self._table_key, self._table_backtest = key, backtest
         return self._table
 
     def _shadow_ready(self) -> bool:
@@ -828,9 +899,11 @@ class StrategySpaceRuntime:
         for note in cyc.settings.notes:
             _say_once(note)
         try:
-            refusal = self._why_not_read(cyc.settings, ctx)
-            if refusal is not None:
-                cyc.note = refusal
+            hard = self._why_not_read(cyc.settings, ctx)
+            if hard is not None:
+                cyc.note, cyc.inert = hard, True
+            elif (soft := self._not_read_now(ctx, at)) is not None:
+                cyc.note = soft
             else:
                 self._read_into(cyc, ctx)
         except Exception as exc:
@@ -845,7 +918,7 @@ class StrategySpaceRuntime:
         return cyc
 
     def _why_not_read(self, settings: SpaceSettings, ctx: StageContext) -> str | None:
-        """The first reason nothing may be read, in the order of what is cheapest and most decisive."""
+        """Why the strategy space must do NOTHING this cycle (off, or the money gate), else ``None``."""
         if not settings.enabled:
             return "switched off in configuration (strategy_space_enabled)"
         from tbot.compute.money_gate import real_money_refusal
@@ -854,11 +927,25 @@ class StrategySpaceRuntime:
                                      else bool(venue.remote))
         if refusal is not None:
             return f"money gate: {refusal}"
+        return None
+
+    def _not_read_now(self, ctx: StageContext, at: dt.datetime) -> str | None:
+        """Why nothing is READ this cycle although the strategy space is on: no bars, no session."""
         stage = ctx.bar_stage
         mode = getattr(stage, "mode", "off") if stage is not None else "off"
         if mode != "on":
             return (f"the Webull bar book is {mode!r}, not 'on' (TBOT_WEBULL_BARS=on): the strategy "
                     f"space has no bars it may read, and reads no other provider")
+        return self._outside_session(at)
+
+    @staticmethod
+    def _outside_session(at: dt.datetime) -> str | None:
+        """Why ``at`` is not inside a regular session, or ``None``. Signals act in session only."""
+        session = _session(market_date(at))
+        if session is None:
+            return "the exchange is closed today"
+        if not (session.open <= at < session.close):
+            return "outside the regular session"
         return None
 
     def _read_into(self, cyc: _CycleReadings, ctx: StageContext) -> None:
@@ -870,14 +957,19 @@ class StrategySpaceRuntime:
             return
         self._history.load(at)
         minutes = self._history.merged(series.bars)
-        daily_rows, daily_status = self._daily.rows(at)
-        barset = m.bars.build_barset(m.bars.from_bot_bars(minutes), _daily_to_bars(daily_rows),
-                                     now=at)
+        daily_rows, daily_status = self._daily.rows(at, fetch=False)
+        newest_end = _bar_end(series.bars[-1])
+        lag = (at - newest_end).total_seconds() if newest_end is not None else math.inf
+        stale = None if lag <= MINUTE_FEED_STALE_S else (
+            f"the newest closed one-minute bar ended {lag:.0f}s ago (limit "
+            f"{MINUTE_FEED_STALE_S:.0f}s)")
+        barset = m.build_barset(m.from_bot_bars(minutes), _daily_to_bars(daily_rows),
+                                now=at, stale=stale)
         cyc.inputs = {
             "minutes": {"live": len(series.bars), "total": len(minutes),
                         "history_sessions": self._history.sessions_loaded,
                         "history_error": self._history.error,
-                        "newest_end": _bar_end(series.bars[-1]), "source": "webull"},
+                        "newest_end": newest_end, "source": "webull", "stale": stale},
             "daily": daily_status,
         }
         daily_ok = bool(daily_status["ok"])
@@ -885,11 +977,11 @@ class StrategySpaceRuntime:
         cyc.backtest = backtest
         cyc.table = self._compute_table(backtest, cyc.settings)
         taken = self.fire_log.has_taken
-        for spec in m.catalog.SPECS:
+        for spec in m.SPECS:
             depends_on_daily = (spec.timeframe in _DAILY_FRAMES
                                 or spec.strategy_id in _DAILY_AND_MINUTE)
             try:
-                call, put = m.signals.evaluate(spec, barset)
+                call, put = m.evaluate(spec, barset)
             except Exception as exc:
                 log.exception("strategy space: %s could not be evaluated", spec.strategy_id)
                 call, put = (_refused(spec, side, f"error: {type(exc).__name__}: {exc}")
@@ -904,7 +996,7 @@ class StrategySpaceRuntime:
                 fire = Fire(strategy_id=spec.strategy_id, side=reading.side,
                             bar_end=reading.bar_end, strength=reading.strength, note=reading.note)
                 cyc.fired.append(fire)
-                if taken(m.log.signal_key(fire)):
+                if taken(m.signal_key(fire)):
                     cyc.expired.append((fire, "already taken"))
                     continue
                 why = self._why_not_actionable(spec, fire, at)
@@ -922,7 +1014,7 @@ class StrategySpaceRuntime:
         window's start. The window start comes from ``signals.actionable_at`` (the one function the
         backtest also uses) and is checked against the declared 09:45 here.
         """
-        start = self.m.signals.actionable_at(spec, fire, next_session_open=_next_session_open)
+        start = self.m.actionable_at(spec, fire, next_session_open=_next_session_open)
         if start is None:
             return "the exchange calendar gave no action time"
         if spec.timeframe in INTRADAY:
@@ -944,6 +1036,22 @@ class StrategySpaceRuntime:
     def intents(self, ctx: StageContext) -> list[Any]:
         """The strategy space's proposal for this cycle: one ``OrderIntent`` at most, or none.
 
+        Timed like the other two stages (:data:`SLOW_STAGE_S`); the decision itself is in
+        :meth:`_intents`.
+        """
+        started = time.monotonic()
+        try:
+            return self._intents(ctx)
+        finally:
+            elapsed = time.monotonic() - started
+            self._timings["intents_s"] = elapsed
+            if elapsed > SLOW_STAGE_S:
+                log.warning("strategy space: the proposer took %.1fs, over the %.0fs allowance",
+                            elapsed, SLOW_STAGE_S)
+
+    def _intents(self, ctx: StageContext) -> list[Any]:
+        """The decision behind :meth:`intents`.
+
         The order of the gates is the order of what is cheapest and most decisive; each refusal is
         written to ``last_no_pick`` (the view reads it) and, by the caller, to the cycle's errors.
         The selector is the only judge of which side may be bought and which is best; this method
@@ -955,7 +1063,6 @@ class StrategySpaceRuntime:
         result = ctx.result
         cyc = self.readings(result.at, ctx)
         settings = cyc.settings
-        self.last_pick = None
 
         def refuse(why: str) -> list[Any]:
             self.last_no_pick = why
@@ -984,7 +1091,7 @@ class StrategySpaceRuntime:
         skipped: list[str] = []
         pick: Any = None
         for _ in range(len(SIDES) + 1):
-            pick = self.m.selector.pick(
+            pick = self.m.pick(
                 remaining, cyc.table, enabled=settings.enabled, mode=settings.mode,
                 open_lot=open_lot is not None, fires_today=fires_today,
                 cap=settings.max_fires_per_day)
@@ -1020,7 +1127,7 @@ class StrategySpaceRuntime:
 
         result, config = ctx.result, ctx.config
         fire, evidence = pick.fire, pick.evidence
-        key = self.m.log.signal_key(fire)
+        key = self.m.signal_key(fire)
 
         def refuse(why: str) -> list[Any]:
             self.last_no_pick = f"{fire.strategy_id} {fire.side}: {why}"
@@ -1057,7 +1164,7 @@ class StrategySpaceRuntime:
             limit_price=el.price,
             submitted_at=now,
             profit_target=cand.friction * config["target_friction_multiple"],
-            quote_age_s=snapshot.quote_age_for(quote),
+            quote_age_s=cand.quote_age_s,
             underlying_age_s=ctx.underlying_age_s if ctx.underlying_age_s is not None
             else snapshot.data_age_s,
             meta={"strategy": STRATEGY, "carried_by": STRATEGY, "event_class": STRATEGY,
@@ -1200,9 +1307,29 @@ class StrategySpaceRuntime:
         if friction is None:
             return _NoContract(f"{quote.occ_symbol}'s round-trip friction is unknown (no usable "
                                f"bid/ask), so the cost of the trade cannot be measured")
-        return _Candidate(quote=quote, limit=el, repriced=rp, friction=friction, budget=budget)
+        return _Candidate(quote=quote, limit=el, repriced=rp, friction=friction, budget=budget,
+                          quote_age_s=snapshot.quote_age_for(quote))
 
     # ------------------------------------------------------------------ stage 3: after
+    def refresh_daily(self, now: dt.datetime, config: Mapping[str, Any]) -> None:
+        """Ask the vendor for the dated daily history if one is due (hourly; five minutes after a
+        failure). Called from the loop's one place that already asks the daily vendor, the chart
+        read (``get_regime``), so a test that stubs that reader stays off the network and the stages
+        here never wait on a vendor. A strategy space that is switched off (a prod profile) asks
+        nobody. Never raises."""
+        try:
+            if settings_from_config(config).enabled:
+                self._daily.refresh(now)
+        except Exception:
+            log.exception("strategy space: the daily refresh failed")
+
+    def needs_market_view(self, config: Mapping[str, Any], at: dt.datetime) -> bool:
+        """Whether the after-stage will price anything this cycle, so the caller builds the market
+        view for it: the strategy space is on and the clock is inside a session. A switched-off or
+        out-of-session cycle writes its page without one, and a prod host never builds a view for
+        a strategy it runs off."""
+        return settings_from_config(config).enabled and self._outside_session(at) is None
+
     def after(self, ctx: StageContext) -> None:
         """Open shadow trades, step the open ones, record the fires and write ``view.json``.
 
@@ -1219,20 +1346,25 @@ class StrategySpaceRuntime:
             log.exception("strategy space: no readings for the after-stage")
             cyc = _CycleReadings(at=at, day=market_date(at), settings=settings_from_config(ctx.config),
                                  error=f"{type(exc).__name__}: {exc}")
-        session = session_for(market_date(at))
+        session = _session(market_date(at))
         in_session = session is not None and session.open <= at < session.close
         if in_session:
-            if cyc.note is None and cyc.error is None:
+            readable = cyc.note is None and cyc.error is None
+            steps = [] if cyc.inert else [("step", self._step_shadows)]
+            if readable:
                 # Exits before entries, as the engine does: a trade opened this cycle is first
                 # judged by the NEXT cycle's quotes, never by the very book it was opened at.
-                for name, step in (("step", self._step_shadows), ("open", self._open_shadows),
-                                   ("readings", self._append_signal_readings),
-                                   ("possible", self._price_possible_buys)):
-                    try:
-                        step(ctx, cyc)
-                    except Exception:
-                        log.exception("strategy space: the %s step failed; the view is still "
-                                      "written", name)
+                steps += [("open", self._open_shadows),
+                          ("readings", self._append_signal_readings),
+                          ("possible", self._price_possible_buys)]
+            else:
+                self._possible = {}             # a price from a cycle that no longer holds is not shown
+            for name, step in steps:
+                try:
+                    step(ctx, cyc)
+                except Exception:
+                    log.exception("strategy space: the %s step failed; the view is still "
+                                  "written", name)
             try:
                 self._write_view(ctx, cyc)
             except Exception:
@@ -1242,6 +1374,7 @@ class StrategySpaceRuntime:
         if elapsed > SLOW_STAGE_S:
             log.warning("strategy space: the after-stage took %.1fs, over the %.0fs allowance",
                         elapsed, SLOW_STAGE_S)
+
 
     def _fresh(self, ctx: StageContext, cyc: _CycleReadings) -> str | None:
         """Why the chain cannot price a shadow entry or exit this cycle, or ``None``."""
@@ -1267,17 +1400,17 @@ class StrategySpaceRuntime:
                 by_direction[direction] = self._candidate(ctx, direction, real=False)
             cand = by_direction[direction]
             if not isinstance(cand, _Candidate):
-                self._side_notes[side_key] = f"no shadow trade opened: {cand.reason}"
+                self._side_notes[side_key] = f"{_hhmm(cyc.at)} no shadow trade opened: {cand.reason}"
                 continue
             blocked = self._blocked_by(ctx, cyc, fire, cand)
             trade = self.shadow.open_for(fire, contract=cand.quote.occ_symbol,
                                          ask=cand.quote.ask, at=cyc.at, blocked_by=blocked,
                                          stale_quotes=stale is not None)
             if trade is None:
-                self._side_notes[side_key] = "shadow trade already on record for this fire"
+                self._side_notes[side_key] = f"{_hhmm(cyc.at)} shadow trade already on record for this fire"
             else:
                 self._side_notes[side_key] = (
-                    f"shadow trade opened on {cand.quote.occ_symbol}"
+                    f"{_hhmm(cyc.at)} shadow trade opened on {cand.quote.occ_symbol}"
                     + (f"; flagged, not evidence: {stale}" if stale is not None else ""))
 
     def _step_shadows(self, ctx: StageContext, cyc: _CycleReadings) -> None:
@@ -1301,7 +1434,7 @@ class StrategySpaceRuntime:
                     context = build_context(quote, snapshot, at)
                 except Exception:
                     log.exception("strategy space: the exit context could not be built")
-            return self.m.shadow.exit_decision(trade, quote=quote, at=at, config=rules,
+            return self.m.exit_decision(trade, quote=quote, at=at, config=rules,
                                                state=self.shadow.state_for(trade), context=context)
 
         self.shadow.step(at=cyc.at, decide=decide)
@@ -1312,7 +1445,7 @@ class StrategySpaceRuntime:
         if out is None:
             return
         for fire in cyc.fires:
-            key = self.m.log.signal_key(fire)
+            key = self.m.signal_key(fire)
             if key in self._recorded_fires:
                 continue
             self._recorded_fires.add(key)
@@ -1331,9 +1464,10 @@ class StrategySpaceRuntime:
                 q = cand.quote
                 self._possible[side] = {"occ": q.occ_symbol, "expiry": q.expiry, "strike": q.strike,
                                         "ask": q.ask, "bid": q.bid, "delta": q.delta,
-                                        "limit": cand.limit.price, "friction": cand.friction}
+                                        "limit": cand.limit.price, "friction": cand.friction,
+                                        "priced_at": cyc.at}
             else:
-                self._possible[side] = {"none": cand.reason}
+                self._possible[side] = {"none": cand.reason, "priced_at": cyc.at}
 
     def _blocked_by(self, ctx: StageContext, cyc: _CycleReadings, fire: Fire,
                     cand: _Candidate) -> str | None:
@@ -1352,15 +1486,21 @@ class StrategySpaceRuntime:
         status = getattr(evidence, "status", "NO_EVIDENCE") if evidence is not None else "NO_EVIDENCE"
         if status != "ELIGIBLE":
             reasons.append(f"side is {status}")
-        open_lot = self.lots.open_position(getattr(ctx.state, "portfolio", None))
-        if open_lot is not None:
-            reasons.append(f"a strategy-space lot is open ({open_lot})")
-        fires_today = self.fire_log.fires_on(cyc.day)
-        if fires_today >= settings.max_fires_per_day:
-            reasons.append(f"fire cap ({fires_today} of {settings.max_fires_per_day} today)")
-        risk = self._risk_codes(ctx, cyc, cand)
-        if risk:
-            reasons.append(risk)
+        # The after-stage runs once the order of THIS cycle has filled. A fire that was bought is
+        # the real order, so the lot, the day's count and the portfolio rules that stand now are
+        # its own doing and blocked nothing; reading them as blockers recorded a bought fire as
+        # "blocked by" its own position. An unreadable log answers "not bought" here, never "bought".
+        bought = self.fire_log.readable and self.fire_log.has_taken(self.m.signal_key(fire))
+        if not bought:
+            open_lot = self.lots.open_position(getattr(ctx.state, "portfolio", None))
+            if open_lot is not None:
+                reasons.append(f"a strategy-space lot is open ({open_lot})")
+            fires_today = self.fire_log.fires_on(cyc.day)
+            if fires_today >= settings.max_fires_per_day:
+                reasons.append(f"fire cap ({fires_today} of {settings.max_fires_per_day} today)")
+            risk = self._risk_codes(ctx, cyc, cand)
+            if risk:
+                reasons.append(risk)
         return "; ".join(reasons) or None
 
     def _risk_codes(self, ctx: StageContext, cyc: _CycleReadings, cand: _Candidate) -> str | None:
@@ -1376,7 +1516,7 @@ class StrategySpaceRuntime:
                 legs=[Leg(quote=cand.quote, side=Side.BUY)], quantity=max(1, qty),
                 limit_price=cand.limit.price, submitted_at=cyc.at,
                 profit_target=cand.friction * ctx.config["target_friction_multiple"],
-                quote_age_s=ctx.snapshot.quote_age_for(cand.quote),
+                quote_age_s=cand.quote_age_s,
                 underlying_age_s=ctx.underlying_age_s if ctx.underlying_age_s is not None
                 else ctx.snapshot.data_age_s,
                 meta={"strategy": STRATEGY})
@@ -1454,7 +1594,7 @@ class StrategySpaceRuntime:
             last = max(mine, key=lambda t: t.exit_at, default=None)
             return {
                 "reading": _reading_block(reading, cyc),
-                "evidence": _evidence_block(ev, backtest),
+                "evidence": _evidence_block(ev, backtest, cyc),
                 "shadow": {"open": len(mine_open), "closed": len(mine),
                            "wins": sum(1 for p in pnl if p > 0), "pnl_sum": sum(pnl),
                            "last": None if last is None else asdict(last),
@@ -1462,7 +1602,7 @@ class StrategySpaceRuntime:
             }
 
         boxes: list[dict[str, Any]] = []
-        for entry in m.catalog.CATALOG:
+        for entry in m.CATALOG:
             box = {"id": entry.id, "kind": "gallery", "title": entry.title,
                    "source_url": entry.source_url, "source_file": entry.source_file,
                    "source_lines": entry.source_lines, "logic": entry.gallery_logic,
@@ -1473,12 +1613,17 @@ class StrategySpaceRuntime:
             if entry.strategy_id is not None:
                 box["sides"] = {side: side_block(entry.strategy_id, side) for side in SIDES}
             boxes.append(box)
-        for bot in m.catalog.BOT_STRATEGIES:
+        for bot in m.BOT_STRATEGIES:
             boxes.append({"id": bot.id, "kind": "bot", "title": bot.title, "logic": bot.logic,
                           "endpoint": bot.endpoint, "tab": bot.tab})
 
         ranking = self._ranking(cyc, table, fired_now)
         open_lot = self.lots.open_position(getattr(ctx.state, "portfolio", None))
+        try:
+            fires_today: int | None = self.fire_log.fires_on(cyc.day)
+        except Exception:
+            log.exception("strategy space: the day's fire count could not be read for the page")
+            fires_today = None
         return {
             "schema": 1,
             "as_of": cyc.at,
@@ -1491,10 +1636,12 @@ class StrategySpaceRuntime:
             "inputs": cyc.inputs,
             "timing": dict(self._timings),
             "selector": {"open_lot": open_lot,
-                         "fires_today": self.fire_log.fires_on(cyc.day) if cyc.note is None else None,
+                         "fires_today": fires_today,
                          "cap": settings.max_fires_per_day, "last_pick": self.last_pick,
                          "last_no_pick": self.last_no_pick or cyc.note},
-            "possible_buys": dict(self._possible),
+            "possible_buys": (dict(self._possible) if self._possible else
+                              {side: {"none": cyc.note or cyc.error or "not priced this cycle"}
+                               for side in SIDES}),
             "ranking": ranking,
             "boxes": boxes,
         }
@@ -1515,7 +1662,7 @@ class StrategySpaceRuntime:
                 pseudo = [Fire(strategy_id=sid, side=side, bar_end=cyc.at,
                                strength=getattr(cyc.readings.get((sid, side)), "strength", None))
                           for sid, side in eligible]
-                ranked = self.m.selector.rank(pseudo, table)
+                ranked = self.m.rank(pseudo, table)
                 order = [(f.strategy_id, f.side) for f, _ev in ranked]
             except Exception:
                 log.exception("strategy space: the ranking could not be ordered by the selector")
@@ -1526,10 +1673,22 @@ class StrategySpaceRuntime:
         out = []
         for key in order + rest:
             ev = table[key]
+            from_ids, title = self._names_of(key[0])
             out.append({"strategy_id": key[0], "side": key[1], "status": getattr(ev, "status", None),
                         "tier": getattr(ev, "tier", None), "n": getattr(ev, "n", 0),
-                        "score": getattr(ev, "score", None), "fired_now": key in fired_now})
+                        "score": getattr(ev, "score", None), "fired_now": key in fired_now,
+                        "title": title, "from_ids": from_ids})
         return out
+
+    def _names_of(self, strategy_id: str) -> tuple[list[str], str | None]:
+        """The gallery ids a strategy was ported from and the first one's title, for the ranking's
+        labels. Unknown is ``([], None)``: a label the page can do without never costs the view."""
+        try:
+            spec = self.m.spec(strategy_id)
+            title = self.m.entry(spec.from_ids[0]).title if spec.from_ids else None
+            return list(spec.from_ids), title
+        except Exception:
+            return [], None
 
 
 _STATUS_ORDER = {"ELIGIBLE": 0, "NEGATIVE": 1, "INSUFFICIENT": 2, "NO_EVIDENCE": 3}
@@ -1544,6 +1703,11 @@ def _say_once(text: str) -> None:
     if text not in _REPORTED:
         _REPORTED.add(text)
         log.error("strategy space: %s", text)
+
+
+def _hhmm(at: dt.datetime) -> str:
+    """The Eastern clock time of ``at`` for a note that outlives the cycle it was made in."""
+    return f"{at.astimezone(ET):%H:%M}"
 
 
 def _side_of(direction: str) -> str:
@@ -1576,11 +1740,12 @@ def _reading_block(reading: Reading | None, cyc: _CycleReadings) -> dict[str, An
             "timeframe": reading.timeframe, "strength": reading.strength}
 
 
-def _evidence_block(ev: SideEvidence | None, backtest: Any) -> dict[str, Any]:
+def _evidence_block(ev: SideEvidence | None, backtest: Any, cyc: _CycleReadings) -> dict[str, Any]:
     if ev is None:
         status = getattr(backtest, "status", "missing")
-        return {"status": "NO_EVIDENCE", "tier": None, "units": "", "n": 0,
-                "note": _EVIDENCE_STATUS_WORDS.get(status, f"evidence file status {status}")}
+        why = (f"not evaluated: {cyc.note or cyc.error}" if (cyc.note or cyc.error) else
+               _EVIDENCE_STATUS_WORDS.get(status, f"evidence file status {status}"))
+        return {"status": "NO_EVIDENCE", "tier": None, "units": "", "n": 0, "note": why}
     return {"status": ev.status, "tier": ev.tier, "units": ev.units, "n": ev.n, "mean": ev.mean,
             "sd": ev.sd, "bound": ev.bound, "score": ev.score,
             "folds_positive": ev.folds_positive, "folds_counted": ev.folds_counted,

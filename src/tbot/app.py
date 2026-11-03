@@ -1584,15 +1584,6 @@ class Application:
         # book. Guarded inside the stage; never sleeps; never a second request.
         if self.bar_stage is not None:
             self.bar_stage.refresh(at)
-        # The strategy space's readings (STRATEGY-SPACE): the closed bars, the 18 signals and this
-        # cycle's fires, after the bar refresh and BEFORE the engine proposes, so the proposer and
-        # the after-stage below read one reading. Its own try: a failing stage is logged and the
-        # cycle continues. With no runtime (a hand-built Application, a reporting process) it is a
-        # single comparison.
-        try:
-            self._strategy_space_readings(at)
-        except Exception:
-            log.exception("strategy space readings failed; cycle unaffected")
         # The chart is read BEFORE the cycle, because the proposer reads
         # ``state.regime`` and this is the only thing that sets it. Refreshing
         # it afterwards left the first cycle with no chart read at all and every
@@ -1690,6 +1681,18 @@ class Application:
         # follows sizes every entry, the kill switch and the drawdown halt on the
         # new base. Never raises; with no new row it is one indexed SELECT.
         self._apply_capital_events(at)
+
+        # The strategy space's readings (STRATEGY-SPACE): the closed bars, the 18 signals and this
+        # cycle's fires, after the bar refresh above and BEFORE the engine proposes, so the proposer
+        # and the after-stage below read one reading. Here and not at the top of the cycle because
+        # its money gate asks where the desk's orders go (`dashboard.venue_status`), and that
+        # reading is taken a few lines up: read earlier, it would judge this cycle on the last
+        # one's. Its own try: a failing stage is logged and the cycle continues. With no runtime (a
+        # hand-built Application, a reporting process) it is a single comparison.
+        try:
+            self._strategy_space_readings(at)
+        except Exception:
+            log.exception("strategy space readings failed; cycle unaffected")
 
         result = self.engine.tick(at)
         log.info(result.summary())
@@ -1891,7 +1894,8 @@ class Application:
             return
         snapshot = self.engine.last_snapshot
         view = None
-        if snapshot is not None and self.dashboard is not None:
+        if (snapshot is not None and self.dashboard is not None
+                and rt.needs_market_view(self.config, result.at)):
             view = getattr(self.dashboard, "market_view", None)
             if view is None or view.snapshot is not snapshot:
                 view = None
@@ -9381,6 +9385,13 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 # a hung host must not cost this cycle's budget every single
                 # 60s tick for as long as it stays down.
                 bar_cache["daily_failed_at"] = now_
+        if strategy_space_runtime is not None:
+            # STRATEGY-SPACE: the DATED daily bars the daily signals read. Asked here, with the daily
+            # closes: this reader is the one place the loop asks the daily vendor, and the one the
+            # offline scenes already stub, so no scene dials the world by accident and the strategy
+            # space's own stages never wait on a vendor. The runtime keeps its own gate (hourly after
+            # a success, five minutes after a failure) and never raises.
+            strategy_space_runtime.refresh_daily(now_, config)
         if dashboard is not None:
             # Bounded the same way the intraday series is: a cache this old
             # is served as absent, never as a silently ageing fact. See

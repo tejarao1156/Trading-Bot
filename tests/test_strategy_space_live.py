@@ -122,12 +122,29 @@ class FakeBars:
 
 
 def modules(signals, *, catalog_entries=None, bots=()):
+    """The flat library the runtime calls (``live.LIBRARY``'s shape), the signal library scripted.
+
+    ``signals`` and ``bars`` are delegated to at CALL time, so a test can swap a method on them after
+    the runtime was built. The gate, the selector, the shadow book and the fire log are the real ones.
+    """
     entries = catalog_entries if catalog_entries is not None else tuple(
         entry(f"E{i}", spec) for i, spec in enumerate(SPECS))
+    bars = FakeBars()
     return SimpleNamespace(
-        bars=FakeBars(), signals=signals,
-        catalog=SimpleNamespace(SPECS=SPECS, CATALOG=tuple(entries), BOT_STRATEGIES=tuple(bots)),
-        evidence=evidence_mod, selector=selector_mod, shadow=shadow_mod, log=fire_log_mod)
+        bars=bars, signals=signals,
+        from_bot_bars=lambda minutes: bars.from_bot_bars(minutes),
+        build_barset=lambda minutes, daily, *, now, stale=None: bars.build_barset(
+            minutes, daily, now=now, stale=stale),
+        SPECS=SPECS, CATALOG=tuple(entries), BOT_STRATEGIES=tuple(bots),
+        spec=lambda strategy_id: next(sp for sp in SPECS if sp.strategy_id == strategy_id),
+        entry=lambda entry_id: next(e for e in entries if e.id == entry_id),
+        evaluate=lambda spec, barset: signals.evaluate(spec, barset),
+        actionable_at=lambda spec, fire, *, next_session_open: signals.actionable_at(
+            spec, fire, next_session_open=next_session_open),
+        load_backtest=evidence_mod.load_backtest, table=evidence_mod.table,
+        pick=selector_mod.pick, rank=selector_mod.rank,
+        ShadowBook=shadow_mod.ShadowBook, exit_decision=shadow_mod.exit_decision,
+        StrategySpaceLog=fire_log_mod.StrategySpaceLog, signal_key=fire_log_mod.signal_key)
 
 
 # --------------------------------------------------------------------------------- the evidence
@@ -169,7 +186,8 @@ def candidate(right="C", **kw):
     q = quote(right, **kw)
     return live._Candidate(
         quote=q, limit=SimpleNamespace(price=q.ask, basis="recorded ask", recorded=q.ask, shift=0.0),
-        repriced=SimpleNamespace(theo=q.mid), friction=q.round_trip_friction(), budget=100.0)
+        repriced=SimpleNamespace(theo=q.mid), friction=q.round_trip_friction(), budget=100.0,
+        quote_age_s=0.0)
 
 
 class Book:
@@ -252,6 +270,7 @@ class Rig:
         self.bar_book = SimpleNamespace(load_bars=lambda *a, **k: list(history or ()))
         self.rt = live.StrategySpaceRuntime(tmp_path, modules=self.mods, daily_fetch=fetch,
                                             bar_book=self.bar_book)
+        self.rt._daily.refresh(et(8, 0))            # what the previous cycle's after-stage brought
         self.rt._evidence = FakeEvidence(bt if bt is not None else backtest())
         self.config = {**load_config(env={}), "dry_run": True, **(config or {})}
         self.book = Book(positions, booked)
@@ -296,16 +315,38 @@ def test_a_prod_profile_ran_the_strategy_space(tmp_path):
     never went through the loader."""
     rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M), config={"profile": "prod"})
     rig.fire(SPEC_5M, "call", et(10, 5))
-    ctx, intents = rig.cycle(et(10, 5, 20))
+    _ctx, intents = rig.cycle(et(10, 5, 20))
     assert intents == []
     assert rig.rt.cycle.note.startswith("money gate:") and "prod" in rig.rt.cycle.note
     assert rig.signals.evaluated == [], "a signal was evaluated on a prod profile"
     assert rig.mods.bars.calls == [], "the bar set was built on a prod profile"
     assert rig.rt.last_no_pick.startswith("money gate:")
-    # the intents stage asks again by itself, so a runtime whose readings were cached cannot order
-    rig.rt.cycle = SimpleNamespace(at=et(10, 5, 20), note=None, error=None,
-                                   settings=live.settings_from_config(rig.config), fires=[])
-    assert rig.rt.intents(ctx) == []
+    # The control: the very same scene on a paper config orders. Then the profile changes under a
+    # reading that is already cached (a config reloaded, a venue that appeared): the proposer asks the
+    # money gate again by itself, so a cached reading cannot order on a prod profile.
+    paper = Rig(tmp_path / "paper", bt=backtest(ELIGIBLE_CALL_5M))
+    paper.fire(SPEC_5M, "call", et(10, 5))
+    paper_ctx, paper_intents = paper.cycle(et(10, 5, 20))
+    assert len(paper_intents) == 1 and paper.rt.cycle.fires, "the control scene did not order"
+    paper.config["profile"] = "prod"
+    assert paper.rt.intents(paper_ctx) == []
+    assert paper.rt.last_no_pick.startswith("money gate:") and "prod" in paper.rt.last_no_pick
+
+
+def test_a_cycle_with_no_reading_of_the_venue_ordered_for_real(tmp_path):
+    """The money gate's second half: with dry run OFF the desk's orders may reach a venue, and a cycle
+    with no reading of WHERE they land cannot be shown to be paper. Unknown is not zero: nothing is
+    read and nothing is ordered until the venue is known to be this process or a paper account."""
+    bar_end = et(10, 5)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M), config={"dry_run": False})
+    rig.fire(SPEC_5M, "call", bar_end)
+    rig.state.venue_status = None
+    _ctx, intents = rig.cycle(bar_end + dt.timedelta(seconds=20))
+    assert intents == [] and "no reading of where the desk's orders go" in rig.rt.cycle.note
+    assert rig.signals.evaluated == []
+    known = Rig(tmp_path / "known", bt=backtest(ELIGIBLE_CALL_5M), config={"dry_run": False})
+    known.fire(SPEC_5M, "call", bar_end)
+    assert len(known.cycle(bar_end + dt.timedelta(seconds=20))[1]) == 1
 
 
 def test_the_switch_off_still_read_or_ordered(tmp_path):
@@ -350,7 +391,7 @@ def test_a_failing_strategy_space_stage_raised_into_the_cycle(tmp_path, caplog):
     def boom(minutes, daily, *, now, stale=None):
         raise RuntimeError("the bar set could not be built")
 
-    rig.mods.bars.build_barset = boom
+    rig.mods.build_barset = boom
     rig.rt.cycle = None
     ctx = rig.ctx(et(10, 6, 20))
     cyc = rig.rt.readings(et(10, 6, 20), ctx)            # must not raise
@@ -359,7 +400,7 @@ def test_a_failing_strategy_space_stage_raised_into_the_cycle(tmp_path, caplog):
     rig.rt.after(ctx)                                     # nor must the after-stage
 
 
-def test_a_fire_was_acted_on_after_its_window_closed(tmp_path):
+def test_it_bought_a_fire_after_its_window_closed(tmp_path):
     """Section 2 rule 7: an intraday event is actionable for TWO minutes after its bar closes, and
     live entries must match what the backtest measured, so a stale signal is never bought late.
     The edge is exact: 119 s is in, 120 s is out, and the shadow book still records the fire."""
@@ -375,7 +416,7 @@ def test_a_fire_was_acted_on_after_its_window_closed(tmp_path):
             assert "expired signal is not bought late" in rig.rt.cycle.expired[0][1]
 
 
-def test_a_daily_fire_was_acted_on_before_0945(tmp_path):
+def test_it_bought_a_daily_fire_before_0945(tmp_path):
     """A daily event (detected at the 16:00 close) is actionable on the NEXT session from 09:45 to
     10:00 ET, never before and never after. The backtest enters on the 09:45 bar."""
     bar_end = et(16, 0, day=dt.date(2026, 11, 3))          # Tuesday's daily bar
@@ -460,6 +501,53 @@ def test_the_daily_signals_ran_on_a_daily_source_that_was_down(tmp_path):
     assert [f.strategy_id for f in cyc.fired] == ["S-RSI30M5"]
 
 
+def test_the_trading_loop_waited_on_the_daily_vendor(tmp_path):
+    """No stage asks the vendor. The request is ``refresh_daily``, called from the loop's chart read
+    (the one place it already asks the daily vendor), at most hourly. The readings stage, which runs
+    BEFORE the engine ticks, and the after-stage ask nobody. On a runtime that has never fetched the
+    daily specs are refused for want of bars, and the intraday specs are untouched."""
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    calls = []
+    rows = rig.rt._daily._fetch(et(8, 0))
+    rig.rt._daily = live._DailySource(lambda now: calls.append(now) or rows)
+    rig.fire(SPEC_5M, "call", et(10, 5))
+    at = et(10, 5, 20)
+    ctx = rig.ctx(at)
+    cyc = rig.rt.readings(at, ctx)
+    assert calls == [], "the readings stage, before the tick, made the vendor request"
+    assert cyc.inputs["daily"]["ok"] is False
+    assert "no daily bars have been fetched yet" in cyc.inputs["daily"]["reason"]
+    assert cyc.readings[("S-RSI35D", "call")].refused.startswith("daily source:")
+    assert cyc.fires, "an intraday fire was lost to the daily source being empty"
+    rig.rt.after(ctx)
+    assert calls == [], "the after-stage made the vendor request"
+    rig.rt.refresh_daily(at, rig.config)          # the chart read's call
+    assert calls == [at]
+    for minute in range(1, 59):
+        rig.rt.refresh_daily(at + dt.timedelta(minutes=minute), rig.config)
+    assert len(calls) == 1, "the vendor was asked more than once in the hour"
+    rig.rt.refresh_daily(at + dt.timedelta(minutes=61), rig.config)
+    assert len(calls) == 2
+    later = at + dt.timedelta(minutes=62)
+    rig.rt.cycle = None
+    cyc = rig.rt.readings(later, rig.ctx(later))
+    assert cyc.inputs["daily"]["ok"] is True, "the rows the refresh brought were not read"
+    # a vendor that raises costs nothing: the refresh never raises and the source says why
+    boom = live.StrategySpaceRuntime(tmp_path / "boom", modules=rig.mods,
+                                     daily_fetch=lambda now: (_ for _ in ()).throw(RuntimeError("x")))
+    boom.refresh_daily(at, rig.config)
+    assert "RuntimeError" in boom._daily.rows(at, fetch=False)[1]["reason"]
+    # a switched-off strategy space (a prod profile) asks nobody
+    off_calls = []
+    off = live.StrategySpaceRuntime(tmp_path / "off", modules=rig.mods,
+                                    daily_fetch=lambda now: off_calls.append(now) or rows)
+    off.refresh_daily(at, {**rig.config, "strategy_space_enabled": False})
+    off.refresh_daily(at, {**rig.config, "profile": "prod", "strategy_space_enabled": False})
+    assert off_calls == []
+    off.refresh_daily(at, rig.config)
+    assert off_calls == [at]
+
+
 def test_the_earlier_sessions_were_not_given_to_the_signals(tmp_path):
     """S-BRK20D reads twenty sessions of one-minute bars; the live book keeps five. The earlier
     sessions come from the recorder's files, the live book wins an overlap, and the set handed to the
@@ -484,6 +572,51 @@ def test_the_earlier_sessions_were_not_given_to_the_signals(tmp_path):
     rig.rt.cycle = None
     rig.cycle(et(10, 6, 20))
     assert reads == [], "the recorder's files were re-read inside one market date"
+
+
+def test_a_stalled_minute_feed_read_as_a_quiet_market(tmp_path):
+    """A feed that stopped advancing still answers. If the newest closed one-minute bar ended more
+    than three minutes ago, in session, the whole bar set is marked stale and every side is refused
+    with the reason, instead of a dead feed reading as a market with nothing to say."""
+    at = et(10, 30, 20)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    rig.cycle(at, stage=Stage(series=live_series(at - dt.timedelta(minutes=10))))
+    assert "ended 600s ago" in rig.mods.bars.calls[0][3]
+    assert "ended" in rig.rt.cycle.inputs["minutes"]["stale"]
+    rig.rt.cycle = None
+    rig.cycle(at + dt.timedelta(minutes=1), stage=Stage(series=live_series(at + dt.timedelta(minutes=1))))
+    assert rig.mods.bars.calls[1][3] is None, "a fresh feed was marked stale"
+    # the edge: 180 s is current, 181 s is not
+    for lag, expect_stale in ((180, False), (181, True)):
+        rig2 = Rig(tmp_path / f"lag{lag}")
+        newest_end = at - dt.timedelta(seconds=lag)
+        series = live_series(newest_end + dt.timedelta(minutes=0))
+        rig2.cycle(at, stage=Stage(series=series))
+        assert (rig2.mods.bars.calls[0][3] is not None) is expect_stale, lag
+
+
+def test_the_strategy_space_read_outside_the_session(tmp_path):
+    """Signals act in session only. A cycle at 20:00, on a Saturday or before the open reads nothing
+    (no indicator is run all night) and says why; the last in-session view stays and ages."""
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    for at, why in ((et(20, 0), "outside the regular session"),
+                    (et(9, 29, 59), "outside the regular session"),
+                    (et(16, 0), "outside the regular session"),
+                    (et(11, 0, day=dt.date(2026, 11, 7)), "the exchange is closed today")):
+        rig.rt.cycle = None
+        rig.rt.readings(at, rig.ctx(at))
+        assert rig.rt.cycle.note == why, (at, rig.rt.cycle.note)
+    assert rig.signals.evaluated == []
+    rig.rt.cycle = None
+    rig.rt.readings(et(9, 30, 0), rig.ctx(et(9, 30, 0)))
+    assert rig.rt.cycle.note is None or "Webull" in rig.rt.cycle.note, "the open itself is in session"
+
+
+def test_a_naive_cycle_clock_reached_the_readings_stage(tmp_path):
+    """A naive timestamp is an error, not a guess at a zone."""
+    rig = Rig(tmp_path)
+    with pytest.raises(ValueError):
+        rig.rt.readings(dt.datetime(2026, 11, 4, 10, 5), rig.ctx(et(10, 5)))
 
 
 # =================================================================================== intents
@@ -800,14 +933,13 @@ def test_the_shadow_book_stopped_updating_when_the_engine_did_not_call_propose(t
     assert rig.rt.shadow.state_for(trade) is not None
     # a later cycle, still no proposer: the open trade is looked at (the ladder is asked)
     asked = []
-    real = rig.mods.shadow.exit_decision
+    real = rig.mods.exit_decision
 
     def spy(trade, **kw):
         asked.append((trade.strategy_id, kw["at"]))
         return real(trade, **kw)
 
-    rig.mods.shadow = SimpleNamespace(**{**vars(shadow_mod), "exit_decision": spy,
-                                         "ShadowBook": shadow_mod.ShadowBook})
+    rig.mods.exit_decision = spy
     later = at + dt.timedelta(seconds=60)
     ctx2 = rig.ctx(later)
     rig.rt.cycle = None
@@ -892,6 +1024,39 @@ def test_a_blocked_shadow_trade_hid_the_rule_that_would_have_stopped_a_real_orde
     assert rig3.rt.shadow.open_trades()[0].would_be_blocked_by is None
 
 
+def test_a_bought_fire_was_recorded_as_blocked_by_its_own_lot(tmp_path):
+    """The after-stage runs once this cycle's order has filled. The fire that was BOUGHT is the real
+    order: its lot, the day's count and the portfolio rules that stand now are its own doing, so its
+    shadow trade names no blocker. A fire that was not bought still names what would have stopped it
+    (here the open lot and an ineligible side): the fix is not "always none"."""
+    bar_end = et(10, 5)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    rig.rt.probes.risk_check = lambda intent, now, snap: "R2"      # the rule that fires once a lot is open
+    rig.fire(SPEC_5M, "call", bar_end)                            # eligible: this is the one bought
+    rig.fire(SPEC_1M, "call", bar_end)                            # no evidence: not bought
+    at = bar_end + dt.timedelta(seconds=20)
+    ctx, (intent,) = rig.cycle(at)
+    occ = intent.legs[0].quote.occ_symbol
+    filled_at = at + dt.timedelta(seconds=1)
+    rig.rt.note_order(SimpleNamespace(
+        intent=intent, fills=[SimpleNamespace(occ_symbol=occ, quantity=1, filled_at=filled_at,
+                                              venue="sim")]))
+    rig.state.portfolio = Book([position(occ, filled_at)])           # the book now holds the new lot
+    assert rig.rt.lots.open_position(rig.state.portfolio) == occ
+    rig.rt.after(ctx)
+    by_id = {t.strategy_id: t for t in rig.rt.shadow.open_trades()}
+    assert set(by_id) == {SPEC_5M.strategy_id, SPEC_1M.strategy_id}
+    assert by_id[SPEC_5M.strategy_id].would_be_blocked_by is None, \
+        by_id[SPEC_5M.strategy_id].would_be_blocked_by
+    other = by_id[SPEC_1M.strategy_id].would_be_blocked_by
+    assert "a strategy-space lot is open" in other and "side is NO_EVIDENCE" in other and "R2" in other
+    # an unreadable fire log never reads as "bought": the bought fire is not given a clean record
+    rig.rt.fire_log.readable = False
+    fire = next(f for f in rig.rt.cycle.fires if f.strategy_id == SPEC_5M.strategy_id)
+    assert "a strategy-space lot is open" in rig.rt._blocked_by(ctx, rig.rt.cycle, fire,
+                                                                 rig.candidates["up"])
+
+
 def test_a_fire_was_recorded_twice_in_signal_readings(tmp_path):
     """Each NEW fire is appended once to ``result.signal_readings`` (tag ``strategy_space:<id>``,
     direction up or down, the side's score or 0.0, cleared = eligible) and not again on the cycles
@@ -931,6 +1096,80 @@ def test_the_after_stage_wrote_a_view_outside_the_session(tmp_path):
     rig.rt.readings(et(10, 0), ctx)
     rig.rt.after(ctx)
     assert json.loads(path.read_text())["as_of"] == et(10, 0).isoformat()
+
+
+def test_the_open_shadow_trades_were_left_unwatched_while_the_bar_feed_was_down(tmp_path):
+    """The exits of a shadow trade need only the chain. A cycle that read no bars (the Webull book
+    down, the clock outside the session) still steps the open trades; a cycle on which the strategy
+    space is switched off or the money gate refuses steps nothing, because it does nothing."""
+    bar_end = et(10, 5)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    rig.fire(SPEC_5M, "call", bar_end)
+    at = bar_end + dt.timedelta(seconds=20)
+    ctx = rig.ctx(at)
+    rig.rt.readings(at, ctx)
+    rig.rt.after(ctx)
+    assert len(rig.rt.shadow.open_trades()) == 1
+    asked = []
+    real = rig.mods.exit_decision
+    rig.mods.exit_decision = lambda trade, **kw: asked.append(kw["at"]) or real(trade, **kw)
+    down = at + dt.timedelta(seconds=60)
+    ctx = rig.ctx(down, stage=Stage(series=None, why="the feed is down"))
+    rig.rt.cycle = None
+    rig.rt.readings(down, ctx)
+    assert rig.rt.cycle.note and rig.rt.cycle.inert is False
+    rig.rt.after(ctx)
+    assert asked == [down], "the open shadow trade was not stepped while the bar feed was down"
+    # but nothing NEW opens on a cycle that read nothing
+    rig.fire(SPEC_1M, "put", down)
+    assert len(rig.rt.shadow.open_trades()) + len(rig.rt.shadow.closed_trades()) == 1
+    # the switch off: nothing is stepped
+    off = Rig(tmp_path / "off", bt=backtest(ELIGIBLE_CALL_5M),
+              config={"strategy_space_enabled": False})
+    off.rt.shadow.open_for(Fire("S-RSI30M5", "call", bar_end), contract=quote("C").occ_symbol,
+                           ask=2.02, at=at, blocked_by=None)
+    off.mods.exit_decision = lambda trade, **kw: asked.append("off") or None
+    ctx = off.ctx(down)
+    off.rt.readings(down, ctx)
+    assert off.rt.cycle.inert is True
+    off.rt.after(ctx)
+    assert "off" not in asked
+
+
+def test_a_possible_buy_from_an_earlier_cycle_was_shown_as_current(tmp_path):
+    """The page's possible buys are priced on a cycle and carry that time. A later cycle that reads
+    nothing does not keep showing a contract it did not price: it shows why there is none."""
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    path = tmp_path / "strategy_space" / "view.json"
+    at = et(10, 5, 20)
+    ctx = rig.ctx(at)
+    rig.rt.readings(at, ctx)
+    rig.rt.after(ctx)
+    good = json.loads(path.read_text())["possible_buys"]
+    assert good["call"]["occ"] == quote("C").occ_symbol and good["call"]["priced_at"] == at.isoformat()
+    later = at + dt.timedelta(seconds=60)
+    ctx = rig.ctx(later, stage=Stage(series=None, why="the feed is down"))
+    rig.rt.cycle = None
+    rig.rt.readings(later, ctx)
+    rig.rt.after(ctx)
+    stale = json.loads(path.read_text())["possible_buys"]
+    assert "occ" not in stale["call"] and "no usable Webull one-minute series" in stale["call"]["none"]
+    assert "occ" not in stale["put"]
+
+
+def test_the_last_pick_was_forgotten_on_the_next_quiet_cycle(tmp_path):
+    """``last_pick`` is the last order proposed, not this cycle's: a quiet minute after a pick does
+    not erase it from the page (``last_no_pick`` says why the minute was quiet)."""
+    bar_end = et(10, 5)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    rig.fire(SPEC_5M, "call", bar_end)
+    _ctx, (intent,) = rig.cycle(bar_end + dt.timedelta(seconds=20))
+    picked = dict(rig.rt.last_pick)
+    rig.signals.script.clear()
+    rig.rt.cycle = None
+    rig.cycle(bar_end + dt.timedelta(seconds=80))
+    assert rig.rt.last_pick == picked and picked["occ"] == intent.legs[0].quote.occ_symbol
+    assert rig.rt.last_no_pick == "no strategy fired inside its window"
 
 
 # ==================================================================================== the view
@@ -1021,7 +1260,7 @@ def test_a_view_dropped_a_box_or_a_side(tmp_path):
     bots = (BotStrategy(id="BOT-DRIVE", title="Opening drive", logic="...", endpoint="/api/drive",
                         tab="drive"),)
     rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M, TOO_FEW_CALL_D))
-    rig.mods.catalog = SimpleNamespace(SPECS=SPECS, CATALOG=entries, BOT_STRATEGIES=bots)
+    rig.mods.CATALOG, rig.mods.BOT_STRATEGIES = entries, bots
     bar_end = et(10, 5)
     rig.fire(SPEC_5M, "call", bar_end)
     at = bar_end + dt.timedelta(seconds=20)
@@ -1085,7 +1324,7 @@ def test_the_evidence_table_was_recomputed_every_cycle(tmp_path, monkeypatch):
         calls.append(1)
         return real(*a, **k)
 
-    rig.mods.evidence = SimpleNamespace(**{**vars(evidence_mod), "table": counting})
+    rig.mods.table = counting
     for i in range(5):
         at = et(10, 5, 20) + dt.timedelta(minutes=i)
         rig.rt.cycle = None
