@@ -5177,6 +5177,10 @@ function renderStrategyStatus(d){
 // a dash, never a zero. A status is always a WORD; the colour only repeats it. A side below its
 // sample floor shows its raw count and no mean, bound or score: INSUFFICIENT is not a finding
 // (CLAUDE.md section 5). Every string this page did not author goes through esc().
+// Two departures from docs/strategy-space.md section 8, on purpose: (1) a box's source is printed
+// as text, not as a link (this page carries no link but the data-tab links, and
+// test_no_control_exists_anywhere_on_the_page keeps it so); (2) "the possible buy now" is shown
+// once for each direction in the Now block, not repeated in each of the 60 live sides.
 // ============================================================================
 const SP_FLOOR=30;
 const SP_GROUPS=[["bot","Bot's own"],["ADAPT","Adapted"],["SAME_AS","Same as"],
@@ -5192,11 +5196,37 @@ const SP_BOTS=[
   {id:"BOT-LONGTERM",title:"Long-term",tab:"home",feed:"lt"},
   {id:"BOT-DESK",title:"Signal desk",tab:"learning",feed:"sg"},
 ];
-const SP_NOTE="Read-only: nothing on this tab can place, cancel or change an order. "
-  +"A shadow trade is a hypothetical trade at the recorded ask and bid, not a fill. "
-  +"Counts below 30 are counts, not findings. No edge and no profit is claimed.";
+function spNote(floor){
+  return "Read-only: nothing on this tab can place, cancel or change an order. "
+    +"A shadow trade is a hypothetical trade at the recorded ask and bid, not a fill. "
+    +"Counts below "+floor+" are counts, not findings. No edge and no profit is claimed.";
+}
 function spOwn(o,k){ return o!=null&&Object.prototype.hasOwnProperty.call(o,k); }
 function spNum(v){ return typeof v==="number"&&isFinite(v)?v:null; }
+// The sample floor in force. The view may state it in its evidence header (evidence.min_trades, the
+// configured strategy_space_min_trades, 30 to 500). The design's 30 is the minimum, and the answer
+// when the view states none or states something that is not a number: a file cannot lower it.
+function spFloor(d){
+  const ev=(d!=null&&typeof d==="object")?d.evidence:null;
+  const f=spNum(ev!=null&&typeof ev==="object"?ev.min_trades:null);
+  return (f!==null&&f>SP_FLOOR)?Math.round(f):SP_FLOOR;
+}
+// The gate's verdict as this page credits it. The writer says ELIGIBLE or NEGATIVE; the page
+// believes it only for a side whose n is stated and at or above the floor. A verdict without that
+// sample is not a finding (CLAUDE.md section 5), whatever the writer sent.
+function spClaims(status){ return status==="ELIGIBLE"||status==="NEGATIVE"; }
+function spCredited(status,n,floor){
+  const x=spNum(n);
+  return spClaims(status)&&x!==null&&x>=floor;
+}
+// Why a claimed verdict is not credited; "" when it is, and when none is claimed.
+function spNotCredited(status,n,floor){
+  if(!spClaims(status)||spCredited(status,n,floor)) return "";
+  const x=spNum(n);
+  return "NOT CREDITED: the view says "+status+" but "
+    +(x===null?"gives no n to check it against the floor of "+floor
+      :"n "+spCount(x)+" is below the floor of "+floor);
+}
 function spFmt(v,dp){
   const x=spNum(v);
   if(x===null) return v==null?"—":String(v);
@@ -5212,7 +5242,9 @@ function spObjText(o){
   if(!keys.length) return "—";
   return keys.map(k=>k+" "+((o[k]!==null&&typeof o[k]==="object")?"…":spFmt(o[k]))).join(", ");
 }
-// The selector's last pick, in a line: who, which contract, at what limit, how many, when.
+// The selector's last pick, in a line: who, which contract, at what limit, how many, when. The
+// writer keeps the last pick for the life of the process, so the time carries its date: a bare
+// clock time would read as today's.
 function spPickText(o){
   if(o==null) return "—";
   if(typeof o!=="object") return String(o);
@@ -5221,7 +5253,7 @@ function spPickText(o){
   if(o.occ) bits.push(String(o.occ));
   if(spNum(o.limit)!==null) bits.push("limit "+money(o.limit));
   if(spNum(o.quantity)!==null) bits.push("qty "+spCount(o.quantity));
-  if(o.at) bits.push("at "+etTime(o.at));
+  if(o.at) bits.push("at "+etStamp(o.at));
   return bits.join(", ");
 }
 function spLastTrade(o){
@@ -5246,9 +5278,11 @@ function spGalleryIds(){
   for(let i=1;i<=5;i++) out.push("WF"+String(i).padStart(2,"0"));
   return out;
 }
-function spStatusHtml(s){
+// The word is the writer's own; with demote set it is drawn in the warning colour, for a verdict
+// this page does not credit.
+function spStatusHtml(s,demote){
   const word=(s==null||s==="")?"unknown":String(s);
-  const cls=spOwn(SP_STATUS_CLS,word)?SP_STATUS_CLS[word]:"sp-low";
+  const cls=(!demote&&spOwn(SP_STATUS_CLS,word))?SP_STATUS_CLS[word]:"sp-low";
   return `<span class="spst ${cls}">${esc(word)}</span>`;
 }
 function spValuesText(vals){
@@ -5264,13 +5298,13 @@ function spBarAge(barEnd,ctx){
   if(!isFinite(bar)||!isFinite(ctx.asOf)) return "";
   return " ("+durText(Math.max(0,(ctx.asOf-bar)/1000+ctx.ageS))+" old)";
 }
-// A place in the selector's order exists only for an ELIGIBLE side (the view lists every side,
-// best first, and a side that is not eligible has no rank to claim).
-function spRankText(ranking,sid,side){
+// A place in the selector's order exists only for an ELIGIBLE side whose verdict this page credits
+// (the view lists every side, best first, and a side that is not eligible has no rank to claim).
+function spRankText(ranking,sid,side,floor){
   if(!Array.isArray(ranking)||!sid) return "";
   let total=0, mine=0;
   for(const r of ranking){
-    if(r==null||r.status!=="ELIGIBLE") continue;
+    if(r==null||r.status!=="ELIGIBLE"||!spCredited(r.status,r.n,floor)) continue;
     total++;
     if(r.strategy_id===sid&&r.side===side&&!mine) mine=total;
   }
@@ -5286,15 +5320,20 @@ function spReadingHtml(r,ctx){
   if(r.note) bits.push(String(r.note));
   return `<div class="spl${r.fired===true?" sp-fired":""}"><b>reading</b> ${esc(bits.join(" · "))}</div>`;
 }
-function spEvidenceHtml(e,rk){
+// floor is the sample floor in force (spFloor). A mean, a bound and a score are printed only for a
+// verdict this page credits (spCredited): a side below the floor shows its raw count, and a
+// verdict claimed without the sample to support it is said to be NOT CREDITED and shows none.
+function spEvidenceHtml(e,rk,floor){
   if(e==null||typeof e!=="object") return '<div class="spl muted"><b>evidence</b> none served</div>';
-  const decided=e.status==="ELIGIBLE"||e.status==="NEGATIVE";
-  const n=spNum(e.n);
+  const credited=spCredited(e.status,e.n,floor);
+  const uncredited=spNotCredited(e.status,e.n,floor);
+  const nTrades=spNum(e.n);
   const bits=[e.tier==null?"no tier":"tier "+String(e.tier)];
   if(e.units) bits.push("units "+String(e.units));
-  bits.push("n "+spCount(e.n)+((!decided&&n!==null&&n<SP_FLOOR)?" of "+SP_FLOOR+" needed":""));
-  if(rk) bits.push(rk);
-  if(decided){
+  bits.push("n "+spCount(e.n)+((!credited&&nTrades!==null&&nTrades<floor)?" of "+floor+" needed":""));
+  if(rk) bits.push(uncredited?"not ranked":rk);
+  if(uncredited) bits.push(uncredited);
+  if(credited){
     bits.push("mean "+spFmt(e.mean),"bound "+spFmt(e.bound),"score "+spFmt(e.score));
     if(e.folds_counted!=null)
       bits.push("folds "+spCount(e.folds_positive)+" of "+spCount(e.folds_counted)+" positive");
@@ -5302,25 +5341,27 @@ function spEvidenceHtml(e,rk){
   if(e.window_first||e.window_last)
     bits.push("window "+String(e.window_first||"—")+" to "+String(e.window_last||"—"));
   if(e.note) bits.push(String(e.note));
-  return `<div class="spl"><b>evidence</b> ${spStatusHtml(e.status)} ${esc(bits.join(" · "))}</div>`;
+  return `<div class="spl"><b>evidence</b> ${spStatusHtml(e.status,!!uncredited)} ${esc(bits.join(" · "))}</div>`;
 }
-function spShadowHtml(s){
+function spShadowHtml(s,floor){
   if(s==null||typeof s!=="object") return '<div class="spl muted"><b>shadow</b> none served</div>';
   const closed=spNum(s.closed);
   const bits=["open "+spCount(s.open),"closed "+spCount(s.closed),"wins "+spCount(s.wins),
     "P&L "+spMoney(s.pnl_sum)];
-  if(closed!==null&&closed<SP_FLOOR)
-    bits.push("counts, not findings: "+closed+" of "+SP_FLOOR+" closed");
+  if(closed!==null&&closed<floor)
+    bits.push("counts, not findings: "+closed+" of "+floor+" closed");
   if(s.last!=null) bits.push("last "+spLastTrade(s.last));
   if(s.note) bits.push(String(s.note));
   return `<div class="spl"><b>shadow</b> ${esc(bits.join(" · "))}</div>`;
 }
 function spSideHtml(side,x,ctx,sid){
   const word=side==="call"?"CALL side":"PUT side";
+  const floor=(ctx&&ctx.floor!=null)?ctx.floor:SP_FLOOR;
   const inner=(x==null||typeof x!=="object")
     ?'<div class="spl muted">no data for this side</div>'
-    :spReadingHtml(x.reading,ctx)+spEvidenceHtml(x.evidence,spRankText(ctx&&ctx.ranking,sid,side))
-      +spShadowHtml(x.shadow);
+    :spReadingHtml(x.reading,ctx)
+      +spEvidenceHtml(x.evidence,spRankText(ctx&&ctx.ranking,sid,side,floor),floor)
+      +spShadowHtml(x.shadow,floor);
   return `<div class="spside"><div class="spsh">${word}</div>${inner}</div>`;
 }
 // One status line per bot strategy, from the reads this page already holds. A field that is
@@ -5501,17 +5542,31 @@ function renderSpHead(d){
   }
   el.innerHTML=R.join("");
 }
-function spBuyRowHtml(side,x){
+// When a direction was priced. The writer stamps each one (priced_at), and a stamp can be older
+// than the view itself: a pricing step that fails leaves the last cycle's contract in place. So the
+// page prints the stamp with its age (the view's own age plus the gap between the view's time and
+// the stamp) and never says the prices are as of the view. A stamp it cannot read is a dash.
+function spPricedText(x,ctx){
+  const t=(x!=null&&typeof x==="object")?x.priced_at:null;
+  if(typeof t!=="string") return "—";
+  const at=Date.parse(t);
+  if(!isFinite(at)) return "—";
+  const age=(ctx&&ctx.ageS!==null&&isFinite(ctx.asOf))
+    ?" ("+durText(Math.max(0,(ctx.asOf-at)/1000+ctx.ageS))+" old)":"";
+  return etTime(t)+age;
+}
+function spBuyRowHtml(side,x,ctx){
   const word=side==="call"?"CALL":"PUT";
+  const priced=`<td>${esc(spPricedText(x,ctx))}</td>`;
   if(x==null||typeof x!=="object")
-    return `<tr><td>${word}</td><td colspan="8" class="muted" style="text-align:left">no reading</td></tr>`;
+    return `<tr><td>${word}</td><td colspan="8" class="muted" style="text-align:left">no reading</td>${priced}</tr>`;
   if(x.none!=null||!x.occ)
     return `<tr><td>${word}</td><td colspan="8" class="muted" style="text-align:left">`
-      +`${esc("none: "+String(x.none==null?"no contract named":x.none))}</td></tr>`;
+      +`${esc("none: "+String(x.none==null?"no contract named":x.none))}</td>${priced}</tr>`;
   return `<tr><td>${word}</td><td style="text-align:left">${esc(x.occ)}</td>`
     +`<td>${esc(x.expiry==null?"—":x.expiry)}</td><td>${esc(spFmt(x.strike,2))}</td>`
     +`<td>${esc(spMoney(x.ask))}</td><td>${esc(spMoney(x.bid))}</td><td>${esc(spFmt(x.delta,2))}</td>`
-    +`<td>${esc(spMoney(x.limit))}</td><td>${esc(spMoney(x.friction))}</td></tr>`;
+    +`<td>${esc(spMoney(x.limit))}</td><td>${esc(spMoney(x.friction))}</td>${priced}</tr>`;
 }
 function renderSpNow(d){
   const el=$("sp-now"); if(!el) return;
@@ -5526,6 +5581,7 @@ function renderSpNow(d){
       +esc(d.note||"the strategy space has no view")+'</div>'; return;
   }
   const S=d.selector||{}, pb=d.possible_buys||{};
+  const ctx={asOf:Date.parse(d.as_of),ageS:spNum(d.age_s)};
   const R=[];
   const add=(a,b)=>R.push("<dt>"+esc(a)+"</dt><dd>"+esc(b)+"</dd>");
   add("Open strategy-space position",S.open_lot==null?"none":spObjText(S.open_lot));
@@ -5535,17 +5591,34 @@ function renderSpNow(d){
   el.className=d.stale===true?"spstale":"";
   el.innerHTML=spStaleBar(d)+'<dl class="kv">'+R.join("")+"</dl>"
     +'<div class="cap" style="margin-top:8px">'+esc("What it could buy now, for each direction. "
-    +"A direction with no contract says why. Quotes as of "+(d.as_of?etTime(d.as_of):"a time the bot did not send")
-    +(d.age_s==null?"":" ("+durText(d.age_s)+" ago)")+".")+"</div>"
+    +"A direction with no contract says why. The last column says when each direction was priced.")+"</div>"
     +'<div style="overflow-x:auto"><table class="spbuys"><thead><tr><th>Side</th><th>Contract</th><th>Expiry</th>'
-    +"<th>Strike</th><th>Ask</th><th>Bid</th><th>Delta</th><th>Limit</th><th>Friction</th></tr></thead><tbody>"
-    +spBuyRowHtml("call",pb.call)+spBuyRowHtml("put",pb.put)+"</tbody></table></div>";
+    +"<th>Strike</th><th>Ask</th><th>Bid</th><th>Delta</th><th>Limit</th><th>Friction</th><th>Priced</th>"
+    +"</tr></thead><tbody>"
+    +spBuyRowHtml("call",pb.call,ctx)+spBuyRowHtml("put",pb.put,ctx)+"</tbody></table></div>";
 }
 function spStrategyCellHtml(r){
   const ids=Array.isArray(r.from_ids)?r.from_ids.map(String).join(", "):"";
   const ttl=r.title==null?"":String(r.title);
   const sub=(ids||ttl)?`<div class="muted" style="font-size:10px">${esc((ids?ids+": ":"")+ttl)}</div>`:"";
   return esc(r.strategy_id)+sub;
+}
+// Why the ranking table has no row to show. An empty table is the gate's answer only for a cycle
+// that READ. A cycle that read nothing (the feed is down, the switch is off, a prod profile, no
+// bar book, outside the session) is written with a note and an empty ranking, and saying then that
+// "the gate refuses a side until it has 30 trades" would call an outage the gate working.
+// listed is how many sides the view lists; floor is the sample floor in force.
+function spRankEmptyWhy(d,listed,floor){
+  const note=typeof d.note==="string"?spSentence(d.note):"";
+  if(!note&&d.enabled!==false)
+    return "No side is eligible or firing. Early on this is the expected answer: the gate "
+      +"refuses a side until it has "+floor+" or more trades and a bound above zero.";
+  const cause=note||"the strategy space switch is OFF";
+  return listed>0
+    ?"No side is shown as eligible or firing, but this cycle did not complete a normal read: "+cause
+      +". Do not read this as the gate's verdict."
+    :"Nothing was evaluated this cycle: "+cause+". The list is empty for that reason; the gate did "
+      +"not refuse every side.";
 }
 function renderSpRank(d){
   const tb=$("sp-rank"); if(!tb) return;
@@ -5561,6 +5634,7 @@ function renderSpRank(d){
   }
   // The view lists every side, best first. This table is the sides that matter now: the eligible
   // (ranked among themselves) and any side firing this cycle. The others are in their boxes.
+  const floor=spFloor(d);
   const all=Array.isArray(d.ranking)?d.ranking:[];
   const rows=all.filter(r=>r!=null&&(r.status==="ELIGIBLE"||r.fired_now===true));
   const left=all.length-rows.length;
@@ -5568,25 +5642,28 @@ function renderSpRank(d){
     +(left===1?"it is":"each is")+" in its box."):"";
   tb.className=d.stale===true?"spstale":"";
   if(!rows.length){
-    tb.innerHTML=row("No side is eligible or firing. Early on this is the expected answer: the gate "
-      +"refuses a side until it has "+SP_FLOOR+" or more trades and a bound above zero.")+tail; return;
+    tb.innerHTML=row(spRankEmptyWhy(d,all.length,floor))+tail; return;
   }
   let place=0;
   tb.innerHTML=rows.map(r=>{
-    const eligible=r.status==="ELIGIBLE";
+    const credited=spCredited(r.status,r.n,floor);
+    const eligible=credited&&r.status==="ELIGIBLE";
     if(eligible) place++;
-    const decided=eligible||r.status==="NEGATIVE";
+    const uncredited=spNotCredited(r.status,r.n,floor);
+    const statusCell=spStatusHtml(r.status,!!uncredited)
+      +(uncredited?`<div class="muted" style="font-size:10px">${esc(uncredited)}</div>`:"");
     return `<tr><td>${eligible?place:"—"}</td><td>${spStrategyCellHtml(r)}</td>`
       +`<td>${esc(String(r.side==null?"?":r.side).toUpperCase())}</td>`
-      +`<td>${spStatusHtml(r.status)}</td><td>${esc(r.tier==null?"—":r.tier)}</td>`
-      +`<td>${esc(spCount(r.n))}</td><td>${esc(decided?spFmt(r.score):"—")}</td>`
+      +`<td>${statusCell}</td><td>${esc(r.tier==null?"—":r.tier)}</td>`
+      +`<td>${esc(spCount(r.n))}</td><td>${esc(credited?spFmt(r.score):"—")}</td>`
       +`<td>${esc(r.fired_now===true?"firing now":(r.fired_now===false?"not firing":"—"))}</td></tr>`;
   }).join("")+tail;
 }
 function renderSpBoxes(D){
   const el=$("sp-boxes"), note=$("sp-note"); if(!el) return;
-  if(note) note.textContent=SP_NOTE;
   const d=D.sp;
+  const floor=spFloor(d);
+  if(note) note.textContent=spNote(floor);
   if(d==null||d.available===false||!Array.isArray(d.boxes)){
     el.className=""; el.innerHTML=spMissingHtml(D,d); return;
   }
@@ -5595,7 +5672,7 @@ function renderSpBoxes(D){
   for(const b of d.boxes)
     if(b.decision==="ADAPT"&&b.strategy_id!=null&&!spOwn(parents,String(b.strategy_id)))
       parents[String(b.strategy_id)]=b;
-  const ctx={asOf:Date.parse(d.as_of),ageS:spNum(d.age_s),ranking:d.ranking};
+  const ctx={asOf:Date.parse(d.as_of),ageS:spNum(d.age_s),ranking:d.ranking,floor:floor};
   const byGroup={bot:[],ADAPT:[],SAME_AS:[],NA:[],METHOD:[],other:[]};
   for(const b of d.boxes){
     if(b.kind==="bot"){
@@ -5610,9 +5687,9 @@ function renderSpBoxes(D){
   for(const [g,label] of SP_GROUPS.concat([["other","Unclassified"]])){
     const items=byGroup[g];
     if(g==="other"&&!items.length) continue;
-    const want=spNum(exp[g]);
+    const expected=spNum(exp[g]);
     parts.push(label+" "+items.length);
-    const count=(want!==null&&want!==items.length)?items.length+" of "+want:String(items.length);
+    const count=(expected!==null&&expected!==items.length)?items.length+" of "+expected:String(items.length);
     html.push(`<h3 class="spgh">${esc(label+" ("+count+")")}</h3><div class="spgrid">${items.join("")}</div>`);
   }
   const exTotal=spNum(exp.total);

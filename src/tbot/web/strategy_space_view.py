@@ -19,8 +19,16 @@ a 500 and the tab into "did not answer".
 
 **Stale data is always visibly stale.** ``stale`` is true when the regular session is open and the
 view is older than three cycles (or is from an earlier session, or is dated in the future). With the
-market closed the last view of the session is the right thing to show, so ``stale`` is false and
-``stale_why`` says "market closed"; ``age_s`` is still served, so the page can say how old it is.
+market closed the last view of the session that closed last is the right thing to show, so
+``stale`` is false and ``stale_why`` says "market closed"; ``age_s`` is still served, so the page
+can say how old it is. A view from an EARLIER session than the one that closed last (the bot was
+down, the host slept) is not that: it is stale, and ``stale_why`` names both sessions.
+
+**No path leaves this module.** The page is reachable through a public tunnel, and the view carries
+the writer's free text, which includes exception messages, and an ``OSError``'s message names the
+file by its absolute path (``/Users/<account>/...``). Every string is rewritten before it is
+cached: a path keeps its file's name and loses where it lives (the way ``/api/drawdown`` serves
+``path.name``).
 
 **NOT CLAIMED: profit, or an edge.** This module only carries what the bot wrote. Whether a
 strategy has earned the right to buy is decided by the gate in ``tbot.strategy_space.evidence``
@@ -32,6 +40,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import re
 import threading
 from collections import Counter
 from collections.abc import Mapping
@@ -91,11 +100,50 @@ def _non_finite(_token: str) -> None:
     return None
 
 
+_ABSOLUTE_PATH = re.compile(r"""
+    (?<![\w:/.~$-])                  # not inside a word, a URL, a relative path or a ~/ path
+    (?:
+        [A-Za-z]:[\\/](?:[^\s'"<>|?*:;,()\[\]{}\\/]+[\\/])*[^\s'"<>|?*:;,()\[\]{}\\/]*   # C:\Users\x
+      |
+        /(?!api/)(?:[^\s/'"<>|:;,()\[\]{}\\]+/)+[^\s/'"<>|:;,()\[\]{}\\]*               # /Users/x/y
+    )
+""", re.VERBOSE)
+"""An absolute path: Unix (``/a/b``, at least one directory) or Windows (``C:\\a\\b``). The route
+``/api/...`` of this dashboard is not one, and neither is anything a slash follows a word on
+(``and/or``, ``1/2``, a URL): the slash must start a token."""
+
+
+def _scrub_path(match: re.Match[str]) -> str:
+    """One matched path as its file's name, or ``<path>`` when it holds fewer than three parts.
+
+    Three, not two: ``/Users/<account>`` is a home directory and its last part IS the account's
+    name; ``/Users/<account>/x.json`` is a file inside one.
+    """
+    text = match.group(0)
+    path = text.rstrip(".")                                     # a full stop ends the sentence
+    parts = [p for p in re.split(r"[\\/]", path) if p]
+    if len(path) > 1 and path[1] == ":":                        # a drive letter is not a directory
+        parts = parts[1:]
+    return (parts[-1] if len(parts) >= 3 else "<path>") + text[len(path):]
+
+
+def _scrub_paths(text: str) -> str:
+    """``text`` with every absolute filesystem path rewritten to its file's name."""
+    if "/" not in text and "\\" not in text:
+        return text
+    return _ABSOLUTE_PATH.sub(_scrub_path, text)
+
+
 def _clean(value: Any, depth: int = 0) -> Any:
-    """``value`` with every NaN and infinity replaced by ``None``. Raises ``_TooDeep``."""
+    """``value`` with every NaN and infinity replaced by ``None`` and every path scrubbed.
+
+    Raises ``_TooDeep``.
+    """
     if isinstance(value, float):
         return value if math.isfinite(value) else None
-    if value is None or isinstance(value, (bool, int, str)):
+    if isinstance(value, str):
+        return _scrub_paths(value)
+    if value is None or isinstance(value, (bool, int)):
         return value
     if depth >= _MAX_DEPTH:
         raise _TooDeep("the view nests deeper than any view the writer makes")
@@ -241,6 +289,26 @@ def _market_open(now: dt.datetime) -> bool | None:
     return session is not None and session.contains(now)
 
 
+_LOOKBACK_DAYS = 10
+"""How far back the calendar is searched for the session that closed last. The longest closure it
+produces is four days (a holiday against a weekend); past this the answer is unknown."""
+
+
+def _last_closed_session(now: dt.datetime) -> dt.date | None:
+    """The market date of the latest regular session that had closed by ``now``, or ``None`` when
+    the calendar names none within the look-back (or raises). Unknown is not a date."""
+    try:
+        day = market_date(now)
+        for _ in range(_LOOKBACK_DAYS):
+            session = session_for(day)
+            if session is not None and session.close <= now:
+                return day
+            day -= dt.timedelta(days=1)
+    except Exception:                                           # a panel never raises
+        return None
+    return None
+
+
 def _freshness(as_of: dt.datetime, now: dt.datetime, cycle_s: float
                ) -> tuple[float | None, bool, str, bool | None]:
     """``(age_s, stale, stale_why, market_closed)``. Display only.
@@ -249,6 +317,13 @@ def _freshness(as_of: dt.datetime, now: dt.datetime, cycle_s: float
     in SESSION time, so a page left open overnight is not alarming all night. Inside the session a
     view is stale when it is from an earlier market date or older than three cycles. A view dated
     in the future has an age nobody can trust, so its age is unknown (``None``) and it is stale.
+
+    With the market closed the view is shown as the last of its session, and is not stale, only if
+    it is from the session that closed last: the writer writes in session, so a view from an
+    earlier one means the bot wrote nothing in the session that has just ended (it was down, or
+    the host slept), and that view is stale. When the calendar cannot say which session closed
+    last, the strict rule below applies, as it does when the calendar cannot say if the market is
+    open.
     """
     wall_s = (now - as_of).total_seconds()
     open_now = _market_open(now)
@@ -259,7 +334,14 @@ def _freshness(as_of: dt.datetime, now: dt.datetime, cycle_s: float
                 "its age cannot be trusted", closed)
     age_s = round(max(0.0, wall_s), 1)
     if open_now is False:
-        return age_s, False, "market closed", True
+        last = _last_closed_session(now)
+        if last is not None:
+            view_day = market_date(as_of)
+            if view_day >= last:
+                return age_s, False, "market closed", True
+            return (age_s, True,
+                    f"The view is from an earlier session, {view_day.isoformat()}; the session of "
+                    f"{last.isoformat()} has closed since and the file holds no view from it", True)
     if market_date(as_of) != market_date(now):
         return (age_s, True, "The view is from an earlier session; this session's strategy space "
                              "has not written one yet", closed)

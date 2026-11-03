@@ -141,6 +141,85 @@ def test_the_route_raised_when_the_view_reader_failed(tmp_path, monkeypatch):
     assert "/secret/path" not in response.text
 
 
+def test_the_strategies_route_never_serves_an_absolute_filesystem_path(tmp_path):
+    """The page is reachable through a public tunnel, and ``/api/strategies`` serves the writer's
+    free text as the writer wrote it. The live writer interpolates exception messages into that text
+    (``f"{type(exc).__name__}: {exc}"``), and an ``OSError``'s message carries the path of the file:
+    ``/Users/<account name>/.trading-bot/...``. ``/api/drawdown`` had the same hole
+    (test_the_drawdown_panel_never_serves_an_absolute_filesystem_path) and every sibling reader
+    serves ``path.name``. Each place the writer puts such text is poisoned here; the file's name is
+    kept, where it lives is not."""
+    view = strategies_view(as_of=_ago(dt.datetime.now(ET), 5))
+    view["note"] = ("FileNotFoundError: [Errno 2] No such file or directory: "
+                    "'/Users/someone/.trading-bot/bars/webull-2026-11-03.jsonl'")
+    view["settings_notes"] = ["strategy_space_bound_z 9 is above its ceiling "
+                              "(see /home/someone/tbot/settings.json); using 4.0"]
+    view["inputs"]["minutes"]["history_error"] = (
+        'PermissionError: [Errno 13] Permission denied: '
+        '"/private/var/folders/zz/T/pytest-of-someone/history.jsonl".')
+    view["inputs"]["daily"]["reason"] = r"C:\Users\someone\AppData\tbot\daily.parquet could not be read"
+    view["selector"]["last_no_pick"] = "the log /var/log/tbot/cycle.log was not writable."
+    view["possible_buys"]["put"]["none"] = "no quote: OSError(/opt/tbot/chain.json)"
+    view["evidence"]["note"] = f"read from {tmp_path}/strategy_space/evidence/backtest.json"
+    side = next(b for b in view["boxes"] if b["id"] == "O15")["sides"]["call"]
+    side["reading"]["refused"] = "error: OSError: /srv/data/someone/bars.bin: device busy"
+    side["reading"]["values"]["file"] = "/Users/someone/x.csv"
+    side["shadow"]["note"] = ("the shadow book at /Users/someone/.trading-bot/strategy_space/ "
+                              "could not be saved")
+    plain_text = "and/or the 5-min/15-min bars, rank 1/2, 2026/11/03, bid/ask, +1.2%/day (see /api/macd_rsi)"
+    next(b for b in view["boxes"] if b["id"] == "O01")["reason"] = plain_text
+    write_view(tmp_path, view)
+    response = client_for(tmp_path).get("/api/strategies")
+    assert response.status_code == 200
+    body, text = response.json(), response.text
+    for leak in ("/Users/", "/home/", "/private/", "/var/", "/opt/", "/srv/", "Users", "someone",
+                 str(tmp_path)):
+        assert leak not in text, f"{leak!r} reached the page"
+    assert body["note"] == ("FileNotFoundError: [Errno 2] No such file or directory: "
+                            "'webull-2026-11-03.jsonl'")
+    assert body["settings_notes"][0].endswith("(see settings.json); using 4.0")
+    assert body["inputs"]["minutes"]["history_error"].endswith(
+        'Permission denied: "history.jsonl".')
+    assert body["inputs"]["daily"]["reason"] == "daily.parquet could not be read"
+    assert body["selector"]["last_no_pick"] == "the log cycle.log was not writable."
+    assert body["possible_buys"]["put"]["none"] == "no quote: OSError(chain.json)"
+    assert body["evidence"]["note"] == "read from backtest.json"
+    served_side = next(b for b in body["boxes"] if b["id"] == "O15")["sides"]["call"]
+    assert served_side["reading"]["refused"] == "error: OSError: bars.bin: device busy"
+    assert served_side["reading"]["values"]["file"] == "x.csv"
+    assert served_side["shadow"]["note"] == "the shadow book at strategy_space could not be saved"
+    # what is not a path is left alone
+    assert next(b for b in body["boxes"] if b["id"] == "O01")["reason"] == plain_text
+    assert next(b for b in body["boxes"] if b["id"] == "O01")["source_url"] == \
+        "https://example.test/quantjourney-bt/strategies/o01.py"
+    assert next(b for b in body["boxes"] if b["id"] == "BOT-DRIVE")["endpoint"] == "/api/opening_drive"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("", ""),
+    ("no slash at all", "no slash at all"),
+    ("https://example.test/a/b/c.py", "https://example.test/a/b/c.py"),
+    ("and/or 5-min/15-min rank 1/2 2026/11/03 bid/ask +1.2%/day", None),
+    ("see /api/macd_rsi and /api/strategies", None),
+    ("~/.trading-bot/bars/x.jsonl", None),
+    ("/Users/someone/x.json", "x.json"),
+    ("/Users/someone", "<path>"),                  # a home directory's name is the account's name
+    ("C:\\Users\\someone", "<path>"),
+    ("C:/Users/someone/x.json", "x.json"),
+    ("at /Users/someone/.trading-bot/", "at .trading-bot"),
+    ("saved to /Users/a/b/c.json.", "saved to c.json."),   # a full stop ends the sentence, not the path
+    ("the home is /Users/someone.", "the home is <path>."),
+    ("(/home/a/b.txt)", "(b.txt)"),
+    ("'/var/log/x.log' and \"/opt/y/z.cfg\"", "'x.log' and \"z.cfg\""),
+    ("/a/b/c /d/e/f", "c f"),
+    ("TBOT_DATA_DIR=/data/tbot/run", "TBOT_DATA_DIR=run"),
+])
+def test_a_path_in_the_writers_text_was_served_whole(text, expected):
+    """The scrub keeps the file's name and drops where it lives, and leaves alone every slash that
+    is not the start of a path: a URL, ``and/or``, a ratio, a date, a route on this dashboard."""
+    assert ssv._scrub_paths(text) == (text if expected is None else expected)
+
+
 def test_the_route_fell_back_to_the_home_directory(tmp_path, monkeypatch):
     """Other file readers on this dashboard fall back to ``~/.trading-bot`` when the config names
     no data directory. This one must not: a test or a stub app with no ``data_dir`` would read the
@@ -327,9 +406,17 @@ def test_the_page_alarmed_all_night_about_a_view_the_market_had_closed_on(tmp_pa
     body = served(tmp_path, AFTER_CLOSE)
     assert body["stale"] is False and body["stale_why"] == "market closed"
     assert body["market_closed"] is True and body["age_s"] == 3600.0
+    # the weekend: Friday's last view is the last view of the session that closed last, on Saturday
+    # and on Monday before the open (a Tuesday view read on Saturday is not: Wednesday to Friday
+    # closed since, see test_the_last_view_of_the_session_was_a_view_from_before_the_last_session)
+    friday = dt.datetime(2026, 11, 6, 15, 59, 0, tzinfo=ET)
+    write_view(tmp_path, strategies_view(as_of=friday.isoformat()))
+    ssv._cache.clear()
     weekend = served(tmp_path, SATURDAY)
     assert weekend["stale"] is False and weekend["market_closed"] is True
-    assert weekend["age_s"] > 86400, "the age still counts the whole weekend"
+    monday_early = served(tmp_path, dt.datetime(2026, 11, 9, 7, 0, 0, tzinfo=ET))
+    assert monday_early["stale"] is False and monday_early["market_closed"] is True
+    assert monday_early["age_s"] > 86400, "the age still counts the whole weekend"
 
 
 def test_yesterdays_view_looked_current_at_the_open(tmp_path):
@@ -371,6 +458,103 @@ def test_the_market_date_was_the_utc_date(tmp_path):
     write_view(tmp_path, strategies_view(as_of=monday.isoformat()))
     ssv._cache.clear()
     body = served(tmp_path, dt.datetime(2026, 11, 3, 10, 0, 0, tzinfo=ET))
+    assert body["stale"] is True and "earlier session" in body["stale_why"]
+
+
+def test_the_calendar_could_not_answer_and_the_view_looked_current(tmp_path, monkeypatch):
+    """When the exchange calendar raises, the reader cannot know whether the market is open. The
+    strict rule then applies (the view is judged as if the session were open) and ``market_closed``
+    is ``None``: unknown. Answering ``False`` from that branch (the market is closed, so nothing is
+    ever stale) would let one calendar fault silence every stale alarm there is."""
+    def broken(_day):
+        raise RuntimeError("the calendar package could not load its schedule")
+
+    monkeypatch.setattr(ssv, "session_for", broken)
+    write_view(tmp_path, strategies_view(as_of=_ago(IN_SESSION, 600)))
+    old = served(tmp_path)
+    assert old["available"] is True and old["market_closed"] is None
+    assert old["stale"] is True and old["stale_why"].startswith("The view is 600 s old")
+    # an hour-old view after the close: the calendar cannot prove the market is closed, so it is stale
+    after_close = dt.datetime(2026, 11, 3, 15, 59, 0, tzinfo=ET)
+    write_view(tmp_path, strategies_view(as_of=after_close.isoformat()))
+    ssv._cache.clear()
+    late = served(tmp_path, AFTER_CLOSE)
+    assert late["market_closed"] is None and late["stale"] is True
+    # yesterday's view is another session whatever the calendar says
+    write_view(tmp_path, strategies_view(as_of=_ago(IN_SESSION - dt.timedelta(days=1), 30)))
+    ssv._cache.clear()
+    yesterday = served(tmp_path)
+    assert yesterday["market_closed"] is None and yesterday["stale"] is True
+    assert "earlier session" in yesterday["stale_why"]
+    # unknown is not an alarm by itself: a view 30 seconds old is still current
+    write_view(tmp_path, strategies_view(as_of=_ago(IN_SESSION, 30)))
+    ssv._cache.clear()
+    fresh = served(tmp_path)
+    assert fresh["market_closed"] is None and fresh["stale"] is False and fresh["stale_why"] == ""
+
+
+def test_the_last_view_of_the_session_was_a_view_from_before_the_last_session(tmp_path):
+    """With the market closed, the last view the bot wrote is the right thing to show, but only if
+    it is the view of the session that closed last. After a day the bot was down (the host slept, a
+    restart did not come back) the file holds an EARLIER session's view, and 'market closed, this is
+    the last view of the session' told the operator that Monday's numbers were Tuesday's. The reader
+    names both sessions and calls the view stale."""
+    monday = dt.datetime(2026, 11, 2, 15, 59, 0, tzinfo=ET)
+    tuesday = dt.datetime(2026, 11, 3, 15, 59, 0, tzinfo=ET)
+    write_view(tmp_path, strategies_view(as_of=monday.isoformat()))
+    body = served(tmp_path, AFTER_CLOSE)                       # Tuesday 17:00: Tuesday has closed
+    assert body["market_closed"] is True and body["stale"] is True
+    assert "earlier session" in body["stale_why"]
+    assert "2026-11-02" in body["stale_why"] and "2026-11-03" in body["stale_why"]
+    assert body["age_s"] == pytest.approx((AFTER_CLOSE - monday).total_seconds(), abs=1)
+    # Tuesday's own view, read after the close, is the last view of the session: not stale
+    write_view(tmp_path, strategies_view(as_of=tuesday.isoformat()))
+    ssv._cache.clear()
+    ok = served(tmp_path, AFTER_CLOSE)
+    assert ok["market_closed"] is True and ok["stale"] is False and ok["stale_why"] == "market closed"
+
+
+@pytest.mark.parametrize("view_at,now_at,stale", [
+    # a normal Friday: the session that closed last is Friday's all weekend and until Monday's open
+    ("2026-11-06T15:59", "2026-11-06T21:34", False),      # Friday evening (Saturday in UTC)
+    ("2026-11-06T15:59", "2026-11-07T11:00", False),      # Saturday
+    ("2026-11-06T15:59", "2026-11-09T07:00", False),      # Monday before the open
+    ("2026-11-05T15:59", "2026-11-07T11:00", True),       # Thursday's view: Friday's is missing
+    ("2026-11-05T15:59", "2026-11-09T07:00", True),
+    # the morning before the open: the session that closed last is yesterday's
+    ("2026-11-03T15:59", "2026-11-04T07:00", False),
+    ("2026-11-02T15:59", "2026-11-04T07:00", True),
+    # Thanksgiving 2026: Thursday 26 is closed and Friday 27 closes at 13:00
+    ("2026-11-25T15:59", "2026-11-26T11:00", False),      # the holiday: Wednesday's is the last
+    ("2026-11-24T15:59", "2026-11-26T11:00", True),       # Wednesday's is missing
+    ("2026-11-25T15:59", "2026-11-27T13:30", True),       # Friday has closed (at 13:00): Wednesday's is old
+    ("2026-11-27T12:59", "2026-11-27T13:30", False),      # Friday's own view, read after the early close
+])
+def test_the_session_that_closed_last_ignored_weekends_holidays_and_early_closes(
+        tmp_path, view_at, now_at, stale):
+    """Weekends, holidays and an early close decide which session closed last. The rule is the
+    exchange calendar's, read in Eastern time (the route hands the reader a UTC clock)."""
+    as_of = dt.datetime.fromisoformat(view_at).replace(tzinfo=ET)
+    now = dt.datetime.fromisoformat(now_at).replace(tzinfo=ET).astimezone(dt.UTC)
+    write_view(tmp_path, strategies_view(as_of=as_of.isoformat()))
+    body = served(tmp_path, now)
+    assert body["market_closed"] is True, "premise: the market is closed at this clock"
+    assert body["stale"] is stale, (view_at, now_at, body["stale_why"])
+    if stale:
+        assert "earlier session" in body["stale_why"]
+    else:
+        assert body["stale_why"] == "market closed"
+
+
+def test_an_unknown_last_closed_session_was_treated_as_the_views_own(tmp_path, monkeypatch):
+    """The market is closed, but the calendar finds no session that closed within its look-back
+    (every day it is asked about is a holiday). Which session the view belongs to is then unknown,
+    and unknown takes the strict rule: Friday's view read on Saturday is another market date."""
+    monkeypatch.setattr(ssv, "session_for", lambda _day: None)
+    friday = dt.datetime(2026, 11, 6, 15, 59, 0, tzinfo=ET)
+    write_view(tmp_path, strategies_view(as_of=friday.isoformat()))
+    body = served(tmp_path, SATURDAY)
+    assert body["market_closed"] is True
     assert body["stale"] is True and "earlier session" in body["stale_why"]
 
 
@@ -489,16 +673,27 @@ def test_the_view_was_reparsed_on_every_poll(tmp_path, monkeypatch):
 
 def test_a_rewritten_view_was_served_from_the_cache(tmp_path):
     """The writer replaces the file atomically (a new inode). A reader that kept the old content
-    until restart would show a frozen view while claiming a fresh one."""
+    until restart would show a frozen view while claiming a fresh one.
+
+    The new file here has the same size (one digit for another, not ``true`` for ``false``), the
+    same keys and the same modification time as the old one, so the INODE is the only thing that
+    differs. A reader that left the inode out of the file's identity (modification time and size
+    alone) served the old content, and this test, which flipped a boolean and so changed the size
+    by a byte, could not see it."""
     path = write_view(tmp_path, strategies_view(as_of=_ago(IN_SESSION, 5)))
-    assert served(tmp_path)["enabled"] is True
+    assert served(tmp_path)["selector"]["fires_today"] == 1
+    before = path.stat()
     changed = strategies_view(as_of=_ago(IN_SESSION, 5))
-    changed["enabled"] = False                                          # same size, same keys
+    changed["selector"]["fires_today"] = 2
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(changed), encoding="utf-8")
-    os.utime(tmp, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))  # even the same mtime
+    os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns))          # even the same mtime
     os.replace(tmp, path)
-    assert served(tmp_path)["enabled"] is False
+    after = path.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns), \
+        "premise: the replacement must differ from the old file in its inode and nothing else"
+    assert after.st_ino != before.st_ino, "premise: a replaced file is a new inode"
+    assert served(tmp_path)["selector"]["fires_today"] == 2
     # and a file that disappears is "not written yet", not the last good view
     path.unlink()
     assert served(tmp_path)["available"] is False
@@ -838,6 +1033,22 @@ def test_a_stale_view_looked_fresh_on_the_page(tmp_path):
     assert "(1 h ago)" in text and "STALE" not in text and closed["sp-asof"]["k"] == "cap"
 
 
+def test_an_earlier_sessions_view_was_called_the_last_view_of_the_session_on_the_page(tmp_path):
+    """The bot was down all Tuesday; at 17:00 the file still holds Monday's view. The reader (the
+    real one, here) calls it stale and names both sessions, and the page says STALE where a reader
+    looks first. It must not say 'This is the last view of the session', which is Tuesday's."""
+    monday = dt.datetime(2026, 11, 2, 15, 59, 0, tzinfo=ET)
+    body = served_body(tmp_path, strategies_view(as_of=monday.isoformat()), AFTER_CLOSE)
+    assert body["market_closed"] is True and body["stale"] is True, "premise"
+    out = go(tmp_path, page_routes(body))
+    cap = out["sp-asof"]
+    assert cap["t"].startswith("STALE. As of ") and "dead" in cap["k"].split()
+    assert "earlier session" in cap["t"] and "2026-11-03" in cap["t"], cap["t"]
+    assert "last view of the session" not in cap["t"] and ".." not in cap["t"]
+    assert out["t-sp"]["t"].startswith("STALE · ")
+    assert "spstale" in out["sp-boxes"]["k"] and "STALE." in plain(out["sp-now"]["h"])
+
+
 # ---------------------------------------------------------------------------- honest numbers
 def test_an_insufficient_side_showed_a_mean_as_a_finding(tmp_path):
     """CLAUDE.md section 5: below the sample floor a statistic is INSUFFICIENT and shows its raw
@@ -864,6 +1075,97 @@ def test_an_insufficient_side_showed_a_mean_as_a_finding(tmp_path):
     assert "mean 8.100" in boxes and "bound 1.200" in boxes and "folds 4 of 5 positive" in boxes
     assert "0.310" in rank
     assert "counts, not findings: 3 of 30 closed" in boxes
+
+
+def _thin_payload(min_trades="absent", n=40, closed=40) -> dict:
+    """Every INSUFFICIENT side has ``n`` trades and ``closed`` closed shadow trades; none is
+    eligible or firing. The view states ``min_trades`` in its evidence header unless it is "absent"."""
+    p = strategies_payload()
+    if min_trades != "absent":
+        p["evidence"]["min_trades"] = min_trades
+    for b in p["boxes"]:
+        for side in (b.get("sides") or {}).values():
+            if side["evidence"]["status"] == "INSUFFICIENT":
+                side["evidence"].update(n=n, tier="underlying", units="bp")
+                side["shadow"].update(closed=closed)
+    p["ranking"] = [r for r in p["ranking"] if r["status"] != "ELIGIBLE"]
+    return p
+
+
+def test_the_page_hard_coded_the_sample_floor(tmp_path):
+    """The floor is configurable (``strategy_space_min_trades``, 30 to 500) and the view states the
+    one in force in its evidence header (``evidence.min_trades``). With it at 50 a side with 40
+    trades is INSUFFICIENT, and a page that knew only '30' printed 'n 40' with no 'needed' beside it
+    and left a shadow count of 40 unlabelled. A floor the view does not state, or states below the
+    design's 30 or as something that is not a number, is 30: a file cannot lower the floor."""
+    out = go(tmp_path, page_routes(_thin_payload(50)))
+    thin = plain(box_html(out["sp-boxes"]["h"], "O02"))                 # both sides INSUFFICIENT
+    assert thin.count("n 40 of 50 needed") == 2, thin
+    assert thin.count("counts, not findings: 40 of 50 closed") == 2, thin
+    assert "No side is eligible or firing. " + GATE_SENTENCE in plain(out["sp-rank"]["h"])
+    assert "until it has 50 or more trades and a bound above zero" in plain(out["sp-rank"]["h"])
+    assert "Counts below 50 are counts, not findings." in out["sp-note"]["t"]
+    # the view states nothing: the design's 30 (a side with 40 trades needs nothing more to be judged)
+    default = go(tmp_path, page_routes(_thin_payload()))
+    quiet = plain(box_html(default["sp-boxes"]["h"], "O02"))
+    assert "n 40" in quiet and "needed" not in quiet and "counts, not findings" not in quiet
+    assert "until it has 30 or more trades" in plain(default["sp-rank"]["h"])
+    assert "Counts below 30 are counts, not findings." in default["sp-note"]["t"]
+    # a floor that is not one
+    for junk in (0, 10, 29.9, -5, "50", None, True, [50], {"a": 50}):
+        out = go(tmp_path, page_routes(_thin_payload(junk)))
+        text = plain(box_html(out["sp-boxes"]["h"], "O02"))
+        assert "needed" not in text, junk
+        assert "Counts below 30 are counts, not findings." in out["sp-note"]["t"], junk
+    # and the page does not wait for a view: with no answer at all the note still names 30
+    gone = go(tmp_path, page_routes(None))
+    assert "Counts below 30 are counts, not findings." in gone["sp-note"]["t"]
+
+
+def test_a_verdict_was_drawn_for_a_side_below_the_floor(tmp_path):
+    """CLAUDE.md section 5: a statistic below its sample floor is INSUFFICIENT, never a finding. A
+    writer that says ELIGIBLE (or NEGATIVE) for a side with 7 trades, or with no stated n, or below
+    a floor of 50 the view states, has drawn a verdict the sample cannot support. The page prints
+    the word as the writer sent it, says it is not credited and why, shows no mean, bound or score,
+    gives the side no place in the ranking, and does not count it in 'rank k of N'."""
+    p = strategies_payload()
+    o15 = next(b for b in p["boxes"] if b["id"] == "O15")["sides"]["call"]["evidence"]
+    o15["n"] = 7
+    for r in p["ranking"]:
+        if (r["strategy_id"], r["side"]) == ("S-RSI30M5", "call"):
+            r["n"] = 7
+    out = go(tmp_path, page_routes(p))
+    boxes = out["sp-boxes"]["h"]
+    call = plain(box_html(boxes, "O15")).split("PUT side")[0]
+    assert "NOT CREDITED: the view says ELIGIBLE but n 7 is below the floor of 30" in call, call
+    assert "n 7 of 30 needed" in call and "not ranked" in call
+    for shown in ("mean 8.100", "bound 1.200", "score 0.310", "folds 4 of 5"):
+        assert shown not in call, shown
+    assert '<span class="spst sp-ok">ELIGIBLE</span>' not in box_html(boxes, "O15").split("PUT side")[0]
+    rows = re.findall(r"<tr>(.*?)</tr>", out["sp-rank"]["h"])
+    first, second = plain(rows[0]), plain(rows[1])
+    assert first.startswith("— S-RSI30M5") and "NOT CREDITED" in first and "0.310" not in first
+    assert second.startswith("1 S-SMA2050D") and "0.120" in second, "the next side takes the place"
+    o06 = plain(box_html(boxes, "O06")).split("PUT side")[1]          # same as S-SMA2050D
+    assert "rank 1 of 1" in o06, "an uncredited side was counted in the size of the ranking"
+    # a verdict the sample cannot be checked against, and NEGATIVE with too few trades
+    for status, n, why in (("ELIGIBLE", None, "gives no n to check it against the floor of 30"),
+                           ("NEGATIVE", 7, "n 7 is below the floor of 30"),
+                           ("ELIGIBLE", 29, "n 29 is below the floor of 30")):
+        p = strategies_payload()
+        next(b for b in p["boxes"] if b["id"] == "O15")["sides"]["call"]["evidence"].update(
+            status=status, n=n)
+        text = plain(box_html(go(tmp_path, page_routes(p))["sp-boxes"]["h"], "O15")).split("PUT side")[0]
+        assert f"NOT CREDITED: the view says {status} but {why}" in text, (status, n, text)
+        assert "mean 8.100" not in text and "bound 1.200" not in text, (status, n)
+    # exactly at the floor is credited; the same n under a floor of 50 the view states is not
+    p = strategies_payload()
+    next(b for b in p["boxes"] if b["id"] == "O15")["sides"]["call"]["evidence"]["n"] = 30
+    at_floor = plain(box_html(go(tmp_path, page_routes(p))["sp-boxes"]["h"], "O15")).split("PUT side")[0]
+    assert "NOT CREDITED" not in at_floor and "mean 8.100" in at_floor and "rank 1 of 2" in at_floor
+    p["evidence"]["min_trades"] = 50
+    below = plain(box_html(go(tmp_path, page_routes(p))["sp-boxes"]["h"], "O15")).split("PUT side")[0]
+    assert "n 30 is below the floor of 50" in below and "mean 8.100" not in below
 
 
 def test_a_missing_value_was_drawn_as_zero(tmp_path):
@@ -919,6 +1221,61 @@ def test_the_ranking_lost_its_rank_order(tmp_path):
     assert "No side is eligible or firing" in empty and "30 or more trades" in empty
 
 
+GATE_SENTENCE = "Early on this is the expected answer"
+
+
+def test_the_ranking_blamed_the_gate_for_a_cycle_that_read_nothing(tmp_path):
+    """An empty ranking table has two very different causes. Either the cycle READ and the gate
+    refused every side (the expected answer early on), or the cycle read NOTHING (the feed is down,
+    the switch is off, a prod profile, no bar book, outside the session) and the writer wrote an
+    empty ranking beside a note, even while the evidence file held an ELIGIBLE side. The page gave
+    the first answer for both, so an outage read as the gate working: 'the gate refuses a side
+    until it has 30 or more trades' under a view that evaluated no side at all."""
+    for note in ("no usable Webull one-minute series (the feed is down)",
+                 "money gate: prod: this is a paper-only lab strategy and the venue is real money",
+                 "switched off in configuration (strategy_space_enabled)",
+                 "the Webull bar book is 'off', not 'on' (TBOT_WEBULL_BARS=on): the strategy space "
+                 "has no bars it may read",
+                 "outside the regular session"):
+        p = strategies_payload()
+        p.update(note=note, ranking=[])
+        out = go(tmp_path, page_routes(p))["sp-rank"]
+        text = plain(out["h"])
+        assert f"Nothing was evaluated this cycle: {note}." in text, text
+        assert "The list is empty for that reason; the gate did not refuse every side." in text
+        assert GATE_SENTENCE not in text and "30 or more trades" not in text, note
+        assert "No side is eligible" not in text
+        assert len(re.findall(r"<tr>", out["h"])) == 1
+    # the writer's own full stop is not doubled
+    p = strategies_payload()
+    p.update(note="the feed is down.", ranking=[])
+    assert "Nothing was evaluated this cycle: the feed is down. The list is empty" in \
+        plain(go(tmp_path, page_routes(p))["sp-rank"]["h"])
+    # a view that says its switch is off, with no note: the switch is the reason
+    p = strategies_payload()
+    p.update(enabled=False, note=None, ranking=[])
+    off = plain(go(tmp_path, page_routes(p))["sp-rank"]["h"])
+    assert "Nothing was evaluated this cycle: the strategy space switch is OFF." in off
+    assert GATE_SENTENCE not in off
+    # the sides ARE listed but the cycle reported a problem: nothing is claimed about the gate
+    p = strategies_payload()
+    p["ranking"] = [r for r in p["ranking"] if r["status"] != "ELIGIBLE"]
+    p["note"] = "ValueError: the day's fire log could not be read"
+    partial = plain(go(tmp_path, page_routes(p))["sp-rank"]["h"])
+    assert ("No side is shown as eligible or firing, but this cycle did not complete a normal read: "
+            "ValueError: the day's fire log could not be read. Do not read this as the gate's "
+            "verdict.") in partial
+    assert "Nothing was evaluated" not in partial and GATE_SENTENCE not in partial
+    assert "34 other sides are neither eligible nor firing now; each is in its box." in partial
+    # a cycle that READ, with the sides listed and none eligible: the gate sentence stands
+    p = strategies_payload()
+    p["ranking"] = [r for r in p["ranking"] if r["status"] != "ELIGIBLE"]
+    healthy = plain(go(tmp_path, page_routes(p))["sp-rank"]["h"])
+    assert "No side is eligible or firing. " + GATE_SENTENCE in healthy
+    assert "30 or more trades and a bound above zero" in healthy
+    assert "Nothing was evaluated" not in healthy and "did not complete" not in healthy
+
+
 def test_the_ranking_listed_every_side(tmp_path):
     """The writer lists all 36 sides, best first. The ranking table is the sides that matter now,
     not a wall of 34 INSUFFICIENT rows, and it says how many it left out and where they are."""
@@ -936,7 +1293,8 @@ def test_a_status_was_only_a_colour(tmp_path):
     the boxes, so the tab survives a greyscale screen and a screen reader."""
     p = strategies_payload()
     o01 = next(b for b in p["boxes"] if b["id"] == "O01")
-    o01["sides"]["put"]["evidence"]["status"] = "NEGATIVE"
+    # a NEGATIVE verdict has its sample (the gate issues none below the floor of 30)
+    o01["sides"]["put"]["evidence"].update(status="NEGATIVE", n=60)
     out = go(tmp_path, page_routes(p))
     spans = re.findall(r'<span class="spst (sp-[a-z]+)">([^<]*)</span>', out["sp-boxes"]["h"]
                        + out["sp-rank"]["h"])
@@ -967,11 +1325,44 @@ def test_a_live_reading_showed_no_age(tmp_path):
     p["age_s"] = None
     unknown = plain(box_html(go(tmp_path, page_routes(p))["sp-boxes"]["h"], "O15"))
     assert "old)" not in unknown and "bar 11-03" in unknown
-    # and the "now" block says how old its quotes are
-    now = plain(go(tmp_path, page_routes(strategies_payload(as_of=as_of.isoformat(), age_s=20.0)))["sp-now"]["h"])
-    assert "Quotes as of 10:59:40 ET (20 s ago)." in now
-    now = plain(go(tmp_path, page_routes(p))["sp-now"]["h"])
-    assert "Quotes as of 10:59:40 ET." in now and "ago)" not in now
+    # (the prices in the "now" block carry their own stamps: test_a_possible_buy_claimed_the_views_own_time)
+
+
+def test_a_possible_buy_claimed_the_views_own_time(tmp_path):
+    """The writer stamps each direction with the time it was priced (``priced_at``), and a stamp can
+    be older than the view: a pricing step that fails leaves the last cycle's contract in place.
+    'Quotes as of <the view's time>' said the contract was as fresh as the view. Each row now says
+    when it was priced, with its age (the view's own age plus the gap to the view's time); a stamp
+    the page cannot read is a dash, never the view's time; and no sentence says the prices are as
+    of the view."""
+    as_of = IN_SESSION - dt.timedelta(seconds=20)
+    p = strategies_payload(as_of=as_of.isoformat(), age_s=20.0)
+    p["possible_buys"]["call"]["priced_at"] = as_of.isoformat()                 # priced this cycle
+    p["possible_buys"]["put"] = {"none": "no contract passed the cost gate",
+                                 "priced_at": (as_of - dt.timedelta(minutes=3)).isoformat()}   # last time
+
+    def rows(payload: dict) -> list[str]:
+        html_ = go(tmp_path, page_routes(payload))["sp-now"]["h"]
+        return [plain(r) for r in re.findall(r"<tr>(.*?)</tr>", html_)]
+
+    header, call, put = rows(p)
+    assert header.endswith("Limit Friction Priced")
+    assert call.endswith("$9.85 $0.20 10:59:40 ET (20 s old)"), call
+    assert put.endswith("PUT none: no contract passed the cost gate 10:56:40 ET (3 min old)"), put
+    now_text = plain(go(tmp_path, page_routes(p))["sp-now"]["h"])
+    assert "Quotes as of" not in now_text and "when each direction was priced" in now_text
+    # a stamp that is missing or cannot be read is a dash, not the view's time
+    for bad in (None, "not a time", 12345, ""):
+        p["possible_buys"]["call"]["priced_at"] = bad
+        assert rows(p)[1].endswith("$9.85 $0.20 —"), bad
+    del p["possible_buys"]["call"]["priced_at"]
+    assert rows(p)[1].endswith("$9.85 $0.20 —")
+    assert rows({**p, "possible_buys": {}})[1].endswith("CALL no reading —")
+    # the view's own age is unknown (a view dated in the future): the stamp stays, no age is claimed
+    p["possible_buys"]["call"]["priced_at"] = as_of.isoformat()
+    p["age_s"] = None
+    unknown = rows(p)
+    assert unknown[1].endswith("$9.85 $0.20 10:59:40 ET") and "old)" not in unknown[1] + unknown[2]
 
 
 def test_a_box_did_not_say_where_it_ranked(tmp_path):
@@ -1000,8 +1391,21 @@ def test_the_last_pick_was_printed_as_a_dump(tmp_path):
         "signal_key": "S-RSI30M5|call|2026-11-03T10:30:00-05:00", "occ": "TSLA261120C00440000",
         "limit": 9.85, "quantity": 1, "at": "2026-11-03T10:31:05-05:00"}
     now = plain(go(tmp_path, page_routes(p))["sp-now"]["h"])
-    assert "Last pick S-RSI30M5 CALL, TSLA261120C00440000, limit $9.85, qty 1, at 10:31:05 ET" in now
+    assert "Last pick S-RSI30M5 CALL, TSLA261120C00440000, limit $9.85, qty 1, at 11-03 10:31 ET" in now
     assert "signal_key" not in now and "Why there was none" not in now
+
+
+def test_a_pick_from_an_earlier_day_read_as_todays(tmp_path):
+    """The writer keeps its last pick for the life of the process and never clears it, so on the
+    next session (a bot that was not restarted) the line is yesterday's pick. A bare clock time
+    ('at 10:31:05 ET') reads as today's. The pick carries its date, in Eastern time."""
+    p = strategies_payload()
+    p["selector"]["last_pick"] = {"strategy_id": "S-RSI30M5", "side": "put",
+                                  "occ": "TSLA261120P00430000", "limit": 8.4, "quantity": 1,
+                                  "at": "2026-11-02T20:45:10+00:00"}
+    now = plain(go(tmp_path, page_routes(p))["sp-now"]["h"])
+    assert "Last pick S-RSI30M5 PUT, TSLA261120P00430000, limit $8.40, qty 1, at 11-02 15:45 ET" in now
+    assert "at 15:45:10" not in now
 
 
 def test_the_last_shadow_trade_was_printed_as_a_dump(tmp_path):
@@ -1205,6 +1609,22 @@ def test_a_tab_was_listed_in_three_places_and_missing_from_the_fourth():
     for name in SP_IDS:
         assert pane_ids.count(name) == 1, name
         assert page.count(f'id="{name}"') == 1, name
+
+
+def test_a_local_name_in_the_strategies_block_shadowed_a_page_function():
+    """``const want=spNum(exp[g])`` inside ``renderSpBoxes`` hid the page's own ``want(tab)``, the
+    function every lazy tab draw is gated on, and ``const n=...`` inside ``spEvidenceHtml`` hid the
+    number formatter ``n()``. Neither changed a result, but a later call to ``want(...)`` or
+    ``n(...)`` in that block would have called a number. No name declared in the Strategies block
+    is also declared at the top level of the rest of the script."""
+    code = script_code()
+    start, end = code.index("const SP_FLOOR"), code.index("const READ_TIMEOUT_MS")
+    block, outside = code[start:end], code[:start] + code[end:]
+    page_names = (set(re.findall(r"^function (\w+)\(", outside, re.M))
+                  | set(re.findall(r"^(?:const|let|var) (\w+)\s*=", outside, re.M)))
+    assert {"want", "n", "money", "esc"} <= page_names, "premise: the page-level names were found"
+    declared = set(re.findall(r"\b(?:const|let|var)\s+(\w+)", block))
+    assert not declared & page_names, sorted(declared & page_names)
 
 
 def test_the_strategies_tab_made_a_request_of_its_own():
