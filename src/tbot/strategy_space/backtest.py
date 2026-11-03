@@ -737,6 +737,10 @@ class OptionDay:
         position = np.argsort(np.asarray(eff, dtype=np.int64), kind="stable") if eff else np.zeros(0, int)
         self.snap_eff = np.asarray(eff, dtype=np.int64)[position]
         self.snap_rows = [kept[int(p)] for p in position]
+        # Rows of a snapshot that cannot be dated are never read back as quotes (their stamps are NaT).
+        self._dated = np.zeros(n, dtype=bool)
+        for rows in kept:
+            self._dated[rows] = True
         session = _session(day)
         self._open = to_ns(session.open) if session else 0
         self._close = to_ns(session.close) if session else 0
@@ -760,7 +764,8 @@ class OptionDay:
         """Every row of one contract on this day (row numbers), in file order."""
         if self._by_occ is None:
             self._by_occ = pd.Series(np.arange(self.n_rows)).groupby(self.occ).indices
-        return self._by_occ.get(occ, np.zeros(0, dtype=np.int64))
+        rows = self._by_occ.get(occ, np.zeros(0, dtype=np.int64))
+        return rows[self._dated[rows]]
 
     def first_at_or_after(self, ns: int) -> int | None:
         """The first snapshot whose quotes were true at or after ``ns``, or ``None``."""
@@ -1004,13 +1009,14 @@ class Lot:
     ``tbot.research.intraday_exit_replay.ExitLadder`` is the repository's decide-here, fill-next state
     machine and this follows it step for step: a decision taken on an observation is sold into the NEXT
     one at that observation's BID, a lot is not managed on the observation it was bought on, and a
-    decision the next book cannot fill is withdrawn and taken again. It differs in exactly one way, on
-    purpose. ``ExitLadder`` hands ``should_exit`` twelve of the twenty arguments the engine does; the
-    three it leaves out (``quote_age_s``, ``printed_bid`` and the give-back verdict) are the ones the
+    decision the next book cannot fill is withdrawn and taken again. It differs in one way, on purpose.
+    ``ExitLadder`` hands ``should_exit`` 12 of the 18 arguments ``Engine._run_exits`` hands it. Three of
+    the six it leaves out (``quote_age_s``, ``printed_bid`` and the give-back verdict) are the ones the
     QUICK_PROFIT and GIVEBACK rungs read, so through it neither can ever sell. Both are ON at the paper
     defaults, and the quick profit is the rung the paper account's cost gate is built around. This class
-    feeds ``should_exit`` what ``Engine._run_exits`` feeds it (``test_the_option_replay_never_sold_a_
-    quick_profit``); the live shadow book does the same, so their trades can be pooled.
+    feeds those three and ``trail_sized_this_cycle`` too (``test_the_option_replay_never_sold_a_quick_
+    profit``); the live shadow book does the same, so their trades can be pooled. ``peak_bid`` (the loser
+    cut, OFF at the paper defaults) and the MACD/RSI verdict (another strategy's lots) stay unfed.
     """
 
     def __init__(self, *, occ_symbol: str, expiry: dt.date, entry_price: float, opened_at: dt.datetime,
@@ -1023,7 +1029,6 @@ class Lot:
         self._last_stop: float | None = None
         self._prev: tuple[dt.datetime, float, float | None] | None = None
         self._giveback: Any = None
-        self.decisions: list[str] = []
 
     def _trail(self, now: dt.datetime, quote: Any, mark: float | None, sellable: float | None,
                closes: Sequence[tuple[dt.datetime, float]], spot_trail: Any) -> tuple[float | None, bool]:
@@ -1201,8 +1206,8 @@ def score_option_fires(fires_by_side: Mapping[tuple[str, str], Sequence[tuple[Fi
     pre-registered action window (2 minutes intraday, before 10:00 daily); later than that it expires,
     exactly as a live entry would. The contract is ``select_contract``'s pick for the fire's side, bought
     at that snapshot's ASK. No contract through every stage (the cost gate included) is counted as
-    ``no_contract`` and never scored, and a lot the recording ends on is ``recording_ended`` and not
-    scored either. Two fires on one snapshot buy the same contract at the same price and are replayed
+    ``no_contract`` and never scored, and a lot the recording ends on is ``data_end`` and not scored
+    either. Two fires on one snapshot buy the same contract at the same price and are replayed
     once, so strategies that fire together are not independent evidence of each other.
     """
     from tbot.compute.opening_drive import lab_budget

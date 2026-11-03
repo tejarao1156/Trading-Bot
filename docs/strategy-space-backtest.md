@@ -149,10 +149,11 @@ The tool replays that lot once and gives the result to both. They are not indepe
 
 ### Why `Lot` and not `ExitLadder`
 
-`ExitLadder` gives `should_exit` twelve of the twenty arguments the engine gives.
-It leaves out `quote_age_s`, `printed_bid` and the give-back verdict.
+`ExitLadder` gives `should_exit` 12 of the 18 arguments the engine gives.
+Three of the six it leaves out are `quote_age_s`, `printed_bid` and the give-back verdict.
 The QUICK_PROFIT and GIVEBACK rungs read those three. Both rungs are on at the paper defaults.
-Through `ExitLadder` they can never sell. `Lot` follows `ExitLadder` step for step and adds the three.
+Through `ExitLadder` they can never sell. `Lot` follows `ExitLadder` step for step and adds the three
+(and `trail_sized_this_cycle`). `peak_bid` (the loser cut, off) and the MACD/RSI verdict stay unfed.
 The live shadow book does the same, so its closed trades can join this tier.
 Test: `test_the_option_replay_never_sold_a_quick_profit`.
 

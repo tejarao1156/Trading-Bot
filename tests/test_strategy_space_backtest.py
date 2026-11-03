@@ -1067,3 +1067,26 @@ def test_a_quote_stamped_before_the_open_was_picked(tmp_path):
     write_book(tmp_path / "again", day, rows)
     other = bt.load_option_day(bt.discover_option_books(tmp_path / "again"), day)
     assert other.pick(0, "C", cfg, 400.0)[0].occ_symbol.endswith("C00405000")
+
+
+def test_a_row_with_no_stamp_ended_a_lot(tmp_path):
+    """One snapshot with no ingest stamp (so no instant it was true) must be left out, not break the lot."""
+    day = BOOK_DAY
+    rows: list[dict] = []
+    for m in range(30):
+        chain = standard_chain(day)
+        bid, ask = rising(m)
+        chain[0] = book_contract(right="C", strike=405, expiry=day + dt.timedelta(days=7), bid=bid, ask=ask,
+                                 delta=0.35)
+        snap = snapshot_rows(day, et(day, 9, 45) + dt.timedelta(minutes=m), chain, spot=400.0)
+        if m == 8:
+            for r in snap:
+                r["ingest_ts"] = None                     # the vendor stamp is missing on this whole book
+        rows += snap
+    write_book(tmp_path, day, rows)
+    od = bt.load_option_day(bt.discover_option_books(tmp_path), day)
+    assert od.undateable == 1 and len(od) == 29
+    cfg = bt.paper_config()
+    leg, _ = od.pick(5, "C", cfg, 400.0)
+    result = bt.replay_lot(od, 5, leg, rules=bt.paper_exit_rules(cfg), config=cfg, closes=[])
+    assert result.scored and result.exit_reason == "quick_profit"
