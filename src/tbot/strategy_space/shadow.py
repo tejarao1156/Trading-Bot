@@ -339,6 +339,8 @@ class ShadowBook:
             self._needs_newline = False
         except OSError as exc:
             self.write_failures += 1
+            # A write that failed half way leaves a torn line; the next record starts on a new one.
+            self._needs_newline = True
             log.error("could not append to the shadow book; a restart before the next write would "
                       "lose this record: %s", exc)
 

@@ -160,6 +160,46 @@ def test_a_torn_last_line_swallowed_the_next_trade(path):
     assert again.corrupt_lines == 1
 
 
+def test_a_write_that_failed_half_way_swallowed_the_next_trade(path, monkeypatch):
+    book = shadow.ShadowBook(path)
+    real_open = Path.open
+
+    class Torn:
+        """A file that takes half of the next record and then reports the disk full."""
+
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+            return False
+
+        def write(self, text):
+            self.fh.write(text[: len(text) // 2])
+            self.fh.flush()
+            raise OSError(28, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self.fh, name)
+
+    def fake_open(self, mode="r", *a, **kw):
+        fh = real_open(self, mode, *a, **kw)
+        return Torn(fh) if self.name == "shadow.jsonl" and mode == "a" else fh
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    first = opened(book)
+    assert first is not None and book.write_failures == 1
+    monkeypatch.undo()
+    second = opened(book, f=fire(side="put"))                       # the disk is back
+    assert second is not None
+    again = shadow.ShadowBook(path)
+    assert [t.side for t in again.open_trades()] == ["put"], "the new record was glued onto the torn one"
+    assert again.corrupt_lines == 1
+
+
 def test_a_missing_or_unwritable_shadow_file_raised(tmp_path):
     book = shadow.ShadowBook(tmp_path / "nothing" / "shadow.jsonl")
     assert book.open_trades() == [] and book.closed_trades() == [] and book.corrupt_lines == 0
