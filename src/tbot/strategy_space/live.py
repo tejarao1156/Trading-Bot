@@ -28,6 +28,13 @@ need this cycle's venue reading for the money gate) and the after-stage just aft
    the shadow book would stop exactly when the bot stops trading, which is the 2 Nov failure the
    shadow book exists to end.
 
+**A deliberate departure from docs/strategy-space.md section 7 step 3**, which lets a switched-off
+strategy space still open shadow trades and stop only afterwards: with ``strategy_space_enabled`` false
+(and on any prod profile, which pins it false) this module reads nothing, tracks nothing and orders
+nothing, because a prod profile must run none of an experiment that rests on no measured edge.
+``strategy_space_mode: shadow`` is the setting that tracks without ordering. The boot line says which
+switch stops what.
+
 **Writers and readers (CLAUDE.md "upstream and downstream").** Inputs: the Webull bar book
 (``bar_stage``, written by ``bar_stage.refresh`` each cycle), the bar recorder's files under
 ``<data_dir>/bars`` (read once per market date), the vendor's daily history (read hourly), the
@@ -1526,8 +1533,11 @@ class StrategySpaceRuntime:
             self._recorded_fires.add(key)
             evidence = cyc.table.get((fire.strategy_id, fire.side))
             score = _finite(getattr(evidence, "score", None)) if evidence is not None else None
-            out.append((f"{STRATEGY}:{fire.strategy_id}", _direction(fire.side),
-                        score if score is not None else 0.0,
+            # `None` is stored as NULL: a side with no score has no confidence, and 0.0 would say
+            # "the model is sure of nothing" about a claim nobody scored (unknown is not zero). The
+            # recorder's column is nullable and its reader handles NULL; the cycle record's type
+            # hint (engine.py) says `float` and is the integrator's to widen.
+            out.append((f"{STRATEGY}:{fire.strategy_id}", _direction(fire.side), score,
                         evidence is not None and getattr(evidence, "status", None) == "ELIGIBLE"))
 
     def _price_possible_buys(self, ctx: StageContext, cyc: _CycleReadings) -> None:

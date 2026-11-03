@@ -1701,7 +1701,8 @@ class Application:
             # `ROUTINE_CYCLE_NOTES`: the signal desk's "no view", the flatten window),
             # which are not failures: 2,630 of 19,342 live "cycle error" lines were one
             # of them. Those go to DEBUG; anything else stays a WARNING.
-            routine = any(note in str(err) for note in ROUTINE_CYCLE_NOTES)
+            routine = (any(note in str(err) for note in ROUTINE_CYCLE_NOTES)
+                       or str(err).startswith(STRATEGY_SPACE_ROUTINE_NOTES))
             log.log(logging.DEBUG if routine else logging.WARNING,
                     "cycle error: %s", err)
 
@@ -6682,6 +6683,18 @@ STRATEGY_SPACE_BOOT_KEYS: tuple[str, ...] = (
     "strategy_space_min_fold_fraction")
 """The keys the strategy space is made of, in the order the boot line shows them."""
 
+STRATEGY_SPACE_PROPOSED = "strategy_space: proposed "
+STRATEGY_SPACE_NOT_ORDERED = "strategy_space: not ordered, "
+STRATEGY_SPACE_ROUTINE_NOTES = (STRATEGY_SPACE_PROPOSED, STRATEGY_SPACE_NOT_ORDERED)
+"""The two notes the proposer puts on ``result.errors`` that are not failures: what the strategy
+space did with a fire this cycle. They ride ``errors`` because the refusals record reads them there,
+and ``run_once`` logs them at DEBUG like the engine's own routine notes (``ROUTINE_CYCLE_NOTES``,
+matched on the engine's wording and not importable from here), instead of a WARNING "cycle error"
+for every fire that day one refuses. A real failure of the proposer is worded
+``strategy_space: <ExceptionName>: ...`` and stays a WARNING. The summary's errors token and the web
+page's list are the engine's and the API's to classify (``ROUTINE_CYCLE_NOTES`` and
+``NORMAL_CYCLE_NOTES`` must learn these two prefixes; this build does not own those files)."""
+
 
 def _build_strategy_space(config: dict, *, daily_client, read_only: bool
                           ) -> StrategySpaceRuntime | None:
@@ -6730,11 +6743,11 @@ def _strategy_space_intents(snapshot: ChainSnapshot, result: CycleResult, *, con
     if intents:
         pick = runtime.last_pick or {}
         result.errors.append(
-            f"strategy_space: proposed {intents[0].legs[0].quote.occ_symbol} at "
+            f"{STRATEGY_SPACE_PROPOSED}{intents[0].legs[0].quote.occ_symbol} at "
             f"${intents[0].limit_price:.2f} ({pick.get('strategy_id')} {pick.get('side')}, "
             f"{pick.get('tier')} tier, n={pick.get('n')})")
     elif cyc is not None and cyc.fires:
-        result.errors.append(f"strategy_space: not ordered, {runtime.last_no_pick}")
+        result.errors.append(f"{STRATEGY_SPACE_NOT_ORDERED}{runtime.last_no_pick}")
     return intents
 
 
@@ -6825,9 +6838,17 @@ def _report_strategy_space(config: dict, built_in: dict, rows: dict, env, *,
                         asked = raw
                 except (TypeError, ValueError):
                     asked = raw
+            if key == "strategy_space_mode" and isinstance(asked, str):
+                asked = asked.strip().lower()             # the loader reads " SHADOW " as 'shadow'
             if key in config and asked is not None and config[key] != asked:
-                sources[key] = (f"pin: asked {asked!r}, held at {config[key]!r} by the "
-                                f"{config.get('profile', '?')} profile")
+                # Two different facts. A PROD profile pins a value whatever a source says. On paper
+                # nothing pins these keys: a value that differs was REFUSED by the loader (a word
+                # that is not a mode, a number out of its range) and the line says that, never "pin".
+                if config.get("profile") == "prod":
+                    sources[key] = (f"pin: asked {asked!r}, held at {config[key]!r} by the "
+                                    f"{config.get('profile', '?')} profile")
+                else:
+                    sources[key] = f"refused: asked {asked!r}, read as {config[key]!r}"
         settings = strategy_space_settings(config)
         values = "; ".join(f"{k}={config.get(k)!r} [{sources[k]}]" for k in STRATEGY_SPACE_BOOT_KEYS)
         if settings.enabled:
@@ -6852,13 +6873,16 @@ def _report_strategy_space(config: dict, built_in: dict, rows: dict, env, *,
                 "This is a decision to run the operator's idea on paper. "
                 "It is NOT a measured edge. "
                 "The repository measured random entries at -$4.58 a trade. "
-                "To stop the orders, set strategy_space_mode to shadow. "
-                "To stop the whole thing, set strategy_space_enabled to false and restart")
+                "To stop the orders only, set strategy_space_mode to shadow: every signal is still "
+                "read and shadow-tracked. "
+                "To stop everything, the reading and the shadow tracking too, set "
+                "strategy_space_enabled to false and restart")
         else:
             text = ("OFF. The bot reads no signal, opens no shadow trade and makes no proposal. "
                     "The strategy space runs on paper only. "
                     "A prod profile keeps it off. "
-                    "To start it, set strategy_space_enabled to true and restart")
+                    "To start it, set strategy_space_enabled to true and restart; with "
+                    "strategy_space_mode at shadow it then tracks and places no order")
         line = f"strategy_space {text}. Values and sources: {values}"
         for note in settings.notes:
             line += f". Corrected: {note}"

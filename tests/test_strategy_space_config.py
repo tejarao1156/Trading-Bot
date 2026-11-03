@@ -163,6 +163,35 @@ def test_the_fire_cap_had_no_bound():
                                      ).max_fires_per_day == 4
 
 
+def test_the_reader_obeyed_a_fire_cap_above_fifteen():
+    """The settings row is bounded 0 to 15, but a mapping that went through neither door (a hand-built
+    one, a cached file) can hold 99. The reader holds the cap at 15, the same number the row's bound
+    carries, and says so; 15 itself is obeyed as written. Without the clamp a cap above the bound
+    would be a limit nothing could reach."""
+    key = "strategy_space_max_fires_per_day"
+    assert live._FIRES_BOUND == BOUNDS[key][1] == 15, "the reader and the row bound the cap differently"
+    base = load_config(env={})
+    for asked in (16, 99, 10**6):
+        settings = live.settings_from_config({**base, key: asked})
+        assert settings.max_fires_per_day == 15, asked
+        assert any(key in note and "held at 15" in note for note in settings.notes), (asked, settings.notes)
+    exact = live.settings_from_config({**base, key: 15})
+    assert exact.max_fires_per_day == 15 and exact.notes == ()
+
+
+def test_a_format_comment_sat_above_the_wrong_key():
+    """A comment block inside ``FORMATS`` explains the key under it. The strategy-space entry was
+    inserted between the HELD-WATCH comment and its own key, so the comment sat above the wrong one."""
+    lines = (SRC / "storage" / "config_table.py").read_text().splitlines()
+    for key, tag in (("held_watch_mode", "HELD-WATCH"), ("strategy_space_mode", "STRATEGY-SPACE")):
+        at = next(i for i, line in enumerate(lines) if line.strip().startswith(f'"{key}":'))
+        block, i = [], at - 1
+        while lines[i].strip().startswith("#"):
+            block.append(lines[i].strip())
+            i -= 1
+        assert block and block[-1].startswith(f"# {tag}"), (key, block)
+
+
 def test_a_row_raised_the_strategy_space_past_one_open_position():
     """Its range would be 1 to 1, a constant, which the settings table refuses as a range
     (``test_every_bound_admits_a_whole_range_and_not_a_single_point``), so the key has no bound and

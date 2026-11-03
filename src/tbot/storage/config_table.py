@@ -236,13 +236,13 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # ("Same_Day", "sameday", "open") is refused, never read as the nearest mode; `full` is the
     # documented way back and is a legal row. `enforce_profile` pins a prod profile to `full`.
     "earnings_blackout_mode": (lambda v: v in EARNINGS_BLACKOUT_MODES, '"full" or "same_day"'),
-    # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
-    # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
-    # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.
     # STRATEGY-SPACE (3 Nov 2026): `act` places the orders, `shadow` tracks and never orders. A row
     # of any other spelling ("ACT", "buy") is refused, never read as the nearest mode; `shadow` is
     # a documented way back and a legal row.
     "strategy_space_mode": (lambda v: v in STRATEGY_SPACE_MODES, '"act" or "shadow"'),
+    # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
+    # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
+    # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.
     "held_watch_mode": (
         lambda v: v in HELD_WATCH_MODES,
         f'"off" or "publish" -- {HELD_WATCH_ACT_REFUSAL}: "act" is reserved for the engine acting '

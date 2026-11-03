@@ -1248,8 +1248,9 @@ def test_a_bought_fire_was_recorded_as_blocked_by_its_own_lot(tmp_path):
 
 def test_a_fire_was_recorded_twice_in_signal_readings(tmp_path):
     """Each NEW fire is appended once to ``result.signal_readings`` (tag ``strategy_space:<id>``,
-    direction up or down, the side's score or 0.0, cleared = eligible) and not again on the cycles
-    that still see it inside its window."""
+    direction up or down, the side's score or ``None`` when it has none, cleared = eligible) and not
+    again on the cycles that still see it inside its window. Unknown is not zero: a side with no
+    evidence has no score, and the recorder's column is nullable for exactly that."""
     bar_end = et(10, 5)
     rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
     rig.fire(SPEC_5M, "call", bar_end)
@@ -1262,7 +1263,7 @@ def test_a_fire_was_recorded_twice_in_signal_readings(tmp_path):
     assert set(rows) == {"strategy_space:S-RSI30M5", "strategy_space:S-EMA921M1"}
     up, down = rows["strategy_space:S-RSI30M5"], rows["strategy_space:S-EMA921M1"]
     assert up[0] == "up" and up[1] > 0.0 and up[2] is True
-    assert down == ["down", 0.0, False]
+    assert down == ["down", None, False], "an unknown score was recorded as a confidence of zero"
     later = at + dt.timedelta(seconds=60)
     ctx2 = rig.ctx(later)
     rig.rt.cycle = None

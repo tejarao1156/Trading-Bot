@@ -707,6 +707,46 @@ def test_a_strategy_space_stage_raised_into_the_cycle(tmp_path, monkeypatch):
         app.close()
 
 
+def test_a_routine_strategy_space_note_was_logged_as_a_cycle_error(tmp_path, monkeypatch):
+    """"Proposed" and "not ordered" are the strategy space saying what it did with a fire: they ride
+    ``result.errors`` (the refusals record reads them there) but are not failures. Day one refuses
+    every side, so every fire would have logged a WARNING "cycle error" and lit the summary's errors
+    token. They are logged at DEBUG like the engine's other routine notes; a real failure of the
+    proposer is still a WARNING."""
+    app = _app(tmp_path, env={"TBOT_STRATEGY_SPACE_MODE": "shadow"})
+    seen: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record):
+            seen.append(record)
+
+    keep = _Keep(level=logging.DEBUG)
+    app_module.log.addHandler(keep)
+    previous = app_module.log.level
+    app_module.log.setLevel(logging.DEBUG)
+    try:
+        result = app.run_once(_utc(FIRE_END + dt.timedelta(seconds=20)))
+        note = next(e for e in result.errors if e.startswith(app_module.STRATEGY_SPACE_NOT_ORDERED))
+        logged = [r for r in seen if r.getMessage() == f"cycle error: {note}"]
+        assert logged and all(r.levelno == logging.DEBUG for r in logged), \
+            [(r.levelname, r.getMessage()) for r in seen if "strategy_space" in r.getMessage()]
+        assert app_module.STRATEGY_SPACE_NOT_ORDERED in app_module.STRATEGY_SPACE_ROUTINE_NOTES
+        assert app_module.STRATEGY_SPACE_PROPOSED in app_module.STRATEGY_SPACE_ROUTINE_NOTES
+        # the failure of the proposer is not routine
+        def boom(*a, **k):
+            raise RuntimeError("the strategy space proposer blew up")
+
+        monkeypatch.setattr(app_module, "_strategy_space_intents", boom)
+        seen.clear()
+        failed = app.run_once(_utc(FIRE_END + dt.timedelta(seconds=80)))
+        bad = next(e for e in failed.errors if "RuntimeError" in e and e.startswith("strategy_space: "))
+        assert [r.levelname for r in seen if r.getMessage() == f"cycle error: {bad}"] == ["WARNING"]
+    finally:
+        app_module.log.setLevel(previous)
+        app_module.log.removeHandler(keep)
+        app.close()
+
+
 def test_the_strategy_space_proposer_raised_into_the_cycle(tmp_path, monkeypatch):
     """The proposer hook has its own ``try``: a defect here costs the strategy space's candidate and
     nothing else, and the cycle says so in its errors, as the MACD/RSI and long-term hooks do."""
@@ -939,6 +979,31 @@ def test_all_paths_lacked_strategy_space():
         "a cap or a switch reset the evidence")
 
 
+def test_an_unknown_score_reached_the_ledger_as_a_confidence_of_zero(tmp_path):
+    """Through ``run_once`` and the signal-reading recorder: with no evidence file every side is
+    NO_EVIDENCE, so a fire has no score. The row carries a NULL confidence, not 0.0 (unknown is not
+    zero), is not marked acted on, and a side that DOES have a score still carries it."""
+    app = _app(tmp_path, evidence=False)
+    try:
+        app.run_once(_utc(FIRE_END + dt.timedelta(seconds=20)))
+        rows = app.conn.execute(
+            "SELECT tag, confidence, acted_on FROM signal_reading WHERE tag LIKE 'strategy_space:%'"
+        ).fetchall()
+        assert [tuple(r) for r in rows] == [(f"strategy_space:{SIGNAL}", None, 0)], \
+            [tuple(r) for r in rows]
+    finally:
+        app.close()
+    scored = _app(tmp_path / "scored")
+    try:
+        scored.run_once(_utc(FIRE_END + dt.timedelta(seconds=20)))
+        (row,) = scored.conn.execute(
+            "SELECT confidence, acted_on FROM signal_reading WHERE tag LIKE 'strategy_space:%'"
+        ).fetchall()
+        assert row["confidence"] > 0.0 and row["acted_on"] == 1
+    finally:
+        scored.close()
+
+
 def test_a_strategy_space_entry_was_recorded_as_news_by_the_learning_loop(tmp_path):
     """``_learn`` records each filled entry with ``carried_by`` from the intent's meta. Through a real
     cycle, the decision the loop holds for the fill says ``strategy_space``, not the ``news``
@@ -1069,6 +1134,56 @@ def test_the_boot_line_hid_where_a_value_came_from(tmp_path):
     bad = _boot_line({**config, "strategy_space_min_trades": 3}, built_in=dict(config), rows={},
                      env={}, runtime=live.StrategySpaceRuntime(tmp_path))
     assert "Corrected: strategy_space_min_trades=3 is under the floor of 30" in bad
+
+
+def test_the_boot_line_called_a_case_normalised_value_a_pin(tmp_path):
+    """The loader trims and lower-cases the mode (``" SHADOW "`` is ``shadow``) and the paper profile
+    pins nothing, so the line shows the value with its source: ``environment``. It said "pin: asked
+    'SHADOW', held at 'shadow' by the paper profile", a provenance claim that was false. A value the
+    loader REFUSED (a word that is not a mode, a number out of its range) is said to be refused, not
+    pinned either; only a prod profile pins, and it still says so."""
+    from tbot.config import load_config
+
+    runtime = live.StrategySpaceRuntime(tmp_path)
+    env = {"TBOT_STRATEGY_SPACE_MODE": " SHADOW "}
+    config = load_config(env=env)
+    assert config["strategy_space_mode"] == "shadow" and config["profile"] == "paper"
+    values = _boot_line(config, built_in=dict(config), rows={}, env=env,
+                        runtime=runtime).split("Values and sources:")[1]
+    assert "strategy_space_mode='shadow' [environment]" in values
+    assert "pin" not in values, values
+    refused_env = {"TBOT_STRATEGY_SPACE_MODE": "buy", "TBOT_STRATEGY_SPACE_BOUND_Z": "9"}
+    refused = load_config(env=refused_env)
+    values = _boot_line(refused, built_in=dict(refused), rows={}, env=refused_env,
+                        runtime=runtime).split("Values and sources:")[1]
+    assert "strategy_space_mode='shadow' [refused: asked 'buy', read as 'shadow']" in values
+    assert "strategy_space_bound_z=2.77 [refused: asked 9.0, read as 2.77]" in values
+    assert "pin" not in values, values
+    prod = load_config(env={"TBOT_PROFILE": "prod", "TBOT_STRATEGY_SPACE_ENABLED": "true"})
+    values = _boot_line(prod, built_in={**prod, "strategy_space_enabled": True}, rows={},
+                        env={"TBOT_STRATEGY_SPACE_ENABLED": "true"},
+                        runtime=runtime).split("Values and sources:")[1]
+    assert "pin: asked True, held at False by the prod profile" in values
+
+
+def test_the_boot_line_hid_what_each_off_switch_stops(tmp_path):
+    """Two ways back, two different things stopped, and the operator must be told which. With
+    ``strategy_space_mode`` at ``shadow`` every signal is still read and shadow-tracked (the evidence
+    keeps moving); with ``strategy_space_enabled`` false NOTHING is read or tracked, which departs
+    from docs/strategy-space.md section 7 step 3 on purpose (a prod profile must run none of it). The
+    line says both, in the ON text, and the OFF text says what OFF reads and tracks."""
+    from tbot.config import load_config
+
+    runtime = live.StrategySpaceRuntime(tmp_path)
+    on = _boot_line(load_config(env={}), runtime=runtime)
+    assert "To stop the orders only, set strategy_space_mode to shadow" in on
+    assert "every signal is still read and shadow-tracked" in on
+    assert "To stop everything, the reading and the shadow tracking too, set " \
+        "strategy_space_enabled to false and restart" in on
+    off = _boot_line(load_config(env={"TBOT_STRATEGY_SPACE_ENABLED": "false"}), runtime=runtime)
+    assert off.startswith("strategy_space OFF")
+    assert "reads no signal, opens no shadow trade and makes no proposal" in off
+    assert "strategy_space_mode at shadow it then tracks and places no order" in off, off
 
 
 def test_the_boot_line_was_silent_about_a_bar_book_that_was_not_on(tmp_path, caplog):
