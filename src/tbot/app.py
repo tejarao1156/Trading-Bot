@@ -9385,12 +9385,15 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 # a hung host must not cost this cycle's budget every single
                 # 60s tick for as long as it stays down.
                 bar_cache["daily_failed_at"] = now_
-        if strategy_space_runtime is not None:
+        if strategy_space_runtime is not None and use_webull:
             # STRATEGY-SPACE: the DATED daily bars the daily signals read. Asked here, with the daily
-            # closes: this reader is the one place the loop asks the daily vendor, and the one the
-            # offline scenes already stub, so no scene dials the world by accident and the strategy
-            # space's own stages never wait on a vendor. The runtime keeps its own gate (hourly after
-            # a success, five minutes after a failure) and never raises.
+            # closes: this reader is the one place the loop asks the daily vendor, so the strategy
+            # space's own stages never wait on one. Only while the Webull bar book is `on`: the
+            # strategy space reads no other provider's bars, so with the book off it reads nothing and
+            # has no use for daily history either. (Seven offline scenes fake the daily CLOSES and
+            # nothing else, run with the book off, and dialled the vendor for dated bars.) The
+            # runtime keeps its own gate (hourly after a success, five minutes after a failure) and
+            # never raises.
             strategy_space_runtime.refresh_daily(now_, config)
         if dashboard is not None:
             # Bounded the same way the intraday series is: a cache this old

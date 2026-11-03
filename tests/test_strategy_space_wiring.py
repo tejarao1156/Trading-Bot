@@ -182,6 +182,18 @@ def _view(app):
     return json.loads((Path(app.config["data_dir"]) / "strategy_space" / "view.json").read_text())
 
 
+def test_the_import_came_from_this_worktree():
+    """CLAUDE.md working practice: the repository path contains "https:", PYTHONPATH splits at the
+    colon, and on 19 Oct 2026 an import check in a worktree tested the main checkout. The code under
+    test must be the source tree this test file sits in."""
+    import tbot
+
+    print(tbot.__file__)
+    here = Path(__file__).resolve().parents[1] / "src"
+    for module in (tbot, app_module, live):
+        assert Path(module.__file__).resolve().is_relative_to(here), (module.__file__, here)
+
+
 # ================================================================================ the whole path
 def test_a_signal_never_reached_the_venue(tmp_path):
     """The real library fires on the constructed tape; the selector (evidence from a hand-built table
@@ -275,6 +287,60 @@ def test_a_session_of_cycles_left_a_trade_open_or_a_stage_failing(tmp_path):
     finally:
         for name in ("tbot.strategy_space", "tbot.app"):
             logging.getLogger(name).removeHandler(keep)
+        app.close()
+
+
+def test_a_shadow_mode_session_ordered_or_left_a_shadow_trade_open(tmp_path):
+    """The same whole session with ``strategy_space_mode`` at ``shadow``: not one order and no lot, but
+    every fire still has its shadow trade and the bot's ladder closes each one before the bell. The
+    mode that is the documented way back must still grade, or the evidence stops moving (the freeze
+    the shadow book exists to prevent, docs/strategy-space.md section 6)."""
+    app = _app(tmp_path, env={"TBOT_STRATEGY_SPACE_MODE": "shadow"})
+    try:
+        at, orders = FIRE_END + dt.timedelta(seconds=20), 0
+        while at < et(15, 59, 30):
+            orders += len(_space_orders(app.run_once(_utc(at))))
+            at += dt.timedelta(minutes=2)
+        assert orders == 0 and not app.engine.portfolio.open_positions
+        assert app.strategy_space.fire_log.fires_on(DAY) == 0
+        book = app.strategy_space.shadow
+        closed = book.closed_trades()
+        assert not book.open_trades() and any(t.strategy_id == SIGNAL for t in closed)
+        assert all(t.exit_reason and t.pnl_dollars is not None for t in closed)
+        assert all("mode is shadow" in (t.would_be_blocked_by or "") for t in closed)
+        doc = _view(app)
+        assert doc["mode"] == "shadow" and doc["selector"]["fires_today"] == 0
+    finally:
+        app.close()
+
+
+def test_a_scene_with_the_webull_bars_off_dialled_the_daily_vendor_for_dated_bars(tmp_path, monkeypatch):
+    """The strategy space reads no provider's bars but Webull's, so with the Webull bar book off it reads
+    nothing and has no use for daily history. The offline scenes fake the daily CLOSES and nothing else;
+    a dated fetch that ran regardless made seven of them dial stockanalysis.com. The real chart read
+    asks the vendor for dated bars only while the book is ``on`` -- and does ask then, so the gate is
+    not the feature switched off."""
+    from tbot.app import build
+    from tbot.data.bars import StockAnalysisBarClient
+    from tests.offline_support import make_the_world_offline
+
+    make_the_world_offline(monkeypatch)
+    asked: list[str] = []
+
+    def dated(self, symbol="TSLA", *, range_="10Y", now=None):
+        asked.append(symbol)
+        return []
+
+    monkeypatch.setattr(StockAnalysisBarClient, "daily_bars", dated)
+    app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false", **ONLY_THE_STRATEGY_SPACE})
+    try:
+        assert app.strategy_space is not None and app.bar_stage.mode != "on"
+        app.dashboard.regime_reader()
+        assert asked == [], "the chart read asked the daily vendor for dated bars with the bars off"
+        app.bar_stage.mode = "on"
+        app.dashboard.regime_reader()
+        assert asked == ["TSLA"], "the bars are on and the strategy space never asked for its daily history"
+    finally:
         app.close()
 
 
