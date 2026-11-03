@@ -1096,6 +1096,9 @@ def test_the_boot_line_omitted_the_evidence_status(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger="tbot"):
         line = _boot_line(config, runtime=rt)
     for needle in ("strategy_space ON", "PAPER", "PLACES ORDERS", "NOT a measured edge",
+                   "S-PULLBACK and S-BRK20D compare a Webull one-minute close with the daily "
+                   "vendor's levels, and are refused when the two sources' last close differs by "
+                   "more than 1%",
                    "6 entries a day", "one open position", "Evidence file: ok",
                    "generated 2026-11-03T05:00:00-05:00", "commit abc1234",
                    "Eligible sides today: 1 of 36", "z 2.77", "30 trades",

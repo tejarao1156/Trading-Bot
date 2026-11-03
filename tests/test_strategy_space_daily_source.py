@@ -309,3 +309,134 @@ def test_a_daily_source_with_no_fetcher_guessed_dates():
     rows, status = live._DailySource(None).rows(MIDDAY_WED)
     assert rows == [] and status["ok"] is False
     assert "no dated daily source" in status["reason"]
+
+
+# --------------------------------------------------------- a row is final only if it was FETCHED final
+def test_a_row_fetched_while_its_session_formed_became_a_completed_bar_after_the_close():
+    """The vendor's row for today carries the price so far. The clock test alone (``now`` past the
+    close) read that row as a finished bar the next morning whenever the refresh in between failed:
+    the cache still held the 15:30 row, close 380, and called it Wednesday's close. A row counts as
+    final only if it was fetched after its session closed (plus a short finalisation margin)."""
+    d_prev, d = dt.date(2026, 11, 3), dt.date(2026, 11, 4)
+    state = {"fail": False}
+
+    def fetch(now):
+        if state["fail"]:
+            return []
+        return [DailyBar(day=d_prev, open=400, high=405, low=395, close=402, volume=1),
+                DailyBar(day=d, open=402, high=403, low=378, close=380, volume=1)]   # forming: 380 so far
+
+    source = live._DailySource(fetch)
+    source.refresh(dt.datetime(2026, 11, 4, 15, 30, tzinfo=ET))
+    rows, status = source.rows(dt.datetime(2026, 11, 4, 15, 45, tzinfo=ET), fetch=False)
+    assert [r.day for r in rows] == [d_prev]
+    state["fail"] = True
+    source.refresh(dt.datetime(2026, 11, 5, 9, 40, tzinfo=ET))          # due, and the vendor is down
+    rows, status = source.rows(dt.datetime(2026, 11, 5, 9, 46, tzinfo=ET), fetch=False)
+    assert [r.day for r in rows] == [d_prev], "a row fetched mid-session was read as the day's close"
+    assert status["ok"] is False and "lags" in status["reason"] and "2026-11-03" in status["reason"]
+    assert status["in_progress_dropped"] == ["2026-11-04"]
+    # the control: the same vendor, fetched after the close and its margin, is final
+    state["fail"] = False
+    source = live._DailySource(fetch)
+    source.refresh(dt.datetime(2026, 11, 4, 16, 6, tzinfo=ET))
+    rows, status = source.rows(dt.datetime(2026, 11, 5, 9, 46, tzinfo=ET), fetch=False)
+    assert [r.day for r in rows] == [d_prev, d] and status["ok"] is True
+
+
+def test_the_finalisation_margin_edge_of_a_daily_row():
+    """``completed_daily_bars`` takes the fetch time: a row fetched at the bell or four minutes after
+    it may still carry the last print before the closing auction; five minutes after, it is final.
+    Without a fetch time (a hand-built call) only the clock is judged, as before. An early close
+    moves the edge with the calendar."""
+    day = dt.date(2026, 11, 4)
+    rows = [_row(dt.date(2026, 11, 3)), _row(day)]
+    now = dt.datetime(2026, 11, 5, 9, 46, tzinfo=ET)
+    for fetched, final in ((dt.datetime(2026, 11, 4, 15, 59, tzinfo=ET), False),
+                           (dt.datetime(2026, 11, 4, 16, 0, tzinfo=ET), False),
+                           (dt.datetime(2026, 11, 4, 16, 4, 59, tzinfo=ET), False),
+                           (dt.datetime(2026, 11, 4, 16, 5, tzinfo=ET), True),
+                           (dt.datetime(2026, 11, 5, 8, 0, tzinfo=ET), True)):
+        got = [r.day for r in live.completed_daily_bars(rows, now, fetched_at=fetched)]
+        assert (day in got) is final, fetched
+        assert dt.date(2026, 11, 3) in got
+    assert day in [r.day for r in live.completed_daily_bars(rows, now)]
+    early = dt.date(2026, 11, 27)                             # 13:00 close
+    rows = [_row(dt.date(2026, 11, 25)), _row(early)]
+    after = dt.datetime(2026, 11, 30, 10, 0, tzinfo=ET)
+    assert early not in [r.day for r in live.completed_daily_bars(
+        rows, after, fetched_at=dt.datetime(2026, 11, 27, 13, 4, tzinfo=ET))]
+    assert early in [r.day for r in live.completed_daily_bars(
+        rows, after, fetched_at=dt.datetime(2026, 11, 27, 13, 5, tzinfo=ET))]
+
+
+# ------------------------------------------------------------ a session missing from the middle
+def _sessions(first: dt.date, last: dt.date) -> list[dt.date]:
+    out, day = [], first
+    while day <= last:
+        if session_for(day) is not None:
+            out.append(day)
+        day += dt.timedelta(days=1)
+    return out
+
+
+def test_a_session_missing_from_the_middle_of_the_daily_list_went_unseen():
+    """Only the NEWEST bar was held against the calendar, so a list with a hole in the middle was
+    served as current and every moving average and RSI ran across a different number of sessions.
+    The last 300 completed sessions are held against the exchange calendar and the daily frames are
+    refused, naming the dates. A holiday is not a hole (Thanksgiving has no row and no session) and a
+    hole older than the window changes no signal's input."""
+    days = _sessions(dt.date(2025, 6, 2), dt.date(2026, 11, 3))
+    assert dt.date(2026, 11, 26) not in days and len(days) > 300
+    hole = dt.date(2026, 10, 14)
+    assert hole in days
+    whole = [_row(d) for d in days]
+    rows, status = live._DailySource(lambda now: whole).rows(MIDDAY_WED)
+    assert status["ok"] is True and status["missing_sessions"] == [], status
+    holed = [_row(d) for d in days if d != hole]
+    rows, status = live._DailySource(lambda now: holed).rows(MIDDAY_WED)
+    assert status["ok"] is False and status["missing_sessions"] == ["2026-10-14"]
+    assert "missing 1 session" in status["reason"] and "2026-10-14" in status["reason"]
+    assert [r.day for r in rows] == [r.day for r in holed], "the rows are still handed over; the specs are refused"
+    # two holes: both named; many: the first few and a count
+    two = [_row(d) for d in days if d not in (hole, dt.date(2026, 10, 15))]
+    status = live._DailySource(lambda now: two).rows(MIDDAY_WED)[1]
+    assert status["missing_sessions"] == ["2026-10-14", "2026-10-15"]
+    # a hole older than the 300-session window is not a reason to refuse today's signals
+    old_hole = days[-live.DAILY_CONTIGUITY_SESSIONS - 20]
+    old = [_row(d) for d in days if d != old_hole]
+    assert live._DailySource(lambda now: old).rows(MIDDAY_WED)[1]["ok"] is True
+    # the edge: the hole just inside the window refuses
+    inside = days[-live.DAILY_CONTIGUITY_SESSIONS + 5]
+    edge = [_row(d) for d in days if d != inside]
+    assert live._DailySource(lambda now: edge).rows(MIDDAY_WED)[1]["ok"] is False
+
+
+def test_the_daily_gap_window_was_shorter_than_the_longest_warm_up():
+    """The window must cover the longest daily warm-up in the catalog (253 sessions for S-MA63252D),
+    or a hole inside an average's span would pass. Held to the real catalog, so a new spec with a
+    longer warm-up fails here instead of in production."""
+    from tbot.strategy_space import catalog
+
+    longest = max(spec.warmup_bars for spec in catalog.SPECS if spec.timeframe == "1d")
+    assert longest == 253
+    assert longest < live.DAILY_CONTIGUITY_SESSIONS
+
+
+def test_a_daily_hole_refused_the_daily_specs_and_only_those(tmp_path):
+    """Through the readings stage: the specs that read the daily series are refused with the dates of
+    the missing sessions, and an intraday spec is untouched."""
+    from tests.test_strategy_space_live import ELIGIBLE_CALL_5M, SPEC_5M, SPEC_D, Rig, backtest, et
+
+    days = _sessions(dt.date(2026, 6, 1), dt.date(2026, 11, 3))
+    holed = [_row(d) for d in days if d != dt.date(2026, 10, 14)]
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M), daily_rows=holed)
+    rig.fire(SPEC_D, "call", et(16, 0, day=dt.date(2026, 11, 3)))
+    rig.fire(SPEC_5M, "call", et(10, 5))
+    rig.cycle(et(10, 5, 20))
+    cyc = rig.rt.cycle
+    assert cyc.inputs["daily"]["ok"] is False and "2026-10-14" in cyc.inputs["daily"]["reason"]
+    for side in ("call", "put"):
+        reading = cyc.readings[("S-RSI35D", side)]
+        assert reading.fired is False and "2026-10-14" in reading.refused
+    assert cyc.readings[("S-RSI30M5", "call")].fired is True

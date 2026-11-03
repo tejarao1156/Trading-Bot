@@ -162,6 +162,38 @@ DAILY_RETRY_S = 300.0
 """The daily history is asked for once an hour after a success and once in five minutes after a
 failure, the cadence the regime read's own daily closes already keep."""
 
+DAILY_CLOSE_TOLERANCE = 0.01
+"""How far apart the vendor's last completed daily close and the Webull book's last one-minute close of
+the same session may be (1%) before S-PULLBACK and S-BRK20D are refused. Those two compare a Webull
+one-minute close with the vendor's DAILY levels -- two providers inside one comparison (CLAUDE.md
+section 2) -- and the pre-registered daily source (docs/strategy-space.md section 13) is only as good as
+the two agreeing on the price scale. A closing-auction print and the 15:59 bar's close differ by a few
+cents on TSLA; a stale series, another symbol or an adjusted history differ by far more. A stated number,
+not a tuned one: nothing was fitted to it."""
+
+DAILY_CLOSE_WINDOW_MIN = 5
+"""The Webull book's last bar of that session must end within this many minutes of the bell for the
+comparison to mean anything; an earlier last bar (a recorder gap) is UNCHECKED, said so, not guessed."""
+
+HISTORY_RETRY_S = 300.0
+"""A failed read of the recorder's files is tried again after this long, not every cycle and not
+tomorrow: a disk that said no at the open must not leave the hourly-average specs and the warm-up
+without their earlier sessions all day (the daily source keeps the same five minutes)."""
+
+DAILY_FINAL_MARGIN_S = 300.0
+"""A daily row counts as a FINISHED bar only if it was fetched at least this long after its session
+closed. The vendor's row for the session in progress carries the price so far, and a row fetched in
+the minutes after the bell may still carry the last print before the closing auction; the clock alone
+(``now`` past the close) cannot tell, because the cache keeps the row it fetched mid-session when the
+next refresh fails (docs/strategy-space.md section 2 rule 2: a signal never reads a bar that is still
+forming)."""
+
+DAILY_CONTIGUITY_SESSIONS = 300
+"""How many of the newest completed sessions are held against the exchange calendar for a hole. More
+than the longest daily warm-up in the catalog (253 sessions, S-MA63252D; a test holds the two), so a
+hole inside any average's span is seen; a hole older than that changes no signal's input and is not
+a reason to refuse today's."""
+
 SUBDIR = "strategy_space"
 VIEW_FILE = "view.json"
 SHADOW_FILE = "shadow.jsonl"
@@ -461,7 +493,8 @@ def _session(day: dt.date) -> Any:
     return session_for(day)
 
 
-def completed_daily_bars(rows: Sequence[Any], now: dt.datetime) -> list[Any]:
+def completed_daily_bars(rows: Sequence[Any], now: dt.datetime, *,
+                         fetched_at: dt.datetime | None = None) -> list[Any]:
     """The rows of ``rows`` whose session has CLOSED by ``now``, oldest first.
 
     ``rows`` are the vendor's dated daily rows (``tbot.data.bars.DailyBar``). A row dated today
@@ -469,6 +502,11 @@ def completed_daily_bars(rows: Sequence[Any], now: dt.datetime) -> list[Any]:
     the vendor may carry a session still in progress, and an unfinished bar read as a finished one
     is a signal on a close that has not happened (docs/strategy-space.md section 2 rule 2). A row
     dated in the future, or on a day the exchange was shut, is dropped. ``now`` must be aware.
+
+    ``fetched_at`` is when the rows were taken from the vendor. Given, a row is final only if it was
+    fetched at least :data:`DAILY_FINAL_MARGIN_S` after its session closed: a row fetched while the
+    session formed stays a forming row after the clock passes the close, because nothing refreshed it.
+    Left out (a hand-built call) only the clock is judged.
     """
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
@@ -477,7 +515,74 @@ def completed_daily_bars(rows: Sequence[Any], now: dt.datetime) -> list[Any]:
         session = _session(row.day)
         if session is None or now < session.close:
             continue
+        if fetched_at is not None and (
+                (fetched_at - session.close).total_seconds() < DAILY_FINAL_MARGIN_S):
+            continue
         out.append(row)
+    return out
+
+
+def _daily_cross_check(daily_rows: Sequence[Any], minutes: Sequence[Any]) -> dict[str, Any] | None:
+    """The vendor's last completed daily close against the Webull book's last close of that session.
+
+    ``None`` when there are no daily rows (the daily source is down and its own reason is said). The
+    answer is ``checked`` False with the reason when the Webull side cannot be read (no bar for that
+    session, or its last bar ended more than :data:`DAILY_CLOSE_WINDOW_MIN` minutes before the bell):
+    UNCHECKED, said and never passed. ``ok`` is False only when both closes are known and differ by more
+    than :data:`DAILY_CLOSE_TOLERANCE`; ``reason`` then carries the refusal sentence both specs get.
+    """
+    if not daily_rows:
+        return None
+    row = daily_rows[-1]
+    session = _session(row.day)
+    base: dict[str, Any] = {"session": row.day.isoformat(), "vendor_close": row.close,
+                            "webull_close": None, "diff": None, "tolerance": DAILY_CLOSE_TOLERANCE,
+                            "checked": False, "ok": None, "reason": None}
+    if session is None:
+        return {**base, "reason": f"unchecked: the exchange calendar has no session on {row.day}"}
+    last = None
+    for bar in minutes:
+        if session.open <= bar.ts < session.close and (last is None or bar.ts > last.ts):
+            last = bar
+    if last is None:
+        return {**base, "reason": f"unchecked: no Webull one-minute bar for {row.day}"}
+    ends = last.ts + dt.timedelta(minutes=1)
+    if (session.close - ends).total_seconds() > DAILY_CLOSE_WINDOW_MIN * 60.0:
+        return {**base, "webull_close": last.close, "reason": (
+            f"unchecked: the Webull book's last bar of {row.day} ended {ends.astimezone(ET):%H:%M}, "
+            f"over {DAILY_CLOSE_WINDOW_MIN} minutes before the close")}
+    vendor, webull = _finite(row.close), _finite(last.close)
+    if vendor is None or webull is None or vendor <= 0.0 or webull <= 0.0:
+        return {**base, "webull_close": webull, "reason": (
+            f"unchecked: a close of {row.day} is not a usable price (vendor {row.close!r}, Webull "
+            f"{last.close!r})")}
+    diff = abs(vendor - webull) / webull
+    out = {**base, "webull_close": last.close, "diff": diff, "checked": True,
+           "ok": diff <= DAILY_CLOSE_TOLERANCE}
+    if not out["ok"]:
+        out["reason"] = (
+            f"cross-check: the vendor's daily close for {row.day} is {row.close:.2f} and the Webull "
+            f"minute book's last close of that session is {last.close:.2f} ({diff:.1%} apart, over the "
+            f"{DAILY_CLOSE_TOLERANCE:.1%} tolerance); a Webull minute close is not compared with this "
+            f"vendor's daily levels while the two disagree")
+    return out
+
+
+def _missing_sessions(rows: Sequence[Any]) -> list[dt.date]:
+    """The exchange sessions between the first and the last of ``rows`` (oldest first) with no row.
+
+    The calendar is the exchange's (``session_for``), so a holiday or a weekend is not a hole. The
+    newest session being absent is not found here: that is the lag check against the last completed
+    session."""
+    if len(rows) < 2:
+        return []
+    have = {r.day for r in rows}
+    out: list[dt.date] = []
+    day, last = rows[0].day, rows[-1].day
+    while day <= last:
+        if day not in have and _session(day) is not None:
+            out.append(day)
+        day += dt.timedelta(days=1)
     return out
 
 
@@ -561,21 +666,29 @@ class _DailySource:
                                               "are refused rather than given guessed dates")
         if fetch:
             self.refresh(now)
-        done = completed_daily_bars(self._rows, now)[-DAILY_KEEP:]
+        done = completed_daily_bars(self._rows, now, fetched_at=self._fetched_at)[-DAILY_KEEP:]
         reason: str | None = None
+        missing = _missing_sessions(done[-DAILY_CONTIGUITY_SESSIONS:])
         expected = _last_completed_session(now)
         if not done:
             reason = (self._last_error or "no daily bars have been fetched yet")
         elif expected is not None and done[-1].day < expected:
             reason = (f"the daily source lags: its newest completed bar is {done[-1].day}, the "
                       f"last completed session is {expected}")
-        return done, self._status(now, done, reason)
+        elif missing:
+            shown = ", ".join(d.isoformat() for d in missing[:5]) + (" ..." if len(missing) > 5 else "")
+            reason = (f"the daily source is missing {len(missing)} session(s) inside its last "
+                      f"{DAILY_CONTIGUITY_SESSIONS}: {shown}; an average or an RSI across the hole "
+                      f"would span a different number of sessions")
+        return done, self._status(now, done, reason, missing)
 
-    def _status(self, now: dt.datetime, done: Sequence[Any], reason: str | None) -> dict[str, Any]:
+    def _status(self, now: dt.datetime, done: Sequence[Any], reason: str | None,
+                missing: Sequence[dt.date] = ()) -> dict[str, Any]:
         dropped = sorted({r.day for r in self._rows} - {r.day for r in done})
         return {"ok": reason is None, "reason": reason, "sessions": len(done),
                 "newest": done[-1].day.isoformat() if done else None,
                 "fetched_at": self._fetched_at,
+                "missing_sessions": [d.isoformat() for d in list(missing)[:20]],
                 "in_progress_dropped": [d.isoformat() for d in dropped if d <= now.astimezone(ET).date()]}
 
 
@@ -611,13 +724,18 @@ class _MinuteHistory:
         self._source = source
         self._bars: dict[dt.datetime, Any] = {}
         self._loaded_for: dt.date | None = None
+        self._failed_at: dt.datetime | None = None
         self.error: str | None = None
         self.sessions_loaded = 0
 
     def load(self, at: dt.datetime) -> None:
+        """Read the earlier sessions once per market date; after a failure, again after
+        :data:`HISTORY_RETRY_S` (not every cycle, and not only tomorrow)."""
         day = market_date(at)
         if self._loaded_for == day or self._book is None:
             self._loaded_for = day
+            return
+        if self._failed_at is not None and (at - self._failed_at).total_seconds() < HISTORY_RETRY_S:
             return
         started = time.monotonic()
         try:
@@ -625,15 +743,16 @@ class _MinuteHistory:
                                           sessions=self._sessions)
             self._bars = {b.ts: b for b in loaded}
             self.sessions_loaded = len({b.ts.astimezone(ET).date() for b in loaded})
-            self.error = None
+            self.error, self._failed_at, self._loaded_for = None, None, day
             log.info("strategy space: %d one-minute bars from %d earlier sessions read from disk "
                      "in %.2fs", len(self._bars), self.sessions_loaded,
                      time.monotonic() - started)
         except Exception as exc:
             self._bars, self.sessions_loaded = {}, 0
             self.error = f"the bar recorder's files could not be read ({type(exc).__name__})"
-            log.exception("strategy space: could not load the earlier sessions' bars")
-        self._loaded_for = day
+            self._failed_at = at
+            log.exception("strategy space: could not load the earlier sessions' bars; trying again "
+                          "in %.0f minutes", HISTORY_RETRY_S / 60.0)
 
     def merged(self, live: Sequence[Any]) -> list[Any]:
         """Disk history and the live book as one oldest-first series; the live bar wins a tie."""
@@ -1036,14 +1155,22 @@ class StrategySpaceRuntime:
             f"{MINUTE_FEED_STALE_S:.0f}s)")
         barset = m.build_barset(m.from_bot_bars(minutes), _daily_to_bars(daily_rows),
                                 now=at, stale=stale)
+        try:
+            cross = _daily_cross_check(daily_rows, minutes)
+        except Exception as exc:        # an ancillary check never costs the cycle its readings
+            log.exception("strategy space: the daily cross-check failed")
+            cross = {"session": None, "vendor_close": None, "webull_close": None, "diff": None,
+                     "tolerance": DAILY_CLOSE_TOLERANCE, "checked": False, "ok": None,
+                     "reason": f"unchecked: the cross-check itself failed ({type(exc).__name__})"}
         cyc.inputs = {
             "minutes": {"live": len(series.bars), "total": len(minutes),
                         "history_sessions": self._history.sessions_loaded,
                         "history_error": self._history.error,
                         "newest_end": newest_end, "source": "webull", "stale": stale},
-            "daily": daily_status,
+            "daily": {**daily_status, "cross_check": cross},
         }
         daily_ok = bool(daily_status["ok"])
+        disagree = cross["reason"] if cross is not None and cross["ok"] is False else None
         backtest = self.evidence.get()
         cyc.backtest = backtest
         cyc.table = self._compute_table(backtest, cyc.settings)
@@ -1060,6 +1187,8 @@ class StrategySpaceRuntime:
             if depends_on_daily and not daily_ok:
                 call, put = (_refused(spec, r.side, f"daily source: {daily_status['reason']}")
                              for r in (call, put))
+            elif spec.strategy_id in _DAILY_AND_MINUTE and disagree is not None:
+                call, put = (_refused(spec, r.side, disagree) for r in (call, put))
             for reading in (call, put):
                 cyc.readings[(spec.strategy_id, reading.side)] = reading
                 if not reading.fired or reading.bar_end is None:
@@ -1068,13 +1197,21 @@ class StrategySpaceRuntime:
                             bar_end=reading.bar_end, strength=reading.strength, note=reading.note)
                 cyc.fired.append(fire)
                 if taken(m.signal_key(fire)):
-                    cyc.expired.append((fire, "already taken"))
+                    cyc.expired.append((fire, self._why_taken()))
                     continue
                 why = self._why_not_actionable(spec, fire, at)
                 if why is None:
                     cyc.fires.append(fire)
                 else:
                     cyc.expired.append((fire, why))
+
+    def _why_taken(self) -> str:
+        """Why the fire log says a fire is taken: it was, or the log cannot be read and an unreadable
+        log answers yes to every question (a duplicate order costs more than a missed one)."""
+        if getattr(self.fire_log, "readable", True):
+            return "already taken"
+        return (f"the fire log is unreadable, so every fire counts as already taken "
+                f"({getattr(self.fire_log, 'unreadable_reason', None) or 'no reason recorded'})")
 
     def _why_not_actionable(self, spec: Any, fire: Fire, at: dt.datetime) -> str | None:
         """``None`` when ``fire`` may be acted on at ``at``; else why not (section 2 rule 7).
@@ -1468,17 +1605,17 @@ class StrategySpaceRuntime:
                 by_direction[direction] = self._candidate(ctx, direction, real=False)
             cand = by_direction[direction]
             if not isinstance(cand, _Candidate):
-                self._side_notes[side_key] = f"{_hhmm(cyc.at)} no shadow trade opened: {cand.reason}"
+                self._side_notes[side_key] = f"{_stamp(cyc.at)} no shadow trade opened: {cand.reason}"
                 continue
             blocked = self._blocked_by(ctx, cyc, fire, cand)
             trade = self.shadow.open_for(fire, contract=cand.quote.occ_symbol,
                                          ask=cand.quote.ask, at=cyc.at, blocked_by=blocked,
                                          stale_quotes=stale is not None)
             if trade is None:
-                self._side_notes[side_key] = f"{_hhmm(cyc.at)} shadow trade already on record for this fire"
+                self._side_notes[side_key] = f"{_stamp(cyc.at)} shadow trade already on record for this fire"
             else:
                 self._side_notes[side_key] = (
-                    f"{_hhmm(cyc.at)} shadow trade opened on {cand.quote.occ_symbol}"
+                    f"{_stamp(cyc.at)} shadow trade opened on {cand.quote.occ_symbol}"
                     + (f"; flagged, not evidence: {stale}" if stale is not None else ""))
 
     def _step_shadows(self, ctx: StageContext, cyc: _CycleReadings) -> None:
@@ -1588,9 +1725,13 @@ class StrategySpaceRuntime:
             open_lot = self.lots.open_position(getattr(ctx.state, "portfolio", None))
             if open_lot is not None:
                 reasons.append(f"a strategy-space lot is open ({open_lot})")
-            fires_today = self.fire_log.fires_on(cyc.day)
-            if fires_today >= settings.max_fires_per_day:
-                reasons.append(f"fire cap ({fires_today} of {settings.max_fires_per_day} today)")
+            if not self.fire_log.readable:
+                reasons.append(f"fire log unreadable ({self.fire_log.unreadable_reason}); counted as "
+                               f"spent")
+            else:
+                fires_today = self.fire_log.fires_on(cyc.day)
+                if fires_today >= settings.max_fires_per_day:
+                    reasons.append(f"fire cap ({fires_today} of {settings.max_fires_per_day} today)")
             risk = self._risk_codes(ctx, cyc, cand)
             if risk:
                 reasons.append(risk)
@@ -1677,6 +1818,10 @@ class StrategySpaceRuntime:
         opened = list(self.shadow.open_trades()) if self._shadow_ready() else []
         backtest = cyc.backtest if cyc.backtest is not None else self._safe_backtest()
         fired_now = {(f.strategy_id, f.side) for f in cyc.fired}
+        # `fired_now`: the side fired on its latest CLOSED bar (for a daily bar that stays true until
+        # the next close). `actionable_now`: it may be acted on at this cycle's clock, inside its
+        # window and not yet taken. The page needs the second to say "can be bought now".
+        actionable_now = {(f.strategy_id, f.side) for f in cyc.fires}
 
         def side_block(strategy_id: str, side: str) -> dict[str, Any]:
             reading = readings.get((strategy_id, side))
@@ -1686,7 +1831,8 @@ class StrategySpaceRuntime:
             pnl = [t.pnl_dollars for t in mine if _finite(t.pnl_dollars) is not None]
             last = max(mine, key=lambda t: t.exit_at, default=None)
             return {
-                "reading": _reading_block(reading, cyc),
+                "reading": {**_reading_block(reading, cyc),
+                            "actionable_now": (strategy_id, side) in actionable_now},
                 "evidence": _evidence_block(ev, backtest, cyc),
                 "shadow": {"open": len(mine_open), "closed": len(mine),
                            "wins": sum(1 for p in pnl if p > 0), "pnl_sum": sum(pnl),
@@ -1710,10 +1856,13 @@ class StrategySpaceRuntime:
             boxes.append({"id": bot.id, "kind": "bot", "title": bot.title, "logic": bot.logic,
                           "endpoint": bot.endpoint, "tab": bot.tab})
 
-        ranking = self._ranking(cyc, table, fired_now)
+        ranking = self._ranking(cyc, table, fired_now, actionable_now)
         open_lot = self.lots.open_position(getattr(ctx.state, "portfolio", None))
+        # An unreadable log counts as spent (`fires_on` answers 2**30, a number no cap reaches): right
+        # for the gate, a lie on the page. The page gets null and the log's own reason.
+        log_readable = getattr(self.fire_log, "readable", True)
         try:
-            fires_today: int | None = self.fire_log.fires_on(cyc.day)
+            fires_today: int | None = self.fire_log.fires_on(cyc.day) if log_readable else None
         except Exception:
             log.exception("strategy space: the day's fire count could not be read for the page")
             fires_today = None
@@ -1730,6 +1879,8 @@ class StrategySpaceRuntime:
             "timing": dict(self._timings),
             "selector": {"open_lot": open_lot,
                          "fires_today": fires_today,
+                         "fire_log_unreadable": None if log_readable else (
+                             getattr(self.fire_log, "unreadable_reason", None) or "unreadable"),
                          "cap": settings.max_fires_per_day, "last_pick": self.last_pick,
                          "last_no_pick": self.last_no_pick or cyc.note},
             "possible_buys": (dict(self._possible) if self._possible else
@@ -1759,7 +1910,8 @@ class StrategySpaceRuntime:
         except Exception:
             return None
 
-    def _ranking(self, cyc: _CycleReadings, table: Mapping, fired_now: set) -> list[dict[str, Any]]:
+    def _ranking(self, cyc: _CycleReadings, table: Mapping, fired_now: set,
+                 actionable_now: set) -> list[dict[str, Any]]:
         """Every side, best first: the selector's own order for the eligible, then the rest."""
         sides = [(sid, side) for sid, side in sorted(table)]
         eligible = [k for k in sides if getattr(table[k], "status", None) == "ELIGIBLE"]
@@ -1784,6 +1936,7 @@ class StrategySpaceRuntime:
             out.append({"strategy_id": key[0], "side": key[1], "status": getattr(ev, "status", None),
                         "tier": getattr(ev, "tier", None), "n": getattr(ev, "n", 0),
                         "score": getattr(ev, "score", None), "fired_now": key in fired_now,
+                        "actionable_now": key in actionable_now,
                         "title": title, "from_ids": from_ids})
         return out
 
@@ -1812,9 +1965,11 @@ def _say_once(text: str) -> None:
         log.error("strategy space: %s", text)
 
 
-def _hhmm(at: dt.datetime) -> str:
-    """The Eastern clock time of ``at`` for a note that outlives the cycle it was made in."""
-    return f"{at.astimezone(ET):%H:%M}"
+def _stamp(at: dt.datetime) -> str:
+    """The Eastern date and clock time of ``at`` for a note that outlives the cycle it was made in
+    (a box's note stays on the page until something replaces it, which can be days: HH:MM alone made
+    yesterday's 10:05 read as today's)."""
+    return f"{at.astimezone(ET):%Y-%m-%d %H:%M}"
 
 
 def _side_of(direction: str) -> str:

@@ -270,7 +270,10 @@ class Rig:
         self.bar_book = SimpleNamespace(load_bars=lambda *a, **k: list(history or ()))
         self.rt = live.StrategySpaceRuntime(tmp_path, modules=self.mods, daily_fetch=fetch,
                                             bar_book=self.bar_book)
-        self.rt._daily.refresh(et(8, 0))            # what the previous cycle's after-stage brought
+        # What an earlier cycle's chart read brought: the vendor asked the morning after the newest
+        # row's session. A row counts as final only if it was fetched after its own close, so a fixture
+        # that fetched on a fixed day would make every later session's row "still forming".
+        self.rt._daily.refresh(et(8, 0, day=max(r.day for r in rows) + dt.timedelta(days=1)))
         self.rt._evidence = FakeEvidence(bt if bt is not None else backtest())
         self.config = {**load_config(env={}), "dry_run": True, **(config or {})}
         self.book = Book(positions, booked)
@@ -574,6 +577,128 @@ def test_the_earlier_sessions_were_not_given_to_the_signals(tmp_path):
     assert reads == [], "the recorder's files were re-read inside one market date"
 
 
+def test_a_failed_history_load_was_not_retried_until_the_next_market_date(tmp_path):
+    """One failed disk read at the open marked the earlier sessions as loaded for the day, so the
+    hourly-average specs and the opening warm-up ran without them until tomorrow. The load is retried
+    after five minutes (the cadence the daily source keeps), not every cycle, and once it succeeds it
+    is read once for the date."""
+    reads = []
+    old = [BotBar(ts=et(9, 30) - dt.timedelta(days=2, minutes=-m), open=1.0, high=1.0, low=1.0,
+                  close=1.0, volume=1.0) for m in range(3)]
+
+    def load_bars(*args, **kwargs):
+        reads.append(1)
+        if len(reads) == 1:
+            raise OSError("the disk said no")
+        return list(old)
+
+    rig = Rig(tmp_path)
+    rig.rt._history._book = SimpleNamespace(load_bars=load_bars)
+    at = et(9, 35, 20)
+    rig.cycle(at)
+    assert reads == [1] and "could not be read" in rig.rt.cycle.inputs["minutes"]["history_error"]
+    assert rig.rt.cycle.inputs["minutes"]["history_sessions"] == 0
+    for minutes in (1, 2, 4):
+        rig.rt.cycle = None
+        rig.cycle(at + dt.timedelta(minutes=minutes))
+    assert reads == [1], "the failed read was repeated inside five minutes"
+    rig.rt.cycle = None
+    rig.cycle(at + dt.timedelta(minutes=6))
+    assert reads == [1, 1], "the failed read was never retried"
+    inputs = rig.rt.cycle.inputs["minutes"]
+    assert inputs["history_error"] is None and inputs["history_sessions"] == 1
+    for minutes in (7, 30, 60):                          # a success is read once for the date
+        rig.rt.cycle = None
+        rig.cycle(at + dt.timedelta(minutes=minutes))
+    assert reads == [1, 1]
+
+
+def _last_minute_of(day, close, *, minute=(15, 59)):
+    """The final regular-session one-minute bar of ``day`` as the recorder's files hold it."""
+    return BotBar(ts=et(minute[0], minute[1], day=day), open=close, high=close, low=close,
+                  close=close, volume=100.0)
+
+
+def test_two_providers_disagreed_and_the_daily_level_was_compared_anyway(tmp_path):
+    """S-PULLBACK and S-BRK20D read a Webull one-minute close against the vendor's daily levels: two
+    providers inside one comparison (CLAUDE.md section 2: never mix sources inside one snapshot). The
+    daily source is pre-registered (section 13), so the rule stands, but it is checked each cycle: the
+    vendor's last completed close against the Webull book's last close of the same session. Above 1%
+    the two specs are refused with both numbers; every other spec is untouched."""
+    monday = dt.date(2026, 11, 3)                                   # the Rig's last daily row: close 404
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M), history=[_last_minute_of(monday, 380.0)])
+    rig.fire(SPEC_PB, "call", et(10, 5))
+    rig.fire(SPEC_5M, "call", et(10, 5))
+    rig.fire(SPEC_D, "call", et(16, 0, day=monday))
+    rig.cycle(et(10, 5, 20))
+    cyc = rig.rt.cycle
+    check = cyc.inputs["daily"]["cross_check"]
+    assert check["checked"] is True and check["ok"] is False
+    assert (check["vendor_close"], check["webull_close"]) == (404.0, 380.0)
+    assert check["diff"] == pytest.approx(24.0 / 380.0) and check["tolerance"] == 0.01
+    for side in ("call", "put"):
+        refused = cyc.readings[("S-PULLBACK", side)]
+        assert refused.fired is False and refused.refused.startswith("cross-check:"), side
+        assert "404.00" in refused.refused and "380.00" in refused.refused and "6.3%" in refused.refused
+    assert cyc.readings[("S-RSI30M5", "call")].fired is True, "an intraday spec was refused"
+    assert cyc.readings[("S-RSI35D", "call")].fired is True, "a daily-frame spec reads one source"
+    assert cyc.inputs["daily"]["ok"] is True, "the daily source itself is not what disagreed"
+
+
+def test_agreeing_providers_were_refused_or_an_unchecked_pair_passed_in_silence(tmp_path):
+    """The control and the unknowns. Within 1% the comparison runs. When the check cannot be made (no
+    Webull bar for that session, or the book's last bar of it ended well before the bell) the specs
+    still run -- refusing would starve both after any recorder gap -- and the page says it was
+    UNCHECKED and why, never a pass."""
+    monday = dt.date(2026, 11, 3)
+    agree = Rig(tmp_path / "agree", history=[_last_minute_of(monday, 403.6)])
+    agree.fire(SPEC_PB, "call", et(10, 5))
+    agree.cycle(et(10, 5, 20))
+    check = agree.rt.cycle.inputs["daily"]["cross_check"]
+    assert check["checked"] is True and check["ok"] is True and check["reason"] is None
+    assert agree.rt.cycle.readings[("S-PULLBACK", "call")].fired is True
+    for name, history, why in (("none", [], "no Webull one-minute bar"),
+                               ("early", [_last_minute_of(monday, 380.0, minute=(14, 30))],
+                                "over 5 minutes before the close")):
+        rig = Rig(tmp_path / name, history=history)
+        rig.fire(SPEC_PB, "call", et(10, 5))
+        rig.cycle(et(10, 5, 20))
+        check = rig.rt.cycle.inputs["daily"]["cross_check"]
+        assert check["checked"] is False and check["ok"] is None and why in check["reason"], check
+        assert rig.rt.cycle.readings[("S-PULLBACK", "call")].fired is True, name
+    # a half day: the session ends at 13:00 and its last minute is 12:59
+    early = dt.date(2026, 11, 27)
+    rows = [DailyBar(day=dt.date(2026, 11, 25), open=400, high=405, low=395, close=402, volume=1),
+            DailyBar(day=early, open=400, high=405, low=395, close=404, volume=1)]
+    half = Rig(tmp_path / "half", daily_rows=rows,
+               history=[_last_minute_of(early, 380.0, minute=(12, 59))])
+    half.fire(SPEC_PB, "call", et(10, 5, day=dt.date(2026, 11, 30)))
+    half.cycle(et(10, 5, 20, day=dt.date(2026, 11, 30)))
+    check = half.rt.cycle.inputs["daily"]["cross_check"]
+    assert check["session"] == "2026-11-27" and check["checked"] is True and check["ok"] is False
+
+
+def test_the_cross_check_failing_or_meeting_a_bad_price_cost_the_cycle_its_readings(tmp_path, monkeypatch):
+    """The cross-check is an ancillary question: a zero or a NaN price in either source is UNCHECKED
+    (a division by it would have raised and blanked every reading that cycle), and a defect inside the
+    check itself is recorded as unchecked while the cycle's readings go on."""
+    monday = dt.date(2026, 11, 3)
+    for name, bad in (("zero", 0.0), ("nan", float("nan"))):
+        rig = Rig(tmp_path / name, bt=backtest(ELIGIBLE_CALL_5M), history=[_last_minute_of(monday, bad)])
+        rig.fire(SPEC_5M, "call", et(10, 5))
+        _ctx, intents = rig.cycle(et(10, 5, 20))
+        assert rig.rt.cycle.error is None and len(intents) == 1, name
+        check = rig.rt.cycle.inputs["daily"]["cross_check"]
+        assert check["checked"] is False and "not a usable price" in check["reason"], (name, check)
+    rig = Rig(tmp_path / "boom", bt=backtest(ELIGIBLE_CALL_5M))
+    rig.fire(SPEC_5M, "call", et(10, 5))
+    monkeypatch.setattr(live, "_daily_cross_check",
+                        lambda rows, minutes: (_ for _ in ()).throw(RuntimeError("x")))
+    _ctx, intents = rig.cycle(et(10, 5, 20))
+    assert rig.rt.cycle.error is None and len(intents) == 1
+    assert "cross-check itself failed (RuntimeError)" in rig.rt.cycle.inputs["daily"]["cross_check"]["reason"]
+
+
 def test_a_stalled_minute_feed_read_as_a_quiet_market(tmp_path):
     """A feed that stopped advancing still answers. If the newest closed one-minute bar ended more
     than three minutes ago, in session, the whole bar set is marked stale and every side is refused
@@ -847,6 +972,116 @@ def test_it_ranked_a_contract_the_account_could_not_buy(tmp_path):
     assert both.cycle(bar_end + dt.timedelta(seconds=20))[1] == []
     text = both.rt.last_no_pick
     assert "no call: over budget" in text and "no put: no two-sided quote" in text
+
+
+def test_three_unbuyable_calls_outranked_a_buyable_put(tmp_path):
+    """Rank only what you can buy. Three eligible CALL fires outrank an eligible PUT and none of the
+    calls has a contract the account can buy. Dropping the whole unbuyable direction at once lets the
+    selector reach the put on its second look; dropping one fire at a time ran out of looks (the loop
+    is bounded) with the put still unreached and said "the selection did not settle"."""
+    bar_end = et(9, 49)
+    ev_pullback = side_evidence("S-PULLBACK", "call", mean=60.0)
+    ev_daily = side_evidence("S-RSI35D", "put", mean=10.0)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_1M, ELIGIBLE_CALL_5M, ev_pullback, ev_daily))
+    rig.fire(SPEC_1M, "call", bar_end, strength=5.0)
+    rig.fire(SPEC_5M, "call", bar_end, strength=4.0)
+    rig.fire(SPEC_PB, "call", bar_end, strength=3.0)
+    rig.fire(SPEC_D, "put", et(16, 0, day=dt.date(2026, 11, 3)))
+    rig.candidates["up"] = live._NoContract("no contract: 0 of 40 pass the cost gate")
+    _ctx, intents = rig.cycle(et(9, 50))
+    assert [f.strategy_id for f in rig.rt.cycle.fires].count("S-PULLBACK") == 1
+    assert len(rig.rt.cycle.fires) == 4, "the scene must put four eligible fires in their windows"
+    assert len(intents) == 1, rig.rt.last_no_pick
+    assert intents[0].legs[0].quote.right == "P"
+    assert intents[0].meta["strategy_space"]["strategy_id"] == "S-RSI35D"
+    skipped = rig.rt.last_pick["skipped"]
+    assert len(skipped) == 1 and "cost gate" in skipped[0]
+
+
+@pytest.fixture
+def real_selection(monkeypatch):
+    """The opening drive's contract selection with its pricing helpers scripted, so a test can read
+    what the strategy space PASSES it. The runtime's own ``_select`` runs for real: it imports these
+    names inside the method, so patching the home modules is what it sees."""
+    calls: list[SimpleNamespace] = []
+
+    def select_contract(snapshot, reading, **kwargs):
+        calls.append(SimpleNamespace(direction=reading.direction, **kwargs))
+        wanted = "C" if reading.direction == "up" else "P"
+        return next((q for q in snapshot.quotes if q.right == wanted), None)
+
+    monkeypatch.setattr("tbot.compute.opening_drive.select_contract", select_contract)
+    monkeypatch.setattr("tbot.compute.opening_drive.drive_budget", lambda *a, **k: 100.0)
+    monkeypatch.setattr("tbot.risk.portfolio.affordable_cap", lambda *a, **k: 100.0)
+    monkeypatch.setattr("tbot.compute.repricer.reprice",
+                        lambda q, **k: SimpleNamespace(theo=q.mid, quote=q))
+    monkeypatch.setattr(
+        "tbot.compute.marketview.entry_limit",
+        lambda rp, mark, max_cost=None: SimpleNamespace(
+            price=rp.quote.ask, basis="recorded ask", recorded=rp.quote.ask, shift=0.0))
+    return calls
+
+
+def _real_selection_rig(tmp_path, **kw):
+    rig = Rig(tmp_path, **kw)
+    del rig.rt._candidate                     # the runtime's own contract selection, not the stand-in
+    return rig
+
+
+def test_the_real_order_picked_a_contract_the_book_already_held_or_the_engine_would_refuse(
+        tmp_path, real_selection):
+    """A real order must not pick what the engine will refuse: the contracts the book already holds
+    (R2 would refuse the second lot) and the contracts in their re-buy cool-off (the entry loop would
+    refuse them and the cycle would end on a certain refusal while the next best sat unexamined). The
+    runtime hands both to the drive's selection for a REAL order and neither for a shadow trade or the
+    page's possible buy, which ask the pure book question."""
+    from tbot.engine import CoolOff
+
+    held = position("TSLA261120P00398000", et(9, 40))
+    rig = _real_selection_rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M), positions=[held])
+    rig.fire(SPEC_5M, "call", et(10, 5))
+    at = et(10, 5, 20)
+    ctx = rig.ctx(at)
+    ctx.result.cooled_off = {"TSLA261120C00410000": CoolOff(kind="profit", free_at=at, detail="sold flat")}
+    rig.rt.readings(at, ctx)
+    intents = rig.rt.intents(ctx)
+    assert len(intents) == 1, rig.rt.last_no_pick
+    (order_call,) = real_selection
+    assert order_call.direction == "up"
+    assert order_call.held == frozenset({"TSLA261120P00398000"}), order_call.held
+    assert order_call.cooled_off == {"TSLA261120C00410000": ctx.result.cooled_off["TSLA261120C00410000"]}
+    real_selection.clear()
+    rig.rt.after(ctx)
+    assert real_selection, "the after-stage priced nothing"
+    for shadow_call in real_selection:
+        assert shadow_call.held is None and shadow_call.cooled_off is None, shadow_call.direction
+
+
+def test_the_order_carried_the_quote_age_at_ingest_not_zero(tmp_path, real_selection):
+    """R9 refuses a stale quote on the number the ORDER carries. The strategy space builds the order
+    from the per-contract age (``ChainSnapshot.quote_age_for``: the worse of the book's age and the
+    venue's stamp on that contract), read once in the selection so the order, the risk probe and the
+    page are judged on one number. A hard-coded zero would pass every stale quote."""
+    at = et(10, 5, 20)
+    rig = _real_selection_rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    rig.fire(SPEC_5M, "call", et(10, 5))
+    ctx = rig.ctx(at)
+    stale = dataclasses.replace(quote("C"), quoted_at=at - dt.timedelta(seconds=1500))
+    snap = snapshot_at(at, [stale, quote("P", strike=398.0)])
+    ctx = dataclasses.replace(ctx, snapshot=snap)
+    rig.rt.readings(at, ctx)
+    (intent,) = rig.rt.intents(ctx)
+    assert snap.quote_age_for(stale) == pytest.approx(1500.0)
+    assert intent.quote_age_s == pytest.approx(1500.0), "the order did not carry the contract's age"
+    assert ctx.config["max_chain_staleness_s"] == 1200 and intent.quote_age_s > 1200, \
+        "R9's limit would pass this order on a zero"
+    # and the page's blocker reads the same number through the risk probe
+    seen = []
+    rig.rt.probes.risk_check = lambda order, now, snapshot: seen.append(order.quote_age_s) or "R9"
+    rig.rt.after(ctx)
+    (trade,) = rig.rt.shadow.open_trades()
+    assert seen and seen[0] == pytest.approx(1500.0)
+    assert "R9" in trade.would_be_blocked_by
 
 
 def test_the_best_ranked_fire_lost_to_a_lower_one(tmp_path):
@@ -1541,6 +1776,87 @@ def test_a_slow_stage_was_not_logged(tmp_path, monkeypatch, caplog):
     assert any("readings took" in r.getMessage() and "over the 2s allowance" in r.getMessage()
                for r in caplog.records), [r.getMessage() for r in caplog.records]
     assert live.SLOW_STAGE_S == 2.0
+
+
+def test_a_daily_fire_looked_actionable_all_day(tmp_path):
+    """``fired_now`` means "fired on its latest closed bar", which for a daily bar stays true until
+    the next close. The page needs the other fact: may it be acted on NOW (inside its window, not yet
+    taken). A daily fire is actionable from 09:45 to 10:00 and at no other time of the day, and the
+    reading block and the ranking both say so."""
+    bar_end = et(16, 0, day=dt.date(2026, 11, 3))
+    for at, expect in ((et(9, 44, 59), False), (et(9, 50), True), (et(10, 0), False), (et(11, 30), False)):
+        rig = Rig(tmp_path / f"a{at.isoformat()}", bt=backtest(side_evidence("S-RSI35D", "call")))
+        rig.fire(SPEC_D, "call", bar_end)
+        ctx = rig.ctx(at)
+        rig.rt.readings(at, ctx)
+        rig.rt.after(ctx)
+        doc = json.loads((tmp_path / f"a{at.isoformat()}" / "strategy_space" / "view.json").read_text())
+        box = next(b for b in doc["boxes"] if b.get("strategy_id") == "S-RSI35D")
+        reading = box["sides"]["call"]["reading"]
+        assert reading["fired"] is True, at
+        assert reading["actionable_now"] is expect, (at, reading)
+        assert box["sides"]["put"]["reading"]["actionable_now"] is False
+        row = next(r for r in doc["ranking"] if (r["strategy_id"], r["side"]) == ("S-RSI35D", "call"))
+        assert row["fired_now"] is True and row["actionable_now"] is expect, (at, row)
+
+
+def test_a_side_note_outlived_its_cycle_with_only_a_clock_time(tmp_path):
+    """A box's note ("shadow trade opened on ...", "no shadow trade opened: ...") stays on the page
+    until something replaces it, which can be days. It carried only HH:MM, so yesterday's 10:05 read as
+    today's. It carries the market date as well."""
+    bar_end = et(10, 5)
+    rig = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    rig.fire(SPEC_5M, "call", bar_end)
+    at = bar_end + dt.timedelta(seconds=20)
+    ctx = rig.ctx(at)
+    rig.rt.readings(at, ctx)
+    rig.rt.after(ctx)
+    doc = json.loads((tmp_path / "strategy_space" / "view.json").read_text())
+    box = next(b for b in doc["boxes"] if b.get("strategy_id") == "S-RSI30M5")
+    assert box["sides"]["call"]["shadow"]["note"].startswith("2026-11-04 10:05 shadow trade opened on ")
+    refused = Rig(tmp_path / "refused", bt=backtest())
+    refused.fire(SPEC_5M, "call", bar_end)
+    refused.candidates["up"] = live._NoContract("no contract: 0 of 40 pass the cost gate")
+    ctx = refused.ctx(at)
+    refused.rt.readings(at, ctx)
+    refused.rt.after(ctx)
+    doc = json.loads((tmp_path / "refused" / "strategy_space" / "view.json").read_text())
+    box = next(b for b in doc["boxes"] if b.get("strategy_id") == "S-RSI30M5")
+    assert box["sides"]["call"]["shadow"]["note"].startswith("2026-11-04 10:05 no shadow trade opened")
+
+
+def test_an_unreadable_fire_log_wrote_a_billion_fires_to_the_page(tmp_path):
+    """An unreadable log counts as spent: ``fires_on`` answers 2**30, a number no cap reaches, which is
+    right for the gate and wrong for the page (and for the reason a shadow trade would have been
+    blocked). The page gets ``null`` and the log's own reason; every fire is refused as taken, with that
+    reason, and the blocker names the log, not a count."""
+    bar_end = et(10, 5)
+    (tmp_path / "strategy_space").mkdir(exist_ok=True)
+    (tmp_path / "strategy_space" / "fires.json").write_text("{ this is not json")
+    broken = Rig(tmp_path, bt=backtest(ELIGIBLE_CALL_5M))
+    broken.fire(SPEC_5M, "call", bar_end)
+    at = bar_end + dt.timedelta(seconds=20)
+    ctx = broken.ctx(at)
+    broken.rt.readings(at, ctx)
+    assert broken.rt.fire_log.readable is False
+    assert broken.rt.cycle.fires == [] and len(broken.rt.cycle.expired) == 1
+    assert "fire log is unreadable" in broken.rt.cycle.expired[0][1]
+    assert broken.rt.intents(ctx) == []
+    broken.rt.after(ctx)
+    doc = json.loads((tmp_path / "strategy_space" / "view.json").read_text())
+    assert doc["selector"]["fires_today"] is None
+    assert "fires.json" in doc["selector"]["fire_log_unreadable"]
+    fire = broken.rt.cycle.fired[0]
+    blocked = broken.rt._blocked_by(ctx, broken.rt.cycle, fire, broken.candidates["up"])
+    assert "fire log unreadable" in blocked and str(1 << 30) not in blocked
+    # a readable log still writes its count
+    fine = Rig(tmp_path / "fine", bt=backtest(ELIGIBLE_CALL_5M))
+    fine.fire(SPEC_5M, "call", bar_end)
+    fctx = fine.ctx(at)
+    fine.rt.readings(at, fctx)
+    fine.rt.after(fctx)
+    assert json.loads((tmp_path / "fine" / "strategy_space" / "view.json").read_text()
+                      )["selector"]["fires_today"] == 0
 
 
 def test_the_seed_from_the_ledger_found_no_lot_after_a_restart(tmp_path):

@@ -306,6 +306,7 @@ from tbot.storage.trades import (
     record_order,
     record_rejection,
 )
+from tbot.strategy_space.live import DAILY_CLOSE_TOLERANCE as STRATEGY_SPACE_CLOSE_TOLERANCE
 from tbot.strategy_space.live import StageContext as StrategySpaceContext
 from tbot.strategy_space.live import StrategySpaceRuntime
 from tbot.strategy_space.live import settings_from_config as strategy_space_settings
@@ -6861,6 +6862,9 @@ def _report_strategy_space(config: dict, built_in: dict, rows: dict, env, *,
                 f"ON. The strategy space runs on PAPER money and {verb}. "
                 "It reads 18 entry signals ported from the quantjourney-bt example gallery on TSLA's "
                 "closed bars. "
+                "S-PULLBACK and S-BRK20D compare a Webull one-minute close with the daily "
+                "vendor's levels, and are refused when the two sources' last close differs by "
+                f"more than {STRATEGY_SPACE_CLOSE_TOLERANCE:.0%}. "
                 "A side may be bought only when the gate passes it. "
                 f"The gate needs {settings.min_trades} trades, a lower bound above zero at "
                 f"z {settings.bound_z}, and stability across folds ({settings.min_fold_fraction:.0%}). "
