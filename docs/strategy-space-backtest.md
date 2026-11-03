@@ -242,6 +242,7 @@ All in `tests/test_strategy_space_backtest.py`. Fixtures: `tests/strategy_space_
 | `test_the_option_tier_bought_at_the_mid_instead_of_the_ask` | The lot was bought at the mid. |
 | `test_an_option_exit_did_not_go_through_should_exit` | The exit was not the live function, or sold on the decision's own book. |
 | `test_the_option_replay_never_sold_a_quick_profit` | The quick-profit rung could not fire. |
+| `test_the_lot_and_the_ladder_disagreed_with_the_extra_rungs_off` | `Lot` drifted from `ExitLadder` (stop, target, time, session end) when the extra rungs are off. |
 | `test_a_fire_with_no_affordable_contract_was_counted_as_a_trade` | A fire with no contract was scored. |
 | `test_a_fire_was_entered_on_a_book_older_than_the_signal` | The entry book was true before the signal. |
 | `test_a_quote_stamped_before_the_open_was_picked` | A quote from before the bell was bought in the first minutes. |

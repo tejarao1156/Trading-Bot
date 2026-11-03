@@ -1091,3 +1091,63 @@ def test_a_row_with_no_stamp_ended_a_lot(tmp_path):
     assert len(od.rows_of(leg.occ_symbol)) == 29, "a row with no instant was offered as an observation"
     result = bt.replay_lot(od, 5, leg, rules=bt.paper_exit_rules(cfg), config=cfg, closes=[])
     assert result.scored and result.exit_reason == "quick_profit"
+
+
+def ladder_result(od, entry_i, leg, rules):
+    """The repository's own ExitLadder over the same observations, as ``replay_round_trip`` drives it."""
+    from tbot.compute.timeto import market_date
+    from tbot.market_calendar import can_submit_order
+    from tbot.research.intraday_exit_replay import ExitLadder
+    from tbot.research.option_book_replay import BookSnapshot, observations_for
+    from tbot.risk.exits import SpotTrail
+
+    opened_at = od.effective_at(entry_i)
+    snaps = []
+    for r in od.rows_of(leg.occ_symbol):
+        q = od.book_quote(int(r))
+        snaps.append(BookSnapshot(taken_at=q.taken_at, snapshot_key=q.snapshot_key, source=q.source,
+                                  session_date=od.day, quotes={leg.occ_symbol: q}))
+    ladder = ExitLadder(entry_price=leg.ask, opened_at=opened_at, expiry=leg.expiry,
+                        occ_symbol=leg.occ_symbol, rules=rules)
+    trail = SpotTrail()
+    for obs in observations_for(snaps, leg.occ_symbol).observations:
+        trail.note(obs.quote.spot, obs.at)
+        if obs.at <= opened_at or market_date(obs.at) != market_date(opened_at):
+            continue
+        if not can_submit_order(obs.at)[0]:
+            continue
+        q = obs.quote
+        step = ladder.observe(obs.at, q, trend=trail.trend(obs.at), theta=q.theta,
+                              abs_delta=None if q.delta is None else abs(q.delta), spot=q.spot,
+                              sigma_1m=None, sigma_1m_sample_count=0, spread=q.spread,
+                              one_sided=not q.two_sided, quote_age_s=q.quote_age_s, trend_verdict=None)
+        if step.filled:
+            return obs.at, q.bid, step.reason
+    return None
+
+
+@pytest.mark.parametrize("name,path,n", [
+    ("stop", lambda m: (1.98, 2.00) if m <= 5 else (round(max(0.5, 1.98 - 0.03 * (m - 5)), 2),
+                                                    round(max(0.5, 1.98 - 0.03 * (m - 5)) + 0.02, 2)), 40),
+    ("target", lambda m: (1.98, 2.00) if m <= 5 else (round(1.98 + 0.12 * (m - 5), 2),
+                                                      round(1.98 + 0.12 * (m - 5) + 0.02, 2)), 40),
+    ("time", lambda m: (1.98, 2.00), 90),
+    ("session end", lambda m: (1.98, 2.00), 380),
+])
+def test_the_lot_and_the_ladder_disagreed_with_the_extra_rungs_off(tmp_path, name, path, n):
+    """With the three rungs the ladder cannot feed switched off, ``Lot`` IS ``ExitLadder`` (same sale, same bid)."""
+    import dataclasses
+
+    lot_book(tmp_path, path, n=n)
+    od = bt.load_option_day(bt.discover_option_books(tmp_path), BOOK_DAY)
+    cfg = bt.paper_config()
+    entry_i = 5 if name != "session end" else 330                    # 15:15
+    leg, _ = od.pick(entry_i, "C", cfg, 400.0)
+    plain = dataclasses.replace(bt.paper_exit_rules(cfg), quick_profit_enabled=False, giveback_enabled=False,
+                                trailing_enabled=False, trend_mode="off")
+    want = ladder_result(od, entry_i, leg, plain)
+    got = bt.replay_lot(od, entry_i, leg, rules=plain, config=cfg, closes=[])
+    assert want is not None and got.scored, name
+    assert (got.exit_at, got.exit_bid, got.exit_reason) == want, name
+    assert got.exit_reason == {"stop": "stop", "target": "target", "time": "time",
+                               "session end": "session_end"}[name]
