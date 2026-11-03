@@ -44,7 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INDEX = ROOT / "src" / "tbot" / "web" / "static" / "index.html"
 VERIFY_UI = ROOT / "scripts" / "verify_ui.py"
 TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system", "features")
+        "system", "features", "strategies")
 SCRIPT_RE = re.compile(r"<script[^>]*>(.*?)</script>", re.S)
 
 # Painted through the page's own helpers and deliberately NOT a row, with the reason. Every
@@ -398,6 +398,9 @@ NEW_ROWS_BY_ENDPOINT = {
     "/api/freshness": ["freshness"],
     "/api/learning": ["learnpaths", "readysummary"],
     "/api/contracts": ["cap-pc", "cap-week", "cap-fwd", "cap-fwdc"],
+    # STRATEGY-SPACE (3 Nov 2026): the Strategies tab's one read. Unanswered, each says so in words
+    # (and the boxes name all 54 and say "did not answer" in each), so none may be blank.
+    "/api/strategies": ["sp-head", "sp-asof", "t-sp", "sp-now", "sp-rank", "sp-boxes", "sp-note"],
 }
 
 
@@ -427,7 +430,7 @@ def _blank_or_hidden(page, eids: list[str]) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize("tab", ["news", "market", "learning", "system"])
+@pytest.mark.parametrize("tab", ["news", "market", "learning", "system", "strategies"])
 def test_a_panel_this_guard_added_said_so_when_its_endpoint_did_not_answer(browser, tab):
     """The answered state is the existing tab test's. This is the other one: every endpoint
     that feeds a new row unanswered at once, on a page whose header still answers."""

@@ -90,6 +90,7 @@ from tbot.learning.calibration import (
 from tbot.learning.reflection import Reflection
 from tbot.research.readiness import Readiness, assess_readiness
 from tbot.storage.db import write_lock
+from tbot.strategy_space import live as _strategy_space_live
 
 __all__ = [
     "ALL_PATHS",
@@ -98,6 +99,7 @@ __all__ = [
     "MIN_INDEPENDENT_WINDOWS",
     "OPENING_DRIVE",
     "PATH_KEYS",
+    "STRATEGY_SPACE",
     "PathReadiness",
     "PromotionBook",
     "evaluate",
@@ -110,6 +112,14 @@ OPENING_DRIVE: str = _opening_drive_mod.STRATEGY
 """The drive's own path name, read from `opening_drive.py` rather than
 retyped: `compute/opening_drive.py:194` is the one place it is declared, and a
 second literal here is a second place for the two to drift apart."""
+
+STRATEGY_SPACE: str = _strategy_space_live.STRATEGY
+"""The strategy space's own path name (STRATEGY-SPACE, 3 Nov 2026), read from
+`strategy_space/live.py` -- the producer that stamps it into every intent's
+`carried_by` -- rather than retyped, for the drive's reason above. Without it
+here `path_of` read a strategy-space fill as an unstamped signal (`None`), and
+the promotion gate could neither grade nor admit the path."""
+
 
 
 # --------------------------------------------------------------------- ALL_PATHS
@@ -163,12 +173,15 @@ def _composite_names() -> frozenset[str]:
 _COMPOSITE_NAMES: frozenset[str] = _composite_names()
 
 ALL_PATHS: frozenset[str] = frozenset(
-    {OPENING_DRIVE, *DESK_TAGS, *INSTRUMENT_READ_BY, *_COMPOSITE_NAMES})
+    {OPENING_DRIVE, STRATEGY_SPACE, *DESK_TAGS, *INSTRUMENT_READ_BY, *_COMPOSITE_NAMES})
 """Every evidence path a producer can stamp into `carried_by` today: the
-drive, the ten desk tags, the three instrument-reading names, and the two
-composites `combine_paths` can agree into. 16 at the time this was written --
+drive, the strategy space, the ten desk tags, the three instrument-reading
+names, and the two composites `combine_paths` can agree into. 16 at the time
+this was written, 17 since the strategy space (3 Nov 2026) --
 `test_every_path_a_producer_can_stamp_is_in_all_paths` fails the build the day
-that count changes without this module changing with it."""
+that count changes without this module changing with it. (MACD/RSI and the
+long-term strategy stamp `carried_by` too and are NOT here; that predates this
+and is not changed by it.)"""
 
 
 # --------------------------------------------------------------------- path_of
@@ -203,6 +216,12 @@ EXCLUDED_CLAMP_KEYS: frozenset[str] = frozenset({
     "max_trades_per_day", "daily_trading_budget",
     # the account-type precondition (D6)
     "account_type",
+    # STRATEGY-SPACE (3 Nov 2026): its switch, its mode and its two counts are caps and switches --
+    # they change what the path may risk, never what it believes. The gate's three numbers (the
+    # sample floor, the bound, the fold fraction) are NOT here: moving one changes which sides
+    # qualify, so the path's fingerprint moves with it.
+    "strategy_space_enabled", "strategy_space_mode", "strategy_space_max_fires_per_day",
+    "strategy_space_max_open_positions",
 })
 """Keys a fingerprint must never depend on.
 
@@ -317,7 +336,8 @@ def _strategy_modules() -> tuple[Any, ...]:
 
     Exactly RM-B's read-only dependencies that are actual STRATEGY code:
     `opening_drive.py` and `signal_desk.py` (what fires), `conviction.py` and
-    `decision.py` (how the fired reading is scored). `calibration.py`,
+    `decision.py` (how the fired reading is scored), and `strategy_space/live.py` (the strategy
+    space's gate numbers and the order it builds; STRATEGY-SPACE, 3 Nov 2026). `calibration.py`,
     `reflection.py`, `loop.py` and `readiness.py` are read for their DATA, not
     scanned here -- none of them decides what a path does with a config key,
     and hashing their reads into a strategy's fingerprint would reset every
@@ -326,7 +346,8 @@ def _strategy_modules() -> tuple[Any, ...]:
     merge touching a strategy module reset that path's evidence? Yes, for
     strategy modules only.").
     """
-    return (_opening_drive_mod, _signal_desk_mod, _conviction_mod, _decision_mod)
+    return (_opening_drive_mod, _signal_desk_mod, _conviction_mod, _decision_mod,
+            _strategy_space_live)
 
 
 def _desk_path_keys() -> dict[str, frozenset[str]]:
@@ -386,6 +407,7 @@ def _composite_path_keys(name: str, keys_by_path: Mapping[str, frozenset[str]],
 def _all_path_keys() -> dict[str, frozenset[str]]:
     keys: dict[str, frozenset[str]] = {}
     keys[OPENING_DRIVE] = _literal_config_keys(_opening_drive_mod) - EXCLUDED_CLAMP_KEYS
+    keys[STRATEGY_SPACE] = _literal_config_keys(_strategy_space_live) - EXCLUDED_CLAMP_KEYS
     keys.update(_desk_path_keys())
     instrument_keys = _instrument_path_keys()
     for instrument in INSTRUMENT_READ_BY:

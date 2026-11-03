@@ -20,7 +20,7 @@ from playwright.sync_api import sync_playwright
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8787/"
 SHOTS = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system", "features")
+        "system", "features", "strategies")
 
 # (heading shown to the operator, element id it fills, may be legitimately empty)
 PANELS = [
@@ -177,6 +177,18 @@ PANELS = [
     # catalogue always has rows, and an unreadable endpoint draws one row
     # saying so instead of nothing.
     ("Strategies and features", "stratfeatures", False),
+    # Strategies tab (STRATEGY-SPACE, 3 Nov 2026): the 50 gallery strategies and the bot's own four,
+    # one box each, fed by ONE read of /api/strategies. Each says "did not answer", "not available"
+    # or the reason in words when it has nothing to draw (and, when the view did not arrive, names
+    # every box and says so in each), so none may be blank: the header block, the as-of caption
+    # (which carries the STALE marker), the tag, the "now" block, the ranking, the boxes and the note.
+    ("Strategies header",   "sp-head",  False),
+    ("Strategies as-of",    "sp-asof",  False),
+    ("Strategies tag",      "t-sp",     False),
+    ("Strategies now",      "sp-now",   False),
+    ("Strategies ranking",  "sp-rank",  False),
+    ("Strategies boxes",    "sp-boxes", False),
+    ("Strategies note",     "sp-note",  False),
 ]
 
 # UI-3. Every figure the Home tab shows and every container a chart is drawn

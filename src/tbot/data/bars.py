@@ -36,6 +36,7 @@ __all__ = [
     "SA_INTRADAY_RANGE",
     "Bar",
     "BarSeries",
+    "DailyBar",
     "StockAnalysisBarClient",
     "StockAnalysisIntradayClient",
     "YahooBarClient",
@@ -453,6 +454,29 @@ class YahooBarClient:
 _SA_URL = "https://stockanalysis.com/api/symbol/s/{symbol}/history"
 
 
+@dataclass(frozen=True, slots=True)
+class DailyBar:
+    """One DATED daily row of the vendor's history: the session date and its open, high, low, close.
+
+    Added for the strategy space (STRATEGY-SPACE, 3 Nov 2026), whose daily signals need dated OHLC
+    where the realised-volatility baseline needed only closes. ``day`` is the vendor's own ``t``,
+    read as an Eastern session date and never guessed from the row's position. ``volume`` is
+    ``None`` when the vendor sent none or sent something unreadable: unknown is not zero.
+
+    A row of this type is NOT yet a completed session. The vendor may carry the session still in
+    progress, and nothing here can tell (``docs/strategy-space.md`` section 2 rule 2): the caller
+    decides with the exchange calendar, and
+    ``tbot.strategy_space.live.completed_daily_bars`` is the one place that does.
+    """
+
+    day: dt.date
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float | None = None
+
+
 class StockAnalysisBarClient:
     """Daily bars with no key and no terms problem.
 
@@ -544,6 +568,103 @@ class StockAnalysisBarClient:
                         symbol, dated[-1][0], oldest_current)
             return []
         return [c for _, c in dated]
+
+    def daily_bars(self, symbol: str = "TSLA", *, range_: str = "10Y",
+                   now: dt.datetime | None = None) -> list[DailyBar]:
+        """Dated daily OHLC rows, oldest first, or an empty list on any failure.
+
+        A READ-ONLY accessor beside :meth:`closes` (STRATEGY-SPACE, 3 Nov 2026); it changes nothing
+        about how :meth:`closes` works. Same request, same per-host breaker (a failure here counts
+        toward the same three), same stall guard: the newest row must be no older than the session
+        before the most recent completed one, or the series is refused as stale and ``[]`` is
+        returned. Never raises on anything the vendor sends: one unparseable row is dropped, not
+        repaired, and costs only itself. A row that is not a sane bar (a non-positive or non-finite
+        price, a high under the low, a close outside the high and low) is dropped for the same
+        reason: a guess in its place would be invented data.
+
+        **The newest row may be a session still in progress.** Nothing in the response says
+        otherwise (not verified), so this method returns it and the caller filters with the
+        exchange calendar. Each request carries its own ten-second timeout, inside the cycle's
+        budget, where the client's default is twenty-five.
+
+        ``now`` defaults to the wall clock; a naive one is an error.
+        """
+        if now is None:
+            now = dt.datetime.now(dt.UTC)
+        elif now.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware")
+        if self._breaker.blocked(now):
+            return []
+        try:
+            resp = self._client.get(_SA_URL.format(symbol=symbol),
+                                    params={"range": range_, "period": "Day"},
+                                    timeout=_DAILY_BARS_TIMEOUT_S)
+            if resp.status_code != 200:
+                self._breaker.failed(now)
+                return []
+            payload = resp.json()
+        except (httpx.HTTPError, ValueError):
+            self._breaker.failed(now)
+            return []
+        self._breaker.ok()
+        rows = _dated_daily_bars(payload)
+        if not rows:
+            return []
+        oldest_current = _oldest_current_session(now)
+        if oldest_current is not None and rows[-1].day < oldest_current:
+            log.warning("daily bars for %s end %s, before %s; the vendor has stopped advancing and "
+                        "the series is refused as stale", symbol, rows[-1].day, oldest_current)
+            return []
+        return rows
+
+
+_DAILY_BARS_TIMEOUT_S = 10.0
+"""The per-request timeout of :meth:`StockAnalysisBarClient.daily_bars`, seconds."""
+
+
+def _finite_positive(value: object) -> float | None:
+    """A finite number above zero, or ``None``. A bool is not a price."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0.0 else None
+
+
+def _dated_daily_bars(payload: object) -> list[DailyBar]:
+    """:class:`DailyBar` rows from the daily ``/history`` body, oldest first.
+
+    The captured row shape is ``{"t": "2026-09-24", "o", "h", "l", "c", "a", "v", "ch"}``. Every
+    shape problem is a dropped row or an empty list, never a raise. A date that appears twice
+    keeps the later row, matching :func:`_dated_daily_closes`.
+    """
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return []
+    by_date: dict[dt.date, DailyBar] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("t"), str):
+            continue
+        try:
+            day = dt.date.fromisoformat(row["t"][:10])
+        except ValueError:
+            continue
+        o, h, l_, c = (_finite_positive(row.get(k)) for k in ("o", "h", "l", "c"))
+        if o is None or h is None or l_ is None or c is None:
+            continue
+        if l_ > h or not (l_ <= o <= h) or not (l_ <= c <= h):
+            continue
+        volume = row.get("v")
+        try:
+            vol = None if volume is None or isinstance(volume, bool) else float(volume)
+        except (TypeError, ValueError):
+            vol = None
+        if vol is not None and (not math.isfinite(vol) or vol < 0.0):
+            vol = None
+        by_date[day] = DailyBar(day=day, open=o, high=h, low=l_, close=c, volume=vol)
+    return [by_date[d] for d in sorted(by_date)]
 
 
 def _dated_daily_closes(payload: object) -> list[tuple[dt.date, float]]:

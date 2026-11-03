@@ -244,6 +244,8 @@ CLASSIFIED: dict[tuple[str, str], str] = {
     ("src/tbot/app.py", "_opening_drive_intents"): ENTRY,
     ("src/tbot/app.py", "_macd_rsi_intents"): ENTRY,
     ("src/tbot/app.py", "_long_term_intents"): ENTRY,
+    ("src/tbot/app.py", "_strategy_space_exit_context"): EXIT,
+    ("src/tbot/strategy_space/live.py", "StrategySpaceRuntime._select"): ENTRY,
     ("src/tbot/app.py", "_make_proposer.propose"): ENTRY,
     ("src/tbot/compute/signal_desk.py", "_best_intent"): ENTRY,
     ("src/tbot/research/lab.py", "StrategyLab._run_entries"): ENTRY,

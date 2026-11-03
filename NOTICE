@@ -1,0 +1,49 @@
+Trading-Bot (tbot)
+
+This product includes ideas and signal definitions ported from third-party work.
+
+----------------------------------------------------------------------------------------
+quantjourney-bt: example strategy gallery (Apache License 2.0)
+----------------------------------------------------------------------------------------
+
+The strategy space (src/tbot/strategy_space/) catalogues the 50 example strategies of
+quantjourney-bt and re-implements the entry-signal definitions of 18 of them:
+
+    https://github.com/QuantJourneyOrg/quantjourney-bt/tree/main/strategies
+
+    Copyright 2024-2026 Jakub Polec / QuantJourney
+    (the copyright line of that repository's LICENSE; each strategy file's header reads
+    "Copyright (c) 2026 QuantJourney. Licensed under the Apache License 2.0.")
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+What was taken: the entry rules and parameters of the 18 adapted strategies (see
+src/tbot/strategy_space/catalog.py, which cites the source file and line numbers of each).
+What was changed: the formulas are re-implemented in this repository, on 1-minute to weekly
+bars of TSLA, with an edge-triggered fire rule and a mirror (put) side the gallery does not
+have. The gallery's order types and protective exits are not used; this bot's own exit
+ladder replaces them. No quantjourney-bt code is vendored and the library is not a
+dependency. The 50 catalog entries link back to the files on GitHub.
+
+----------------------------------------------------------------------------------------
+quantjourney-ti: technical-indicator library (MIT License)
+----------------------------------------------------------------------------------------
+
+The gallery calls its SMA, EMA and RSI through the separate quantjourney-ti package
+(version 0.3.2 read). The definitions used here (mean-seeded EMA, Wilder RSI seeded by the
+mean of the first 14 changes, a flat window reading 50) were checked against its numba
+kernels and re-implemented; no code is copied and the package is not a dependency.
+
+    https://github.com/QuantJourneyOrg/qj_technical_indicators
+    Copyright (c) 2025 Jakub Polec
+    Released under the MIT License.
