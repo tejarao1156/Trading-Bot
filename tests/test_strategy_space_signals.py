@@ -647,10 +647,15 @@ def test_a_short_history_moved_an_ema_signal_more_than_documented():
 
 def test_the_momentum_return_used_the_wrong_lookback():
     s = spec("S-MOM126D")
-    closes = [100.0] * 126 + [101.0, 99.0, 102.0]
+    closes = [90.0] + [100.0] * 125 + [101.0, 99.0, 102.0]       # 129 bars, indexes 0..128
     daily = daily_bars(session_days(len(closes)), closes)
+    # idx126 is the first readable bar (126 sessions after the 90.0): +12.2%, no earlier reading.
+    first = S.evaluate(s, BarSet(daily[126].end, daily[126].end.date(),
+                                 {"1d": daily[:127]}))[0]
+    assert first.refused is None and not first.fired
+    assert first.values["close_back"] == 90.0 and first.values["return"] == pytest.approx(
+        101.0 / 90.0 - 1.0)
     fires = S.history_fires(s, {"1d": daily})
-    # idx126: return +1% (first readable: no cross). idx127: return -1%... vs closes[1]=100.
     assert [(f.side, f.bar_end) for f in fires] == [("put", daily[127].end),
                                                     ("call", daily[128].end)]
     call, put = S.evaluate(s, BarSet(daily[128].end, daily[128].end.date(), {"1d": daily}))
@@ -672,6 +677,60 @@ def test_the_donchian_breakout_used_the_current_bar_in_its_own_level():
     assert S.history_fires(s, {"1d": below}) == []
     deep = daily_bars(session_days(n + 1), [*closes, 99.5], spread=0.004)
     assert [(f.side) for f in S.history_fires(s, {"1d": deep})] == ["put"]
+
+
+def test_a_nan_price_poisoned_every_average_that_touched_it():
+    s = spec("S-SMA2050D")
+    closes = [100.0 + i for i in range(60)]
+    daily = daily_bars(session_days(60), closes)
+    daily[30] = dataclasses.replace(daily[30], close=float("nan"))
+    t = daily[-1].end
+    call, _ = S.evaluate(s, BarSet(t, t.date(), {"1d": daily}))
+    usable = [c for i, c in enumerate(closes) if i != 30]
+    assert call.refused is None, "a bar with no price is dropped, never carried or filled"
+    assert call.values["sma50"] == pytest.approx(sum(usable[-50:]) / 50)
+    assert call.values["sma20"] == pytest.approx(sum(usable[-20:]) / 20)
+
+
+def test_a_utc_stamped_bar_changed_the_spelling_of_the_signal_key():
+    s = spec("S-SMA2050D")
+    eastern = daily_fixture()["1d"][:400]
+    utc = [dataclasses.replace(b, start=b.start.astimezone(dt.UTC), end=b.end.astimezone(dt.UTC))
+           for b in eastern]
+    want = S.history_fires(s, {"1d": eastern})
+    got = S.history_fires(s, {"1d": utc})
+    assert want and [f.bar_end.isoformat() for f in got] == [f.bar_end.isoformat() for f in want]
+    assert all(f.bar_end.isoformat()[-6:] in ("-04:00", "-05:00") for f in got)
+    call, _ = S.evaluate(s, BarSet(utc[-1].end, utc[-1].end.date(), {"1d": utc}))
+    assert call.bar_end.isoformat() == eastern[-1].end.isoformat()
+
+
+@pytest.mark.parametrize("strategy_id", ["S-SMA2050D", "S-RSI35W", "S-MACDD"])
+def test_a_lagging_daily_source_still_produced_a_reading(strategy_id):
+    s = spec(strategy_id)
+    fx = daily_fixture()
+    daily, weekly = fx["1d"], fx["1w"]
+    upto = daily[:-3]                                    # the last three sessions are unpublished
+    bars = {"1d": upto, "1w": [w for w in weekly if w.end <= upto[-1].end]}
+    last = daily[-1]                                     # Friday 2026-10-30
+    after_close = last.end + dt.timedelta(minutes=10)
+    call, put = S.evaluate(s, BarSet(after_close, after_close.date(), bars))
+    want = (f"daily bars end at {upto[-1].start.date()}; the last completed session is "
+            f"{last.start.date()}")
+    assert call.refused == want == put.refused and not call.fired and call.bar_end is not None
+    # The set is current at the close of its own newest bar, and over a weekend, and before
+    # the next session has closed; it lags only once a later session has closed.
+    cur = upto[-1].end
+    assert S.evaluate(s, BarSet(cur, cur.date(), bars))[0].refused is None
+    weekend = {"1d": daily, "1w": weekly}
+    sat = dt.datetime(2026, 10, 31, 12, 0, tzinfo=ET)
+    assert S.evaluate(s, BarSet(sat, sat.date(), weekend))[0].refused is None
+    mon_open = dt.datetime(2026, 11, 2, 15, 59, tzinfo=ET)
+    assert S.evaluate(s, BarSet(mon_open, mon_open.date(), weekend))[0].refused is None
+    mon_close = dt.datetime(2026, 11, 2, 16, 0, tzinfo=ET)
+    lag = S.evaluate(s, BarSet(mon_close, mon_close.date(), weekend))[0]
+    assert lag.refused == ("daily bars end at 2026-10-30; the last completed session is "
+                           "2026-11-02")
 
 
 # ------------------------------------------------------------------- strengths, values

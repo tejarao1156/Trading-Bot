@@ -33,11 +33,22 @@ RSI) the table counts the bars needed for the current reading only, so the first
 warm-up cannot fire (see the first-bar rule above); the three moving-average crosses count
 one more bar and can fire on their first.
 
+Timeframes read (the keys `bars` must hold)
+-------------------------------------------
+"1d" only: S-SMA2050D, S-RSI35D, S-RSI40D, S-RSI38D, S-MOM126D, S-DON55D, S-SMA50200D,
+S-BB20D, S-MACDD, S-MA63252D. "1d" and "1w": S-RSI35W. "5m": S-RSI30M5. "15m": S-RSI35M15.
+"60m": S-SMA1030H1. "1m": S-EMA921M1. "1m" and "1d": S-PULLBACK, S-BRK20D. "1m" and "30m":
+S-BRK12M30. `bars.build_barset(...).bars` holds all of them. `evaluate` refuses a spec whose
+timeframe is absent; `history_fires` raises ValueError.
+
 Stale and forming bars
 ----------------------
 A `BarSet` whose `stale` is set refuses both sides with that reason. A bar whose end is
 after `barset.as_of` is dropped before any indicator runs: a signal never reads a bar that
-is still forming, even if the caller passed it.
+is still forming, even if the caller passed it. A daily or weekly signal also refuses when
+the newest daily bar is older than the last completed session ("daily bars end at 2026-10-28;
+the last completed session is 2026-10-30"): a source that answers is not a source that is
+current. `Fire.bar_end` and `Reading.bar_end` are stamped Eastern.
 
 Indicator definitions, verified against the gallery source (not recalled)
 -------------------------------------------------------------------------
@@ -233,8 +244,15 @@ def _warm(spec: SignalSpec, tf: str, have: int) -> str:
 
 def _end_run(series: Sequence[Bar]) -> _Run:
     run = _Run()
-    run.last_end = series[-1].end if series else None
+    run.last_end = series[-1].end.astimezone(ET) if series else None
     return run
+
+
+def _new_run(series: Sequence[Bar], *, per_session: bool = False) -> _Run:
+    """A run over `series`. Bar ends are stamped Eastern, so a `Fire.bar_end` (and the
+    `signal_key` built from it) has one spelling whatever zone the bars arrived in."""
+    return _Run(ends=[b.end.astimezone(ET) for b in series],
+                days=[b.start.astimezone(ET).date() for b in series], per_session=per_session)
 
 
 def _float(x: float | None) -> float | None:
@@ -274,7 +292,7 @@ def _build_lines(fast: Sequence[float | None], slow: Sequence[float | None],
                  series: list[Bar], names: tuple[str, str],
                  scale: Callable[[int], float | None]) -> _Run:
     """Two lines: the call holds while fast > slow, the put while fast < slow."""
-    run = _Run(ends=[b.end for b in series], days=[b.end.astimezone(ET).date() for b in series])
+    run = _new_run(series)
     for i in range(len(series)):
         f, s = fast[i], slow[i]
         if f is None or s is None:
@@ -349,7 +367,7 @@ def _b_rsi(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
         return run
     entry, mirror = float(spec.params["entry"]), float(spec.params["mirror"])
     rsi = _rsi_wilder([b.close for b in series], int(spec.params["period"]))
-    run = _Run(ends=[b.end for b in series], days=[b.end.astimezone(ET).date() for b in series])
+    run = _new_run(series)
     for i, r in enumerate(rsi):
         c, p = _rsi_obs(r, entry, mirror, rsi[i - 1] if i else None)
         run.call.append(c)
@@ -374,7 +392,7 @@ def _b_rsi_weekly(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
     entry, mirror = float(spec.params["entry"]), float(spec.params["mirror"])
     rsi = _rsi_wilder([b.close for b in daily], int(spec.params["period"]))
     at_end = {b.end: i for i, b in enumerate(daily)}
-    run = _Run(ends=[w.end for w in weekly], days=[w.end.astimezone(ET).date() for w in weekly])
+    run = _new_run(weekly)
     prev: float | None = None
     for w in weekly:
         k = at_end.get(w.end)
@@ -395,7 +413,7 @@ def _b_donchian(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
         run.refused = _warm(spec, spec.timeframe, len(series))
         return run
     w = int(spec.params["window"])
-    run = _Run(ends=[b.end for b in series], days=[b.end.astimezone(ET).date() for b in series])
+    run = _new_run(series)
     for i, b in enumerate(series):
         if i < w:
             run.call.append(_UNKNOWN)
@@ -417,7 +435,7 @@ def _b_momentum(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
         run.refused = _warm(spec, spec.timeframe, len(series))
         return run
     n = int(spec.params["lookback"])
-    run = _Run(ends=[b.end for b in series], days=[b.end.astimezone(ET).date() for b in series])
+    run = _new_run(series)
     for i, b in enumerate(series):
         past = series[i - n].close if i >= n else None
         if past is None or past <= 0:
@@ -439,7 +457,7 @@ def _b_bollinger(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
         return run
     n, k = int(spec.params["window"]), float(spec.params["num_std"])
     closes = [b.close for b in series]
-    run = _Run(ends=[b.end for b in series], days=[b.end.astimezone(ET).date() for b in series])
+    run = _new_run(series)
     for i, b in enumerate(series):
         if i < n - 1:
             run.call.append(_UNKNOWN)
@@ -452,12 +470,6 @@ def _b_bollinger(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
                   "lower": _float(lower), "upper": _float(upper)}
         run.call.append(_Obs(b.close < lower, (lower - b.close) / mid if mid else None, values))
         run.put.append(_Obs(b.close > upper, (b.close - upper) / mid if mid else None, values))
-    return run
-
-
-def _minute_run(minute: list[Bar], *, per_session: bool) -> _Run:
-    run = _Run(ends=[b.end for b in minute], days=[b.start.astimezone(ET).date() for b in minute],
-               per_session=per_session)
     return run
 
 
@@ -520,7 +532,7 @@ def _b_daily_level(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
         contexts[day] = got
         return got
 
-    run = _minute_run(minute, per_session=True)
+    run = _new_run(minute, per_session=True)
     for b, day in zip(minute, run.days, strict=True):
         ctx = context(day)
         if isinstance(ctx, str):
@@ -561,7 +573,7 @@ def _b_bar_break(spec: SignalSpec, bars: Mapping[str, Sequence[Bar]]) -> _Run:
         return run
     call_f, put_f = float(spec.params["call_factor"]), float(spec.params["put_factor"])
     ends = [b.end for b in half]
-    run = _minute_run(minute, per_session=False)
+    run = _new_run(minute)
     for b in minute:
         # Only 30-minute bars that closed at or before this minute STARTED: the bucket the
         # minute belongs to is still forming, even at its last minute.
@@ -641,6 +653,31 @@ def _note(run: _Run, side: Side, i: int, fired: bool, spec: SignalSpec) -> str:
 
 
 # --------------------------------------------------------------------------------- public
+def _last_completed_session(now: dt.datetime) -> dt.date | None:
+    day = now.astimezone(ET).date()
+    for _ in range(14):
+        sess = session_for(day)
+        if sess is not None and now >= sess.close:
+            return day
+        day -= dt.timedelta(days=1)
+    return None
+
+
+def _daily_lag(daily: Sequence[Bar], now: dt.datetime) -> str | None:
+    """Why the daily bars are not current at `now`, or None.
+
+    The newest daily bar must be the last COMPLETED session's. A source that answers but
+    has not published yesterday's bar would otherwise be read as today's news.
+    """
+    if not daily:
+        return None
+    newest = max(b.start for b in daily).astimezone(ET).date()
+    done = _last_completed_session(now)
+    if done is not None and newest < done:
+        return f"daily bars end at {newest}; the last completed session is {done}"
+    return None
+
+
 def _refused_pair(spec: SignalSpec, why: str,
                   bar_end: dt.datetime | None) -> tuple[Reading, Reading]:
     def one(side: Side) -> Reading:
@@ -668,6 +705,10 @@ def evaluate(spec: SignalSpec, barset: BarSet) -> tuple[Reading, Reading]:
                                    f"in the bar set", None)
     if run.refused:
         return _refused_pair(spec, run.refused, run.last_end)
+    if spec.timeframe in ("1d", "1w"):
+        lag = _daily_lag(closed.get("1d", []), barset.as_of)
+        if lag:
+            return _refused_pair(spec, lag, run.ends[-1] if run.ends else None)
     if not run.ends:
         return _refused_pair(spec, f"no {_LABEL[spec.timeframe]} bars", None)
     i = len(run.ends) - 1
