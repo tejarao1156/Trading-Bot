@@ -332,7 +332,8 @@ def _book_age_now_s(snapshot: Any, at: dt.datetime) -> float:
     return float(snapshot.data_age_s) + max(0.0, (at - snapshot.ingest_ts).total_seconds())
 
 
-def _book_problem(snapshot: Any, at: dt.datetime, config: Mapping[str, Any]) -> tuple[str, str] | None:
+def _book_problem(snapshot: Any, at: dt.datetime, config: Mapping[str, Any]
+                  ) -> tuple[str, str] | None:
     """Why ``snapshot`` cannot price a shadow trade at the cycle clock ``at``, else ``None``.
 
     Returns ``(note, words)``: ``note`` is a stable sentence for the trade's own stale list (it is

@@ -631,6 +631,25 @@ def test_a_shadow_trade_was_judged_without_what_the_engine_knows(tmp_path):
         app.close()
 
 
+def test_the_book_age_was_computed_by_two_different_rules():
+    """``live._book_age_now_s`` restates ``app._age_now`` because the strategy space does not import
+    the composition root. Two copies of one rule drift (this repository has paid for it), so they are
+    held equal here, over a book taken before, at and after the clock, with a declared age and a
+    measured one, and over a clock that went backwards."""
+    at = FIRE_END + dt.timedelta(seconds=20)
+    cases = []
+    for ingest_offset_s in (-3600.0, -61.0, -1.0, 0.0, 25.0):
+        ingest = at + dt.timedelta(seconds=ingest_offset_s)
+        for stamp_age_s, stamped in ((0.0, True), (12.0, True), (900.0, False)):
+            cases.append(ChainSnapshot(
+                source="x", snapshot_ts=ingest - dt.timedelta(seconds=stamp_age_s if stamped else 0.0),
+                ingest_ts=ingest, spot=400.0, quotes=[], publisher_stamped=stamped,
+                assumed_delay_s=0.0 if stamped else stamp_age_s))
+    for snap in cases:
+        assert live._book_age_now_s(snap, at) == pytest.approx(app_module._age_now(snap, at)), snap
+        assert live._book_age_now_s(snap, at) >= snap.data_age_s, "a book looked younger than at ingest"
+
+
 def test_a_kept_books_quote_age_stopped_at_its_ingest_age():
     """``snapshot.quote_age_for`` is the quote's age AT INGEST. A book kept while the chain fetch
     fails keeps ageing, and the exit probe must say so, as ``get_marks`` does ("the book's age NOW,
