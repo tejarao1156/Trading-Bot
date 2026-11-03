@@ -178,11 +178,11 @@ def test_a_fill_was_written_through_a_torn_file(path):
 
 def test_a_naive_fill_time_was_guessed_at(path):
     log = ssl.StrategySpaceLog(path)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="fill time must be timezone-aware"):
         log.note_fill(signal_key=key(1), occ=OCC, filled_at=dt.datetime(2026, 11, 3, 10, 5),
                       strategy_id="S-RSI30M5", side="call")
     assert log.fires_on(DAY) == 0 and not path.exists()
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="signal key is required"):
         log.note_fill(signal_key="", occ=OCC, filled_at=T1, strategy_id="S-RSI30M5", side="call")
 
 
