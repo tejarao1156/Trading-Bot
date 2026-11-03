@@ -152,7 +152,7 @@ def test_the_selector_picked_while_the_strategy_space_was_off():
 
 def test_the_selector_ordered_in_shadow_mode():
     out = go([fire("S-A")], table(evid("S-A")), mode="shadow")
-    assert isinstance(out, sel.NoPick) and "shadow" in out.reason
+    assert isinstance(out, sel.NoPick) and "shadow" in out.reason and "never ordered" in out.reason
     for mode in ("", "ACT", "actt", None, "off"):
         assert isinstance(go([fire("S-A")], table(evid("S-A")), mode=mode), sel.NoPick), mode
     assert isinstance(go([fire("S-A")], table(evid("S-A")), mode="act"), sel.Pick)

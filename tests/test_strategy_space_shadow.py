@@ -25,6 +25,7 @@ from tbot.compute.timeto import market_date
 from tbot.config import load_config
 from tbot.data.chain import OptionQuote
 from tbot.market_calendar import ET
+from tbot.risk.exit_arms import ArmState
 from tbot.risk.exits import (
     ExitDecision,
     ExitReason,
@@ -33,6 +34,7 @@ from tbot.risk.exits import (
     event_aware_rules,
     sellable_mark,
 )
+from tbot.risk.loser_cut import PeakState
 from tbot.strategy_space import shadow
 from tbot.strategy_space.types import Fire
 
@@ -536,3 +538,147 @@ def test_a_shadow_trade_was_carried_past_the_session_end_flatten(path):
     after = dt.datetime(2026, 11, 3, 15, 41, tzinfo=ET)            # 19 minutes: inside the 20-minute lead
     assert shadow.exit_decision(trade, quote=fresh(1.0, 1.02, after), at=after, config=CFG,
                                 state=shadow.ShadowExitState()) == ("session_end", 1.0)
+
+
+# ------------------------------------------------ the rungs that need memory or a chart
+def test_the_chart_reading_exit_never_reached_the_shadow(path):
+    book, trade = an_open_trade(path)
+    at = T0 + 14 * MIN
+    closes = [(T0 + MIN * i, 450.0) for i in range(1, 12)] + [(T0 + 12 * MIN, 449.0)]
+    q = fresh(1.06, 1.08, at)                                # +$6: in profit, below every other rung
+    ctx = shadow.ExitContext(closes=closes)
+    # An 11-bar flat run, then a 12th bar that breaks its own 10-bar low: a call is sold in profit.
+    out = shadow.exit_decision(trade, quote=q, at=at, config=CFG, state=book.state_for(trade),
+                               context=ctx)
+    assert out == ("trend", 1.06)
+    # No chart supplied, no chart-reading exit: unknown is never a sale.
+    assert shadow.exit_decision(trade, quote=q, at=at, config=CFG,
+                                state=shadow.ShadowExitState()) is None
+    # A losing lot is never sold by the chart: the same bars, a bid under the price paid.
+    under = fresh(0.96, 0.98, at)
+    assert shadow.exit_decision(trade, quote=under, at=at, config=CFG, state=shadow.ShadowExitState(),
+                                context=ctx) is None
+
+
+def test_the_loser_cut_peak_was_not_fed_to_the_ladder(path):
+    cfg = {**CFG, "loser_cut_enabled": True}
+    book, trade = an_open_trade(path)
+    state = book.state_for(trade)
+
+    def look(minute, bid):
+        at = T0 + minute * MIN
+        return shadow.exit_decision(trade, quote=fresh(bid, round(bid + 0.02, 2), at), at=at,
+                                    config=cfg, state=state)
+
+    for minute, bid in [(2, 1.00), (5, 0.99), (8, 0.98)]:
+        assert look(minute, bid) is None
+    assert state.loser is not None and state.loser.established and state.loser.peak == 1.00
+    # Eleven trading minutes in, under the price paid, and never up $5: the cut sells it.
+    assert look(11, 0.95) == ("loser_cut", 0.95)
+    # The same lot, but it printed +$5 on the way: the cut leaves it to the stop and the clock.
+    book2, trade2 = an_open_trade(path.with_name("up.jsonl"))
+    state2 = book2.state_for(trade2)
+    for minute, bid in [(2, 1.00), (5, 1.05), (8, 0.98)]:
+        at = T0 + minute * MIN
+        shadow.exit_decision(trade2, quote=fresh(bid, round(bid + 0.02, 2), at), at=at, config=cfg,
+                             state=state2)
+    at = T0 + 11 * MIN
+    assert shadow.exit_decision(trade2, quote=fresh(0.95, 0.97, at), at=at, config=cfg,
+                                state=state2) is None
+    # With the switch off (the default) nothing is read or kept.
+    book3, trade3 = an_open_trade(path.with_name("off.jsonl"))
+    state3 = book3.state_for(trade3)
+    shadow.exit_decision(trade3, quote=fresh(0.95, 0.97, at), at=at, config=CFG, state=state3)
+    assert state3.loser is None
+
+
+def test_a_state_field_was_lost_in_the_round_trip():
+    when = T0 + MIN
+    state = shadow.ShadowExitState(
+        giveback=ArmState(high=1.12, prev=(when, 1.10), prev_age_s=4.0, unevaluable_cycles=2),
+        trail_hwm=1.08, trail_last_stop=1.03, trail_prev=(when, 1.10, 4.0),
+        loser=PeakState(peak=1.12, last_at=when, established=False, why="a gap"),
+        saw_stale=True, stale_why=["the quote is 45 s old", "the process restarted"])
+    back = shadow.ShadowExitState.from_json(json.loads(json.dumps(state.to_json())))
+    assert back.giveback == state.giveback
+    assert (back.trail_hwm, back.trail_last_stop, back.trail_prev) == (1.08, 1.03, (when, 1.10, 4.0))
+    assert back.loser == state.loser
+    assert back.saw_stale is True and back.stale_why == state.stale_why
+    # The empty state is also a state.
+    empty = shadow.ShadowExitState.from_json(json.loads(json.dumps(shadow.ShadowExitState().to_json())))
+    assert empty.giveback == ArmState() and empty.loser is None and not empty.saw_stale
+    # A non-finite number is stored as unknown, never as a token a strict reader rejects.
+    nan_state = shadow.ShadowExitState(trail_hwm=math.nan, trail_last_stop=math.inf)
+    text = json.dumps(nan_state.to_json(), allow_nan=False)
+    assert shadow.ShadowExitState.from_json(json.loads(text)).trail_hwm is None
+
+
+# ------------------------------------------------- the engine is the reference, not a copy of it
+def engine_kwargs_to_should_exit() -> set[str]:
+    src = (APP.parent / "engine.py").read_text()
+    run_exits = next(n for n in ast.walk(ast.parse(src))
+                     if isinstance(n, ast.FunctionDef) and n.name == "_run_exits")
+    calls = [c for c in ast.walk(run_exits) if isinstance(c, ast.Call)
+             and getattr(c.func, "id", "") == "should_exit"]
+    assert len(calls) == 1, "Engine._run_exits no longer calls should_exit exactly once"
+    return {k.arg for k in calls[0].keywords}
+
+
+def test_the_engine_fed_the_ladder_an_input_the_shadow_did_not(path, monkeypatch):
+    """A new rung's input added to ``Engine._run_exits`` must reach the shadow, or the shadow grades a
+    ladder the bot no longer runs."""
+    _book, trade = an_open_trade(path)
+    spy = Recorder(ExitDecision(ExitReason.HOLD, "hold"))
+    monkeypatch.setattr(shadow, "should_exit", spy)
+    at = T0 + 3 * MIN
+    shadow.exit_decision(trade, quote=fresh(1.07, 1.09, at), at=at, config=CFG,
+                         state=shadow.ShadowExitState())
+    (kw,) = spy.calls
+    engine = engine_kwargs_to_should_exit()
+    assert set(kw) == engine, (f"only the engine passes {sorted(engine - set(kw))}; "
+                               f"only the shadow passes {sorted(set(kw) - engine)}")
+
+
+def test_the_shadow_trail_and_the_engine_trail_disagreed_on_identical_inputs():
+    """``Engine._trail_step`` and the shadow's copy of it, fed the same readings, size the same stop.
+
+    The sequence climbs until the trail arms, then has a volatile reading (a wider trail must not
+    LOWER the stop: the floor at the last confirmed stop), then a drop (the high-water mark must not
+    fall), then a recovery. The high-water mark and the last stop are compared as well as the answer,
+    because a stop that ignores them can still return the right number on a quiet sequence.
+    """
+    from tests.test_live_trail_engine import EXPIRY as ENGINE_EXPIRY
+    from tests.test_live_trail_engine import HELD, NOW, _book, _engine
+    from tests.test_risk_rules import quote as make_quote
+
+    rules = ExitRules(trailing_enabled=True)
+    opened_at = NOW - dt.timedelta(minutes=10)
+    pf = _book(price=1.00, at=opened_at)
+    eng = _engine(pf, exit_rules=rules, process_started_at=opened_at - dt.timedelta(seconds=1))
+    pos = pf.open_positions[0]
+    trade = shadow.ShadowTrade(
+        strategy_id="S-RSI30M5", side="call", bar_end=opened_at, contract=HELD, entry_at=opened_at,
+        entry_ask=1.00)
+    state = shadow.ShadowExitState()
+    sequence = [(1.02, 0.30, 0.00005), (1.06, 0.30, 0.00005), (1.10, 0.30, 0.00005),
+                (1.14, 0.29, 0.00005), (1.18, 0.28, 0.00005), (1.22, 0.28, 0.00005),
+                (1.26, 0.28, 0.00005), (1.30, 0.28, 0.00005), (1.30, 0.28, 0.0003),
+                (1.14, 0.28, 0.00005), (1.30, 0.28, 0.00005), (1.34, 0.28, 0.00005)]
+    stops = []
+    for i, (mid, delta, sigma) in enumerate(sequence):
+        now = opened_at + dt.timedelta(minutes=i + 1)
+        q = make_quote(occ_symbol=HELD, expiry=ENGINE_EXPIRY, strike=370.0, bid=round(mid - 0.02, 2),
+                       ask=round(mid + 0.02, 2), delta=delta)
+        mark, sellable = q.mid, sellable_mark(q.mid, q)
+        ctx = shadow.ExitContext(spot=380.0, sigma_1m=sigma, sigma_1m_samples=30)
+        live = eng._trail_step(pos, now=now, quote=q, mark=mark, sellable=sellable, spot=380.0,
+                               quote_age_s=5.0, sigma_1m=sigma, sigma_1m_sample_count=30)
+        mine = shadow._trail_step(state, trade, rules, at=now, quote=q, mark=mark, sellable=sellable,
+                                  age=5.0, context=ctx)
+        assert mine == live, f"step {i}: shadow {mine} engine {live}"
+        assert state.trail_hwm == eng._trail_hwm.get(HELD), f"step {i}: the high-water marks differ"
+        assert state.trail_last_stop == eng._trail_last_stop.get(HELD), f"step {i}: last stops differ"
+        stops.append(live[0])
+    armed = [x for x in stops if x is not None]
+    assert armed, "the fixture never armed the trail, so it compared None with None"
+    assert armed == sorted(armed), "the stop was lowered"
