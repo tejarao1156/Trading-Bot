@@ -17,6 +17,12 @@ Memory the ladder needs across cycles (the give-back peak, the trail's high-wate
 loser cut's peak) is kept per trade in :class:`ShadowExitState`, written to the book's file whenever it
 changes, and read back at boot. The hold clock is the trade's own entry time, which is on the file.
 
+**Where it sells.** At the PRINTED bid of the very quote the ladder decided on, in the same cycle:
+that is when the engine strikes a sell (``Engine._run_exits`` builds the order from the quote it just
+decided on), and docs/strategy-space.md section 6 says "at the current bid". The backtest's option tier
+(group G2) decides on one observation and fills on the NEXT one, which is about one cycle's bid change
+more pessimistic; the two are pooled in one tier, so the difference is stated here and not hidden.
+
 **What the shadow cannot see.** The engine's spot trail, minute volatility, the snapshot's spot and
 per-contract quote age, and the closed 1-minute bars live inside the engine and the bar stage. The caller
 passes them in an :class:`ExitContext`; whatever it leaves out is *unknown*, handled the way the engine
