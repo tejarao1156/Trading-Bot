@@ -442,6 +442,60 @@ request conflicts with one, say so before building.
   by name (`python -m tbot.storage.config_sync --apply max_trades_per_day
   opening_drive_max_fires_per_day macd_rsi_max_fires_per_day`), then start. **Not claimed:** any
   edge or profit; this restores the prior cadence, it is not a new strategy.
+  *Strategy space, 2026-11-03 (STRATEGY-SPACE), paper account only:* the operator's words, as he
+  wrote them (full verbatim transcript, times UTC: `docs/strategy-space.md` section 11): "all the
+  50 strategies which I called from internet. ... I want you to validate those end-to-end, make
+  no mistakes ... for each strategy, I want a box. Create a page called strategies ... depending
+  upon which strategy works you need to buy that particular strategies, and once you make money
+  sell it, then you again parallelly check on other strategies which all will be working ... rate
+  the best, and you again you buy one. This has to be done incrementally so that we make money
+  instead of fixing on one thing ... Our main goal is to make money ... safely merge, make sure
+  everything is up and running before the market opens." Then: "Don't ask me any questions. Your
+  main aim is to make all things running, have ... all the boxes, all the strategies, and I want
+  to have a strategy space and put everything into that. ... It has to show what are the possible
+  buys and depending upon it has to [auto] and buy one." ("OAuth" read in good faith as "auto",
+  speech to text.) What was built: a fourth proposer, `tbot.strategy_space`, porting the 18 real
+  signal rules out of quantjourney-bt's 50-file example gallery (an open-source *backtester's*
+  demo folder, not 50 live strategies -- the other 32 are order-type demos, cross-sectional
+  rotations this bot cannot run on one stock, or validation methods; full triage:
+  `docs/strategy-space.md` section 3) onto TSLA options, each side (call and its declared mirror
+  put) gated before it can buy: at least 30 out-of-sample trades, a Bonferroni-corrected lower
+  confidence bound above zero at z=2.77 (36 simultaneous hypotheses, 10% family-wise error), and
+  a fold-stability check (`strategy_space_bound_z`, `strategy_space_min_trades`,
+  `strategy_space_min_fold_fraction`). Every firing signal is shadow-tracked live, traded or not,
+  through the bot's own real `should_exit` ladder, so a strategy earns its way in or stays out on
+  evidence that keeps accumulating even while it is not bought. The selector buys at most one
+  strategy-space position at a time (`strategy_space_max_open_positions` 1,
+  `strategy_space_max_fires_per_day` 6) through the EXACT same cost gate, R16, R17, R21 and exit
+  ladder as every other proposer -- this is not a second path to trading, independently verified
+  by tracing `app.py`'s proposer loop and `engine.py`'s per-candidate rule evaluation, not taken
+  on the design doc's word. A read-only `GET /api/strategies` page (the "strategy space") shows
+  every one of the 50 source files as a box: its signal, its evidence, its live shadow result,
+  and what it would buy right now; covered by the existing dashboard write-endpoint guard test.
+  The quantjourney-bt library itself (Apache 2.0) is not a dependency; its signal formulas are
+  ported as small pure functions with attribution (`NOTICE`). **Paper only, and enforced:** a
+  prod profile, or any real-money venue's credentials, runs `strategy_space_enabled` false
+  whatever a row or a line says (`STRATEGY_SPACE_PINNED`, enforced in `enforce_profile` the same
+  way as `LONG_TERM_PINNED`/`MACD_RSI_PINNED`). On paper the default is `strategy_space_enabled`
+  true and `strategy_space_mode` "act" -- it places real paper orders the day a side clears the
+  gate, not shadow-only by default; set `strategy_space_mode` to `shadow` to keep every signal
+  read and tracked without ordering. **Not claimed: any edge.** This ports textbook signal logic
+  (SMA/RSI/MACD/Bollinger crosses, breakouts, momentum) onto short-dated options; this
+  repository's own prior research found random entries lose about $4.58 a trade and textbook
+  rules usually lose to costs here. The gate exists so a losing signal cannot buy its way in on a
+  lucky small sample, not because an edge was measured. The real backtest run against the
+  recorded history at merge time (`docs/strategy-space.md` section 14.2; 10,204 picks, 28 Sep -
+  2 Nov 2026) found 0 of 36 sides eligible -- 28 negative, 8 below the 30-trade floor -- so on day
+  one the strategy space is expected to buy nothing, and the boot log says so by name every
+  start. A decision acted on because the operator asked for it and said not to wait for
+  permission ("Whatever you think is good, you just do it ... don't ask me anything"), not a
+  finding. Built overnight by 6 file-disjoint groups (build -> adversarial review -> fix each,
+  mutation-tested), integrated, backtested read-only, one full suite (15,587 passed, 0 failed),
+  and an independent Opus-level safety verifier pass before merge -- full detail and the
+  per-group record: `docs/SESSION-STATUS-2026-11-03-STRATEGIES.md`. Rollback needs no deploy and
+  is two rows to **set**, not clear: `strategy_space_enabled` false and `strategy_space_mode`
+  "shadow" (or the `TBOT_*` lines), then a restart; the key is new, so nothing needs clearing by
+  name at deployment. Detail: `docs/strategy-space.md`.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.
