@@ -45,7 +45,7 @@ import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -127,7 +127,7 @@ def from_ns(ns: int) -> dt.datetime:
     return (_EPOCH + dt.timedelta(microseconds=int(ns) // 1_000)).astimezone(ET)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _session(day: dt.date):
     """``session_for``, remembered by date. The calendar keeps eight years of schedules and this run
     walks nine, so asking it afresh for each fire re-built a year's schedule on every sweep."""
@@ -698,8 +698,9 @@ class OptionDay:
     def __init__(self, day: dt.date, frame: Any) -> None:
         self.day = day
         n = len(frame)
-        self._frame = frame
         self.n_rows = n
+        self._extras = {name: frame[name].to_numpy(dtype=object) for name in (
+            "greeks_source", "field_sources", "underlying_realtime", "age_is_measured")}
         self.occ = frame["occ_symbol"].to_numpy(dtype=object)
         self.keys = frame["snapshot_key"].to_numpy(dtype=object)
         self.root = frame["root"].to_numpy(dtype=object)
@@ -709,7 +710,9 @@ class OptionDay:
             "gamma", "theta", "vega", "spot", "underlying_last", "data_age_s", "assumed_delay_s",
             "quote_age_s")}
         self.expiry = frame["expiry"].to_numpy(dtype=object)
-        self.dte = np.asarray([(e - day).days for e in self.expiry], dtype=np.int64)
+        # A row with no expiry can never be in the window: -1e6 days, never a guess at a date.
+        self.dte = np.asarray([(e - day).days if isinstance(e, dt.date) else -10**6
+                               for e in self.expiry], dtype=np.int64)
         self.snap_ns, snap_ok = _stamps_ns(frame, "snapshot_ts")
         self.ingest_ns, ingest_ok = _stamps_ns(frame, "ingest_ts")
         codes, _uniques = pd.factorize(frame["snapshot_key"])
@@ -764,16 +767,12 @@ class OptionDay:
     def book_quote(self, r: int) -> Any:
         from tbot.research.option_book_replay import BookQuote
 
-        fr = self._frame
-        f = self.f
+        f, x = self.f, self._extras
 
-        def flag(name: str) -> bool | None:
-            v = fr[name].iloc[r]
-            return None if v is None or v is pd.NA or (isinstance(v, float) and math.isnan(v)) \
-                else bool(v)
+        def flag(v: Any) -> bool | None:
+            return None if v is None or v is pd.NA or (isinstance(v, float) and math.isnan(v)) else bool(v)
 
-        def text(name: str) -> str | None:
-            v = fr[name].iloc[r]
+        def text(v: Any) -> str | None:
             return v if isinstance(v, str) and v else None
 
         return BookQuote(
@@ -782,15 +781,17 @@ class OptionDay:
             expiry=self.expiry[r], right="C" if self.is_call[r] else "P", strike=float(f["strike"][r]),
             bid=_num(f["bid"][r]), ask=_num(f["ask"][r]), bid_size=_num(f["bid_size"][r]),
             ask_size=_num(f["ask_size"][r]), recorded_mid=_num(f["mid"][r]), theta=_num(f["theta"][r]),
-            delta=_num(f["delta"][r]), greeks_source=text("greeks_source"), spot=_num(f["spot"][r]),
-            underlying_realtime=flag("underlying_realtime"), data_age_s=_num(f["data_age_s"][r]),
-            age_is_measured=flag("age_is_measured"), assumed_delay_s=_num(f["assumed_delay_s"][r]),
-            quote_age_s=_num(f["quote_age_s"][r]), field_sources=text("field_sources"),
+            delta=_num(f["delta"][r]), greeks_source=text(x["greeks_source"][r]), spot=_num(f["spot"][r]),
+            underlying_realtime=flag(x["underlying_realtime"][r]), data_age_s=_num(f["data_age_s"][r]),
+            age_is_measured=flag(x["age_is_measured"][r]), assumed_delay_s=_num(f["assumed_delay_s"][r]),
+            quote_age_s=_num(f["quote_age_s"][r]), field_sources=text(x["field_sources"][r]),
             ingest_ts=from_ns(int(self.ingest_ns[r])).astimezone(dt.UTC))
 
     def extra(self, r: int) -> dict[str, Any]:
         f = self.f
-        return {"root": str(self.root[r]), "open_interest": _num(f["open_interest"][r]),
+        root = self.root[r]
+        return {"root": root if isinstance(root, str) and root else None,
+                "open_interest": _num(f["open_interest"][r]),
                 "iv": _num(f["iv"][r]), "gamma": _num(f["gamma"][r]), "vega": _num(f["vega"][r]),
                 "underlying_last": _num(f["underlying_last"][r])}
 
@@ -874,7 +875,7 @@ def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | 
     values: list[float] = []
     picked = {"C": 0, "P": 0}
     refused = {"C": 0, "P": 0}
-    unusable = snapshots = 0
+    unusable = snapshots = pick_errors = 0
     days_with_picks: list[dt.date] = []
     for day in books.sessions:
         od = load_option_day(books, day)
@@ -884,7 +885,13 @@ def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | 
         for i in od.regular_indices():
             snapshots += 1
             for right in ("C", "P"):
-                got = od.pick(i, right, cfg, budget)
+                try:
+                    got = od.pick(i, right, cfg, budget)
+                except Exception as exc:       # a malformed snapshot is counted, never silently skipped
+                    pick_errors += 1
+                    log.warning("hurdle: %s snapshot %d %s could not be read (%s: %s)",
+                                day, i, right, type(exc).__name__, exc)
+                    continue
                 if got is None:
                     refused[right] += 1
                     continue
@@ -919,7 +926,8 @@ def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | 
                "p25_bp": round(float(np.percentile(arr, 25)), 4),
                "p75_bp": round(float(np.percentile(arr, 75)), 4), "snapshots": snapshots,
                "picks_call": picked["C"], "picks_put": picked["P"],
-               "no_pick_call": refused["C"], "no_pick_put": refused["P"], "unusable_picks": unusable}
+               "no_pick_call": refused["C"], "no_pick_put": refused["P"], "unusable_picks": unusable,
+               "pick_errors": pick_errors}
 
 
 # ------------------------------------------------------------------ the option tier: one lot
@@ -1213,9 +1221,16 @@ def score_option_fires(fires_by_side: Mapping[tuple[str, str], Sequence[tuple[Fi
                 continue
             right = "C" if fire.side == "call" else "P"
             if (i, right) not in done:
-                got = od.pick(i, right, cfg, budget)
-                done[(i, right)] = None if got is None else replay_lot(
-                    od, i, got[0], rules=rules, config=cfg, closes=closes)
+                try:
+                    got = od.pick(i, right, cfg, budget)
+                    done[(i, right)] = None if got is None else replay_lot(
+                        od, i, got[0], rules=rules, config=cfg, closes=closes)
+                except Exception as exc:       # one unreadable lot must not end the whole run; it is counted
+                    log.warning("option tier: %s %s at snapshot %d could not be replayed (%s: %s)",
+                                day, right, i, type(exc).__name__, exc)
+                    done[(i, right)] = LotResult(pnl_dollars=None, exit_reason="replay_error",
+                                                 entry_at=od.effective_at(i), entry_ask=math.nan,
+                                                 scored=False)
             result = done[(i, right)]
             if result is None:
                 score.skipped["no_contract"] += 1

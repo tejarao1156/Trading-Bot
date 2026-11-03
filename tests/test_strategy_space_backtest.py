@@ -406,12 +406,24 @@ def expected_hurdle_value(ask, bid, delta, day=BOOK_DAY, spot=400.0):
 
 
 def test_the_hurdle_was_measured_from_the_picks_the_selector_would_make(tmp_path):
-    write_day(tmp_path)
+    day = BOOK_DAY
+    cheap = day + dt.timedelta(days=7)
+    # Snapshots 3 and 4 hold a CHEAP chain whose picks cost far more per unit of delta (a 2-cent spread
+    # on a 0.10 delta): six low values and four high ones, so the median and the mean differ a lot.
+    wide = [book_contract(right="C", strike=420, expiry=cheap, bid=0.98, ask=1.00, delta=0.10),
+            book_contract(right="P", strike=380, expiry=cheap, bid=0.98, ask=1.00, delta=-0.10)]
+    rows = []
+    for m in range(5):
+        rows += snapshot_rows(day, et(day, 10, m), standard_chain(day) if m < 3 else wide, spot=400.0)
+    write_book(tmp_path, day, rows)
     books = bt.discover_option_books(tmp_path)
     assert books.sessions == (BOOK_DAY,)
     h, prov = bt.measure_hurdle_bp(books)
     call, put = expected_hurdle_value(3.00, 2.98, 0.35), expected_hurdle_value(2.90, 2.88, 0.33)
-    assert h == pytest.approx(float(np.median([call] * 5 + [put] * 5)), rel=1e-9)
+    far = expected_hurdle_value(1.00, 0.98, 0.10)
+    values = [call] * 3 + [put] * 3 + [far] * 4
+    assert float(np.mean(values)) > float(np.median(values)) + 0.5, "the fixture cannot tell a mean from a median"
+    assert h == pytest.approx(float(np.median(values)), rel=1e-9)
     assert prov["bp"] == pytest.approx(h, abs=1e-4)
     assert prov["n"] == 10 and prov["picks_call"] == 5 and prov["picks_put"] == 5
     assert prov["window_first"] == prov["window_last"] == BOOK_DAY.isoformat()
@@ -483,6 +495,16 @@ def test_the_selection_prefilter_changed_the_pick(tmp_path):
     rows = []
     for m in range(4):
         rows += snapshot_rows(day, et(day, 10, m), contracts, spot=400.0)
+    # Two snapshots where the nearest expiries hold nothing the gate admits and only the 30- and 60-day
+    # expiries do: the pick must walk out to them, so a prefilter that cut the window would lose it.
+    far_only = [book_contract(right="C", strike=405, expiry=day + dt.timedelta(days=30), bid=2.98, ask=3.00,
+                              delta=0.35),
+                book_contract(right="P", strike=395, expiry=day + dt.timedelta(days=60), bid=2.88, ask=2.90,
+                              delta=-0.33),
+                book_contract(right="C", strike=400, expiry=day + dt.timedelta(days=1), bid=3.5, ask=4.0,
+                              delta=0.5)]
+    for m in (4, 5):
+        rows += snapshot_rows(day, et(day, 10, m), far_only, spot=400.0)
     write_book(tmp_path, day, rows)
     books = bt.discover_option_books(tmp_path)
     od = bt.load_option_day(books, day)
@@ -497,6 +519,8 @@ def test_the_selection_prefilter_changed_the_pick(tmp_path):
             assert (None if fast is None else fast[0].occ_symbol) == (None if slow is None else slow.occ_symbol)
             picked += fast is not None
     assert picked > 0, "the random chain never produced a pick, so this proves nothing"
+    far = od.pick(5, "C", cfg, budget)
+    assert far is not None and far[0].expiry == day + dt.timedelta(days=30), "the far expiry was not reached"
 
 
 # ------------------------------------------------------------------ the option tier
@@ -742,9 +766,10 @@ def test_the_output_was_not_the_section_14_2_json(world):
         bt.run(bt.load_data(root, expected_splits=()), library=fake_library(fires), min_trades=10)
 
 
-def snapshot_of(root: Path) -> dict[str, tuple[int, int]]:
-    return {str(p.relative_to(root)): (p.stat().st_size, p.stat().st_mtime_ns)
-            for p in sorted(root.rglob("*")) if p.is_file()}
+def snapshot_of(root: Path) -> dict[str, tuple[bool, int, int]]:
+    """Every file AND directory under ``root`` with its size and modification time."""
+    return {str(p.relative_to(root)): (p.is_dir(), p.stat().st_size, p.stat().st_mtime_ns)
+            for p in sorted(root.rglob("*"))}
 
 
 def test_the_cli_wrote_under_the_data_dir(world, tmp_path_factory, capsys):
@@ -846,7 +871,7 @@ def real_world(tmp_path):
 
 
 def test_a_price_was_compared_with_a_level_from_another_source(real_world):
-    root, days = real_world
+    root, _days = real_world
     seen: dict = {}
     data = bt.load_data(root, expected_splits=())
     bt.run(data, library=real_library(seen))
@@ -934,3 +959,39 @@ def test_a_weekend_fire_was_entered_before_the_next_session(real_world):
     eve = Fire("S-RSI35D", "call", session_for(dt.date(2026, 11, 25)).close)       # Thanksgiving week
     assert ss_signals.actionable_at(spec, eve, next_session_open=bt.calendar_next_session_open) == \
         et(dt.date(2026, 11, 27), 9, 45)
+
+
+def test_one_unreadable_lot_ended_the_whole_run(tmp_path, monkeypatch):
+    lot_book(tmp_path, rising)
+    books = bt.discover_option_books(tmp_path)
+    fires = {("S-TEST", "call"): [(fire_at(BOOK_DAY, 9, 50), et(BOOK_DAY, 9, 50)),
+                                  (fire_at(BOOK_DAY, 9, 51), et(BOOK_DAY, 9, 51)),
+                                  (fire_at(BOOK_DAY, 9, 52), et(BOOK_DAY, 9, 52))]}
+    real = bt.replay_lot
+    calls = []
+
+    def flaky(od, i, leg, **kw):
+        calls.append(i)
+        if len(calls) == 2:
+            raise KeyError("a row nobody can read")
+        return real(od, i, leg, **kw)
+
+    monkeypatch.setattr(bt, "replay_lot", flaky)
+    [(_, score)] = bt.score_option_fires(fires, {"S-TEST": True}, books).items()
+    assert len(score.samples_dollars) == 2 and score.skipped["replay_error"] == 1, (
+        "the unreadable lot was neither counted nor survived")
+    # And the hurdle counts a snapshot it could not read instead of stopping, or hiding it.
+    write_day(tmp_path / "second", minutes=(0, 1, 2, 3))
+    other = bt.discover_option_books(tmp_path / "second")
+    seen = []
+    real_pick = bt.OptionDay.pick
+
+    def flaky_pick(self, i, right, config, budget):
+        seen.append((i, right))
+        if len(seen) == 1:
+            raise ValueError("a malformed snapshot")
+        return real_pick(self, i, right, config, budget)
+
+    monkeypatch.setattr(bt.OptionDay, "pick", flaky_pick)
+    _, prov = bt.measure_hurdle_bp(other)
+    assert prov["pick_errors"] == 1 and prov["n"] == 7
