@@ -14,6 +14,7 @@ import itertools
 import pytest
 
 from tbot.market_calendar import ET
+from tbot.strategy_space import evidence as ev
 from tbot.strategy_space import selector as sel
 from tbot.strategy_space.types import Fire, SideEvidence
 
@@ -215,3 +216,20 @@ def test_the_selector_mutated_what_it_was_given():
     go(fires, rows)
     sel.rank(fires, rows)
     assert fires == before_fires and rows == before_rows
+
+
+def test_the_table_and_the_selector_disagreed_about_a_side():
+    """The selector reads what ``evidence.table`` writes: a side the gate passes is the one picked."""
+    xs = [30.0 + (i % 9) - 4 for i in range(40)]                       # mean 30, spread small
+    ys = [-5.0 + (i % 9) - 4 for i in range(40)]                       # a loser
+    side = ev.BacktestSide(strategy_id="S-WIN", side="call", samples_dollars=tuple(xs))
+    lose = ev.BacktestSide(strategy_id="S-LOSE", side="call", samples_dollars=tuple(ys))
+    bt = ev.BacktestEvidence(status="ok", sides={("S-WIN", "call"): side, ("S-LOSE", "call"): lose})
+    table_ = ev.table(bt, [], z=2.77, min_trades=30, min_fold_fraction=0.6,
+                      strategy_ids=["S-WIN", "S-LOSE", "S-NONE"])
+    assert table_[("S-WIN", "call")].status == "ELIGIBLE" and table_[("S-LOSE", "call")].status == "NEGATIVE"
+    fires = [fire("S-LOSE"), fire("S-NONE"), fire("S-WIN")]
+    out = go(fires, table_)
+    assert isinstance(out, sel.Pick) and out.fire.strategy_id == "S-WIN" and out.evidence.tier == "option"
+    refused = go([fire("S-LOSE"), fire("S-NONE")], table_)
+    assert isinstance(refused, sel.NoPick) and "S-LOSE" in refused.reason and "NEGATIVE" in refused.reason

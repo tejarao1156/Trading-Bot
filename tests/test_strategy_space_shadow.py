@@ -35,6 +35,7 @@ from tbot.risk.exits import (
     sellable_mark,
 )
 from tbot.risk.loser_cut import PeakState
+from tbot.strategy_space import evidence as ev
 from tbot.strategy_space import shadow
 from tbot.strategy_space.types import Fire
 
@@ -578,6 +579,43 @@ def test_a_shadow_trade_was_carried_past_the_session_end_flatten(path):
     after = dt.datetime(2026, 11, 3, 15, 41, tzinfo=ET)            # 19 minutes: inside the 20-minute lead
     assert shadow.exit_decision(trade, quote=fresh(1.0, 1.02, after), at=after, config=CFG,
                                 state=shadow.ShadowExitState()) == ("session_end", 1.0)
+
+
+# --------------------------------------------------------- the book's trades are the gate's evidence
+def thirty_winners(book):
+    for i in range(30):
+        bar = BAR + MIN * 5 * i
+        at = T0 + MIN * 5 * i
+        opened(book, f=fire(bar_end=bar), at=at)
+        run(book, at + MIN, fresh(1.30 + 0.01 * (i % 5), 1.32 + 0.01 * (i % 5), at + MIN))
+
+
+def test_the_books_closed_trades_were_not_evidence_for_the_gate(path):
+    gone = ev.BacktestEvidence(status="missing", note="no file")
+    book = shadow.ShadowBook(path)
+    thirty_winners(book)
+    closed = book.closed_trades()
+    assert len(closed) == 30 and all(t.exit_reason == "quick_profit" for t in closed)
+    table_ = ev.table(gone, closed, z=2.77, min_trades=30, min_fold_fraction=0.6)
+    row = table_[("S-RSI30M5", "call")]
+    assert row.status == "ELIGIBLE" and row.tier == "option" and row.n == 30, row
+    assert row.window_first == dt.date(2026, 11, 3) and row.window_last == dt.date(2026, 11, 3)
+    # The same trades read back from the file after a restart are the same evidence.
+    again = ev.table(gone, shadow.ShadowBook(path).closed_trades(), z=2.77, min_trades=30,
+                     min_fold_fraction=0.6)[("S-RSI30M5", "call")]
+    assert (again.status, again.n, again.mean) == (row.status, row.n, pytest.approx(row.mean))
+    # One trade that lived across a restart is flagged and is not the 30th: the gate says insufficient.
+    keep = shadow.ShadowBook(path.with_name("keep.jsonl"))
+    for i in range(29):
+        bar, at = BAR + MIN * 5 * i, T0 + MIN * 5 * i
+        opened(keep, f=fire(bar_end=bar), at=at)
+        run(keep, at + MIN, fresh(1.30, 1.32, at + MIN))
+    opened(keep, f=fire(bar_end=BAR + MIN * 500), at=T0 + MIN * 500)
+    reborn = shadow.ShadowBook(keep.path)                                 # the restart, one trade open
+    run(reborn, T0 + MIN * 501, fresh(1.30, 1.32, T0 + MIN * 501))
+    last = ev.table(gone, reborn.closed_trades(), z=2.77, min_trades=30,
+                    min_fold_fraction=0.6)[("S-RSI30M5", "call")]
+    assert len(reborn.closed_trades()) == 30 and last.n == 29 and last.status == "INSUFFICIENT"
 
 
 # ------------------------------------------------ the rungs that need memory or a chart
