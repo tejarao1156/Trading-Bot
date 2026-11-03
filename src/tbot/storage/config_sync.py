@@ -1,9 +1,11 @@
 """Making a changed default reach the running bot, or say why it did not.
 
-``ConfigTable`` has the last word on every setting. ``app.py`` reads the
-built-in defaults, overlays the environment, and then merges the settings table
-over both, so a row in ``bot_config`` outranks a default in ``config.py`` *and*
-a ``TBOT_*`` variable in this host's launchd plist. ``seed`` writes rows
+``ConfigTable`` has the last word on every setting the host's environment does
+not set. ``app.py`` reads the built-in defaults, overlays the environment, and
+then merges the settings table over them, except that a key the environment sets
+keeps the variable's value (:func:`apply_overlay`). So a row in ``bot_config``
+outranks a default in ``config.py``, and a ``TBOT_*`` variable this host sets,
+in its launchd plist or its ``.env``, outranks the row. ``seed`` writes rows
 ``ON CONFLICT DO NOTHING``, deliberately -- an operator's edit must survive a
 redeploy -- and the two together mean a row seeded from an *old* default is
 never revisited.
@@ -49,6 +51,9 @@ reason the clearing half gives. ``--dry-run`` prints the plan and writes nothing
 Nothing here names a config key. The audit in ``tests/test_config.py`` reads
 string constants out of the AST to find keys nothing honours, so a maintenance
 tool that spelled one out would make an unread key look wired up.
+``tests/test_config_sync.py`` holds this file to it: ``data_dir`` is the one key
+it may name. So the tool cannot single out a setting for a caution, and the
+ledger's opening balance gets none (docs/config-sync-set.md, section 9).
 """
 
 from __future__ import annotations
@@ -74,7 +79,12 @@ from tbot.config import (
     load_config,
     standing_rollback_rows,
 )
-from tbot.storage.config_table import NEVER_SHARED, _check_relations, validate_overlay
+from tbot.storage.config_table import (
+    NEVER_SHARED,
+    RELATIONS,
+    _check_relations,
+    validate_overlay,
+)
 from tbot.storage.db import utcnow_iso
 
 log = logging.getLogger(__name__)
@@ -398,6 +408,12 @@ def _clear_cache(cache_path: Any, keys: list[str]) -> tuple[int, str | None]:
 _SET_NOTE = "set by config_sync --set"
 """What a row's ``note`` says when the operator gave none."""
 
+_ENV_NAME_OF = {key: name for name, key in ENV_OVERRIDES.items()}
+"""The ``TBOT_*`` variable that sets each key, for the notes that name one."""
+
+_ORDERED_KEYS = frozenset(key for lower, upper, *_ in RELATIONS for key in (lower, upper))
+"""Every key that is half of an ordering the loader checks (``RELATIONS``)."""
+
 
 def _strict_json(text: str) -> Any:
     """``json.loads`` for JSON only.
@@ -556,9 +572,62 @@ def _prod_view(values: Mapping[str, Any]
         quiet.disabled = was_disabled
 
 
-def _notes(new: Mapping[str, Any]) -> list[str]:
-    """What the operator should know about these rows beyond whether they are valid."""
+def _configuration_here() -> Mapping[str, Any]:
+    """The built-in configuration with this shell's environment applied.
+
+    It is what a bare ``--apply`` run from this shell compares the rows with, and what the next
+    start judges them against, as far as this process can see it. The notes are a courtesy and a
+    stage never raises, so when the environment cannot be read the built-in values stand in.
+    """
+    try:
+        return load_config()
+    except Exception:
+        return DEFAULTS
+
+
+def _order_notes(new: Mapping[str, Any], standing: Mapping[str, Any],
+                 config: Mapping[str, Any], pinned: frozenset[str]) -> list[str]:
+    """Rows that break an ordering only because of the environment this shell has.
+
+    :func:`_judge_whole_table` judges against the built-in defaults, as the design says. The loader
+    judges against the defaults with the host's environment applied, and a key the environment sets
+    keeps the variable's value, so a row that is in order with the default of its partner can be
+    out of order with the partner's variable. A prod profile does the same without a variable for
+    the partner: it caps the end of the opening drive, and a first entry beyond the cap is an empty
+    window. The bot then refuses the row at the next start (:func:`_keep_orderings`) after this
+    tool said it was set. This is that same check, run with the same function over the same merge,
+    and reported as a note and not a refusal: this shell is not necessarily the host, and it can
+    name a variable it sees and no more.
+
+    Not skipped when no variable is set. A real-money venue's credentials make the profile prod
+    without a ``TBOT_*`` name, and ``config`` already carries what the profile does.
+    """
+    usable = {key: value for key, value in {**standing, **new}.items() if key not in pinned}
+    merged = {**config, **usable}
+    probe = {key: merged[key] for key in usable}
+    complaints: list[str] = []
+    _check_relations(probe, merged, complaints)
+    lost = [key for key in sorted(new) if key in usable and key not in probe]
+    notes = []
+    for complaint in complaints:
+        if any(key in complaint for key in lost):
+            sets = [_ENV_NAME_OF[key] for key in sorted(_ORDERED_KEYS & pinned)
+                    if key in complaint]
+            who = (f"this environment sets {', '.join(sets)}" if sets
+                   else "this environment changes a value that this row is ordered against")
+            notes.append(f"  note: {who}. A host with the same environment refuses the row at "
+                         f"the next start: {complaint}")
+    return notes
+
+
+def _notes(new: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
+    """What the operator should know about these rows beyond whether they are valid.
+
+    ``standing`` is the table as it is now, without the rows that hold no JSON. Every note is a
+    courtesy: none stops a write, and none is worked out from anything but this process.
+    """
     notes: list[str] = []
+    config = _configuration_here()
     prod = _prod_view(new)
     if prod is None:
         notes.append("  note: could not work out which of these a prod profile pins; "
@@ -578,18 +647,23 @@ def _notes(new: Mapping[str, Any]) -> list[str]:
                     f"{_show(new[key])} as written.")
     # A bare `--apply` clears every row that differs from the built-in value except the documented
     # rollback rows. A row set here for any other key is one of them, so the deploy step that
-    # runs `--apply` with no names would undo it without a word.
-    kept = standing_rollback_rows(DEFAULTS, new)
-    exposed = sorted(key for key in new if new[key] != DEFAULTS[key] and key not in kept)
+    # runs `--apply` with no names would undo it without a word. Judged the way `main` judges it:
+    # over the whole table (a rollback row is kept while its master switch is off, and the switch
+    # may already be a row) and against the configuration with this shell's environment applied.
+    table = {**standing, **new}
+    kept = standing_rollback_rows(config, table)
+    disagreeing = drift(config, table)
+    exposed = sorted(key for key in new if key in disagreeing and key not in kept)
     if exposed:
         notes.append(f"  note: a bare --apply deletes the row for {', '.join(exposed)} because it "
                      f"differs from the built-in value. Name the rows you mean to clear.")
     # `apply_overlay` drops a row for a key the host's environment sets. This process can see
     # only its own environment and .env, so it can name a variable it sees and no more.
-    names = {key: name for name, key in ENV_OVERRIDES.items()}
-    for key in sorted(set(new) & env_set_keys()):
-        notes.append(f"  note: {key}: this environment sets {names[key]}. A host that sets it "
-                     f"uses the variable and ignores this row.")
+    pinned = env_set_keys()
+    for key in sorted(set(new) & pinned):
+        notes.append(f"  note: {key}: this environment sets {_ENV_NAME_OF[key]}. A host that sets "
+                     f"it uses the variable and ignores this row.")
+    notes += _order_notes(new, standing, config, pinned)
     return notes
 
 
@@ -710,7 +784,7 @@ def _set_rows(args: argparse.Namespace, table: Any) -> int:
 
     if table is None:
         try:
-            table = _open_table(load_config())
+            table = _open_table()
         except Exception as exc:
             print(f"could not open the settings table ({type(exc).__name__}), so nothing was "
                   f"written.")
@@ -741,7 +815,7 @@ def _set_rows(args: argparse.Namespace, table: Any) -> int:
         before = standing.get(key, DEFAULTS[key])
         same = before == rows[key] and type(before) is type(rows[key]) and key not in unreadable
         print(f"{key}: {old} -> {_show(rows[key])}" + (" (no change in value)" if same else ""))
-    for line in _notes(rows):
+    for line in _notes(rows, standing):
         print(line)
 
     if args.dry_run:
@@ -752,8 +826,13 @@ def _set_rows(args: argparse.Namespace, table: Any) -> int:
     try:
         _upsert(table, rows, note=args.note or _SET_NOTE, now=utcnow_iso())
     except Exception as exc:
-        print(f"the write did not complete ({type(exc).__name__}). It is one transaction, so "
-              f"no part of it was kept. Check with --dry-run, then run it again.")
+        # The failure can come before the commit, and then no row was kept. It can also come AT the
+        # commit: the server commits and the reply is lost. This tool cannot tell the two apart.
+        print(f"the write did not complete ({type(exc).__name__}). It is one transaction, so a "
+              f"failure before the commit kept no row. A failure at the commit may have kept all "
+              f"of them, and this tool cannot tell which. Run the same command with --dry-run to "
+              f"see the rows now in the table. A repeat is safe: it sets the same rows to the "
+              f"same values.")
         return 1
     try:
         missing = _not_held(table, rows)
@@ -779,15 +858,22 @@ def _set_rows(args: argparse.Namespace, table: Any) -> int:
 
 
 # ---------------------------------------------------------------------- CLI
-def _open_table(config: Mapping[str, Any]) -> Any:
-    """The same settings table ``app.py`` builds, built the same way."""
+def _open_table() -> Any:
+    """The same settings table ``app.py`` builds, built the same way: ``.env`` first.
+
+    ``app.build`` merges ``.env`` into the environment and only then reads the configuration, and
+    so does this. The data directory decides where the local cache and the mirror's queue are, and
+    ``TBOT_DATA_DIR`` may be in ``.env`` alone. Read the other way round, the cache update went to
+    the built-in directory, and the file the bot reads kept the old value. The caller reads its own
+    configuration AFTER this returns, for the same reason.
+    """
     from pathlib import Path
 
     from tbot.storage.config_table import ConfigTable
     from tbot.storage.postgres import PostgresMirror, load_dotenv
 
     load_dotenv()
-    data_dir = Path(config["data_dir"])
+    data_dir = Path(load_config()["data_dir"])
     return ConfigTable(
         mirror=PostgresMirror(queue_path=data_dir / "mirror_queue.db"),
         cache_path=data_dir / "config_cache.json")
@@ -834,9 +920,11 @@ def main(argv: list[str] | None = None, *, table: Any = None,
               "else. Without --apply this command already writes nothing.")
         return 2
 
-    config = load_config()
     if table is None:
-        table = _open_table(config)
+        table = _open_table()
+    # AFTER the table is opened: opening it merges `.env` into the environment, and the bot reads
+    # its configuration with `.env` in (`app.build`). The rows are compared with that.
+    config = load_config()
     rows = table.load(config) if overlay is None else dict(overlay)
 
     disagreeing = drift(config, rows)
