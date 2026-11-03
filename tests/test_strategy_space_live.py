@@ -273,7 +273,7 @@ class Rig:
         # What an earlier cycle's chart read brought: the vendor asked the morning after the newest
         # row's session. A row counts as final only if it was fetched after its own close, so a fixture
         # that fetched on a fixed day would make every later session's row "still forming".
-        self.rt._daily.refresh(et(8, 0, day=max(r.day for r in rows) + dt.timedelta(days=1)))
+        self.rt._daily.refresh(et(8, 0, day=max((r.day for r in rows), default=DAY) + dt.timedelta(days=1)))
         self.rt._evidence = FakeEvidence(bt if bt is not None else backtest())
         self.config = {**load_config(env={}), "dry_run": True, **(config or {})}
         self.book = Book(positions, booked)

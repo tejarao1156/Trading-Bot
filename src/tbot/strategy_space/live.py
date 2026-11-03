@@ -26,7 +26,11 @@ need this cycle's venue reading for the money gate) and the after-stage just aft
    exit ladder, open one for each fire, append the fires to ``result.signal_readings``, write
    ``view.json``. Without this
    the shadow book would stop exactly when the bot stops trading, which is the 2 Nov failure the
-   shadow book exists to end.
+   shadow book exists to end. It prices and sells a shadow trade only off a book THIS cycle can vouch
+   for (:func:`_book_problem`): ``Engine.last_snapshot`` is replaced only by a real fetch, so after a
+   failed fetch the same old book is handed to the stage every cycle and is judged at the cycle
+   clock, not at its age when it was ingested. A cycle without such a book decides nothing and flags
+   the open trades (a flagged trade is shown, never evidence).
 
 **A deliberate departure from docs/strategy-space.md section 7 step 3**, which lets a switched-off
 strategy space still open shadow trades and stop only afterwards: with ``strategy_space_enabled`` false
