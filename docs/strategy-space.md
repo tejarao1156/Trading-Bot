@@ -57,10 +57,15 @@ The operator's own words are in section 11.
 6. **Direction.** The gallery's long entry buys a **call**. Its declared
    mirror (section 3) buys a **put**. Evidence is kept per side; the two
    sides are separate hypotheses.
-7. **Daily and weekly events** are detected at that bar's close and acted on
-   at the next session's first eligible cycle at or after **09:45 ET**.
-   (Declared, not tuned: the opening drive owns the first minutes, when the
-   spreads are widest.)
+7. **Daily and weekly events** are detected at that bar's close and are
+   actionable on the next session from **09:45 to 10:00 ET**. The backtest
+   enters on the 09:45 bar. **Intraday events** are actionable for **2
+   minutes** after their bar closes; the backtest enters on the next 1-minute
+   bar. A fire the selector cannot take inside its window (a lot is open,
+   the cap is reached) **expires**: live entries must match what the backtest
+   measured, so a stale signal is never bought late. The shadow book still
+   records every fire. (Declared, not tuned: the opening drive owns the first
+   minutes, when the spreads are widest.)
 8. **Exits are the bot's own ladder** (`should_exit`: take-profit tier,
    give-back, stop, trend exit, hold limit, session flatten). The gallery's
    protective exits (stop %, trailing %, bracket %, bar-count exits) are
@@ -136,8 +141,11 @@ underlying tier):
      after a Bonferroni correction over 36 hypotheses at a 10% family-wise
      error rate;
   3. underlying tier only: the mean is positive in at least **60%** of the
-     calendar-year folds that hold 5 or more fires (stability across time,
-     the WF01/WF02 idea; nothing is fitted, so every fold is out of sample).
+     folds that hold 5 or more fires (stability across time, the WF01/WF02
+     idea; nothing is fitted, so every fold is out of sample). Folds are
+     **calendar years** for daily and weekly strategies and **calendar weeks**
+     (Monday-Friday) for intraday ones, because intraday history is far
+     shorter. A side with fewer than 2 qualifying folds fails this check.
 - **INSUFFICIENT** if `n < 30`. **NEGATIVE** if the bound is not above 0.
 - **Ranking** among eligible sides that fire this cycle: option-tier
   eligibility outranks underlying-tier eligibility, because money evidence

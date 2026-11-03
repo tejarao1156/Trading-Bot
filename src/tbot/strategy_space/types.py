@@ -30,8 +30,13 @@ DEFAULT_BOUND_Z = 2.77
 DEFAULT_MIN_FOLD_FRACTION = 0.6
 MIN_FOLD_FIRES = 5
 HOLD_MINUTES = 60
-DAILY_ACT_AFTER = dt.time(9, 45)
 SESSION_CUTOFF = dt.time(15, 40)
+# How long a fire stays actionable (docs/strategy-space.md section 2, rule 7).
+# Live entries must match what the backtest assumes, so a fire the selector
+# could not take in its window expires; the shadow book still records it.
+DAILY_ACT_AFTER = dt.time(9, 45)
+DAILY_ACT_UNTIL = dt.time(10, 0)
+INTRADAY_ACT_WINDOW = dt.timedelta(minutes=2)
 
 
 @dataclass(frozen=True)
