@@ -409,10 +409,14 @@ def load_tape(data_dir: Path | str, daily_closes: Mapping[dt.date, float], *,
     for path in files:
         if progress:
             progress(f"reading {path.name}")
-        frames.append(pd.read_csv(
-            path, usecols=["ts_event", "open", "high", "low", "close", "volume"],
-            dtype={"ts_event": "int64", "open": "float64", "high": "float64", "low": "float64",
-                   "close": "float64", "volume": "float64"}))
+        try:
+            frames.append(pd.read_csv(
+                path, usecols=["ts_event", "open", "high", "low", "close", "volume"],
+                dtype={"ts_event": "int64", "open": "float64", "high": "float64", "low": "float64",
+                       "close": "float64", "volume": "float64"}))
+        except (OSError, ValueError) as exc:       # a ParserError is a ValueError
+            raise BacktestError(f"the tape file {path.name} has the right header but cannot be read "
+                                f"({type(exc).__name__}: {exc})") from exc
     frame = pd.concat(frames, ignore_index=True)
     return assemble_tape(
         frame["ts_event"].to_numpy(), frame["open"].to_numpy() * PRICE_SCALE,

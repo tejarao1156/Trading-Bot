@@ -182,6 +182,14 @@ def test_a_tape_file_was_picked_by_its_name_alone(tmp_path):
     assert tape.info["files"] == ["timeseries.get_range.a929db2d00.bin"]
 
 
+def test_an_unreadable_tape_file_ended_in_a_traceback(tmp_path):
+    build_world(tmp_path, n_days=14, split_day=None)
+    (tape_dir(tmp_path) / "timeseries.get_range.261cf2c700.bin").write_text(
+        bt.TAPE_HEADER + "\nnot-a-time,33,2,1,x,y,z,w,v\n")
+    with pytest.raises(bt.BacktestError, match="cannot be read"):
+        bt.load_tape(tmp_path, bt.load_daily(tmp_path).closes, expected_splits=())
+
+
 def test_a_missing_minute_was_filled(tmp_path):
     days = trading_days(dt.date(2026, 6, 1), 14)
     gap_day = days[5]
@@ -356,6 +364,46 @@ def test_a_fold_with_four_fires_was_counted():
     # A daily strategy folds by calendar year, an intraday one by week.
     assert bt.fold_label(dt.date(2026, 12, 31), intraday=False) == "2026"
     assert bt.fold_label(dt.date(2027, 1, 1), intraday=True) == "2026-W53"      # ISO week, Mon-Fri
+
+
+def test_the_vectorised_scoring_disagreed_with_a_plain_loop(tmp_path):
+    """The numpy scoring against a plain, obviously-correct loop, on a tape with holes and random fires."""
+    import random
+
+    rng = random.Random(11)
+    first = EARLY_CLOSE_DAY - dt.timedelta(days=18)
+    days = trading_days(first, 14)
+    skip = {d: tuple(rng.sample(range(len(regular_starts(d))), 25)) for d in days}
+    build_world(tmp_path, n_days=14, split_day=None, path=ramp_path(0.013), first=first, skip=skip)
+    tape = bt.load_tape(tmp_path, bt.load_daily(tmp_path).closes, expected_splits=())
+    window, hold, cutoff_k = 2, 60, 370
+    fires, expected = [], []
+    for _ in range(400):
+        i = rng.randrange(len(days))
+        day = days[i]
+        n = len(regular_starts(day))
+        k = rng.randrange(1, n + 1)                       # bar_end = open + k minutes
+        fires.append(Fire("S-X", "call", session_for(day).open + dt.timedelta(minutes=k)))
+        have = {m for m in range(n) if m not in skip[day]}
+        entry = next((m for m in range(k, n) if m in have), None)
+        if entry is None or entry - k > window or entry >= cutoff_k:
+            expected.append(None)
+            continue
+        target = min(entry + hold, cutoff_k, n - 1)
+        if target <= entry:
+            expected.append(None)
+            continue
+        leave = max((m for m in have if m <= target), default=None)
+        if leave is None or leave < entry or target - leave > 2:
+            expected.append(None)
+            continue
+        expected.append(bp(price(i, entry, 0.013), price(i, leave + 1, 0.013)) - 3.0)
+    score = bt.score_underlying(fires, tape=tape, side="call", intraday=True,
+                                actionable=bar_end_actionable, hurdle_bp=3.0)
+    want = [x for x in expected if x is not None]
+    assert len(want) > 150, "the random fires scored too few to prove anything"
+    assert score.samples_bp == pytest.approx(want, rel=1e-9, abs=1e-9)
+    assert len(score.samples_bp) + sum(score.skipped.values()) == len(fires)
 
 
 def test_overlapping_fires_were_counted_as_independent(ramp_tape):

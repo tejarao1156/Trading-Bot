@@ -212,6 +212,8 @@ All in `tests/test_strategy_space_backtest.py`. Fixtures: `tests/strategy_space_
 | `test_an_extended_hours_minute_entered_a_regular_session_bar` | Pre-market or post-close bars, or a bar after a 13:00 close. |
 | `test_a_tape_file_was_picked_by_its_name_alone` | An OPRA file was read as the tape. |
 | `test_a_missing_minute_was_filled` | A gap was filled. |
+| `test_an_unreadable_tape_file_ended_in_a_traceback` | A bad tape file crashed the run instead of naming the file. |
+| `test_the_vectorised_scoring_disagreed_with_a_plain_loop` | The numpy scoring and a plain loop gave different outcomes on random fires with holes. |
 | `test_the_backtest_entered_on_the_bar_that_gave_the_signal` | Entry on the signal bar. |
 | `test_a_daily_fire_entered_before_0945` | A daily fire entered at the 09:30 open. |
 | `test_a_put_outcome_kept_the_calls_sign` | A put gained when the price rose. |
@@ -230,6 +232,8 @@ All in `tests/test_strategy_space_backtest.py`. Fixtures: `tests/strategy_space_
 | `test_the_option_replay_never_sold_a_quick_profit` | The quick-profit rung could not fire. |
 | `test_a_fire_with_no_affordable_contract_was_counted_as_a_trade` | A fire with no contract was scored. |
 | `test_a_fire_was_entered_on_a_book_older_than_the_signal` | The entry book was true before the signal. |
+| `test_a_quote_stamped_before_the_open_was_picked` | A quote from before the bell was bought in the first minutes. |
+| `test_one_unreadable_lot_ended_the_whole_run` | One bad lot or snapshot stopped the run, or was hidden. |
 | `test_a_price_was_compared_with_a_level_from_another_source` | A 1-minute price was compared with a level from the daily file. |
 | `test_a_fire_vanished_between_the_library_and_the_sample`, `test_the_option_tier_lost_a_fire_...` | A fire was neither scored nor counted. |
 | `test_a_weekend_fire_was_entered_before_the_next_session` | A Friday fire was actionable on Saturday. |
