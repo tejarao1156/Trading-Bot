@@ -946,12 +946,9 @@ def hurdle_value_bp(ask: float, bid: float, abs_delta: float, spot: float, fees_
     return (ask - bid + fees_per_share) / (abs_delta * spot) * 1e4
 
 
-def fees_per_share(day: dt.date, ask: float, config: Mapping[str, Any]) -> float:
-    """One contract's round-trip fees on ``day`` from ``tbot.broker.fees`` (it raises before 2025), per share.
-
-    The commission is the paper default, passed explicitly so the number does not depend on the shell.
-    """
-    return _round_trip_fees(day, ask, config) / 100.0
+def fees_per_share(day: dt.date, ask: float) -> float:
+    """One contract's round-trip fees on ``day`` from ``tbot.broker.fees`` (it raises before 2025), per share."""
+    return _round_trip_fees(day, ask) / 100.0
 
 
 def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | None = None,
@@ -1013,7 +1010,7 @@ def measure_hurdle_bp(books: OptionBooks | None, *, config: Mapping[str, Any] | 
                     unusable += 1
                     continue
                 values.append(hurdle_value_bp(leg.ask, leg.bid, abs(delta), spot,
-                                              fees_per_share(day, leg.ask, cfg)))
+                                              fees_per_share(day, leg.ask)))
                 picked[right] += 1
         if len(values) > before:
             days_with_picks.append(day)
@@ -1305,17 +1302,23 @@ def replay_lot(od: OptionDay, entry_i: int, leg: Any, *, rules: Any, config: Map
         return LotResult(pnl_dollars=None, exit_reason="recording_gap", entry_at=opened_at, entry_ask=entry,
                          scored=False)
     at, bid, reason = sold
-    fees = _round_trip_fees(market_date(at), bid, config)
+    fees = _round_trip_fees(market_date(at), bid)
     pnl = (bid - entry) * 100.0 - fees
     return LotResult(pnl_dollars=pnl, exit_reason=reason, entry_at=opened_at, entry_ask=entry,
                      exit_at=at, exit_bid=bid, fees=fees)
 
 
-def _round_trip_fees(day: dt.date, exit_bid: float, config: Mapping[str, Any]) -> float:
-    """One contract's round trip on ``day`` in dollars, from ``tbot.broker.fees`` (commission from config)."""
+def _round_trip_fees(day: dt.date, exit_bid: float) -> float:
+    """One contract's round trip on ``day`` in dollars, from ``tbot.broker.fees``.
+
+    ``commission_per_contract`` is host-only (``tests/test_a_settings_row_the_reader_cannot_use_was_accepted.py``):
+    only ``broker/fees.py`` may read it from config. Leaving ``commission`` at its default (``None``) routes this
+    through ``fees.commission_per_contract()``, the one cached accessor, instead of re-reading the config value
+    here -- which is also the value that accessor would return, since both read the same ``load_config()``.
+    """
     from tbot.broker.fees import round_trip_fees
 
-    return float(round_trip_fees(1, 1, exit_bid, day, commission=float(config["commission_per_contract"])))
+    return float(round_trip_fees(1, 1, exit_bid, day))
 
 
 # ------------------------------------------------------------------ the option tier: every fire

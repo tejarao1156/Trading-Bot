@@ -168,6 +168,14 @@ def _app(tmp_path, *, env=None, bars=None, evidence=True, warm=True, bars_on=Tru
         rt._daily.refresh(et(8, 0))                # what an earlier cycle's after-stage brought
         if evidence:
             rt._evidence = FakeEvidence(backtest(ELIGIBLE_EMA_CALL))
+        else:
+            # "no evidence" must not depend on the package's own committed evidence file being
+            # absent from disk: since 3 Nov 2026 the repository ships a real
+            # src/tbot/strategy_space/evidence/backtest.json (section 14.2's own default path,
+            # EVIDENCE_PATH), so the lazy cache's package-relative default is no longer empty.
+            # Point it at a path that is guaranteed not to exist instead.
+            rt._evidence_path = tmp_path / "no-such-evidence.json"
+            rt._evidence = None
     if warm:
         for i in range(3):                       # the ladder starts halted and needs healthy ticks
             app.engine.tick(_utc(et(10, 8) + dt.timedelta(minutes=i)))
