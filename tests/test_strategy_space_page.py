@@ -411,6 +411,41 @@ def test_a_gallery_box_called_itself_a_bot_box(tmp_path):
     assert received["bot"] == 4 and received["other"] == 1
 
 
+def test_the_real_catalogue_did_not_draw_54_boxes_on_the_page(tmp_path):
+    """Catalogue, view, reader and page, end to end. The boxes are built from the REAL catalogue
+    the way the live stage builds them (every entry's fields, then the bot's own four), so a field
+    the catalogue names differently, a decision the page does not know, or a bot tab that is not a
+    tab shows up here. Skipped until the catalogue module (group G1) is in the tree."""
+    catalog = pytest.importorskip("tbot.strategy_space.catalog")
+    boxes = []
+    for entry in catalog.CATALOG:
+        box = {"id": entry.id, "kind": "gallery", "title": entry.title,
+               "source_url": entry.source_url, "source_file": entry.source_file,
+               "source_lines": entry.source_lines, "logic": entry.gallery_logic,
+               "bars": entry.gallery_bars, "instrument": entry.gallery_instrument,
+               "real_signal": entry.real_signal, "decision": entry.decision,
+               "strategy_id": entry.strategy_id, "reason": entry.reason,
+               "relevance": entry.relevance, "sides": {}}
+        if entry.strategy_id is not None:
+            box["sides"] = {side: strategies_payload()["boxes"][0]["sides"]["call"]
+                            for side in ("call", "put")}
+        boxes.append(box)
+    for bot in catalog.BOT_STRATEGIES:
+        boxes.append({"id": bot.id, "kind": "bot", "title": bot.title, "logic": bot.logic,
+                      "endpoint": bot.endpoint, "tab": bot.tab})
+    view = strategies_view(as_of=_ago(IN_SESSION, 20))
+    view["boxes"] = boxes
+    body = served_body(tmp_path, view)
+    assert body["box_counts"]["complete"] is True, body["box_counts"]["problems"]
+    out = go(tmp_path, page_routes(body))["sp-boxes"]["h"]
+    assert len(re.findall(r'data-box="', out)) == 54
+    assert re.findall(r'<h3 class="spgh">([^<]*)</h3>', out) == [
+        "Bot&#39;s own (4)", "Adapted (18)", "Same as (12)", "Not applicable (15)", "Method (5)"]
+    links = NAV_LINK.findall(out)
+    assert [a for a, _b in links] == [bot.tab for bot in catalog.BOT_STRATEGIES]
+    assert all(a == b and a in TABS for a, b in links)
+
+
 # ======================================================================= cheap, and read-only
 def test_the_view_was_reparsed_on_every_poll(tmp_path, monkeypatch):
     """The page polls every 5 s and the handler shares the GIL with trading: one ``stat`` per
@@ -618,7 +653,7 @@ def test_the_tab_rendered_unescaped_strategy_text(tmp_path):
     assert len(links) == 4 and boxes.count("<a ") == 4, "a link other than the four nav links"
     assert all(a == b and a in TABS for a, b in links), links
     # the same view with nothing but the view's own text poisoned reaches the same four defaults
-    assert [a for a, _b in links] == ["features", "mwtsla", "home", "learning"]
+    assert [a for a, _b in links] == ["home", "home", "home", "learning"]
 
 
 # ---------------------------------------------------------------------------- no control
@@ -838,8 +873,9 @@ def test_a_missing_value_was_drawn_as_zero(tmp_path):
 
 
 def test_the_ranking_lost_its_rank_order(tmp_path):
-    """The view's ranking list IS the rank order. The page numbers it as served and does not
-    re-sort it (a re-sort by score would put an option-tier side behind an underlying-tier one)."""
+    """The view's ranking list is in rank order for the eligible. The page numbers the eligible as
+    served and does not re-sort them (a re-sort by score would put an option-tier side behind an
+    underlying-tier one). A side that fires without being eligible is shown but has no rank."""
     p = strategies_payload()
     p["ranking"] = [
         {"strategy_id": "S-A", "side": "put", "status": "ELIGIBLE", "tier": "option", "n": 31,
@@ -847,18 +883,33 @@ def test_the_ranking_lost_its_rank_order(tmp_path):
         {"strategy_id": "S-B", "side": "call", "status": "ELIGIBLE", "tier": "underlying", "n": 400,
          "score": 0.9, "fired_now": True},
         {"strategy_id": "S-C", "side": "call", "status": "NEGATIVE", "tier": "underlying", "n": 90,
-         "score": -0.2, "fired_now": False}]
+         "score": -0.2, "fired_now": True},
+        {"strategy_id": "S-D", "side": "put", "status": "INSUFFICIENT", "tier": None, "n": 3,
+         "score": None, "fired_now": False}]
     out = go(tmp_path, page_routes(p))
     rows = re.findall(r"<tr>(.*?)</tr>", out["sp-rank"]["h"])
-    cells = [[plain(c) for c in re.findall(r"<td>(.*?)</td>", r)] for r in rows]
-    assert [c[:3] for c in cells] == [["1", "S-A", "PUT"], ["2", "S-B", "CALL"], ["3", "S-C", "CALL"]]
+    cells = [[plain(c) for c in re.findall(r"<td>(.*?)</td>", r)] for r in rows[:3]]
+    assert [c[:3] for c in cells] == [["1", "S-A", "PUT"], ["2", "S-B", "CALL"], ["—", "S-C", "CALL"]]
     assert [c[3:] for c in cells] == [
         ["ELIGIBLE", "option", "31", "0.050", "firing now"],
         ["ELIGIBLE", "underlying", "400", "0.900", "firing now"],
-        ["NEGATIVE", "underlying", "90", "-0.200", "not firing"]]
+        ["NEGATIVE", "underlying", "90", "-0.200", "firing now"]]
+    assert "1 other side is neither eligible nor firing now; it is in its box." in plain(rows[3])
     p["ranking"] = []
     empty = plain(go(tmp_path, page_routes(p))["sp-rank"]["h"])
     assert "No side is eligible or firing" in empty and "30 or more trades" in empty
+
+
+def test_the_ranking_listed_every_side(tmp_path):
+    """The writer lists all 36 sides, best first. The ranking table is the sides that matter now,
+    not a wall of 34 INSUFFICIENT rows, and it says how many it left out and where they are."""
+    out = go(tmp_path, page_routes())
+    rows = re.findall(r"<tr>(.*?)</tr>", out["sp-rank"]["h"])
+    assert len(rows) == 3, len(rows)
+    first = plain(rows[0])
+    assert first.startswith("1 S-RSI30M5 O15: Market RSI mean reversion CALL ELIGIBLE underlying 44 0.310")
+    assert "O01, O06, O08, O09, O11, O12, O18: Market SMA crossover" in plain(rows[1])
+    assert "34 other sides are neither eligible nor firing now; each is in its box." in plain(rows[2])
 
 
 def test_a_status_was_only_a_colour(tmp_path):
@@ -920,6 +971,58 @@ def test_a_box_did_not_say_where_it_ranked(tmp_path):
     assert "rank 1 of" not in empty and empty.count("not ranked") == 2
 
 
+def test_the_last_pick_was_printed_as_a_dump(tmp_path):
+    """The selector's last pick carries a dozen fields (the signal key, the bar, the score). The
+    page prints who, which contract, at what limit, how many and when, in one line."""
+    p = strategies_payload()
+    p["selector"]["last_pick"] = {
+        "strategy_id": "S-RSI30M5", "side": "call", "bar_end": "2026-11-03T10:30:00-05:00",
+        "tier": "underlying", "n": 44, "score": 0.31,
+        "signal_key": "S-RSI30M5|call|2026-11-03T10:30:00-05:00", "occ": "TSLA261120C00440000",
+        "limit": 9.85, "quantity": 1, "at": "2026-11-03T10:31:05-05:00"}
+    now = plain(go(tmp_path, page_routes(p))["sp-now"]["h"])
+    assert "Last pick S-RSI30M5 CALL, TSLA261120C00440000, limit $9.85, qty 1, at 10:31:05 ET" in now
+    assert "signal_key" not in now and "Why there was none" not in now
+
+
+def test_the_last_shadow_trade_was_printed_as_a_dump(tmp_path):
+    boxes = go(tmp_path, page_routes())["sp-boxes"]["h"]
+    o15 = plain(box_html(boxes, "O15"))
+    assert "last TSLA261120C00440000 TAKE_PROFIT $4.20" in o15
+    assert "entry_at" not in o15 and "would_be_blocked_by" not in o15
+
+
+def test_the_cycle_note_and_the_inputs_were_dropped(tmp_path):
+    """The writer says, in the view, why a cycle read nothing (a note), which settings it had to
+    correct, and what it read (the one-minute bars and the daily history, and whether they were
+    stale or unusable). A page that drops them leaves the operator to guess why every box is refused."""
+    p = strategies_payload()
+    p.update(note="no usable Webull one-minute series (the feed is behind)",
+             settings_notes=["strategy_space_bound_z 9 is above its ceiling of 4.0; using 4.0"])
+    p["inputs"]["minutes"].update(stale="the newest closed one-minute bar ended 240s ago (limit 180s)",
+                                  history_error="history file unreadable")
+    p["inputs"]["daily"] = {"ok": False, "reason": "no dated daily source is wired", "sessions": 0}
+    head = go(tmp_path, page_routes(p))["sp-head"]["h"]
+    text = plain(head)
+    assert "Cycle note no usable Webull one-minute series (the feed is behind)" in text
+    assert "Settings note strategy_space_bound_z 9 is above its ceiling of 4.0; using 4.0" in text
+    assert ("One-minute bars 120 live, 3,900 with history".replace("3,900", "3900") in text
+            and "from webull" in text)
+    assert "STALE: the newest closed one-minute bar ended 240s ago (limit 180s). History: history file unreadable." in text
+    assert "Daily bars NOT USABLE, 0 completed sessions. no dated daily source is wired." in text
+    assert head.count('class="warn"') == 4
+    quiet = plain(go(tmp_path, page_routes())["sp-head"]["h"])
+    assert "Cycle note" not in quiet and "Settings note" not in quiet
+    assert "Daily bars ok, 260 completed sessions" in quiet and "STALE" not in quiet
+
+
+def test_a_source_line_the_catalogue_cited_was_dropped(tmp_path):
+    boxes = go(tmp_path, page_routes())["sp-boxes"]["h"]
+    text = plain(box_html(boxes, "O01"))
+    assert ("source: https://example.test/quantjourney-bt/strategies/o01.py "
+            "(54-55 synthetic features; 67-70 synthetic entry)") in text
+
+
 def test_the_possible_buys_invented_a_contract(tmp_path):
     p = strategies_payload()
     p["possible_buys"] = {"call": {"none": "the cheapest call costs $1,640 against a $1,500 cap"},
@@ -930,6 +1033,9 @@ def test_the_possible_buys_invented_a_contract(tmp_path):
     p["possible_buys"] = {}
     now = plain(go(tmp_path, page_routes(p))["sp-now"]["h"])
     assert "CALL no reading" in now and "PUT no reading" in now
+    full = plain(go(tmp_path, page_routes())["sp-now"]["h"])
+    assert "Delta Limit Friction" in full
+    assert "CALL TSLA261120C00440000 2026-11-20 440.00 $9.80 $9.60 0.52 $9.85 $0.20" in full
 
 
 def test_a_same_as_box_showed_no_sides(tmp_path):
@@ -1007,8 +1113,8 @@ def test_the_bot_boxes_invented_a_status_the_endpoints_did_not_serve(tmp_path):
 def test_a_bot_box_linked_to_something_that_is_not_a_tab(tmp_path):
     """The view may name a tab for a bot box; it is used only when it is one of this page's tabs
     (and not this tab itself). Anything else falls back to the tab that shows that strategy."""
-    cases = {"graphs": "graphs", "strategies": "features", "nonsense": "features", "": "features",
-             "../api/halt": "features", EVIL: "features", None: "features", 7: "features"}
+    cases = {"graphs": "graphs", "strategies": "home", "nonsense": "home", "": "home",
+             "../api/halt": "home", EVIL: "home", None: "home", 7: "home"}
     for given, expected in cases.items():
         p = strategies_payload()
         next(b for b in p["boxes"] if b["id"] == "BOT-DRIVE")["tab"] = given
@@ -1146,15 +1252,15 @@ def test_the_strategies_tab_drew_the_answered_state_in_a_real_browser(browser):
         for name, (visible, length) in m["ids"].items():
             assert visible and length > 0, f"#{name} is not visible or is blank"
         assert m["boxes"] == 54
-        assert m["links"] == [["features", "#features"], ["mwtsla", "#mwtsla"], ["home", "#home"],
+        assert m["links"] == [["home", "#home"], ["home", "#home"], ["home", "#home"],
                               ["learning", "#learning"]]
         # following a bot box's link opens that tab and asks for nothing
         before = len(requests)
-        page.click('#sp-boxes a[data-tab="mwtsla"]')
+        page.click('#sp-boxes a[data-tab="learning"]')
         page.wait_for_timeout(150)
         shown = page.evaluate("() => [...document.querySelectorAll('.pane')]"
                               ".filter(p => getComputedStyle(p).display !== 'none').map(p => p.dataset.pane)")
-        assert shown == ["mwtsla"] and requests[before:] == []
+        assert shown == ["learning"] and requests[before:] == []
     finally:
         page.close()
     assert not errors, errors

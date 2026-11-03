@@ -5187,8 +5187,8 @@ const SP_DECISION_TAG={ADAPT:"ADAPTED",SAME_AS:"SAME AS",NA:"NOT APPLICABLE",MET
 // that shows that strategy in full. The view may name a tab of its own; it is used only when it
 // is one of this page's tabs.
 const SP_BOTS=[
-  {id:"BOT-DRIVE",title:"Opening drive",tab:"features",feed:"od"},
-  {id:"BOT-MACDRSI",title:"MACD/RSI reversal",tab:"mwtsla",feed:"mr"},
+  {id:"BOT-DRIVE",title:"Opening drive",tab:"home",feed:"od"},
+  {id:"BOT-MACDRSI",title:"MACD/RSI reversal",tab:"home",feed:"mr"},
   {id:"BOT-LONGTERM",title:"Long-term",tab:"home",feed:"lt"},
   {id:"BOT-DESK",title:"Signal desk",tab:"learning",feed:"sg"},
 ];
@@ -5211,6 +5211,27 @@ function spObjText(o){
   const keys=Object.keys(o).slice(0,10);
   if(!keys.length) return "—";
   return keys.map(k=>k+" "+((o[k]!==null&&typeof o[k]==="object")?"…":spFmt(o[k]))).join(", ");
+}
+// The selector's last pick, in a line: who, which contract, at what limit, how many, when.
+function spPickText(o){
+  if(o==null) return "—";
+  if(typeof o!=="object") return String(o);
+  if(o.strategy_id==null&&o.occ==null) return spObjText(o);
+  const bits=[String(o.strategy_id==null?"?":o.strategy_id)+(o.side?" "+String(o.side).toUpperCase():"")];
+  if(o.occ) bits.push(String(o.occ));
+  if(spNum(o.limit)!==null) bits.push("limit "+money(o.limit));
+  if(spNum(o.quantity)!==null) bits.push("qty "+spCount(o.quantity));
+  if(o.at) bits.push("at "+etTime(o.at));
+  return bits.join(", ");
+}
+function spLastTrade(o){
+  if(o==null||typeof o!=="object") return spObjText(o);
+  if(o.contract==null&&o.exit_reason==null&&o.pnl_dollars==null) return spObjText(o);
+  const bits=[];
+  if(o.contract) bits.push(String(o.contract));
+  bits.push(o.exit_reason==null?"exit reason not stated":String(o.exit_reason));
+  if(spNum(o.pnl_dollars)!==null) bits.push(money(o.pnl_dollars));
+  return bits.join(" ");
 }
 function spTab(b,fallback){
   const t=String(b&&b.tab!=null?b.tab:"");
@@ -5243,10 +5264,17 @@ function spBarAge(barEnd,ctx){
   if(!isFinite(bar)||!isFinite(ctx.asOf)) return "";
   return " ("+durText(Math.max(0,(ctx.asOf-bar)/1000+ctx.ageS))+" old)";
 }
+// A place in the selector's order exists only for an ELIGIBLE side (the view lists every side,
+// best first, and a side that is not eligible has no rank to claim).
 function spRankText(ranking,sid,side){
   if(!Array.isArray(ranking)||!sid) return "";
-  const i=ranking.findIndex(r=>r!=null&&r.strategy_id===sid&&r.side===side);
-  return i<0?"not ranked":"rank "+(i+1)+" of "+ranking.length;
+  let total=0, mine=0;
+  for(const r of ranking){
+    if(r==null||r.status!=="ELIGIBLE") continue;
+    total++;
+    if(r.strategy_id===sid&&r.side===side&&!mine) mine=total;
+  }
+  return mine?"rank "+mine+" of "+total:"not ranked";
 }
 function spReadingHtml(r,ctx){
   if(r==null||typeof r!=="object") return '<div class="spl muted"><b>reading</b> none served</div>';
@@ -5283,7 +5311,8 @@ function spShadowHtml(s){
     "P&L "+spMoney(s.pnl_sum)];
   if(closed!==null&&closed<SP_FLOOR)
     bits.push("counts, not findings: "+closed+" of "+SP_FLOOR+" closed");
-  if(s.last!=null) bits.push("last "+spObjText(s.last));
+  if(s.last!=null) bits.push("last "+spLastTrade(s.last));
+  if(s.note) bits.push(String(s.note));
   return `<div class="spl"><b>shadow</b> ${esc(bits.join(" · "))}</div>`;
 }
 function spSideHtml(side,x,ctx,sid){
@@ -5369,7 +5398,8 @@ function spGalleryBox(b,parents,ctx){
   const tag=known?SP_DECISION_TAG[dec]+(dec==="SAME_AS"?" "+(sid||"—"):""):"UNCLASSIFIED";
   const dcls=known?dec:"OTHER";
   const rel=spNum(b.relevance)===null?"":`<span class="muted">relevance ${esc(spCount(b.relevance))}</span>`;
-  const origin=b.source_url?`<div class="spsrc">source: ${esc(b.source_url)}</div>`:"";
+  const origin=b.source_url
+    ?`<div class="spsrc">${esc("source: "+String(b.source_url)+(b.source_lines?" ("+String(b.source_lines)+")":""))}</div>`:"";
   const logic=b.logic?`<div class="splogic">${esc(b.logic)}</div>`:"";
   const meta="bars: "+(b.bars==null?"—":String(b.bars))+" · instrument: "
     +(b.instrument==null?"—":String(b.instrument));
@@ -5452,18 +5482,36 @@ function renderSpHead(d){
   add("Gate bound (z)",spFmt(ev.z,2));
   if(ev.note) add("Evidence note",String(ev.note));
   add("Market date",String(d.market_date==null?"—":d.market_date));
+  if(d.note) add("Cycle note",String(d.note),"warn");
+  if(Array.isArray(d.settings_notes)) for(const t of d.settings_notes) add("Settings note",String(t),"warn");
+  const inp=d.inputs||{};
+  if(inp.minutes!=null&&typeof inp.minutes==="object"){
+    const mn=inp.minutes, bad=!!(mn.stale||mn.history_error);
+    add("One-minute bars",spCount(mn.live)+" live, "+spCount(mn.total)+" with history, from "
+      +String(mn.source==null?"an unnamed source":mn.source)
+      +(mn.newest_end?", newest closed "+etStamp(mn.newest_end):"")
+      +(mn.stale?". STALE: "+spSentence(mn.stale):"")
+      +(mn.history_error?". History: "+spSentence(mn.history_error):"")+".",bad?"warn":"");
+  }
+  if(inp.daily!=null&&typeof inp.daily==="object"){
+    const dl=inp.daily;
+    add("Daily bars",(dl.ok===true?"ok":(dl.ok===false?"NOT USABLE":"unknown"))
+      +(dl.sessions!=null?", "+spCount(dl.sessions)+" completed sessions":"")
+      +(dl.reason?". "+spSentence(dl.reason):"")+".",dl.ok===true?"":"warn");
+  }
   el.innerHTML=R.join("");
 }
 function spBuyRowHtml(side,x){
   const word=side==="call"?"CALL":"PUT";
   if(x==null||typeof x!=="object")
-    return `<tr><td>${word}</td><td colspan="6" class="muted" style="text-align:left">no reading</td></tr>`;
+    return `<tr><td>${word}</td><td colspan="8" class="muted" style="text-align:left">no reading</td></tr>`;
   if(x.none!=null||!x.occ)
-    return `<tr><td>${word}</td><td colspan="6" class="muted" style="text-align:left">`
+    return `<tr><td>${word}</td><td colspan="8" class="muted" style="text-align:left">`
       +`${esc("none: "+String(x.none==null?"no contract named":x.none))}</td></tr>`;
   return `<tr><td>${word}</td><td style="text-align:left">${esc(x.occ)}</td>`
     +`<td>${esc(x.expiry==null?"—":x.expiry)}</td><td>${esc(spFmt(x.strike,2))}</td>`
-    +`<td>${esc(spMoney(x.ask))}</td><td>${esc(spMoney(x.bid))}</td><td>${esc(spFmt(x.delta,2))}</td></tr>`;
+    +`<td>${esc(spMoney(x.ask))}</td><td>${esc(spMoney(x.bid))}</td><td>${esc(spFmt(x.delta,2))}</td>`
+    +`<td>${esc(spMoney(x.limit))}</td><td>${esc(spMoney(x.friction))}</td></tr>`;
 }
 function renderSpNow(d){
   const el=$("sp-now"); if(!el) return;
@@ -5482,7 +5530,7 @@ function renderSpNow(d){
   const add=(a,b)=>R.push("<dt>"+esc(a)+"</dt><dd>"+esc(b)+"</dd>");
   add("Open strategy-space position",S.open_lot==null?"none":spObjText(S.open_lot));
   add("Strategy-space orders today",spCount(S.fires_today)+" of "+spCount(S.cap));
-  add("Last pick",S.last_pick==null?"none":spObjText(S.last_pick));
+  add("Last pick",S.last_pick==null?"none":spPickText(S.last_pick));
   if(S.last_pick==null) add("Why there was none",S.last_no_pick==null?"not stated":String(S.last_no_pick));
   el.className=d.stale===true?"spstale":"";
   el.innerHTML=spStaleBar(d)+'<dl class="kv">'+R.join("")+"</dl>"
@@ -5490,8 +5538,14 @@ function renderSpNow(d){
     +"A direction with no contract says why. Quotes as of "+(d.as_of?etTime(d.as_of):"a time the bot did not send")
     +(d.age_s==null?"":" ("+durText(d.age_s)+" ago)")+".")+"</div>"
     +'<div style="overflow-x:auto"><table class="spbuys"><thead><tr><th>Side</th><th>Contract</th><th>Expiry</th>'
-    +"<th>Strike</th><th>Ask</th><th>Bid</th><th>Delta</th></tr></thead><tbody>"
+    +"<th>Strike</th><th>Ask</th><th>Bid</th><th>Delta</th><th>Limit</th><th>Friction</th></tr></thead><tbody>"
     +spBuyRowHtml("call",pb.call)+spBuyRowHtml("put",pb.put)+"</tbody></table></div>";
+}
+function spStrategyCellHtml(r){
+  const ids=Array.isArray(r.from_ids)?r.from_ids.map(String).join(", "):"";
+  const ttl=r.title==null?"":String(r.title);
+  const sub=(ids||ttl)?`<div class="muted" style="font-size:10px">${esc((ids?ids+": ":"")+ttl)}</div>`:"";
+  return esc(r.strategy_id)+sub;
 }
 function renderSpRank(d){
   const tb=$("sp-rank"); if(!tb) return;
@@ -5505,20 +5559,29 @@ function renderSpRank(d){
     tb.className="";
     tb.innerHTML=row(d.note||"the strategy space has no view","color:var(--warn)"); return;
   }
-  const rows=Array.isArray(d.ranking)?d.ranking:[];
+  // The view lists every side, best first. This table is the sides that matter now: the eligible
+  // (ranked among themselves) and any side firing this cycle. The others are in their boxes.
+  const all=Array.isArray(d.ranking)?d.ranking:[];
+  const rows=all.filter(r=>r!=null&&(r.status==="ELIGIBLE"||r.fired_now===true));
+  const left=all.length-rows.length;
+  const tail=left>0?row(left+" other side"+(left===1?" is":"s are")+" neither eligible nor firing now; "
+    +(left===1?"it is":"each is")+" in its box."):"";
   tb.className=d.stale===true?"spstale":"";
   if(!rows.length){
     tb.innerHTML=row("No side is eligible or firing. Early on this is the expected answer: the gate "
-      +"refuses a side until it has "+SP_FLOOR+" or more trades and a bound above zero."); return;
+      +"refuses a side until it has "+SP_FLOOR+" or more trades and a bound above zero.")+tail; return;
   }
-  tb.innerHTML=rows.map((r,i)=>{
-    const decided=r.status==="ELIGIBLE"||r.status==="NEGATIVE";
-    return `<tr><td>${i+1}</td><td>${esc(r.strategy_id)}</td>`
+  let place=0;
+  tb.innerHTML=rows.map(r=>{
+    const eligible=r.status==="ELIGIBLE";
+    if(eligible) place++;
+    const decided=eligible||r.status==="NEGATIVE";
+    return `<tr><td>${eligible?place:"—"}</td><td>${spStrategyCellHtml(r)}</td>`
       +`<td>${esc(String(r.side==null?"?":r.side).toUpperCase())}</td>`
       +`<td>${spStatusHtml(r.status)}</td><td>${esc(r.tier==null?"—":r.tier)}</td>`
       +`<td>${esc(spCount(r.n))}</td><td>${esc(decided?spFmt(r.score):"—")}</td>`
       +`<td>${esc(r.fired_now===true?"firing now":(r.fired_now===false?"not firing":"—"))}</td></tr>`;
-  }).join("");
+  }).join("")+tail;
 }
 function renderSpBoxes(D){
   const el=$("sp-boxes"), note=$("sp-note"); if(!el) return;

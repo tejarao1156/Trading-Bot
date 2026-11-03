@@ -372,11 +372,13 @@ SS_GALLERY_IDS = ([f"O{i:02d}" for i in range(1, 21)] + [f"W{i:02d}" for i in ra
                   + [f"WF{i:02d}" for i in range(1, 6)])
 SS_NA = tuple(i for i in SS_GALLERY_IDS
               if i not in SS_ADAPT and i not in SS_SAME_AS and i not in SS_METHOD)
+# The tabs are the catalogue's own (``BotStrategy.tab`` in tbot.strategy_space.catalog): the drive,
+# MACD/RSI and the long-term strategy are on Home, the signal desk's table is in Learning.
 SS_BOTS = (
     ("BOT-DRIVE", "Opening drive", "Buys the first 15 minutes' move off the official open.",
-     "/api/opening_drive", "features"),
+     "/api/opening_drive", "home"),
     ("BOT-MACDRSI", "MACD/RSI reversal", "Buys a reversal when RSI is at an extreme and MACD turns.",
-     "/api/macd_rsi", "mwtsla"),
+     "/api/macd_rsi", "home"),
     ("BOT-LONGTERM", "Long-term", "Buys a 14 to 90 day contract and sells at a 15% gain.",
      "/api/long_term", "home"),
     ("BOT-DESK", "Signal desk", "Ranks the cycle's signals and buys the best that clears the bar.",
@@ -401,7 +403,14 @@ def _ss_side(sid: str, side: str, *, fired: bool = False, status: str = "INSUFFI
                      "window_first": "2019-01-02" if n else None,
                      "window_last": "2026-10-30" if n else None, "note": "synthetic evidence"},
         "shadow": {"open": 0, "closed": 3 if fired else 0, "wins": 1 if fired else 0,
-                   "pnl_sum": 4.2 if fired else 0.0, "last": None},
+                   "pnl_sum": 4.2 if fired else 0.0,
+                   "last": ({"strategy_id": sid, "side": side, "bar_end": now_et(hours=2),
+                             "contract": "TSLA261120C00440000", "entry_at": now_et(hours=2),
+                             "entry_ask": 9.8, "exit_at": now_et(hours=1), "exit_bid": 10.2,
+                             "exit_reason": "TAKE_PROFIT", "pnl_dollars": 4.2,
+                             "would_be_blocked_by": None, "stale_quotes": False}
+                            if fired else None),
+                   "note": None},
     }
 
 
@@ -417,7 +426,9 @@ def strategies_view(*, as_of: str | None = None, market_date: str = "2026-11-03"
     boxes: list[dict] = []
     for eid in SS_GALLERY_IDS:
         box = {"id": eid, "kind": "gallery", "title": f"Gallery example {eid}",
+               "source_file": f"{eid.lower()}.py",
                "source_url": f"https://example.test/quantjourney-bt/strategies/{eid.lower()}.py",
+               "source_lines": "54-55 synthetic features; 67-70 synthetic entry", "real_signal": True,
                "logic": f"Synthetic plain-words logic for {eid}.", "bars": "daily",
                "instrument": "synthetic", "relevance": 5, "reason": f"synthetic reason for {eid}",
                "strategy_id": None, "sides": {}}
@@ -442,14 +453,17 @@ def strategies_view(*, as_of: str | None = None, market_date: str = "2026-11-03"
                      "hurdle_bp": 11.5, "z": 2.77, "note": "synthetic evidence header"},
         "selector": {"open_lot": None, "fires_today": 1, "cap": 6, "last_pick": None,
                      "last_no_pick": "no eligible strategy fired"},
+        "note": None, "settings_notes": [],
+        "inputs": {"minutes": {"live": 120, "total": 3900, "history_sessions": 10,
+                               "history_error": None, "newest_end": now_et(minutes=1),
+                               "source": "webull", "stale": None},
+                   "daily": {"ok": True, "reason": None, "sessions": 260}},
         "possible_buys": {
             "call": {"occ": "TSLA261120C00440000", "expiry": "2026-11-20", "strike": 440.0,
-                     "ask": 9.8, "bid": 9.6, "delta": 0.52},
-            "put": {"none": "no contract passed the cost gate"}},
-        "ranking": [{"strategy_id": "S-RSI30M5", "side": "call", "status": "ELIGIBLE",
-                     "tier": "underlying", "n": 44, "score": 0.31, "fired_now": True},
-                    {"strategy_id": "S-SMA2050D", "side": "put", "status": "ELIGIBLE",
-                     "tier": "option", "n": 31, "score": 0.12, "fired_now": False}],
+                     "ask": 9.8, "bid": 9.6, "delta": 0.52, "limit": 9.85, "friction": 0.2,
+                     "priced_at": now_et(seconds=20)},
+            "put": {"none": "no contract passed the cost gate", "priced_at": now_et(seconds=20)}},
+        "ranking": _ss_ranking(),
         "boxes": boxes,
     }
 
@@ -495,3 +509,20 @@ def strategy_status_payload() -> dict:
          "description": "Trades SPY and QQQ.", "evidence": "Shelved by the operator."}]
     return {"available": True, "features": rows, "states": ["live", "built_off", "not_built"],
             "counts": {"live": 1, "built_off": 1, "not_built": 1}, "note": "synthetic catalogue"}
+
+
+def _ss_ranking() -> list[dict]:
+    """Every side, best first, as the writer lists them: two eligible, then the rest."""
+    first = [{"strategy_id": "S-RSI30M5", "side": "call", "status": "ELIGIBLE", "tier": "underlying",
+              "n": 44, "score": 0.31, "fired_now": True, "title": "Market RSI mean reversion",
+              "from_ids": ["O15"]},
+             {"strategy_id": "S-SMA2050D", "side": "put", "status": "ELIGIBLE", "tier": "option",
+              "n": 31, "score": 0.12, "fired_now": False, "title": "Market SMA crossover",
+              "from_ids": ["O01", "O06", "O08", "O09", "O11", "O12", "O18"]}]
+    rest = [{"strategy_id": sid, "side": side, "status": "INSUFFICIENT",
+             "tier": "underlying" if (sid, side) == ("S-RSI30M5", "put") else None,
+             "n": 12 if (sid, side) == ("S-RSI30M5", "put") else 0, "score": None,
+             "fired_now": False, "title": None, "from_ids": []}
+            for sid in sorted({v[0] for v in SS_ADAPT.values()}) for side in ("call", "put")
+            if (sid, side) not in (("S-RSI30M5", "call"), ("S-SMA2050D", "put"))]
+    return first + rest
