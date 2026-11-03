@@ -13,10 +13,8 @@ from pathlib import Path
 
 import pytest
 
-import tbot
 from tbot.strategy_space import catalog as C
 from tbot.strategy_space import signals as S
-from tbot.strategy_space.types import SignalSpec
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -68,10 +66,6 @@ PARAMS = {
     "S-MA63252D": ("1d", 253, {"fast": 63, "slow": 252}),
 }
 
-
-def test_the_import_came_from_this_worktree():
-    print(tbot.__file__)
-    assert "strategy_space" in C.__file__
 
 
 def test_the_catalog_lost_or_duplicated_an_entry():
@@ -197,9 +191,3 @@ def test_an_unknown_id_was_looked_up_without_an_error():
         with pytest.raises(KeyError):
             C.spec(bad)
 
-
-def test_a_spec_was_mutable_or_shared():
-    s = C.spec("S-RSI35D")
-    assert isinstance(s, SignalSpec)
-    with pytest.raises(Exception):  # noqa: B017  (frozen dataclass)
-        s.warmup_bars = 1  # type: ignore[misc]

@@ -14,7 +14,6 @@ import datetime as dt
 
 import pytest
 
-import tbot
 from tbot.data.bars import Bar as BotBar
 from tbot.strategy_space import bars as B
 from tbot.strategy_space.types import Bar
@@ -33,11 +32,6 @@ def _at(day: dt.date, hh: int, mm: int = 0, ss: int = 0) -> dt.datetime:
 def _eod(day: dt.date) -> dt.datetime:
     return _at(day, 20)
 
-
-def test_the_import_came_from_this_worktree():
-    # CLAUDE.md working practice: the repository path contains "https:", so print the path.
-    print(tbot.__file__)
-    assert "strategy_space" in B.__file__
 
 
 def test_the_bot_bar_open_stamp_was_read_as_its_close():
@@ -308,8 +302,9 @@ def test_the_bar_set_carried_a_bar_that_had_not_closed():
 def test_the_market_date_of_the_bar_set_was_the_utc_date():
     mins = minute_bars(SUMMER)
     late = dt.datetime(2026, 10, 27, 21, 34, tzinfo=ET)       # 01:34 UTC the next day
-    bs = B.build_barset(mins, [], now=late)
-    assert bs.market_date == SUMMER, "the market's date is Eastern, never UTC"
+    for now in (late, late.astimezone(dt.UTC)):
+        bs = B.build_barset(mins, [], now=now)
+        assert bs.market_date == SUMMER, "the market's date is Eastern, never UTC"
 
 
 def test_the_stale_reason_was_dropped_by_the_bar_set():

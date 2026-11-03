@@ -19,7 +19,6 @@ from collections.abc import Mapping, Sequence
 import pandas as pd
 import pytest
 
-import tbot
 from tbot.market_calendar import session_for
 from tbot.strategy_space import signals as S
 from tbot.strategy_space.catalog import SPECS, spec
@@ -66,10 +65,6 @@ def _five_minute(closes: Sequence[float], day: dt.date = MONDAY) -> list[Bar]:
                        close=c, volume=1.0))
     return out
 
-
-def test_the_import_came_from_this_worktree():
-    print(tbot.__file__)
-    assert "strategy_space" in S.__file__
 
 
 # ------------------------------------------------------------- one rule, two call paths
