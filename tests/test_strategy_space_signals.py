@@ -392,13 +392,34 @@ def test_the_pullback_put_side_used_the_calls_factor():
     assert _fire_minutes(s, down, day, _day_path(prior, {45: 0.9899}), "call")[0] == []
 
 
+def test_the_pullback_reference_was_not_the_prior_close_and_its_sma50():
+    s = spec("S-PULLBACK")
+    up = _trend_daily(100.0, 160.0)
+    day, prior = _next_session(up[-1]), up[-1].close
+    closes = _day_path(prior, {30: 0.985})
+    bars = {"1d": up, "1m": minute_bars(day, closes)[:31]}
+    t = bars["1m"][-1].end
+    call, put = S.evaluate(s, BarSet(t, day, bars))
+    assert call.fired and not put.fired
+    assert call.values["prior_close"] == pytest.approx(160.0)
+    assert call.values["sma50"] == pytest.approx(sum(b.close for b in up[-50:]) / 50)
+    assert call.values["threshold"] == pytest.approx(0.99 * 160.0)
+    assert call.strength == pytest.approx((0.99 * 160.0 - closes[30]) / 160.0)
+    assert call.strength > 0 > put.strength
+    assert put.values["threshold"] == pytest.approx(1.01 * 160.0)
+
+
 def test_the_pullback_fired_twice_in_one_session():
     s = spec("S-PULLBACK")
     up = _trend_daily(100.0, 160.0)
     day, prior = _next_session(up[-1]), up[-1].close
     closes = _day_path(prior, {30: 0.985, 60: 1.0, 90: 0.985, 120: 1.0, 150: 0.98})
-    fired, _ = _fire_minutes(s, up, day, closes)
+    fired, bars = _fire_minutes(s, up, day, closes)
     assert fired == [30], "first time this session: later dips in the session do not fire"
+    later = bars["1m"][90].end                                 # the second dip, still in force
+    call, _ = S.evaluate(s, BarSet(later, day, barset_as_of(bars, later)))
+    assert call.values["close"] <= call.values["threshold"] and not call.fired
+    assert call.note == "holds; already fired earlier this session"
     both = [*up, daily_bar(day, closes[-1])]
     day2 = _next_session(both[-1])
     bars = {"1d": both, "1m": minute_bars(day, closes) + minute_bars(day2, _day_path(
@@ -622,6 +643,32 @@ def test_the_weekly_rsi_was_read_off_weekly_closes():
     differing = sum(1 for j, w in enumerate(weekly) if on_weekly[j] is not None
                     and sampled[j] is not None and abs(on_weekly[j] - sampled[j]) > 5)
     assert differing > 20, "weekly-close RSI and daily RSI at week ends must be different things"
+
+
+def _ema_kernel(prices: Sequence[float], window: int) -> list[float | None]:
+    """quantjourney_ti `_calculate_ema_numba` re-typed: a mean seed, then (p - prev) * k + prev."""
+    out: list[float | None] = [None] * len(prices)
+    k = 2.0 / (window + 1)
+    prev = sum(prices[:window]) / window
+    out[window - 1] = prev
+    for i in range(window, len(prices)):
+        prev = (prices[i] - prev) * k + prev
+        out[i] = prev
+    return out
+
+
+def test_the_ema_cross_was_seeded_with_the_first_price():
+    # Library kernel (W08 calls ti.EMA): the seed is the MEAN of the first n closes.
+    assert S._ema_sma_seeded([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3) == [None, None, 2.0, 3.0, 4.0, 5.0]
+    s = spec("S-EMA921M1")
+    closes = [100.0 + i + (3.0 if i % 7 == 0 else 0.0) for i in range(60)]
+    day = dt.date(2026, 10, 27)
+    bars = minute_bars(day, [*closes, *([closes[-1]] * 330)])[:60]
+    call, _ = S.evaluate(s, BarSet(bars[-1].end, day, {"1m": bars}))
+    assert call.values["ema9"] == pytest.approx(_ema_kernel(closes, 9)[-1], rel=1e-12)
+    assert call.values["ema21"] == pytest.approx(_ema_kernel(closes, 21)[-1], rel=1e-12)
+    first_value = pd.Series(closes).ewm(span=21, adjust=False).mean().iloc[-1]
+    assert abs(call.values["ema21"] - first_value) > 1e-3, "the seed must matter in this fixture"
 
 
 def test_a_short_history_moved_an_ema_signal_more_than_documented():
