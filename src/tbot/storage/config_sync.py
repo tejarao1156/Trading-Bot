@@ -529,20 +529,27 @@ def _judge_whole_table(existing: Mapping[str, Any], new: Mapping[str, Any]) -> l
     return out
 
 
-def _prod_view(values: Mapping[str, Any]) -> dict[str, Any] | None:
-    """What a prod profile would run for these keys, or ``None`` when that cannot be worked out.
+def _prod_view(values: Mapping[str, Any]
+               ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """What a prod profile does to these keys: ``(runs, limits)``, or ``None`` if it cannot be told.
 
     ``enforce_profile`` is the one place that applies every prod pin, ceiling and floor, so it
     is asked rather than copied: a list of pinned dicts kept here would be wrong the day a new
-    one is added. Its warnings speak about a running prod bot and are silenced for the
-    duration; they are not this command's.
+    one is added. It is asked twice. ``runs`` is what prod runs for the values given. ``limits``
+    is what prod forces for a key when the value is NaN, which no pin, ceiling or floor lets
+    stand: it names every key prod holds to something, including a key whose row sits inside
+    the limit and so changes nothing. Its warnings speak about a running prod bot and are
+    silenced for the duration; they are not this command's.
     """
     quiet = logging.getLogger(enforce_profile.__module__)
     was_disabled = quiet.disabled
     quiet.disabled = True
     try:
-        pinned = enforce_profile(dict(values), {"TBOT_PROFILE": PROD})
-        return {key: pinned[key] for key in values if key in pinned}
+        env = {"TBOT_PROFILE": PROD}
+        asked = enforce_profile(dict(values), env)
+        held = enforce_profile(dict.fromkeys(values, math.nan), env)
+        return ({key: asked[key] for key in values if key in asked},
+                {key: held[key] for key in values if key in held and held[key] == held[key]})
     except Exception:                     # a stage never raises: the notes are a courtesy
         return None
     finally:
@@ -552,17 +559,23 @@ def _prod_view(values: Mapping[str, Any]) -> dict[str, Any] | None:
 def _notes(new: Mapping[str, Any]) -> list[str]:
     """What the operator should know about these rows beyond whether they are valid."""
     notes: list[str] = []
-    view = _prod_view(new)
-    if view is None:
+    prod = _prod_view(new)
+    if prod is None:
         notes.append("  note: could not work out which of these a prod profile pins; "
                      "see docs/config-sync-set.md")
     else:
+        runs, limits = prod
         for key in sorted(new):
-            if key in view and view[key] != new[key]:
+            if key in runs and runs[key] != new[key]:
                 notes.append(
-                    f"  note: {key}: a prod profile runs {_show(view[key])} for this key, "
+                    f"  note: {key}: a prod profile runs {_show(runs[key])} for this key, "
                     f"not {_show(new[key])}. The pin wins on a prod profile, so this row "
                     f"changes nothing there.")
+            elif key in limits:
+                notes.append(
+                    f"  note: {key}: a prod profile limits this key (a value it will not accept "
+                    f"becomes {_show(limits[key])}). This row is inside the limit, so prod runs "
+                    f"{_show(new[key])} as written.")
     # A bare `--apply` clears every row that differs from the built-in value except the documented
     # rollback rows. A row set here for any other key is one of them, so the deploy step that
     # runs `--apply` with no names would undo it without a word.
@@ -805,7 +818,7 @@ def main(argv: list[str] | None = None, *, table: Any = None,
         help="write these rows. Each VALUE is JSON: false, 10, 0.25, \"full\" (text needs "
              "its quotes). All are checked first and one refusal stops all of them")
     parser.add_argument(
-        "--note", default=None,
+        "--note", default=None, metavar="TEXT",
         help="with --set: the note stored beside each row (default: "
              f"{_SET_NOTE!r})")
     parser.add_argument(

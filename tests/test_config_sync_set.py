@@ -766,13 +766,24 @@ def test_a_prod_pin_was_not_mentioned(capsys, pair):
     "max_cost_per_contract=200",     # under the prod ceiling
     "target_friction_multiple=12",    # over the prod floor
     "long_term_enabled=false",
-    "capital=2500",                  # no pin at all
+    "held_watch_max_requests_per_60s=12",   # under the prod ceiling of a different dict
 ])
 def test_a_row_the_prod_pin_agrees_with_was_called_overridden(capsys, pair):
+    """A key prod holds to something is named even when the row sits inside the limit; it is only
+    said to LOSE when prod would run another value."""
     code, out, _pg = _run(capsys, "--set", pair)
 
     assert code == 0, out
     assert "pin wins" not in out, f"a pin that changes nothing was reported as winning: {out}"
+    assert "a prod profile limits this key" in out, f"the pinned key was not named: {out}"
+    assert "prod runs" in out and "as written" in out
+
+
+def test_a_key_prod_does_not_hold_was_called_pinned(capsys):
+    code, out, _pg = _run(capsys, "--set", "capital=2500", "min_premium=0.5")
+
+    assert code == 0, out
+    assert "a prod profile" not in out, out
 
 
 def test_the_prod_check_was_noisy_or_named_the_wrong_value(capsys, caplog):

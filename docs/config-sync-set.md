@@ -123,7 +123,8 @@ that row at the next boot, so the tool refuses it now.
 | Line | Meaning |
 |---|---|
 | `KEY: OLD -> NEW` | OLD is the row if one exists, else the built-in default, and says which. |
-| `note: ... The pin wins on a prod profile ...` | `enforce_profile` changes this value on a prod profile. It is asked, not copied, so a new pin is found at once. A value the pin agrees with prints nothing. |
+| `note: ... The pin wins on a prod profile ...` | `enforce_profile` changes this value on a prod profile, so the row changes nothing there. It is asked, not copied, so a new pin is found at once. |
+| `note: ... a prod profile limits this key ...` | Prod holds the key to something, and this row is inside the limit. Prod runs the row as written. |
 | `note: ... this environment sets TBOT_X ...` | The host that sets the variable ignores the row. The tool sees only its own environment and `.env`, not a launchd plist. |
 | `note: a bare --apply deletes the row for ...` | The row differs from the built-in value and is not a documented rollback row. Name rows when you clear them. |
 | `dry run: nothing was written` | `--dry-run`. |
@@ -151,17 +152,20 @@ Postgres not reachable: it says so, writes nothing and exits 1. This holds for `
 
 ## 9. Not claimed, not verified
 
-- Not run against a live Postgres. The tests use an in-memory SQL engine behind psycopg's shape,
-  in autocommit mode, strict about parameter types. It runs the real statements. It does not
-  prove how `conn.transaction()` behaves on the mirror's pooled connection (port 6543). The first
-  live use: `--dry-run`, then one row.
+- Not run against a live Postgres (none was available, and the tool must not touch the
+  operator's). The tests use an in-memory SQL engine behind psycopg's shape, in autocommit mode,
+  strict about parameter types. It runs the real statements. What was read, not run: in psycopg
+  3.3.6 (`psycopg/transaction.py`) a transaction block on an idle connection, autocommit included,
+  sends BEGIN, then COMMIT at the end or ROLLBACK on an exception. What nobody has shown: how that
+  behaves on the mirror's pooled connection (port 6543). The first live use: `--dry-run`, then
+  one row.
 - The tool does not claim that turning the news path off helps. That is the operator's decision
   (`docs/strategy-space.md` section 11).
 - The environment note sees one process. A host's launchd plist is not visible from here.
 
 ## 10. Tests
 
-46 test functions (116 cases) in `tests/test_config_sync_set.py`, each named after the mistake it
+47 test functions (117 cases) in `tests/test_config_sync_set.py`, each named after the mistake it
 catches: an invalid pair let the valid ones be written; a value outside its bounds was clamped; a
 non-JSON value was guessed at; a never-shared key was written; a dry run wrote; `--set` and
 `--apply` ran together; an unreachable database looked like success; a repeated `--set`
@@ -169,7 +173,7 @@ duplicated a row; the old value was not shown; a whole number lost the rollback;
 batch survived; a write that did not land was called done; a connection string or a credential
 was printed; and the rest of the table in section 4.
 
-The tests were checked by putting the defect back: 53 defects, one at a time, each failed at
+The tests were checked by putting the defect back: 56 defects, one at a time, each failed at
 least one test, and the source was restored by hash after the run. The table is a real SQL engine
 (in-memory SQLite behind psycopg's shape), so a plain `INSERT` on a repeated key, a missing
 transaction and a parameter that is not text each fail the way Postgres fails them.
