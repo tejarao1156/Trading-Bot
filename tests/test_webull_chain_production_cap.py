@@ -233,10 +233,14 @@ def test_the_wall_clock_still_cut_the_sweep_at_the_sandbox_six_seconds(tmp_path:
     """The raised cap is worth nothing if the wall clock still cuts the sweep
     at 6 s. Run a default-built builder (no ``budget_s`` argument, the way the
     app makes it) against a venue that takes half a second a request, with the
-    request cap out of the way: the sweep must run to the 9 s budget -- 18
-    requests -- and no further. Under the old 6 s it stops at 12; with no
-    budget it runs to the hot band's whole width. The bounds are written out,
-    not read from ``BUDGET_S``, so the constant cannot move them."""
+    request cap out of the way: the sweep must run to the budget -- 20
+    requests at the current 10.0 s (raised from 9.0 s, 3 Nov 2026 after-close,
+    see :data:`webull_chain.BUDGET_S`'s own docstring) -- and no further.
+    Under the old 6 s it stops at 12, under the 9 s it ran before this change
+    it stopped at 18; with no budget it runs to the hot band's whole width.
+    The bound is written out, not read from ``BUDGET_S``, so the constant
+    cannot move it -- a future change to ``BUDGET_S`` must update this
+    number deliberately, not have it silently track."""
     rows, answers = _wide_hot_book()
     timeline = Timeline()
     reader = TimedReader(timeline, listing_pages=[rows], answers=answers,
@@ -247,9 +251,9 @@ def test_the_wall_clock_still_cut_the_sweep_at_the_sandbox_six_seconds(tmp_path:
 
     builder.fetch(timeline.wall())
 
-    assert 18 <= len(reader.snapshot_at) <= 19, (
+    assert len(reader.snapshot_at) == 20, (
         f"{len(reader.snapshot_at)} requests at 0.5 s each: the wall-clock "
-        "budget is not 9 s")
+        "budget is not 10 s")
 
 
 # ============================================================ the cap
@@ -901,3 +905,25 @@ def test_the_real_limiter_defaulted_to_sixty_and_refused_the_sixty_first(
     assert reopened == SNAPSHOT_REQUESTS_PER_60S, (
         f"the window reopened to {reopened}, not the full {SNAPSHOT_REQUESTS_PER_60S}, "
         "once the burst aged past 60 s")
+
+
+# ========================================================= BUDGET-GROWTH
+# 3 Nov 2026, after-close (docs/audit/research/webull-chain-timeout-2026-11-03.md):
+# the hot band measured in production that day ran 495-541 symbols (25-27
+# batches of SYMBOLS_PER_REQUEST), well past the 21-batch figure BUDGET_S was
+# originally sized against (24 Sep 2026, WB-2 verifier round 4). The exact
+# incident is not reproduced end-to-end here: a fixture wide enough to hit
+# today's batch count also triggers the builder's cold-start IV probe and its
+# parity sanity check, both unrelated to BUDGET_S, and a test that trips one
+# of those while meaning to test the wall-clock budget would pass or fail for
+# the wrong reason. `test_the_wall_clock_still_cut_the_sweep_at_the_sandbox_
+# six_seconds` above already proves the real mechanism (BUDGET_S bounds how
+# many requests a sweep completes); this guards only the shipped constant.
+
+
+def test_budget_s_is_the_documented_ten_seconds():
+    """Written out, not read from the constant (this file's own convention):
+    catches a silent drift either direction -- back to the stale 9.0, or past
+    the 10.0 ceiling :data:`BUDGET_S`'s docstring derives from the 15 s
+    ingest budget and the news stage's guaranteed 5 s."""
+    assert BUDGET_S == 10.0

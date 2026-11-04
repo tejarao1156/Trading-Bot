@@ -108,7 +108,10 @@ friction up to $15.00".
   the operator: it is not a pin to today's 15.
 * `chain_warm_max_dte` is wired at `app.py` (`SelectionBand(warm_max_dte=...)`). The hot band stays 45.
   Part B measured: warm-only to 90 adds no hot request; a hot band of 90 would add about five and
-  the live scan already reaches its 9.0 s budget on 15% of scans.
+  the live scan already reaches its 9.0 s budget on 15% of scans. (That figure is this measurement's
+  own, taken when `BUDGET_S` was 9.0; the constant was raised to 10.0 on 3 Nov 2026 after-close for an
+  unrelated reason -- see that constant's own docstring in `webull_chain.py` -- so a fresh measurement
+  would read a different percentage against a different ceiling.)
 * A boot WARNING names a window wider than the chain fetch (`max_dte` over `chain_warm_max_dte`):
   those expiries are in the window and are never fetched.
 

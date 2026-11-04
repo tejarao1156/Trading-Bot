@@ -167,7 +167,7 @@ module (HTTP 417 past 20). Requests are built to this size here, in the
 builder, rather than trusted to the reader's own chunking -- see
 :data:`BUDGET_S` for why."""
 
-BUDGET_S = 9.0
+BUDGET_S = 10.0
 """Wall-clock seconds this builder may spend fetching in one cycle.
 
 Checked *before* each request, never after -- the same rule
@@ -176,18 +176,59 @@ deadline. A source that is asked and does not answer within its slice cannot
 be made to stop mid-request, so the guard is on the *next* request, not the
 one in flight.
 
-Nine seconds is what the ingest arithmetic can afford, not what the request
-cap could use. At the venue's worst measured per-request latency (231ms,
-recorded next to the credentialed reader's own request cap) 9 s fits about 39
-requests, so the 60-per-60-s cap (:data:`SNAPSHOT_REQUESTS_PER_60S`) is the
-binding limit on a fast cycle and this budget the binding one on a slow cycle.
-The engine's ingest stage is 15 s (``Engine.ingest_deadline_s``) and the news
-stage inside it may take 5 (``news_stage_deadline_s``): 9 + 5 = 14 leaves the
-news poll its turn, and 9 stays under the router's own 12-second
-``deadline_s``, which is the only fetcher's deadline now that this is the sole
-option source. ``test_the_chain_budget_left_no_time_for_news`` fails the build
-if either sum is broken, which is how 11 seconds would have gone unnoticed
-until the news poll started being dropped.
+**Raised from 9.0, 3 Nov 2026, after-close** (read-only diagnosis:
+``docs/audit/research/webull-chain-timeout-2026-11-03.md``). The 9 s figure
+was sized against a 21-batch hot band, measured 24 Sep 2026 (WB-2 verifier
+round 4). By 3 Nov the hot band had grown to 25-27 batches (495-541 symbols
+logged across the day) -- not a config change; `select_universe`'s own
+`hot_max_dte` stayed at the default 45 days, so this is calendar drift (more
+distinct weekly expiries fall inside a fixed 45-day window six weeks later).
+At the venue's worst measured per-request latency (231ms, recorded next to
+the credentialed reader's own request cap), 26-27 batches alone take about
+6.0-6.2 s, leaving under 3 s of margin at the old 9.0 s budget against a
+3.0 s read timeout (the credentialed reader's own pinned read timeout) --
+margin thin enough that any single failure, or any per-batch latency a
+little above the 231ms design figure, could exhaust the budget before the
+sweep finishes.
+10.0 s buys one more full second of room against exactly that -- real, bounded
+by the cross-constant test below, but modest, not a guarantee that any given
+cycle with a failure now clears the 90% floor.
+
+**Not claimed: this is the fix for 3 Nov's degradation.** That day's 252
+below-floor cycles were logged with only 28 explicit "snapshot failed"
+timeouts between them (ruled out as the main driver: the option endpoint's
+own breaker never opened -- zero "breaker open" lines that day, and
+`BREAKER_THRESHOLD` is 3 -- and the rolling 60 s request limiter was never
+exhausted either -- zero "rate limit spent" lines). Most of that day's
+refusals (236 of 252) sat well under the 85% a single absorbed timeout would
+explain, which this budget bump does nothing for. The remaining, unmeasured
+possibility -- that real per-batch latency in production runs materially
+above the 231ms design figure -- needs `scripts/measure_webull_chain.py
+--cycles 30` run in-session (per its own documented usage), not a guess made
+after close against stale logs that do not record successful-request timing.
+
+Ten seconds is what the ingest arithmetic can still afford, not what the
+request cap could use. The 60-per-60-s cap (:data:`SNAPSHOT_REQUESTS_PER_60S`)
+is the binding limit on a fast cycle and this budget the binding one on a
+slow cycle. The engine's ingest stage is 15 s (``Engine.ingest_deadline_s``)
+and the news stage inside it may take 5 (``news_stage_deadline_s``): 10 + 5 =
+15 leaves the news poll its turn with zero spare seconds -- the nominal sum,
+not a hard wall. ``budget_left()`` is checked *before* each request and never
+pre-empts one in flight (this docstring's own opening line): a request
+dispatched one instant before the budget runs out can still cost its own
+full read timeout, so the real worst case for one cycle's chain fetch is this
+budget plus one such timeout, not the budget alone -- true at the old 9.0 s
+figure too (worst case 12.0 s against a 9.0 s nominal), one second larger now
+than before this change. This was never bounded by a test and still is not;
+the router's own 12-second ``deadline_s`` -- the only fetcher's deadline now
+that this is the sole option source -- does not catch it either, because that
+check only skips a fetcher not yet called, and there is no second fetcher
+left to skip. 10 stays under that ``deadline_s`` only nominally, by the same
+margin as before. This is the ceiling, not a rounder number chosen for
+convenience: 11 would leave the news poll short even nominally.
+``test_the_chain_budget_left_no_time_for_news`` fails the build if either sum
+is broken, which is how an unnoticed change here would surface before the
+news poll started being dropped.
 """
 
 HOT_MIN_COVERAGE = 0.90
