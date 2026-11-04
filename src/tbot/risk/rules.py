@@ -237,6 +237,23 @@ def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
     by ``app.build`` and cleared by the first successful pickup), a withdrawal that
     is on record and missing here would overstate every cap, so no entry is sized
     -- on the armed desk as well as the unarmed one. Exits are not R2's business.
+
+    **A long-term intent (R2-LONG-TERM-CAP, 4 Nov 2026) sizes off its own dollar
+    ceiling, not the fraction.** Live-read finding the same morning: the
+    fraction (``max_position_fraction`` 0.4 of a ~$1,366 trading base) computed
+    a ~$547 cap, and every long-term proposal that cycle priced $740-$965 --
+    under ``long_term_max_cost_per_contract`` ($1,000) but over this rule's
+    fraction-based number, so R2 refused every one of them, all day, regardless
+    of signal quality. The operator's own words sized this strategy in flat
+    dollars, not a percentage of the whole float (LONG-TERM, 27 Oct 2026:
+    "you can buy maximum of $1,000... we can have 2,000 dollars at place"); R21
+    already caps the $2,000 total across every open long-term lot, so a second,
+    tighter, account-fraction cap on top of that was never the design, just an
+    oversight this rule never carried the already-authorised number for. The
+    anti-stacking check below (the reason this rule exists) still applies
+    unchanged: a long-term intent can still be refused for topping up a
+    contract it already holds too much of, just measured against
+    ``long_term_max_cost_per_contract`` rather than the fraction.
     """
     unknown = ctx.config.get("capital_record_unknown")
     if unknown:
@@ -248,33 +265,43 @@ def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
             "R2", f"the capital record could not be read ({unknown}), so the "
                   f"sizing base is unknown; new entries wait for a successful "
                   f"read (exits are not stopped)")
-    frac = ctx.config["max_position_fraction"]
-    basis = _unmarked_basis(ctx)
-    cap = basis * frac
-    # **The dollar ceiling is per POSITION as well as per order** (capital
-    # ledger, design 4.8). R16 caps one contract's sticker price; this caps what
-    # the account ends up HOLDING in one contract, so a float that grows past
-    # $1,000 buys more positions, never a bigger one. Zero means no ceiling, as
-    # R16 reads it. The text below is unchanged unless the ceiling is what bound.
-    ceiling = per_contract_ceiling(ctx.config)
-    ceiling_bound = cap > ceiling
-    if ceiling_bound:
-        cap = ceiling
-    # Which number the cap was taken of, when it was not the equity field --
-    # the lesson R7 paid for: "over the $250 cap" against an equity reading of
-    # $1,250 cannot be traced without it.
-    of = ("" if basis == ctx.account.equity else
-          f"; {frac:.0%} of ${basis:,.2f} at cost, not of the "
-          f"${ctx.account.equity:,.2f} marked equity")
-    if ceiling_bound:
-        of += (f"; capped at the ${ceiling:,.0f} per-position limit "
-               f"(max_cost_per_contract), whatever the float")
+    is_long_term = (intent.meta or {}).get("strategy") == LONG_TERM
+    if is_long_term:
+        # The operator's own flat dollar figure for this strategy, not a
+        # fraction of the general trading float -- see the docstring above.
+        cap = per_contract_ceiling(
+            ctx.config, key="long_term_max_cost_per_contract")
+        against = "long_term_max_cost_per_contract"
+        of = ""
+    else:
+        frac = ctx.config["max_position_fraction"]
+        basis = _unmarked_basis(ctx)
+        cap = basis * frac
+        # **The dollar ceiling is per POSITION as well as per order** (capital
+        # ledger, design 4.8). R16 caps one contract's sticker price; this caps what
+        # the account ends up HOLDING in one contract, so a float that grows past
+        # $1,000 buys more positions, never a bigger one. Zero means no ceiling, as
+        # R16 reads it. The text below is unchanged unless the ceiling is what bound.
+        ceiling = per_contract_ceiling(ctx.config)
+        ceiling_bound = cap > ceiling
+        if ceiling_bound:
+            cap = ceiling
+        # Which number the cap was taken of, when it was not the equity field --
+        # the lesson R7 paid for: "over the $250 cap" against an equity reading of
+        # $1,250 cannot be traced without it.
+        against = f"{frac:.0%} of equity"
+        of = ("" if basis == ctx.account.equity else
+              f"; {frac:.0%} of ${basis:,.2f} at cost, not of the "
+              f"${ctx.account.equity:,.2f} marked equity")
+        if ceiling_bound:
+            of += (f"; capped at the ${ceiling:,.0f} per-position limit "
+                   f"(max_cost_per_contract), whatever the float")
     held = _already_held_by_this_order(intent, ctx.account)
     if held is None:
         if intent.net_debit > cap:
             return Verdict.fail(
                 "R2",
-                f"cost ${intent.net_debit:,.0f} exceeds {frac:.0%} of equity "
+                f"cost ${intent.net_debit:,.0f} exceeds {against} "
                 f"(${cap:,.0f}{of}) -- measured on this order alone; what the "
                 f"book already holds in these contracts was not supplied",
             )
@@ -286,7 +313,7 @@ def r2_max_position(intent: OrderIntent, ctx: RuleContext) -> Verdict:
         return Verdict.fail(
             "R2",
             f"would hold ${total:,.0f} of this contract (${held:,.0f} already "
-            f"plus ${intent.net_debit:,.0f} now), over {frac:.0%} of equity "
+            f"plus ${intent.net_debit:,.0f} now), over {against} "
             f"(${cap:,.0f}{of})",
         )
     return Verdict.ok("R2")

@@ -11,6 +11,7 @@ from tbot.risk.rules import (
     LONG_TERM,
     RULES,
     evaluate,
+    r2_max_position,
     r16_operator_limits,
     r20_long_term_daily_limits,
 )
@@ -210,3 +211,52 @@ def test_r6_passes_long_term_through_the_new_parameter():
     # = 0.10 -> $10 round trip), required = 10*4 = $40, target = min(150, ladder +50%=$500,
     # tier $12) = $12 < $40 -> refused.
     assert not v2.passed, "control: the ordinary path should be gated by the $12 tier here"
+
+
+# ===================================================== R2-LONG-TERM-CAP, 4 Nov 2026
+def test_a_long_term_candidate_under_its_own_thousand_dollar_cap_was_not_refused_by_the_fraction():
+    """Live-read finding, 4 Nov 2026: on a $1,366.32 trading base, `max_position_fraction` 0.4
+    computes a ~$547 cap -- under every long-term proposal that morning ($740-$965), all of them
+    under `long_term_max_cost_per_contract` ($1,000). R2 refused every one of them, all day,
+    before this fix, regardless of signal quality. An $850 long-term candidate on that exact
+    float must now pass R2, sized against its own $1,000 ceiling, not the 40% fraction."""
+    cfg = {"max_position_fraction": 0.4, "long_term_max_cost_per_contract": 1000.0,
+          "max_cost_per_contract": 1000.0}
+    intent = _intent(strategy=LONG_TERM, limit_price=8.50)  # net_debit = $850
+    c = ctx(account=account(cash=1366.32, equity=1366.32, held_cost_by_occ={}), config=cfg)
+    v = r2_max_position(intent, c)
+    assert v.passed, v.detail
+
+    # Mutation: revert the fix (strip the strategy tag, so it falls through to the fraction
+    # path) -> the identical $850 order is wrongly refused on the same float.
+    mutant = _intent(strategy=None, limit_price=8.50)
+    v_mutant = r2_max_position(mutant, c)
+    assert not v_mutant.passed, (
+        "mutation check failed: an $850 order on a $1,366.32 float (0.4 fraction -> ~$547 cap) "
+        "should be refused when it is NOT tagged long_term")
+
+
+def test_the_long_term_cap_still_refused_a_candidate_over_its_own_thousand_dollar_ceiling():
+    """The fix sizes a long-term intent off `long_term_max_cost_per_contract`, not off no cap
+    at all: a $1,200 long-term candidate is still refused, even on a float large enough that
+    the fraction alone would have allowed it."""
+    cfg = {"max_position_fraction": 0.4, "long_term_max_cost_per_contract": 1000.0,
+          "max_cost_per_contract": 1500.0}
+    intent = _intent(strategy=LONG_TERM, limit_price=12.00)  # net_debit = $1,200
+    c = ctx(account=account(cash=10_000.0, equity=10_000.0, held_cost_by_occ={}), config=cfg)
+    v = r2_max_position(intent, c)
+    assert not v.passed, "a long-term candidate over its own $1,000 ceiling must still refuse"
+
+
+def test_a_non_long_term_candidate_was_unaffected_by_the_long_term_cap_branch():
+    """Control: an ordinary (non-long-term) candidate's R2 verdict, on a float and price where
+    the fraction is the binding number, is byte for byte the same as before this fix -- the new
+    branch is reached only for `meta["strategy"] == LONG_TERM`."""
+    cfg = {"max_position_fraction": 0.4, "long_term_max_cost_per_contract": 1000.0,
+          "max_cost_per_contract": 1000.0}
+    intent = _intent(strategy=None, limit_price=5.00)  # net_debit = $500, under the $546 cap
+    c = ctx(account=account(cash=1366.32, equity=1366.32, held_cost_by_occ={}), config=cfg)
+    assert r2_max_position(intent, c).passed
+
+    too_big = _intent(strategy=None, limit_price=6.00)  # net_debit = $600, over the $546 cap
+    assert not r2_max_position(too_big, c).passed
