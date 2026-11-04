@@ -9901,7 +9901,32 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                 # fetch and an expiry past 60 days could never be bought. The HOT band stays at
                 # the dataclass's 45: warm-only to 90 adds no hot request (the scan is already
                 # near its 9.0 s budget), and warm rows are minutes old.
-                band=SelectionBand(warm_max_dte=int(config["chain_warm_max_dte"])),
+                #
+                # **Temporary in-session mitigation, 4 Nov 2026, paper only, operator-authorised
+                # ("Can you fix it and repush it?", after live confirmation the hot pass was
+                # refusing nearly every cycle this morning).** Live-read evidence from today's own
+                # refusal log (the `hot_dispatched_total` diagnostic added the same morning) showed
+                # the shortfall was never the vendor failing to answer a dispatched symbol --
+                # dispatched == answered on every sampled refusal (e.g. 444/444 and 180/180) -- the
+                # fetch loop was running out of `BUDGET_S` before dispatching the full ~500-symbol,
+                # 45-day hot band at all. `BUDGET_S` itself has no headroom left to raise (it is
+                # already sized to the engine's own ingest deadline, see `BUDGET_S`'s docstring).
+                # Narrowing the HOT band to 21 days cuts the batch count roughly in half without
+                # touching `BUDGET_S`, the rate limiter, or any risk/signal threshold -- it changes
+                # only which expiries get priority in the fetch, not whether a contract can be
+                # bought (anything past 21 DTE still gets fetched as WARM, budget permitting).
+                # Not claimed: that 21 is the right number, only that it is a same-direction,
+                # low-risk lever on the confirmed bottleneck. Needs a proper, config-driven,
+                # bounds-checked, boot-logged dial after today's close if kept -- this is a quick
+                # live mitigation, not that. Paper only, gated the same way every other paper-only
+                # override in this file is (``config.get("profile") != "prod"``): a prod profile
+                # keeps the original 45, unchanged by this mitigation. Revert: drop the
+                # conditional and `hot_max_dte` kwarg entirely (back to the dataclass default of
+                # 45 on every profile) and restart while flat.
+                band=SelectionBand(
+                    warm_max_dte=int(config["chain_warm_max_dte"]),
+                    **({"hot_max_dte": 21}
+                       if config.get("profile") != "prod" else {})),
             )
         else:
             log.error("%s is set, but the shared Webull reader could not be "

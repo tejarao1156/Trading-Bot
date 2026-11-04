@@ -344,7 +344,13 @@ def test_the_fire_caps_were_a_number_nothing_could_reach():
 def test_the_chain_never_fetched_the_ninety_day_expiry_the_config_allowed(tmp_path, monkeypatch):
     """``app.py`` built the chain builder with no band, so ``SelectionBand``'s literal 60 stood
     whatever ``max_dte`` said: an expiry past 60 days was in the drive's window and was never
-    fetched. The band follows ``chain_warm_max_dte`` (90 paper, 60 prod); the hot band stays 45."""
+    fetched. The band follows ``chain_warm_max_dte`` (90 paper, 60 prod).
+
+    The hot band itself is 45 on prod. On paper it is 21 as of 4 Nov 2026 (an in-session,
+    operator-authorised mitigation for the hot fetch running out of its time budget before
+    dispatching the full ~500-symbol, 45-day band -- confirmed from the live refusal log the
+    same morning, see the ``band=SelectionBand(...)`` call site in ``app.py`` for detail); prod
+    is deliberately untouched by it, the same paper/prod split every other override here uses."""
     from tbot.data.webull_chain import WebullChainBuilder
 
     made: list[WebullChainBuilder] = []
@@ -377,7 +383,7 @@ def test_the_chain_never_fetched_the_ninety_day_expiry_the_config_allowed(tmp_pa
         return made[-1]._band
 
     paper = build_with()
-    assert (paper.hot_max_dte, paper.warm_max_dte) == (45, 90)
+    assert (paper.hot_max_dte, paper.warm_max_dte) == (21, 90)
     prod = build_with(TBOT_PROFILE="prod")
     assert (prod.hot_max_dte, prod.warm_max_dte) == (45, 60)
     assert build_with(TBOT_CHAIN_WARM_MAX_DTE="75").warm_max_dte == 75

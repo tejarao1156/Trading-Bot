@@ -1662,10 +1662,21 @@ class WebullChainBuilder:
         # a probed symbol that got no answer still needs asking, exactly like
         # any other hot candidate nobody has data for yet.
         to_ask = [s for s in hot_symbols if s not in probe_answers]
-        asked_answers, _hot_asked = self._ask(
+        asked_answers, hot_dispatched = self._ask(
             to_ask, budget_left, now, request_cap=None)
         hot_answers = {**probe_answers, **asked_answers}
         asked_hot = len(universe.hot)
+        # `hot_dispatched` (from `_ask`'s own second return value, previously
+        # discarded here) is how many of `to_ask` actually left in a batch
+        # this cycle -- it is SMALLER than `len(to_ask)` exactly when the
+        # budget or the rolling rate limit cut the loop short. Surfaced on
+        # the refusal path below (never changes `coverage` or the floor
+        # itself) so a low-coverage cycle's cause -- ran out of time/limit
+        # before asking everyone, vs. asked everyone and the vendor did not
+        # answer -- is visible in the log instead of indistinguishable
+        # (2026-11-04, live-session read-only finding: the two were
+        # previously conflated into one number).
+        hot_dispatched_total = len(probe_answers) + len(hot_dispatched)
         # Cache whatever was actually observed now, before the coverage
         # check below -- not only on a cycle that goes on to ship a book.
         # A cold start's COLD_IV estimate is deliberately wide (it must
@@ -1732,12 +1743,15 @@ class WebullChainBuilder:
             else:
                 log.warning(
                     "webull_chain: hot coverage %.0f%% (%d/%d) below the "
-                    "%.0f%% floor; refusing the cycle rather than shipping "
-                    "a partial book", coverage * 100, answered_hot,
-                    asked_hot, self._hot_min_coverage * 100)
+                    "%.0f%% floor (%d/%d of the selected symbols were "
+                    "actually dispatched this cycle); refusing the cycle "
+                    "rather than shipping a partial book", coverage * 100,
+                    answered_hot, asked_hot, self._hot_min_coverage * 100,
+                    hot_dispatched_total, asked_hot)
                 self.last_refusal = (
                     f"hot coverage {coverage * 100:.0f}% "
-                    f"({answered_hot}/{asked_hot})")
+                    f"({answered_hot}/{asked_hot}, "
+                    f"{hot_dispatched_total}/{asked_hot} dispatched)")
             return None
 
         # Excludes anything the probe (or the hot ask above) already
