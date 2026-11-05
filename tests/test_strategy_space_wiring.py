@@ -865,7 +865,10 @@ BASE_DIGESTS: dict[str, str] = {
     # commit dd4d960, taken before the strategy-space build touched anything. An intentional edit to
     # one of them updates its digest in the same commit. `_make_proposer` is NOT here: gaining a
     # `strategy_space` parameter and its own guarded block is the one edit this build makes to it.
-    "_opening_drive_intents": "80f6fe5b8f7ba67b01f5af0b8c0dd25251589d076346534339f3d6731500af93",
+    # TREND-STRENGTH-LOG (5 Nov 2026) edited `_opening_drive_intents` on purpose: it now also
+    # logs the record-only ADX reading the same way the chart verdict is already logged (one new
+    # `_log_trend_reading` call, no behaviour change), and updated its digest here.
+    "_opening_drive_intents": "e2528628be836739aedaad53b8169e3b5e1e9f5bfdb32fe0ee89926cd5652bf1",
     "_macd_rsi_intents": "96c56c7023328e27ab13fd110d07be9f01d1c9acbe262013f0f628d14ea04284",
     "_long_term_intents": "ca6e8f5011d267b1e2266e8c6ebf87524985668726ae15baf14cc4576a5a8f36",
     "_macd_rsi_read": "92034bf4f20dbc7d020c405da030d9a8714e2512f7769c323e4a9a4064914c51",

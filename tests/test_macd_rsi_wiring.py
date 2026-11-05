@@ -454,11 +454,15 @@ BASE_DIGESTS: dict[str, str] = {
     # TREND-STRENGTH (29 Oct 2026) edited `read_drive` on purpose: it now also computes and
     # threads a record-only ADX reading alongside the existing chart verdict, from the same
     # five-minute series, and updated its digest here. `propose_signal_desk` still matches.
+    # TREND-STRENGTH-LOG (5 Nov 2026) edited `_opening_drive_intents` on purpose: it now also
+    # logs the record-only ADX reading the same way `_log_chart_verdict` already logs the chart
+    # verdict (one new `_log_trend_reading` call, no behaviour change), and updated its digest
+    # here. Every other function above still matches.
     "select_contract": "751e1a7af8a1c2fe3ae83d4fd89dc77b9438d54af9b1a862d6cdea71d7ec5f90",
     "read_drive": "300f6759cfd62c92bdea96adde1793169c440993fc47672862d3547c8e0ae6b5",
     "DriveFilter": "fdf118a46b65aec72c8caed75d68b0fdb0f18e6639f8edf46dac8c9c6f6d16b4",
     "propose_signal_desk": "4f0b81b5360d4f7aa47bb1d9d2d4a520efce4bc5347b6c60bc33446bfe8e1663",
-    "_opening_drive_intents": "6dc0db4af1de062c95eba6293fb3a86343afe4996dc6b97654261c3ba43b6629",
+    "_opening_drive_intents": "39c7940d4db51783bd0850bddd83fa58798321fcfbe881957bac61ff93d472d1",
 }
 
 

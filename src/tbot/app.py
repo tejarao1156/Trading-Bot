@@ -5334,6 +5334,26 @@ def _log_chart_verdict(reading) -> None:
         log.debug("chart verdict line not written", exc_info=True)
 
 
+def _log_trend_reading(reading) -> None:
+    """One INFO line for a drive read that computed ADX (TREND-STRENGTH, record-only).
+
+    Mirrors :func:`_log_chart_verdict`: ``reading.trend`` gates no fire and chooses no
+    direction, but was computed and discarded every cycle with no trace anywhere a later
+    study could read -- confirmed 5 Nov 2026 while reconstructing it retroactively from raw
+    bars for ``docs/audit/research/trend-volume-frozen-test-2026-11-05.md``. This line is the
+    fix: a future study can read the log instead of rebuilding ADX from the bar archive.
+    Never raises: it runs on the proposer's path and a logging fault must not cost the cycle.
+    """
+    try:
+        t = reading.trend
+        log.info(
+            "trend_strength: adx=%.1f period=%d bars=%d newest=%s fires=%d at=%s",
+            t.adx, t.period, t.bars, f"{t.newest_ts.astimezone(ET):%a-%H:%M}",
+            int(bool(reading.fires)), f"{reading.at:%H:%M:%S}")
+    except Exception:
+        log.debug("trend strength line not written", exc_info=True)
+
+
 def _stage_rich_lifted(
     state: DashboardState, *, funnel: DriveFunnel | None, result: CycleResult,
     snapshot: ChainSnapshot, config: dict, vols, surface, view, asof: dt.date,
@@ -5556,6 +5576,8 @@ def _opening_drive_intents(
     state.arms = None
     if reading.chart is not None:
         _log_chart_verdict(reading)
+    if reading.trend is not None:
+        _log_trend_reading(reading)
     if bar_stage is not None:
         # Log-only (agreement with the chain's live print; in shadow, what the
         # drive would have read on Webull's bars). Never acts, never raises.

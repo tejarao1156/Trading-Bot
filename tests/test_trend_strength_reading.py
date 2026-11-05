@@ -174,6 +174,50 @@ def test_drive_reading_trend_is_none_when_the_move_never_cleared_the_threshold()
     assert r.fires is False and r.chart is None and r.trend is None
 
 
+def test_the_trend_reading_was_computed_every_cycle_and_logged_nowhere(caplog):
+    """TREND-STRENGTH-LOG (5 Nov 2026): before this test, ``reading.trend`` was computed every
+    cycle and discarded -- confirmed by grepping app.py while reconstructing ADX retroactively
+    from raw bars for docs/audit/research/trend-volume-frozen-test-2026-11-05.md, because no log
+    line, record, or order-meta write ever existed for it (unlike ``reading.chart``, which
+    ``_log_chart_verdict`` already writes every cycle). This test proves the fix: a real ADX
+    reading now reaches the log the same way the chart verdict does, so a future study can read
+    history instead of rebuilding it from the bar archive.
+    """
+    import logging
+
+    from tbot.app import _log_trend_reading
+
+    good = find_cut("up", ())
+    config = (load_config({}) | {"opening_drive_max_fires_per_day": 1,
+                                 "opening_drive_end_min": 360.0, "chart_gate_mode": "record",
+                                 **LEGACY_ENTRY_HORIZON, **LEGACY_DRIVE_TRIGGER})
+    r = _read(config, ChartInput(tape(good, NOW), "webull"))
+    assert r.trend is not None, "fixture no longer produces a trend reading"
+
+    with caplog.at_level(logging.INFO):
+        _log_trend_reading(r)
+
+    lines = [rec.getMessage() for rec in caplog.records]
+    matches = [ln for ln in lines if ln.startswith("trend_strength: adx=")]
+    assert len(matches) == 1, lines
+    assert f"adx={r.trend.adx:.1f}" in matches[0]
+    assert f"bars={r.trend.bars}" in matches[0]
+
+
+def test_the_trend_log_line_never_raises_when_the_reading_is_malformed(caplog):
+    """Mirrors _log_chart_verdict's own contract: a logging fault must not cost the cycle."""
+    import logging
+    from types import SimpleNamespace
+
+    from tbot.app import _log_trend_reading
+
+    broken = SimpleNamespace(trend=SimpleNamespace(adx="not-a-number"), fires=True,
+                              at=NOW)
+    with caplog.at_level(logging.DEBUG):
+        _log_trend_reading(broken)  # must not raise
+    assert any("trend strength line not written" in rec.message for rec in caplog.records)
+
+
 def test_a_prod_profile_never_reaches_the_trend_strength_code_at_all():
     """No pin is needed: read_drive refuses outright on a prod profile before this code is
     reached. Proved, not assumed -- a mutant that let prod through would also fail
