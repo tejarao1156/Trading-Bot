@@ -9887,6 +9887,19 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                     [p.occ_symbol for p in dashboard.portfolio.open_positions]
                     if dashboard is not None and dashboard.portfolio is not None
                     else []),
+                # LONG-TERM-WARM (4 Nov 2026): the SAME held positions, minus any position that
+                # is a long-term lot and nothing but a long-term lot (`long_term_log_obj.
+                # lot_side`, the exact reader `Engine.long_term_lot` already uses for R20/R21 and
+                # the exit dispatch -- never a second, divergent notion of "is this long-term's").
+                # This is what decides whether the warm sweep below is suspended; `held_provider`
+                # above is untouched, so a held long-term lot still gets the unconditional
+                # hot-tier guarantee every held position gets. See `warm_suspend_held_provider`'s
+                # own docstring in webull_chain.py for why the two must differ.
+                warm_suspend_held_provider=lambda: (
+                    [p.occ_symbol for p in dashboard.portfolio.open_positions
+                     if long_term_log_obj.lot_side(p) is None]
+                    if dashboard is not None and dashboard.portfolio is not None
+                    else []),
                 # HELD-WATCH-A: while a lot is held the warm sweep yields its batches to the
                 # watch that reads that lot between cycles. Only when the watch will actually run
                 # (mode `publish`, not a reporting process); with `off` both stay the builder's

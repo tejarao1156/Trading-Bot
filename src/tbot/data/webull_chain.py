@@ -1427,6 +1427,7 @@ class WebullChainBuilder:
         underlying: str = "TSLA",
         band: SelectionBand = _DEFAULT_BAND,
         held_provider: Callable[[], Iterable[str]] | None = None,
+        warm_suspend_held_provider: Callable[[], Iterable[str]] | None = None,
         budget_s: float = BUDGET_S,
         hot_min_coverage: float = HOT_MIN_COVERAGE,
         warm_requests_per_cycle: int = WARM_REQUESTS_PER_CYCLE,
@@ -1447,6 +1448,11 @@ class WebullChainBuilder:
         self._underlying = underlying
         self._band = band
         self._held_provider = held_provider
+        # LONG-TERM-WARM (4 Nov 2026): `None` (every other construction -- the tests, the
+        # research replays, and this builder before tonight) falls back to `held_provider`'s own
+        # set below, so nothing but the one call site that passes this changes behaviour. app.py
+        # passes `held_provider`'s set MINUS any long-term lot: see its own call site for why.
+        self._warm_suspend_held_provider = warm_suspend_held_provider
         self._budget_s = float(budget_s)
         self._hot_min_coverage = float(hot_min_coverage)
         self._warm_requests_per_cycle = int(warm_requests_per_cycle)
@@ -1652,6 +1658,16 @@ class WebullChainBuilder:
 
         held = frozenset(self._held_provider()) if self._held_provider else (
             frozenset())
+        # LONG-TERM-WARM: which held symbols should SUSPEND the warm sweep (HELD-WATCH-A,
+        # below) is answered separately from which symbols get the unconditional hot-tier
+        # guarantee above `select_universe` gives every held position -- the two must never be
+        # the same variable. `held` keeps every held symbol, long-term included, so a held
+        # long-term lot is still never left unquoted. A separate, narrower provider decides
+        # warm suspension so a long-term lot alone does not also starve new long-term candidates
+        # (see the suspend check below).
+        warm_suspend_held = (
+            frozenset(self._warm_suspend_held_provider())
+            if self._warm_suspend_held_provider is not None else held)
         universe = select_universe(listing, ref_spot, self._atm_iv_by_expiry,
                                    now, held, self._band, self._last_delta,
                                    underlying=self._underlying)
@@ -1765,9 +1781,27 @@ class WebullChainBuilder:
         # yields its batches to the watch, which reads that lot between cycles from the same
         # window. Off by default in the constructor, so every other construction -- the tests, the
         # research replays -- sweeps exactly as before.
+        #
+        # LONG-TERM-WARM (4 Nov 2026): `warm_suspend_held`, not `held`. The held-watch record
+        # this trades away is read-only research evidence
+        # (`tests/test_nothing_in_the_trading_path_reads_the_held_watch_record`) -- no live
+        # decision depends on it -- while the warm tier is live new-candidate data for every
+        # strategy whose own target DTE sits past `hot_max_dte` (long-term's 14-90 days, since
+        # tonight's hot-band narrowing to 21 days, LONG-TERM-WARM's own prior entry). Suspending
+        # it for the research record's sake was free before tonight, because long-term's whole
+        # DTE range sat inside the old `hot_max_dte=45` and never needed the warm tier at all.
+        # It is no longer free: the live book showed `warm 0/0` on 155 of 254 cycles today (4 Nov
+        # 2026, `logs/tbot.err.log`), each one while a position -- that day, long-term's own
+        # first lot -- was held, which would have left long-term unable to find a SECOND
+        # candidate (R20/R21 allow more than one open lot) for as long as the first stayed open.
+        # app.py's `warm_suspend_held_provider` excludes a long-term-only lot from this check, so
+        # the warm sweep (and so long-term's own next candidate) keeps running while nothing but
+        # a long-term lot is held, and still suspends -- exactly as before -- the moment any
+        # short-dated lot (opening_drive/macd_rsi/strategy_space) is open, preserving the
+        # held-watch record for the holds it was actually measured against.
         warm_cap = self._warm_requests_per_cycle
         if self._suspend_warm_while_held:
-            suspended = bool(held)
+            suspended = bool(warm_suspend_held)
             if suspended:
                 warm_cap = 0
             if suspended != self._warm_suspended:

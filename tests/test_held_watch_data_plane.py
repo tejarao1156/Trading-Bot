@@ -314,6 +314,47 @@ def test_the_warm_sweep_yielded_nothing_to_the_watch_while_a_lot_was_held(tmp_pa
     assert kept["builder"].last_cycle_stats["warm_asked"] == 120
 
 
+def test_the_warm_sweep_resumed_while_only_a_long_term_lot_was_held(tmp_path: Path):
+    """LONG-TERM-WARM (4 Nov 2026): ``warm_suspend_held_provider`` decides suspension
+    separately from ``held_provider``. app.py passes a set that excludes a long-term-only lot,
+    so the warm sweep -- and so long-term's own search for a second candidate -- keeps running
+    while nothing but a long-term lot is held, even though that lot still gets the unconditional
+    hot-tier guarantee `held_provider` gives every held position (CLAUDE.md "a contract already
+    owned must never go unquoted").
+
+    Before this fix the two providers did not exist separately: `warm_suspend_held` fell back to
+    the full `held` set, so a long-term-only lot suspended warm exactly like a short-dated one --
+    the regression tonight's hot-band narrowing (21 DTE) exposed, since long-term's own target
+    (28 DTE) now lives in the warm tier it would have been starved of.
+    """
+    rows, quotes = _book(**TIGHT)
+    held_syms = sorted(quotes)[100:103]
+
+    def _fetch_once(*, warm_suspend_held):
+        tl = Timeline()
+        reader = WatchReader(tl, quotes, rows)
+        builder = WebullChainBuilder(
+            reader, tmp_path / f"case-{len(warm_suspend_held)}", budget_s=600.0,
+            clock=tl, wall_clock=tl.wall,
+            rate_ledger_dir=tmp_path / f"case-{len(warm_suspend_held)}" / "rate",
+            held_provider=lambda: held_syms,
+            warm_suspend_held_provider=lambda: warm_suspend_held,
+            suspend_warm_while_held=True)
+        assert builder.fetch(tl.wall()) is not None, builder.last_refusal
+        return builder
+
+    # A long-term-only lot: app.py's provider excludes it, so warm_suspend_held is empty even
+    # though held_syms (the hot-tier guarantee) is not.
+    long_term_only = _fetch_once(warm_suspend_held=())
+    assert long_term_only.last_cycle_stats["warm_asked"] == 120, (
+        "a long-term-only lot suspended the warm sweep")
+
+    # A short-dated lot: app.py's provider keeps it, reproducing the pre-fix behaviour exactly.
+    short_dated = _fetch_once(warm_suspend_held=frozenset(held_syms))
+    assert short_dated.last_cycle_stats["warm_asked"] == 0, (
+        "a short-dated lot no longer suspended the warm sweep")
+
+
 def test_the_watch_spent_more_than_its_own_ceiling_beside_a_scan_that_left_room(tmp_path: Path):
     """The ceiling is the watch's own: 12 in any 60 s however much room the scan leaves. The
     roomy scan leaves 27 and a watch ticking every two seconds (the fastest a row may ask for)
