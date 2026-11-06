@@ -520,7 +520,8 @@ BOUNDS: dict[str, tuple[float, float]] = {
     # LONG-TERM (27 Oct 2026): the operator's long-term strategy on paper. Every numeric dial is
     # declared ONCE in `config.LONG_TERM_RANGES` and read by both doors (and by
     # `compute.long_term._RANGES`, which a test holds equal). The fire count is a whole number,
-    # as the drive's and MACD/RSI's are, from 1 to 5; `long_term_enabled` is the switch (no
+    # as the drive's and MACD/RSI's are, from 1 to 10 (widened from 1-5 on 5 Nov 2026,
+    # LONG-TERM-FIRES-10 -- see CLAUDE.md section 4); `long_term_enabled` is the switch (no
     # bound here, as `macd_rsi_enabled` has none).
     "long_term_capital_dollars": LONG_TERM_RANGES["long_term_capital_dollars"],
     "long_term_max_cost_per_contract": LONG_TERM_RANGES["long_term_max_cost_per_contract"],
@@ -531,7 +532,7 @@ BOUNDS: dict[str, tuple[float, float]] = {
     "long_term_stop_fraction": LONG_TERM_RANGES["long_term_stop_fraction"],
     "long_term_max_hold_days": LONG_TERM_RANGES["long_term_max_hold_days"],
     "long_term_event_flatten_lead_days": LONG_TERM_RANGES["long_term_event_flatten_lead_days"],
-    "long_term_max_fires_per_day": (1, 5),
+    "long_term_max_fires_per_day": (1, 10),
     # STRATEGY-SPACE (3 Nov 2026): the gate's three numbers are declared ONCE in
     # `config.STRATEGY_SPACE_RANGES` and read by both doors. The day's order count is a whole
     # number from 0 (no orders; shadow tracking is the mode's job) to 15, as the other

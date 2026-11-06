@@ -1728,10 +1728,11 @@ DEFAULTS: dict[str, Any] = {
     # 45 calendar days gives genuine room past "a month" without an open-ended position the
     # account can never close of its own accord. Bounds 14-90.
     "long_term_max_hold_days": 45,
-    # This strategy's OWN daily-fire cap (an int, 1-5), decoupled from R16's `max_trades_per_day`
-    # (which Friday-mode set to 1 for the OTHER proposers): a long-term fill must not compete
-    # with the drive's or MACD/RSI's one trade a day for the same slot, in either direction.
-    "long_term_max_fires_per_day": 2,
+    # This strategy's OWN daily-fire cap (an int, 1-10 since LONG-TERM-FIRES-10, 5 Nov 2026;
+    # 1-5 before that), decoupled from R16's `max_trades_per_day` (which Friday-mode set to 1
+    # for the OTHER proposers): a long-term fill must not compete with the drive's or MACD/RSI's
+    # one trade a day for the same slot, in either direction.
+    "long_term_max_fires_per_day": 10,
     # How many calendar days before a known Tesla earnings or deliveries date this strategy
     # flattens, WITHOUT the same-day-close exemption R17-SAME-DAY gives other proposers: a
     # multi-week hold cannot promise to be flat the same day a risk is identified. Bounds 1-10.

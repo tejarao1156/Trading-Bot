@@ -496,6 +496,29 @@ request conflicts with one, say so before building.
   is two rows to **set**, not clear: `strategy_space_enabled` false and `strategy_space_mode`
   "shadow" (or the `TBOT_*` lines), then a restart; the key is new, so nothing needs clearing by
   name at deployment. Detail: `docs/strategy-space.md`.
+  *Long-term fire cap widened, 2026-11-05 (LONG-TERM-FIRES-10), paper account only:* the
+  operator, after watching the long-term strategy's 3rd and 4th real trades both win today (TSLA
+  11/20 $350 put +$199.86, TSLA 11/20 $357.50 put +$124.86, both long_term_target exits) and then
+  being told its daily fire cap (`long_term_max_fires_per_day`, R20) had closed it out for the
+  rest of the session, asked (his words, 5 Nov 2026): "Oh, why don't you do it at 10? Why don't
+  you increase it to 10?" The number he was hitting was never a settings row sitting below a
+  wider ceiling -- it WAS the ceiling: bounded 1-5 in both doors
+  (`tbot.storage.config_table.BOUNDS`, `tbot.compute.long_term._FIRES_BOUND`) since LONG-TERM
+  shipped on 27 Oct 2026, deliberately lower than `macd_rsi_max_fires_per_day` and
+  `opening_drive_max_fires_per_day` (1-15 each) because long-term was the newest, least-tested
+  strategy here. Both doors' bound, and the shipped paper default, now read 1-10 / 10.
+  **Not claimed: any edge.** The strategy's entire real record is still 4 trades (net +$299.48
+  after today, against -$25.24 from its first 2 on 4 Nov); CLAUDE.md section 5's 30-trade floor
+  is nowhere close, and two wins change nothing about that -- this raises how often the strategy
+  may be wrong exactly as much as how often it may be right. R21's own $2,000 capital envelope
+  and the live R2/R15/R7 checks are unchanged and still apply to every fill, up to 10 a day.
+  **Paper only, and enforced:** `LONG_TERM_PINNED` already runs a prod profile, or any
+  real-money venue's credentials, with `long_term_enabled` false, so this cap is moot there
+  regardless. Rollback needs no deploy and is one row to **set**, not clear:
+  `long_term_max_fires_per_day` 1 (`LONG_TERM_ROLLBACK`, unchanged by this edit), then a restart;
+  reverting the ceiling itself back to 5 needs a code change, not a settings row. Files:
+  `src/tbot/compute/long_term.py`, `src/tbot/storage/config_table.py`, `src/tbot/config.py`.
+  Tests: `tests/test_long_term_config.py`, `tests/test_long_term_compute.py`.
 - **Account state is recomputed for every candidate, never once per tick.** Cash
   and the day's friction move as orders fill. A single snapshot let six orders
   through on a budget with room for fewer.

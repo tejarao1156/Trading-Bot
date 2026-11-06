@@ -23,7 +23,7 @@ def test_every_numeric_key_is_bounded_in_both_doors():
         assert key in BOUNDS, f"{key} has no settings-table bound"
         assert BOUNDS[key] == LONG_TERM_RANGES[key]
     assert "long_term_max_fires_per_day" in BOUNDS
-    assert BOUNDS["long_term_max_fires_per_day"] == (1, 5)
+    assert BOUNDS["long_term_max_fires_per_day"] == (1, 10)
 
 
 def test_the_paper_defaults_match_the_operators_numbers():
@@ -39,7 +39,7 @@ def test_the_paper_defaults_match_the_operators_numbers():
     # silent reversion to the unreviewed first guess is caught.
     assert DEFAULTS["long_term_stop_fraction"] == 0.20
     assert 14 <= DEFAULTS["long_term_max_hold_days"] <= 90
-    assert 1 <= DEFAULTS["long_term_max_fires_per_day"] <= 5
+    assert 1 <= DEFAULTS["long_term_max_fires_per_day"] <= 10
 
 
 def test_a_prod_profile_kept_long_term_disabled_whatever_a_row_or_a_line_says():

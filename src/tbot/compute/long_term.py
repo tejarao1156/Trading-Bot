@@ -139,7 +139,7 @@ configuration is checked here; a bad value falls back to the SHIPPED default and
 never to whatever the bad value would have meant."""
 
 _FIRES_KEY = "long_term_max_fires_per_day"
-_FIRES_BOUND = 5
+_FIRES_BOUND = 10
 
 _REPORTED: set[tuple[str, str]] = set()
 

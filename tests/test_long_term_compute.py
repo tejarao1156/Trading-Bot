@@ -94,7 +94,7 @@ def test_a_bad_fires_cap_refuses_rather_than_loosens():
     assert profile_from_config({"long_term_max_fires_per_day": "x"}).max_fires_per_day == 0
     assert profile_from_config({"long_term_max_fires_per_day": 2.5}).max_fires_per_day == 0
     # Over the bound is held AT the bound, never loosened past it.
-    assert profile_from_config({"long_term_max_fires_per_day": 999}).max_fires_per_day == 5
+    assert profile_from_config({"long_term_max_fires_per_day": 999}).max_fires_per_day == 10
 
 
 def test_long_term_ranges_match_the_doors(monkeypatch=None):
