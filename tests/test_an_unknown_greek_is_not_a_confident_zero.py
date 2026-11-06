@@ -618,9 +618,18 @@ def test_the_page_renders_an_unknown_gex_as_an_em_dash():
     A serialiser that starts emitting null against a renderer that prints
     `$NaNM` has moved the defect rather than fixed it. `mm()` is the function
     `index.html` formats this column with.
+
+    UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the Market tab's
+    "Busiest contracts" week table, the gamma-by-strike panel and the rest of the Market tab's
+    contract-table detail along with the tab itself -- only "open positions" survives, folded
+    into Paper Trading. `mm` is left defined (it has no caller left on the page, but the null
+    handling this test guards is a property of the function itself, worth keeping provable even
+    while nothing currently draws with it) and still renders a null as an em dash; the week
+    table's own `mm(r.gex)` call site is gone with the table.
     """
     page = (pathlib.Path(__file__).resolve().parents[1]
             / "src" / "tbot" / "web" / "static" / "index.html").read_text()
     assert 'const mm=v=>v==null?"—"' in page, (
         "index.html no longer renders a null GEX as an em dash")
-    assert "mm(r.gex)" in page, "the week table stopped formatting gex with mm()"
+    assert "mm(r.gex)" not in page, "the week table's gex formatting should be gone with the table"
+    assert 'id="week"' not in page, "the week table's markup should be gone"

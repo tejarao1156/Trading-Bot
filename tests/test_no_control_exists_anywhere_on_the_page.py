@@ -42,8 +42,7 @@ def _split(html: str) -> tuple[str, str]:
     return markup, strip_comments("\n".join(scripts))
 
 
-TAB_NAMES = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq",
-             "learning", "system", "features", "strategies")   # the MACD/RSI pages sit after Market: one tab each; Strategies is last
+TAB_NAMES = ("paper", "shadow")   # UI-8 step 1 (2026-11-05): twelve tabs down to two
 
 
 def _nav_violations(tag: str, attrs: str, template: bool = False) -> list[str]:
@@ -232,17 +231,17 @@ def test_the_page_gained_a_control_that_acts_on_the_bot():
     that opens a window -- each is exactly what the widening must not have let
     through. Every one must produce a violation.
     """
-    nav_link = '<a class="tab" data-tab="home" href="#home">Home</a>'
+    nav_link = '<a class="tab" data-tab="paper" href="#paper">Paper Trading</a>'
     assert nav_link in PAGE, "premise: the markup the mutations replace is still there"
     mutants = {
-        "a tab link to a path": nav_link.replace('href="#home"', 'href="/api/halt/clear"'),
-        "a tab link to another site": nav_link.replace('href="#home"', 'href="https://x.test/#home"'),
-        "an anchor with no data-tab": '<a class="tab" href="#home">Home</a>',
+        "a tab link to a path": nav_link.replace('href="#paper"', 'href="/api/halt/clear"'),
+        "a tab link to another site": nav_link.replace('href="#paper"', 'href="https://x.test/#paper"'),
+        "an anchor with no data-tab": '<a class="tab" href="#paper">Paper Trading</a>',
         "an anchor to a path with no data-tab": '<a href="/api/halt/clear">halt</a>',
-        "data-tab on a div": '<div class="tab" data-tab="home">Home</div>',
-        "data-tab on a button": '<button class="tab" data-tab="home">Home</button>',
-        "data-tab and href that disagree": nav_link.replace('href="#home"', 'href="#trades"'),
-        "a tab that is not a tab": nav_link.replace('data-tab="home" href="#home"',
+        "data-tab on a div": '<div class="tab" data-tab="paper">Paper Trading</div>',
+        "data-tab on a button": '<button class="tab" data-tab="paper">Paper Trading</button>',
+        "data-tab and href that disagree": nav_link.replace('href="#paper"', 'href="#shadow"'),
+        "a tab that is not a tab": nav_link.replace('data-tab="paper" href="#paper"',
                                                     'data-tab="halt" href="#halt"'),
         "a tab link with a click handler": nav_link.replace("<a ", '<a onclick="go()" '),
         "a tab link that opens a window": nav_link.replace("<a ", '<a target="_blank" '),

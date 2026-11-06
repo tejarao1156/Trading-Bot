@@ -78,8 +78,7 @@ def _two_refreshes(tmp_path, second: dict) -> dict:
     return run_page(f"""
 __responses={js(GOOD)};
 await refresh();
-const first={{spot:__els['c-spot'].textContent,
-             acct:__els['account'].innerHTML, week:__els['week'].innerHTML}};
+const first={{spot:__els['c-spot'].textContent}};
 __responses={js(second)};
 await refresh();
 __out={{first, spot:__els['c-spot'].textContent,
@@ -87,10 +86,8 @@ __out={{first, spot:__els['c-spot'].textContent,
         acct:__els['account'].innerHTML,
         friction:__els['frictiontext'].textContent,
         bar:__els['frictionbar'].style.width,
-        gex:__els['gex'].innerHTML, acc:__els['c-acc'].textContent,
+        acc:__els['c-acc'].textContent,
         accuracy:__els['accuracy'].innerHTML,
-        news:__els['news-unsched'].innerHTML,
-        week:__els['week'].innerHTML, forward:__els['forward'].innerHTML,
         paths:__els['learnpaths'].innerHTML}};
 """, tmp_path=tmp_path)
 
@@ -99,10 +96,20 @@ def test_a_dead_feed_does_not_leave_the_last_spot_account_and_accuracy_on_screen
         tmp_path):
     """The defect exactly: one good refresh, then the market, account,
     confidence, news and learning endpoints stop answering while status still
-    does."""
+    does.
+
+    UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the GEX map, the News
+    tab's cards and the Market tab's contract tables (week/forward) along with the tabs that
+    held them -- `renderPutCall`/`renderNewsFeed` and the gamma/week/forward rendering are no
+    longer called from `paint()` at all, so there is nothing for a dead feed to leave stale on
+    them any more (they are never drawn in the first place, on the good refresh or the dead
+    one). The still-live panels this defect could still reach -- the header's spot chip, the
+    account panel, the friction bar, the data-accuracy chip (now in Paper Trading's trust strip)
+    and the per-strategy grading table (now on Shadow/Learning) -- are checked below exactly as
+    before.
+    """
     out = _two_refreshes(tmp_path, {"/api/status": GOOD["/api/status"]})
     assert "352.47" in out["first"]["spot"], "the harness drew nothing to begin with"
-    assert "OLDWEEK" in out["first"]["week"], "the harness drew no contracts to begin with"
     assert "352.47" not in out["spot"], "the header kept a price nothing re-read"
     assert "dead" in out["spotCls"]
     assert "1,234.56" not in out["acct"] and "987.65" not in out["acct"], \
@@ -110,13 +117,8 @@ def test_a_dead_feed_does_not_leave_the_last_spot_account_and_accuracy_on_screen
     assert "did not answer" in out["acct"]
     assert out["friction"] == "" and out["bar"] in ("0%", ""), \
         "the friction bar kept its last fill"
-    assert "350" not in out["gex"], "the GEX map kept its last strikes"
     assert "good" not in out["acc"], "the data-accuracy chip kept its grade"
     assert "good" not in out["accuracy"]
-    assert "OLD HEADLINE" not in out["news"], "the news cards kept their stories"
-    assert "did not answer" in out["news"]
-    assert "OLDWEEK" not in out["week"] and "OLD FORWARD" not in out["forward"], \
-        "the contract tables kept the last refresh's rows"
     assert "opening_drive" not in out["paths"], \
         "the grading table kept the last paths it drew"
 

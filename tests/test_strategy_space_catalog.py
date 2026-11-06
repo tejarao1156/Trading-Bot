@@ -185,10 +185,13 @@ def test_the_bot_strategies_read_a_tab_or_endpoint_that_does_not_exist():
 
 # Which tab each bot strategy links to. A tab that exists is not enough: remapping BOT-DESK
 # from "learning" to "home" passed a test that only asked whether the tab was a tab.
-TAB_OF = {"BOT-DRIVE": "home", "BOT-MACDRSI": "home", "BOT-LONGTERM": "home",
-          "BOT-DESK": "learning"}
+# UI-8 step 1 (2026-11-05): twelve tabs became two ("paper", "shadow"); the opening drive,
+# MACD/RSI and the long-term strategy each have their real panel on Paper Trading, the signal
+# desk's ranking table sits on Shadow/Learning.
+TAB_OF = {"BOT-DRIVE": "paper", "BOT-MACDRSI": "paper", "BOT-LONGTERM": "paper",
+          "BOT-DESK": "shadow"}
 # The element that shows each strategy on the page. The opening drive is a chip in the header,
-# above every pane, so it is visible on all tabs and its natural home is Home.
+# above every pane, so it is visible on all tabs and its natural home is Paper Trading.
 SHOWN_BY = {"BOT-MACDRSI": 'id="macdrsi-sec"', "BOT-LONGTERM": 'id="t-longterm"',
             "BOT-DESK": 'id="t-signals"'}
 

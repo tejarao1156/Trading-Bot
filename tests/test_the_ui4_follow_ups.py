@@ -130,8 +130,12 @@ def test_the_environment_switches_were_not_visible_without_scrolling(browser, tm
     visible area before anyone scrolls it."""
     real = served_switches(tmp_path)
     env_names = [r["env"] for r in real["rows"] if r["kind"] == "environment"]
-    page, errors, _ = open_page(browser, width, height, tab="system",
+    page, errors, _ = open_page(browser, width, height, tab="paper",
                                 routes=routes_for_the_tabs(**{"/api/switches": real}))
+    # UI-8 step 1 (2026-11-05): the Switches table now sits inside the trust strip's
+    # collapsed-by-default <details>; open it to measure it, same as a reader would who
+    # clicked to see it.
+    page.evaluate("() => { document.getElementById('trust-detail').open = true; }")
     m = page.evaluate("""(names) => {
       const table = document.querySelector('#switches').closest('table');
       const box = table.parentElement; const b = box.getBoundingClientRect();

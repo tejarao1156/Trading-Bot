@@ -480,9 +480,10 @@ SPECS: tuple[SignalSpec, ...] = (
 )
 
 # The bot's own strategies, for display only. `tab` is a TABS id of src/tbot/web/static/
-# index.html. The opening drive is a chip in the page header, visible on every tab, and its
-# natural home is Home; the signal desk's table sits in the Learning tab; MACD/RSI and the
-# long-term strategy have sections on Home.
+# index.html. UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the dashboard
+# from twelve tabs to two ("paper", "shadow"); the opening drive, MACD/RSI and the long-term
+# strategy each have their real panel on Paper Trading, and the signal desk's ranking table sits
+# on Shadow/Learning.
 BOT_STRATEGIES: tuple[BotStrategy, ...] = (
     BotStrategy(
         id="BOT-DRIVE", title="Opening drive",
@@ -491,23 +492,23 @@ BOT_STRATEGIES: tuple[BotStrategy, ...] = (
               "and let the existing exit rules manage it out. The setting "
               "opening_drive_max_fires_per_day limits this to 15 times a day on paper and "
               "once a day on a prod profile.",
-        endpoint="/api/opening_drive", tab="home"),
+        endpoint="/api/opening_drive", tab="paper"),
     BotStrategy(
         id="BOT-MACDRSI", title="MACD/RSI reversal (paper)",
         logic="On the newest closed five-minute bar, buy a call when RSI(14) is at or under "
               "30 and the MACD(12,26,9) histogram is below zero and has just turned up (the "
               "put is the mirror), and ignore flat markets.",
-        endpoint="/api/macd_rsi", tab="home"),
+        endpoint="/api/macd_rsi", tab="paper"),
     BotStrategy(
         id="BOT-LONGTERM", title="Long-term strategy (paper)",
         logic="Hold a TSLA call or put for weeks, not minutes: a contract of at most $1,000, "
               "14 to 90 days to expiry, sold for a profit of about 15%.",
-        endpoint="/api/long_term", tab="home"),
+        endpoint="/api/long_term", tab="paper"),
     BotStrategy(
         id="BOT-DESK", title="Signal desk",
         logic="Runs the lab's own direction generators (conviction, momentum, mean reversion, "
               "MACD cross, negative gamma) live and ranks them every cycle.",
-        endpoint="/api/signals", tab="learning"),
+        endpoint="/api/signals", tab="shadow"),
 )
 
 _ENTRY_BY_ID = {e.id: e for e in CATALOG}

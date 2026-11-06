@@ -658,22 +658,25 @@ def test_every_field_the_panel_reads_is_served_by_the_endpoint(snapshot, now):
         _page_reads("s") - set(story))
 
 
-def test_the_page_fetches_the_endpoint_and_renders_it(snapshot, now):
-    """A component that is built, tested and never called is not a feature.
+def test_the_page_fetches_the_endpoint_but_no_longer_renders_it(snapshot, now):
+    """UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the News tab,
+    including this panel's own markup -- deliberately, not the "built, tested, never called"
+    accident this test used to guard against (the reflection log had no writer and the
+    calibrator had no caller, both with passing tests, and neither was a stated decision).
 
-    The reflection log had no writer and the calibrator had no caller, both
-    with passing tests. This walks the call path: the endpoint is fetched
-    inside `refresh()`, its result is passed to the renderer, and the renderer
-    has an element to render into.
+    The endpoint is still fetched unconditionally in `refresh()`: `renderCalChip` (the header's
+    c-cal chip) reads `nw.calendar` and the cycle log reads `n2t.cycle_seconds` for its timing
+    column, both unrelated to this panel. `renderNewsToTrade` is left defined (its own tests
+    below exercise it directly) but is no longer called, and its markup is gone.
     """
     src = script_source()
     assert ENDPOINT in src, "the page never fetches the endpoint"
     refresh = src.split("async function refresh(")[1]
     assert f'get("{ENDPOINT}")' in refresh
-    assert "renderNewsToTrade(n2t" in refresh      # UI-2b adds the listed-stories argument
+    assert "renderNewsToTrade(n2t" not in refresh
     html = INDEX.read_text(encoding="utf-8")
     for element in ('id="n2t"', 'id="t-n2t"', 'id="n2thead"', 'id="n2tnote"'):
-        assert element in html, element
+        assert element not in html, element
 
 
 # -------------------------------------------------------------- escaping

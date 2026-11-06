@@ -42,12 +42,18 @@ def test_the_fixture_says_where_it_came_from():
 
 
 def test_the_new_page_against_the_old_api_did_not_blank_every_panel(tmp_path):
+    """UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut "cap-week",
+    "cap-fwd", "upcoming", "potential" and "t-pot" along with the tabs that held them (the
+    Market tab's contract-table detail and the News tab); none of them is drawn by a real
+    refresh any more, so none is checked here any more either -- the still-live ids below cover
+    the same "one malformed/missing panel must not blank its neighbours" property this test is
+    named after."""
     routes = load_pre_ui7_fixture()
     out = run(tmp_path, routes, "Object.fromEntries("
               "['c-live','c-open','c-cal','c-ext','c-chain','c-pnl-day','c-pnl-all',"
-              "'pairasof','positions','potential','shadow','deskline','refusalwriter',"
-              "'daysorphans','calendar','floatbasis','account','cap-week','cap-fwd',"
-              "'trades','t-trades','refusals','blockers','upcoming','t-pot'].map("
+              "'pairasof','positions','shadow','deskline','refusalwriter',"
+              "'daysorphans','floatbasis','account',"
+              "'trades','t-trades','refusals','blockers'].map("
               "id=>[id,{t:__els[id].textContent,h:__els[id].innerHTML,"
               "cls:__els[id].className,hidden:__els[id].hidden}]))")
     assert out["c-live"]["t"] in ("live", "starting up") or "stale" in out["c-live"]["t"], (
@@ -61,7 +67,6 @@ def test_the_new_page_against_the_old_api_did_not_blank_every_panel(tmp_path):
     assert out["c-cal"]["hidden"] is False
     assert "not served by this process yet" in out["floatbasis"]["t"]
     assert "basis label not served by this process yet" in out["account"]["h"]
-    assert "not served by this process yet" in out["cap-week"]["t"]
     assert "not shown" in out["refusalwriter"]["h"], "the missing Today count was hidden"
     # The chain chip keeps the OLD rule, and the extended-hours chip is never hidden.
     assert out["c-ext"]["hidden"] is False
@@ -77,19 +82,23 @@ def test_the_new_page_against_the_old_api_did_not_blank_every_panel(tmp_path):
 
 
 def test_one_panel_that_threw_blanked_the_header(tmp_path):
-    """Two panels handed a malformed answer: `/api/potential` (drawn BEFORE the
-    header code) and `/api/shadow`. Neither may stop `c-live` being drawn, and
-    each says so where it failed."""
+    """A panel handed a malformed answer, `/api/shadow` (drawn BEFORE the header code), may not
+    stop `c-live` being drawn, and says so where it failed.
+
+    UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05): `/api/potential` was this
+    test's other malformed panel, `renderPotential` (it is no longer called from `paint()` at
+    all, so it cannot throw there any more; it is left defined, with its own direct unit tests
+    elsewhere, e.g. test_the_potential_box_states_what_it_did_not_list in
+    test_dashboard_render.py)."""
     routes = {"/api/status": status(), "/api/market": market(),
-              "/api/potential": {"available": True, "rows": 7, "counts": 3},
               "/api/shadow": {"available": True, "by_signal": [None], "definition": 1}}
     out = run(tmp_path, routes,
               "{live:__els['c-live'].textContent, upd:__els['c-updated'].textContent,"
-              " pot:__els['potential'].innerHTML, sh:__els['shadow'].innerHTML}")
+              " sh:__els['shadow'].innerHTML}")
     assert out["live"] == "live", "one malformed panel blanked the header"
     assert out["upd"].endswith(" ET")
-    assert "failed to draw" in out["pot"] and "failed to draw" in out["sh"]
-    assert "TypeError" in out["pot"] and "TypeError" in out["sh"]
+    assert "failed to draw" in out["sh"]
+    assert "TypeError" in out["sh"]
 
 
 def test_every_ui7_panel_that_threw_left_the_header_and_its_neighbours_drawn(tmp_path):
@@ -139,22 +148,40 @@ __out={chip:__els['c-open'].textContent, cls:__els['c-open'].className,
     assert "this panel failed to draw: Error" in out["panel"]
 
 
+# UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05): these renderers are left
+# defined -- each has its own direct unit tests elsewhere -- but are no longer called from
+# `paint()`/`refresh()` at all, so the ids they write to never actually run in a browser either
+# (the whole function body is dead code from the page's own point of view, not merely missing
+# markup). Excluded by name, not by id, so a renderer that returns to service and still writes
+# to a missing id is caught again immediately.
+ORPHANED_RENDERERS = (
+    "renderBars", "calendarBlock", "renderCostAlt", "renderEventStudy", "renderForecast",
+    "renderNewsFeed", "renderNewsToTrade", "renderPotential", "renderPutCall",
+    "renderPrecedent", "renderResearchDaily", "renderWatchlist",
+)
+
+
 def test_every_id_the_page_writes_exists_in_the_markup():
     """`tests/page_harness.py`'s `__els` Proxy INVENTS any element id, so a
     renderer writing to a missing id passes in node and throws in a browser."""
     html = INDEX.read_text(encoding="utf-8")
     markup_ids = set(re.findall(r'\bid="([^"]+)"', html))
-    written = set(re.findall(r'\$\(\s*"([A-Za-z0-9_-]+)"\s*\)', script_code()))
-    written |= set(re.findall(r'getElementById\(\s*"([A-Za-z0-9_-]+)"\s*\)', script_code()))
+    code = script_code()
+    for name in ORPHANED_RENDERERS:
+        code = code.replace(_renderer_source(code, name), "")
+    written = set(re.findall(r'\$\(\s*"([A-Za-z0-9_-]+)"\s*\)', code))
+    written |= set(re.findall(r'getElementById\(\s*"([A-Za-z0-9_-]+)"\s*\)', code))
     # Dynamic ids the page builds itself (`why-0`, `why-1`, ...) are prefixes.
     missing = sorted(i for i in written if i not in markup_ids and not i.startswith("why-"))
     assert not missing, f"the page writes to ids that are not in the markup: {missing}"
-    for new in ("pair", "pairasof", "t-pos", "positions-scroll", "potential-scroll",
-                "potlearned", "c-open", "c-cal", "deskline", "daysorphans", "shadow",
-                "t-shadow", "shadownote", "shadowstatus", "refusalwriter", "calendar",
+    # "potential-scroll"/"potlearned" (the candidates column) and "calendar" (the News tab)
+    # were cut with their tabs in the same redesign; they are no longer must-exist ids.
+    for new in ("pair", "pairasof", "t-pos", "positions-scroll",
+                "c-open", "c-cal", "deskline", "daysorphans", "shadow",
+                "t-shadow", "shadownote", "shadowstatus", "refusalwriter",
                 "floatbasis"):
         assert f'id="{new}"' in html, new
-    for gone in ("closed", "rejections"):
+    for gone in ("closed", "rejections", "potential-scroll", "calendar"):
         assert f'id="{gone}"' not in html, gone
 
 
@@ -200,11 +227,17 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
                          ("signalDeskBlock",): [
                              "entries", "line", "age_s", "crash", "cycles_scanned",
                              "oldest_scanned_at"]},
+        # UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the News tab's
+        # "Known ahead" list, the one reader `confirmed`/`source` had (inline code inside
+        # `paint()`, not a separate function the way `calendarBlock`/`renderCalChip` are) --
+        # both fields are still served (/api/news.upcoming[].confirmed/.source, proved by
+        # test_an_unconfirmed_date_was_listed_as_if_it_were_known in
+        # test_the_calendar_warning_had_only_a_log_for_a_reader.py) but no longer read by
+        # anything on the page, which is the correctly-named state for a field whose only
+        # reader was cut on purpose, not forgotten.
         "/api/news": {("calendarBlock", "renderCalChip"): [
             "calendar", "covered", "warning", "lapse",
-            "refuses_new_positions_when_blind"],
-            ("paint",): [("confirmed", r"\be\.confirmed\b"),
-                           ("source", r"\be\.source\b")]},
+            "refuses_new_positions_when_blind"]},
         "/api/contracts": {("ctxCaption", "pairCaption"): [
             "snapshot_ts", "age_at_least_s", "age_is_measured", "stale"]},
         "/api/market": {("chainChip",): ["age_reason"]},
@@ -276,12 +309,18 @@ def test_the_potential_fetch_asks_for_the_depth_and_the_trades_fetch_for_two_hun
 
 def test_a_lone_pair_region_survives_no_other_panel_answering(tmp_path):
     """Everything dead except status: the header, the region and the captions all
-    say what they cannot read, and nothing throws."""
+    say what they cannot read, and nothing throws.
+
+    UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the candidates
+    ("what it is looking at") column beside open positions; `#potential` is no longer drawn by
+    a real refresh (see test_the_candidates_column_and_its_held_row_exception_are_cut in
+    test_open_positions_and_candidates_side_by_side.py), so only the surviving "open positions"
+    half is checked here now.
+    """
     out = run(tmp_path, {"/api/status": status()},
               "{pos:__els['positions'].innerHTML, cap:__els['pairasof'].textContent,"
-              " capcls:__els['pairasof'].className, open:__els['c-open'].textContent,"
-              " pot:__els['potential'].innerHTML}")
-    assert "did not answer" in out["pos"] and "did not answer" in out["pot"]
+              " capcls:__els['pairasof'].className, open:__els['c-open'].textContent}")
+    assert "did not answer" in out["pos"]
     assert "/api/market did not answer" in out["cap"]
     assert "warn" in out["capcls"]
     assert "no reading" in out["open"]
