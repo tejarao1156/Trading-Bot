@@ -766,8 +766,7 @@ def test_the_reader_counted_boxes_the_catalogue_does_not_have():
 SP_IDS = ["t-sp", "sp-asof", "sp-head", "sp-now", "sp-rank", "sp-boxes", "sp-note"]
 READ_ALL = ("__out=Object.fromEntries(" + js(SP_IDS) + ".map(i=>[i,{t:__els[i].textContent,"
             "h:__els[i].innerHTML,k:__els[i].className}]));")
-TABS = ("home", "trades", "graphs", "news", "market", "mwtsla", "mwspy", "mwqqq", "learning",
-        "system", "features", "strategies")
+TABS = ("paper", "shadow")   # UI-8 step 1 (2026-11-05): twelve tabs down to two
 EVIL = "<img src=x onerror=alert(1)>"
 EVIL_SCRIPT = "<script>alert(1)</script>"
 EVIL_ATTR = '" autofocus onfocus="alert(1)'
@@ -867,7 +866,7 @@ def test_the_tab_rendered_unescaped_strategy_text(tmp_path):
     assert len(links) == 4 and boxes.count("<a ") == 4, "a link other than the four nav links"
     assert all(a == b and a in TABS for a, b in links), links
     # the same view with nothing but the view's own text poisoned reaches the same four defaults
-    assert [a for a, _b in links] == ["home", "home", "home", "learning"]
+    assert [a for a, _b in links] == ["paper", "paper", "paper", "shadow"]
 
 
 # ---------------------------------------------------------------------------- no control
@@ -893,9 +892,11 @@ def test_the_page_offered_a_control(tmp_path):
             for a, b in NAV_LINK.findall(h):
                 assert a == b and a in TABS, (what, a, b)
             assert h.count("<a ") == len(NAV_LINK.findall(h)), (what, name)
-    # and the markup of the pane itself, from the file
+    # and the markup of the panel itself, from the file -- UI-8 step 1 (2026-11-05) folded the
+    # Strategies tab into Shadow/Learning as a collapsed drill-down, so there is no pane-strategies
+    # any more; the strategy_space section (sp-head/sp-now/sp-rank/sp-boxes) is the stable anchor.
     page = INDEX.read_text(encoding="utf-8")
-    pane = page[page.index('id="pane-strategies"'):page.index("</main>")]
+    pane = page[page.index('id="sp-head"'):page.index("</main>")]
     pane = re.sub(r"<!--.*?-->", "", pane, flags=re.S)
     assert not any(tag in pane.lower() for tag in forbidden)
     assert "<a " not in pane and " onclick" not in pane
@@ -903,20 +904,23 @@ def test_the_page_offered_a_control(tmp_path):
 
 # ---------------------------------------------------------------------------- lazy drawing
 def test_the_strategies_tab_drew_while_closed(tmp_path):
-    """The active tab and Home are drawn each poll; the rest wait to be opened and are then drawn
-    from the reads already in hand. Opening this tab makes no request of its own."""
-    pre = "window.location={hash:'#graphs'}; applyTab();"
+    """The active tab and Paper Trading are drawn each poll (UI-8 step 1, 2026-11-05: Paper
+    Trading is the tab that is always drawn, in the role Home used to hold); the rest wait to be
+    opened and are then drawn from the reads already in hand. Opening this tab makes no request
+    of its own. The strategy_space grid now folds into Shadow/Learning as a collapsed drill-down,
+    but a collapsed <details> still has its content in the DOM and still gets drawn normally."""
+    pre = "window.location={hash:'#paper'}; applyTab();"
     body = """
 const ids=__IDS__;
 const size=()=>Object.fromEntries(ids.map(i=>[i,(__els[i].innerHTML||__els[i].textContent||'').length]));
 const before=size();
 const n0=Object.values(__fetches).reduce((a,b)=>a+b,0);
-window.location={hash:'#strategies'}; onHashChange();
+window.location={hash:'#shadow'}; onHashChange();
 const n1=Object.values(__fetches).reduce((a,b)=>a+b,0);
 __out={before, after:size(), cur:currentTab, requests:n1-n0};""".replace("__IDS__", js(SP_IDS))
     out = go(tmp_path, page_routes(), body, pre=pre)
     assert all(v == 0 for v in out["before"].values()), f"drawn while closed: {out['before']}"
-    assert out["cur"] == "strategies"
+    assert out["cur"] == "shadow"
     assert all(v > 0 for v in out["after"].values()), f"not drawn when opened: {out['after']}"
     assert out["requests"] == 0, "opening the tab made a request"
 
@@ -1555,11 +1559,23 @@ def test_the_bot_boxes_invented_a_status_the_endpoints_did_not_serve(tmp_path):
     assert "switch unknown · — open · — closed trades" in unknown
 
 
+def test_a_bot_box_linked_to_a_valid_tab_that_differs_from_its_own(tmp_path):
+    """The view may name a tab for a bot box, and it is honored when it is one of this page's
+    tabs and not "shadow" (the tab the strategy_space grid itself is drawn on, since UI-8 step 1
+    folded the Strategies tab into Shadow/Learning -- a box cannot link to its own hosting tab).
+    BOT-DESK's own fallback is "shadow" (its real reading, /api/signals, lives there); naming
+    "paper" instead is honored over that fallback."""
+    p = strategies_payload()
+    next(b for b in p["boxes"] if b["id"] == "BOT-DESK")["tab"] = "paper"
+    boxes = go(tmp_path, page_routes(p))["sp-boxes"]["h"]
+    assert NAV_LINK.findall(box_html(boxes, "BOT-DESK")) == [("paper", "paper")]
+
+
 def test_a_bot_box_linked_to_something_that_is_not_a_tab(tmp_path):
-    """The view may name a tab for a bot box; it is used only when it is one of this page's tabs
-    (and not this tab itself). Anything else falls back to the tab that shows that strategy."""
-    cases = {"graphs": "graphs", "strategies": "home", "nonsense": "home", "": "home",
-             "../api/halt": "home", EVIL: "home", None: "home", 7: "home"}
+    """Anything that is not one of this page's two tabs, or is "shadow" itself, falls back to
+    the tab that shows that strategy ("paper" for BOT-DRIVE, the real strategy's own panel)."""
+    cases = {"shadow": "paper", "nonsense": "paper", "": "paper",
+             "../api/halt": "paper", EVIL: "paper", None: "paper", 7: "paper"}
     for given, expected in cases.items():
         p = strategies_payload()
         next(b for b in p["boxes"] if b["id"] == "BOT-DRIVE")["tab"] = given
@@ -1573,23 +1589,25 @@ def test_a_bot_box_the_page_did_not_know_was_given_a_status(tmp_path):
     and it links to a tab that exists."""
     p = strategies_payload()
     p["boxes"].append({"id": "BOT-NEW", "kind": "bot", "title": "A new strategy", "logic": "Does a thing.",
-                       "tab": "graphs"})
+                       "tab": "paper"})
     out = go(tmp_path, page_routes(p))
     boxes = out["sp-boxes"]["h"]
     new = box_html(boxes, "BOT-NEW")
     text = plain(new)
     assert "A new strategy" in text and "Does a thing." in text
     assert "No live reading is wired to this box." in text
-    assert NAV_LINK.findall(new) == [("graphs", "graphs")]
+    assert NAV_LINK.findall(new) == [("paper", "paper")]
     assert "Bot's own (5 of 4)" in plain(boxes), "the group did not say it holds more than the design"
     assert "5 of 4" not in plain(box_html(boxes, "BOT-DRIVE"))
 
 
 # ---------------------------------------------------------------------------- the markup agrees
 def test_a_tab_was_listed_in_three_places_and_missing_from_the_fourth():
-    """A tab exists in four places in index.html: the navigation, the CSS rule that shows its pane,
-    the ``TABS`` list the hash is checked against, and the pane itself. The Strategies tab is in
-    all four, in one order, and every id this tab writes sits inside its pane exactly once."""
+    """A tab exists in four places in index.html: the navigation, the CSS rule that shows its
+    pane, the ``TABS`` list the hash is checked against, and the pane itself. "shadow" (which
+    hosts the strategy_space grid as a collapsed drill-down since UI-8 step 1, 2026-11-05 --
+    there is no "Strategies" tab of its own any more) is in all four, in one order, and every id
+    the grid writes sits inside that one pane exactly once."""
     page = INDEX.read_text(encoding="utf-8")
     nav = re.search(r'<nav class="tabs".*?</nav>', page, re.S).group(0)
     nav_tabs = re.findall(r'<a class="tab" data-tab="(\w+)" href="#\1">', nav)
@@ -1599,10 +1617,11 @@ def test_a_tab_was_listed_in_three_places_and_missing_from_the_fourth():
     shown = re.findall(r'body\[data-tab="(\w+)"\] #pane-(\w+)', css)
     panes = re.findall(r'<div class="pane" id="pane-(\w+)" data-pane="(\w+)"', page)
     assert nav_tabs == listed == list(TABS), (nav_tabs, listed)     # the navigation and TABS: one order
+    assert "shadow" in listed
     assert sorted(t for t, _p in shown) == sorted(listed), shown      # the CSS rule: the same tabs
     assert all(t == p for t, p in shown) and all(i == d for i, d in panes)
     assert sorted(i for i, _d in panes) == sorted(listed)             # and one pane for each
-    pane = page[page.index('id="pane-strategies"'):page.index("</main>")]
+    pane = page[page.index('<div class="pane" id="pane-shadow"'):page.index("</main>")]
     pane_ids = re.findall(r'\bid="([^"]+)"', pane)
     written = set(re.findall(r'\$\(\s*"((?:sp-|t-sp)[A-Za-z0-9_-]*)"\s*\)', code))
     assert written == set(SP_IDS), written
@@ -1637,10 +1656,10 @@ def test_the_strategies_tab_made_a_request_of_its_own():
     block = code[code.index("const SP_FLOOR"):code.index("const READ_TIMEOUT_MS")]
     assert "get(" not in block and "fetch(" not in block
     paint = code.split("function paint(")[1]
-    for call in ('dr("strategies","sp-head",()=>renderSpHead(D.sp));',
-                 'dr("strategies","sp-now",()=>renderSpNow(D.sp));',
-                 'dr("strategies","sp-rank",()=>renderSpRank(D.sp),"row");',
-                 'dr("strategies","sp-boxes",()=>renderSpBoxes(D));'):
+    for call in ('dr("shadow","sp-head",()=>renderSpHead(D.sp));',
+                 'dr("shadow","sp-now",()=>renderSpNow(D.sp));',
+                 'dr("shadow","sp-rank",()=>renderSpRank(D.sp),"row");',
+                 'dr("shadow","sp-boxes",()=>renderSpBoxes(D));'):
         assert call in paint, call
 
 
@@ -1680,7 +1699,10 @@ def test_a_long_unbroken_value_pushed_the_strategies_tab_sideways(browser, width
     p["selector"]["last_no_pick"] = word
     p["evidence"]["note"] = word
     page, errors, _ = open_page(browser, width, height, routes_for_the_tabs(**{"/api/strategies": p}),
-                                tab="strategies")
+                                tab="shadow")
+    # UI-8 step 1 (2026-11-05): the grid sits inside a <details> collapsed by default; open it
+    # so its boxes are actually laid out (a collapsed panel's children have no box dimensions).
+    page.evaluate("() => { document.getElementById('sp-detail').open = true; }")
     m = page.evaluate("""() => ({sw: document.documentElement.scrollWidth,
         cw: document.documentElement.clientWidth,
         boxes: document.querySelectorAll('[data-box]').length,
@@ -1688,19 +1710,22 @@ def test_a_long_unbroken_value_pushed_the_strategies_tab_sideways(browser, width
               .map(b => b.dataset.box)})""")
     page.close()
     assert m["boxes"] == 54, m["boxes"]
-    assert m["sw"] == m["cw"], f"the Strategies tab scrolls sideways at {width}: {m}"
+    assert m["sw"] == m["cw"], f"the Shadow/Learning tab scrolls sideways at {width}: {m}"
     assert m["wide"] == [], f"these boxes overflow themselves at {width}: {m['wide'][:5]}"
     assert not errors, errors
 
 
 def test_the_strategies_tab_was_blank_or_hidden_in_a_real_browser(browser):
-    """The same page, the answered state, in Chromium: every id the tab writes is visible and
-    non-blank, the 54 boxes are on the page, the bot's own four link to tabs, and a stale view is
-    dimmed and says STALE where a reader looks first."""
+    """The same page, the answered state, in Chromium: every id the grid writes is visible and
+    non-blank once its <details> is open, the 54 boxes are on the page, the bot's own four link
+    to tabs, and a stale view is dimmed and says STALE where a reader looks first."""
     from tests.test_the_tabbed_page_in_a_real_browser import open_page, routes_for_the_tabs
 
-    page, errors, requests = open_page(browser, tab="strategies")
+    page, errors, requests = open_page(browser, tab="shadow")
     try:
+        # UI-8 step 1 (2026-11-05): the grid is a collapsed-by-default <details> drill-down;
+        # open it so the visibility checks below see its real state, not "collapsed".
+        page.evaluate("() => { document.getElementById('sp-detail').open = true; }")
         m = page.evaluate("""(ids) => ({
             shown: [...document.querySelectorAll('.pane')]
                    .filter(p => getComputedStyle(p).display !== 'none').map(p => p.dataset.pane),
@@ -1709,26 +1734,27 @@ def test_the_strategies_tab_was_blank_or_hidden_in_a_real_browser(browser):
             boxes: document.querySelectorAll('[data-box]').length,
             links: [...document.querySelectorAll('#sp-boxes a')]
                    .map(a => [a.dataset.tab, a.getAttribute('href')])})""", SP_IDS)
-        assert m["shown"] == ["strategies"]
+        assert m["shown"] == ["shadow"]
         for name, (visible, length) in m["ids"].items():
             assert visible and length > 0, f"#{name} is not visible or is blank"
         assert m["boxes"] == 54
-        assert m["links"] == [["home", "#home"], ["home", "#home"], ["home", "#home"],
-                              ["learning", "#learning"]]
+        assert m["links"] == [["paper", "#paper"], ["paper", "#paper"], ["paper", "#paper"],
+                              ["shadow", "#shadow"]]
         # following a bot box's link opens that tab and asks for nothing
         before = len(requests)
-        page.click('#sp-boxes a[data-tab="learning"]')
+        page.click('#sp-boxes a[data-tab="paper"]')
         page.wait_for_timeout(150)
         shown = page.evaluate("() => [...document.querySelectorAll('.pane')]"
                               ".filter(p => getComputedStyle(p).display !== 'none').map(p => p.dataset.pane)")
-        assert shown == ["learning"] and requests[before:] == []
+        assert shown == ["paper"] and requests[before:] == []
     finally:
         page.close()
     assert not errors, errors
     stale = strategies_payload(stale=True, stale_why="the view is 900 s old", age_s=900.0)
     page, errors, _ = open_page(browser, routes=routes_for_the_tabs(**{"/api/strategies": stale}),
-                                tab="strategies")
+                                tab="shadow")
     try:
+        page.evaluate("() => { document.getElementById('sp-detail').open = true; }")
         caption = page.inner_text("#sp-asof")
         opacity = page.evaluate("() => getComputedStyle(document.getElementById('sp-boxes')).opacity")
     finally:

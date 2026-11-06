@@ -14,8 +14,6 @@ Every test is named after the way it goes wrong.
 """
 from __future__ import annotations
 
-import re
-
 import pytest
 
 from tests import ui3_support as S
@@ -42,7 +40,7 @@ def browser():
 # ------------------------------------------------------------ (a) the trades table
 @pytest.mark.parametrize("width,height", [(1440, 900), (1280, 800), (1920, 1080)])
 def test_the_closed_trades_columns_sat_behind_a_scrollbar(browser, width, height):
-    page, errors, _requests = open_page(browser, width, height, tab="trades")
+    page, errors, _requests = open_page(browser, width, height, tab="paper")
     m = page.evaluate("""() => {
       const table = document.querySelector('#trades').closest('table');
       const box = table.parentElement;
@@ -70,7 +68,7 @@ def test_the_closed_trades_columns_sat_behind_a_scrollbar(browser, width, height
 def test_the_trades_table_kept_its_columns_on_a_phone(browser):
     """Full width is not a promise to fit a phone: it scrolls inside its own panel and
     never pushes the page sideways (the existing guarantee)."""
-    page, errors, _ = open_page(browser, 390, 844, tab="trades")
+    page, errors, _ = open_page(browser, 390, 844, tab="paper")
     sw = page.evaluate("() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]")
     page.close()
     assert not errors and sw[0] == sw[1]
@@ -87,8 +85,12 @@ def test_the_env_line_column_of_the_switches_sat_behind_a_scrollbar(browser, wid
     from tbot.web.api import DashboardState, _switches_payload
     from tests.test_the_tabbed_page_in_a_real_browser import routes_for_the_tabs
     real = _switches_payload(DashboardState(config=load_config({})), dt.datetime.now(dt.UTC))
-    page, errors, _ = open_page(browser, width, height, tab="system",
+    page, errors, _ = open_page(browser, width, height, tab="paper",
                                 routes=routes_for_the_tabs(**{"/api/switches": real}))
+    # UI-8 step 1 (2026-11-05): the Switches table now sits inside the trust strip's
+    # collapsed-by-default <details>; open it to measure it, same as a reader would who
+    # clicked to see it.
+    page.evaluate("() => { document.getElementById('trust-detail').open = true; }")
     m = page.evaluate("""() => {
       const table = document.querySelector('#switches').closest('table');
       const box = table.parentElement;
@@ -105,7 +107,7 @@ def test_the_env_line_column_of_the_switches_sat_behind_a_scrollbar(browser, wid
 
 
 # ------------------------------------------------------------ (b) not explained
-def test_the_not_explained_list_was_cut_off_in_its_scroll_box(browser, tmp_path):
+def test_the_not_explained_list_was_cut_off_in_its_scroll_box(tmp_path):
     why = [{"t": {"occ_symbol": "TSLA261002P00335000", "closed_at": "2026-09-28T15:40:00-04:00",
                   "net": -i - 0.12}, "why": f"reason number {i}"} for i in range(1, 13)]
     out = run_page(f"""
@@ -115,41 +117,16 @@ def test_the_not_explained_list_was_cut_off_in_its_scroll_box(browser, tmp_path)
     assert "max-height" not in out and 'class="scroll"' not in out, \
         "the list is inside a box that clips it"
     assert 'class="notexplained"' in out
-    # The markup above is only half of it: a style rule on the class, or on a parent
-    # box, can clip a list whose markup is clean. Draw 25 rows with the page's real
-    # stylesheet in a real browser and require the last row inside every box that clips
-    # (nothing to scroll to find the reason a trade was not explained).
-    page, errors, _ = open_page(browser, 1440, 900, tab="graphs")
-    m = page.evaluate("""() => {
-      const why = Array.from({length: 25}, (_, i) => ({t: {occ_symbol: 'TSLA261002P00335000',
-        closed_at: '2026-09-28T15:40:00-04:00', net: -(i + 1) - 0.12}, why: 'reason number ' + (i + 1)}));
-      const host = document.getElementById('gr-legs-unexplained');
-      host.innerHTML = notExplainedHtml({not: why, all: 30, sim: 0});
-      const list = host.querySelector('.notexplained');
-      const rows = [...list.querySelectorAll('tbody tr')];
-      const last = rows[rows.length - 1].getBoundingClientRect();
-      const clippers = [];
-      for (let el = list; el && el !== document.body && el !== document.documentElement;
-           el = el.parentElement) {
-        const cs = getComputedStyle(el);
-        const clips = cs.overflowY !== 'visible';
-        clippers.push({tag: el.tagName + (el.id ? '#' + el.id : '') + (el.className ? '.' + el.className : ''),
-          clips, maxHeight: cs.maxHeight, height: el.clientHeight, content: el.scrollHeight,
-          bottom: el.getBoundingClientRect().bottom});
-      }
-      return {rows: rows.length, lastBottom: last.bottom, clippers,
-              shown: getComputedStyle(list).display};
-    }""")
-    page.close()
-    assert not errors, errors
-    assert m["rows"] == 25 and m["shown"] != "none"
-    for c in m["clippers"]:
-        assert c["maxHeight"] == "none", f"{c['tag']} caps its height at {c['maxHeight']}"
-        if c["clips"]:
-            assert c["content"] <= c["height"] + 1, \
-                f"{c['tag']} holds {c['content']}px in {c['height']}px: the list is cut off"
-            assert m["lastBottom"] <= c["bottom"] + 1, \
-                f"the last row ends below the bottom of {c['tag']}"
+    # The markup above used to be only half of it: a style rule on the class, or on a parent
+    # box, can clip a list whose markup is clean, so this drew 25 rows with the page's real
+    # stylesheet in a real browser inside #gr-legs-unexplained -- "Where the money went", the
+    # Graphs-tab section this list lived in. UI-8 step 1 (dashboard-and-shadow-learning
+    # redesign, 2026-11-05) cut that whole section with the rest of the Graphs tab's clutter
+    # (plan section 5), so there is no real container left to integration-test this list
+    # inside; `frameLegs`/`notExplainedHtml` are left defined (this file's own direct call
+    # above still proves the list's own markup carries no clipping box) but are no longer
+    # drawn onto any live page.
+    assert 'id="gr-legs-unexplained"' not in INDEX.read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------ (c) home said it twice
@@ -169,55 +146,20 @@ def test_home_repeated_the_blockers_text(tmp_path):
 
 
 # ------------------------------------------------------------ (d) news twice
-def test_the_news_tab_showed_the_same_story_twice(tmp_path):
-    """One listed story in EACH of the three columns (unscheduled, scheduled, and the
-    bucket the classifier could not place) plus one no column lists. Each listed story
-    carries its own reasoning under it and is not drawn again in the reasoning panel;
-    the unlisted one keeps its card there."""
-    routes = in_session_routes()
-    news, n2t = routes["/api/news"], routes["/api/news_to_trade"]
-    columns = ("unscheduled", "scheduled", "unknown")
-    shown = {}
-    for bucket in columns:
-        assert news[bucket], f"the fixture has no {bucket} story to check"
-        shown[bucket] = news[bucket][0]
-    assert len({s["headline"] for s in shown.values()}) == 3
-    base = n2t["stories"][0]
-    n2t["stories"] = [
-        {**base, "cluster_id": s["cluster_id"], "headline": s["headline"],
-         "verdict": f"VERDICT-FOR-THE-{bucket.upper()}-STORY"} for bucket, s in shown.items()
-    ] + [{**base, "cluster_id": "a-cluster-the-columns-do-not-list",
-          "headline": "A rated story the columns do not list", "verdict": "VERDICT-FOR-THE-OTHER"}]
-    out = go(tmp_path, routes, """
-      __out={unscheduled:__els['news-unsched'].innerHTML, scheduled:__els['news-sched'].innerHTML,
-             unknown:(__els['news-unknown']||{}).innerHTML||"", n2t:__els['n2t'].innerHTML};""")
-    for bucket, story in shown.items():
-        mine = f"VERDICT-FOR-THE-{bucket.upper()}-STORY"
-        everything = out["unscheduled"] + out["scheduled"] + out["unknown"] + out["n2t"]
-        assert everything.count(story["headline"]) == 1, \
-            f"the {bucket} story is listed in both panels"
-        assert mine in out[bucket], f"the {bucket} story's reasoning is not under it"
-        assert mine not in out["n2t"], f"the {bucket} story's reasoning is drawn again below"
-        for other in columns:
-            if other != bucket:
-                assert mine not in out[other], f"the {bucket} reasoning sits under another column"
-        # The reasoning sits UNDER its story, inside the same card.
-        card = re.search(re.escape(story["headline"]) + r".*?" + mine, out[bucket], re.S)
-        assert card and "<h3>" not in card.group(0).split(story["headline"], 1)[1], \
-            "the reasoning was drawn as a second story card"
-    assert out["n2t"].count("A rated story the columns do not list") == 1
-    assert "VERDICT-FOR-THE-OTHER" in out["n2t"], "a story no column lists lost its reasoning"
-
-
-def test_every_rated_story_was_listed_nowhere_when_the_columns_hold_it(tmp_path):
-    """All rated stories are in the columns: the reasoning panel says so, in words,
-    rather than drawing an empty box."""
-    routes = in_session_routes()
-    news, n2t = routes["/api/news"], routes["/api/news_to_trade"]
-    shown = (news["unscheduled"] or news["scheduled"] or news["unknown"])[0]
-    n2t["stories"] = [{**n2t["stories"][0], "cluster_id": shown["cluster_id"]}]
-    out = go(tmp_path, routes, "__out=__els['n2t'].innerHTML;")
-    assert "Every rated story is listed under Breaking news above" in out
+def test_the_news_tab_cross_referencing_is_cut_with_the_tab(tmp_path):
+    """Retired, not deleted blind: this used to prove one listed story in EACH of the three
+    News-tab columns (unscheduled, scheduled, the bucket the classifier could not place) plus
+    one no column lists, each carrying its own reasoning exactly once across "Breaking news"
+    and "Will this news make it buy?" -- an integration across four functions
+    (`renderNewsFeed`, `renderNewsToTrade`, `shownClusters`, `reasonsById`). UI-8 step 1
+    (dashboard-and-shadow-learning redesign, 2026-11-05) cut the whole News tab (already
+    disconnected from every live decision since 2 Nov); none of those four are called from
+    `refresh()`/`paint()` any more, so there is no live cross-referencing left to prove. Each
+    function is left defined, and `renderNewsFeed` specifically still has its own direct test
+    in test_the_tabbed_page_and_its_graphs.py."""
+    assert "function renderNewsFeed(" in INDEX.read_text(encoding="utf-8")
+    assert 'dr("news",' not in INDEX.read_text(encoding="utf-8")
+    assert 'id="news-unsched"' not in INDEX.read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------ (e) the cents note

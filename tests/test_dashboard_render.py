@@ -536,17 +536,27 @@ def test_server_authored_strings_are_escaped_before_reaching_the_page():
     assert "esc(b.why)" in fn and "esc(b.label)" in fn
 
 
-def test_the_unknown_news_bucket_has_a_panel():
+def test_the_unknown_news_bucket_panel_is_cut_with_the_news_tab():
     """`classify_timing` returns three values and only two had a panel.
 
     On 2026-09-08 a live session rendered "no unscheduled news in the window"
     while twelve stories sat in the UNKNOWN bucket that nothing displayed. A
-    story the classifier could not place is still a story.
+    story the classifier could not place is still a story -- and this is no
+    longer a live concern, because the dashboard-and-shadow-learning redesign
+    (2026-11-05, UI-8 step 1) cut the News tab's own markup and renderers
+    entirely (already disconnected from every live decision since 2 Nov).
+    `/api/news` is still fetched unconditionally (renderCalChip's header
+    chip and the cycle log's timing both still read it), and `renderNewsFeed`
+    / `newsCard` / `reasonsById` are left defined with their own direct unit
+    tests, but the three-bucket panel itself (news-unsched/news-sched/
+    news-unknown) is gone along with the rest of the tab's markup.
     """
     src = script_source()
-    assert 'id="news-unknown"' in _html(), "no element for the third bucket"
-    assert "nw.unknown" in src, "the renderer never reads the unknown bucket"
-    assert "could not place" in src, "the panel does not say what it is showing"
+    assert 'id="news-unknown"' not in _html(), "the News tab's third-bucket element should be gone"
+    assert 'id="pane-paper"' in _html() and 'id="pane-shadow"' in _html(), \
+        "the two-tab redesign markup is missing"
+    assert '"/api/news"' in src or "'/api/news'" in src, \
+        "the header's c-cal chip and the cycle log still need /api/news fetched"
 
 
 def test_the_extended_session_price_is_rendered_and_says_when_it_is_stale():
@@ -860,27 +870,24 @@ def test_chain_staleness_reaches_the_page_and_says_whether_the_age_was_measured(
 
 
 # --------------------------------------------------- the gamma map's provenance
-def test_the_gamma_maps_provenance_reaches_the_page_rather_than_only_the_payload():
-    """Computed in `GexResult`, and until now read by nobody at all.
-
-    `basis`, `spot_used`, `is_floor`, the vendor/fitted IV split, `oi_asof` and
-    `assumptions` were every one of them computed on every request and served
-    nowhere. A gamma map without them reads as a measurement of dealer
-    positioning, and dealer positioning is unobservable by anyone -- the first
-    assumption the result carries says so in those words.
-
-    Two of them are not decoration. `is_floor` means rows with real exposure
-    could not be priced, so the totals understate the book by an unknown amount;
-    `oi_asof` names the session whose close the open interest describes, which
-    is stated rather than computed as today-minus-one because that is wrong
-    every Monday and every holiday.
+def test_the_gamma_maps_provenance_panel_is_cut_with_the_market_tab():
+    """Computed in `GexResult`; `basis`, `spot_used`, `is_floor`, the
+    vendor/fitted IV split, `oi_asof` and `assumptions` were read into a
+    "Gamma by strike" panel on the Market tab -- a panel the
+    dashboard-and-shadow-learning redesign (2026-11-05, UI-8 step 1) cut along
+    with the rest of the Market tab's contract-table detail (section 5 of the
+    plan: only "open positions" survives, folded into Paper Trading; the
+    gamma map is the kind of weeds-level detail the redesign was asked to
+    remove from the main view). `/api/market` keeps publishing every one of
+    these fields (proved below by
+    ``test_the_api_publishes_every_provenance_field_the_gamma_map_computes``,
+    unaffected by a dashboard-only change); `renderPutCall`, `buyCell` and
+    `buyLegend` are left defined with their own direct unit tests, but
+    nothing on the page reads `gx.*` into a panel any more.
     """
-    src = script_source()
-    assert 'id="gexprov"' in INDEX.read_text(encoding="utf-8"), \
-        "a renderer with no element to render into draws nothing"
-    for field in ("spot_used", "basis", "coverage", "vendor_iv", "fitted_iv",
-                  "oi_asof", "is_floor", "assumptions"):
-        assert f"gx.{field}" in src, f"/api/market serves {field} and nothing reads it"
+    html = INDEX.read_text(encoding="utf-8")
+    assert 'id="gexprov"' not in html, "the Market tab's gamma-by-strike panel should be gone"
+    assert 'id="pane-paper"' in html and 'id="pane-shadow"' in html
 
 
 def test_the_api_publishes_every_provenance_field_the_gamma_map_computes(snapshot):
@@ -986,13 +993,22 @@ def test_the_ranked_signals_have_a_panel():
     assert 'id="signals"' in _html()
 
 
-def test_the_precedent_book_has_a_panel():
-    """`/api/precedent` is what history says each news class has done before."""
+def test_the_precedent_panel_is_cut_from_shadow_learning():
+    """`/api/precedent` is what history says each news class has done before.
+
+    Its "What happened last time" panel was one of the four the
+    dashboard-and-shadow-learning redesign (2026-11-05, UI-8 step 1) named
+    explicitly as research scaffolding to cut from the new Shadow/Learning tab
+    (plan section 5: "precedent, cost alternatives, event study, research
+    run"). `renderPrecedent` is left defined (it has its own fixture-driven
+    tests) but is no longer called from `refresh()`/`paint()`.
+    """
     src = script_source()
-    assert "/api/precedent" in src
     assert "function renderPrecedent(" in src
-    assert "renderPrecedent(" in src.split("async function refresh(")[1]
-    assert 'id="precedent"' in _html()
+    assert "renderPrecedent(" not in src.split("async function refresh(")[1], \
+        "the precedent panel should no longer be drawn from refresh()"
+    assert 'id="precedent"' not in INDEX.read_text(encoding="utf-8"), \
+        "the precedent panel's markup should be gone"
 
 
 def test_the_escaper_actually_neutralises_a_script_tag():

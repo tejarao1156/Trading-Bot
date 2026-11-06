@@ -372,17 +372,19 @@ SS_GALLERY_IDS = ([f"O{i:02d}" for i in range(1, 21)] + [f"W{i:02d}" for i in ra
                   + [f"WF{i:02d}" for i in range(1, 6)])
 SS_NA = tuple(i for i in SS_GALLERY_IDS
               if i not in SS_ADAPT and i not in SS_SAME_AS and i not in SS_METHOD)
-# The tabs are the catalogue's own (``BotStrategy.tab`` in tbot.strategy_space.catalog): the drive,
-# MACD/RSI and the long-term strategy are on Home, the signal desk's table is in Learning.
+# The tabs are the catalogue's own (``BotStrategy.tab`` in tbot.strategy_space.catalog). UI-8
+# step 1 (2026-11-05) cut the dashboard to two tabs ("paper", "shadow"): the drive, MACD/RSI and
+# the long-term strategy each have their real panel on Paper Trading, the signal desk's table is
+# on Shadow/Learning.
 SS_BOTS = (
     ("BOT-DRIVE", "Opening drive", "Buys the first 15 minutes' move off the official open.",
-     "/api/opening_drive", "home"),
+     "/api/opening_drive", "paper"),
     ("BOT-MACDRSI", "MACD/RSI reversal", "Buys a reversal when RSI is at an extreme and MACD turns.",
-     "/api/macd_rsi", "home"),
+     "/api/macd_rsi", "paper"),
     ("BOT-LONGTERM", "Long-term", "Buys a 14 to 90 day contract and sells at a 15% gain.",
-     "/api/long_term", "home"),
+     "/api/long_term", "paper"),
     ("BOT-DESK", "Signal desk", "Ranks the cycle's signals and buys the best that clears the bar.",
-     "/api/signals", "learning"),
+     "/api/signals", "shadow"),
 )
 
 

@@ -200,17 +200,19 @@ def test_the_three_and_ten_minute_bars_had_no_reader_in_the_page(tmp_path):
     assert "13 bars" in ten and "1 withheld" in ten and "10:50 ET" in ten, ten
     for name in ("1m", "5m"):
         assert name in drawn["text"]
-    # And the page fetches it: the block rides on /api/regime, which refresh() reads, and
-    # paint() hands that read to renderBars.
+    # The block still rides on /api/regime, which refresh() still reads unconditionally -- but
+    # UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) cut the Market tab's
+    # "Bars" panel along with the rest of its contract-table/gamma detail (only "open positions"
+    # survives, folded into Paper Trading). renderBars is left defined, proved by this test's
+    # own direct calls to it above, but is no longer called from paint(), and its markup
+    # (id="bars"/"bars-asof") is gone from the page.
     from tests.test_dashboard_render import script_code
 
     code = script_code()
     assert 'get("/api/regime")' in code
-    assert re.search(r'dr\("market","bars",\(\)=>renderBars\(rg\)\)', code)
-    section = re.search(r"<section>\s*<h2>Bars.*?</section>", _index(), re.S)
-    assert section and 'id="bars"' in section.group(0) and 'id="bars-asof"' in section.group(0)
-    market = _index().split('id="pane-market"')[1].split('id="pane-learning"')[0]
-    assert 'id="bars"' in market and market.index('id="regime"') < market.index('id="bars"')
+    assert 'dr("market","bars",()=>renderBars(rg))' not in code
+    assert 'id="bars"' not in _index(), "the Bars panel's markup should be gone"
+    assert 'id="bars-asof"' not in _index()
 
 
 def _index():
@@ -220,10 +222,13 @@ def _index():
 
 
 def test_the_bars_panel_grew_a_button(tmp_path):
-    """Read-only (CLAUDE.md section 7): no control in the markup, no write in the route."""
-    section = re.search(r"<section>\s*<h2>Bars.*?</section>", _index(), re.S).group(0)
-    for control in ("<button", "<input", "<form", "<select", "<textarea", "onclick", "href="):
-        assert control not in section.lower(), control
+    """Read-only (CLAUDE.md section 7): no control in the markup, no write in the route.
+
+    UI-8 step 1 (2026-11-05) cut the Bars panel's own markup from the page (see the reader test
+    above); renderBars is left defined and still exercised directly, so this test's function-
+    body and drawn-output checks still stand.
+    """
+    assert 'id="bars"' not in _index(), "the Bars panel's markup should be gone"
     fn = re.search(r"function renderBars\(.*?\n\}", _index(), re.S).group(0)
     for verb in ("fetch(", "POST", "onclick", "addEventListener", "<button", "<input"):
         assert verb not in fn, verb

@@ -291,14 +291,22 @@ def test_the_switches_panel_gained_a_control():
 
 def test_the_switches_panel_replaced_a_panel_the_browser_check_looks_for():
     """No panel may disappear: the real-browser check still finds Feature status, and
-    now looks for the Switches panel and the two readers beside it."""
+    now looks for the Switches panel and the exit-arms reader beside it.
+
+    UI-8 step 1 (dashboard-and-shadow-learning redesign, 2026-11-05) named "cost alternatives"
+    explicitly, among four, as research scaffolding to cut from the new Shadow/Learning tab
+    (plan section 5: "precedent, cost alternatives, event study, research run"); "costalt" is no
+    longer a row the browser check looks for (see
+    test_the_cost_alternatives_panel_gained_a_control in test_the_cost_alternatives_reader.py).
+    """
     tree = ast.parse(pathlib.Path("scripts/verify_ui.py").read_text(encoding="utf-8"))
     ids = set()
     for node in tree.body:
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in (
                 "PANELS", "HOME_AND_GRAPHS"):
             ids |= {elt.elts[1].value for elt in node.value.elts}
-    assert {"features", "switches", "exitarms", "costalt"} <= ids
+    assert {"features", "switches", "exitarms"} <= ids
+    assert "costalt" not in ids
     html = INDEX.read_text(encoding="utf-8")
     for eid in ids:
         assert f'id="{eid}"' in html, f"the browser check looks for #{eid} and the page has none"
