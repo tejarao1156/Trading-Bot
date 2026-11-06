@@ -187,6 +187,7 @@ from tbot.learning.loop import LearningLoop
 from tbot.learning.precedent import PrecedentBook
 from tbot.learning.premarket import PremarketRecorder
 from tbot.learning.premarket import boot_line as premarket_boot_line
+from tbot.learning.tier_promotion import STRATEGY_MODE_KEYS, promoted_strategies
 from tbot.llm.catalog import ModelCatalog
 from tbot.llm.client import OpenRouterClient
 from tbot.llm.quota import QuotaLedger
@@ -6923,6 +6924,49 @@ def _report_strategy_space(config: dict, built_in: dict, rows: dict, env, *,
         return ""
 
 
+# ---------------------------------------------------------------------- tier promotion
+TIER_PROMOTION_BOOT_KEYS: tuple[str, ...] = (
+    "opening_drive_mode", "macd_rsi_mode", "signal_desk_mode", "long_term_mode",
+    "strategy_space_mode")
+"""Every strategy's own act/shadow mode key, in the order the boot line shows them
+(TIER-PROMOTION, 5 Nov 2026)."""
+
+
+def _report_tier_promotion(config: dict, built_in: dict, rows: dict, env) -> None:
+    """Say, at every boot, which tier each strategy is in right now and the source of that
+    value: default, environment, or a settings row -- the same shape
+    :func:`_report_strategy_space` already uses for ``strategy_space_mode``, extended to the
+    four new keys so a reader checking "who can place a real order right now" finds one
+    consistent line, not four new ones and an old one that looks different. Never raises:
+    this runs in ``build``.
+    """
+    try:
+        sources = value_sources(TIER_PROMOTION_BOOT_KEYS, built_in, rows, env=env)
+        for key in TIER_PROMOTION_BOOT_KEYS:
+            asked = built_in.get(key)
+            if str(sources[key]).startswith("settings row"):
+                asked = rows[key]
+            elif sources[key] == "environment":
+                asked = (env or {}).get(f"TBOT_{key.upper()}")
+            if isinstance(asked, str):
+                asked = asked.strip().lower()
+            if key in config and asked is not None and config[key] != asked:
+                sources[key] = f"refused: asked {asked!r}, read as {config[key]!r}"
+        tiers = promoted_strategies(config)
+        detail = "; ".join(
+            f"{strategy}={tiers[strategy]!r} (from {key}={config.get(key)!r} "
+            f"[{sources[key]}])"
+            for strategy, key in STRATEGY_MODE_KEYS.items())
+        real_order_strategies = sorted(s for s, t in tiers.items() if t == "paper")
+        log.info(
+            "tier_promotion: %s may place real paper orders right now; every other listed "
+            "strategy still fires and is still graded into shadow_prediction, never ordered. "
+            "%s", ", ".join(real_order_strategies) or "no strategy", detail)
+    except Exception:
+        log.exception("tier_promotion: could not report the strategy tiers; trading is "
+                      "unaffected")
+
+
 def _note_discovered_decision(conn, order, *, ladder, underlying: str) -> None:
     """Give a reconcile-discovered ENTRY the ``decision`` row a live one gets.
 
@@ -10520,6 +10564,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                      bar_stage_mode=bar_stage.mode)
     _report_strategy_space(config, _built_in, _settings_rows, _merged_env,
                            runtime=strategy_space_runtime, bar_stage_mode=bar_stage.mode)
+    _report_tier_promotion(config, _built_in, _settings_rows, _merged_env)
     report_earnings_blackout(config, _built_in, _settings_rows, _merged_env)
     macd_exit_hook, macd_take_profit_hook = _macd_rsi_hooks(config, bar_stage, macd_runtime)
     engine = Engine(

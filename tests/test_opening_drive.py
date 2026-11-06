@@ -690,6 +690,10 @@ def _application(tmp_path, chain, series, *, ticks=(9, 43), env=None):
     app = build({"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false",
                  "TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY": "1",
                  "TBOT_OPENING_DRIVE_END_MIN": "28.0",
+                 # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): these end-to-end tests are
+                 # about the drive reaching the venue, which needs it in the "act" tier;
+                 # opening_drive_mode defaults to "shadow" now. See tests/legacy_real_tier.py.
+                 "TBOT_OPENING_DRIVE_MODE": "act",
                  **(env or {})})
     app.engine.fetch_chain = lambda now: chain
     app.engine.fetch_news = lambda now: []

@@ -363,8 +363,12 @@ def test_two_candidates_in_one_cycle_describing_the_same_decision_do_not_double_
         return [_replace(intent, meta={"strategy": "news"}),
                _replace(intent, meta={"strategy": "conviction"})]
 
-    eng = make_engine(ladder, snapshot, propose=two_identical, dry_run=False,
-                      config=a_config_without_the_position_ceiling())
+    # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): this collision is specifically between the
+    # news path and signal_desk's own `conviction`, by design (see the docstring above) --
+    # `signal_desk_mode` defaults to "shadow" now, so it is set back to "act" here rather than
+    # changing which strategies the test deliberately collides.
+    cfg = {**a_config_without_the_position_ceiling(), "signal_desk_mode": "act"}
+    eng = make_engine(ladder, snapshot, propose=two_identical, dry_run=False, config=cfg)
     result = eng.tick(OPEN)
     entries = [o for o in result.orders if not (o.intent.meta or {}).get("exit")]
     assert len(entries) == 1, (

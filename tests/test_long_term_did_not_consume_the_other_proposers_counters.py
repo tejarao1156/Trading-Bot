@@ -57,7 +57,12 @@ def _cfg() -> dict:
     return {**load_config(env={}), "capital": 10_000.0, "max_cost_per_contract": 0,
            "daily_trading_budget": 0, "max_trades_per_day": 0,
            "long_term_max_fires_per_day": 5, "long_term_capital_dollars": 2000.0,
-           "max_total_exposure_fraction": 0.95, "max_concurrent_positions": 10}
+           "max_total_exposure_fraction": 0.95, "max_concurrent_positions": 10,
+           # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): this file's whole subject is
+           # whether an "opening_drive"-tagged fill consumes the SAME engine counters a
+           # long-term fill does, which needs the drive candidate to actually fill;
+           # opening_drive_mode defaults to "shadow" now. tests/legacy_real_tier.py.
+           "opening_drive_mode": "act"}
 
 
 def _entries(result) -> list:

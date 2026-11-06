@@ -78,9 +78,19 @@ def _app(tmp_path, tape: Tape, *, env=None, expiry: dt.date = EXPIRY, drive: boo
     # reverted the DEFAULT itself back to 15/10, so the override is redundant and removed: no
     # fixture-only input is needed, and a scene that still wants one-a-day passes its own ``env=``
     # (line ~206 below).
-    base = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false"}
+    base = {
+        "TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": "false",
+        # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): this whole file is about the MACD/RSI
+        # strategy reaching the venue, which needs it in the "act" tier; macd_rsi_mode defaults
+        # to "shadow" now. See tests/legacy_real_tier.py.
+        "TBOT_MACD_RSI_MODE": "act",
+    }
     if not drive:
         base["TBOT_OPENING_DRIVE_ENABLED"] = "false"
+    else:
+        # The one scene that leaves the drive enabled also needs it in the "act" tier to
+        # reach the venue (same TIER-PROMOTION reason as TBOT_MACD_RSI_MODE above).
+        base["TBOT_OPENING_DRIVE_MODE"] = "act"
     app = build({**base, **(env or {})})
     bars = one_minute(tape.sessions)
     static = _chain(dt.datetime(2026, 11, 19, 11, 0, tzinfo=ET), expiry)

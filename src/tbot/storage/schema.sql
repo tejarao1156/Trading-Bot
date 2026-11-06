@@ -559,6 +559,43 @@ CREATE INDEX IF NOT EXISTS ix_shadow_pending
 CREATE INDEX IF NOT EXISTS ix_shadow_market_date
     ON shadow_prediction(market_date);
 
+-- When a strategy's own parameters last changed (TIER-PROMOTION, 5 Nov 2026). See
+-- tbot.learning.tier_promotion.
+--
+-- A SIBLING of shadow_prediction, not a column on it, for the SAME reason
+-- shadow_prediction_context below is one: shadow_prediction is the one table the whole learning
+-- record is read from, and this is written so rarely (a parameter changes a handful of times a
+-- year, not once a cycle) that putting it there would mean stamping a version onto every row of
+-- the hot path to answer a question one row per change already answers. The eligibility clock
+-- (CLAUDE.md section 5: "lessons are point-in-time gated") is DERIVED, never stored on the
+-- prediction row: a strategy's current window is every `shadow_prediction` row with
+-- `cycle_at >= ` the latest row here for that strategy, or every row ever recorded when this
+-- table holds none for it yet (version 1, implicit, never bumped). A strategy with no row here
+-- has never had its parameters changed since it started being tracked.
+--
+-- `started_at` is the operator's clock (the instant the new parameters took effect, tz-aware),
+-- never this table's own `recorded_at` (when the row was written) -- the two can differ when a
+-- change is recorded after the fact, and the eligibility window must cut on the former.
+-- Idempotent on (strategy, version): a retried bump cannot duplicate a version number, and the
+-- version is assigned by reading the table's own maximum, never passed in by the caller, so a
+-- crash between the read and the write just repeats the read next time rather than colliding.
+-- Local disk only, like shadow_prediction; not on the Postgres mirror list.
+CREATE TABLE IF NOT EXISTS strategy_parameter_version (
+    strategy        TEXT NOT NULL,
+    version         INTEGER NOT NULL,
+    started_at      TEXT NOT NULL,   -- ISO, tz-aware: the cutoff shadow_prediction.cycle_at is compared against
+    reason          TEXT,            -- human note on what changed, optional
+    recorded_at     TEXT NOT NULL,   -- ISO, tz-aware: when this row was written, never the cutoff
+    PRIMARY KEY (strategy, version)
+);
+-- Ascending, not descending: the one reader (`current_parameter_version`) orders DESC in its
+-- own query and the planner can walk an ascending index backwards just as well, and `DESC` as a
+-- bare word inside an index definition is exactly what the schema's own Postgres translator
+-- cannot parse (test_the_real_schema_leaves_no_reserved_word_bare) -- a correctness-free word
+-- costs a mirror outage for free.
+CREATE INDEX IF NOT EXISTS ix_strategy_parameter_version_strategy
+    ON strategy_parameter_version(strategy, version);
+
 -- What a shadow prediction's own reason to exist was measured on (LEARN-RICH-SHADOW).
 --
 -- A SIBLING of shadow_prediction, not columns on it, on purpose: `shadow_prediction` is the

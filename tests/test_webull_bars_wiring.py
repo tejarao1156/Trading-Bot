@@ -172,7 +172,11 @@ def make_app(tmp_path, monkeypatch, *, bars, reader=None, spies=None,
     install_spies(monkeypatch, spies)
     e = {"TBOT_DATA_DIR": str(tmp_path), "TBOT_DRY_RUN": dry_run,
          "TBOT_OPENING_DRIVE_MAX_FIRES_PER_DAY": "1",
-         "TBOT_OPENING_DRIVE_END_MIN": "28.0", **(env or {})}
+         "TBOT_OPENING_DRIVE_END_MIN": "28.0",
+         # LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): these tests are about the drive
+         # reaching the venue, which needs it in the "act" tier; opening_drive_mode defaults
+         # to "shadow" now. tests/legacy_real_tier.py.
+         "TBOT_OPENING_DRIVE_MODE": "act", **(env or {})}
     if bars is not None:
         e["TBOT_WEBULL_BARS"] = bars
     app = build(e, quotes_source=reader, read_only=read_only)

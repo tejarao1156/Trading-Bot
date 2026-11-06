@@ -71,6 +71,7 @@ from tbot.config import (
     LONG_TERM_RANGES,
     MACD_RSI_RANGES,
     MACD_RSI_WATCH_RANGES,
+    PROPOSER_TIER_MODES,
     QUICK_PROFIT_RANGES,
     RICH_BAND_RANGES,
     STRATEGY_SPACE_MODES,
@@ -240,6 +241,13 @@ FORMATS: dict[str, tuple[Callable[[str], bool], str]] = {
     # of any other spelling ("ACT", "buy") is refused, never read as the nearest mode; `shadow` is
     # a documented way back and a legal row.
     "strategy_space_mode": (lambda v: v in STRATEGY_SPACE_MODES, '"act" or "shadow"'),
+    # TIER-PROMOTION (5 Nov 2026): each strategy's own `act`/`shadow` branch, the same shape as
+    # `strategy_space_mode` above. A row of any other spelling is refused, never read as the
+    # nearest mode; `shadow` is the documented way back and a legal row for all four.
+    "opening_drive_mode": (lambda v: v in PROPOSER_TIER_MODES, '"act" or "shadow"'),
+    "macd_rsi_mode": (lambda v: v in PROPOSER_TIER_MODES, '"act" or "shadow"'),
+    "signal_desk_mode": (lambda v: v in PROPOSER_TIER_MODES, '"act" or "shadow"'),
+    "long_term_mode": (lambda v: v in PROPOSER_TIER_MODES, '"act" or "shadow"'),
     # HELD-WATCH-A. Two modes exist. `act` is the name part B will give the engine acting on a
     # tick; it is not built, so a row for it is refused BY NAME and never read as `publish` (the
     # nearest mode that exists). The words are HELD_WATCH_ACT_REFUSAL's, and the tests read them.
