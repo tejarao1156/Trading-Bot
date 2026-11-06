@@ -54,6 +54,8 @@ from tbot.data.events import (
     next_scheduled,
 )
 from tbot.data.news import NewsCluster, NewsItem, cluster_items, score_cluster
+from tbot.learning.tier_promotion import promoted_strategies as _promoted_strategies
+from tbot.learning.tier_promotion import strategy_group_of as _strategy_group_of
 from tbot.market_calendar import ET, session_for
 from tbot.ops.health import (
     VENUE_READING_MAX_AGE_S,
@@ -2227,6 +2229,17 @@ class Engine:
             # beside it.
             result.priced_candidates.append((intent, decision))
             if not decision.allowed:
+                continue
+            # TIER-PROMOTION (5 Nov 2026): a shadow-tier strategy's candidate is still priced,
+            # still risk-evaluated and still recorded above with its TRUE decision -- the shadow
+            # loop grades it exactly as if nothing here had changed -- it is simply never handed
+            # to the venue. Checked AFTER `decision.allowed` (so a candidate that would have been
+            # refused anyway is recorded as refused, not as "blocked by tier") and BEFORE
+            # `dry_run` (a dry run must not mask which candidates the tier itself would have
+            # stopped). An intent for an open real position's own protective/exit order never
+            # reaches this loop at all -- see `_run_exits` -- so a strategy demoted mid-session
+            # still exits for real every lot it already holds.
+            if self._tier_blocks_submission(intent):
                 continue
             if self.dry_run:
                 continue
@@ -7452,6 +7465,40 @@ class Engine:
             log.warning("no volatility term structure this cycle (%s); R10 "
                         "will say it had none", type(exc).__name__)
             return None, None, None
+
+    @property
+    def promoted_strategies(self) -> dict[str, str]:
+        """Every strategy's current tier (``"shadow"`` or ``"paper"``), read fresh from
+        :attr:`config` on every access -- never cached on ``self`` across a restart
+        (TIER-PROMOTION, 5 Nov 2026; section 10 finding #8, section 11).
+
+        A restart rebuilds ``config`` from the settings table, the environment and the
+        built-in defaults before an ``Engine`` is ever constructed
+        (``tbot.config.load_config``), so this property needs no cache-busting of its own: a
+        fresh read of ``self.config`` already is a fresh read of the persisted tier. See
+        :func:`tbot.learning.tier_promotion.promoted_strategies`, the one function this delegates
+        to -- the ONE mechanism section 10 finding #8 asked for, not a second table.
+        """
+        return _promoted_strategies(self.config)
+
+    def _tier_blocks_submission(self, intent: OrderIntent) -> bool:
+        """Is this intent's own strategy currently shadow-tier -- never submitted for real?
+
+        Reads :attr:`promoted_strategies` fresh (never a stale value held across the loop),
+        looks the intent's ``meta["strategy"]`` tag up through
+        :func:`tbot.learning.tier_promotion.strategy_group_of` (the one place that knows
+        signal_desk's five sub-signal tags all mean "signal_desk"), and returns ``True`` only
+        for a RECOGNISED strategy group whose tier is ``"shadow"``.
+
+        An intent this gate does not recognise -- no ``meta["strategy"]`` tag, or a tag none of
+        the five known strategies claims -- is **not** touched: ``False``, unchanged behaviour,
+        because this gate's whole job is demoting five NAMED strategies, not silently refusing
+        a candidate source it was never told about.
+        """
+        group = _strategy_group_of(intent.meta.get("strategy"))
+        if group is None:
+            return False
+        return self.promoted_strategies.get(group, "paper") != "paper"
 
     def _rule_context(
         self, now: dt.datetime, marks: dict[str, float],

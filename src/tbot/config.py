@@ -70,6 +70,7 @@ __all__ = [
     "PROD_HELD_WATCH",
     "PROD_PINNED",
     "PROFIT_TURN_ROLLBACK",
+    "PROPOSER_TIER_MODES",
     "QUICK_PROFIT_RANGES",
     "QUICK_PROFIT_ROLLBACK",
     "R17_PINNED",
@@ -1783,6 +1784,44 @@ DEFAULTS: dict[str, Any] = {
     # Underlying tier only: the share of folds holding five or more fires in which the mean must
     # be positive (stability across time). Bounds 0.5 to 1.0.
     "strategy_space_min_fold_fraction": 0.6,
+    # --- TIER-PROMOTION (5 Nov 2026) --- docs/audit/research/dashboard-and-shadow-learning-
+    # redesign-2026-11-05.md section 6. The operator: "right now one thing is working good
+    # [long_term], so you'll be having that in the ... paper money, apart from it, everything
+    # will be in a strategy [shadow]." `opening_drive`'s real record (63 trades, -$758.20, a
+    # 23.8% win rate) is what the demotion removes from real paper money the moment this ships.
+    #
+    # Each key is this strategy's own `act`/`shadow` branch, structurally the same as
+    # `strategy_space_mode` (`STRATEGY_SPACE_MODES`): `act` lets the strategy's candidates reach
+    # the engine's real-order submission; `shadow` lets it keep firing and keep being graded in
+    # the shadow record exactly as today, but the engine never calls `broker.submit` for it. An
+    # unreadable value is read as `shadow`, the reading that cannot order -- never as `act`, which
+    # would place the order the line was meant to stop. `tbot.engine.Engine.promoted_strategies`
+    # is the ONE place that reads these four keys (and `strategy_space_mode`) and turns `act`/
+    # `shadow` into the tier vocabulary (`paper`/`shadow`) the promotion gate
+    # (`tbot.learning.tier_promotion`) and the dashboard use -- not a second, parallel table of
+    # "which strategy is promoted": the settings row IS the record, read fresh every time (never
+    # cached across a restart).
+    #
+    # `signal_desk`'s five sub-signals (conviction, momentum, mean_reversion, macd_cross,
+    # negative_gamma) share this ONE key, not five -- they share one scoring loop with no
+    # code-level separation between them (the architecture audit's finding #7), so there is no
+    # key, here or anywhere, that could let one sub-signal place real orders while another stays
+    # shadow; see tests/test_signal_desk_tier_is_one_indivisible_unit.py.
+    #
+    # `long_term_mode` is not something the operator asked for by name (he asked that long_term
+    # STAY real) -- it is the builder's own addition, named plainly rather than built silently,
+    # so `long_term` sits in the SAME mechanism as the other four instead of being a special case
+    # nothing here can see. Its default, `act`, changes nothing: `long_term` keeps placing real
+    # paper orders exactly as before this key existed.
+    #
+    # **Paper only in effect, not yet pinned by profile**: nothing in this redesign has armed a
+    # real-money venue, so there is no `PROD_PINNED`-style clamp on these four keys yet, unlike
+    # `STRATEGY_SPACE_PINNED`. If a prod profile is armed before a real per-strategy promotion
+    # process exists, this is the gap to close first.
+    "opening_drive_mode": "shadow",
+    "macd_rsi_mode": "shadow",
+    "signal_desk_mode": "shadow",
+    "long_term_mode": "act",
     # --- the MACD/RSI pages and the SPY/QQQ watcher (19 Oct 2026) --- docs/macd-rsi-pages.md.
     # The operator, 19 Oct 2026: "for each Tesla uh, QQQ and that, just create a page with these
     # things. And what all trades they are doing, just like the Tesla doing"; "just have a basic
@@ -2877,6 +2916,15 @@ reader (``tbot.strategy_space.live.settings_from_config``) all read it. ``act`` 
 ``shadow`` evaluates and shadow-tracks every signal and never orders. The values are exact
 lower-case words, and a reader that finds anything else runs ``shadow``."""
 
+PROPOSER_TIER_MODES: tuple[str, ...] = ("act", "shadow")
+"""What ``opening_drive_mode``, ``macd_rsi_mode``, ``signal_desk_mode`` and ``long_term_mode``
+may hold, from ANY source (TIER-PROMOTION, 5 Nov 2026). The identical two words
+:data:`STRATEGY_SPACE_MODES` already uses, declared again under its own name rather than
+reused by import, because the two features shipped independently and a change meant for one
+mode's legal values must not silently reach the other's. ``act`` lets the strategy's candidates
+reach the engine's real-order submission; ``shadow`` lets it keep firing and keep being graded,
+never ordered. A reader that finds anything else runs ``shadow``."""
+
 STRATEGY_SPACE_RANGES: dict[str, tuple[float, float]] = {
     "strategy_space_min_trades": (30, 500),
     "strategy_space_bound_z": (1.64, 4.0),
@@ -3532,6 +3580,15 @@ def _refuse_meaningless(env_name: str, key: str, value: Any) -> Any:
         if normal in STRATEGY_SPACE_MODES:
             return normal
         why = f"is not one of {list(STRATEGY_SPACE_MODES)}"
+        replacement = "shadow"
+    elif key in ("opening_drive_mode", "macd_rsi_mode", "signal_desk_mode", "long_term_mode"):
+        # TIER-PROMOTION: an unreadable mode is NEVER read as the nearest real one. It is refused
+        # at ERROR and read as `shadow`, the reading that tracks and grades but cannot order --
+        # not as `act`, which would place the order the line was meant to stop.
+        normal = str(value).strip().lower()
+        if normal in PROPOSER_TIER_MODES:
+            return normal
+        why = f"is not one of {list(PROPOSER_TIER_MODES)}"
         replacement = "shadow"
     elif key == "chart_gate_mode":
         # An unreadable mode is NEVER read as the nearest real one (CHART-GATE): it is refused at

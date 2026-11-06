@@ -754,6 +754,12 @@ KNOWN_READERS = {
     "src/tbot/storage/db.py": "the timestamp migration: signal-agnostic, restamps to UTC",
     "src/tbot/web/api.py": "/api/shadow: by_signal, counts, newest -- LIFTED excluded by name",
     "scripts/shadow_report.py": "the report: per signal, the block is its own",
+    "src/tbot/learning/tier_promotion.py": (
+        "the promotion gate: filters on the EXACT real strategy tags "
+        "(opening_drive/macd_rsi/long_term/strategy_space/the five signal_desk sub-signals) -- "
+        "RICH_LIFTED_SIGNAL ('opening_drive_rich_lifted') and the arm rows "
+        "('opening_drive_arm_N0'/'_L1'/'_L2') carry different signal strings and never match, "
+        "so they are excluded by construction, never counted toward a strategy's eligibility"),
 }
 
 
@@ -771,9 +777,15 @@ def test_a_new_reader_of_shadow_prediction_decided_nothing_about_the_lifted_rows
                 found.add(str(p.relative_to(ROOT)))
     extra = found - set(KNOWN_READERS)
     assert not extra, f"a new reader of the shadow record decided nothing: {sorted(extra)}"
-    # none of the learning that ADAPTS reads the table: calibration, lessons, learned rates
+    # none of the learning that ADAPTS reads the table: calibration, lessons, learned rates.
+    # tier_promotion.py is the SECOND deliberate exception (TIER-PROMOTION, 5 Nov 2026): it never
+    # adapts a learned weight or bucket, it computes a stateless, point-in-time eligibility
+    # snapshot (CLAUDE.md section 5) that needs an EXACT cycle_at cutoff at a parameter-version
+    # boundary -- graded_by_signal's own start/end are Eastern market DATES, coarser than the
+    # instant a version bump may land on, so the precise filter has to sit beside
+    # load_shadow_predictions directly, the same reason shadow.py itself is exempt.
     for p in (SRC / "learning").rglob("*.py"):
-        if p.name == "shadow.py":
+        if p.name in ("shadow.py", "tier_promotion.py"):
             continue
         assert "shadow_prediction" not in p.read_text(), p
         assert "load_shadow_predictions" not in p.read_text(), p

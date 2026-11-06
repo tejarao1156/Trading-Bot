@@ -41,12 +41,19 @@ import pytest
 from tbot.config import DEFAULTS, load_config
 from tbot.ops.health import CapabilityLadder, SourceRegistry
 from tbot.risk.portfolio import Portfolio
+from tests.legacy_real_tier import LEGACY_REAL_TIER
 from tests.test_engine import OPEN, _close_everything, _priced, make_engine
 
 # The mechanism's own config, set EXPLICITLY rather than read from the shipped default (which is
 # 15 / 15 / 10 again since the operator's 27 Oct 2026 decision): a test of the mechanism must not
 # silently become a test of nothing if the default ever moves again in either direction.
+#
+# LEGACY_REAL_TIER (TIER-PROMOTION, 5 Nov 2026): these tests assert a REAL order reached the
+# broker for opening_drive and macd_rsi, which needs both strategies in the "act" tier to even
+# ask the question R16's one-trade-a-day counter is about -- their shipped default is now
+# "shadow". The subject here is R16, not the demotion.
 ONE_TRADE_A_DAY: dict = {
+    **LEGACY_REAL_TIER,
     "max_trades_per_day": 1,
     "opening_drive_max_fires_per_day": 1,
     "macd_rsi_max_fires_per_day": 1,
@@ -170,6 +177,9 @@ def test_the_shipped_default_is_fifteen_and_both_proposers_fill_in_one_cycle(lad
     cfg = load_config(env={})
     assert (cfg["max_trades_per_day"], cfg["opening_drive_max_fires_per_day"],
             cfg["macd_rsi_max_fires_per_day"]) == (15, 15, 10)
+    # LEGACY_REAL_TIER: this test is about R16's trade cap, not TIER-PROMOTION's own default
+    # (shadow); both strategies need the "act" tier to be able to fill at all.
+    cfg = cfg | LEGACY_REAL_TIER
 
     eng = make_engine(
         ladder, snapshot, dry_run=False, portfolio=Portfolio(starting_cash=2000.0),
