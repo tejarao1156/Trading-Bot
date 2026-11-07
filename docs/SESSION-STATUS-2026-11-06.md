@@ -1,4 +1,4 @@
-# Tonight's requests — status (6-7 Nov 2026, last updated 13:40 ET 7 Nov)
+# Tonight's requests — status (6-7 Nov 2026, last updated 14:36 ET 7 Nov)
 
 🟢 Done and verified · 🟠 In progress right now · 🔴 Not started yet
 
@@ -44,12 +44,71 @@ VS Code; it updates whenever asked, and nothing else writes to it.
 - 🟢 The ~50-failure test scare from the combined build: confirmed, via two independent full-suite runs plus two further focused confirmation runs tonight, to be environmental/CPU-contention noise from this machine, not a real code defect. Zero real failures remain across every file touched tonight.
 - 🟢 Pushed to `origin/base_tsla` (`ac3a966f`) and restarted live (market closed, Saturday — the one open `long_term` position is a multi-day hold by design, not a blocker). Clean boot, no errors, `strategy lab: 27 books` confirmed in the boot log. `/api/strategy_boxes` and the `long_term`-excluded `/api/shadow_pnl` both confirmed live with correct data. Real browser check (`verify_ui.py`) confirms both new panels render with live content — the only other items it flags (Switches, Model layer, Book freshness, Data accuracy, the Strategies sub-panels, etc.) are pre-existing, deliberately unlinked by the 6 Nov dashboard cut (documented in `docs/DASHBOARD-UI-CUT-2026-11-06.md`), not something tonight's build touched or broke.
 
+## In progress right now (7 Nov, afternoon)
+
+- 🟠 Per-strategy boxes: scrollable, sorted most-recent-first, "closed" and "all trades" windowed to the last 30 days (everything older stays recorded in the DB, just not displayed) — your ask, 7 Nov 2026. Sorting was already most-recent-first on every box; added the 30-day window to all three box builders (shadow strategies, `long_term`, every Strategy Lab book) and a scroll container on every trade list and the open-positions list so a busy strategy scrolls instead of growing the page. `last_trade_at` deliberately stays unwindowed, so a strategy quiet longer than 30 days still says so.
+- 🟠 Win/loss trend summary on every box: last day / week / 2 weeks / 4 weeks win-loss counts, each against the immediately prior window of the same length as a % change — your ask, 7 Nov 2026. Read from each strategy's FULL history (not the 30-day display slice), with no sample floor since it's a count, not a finding; a window with no prior data shows no %, never a fabricated 0%. Built, tested, on top of the item above, same files.
+
+## Next major initiative — a real per-strategy learning loop (asked 7 Nov, target: incremental build through and past Monday)
+
+Your ask: a loop that "understands the strategy by watching its own result," across every shadow strategy, with a path to Paper Trading too, and a role for the Jev model — "even if it make mistake, it should be able to fix that." **Confirmed: yes, I can build this.** One honest limit stated up front, and it stays true no matter how this is built: it can learn in a disciplined, bounded way from real evidence; it cannot promise more profit or zero losing trades — that depends on whether a given strategy actually has real edge to learn from, which no amount of engineering can manufacture. Research is done (both passes); nothing has been built yet. Full brief: `docs/audit/research/per-strategy-learning-loop-2026-11-07.md` (local only — `docs/audit/` is gitignored by this repo's own policy, deleted once a task merges, so it won't show in `git status`; this status file is the durable copy of what matters).
+
+### What already exists today (checked directly, not from memory)
+
+The only live, automatic learning loop is `tbot.learning.calibration.calibrate`, run every cycle. It does four things, **all global, none per-strategy**:
+- reweights how much to trust each **news source**, toward its own measured hit rate, moved **1/3 of the way** each time (never all at once), needs 30 independent samples first;
+- tightens (never loosens) the directional prior for a news **event class** below a 40% hit rate;
+- raises/lowers the **confidence-band floors** (STRONG/ACT/LEAN/WATCH/NONE) a strategy's signal gets sorted into;
+- recalibrates how far off the **fill-price model** has been running.
+
+**Confirmed by grep: zero references to this loop anywhere in Strategy Lab's code, and zero references to `long_term` in either file that implements it.** It was never built to make any strategy's own rules — its DTE band, its confidence threshold, its stop/target — get better. That is the actual gap.
+
+### The real numbers — why "just let it run" won't do this on its own
+
+| Strategy / book | Independent trades | Win rate |
+|---|---|---|
+| `opening_drive` | 33 | 24.2% (net **-$497**) |
+| `C_middle` | 18 | 17% |
+| `D_momentum` | 17 | 18% |
+| `D_momentum_inv` | 18 | 61% |
+| `E_meanrev` | 54 | 43% |
+| `E_meanrev_inv` | 56 | 39% |
+
+Only 3 of these even clear the 30-trade floor this repo requires before trusting a number, and the two that do with a real sample are currently net losers or coin-flips. Running any of these longer sharpens the estimate of what they already are — it does not make them better.
+
+### The recommended design — one mechanism, not six
+
+**One new module, `tbot.learning.parameter_tuner`**, not a bespoke tuner per strategy. Once a cycle (nightly, after close, never mid-session), for each strategy:
+1. **Read** that strategy's own independent, point-in-time-gated, non-degraded outcomes since its last parameter change (reuses `tier_promotion`'s existing `strategy_parameter_version` machinery — already built, already tested, just never called for this).
+2. **Gate.** Fewer than 30 of them → stop, report "insufficient." No exceptions.
+3. **Propose** a bounded nudge to exactly ONE pre-approved knob for that strategy (e.g. `macd_rsi_rsi_low`, `long_term_stop_fraction`, `strategy_space_bound_z`) — the *exact same* partial-move formula the news-calibration loop already uses, clamped to the bounds this repo's `config.py` already defines for every one of these keys. A nudge too small to matter does nothing (a tuner that fires on noise is worse than one that stays quiet).
+4. **Isolate, never apply.** The nudge is written to a new, visible table — never pushed live. Where a Strategy Lab equivalent exists, the SAME nudge also becomes a brand-new, independently-graded Lab book, so it earns a real isolated trial before anyone has to trust it.
+5. **Promote only the way everything else here already gets promoted** — manually, by a human applying it via `config_sync`, exactly like every other CLAUDE.md section-4 override, after the proposal (or the book it spawned) clears the same 30-trade bar on its own.
+
+This reuses machinery that already exists in this repo — `graded_by_signal`, `strategy_parameter_version`, the bounds table, the calibration loop's own math, and the exact propose→validate→isolate→promote discipline already proven by the model-proposed-books feature shipped Thursday — rather than inventing anything new from scratch.
+
+### Your three follow-up questions, answered
+
+- **Does Paper Trading (`long_term`) get this too?** Not yet, and it's genuinely harder, confirmed by reading the code: `long_term` computes exactly ONE candidate per cycle under its live config — there's no parallel "27 differently-configured copies" mechanism like Strategy Lab has, so a nudge has nowhere to run an isolated trial today. Building that (a `LongTermLab`) is real, separate infrastructure, and is recommended **last** — only after the core tuner has proven itself on the shadow-only strategies first, where a mistake costs nothing.
+- **Where does Jev fit?** As a SECOND OPINION, not the source of the number. The statistical formula above computes the nudge; Jev would only get asked afterward, "does this look worth testing?" — a yes/no/unclear, recorded alongside the proposal, **never a gate** — a `BLOCKED` or absent answer never stops the proposal from being tested. Ships inert either way: the Jev sidecar still has no credential on this host.
+- **Can it fix its own mistakes (demotion, not just promotion)?** This already exists and is already running for Strategy Lab's 27 books (`Verdict.ELIMINATE` — 2 books are flagged right now). What's missing: the same honesty for the five live shadow strategies (today's numbers above would flag `opening_drive`) and a manually-applied demotion *recommendation* for `long_term` specifically once it clears the floor with a bad sample — never auto-applied, same as every promotion.
+
+### Build order — color-coded, nothing started yet
+
+- 🟢 Research, both passes — done.
+- 🔴 **Phase 1** — `parameter_tuner.py` + its tests (floor gate, bounds, dead zone, import-boundary), plus the shadow-tier demotion flag (cheap, reuses the same data). The foundation everything else needs.
+- 🔴 **Phase 2** — the dashboard panel (`GET /api/parameter_proposals` + demotion verdicts), in the SAME phase as 1, so a proposal nobody can see doesn't become dead code.
+- 🔴 **Phase 3** — Jev as a second opinion. Additive, ships inert, safe to add any time after phase 1 exists.
+- 🔴 **Phase 4** — `long_term`/Paper Trading (`LongTermLab`). Last, deliberately — a bigger build than phases 1-3 combined, not to be rushed against a date.
+
+Build starts once the current in-progress UI item above ships, so two subsystems aren't half-built in the same working tree at once.
+
 ## Not started yet (queued, in this order)
 
 - 🔴 Data tab — GEX + graphs + full options-chain detail
 - 🔴 Promotion-readiness popup — 5 trading days, 30+ trades, 80% win rate → alert → your confirmation → manual promotion (the eligibility math already exists in the code; just needs wiring to a popup)
 - 🔴 LLM sidecar actually running live — blocked on you supplying `OPENROUTER_SHADOW_KEY`
-- 🔴 Standing shadow research loop — the model proposing new book variants on its own (needs the sidecar above first)
+- 🔴 Standing shadow research loop — the model proposing new book variants on its own (needs the sidecar above first; folds into the per-strategy learning loop initiative above)
 - 🔴 Real-time, scenario-aware learning for the strategy space (asked 3 Nov) — "adapt in real time, learn by market scenario, converge toward a stable, better way of picking trades." Researched (`docs/audit/research/real-time-scenario-learning-2026-11-03.md`) but never built — checked `git log` and CLAUDE.md by name, found nothing shipped. Related to the item above but not the same thing: that one is the model proposing new book ideas; this one is the bot behaving differently depending on the market scenario it's in. Genuinely open.
 
 ## Asked about, explicitly deferred — not being built right now
