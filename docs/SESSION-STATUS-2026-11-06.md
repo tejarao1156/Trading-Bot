@@ -76,14 +76,24 @@ The only live, automatic learning loop is `tbot.learning.calibration.calibrate`,
 
 Only 3 of these even clear the 30-trade floor this repo requires before trusting a number, and the two that do with a real sample are currently net losers or coin-flips. Running any of these longer sharpens the estimate of what they already are — it does not make them better.
 
+**Operator decision, 7 Nov 2026: the floor is split, not one flat 30.** You pushed back on 30 feeling too slow and asked why not 10 — the real math: at 10 trades, pure luck alone can make a true coin-flip strategy look like it wins (or loses) 80% of the time, a noise band of about ±31 points; at 20 it's about ±22; at 30 about ±18. 10 is genuinely too noisy to act on; 20 is a real, meaningful improvement over 10 while still being faster than 30. Landed on:
+- **20 trades** — the floor to *propose* a nudge (shadow-tested only, never live).
+- **30 trades** — the floor to actually *promote* a proven nudge to a live strategy.
+- No floor at all for just *looking* — the day/week/2-week/4-week trend counts already show from trade 1, since that's observing, not deciding.
+
+**Does it tweak entry timing, exit timing, or both? Both** — scoped to the knobs each strategy already exposes:
+- Entry-side: `opening_drive_move_threshold` (how big a move triggers it), `macd_rsi_rsi_low`/`macd_rsi_rsi_high` (the RSI levels that trigger a call/put), `macd_rsi_adx_flat` (the flatness filter), `strategy_space_bound_z` (how much evidence a signal needs before firing at all).
+- Exit-side: `long_term_stop_fraction`/`long_term_take_profit_fraction` (when to cut a loss, when to take a win), `long_term_target_dte` (which expiry to aim for), and for Strategy Lab books, `max_hold_hours`/`target_fraction` (when to force-close, when to take profit).
+- **Not in scope, ever:** inventing a brand-new rule (it nudges values inside a rule that already exists, never redesigns the rule itself), and nothing in the cost-gate/fill-model/fee-schedule/R6/sample-floor/kill-switch category — those stay untouchable regardless of entry or exit.
+
 ### The recommended design — one mechanism, not six
 
 **One new module, `tbot.learning.parameter_tuner`**, not a bespoke tuner per strategy. Once a cycle (nightly, after close, never mid-session), for each strategy:
 1. **Read** that strategy's own independent, point-in-time-gated, non-degraded outcomes since its last parameter change (reuses `tier_promotion`'s existing `strategy_parameter_version` machinery — already built, already tested, just never called for this).
-2. **Gate.** Fewer than 30 of them → stop, report "insufficient." No exceptions.
+2. **Gate.** Fewer than 20 of them → stop, report "insufficient." No exceptions.
 3. **Propose** a bounded nudge to exactly ONE pre-approved knob for that strategy (e.g. `macd_rsi_rsi_low`, `long_term_stop_fraction`, `strategy_space_bound_z`) — the *exact same* partial-move formula the news-calibration loop already uses, clamped to the bounds this repo's `config.py` already defines for every one of these keys. A nudge too small to matter does nothing (a tuner that fires on noise is worse than one that stays quiet).
 4. **Isolate, never apply.** The nudge is written to a new, visible table — never pushed live. Where a Strategy Lab equivalent exists, the SAME nudge also becomes a brand-new, independently-graded Lab book, so it earns a real isolated trial before anyone has to trust it.
-5. **Promote only the way everything else here already gets promoted** — manually, by a human applying it via `config_sync`, exactly like every other CLAUDE.md section-4 override, after the proposal (or the book it spawned) clears the same 30-trade bar on its own.
+5. **Promote only the way everything else here already gets promoted** — manually, by a human applying it via `config_sync`, exactly like every other CLAUDE.md section-4 override, once the proposal (or the book it spawned) clears the full 30-trade bar on its own.
 
 This reuses machinery that already exists in this repo — `graded_by_signal`, `strategy_parameter_version`, the bounds table, the calibration loop's own math, and the exact propose→validate→isolate→promote discipline already proven by the model-proposed-books feature shipped Thursday — rather than inventing anything new from scratch.
 
