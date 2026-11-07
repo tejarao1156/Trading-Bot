@@ -1269,3 +1269,34 @@ CREATE TABLE IF NOT EXISTS model_proposed_book (
 );
 CREATE INDEX IF NOT EXISTS ix_model_proposed_book_status
     ON model_proposed_book(status);
+
+-- A per-strategy parameter-tuning proposal (CLAUDE.md section 3/5, TRADE-LEARNING-LOOP, 7 Nov
+-- 2026: see tbot.learning.parameter_tuner). Never written by anything that can place an order,
+-- and never read by anything that does either -- a proposal here is, at most, a NUDGE to one
+-- already-approved knob (tbot.learning.parameter_tuner.TUNABLE_KEYS), computed from the
+-- strategy's own resolved outcomes, isolated and reviewable, never auto-applied (CLAUDE.md
+-- section 3: "a parse failure is never a trade", generalised to "a proposal is never a trade
+-- either"). status='insufficient' is the honest, expected state until a real measured-target
+-- method exists for a given key -- never silently absent, per CLAUDE.md section 2 (unknown is
+-- not zero): a key with no computable signal says so by name, rather than reporting nothing.
+-- Idempotent on (strategy, key): a resubmitted proposal for the same pair REPLACES the row
+-- (ON CONFLICT ... DO UPDATE), the same reason model_proposed_book is, so a retried write or a
+-- revised proposal lands rather than being silently swallowed (CLAUDE.md section 6).
+-- Local disk only; not on the Postgres mirror list, for the same reason model_proposed_book
+-- is not: a handful of rows, read only by this dashboard panel.
+CREATE TABLE IF NOT EXISTS strategy_parameter_proposal (
+    strategy                 TEXT NOT NULL,
+    key                      TEXT NOT NULL,
+    current_value            REAL,            -- NULL iff status='insufficient' and the
+                                               -- caller had no current value on hand
+    proposed_value           REAL,            -- NULL unless status='proposed'
+    measured_target          REAL,            -- NULL unless status='proposed'
+    independent_n            INTEGER NOT NULL,
+    status                   TEXT NOT NULL,   -- 'proposed' | 'insufficient'
+    reason                   TEXT,            -- set iff status='insufficient', else NULL
+    proposed_at              TEXT NOT NULL,   -- UTC ISO-8601: when this was computed
+    recorded_at              TEXT NOT NULL,   -- UTC ISO-8601: when this row was written
+    PRIMARY KEY (strategy, key)
+);
+CREATE INDEX IF NOT EXISTS ix_strategy_parameter_proposal_status
+    ON strategy_parameter_proposal(status);

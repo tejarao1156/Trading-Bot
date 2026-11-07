@@ -5953,7 +5953,17 @@ def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, An
 
 
 _RECENT_TRADES_CAP = 20
-"""How many entries "closed" keeps (most recent first); "all" is unbounded."""
+"""How many entries "closed" keeps (most recent first), inside the window below."""
+
+_TRADE_HISTORY_WINDOW_DAYS = 30
+"""How far back "closed" and "all trades" look, on every box (shadow
+strategies, long_term, and every Strategy Lab book). Everything older still
+lives exactly where it always has -- shadow_prediction, the real ledger, the
+lab journal -- this only bounds what these two sub-sections display
+(TRADE-HISTORY-WINDOW, 7 Nov 2026). The operator's own words: "only show me
+for the last 30 days... everything you can store in the DB, that's a
+different thing."
+"""
 
 
 def _split_wins_losses(entries: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -5962,6 +5972,73 @@ def _split_wins_losses(entries: list[dict[str, Any]]) -> dict[str, list[dict[str
     wins = [e for e in entries if e["won"]]
     losses = [e for e in entries if not e["won"]]
     return {"wins": wins, "losses": losses}
+
+
+def _within_the_trade_history_window(
+        entries: list[dict[str, Any]], now: dt.datetime, *,
+        key: str, fallback_key: str | None = None) -> list[dict[str, Any]]:
+    """Every entry whose own `key` timestamp (or `fallback_key` when `key`
+    is empty) falls inside the last `_TRADE_HISTORY_WINDOW_DAYS` days of
+    `now`. Bounds what "closed"/"all trades" display, never what is stored.
+    `entries` is assumed already sorted newest-first and stays in that
+    order -- this only drops entries, never reorders them."""
+    cutoff = now - dt.timedelta(days=_TRADE_HISTORY_WINDOW_DAYS)
+    out = []
+    for e in entries:
+        stamp = e.get(key) or (e.get(fallback_key) if fallback_key else None)
+        if stamp is None:
+            continue
+        if dt.datetime.fromisoformat(stamp) >= cutoff:
+            out.append(e)
+    return out
+
+
+_TREND_WINDOWS = (("day", 1), ("week", 7), ("two_weeks", 14), ("four_weeks", 28))
+"""Window label -> trailing day-count, for the per-strategy win/loss trend
+summary (TRADE-TREND-SUMMARY, 7 Nov 2026). The operator's own words: "last
+day... last week... last 2 weeks and last 4 weeks... how many positive or
+negative trades... from last day to this day, increase... 20% increase or
+decrease in positive trade." Each is a trailing rolling window ending at
+`now`, not a calendar day/week -- "last 7 days", not "this Mon-Sun"."""
+
+
+def _trade_count_trend(entries: list[dict[str, Any]], now: dt.datetime) -> dict[str, Any]:
+    """Win/loss counts for each window in `_TREND_WINDOWS`, read from the
+    FULL, unwindowed trade history (never the 30-day "closed"/"all" slice --
+    a 4-week trend needs 8 weeks of history to compare against), plus the
+    percentage change in each count against the immediately prior window of
+    the same length (the day before that day, the week before that week).
+    A count, never a statistical claim: no sample floor, because this is
+    display, not a decision CLAUDE.md section 5 governs. A window whose
+    PRIOR period had zero of that kind reports the change as `None` --
+    never a 0% or a divide-by-zero masquerading as one (CLAUDE.md section 2,
+    unknown is not zero)."""
+    def count_between(lo: dt.datetime, hi: dt.datetime) -> tuple[int, int]:
+        wins = losses = 0
+        for e in entries:
+            stamp = e.get("closed_at")
+            if stamp is None:
+                continue
+            when = dt.datetime.fromisoformat(stamp)
+            if lo <= when < hi:
+                wins += 1 if e["won"] else 0
+                losses += 0 if e["won"] else 1
+        return wins, losses
+
+    def pct_change(curr: int, prev: int) -> float | None:
+        return None if prev == 0 else round((curr - prev) / prev * 100.0, 1)
+
+    out: dict[str, Any] = {}
+    for label, days in _TREND_WINDOWS:
+        span = dt.timedelta(days=days)
+        wins, losses = count_between(now - span, now)
+        prev_wins, prev_losses = count_between(now - 2 * span, now - span)
+        out[label] = {
+            "wins": wins, "losses": losses,
+            "win_change_pct": pct_change(wins, prev_wins),
+            "loss_change_pct": pct_change(losses, prev_losses),
+        }
+    return out
 
 
 def _shadow_trade_entry(r) -> dict[str, Any] | None:
@@ -5978,12 +6055,17 @@ def _shadow_trade_entry(r) -> dict[str, Any] | None:
     }
 
 
-def _shadow_strategy_box(conn, tags: tuple[str, ...]) -> dict[str, Any]:
+def _shadow_strategy_box(conn, tags: tuple[str, ...], now: dt.datetime) -> dict[str, Any]:
     """One shadow-tier strategy's potential/open/closed/all boxes, read
     straight from `shadow_prediction` for every signal tag this strategy
     owns (`tbot.learning.tier_promotion.STRATEGY_TAGS`). `potential` is
     filled in by the caller, which has the live per-cycle reads; this
-    function only knows about recorded rows.
+    function only knows about recorded rows. `last_trade_at` reflects the
+    true last trade, even one older than the 30-day window "closed"/"all"
+    display (CLAUDE.md section 2 -- a strategy quiet for 45 days must say
+    so, not look identical to one quiet for 2). `trend` is the
+    day/week/2-week/4-week win-loss summary (`_trade_count_trend`), read
+    from the full history, not the 30-day slice.
     """
     from tbot.storage.shadow import load_shadow_predictions
 
@@ -5993,6 +6075,9 @@ def _shadow_strategy_box(conn, tags: tuple[str, ...]) -> dict[str, Any]:
              for e in [_shadow_trade_entry(r)] if e is not None]
     graded.sort(key=lambda e: e["opened_at"], reverse=True)
     last_at = graded[0]["closed_at"] or graded[0]["opened_at"] if graded else None
+    trend = _trade_count_trend(graded, now)
+    recent = _within_the_trade_history_window(
+        graded, now, key="closed_at", fallback_key="opened_at")
     open_entries = [
         {"occ_symbol": r.occ_symbol, "opened_at": r.cycle_at.isoformat(),
          "resolve_after": r.resolve_after.isoformat()}
@@ -6000,13 +6085,14 @@ def _shadow_strategy_box(conn, tags: tuple[str, ...]) -> dict[str, Any]:
     return {
         "potential": None,
         "open": open_entries or None,
-        "closed": _split_wins_losses(graded[:_RECENT_TRADES_CAP]),
-        "all": _split_wins_losses(graded),
+        "closed": _split_wins_losses(recent[:_RECENT_TRADES_CAP]),
+        "all": _split_wins_losses(recent),
         "last_trade_at": last_at,
+        "trend": trend,
     }
 
 
-def _long_term_box(state: DashboardState) -> dict[str, Any]:
+def _long_term_box(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
     """`long_term`'s own potential/open/closed/all boxes -- Paper Trading's
     box, built from the real ledger and the live position list, never from
     `shadow_prediction` (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026: `long_term` is
@@ -6016,7 +6102,8 @@ def _long_term_box(state: DashboardState) -> dict[str, Any]:
     if state.conn is None:
         return {"potential": None, "open": None,
                 "closed": {"wins": [], "losses": []},
-                "all": {"wins": [], "losses": []}, "last_trade_at": None}
+                "all": {"wins": [], "losses": []}, "last_trade_at": None,
+                "trend": _trade_count_trend([], now)}
     read = read_round_trips(state.conn)
     trips = [] if read is None else [
         t for t in read[0] if (t.why_bought or {}).get("strategy") == "long_term"]
@@ -6025,6 +6112,8 @@ def _long_term_box(state: DashboardState) -> dict[str, Any]:
          "closed_at": t.closed_at.isoformat(), "pnl_dollars": t.net, "won": t.won}
         for t in sorted(trips, key=lambda t: t.closed_at, reverse=True)]
     last_at = entries[0]["closed_at"] if entries else None
+    trend = _trade_count_trend(entries, now)
+    recent = _within_the_trade_history_window(entries, now, key="closed_at")
     # Every currently open position is a long_term position right now --
     # structurally, no other strategy's path can create one (the tier gate
     # only lets long_term place real orders) -- so this is every open
@@ -6038,16 +6127,18 @@ def _long_term_box(state: DashboardState) -> dict[str, Any]:
     return {
         "potential": None,
         "open": open_entries or None,
-        "closed": _split_wins_losses(entries[:_RECENT_TRADES_CAP]),
-        "all": _split_wins_losses(entries),
+        "closed": _split_wins_losses(recent[:_RECENT_TRADES_CAP]),
+        "all": _split_wins_losses(recent),
         "last_trade_at": last_at,
+        "trend": trend,
     }
 
 
-def _lab_book_box(journal, book_id: str) -> dict[str, Any]:
+def _lab_book_box(journal, book_id: str, now: dt.datetime) -> dict[str, Any]:
     """One Strategy Lab book's "all trades" box (item #9's own scope),
     read from `LabJournal.of_book` -- the journal's existing per-cycle
-    event log, never a second ledger."""
+    event log, never a second ledger. `last_trade_at` reflects the true
+    last trade even if it falls outside the 30-day display window."""
     closes = journal.of_book(book_id, event="close")
     entries = [
         {"occ_symbol": r.get("occ"), "opened_at": r.get("opened_at"),
@@ -6056,7 +6147,9 @@ def _lab_book_box(journal, book_id: str) -> dict[str, Any]:
         for r in closes if r.get("ts") and r.get("occ")]
     entries.sort(key=lambda e: e["closed_at"], reverse=True)
     last_at = entries[0]["closed_at"] if entries else None
-    return {"all": _split_wins_losses(entries), "last_trade_at": last_at}
+    trend = _trade_count_trend(entries, now)
+    recent = _within_the_trade_history_window(entries, now, key="closed_at")
+    return {"all": _split_wins_losses(recent), "last_trade_at": last_at, "trend": trend}
 
 
 def _potential_by_carried_by(signals_payload: dict) -> dict[str, dict]:
@@ -6082,10 +6175,17 @@ def _strategy_boxes_payload(
     One box per strategy, four sub-sections each: potential (what it is
     looking at, not yet acted on), open, closed (most recent
     `_RECENT_TRADES_CAP`), all -- every trade entry its own dollar P&L and
-    its own open/close timestamps (never just a win/loss flag). `long_term`
-    is Paper Trading's box alone; every other strategy plus Strategy Lab's
-    24 books are Shadow/Learning's, and the two sides never mix
-    (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026).
+    its own open/close timestamps (never just a win/loss flag). "closed" and
+    "all" both look back only `_TRADE_HISTORY_WINDOW_DAYS` days
+    (TRADE-HISTORY-WINDOW, 7 Nov 2026) -- everything older stays recorded,
+    just not displayed here; `last_trade_at` is never windowed, so a
+    strategy quiet longer than that still says so. Every box also carries a
+    fifth key, `trend` (TRADE-TREND-SUMMARY, 7 Nov 2026): win/loss counts
+    for the last day/week/2 weeks/4 weeks, each against the immediately
+    prior window of the same length, read from the FULL history (see
+    `_trade_count_trend`). `long_term` is Paper Trading's box alone; every
+    other strategy plus Strategy Lab's books are Shadow/Learning's, and the
+    two sides never mix (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026).
     """
     from tbot.learning.tier_promotion import STRATEGY_TAGS, promoted_strategies
 
@@ -6100,7 +6200,7 @@ def _strategy_boxes_payload(
         for name, tags in STRATEGY_TAGS.items():
             if name == "long_term":
                 continue
-            box = _shadow_strategy_box(ro, tags)
+            box = _shadow_strategy_box(ro, tags, now)
             if name == "signal_desk":
                 desk = (signals_payload or {}).get("desk") or {}
                 box["potential"] = desk.get("entries")
@@ -6119,7 +6219,7 @@ def _strategy_boxes_payload(
     if not ok:
         return {"available": False, "note": result}
 
-    long_term_box = _long_term_box(state)
+    long_term_box = _long_term_box(state, now)
     long_term_box["potential"] = carried.get("long_term")
     long_term_box["tier"] = tiers.get("long_term", "paper")
 
@@ -6141,7 +6241,7 @@ def _strategy_boxes_payload(
                 spec = getattr(book, "spec", None)
                 book_id = getattr(spec, "book_id", None) or getattr(book, "book_id", None)
                 if book_id:
-                    lab_books[book_id] = _lab_book_box(journal, book_id)
+                    lab_books[book_id] = _lab_book_box(journal, book_id, now)
 
     return {
         "available": True, "asof": market_date(now).isoformat(),
@@ -9369,11 +9469,17 @@ def create_app(state: DashboardState) -> FastAPI:
         The operator's spec, 6 Nov 2026: each box's trade entries carry their
         own dollar P&L and their own open/close date and time -- never just a
         win/loss flag. `long_term`'s box is under `paper`; every other
-        strategy and Strategy Lab's 24 books are under `shadow` /
-        `lab_books` -- the two sides never mix. Every figure here is read
-        from an existing source (`shadow_prediction`, the real ledger, the
-        live position list, the cycle's own ranked signals, the lab
-        journal) -- nothing is scored or computed a second time.
+        strategy and Strategy Lab's books are under `shadow` / `lab_books`
+        -- the two sides never mix. Every figure here is read from an
+        existing source (`shadow_prediction`, the real ledger, the live
+        position list, the cycle's own ranked signals, the lab journal) --
+        nothing is scored or computed a second time.
+
+        `closed` and `all` are both windowed to the last
+        `_TRADE_HISTORY_WINDOW_DAYS` days (TRADE-HISTORY-WINDOW, 7 Nov
+        2026, the operator's own words: "only show me for the last 30
+        days... everything you can store in the DB, that's a different
+        thing"); everything older stays recorded, just not served here.
         """
         try:
             return _strategy_boxes_payload(
@@ -9383,6 +9489,45 @@ def create_app(state: DashboardState) -> FastAPI:
             log.exception("strategy boxes not readable")
             return {"available": False,
                     "note": f"the strategy boxes could not be read: "
+                            f"{type(exc).__name__}"}
+
+    @app.get("/api/parameter_proposals")
+    def parameter_proposals() -> dict[str, Any]:
+        """Every stored per-strategy parameter-tuning proposal, plus a live demotion
+        verdict for every live shadow strategy (TRADE-LEARNING-LOOP, 7 Nov 2026).
+
+        Read-only, like every other panel here. `proposals` is a plain read of
+        `strategy_parameter_proposal` -- `tbot.learning.parameter_tuner.propose_nudge`/
+        `record_proposal` have no scheduled caller yet (a later phase, not this one), so
+        an empty list here is the honest, correct state today, never a bug to chase.
+        `demotions` is computed fresh on every read (the same "re-run every cycle, it is
+        a pure read" pattern `tier_promotion.compute_eligibility` already uses) -- nothing
+        here is stored or stale.
+        """
+        try:
+            if state.conn is None:
+                return {"available": False, "note": "no ledger attached"}
+            from tbot.learning.parameter_tuner import demotion_verdict, proposal_rows
+            from tbot.learning.tier_promotion import STRATEGY_TAGS
+
+            def read(ro) -> dict[str, Any]:
+                proposals = [dict(r) for r in proposal_rows(ro)]
+                demotions: dict[str, Any] = {}
+                for strategy in STRATEGY_TAGS:
+                    verdict, reasons, n = demotion_verdict(ro, strategy)
+                    demotions[strategy] = {"verdict": verdict.value,
+                                           "reasons": list(reasons),
+                                           "independent_n": n}
+                return {"proposals": proposals, "demotions": demotions}
+
+            ok, result = _ro_read(state, read)
+            if not ok:
+                return {"available": False, "note": result}
+            return {"available": True, **result}
+        except Exception as exc:                    # a panel never raises
+            log.exception("parameter proposals not readable")
+            return {"available": False,
+                    "note": f"the parameter proposals could not be read: "
                             f"{type(exc).__name__}"}
 
     @app.get("/api/trades")

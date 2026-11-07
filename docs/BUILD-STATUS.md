@@ -1,6 +1,6 @@
 # Build status
 
-**Updated 11:47:52 ET, Mon 02 Nov 2026.** Status only. The history, lessons, finished and queued lists are kept in [docs/audit/archive/](audit/archive/README.md).
+**Updated 17:37:52 ET, Sat 07 Nov 2026.** Status only. The history, lessons, finished and queued lists are kept in [docs/audit/archive/](audit/archive/README.md).
 
 > **TOMORROW IN ONE BOX: [docs/TOMORROW.md](TOMORROW.md)** (what we are doing, sorted automatically by what matters to trading; refreshed every minute)
 
@@ -284,13 +284,13 @@ _Antigravity is OFF (operator, 13 Oct 2026: "no antigravity just you"). Nothing 
 
 | # | | ID | Why it matters | Built by | State | ETA (ET) |
 |--:|:-:|---|---|---|---|---|
-| 20 | 🔄 | **`SMART-EXIT`** | Replace the fixed +50% target and 2-hour clock with a real-time exit decision. Exit timing is one of the four money levers. | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf: replaced by Q... | est. Mon 16:05 |
-| 25 | 🟠 | **`WAVE-OVN-A`** | Looking for a strategy with an edge, because the opening drive loses about 7.6 basis points a fire after costs: the overnight shadow. | Claude (Antigravity retired 13 Oct 2026) | merge gate refused 02:01: CONFLICT against current base_tsla — need... | est. Mon 16:05 |
-| 26 | 🟠 | **`OVN-A-FIX`** | One decorative test makes the merge gate refuse the overnight shadow; this rewrites it so the shadow can merge Monday evening. | Claude (Antigravity retired 13 Oct 2026) | merge gate refused 02:01: CONFLICT against current base_tsla — need... | est. Mon 16:05 |
-| 31 | 🔄 | **`LLM-CLOCK`** | The fastest record (about 10 graded windows a session) and the earned-standing record; display only. | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf: no tape view,... | est. Mon 16:05 |
-| 32 | 🔄 | **`LLM-NEWS-PLUS`** | The news outcome ledger: the only way to learn whether the keyword reader predicts anything, and the baseline the models must beat. | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf: no news outco... | est. Mon 16:05 |
-| 33 | 🔄 | **`LLM-REGEX-GAP`** | Finds headlines the keyword reader misses; a human merges any fix as plain code. | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf: no regex-gap ... | est. Mon 16:05 |
-| 36 | 🔄 | **`LLM-CHIPS`** | Model chips beside the bot's own readings; a direction word only after the evidence. | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf: no model-chip... | est. Mon 16:05 |
+| 20 | 🔄 | **`SMART-EXIT`** | Replace the fixed +50% target and 2-hour clock with a real-time exit decision. Exit timing is one of the four money levers. | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf: replaced by Q... | est. Sat 20:37 |
+| 25 | 🟠 | **`WAVE-OVN-A`** | Looking for a strategy with an edge, because the opening drive loses about 7.6 basis points a fire after costs: the overnight shadow. | Claude (Antigravity retired 13 Oct 2026) | merge gate refused 02:01: CONFLICT against current base_tsla — need... | est. Sat 19:52 |
+| 26 | 🟠 | **`OVN-A-FIX`** | One decorative test makes the merge gate refuse the overnight shadow; this rewrites it so the shadow can merge Monday evening. | Claude (Antigravity retired 13 Oct 2026) | merge gate refused 02:01: CONFLICT against current base_tsla — need... | est. Sat 19:52 |
+| 31 | 🔄 | **`LLM-CLOCK`** | The fastest record (about 10 graded windows a session) and the earned-standing record; display only. | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf: no tape view,... | est. Sat 20:37 |
+| 32 | 🔄 | **`LLM-NEWS-PLUS`** | The news outcome ledger: the only way to learn whether the keyword reader predicts anything, and the baseline the models must beat. | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf: no news outco... | est. Sat 20:37 |
+| 33 | 🔄 | **`LLM-REGEX-GAP`** | Finds headlines the keyword reader misses; a human merges any fix as plain code. | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf: no regex-gap ... | est. Sat 20:37 |
+| 36 | 🔄 | **`LLM-CHIPS`** | Model chips beside the bot's own readings; a direction word only after the evidence. | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf: no model-chip... | est. Sat 20:37 |
 
 _14 more important item(s) are queued next: they head the 'Still to do' list below, marked 🔴. 15 important item(s) are finished and kept at the bottom of the board for reference._
 <!-- PRIO:END -->
@@ -304,9 +304,9 @@ _14 more important item(s) are queued next: they head the 'Still to do' list bel
 Everything verified but not yet merged, everything still being built, and everything planned that is waiting on something. Read from the run journals and git every minute, so a commit cannot sit unmerged unseen.
 
 <!-- MERGEQ:BEGIN -->
-**4 verified commit(s) waiting to merge · 1 group(s) being built or verified · 9 planned · 2 refused by a verifier.** Read from the run journals and git every minute; main is at `9c3bb56`.
+**4 verified commit(s) waiting to merge · 1 group(s) being built or verified · 9 planned · 2 refused by a verifier.** Read from the run journals and git every minute; main is at `83628237`.
 
-**⚠ Needs attention:** REST3-25: refused by the gate · REST3-26: refused by the gate · RL-1: no activity for 51111 min
+**⚠ Needs attention:** REST3-25: refused by the gate · REST3-26: refused by the gate · RL-1: no activity for 58661 min
 
 | Verified, not merged | Commit | Run | Opus needed | Opus review | Where it is |
 |---|---|---|---|---|---|
@@ -322,7 +322,7 @@ Everything verified but not yet merged, everything still being built, and everyt
 
 | Being built or verified | Run | Stage |
 |---|---|---|
-| RL-1 | 90635e0d-9f6 | **STALLED? verify, no activity for 51111 min** |
+| RL-1 | 90635e0d-9f6 | **STALLED? verify, no activity for 58661 min** |
 
 | Planned, not launched | What | Trigger |
 |---|---|---|
@@ -344,13 +344,14 @@ _Hold list (money-path groups that merge only after a clean Opus review): BREAKE
 <!-- BOT:BEGIN -->
 | | |
 |---|---|
-| Bot | live · loop live · level **L3** · market_open=True · profile paper · dry_run=False |
-| Account | cash **$1,061.68** · equity $1,061.68 · open positions **0** |
-| Agents and quota | **AUTH** · 5-hour window 0% (resets Fri 14:00 ET) · week 0% (resets Thu 06:00 ET) · everything stops at 95% · work owed after a limit: 0 · pinged 14 s ago |
-| Trades | **today: 0 bought** (0 open now, 0 closed today) · all time: webull 67 round trips (net $-458.57) · simulator 1 round trips (net $-65.08) |
-| Option data | webull_chain **degraded** · book age 7s (measured) |
+| Bot | live · loop live · level **L0** · market_open=False · profile paper · dry_run=False |
+| Account | cash **$1,085.69** · equity $1,963.19 · open positions **1** |
+| Agents and quota | **AUTH** · 5-hour window 0% (resets Fri 14:00 ET) · week 0% (resets Thu 06:00 ET) · everything stops at 95% · work owed after a limit: 0 · pinged 43 s ago |
+| Trades | **today: 0 bought** (1 open now, 0 closed today) · all time: webull 72 round trips (net $5.74) · simulator 1 round trips (net $-65.08) |
+| Position | TSLA261127C00380000 ×1 · bought $9.2 · mark $8.775 · P&L $-42.49999999999989 · target $10.58 · stop $7.35 |
+| Option data | webull_chain **healthy** · book age 91924s (measured) |
 | Antigravity | `AUDIT-DATA` 0 commit(s), no report · `AUDIT-LEARN` 0 commit(s), report · `AUDIT-RISK` 1 commit(s), report · `AUDIT-WEB` 0 commit(s), no report · `FASTER-TESTS` 0 commit(s), no report · `LLM-SHADOW` 11 commit(s), report · `LOAD-FLAKES` 1 commit(s), report · `NEWS-SWITCH-TESTFIX` 1 commit(s), no report · `NEWS-SWITCH` 0 commit(s), no report · `OVN-A-FIX` 0 commit(s), no report · `REVIEW-NEWS-FIXES` 0 commit(s), no report · `TRAIN-FF` 0 commit(s), no report · supervisor **running** · it builds in its own clone and never merges; Claude validates and the gate merges |
-| Code | `main` f63686f ≠ `base_tsla` 9c3bb56 · the running bot booted on `6050823` (**newer code merged, restart pending**) |
+| Code | `main` f63686f0 ≠ `base_tsla` 83628237 · the running bot booted on `6050823` (**newer code merged, restart pending**) |
 <!-- BOT:END -->
 
 ## What is left
@@ -360,26 +361,26 @@ _Hold list (money-path groups that merge only after a clean Opus review): BREAKE
 
 | ETA (ET) | ID | What | Built by | State |
 |---|---|---|---|---|
-| est. Mon 16:05 | `EXITS-v2 G-G` | Trend exit | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | `FINAL-40` | Blind line-by-line re-audit of the finished code, fix survivors | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | `HOLD-STUDY` | The old-vs-new 'shorter hold?' replay study. Limit found by CR-6: on 25 Sep the r... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | `DATA-NEEDS` | Operator: know where TSLA is going (calls if up, puts if down); consolidate the d... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | `UI-COCKPIT` | UI revamp (proposal, operator's decision): a cockpit that answers 'any trades / w... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | `ACCURACY-FEATURES` | Accuracy features (proposal, operator's decision): live data everywhere, a graded... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | 🔴 `SMART-EXIT` | Smart exit (operator, 29 Sep): replace the fixed +50% target and the 2-hour clock... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | `LLM-INTEGRATION` | Operator ask (Sun 4 Oct): integrate MiMo 2.6 Pro, with detailed reasoning, every ... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | 🔴 `LLM-CLOCK` | Wave L7a LLM-CLOCK (F18 to F20, behind a switch): the 15-minute tape view, the wo... | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | 🔴 `LLM-NEWS-PLUS` | Wave L7b LLM-NEWS-PLUS (F21 to F23, behind a switch): the news outcome ledger (th... | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | 🔴 `LLM-REGEX-GAP` | Wave L7c LLM-REGEX-GAP (F24, behind a switch): finds headlines the keyword reader... | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
-| est. Mon 16:05 | 🔴 `LLM-CHIPS` | Wave L3b LLM-CHIPS (F28, behind a switch): model chips beside the bot's own news,... | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | `EXITS-v2 G-G` | Trend exit | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | `FINAL-40` | Blind line-by-line re-audit of the finished code, fix survivors | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | `HOLD-STUDY` | The old-vs-new 'shorter hold?' replay study. Limit found by CR-6: on 25 Sep the r... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | `DATA-NEEDS` | Operator: know where TSLA is going (calls if up, puts if down); consolidate the d... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | `UI-COCKPIT` | UI revamp (proposal, operator's decision): a cockpit that answers 'any trades / w... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | `ACCURACY-FEATURES` | Accuracy features (proposal, operator's decision): live data everywhere, a graded... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | 🔴 `SMART-EXIT` | Smart exit (operator, 29 Sep): replace the fixed +50% target and the 2-hour clock... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | `LLM-INTEGRATION` | Operator ask (Sun 4 Oct): integrate MiMo 2.6 Pro, with detailed reasoning, every ... | Claude | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | 🔴 `LLM-CLOCK` | Wave L7a LLM-CLOCK (F18 to F20, behind a switch): the 15-minute tape view, the wo... | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | 🔴 `LLM-NEWS-PLUS` | Wave L7b LLM-NEWS-PLUS (F21 to F23, behind a switch): the news outcome ledger (th... | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | 🔴 `LLM-REGEX-GAP` | Wave L7c LLM-REGEX-GAP (F24, behind a switch): finds headlines the keyword reader... | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
+| est. Sat 20:37 | 🔴 `LLM-CHIPS` | Wave L3b LLM-CHIPS (F28, behind a switch): model chips beside the bot's own news,... | Claude (Antigravity retired 13 Oct 2026) | superseded, triaged 13 Oct against base_tsla 43f05cf:... |
 
 ### 🟧 Waiting to merge or another round: 3
 
 | ETA (ET) | ID | What | Built by | State |
 |---|---|---|---|---|
-| est. Mon 16:05 | 🔴 `WAVE-OVN-A` | OVN-A overnight shadow replay (not money path): at 15:45 the bot's own picker cho... | Claude (Antigravity retired 13 Oct 2026) | merge gate refused 02:01: CONFLICT against current ba... |
-| est. Mon 16:05 | 🔴 `OVN-A-FIX` | Rewrite the one decorative test the verifier found in OVN-A (test_a_look_taken_wi... | Claude (Antigravity retired 13 Oct 2026) | merge gate refused 02:01: CONFLICT against current ba... |
-| est. Mon 16:47 | `DRIVE-EARLY-FOLLOW` | From the DRIVE-EARLY Opus review (none blocks): (C1) book_captured_at treats a We... | Claude | verifier refused: needs another round |
+| est. Sat 19:52 | 🔴 `WAVE-OVN-A` | OVN-A overnight shadow replay (not money path): at 15:45 the bot's own picker cho... | Claude (Antigravity retired 13 Oct 2026) | merge gate refused 02:01: CONFLICT against current ba... |
+| est. Sat 19:52 | 🔴 `OVN-A-FIX` | Rewrite the one decorative test the verifier found in OVN-A (test_a_look_taken_wi... | Claude (Antigravity retired 13 Oct 2026) | merge gate refused 02:01: CONFLICT against current ba... |
+| est. Sat 22:37 | `DRIVE-EARLY-FOLLOW` | From the DRIVE-EARLY Opus review (none blocks): (C1) book_captured_at treats a We... | Claude | verifier refused: needs another round |
 
 ### <span style="color:#d4002a">🔴 Important, queued next (14)</span>
 

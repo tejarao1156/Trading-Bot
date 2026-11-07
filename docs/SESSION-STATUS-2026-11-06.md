@@ -103,15 +103,44 @@ This reuses machinery that already exists in this repo — `graded_by_signal`, `
 - **Where does Jev fit?** As a SECOND OPINION, not the source of the number. The statistical formula above computes the nudge; Jev would only get asked afterward, "does this look worth testing?" — a yes/no/unclear, recorded alongside the proposal, **never a gate** — a `BLOCKED` or absent answer never stops the proposal from being tested. Ships inert either way: the Jev sidecar still has no credential on this host.
 - **Can it fix its own mistakes (demotion, not just promotion)?** This already exists and is already running for Strategy Lab's 27 books (`Verdict.ELIMINATE` — 2 books are flagged right now). What's missing: the same honesty for the five live shadow strategies (today's numbers above would flag `opening_drive`) and a manually-applied demotion *recommendation* for `long_term` specifically once it clears the floor with a bad sample — never auto-applied, same as every promotion.
 
-### Build order — color-coded, nothing started yet
+### Build order — color-coded
 
 - 🟢 Research, both passes — done.
-- 🔴 **Phase 1** — `parameter_tuner.py` + its tests (floor gate, bounds, dead zone, import-boundary), plus the shadow-tier demotion flag (cheap, reuses the same data). The foundation everything else needs.
-- 🔴 **Phase 2** — the dashboard panel (`GET /api/parameter_proposals` + demotion verdicts), in the SAME phase as 1, so a proposal nobody can see doesn't become dead code.
-- 🔴 **Phase 3** — Jev as a second opinion. Additive, ships inert, safe to add any time after phase 1 exists.
+- 🟢 **Phase 1** — `src/tbot/learning/parameter_tuner.py`: the floor gate (20), bounds check (reusing `config_table.BOUNDS`, never a new range), a 2%-of-range dead zone, the isolate-never-apply `strategy_parameter_proposal` table (idempotent on strategy+key), and `demotion_verdict` (reuses `tbot.research.strategy.eliminate`, the exact verdict Strategy Lab's own books already earn) for every live shadow strategy. 21 tests, all passing, plus an import-boundary test mirroring `model_proposed_books`'s own. **Found while building, not glossed over:** computing a real "what should this value become" answer needs data this repo doesn't record yet — the entry knobs need the raw RSI/ADX/move reading at the moment each trade fired (only a derived confidence score is stored), and the exit fractions need the position's own peak-gain/peak-loss path, not just its final result (a loss's realized P&L is already shaped by the current stop, so it mostly measures itself back). So `propose_nudge` honestly reports "no measured-target method yet" for every key right now — real, tested infrastructure that produces nothing actionable yet, exactly like `model_proposed_books` shipped with zero live proposals. `register_measured_target` is how a real method gets plugged in later, per key, once that data exists — a genuine next research question, not a loose end.
+- 🟢 **Phase 2** — `GET /api/parameter_proposals` (read-only, same phase as 1 so nothing here is dead code) + a dashboard panel on the Shadow/Learning tab showing live demotion verdicts and any stored proposals (currently empty — correct, since nothing writes one yet). 5 endpoint tests, all passing.
+- 🔴 **Phase 3** — a scheduled caller that actually invokes `propose_nudge`/`record_proposal` (nightly, after close), so proposals stop being empty; Jev as a second opinion. Both additive, ships inert for Jev specifically, safe to add any time now that phase 1 exists.
 - 🔴 **Phase 4** — `long_term`/Paper Trading (`LongTermLab`). Last, deliberately — a bigger build than phases 1-3 combined, not to be rushed against a date.
 
+Documented in `CLAUDE.md` section 5 (TRADE-LEARNING-LOOP, 7 Nov 2026) with the operator's verbatim words, same as every other standing override in this repo.
+
 Build starts once the current in-progress UI item above ships, so two subsystems aren't half-built in the same working tree at once.
+
+### Raw-feature capture — the data `register_measured_target` is actually waiting on (asked 7 Nov, afternoon)
+
+Your ask, verbatim: "can you store all these values... at what time, at what price, and all these parameters... so that in the future we can make it to learn. and just look what all more data we can store." This is the direct fix for the gap Phase 1 found and named honestly: `propose_nudge` cannot compute a real target for any entry-side knob because `PredictionRow` only stores a derived `confidence` scalar, never the raw RSI/ADX/move value that actually drove the decision.
+
+🟢 **Research done** (read-only, nothing edited). Findings, per proposer, with file:line:
+
+- **`opening_drive`** (`compute/opening_drive.py`) — computes `DriveReading.move/.session_open/.last`, `ChartVerdict.macd_hist/.ema/.rsi/.close/.bars`, and (5 Nov, `ef13c316`) `TrendStrengthReading.adx`. The first two reach `OrderIntent.meta["drive"]` (`app.py:5949-5957`); the ADX reading **never even reaches meta** — logged only (`app.py:5339-5356`), built, in the 5 Nov commit's own words, "so a future study can read the log instead of rebuilding ADX from the bar archive." Either way, **all of it is discarded at the write site**: `record_forward_cycle` (`learning/shadow.py:227`) only pulls `strategy`/`confidence` out of `meta`, nothing else.
+- **`macd_rsi`** (`compute/macd_rsi.py`) — computes `rsi`, `rsi_prev`, `macd`, `signal`, `hist`, `hist_prev`, `hist_prev2`, `adx`, `move_pct`, `move_mult` (`macd_rsi.py:366-412`). Six of ten reach `meta["macd_rsi"]` (`app.py:6416-6421`); `rsi_prev`, `signal`, `hist_prev2` don't even reach meta. Same discard at the write site as above.
+- **`long_term`** — has no indicator of its own; reads only `opening_drive`'s `.direction` field by a deliberately guarded coupling (its own test pins this). Same raw features as `opening_drive`, nothing additional.
+- **`strategy_space`** — **structural finding, not a capture gap**: it never writes to `shadow_prediction` at all. It keeps its own separate record (`strategy_space/shadow.py`'s `ShadowBook`), already disclosed in `tier_promotion.py:28-34` ("honestly correct — it will report 0 trades there... but NOT yet reading strategy_space's own book"). `parameter_tuner` will report insufficient for `strategy_space` forever until that separate wiring happens — pre-existing, not new, and a bigger job than this capture work.
+- **`signal_desk`**'s five sub-signals — return a `ConfidenceReading` with no typed raw numeric field (the driving number is buried in a free-text `reasons` list per generator). Traced the shape, not the exact per-generator source number — would need one more pass before this one can be captured.
+
+**Already fetched, just dropped at the write site (cheap to add):** `OptionQuote.volume` and `.open_interest` (`data/chain.py:157-158`) are read for every candidate quote but never passed to `shadow_prediction`.
+
+**Confirmed NOT a capture gap — already derivable, no schema change needed:** bid-ask spread (bid/ask are already columns), minutes-since-open (`cycle_at` + the market calendar already gives this).
+
+**Confirmed genuinely unavailable — would need new computation, not just new storage:** IV rank/percentile (only the current raw `iv` exists; no rolling history is computed anywhere). **Confirmed not available at all:** VIX — zero references anywhere in this codebase, no data source.
+
+**The schema precedent, already in this repo:** `shadow_prediction_context` (`schema.sql:614-626`) is a sibling table on the same `(cycle_at, occ_symbol)` key, written optionally through `record_shadow_candidate`'s `context=` parameter — today hardcoded to one caller's shape (the rich-lifted counterfactual's `rich_premium`/`rich_band`/etc.). A new raw-feature table should follow this exact pattern — a new sibling table, not a JSON blob and not new columns on `shadow_prediction` itself, matching this codebase's own house style of typed columns everywhere.
+
+**Next iteration picks up here, in order:**
+1. Design and build a new sibling table (e.g. `shadow_decision_features`) covering the union of `opening_drive`'s and `macd_rsi`'s currently-discarded typed values (`long_term` inherits `opening_drive`'s automatically); wire it into `record_shadow_candidate`'s write site, optional like `shadow_prediction_context` is.
+2. Add `volume`/`open_interest` to the same or a similar sibling row — already-fetched data, no new computation needed.
+3. Trace `signal_desk`'s five generators one level deeper to find their actual per-generator raw numbers, before deciding whether to fold them in too.
+4. `strategy_space`'s separate-record gap is its own, larger, pre-existing item — track it separately, not as part of this capture work.
+5. Only after rows accumulate: revisit `register_measured_target` for the entry-side keys (`macd_rsi_rsi_low`/`_high`, `macd_rsi_adx_flat`, `opening_drive_move_threshold`) that this capture is actually for.
 
 ## Not started yet (queued, in this order)
 

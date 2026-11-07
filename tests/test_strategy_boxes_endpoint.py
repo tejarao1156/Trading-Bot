@@ -12,6 +12,7 @@ import datetime as dt
 
 import pytest
 from fastapi.testclient import TestClient
+from freezegun import freeze_time
 
 import tbot.web.api as api
 from tbot.market_calendar import ET
@@ -21,6 +22,7 @@ from tbot.storage.shadow import record_shadow_candidate, resolve_prediction
 from tbot.web.api import DashboardState, create_app
 
 BASE = dt.datetime(2026, 11, 2, 10, 0, tzinfo=ET)       # Monday 2 Nov 2026
+OLD = BASE - dt.timedelta(days=35)       # outside the 30-day display window
 
 
 @pytest.fixture()
@@ -89,7 +91,8 @@ def test_a_shadow_trade_entry_carries_its_own_dollar_pnl_and_timestamps(ledger, 
     _predict(ledger, at=opened, signal="opening_drive", resolution="WIN", pnl=123.45)
     monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
     client = TestClient(create_app(DashboardState(conn=ledger)))
-    body = client.get("/api/strategy_boxes").json()
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
     box = body["shadow"]["opening_drive"]
     (entry,) = box["all"]["wins"]
     assert entry["pnl_dollars"] == 123.45
@@ -107,7 +110,8 @@ def test_wins_and_losses_are_split_not_one_undifferentiated_list(ledger, monkeyp
              occ="TSLA261106C00410000", resolution="LOSS", pnl=-15.0)
     monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
     client = TestClient(create_app(DashboardState(conn=ledger)))
-    body = client.get("/api/strategy_boxes").json()
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
     box = body["shadow"]["macd_rsi"]
     assert len(box["all"]["wins"]) == 1 and len(box["all"]["losses"]) == 1
     assert box["all"]["wins"][0]["pnl_dollars"] == 10.0
@@ -121,7 +125,8 @@ def test_closed_is_capped_at_twenty_but_all_is_not(ledger, monkeypatch):
                  resolution="WIN", pnl=1.0)
     monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
     client = TestClient(create_app(DashboardState(conn=ledger)))
-    body = client.get("/api/strategy_boxes").json()
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
     box = body["shadow"]["opening_drive"]
     assert len(box["all"]["wins"]) == 25
     assert len(box["closed"]["wins"]) == 20
@@ -156,7 +161,8 @@ def test_long_term_box_filters_round_trips_by_strategy_and_shows_open_positions(
     st = DashboardState(config={"symbol": "TSLA"}, conn=ledger)
     st.portfolio = _FakePortfolio()
     client = TestClient(create_app(st))
-    body = client.get("/api/strategy_boxes").json()
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
     box = body["paper"]["long_term"]
     assert len(box["all"]["wins"]) == 1
     assert box["all"]["wins"][0]["occ_symbol"] == "TSLA261120C00400000"
@@ -212,14 +218,159 @@ def test_lab_books_read_the_journal_and_report_a_read_error_rather_than_a_fabric
     st = DashboardState(conn=ledger)
     st.lab = _Lab(journal, [_Book("E_meanrev_inv")])
     client = TestClient(create_app(st))
-    body = client.get("/api/strategy_boxes").json()
+    # Frozen 2h after both closes (not at BASE itself) -- the trend windows
+    # end at "now" with an exclusive upper bound, matching a real read,
+    # which always lands strictly after a trade that already closed.
+    with freeze_time((BASE + dt.timedelta(hours=2)).astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
     box = body["lab_books"]["E_meanrev_inv"]
     assert len(box["all"]["wins"]) == 1 and box["all"]["wins"][0]["pnl_dollars"] == 42.0
     assert len(box["all"]["losses"]) == 1 and box["all"]["losses"][0]["pnl_dollars"] == -5.0
     assert body["lab_books_note"] is None
+    assert box["trend"]["day"] == {"wins": 1, "losses": 1,
+                                   "win_change_pct": None, "loss_change_pct": None}
 
     # A journal that failed to load must say so, not read back as "no trades".
     journal._read_error = True
-    body = client.get("/api/strategy_boxes").json()
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
     assert body["lab_books"] == {}
     assert "could not be read" in body["lab_books_note"]
+
+
+def test_a_shadow_trade_older_than_thirty_days_is_excluded_but_still_sets_last_trade_at(
+        ledger, monkeypatch):
+    """TRADE-HISTORY-WINDOW, 7 Nov 2026: the operator's own words, "only show
+    me for the last 30 days... everything you can store in the DB, that's a
+    different thing." "closed"/"all" are windowed; `last_trade_at` is not --
+    a strategy quiet for 35 days must say so, never look identical to one
+    that traded today (CLAUDE.md section 2, unknown is not zero)."""
+    _predict(ledger, at=OLD, signal="opening_drive", resolution="WIN", pnl=99.0)
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
+    client = TestClient(create_app(DashboardState(conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["shadow"]["opening_drive"]
+    assert box["all"]["wins"] == [] and box["all"]["losses"] == []
+    assert box["closed"]["wins"] == [] and box["closed"]["losses"] == []
+    assert box["last_trade_at"] is not None
+
+
+def test_a_recent_shadow_trade_is_kept_while_an_older_one_in_the_same_strategy_is_dropped(
+        ledger, monkeypatch):
+    _predict(ledger, at=OLD, occ="TSLA261106C00500000", signal="opening_drive",
+             resolution="WIN", pnl=1.0)
+    _predict(ledger, at=BASE, occ="TSLA261106C00400000", signal="opening_drive",
+             resolution="LOSS", pnl=-2.0)
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
+    client = TestClient(create_app(DashboardState(conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["shadow"]["opening_drive"]
+    assert box["all"]["wins"] == []                 # the 35-day-old win fell outside the window
+    assert len(box["all"]["losses"]) == 1            # the recent loss stays
+    assert box["all"]["losses"][0]["pnl_dollars"] == -2.0
+
+
+def test_long_term_box_also_windows_closed_and_all_to_thirty_days(ledger, monkeypatch):
+    trips = [_trip(occ="TSLA261120C00400000", strategy="long_term", won=True, opened=OLD)]
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: (trips, []))
+    client = TestClient(create_app(DashboardState(config={"symbol": "TSLA"}, conn=ledger)))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["paper"]["long_term"]
+    assert box["all"]["wins"] == [] and box["all"]["losses"] == []
+    assert box["last_trade_at"] is not None
+
+
+def test_lab_book_all_trades_also_windows_to_thirty_days(ledger, monkeypatch, tmp_path):
+    from tbot.research.lab_journal import LabJournal
+
+    class _Book:
+        def __init__(self, book_id):
+            class _Spec:
+                pass
+            self.spec = _Spec()
+            self.spec.book_id = book_id
+
+    class _Lab:
+        def __init__(self, journal, books):
+            self.journal = journal
+            self.books = books
+
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: ([], []))
+    journal = LabJournal(path=tmp_path / "lab_events.jsonl")
+    journal.append({"key": "k1", "event": "close", "book": "E_meanrev_inv",
+                    "ts": OLD.isoformat(), "occ": "TSLA261120C00400000",
+                    "opened_at": (OLD - dt.timedelta(hours=2)).isoformat(),
+                    "net": 42.0})
+    st = DashboardState(conn=ledger)
+    st.lab = _Lab(journal, [_Book("E_meanrev_inv")])
+    client = TestClient(create_app(st))
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    box = body["lab_books"]["E_meanrev_inv"]
+    assert box["all"]["wins"] == [] and box["all"]["losses"] == []
+    assert box["last_trade_at"] is not None
+
+
+def test_trade_count_trend_buckets_by_window_against_now():
+    """TRADE-TREND-SUMMARY, 7 Nov 2026: the operator's own words, "last
+    day... last week... last 2 weeks and last 4 weeks... how many positive
+    or negative trades." Each window is trailing from `now`, and windows
+    nest (a win inside the day window is also inside every wider one)."""
+    now = BASE
+    entries = [
+        {"closed_at": (now - dt.timedelta(hours=2)).isoformat(), "won": True},
+        {"closed_at": (now - dt.timedelta(days=3)).isoformat(), "won": False},
+        {"closed_at": (now - dt.timedelta(days=10)).isoformat(), "won": True},
+        {"closed_at": (now - dt.timedelta(days=20)).isoformat(), "won": False},
+        {"closed_at": (now - dt.timedelta(days=40)).isoformat(), "won": True},
+    ]
+    trend = api._trade_count_trend(entries, now)
+    assert trend["day"] == {"wins": 1, "losses": 0,
+                            "win_change_pct": None, "loss_change_pct": None}
+    assert trend["week"]["wins"] == 1 and trend["week"]["losses"] == 1
+    assert trend["two_weeks"]["wins"] == 2 and trend["two_weeks"]["losses"] == 1
+    assert trend["four_weeks"]["wins"] == 2 and trend["four_weeks"]["losses"] == 2
+    # the 40-day-old win is outside every window above, never counted anywhere
+    assert sum(w["wins"] for w in trend.values()) < 4 * 2
+
+
+def test_trade_count_trend_pct_change_against_the_immediately_prior_window():
+    now = BASE
+    entries = [
+        {"closed_at": (now - dt.timedelta(days=1)).isoformat(), "won": True},
+        {"closed_at": (now - dt.timedelta(days=2)).isoformat(), "won": True},
+        {"closed_at": (now - dt.timedelta(days=9)).isoformat(), "won": True},  # prior week
+    ]
+    trend = api._trade_count_trend(entries, now)
+    assert trend["week"]["wins"] == 2
+    assert trend["week"]["win_change_pct"] == 100.0       # prior week's 1 -> this week's 2
+
+
+def test_trade_count_trend_pct_change_is_none_not_zero_when_the_prior_window_is_empty():
+    """CLAUDE.md section 2: unknown is not zero. A strategy's first-ever
+    trade must not report a fabricated "0% change" or a divide-by-zero."""
+    now = BASE
+    entries = [{"closed_at": (now - dt.timedelta(hours=1)).isoformat(), "won": True}]
+    trend = api._trade_count_trend(entries, now)
+    assert trend["day"]["wins"] == 1
+    assert trend["day"]["win_change_pct"] is None
+    assert trend["day"]["loss_change_pct"] is None
+
+
+def test_the_endpoint_serves_a_trend_summary_on_every_box_type(ledger, monkeypatch):
+    now = BASE + dt.timedelta(hours=3)        # strictly after both trades' own exits below
+    _predict(ledger, at=BASE, signal="opening_drive", resolution="WIN", pnl=10.0)
+    trips = [_trip(occ="TSLA261120C00400000", strategy="long_term", won=True, opened=BASE)]
+    monkeypatch.setattr(api, "read_round_trips", lambda conn: (trips, []))
+    client = TestClient(create_app(DashboardState(config={"symbol": "TSLA"}, conn=ledger)))
+    with freeze_time(now.astimezone(dt.UTC)):
+        body = client.get("/api/strategy_boxes").json()
+    shadow_trend = body["shadow"]["opening_drive"]["trend"]
+    assert set(shadow_trend.keys()) == {"day", "week", "two_weeks", "four_weeks"}
+    assert shadow_trend["day"]["wins"] == 1
+    paper_trend = body["paper"]["long_term"]["trend"]
+    assert set(paper_trend.keys()) == {"day", "week", "two_weeks", "four_weeks"}
+    assert paper_trend["day"]["wins"] == 1

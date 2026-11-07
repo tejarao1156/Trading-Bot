@@ -69,6 +69,7 @@ __all__ = [
     "current_parameter_version",
     "promoted_strategies",
     "strategy_group_of",
+    "strategy_outcomes_since_version",
     "tier_from_mode",
 ]
 
@@ -260,6 +261,22 @@ def _parse_iso(raw: str | None) -> dt.datetime | None:
     except ValueError:
         return None
     return value if value.tzinfo is not None else None
+
+
+def strategy_outcomes_since_version(conn: sqlite3.Connection,
+                                     strategy: str) -> list[PredictionRow]:
+    """Every row counted toward ``strategy``'s CURRENT parameter version's own evidence --
+    point-in-time-gated at that version's ``started_at``, degraded periods excluded, fires
+    that could never have been bought for real excluded. The exact same cut
+    :func:`compute_eligibility` uses, exposed publicly (TRADE-LEARNING-LOOP, 7 Nov 2026) so a
+    second reader -- ``tbot.learning.parameter_tuner`` -- reuses it rather than re-deriving
+    point-in-time gating a second time, which CLAUDE.md section 5 treats as the one rule a
+    second implementation is most likely to get subtly wrong.
+    """
+    if strategy not in STRATEGY_TAGS:
+        raise ValueError(f"{strategy!r} is not a known strategy ({sorted(STRATEGY_TAGS)})")
+    _, started_at = current_parameter_version(conn, strategy)
+    return _graded_rows(conn, strategy, window_start=started_at)
 
 
 def _graded_rows(conn: sqlite3.Connection, strategy: str, *,

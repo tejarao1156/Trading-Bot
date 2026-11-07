@@ -117,6 +117,10 @@ PANELS = [
     # sentence even when the endpoint did not answer, so neither may be blank.
     ("Strategy boxes (paper)",  "strategy-boxes-paper",  False),
     ("Strategy boxes (shadow)", "strategy-boxes-shadow", False),
+    # TRADE-LEARNING-LOOP (7 Nov 2026): parameter proposals + demotion verdicts,
+    # from /api/parameter_proposals. `parameterProposalsHtml` always writes a
+    # sentence even when the endpoint did not answer or proposals is empty.
+    ("Parameter proposals",     "parameter-proposals",   False),
     # Header chips drawn through `draw()`. Their text is set unconditionally (chip()), so a
     # blank one is the chip failing. c-ext, c-cal, c-view and the global strip are hidden
     # by design and are excused in the guard with their reasons instead.

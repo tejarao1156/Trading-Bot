@@ -153,14 +153,27 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     # exactly as `_strategy_boxes_payload` serves it. `long_term` only under
     # `paper`; every other strategy, plus the lab books, only under `shadow`.
     _empty_split = {"wins": [], "losses": []}
+    _empty_trend_window = {"wins": 0, "losses": 0, "win_change_pct": None,
+                           "loss_change_pct": None}
+    _empty_trend = {k: dict(_empty_trend_window)
+                    for k in ("day", "week", "two_weeks", "four_weeks")}
     _box = {"potential": None, "open": None, "closed": _empty_split,
-           "all": _empty_split, "last_trade_at": None, "tier": "shadow"}
+           "all": _empty_split, "last_trade_at": None, "tier": "shadow",
+           "trend": dict(_empty_trend)}
     r["/api/strategy_boxes"] = {
         "available": True, "asof": now_et()[:10],
         "paper": {"long_term": {**_box, "tier": "paper"}},
         "shadow": {name: dict(_box) for name in
                   ("opening_drive", "macd_rsi", "signal_desk", "strategy_space")},
         "lab_books": {}, "lab_books_note": None,
+    }
+    # TRADE-LEARNING-LOOP (7 Nov 2026): parameter proposals + demotion verdicts,
+    # synthetic but shaped exactly as the real endpoint serves it.
+    r["/api/parameter_proposals"] = {
+        "available": True, "proposals": [],
+        "demotions": {name: {"verdict": "review", "reasons": [], "independent_n": 0}
+                     for name in ("opening_drive", "macd_rsi", "signal_desk",
+                                  "long_term", "strategy_space")},
     }
     # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
     # moment ago so the banner is not drawn stale).

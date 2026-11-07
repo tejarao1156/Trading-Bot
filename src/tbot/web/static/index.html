@@ -832,6 +832,16 @@
     <div id="strategy-boxes-shadow"></div>
   </section>
 
+  <!-- Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026):
+       read from /api/parameter_proposals. Proposals are empty until a scheduled caller
+       for propose_nudge/record_proposal exists (a later phase, not this one) -- that is
+       the honest, correct state, not a bug. Demotion verdicts are live and real today.
+       Read-only, like every other panel here. -->
+  <section class="s12" id="parameter-proposals-sec">
+    <h2 class="big">Learning loop: parameter proposals &amp; demotion verdicts <span class="tag" id="t-parameter-proposals"></span></h2>
+    <div id="parameter-proposals"></div>
+  </section>
+
   <section>
     <h2>What it has learned</h2>
     <div id="learning"></div>
@@ -4703,16 +4713,22 @@ function tradeEntryLine(e){
     +`<span class="${e.pnl_dollars>0?"pos":e.pnl_dollars<0?"neg":""}">${pnl}</span> `
     +`<span class="muted">${when}</span></div>`;
 }
+// Both columns are already sorted newest-first by the server and already
+// windowed to the last 30 days (TRADE-HISTORY-WINDOW, 7 Nov 2026); this only
+// bounds the ON-SCREEN height so a busy strategy scrolls instead of pushing
+// the rest of the page down -- the operator's own words: "can I have it to
+// be scrollable".
+const TRADE_LIST_MAX_HEIGHT="180px";
 function tradeListHtml(split,limit){
   if(!split) return '<span class="muted">none yet</span>';
   const wins=(split.wins||[]).slice(0,limit||undefined);
   const losses=(split.losses||[]).slice(0,limit||undefined);
   if(!wins.length&&!losses.length) return '<span class="muted">none yet</span>';
+  const col=(heading,n,rows)=>`<div><div class="muted" style="font-size:10px">${heading} (${n})</div>`
+    +`<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
+    +(rows.map(tradeEntryLine).join("")||'<span class="muted">none</span>')+`</div></div>`;
   return `<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">`
-    +`<div><div class="muted" style="font-size:10px">Losing (${losses.length})</div>`
-    +(losses.map(tradeEntryLine).join("")||'<span class="muted">none</span>')+`</div>`
-    +`<div><div class="muted" style="font-size:10px">Winning (${wins.length})</div>`
-    +(wins.map(tradeEntryLine).join("")||'<span class="muted">none</span>')+`</div></div>`;
+    +col("Losing",losses.length,losses)+col("Winning",wins.length,wins)+`</div>`;
 }
 function potentialLineHtml(p){
   if(p==null) return '<span class="muted">nothing read yet</span>';
@@ -4727,6 +4743,22 @@ function potentialLineHtml(p){
   }
   return `<div class="muted" style="font-size:10.5px">${esc(String(p))}</div>`;
 }
+// Win/loss trend, day/week/2-week/4-week, each against the immediately
+// prior window of the same length (TRADE-TREND-SUMMARY, 7 Nov 2026) -- a
+// count straight from the server, never recomputed here. A window whose
+// prior period had none of that kind shows no percentage, not a 0%.
+const TREND_LABELS=[["day","Day"],["week","Week"],["two_weeks","2 Weeks"],["four_weeks","4 Weeks"]];
+function trendLineHtml(trend){
+  if(!trend) return "";
+  const pct=(v)=>v==null?"":` <span class="muted">(${v>0?"+":""}${v}%)</span>`;
+  const rows=TREND_LABELS.map(([key,heading])=>{
+    const t=trend[key]; if(!t) return "";
+    return `<div class="muted" style="font-size:10px">${heading}: `
+      +`<span class="pos">${t.wins}W</span>${pct(t.win_change_pct)} / `
+      +`<span class="neg">${t.losses}L</span>${pct(t.loss_change_pct)}</div>`;
+  }).join("");
+  return rows?`<div style="display:grid;grid-template-columns:1fr 1fr;gap:1px 10px;margin:3px 0 2px">${rows}</div>`:"";
+}
 function strategyBoxHtml(name,box){
   const tierTag=box.tier==="paper"
     ?'<span class="pos">paper</span>':'<span class="muted">shadow</span>';
@@ -4735,13 +4767,15 @@ function strategyBoxHtml(name,box){
     +`<div style="font-weight:600">${esc(name)} ${tierTag} `
     +`<span class="muted" style="font-size:10px">last trade `
     +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"}</span></div>`
+    +trendLineHtml(box.trend)
     +`<div style="margin-top:4px"><b>Potential</b> ${potentialLineHtml(box.potential)}</div>`
     +`<div style="margin-top:4px"><b>Open (${openCount})</b> `
-    +(openCount?(box.open.map(o=>`<div class="muted" style="font-size:10.5px">`
-      +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)}</div>`).join(""))
+    +(openCount?(`<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
+      +box.open.map(o=>`<div class="muted" style="font-size:10.5px">`
+      +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)}</div>`).join("")+`</div>`)
       :'<span class="muted">none</span>')+`</div>`
-    +`<div style="margin-top:4px"><b>Closed (recent)</b> ${tradeListHtml(box.closed)}</div>`
-    +`<div style="margin-top:4px"><b>All trades</b> ${tradeListHtml(box.all)}</div>`
+    +`<div style="margin-top:4px"><b>Closed (last 30 days)</b> ${tradeListHtml(box.closed)}</div>`
+    +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`
     +`</div>`;
 }
 function strategyBoxesHtml(sbx,which){
@@ -4759,11 +4793,39 @@ function strategyBoxesHtml(sbx,which){
           +`border-radius:6px;padding:8px;margin-top:6px">`
           +`<div style="font-weight:600">${esc(bid)} <span class="muted" style="font-size:10px">`
           +`last trade ${books[bid].last_trade_at?etStamp(books[bid].last_trade_at):"none yet"}</span></div>`
-          +`<div style="margin-top:4px"><b>All trades</b> ${tradeListHtml(books[bid].all)}</div></div>`)
+          +trendLineHtml(books[bid].trend)
+          +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(books[bid].all)}</div></div>`)
           .join("");
     }
   }
   return html || '<span class="muted">no strategies to show</span>';
+}
+// Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026):
+// read straight from /api/parameter_proposals, nothing computed here. Proposals empty
+// is the correct, honest state until a scheduled caller exists for propose_nudge --
+// shown as a plain note, never as an error.
+function parameterProposalsHtml(d){
+  if(!d) return '<div class="muted" style="font-size:10px">/api/parameter_proposals did not answer</div>';
+  if(d.available===false) return `<div class="empty">${esc(d.note||"parameter proposals unavailable")}</div>`;
+  const verdictTag=(v)=>v==="eliminate"?'<span class="neg">eliminate</span>'
+    :v==="keep"?'<span class="pos">keep</span>':'<span class="muted">review</span>';
+  const demotions=d.demotions||{};
+  const demoRows=Object.keys(demotions).sort().map(name=>{
+    const row=demotions[name];
+    return `<div class="muted" style="font-size:10.5px">${esc(name)}: ${verdictTag(row.verdict)} `
+      +`<span class="muted">(${row.independent_n} independent trade(s))</span>`
+      +(row.reasons&&row.reasons.length?` -- ${esc(row.reasons.join("; "))}`:"")+`</div>`;
+  }).join("");
+  const proposals=d.proposals||[];
+  const propRows=proposals.length
+    ?proposals.map(p=>`<div class="muted" style="font-size:10.5px">${esc(p.strategy)}/${esc(p.key)}: `
+      +(p.status==="proposed"
+        ?`${p.current_value} &rarr; <b>${p.proposed_value}</b> (target ${p.measured_target}, `
+          +`${p.independent_n} independent trade(s))`
+        :`insufficient -- ${esc(p.reason||"")}`)+`</div>`).join("")
+    :'<span class="muted">no proposals yet -- the scheduled proposer is not wired in yet</span>';
+  return `<div><b>Demotion verdicts, live</b>${demoRows?`<div style="margin-top:4px">${demoRows}</div>`:""}</div>`
+    +`<div style="margin-top:8px"><b>Parameter proposals</b><div style="margin-top:4px">${propRows}</div></div>`;
 }
 function renderLongTerm(d){
   // Read only (LONG-TERM, 27 Oct 2026): this block shows data served by /api/long_term and
@@ -7568,6 +7630,9 @@ async function refresh(){
   // strategy, drawn on both Paper Trading (long_term) and Shadow/Learning
   // (every other strategy plus the lab books) from this one read.
   D.sbx=await get("/api/strategy_boxes");
+  // Parameter-tuning proposals + demotion verdicts (TRADE-LEARNING-LOOP, 7 Nov 2026),
+  // drawn only on the Shadow/Learning pane.
+  D.pp=await get("/api/parameter_proposals");
   lastD=D;
   paint(D);
 }
@@ -7604,6 +7669,9 @@ function paint(D){
   });
   dr("shadow","strategy-boxes-shadow",()=>{
     $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow");
+  });
+  dr("shadow","parameter-proposals",()=>{
+    $("parameter-proposals").innerHTML=parameterProposalsHtml(D.pp);
   });
   dr("paper","macdrsi",()=>renderMacdRsi(D.mr));
   dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");

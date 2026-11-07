@@ -597,6 +597,76 @@ request conflicts with one, say so before building.
   most common way a backtest invents an edge.
 - **Data provenance travels with every result** and tiers are never blended.
   Modelled prices must never be quoted as recorded ones.
+- **Per-strategy parameter tuning -- propose, never apply (TRADE-LEARNING-LOOP,
+  7 Nov 2026, paper account only).** The operator's own words, across several
+  turns: "can you look for these strategies and how we can integrate learning
+  loop for this as well... everything has to be a different learning loop for
+  each and everything... it has to improve itself." What existed before this:
+  the only live automatic learning (`tbot.learning.calibration.calibrate`) is
+  global -- news-source reliability, confidence-band floors, event-class
+  direction -- never a strategy's own rules; confirmed by grep, zero references
+  to it anywhere in Strategy Lab. `tbot.learning.parameter_tuner` is the first
+  mechanism that reads a strategy's own resolved, independent, point-in-time-
+  gated outcomes and proposes a bounded nudge to exactly one of its own
+  pre-approved settings (`TUNABLE_KEYS`) -- never applies it. **The floor is
+  20, not the 30 used everywhere else in this file to PROMOTE a result --
+  an explicit operator choice**, after he pushed back on 30 feeling too slow
+  and asked why not 10: the real answer is noise, not a rule for its own sake.
+  At 10 independent trades a true coin-flip strategy's observed win rate can
+  land anywhere across roughly a 31-point band purely by luck; at 20 that band
+  is about 22 points; at 30 about 18. 10 is genuinely too noisy to act on; 20
+  is a real improvement over 10 while still faster than 30. So 20 is the floor
+  to *propose* a nudge here (shadow-tested only, never live); 30 stays the
+  floor to actually *promote* one, enforced downstream -- the Strategy Lab
+  verdict a spawned book earns, or a human's own judgement where no Lab
+  equivalent exists yet. **What this does NOT do yet, stated plainly rather
+  than faked:** `propose_nudge` honestly returns "insufficient -- no
+  measured-target method" for every whitelisted key today, because computing
+  a real target needs data this repository does not record. The entry-side
+  knobs (`macd_rsi_rsi_low`/`_high`, `macd_rsi_adx_flat`,
+  `opening_drive_move_threshold`, `strategy_space_bound_z`) would need the raw
+  feature reading at the moment each trade fired -- only a derived
+  `confidence` scalar is stored, never the actual RSI/ADX/move value. The
+  exit-side fraction knobs (`long_term_stop_fraction`,
+  `long_term_take_profit_fraction`) have a subtler problem: a LOSS row's
+  realised P&L is already shaped by the CURRENT stop fraction (that is what
+  cut it there), so averaging it back mostly measures the existing setting at
+  itself, not a better one -- a real answer needs the position's own maximum
+  favourable/adverse excursion along its hold, which is not stored either.
+  Shipping real, tested infrastructure that produces nothing actionable yet,
+  because what it needs is not ready, is the same honest pattern
+  `model_proposed_books` already established (zero live proposals, no sidecar
+  credential) -- `register_measured_target` is how a real method gets added
+  later, per key, once its data exists. **What IS live today:** the floor
+  gate, the bounds check (reusing `tbot.storage.config_table.BOUNDS`, never a
+  new, un-reviewed range), a dead zone (2% of a key's own range), the
+  isolate-never-apply `strategy_parameter_proposal` table, and a demotion
+  verdict (`demotion_verdict`) for every live shadow strategy, reusing
+  `tbot.research.strategy.eliminate` -- the exact verdict Strategy Lab's own
+  books already earn -- purely informational for a shadow-tier strategy.
+  Read at `GET /api/parameter_proposals`, a new read-only dashboard panel.
+  **Not yet built** (later phases; full research and the phased build order:
+  `docs/SESSION-STATUS-2026-11-06.md`, since `docs/audit/research` is
+  local-only): a scheduled caller that actually invokes
+  `propose_nudge`/`record_proposal` (so the proposals list stays honestly
+  empty until then, not a bug); Jev as a second, non-blocking opinion on a
+  computed nudge, never the source of the number; and `long_term`/Paper
+  Trading, deliberately last, since there is no isolated shadow sandbox for it
+  yet -- a mistake there would touch real (paper) order flow. **Paper only,
+  and enforced by construction:** nothing in this module writes a settings
+  row or imports any part of the real/paper order path
+  (`tests/test_parameter_tuner_cannot_reach_the_live_desk.py`, mirroring
+  `test_model_proposed_books_cannot_reach_the_live_desk.py`'s own pattern); a
+  proposal is a reviewable row, nothing more. Rollback needs no deploy: there
+  is nothing live to roll back, since nothing here can change a live setting
+  on its own yet. Files: `src/tbot/learning/parameter_tuner.py` (new),
+  `src/tbot/storage/schema.sql` (new table), `src/tbot/learning/
+  tier_promotion.py` (`strategy_outcomes_since_version`, new public wrapper
+  around the existing private `_graded_rows`), `src/tbot/web/api.py`
+  (`GET /api/parameter_proposals`), `src/tbot/web/static/index.html` (the
+  panel). Tests: `tests/test_parameter_tuner.py`,
+  `tests/test_parameter_tuner_cannot_reach_the_live_desk.py`,
+  `tests/test_parameter_proposals_endpoint.py`.
 
 ## 6. Failure and resilience
 

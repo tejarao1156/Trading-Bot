@@ -1,0 +1,315 @@
+"""Per-strategy parameter tuning -- propose, never apply (TRADE-LEARNING-LOOP, 7 Nov 2026).
+
+The operator's own words, across several turns: "can you look for these strategies and
+how we can integrate learning loop for this as well... everything has to be a different
+learning loop for each and everything... it has to improve itself." Read together with
+every answer already given about it (and recorded in full in
+``docs/SESSION-STATUS-2026-11-06.md``, since ``docs/audit/research`` is local-only), this
+module is the one safe mechanism recommended for that: it reads a strategy's OWN resolved
+outcomes, proposes a bounded nudge to exactly one of its own pre-approved settings, and
+never applies it -- the nudge becomes a visible, reviewable row; a human promotes it,
+exactly the way every other CLAUDE.md section 4 override already gets promoted, via
+``config_sync``.
+
+**The floor is 20, not 30 -- an explicit operator decision, 7 Nov 2026.** He pushed back
+on a flat 30 feeling too slow and asked why not 10: the real answer is noise, not a rule
+for its own sake. At 10 independent trades, a true coin-flip strategy's observed win rate
+can easily land anywhere across a band of about 31 percentage points, purely from luck; at
+20 that band is about 22 points; at 30 about 18. 10 is genuinely too noisy to act on; 20 is
+a real, meaningful improvement over 10 while still being faster than 30. So: **20** is the
+floor to *propose* a nudge here (shadow-tested only, never live); **30**, the existing
+sample floor everywhere else in this repo, stays the floor to actually *promote* a proven
+nudge to a live strategy, enforced downstream of this module (by the Strategy Lab verdict
+a spawned book earns, or by a human's own judgement for a live strategy with no Lab
+equivalent yet -- see the module docstring's "What this module does NOT do yet" section).
+
+**What this module does NOT do yet, stated plainly rather than faked.** Computing a
+genuinely principled ``measured_target`` -- "what should this value actually become" --
+needs data this repository does not currently record. The entry-side knobs
+(``macd_rsi_rsi_low``/``_high``, ``macd_rsi_adx_flat``, ``opening_drive_move_threshold``,
+``strategy_space_bound_z``) would need the RAW feature value at the moment each trade
+fired (the actual RSI reading, the actual ADX reading, the actual move percentage) --
+``tbot.storage.shadow.PredictionRow`` stores only a derived ``confidence`` scalar, never
+the raw reading itself. The exit-side fraction knobs (``long_term_stop_fraction``,
+``long_term_take_profit_fraction``) have a subtler problem: the realised ``pnl_pct`` of a
+LOSS row is already shaped by the CURRENT stop fraction (that is what cut it there), so
+simply averaging realised losses mostly just measures the existing setting back at itself,
+not a better one -- a genuinely principled answer needs the position's maximum favourable/
+adverse excursion along the way, which is not stored either. **So :func:`propose_nudge`
+honestly returns :class:`Insufficient` with a stated reason for every whitelisted key
+today** -- not a placeholder number, not a proxy computed from the wrong data. This mirrors
+``tbot.learning.model_proposed_books`` shipping with zero live proposals because its
+sidecar has no credential: real, tested infrastructure that currently produces nothing
+actionable, because what it needs is not ready, is an established, honest pattern in this
+repository, not a half-built feature. :func:`register_measured_target` is how a real method
+gets added, per key, once the data it needs is logged -- see that function's own docstring
+for exactly what each key would need.
+
+**What IS real and fully working today:** the floor gate, the bounds check, the dead zone,
+the isolate-never-apply proposal table, and the shadow-tier demotion check
+(:func:`demotion_verdict`), which needs none of the missing per-trade feature data -- it
+reuses ``tbot.research.strategy.eliminate`` on each strategy's own aggregate win/loss/P&L
+record, the exact same verdict Strategy Lab's 27 books already earn.
+
+**The model boundary (CLAUDE.md section 3) applies to this module exactly as it does to
+every other proposer.** Nothing here computes a price, a size, or a contract; nothing here
+can write to a live settings row (there is no function in this file that does). A
+proposal is a row in a new table, read by one dashboard panel and nothing in the real/paper
+order path -- enforced structurally, not by convention, by
+``tests/test_parameter_tuner_cannot_reach_the_live_desk.py``, mirroring
+``tests/test_model_proposed_books_cannot_reach_the_live_desk.py``'s own pattern.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from tbot.learning.shadow import independent_rows
+from tbot.learning.tier_promotion import STRATEGY_TAGS, strategy_outcomes_since_version
+from tbot.research.metrics import TradeResult, compute_metrics
+from tbot.research.strategy import Verdict, eliminate
+from tbot.storage.config_table import BOUNDS
+from tbot.storage.db import write_lock
+from tbot.storage.shadow import PredictionRow
+
+log = logging.getLogger(__name__)
+
+__all__ = [
+    "DEAD_ZONE_FRACTION",
+    "MIN_TRADES_TO_PROPOSE",
+    "TUNABLE_KEYS",
+    "Insufficient",
+    "Proposal",
+    "demotion_verdict",
+    "proposal_rows",
+    "propose_nudge",
+    "record_proposal",
+    "register_measured_target",
+]
+
+MIN_TRADES_TO_PROPOSE = 20
+"""The operator's own chosen floor (7 Nov 2026), not the 30 used everywhere else in this
+repository for PROMOTING a result -- this is the floor for *proposing* a nudge to be
+shadow-tested, a materially lower-stakes action. See the module docstring for the actual
+noise-band numbers that motivated this split."""
+
+DEAD_ZONE_FRACTION = 0.02
+"""A nudge smaller than 2% of a key's own allowed range does nothing -- a tuner that fires
+on a change too small to matter is worse than one that stays quiet (the same principle
+``tbot.learning.calibration.calibrate``'s own fixed 0.01-0.02 dead zone applies, expressed
+as a fraction of each key's own range here because these keys do not share one scale --
+an RSI level and a DTE target are not comparable in absolute terms)."""
+
+TUNABLE_KEYS: dict[str, tuple[str, ...]] = {
+    "opening_drive": ("opening_drive_move_threshold",),
+    "macd_rsi": ("macd_rsi_rsi_low", "macd_rsi_rsi_high", "macd_rsi_adx_flat"),
+    "strategy_space": ("strategy_space_bound_z", "strategy_space_min_fold_fraction"),
+    "long_term": ("long_term_stop_fraction", "long_term_take_profit_fraction",
+                  "long_term_target_dte"),
+}
+"""Which single knob(s) each strategy may ever receive a proposal for -- never a key
+outside this list, and never a key in ``lab_gates.NEVER_LOOSENED``'s category (the cost
+gate, the fill model, the fee schedule, R6, the sample floor, the kill switch) for ANY
+strategy, by construction: none of those keys appear here. Every key here already has an
+operator-reviewed bound in ``tbot.storage.config_table.BOUNDS`` -- checked by
+``test_every_tunable_key_has_a_bound``, not assumed. ``signal_desk`` is deliberately absent:
+its five sub-signals share one scoring loop with no code-level separation
+(``tier_promotion``'s own docstring, finding #7), so there is no single knob a per-strategy
+nudge could attach to yet."""
+
+
+@dataclass(frozen=True, slots=True)
+class Proposal:
+    """A computed, bounds-clamped nudge -- never applied by this module or any other."""
+
+    strategy: str
+    key: str
+    current_value: float
+    proposed_value: float
+    measured_target: float
+    independent_n: int
+
+
+@dataclass(frozen=True, slots=True)
+class Insufficient:
+    """Why no nudge was proposed, stated rather than silently skipped (CLAUDE.md section
+    2: unknown is not zero)."""
+
+    strategy: str
+    key: str
+    independent_n: int
+    reason: str
+
+
+MeasuredTargetFn = Callable[[list[PredictionRow]], float | None]
+
+# Registry of per-key measured-target functions. Empty today -- see the module docstring's
+# "What this module does NOT do yet" section for exactly why, key by key. A key not in this
+# dict is not a bug to fix by guessing; it is an honest statement that no method has been
+# found yet that computes a real answer from data this repository actually records.
+_MEASURED_TARGET_FNS: dict[str, MeasuredTargetFn] = {}
+
+
+def register_measured_target(key: str, fn: MeasuredTargetFn) -> None:
+    """Register a real ``measured_target`` method for ``key``, once one exists.
+
+    ``fn(independent_rows: list[PredictionRow]) -> float | None`` -- return ``None`` when
+    the rows on hand still do not support an answer (e.g. zero losses to measure a stop
+    fraction against), never a guessed number. Adding one here is the actual next research
+    step for each entry-side knob (needs the raw feature reading logged per trade, not just
+    the derived ``confidence`` scalar) and each exit-side fraction (needs the position's own
+    maximum favourable/adverse excursion along its hold, not just its final realised P&L).
+    """
+    _MEASURED_TARGET_FNS[key] = fn
+
+
+def _dead_zone_floor(key: str) -> float:
+    lo, hi = BOUNDS[key]
+    return DEAD_ZONE_FRACTION * (hi - lo)
+
+
+def propose_nudge(conn: sqlite3.Connection, strategy: str, key: str, *,
+                  current_value: float) -> Proposal | Insufficient:
+    """Propose a bounded nudge to ``key`` for ``strategy``, or say honestly why not.
+
+    Reads ``strategy``'s own independent, point-in-time-gated, non-degraded outcomes since
+    its current parameter version began (:func:`tier_promotion.strategy_outcomes_since_version`
+    -- the exact cut the promotion gate itself uses, never re-derived). Below
+    :data:`MIN_TRADES_TO_PROPOSE`, or with no registered measured-target method for ``key``,
+    or with a nudge inside the dead zone: :class:`Insufficient`, with the reason stated.
+    Never clamps a missing answer into a guess and never applies anything -- the caller
+    decides what, if anything, to do with a returned :class:`Proposal`.
+    """
+    if strategy not in TUNABLE_KEYS:
+        raise ValueError(f"{strategy!r} has no tunable keys registered")
+    if key not in TUNABLE_KEYS[strategy]:
+        raise ValueError(f"{key!r} is not a whitelisted key for {strategy!r} "
+                         f"({TUNABLE_KEYS[strategy]})")
+
+    rows = strategy_outcomes_since_version(conn, strategy)
+    graded = [r for r in rows if r.resolution in ("WIN", "LOSS")]
+    independent = independent_rows(graded)
+    n = len(independent)
+
+    if n < MIN_TRADES_TO_PROPOSE:
+        return Insufficient(strategy, key, n,
+                            f"only {n} independent trade(s); needs {MIN_TRADES_TO_PROPOSE}")
+
+    fn = _MEASURED_TARGET_FNS.get(key)
+    if fn is None:
+        return Insufficient(strategy, key, n,
+                            "no measured-target method is implemented for this key yet -- "
+                            "see parameter_tuner's module docstring for what data it needs")
+
+    target = fn(independent)
+    if target is None:
+        return Insufficient(strategy, key, n,
+                            "the measured-target method found nothing to measure in "
+                            "this sample (e.g. no losses to measure a stop against)")
+
+    lo, hi = BOUNDS[key]
+    nudged = current_value + (target - current_value) / 3.0
+    nudged = max(lo, min(hi, nudged))
+
+    if abs(nudged - current_value) < _dead_zone_floor(key):
+        return Insufficient(strategy, key, n,
+                            f"the nudge ({nudged - current_value:+.4f}) is smaller than "
+                            f"the dead zone ({_dead_zone_floor(key):.4f}); not proposing "
+                            f"a change too small to matter")
+
+    return Proposal(strategy=strategy, key=key, current_value=current_value,
+                    proposed_value=nudged, measured_target=target, independent_n=n)
+
+
+def record_proposal(conn: sqlite3.Connection, outcome: Proposal | Insufficient, *,
+                     now: dt.datetime) -> None:
+    """Write ``outcome`` to ``strategy_parameter_proposal``, idempotent on (strategy, key).
+
+    A resubmission REPLACES the row (``ON CONFLICT ... DO UPDATE``), the same reason
+    ``model_proposed_books.record_proposal`` does -- a later cycle's answer must land, never
+    pile up beside a stale one. Never applies anything; this is the full extent of what this
+    module writes anywhere.
+    """
+    if now.tzinfo is None:
+        raise ValueError("record_proposal: now must be tz-aware")
+    recorded_at = dt.datetime.now(dt.UTC).isoformat()
+    proposed_at = now.astimezone(dt.UTC).isoformat()
+    if isinstance(outcome, Proposal):
+        status, proposed_value, measured_target, reason = (
+            "proposed", outcome.proposed_value, outcome.measured_target, None)
+        strategy, key, current_value, n = (
+            outcome.strategy, outcome.key, outcome.current_value, outcome.independent_n)
+    else:
+        status, proposed_value, measured_target = "insufficient", None, None
+        reason = outcome.reason
+        strategy, key, n = outcome.strategy, outcome.key, outcome.independent_n
+        current_value = None
+    with write_lock():
+        conn.execute(
+            "INSERT INTO strategy_parameter_proposal (strategy, key, current_value, "
+            "proposed_value, measured_target, independent_n, status, reason, "
+            "proposed_at, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(strategy, key) DO UPDATE SET "
+            "current_value=excluded.current_value, proposed_value=excluded.proposed_value, "
+            "measured_target=excluded.measured_target, independent_n=excluded.independent_n, "
+            "status=excluded.status, reason=excluded.reason, "
+            "proposed_at=excluded.proposed_at, recorded_at=excluded.recorded_at",
+            (strategy, key, current_value, proposed_value, measured_target, n,
+             status, reason, proposed_at, recorded_at))
+        conn.commit()
+
+
+def proposal_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every stored proposal, proposed and insufficient alike -- nothing hidden."""
+    conn.row_factory = sqlite3.Row
+    return conn.execute(
+        "SELECT * FROM strategy_parameter_proposal ORDER BY recorded_at DESC").fetchall()
+
+
+def _to_trade_results(rows: list[PredictionRow]) -> list[TradeResult]:
+    """Independent, resolved rows as ``TradeResult``s for ``compute_metrics``.
+
+    Only ``pnl_dollars`` is real here; ``gross_pnl`` is set equal to it (friction/fees are
+    not broken out on a graded ``PredictionRow``) -- stated plainly because
+    :func:`eliminate` itself never reads ``gross_pnl``, only ``expectancy``/
+    ``profit_factor``/``max_drawdown``/``expectancy_ci``, so nothing this function is used
+    for is affected by that gap. Provenance is reported as "M" (modelled) throughout --
+    the conservative, weakest-tier reading (CLAUDE.md section 5: provenance travels with
+    every result) rather than overstating a shadow fire as a recorded, real-money fill.
+    """
+    return [
+        TradeResult(pnl=r.pnl_dollars, gross_pnl=r.pnl_dollars, friction=0.0, fees=0.0,
+                   held_s=(r.hold_hours or 0.0) * 3600.0, provenance="M")
+        for r in rows if r.pnl_dollars is not None
+    ]
+
+
+def demotion_verdict(conn: sqlite3.Connection, strategy: str) -> tuple[Verdict, list[str], int]:
+    """Is ``strategy``'s own shadow record, measured honestly, a clear loser?
+
+    Reuses ``tbot.research.strategy.eliminate`` -- the exact verdict Strategy Lab's own 27
+    books already earn -- on this strategy's independent, point-in-time-gated outcomes.
+    Purely informational for a shadow-tier strategy: returning ``Verdict.ELIMINATE`` changes
+    nothing by itself, it only surfaces what the evidence already says, the same honesty
+    Strategy Lab's leaderboard already applies. An insufficient sample is always
+    ``Verdict.REVIEW``, never treated as a strike against a strategy that simply has not
+    traded enough yet (``eliminate``'s own stated principle).
+
+    **One stated assumption:** ``compute_metrics``'s ``max_drawdown`` (which feeds
+    ``eliminate``'s own 35% drawdown limit) is computed against its own default
+    ``starting_equity=2000.0`` -- a live shadow strategy has no dedicated capital pool the
+    way a Lab book does (``spec.capital``), so there is no more-principled base to pass
+    here; 2000.0 happens to match this bot's own typical float, not an arbitrary number,
+    but it is still a stated choice, not a measured fact about the strategy itself.
+    """
+    if strategy not in STRATEGY_TAGS:
+        raise ValueError(f"{strategy!r} is not a known strategy ({sorted(STRATEGY_TAGS)})")
+    rows = strategy_outcomes_since_version(conn, strategy)
+    graded = [r for r in rows if r.resolution in ("WIN", "LOSS")]
+    independent = independent_rows(graded)
+    metrics = compute_metrics(_to_trade_results(independent))
+    verdict, reasons = eliminate(metrics)
+    return verdict, reasons, len(independent)

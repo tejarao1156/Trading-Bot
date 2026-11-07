@@ -273,7 +273,9 @@ def test_the_page_makes_forty_five_reads_per_refresh(tmp_path):
     routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []},
               "/api/shadow_pnl": {"available": True, "by_signal": []},
               "/api/strategy_boxes": {"available": True, "paper": {}, "shadow": {},
-                                     "lab_books": {}}}
+                                     "lab_books": {}},
+              "/api/parameter_proposals": {"available": True, "proposals": {},
+                                           "demotions": {}}}
     fetches = run_page(f"""
 __responses={js(routes)};
 const before=Object.assign({{}}, __fetches);     // the load-time bootstrap's own reads
@@ -292,13 +294,16 @@ __out=made;""", tmp_path=tmp_path)
     # strategy space writes each in-session cycle) + /api/shadow_pnl (SHADOW-PNL, 6 Nov 2026:
     # the Shadow/Learning tab's own today/week/all-time split, read alongside /api/shadow) +
     # /api/strategy_boxes (STRATEGY-BOXES, 6 Nov 2026: one box per strategy -- potential, open,
-    # closed, all trades -- drawn on both Paper Trading and Shadow/Learning from this one read).
+    # closed, all trades -- drawn on both Paper Trading and Shadow/Learning from this one read) +
+    # /api/parameter_proposals (TRADE-LEARNING-LOOP, 7 Nov 2026: parameter-tuning proposals and
+    # demotion verdicts, drawn on the Shadow/Learning tab from this one read).
     # Navigation adds none: every tab draws from these same reads.
-    assert sum(fetches.values()) == 47, sorted(fetches.items())
+    assert sum(fetches.values()) == 48, sorted(fetches.items())
     for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
                  "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
                  "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status",
-                 "/api/strategies", "/api/shadow_pnl", "/api/strategy_boxes"):
+                 "/api/strategies", "/api/shadow_pnl", "/api/strategy_boxes",
+                 "/api/parameter_proposals"):
         assert fetches[path] == 1, path
     assert fetches["/api/intraday"] == 1
     assert fetches["/api/money_confidence"] == 1

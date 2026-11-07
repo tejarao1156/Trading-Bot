@@ -760,6 +760,12 @@ KNOWN_READERS = {
         "RICH_LIFTED_SIGNAL ('opening_drive_rich_lifted') and the arm rows "
         "('opening_drive_arm_N0'/'_L1'/'_L2') carry different signal strings and never match, "
         "so they are excluded by construction, never counted toward a strategy's eligibility"),
+    "src/tbot/learning/parameter_tuner.py": (
+        "does not read shadow_prediction directly -- the one match is a docstring mention, "
+        "not a query. Its only data path is tier_promotion.strategy_outcomes_since_version, "
+        "which calls the SAME _graded_rows the promotion gate above does, filtered on the "
+        "SAME exact STRATEGY_TAGS; RICH_LIFTED_SIGNAL and the arm rows are excluded by that "
+        "filter already, not re-decided here"),
 }
 
 
