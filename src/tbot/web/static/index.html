@@ -2692,7 +2692,50 @@ function renderPaperStats(d, pl){
 // section 2: unknown is not zero). The 80% figure is the plan's own stated
 // bar (section 6), read for comparison only; nothing on this page promotes or
 // demotes anything.
-function renderShadowStats(lr){
+// The shadow side's own today/week/all-time P&L (6 Nov 2026, the operator's
+// ask: "just like paper trading... what kind of a trading and how many
+// trades it did and total wins... for that day and for the previous week and
+// overall... divide by strategy"). Reads ONLY /api/shadow_pnl's own served
+// numbers -- never a second computation of a win/net figure.
+function shadowPnlBlockHtml(spnl){
+  if(!spnl) return '<div class="muted" style="font-size:10px;margin-top:6px">'
+    +'/api/shadow_pnl did not answer — today/week detail is not current</div>';
+  if(spnl.available===false) return `<div class="empty" style="margin-top:6px">`
+    +`${esc(spnl.note||"shadow P&L unavailable")}</div>`;
+  const tiers=spnl.strategy_tiers||{}, groups=spnl.strategy_groups||{};
+  const openBy=spnl.open_by_signal||{}, noData=spnl.no_data_strategies||[];
+  const windowLine=w=>{
+    const rows=(w&&w.by_signal)||[];
+    if(!rows.length) return '<span class="muted">no graded shadow fire yet</span>';
+    const n=rows.reduce((a,r)=>a+(r.n||0),0), wins=rows.reduce((a,r)=>a+(r.wins||0),0);
+    const net=rows.reduce((a,r)=>a+(r.net_dollars||0),0);
+    return `${n} graded, ${wins} win${wins===1?"":"s"}, net ${money(net)}`;
+  };
+  const strategies=Object.keys(groups).sort();
+  const openTotal=Object.values(openBy).reduce((a,b)=>a+(Number(b)||0),0);
+  const rows=strategies.map(name=>{
+    const tags=groups[name]||[];
+    const tier=tiers[name]||"shadow";
+    const open=tags.reduce((a,t)=>a+(Number(openBy[t])||0),0);
+    const cellHtml=!noData.includes(name) ? ""
+      : (name==="strategy_space" && spnl.strategy_space_note)
+        ? `<span class="muted" title="${esc(spnl.strategy_space_note)}">tracked in its own store, not here</span>`
+        : '<span class="muted">no shadow fire recorded yet</span>';
+    return `<tr><td>${esc(name)}</td>`
+      +`<td>${tier==="paper"?'<span class="pos">paper</span>':'<span class="muted">shadow</span>'}</td>`
+      +`<td>${open}</td><td>${cellHtml}</td></tr>`;
+  }).join("");
+  return `<div style="margin-top:8px"><dl class="kv" style="font-size:11px">`
+    +`<dt>Today</dt><dd>${windowLine(spnl.today)}</dd>`
+    +`<dt>This week</dt><dd>${windowLine(spnl.week)}</dd>`
+    +`<dt>All time</dt><dd>${windowLine(spnl.all_time)}</dd>`
+    +`<dt>Open (not yet graded)</dt><dd>${openTotal}</dd></dl>`
+    +`<div class="scroll" style="max-height:160px;margin-top:6px">`
+    +`<table><thead><tr><th>Strategy</th><th>Tier</th><th>Open</th><th>Note</th></tr></thead>`
+    +`<tbody>${rows}</tbody></table></div></div>`;
+}
+
+function renderShadowStats(lr,spnl){
   const box=$("shadow-stats"), tag=$("t-shadow-stats");
   if(!box) return;
   // NOT `pp`: that name is a different `const` in the per-path grading table's own renderer
@@ -2704,7 +2747,8 @@ function renderShadowStats(lr){
   const keys=Object.keys(perf);
   if(!keys.length){
     box.innerHTML='<div class="empty">'
-      +(lr?"no strategy graded yet":"/api/learning did not answer — nothing here is current")+'</div>';
+      +(lr?"no strategy graded yet":"/api/learning did not answer — nothing here is current")+'</div>'
+      +shadowPnlBlockHtml(spnl);
     if(tag) tag.textContent="no reading";
     return;
   }
@@ -2726,9 +2770,11 @@ function renderShadowStats(lr){
     +`<table><thead><tr><th>Strategy</th><th>Trades</th><th>Win rate</th>`
     +`<th>Trend vs. the 80% promotion bar</th></tr></thead><tbody>`
     +rows.join("")+`</tbody></table></div>`
-    +`<div class="muted" style="font-size:10px;margin-top:6px">What changed or was dropped day to day is not shown here yet: `
-    +`the automatic shadow-to-paper promotion tracker this will feed (CLAUDE.md section 4) is a later build step, `
-    +`not this dashboard cut. This reads the same per-strategy grading the table below already shows.</div>`;
+    +shadowPnlBlockHtml(spnl)
+    +`<div class="muted" style="font-size:10px;margin-top:6px">The automatic shadow-to-paper `
+    +`promotion tracker (CLAUDE.md section 4) is a later build step, not this one. This table `
+    +`reads the same per-strategy grading the table below already shows; the block above is `
+    +`/api/shadow_pnl's own today/week/all-time split, same statistics, never recomputed.</div>`;
 }
 
 // ---- The standing sell.
@@ -7401,20 +7447,20 @@ async function refresh(){
   // Every endpoint the API serves is fetched by exactly one panel.
   // tests/test_dashboard_render.py enumerates the routes so a new one cannot
   // quietly join the ones that were served and read by nothing.
-  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm]=await Promise.all([get("/api/signals"),
+  const [sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl]=await Promise.all([get("/api/signals"),
     get("/api/precedent"),get("/api/refusals"),get("/api/router"),
     get("/api/opening_drive"),get("/api/drawdown"),
     get("/api/protection"),get("/api/forecast"),get("/api/news_to_trade"),
     get("/api/shadow"),get("/api/money_confidence"),get("/api/intraday"),
     get("/api/exit_arms"),get("/api/cost_alternatives"),get("/api/switches"),
-    get("/api/event_study"),get("/api/premarket")]);
+    get("/api/event_study"),get("/api/premarket"),get("/api/shadow_pnl")]);
   const rd=await rdRead;
   const mr=await mrRead;
   // Everything this refresh read, held together with the instant it finished:
   // opening a tab redraws from THIS, and the header's clock and the charts'
   // "read at" are this instant, never the instant of the redraw.
   const D={st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,at:Date.now()};
+    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl,at:Date.now()};
   D.rd=rd;
   D.mr=mr;
   // The MACD/RSI pages tab: ONE read that answers for all three symbols, drawn only on that tab.
@@ -7434,7 +7480,7 @@ async function refresh(){
 // `want`), and once more from these same reads when it is opened.
 function paint(D){
   const {st,acct,pos,hp,mk,cy,nw,ct,cf,lr,rg,pt,fr,bl,rs,wl,ft,lb,pl,tr,qt,wb,
-    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm}=D;
+    sg,pr,rf,rt,od,dd,pv,fc,n2t,sh,mc,ib,ea,ca,sw,evs,pm,spnl}=D;
   const dr=(tab,id,fn,kind)=>{ if(want(tab)) draw(id,fn,kind); };
   draw("gstrip",()=>renderGlobalStrip(D));
   if(n2t&&n2t.cycle_seconds>0) pageCycleS=Number(n2t.cycle_seconds);
@@ -7445,7 +7491,7 @@ function paint(D){
   // UI-8 step 1: the two top-of-tab stats panels. Pure reads over data already
   // in hand above -- no new fetch, no new backend.
   dr("paper","paper-stats",()=>renderPaperStats(tr,pl));
-  dr("shadow","shadow-stats",()=>renderShadowStats(lr));
+  dr("shadow","shadow-stats",()=>renderShadowStats(lr,spnl));
 
   // Every renderer is drawn through `draw`: a panel that throws says so where
   // it failed and lets the rest of the page, and the header, be drawn.

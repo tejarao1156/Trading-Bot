@@ -119,6 +119,36 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
          "basis": "recorded", "shift": 0.0, "effective_age_s": 6.0,
          "divergence_dollars": 0.0}]}
     r["/api/shadow"] = shadow_payload()
+    # SHADOW-PNL (6 Nov 2026): the shadow side's own today/week/all-time split,
+    # `graded_by_signal`'s own statistics, synthetic but shaped exactly as
+    # `_shadow_pnl_payload` serves it.
+    _shadow_pnl_week = {
+        "by_signal": [
+            {"signal": "opening_drive", "n": 31, "wins": 10, "losses": 21,
+             "unknown": 0, "net_dollars": -120.5, "sessions": 5,
+             "effective_n": 6, "independent_wins": 2, "win_rate": 0.3226}],
+        "rows_read": 31, "excluded_degraded": 0}
+    r["/api/shadow_pnl"] = {
+        "available": True, "asof": now_et()[:10],
+        "today": {"by_signal": [], "rows_read": 0, "excluded_degraded": 0},
+        "week": _shadow_pnl_week, "all_time": _shadow_pnl_week,
+        "open_by_signal": {"opening_drive": 0},
+        "strategy_groups": {
+            "opening_drive": ["opening_drive"], "macd_rsi": ["macd_rsi"],
+            "long_term": ["long_term"], "strategy_space": ["strategy_space"],
+            "signal_desk": ["conviction", "momentum", "mean_reversion",
+                           "macd_cross", "negative_gamma"]},
+        "strategy_tiers": {
+            "opening_drive": "shadow", "macd_rsi": "shadow",
+            "long_term": "paper", "strategy_space": "shadow",
+            "signal_desk": "shadow"},
+        "no_data_strategies": ["strategy_space"],
+        "strategy_space_note": (
+            "strategy_space's shadow activity is tracked in its own store "
+            "(tbot.strategy_space.shadow.ShadowBook), never in "
+            "shadow_prediction, so it cannot be read from here; see "
+            "/api/strategies for its own record."),
+    }
     # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
     # moment ago so the banner is not drawn stale).
     r["/api/money_confidence"] = {

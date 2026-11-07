@@ -5864,6 +5864,73 @@ def _read_shadow_facts(ro: sqlite3.Connection) -> dict[str, Any]:
             "arms_by_date": {sig: arm_rows_by_market_date(ro, sig) for sig in ARM_SIGNALS}}
 
 
+def _shadow_pnl_window(conn, *, start: dt.date | None, end: dt.date) -> dict[str, Any]:
+    """One window's worth of `/api/shadow_pnl`: `graded_by_signal`'s own
+    statistics, verbatim, for every signal that is not a counterfactual."""
+    from tbot.storage.shadow import COUNTERFACTUAL_SIGNALS, graded_by_signal
+
+    record = graded_by_signal(conn, start=start, end=end)
+    by_signal = [
+        {"signal": r.signal, "n": r.n, "wins": r.wins, "losses": r.losses,
+         "unknown": r.unknown, "net_dollars": r.net_dollars,
+         "sessions": r.sessions, "effective_n": r.effective_n,
+         "independent_wins": r.independent_wins, "win_rate": r.win_rate}
+        for r in record.by_signal if r.signal not in COUNTERFACTUAL_SIGNALS
+    ]
+    return {"by_signal": by_signal, "rows_read": record.rows_read,
+            "excluded_degraded": record.excluded_degraded}
+
+
+def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The body of `GET /api/shadow_pnl`. Never raises."""
+    from tbot.learning.tier_promotion import STRATEGY_TAGS, promoted_strategies
+
+    if state.conn is None:
+        return {"available": False, "note": "no ledger attached"}
+
+    def read(ro) -> dict[str, Any]:
+        today = market_date(now)
+        monday = today - dt.timedelta(days=today.weekday())
+        windows = {
+            "today": _shadow_pnl_window(ro, start=today, end=today),
+            "week": _shadow_pnl_window(ro, start=monday, end=today),
+            "all_time": _shadow_pnl_window(ro, start=None, end=today),
+        }
+        open_rows = ro.execute(
+            "SELECT signal, COUNT(*) AS n FROM shadow_prediction "
+            "WHERE resolved = 0 GROUP BY signal").fetchall()
+        seen = {r["signal"] for r in windows["all_time"]["by_signal"]}
+        # strategy_space writes its shadow fires to its OWN store
+        # (`tbot.strategy_space.shadow.ShadowBook`), never to
+        # `shadow_prediction` (confirmed against
+        # `tbot.learning.tier_promotion`'s own documented data-source gap).
+        # A strategy absent here is "no row in THIS table", never "did
+        # nothing" -- CLAUDE.md section 2: unknown is not zero.
+        no_data = sorted(name for name, tags in STRATEGY_TAGS.items()
+                         if not (set(tags) & seen))
+        return {
+            "today": windows["today"], "week": windows["week"],
+            "all_time": windows["all_time"],
+            "open_by_signal": {r["signal"]: r["n"] for r in open_rows},
+            "strategy_groups": {k: list(v) for k, v in STRATEGY_TAGS.items()},
+            "strategy_tiers": promoted_strategies(state.config or {}),
+            "no_data_strategies": no_data,
+            "strategy_space_note": (
+                "strategy_space's shadow activity is tracked in its own "
+                "store (tbot.strategy_space.shadow.ShadowBook), never in "
+                "shadow_prediction, so it cannot be read from here; see "
+                "/api/strategies for its own record."
+                if "strategy_space" in no_data else None),
+        }
+
+    ok, result = _ro_read(state, read)
+    if not ok:
+        return {"available": False, "note": result}
+    result["available"] = True
+    result["asof"] = market_date(now).isoformat()
+    return result
+
+
 def _shadow_payload(state: DashboardState, view: CycleView,
                     now: dt.datetime) -> dict[str, Any]:
     """The body of `GET /api/shadow`. Never raises."""
@@ -9048,6 +9115,25 @@ def create_app(state: DashboardState) -> FastAPI:
         out["orphan_orders"] = _orphan_orders(
             orphans, market_date(dt.datetime.now(dt.UTC)))
         return out
+
+    @app.get("/api/shadow_pnl")
+    def shadow_pnl() -> dict[str, Any]:
+        """The shadow side's own P&L: today, this week, and the whole record.
+
+        Mirrors `/api/pnl`'s shape, for the strategies that place no real
+        order (`opening_drive`, `macd_rsi`, `signal_desk`'s five sub-signals,
+        `strategy_space`, and `long_term`'s own shadow-tracked record
+        alongside its real one). Every number is `graded_by_signal`'s own
+        statistic -- a row count is not a sample size (CLAUDE.md section 5)
+        -- never recomputed here. Read-only: no write path exists.
+        """
+        try:
+            return _shadow_pnl_payload(state, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("shadow P&L not readable")
+            return {"available": False,
+                    "note": f"the shadow P&L record could not be read: "
+                            f"{type(exc).__name__}"}
 
     @app.get("/api/trades")
     def trades(limit: Limit = 100) -> dict[str, Any]:

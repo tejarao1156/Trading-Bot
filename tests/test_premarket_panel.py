@@ -586,10 +586,12 @@ def test_the_premarket_panel_is_drawn_from_the_page_refresh():
     code = script_code()
     refresh = code.split("async function refresh(")[1].split("function paint(")[0]
     assert 'get("/api/premarket")' in refresh
-    assert re.search(r"evs,pm\]=await Promise\.all", refresh)
-    assert "evs,pm,at:Date.now()" in refresh
+    # SHADOW-PNL (6 Nov 2026) appended `spnl` right after `evs,pm` in each of
+    # these three spots, so the once-trailing `evs,pm` is no longer last.
+    assert re.search(r"evs,pm,spnl\]=await Promise\.all", refresh)
+    assert "evs,pm,spnl,at:Date.now()" in refresh
     paint = code.split("function paint(")[1]
-    assert "evs,pm}=D" in paint
+    assert "evs,pm,spnl}=D" in paint
     assert re.search(r'dr\("shadow","premarket",\(\)=>renderPremarket\(pm\)\)', paint)
     html = (re.search(r'<section class="s12" id="premarket-sec">.*?</section>',
                       open_index(), re.S))

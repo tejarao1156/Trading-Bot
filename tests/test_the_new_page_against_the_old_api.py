@@ -270,7 +270,8 @@ def test_every_key_ui7_adds_has_a_reader_in_the_page():
 
 
 def test_the_page_makes_forty_five_reads_per_refresh(tmp_path):
-    routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []}}
+    routes = {**load_pre_ui7_fixture(), "/api/shadow": {"available": True, "by_signal": []},
+              "/api/shadow_pnl": {"available": True, "by_signal": []}}
     fetches = run_page(f"""
 __responses={js(routes)};
 const before=Object.assign({{}}, __fetches);     // the load-time bootstrap's own reads
@@ -286,13 +287,14 @@ __out=made;""", tmp_path=tmp_path)
     # /api/long_term (LONG-TERM, 27 Oct 2026: one more read, drawn on Home beside MACD/RSI) +
     # /api/strategy_status (the Features tab's strategy/feature catalogue) +
     # /api/strategies (STRATEGY-SPACE, 3 Nov 2026: the Strategies tab's one read of the view the
-    # strategy space writes each in-session cycle).
+    # strategy space writes each in-session cycle) + /api/shadow_pnl (SHADOW-PNL, 6 Nov 2026:
+    # the Shadow/Learning tab's own today/week/all-time split, read alongside /api/shadow).
     # Navigation adds none: every tab draws from these same reads.
-    assert sum(fetches.values()) == 45, sorted(fetches.items())
+    assert sum(fetches.values()) == 46, sorted(fetches.items())
     for path in ("/api/exit_arms", "/api/cost_alternatives", "/api/switches",
                  "/api/event_study", "/api/premarket", "/api/research_daily", "/api/macd_rsi",
                  "/api/watch_macd_rsi", "/api/long_term", "/api/strategy_status",
-                 "/api/strategies"):
+                 "/api/strategies", "/api/shadow_pnl"):
         assert fetches[path] == 1, path
     assert fetches["/api/intraday"] == 1
     assert fetches["/api/money_confidence"] == 1
