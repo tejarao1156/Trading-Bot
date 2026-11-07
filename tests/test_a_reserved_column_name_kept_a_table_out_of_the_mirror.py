@@ -94,7 +94,8 @@ def test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror(tmp_pa
     declared = set(re.findall(r"^CREATE TABLE IF NOT EXISTS (\w+)", SCHEMA.read_text(),
                               re.MULTILINE))
     # TIER-PROMOTION (5 Nov 2026) added strategy_parameter_version, 40 -> 41.
-    assert len(declared) == 41, "the scan found a different number of tables than the schema has"
+    # LLM-SHADOW-OVERRIDE (6 Nov 2026) added model_proposed_book, 41 -> 42.
+    assert len(declared) == 42, "the scan found a different number of tables than the schema has"
     assert pg.refused == [], f"Postgres would refuse: {pg.refused}"
     assert "shadow_arm_session" in pg.created
     assert declared <= pg.created, f"never created in the mirror: {sorted(declared - pg.created)}"

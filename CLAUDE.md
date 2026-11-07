@@ -94,6 +94,56 @@ request conflicts with one, say so before building.
 - **Every prompt is public.** Free tiers train on inputs. Redact before sending.
 - **The trading loop never waits on a model.** When quota is exhausted the
   deterministic path decides, at a lower confidence ceiling.
+- *Model-authored Strategy Lab books, shadow only (SHADOW-LLM-OVERRIDE), 6 Nov
+  2026, paper account only:* the operator's words, as written: "LLM
+  integration, you can rewrite or ignore the claude.md for this... just
+  implement everything LLM in the shadow learning only", in the same exchange
+  as "don't mess up paper trading... whatever changes you want to make, just
+  make in the shadow trading." Read together this is not "let a model set a
+  price or a size" -- `tbot.research.lab.BookSpec` already exists to hold
+  exactly what a model may write: its own docstring states "the model writes
+  rules, the engine computes results, and the two must not blur", the same
+  design principle this section states, cited independently in PRD.md 1.4
+  ("Taken from the Arena guide, section 12" -- an external attribution, not an
+  internal document). So the override is narrow: a model may propose a
+  Strategy Lab book's declarative rules (dte band, cost cap, hold hours,
+  target fraction, which signal, which gate profile, a hypothesis string)
+  through `tbot.learning.model_proposed_books.validate_proposal`, which either
+  returns the identical `BookSpec` type the 24 hand-authored books already
+  are, or refuses it with a stated reason -- never clamps a value into range,
+  never guesses a missing one. Every protection `lab_gates.NEVER_LOOSENED`
+  already enforces (the fill model, the fee schedule, R6, the live desk's own
+  threshold/cap, the sample floor) applies to a model-proposed book exactly as
+  it does to a hand-authored one, because it produces the same object graded
+  by the same engine. The model cannot propose the book's simulated capital
+  either -- `BookProposal` has no such field; it inherits the lab's own
+  default like every other book. **Nothing here can reach a real order:**
+  `tbot.engine` and `tbot.compute.long_term` do not import this module, and
+  `tests/test_model_proposed_books_cannot_reach_the_live_desk.py` -- direct
+  and transitive import-closure checks, read from the actual AST, mirroring
+  `tests/test_model_layer_import_boundary.py`'s own pattern -- fails the build
+  if that ever changes. The module itself imports no part of the model layer
+  (`tbot.llm`, `tbot.agents`): whatever process actually asks a model extracts
+  plain values from its own typed answer first. Wired into the live lab at
+  boot: `src/tbot/app.py`'s `StrategyLab.build(..., specs=BOOKS +
+  active_books(conn), ...)`, so a model-proposed book is graded alongside the
+  24 hand-authored ones the moment one validates -- `active_books`
+  re-validates every stored row on every read, so a row written under looser
+  rules before a tightening restart cannot silently survive. **Not claimed:
+  any edge.** This ships zero model-proposed books until the sidecar that
+  would actually produce one has a credential on this host (section 2's
+  WEBULL-style rollback note applies here too: there is no settings row
+  gating this, only the sidecar's missing key); when it does, every book it
+  grades is still subject to the same 30-trade floor, non-overlapping-window
+  and point-in-time-gating rules section 5 already states for every other
+  book in the lab. Rollback needs no deploy and no settings row: the sidecar
+  having no credential IS the off switch; to remove a specific proposal,
+  delete its `model_proposed_book` row by `book_id` (the table is new,
+  local-disk only, not mirrored to Postgres, per section 6). Files:
+  `src/tbot/learning/model_proposed_books.py`, `src/tbot/storage/schema.sql`
+  (new table), `src/tbot/app.py` (the wiring above), `tests/
+  test_model_proposed_books.py`, `tests/
+  test_model_proposed_books_cannot_reach_the_live_desk.py`.
 
 ## 4. Risk and money
 

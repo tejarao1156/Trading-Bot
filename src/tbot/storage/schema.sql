@@ -1238,3 +1238,34 @@ CREATE TABLE IF NOT EXISTS premarket_volume_flag (
     recorded_at       TEXT NOT NULL,   -- UTC ISO-8601: when the row was written to disk
     PRIMARY KEY (market_date, symbol)
 );
+
+-- A model-proposed Strategy Lab book (CLAUDE.md section 3, the shadow-only override:
+-- see tbot.learning.model_proposed_books). The model never writes a price, a size or a
+-- fill -- only these declarative fields, the same ones a hand-authored BookSpec in
+-- tbot.research.lab carries. `gates` is always a name tbot.research.lab_gates.PROFILES
+-- knows, so NEVER_LOOSENED applies to every row here exactly as it does to the 24
+-- hand-authored books; a row whose `gates`/`signal`/numeric fields fail validation is
+-- stored with status='rejected' and a reason, never silently dropped or clamped into
+-- range (CLAUDE.md section 3: "a parse failure is never a trade").
+-- Idempotent on `book_id`: a resubmitted proposal for the same id replaces the row
+-- rather than duplicating it, so a retried write or a revised proposal cannot pile up.
+-- Local disk only; not on the Postgres mirror list -- a handful of rows, read by the
+-- lab's own book list, never by anything in the live/paper order path.
+CREATE TABLE IF NOT EXISTS model_proposed_book (
+    book_id                  TEXT NOT NULL PRIMARY KEY,
+    name                     TEXT NOT NULL,
+    dte_min                  INTEGER NOT NULL,
+    dte_max                  INTEGER NOT NULL,
+    max_cost_per_contract    REAL NOT NULL,
+    max_hold_hours           REAL NOT NULL,
+    target_fraction          REAL NOT NULL,
+    signal                   TEXT NOT NULL,
+    gates                    TEXT NOT NULL,
+    hypothesis               TEXT NOT NULL,
+    status                   TEXT NOT NULL,   -- 'active' | 'rejected'
+    rejection_reason         TEXT,            -- set iff status='rejected', else NULL
+    proposed_at              TEXT NOT NULL,   -- UTC ISO-8601: when the model answered
+    recorded_at              TEXT NOT NULL    -- UTC ISO-8601: when this row was written
+);
+CREATE INDEX IF NOT EXISTS ix_model_proposed_book_status
+    ON model_proposed_book(status);

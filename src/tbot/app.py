@@ -184,6 +184,7 @@ from tbot.engine import (
 from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
+from tbot.learning.model_proposed_books import active_books
 from tbot.learning.precedent import PrecedentBook
 from tbot.learning.premarket import PremarketRecorder
 from tbot.learning.premarket import boot_line as premarket_boot_line
@@ -206,7 +207,7 @@ from tbot.ops.instance_lock import LOCK_WAIT_S, acquire_for_process
 from tbot.ops.instance_lock import lock_dir_for as _lock_dir_for_impl
 from tbot.ops.notify import Notifier, build_notifier
 from tbot.ops.supervisor import Checkpoint, Restart, Supervisor, Watchdog
-from tbot.research.lab import StrategyLab
+from tbot.research.lab import BOOKS, StrategyLab
 from tbot.research.macd_rsi_watcher import MacdRsiWatcher, watcher_allowed
 from tbot.research.trials import TrialRegistry
 from tbot.risk.cost_gate import (
@@ -10340,8 +10341,16 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
         # and its money is invented. Capping the chart here would stop the one
         # component that is supposed to collect chart-carried observations from
         # collecting them, which is the same defect in the other direction.
+        # SHADOW-LLM-OVERRIDE (6 Nov 2026): a model may propose a book's own
+        # declarative rules (tbot.learning.model_proposed_books), never a
+        # price or a size -- `active_books` re-validates every row against
+        # today's bounds/signal/gates registries before it is trusted, so a
+        # row written under looser rules before a tightening restart cannot
+        # silently survive. Added to the hand-authored 24, never in place of
+        # them.
         lab = StrategyLab.build(
-            config, journal_path=Path(config["data_dir"]) / "lab_events.jsonl",
+            config, specs=BOOKS + active_books(conn),
+            journal_path=Path(config["data_dir"]) / "lab_events.jsonl",
             registry=trials,
             chart_cap=1.0 if config.get("learning_mode", True) else CHART_CAP_WHEN_LIVE)
         log.info("strategy lab: %d books, %d rows replayed from the journal",
