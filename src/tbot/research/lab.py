@@ -274,6 +274,12 @@ _SIGNAL_RULES: dict[str, tuple[Category, str]] = {
         Category.SCHEDULE,
         "the clock alone: the side is declared by the book and the entry is "
         "taken at a fixed time of session, so no market state selected it"),
+    "rsi_macd_loose": (
+        Category.TREND,
+        "RSI at or below 35 or at or above 65 with a fresh MACD histogram "
+        "cross agreeing in direction -- the live macd_rsi rule's own logic, "
+        "loosened from its 30/70 band, and without its ADX-flatness filter "
+        "(Regime carries no ADX value)"),
 }
 """Each signal's Arena category and the sentence that describes what it reads.
 
@@ -1120,6 +1126,75 @@ SIGNAL_BOOKS: tuple[BookSpec, ...] = (
         max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
         signal="negative_gamma", invert=True,
         hypothesis="fade the move the amplifying regime is supposed to extend",
+    ),
+    # -----------------------------------------------------------------------
+    # FREQUENCY-SCALING (6 Nov 2026, operator request; docs/audit/research/
+    # shadow-trade-frequency-scaling-2026-11-06.md). The operator asked
+    # whether each shadow strategy can be scaled toward 5+ trades/day,
+    # profitably. The research found the live desk's confidence bar
+    # (`learning_act_threshold`, 0.33, tightened from 0.40 on 2 Nov) is the
+    # binding constraint for `opening_drive`/`signal_desk` -- not fire caps,
+    # which none of them are near -- and that `macd_rsi`'s near-total
+    # silence (1 fire ever) may be its narrow RSI band rather than a market
+    # condition. H_lowbar and the J_rsimacd_loose pair test these, isolated
+    # one variable at a time, same discipline the rest of this roster
+    # already follows. None of this reaches the live desk:
+    # `lab_gates.NEVER_LOOSENED` still applies.
+    # -----------------------------------------------------------------------
+    BookSpec(
+        book_id="H_lowbar",
+        gates=LAB_GATES,
+        name="Middle tenor, loosened confidence bar",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="conviction", act_threshold=0.25,
+        hypothesis=("identical to C_middle except the act threshold -- 0.25 "
+                    "instead of EXPLORE's own 0.30 -- to test in isolation "
+                    "whether a looser confidence bar raises fire frequency, "
+                    "and whether it does so without giving back more in "
+                    "quality than it adds in count (the frequency/quality "
+                    "tradeoff this repo's own 29 Oct research found was real "
+                    "but never measured directly on this lever)"),
+    ),
+    # A fourth variant -- a `long_term`-inspired multi-day hold at a looser
+    # bar -- was investigated and deliberately NOT built here. Every book in
+    # this family is flattened same-session by the shared exit rules
+    # (`test_a_hold_longer_than_the_session_is_a_clock_that_never_fires`
+    # requires every book's hold reach at least 30% of the session's
+    # entries); there is no equivalent, in this generic mechanism, of
+    # `long_term`'s own dedicated compute module and its specific exemption
+    # from the overnight flatten. A book declaring a multi-day
+    # `max_hold_hours` here would never actually hold multiple days -- it
+    # would be flattened same-session like every other book, silently
+    # testing nothing like what its own hypothesis claimed. Building a
+    # genuine multi-day Lab variant would need a parallel structure to
+    # `long_term`'s own, which is a materially larger task than a parameter
+    # variant and is not done here.
+    BookSpec(
+        book_id="J_rsimacd_loose",
+        gates=LAB_GATES,
+        name="RSI+MACD agreement, loosened RSI band",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="rsi_macd_loose",
+        hypothesis=("the live `macd_rsi` strategy (RSI<=30/>=70 plus a fresh "
+                    "MACD agreement plus an ADX-flatness filter) has fired "
+                    "exactly once, ever. This book keeps the RSI+MACD-"
+                    "agreement rule but loosens the band to 35/65, to test "
+                    "whether the silence is a band problem rather than a "
+                    "market-condition one. It cannot reproduce the ADX filter "
+                    "(`Regime` carries no ADX value) -- stated here, not "
+                    "hidden, in `lab_signals.rsi_macd_loose`'s own docstring "
+                    "too"),
+    ),
+    BookSpec(
+        book_id="J_rsimacd_loose_inv",
+        gates=LAB_GATES,
+        name="RSI+MACD agreement, loosened RSI band, inverted",
+        dte_min=8, dte_max=21, max_cost_per_contract=700.0,
+        max_hold_hours=3.5, target_fraction=0.35, dte_aware=True,
+        signal="rsi_macd_loose", invert=True,
+        hypothesis="fade the loosened-band RSI+MACD agreement rule instead of joining it",
     ),
 )
 """The roster. Book A is the control; B and C vary tenor, hold and target together.

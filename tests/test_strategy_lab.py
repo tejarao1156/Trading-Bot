@@ -783,10 +783,11 @@ def test_every_book_names_a_signal_that_exists(lab):
     the leaderboard for a strategy that was never run, which is the one failure
     a comparison cannot survive.
     """
-    from tbot.research.lab_signals import SIGNALS
+    from tbot.research.lab_signals import LAB_ONLY_SIGNALS, SIGNALS
 
     for book in lab.books:
-        assert book.spec.signal in SIGNALS, book.spec.book_id
+        assert book.spec.signal in SIGNALS or book.spec.signal in LAB_ONLY_SIGNALS, (
+            book.spec.book_id)
 
 
 def test_an_unknown_signal_raises_rather_than_defaulting(view):
@@ -904,6 +905,12 @@ def test_every_strategy_book_differs_from_the_control_in_one_place():
                  "act_threshold", "dte_aware")
     for book in SIGNAL_BOOKS:
         if book.book_id in ("A_short", "B_long", "C_middle"):
+            continue
+        if book.book_id == "H_lowbar":
+            # FREQUENCY-SCALING (6 Nov 2026): its own deliberate axis -- it
+            # shares every C_middle economic value except `act_threshold`,
+            # which is the one thing it exists to test. Excluded here the
+            # same way A_short/B_long are excluded for the tenor axis.
             continue
         for attr in economics:
             assert getattr(book, attr) == getattr(control, attr), (
@@ -2342,7 +2349,7 @@ def test_the_report_states_how_many_instants_the_scheduled_books_share(lab):
     # was right while there was one profile and wrong the moment there were two:
     # "24 books EXPLORING on the 'explore' profile" for a roster where half of
     # them run 'scheduled'.
-    assert "12 book(s) EXPLORING on the 'explore' profile" in text
+    assert "15 book(s) EXPLORING on the 'explore' profile" in text
     assert "24 book(s) EXPLORING" not in text
 
 
@@ -2360,7 +2367,10 @@ def test_every_scheduled_configuration_is_counted_as_its_own_trial(tmp_path):
     cfg = load_config({"TBOT_DATA_DIR": str(tmp_path)})
     lab = StrategyLab.build(cfg, journal_path=tmp_path / "lab.jsonl",
                             registry=registry, now=NOW)
-    assert registry.n == len(BOOKS) == 24
+    # FREQUENCY-SCALING (6 Nov 2026): SIGNAL_BOOKS grew from 12 to 15
+    # (H_lowbar, J_rsimacd_loose, J_rsimacd_loose_inv), so the roster total
+    # grew from 24 to 27.
+    assert registry.n == len(BOOKS) == 27
     keys = [s.trial_key() for s in BOOKS]
     assert len(set(keys)) == len(keys), "two books register as one configuration"
     for spec in _scheduled_specs():

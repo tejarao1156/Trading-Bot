@@ -61,6 +61,7 @@ from tbot.compute.marketview import MarketView, chart_only_reading
 
 __all__ = [
     "CLOCK_READING",
+    "LAB_ONLY_SIGNALS",
     "SIGNALS",
     "clock",
     "invert_reading",
@@ -305,6 +306,49 @@ def macd_cross(view: MarketView) -> ConfidenceReading | None:
                    carried_by="chart")
 
 
+def rsi_macd_loose(view: MarketView) -> ConfidenceReading | None:
+    """RSI extreme plus a fresh MACD agreement, at a loosened RSI band.
+
+    FREQUENCY-SCALING (6 Nov 2026): the live `macd_rsi` strategy requires RSI
+    <=30 (call) or >=70 (put), the MACD histogram on the matching side of
+    zero, AND a fresh cross (`just_crossed`) in the matching direction, plus
+    an ADX-flatness filter -- and it has fired exactly once, ever, in this
+    repository's shadow record (`docs/audit/research/
+    shadow-trade-frequency-scaling-2026-11-06.md`). This book tests whether
+    that silence is an RSI-band problem: the same RSI+MACD-agreement rule,
+    loosened to RSI<=35 / RSI>=65.
+
+    **Stated honestly, not hidden: this is NOT a faithful replica of the live
+    rule.** `Regime` (this module's only market-state input) carries no ADX
+    value at all, so the live rule's flatness filter cannot be reproduced
+    here -- this book answers "does loosening the RSI band alone help",
+    never "does the live rule, loosened, help". Finding that gap was part of
+    investigating this book, not an oversight to paper over.
+    """
+    chart = view.chart
+    if chart is None or not getattr(chart, "is_known", False):
+        return None
+    r = getattr(chart, "rsi", None)
+    if r is None:
+        return None
+    crossed = getattr(chart, "just_crossed", None)
+    hist = getattr(chart, "macd_histogram", None)
+    if r <= 35.0 and crossed == "up" and (hist or 0.0) < 0.0:
+        direction = "up"
+    elif r >= 65.0 and crossed == "down" and (hist or 0.0) > 0.0:
+        direction = "down"
+    else:
+        return None
+    if view.accuracy is None or not view.accuracy.is_tradeable:
+        return None
+    # Strength from how far into the loosened band RSI sits, on the same
+    # scale `mean_reversion` uses for its own RSI-only reading -- comparable
+    # across books reading the same instrument, not a new scale of its own.
+    return explain(_rsi_strength(r), direction=direction, timing="unscheduled",
+                   components={}, sources=[f"RSI {r:.0f}", "MACD agreement"],
+                   data=view.accuracy, carried_by="chart")
+
+
 def negative_gamma(view: MarketView) -> ConfidenceReading | None:
     """The chart's direction, taken only while dealers are short gamma.
 
@@ -401,6 +445,25 @@ which is what lets the specification be written down, registered as a trial and
 compared. A name absent from here is a configuration error and raises: silently
 falling back to the control would mean a book reporting results for a strategy
 it never ran.
+
+**This dict is not lab-only.** `tbot.compute.signal_desk.LIVE_SIGNALS` is
+derived directly from its keys (`tuple(name for name in SIGNALS if name !=
+"clock")`), so the live/shadow desk's own five sub-signals ARE this dict's
+keys minus "clock" -- a name added here becomes a sixth real sub-signal the
+live desk tries to propose on, not a lab-only experiment. A signal meant for
+Strategy Lab alone belongs in :data:`LAB_ONLY_SIGNALS` instead.
+"""
+
+LAB_ONLY_SIGNALS = {
+    "rsi_macd_loose": rsi_macd_loose,
+}
+"""Direction generators Strategy Lab may use that the live desk never sees.
+
+Kept apart from :data:`SIGNALS` on purpose (see that dict's own docstring):
+`signal_desk.LIVE_SIGNALS` reads `SIGNALS`' keys directly, so anything
+registered there becomes a real sixth sub-signal on the live/shadow desk,
+not a Lab-only test. A book naming one of these is a Lab-only experiment,
+reached through :func:`reading_for`'s own fallback, never through the desk.
 """
 
 
@@ -422,8 +485,17 @@ def reading_for(view: MarketView, signal: str, *, invert: bool = False,
     try:
         fn = SIGNALS[signal]
     except KeyError:
-        raise KeyError(
-            f"unknown lab signal {signal!r}; known: {sorted(SIGNALS)}") from None
+        lab_only = LAB_ONLY_SIGNALS.get(signal)
+        if lab_only is None:
+            raise KeyError(
+                f"unknown lab signal {signal!r}; known: "
+                f"{sorted(SIGNALS)} (live desk) or "
+                f"{sorted(LAB_ONLY_SIGNALS)} (lab only)") from None
+        if side is not None:
+            raise ValueError(f"signal {signal!r} reads its own direction; a "
+                             f"side cannot be imposed on it") from None
+        reading = lab_only(view)
+        return invert_reading(reading) if invert else reading
     if signal == "clock":
         if side is None:
             raise ValueError("the 'clock' signal has no view of its own: the "
