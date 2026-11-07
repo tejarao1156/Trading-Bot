@@ -179,11 +179,38 @@ def test_strategy_tiers_are_read_from_the_existing_tier_promotion_module(ledger)
     st = DashboardState(config=cfg, conn=ledger)
     client = TestClient(create_app(st))
     body = client.get("/api/shadow_pnl").json()
-    assert body["strategy_tiers"] == tier_promotion.promoted_strategies(cfg)
-    assert body["strategy_tiers"]["long_term"] == "paper"
+    full = tier_promotion.promoted_strategies(cfg)
+    assert full["long_term"] == "paper"                    # the source still has it
+    assert "long_term" not in body["strategy_tiers"]        # this endpoint never serves it
+    assert body["strategy_tiers"] == {k: v for k, v in full.items() if k != "long_term"}
     assert body["strategy_tiers"]["opening_drive"] == "shadow"
+    assert "long_term" not in body["strategy_groups"]
     assert body["strategy_groups"] == {k: list(v) for k, v in
-                                       tier_promotion.STRATEGY_TAGS.items()}
+                                       tier_promotion.STRATEGY_TAGS.items()
+                                       if k != "long_term"}
+
+
+def test_long_term_is_excluded_even_though_its_own_shadow_record_exists(ledger):
+    """SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026: the operator's words, "whatever is
+    in the shadow or learning, it shouldn't use any paper trade trading...
+    it should be like virtual shadow only." `long_term` is promoted (paper
+    tier) and keeps writing its own shadow-tracked rows unchanged -- but this
+    endpoint must never serve them."""
+    _predict(ledger, at=BASE, signal="long_term", resolution="WIN", pnl=50.0)
+    _predict(ledger, at=BASE, signal="opening_drive", occ="TSLA261106C00400000")
+    with freeze_time(BASE.astimezone(dt.UTC)):
+        body = _client(ledger).get("/api/shadow_pnl").json()
+    for window in ("today", "week", "all_time"):
+        signals = {r["signal"] for r in body[window]["by_signal"]}
+        assert "long_term" not in signals, (window, signals)
+        assert "opening_drive" in signals
+    assert "long_term" not in body["open_by_signal"]
+    assert "long_term" not in body["no_data_strategies"]
+    # The underlying table is untouched -- the row really is still there,
+    # just not served by this endpoint.
+    assert ledger.execute(
+        "SELECT COUNT(*) FROM shadow_prediction WHERE signal = 'long_term'"
+    ).fetchone()[0] == 1
 
 
 def test_the_handler_calls_graded_by_signal_and_does_not_recompute_its_statistics(

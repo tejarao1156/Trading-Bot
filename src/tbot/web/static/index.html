@@ -584,6 +584,13 @@
     <dl class="kv" id="longterm"></dl>
   </section>
 
+  <!-- Per-strategy boxes (6 Nov 2026): potential / open / closed / all trades,
+       read from /api/strategy_boxes. Read-only, like every other panel here. -->
+  <section class="s12" id="strategy-boxes-paper-sec">
+    <h2>long_term: potential, open, closed, all trades <span class="tag" id="t-strategy-boxes-paper"></span></h2>
+    <div id="strategy-boxes-paper"></div>
+  </section>
+
   <!-- MACD/RSI (paper): the operator's own reversal rule (18 Oct 2026), one row per closed
        five-minute bar. A window onto /api/macd_rsi: no control, no recommendation, and nothing
        here can reach a trade. A DECISION to run the rule on paper, not a measured edge. -->
@@ -815,6 +822,16 @@
     <h2 class="big">Shadow / learning, at a glance <span class="tag" id="t-shadow-stats"></span></h2>
     <div id="shadow-stats"></div>
   </section>
+
+  <!-- Per-strategy boxes (6 Nov 2026): potential / open / closed / all trades,
+       read from /api/strategy_boxes. long_term is never here -- its own box
+       is on Paper Trading, never Shadow/Learning (SHADOW-LLM-PAPER-SPLIT,
+       6 Nov 2026). Read-only, like every other panel here. -->
+  <section class="s12" id="strategy-boxes-shadow-sec">
+    <h2 class="big">Per strategy: potential, open, closed, all trades <span class="tag" id="t-strategy-boxes-shadow"></span></h2>
+    <div id="strategy-boxes-shadow"></div>
+  </section>
+
   <section>
     <h2>What it has learned</h2>
     <div id="learning"></div>
@@ -4673,6 +4690,81 @@ function renderMacdRsiRows(d){
   tb.innerHTML=rows.length?drawn
     :row("The rule has not evaluated a closed five-minute bar on "+String(d.day||"this date")+" yet.");
 }
+// Per-strategy boxes (6 Nov 2026): potential/open/closed/all trades, one box
+// per strategy, from /api/strategy_boxes alone -- every number already
+// computed server-side (CLAUDE.md section 7: read-only, no second scoring
+// pass here). `which` is "paper" (long_term only) or "shadow" (every other
+// strategy, plus the lab books) -- the two never share a box.
+function tradeEntryLine(e){
+  if(!e) return "";
+  const when=e.closed_at?etStamp(e.closed_at):(e.opened_at?etStamp(e.opened_at)+" (open)":"—");
+  const pnl=e.pnl_dollars==null?"—":money(e.pnl_dollars);
+  return `<div class="muted" style="font-size:10.5px">${esc(e.occ_symbol||"—")} `
+    +`<span class="${e.pnl_dollars>0?"pos":e.pnl_dollars<0?"neg":""}">${pnl}</span> `
+    +`<span class="muted">${when}</span></div>`;
+}
+function tradeListHtml(split,limit){
+  if(!split) return '<span class="muted">none yet</span>';
+  const wins=(split.wins||[]).slice(0,limit||undefined);
+  const losses=(split.losses||[]).slice(0,limit||undefined);
+  if(!wins.length&&!losses.length) return '<span class="muted">none yet</span>';
+  return `<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">`
+    +`<div><div class="muted" style="font-size:10px">Losing (${losses.length})</div>`
+    +(losses.map(tradeEntryLine).join("")||'<span class="muted">none</span>')+`</div>`
+    +`<div><div class="muted" style="font-size:10px">Winning (${wins.length})</div>`
+    +(wins.map(tradeEntryLine).join("")||'<span class="muted">none</span>')+`</div></div>`;
+}
+function potentialLineHtml(p){
+  if(p==null) return '<span class="muted">nothing read yet</span>';
+  if(Array.isArray(p)){
+    if(!p.length) return '<span class="muted">nothing read yet</span>';
+    return p.slice(0,3).map(e=>`<div class="muted" style="font-size:10.5px">`
+      +esc(e.symbol||e.label||e.tag||e.occ_symbol||JSON.stringify(e).slice(0,60))+`</div>`).join("");
+  }
+  if(typeof p==="object"){
+    const txt=JSON.stringify(p);
+    return `<div class="muted" style="font-size:10.5px">${esc(txt.length>160?txt.slice(0,160)+"…":txt)}</div>`;
+  }
+  return `<div class="muted" style="font-size:10.5px">${esc(String(p))}</div>`;
+}
+function strategyBoxHtml(name,box){
+  const tierTag=box.tier==="paper"
+    ?'<span class="pos">paper</span>':'<span class="muted">shadow</span>';
+  const openCount=Array.isArray(box.open)?box.open.length:0;
+  return `<div class="card" style="border:1px solid var(--line,#333);border-radius:6px;padding:8px;margin-bottom:8px">`
+    +`<div style="font-weight:600">${esc(name)} ${tierTag} `
+    +`<span class="muted" style="font-size:10px">last trade `
+    +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"}</span></div>`
+    +`<div style="margin-top:4px"><b>Potential</b> ${potentialLineHtml(box.potential)}</div>`
+    +`<div style="margin-top:4px"><b>Open (${openCount})</b> `
+    +(openCount?(box.open.map(o=>`<div class="muted" style="font-size:10.5px">`
+      +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)}</div>`).join(""))
+      :'<span class="muted">none</span>')+`</div>`
+    +`<div style="margin-top:4px"><b>Closed (recent)</b> ${tradeListHtml(box.closed)}</div>`
+    +`<div style="margin-top:4px"><b>All trades</b> ${tradeListHtml(box.all)}</div>`
+    +`</div>`;
+}
+function strategyBoxesHtml(sbx,which){
+  if(!sbx) return '<div class="muted" style="font-size:10px">/api/strategy_boxes did not answer</div>';
+  if(sbx.available===false) return `<div class="empty">${esc(sbx.note||"strategy boxes unavailable")}</div>`;
+  const group=which==="paper"?(sbx.paper||{}):(sbx.shadow||{});
+  let html=Object.keys(group).sort().map(name=>strategyBoxHtml(name,group[name])).join("");
+  if(which==="shadow"){
+    const books=sbx.lab_books||{};
+    if(sbx.lab_books_note){
+      html+=`<div class="muted" style="font-size:10px">${esc(sbx.lab_books_note)}</div>`;
+    } else if(Object.keys(books).length){
+      html+=`<div style="margin-top:10px"><b>Strategy Lab books</b></div>`
+        +Object.keys(books).sort().map(bid=>`<div class="card" style="border:1px solid var(--line,#333);`
+          +`border-radius:6px;padding:8px;margin-top:6px">`
+          +`<div style="font-weight:600">${esc(bid)} <span class="muted" style="font-size:10px">`
+          +`last trade ${books[bid].last_trade_at?etStamp(books[bid].last_trade_at):"none yet"}</span></div>`
+          +`<div style="margin-top:4px"><b>All trades</b> ${tradeListHtml(books[bid].all)}</div></div>`)
+          .join("");
+    }
+  }
+  return html || '<span class="muted">no strategies to show</span>';
+}
 function renderLongTerm(d){
   // Read only (LONG-TERM, 27 Oct 2026): this block shows data served by /api/long_term and
   // nothing else. It has no button and no field that could reach a trade.
@@ -7472,6 +7564,10 @@ async function refresh(){
   // The Strategies tab (STRATEGY-SPACE, 3 Nov 2026): one more read, drawn only on that tab. The
   // bot's own four boxes there come from the reads already in hand (D.od, D.mr, D.lt, D.sg).
   D.sp=await get("/api/strategies");
+  // Per-strategy boxes (6 Nov 2026): potential/open/closed/all, one box per
+  // strategy, drawn on both Paper Trading (long_term) and Shadow/Learning
+  // (every other strategy plus the lab books) from this one read.
+  D.sbx=await get("/api/strategy_boxes");
   lastD=D;
   paint(D);
 }
@@ -7503,6 +7599,12 @@ function paint(D){
   dr("paper","ddkv",()=>renderDrawdown(dd));
   dr("paper","blockers",()=>renderBlockers(bl)); dr("paper","resilience",()=>renderResilience(rs));
   dr("paper","longterm",()=>renderLongTerm(D.lt));
+  dr("paper","strategy-boxes-paper",()=>{
+    $("strategy-boxes-paper").innerHTML=strategyBoxesHtml(D.sbx,"paper");
+  });
+  dr("shadow","strategy-boxes-shadow",()=>{
+    $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow");
+  });
   dr("paper","macdrsi",()=>renderMacdRsi(D.mr));
   dr("paper","macdrsi-rows",()=>renderMacdRsiRows(D.mr),"row");
   dr("paper","features",()=>renderFeatures(ft),"row");

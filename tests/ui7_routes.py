@@ -149,6 +149,19 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
             "shadow_prediction, so it cannot be read from here; see "
             "/api/strategies for its own record."),
     }
+    # STRATEGY-BOXES (6 Nov 2026): one box per strategy, synthetic but shaped
+    # exactly as `_strategy_boxes_payload` serves it. `long_term` only under
+    # `paper`; every other strategy, plus the lab books, only under `shadow`.
+    _empty_split = {"wins": [], "losses": []}
+    _box = {"potential": None, "open": None, "closed": _empty_split,
+           "all": _empty_split, "last_trade_at": None, "tier": "shadow"}
+    r["/api/strategy_boxes"] = {
+        "available": True, "asof": now_et()[:10],
+        "paper": {"long_term": {**_box, "tier": "paper"}},
+        "shadow": {name: dict(_box) for name in
+                  ("opening_drive", "macd_rsi", "signal_desk", "strategy_space")},
+        "lab_books": {}, "lab_books_note": None,
+    }
     # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
     # moment ago so the banner is not drawn stale).
     r["/api/money_confidence"] = {

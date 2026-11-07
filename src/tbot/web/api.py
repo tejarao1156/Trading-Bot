@@ -5866,7 +5866,11 @@ def _read_shadow_facts(ro: sqlite3.Connection) -> dict[str, Any]:
 
 def _shadow_pnl_window(conn, *, start: dt.date | None, end: dt.date) -> dict[str, Any]:
     """One window's worth of `/api/shadow_pnl`: `graded_by_signal`'s own
-    statistics, verbatim, for every signal that is not a counterfactual."""
+    statistics, verbatim, for every signal that is not a counterfactual and
+    not `long_term` (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026: `long_term` is a
+    promoted, paper-tier strategy -- its shadow-tracked record belongs on
+    Paper Trading, never here, even though the underlying table keeps
+    recording it unchanged)."""
     from tbot.storage.shadow import COUNTERFACTUAL_SIGNALS, graded_by_signal
 
     record = graded_by_signal(conn, start=start, end=end)
@@ -5875,18 +5879,32 @@ def _shadow_pnl_window(conn, *, start: dt.date | None, end: dt.date) -> dict[str
          "unknown": r.unknown, "net_dollars": r.net_dollars,
          "sessions": r.sessions, "effective_n": r.effective_n,
          "independent_wins": r.independent_wins, "win_rate": r.win_rate}
-        for r in record.by_signal if r.signal not in COUNTERFACTUAL_SIGNALS
+        for r in record.by_signal
+        if r.signal not in COUNTERFACTUAL_SIGNALS and r.signal != "long_term"
     ]
     return {"by_signal": by_signal, "rows_read": record.rows_read,
             "excluded_degraded": record.excluded_degraded}
 
 
 def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
-    """The body of `GET /api/shadow_pnl`. Never raises."""
+    """The body of `GET /api/shadow_pnl`. Never raises.
+
+    SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026: the operator's words, "whatever is in
+    the shadow or learning, it shouldn't use any paper trade trading... it
+    should be like virtual shadow only." `long_term` is promoted (paper
+    tier), so it is excluded from every key this payload serves -- groups,
+    tiers, open counts, no-data flags -- never just hidden in the UI. The
+    underlying `shadow_prediction` rows for `long_term` are untouched and
+    keep recording exactly as before; only what THIS endpoint serves changes.
+    A comparison view belongs on the Paper Trading side, if ever asked for;
+    not built here.
+    """
     from tbot.learning.tier_promotion import STRATEGY_TAGS, promoted_strategies
 
     if state.conn is None:
         return {"available": False, "note": "no ledger attached"}
+
+    shadow_tags = {k: v for k, v in STRATEGY_TAGS.items() if k != "long_term"}
 
     def read(ro) -> dict[str, Any]:
         today = market_date(now)
@@ -5898,7 +5916,8 @@ def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, An
         }
         open_rows = ro.execute(
             "SELECT signal, COUNT(*) AS n FROM shadow_prediction "
-            "WHERE resolved = 0 GROUP BY signal").fetchall()
+            "WHERE resolved = 0 AND signal != 'long_term' "
+            "GROUP BY signal").fetchall()
         seen = {r["signal"] for r in windows["all_time"]["by_signal"]}
         # strategy_space writes its shadow fires to its OWN store
         # (`tbot.strategy_space.shadow.ShadowBook`), never to
@@ -5906,14 +5925,16 @@ def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, An
         # `tbot.learning.tier_promotion`'s own documented data-source gap).
         # A strategy absent here is "no row in THIS table", never "did
         # nothing" -- CLAUDE.md section 2: unknown is not zero.
-        no_data = sorted(name for name, tags in STRATEGY_TAGS.items()
+        no_data = sorted(name for name, tags in shadow_tags.items()
                          if not (set(tags) & seen))
+        tiers = {k: v for k, v in promoted_strategies(state.config or {}).items()
+                 if k != "long_term"}
         return {
             "today": windows["today"], "week": windows["week"],
             "all_time": windows["all_time"],
             "open_by_signal": {r["signal"]: r["n"] for r in open_rows},
-            "strategy_groups": {k: list(v) for k, v in STRATEGY_TAGS.items()},
-            "strategy_tiers": promoted_strategies(state.config or {}),
+            "strategy_groups": {k: list(v) for k, v in shadow_tags.items()},
+            "strategy_tiers": tiers,
             "no_data_strategies": no_data,
             "strategy_space_note": (
                 "strategy_space's shadow activity is tracked in its own "
@@ -5929,6 +5950,205 @@ def _shadow_pnl_payload(state: DashboardState, now: dt.datetime) -> dict[str, An
     result["available"] = True
     result["asof"] = market_date(now).isoformat()
     return result
+
+
+_RECENT_TRADES_CAP = 20
+"""How many entries "closed" keeps (most recent first); "all" is unbounded."""
+
+
+def _split_wins_losses(entries: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Every entry already carries its own `won` flag; this only partitions,
+    never recomputes one."""
+    wins = [e for e in entries if e["won"]]
+    losses = [e for e in entries if not e["won"]]
+    return {"wins": wins, "losses": losses}
+
+
+def _shadow_trade_entry(r) -> dict[str, Any] | None:
+    """One graded `shadow_prediction` row as a trade entry: its own dollar
+    P&L and its own open/close timestamps, never a second computation
+    (CLAUDE.md section 5 -- a row count is not a sample size, and a row's own
+    figure is not a figure this reader may restate differently)."""
+    if r.resolution not in ("WIN", "LOSS"):
+        return None
+    return {
+        "occ_symbol": r.occ_symbol, "opened_at": r.cycle_at.isoformat(),
+        "closed_at": r.exit_at.isoformat() if r.exit_at else None,
+        "pnl_dollars": r.pnl_dollars, "won": r.resolution == "WIN",
+    }
+
+
+def _shadow_strategy_box(conn, tags: tuple[str, ...]) -> dict[str, Any]:
+    """One shadow-tier strategy's potential/open/closed/all boxes, read
+    straight from `shadow_prediction` for every signal tag this strategy
+    owns (`tbot.learning.tier_promotion.STRATEGY_TAGS`). `potential` is
+    filled in by the caller, which has the live per-cycle reads; this
+    function only knows about recorded rows.
+    """
+    from tbot.storage.shadow import load_shadow_predictions
+
+    rows = [r for r in load_shadow_predictions(conn) if r.signal in tags]
+    open_rows = [r for r in rows if not r.resolved]
+    graded = [e for r in rows if r.resolved
+             for e in [_shadow_trade_entry(r)] if e is not None]
+    graded.sort(key=lambda e: e["opened_at"], reverse=True)
+    last_at = graded[0]["closed_at"] or graded[0]["opened_at"] if graded else None
+    open_entries = [
+        {"occ_symbol": r.occ_symbol, "opened_at": r.cycle_at.isoformat(),
+         "resolve_after": r.resolve_after.isoformat()}
+        for r in sorted(open_rows, key=lambda r: r.cycle_at, reverse=True)]
+    return {
+        "potential": None,
+        "open": open_entries or None,
+        "closed": _split_wins_losses(graded[:_RECENT_TRADES_CAP]),
+        "all": _split_wins_losses(graded),
+        "last_trade_at": last_at,
+    }
+
+
+def _long_term_box(state: DashboardState) -> dict[str, Any]:
+    """`long_term`'s own potential/open/closed/all boxes -- Paper Trading's
+    box, built from the real ledger and the live position list, never from
+    `shadow_prediction` (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026: `long_term` is
+    promoted and must never appear on the Shadow/Learning side; this
+    function is only ever called for the Paper Trading box).
+    """
+    if state.conn is None:
+        return {"potential": None, "open": None,
+                "closed": {"wins": [], "losses": []},
+                "all": {"wins": [], "losses": []}, "last_trade_at": None}
+    read = read_round_trips(state.conn)
+    trips = [] if read is None else [
+        t for t in read[0] if (t.why_bought or {}).get("strategy") == "long_term"]
+    entries = [
+        {"occ_symbol": t.occ_symbol, "opened_at": t.opened_at.isoformat(),
+         "closed_at": t.closed_at.isoformat(), "pnl_dollars": t.net, "won": t.won}
+        for t in sorted(trips, key=lambda t: t.closed_at, reverse=True)]
+    last_at = entries[0]["closed_at"] if entries else None
+    # Every currently open position is a long_term position right now --
+    # structurally, no other strategy's path can create one (the tier gate
+    # only lets long_term place real orders) -- so this is every open
+    # position, not a filtered subset, and that premise is named rather than
+    # assumed silently.
+    open_rows = state.portfolio.positions.values() if state.portfolio else []
+    open_entries = [
+        {"occ_symbol": p.occ_symbol,
+         "opened_at": p.opened_at.isoformat() if p.opened_at else None}
+        for p in open_rows if p.quantity]
+    return {
+        "potential": None,
+        "open": open_entries or None,
+        "closed": _split_wins_losses(entries[:_RECENT_TRADES_CAP]),
+        "all": _split_wins_losses(entries),
+        "last_trade_at": last_at,
+    }
+
+
+def _lab_book_box(journal, book_id: str) -> dict[str, Any]:
+    """One Strategy Lab book's "all trades" box (item #9's own scope),
+    read from `LabJournal.of_book` -- the journal's existing per-cycle
+    event log, never a second ledger."""
+    closes = journal.of_book(book_id, event="close")
+    entries = [
+        {"occ_symbol": r.get("occ"), "opened_at": r.get("opened_at"),
+         "closed_at": r.get("ts"), "pnl_dollars": r.get("net"),
+         "won": (r.get("net") or 0) > 0}
+        for r in closes if r.get("ts") and r.get("occ")]
+    entries.sort(key=lambda e: e["closed_at"], reverse=True)
+    last_at = entries[0]["closed_at"] if entries else None
+    return {"all": _split_wins_losses(entries), "last_trade_at": last_at}
+
+
+def _potential_by_carried_by(signals_payload: dict) -> dict[str, dict]:
+    """The cycle's own ranked signals (`/api/signals`), grouped by whichever
+    strategy carried each one -- already sorted by confidence, so the first
+    row kept per strategy is that strategy's own strongest current read.
+    Never a second scoring pass (CLAUDE.md section 3: a parser reads what a
+    proposer already decided, it does not decide again)."""
+    out: dict[str, dict] = {}
+    for row in (signals_payload or {}).get("signals") or []:
+        name = row.get("carried_by")
+        if name and name not in out:
+            out[name] = row
+    return out
+
+
+def _strategy_boxes_payload(
+        state: DashboardState, now: dt.datetime, *,
+        signals_payload: dict, macd_rsi_payload: dict,
+        strategies_payload: dict) -> dict[str, Any]:
+    """The body of `GET /api/strategy_boxes`. Never raises.
+
+    One box per strategy, four sub-sections each: potential (what it is
+    looking at, not yet acted on), open, closed (most recent
+    `_RECENT_TRADES_CAP`), all -- every trade entry its own dollar P&L and
+    its own open/close timestamps (never just a win/loss flag). `long_term`
+    is Paper Trading's box alone; every other strategy plus Strategy Lab's
+    24 books are Shadow/Learning's, and the two sides never mix
+    (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026).
+    """
+    from tbot.learning.tier_promotion import STRATEGY_TAGS, promoted_strategies
+
+    if state.conn is None:
+        return {"available": False, "note": "no ledger attached"}
+
+    carried = _potential_by_carried_by(signals_payload)
+    tiers = promoted_strategies(state.config or {})
+
+    def read(ro) -> dict[str, Any]:
+        shadow: dict[str, Any] = {}
+        for name, tags in STRATEGY_TAGS.items():
+            if name == "long_term":
+                continue
+            box = _shadow_strategy_box(ro, tags)
+            if name == "signal_desk":
+                desk = (signals_payload or {}).get("desk") or {}
+                box["potential"] = desk.get("entries")
+            elif name == "strategy_space":
+                box["potential"] = (strategies_payload or {}).get("possible_buys")
+            elif name == "macd_rsi":
+                mr_state = (macd_rsi_payload or {}).get("state") or {}
+                box["potential"] = carried.get("macd_rsi") or mr_state.get("last")
+            else:
+                box["potential"] = carried.get(name)
+            box["tier"] = tiers.get(name, "shadow")
+            shadow[name] = box
+        return {"shadow": shadow}
+
+    ok, result = _ro_read(state, read)
+    if not ok:
+        return {"available": False, "note": result}
+
+    long_term_box = _long_term_box(state)
+    long_term_box["potential"] = carried.get("long_term")
+    long_term_box["tier"] = tiers.get("long_term", "paper")
+
+    lab_books: dict[str, Any] = {}
+    lab_books_note = None
+    lab = getattr(state, "lab", None)
+    if lab is not None:
+        journal = getattr(lab, "journal", None)
+        # `LabJournal.read_error` has had no caller anywhere in this repo
+        # (`lab_journal.py`'s own docstring names this as a known, tracked
+        # gap) -- this is its first one: a read failure is reported, never
+        # silently read back as "these books have done nothing" (CLAUDE.md
+        # section 2, unknown is not zero).
+        if journal is not None and getattr(journal, "read_error", False):
+            lab_books_note = ("the lab journal could not be read; book "
+                              "histories below are not current")
+        elif journal is not None:
+            for book in getattr(lab, "books", []):
+                spec = getattr(book, "spec", None)
+                book_id = getattr(spec, "book_id", None) or getattr(book, "book_id", None)
+                if book_id:
+                    lab_books[book_id] = _lab_book_box(journal, book_id)
+
+    return {
+        "available": True, "asof": market_date(now).isoformat(),
+        "paper": {"long_term": long_term_box},
+        "shadow": result["shadow"],
+        "lab_books": lab_books, "lab_books_note": lab_books_note,
+    }
 
 
 def _shadow_payload(state: DashboardState, view: CycleView,
@@ -9122,10 +9342,17 @@ def create_app(state: DashboardState) -> FastAPI:
 
         Mirrors `/api/pnl`'s shape, for the strategies that place no real
         order (`opening_drive`, `macd_rsi`, `signal_desk`'s five sub-signals,
-        `strategy_space`, and `long_term`'s own shadow-tracked record
-        alongside its real one). Every number is `graded_by_signal`'s own
+        `strategy_space`). Every number is `graded_by_signal`'s own
         statistic -- a row count is not a sample size (CLAUDE.md section 5)
         -- never recomputed here. Read-only: no write path exists.
+
+        **`long_term` is deliberately excluded**, even though its own
+        shadow-tracked rows keep being recorded unchanged
+        (SHADOW-LLM-PAPER-SPLIT, 6 Nov 2026: the operator's words, "whatever
+        is in the shadow or learning, it shouldn't use any paper trade
+        trading... it should be like virtual shadow only"). `long_term` is
+        promoted (paper tier); its own record belongs on Paper Trading, not
+        here.
         """
         try:
             return _shadow_pnl_payload(state, dt.datetime.now(dt.UTC))
@@ -9133,6 +9360,29 @@ def create_app(state: DashboardState) -> FastAPI:
             log.exception("shadow P&L not readable")
             return {"available": False,
                     "note": f"the shadow P&L record could not be read: "
+                            f"{type(exc).__name__}"}
+
+    @app.get("/api/strategy_boxes")
+    def strategy_boxes() -> dict[str, Any]:
+        """One box per strategy: potential / open / closed / all trades.
+
+        The operator's spec, 6 Nov 2026: each box's trade entries carry their
+        own dollar P&L and their own open/close date and time -- never just a
+        win/loss flag. `long_term`'s box is under `paper`; every other
+        strategy and Strategy Lab's 24 books are under `shadow` /
+        `lab_books` -- the two sides never mix. Every figure here is read
+        from an existing source (`shadow_prediction`, the real ledger, the
+        live position list, the cycle's own ranked signals, the lab
+        journal) -- nothing is scored or computed a second time.
+        """
+        try:
+            return _strategy_boxes_payload(
+                state, dt.datetime.now(dt.UTC), signals_payload=signals(),
+                macd_rsi_payload=macd_rsi(), strategies_payload=strategies())
+        except Exception as exc:                    # a panel never raises
+            log.exception("strategy boxes not readable")
+            return {"available": False,
+                    "note": f"the strategy boxes could not be read: "
                             f"{type(exc).__name__}"}
 
     @app.get("/api/trades")

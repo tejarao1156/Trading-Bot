@@ -112,6 +112,11 @@ PANELS = [
     ("Book freshness",      "freshness",    False),   # "no chain this cycle" or nine rows
     ("Strategy grading",    "learnpaths",   False),   # rows, "no path graded yet" or "did not answer"
     ("Readiness summary",   "readysummary", False),   # the verdict sentence, or "no verdict yet"
+    # STRATEGY-BOXES (6 Nov 2026): potential/open/closed/all trades, per
+    # strategy, from /api/strategy_boxes. `strategyBoxesHtml` always writes a
+    # sentence even when the endpoint did not answer, so neither may be blank.
+    ("Strategy boxes (paper)",  "strategy-boxes-paper",  False),
+    ("Strategy boxes (shadow)", "strategy-boxes-shadow", False),
     # Header chips drawn through `draw()`. Their text is set unconditionally (chip()), so a
     # blank one is the chip failing. c-ext, c-cal, c-view and the global strip are hidden
     # by design and are excused in the guard with their reasons instead.
