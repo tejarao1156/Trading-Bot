@@ -1,4 +1,4 @@
-# Tonight's requests — status (6-7 Nov 2026, last updated 14:36 ET 7 Nov)
+# Tonight's requests — status (6-7 Nov 2026, last updated 17:52 ET 7 Nov)
 
 🟢 Done and verified · 🟠 In progress right now · 🔴 Not started yet
 
@@ -6,6 +6,29 @@ This file is hand-maintained as a quick-scan view of everything requested
 tonight (and the last few days), kept in sync with the fuller build plan.
 It is a normal file in this repo — safe to open, read, and leave open in
 VS Code; it updates whenever asked, and nothing else writes to it.
+
+## Right now
+
+| Started | Task | Status | Finishes |
+|---|---|---|---|
+| — | **Nothing is running right now.** | idle | The last task (stopping and deleting the old `status_board.py` daemon, your ask) finished at 17:52 ET. Nothing is scheduled to start on its own — the next item below begins only when you say go. |
+
+## Not finished yet — in the order they'd be built
+
+Sizes below are rough, by-eye comparisons to tonight's own work (e.g. the parameter-tuner
+build took one evening), not a measured estimate — software work is genuinely hard to time
+exactly, so this is a size, not a promise.
+
+| # | Item | Size | Starts |
+|---|---|---|---|
+| 1 | Raw-feature capture — a new sibling table so `opening_drive`/`macd_rsi`'s real RSI/ADX/MACD/move values stop being thrown away, plus the already-fetched volume/open-interest | Medium — a few focused hours (schema + writer wiring + tests) | On your go-ahead |
+| 2 | TRADE-LEARNING-LOOP Phase 3 — a scheduled nightly caller for `propose_nudge`/`record_proposal`, Jev as a second opinion | Small, additive | After #1, or standalone — doesn't depend on it |
+| 3 | TRADE-LEARNING-LOOP Phase 4 — `LongTermLab` (Paper Trading gets the tuner too) | Large — new infrastructure, not a small add-on | After #1-2 prove out; deliberately last |
+| 4 | Data tab — GEX + graphs + full options-chain detail | Medium — mostly UI, reads endpoints that already exist | Queued |
+| 5 | Promotion-readiness popup (5 days / 30+ trades / 80% win rate → alert → your confirm → manual promotion) | Small-medium — the eligibility math already exists, this is wiring + UI | Queued |
+| 6 | LLM sidecar actually running live | Blocked — needs you to supply `OPENROUTER_SHADOW_KEY` | Blocked on you |
+| 7 | Standing shadow research loop (model proposes its own book variants) | Blocked — depends on #6 | Blocked on #6 |
+| 8 | Real-time, scenario-aware learning for the strategy space | Large — genuinely open research question, not just a build | Queued, lowest priority |
 
 ## Already merged and live (verified against `git log`, not memory)
 
@@ -117,7 +140,7 @@ This reuses machinery that already exists in this repo — `graded_by_signal`, `
 
 Documented in `CLAUDE.md` section 5 (TRADE-LEARNING-LOOP, 7 Nov 2026) with the operator's verbatim words, same as every other standing override in this repo.
 
-Build starts once the current in-progress UI item above ships, so two subsystems aren't half-built in the same working tree at once.
+Phases 1-2 shipped, verified live, 7 Nov evening (see "Right now" and the queue table at the top of this file for Phase 3 onward).
 
 ### Raw-feature capture — the data `register_measured_target` is actually waiting on (asked 7 Nov, afternoon)
 
@@ -146,13 +169,17 @@ Your ask, verbatim: "can you store all these values... at what time, at what pri
 4. `strategy_space`'s separate-record gap is its own, larger, pre-existing item — track it separately, not as part of this capture work.
 5. Only after rows accumulate: revisit `register_measured_target` for the entry-side keys (`macd_rsi_rsi_low`/`_high`, `macd_rsi_adx_flat`, `opening_drive_move_threshold`) that this capture is actually for.
 
-## Not started yet (queued, in this order)
+## Not started yet
 
-- 🔴 Data tab — GEX + graphs + full options-chain detail
-- 🔴 Promotion-readiness popup — 5 trading days, 30+ trades, 80% win rate → alert → your confirmation → manual promotion (the eligibility math already exists in the code; just needs wiring to a popup)
-- 🔴 LLM sidecar actually running live — blocked on you supplying `OPENROUTER_SHADOW_KEY`
-- 🔴 Standing shadow research loop — the model proposing new book variants on its own (needs the sidecar above first; folds into the per-strategy learning loop initiative above)
-- 🔴 Real-time, scenario-aware learning for the strategy space (asked 3 Nov) — "adapt in real time, learn by market scenario, converge toward a stable, better way of picking trades." Researched (`docs/audit/research/real-time-scenario-learning-2026-11-03.md`) but never built — checked `git log` and CLAUDE.md by name, found nothing shipped. Related to the item above but not the same thing: that one is the model proposing new book ideas; this one is the bot behaving differently depending on the market scenario it's in. Genuinely open.
+See the queue table at the top of this file ("Not finished yet — in the order
+they'd be built") for the full list and sizes. One extra note not in that table:
+item 8 (real-time, scenario-aware learning for the strategy space, asked 3 Nov —
+"adapt in real time, learn by market scenario, converge toward a stable, better
+way of picking trades") was researched (`docs/audit/research/real-time-scenario-learning-2026-11-03.md`)
+but never built — checked `git log` and CLAUDE.md by name, found nothing shipped.
+It is related to item 7 but not the same thing: item 7 is the model proposing new
+book ideas; this one is the bot behaving differently depending on the market
+scenario it's in. Genuinely open.
 
 ## Asked about, explicitly deferred — not being built right now
 
