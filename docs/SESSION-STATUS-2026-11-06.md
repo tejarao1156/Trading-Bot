@@ -22,11 +22,14 @@ two status buckets above stay a clean list, not a mix of status and essay.
 
 ```
 +----------------------------------------------------------------------------+
-| Item #2, Group A (A2+A3+A4), and Group B (S2+S3; S1 declined) all built,  |
-| independently verified (one combined full-suite run on the fully-settled  |
-| tree -- only the known pre-existing flake), ruff clean, split into three  |
-| separate commits and pushed. Next: confirm market/bot status, restart     |
-| the live bot, verify the boot log and live API/DB state.                  |
+| Done: item #2, Group A (A2+A3+A4), Group B (S2+S3; S1 declined). Pushed   |
+| (72d224b6, 2b3e8ea0, 9e6c0704, 5ae72bee). Market closed (Sunday), bot     |
+| restarted (launchctl kickstart, old PID 77496 -> new PID 52470), boot log |
+| clean, live-verified: A3's measured 7.0s gap logs correctly without       |
+| swapping into the threshold; 29-book Lab roster and shadow_sizing_overlay |
+| both confirmed in tbot.sqlite3; /api/strategy_boxes shows the features    |
+| readout live (null on pre-capture trades, as expected) and the correct   |
+| features_note on signal_desk/strategy_space. Next: queue item #3.        |
 +----------------------------------------------------------------------------+
 ```
 
