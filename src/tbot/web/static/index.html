@@ -4784,12 +4784,35 @@ function trendLineHtml(trend){
   }).join("");
   return rows?`<div style="display:grid;grid-template-columns:1fr 1fr;gap:1px 10px;margin:3px 0 2px">${rows}</div>`:"";
 }
-function strategyBoxHtml(name,box){
+// Per-strategy "Changes" column (queue item #3, 8 Nov 2026): every value the parameter
+// tuner has proposed or corrected for THIS strategy, read straight from the same
+// /api/parameter_proposals the demotion panel already reads -- nothing computed here, and
+// an empty column for a strategy with zero proposals is the correct, honest state (most
+// strategies, right now), not a bug. Scoped to tier_promotion.TUNABLE_KEYS strategies only
+// (opening_drive/macd_rsi/long_term/strategy_space); signal_desk has no tunable key yet, so
+// it always shows "none yet" here, same as the demotions panel already explains.
+function changeRowHtml(p){
+  const date=p.proposed_at?etStamp(p.proposed_at):"—";
+  if(p.status==="proposed"){
+    return `<div class="muted" style="font-size:9.5px;margin-bottom:3px">${esc(p.key)}<br>`
+      +`${p.current_value} &rarr; <b>${p.proposed_value}</b><br>`
+      +`<span class="muted">${date} · proposed</span></div>`;
+  }
+  return `<div class="muted" style="font-size:9.5px;margin-bottom:3px">${esc(p.key)}<br>`
+    +`insufficient<br><span class="muted">${date}${p.reason?" · "+esc(p.reason):""}</span></div>`;
+}
+function changesColumnHtml(name,pp){
+  if(!pp||pp.available===false) return '<span class="muted" style="font-size:9.5px">—</span>';
+  const rows=(pp.proposals||[]).filter(p=>p.strategy===name);
+  if(!rows.length) return '<span class="muted" style="font-size:9.5px">none yet</span>';
+  return `<div style="max-height:${TRADE_LIST_MAX_HEIGHT};overflow-y:auto">`
+    +rows.map(changeRowHtml).join("")+`</div>`;
+}
+function strategyBoxHtml(name,box,pp){
   const tierTag=box.tier==="paper"
     ?'<span class="pos">paper</span>':'<span class="muted">shadow</span>';
   const openCount=Array.isArray(box.open)?box.open.length:0;
-  return `<div class="card" style="border:1px solid var(--line,#333);border-radius:6px;padding:8px;margin-bottom:8px">`
-    +`<div style="font-weight:600">${esc(name)} ${tierTag} `
+  const main=`<div style="font-weight:600">${esc(name)} ${tierTag} `
     +`<span class="muted" style="font-size:10px">last trade `
     +`${box.last_trade_at?etStamp(box.last_trade_at):"none yet"}</span></div>`
     +trendLineHtml(box.trend)
@@ -4801,14 +4824,18 @@ function strategyBoxHtml(name,box){
       +`${esc(o.occ_symbol)} opened ${etStamp(o.opened_at)} ${featureReadoutHtml(o.features)}</div>`).join("")+`</div>`)
       :'<span class="muted">none</span>')+`</div>`
     +`<div style="margin-top:4px"><b>Closed (last 30 days)</b> ${tradeListHtml(box.closed)}</div>`
-    +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`
-    +`</div>`;
+    +`<div style="margin-top:4px"><b>All trades (last 30 days)</b> ${tradeListHtml(box.all)}</div>`;
+  const changes=`<div><div class="muted" style="font-size:10px;font-weight:600">Changes</div>`
+    +changesColumnHtml(name,pp)+`</div>`;
+  return `<div class="card" style="border:1px solid var(--line,#333);border-radius:6px;padding:8px;margin-bottom:8px">`
+    +`<div style="display:grid;grid-template-columns:1fr 150px;gap:10px">`
+    +`<div>${main}</div>${changes}</div></div>`;
 }
-function strategyBoxesHtml(sbx,which){
+function strategyBoxesHtml(sbx,which,pp){
   if(!sbx) return '<div class="muted" style="font-size:10px">/api/strategy_boxes did not answer</div>';
   if(sbx.available===false) return `<div class="empty">${esc(sbx.note||"strategy boxes unavailable")}</div>`;
   const group=which==="paper"?(sbx.paper||{}):(sbx.shadow||{});
-  let html=Object.keys(group).sort().map(name=>strategyBoxHtml(name,group[name])).join("");
+  let html=Object.keys(group).sort().map(name=>strategyBoxHtml(name,group[name],pp)).join("");
   if(which==="shadow"){
     const books=sbx.lab_books||{};
     if(sbx.lab_books_note){
@@ -7691,10 +7718,10 @@ function paint(D){
   dr("paper","blockers",()=>renderBlockers(bl)); dr("paper","resilience",()=>renderResilience(rs));
   dr("paper","longterm",()=>renderLongTerm(D.lt));
   dr("paper","strategy-boxes-paper",()=>{
-    $("strategy-boxes-paper").innerHTML=strategyBoxesHtml(D.sbx,"paper");
+    $("strategy-boxes-paper").innerHTML=strategyBoxesHtml(D.sbx,"paper",D.pp);
   });
   dr("shadow","strategy-boxes-shadow",()=>{
-    $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow");
+    $("strategy-boxes-shadow").innerHTML=strategyBoxesHtml(D.sbx,"shadow",D.pp);
   });
   dr("shadow","parameter-proposals",()=>{
     $("parameter-proposals").innerHTML=parameterProposalsHtml(D.pp);
