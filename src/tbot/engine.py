@@ -997,6 +997,24 @@ class Engine:
     matters for them). A hook that raises is read as 0: a producer failure must not manufacture a
     refusal nothing measured.
     """
+    refresh_promoted_strategies: Callable[[], dict[str, str]] | None = None
+    """Re-read every strategy's tier straight from the settings table, or ``None``.
+
+    TIER-PROMOTION-LIVE (8 Nov 2026; audit 2026-11-07 section 3.1). ``promoted_strategies``
+    previously read only ``self.config``, which is a boot-time snapshot: ``app.build`` applies
+    the settings-table overlay exactly once, before an ``Engine`` is ever constructed, and
+    nothing before this rebuilt it. So a demotion written to the settings table while this
+    process was already running had no effect until the next restart -- the live risk gap the
+    audit named, and the opposite of what the property's own docstring (before this change)
+    implied. *Writer:* ``app.build``'s closure over the SAME ``settings``/``ConfigTable``
+    instance and the SAME ``apply_overlay`` boot already calls, re-run fresh on every access
+    rather than once. *Reader:* :attr:`promoted_strategies`, which prefers this hook's answer
+    over ``self.config`` whenever the hook is present and succeeds. ``None`` -- the default,
+    and every construction that does not name it: the tests, the lab, a replay -- falls back to
+    the boot-time snapshot exactly as before this change, so nothing except the live process
+    behaves differently. A hook that raises or returns something falsy is read as "no fresh
+    answer available": the boot-time snapshot is used for that one access, never a crash.
+    """
     deadline_s: float = 30.0
     closed_chain_poll_s: float = 900.0
     """How often to refetch the option book while the market is SHUT.
@@ -7468,17 +7486,32 @@ class Engine:
 
     @property
     def promoted_strategies(self) -> dict[str, str]:
-        """Every strategy's current tier (``"shadow"`` or ``"paper"``), read fresh from
-        :attr:`config` on every access -- never cached on ``self`` across a restart
-        (TIER-PROMOTION, 5 Nov 2026; section 10 finding #8, section 11).
+        """Every strategy's current tier (``"shadow"`` or ``"paper"``), read live from the
+        settings table on every access when possible -- never a restart-only snapshot
+        (TIER-PROMOTION, 5 Nov 2026; section 10 finding #8, section 11; TIER-PROMOTION-LIVE,
+        8 Nov 2026, audit 2026-11-07 section 3.1).
 
-        A restart rebuilds ``config`` from the settings table, the environment and the
-        built-in defaults before an ``Engine`` is ever constructed
-        (``tbot.config.load_config``), so this property needs no cache-busting of its own: a
-        fresh read of ``self.config`` already is a fresh read of the persisted tier. See
-        :func:`tbot.learning.tier_promotion.promoted_strategies`, the one function this delegates
-        to -- the ONE mechanism section 10 finding #8 asked for, not a second table.
+        Tries :attr:`refresh_promoted_strategies` first -- ``app.build``'s closure that reruns
+        the exact settings-table read and overlay boot used, so a demotion written to the table
+        while this process is already running takes effect THIS cycle. Correction to the
+        previous version of this docstring: a bare read of ``self.config`` is only a fresh read
+        of the persisted tier immediately after a restart -- ``config`` is a boot-time snapshot
+        that is never rebuilt without one, which is exactly the gap this hook closes. ``None``
+        (the default, every test/lab/replay construction, and any failure of the hook itself)
+        falls back to :attr:`config`, unchanged from before this change. See
+        :func:`tbot.learning.tier_promotion.promoted_strategies`, the one function both paths
+        delegate to -- the ONE mechanism section 10 finding #8 asked for, not a second table.
         """
+        if self.refresh_promoted_strategies is not None:
+            try:
+                fresh = self.refresh_promoted_strategies()
+            except Exception:
+                log.exception(
+                    "promoted_strategies: live settings re-read failed; using the boot-time "
+                    "snapshot for this access")
+            else:
+                if fresh:
+                    return fresh
         return _promoted_strategies(self.config)
 
     def _tier_blocks_submission(self, intent: OrderIntent) -> bool:

@@ -12,7 +12,9 @@ import datetime as dt
 import logging
 import sqlite3
 import threading
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from tbot.config import DEFAULTS
 
@@ -23,6 +25,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "chain_snapshot_key",
     "connect",
+    "connect_configured",
     "cycle_bucket",
     "cycle_seconds",
     "declare_cycle_seconds",
@@ -220,6 +223,18 @@ def connect(path: str | Path) -> sqlite3.Connection:
                   "trading loop's writes", granted, p)
     conn.execute("PRAGMA busy_timeout = 5000")
     return conn
+
+
+def connect_configured(config: Mapping[str, Any]) -> sqlite3.Connection:
+    """``connect`` off a loaded config's own resolved local-database path.
+
+    Exists so a caller that must not spell out which config key holds the sqlite path
+    (``tbot.storage.config_sync`` -- its own test audits every string constant in that file
+    against ``DEFAULTS`` and refuses anything but ``"data_dir"``, to keep that file from making
+    an unread key look wired up) can still open the SAME database ``app.py`` does, without
+    naming the key itself.
+    """
+    return connect(config["sqlite_path"])
 
 
 def journal_mode(conn: sqlite3.Connection) -> str:

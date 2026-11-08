@@ -68,7 +68,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from tbot.learning.shadow import independent_rows
-from tbot.learning.tier_promotion import STRATEGY_TAGS, strategy_outcomes_since_version
+from tbot.learning.tier_promotion import (
+    STRATEGY_OF_TUNABLE_KEY,
+    STRATEGY_TAGS,
+    TUNABLE_KEYS,
+    strategy_outcomes_since_version,
+)
 from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
 from tbot.storage.config_table import BOUNDS
@@ -80,6 +85,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "DEAD_ZONE_FRACTION",
     "MIN_TRADES_TO_PROPOSE",
+    "STRATEGY_OF_TUNABLE_KEY",
     "TUNABLE_KEYS",
     "Insufficient",
     "Proposal",
@@ -103,22 +109,11 @@ on a change too small to matter is worse than one that stays quiet (the same pri
 as a fraction of each key's own range here because these keys do not share one scale --
 an RSI level and a DTE target are not comparable in absolute terms)."""
 
-TUNABLE_KEYS: dict[str, tuple[str, ...]] = {
-    "opening_drive": ("opening_drive_move_threshold",),
-    "macd_rsi": ("macd_rsi_rsi_low", "macd_rsi_rsi_high", "macd_rsi_adx_flat"),
-    "strategy_space": ("strategy_space_bound_z", "strategy_space_min_fold_fraction"),
-    "long_term": ("long_term_stop_fraction", "long_term_take_profit_fraction",
-                  "long_term_target_dte"),
-}
-"""Which single knob(s) each strategy may ever receive a proposal for -- never a key
-outside this list, and never a key in ``lab_gates.NEVER_LOOSENED``'s category (the cost
-gate, the fill model, the fee schedule, R6, the sample floor, the kill switch) for ANY
-strategy, by construction: none of those keys appear here. Every key here already has an
-operator-reviewed bound in ``tbot.storage.config_table.BOUNDS`` -- checked by
-``test_every_tunable_key_has_a_bound``, not assumed. ``signal_desk`` is deliberately absent:
-its five sub-signals share one scoring loop with no code-level separation
-(``tier_promotion``'s own docstring, finding #7), so there is no single knob a per-strategy
-nudge could attach to yet."""
+## `TUNABLE_KEYS` and `STRATEGY_OF_TUNABLE_KEY` now live in `tbot.learning.tier_promotion`
+## (A4, 8 Nov 2026) -- re-exported above, unchanged in value, so nothing that already reads
+## `parameter_tuner.TUNABLE_KEYS` needs to change. See that module's own docstring for why:
+## `tbot.storage.config_sync` needs this mapping and must never import `parameter_tuner`
+## itself (`tests/test_parameter_tuner_cannot_reach_the_live_desk.py`).
 
 
 @dataclass(frozen=True, slots=True)

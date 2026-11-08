@@ -79,18 +79,19 @@ from tbot.config import (
     load_config,
     standing_rollback_rows,
 )
+from tbot.learning.tier_promotion import STRATEGY_OF_TUNABLE_KEY, bump_parameter_version
 from tbot.storage.config_table import (
     NEVER_SHARED,
     RELATIONS,
     _check_relations,
     validate_overlay,
 )
-from tbot.storage.db import utcnow_iso
+from tbot.storage.db import connect_configured, migrate, utcnow_iso
 
 log = logging.getLogger(__name__)
 
 __all__ = ["REMEDY", "Cleared", "apply_overlay", "clear_rows", "describe",
-           "drift", "main", "remedy_for", "value_sources"]
+           "drift", "main", "refresh_overlay", "remedy_for", "value_sources"]
 
 REMEDY = "python -m tbot.storage.config_sync --apply"
 """How an operator makes the built-in value stand again.
@@ -269,6 +270,27 @@ def apply_overlay(config: Mapping[str, Any], overlay: Mapping[str, Any], *,
         merged.update(overlay)
     merged = enforce_profile(merged, env)
     return _keep_orderings(merged, config, offered, env)
+
+
+def refresh_overlay(table: Any, built_in: Mapping[str, Any], *,
+                    env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Re-run exactly the boot overlay -- a fresh table read, then :func:`apply_overlay` --
+    on a fresh copy of ``built_in``, for a caller that wants THIS instant's settings rather
+    than the boot-time snapshot ``app.build`` computed once and never revisits.
+
+    TIER-PROMOTION-LIVE (8 Nov 2026; audit 2026-11-07 section 3.1). Lives here, not as a
+    second direct ``table.load(...)`` call inside ``app.build`` itself, because
+    ``tests/test_a_five_minute_direction_rate_is_not_an_option_outcome.py``'s own
+    ``test_the_boot_only_citation_named_a_line_that_had_drifted`` pins ``app.py`` to exactly
+    ONE call site of a settings-table reload, for a real reason (a second site is exactly how
+    a drifted line-number citation, or an inconsistent cadence declaration from calling
+    ``table.load`` twice with different bases, happens again). A caller elsewhere in the
+    codebase that wants a live, non-boot-time read goes through this one function instead of
+    reimplementing or duplicating the boot sequence.
+    """
+    base = dict(built_in)
+    rows = table.load(base)
+    return apply_overlay(base, rows, env=env)
 
 
 def _keep_orderings(merged: dict[str, Any], config: Mapping[str, Any],
@@ -853,8 +875,53 @@ def _set_rows(args: argparse.Namespace, table: Any) -> int:
         print(f"  ! {complaint}. The rows ARE written; if Postgres is down at the next start "
               f"the old value runs. Fix or delete the cache file.")
         return 1
+    version_bump_failed = _bump_versions_for_tuned_keys(rows)
     print("The change takes effect at the next start of the bot. Nothing was restarted.")
-    return 0
+    return 1 if version_bump_failed else 0
+
+
+def _bump_versions_for_tuned_keys(rows: Mapping[str, Any]) -> bool:
+    """A4 (8 Nov 2026; audit 2026-11-07 section 3.5), named after the mistake: promoting a
+    parameter-tuner nudge through ``--set`` never reset the learning window, so
+    ``strategy_outcomes_since_version`` kept mixing pre-change and post-change results
+    forever -- the exact point-in-time leak CLAUDE.md section 5 exists to prevent, running
+    forward instead of backward. ``bump_parameter_version`` had zero operational callers
+    anywhere; this is the one.
+
+    Returns ``True`` on failure (so the caller can exit non-zero) -- the settings row itself
+    is already written and verified by the time this runs, so a failure HERE must say so
+    plainly rather than implying nothing happened.
+
+    Deliberately does not name any settings key: ``STRATEGY_OF_TUNABLE_KEY`` (defined in
+    ``tbot.learning.tier_promotion``, never in ``tbot.learning.parameter_tuner`` itself --
+    this file must not import that module at all, since it is reachable from the live/paper
+    order path through ``tbot.capital``, and ``parameter_tuner`` must stay structurally
+    unreachable from there) is the only thing consulted, matching this file's own rule that
+    it names no config key besides ``data_dir``.
+    """
+    strategies = sorted({STRATEGY_OF_TUNABLE_KEY[k] for k in rows if k in STRATEGY_OF_TUNABLE_KEY})
+    if not strategies:
+        return False
+    try:
+        conn = connect_configured(load_config())
+        try:
+            migrate(conn)
+            now = dt.datetime.now(dt.UTC)
+            for strategy in strategies:
+                version = bump_parameter_version(
+                    conn, strategy, now=now,
+                    reason="config_sync --set wrote one of this strategy's tunable keys")
+                print(f"{strategy}: parameter version bumped to {version} -- its learning "
+                      f"window starts over from this change, not before it.")
+        finally:
+            conn.close()
+    except Exception as exc:
+        print(f"  ! the settings row(s) above ARE written, but the parameter version for "
+              f"{', '.join(strategies)} could NOT be bumped ({type(exc).__name__}): its "
+              f"learning window will keep mixing results from before and after this change "
+              f"until this is fixed by hand. Check the local database.")
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------- CLI

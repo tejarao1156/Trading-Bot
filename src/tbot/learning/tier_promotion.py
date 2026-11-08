@@ -62,7 +62,9 @@ __all__ = [
     "MIN_WIN_RATE",
     "STRATEGIES",
     "STRATEGY_MODE_KEYS",
+    "STRATEGY_OF_TUNABLE_KEY",
     "STRATEGY_TAGS",
+    "TUNABLE_KEYS",
     "EligibilitySnapshot",
     "bump_parameter_version",
     "compute_eligibility",
@@ -104,6 +106,42 @@ STRATEGIES: tuple[str, ...] = tuple(STRATEGY_TAGS)
 _TAG_TO_STRATEGY: dict[str, str] = {
     tag: strategy for strategy, tags in STRATEGY_TAGS.items() for tag in tags
 }
+
+TUNABLE_KEYS: dict[str, tuple[str, ...]] = {
+    "opening_drive": ("opening_drive_move_threshold",),
+    "macd_rsi": ("macd_rsi_rsi_low", "macd_rsi_rsi_high", "macd_rsi_adx_flat"),
+    "strategy_space": ("strategy_space_bound_z", "strategy_space_min_fold_fraction"),
+    "long_term": ("long_term_stop_fraction", "long_term_take_profit_fraction",
+                  "long_term_target_dte"),
+}
+"""Which single knob(s) each strategy may ever receive a parameter-tuner proposal for.
+
+Lives here, not in ``tbot.learning.parameter_tuner`` where it originated (7 Nov 2026), because
+``tbot.storage.config_sync`` -- a module reachable from the live/paper order path through
+``tbot.capital`` (A4, 8 Nov 2026; audit 2026-11-07 section 3.5) -- needs to know which settings
+keys these are, and ``parameter_tuner`` itself must stay structurally unreachable from that
+path (``tests/test_parameter_tuner_cannot_reach_the_live_desk.py``). ``tier_promotion`` is
+already imported from the live order path (``tbot.engine``) and imports nothing back from
+``parameter_tuner``, so this is the one place both sides can read it from without creating
+that edge. ``parameter_tuner`` re-exports this name unchanged, so nothing that already reads
+``parameter_tuner.TUNABLE_KEYS`` needs to change.
+
+Never a key outside this list, and never a key in ``lab_gates.NEVER_LOOSENED``'s category (the
+cost gate, the fill model, the fee schedule, R6, the sample floor, the kill switch) for ANY
+strategy, by construction: none of those keys appear here. Every key here already has an
+operator-reviewed bound in ``tbot.storage.config_table.BOUNDS`` -- checked by
+``test_every_tunable_key_has_a_bound``, not assumed. ``signal_desk`` is deliberately absent:
+its five sub-signals share one scoring loop with no code-level separation (this module's own
+docstring, finding #7), so there is no single knob a per-strategy nudge could attach to yet.
+"""
+
+STRATEGY_OF_TUNABLE_KEY: dict[str, str] = {
+    key: strategy for strategy, keys in TUNABLE_KEYS.items() for key in keys
+}
+"""The reverse of :data:`TUNABLE_KEYS`: which strategy a settings key belongs to, or absent
+if the key is not one of these strategies' own tunable knobs. Used by
+``tbot.storage.config_sync`` to decide, when a settings row is actually written, whether that
+key's strategy needs :func:`bump_parameter_version` called."""
 
 
 def strategy_group_of(tag: str | None) -> str | None:

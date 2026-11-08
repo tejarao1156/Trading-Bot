@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import signal
+import statistics
 import sys
 import threading
 import time
@@ -265,7 +266,7 @@ from tbot.storage.capital import (
     judge,
     load_capital_events,
 )
-from tbot.storage.config_sync import apply_overlay, remedy_for, value_sources
+from tbot.storage.config_sync import apply_overlay, refresh_overlay, remedy_for, value_sources
 from tbot.storage.config_table import ConfigTable
 from tbot.storage.db import (
     connect,
@@ -4542,23 +4543,125 @@ code rather than the "built, tested and never called" defect (design §2.2,
 
 
 WEBULL_CHAIN_EXPECTED_GAP_S = 60.0
-"""The cadence ``webull_chain`` health is judged against. PROVISIONAL.
+"""The cadence ``webull_chain`` health is judged against -- the live value, deliberately kept
+as-is by this fix, not the measured one (M2-MEASURED, 8 Nov 2026; audit 2026-11-07 section 3.9).
 
-Design §3.1: with Cboe gone, ``webull_chain`` is the only critical chain
-source, so this number alone decides how fast a breaker-open outage (which
-records nothing -- a ``SourceNotDue`` attempt is neither a success nor a
-failure) reaches DEGRADED (2x, health.py) and DEAD (5x). The old value,
-900.0, was the SANDBOX's delayed cadence and would let such an outage run 75
-minutes before DEAD (design F7) -- with no other source left to cover for it,
+Design §3.1: with Cboe gone, ``webull_chain`` is the only critical chain source, so this
+number alone decides how fast a breaker-open outage (which records nothing -- a
+``SourceNotDue`` attempt is neither a success nor a failure) reaches DEGRADED (2x, health.py)
+and DEAD (5x). The old value, 900.0, was the SANDBOX's delayed cadence and would let such an
+outage run 75 minutes before DEAD (design F7) -- with no other source left to cover for it,
 that is 75 minutes of silent no-book cycles read as merely "unknown".
 
-60.0 is the loop's own cadence, chosen to err toward stopping early: a real
-book's content age at success was measured at 6-13s (design F4). It is a
-stand-in for the number that actually belongs here -- the measured p90 of
-in-session ``webull_chain.staleness_s`` over at least 30 in-session cycles
-(design gate M2, §7.2) -- and must be REPLACED by that measurement, never
-re-derived from memory once it exists.
+**Design gate M2 is now closed, but the number is not swapped in.** :func:`_measured_webull_
+chain_gap_s` computes the real p90 of in-session ``chain_summary.data_age_s`` (``source=
+'webull_chain' AND age_is_measured=1``) at every boot and LOGS it (see the boot line this
+fix adds), so this is no longer "untracked in current status docs" as the audit found it.
+Measured once, by hand, against this host's database, read-only at 2026-11-08T02:42 EST
+(6,143 total rows; 6,025 in-session after filtering through
+``market_calendar.session_for``/``Session.contains``):
+in-session p50=5s, p90=**7s**, p95=8s, p99=10s -- confirming the audit's own cited
+p50=5s/p90=8s/p99=876s figure came from the UNFILTERED 6,143 rows (dominated at the tail by
+overnight/weekend gaps where the loop polls at ``closed_chain_poll_s``, not by anything that
+happens during a session).
+
+**Why this constant stays at 60.0 rather than becoming 7.0, deliberately, not an oversight:**
+:data:`WEBULL_ENTRY_MAX_AGE_S` is defined as ``5 * WEBULL_CHAIN_EXPECTED_GAP_S`` (=300.0) and
+that 5x relationship is locked by a real test
+(``test_the_only_real_time_source_was_gated_on_a_delayed_feeds_twenty_minutes``, C11) for a
+real reason -- entry freshness must never license a book the ladder has already marked DEAD.
+Swapping this constant to the measured 7s would silently tighten the ladder's own DEAD horizon
+roughly 8x (60s -> 7s, so 300s -> 35s) and, unless ``WEBULL_ENTRY_MAX_AGE_S`` were lowered to
+match in the SAME change, would detach that invariant from reality: entries could still be
+licensed against a book up to 300s old while the ladder itself calls it DEAD at 35s -- the
+exact failure mode C11 exists to prevent. That is a live entry-gate sensitivity change with
+real trading consequences (far more frequent DEGRADED/DEAD flips on ordinary jitter), not a
+reporting fix, and this audit-driven bug-fix pass does not carry authorization for it. The
+measurement is surfaced, loudly, at every boot instead -- an operator who wants to act on the
+7s/300s gap now has the real number in front of them and can choose to tighten both constants
+together, deliberately, the same way every other live-risk-relevant dial in this repo gets
+changed (CLAUDE.md section 4's dated, operator-approved overrides), not as a side effect of
+closing an audit finding.
 """
+
+_WEBULL_GAP_MIN_ROWS = 30
+"""Design gate M2's own stated floor: at least this many in-session samples before a measured
+p90 is trusted over :data:`WEBULL_CHAIN_EXPECTED_GAP_S`'s fallback. Matches the sample-floor
+philosophy CLAUDE.md section 5 states everywhere else in this repo (a statistic below the floor
+is insufficient, never a finding) -- applied here to a health threshold rather than a trading
+edge, but the same reasoning: a p90 computed from a handful of rows is noise, not a measurement.
+"""
+
+
+def _measured_webull_chain_gap_s(conn, *, fallback: float = WEBULL_CHAIN_EXPECTED_GAP_S,
+                                 min_rows: int = _WEBULL_GAP_MIN_ROWS) -> tuple[float, str]:
+    """The real, in-session p90 of ``webull_chain``'s own measured content age, read fresh
+    from this host's ``chain_summary`` table every boot -- never a value re-derived from memory
+    or frozen at the moment this fix was written (M2-MEASURED, 8 Nov 2026).
+
+    Returns ``(value, source)`` where ``source`` is ``"measured (in-session p90, N rows)"`` or
+    ``"fallback (fewer than {min_rows} in-session rows)"`` / ``"fallback (query failed: ...)"``
+    -- named so the boot log can say which one actually governs, the same honesty every other
+    provisional-vs-measured value in this repo is held to.
+
+    Reads only rows this process already trusts as a real measurement
+    (``age_is_measured = 1`` -- a row with an *assumed* delay, written while the chain was
+    closed or unreachable, must never be counted as a real cadence sample), and only rows that
+    fall inside that trading day's regular session (``market_calendar.session_for`` /
+    ``Session.contains``), per design gate M2's own "in-session" requirement -- an overnight or
+    weekend gap is real data about the loop's closed-market poll cadence, not about how fast a
+    live session actually refreshes.
+
+    Never raises: a boot must not fail because a health measurement could not be computed. Any
+    exception, or too few qualifying rows, returns ``fallback`` and says why.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT snapshot_ts, data_age_s FROM chain_summary "
+            "WHERE source = ? AND age_is_measured = 1",
+            (WEBULL_CHAIN_SOURCE_NAME,)).fetchall()
+    except Exception as exc:
+        return fallback, f"fallback (query failed: {type(exc).__name__})"
+
+    ages: list[float] = []
+    for snapshot_ts, age in rows:
+        try:
+            ts = dt.datetime.fromisoformat(snapshot_ts)
+        except (TypeError, ValueError):
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=dt.UTC)
+        ts_et = ts.astimezone(ET)
+        session = session_for(ts_et.date())
+        if session is not None and session.contains(ts_et) and age is not None:
+            ages.append(float(age))
+
+    if len(ages) < min_rows:
+        return fallback, f"fallback (fewer than {min_rows} in-session rows; found {len(ages)})"
+
+    ages.sort()
+    # `statistics.quantiles(..., n=100)` returns 99 cut points dividing the data into 100
+    # equal-probability groups; index 89 is the 90th -- i.e. the p90.
+    p90 = statistics.quantiles(ages, n=100, method="inclusive")[89]
+    return float(p90), f"measured (in-session p90, {len(ages)} rows)"
+
+
+def _report_webull_chain_measured_gap(conn) -> None:
+    """Boot line closing design gate M2 (audit 2026-11-07 section 3.9): names the real
+    measured in-session p90 next to the constant actually in force, every boot, so the gap
+    between them is visible rather than silently sitting in an unread database table. Never
+    raises: this runs in ``build``.
+    """
+    try:
+        measured, source = _measured_webull_chain_gap_s(conn)
+        log.info(
+            "webull_chain health gate: using expected_gap_s=%.1fs (module constant, "
+            "unchanged by design); %s gives %.1fs -- see WEBULL_CHAIN_EXPECTED_GAP_S's own "
+            "docstring for why the two are kept apart",
+            WEBULL_CHAIN_EXPECTED_GAP_S, source, measured)
+    except Exception:
+        log.exception("webull_chain health gate: could not report the measured gap; the "
+                      "live gate itself is unaffected")
 
 WEBULL_ENTRY_MAX_AGE_S = 300.0
 """The D3 clamp (design §3.1, §9-D3; operator-approved 2026-09-27): the most a
@@ -9329,6 +9432,7 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
 
     registry = SourceRegistry()
     _register_sources(registry, env)
+    _report_webull_chain_measured_gap(conn)
     fetcher = Fetcher(registry=registry)
     for spec in NEWS_SOURCES:
         fetcher.set_rate_limit(urlsplit(spec.url).netloc, spec.min_interval_s)
@@ -10591,6 +10695,17 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
     _report_tier_promotion(config, _built_in, _settings_rows, _merged_env)
     report_earnings_blackout(config, _built_in, _settings_rows, _merged_env)
     macd_exit_hook, macd_take_profit_hook = _macd_rsi_hooks(config, bar_stage, macd_runtime)
+
+    def _refresh_promoted_strategies() -> dict[str, str]:
+        """Live settings-table re-read for ``Engine.promoted_strategies``
+        (TIER-PROMOTION-LIVE, 8 Nov 2026). Calls :func:`tbot.storage.config_sync.
+        refresh_overlay` -- the SAME settings-table-read + overlay logic the boot sequence
+        above used, rerun fresh -- on the SAME ``settings``/``ConfigTable`` instance and the
+        SAME ``env`` boot read. Deliberately not a second direct ``settings.load(...)`` call
+        site in this function: see ``refresh_overlay``'s own docstring for why.
+        """
+        merged = refresh_overlay(settings, _built_in, env=env)
+        return promoted_strategies(merged)
     engine = Engine(
         ladder=CapabilityLadder(registry),
         portfolio=portfolio,
@@ -10650,6 +10765,9 @@ def build(env: dict[str, str] | None = None, *, broker: Broker | None = None,
                        if config.get("long_term_enabled") is True else None),
         long_term_trades_today_fn=((lambda now: long_term_log_obj.fires_on(market_date(now)))
                                    if config.get("long_term_enabled") is True else None),
+        # TIER-PROMOTION-LIVE (8 Nov 2026): a demotion written to the settings table now takes
+        # effect this cycle, not at the next restart. See `_refresh_promoted_strategies` above.
+        refresh_promoted_strategies=_refresh_promoted_strategies,
         dry_run=bool(config["dry_run"]),
         # EXIT-FILL: the freshest printed bid of one held contract, for an in-cycle exit retry.
         # Built only while the retry is on and this is not a reporting process; `None` leaves
