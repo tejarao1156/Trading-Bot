@@ -262,10 +262,50 @@ def record_forward_cycle(conn: sqlite3.Connection, result: CycleResult, *,
                           if not decision.allowed else None),
             quantity=int(intent.quantity),
             resolve_after=resolve_after,
+            features=_decision_features(meta, q),
         )
         if ok:
             written += 1
     return written
+
+
+def _decision_features(meta: dict, q: OptionQuote) -> dict[str, object]:
+    """Flatten ``intent.meta``'s ``drive``/``macd_rsi`` sub-dicts into
+    :mod:`tbot.storage.shadow`'s flat ``shadow_decision_features`` column names
+    (RAW-FEATURE-CAPTURE, 7 Nov 2026).
+
+    Always returns a dict, even for a signal that is neither -- ``volume``/``open_interest``
+    are read for every candidate regardless of which proposer fired, and the ``od_*``/``mr_*``
+    keys are simply absent (``None``) rather than this function being skipped, so the one pair
+    every candidate quote carries is never lost to a signal this table does not yet describe.
+    """
+    drive = meta.get("drive") or {}
+    chart = drive.get("chart") or {}
+    trend = drive.get("trend") or {}
+    mr = meta.get("macd_rsi") or {}
+    return {
+        "od_move": drive.get("move"),
+        "od_session_open": drive.get("session_open"),
+        "od_last": drive.get("last"),
+        "od_macd_hist": chart.get("macd_hist"),
+        "od_ema": chart.get("ema"),
+        "od_rsi": chart.get("rsi"),
+        "od_close": chart.get("close"),
+        "od_bars": chart.get("bars"),
+        "od_adx": trend.get("adx"),
+        "mr_rsi": mr.get("rsi"),
+        "mr_rsi_prev": mr.get("rsi_prev"),
+        "mr_macd": mr.get("macd"),
+        "mr_signal": mr.get("macd_signal"),
+        "mr_hist": mr.get("hist"),
+        "mr_hist_prev": mr.get("hist_prev"),
+        "mr_hist_prev2": mr.get("hist_prev2"),
+        "mr_adx": mr.get("adx"),
+        "mr_move_pct": mr.get("move_pct"),
+        "mr_move_mult": mr.get("move_mult"),
+        "volume": q.volume if q.volume_known else None,
+        "open_interest": q.open_interest if q.open_interest_known else None,
+    }
 
 
 # =========================================================================

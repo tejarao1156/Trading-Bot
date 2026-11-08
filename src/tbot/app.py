@@ -5954,7 +5954,16 @@ def _opening_drive_intents(
                         # a veto compared with it. Absent -- not None -- with the gate off, so a
                         # gate-off order's meta is the meta it always was.
                         **({"chart": reading.chart.record()}
-                           if reading.chart is not None else {})},
+                           if reading.chart is not None else {}),
+                        # ADX(14), off the same bars the chart gate just read (TREND-STRENGTH,
+                        # 29 Oct 2026, record-only -- gates no fire, chooses no direction).
+                        # Carried into meta (RAW-FEATURE-CAPTURE, 7 Nov 2026) so the learning
+                        # loop's raw-feature capture stops discarding it; previously it reached
+                        # only the trend_strength log line. Absent, not None, when the trend
+                        # reading itself is None (same conditions as chart: the gate was off, or
+                        # the series could not be read).
+                        **({"trend": {"adx": reading.trend.adx}}
+                           if reading.trend is not None else {})},
               "factors": {"opening_drive": confidence}},
     )]
 
@@ -6418,7 +6427,13 @@ def _macd_rsi_intents(
                   "bar_ts": r.bar_ts.astimezone(ET).isoformat(),
                   "closes_at": r.closes_at.astimezone(ET).isoformat(),
                   "rsi": r.rsi, "hist": r.hist, "hist_prev": r.hist_prev, "adx": r.adx,
-                  "move_pct": r.move_pct, "move_mult": r.move_mult, "reason": decision.reason},
+                  "move_pct": r.move_pct, "move_mult": r.move_mult, "reason": decision.reason,
+                  # The three BarReading fields this dict never carried (RAW-FEATURE-CAPTURE,
+                  # 7 Nov 2026): `rsi_prev`, the raw MACD line, and the bar two closes back.
+                  # Named `macd`/`macd_signal` rather than `signal`/`macd_rsi` to avoid colliding
+                  # with the keys already taken above and one level up.
+                  "rsi_prev": r.rsi_prev, "macd": r.macd, "macd_signal": r.signal,
+                  "hist_prev2": r.hist_prev2},
               "factors": {MACD_RSI: confidence}},
     )
     cyc.intent, cyc.outcome, cyc.detail = intent, "proposed", None

@@ -200,7 +200,8 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                             refusing_rule: str | None, quantity: int,
                             resolve_after: dt.datetime,
                             context: Mapping[str, object] | None = None,
-                            arm_context: Mapping[str, object] | None = None) -> bool:
+                            arm_context: Mapping[str, object] | None = None,
+                            features: Mapping[str, object] | None = None) -> bool:
     """Write one ranked candidate. Idempotent on ``(cycle_at, occ_symbol)``.
 
     ``False`` when the key is already held by a DIFFERENT ``signal``: the
@@ -215,6 +216,12 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
     writes nothing there and the statement above is the statement it always
     was. A failure to write the context is logged and does NOT cost the
     prediction: the row is the evidence, the context is its annotation.
+
+    ``features`` (RAW-FEATURE-CAPTURE, 7 Nov 2026) is the raw decision-time reading the
+    proposing signal actually computed -- the `od_*`/`mr_*`/`volume`/`open_interest` keys
+    ``_write_decision_features`` reads -- written to the sibling ``shadow_decision_features``
+    the same way ``context`` is: same lock, same condition, same "annotation, not evidence"
+    rule on a write failure.
 
     ``arm_context`` (LEARN-RICH-SHADOW 2) marks an ARM row and is the opposite: the session
     slot in ``shadow_arm_session`` -- unique on ``(market_date, signal, right)`` -- is claimed
@@ -318,6 +325,10 @@ def record_shadow_candidate(conn: sqlite3.Connection, *,
                 _write_context(conn, cycle_at=cycle_at, occ_symbol=occ_symbol,
                                signal=signal, market_date=market_date,
                                context=context, now=now)
+            if features is not None:
+                _write_decision_features(conn, cycle_at=cycle_at, occ_symbol=occ_symbol,
+                                         signal=signal, market_date=market_date,
+                                         features=features, now=now)
         return True
     except sqlite3.Error as exc:
         log.warning("shadow prediction not recorded: %s", exc)
@@ -466,6 +477,46 @@ def _write_context(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
     except sqlite3.Error as exc:
         log.warning("shadow prediction context for %s not recorded: %s",
                     occ_symbol, exc)
+
+
+_FEATURE_COLUMNS = (
+    "od_move", "od_session_open", "od_last", "od_macd_hist", "od_ema", "od_rsi",
+    "od_close", "od_bars", "od_adx",
+    "mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist", "mr_hist_prev",
+    "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
+    "volume", "open_interest",
+)
+"""The ``shadow_decision_features`` columns :func:`_write_decision_features` writes, in the
+exact order its ``INSERT`` lists them. One tuple, read by both the statement and the test, so
+a column added to the schema and forgotten here fails loudly instead of silently staying NULL."""
+
+
+def _write_decision_features(conn: sqlite3.Connection, *, cycle_at: dt.datetime,
+                             occ_symbol: str, signal: str | None, market_date: dt.date,
+                             features: Mapping[str, object], now: str) -> None:
+    """Annotate the prediction just written with its raw decision-time reading.
+
+    RAW-FEATURE-CAPTURE, 7 Nov 2026. Never raises; called under the write lock, the same
+    pattern as :func:`_write_context`. ``od_bars`` is the one column that is a count, not a
+    reading -- read through :func:`_number` anyway, same as every other column here, since a
+    non-finite float is as much "nobody computed this" as a non-numeric value is.
+    """
+    try:
+        placeholders = ",".join("?" for _ in _FEATURE_COLUMNS)
+        assignments = ",".join(f"{c}=excluded.{c}" for c in _FEATURE_COLUMNS)
+        conn.execute(
+            f"""INSERT INTO shadow_decision_features
+                 (cycle_at, occ_symbol, signal, market_date, {",".join(_FEATURE_COLUMNS)},
+                  recorded_at)
+               VALUES (?,?,?,?,{placeholders},?)
+               ON CONFLICT(cycle_at, occ_symbol) DO UPDATE SET
+                 {assignments}
+               WHERE shadow_decision_features.signal IS excluded.signal""",
+            (cycle_at.isoformat(), occ_symbol, signal or "", market_date.isoformat(),
+             *(_number(features.get(c)) for c in _FEATURE_COLUMNS), now),
+        )
+    except sqlite3.Error as exc:
+        log.warning("shadow decision features for %s not recorded: %s", occ_symbol, exc)
 
 
 def candidate_columns(q, asof: dt.date) -> dict[str, object]:

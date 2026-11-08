@@ -1,0 +1,196 @@
+"""The raw decision-time feature capture (RAW-FEATURE-CAPTURE, 7 Nov 2026).
+
+The operator's own words: "can you store all these values... at what time, at what price, and
+all these parameters... so that in the future we can make it to learn." Phase 1 of the
+per-strategy learning loop (`parameter_tuner.register_measured_target`) found it could not
+compute a real target for any entry-side knob because the raw RSI/ADX/move value that actually
+drove a decision was discarded at the write site -- only a derived `confidence` scalar survived.
+This is the fix: a new sibling table, `shadow_decision_features`, written by the SAME function
+that writes `shadow_prediction` (`record_shadow_candidate`'s new `features` argument), under the
+same natural key, the same pattern `shadow_prediction_context` already established.
+
+Write-only infrastructure as of this commit: nothing reads this table into any decision.
+"""
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import pathlib
+
+import pytest
+
+from tbot.data.chain import OptionQuote
+from tbot.learning.shadow import _decision_features, record_forward_cycle
+from tbot.market_calendar import ET
+from tbot.ops.health import Level
+from tbot.risk.order import Leg, OrderIntent, Side
+from tbot.risk.rules import RiskDecision
+from tbot.storage.db import connect, migrate
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SRC = ROOT / "src" / "tbot"
+
+AT = dt.datetime(2026, 11, 9, 10, 0, tzinfo=ET)
+
+
+@pytest.fixture()
+def conn(tmp_path):
+    c = connect(tmp_path / "tbot.sqlite3")
+    migrate(c)
+    yield c
+    c.close()
+
+
+def _quote(**overrides) -> OptionQuote:
+    base = dict(
+        occ_symbol="TSLA261113C00400000", root="TSLA",
+        expiry=dt.date(2026, 11, 13), right="C", strike=400.0,
+        bid=1.0, ask=1.1, bid_size=10.0, ask_size=10.0, last=1.05,
+        volume=321.0, open_interest=4567.0, iv=0.5,
+        delta=0.4, gamma=0.02, theta=-0.05, vega=0.1,
+    )
+    base.update(overrides)
+    return OptionQuote(**base)
+
+
+def _candidate_row(conn, *, meta: dict, quote: OptionQuote | None = None):
+    """Run a single candidate through the real recording path and return its
+    ``shadow_decision_features`` row (or ``None`` if nothing was written)."""
+    from tbot.engine import CycleResult
+
+    q = quote or _quote()
+    intent = OrderIntent(legs=[Leg(quote=q, side=Side.BUY)], quantity=1,
+                        limit_price=q.ask, submitted_at=AT, meta=meta)
+    decision = RiskDecision(allowed=True, verdicts=[])
+    result = CycleResult(at=AT, level=Level.L4_FULL, market_open=True,
+                         priced_candidates=[(intent, decision)])
+    written = record_forward_cycle(conn, result, config={}, spot=400.0,
+                                   spot_source="test")
+    assert written == 1
+    row = conn.execute(
+        "SELECT * FROM shadow_decision_features WHERE cycle_at = ? AND occ_symbol = ?",
+        (AT.astimezone(dt.UTC).isoformat(), q.occ_symbol)).fetchone()
+    return row
+
+
+def test_the_table_exists_with_every_column_the_writer_uses(conn):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(shadow_decision_features)")}
+    expected = {
+        "cycle_at", "occ_symbol", "signal", "market_date",
+        "od_move", "od_session_open", "od_last", "od_macd_hist", "od_ema", "od_rsi",
+        "od_close", "od_bars", "od_adx",
+        "mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist", "mr_hist_prev",
+        "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult",
+        "volume", "open_interest", "recorded_at",
+    }
+    assert expected <= cols, f"missing columns: {expected - cols}"
+
+
+def test_an_opening_drive_candidate_populates_od_and_leaves_mr_null(conn):
+    meta = {
+        "strategy": "opening_drive",
+        "drive": {"direction": "up", "move": 0.004, "session_open": 400.0, "last": 401.6,
+                  "chart": {"macd_hist": 0.12, "ema": 399.5, "rsi": 61.0, "close": 401.6,
+                            "bars": 14},
+                  "trend": {"adx": 23.4}},
+    }
+    row = _candidate_row(conn, meta=meta)
+    assert row["od_move"] == pytest.approx(0.004)
+    assert row["od_session_open"] == pytest.approx(400.0)
+    assert row["od_last"] == pytest.approx(401.6)
+    assert row["od_macd_hist"] == pytest.approx(0.12)
+    assert row["od_ema"] == pytest.approx(399.5)
+    assert row["od_rsi"] == pytest.approx(61.0)
+    assert row["od_close"] == pytest.approx(401.6)
+    assert row["od_bars"] == 14
+    assert row["od_adx"] == pytest.approx(23.4)
+    for col in ("mr_rsi", "mr_rsi_prev", "mr_macd", "mr_signal", "mr_hist",
+                "mr_hist_prev", "mr_hist_prev2", "mr_adx", "mr_move_pct", "mr_move_mult"):
+        assert row[col] is None, f"{col} should be NULL for an opening_drive row"
+
+
+def test_a_macd_rsi_candidate_populates_mr_and_leaves_od_null(conn):
+    meta = {
+        "strategy": "macd_rsi",
+        "macd_rsi": {"side": "call", "signal": "bull_cross", "rsi": 55.0, "rsi_prev": 48.0,
+                    "macd": 0.3, "macd_signal": 0.25, "hist": 0.05, "hist_prev": 0.02,
+                    "hist_prev2": -0.01, "adx": 19.0, "move_pct": 1.2, "move_mult": 2.1},
+    }
+    row = _candidate_row(conn, meta=meta)
+    assert row["mr_rsi"] == pytest.approx(55.0)
+    assert row["mr_rsi_prev"] == pytest.approx(48.0)
+    assert row["mr_macd"] == pytest.approx(0.3)
+    assert row["mr_signal"] == pytest.approx(0.25)
+    assert row["mr_hist"] == pytest.approx(0.05)
+    assert row["mr_hist_prev"] == pytest.approx(0.02)
+    assert row["mr_hist_prev2"] == pytest.approx(-0.01)
+    assert row["mr_adx"] == pytest.approx(19.0)
+    assert row["mr_move_pct"] == pytest.approx(1.2)
+    assert row["mr_move_mult"] == pytest.approx(2.1)
+    for col in ("od_move", "od_session_open", "od_last", "od_macd_hist", "od_ema",
+                "od_rsi", "od_close", "od_bars", "od_adx"):
+        assert row[col] is None, f"{col} should be NULL for a macd_rsi row"
+
+
+def test_volume_and_open_interest_populate_for_every_signal(conn):
+    q = _quote(volume=777.0, open_interest=8888.0)
+    row = _candidate_row(conn, meta={"strategy": "signal_desk"}, quote=q)
+    assert row["volume"] == pytest.approx(777.0)
+    assert row["open_interest"] == pytest.approx(8888.0)
+    # No raw drive/macd_rsi reading -- neither sub-dict is in meta -- so both sides are NULL,
+    # not a fabricated zero.
+    assert row["od_move"] is None
+    assert row["mr_rsi"] is None
+
+
+def test_unknown_volume_or_open_interest_is_null_not_zero(conn):
+    q = _quote(volume=0.0, open_interest=0.0, volume_known=False, open_interest_known=False)
+    row = _candidate_row(conn, meta={"strategy": "opening_drive"}, quote=q)
+    assert row["volume"] is None
+    assert row["open_interest"] is None
+
+
+def test_decision_features_flattens_meta_directly():
+    """Unit-level check of the flattening helper itself, independent of the DB round trip."""
+    meta = {"drive": {"move": 0.01, "chart": {"rsi": 70.0}, "trend": {"adx": 30.0}},
+           "macd_rsi": {"rsi": 40.0}}
+    q = _quote()
+    out = _decision_features(meta, q)
+    assert out["od_move"] == 0.01
+    assert out["od_rsi"] == 70.0
+    assert out["od_adx"] == 30.0
+    assert out["mr_rsi"] == 40.0
+    assert out["volume"] == q.volume
+    assert out["open_interest"] == q.open_interest
+
+
+# --------------------------------------------------------------- nothing reads this table yet
+NEEDLE = "shadow_decision_features"
+WRITERS = {"src/tbot/storage/shadow.py", "src/tbot/learning/shadow.py"}
+"""The only two files allowed to mention the table: the low-level writer
+(`_write_decision_features`, `_FEATURE_COLUMNS`) and the one caller that builds the
+`features` mapping (`_decision_features`, called from `record_forward_cycle`)."""
+
+
+def test_nothing_reads_the_raw_feature_table_into_a_decision_yet():
+    found = set()
+    for base in (SRC, ROOT / "scripts"):
+        for p in base.rglob("*.py"):
+            if NEEDLE in p.read_text():
+                found.add(str(p.relative_to(ROOT)))
+    extra = found - WRITERS
+    assert not extra, (
+        f"a new reader of shadow_decision_features decided something about it, with no "
+        f"review: {sorted(extra)}. This table is write-only infrastructure until "
+        f"parameter_tuner.register_measured_target grows a real per-key method off it "
+        f"(CLAUDE.md section 5, TRADE-LEARNING-LOOP) -- update this test deliberately when "
+        f"that happens, don't let it drift in unreviewed.")
+
+
+def test_the_flattener_is_not_itself_dead_code():
+    """`_decision_features` has exactly the one real caller `record_forward_cycle` -- confirmed
+    by AST, not by the function simply existing with passing unit tests above it."""
+    tree = ast.parse((SRC / "learning" / "shadow.py").read_text())
+    calls = [n.func.id for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+    assert calls.count("_decision_features") >= 1

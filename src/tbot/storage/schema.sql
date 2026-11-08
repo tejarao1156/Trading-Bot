@@ -627,6 +627,67 @@ CREATE TABLE IF NOT EXISTS shadow_prediction_context (
 CREATE INDEX IF NOT EXISTS ix_shadow_context_signal_date
     ON shadow_prediction_context(signal, market_date);
 
+-- The raw decision-time values a strategy actually read, that `shadow_prediction` itself has
+-- no column for (RAW-FEATURE-CAPTURE, 7 Nov 2026). The operator's own words: "can you store all
+-- these values... at what time, at what price, and all these parameters... so that in the
+-- future we can make it to learn."
+--
+-- A SIBLING of shadow_prediction, not columns on it, for the same reason shadow_prediction_context
+-- is one, immediately above: shadow_prediction is the hot-path table every signal writes and
+-- every older reader already knows the shape of. Written by the SAME function that writes the
+-- prediction (`storage.shadow.record_shadow_candidate`, its `features` argument), in the same
+-- lock, only when that prediction was itself written, under the same UTC `cycle_at` string --
+-- the join is on the prediction's own natural key, exactly like the context table.
+--
+-- `od_*` columns are the opening drive's own reading (`DriveReading`/`ChartVerdict`/
+-- `TrendStrengthReading`); `mr_*` columns are `macd_rsi`'s own reading (`BarReading`, read as
+-- `r` at its call site). A row carries ONLY the columns its own signal actually has -- an
+-- opening_drive row's `mr_*` columns are NULL, a macd_rsi row's `od_*` columns are NULL, and a
+-- row from any other signal (signal_desk, strategy_space, long_term) is both, because neither
+-- proposer supplies the raw numbers this table exists to hold. `volume`/`open_interest` are
+-- the one pair every signal's candidate quote already carries, win or lose which proposer fired.
+--
+-- Unknown is not zero, same as every other table in this file: a column is NULL when the
+-- upstream reading itself was never computed (the chart/trend gate was off, the series could
+-- not be read, the source didn't publish a size), never a placeholder 0.0.
+--
+-- WRITE-ONLY INFRASTRUCTURE as of 7 Nov 2026: nothing reads this table into any decision yet.
+-- `tbot.learning.parameter_tuner.register_measured_target` is what this is FOR -- it still
+-- honestly returns "insufficient -- no measured-target method" for every key until a later
+-- phase computes a real target off rows accumulated here. Local disk only, like the table it
+-- describes; not on the Postgres mirror list.
+CREATE TABLE IF NOT EXISTS shadow_decision_features (
+    cycle_at        TEXT NOT NULL,             -- the prediction's cycle_at, UTC ISO, verbatim
+    occ_symbol      TEXT NOT NULL,
+    signal          TEXT NOT NULL,             -- the prediction's signal (a row of another signal is not overwritten)
+    market_date     TEXT NOT NULL,             -- Eastern trading date
+    od_move             REAL,                  -- opening_drive: fraction of the official open
+    od_session_open     REAL,
+    od_last             REAL,
+    od_macd_hist        REAL,                  -- opening_drive's chart gate (CHART-GATE)
+    od_ema              REAL,
+    od_rsi              REAL,
+    od_close            REAL,
+    od_bars             INTEGER,
+    od_adx              REAL,                  -- TREND-STRENGTH, ADX(14), record-only
+    mr_rsi              REAL,                  -- macd_rsi's own BarReading
+    mr_rsi_prev         REAL,
+    mr_macd             REAL,
+    mr_signal           REAL,                  -- the MACD signal LINE, not the fired pattern's name
+    mr_hist             REAL,
+    mr_hist_prev        REAL,
+    mr_hist_prev2       REAL,
+    mr_adx              REAL,
+    mr_move_pct         REAL,
+    mr_move_mult        REAL,
+    volume              REAL,                  -- the candidate quote's own OptionQuote.volume
+    open_interest       REAL,
+    recorded_at     TEXT NOT NULL,
+    PRIMARY KEY (cycle_at, occ_symbol)
+);
+CREATE INDEX IF NOT EXISTS ix_shadow_features_signal_date
+    ON shadow_decision_features(signal, market_date);
+
 -- One graded observation per ARM per SESSION per direction (LEARN-RICH-SHADOW 2).
 --
 -- An arm is the contract the opening drive WOULD have taken on the cycle it first fired, with

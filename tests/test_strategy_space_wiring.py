@@ -868,8 +868,14 @@ BASE_DIGESTS: dict[str, str] = {
     # TREND-STRENGTH-LOG (5 Nov 2026) edited `_opening_drive_intents` on purpose: it now also
     # logs the record-only ADX reading the same way the chart verdict is already logged (one new
     # `_log_trend_reading` call, no behaviour change), and updated its digest here.
-    "_opening_drive_intents": "e2528628be836739aedaad53b8169e3b5e1e9f5bfdb32fe0ee89926cd5652bf1",
-    "_macd_rsi_intents": "96c56c7023328e27ab13fd110d07be9f01d1c9acbe262013f0f628d14ea04284",
+    # RAW-FEATURE-CAPTURE (7 Nov 2026) edited `_opening_drive_intents` on purpose: `meta["drive"]`
+    # now also nests the trend reading's ADX under a new `"trend"` key (absent, not None, when
+    # `reading.trend` is None), and `_macd_rsi_intents` on purpose: `meta["macd_rsi"]` now also
+    # carries `rsi_prev`, `macd`, `macd_signal` and `hist_prev2` -- the remaining `BarReading`
+    # fields a new sibling table (`shadow_decision_features`) needed and this dict was discarding.
+    # No decision changes either way; only new, additive meta keys. Both digests updated here.
+    "_opening_drive_intents": "0dee3311e5c03791322e3eb79181e42db40ace79078342218653f2f9160a135f",
+    "_macd_rsi_intents": "4c5e5afacffebf1fd3239b05a5cfd54784e30b5a0afabbc89f57b5ca67b6e8b0",
     "_long_term_intents": "ca6e8f5011d267b1e2266e8c6ebf87524985668726ae15baf14cc4576a5a8f36",
     "_macd_rsi_read": "92034bf4f20dbc7d020c405da030d9a8714e2512f7769c323e4a9a4064914c51",
     "_note_macd_rsi": "2806871edfe55b17118050be216ea1f4c2935b1912804ff56d4c26e9895cb4f8",
