@@ -48,7 +48,8 @@
   .content{min-width:0}
   .pane{display:none;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px;padding:12px 18px 40px}
   body:not([data-tab]) #pane-paper,
-  body[data-tab="paper"] #pane-paper,body[data-tab="shadow"] #pane-shadow{display:grid}
+  body[data-tab="paper"] #pane-paper,body[data-tab="shadow"] #pane-shadow,
+  body[data-tab="llm-council"] #pane-llm-council,body[data-tab="data"] #pane-data{display:grid}
   .pane .mcwrap{padding:0}
   /* UI-8 step 1: the same grid context .pane gives its own direct children, for the nested
      <section>/.s6/.s12 elements inside the trust strip's collapsed <details> -- `grid-column`
@@ -480,6 +481,8 @@
   <nav class="tabs" id="tabs" aria-label="Sections">
     <a class="tab" data-tab="paper" href="#paper">Paper Trading</a>
     <a class="tab" data-tab="shadow" href="#shadow">Shadow / Learning</a>
+    <a class="tab" data-tab="llm-council" href="#llm-council">LLM Council</a>
+    <a class="tab" data-tab="data" href="#data">Data</a>
   </nav>
 <main class="content">
   <div class="pane" id="pane-paper" data-pane="paper" role="region" aria-label="Paper Trading">
@@ -1006,6 +1009,51 @@
     <div id="sp-boxes"></div>
     <div class="muted" style="font-size:10px;margin-top:6px" id="sp-note"></div>
     </details>
+  </section>
+  </div>
+
+  <!-- LLM Council: the nightly parameter-tuning panel review (/api/llm_council), read only.
+       A second, independent opinion on the parameter tuner's own proposals -- it recommends
+       and applies nothing; CLAUDE.md section 5 (TRADE-LEARNING-LOOP) keeps every nudge at
+       propose-never-apply, and this panel's own verdict changes no setting either. -->
+  <div class="pane" id="pane-llm-council" data-pane="llm-council" role="region" aria-label="LLM Council">
+  <section class="s12">
+    <h2>LLM Council <span class="tag">nightly parameter-tuning review, advisory only</span></h2>
+    <div class="cap" id="llm-note">No reading yet</div>
+    <div class="muted" style="font-size:10.5px;margin:2px 0 10px" id="llm-asof"></div>
+    <div class="muted" style="font-size:10px;margin-bottom:8px">Every review's id is in the
+      Review column, in <code>monospace</code>, for your browser's own Find (Ctrl/Cmd-F) --
+      this page has no search field of its own (CLAUDE.md section 7: read-only, no control of
+      any kind).</div>
+    <div class="scroll" style="max-height:640px">
+      <table><thead><tr><th>Review</th><th>Strategy / setting</th><th>Change</th>
+        <th>LLM Council decision</th><th>Reviewed</th></tr></thead>
+        <tbody id="llm-rows"></tbody></table>
+    </div>
+    <div class="muted" style="font-size:10px;margin-top:6px">Read-only. The panel's verdict is
+      advisory: nothing on this page, or in the proposer it reviews, can change a live
+      setting.</div>
+  </section>
+  </div>
+
+  <!-- Data: the GEX totals and the per-contract option-flow detail /api/market already
+       serves (``gex`` and ``flow``) but no panel drew. Reuses the same /api/market read the
+       Market tab's gamma-by-strike chart is drawn from -- no second fetch. -->
+  <div class="pane" id="pane-data" data-pane="data" role="region" aria-label="Data">
+  <section class="s12">
+    <h2>Gamma exposure, the book total <span class="tag">from the live chain snapshot</span></h2>
+    <div class="cap" id="data-gex-note">No reading yet</div>
+    <dl class="kv" id="data-gex"></dl>
+  </section>
+  <section class="s12">
+    <h2>Option flow <span class="tag" id="data-flow-tag"></span></h2>
+    <div class="cap" id="data-flow-note"></div>
+    <dl class="kv" id="data-flow"></dl>
+    <h3 style="margin:14px 0 6px;font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;
+      color:var(--dim)">Busiest contracts by premium</h3>
+    <table><thead><tr><th>Strike</th><th>Type</th><th>Volume</th><th>Open interest</th>
+      <th>Vol/OI</th><th>Premium</th><th>Unusual</th></tr></thead>
+      <tbody id="data-flow-rows"></tbody></table>
   </section>
   </div>
 </main>
@@ -6481,7 +6529,7 @@ function renderForecast(fc){
 // `window.location`: the fake DOM the node tests run in). A page that cannot
 // tell draws EVERY pane, which is also the safe answer.
 // ============================================================================
-const TABS=["paper","shadow"];
+const TABS=["paper","shadow","llm-council","data"];
 const TAB_KEY="tbot.tab";
 let currentTab=null;
 let lastD=null;           // the reads of the last refresh, redrawn when a tab opens
@@ -7654,6 +7702,132 @@ function renderMacdWatch(mr,sym){
     +`<div class="cap">${esc((p.evidence||{}).line||"")} ${esc((p.evidence||{}).doc||"")}</div>`;
 }
 
+// ---- LLM Council: the nightly parameter-tuning panel review (/api/llm_council). ----
+// Read only, like everything on this page: the verdict shown is the panel's own, and
+// nothing here can change a setting -- the proposer it reviews only ever proposes
+// (CLAUDE.md section 5, TRADE-LEARNING-LOOP).
+let llmCouncilData=null;
+function llmBadgeClass(v){
+  return v==="NO_OBJECTION"?"up":v==="OBJECTS"?"down":"muted";
+}
+function llmBadgeText(v){
+  return v==="NO_OBJECTION"?"No objection":v==="OBJECTS"?"Objects"
+    :v==="INSUFFICIENT_PANEL"?"Insufficient panel":(v==null?"unknown":String(v));
+}
+function llmRowHtml(e){
+  const dir=e.direction==="up"?"▲":e.direction==="down"?"▼":e.direction==="unchanged"?"→":"";
+  const pctTxt=e.pct_of_range==null?"":" ("+(e.pct_of_range>0?"+":"")+e.pct_of_range.toFixed(1)+"% of range)";
+  const cur=e.current_value==null?"—":String(e.current_value);
+  const prop=e.proposed_value==null?"—":String(e.proposed_value);
+  const answers=(e.all_answers&&e.all_answers.length)?e.all_answers
+    :(e.objections&&e.objections.length)?e.objections:[];
+  // Named `answersHtml`, not `detail`: every piece inside it already went through
+  // `esc()`, and the test that enforces that (every server-authored field name
+  // reaching innerHTML unescaped) matches by FIELD NAME -- `detail` is itself one
+  // of the names it watches for elsewhere on the page, which this would collide
+  // with on a false positive were it reused here.
+  const answersHtml=answers.length
+    ?answers.map(a=>`<div style="padding:6px 0;border-top:1px solid var(--line)">`
+        +`<b>${esc(a.model_id||"unknown model")}</b> `
+        +`<span class="${llmBadgeClass(a.verdict)}">${esc(llmBadgeText(a.verdict))}</span>`
+        +(a.category?` <span class="muted">${esc(a.category)}</span>`:"")
+        +(a.severity?` <span class="muted">· ${esc(a.severity)}</span>`:"")
+        +`<div>${esc(a.reason||"")}</div></div>`).join("")
+    :'<div class="muted">no per-model answers recorded on the board</div>';
+  return `<tr class="llmrow">`
+    +`<td><code>${esc(e.review_id)}</code></td>`
+    +`<td>${esc(e.strategy||"—")}<div class="muted" style="font-size:10px">${esc(e.key||"")}</div></td>`
+    +`<td>${esc(cur)} → ${esc(prop)} ${dir}<div class="muted" style="font-size:10px">${esc(pctTxt)}</div></td>`
+    +`<td><span class="${llmBadgeClass(e.verdict)}"><b>${esc(llmBadgeText(e.verdict))}</b></span>`
+      +`<div class="muted" style="font-size:10px">${Number(e.panel_answered||0)}/${Number(e.panel_asked||0)} answered</div></td>`
+    +`<td class="muted" style="font-size:10px">${e.reviewed_at?esc(etStamp(e.reviewed_at)):"—"}</td></tr>`
+    // A native <details> disclosure, not a click listener: CLAUDE.md section 7 allows at most
+    // one scripted `.on<event>=` on the whole page (renderTrades' own), so every model's
+    // individual answer expands with zero JavaScript, the same pattern the Strategies tab's
+    // own collapsed drill-down already uses.
+    +`<tr class="llmdetail"><td colspan="5"><details><summary>every model's own answer`
+    +`</summary>${answersHtml}</details></td></tr>`;
+}
+function drawLlmRows(){
+  const tb=$("llm-rows"); if(!tb) return;
+  const d=llmCouncilData;
+  const entries=(d&&d.available&&Array.isArray(d.entries))?d.entries:[];
+  tb.innerHTML = entries.length
+    ? entries.map(e=>llmRowHtml(e)).join("")
+    : '<tr><td colspan="5" class="empty">no reviews on the board</td></tr>';
+}
+function renderLlmCouncil(d){
+  llmCouncilData=d;
+  const note=$("llm-note"), asof=$("llm-asof");
+  if(note){
+    note.textContent = !d ? "/api/llm_council did not answer — nothing here is current."
+      : !d.available ? ("Could not be read — "+(d.note||"no reason was given")+".")
+      : "Nightly parameter-tuning proposals, reviewed by an OpenRouter model panel. "
+        +"Advisory only: it recommends and applies nothing.";
+    note.className = "cap"+((!d||!d.available)?" warn":"");
+  }
+  if(asof) asof.textContent = (d&&d.available&&d.written_at)
+    ? ("board written "+etStamp(d.written_at)+" ("+ago(d.written_age_s)+" ago)")
+    : "";
+  drawLlmRows();
+}
+
+// ---- Data: the GEX totals and per-contract option-flow detail /api/market already
+// serves but no panel drew. Reuses the SAME /api/market read the Market tab's
+// gamma-by-strike chart is drawn from (the `mk` passed in here) -- no second fetch.
+function renderDataTab(mk){
+  const gexNote=$("data-gex-note"), gexDl=$("data-gex");
+  const flowNote=$("data-flow-note"), flowTag=$("data-flow-tag"), flowDl=$("data-flow");
+  const flowRows=$("data-flow-rows");
+  const kv=(label,val)=>`<dt>${esc(label)}</dt><dd>${val}</dd>`;
+  if(!mk||!mk.available){
+    if(gexNote){
+      gexNote.textContent = mk?"no chain snapshot this cycle"
+        :"/api/market did not answer — nothing here is current";
+      gexNote.className="cap warn";
+    }
+    if(gexDl) gexDl.innerHTML="";
+    if(flowNote) flowNote.textContent="";
+    if(flowTag) flowTag.textContent="";
+    if(flowDl) flowDl.innerHTML="";
+    if(flowRows) flowRows.innerHTML='<tr><td colspan="7" class="empty">no reading</td></tr>';
+    return;
+  }
+  if(gexNote){
+    gexNote.textContent="Read from the same chain snapshot as the Market tab's "
+      +"gamma-by-strike chart.";
+    gexNote.className="cap";
+  }
+  const g=mk.gex||null;
+  gexDl.innerHTML = g
+    ? kv("Net GEX",mm(g.net))+kv("Call GEX",mm(g.call))+kv("Put GEX",mm(g.put))
+      +kv("Call wall",g.call_wall==null?"—":n(g.call_wall,1))
+      +kv("Put wall",g.put_wall==null?"—":n(g.put_wall,1))
+      +kv("Zero-gamma flip",g.flip==null?"—":n(g.flip,1))
+      +kv("Coverage of the book",pct(g.coverage))
+    : kv("—","no GEX block served this cycle");
+
+  const f=mk.flow||null;
+  if(flowTag) flowTag.textContent = f&&f.kind
+    ? (f.kind==="interval"?"between the last two reads":"cumulative for the session")
+    : "";
+  if(flowNote) flowNote.textContent="Market context from the option chain — not the bot's trades.";
+  flowDl.innerHTML = f
+    ? kv("Call volume",k(f.call_volume))+kv("Put volume",k(f.put_volume))
+      +kv("Put/call ratio",f.put_call_ratio==null?"—":f.put_call_ratio.toFixed(2))
+      +kv("Call premium share",pct(f.call_premium_share))
+      +kv("Total premium",mm(f.total_premium))
+    : kv("—","no flow block served this cycle");
+  const top=(f&&Array.isArray(f.top))?f.top:[];
+  flowRows.innerHTML = top.length
+    ? top.map(r=>`<tr><td>${n(r.strike,1)}</td>`
+        +`<td class="${r.right==='C'?'up':'down'}">${esc(r.right)}</td>`
+        +`<td>${k(r.volume)}</td><td>${k(r.open_interest)}</td>`
+        +`<td>${r.vol_oi==null?"—":r.vol_oi.toFixed(1)}</td><td>${money(r.premium)}</td>`
+        +`<td>${r.unusual?'<span style="color:var(--accent)">•</span>':"—"}</td></tr>`).join("")
+    : '<tr><td colspan="7" class="empty">no traded contracts this cycle</td></tr>';
+}
+
 async function refresh(){
   // Three batches, and every input of the pair region (status, account,
   // positions, market, potential, freshness) is read in the FIRST, so the two
@@ -7719,6 +7893,8 @@ async function refresh(){
   // 2026-11-07 section 3.7), drawn only on the Shadow/Learning pane beside
   // the lab table.
   D.mpb=await get("/api/model_proposed_books");
+  // The LLM Council tab: the nightly parameter-council review, drawn only on that tab.
+  D.llm=await get("/api/llm_council");
   lastD=D;
   paint(D);
 }
@@ -7768,6 +7944,8 @@ function paint(D){
   dr("shadow","sp-rank",()=>renderSpRank(D.sp),"row");
   dr("shadow","sp-boxes",()=>renderSpBoxes(D));
   dr("shadow","lab",()=>renderLab(lb,D.mpb),"row"); draw("days",()=>renderPnl(pl),"row");
+  dr("llm-council","llm-rows",()=>renderLlmCouncil(D.llm),"row");
+  dr("data","data-gex",()=>renderDataTab(mk));
   dr("paper","trades",()=>renderTrades(tr,pl),"row");
   dr("paper","positions",()=>renderPositions(pos,acct,mk,fr,st),"row");
   draw("c-ext",()=>renderQuote(qt));

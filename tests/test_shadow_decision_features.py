@@ -179,6 +179,16 @@ entry for `GET /api/strategy_boxes` (`_feature_readout`, `_shadow_strategy_box`)
 per-trade READOUT for a human to look at, never an input to any decision -- CLAUDE.md section 7
 (the dashboard cannot act) already guards the direction this could go wrong in."""
 
+TUNER_READERS = {"src/tbot/learning/parameter_tuner.py"}
+"""`_opening_drive_move_threshold_target` (8 Nov 2026), the first real
+`register_measured_target` method this table's own docstring anticipated -- the whole
+reason the test's own failure message says "update this test deliberately when that
+happens." Not a `DISPLAY_READER` (nothing renders this to a human) and not a decision path
+either: it reads the table to compute a *proposal*, written to `strategy_parameter_proposal`
+and never applied by this module (CLAUDE.md section 3; `tests/
+test_parameter_tuner_cannot_reach_the_live_desk.py` proves no live-order-path module can
+ever reach it)."""
+
 DECISION_PATH_FILES = (
     "src/tbot/engine.py", "src/tbot/compute/long_term.py",
     "src/tbot/compute/opening_drive.py", "src/tbot/compute/macd_rsi.py",
@@ -193,14 +203,14 @@ def test_nothing_reads_the_raw_feature_table_into_a_decision_yet():
         for p in base.rglob("*.py"):
             if NEEDLE in p.read_text():
                 found.add(str(p.relative_to(ROOT)))
-    allowed = WRITERS | DISPLAY_READERS
+    allowed = WRITERS | DISPLAY_READERS | TUNER_READERS
     extra = found - allowed
     assert not extra, (
         f"a new reader of shadow_decision_features decided something about it, with no "
         f"review: {sorted(extra)}. This table may only be read for display "
-        f"(`DISPLAY_READERS`) until parameter_tuner.register_measured_target grows a real "
-        f"per-key method off it (CLAUDE.md section 5, TRADE-LEARNING-LOOP) -- update this "
-        f"test deliberately when that happens, don't let it drift in unreviewed.")
+        f"(`DISPLAY_READERS`) or by a reviewed parameter_tuner measured-target method "
+        f"(`TUNER_READERS`) -- update this test deliberately when a new one lands, don't "
+        f"let it drift in unreviewed.")
     for path in DECISION_PATH_FILES:
         full = ROOT / path
         if full.exists():

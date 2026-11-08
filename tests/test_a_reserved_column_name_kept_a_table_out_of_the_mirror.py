@@ -97,7 +97,8 @@ def test_a_reserved_column_name_kept_shadow_arm_session_out_of_the_mirror(tmp_pa
     # LLM-SHADOW-OVERRIDE (6 Nov 2026) added model_proposed_book, 41 -> 42.
     # TRADE-LEARNING-LOOP (7 Nov 2026) added strategy_parameter_proposal, 42 -> 43.
     # RAW-FEATURE-CAPTURE (7 Nov 2026) added shadow_decision_features, 43 -> 44.
-    assert len(declared) == 45, "the scan found a different number of tables than the schema has"
+    # TRADE-LEARNING-LOOP candidate framework (8 Nov 2026) added strategy_parameter_candidate.
+    assert len(declared) == 46, "the scan found a different number of tables than the schema has"
     assert pg.refused == [], f"Postgres would refuse: {pg.refused}"
     assert "shadow_arm_session" in pg.created
     assert declared <= pg.created, f"never created in the mirror: {sorted(declared - pg.created)}"

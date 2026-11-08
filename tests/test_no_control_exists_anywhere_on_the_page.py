@@ -42,7 +42,9 @@ def _split(html: str) -> tuple[str, str]:
     return markup, strip_comments("\n".join(scripts))
 
 
-TAB_NAMES = ("paper", "shadow")   # UI-8 step 1 (2026-11-05): twelve tabs down to two
+TAB_NAMES = ("paper", "shadow", "llm-council", "data")
+# UI-8 step 1 (2026-11-05): twelve tabs down to two; 8 Nov 2026 added two more, deliberately,
+# on top of that cut (LLM Council, Data) -- not a regrowth of the twelve it removed.
 
 
 def _nav_violations(tag: str, attrs: str, template: bool = False) -> list[str]:
@@ -215,7 +217,7 @@ def test_the_tabs_are_navigation_links_and_nothing_acts():
     """The seven tab links are the whole of what the widened lock lets in."""
     markup, _ = _split(PAGE)
     nav = re.search(r'<nav class="tabs".*?</nav>', markup, re.S).group(0)
-    tabs = re.findall(r'<a class="tab" data-tab="(\w+)" href="#(\w+)">', nav)
+    tabs = re.findall(r'<a class="tab" data-tab="([\w-]+)" href="#([\w-]+)">', nav)
     assert [t for t, _h in tabs] == list(TAB_NAMES)
     assert all(t == h for t, h in tabs)
     assert violations(PAGE) == []

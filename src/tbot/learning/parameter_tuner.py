@@ -44,14 +44,27 @@ LOSS row is already shaped by the CURRENT stop fraction (that is what cut it the
 simply averaging realised losses mostly just measures the existing setting back at itself,
 not a better one -- a genuinely principled answer needs the position's maximum favourable/
 adverse excursion along the way, which is not stored either. **So :func:`propose_nudge`
-honestly returns :class:`Insufficient` with a stated reason for every whitelisted key
-today** -- not a placeholder number, not a proxy computed from the wrong data. This mirrors
-``tbot.learning.model_proposed_books`` shipping with zero live proposals because its
-sidecar has no credential: real, tested infrastructure that currently produces nothing
-actionable, because what it needs is not ready, is an established, honest pattern in this
-repository, not a half-built feature. :func:`register_measured_target` is how a real method
-gets added, per key, once the data it needs is logged -- see that function's own docstring
-for exactly what each key would need.
+honestly returns :class:`Insufficient` with a stated reason for eight of the nine
+whitelisted keys today** -- not a placeholder number, not a proxy computed from the wrong
+data. This mirrors ``tbot.learning.model_proposed_books`` shipping with zero live proposals
+because its sidecar has no credential: real, tested infrastructure that currently produces
+nothing actionable for most of its keys, because what they need is not ready, is an
+established, honest pattern in this repository, not a half-built feature.
+:func:`register_measured_target` is how a real method gets added, per key, once the data it
+needs is logged -- see that function's own docstring for exactly what each key would need.
+
+**``opening_drive_move_threshold`` is the one exception (8 Nov 2026).** Its own raw
+decision-time reading -- the actual move percentage that fired it, ``od_move`` in
+``shadow_decision_features`` -- has been captured since the raw-feature-capture work
+landed (commit ``488cf785``, 7 Nov). :func:`_opening_drive_move_threshold_target`, below,
+reads it: the median absolute move among this strategy's own independent WINNING trades.
+Chosen over a more elaborate separator (e.g. a logistic boundary between winners and
+losers) because the sample is still thin -- a median is the simplest statistic that does
+not pretend more precision than ~20-30 points actually support, and it is stated here as a
+decision, not a validated finding: nothing has measured whether a threshold set this way
+would have changed this strategy's real expectancy. ``None`` when there are zero winning
+trades with a readable ``od_move`` -- never a guessed number. The other eight keys are
+unaffected and still return ``Insufficient`` exactly as before.
 
 **What IS real and fully working today:** the floor gate, the bounds check, the dead zone,
 the isolate-never-apply proposal table, and the shadow-tier demotion check
@@ -75,6 +88,7 @@ import json
 import logging
 import os
 import sqlite3
+import statistics
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -92,7 +106,7 @@ from tbot.research.metrics import TradeResult, compute_metrics
 from tbot.research.strategy import Verdict, eliminate
 from tbot.storage.config_table import BOUNDS
 from tbot.storage.db import write_lock
-from tbot.storage.shadow import PredictionRow
+from tbot.storage.shadow import PredictionRow, load_decision_features
 
 log = logging.getLogger(__name__)
 
@@ -157,7 +171,14 @@ class Insufficient:
     reason: str
 
 
-MeasuredTargetFn = Callable[[list[PredictionRow]], float | None]
+MeasuredTargetFn = Callable[[sqlite3.Connection, list[PredictionRow]], float | None]
+"""Takes the live connection too, not just the rows: a real method needs to join each row
+against its own raw decision-time reading (`shadow_decision_features`, keyed on
+`(cycle_at, occ_symbol)`) -- a reading `PredictionRow` itself never carried, by design, since
+it only stores what a trade DID, not what it was measured against the moment it fired. The
+connection is handed over fresh on every call rather than captured at registration time,
+because `register_measured_target` runs once at import, long before any real connection
+exists."""
 
 # Registry of per-key measured-target functions. Empty today -- see the module docstring's
 # "What this module does NOT do yet" section for exactly why, key by key. A key not in this
@@ -169,14 +190,56 @@ _MEASURED_TARGET_FNS: dict[str, MeasuredTargetFn] = {}
 def register_measured_target(key: str, fn: MeasuredTargetFn) -> None:
     """Register a real ``measured_target`` method for ``key``, once one exists.
 
-    ``fn(independent_rows: list[PredictionRow]) -> float | None`` -- return ``None`` when
-    the rows on hand still do not support an answer (e.g. zero losses to measure a stop
+    ``fn(conn, independent_rows: list[PredictionRow]) -> float | None`` -- return ``None``
+    when the rows on hand still do not support an answer (e.g. zero losses to measure a stop
     fraction against), never a guessed number. Adding one here is the actual next research
     step for each entry-side knob (needs the raw feature reading logged per trade, not just
     the derived ``confidence`` scalar) and each exit-side fraction (needs the position's own
     maximum favourable/adverse excursion along its hold, not just its final realised P&L).
     """
     _MEASURED_TARGET_FNS[key] = fn
+
+
+def _opening_drive_move_threshold_target(
+        conn: sqlite3.Connection, independent_rows_list: list[PredictionRow]) -> float | None:
+    """The median absolute move among ``opening_drive``'s own independent WINNING trades.
+
+    Reads each row's own ``od_move`` from ``shadow_decision_features`` (RAW-FEATURE-CAPTURE,
+    7 Nov 2026, commit ``488cf785``) -- the actual move away from the official open that fired
+    this specific trade, never re-derived from ``PredictionRow`` itself, which does not carry
+    it. ``od_move`` is signed (the direction of the move); ``opening_drive_move_threshold`` is
+    compared against the *magnitude* of a move (see ``opening_drive.py``'s own "if TSLA has
+    moved at least ... from the official open"), so this reads ``abs(od_move)``.
+
+    A LOSS row says nothing about where the threshold should sit -- it is evidence the trade
+    lost, not evidence about the move size itself, so only WINS are read. The median, not a
+    mean or a fitted boundary, on purpose: at the sample sizes this floor admits (20-30
+    independent trades), a median is the simplest statistic that does not claim more precision
+    than the data can support -- a decision, not a validated finding; nothing here has measured
+    whether moving the threshold this way would have improved this strategy's real expectancy.
+
+    ``None`` -- never a guessed number -- when there are zero winning trades with a readable
+    ``od_move`` (a row missing the feature, e.g. recorded before 7 Nov, is skipped, not treated
+    as zero).
+    """
+    features = load_decision_features(conn, signal="opening_drive")
+    moves = []
+    for row in independent_rows_list:
+        if row.resolution != "WIN" or row.cycle_at is None:
+            continue
+        feature_row = features.get((row.cycle_at.isoformat(), row.occ_symbol))
+        if feature_row is None:
+            continue
+        move = feature_row.get("od_move")
+        if move is None:
+            continue
+        moves.append(abs(move))
+    if not moves:
+        return None
+    return statistics.median(moves)
+
+
+register_measured_target("opening_drive_move_threshold", _opening_drive_move_threshold_target)
 
 
 def _dead_zone_floor(key: str) -> float:
@@ -217,7 +280,7 @@ def propose_nudge(conn: sqlite3.Connection, strategy: str, key: str, *,
                             "no measured-target method is implemented for this key yet -- "
                             "see parameter_tuner's module docstring for what data it needs")
 
-    target = fn(independent)
+    target = fn(conn, independent)
     if target is None:
         return Insufficient(strategy, key, n,
                             "the measured-target method found nothing to measure in "

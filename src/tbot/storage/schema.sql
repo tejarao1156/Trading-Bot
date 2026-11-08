@@ -1401,3 +1401,43 @@ CREATE TABLE IF NOT EXISTS strategy_parameter_proposal (
 );
 CREATE INDEX IF NOT EXISTS ix_strategy_parameter_proposal_status
     ON strategy_parameter_proposal(status);
+
+-- A parallel, zero-risk trial of a parameter-tuner proposal (CLAUDE.md section 3/5,
+-- TRADE-LEARNING-LOOP Phase 4: see tbot.learning.parameter_candidates). A SIBLING of
+-- shadow_prediction and strategy_parameter_proposal, never a column on either: this table
+-- holds a second, counterfactual copy of a strategy's own decision -- run with ONE proposed
+-- value substituted for the live one -- recorded completely apart from the strategy's real
+-- fires and from shadow_prediction's own record of them, so a proposal can be graded on its
+-- own evidence before anyone considers promoting it. tbot.learning.parameter_tuner never
+-- applies a proposal; this table is how one gets TESTED first, still never applied.
+-- Never written by anything that can place an order, and never read by anything that does
+-- either. status='open' is a fired candidate still waiting on a real mark to resolve against;
+-- status='resolved' carries resolution (WIN|LOSS) and pnl_dollars, priced off the real book's
+-- own marks, never a modelled or invented price.
+-- Idempotent on (strategy, key, proposed_value, cycle_at): a retried cycle or a restart
+-- replaces the row rather than duplicating it (ON CONFLICT ... DO UPDATE, guarded so a row
+-- already resolved is never clobbered back to open by a later replay of the same cycle).
+-- Local disk only, like shadow_prediction and strategy_parameter_proposal; not on the
+-- Postgres mirror list (tbot.storage.postgres.LEDGER_TABLES).
+CREATE TABLE IF NOT EXISTS strategy_parameter_candidate (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    strategy        TEXT NOT NULL,
+    key             TEXT NOT NULL,
+    proposed_value  REAL NOT NULL,
+    cycle_at        TEXT NOT NULL,             -- ISO, tz-aware, the engine's clock this fired on
+    market_date     TEXT NOT NULL,             -- Eastern trading date
+    occ_symbol      TEXT,                      -- NULL until a contract could be selected
+    direction       TEXT,                      -- 'up' | 'down', NULL until known
+    entry_price     REAL,                      -- per-share; NULL until a contract priced
+    quantity        INTEGER NOT NULL DEFAULT 1,
+    status          TEXT NOT NULL,             -- 'open' | 'resolved'
+    resolution      TEXT,                      -- 'WIN' | 'LOSS', set iff status='resolved'
+    pnl_dollars     REAL,                      -- set iff status='resolved'
+    resolved_at     TEXT,                      -- ISO, UTC; set iff status='resolved'
+    recorded_at     TEXT NOT NULL,             -- UTC ISO-8601: when this row was written
+    UNIQUE (strategy, key, proposed_value, cycle_at)
+);
+CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_open
+    ON strategy_parameter_candidate(strategy, status);
+CREATE INDEX IF NOT EXISTS ix_strategy_parameter_candidate_grading
+    ON strategy_parameter_candidate(strategy, key, proposed_value, status);

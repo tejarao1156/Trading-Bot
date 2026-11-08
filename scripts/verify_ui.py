@@ -28,7 +28,7 @@ SHOTS = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 # System tab (as a collapsed trust strip) fold into "paper"; Learning, the
 # TSLA MACD/RSI watcher page, the Features tab and the Strategies tab (as a
 # collapsed drill-down) fold into "shadow".
-TABS = ("paper", "shadow")
+TABS = ("paper", "shadow", "llm-council", "data")
 
 # (heading shown to the operator, element id it fills, may be legitimately empty)
 PANELS = [
@@ -181,6 +181,17 @@ PANELS = [
     ("Paper losers",        "paper-losers", True),   # empty is legitimate: no losing trades yet
     ("Shadow stats",        "shadow-stats", False),
     ("Shadow stats tag",    "t-shadow-stats", False),
+    # LLM Council tab (TRADE-LEARNING-LOOP Phase 1, 8 Nov 2026): every nightly parameter-tuning
+    # proposal an OpenRouter model panel has reviewed, from /api/llm_council. Never blank: the
+    # table always writes a row, either real reviews or "no reviews on the board".
+    ("LLM Council rows",    "llm-rows",     False),
+    # Data tab (8 Nov 2026): GEX totals and option-flow detail /api/market already serves but no
+    # panel drew before this. The GEX block may legitimately be empty when /api/market itself did
+    # not answer or served no chain snapshot this cycle -- the sibling note says why. The flow
+    # table is never blank: it always writes a row, either real contracts or "no reading"/"no
+    # traded contracts this cycle".
+    ("Data: GEX",           "data-gex",      True),
+    ("Data: flow rows",     "data-flow-rows", False),
 ]
 
 # UI-3. Every figure the Paper Trading tab shows and every container a chart is

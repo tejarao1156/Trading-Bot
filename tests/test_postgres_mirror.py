@@ -80,8 +80,11 @@ def test_the_real_schema_translates_without_leftovers():
     # append-only, keyed on the mirror by `event_key`, and `position_price_snapshot`,
     # the record-only per-cycle bid/ask/mark of every held position -- never mirrored
     # (not in LEDGER_TABLES), but its own CREATE TABLE still translates like every
-    # other table's. Nineteen in all.
-    assert out.count("BIGSERIAL") == 19
+    # other table's, and `strategy_parameter_candidate` (TRADE-LEARNING-LOOP candidate
+    # framework, 8 Nov 2026), a parallel, zero-risk test of a parameter-tuner proposal --
+    # local disk only, never mirrored, but its own CREATE TABLE still translates too.
+    # Twenty in all.
+    assert out.count("BIGSERIAL") == 20
     assert "PRAGMA" not in out and "AUTOINCREMENT" not in out
     assert not [ln for ln in out.splitlines()
                 if " REAL " in ln or ln.rstrip().endswith(" REAL")]

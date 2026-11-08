@@ -7365,6 +7365,151 @@ def _event_study_feature_row(state: DashboardState, today: str) -> tuple[str, st
         return DOWN, today, f"the study's file could not be read: {type(exc).__name__}"
 
 
+# ---- LLM council: the nightly parameter-tuning review, read back ----
+#
+# A parallel build (not necessarily merged into this worktree yet) writes
+# ``llm_council_board.json`` in the data directory after a nightly OpenRouter
+# panel (3-4 models) reviews each parameter-tuning proposal
+# (``tbot.learning.parameter_tuner``, CLAUDE.md section 5, TRADE-LEARNING-LOOP)
+# for a reason the proposer itself cannot see: it never applies a value, only
+# proposes one, and this is a second, independent opinion on that proposal --
+# itself advisory, never a gate and never a write path to any setting. This is
+# the reader. It reads that one file and nothing else, decides nothing and
+# recommends nothing: the verdict shown is the panel's own, exactly as
+# written.
+#
+# Built against the schema the task sketch handed to this reader -- this
+# worktree carries no ``src/tbot/llm/param_council_board.py`` yet (checked:
+# no commit on any local ref ever touched a path matching ``*council*``), so
+# the shape below could not be confirmed against a real writer. Validation is
+# therefore deliberately loose (a dict with an ``entries`` list) rather than
+# pinned to an exact schema version the way ``_event_study_read`` pins
+# ``ca.SCHEMA_VERSION``: a real writer landing with a slightly different but
+# still-sane shape should still render, not go ``unreadable`` on a guess.
+
+LLM_COUNCIL_BOARD_FILE = "llm_council_board.json"
+
+
+def _llm_council_unavailable(note: str, status: str, path: Path) -> dict[str, Any]:
+    return {"available": False, "status": status, "note": note,
+            "path": path.name, "written_at": None, "entries": None}
+
+
+def _llm_council_pct_of_range(key: object, current: object, proposed: object) -> float | None:
+    """How big the proposed nudge is, as a share of the key's own bounds.
+
+    ``None`` -- never 0 -- when the key is unknown or either value is not a
+    number: CLAUDE.md section 2, unknown is not zero.
+    """
+    if (not isinstance(key, str) or isinstance(current, bool) or isinstance(proposed, bool)
+            or not isinstance(current, (int, float)) or not isinstance(proposed, (int, float))):
+        return None
+    try:
+        from tbot.storage.config_table import BOUNDS
+    except Exception:
+        return None
+    bound = BOUNDS.get(key)
+    if not bound:
+        return None
+    lo, hi = bound
+    span = hi - lo
+    if not span:
+        return None
+    return round((float(proposed) - float(current)) / span * 100.0, 2)
+
+
+def _llm_council_direction(current: object, proposed: object) -> str | None:
+    if (isinstance(current, bool) or isinstance(proposed, bool)
+            or not isinstance(current, (int, float)) or not isinstance(proposed, (int, float))):
+        return None
+    if proposed > current:
+        return "up"
+    if proposed < current:
+        return "down"
+    return "unchanged"
+
+
+def _llm_council_people(raw: object) -> list[dict[str, Any]]:
+    """Every dict in a list, everything else dropped rather than guessed."""
+    if not isinstance(raw, list):
+        return []
+    return [p for p in raw if isinstance(p, dict)]
+
+
+def _llm_council_entry(raw: object) -> dict[str, Any] | None:
+    """One review row, sanitised. ``None`` (and the row dropped) only when the
+    file does not even carry a usable ``review_id`` -- never half a row drawn
+    as though it were whole."""
+    if not isinstance(raw, dict):
+        return None
+    review_id = raw.get("review_id")
+    if not isinstance(review_id, str) or not review_id:
+        return None
+    current = raw.get("current_value")
+    proposed = raw.get("proposed_value")
+    key = raw.get("key")
+    return {
+        "review_id": review_id,
+        "strategy": raw.get("strategy"),
+        "key": key,
+        "current_value": current,
+        "proposed_value": proposed,
+        "direction": _llm_council_direction(current, proposed),
+        "pct_of_range": _llm_council_pct_of_range(key, current, proposed),
+        "proposed_at": raw.get("proposed_at"),
+        "verdict": raw.get("verdict"),
+        "panel_asked": raw.get("panel_asked"),
+        "panel_answered": raw.get("panel_answered"),
+        "objections": _llm_council_people(raw.get("objections")),
+        "all_answers": _llm_council_people(raw.get("all_answers")),
+        "reviewed_at": raw.get("reviewed_at"),
+    }
+
+
+def _llm_council_payload(state: DashboardState, now: dt.datetime) -> dict[str, Any]:
+    """The body of ``GET /api/llm_council``. Never raises.
+
+    Reads ``llm_council_board.json`` fresh on every call -- nothing here caches
+    it, so a board rewritten between two requests is visible on the very next
+    one. Three honest states: ``not_produced`` (no file), ``unreadable`` (a
+    file that is not this shape) and ``ok``. A malformed individual row is
+    dropped, not drawn as a healthy one with blanks.
+    """
+    import json
+
+    data_dir = (state.config or {}).get("data_dir") or str(Path.home() / ".trading-bot")
+    path = Path(str(data_dir)).expanduser() / LLM_COUNCIL_BOARD_FILE
+    if not path.exists():
+        return _llm_council_unavailable(
+            "no board has been written: the nightly LLM-council review writes this file "
+            "after grading the parameter tuner's proposals, and nothing has produced one "
+            "on this host yet", "not_produced", path)
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return _llm_council_unavailable(
+            f"the file could not be opened or parsed ({type(exc).__name__})",
+            "unreadable", path)
+    raw_entries = doc.get("entries") if isinstance(doc, dict) else None
+    if not isinstance(raw_entries, list):
+        return _llm_council_unavailable(
+            "the file is not a council-board document (no 'entries' list)",
+            "unreadable", path)
+    entries = [row for raw in raw_entries if (row := _llm_council_entry(raw)) is not None]
+    written_at = doc.get("written_at") if isinstance(doc.get("written_at"), str) else None
+    written = _parse_instant(written_at) if written_at else None
+    return {
+        "available": True, "status": "ok", "note": None, "path": path.name,
+        "schema": doc.get("schema"),
+        "written_at": written_at,
+        "written_age_s": (round(max(0.0, (now - written).total_seconds()), 1)
+                          if written else None),
+        "count": len(entries),
+        "skipped": len(raw_entries) - len(entries),
+        "entries": entries,
+    }
+
+
 # ---- switches: every on/off setting, read from the live configuration ----
 #
 # UI-2b. The Feature status table was typed in: it still named a chain source
@@ -11594,6 +11739,23 @@ def create_app(state: DashboardState) -> FastAPI:
             return {"available": False, "status": "unreadable", "kinds": None,
                     "note": "the event study could not be read: "
                             f"{type(exc).__name__}"}
+
+    @app.get("/api/llm_council")
+    def llm_council() -> dict[str, Any]:
+        """The nightly LLM-council review of the parameter tuner's proposals.
+
+        A parallel build writes ``llm_council_board.json``; this serves whatever it
+        holds, read fresh on every call, with a per-review panel verdict and every
+        model's own answer. A missing file is ``not_produced``, a broken one
+        ``unreadable``: neither is an empty, healthy-looking board. It decides
+        nothing and recommends nothing -- the verdict shown is the panel's own.
+        """
+        try:
+            return _llm_council_payload(state, dt.datetime.now(dt.UTC))
+        except Exception as exc:                    # a panel never raises
+            log.exception("llm council board not readable")
+            return {"available": False, "status": "unreadable", "entries": None,
+                    "note": f"the llm council board could not be read: {type(exc).__name__}"}
 
     @app.get("/api/switches")
     def switches() -> dict[str, Any]:

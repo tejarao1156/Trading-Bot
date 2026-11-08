@@ -178,6 +178,9 @@ def in_session_routes(*, potential_rows: int = 30) -> dict:
     # Audit 2026-11-07 section 3.7: model-proposed Strategy Lab books, active and
     # rejected alike -- synthetic but shaped exactly as the real endpoint serves it.
     r["/api/model_proposed_books"] = {"available": True, "proposals": []}
+    # The LLM Council tab (8 Nov 2026): the nightly parameter-council review -- synthetic
+    # but shaped exactly as the real endpoint serves it. Empty is correct and current today.
+    r["/api/llm_council"] = {"available": True, "status": "not_produced", "entries": None}
     # MC-1: the money-confidence banner's read (synthetic numbers, as_of a
     # moment ago so the banner is not drawn stale).
     r["/api/money_confidence"] = {

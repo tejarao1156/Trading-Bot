@@ -43,7 +43,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 INDEX = ROOT / "src" / "tbot" / "web" / "static" / "index.html"
 VERIFY_UI = ROOT / "scripts" / "verify_ui.py"
-TABS = ("paper", "shadow")
+TABS = ("paper", "shadow", "llm-council", "data")
 SCRIPT_RE = re.compile(r"<script[^>]*>(.*?)</script>", re.S)
 
 # Painted through the page's own helpers and deliberately NOT a row, with the reason. Every
@@ -64,7 +64,7 @@ EXCUSED: dict[str, str] = {
 # every section the script writes into has a row.
 EXCUSED_SECTIONS: dict[str, str] = {}
 
-_DR = re.compile(r'''(?<![\w$.])dr\(\s*"([a-z]+)"\s*,\s*"([^"]+)"''')
+_DR = re.compile(r'''(?<![\w$.])dr\(\s*"([a-z][a-z-]*)"\s*,\s*"([^"]+)"''')
 _DRAW = re.compile(r'''(?<![\w$.])draw\(\s*"([^"]+)"''')
 _QUOTED = re.compile(r'''["']([A-Za-z][\w-]*)["']''')
 _VOID = frozenset({"br", "img", "input", "meta", "link", "hr", "col", "wbr", "source"})

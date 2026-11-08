@@ -766,6 +766,10 @@ KNOWN_READERS = {
         "which calls the SAME _graded_rows the promotion gate above does, filtered on the "
         "SAME exact STRATEGY_TAGS; RICH_LIFTED_SIGNAL and the arm rows are excluded by that "
         "filter already, not re-decided here"),
+    "src/tbot/learning/parameter_candidates.py": (
+        "does not read shadow_prediction at all -- the one match is a module-docstring "
+        "mention (candidate_verdict grades strategy_parameter_candidate's own resolved rows, "
+        "completely apart from shadow_prediction), not a query"),
 }
 
 

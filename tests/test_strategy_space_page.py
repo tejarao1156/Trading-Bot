@@ -766,7 +766,9 @@ def test_the_reader_counted_boxes_the_catalogue_does_not_have():
 SP_IDS = ["t-sp", "sp-asof", "sp-head", "sp-now", "sp-rank", "sp-boxes", "sp-note"]
 READ_ALL = ("__out=Object.fromEntries(" + js(SP_IDS) + ".map(i=>[i,{t:__els[i].textContent,"
             "h:__els[i].innerHTML,k:__els[i].className}]));")
-TABS = ("paper", "shadow")   # UI-8 step 1 (2026-11-05): twelve tabs down to two
+TABS = ("paper", "shadow", "llm-council", "data")
+# UI-8 step 1 (2026-11-05): twelve tabs down to two; 8 Nov 2026 added two more, deliberately,
+# on top of that cut (LLM Council, Data) -- not a regrowth of the twelve it removed.
 EVIL = "<img src=x onerror=alert(1)>"
 EVIL_SCRIPT = "<script>alert(1)</script>"
 EVIL_ATTR = '" autofocus onfocus="alert(1)'
@@ -1610,12 +1612,12 @@ def test_a_tab_was_listed_in_three_places_and_missing_from_the_fourth():
     the grid writes sits inside that one pane exactly once."""
     page = INDEX.read_text(encoding="utf-8")
     nav = re.search(r'<nav class="tabs".*?</nav>', page, re.S).group(0)
-    nav_tabs = re.findall(r'<a class="tab" data-tab="(\w+)" href="#\1">', nav)
+    nav_tabs = re.findall(r'<a class="tab" data-tab="([\w-]+)" href="#\1">', nav)
     code = script_code()
     listed = json.loads(re.search(r"const TABS=(\[[^\]]*\]);", code).group(1))
     css = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
-    shown = re.findall(r'body\[data-tab="(\w+)"\] #pane-(\w+)', css)
-    panes = re.findall(r'<div class="pane" id="pane-(\w+)" data-pane="(\w+)"', page)
+    shown = re.findall(r'body\[data-tab="([\w-]+)"\] #pane-([\w-]+)', css)
+    panes = re.findall(r'<div class="pane" id="pane-([\w-]+)" data-pane="([\w-]+)"', page)
     assert nav_tabs == listed == list(TABS), (nav_tabs, listed)     # the navigation and TABS: one order
     assert "shadow" in listed
     assert sorted(t for t, _p in shown) == sorted(listed), shown      # the CSS rule: the same tabs

@@ -186,6 +186,7 @@ from tbot.learning import shadow as shadow_loop
 from tbot.learning.earned import earned_confidence
 from tbot.learning.loop import LearningLoop
 from tbot.learning.model_proposed_books import active_books
+from tbot.learning.parameter_candidates import run_tuner_candidates as _run_tuner_candidates
 from tbot.learning.parameter_tuner import maybe_run_nightly as _maybe_run_tuner_nightly
 from tbot.learning.precedent import PrecedentBook
 from tbot.learning.premarket import PremarketRecorder
@@ -1792,6 +1793,18 @@ class Application:
         except Exception:
             log.exception("strategy lab failed; trading unaffected")
 
+        # TRADE-LEARNING-LOOP Phase 4 (8 Nov 2026): test a parameter-tuner proposal against
+        # real market data before anyone considers promoting it. Right after the lab for the
+        # same reason the lab itself runs here -- it must never be able to delay or fail a
+        # trading decision -- and it reads this cycle's own already-computed state (the real
+        # opening_drive reading, the chain snapshot, the view) rather than fetching anything
+        # of its own. Writes only `strategy_parameter_candidate`; a candidate fire is never a
+        # trade.
+        try:
+            self._run_parameter_candidates(at, result)
+        except Exception:
+            log.exception("parameter-candidate test failed; trading unaffected")
+
         # Learning runs after the cycle and can never affect it. A failure to
         # learn must not stop the bot trading, and a failure to trade must not
         # stop it learning, so this is guarded and separate.
@@ -2687,6 +2700,37 @@ class Application:
         # name, and says that which one the caller holds is not its business.
         self.lab.run_cycle(view, now=now,
                            capability_level=self.engine.ladder.level)
+
+    def _run_parameter_candidates(self, now: dt.datetime, result: CycleResult) -> None:
+        """TRADE-LEARNING-LOOP Phase 4: test every ``status='proposed'`` parameter-tuner
+        proposal against real market data, zero-risk, before anyone considers promoting it.
+
+        A thin wrapper, the same shape as :meth:`_run_lab`: it builds the ``context`` a
+        registered handler might need from state this cycle has ALREADY computed (never
+        fetches anything of its own) and hands it to :func:`run_tuner_candidates`, which owns
+        dispatch and never raises. ``result`` is accepted for the same reason every other
+        per-cycle hook here takes it -- so a later handler can read what THIS cycle decided
+        (``self.dashboard.opening_drive``, the real reading) -- even though this method itself
+        does not read any of its fields directly.
+        """
+        if self.conn is None or self.dashboard is None:
+            return
+        macd_rsi_rt = self.macd_rsi
+        macd_rsi_real_decision = (
+            macd_rsi_rt.cycle.decision
+            if (macd_rsi_rt is not None and macd_rsi_rt.cycle is not None
+                and macd_rsi_rt.cycle.at == now) else None)
+        context = {
+            "state": self.dashboard,
+            "snapshot": self.engine.last_snapshot,
+            "drive_log": getattr(self.dashboard, "opening_drive_log", None),
+            "bar_stage": self.bar_stage,
+            "view": getattr(self.dashboard, "market_view", None),
+            "marks": self.engine.marks(),
+            "macd_rsi_real_decision": macd_rsi_real_decision,
+            "strategy_space_runtime": self.strategy_space,
+        }
+        _run_tuner_candidates(self.conn, self.config, now, context=context)
 
     def _run_parameter_tuner_nightly(self, now: dt.datetime) -> None:
         """TRADE-LEARNING-LOOP Phase 3: once a trading day, after the close, propose a

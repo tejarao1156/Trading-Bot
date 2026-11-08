@@ -489,4 +489,6 @@ def test_the_macd_rsi_panel_is_drawn_from_the_page_refresh():
                      paint)
     for low in ("spy", "qqq"):
         assert f'mw-body-{low}' not in paint, f"{low} should no longer be drawn"
-    assert 'const TABS=["paper","shadow"]' in code
+    # UI-8's own two-tab cut stands; 8 Nov added two more, deliberately, on top of it
+    # (LLM Council, Data) -- not a regrowth of the twelve this cut removed.
+    assert 'const TABS=["paper","shadow","llm-council","data"]' in code

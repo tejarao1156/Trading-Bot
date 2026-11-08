@@ -96,7 +96,9 @@ from tbot.strategy_space.types import (
     Bar,
     Fire,
     Reading,
+    Side,
     SideEvidence,
+    Tier,
 )
 
 log = logging.getLogger(__name__)
@@ -104,6 +106,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "STRATEGY",
     "STRATEGY_SPACE_CONFIDENCE",
+    "CachedSideSamples",
     "SpaceSettings",
     "StageContext",
     "StrategySpaceRuntime",
@@ -794,6 +797,64 @@ class _EvidenceCache:
             log.info("strategy space: evidence file %s -> %s", self.path.name,
                      getattr(self._backtest, "status", "not loaded"))
         return self._backtest
+
+    def cached_side_samples(self, strategy_id: str, side: Side, tier: Tier
+                            ) -> CachedSideSamples | None:
+        """This cycle's already-loaded backtest samples for one side's tier, read-only.
+
+        TRADE-LEARNING-LOOP candidate framework (8 Nov 2026): the strategy_space candidate
+        handler (``tbot.learning.parameter_candidates_strategy_space``) re-grades a side's
+        evidence a second time with ONE parameter nudged (``strategy_space_bound_z`` or
+        ``strategy_space_min_fold_fraction``), and must ride this cycle's own already-loaded
+        backtest file, never read -- let alone re-parse -- it a second time on its own account.
+
+        Reads ONLY ``self._backtest`` (whatever :meth:`get` last set, however long ago that
+        was); never calls :meth:`get`, never touches ``self._load`` or ``self.path``, and so
+        can NEVER trigger the fetch/parse :meth:`get` performs. If the file has moved on disk
+        since the last :meth:`get`, this method is blind to that -- by design, since the whole
+        point is to grade the candidate off the exact same inputs the real decision used this
+        cycle, not a possibly-different second read.
+
+        Returns ``None`` when nothing has been loaded yet, the loaded file's status is not
+        ``"ok"``, or this ``(strategy_id, side)`` is absent from it -- the same "nothing is
+        known" shape :func:`tbot.strategy_space.evidence.table` gives such a side, never a
+        guessed empty sample list (CLAUDE.md section 2: unknown is not zero).
+
+        The OPTION tier's samples (``BacktestSide.samples_dollars``) never carry fold data (the
+        gate's fold check applies to the underlying tier only -- see ``evidence.gate``), so
+        ``fold_means``/``fold_counts`` are always ``None`` for ``tier="option"``. These are the
+        backtest's OWN recorded-book samples only, never pooled with the live shadow book's
+        closed trades the way the real decision's table is (``StrategySpaceRuntime.
+        _compute_table``) -- pooling needs the shadow book's own state, which is a second,
+        separate collaborator this read-only accessor deliberately does not reach into.
+        """
+        backtest = self._backtest
+        if backtest is None or getattr(backtest, "status", None) != "ok":
+            return None
+        bt_side = backtest.sides.get((strategy_id, side))
+        if bt_side is None:
+            return None
+        if tier == "option":
+            return CachedSideSamples(samples=bt_side.samples_dollars, fold_means=None,
+                                     fold_counts=None)
+        if tier == "underlying":
+            return CachedSideSamples(samples=bt_side.samples_bp, fold_means=bt_side.fold_means,
+                                     fold_counts=bt_side.fold_counts)
+        return None
+
+
+@dataclass(frozen=True)
+class CachedSideSamples:
+    """One side's raw backtest samples for one tier, as cached by :class:`_EvidenceCache`.
+
+    ``fold_means``/``fold_counts`` are always ``None`` for the option tier (the gate's fold
+    check is underlying-tier only); for the underlying tier they are whatever the backtest file
+    held (``None`` is itself meaningful there too -- "the file did not say", not "zero folds").
+    """
+
+    samples: tuple[float, ...]
+    fold_means: tuple[float, ...] | None
+    fold_counts: tuple[int, ...] | None
 
 
 # ------------------------------------------------------------------------------------------

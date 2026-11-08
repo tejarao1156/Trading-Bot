@@ -24,7 +24,9 @@ from tests.test_dashboard_render import INDEX, script_source
 from tests.ui7_support import position, status
 
 HTML = INDEX.read_text(encoding="utf-8")
-TABS = ("paper", "shadow")   # UI-8 step 1 (2026-11-05): twelve tabs down to two
+TABS = ("paper", "shadow", "llm-council", "data")
+# UI-8 step 1 (2026-11-05): twelve tabs down to two; 8 Nov 2026 added two more, deliberately,
+# on top of that cut (LLM Council, Data) -- not a regrowth of the twelve it removed.
 
 
 def go(tmp_path: Path, routes: dict, body: str, *, pre: str = ""):

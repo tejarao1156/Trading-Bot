@@ -140,7 +140,7 @@ def test_propose_nudge_is_honest_about_every_key_having_no_method_yet(ledger):
 
 
 def test_propose_nudge_moves_part_way_toward_the_measured_target(ledger):
-    pt.register_measured_target("long_term_stop_fraction", lambda rows: 0.35)
+    pt.register_measured_target("long_term_stop_fraction", lambda conn, rows: 0.35)
     _independent_batch(ledger, "long_term", pt.MIN_TRADES_TO_PROPOSE)
     out = pt.propose_nudge(ledger, "long_term", "long_term_stop_fraction",
                            current_value=0.20)
@@ -153,7 +153,7 @@ def test_propose_nudge_moves_part_way_toward_the_measured_target(ledger):
 
 def test_propose_nudge_clamps_to_the_bound_even_after_the_partial_move(ledger):
     lo, hi = BOUNDS["long_term_stop_fraction"]
-    pt.register_measured_target("long_term_stop_fraction", lambda rows: hi + 10.0)
+    pt.register_measured_target("long_term_stop_fraction", lambda conn, rows: hi + 10.0)
     _independent_batch(ledger, "long_term", pt.MIN_TRADES_TO_PROPOSE)
     out = pt.propose_nudge(ledger, "long_term", "long_term_stop_fraction",
                            current_value=hi - 0.01)
@@ -162,7 +162,7 @@ def test_propose_nudge_clamps_to_the_bound_even_after_the_partial_move(ledger):
 
 
 def test_propose_nudge_respects_the_dead_zone(ledger):
-    pt.register_measured_target("long_term_stop_fraction", lambda rows: 0.2001)
+    pt.register_measured_target("long_term_stop_fraction", lambda conn, rows: 0.2001)
     _independent_batch(ledger, "long_term", pt.MIN_TRADES_TO_PROPOSE)
     out = pt.propose_nudge(ledger, "long_term", "long_term_stop_fraction",
                            current_value=0.20)
@@ -171,7 +171,7 @@ def test_propose_nudge_respects_the_dead_zone(ledger):
 
 
 def test_propose_nudge_is_insufficient_when_the_method_itself_finds_nothing(ledger):
-    pt.register_measured_target("long_term_stop_fraction", lambda rows: None)
+    pt.register_measured_target("long_term_stop_fraction", lambda conn, rows: None)
     _independent_batch(ledger, "long_term", pt.MIN_TRADES_TO_PROPOSE)
     out = pt.propose_nudge(ledger, "long_term", "long_term_stop_fraction",
                            current_value=0.20)
@@ -244,3 +244,94 @@ def test_demotion_verdict_keeps_a_clear_winner(ledger):
 def test_demotion_verdict_rejects_an_unknown_strategy(ledger):
     with pytest.raises(ValueError, match="not a known strategy"):
         pt.demotion_verdict(ledger, "not_a_real_strategy")
+
+
+# ------------------------------- opening_drive_move_threshold's real method (8 Nov 2026)
+
+
+def _predict_with_move(conn, *, at, occ, resolution, od_move, pnl=10.0):
+    """Like `_predict`, but also writes `shadow_decision_features.od_move` -- the one
+    reading `_opening_drive_move_threshold_target` actually needs."""
+    due = at + dt.timedelta(hours=1.0)
+    record_shadow_candidate(
+        conn, cycle_at=at, market_date=at.astimezone(ET).date(), rank=1,
+        occ_symbol=occ, root="TSLA", right="C", strike=400.0,
+        expiry=dt.date(2026, 11, 20), dte=18, entry_price=1.20, bid=1.10,
+        ask=1.30, mid=1.20, delta=0.3, gamma=0.01, theta=-0.5, vega=0.1,
+        iv=0.5, spot=400.0, spot_source="t", signal="opening_drive", confidence=0.55,
+        hold_hours=1.0, risk_allowed=True, refusing_rule=None, quantity=1,
+        resolve_after=due, features={"od_move": od_move})
+    row = conn.execute(
+        "SELECT id FROM shadow_prediction WHERE cycle_at = ? AND occ_symbol = ?",
+        (at.astimezone(dt.UTC).isoformat(), occ)).fetchone()
+    resolve_prediction(conn, int(row["id"]), exit_at=due, exit_price=1.0,
+                       exit_source="book", pnl_dollars=pnl, pnl_pct=0.25,
+                       resolution=resolution)
+
+
+def test_opening_drive_target_is_the_median_absolute_move_among_wins(ledger):
+    """3 wins at |move| 0.10/0.20/0.30 (one on the down side), 1 loss at 0.90 that must be
+    ignored -- a loss says nothing about where the threshold should sit."""
+    _predict_with_move(ledger, at=BASE, occ="TSLA261120C04001", resolution="WIN", od_move=0.10)
+    _predict_with_move(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120C04002",
+                       resolution="WIN", od_move=-0.20)
+    _predict_with_move(ledger, at=BASE + dt.timedelta(hours=4), occ="TSLA261120C04003",
+                       resolution="WIN", od_move=0.30)
+    _predict_with_move(ledger, at=BASE + dt.timedelta(hours=6), occ="TSLA261120C04004",
+                       resolution="LOSS", od_move=0.90, pnl=-10.0)
+    rows = pt.strategy_outcomes_since_version(ledger, "opening_drive")
+    graded = [r for r in rows if r.resolution in ("WIN", "LOSS")]
+    target = pt._opening_drive_move_threshold_target(ledger, graded)
+    assert target == pytest.approx(0.20)
+
+
+def test_opening_drive_target_is_none_with_zero_wins(ledger):
+    _predict_with_move(ledger, at=BASE, occ="TSLA261120C04005", resolution="LOSS",
+                       od_move=0.25, pnl=-10.0)
+    rows = pt.strategy_outcomes_since_version(ledger, "opening_drive")
+    graded = [r for r in rows if r.resolution in ("WIN", "LOSS")]
+    assert pt._opening_drive_move_threshold_target(ledger, graded) is None
+
+
+def test_opening_drive_target_skips_a_win_with_no_recorded_feature_row(ledger):
+    """A row from before raw-feature-capture shipped (no `shadow_decision_features` row at
+    all) must be skipped, never treated as a move of zero."""
+    _predict(ledger, at=BASE, occ="TSLA261120C04006", resolution="WIN")   # no features=
+    _predict_with_move(ledger, at=BASE + dt.timedelta(hours=2), occ="TSLA261120C04007",
+                       resolution="WIN", od_move=0.40)
+    rows = pt.strategy_outcomes_since_version(ledger, "opening_drive")
+    graded = [r for r in rows if r.resolution in ("WIN", "LOSS")]
+    target = pt._opening_drive_move_threshold_target(ledger, graded)
+    assert target == pytest.approx(0.40)
+
+
+def test_opening_drive_move_threshold_is_registered_for_real(ledger):
+    """Unlike every other key, this one must NOT say "no measured-target method" once the
+    real registry (not the per-test cleared one) is in effect -- confirmed by registering
+    the real module-level function back for just this one test."""
+    pt.register_measured_target(
+        "opening_drive_move_threshold", pt._opening_drive_move_threshold_target)
+    for i in range(pt.MIN_TRADES_TO_PROPOSE):
+        _predict_with_move(ledger, at=BASE + dt.timedelta(hours=2 * i),
+                           occ=f"TSLA261120C041{i:02d}", resolution="WIN", od_move=0.20)
+    out = pt.propose_nudge(ledger, "opening_drive", "opening_drive_move_threshold",
+                           current_value=0.0015)
+    assert isinstance(out, pt.Proposal)
+    assert out.measured_target == pytest.approx(0.20)
+
+
+def test_opening_drive_move_threshold_is_really_registered_at_import_time():
+    """Not inside the autouse-cleared test registry (which exists precisely so tests can
+    register their own throwaway copies without touching the real one) -- a fresh process,
+    so there is no chance of reading a registry some earlier test already mutated."""
+    import subprocess
+    import sys
+
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "import tbot.learning.parameter_tuner as pt; "
+         "print('opening_drive_move_threshold' in pt._MEASURED_TARGET_FNS); "
+         "print(pt._MEASURED_TARGET_FNS['opening_drive_move_threshold'] "
+         "is pt._opening_drive_move_threshold_target)"],
+        capture_output=True, text=True, check=True, timeout=30)
+    assert out.stdout.splitlines() == ["True", "True"], out.stdout + out.stderr

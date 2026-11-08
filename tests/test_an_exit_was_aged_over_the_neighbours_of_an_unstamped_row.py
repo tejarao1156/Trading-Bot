@@ -250,6 +250,8 @@ CLASSIFIED: dict[tuple[str, str], str] = {
     ("src/tbot/compute/signal_desk.py", "_best_intent"): ENTRY,
     ("src/tbot/research/lab.py", "StrategyLab._run_entries"): ENTRY,
     ("scripts/measure_quote_overlay_effect.py", "_r9_refusals"): ENTRY,
+    ("src/tbot/learning/parameter_candidates.py",
+     "_resolve_long_term_candidates"): EXIT,
 }
 
 #: Functions that only an exit ladder calls. A site inside a function that calls
