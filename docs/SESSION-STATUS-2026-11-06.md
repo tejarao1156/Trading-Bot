@@ -22,14 +22,17 @@ two status buckets above stay a clean list, not a mix of status and essay.
 
 ```
 +----------------------------------------------------------------------------+
-| Done: item #2, item #3, Group A (A2+A3+A4), Group B (S2+S3; S1 declined). |
-| Pushed (72d224b6, 2b3e8ea0, 9e6c0704, 5ae72bee, c7863873, 08eeee10).      |
-| Market closed (Sunday), bot restarted again after #3 (launchctl          |
-| kickstart), boot log clean, live-verified: /api/parameter_proposals      |
-| returns the correct empty-today shape and the new "Changes" column       |
-| renders in strategy-boxes-shadow (18187 chars, no JS errors, verify_ui).  |
-| Next: A1/A5/A6 (now unblocked, both held only on #2/#3) and queue item   |
-| #4 (TRADE-LEARNING-LOOP Phase 3).                                         |
+| Done: item #2, item #3, Group A (A2+A3+A4), Group B (S2+S3; S1 declined), |
+| A1, A5, A6. Pushed (72d224b6, 2b3e8ea0, 9e6c0704, 5ae72bee, c7863873,     |
+| 08eeee10, 8467e7e2, ba5fa22b, 1ac4c5f1, 07460a41). Market closed          |
+| (Sunday), bot restarted again after A1/A5/A6, boot log clean. Live-       |
+| verified: opening_drive's net_dollars now reads -$500 (was heading       |
+| toward -$9,181 pre-fix; matches the independently-hand-verified -$497    |
+| from the 6 Nov research note); /api/model_proposed_books live, correct  |
+| empty shape; /api/lab's 29 books all show origin:"hand"; the parameter-  |
+| proposals panel's strategy_space row carries the structural caveat.      |
+| verify_ui.py clean, no JS errors. Next: queue item #4 (TRADE-LEARNING-   |
+| LOOP Phase 3).                                                            |
 +----------------------------------------------------------------------------+
 ```
 
@@ -161,12 +164,12 @@ fix commit, since its findings are what A2/A3/A4/S1/S2/S3 are built from.
 
 | # | Finding | Fix | Files | Status |
 |---|---|---|---|---|
-| A1 | `net_dollars` overcounted ~20x (audit 3.4) — sums every graded row, including a still-open position re-scored every cycle, instead of deduplicating like `effective_n` already does | Sum over `independent_rows(graded)` instead of the raw list in `shadow.py`; `/api/shadow_pnl` picks up the fix automatically | `src/tbot/storage/shadow.py:1324`, `src/tbot/web/api.py:5867-5886` | 🔴 Unblocked (#2/#3 both done) — next up |
+| A1 | `net_dollars` overcounted ~20x (audit 3.4) — sums every graded row, including a still-open position re-scored every cycle, instead of deduplicating like `effective_n` already does | Sum over `independent_rows(graded)` instead of the raw list in `shadow.py`; `/api/shadow_pnl` picks up the fix automatically | `src/tbot/storage/shadow.py:1324`, `src/tbot/web/api.py:5867-5886` | 🟢 Done, commit `ba5fa22b` — live-verified: `opening_drive` now reads -$500, matching the hand-verified -$497 from the 6 Nov note |
 | A2 | A demoted strategy keeps placing paper orders until someone restarts the bot (audit 3.1) — config is only loaded at boot, never re-read live | `Engine.refresh_promoted_strategies`, wired from `app.py`'s own boot settings-read/overlay logic | `src/tbot/engine.py:7470-7482`, `src/tbot/app.py:9288-9289,10594` | 🟢 Done, commit `2b3e8ea0` |
 | A3 | `WEBULL_CHAIN_EXPECTED_GAP_S` is still the placeholder `60.0` (audit 3.9) — 6,143 real measured rows (p50=5s, p90=8s) already sit in the DB unused | `_measured_webull_chain_gap_s` computes the real p90 (confirmed 7.0s live) and logs it loudly at boot. **Not** swapped into the live `expected_gap_s` threshold — needs your sensitivity call first | `src/tbot/app.py:4544-4561,4625-4627` | 🟢 Measured + logged, commit `2b3e8ea0` — swap-in still needs your decision |
 | A4 | Promoting a tuned parameter never resets the learning window (audit 3.5) — `bump_parameter_version` has zero callers | Called from inside `config_sync.py`'s promote step; `TUNABLE_KEYS`/`STRATEGY_OF_TUNABLE_KEY` moved to `tier_promotion.py` to respect the model-layer import-boundary test | `src/tbot/learning/tier_promotion.py:229`, `src/tbot/storage/config_sync.py` | 🟢 Done, commit `2b3e8ea0` |
-| A5 | A rejected model-proposed book's reason is never shown; no field marks a book as model-written (audit 3.7, 3.8) | Provenance field on `BookSpec`/API response; a read path for rejected rows | `src/tbot/learning/model_proposed_books.py:191,207`, `schema.sql:1309`, `api.py:11582` | 🔴 Unblocked (#2/#3 both done) — next up |
-| A6 | Stale "twelve minute" docstring in `opening_drive.py`; dashboard caveat conflates `strategy_space`'s structural zero-sample gap with the other strategies' missing-feature gap (audit 3.3 docstring half, 3.6) | Fix the docstring; one caveat sentence on the parameter-proposals panel | `src/tbot/compute/opening_drive.py`, `api.py:9510-9521` | 🔴 Unblocked (#2/#3 both done) — next up |
+| A5 | A rejected model-proposed book's reason is never shown; no field marks a book as model-written (audit 3.7, 3.8) | Provenance field on `BookSpec`/API response; a read path for rejected rows | `src/tbot/learning/model_proposed_books.py:191,207`, `schema.sql:1309`, `api.py:11582` | 🟢 Done, commit `07460a41` — `BookSpec.origin` ("hand"/"model"), new `/api/model_proposed_books`, live-verified: 29 books all `origin:"hand"` |
+| A6 | Stale "twelve minute" docstring in `opening_drive.py`; dashboard caveat conflates `strategy_space`'s structural zero-sample gap with the other strategies' missing-feature gap (audit 3.3 docstring half, 3.6) | Fix the docstring; one caveat sentence on the parameter-proposals panel | `src/tbot/compute/opening_drive.py`, `api.py:9510-9521` | 🟢 Done, commit `1ac4c5f1` — live-verified: parameter-proposals panel shows the structural caveat on `strategy_space` |
 
 **Group B — strategy-direction items, shadow-learning only** (per the 6 Nov standing principle: every new idea is built shadow-only, as its own isolated candidate; promotion is per-candidate, never bundled, and still needs your explicit go-ahead plus the 30-trade floor):
 
