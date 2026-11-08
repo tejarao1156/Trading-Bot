@@ -135,6 +135,26 @@ def test_a_signal_whose_every_row_was_excluded_still_appears(conn):
     assert mr.net_dollars is None, "no graded row is not a flat $0.00"
 
 
+def test_net_dollars_does_not_repeat_the_same_resolved_trade_once_per_overlapping_row(conn):
+    """Audit 2026-11-07 section 3.4: the loop re-records the same live
+    candidate every cycle it stays the top pick, so three rows describing
+    one $17 win, 60 seconds apart, over the identical two-hour hold, must
+    sum to $17 -- not $51. `n` is still 3 (it is a row count, not a sample
+    size); `effective_n`/`net_dollars` must agree on the single independent
+    trade underneath."""
+    _predict(conn, at=OPEN_, pnl=17.0, pct=0.17, resolution="WIN")
+    _predict(conn, at=OPEN_ + dt.timedelta(minutes=1), pnl=17.0, pct=0.17,
+             resolution="WIN")
+    _predict(conn, at=OPEN_ + dt.timedelta(minutes=2), pnl=17.0, pct=0.17,
+             resolution="WIN")
+
+    (drive,) = graded_by_signal(conn).by_signal
+    assert drive.n == 3, "a row count, not a sample size"
+    assert drive.effective_n == 1, "all three rows share one overlapping hold"
+    assert drive.net_dollars == pytest.approx(17.0), (
+        "net_dollars must track effective_n's own subset, not every graded row")
+
+
 def test_the_degraded_window_is_found_from_the_record_not_from_a_hardcoded_date(conn):
     """A hard-coded "today" is wrong the morning after the first outage
     nobody remembered to edit it for."""

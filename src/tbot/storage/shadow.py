@@ -1271,6 +1271,12 @@ class SignalRecord:
     """Resolved with no book snapshot near the exit. Counted, never folded into
     a loss and never silently dropped."""
     net_dollars: float | None
+    """Summed over the SAME `independent_rows(graded)` subset `effective_n`
+    counts, never over the raw `graded` list -- a still-open position is
+    re-scored every cycle it stays the top pick, so summing the raw rows
+    overcounted this by roughly 20x (audit 2026-11-07 section 3.4; the
+    6 Nov research note that first caught it by hand:
+    docs/audit/research/shadow-trade-frequency-scaling-2026-11-06.md)."""
     median_pnl_pct: float | None
     sessions: int
     """Distinct Eastern market dates the kept rows fall on. The blunt,
@@ -1403,11 +1409,17 @@ def graded_by_signal(conn: sqlite3.Connection, *,
         kept = by_signal.get(name, [])
         graded = [r for r in kept if r.resolution in ("WIN", "LOSS")]
         wins = sum(1 for r in graded if r.resolution == "WIN")
-        pnl = [r.pnl_dollars for r in graded if r.pnl_dollars is not None]
         pct = [r.pnl_pct for r in graded if r.pnl_pct is not None]
         stamps = [w for w in (_placeable(r.outcome_at) for r in graded)
                   if w is not None]
         independent = independent_rows(graded)
+        # Over `independent`, never the raw `graded` list: the same still-open
+        # position is re-scored every cycle it stays the top pick, so summing
+        # every graded row's dollars counted the same resolved trade once per
+        # redundant row (audit 2026-11-07 section 3.4 -- confirmed live,
+        # opening_drive's reported net was -$9,181 against a correctly
+        # deduplicated -$497, roughly 20x).
+        pnl = [r.pnl_dollars for r in independent if r.pnl_dollars is not None]
         out.append(SignalRecord(
             signal=name,
             n=len(graded),
